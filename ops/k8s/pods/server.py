@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# The pods service runs explicit Kubernetes workloads, reads their results and publishes notices, files and exact execution reports.
+# The pods service runs explicit Kubernetes workloads, reads their results and publishes notices and files.
 # ops/k8s/pods/pods.yaml runs it on fabrics-1, server-test.py tests it, `server.py fetch` is each pod's input fetcher, and `server.py hardcap` prints the agents quota k8s/pods/deploy applies, refusing one below what agents' pods already hold.
 import base64
 import binascii
@@ -74,9 +74,6 @@ PINNED_WORD = "PINNED=1"
 ACCOUNT = re.compile(r"[0-9]{1,20}")
 U64_MAX = (1 << 64) - 1
 EGRESS_SENDER = 7
-RUN_LINE = "ducktape-run "
-KEPT = ("pods", "runs")
-BUILD_KEPT = ("pods", "build-runs")
 BUILD_NAMESPACE = "builds"
 BUILD = {"repo": str, "commit": str, "base": str, "gates": str, "command": list, "env": dict, "notify": dict, "limit": int}
 BUILD_MODES = ("full", "check", "light")
@@ -223,15 +220,11 @@ FILES_PROGRAM = "files"
 CHUNK = "chunk"
 CHUNK_SIZE = 1 << 20
 EGRESS = "egress"
-FORGE_REACH = "forge-reach"
 USER_KEY = "ducktape-user-key-v1:"
 USER_KEY_LEN = 16 + 12 + 24 + 32 + 32 + 16
 PUBKEY_AT = 16 + 12 + 24
 FORGE_PROGRAM = "forge"
-REPORT_LINE = "ducktape-report "
 FILES_LINE = "ducktape-files "
-REPORT_STATES = {"passed": 1, "failed": 2, "errored": 3}
-FULL_COMMIT = re.compile(r"[0-9a-f]{40}")
 MOVED_ELSEWHERE = re.compile(r"moved to run (\S+?):(\S+) on another machine")
 PACK = "pack"
 DROPPED = (
@@ -321,31 +314,13 @@ FLUSH = b"0000"
 WATCH_PAUSE = 1
 SERVICE_ACCOUNT = Path("/var/run/secrets/kubernetes.io/serviceaccount")
 DESKTOP = "desktop"
-BUILDS = "builds"
-ADDRESSED = frozenset({"status", "log", "stop", "wait", "requeue", "failures", "diag"})
-MACHINE_WIDE = frozenset({"busy", "bump", "prune", "jobs", "heavy-runs", "disk-targets", "queue-out", "queue-in", "self-update", "worktree", "measure", "claim", "ended", "holds"})
 COMMIT_ID = re.compile(r"[0-9a-f]{7,40}")
-APPLY_VALUED = frozenset({"-m", "-F", "--onto", "--base"})
-READ_ONLY = frozenset({"gates", "lint", "check", "lane", "lane-test", "test", "show", "grep", "schema-diff"})
-STARTED = re.compile(rb"^run (\S+)$", re.M)
 GO_TIME = re.compile(r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))? ([+-]\d{4})(?: \S+)?")
-AHEAD = re.compile(rb"ahead (heavy|lane|quick|light) ([0-9]+)(?: ([0-9]+|-))?")
-MOVABLE_RUN = re.compile(r"move (\S+) (heavy|lane|quick:\S+) ([0-9]+) (\S+)")
-LANE_WAIT = re.compile(r"(heavy|lane|quick:\S+) ([0-9]+)")
-REROUTE = "reroute"
 DESKTOP_KEYS = "/desktop"
 RUNNER_FILES = ("id_ed25519", "known_hosts", "user")
 HOSTS_FILE = "hosts"
 FORWARD_FILE = "forward"
-KINDS_FILE = "kinds"
-LOCAL_WORD = "LOCAL=1"
-UNSTARTING = frozenset({"ahead", "lanes", "movable", "take", "moved", "yield"})
 RUNNER_NAME = re.compile(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?")
-AHEAD_PAUSED = re.compile(rb"ahead (heavy|lane|quick|light) paused")
-LANE_PAUSED = re.compile(r"(heavy|lane|quick:\S+) paused")
-BUILD_SH = "/var/tmp/warm/build.sh"
-SETTING = re.compile(r"[A-Z_][A-Za-z0-9_]*=.*", re.S)
-UNPLAIN = frozenset("$`;|&<>()*?[~#\n")
 RUNNER_DOWN = 69
 SSH_FAILED = 255
 UNCONNECTED = "ssh: connect to host "
@@ -974,10 +949,9 @@ def receipt(ran):
 
 
 class Kube:
-    def __init__(self, kubectl, namespace, kept=KEPT):
+    def __init__(self, kubectl, namespace):
         self.kubectl = kubectl
         self.namespace = namespace
-        self.kept_namespace, self.kept_name = kept
 
     def argv(self, *args):
         return [*self.kubectl, "--namespace", self.namespace, *args]
@@ -1057,22 +1031,6 @@ class Kube:
         argv = self.argv("logs", name, "--container", RUN, "--follow")
         return popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
-    def kept_call(self, *args):
-        return run([*self.kubectl, "--namespace", self.kept_namespace, *args])
-
-    def kept_load(self):
-        ran = self.kept_call("get", "configmap", self.kept_name, "--output", "json")
-        absent = ran.code != 0 and "(NotFound)" in ran.err
-        if absent:
-            ran = self.kept_call("create", "configmap", self.kept_name, "--output", "json")
-        if ran.code != 0:
-            raise kube_refusal(ran, f"configmap {self.kept_name} in namespace {self.kept_namespace} was not read")
-        return json.loads(ran.out).get("data") or {}
-
-    def kept_change(self, data):
-        patch = json.dumps({"data": data})
-        return self.kept_call("patch", "configmap", self.kept_name, "--type", "merge", "--patch", patch)
-
 
 class Signer:
     def __init__(self, ducktape, keys):
@@ -1109,73 +1067,11 @@ class Signer:
         return popen([*self.ducktape, "changes", program], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=self.env())
 
 
-def plain_words(script):
-    quote = None
-    for char in script:
-        if quote is not None:
-            if char == quote:
-                quote = None
-            elif quote == '"' and char in '$`\\':
-                return None
-        elif char in "'\"":
-            quote = char
-        elif char in UNPLAIN:
-            return None
-    try:
-        return shlex.split(script)
-    except ValueError:
-        return None
-
-
-def build_words(command, scripted=True):
-    words = plain_words(command[2]) if scripted and len(command) == 3 and command[:2] == ["sh", "-c"] else command
-    if words is None:
-        return None
-    if not scripted:
-        settings = list(itertools.takewhile(SETTING.fullmatch, words))
-        called = words[len(settings) :]
-        return settings + called[2:] if called[:2] == ["sh", BUILD_SH] else None
-    if words[:1] == ["env"]:
-        words = words[1:]
-    settings = list(itertools.takewhile(SETTING.fullmatch, words))
-    called = words[len(settings) :]
-    if called[:1] == ["sh"]:
-        called = called[1:]
-    if not called or called[0] not in (BUILD_SH, "build.sh"):
-        return None
-    return settings + called[1:]
-
-
-def runner_words(command, name):
-    words = build_words(command)
-    if words is None:
-        raise Refused(
-            400,
-            f'pod {name} runs build.sh alone, as in ["sh", "{BUILD_SH}", "JOB=j-1", "NOTIFY=j-1", "programs", "dev", "lint"]. A bare build.sh, a leading env or KEY=VALUE words, and a script of those plain words (no expansion, operator or comment outside quotes) read the same. Not {shlex.join(command)}',
-        )
-    return words
-
-
-def build_settings(command, scripted):
-    words = build_words(command, scripted)
-    if words is None:
-        return None
-    return list(itertools.takewhile(SETTING.fullmatch, words))
-
-
-def with_setting(command, word):
-    if command[:2] == ["sh", BUILD_SH]:
-        return [*command[:2], word, *command[2:]]
-    return [*command[:2], f"{word} {command[2]}"]
-
-
-def with_caller(command, caller):
-    return with_setting(command, f"{CALLER_WORD}{caller}")
 
 
 def runner_view(name, said):
     running = {"state": "running", "reason": None, "message": None, "exit_code": None, "started": said.get("started"), "finished": None}
-    container = {"name": RUN, "image": None, "command": ["sh", BUILD_SH], "args": [], "workdir": None, "resources": {}, "status": running}
+    container = {"name": RUN, "image": None, "command": [], "args": [], "workdir": None, "resources": {}, "status": running}
     return {
         "name": name,
         "created": said.get("started"),
@@ -1194,30 +1090,6 @@ def runner_view(name, said):
     }
 
 
-def runner_free(name, said):
-    busy, ran = said.get("busy"), said.get("busy_exit")
-    if not isinstance(busy, list) or not all(isinstance(line, str) for line in busy):
-        return False, f"the {name}'s ping has busy as a {type(busy).__name__}, not a list of lines"
-    if type(ran) is not int:
-        return False, f"the {name}'s ping has busy_exit as a {type(ran).__name__}, not a number"
-    if ran != 0:
-        return False, f"the {name}'s build.sh busy exited {ran}"
-    kinds = ["stray" if line.startswith("stray ") else (line.split()[2:3] or [""])[0] for line in busy]
-    if "stray" in kinds:
-        return False, f"a process no run started holds one of the {name}'s build locks"
-    if "quiet" in kinds:
-        return False, f"a quiet run holds every heavy slot of the {name}"
-    return True, None
-
-
-def notifies(words):
-    try:
-        said = base64.b64decode(words, validate=True).split(b"\0")
-    except (binascii.Error, ValueError):
-        return False
-    return any(word.startswith(b"NOTIFY=") and word != b"NOTIFY=" for word in said)
-
-
 def go_time(text):
     found = GO_TIME.fullmatch(text) if isinstance(text, str) else None
     if found is None:
@@ -1227,56 +1099,12 @@ def go_time(text):
     return whole + int((fraction or "0").ljust(9, "0")) / 1e9
 
 
-def named_commit(called):
-    if called[:1] == ["apply"]:
-        rest, places = called[1:], []
-        while rest:
-            word, rest = rest[0], rest[1:]
-            if word in APPLY_VALUED:
-                rest = rest[1:]
-            elif not word.startswith("-"):
-                places.append(word)
-        repo, ref = (places + ["", ""])[:2]
-    else:
-        repo, ref = (called + ["", ""])[:2]
-    return (repo, ref) if repo and COMMIT_ID.fullmatch(ref) else None
-
-
-def on_machine(machine, ran, started=True):
-    out = STARTED.sub(lambda found: b"run " + machine.encode() + b":" + found.group(1), ran.out) if started else ran.out
-    return Ran(ran.code, out, f"{BUILDS}: on {machine}\n{ran.err}".rstrip("\n"))
-
-
-def run_kind(words):
-    settings = list(itertools.takewhile(SETTING.fullmatch, words))
-    called = words[len(settings) :]
-    first = called[0] if called else ""
-    if first == "apply":
-        return first
-    if first in ADDRESSED or first in MACHINE_WIDE or first in UNSTARTING or first == REROUTE or len(called) < 3:
-        return None
-    return called[2]
-
-
-def unpacked(words):
-    try:
-        said = base64.b64decode(words, validate=True).split(b"\0")
-    except (binascii.Error, ValueError):
-        return []
-    return [word.decode(errors="replace") for word in said if word]
-
-
-def soonest(machines):
-    timed = all(here[2] is not None for _, here in machines)
-    return min(machines, key=lambda machine: machine[1][2] if timed else machine[1][1])[0], timed
-
-
 def runners_of(text, signer):
     runners, names = [], set()
     for word in text.split():
         name, equals, keys = word.partition("=")
-        if not equals or not RUNNER_NAME.fullmatch(name) or name == BUILDS or name in names or not keys.startswith("/"):
-            raise ValueError(f"PODS_RUNNERS names each build runner as <name>=<the absolute path of its keys>, split by whitespace, each name once and none of them {BUILDS}, not {word!r}")
+        if not equals or not RUNNER_NAME.fullmatch(name) or name in names or not keys.startswith("/"):
+            raise ValueError(f"PODS_RUNNERS names each build runner as <name>=<the absolute path of its keys>, split by whitespace, each name once, not {word!r}")
         names.add(name)
         runners.append(Runner(name, Path(keys), signer=signer))
     return runners
@@ -1314,13 +1142,6 @@ class Runner:
             return self.signer is not None and self.signer.held()
         return (self.keys / HOSTS_FILE).is_file()
 
-    def takes(self, words):
-        kind = run_kind(words)
-        listed = self.keys / KINDS_FILE
-        if kind is None or not listed.is_file():
-            return True
-        stays_local = LOCAL_WORD in itertools.takewhile(SETTING.fullmatch, words)
-        return kind in listed.read_text().split() and (kind != "sh" or not stays_local)
 
     def hosts(self):
         if self.forwarded():
@@ -1387,11 +1208,7 @@ class Runner:
             case ["sh", "-c", script, "pack", *words] if script == PACKING:
                 return self.call(["pack", *words])
             case _:
-                words = runner_words(command, self.name)
-                if not self.takes(words):
-                    listed = " ".join((self.keys / KINDS_FILE).read_text().split())
-                    raise Refused(400, f"pod {self.name} takes only the run kinds its kinds file lists ({listed}; an sh unless it says {LOCAL_WORD}), not build.sh {run_kind(words)}")
-                return self.call(["exec", *words], alive, again=False)
+                raise Refused(400, f"runner {self.name} supports file reads and fixed git resolve/pack commands, not generic execution")
 
     def state(self):
         ran = self.call(["ping"])
@@ -1684,7 +1501,7 @@ def building_of(environ, kubectl):
     unset = [name for name, value in amounts.items() if not value]
     if unset:
         raise Refused(400, f"{', '.join(unset)} must be set beside PODS_BUILD_IMAGE: each build pod's fixed request")
-    kube = Kube(kubectl, environ.get("PODS_BUILD_NAMESPACE", BUILD_NAMESPACE), kept=BUILD_KEPT)
+    kube = Kube(kubectl, environ.get("PODS_BUILD_NAMESPACE", BUILD_NAMESPACE))
     return Building(kube, image, *(canonical_quantity(value, name) for name, value in amounts.items()))
 
 
@@ -1887,30 +1704,6 @@ def build_pod(asked, requester, body, building, fetching):
             "volumes": [{"name": name, "hostPath": {"path": path, "type": "Directory"}} for name, path, _ in caches] + [{"name": "work", "emptyDir": {}}],
         },
     }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 def refused_kind(kind):
@@ -2338,18 +2131,6 @@ def notify_lines(name, stream):
             yield channel, text.strip(), caller
 
 
-def report_lines(name, stream):
-    for raw in stream:
-        line = raw.decode(errors="replace").rstrip("\r\n")
-        if not line.startswith(REPORT_LINE):
-            continue
-        words = line[len(REPORT_LINE):].split()
-        if len(words) < 5 or not FULL_COMMIT.fullmatch(words[1]) or words[3] not in REPORT_STATES:
-            continue
-        repo, commit, context, state, run, *reach = words
-        yield {"repo": repo, "commit": commit, "context": context, "state": state, "run": run, "url": f"{name}:{run}", "reach": reach or [""]}
-
-
 def archive_date(word):
     if re.fullmatch(r"[0-9]{8}", word) is None:
         return False
@@ -2400,49 +2181,6 @@ def shot_files(data, to):
     return sorted(listed)
 
 
-def lane_record_holds(said, record):
-    lines = record.splitlines()
-    named = f"run {said['run']}: {said['repo']} {said['commit']}, slot "
-    lane = any(line.startswith(named) and line.endswith(", lane") for line in lines)
-    if said["state"] == "passed":
-        ended = "GATES ok" in lines
-    elif said["state"] == "errored":
-        ended = any(line.startswith("FAIL: past ") for line in lines)
-    else:
-        ended = any(line.startswith("GATES FAIL:") for line in lines)
-    reach = " ".join(path for path in said["reach"] if path) or "the whole tree"
-    recorded = any(f"{lead} build.sh#lane {said['state']}, reach: {reach}" in lines for lead in ("report sent:", "report:"))
-    return lane and ended and recorded
-
-
-def reach_report(said):
-    reach = borsh_vec([borsh_text(path) for path in said["reach"]])
-    head = borsh_text(said["repo"]) + borsh_text(said["commit"]) + borsh_text(said["context"])
-    return u8(1) + head + u8(REPORT_STATES[said["state"]]) + borsh_option(said["url"], borsh_text) + reach + borsh_option(None, u64)
-
-
-def reach_reports(repo, commit, after):
-    return u8(0) + borsh_text(repo) + borsh_text(commit) + borsh_option(after, borsh_bytes) + borsh_option(None, u64)
-
-
-def reports_of(reply):
-    reader = Reader(reply)
-    if reader.u8() != 0:
-        raise Refused(502, "forge-reach answered its reports with something else")
-    reader.u64()
-    found = []
-    for _ in range(int.from_bytes(reader.take(4), "little")):
-        reader.u64()
-        context = reader.bytes().decode(errors="replace")
-        reader.u8()
-        url = reader.bytes().decode(errors="replace") if reader.u8() == 1 else None
-        reader.u64()
-        for _ in range(int.from_bytes(reader.take(4), "little")):
-            reader.bytes()
-        found.append((context, url))
-    return found, reader.bytes() if reader.u8() == 1 else None
-
-
 def public_key(line):
     text = line.strip()
     body = text.removeprefix(USER_KEY)
@@ -2479,38 +2217,6 @@ def ref_names_of(reply):
     reader.u64()
     refs = [(text_at(reader), text_at(reader)) for _ in range(page_count(reader))]
     return height, refs, page_next(reader)
-
-
-def run_lines(stream):
-    for raw in stream:
-        line = raw.decode(errors="replace").rstrip("\r\n")
-        if not line.startswith(RUN_LINE):
-            continue
-        words = line[len(RUN_LINE):].split(" ", 3)
-        if words[0] == "armed" and len(words) >= 3 and words[1] and words[2]:
-            yield "armed", words[2], words[1], words[3].strip() if len(words) > 3 else ""
-        elif words[0] == "done" and len(words) >= 2:
-            yield "done", words[1].strip(), None, None
-        elif words[0] == "argv" and len(words) >= 3:
-            yield "argv", words[1], None, words[2].strip()
-
-
-def pending_key(name, run):
-    return f"pending-{kept_key(name, run)}"
-
-
-def recalled_id(name, channel, run):
-    digest = hashlib.sha256(f"{channel}\n{run}".encode()).hexdigest()
-    return f"pods-{name}-recalled-{digest}"
-
-
-def kept_key(name, run):
-    return hashlib.sha256(f"{name}\n{run}".encode()).hexdigest()
-
-
-def lost_id(name, channel, run):
-    digest = hashlib.sha256(f"{channel}\n{run}".encode()).hexdigest()
-    return f"pods-{name}-lost-{digest}"
 
 
 def line_id(name, channel, text):
@@ -3394,19 +3100,10 @@ class Notifier:
         self.signer = signer
         self.following = set()
         self.posted = {}
-        self.reported = {}
-        self.outcomes = {}
         self.shots = {}
         self.filed = {}
         self.fetched = None
-        self.records = None
-        self.open = {}
-        self.done = {}
         self.deleting = set()
-        self.resumed = False
-        self.recall = None
-        self.pending = {}
-        self.keeping = threading.Lock()
         self.lock = threading.Lock()
         self.spawn = lambda target, *args: threading.Thread(target=target, args=args, daemon=True).start()
         self.pause = time.sleep
@@ -3504,69 +3201,11 @@ class Notifier:
                 return newest + 1, asked, None
         return 0, asked, None
 
-    def reporting(self, name, stream):
-        for raw in stream:
-            for said in report_lines(name, [raw]):
-                self.report(name, said)
-            yield raw
-
-    def report(self, name, said):
-        with self.lock:
-            if said["url"] in self.reported.get(name, ()):
-                return
-        if not self.signer.held():
-            say("pods_unreported", run=json.dumps(said["url"]), reason="no_key")
-            self.remember(name, said, "report not landed: no_key")
-            return
-        try:
-            record = self.records(name, said["run"]) if self.records else None
-        except Refused as refused:
-            say("pods_unreported", run=json.dumps(said["url"]), reason="unread", detail=json.dumps(refused.sentence))
-            self.remember(name, said, f"report not landed: unread: {refused.sentence}")
-            return
-        if record is None or not lane_record_holds(said, record):
-            why = f"{name} records no lane run {said['run']} of {said['repo']} {said['commit']} that ended {said['state']} with that reach"
-            say("pods_unreported", run=json.dumps(said["url"]), reason="unrecorded", detail=json.dumps(why))
-            self.remember(name, said, f"report not landed: unrecorded: {why}")
-            with self.lock:
-                self.reported.setdefault(name, set()).add(said["url"])
-            return
-        pause = self.retry_pause
-        attempts = 0
-        while True:
-            try:
-                settled = self.report_once(name, said)
-                break
-            except Unanswered as why:
-                attempts += 1
-                if attempts & (attempts - 1) == 0:
-                    say("pods_retried", attempts=attempts, reason="node_unanswered", run=json.dumps(said["url"]), detail=json.dumps(str(why)))
-                self.pause(pause)
-                pause *= 2
-        if settled:
-            with self.lock:
-                self.reported.setdefault(name, set()).add(said["url"])
-
-    def report_once(self, name, said):
-        outcome, reason, sentence, _ = receipt(self.signer.submit(FORGE_REACH, reach_report(said)))
-        if outcome == "applied":
-            say("pods_reported", run=json.dumps(said["url"]), commit=said["commit"], state=said["state"])
-            self.remember(name, said, f"report landed: {said['repo']} {said['commit']} {said['context']} {said['state']}")
-            return True
-        if outcome in ("unknown", "unlanded") or (outcome == "failed" and unanswered(sentence)):
-            raise Unanswered(sentence)
-        say("pods_unreported", run=json.dumps(said["url"]), reason=reason or outcome, detail=json.dumps(sentence))
-        self.remember(name, said, f"report not landed: {reason or outcome}: {sentence}")
-        return outcome == "rejected"
-
-    def remember(self, name, said, outcome):
-        with self.lock:
-            self.outcomes.setdefault(name, {})[said["run"]] = outcome
 
     def told(self, name, text):
         run = RUN_NAMED.match(text)
         with self.lock:
-            notes = [] if run is None else [held.get(name, {}).get(run.group(1)) for held in (self.outcomes, self.shots)]
+            notes = [] if run is None else [held.get(name, {}).get(run.group(1)) for held in (self.shots,)]
         return " \u00b7 ".join([text, *[note for note in notes if note is not None]])
 
     def filing(self, name, stream):
@@ -3684,38 +3323,8 @@ class Notifier:
             with self.lock:
                 self.filed.setdefault(name, set()).update((said["run"], said["tar"]) for said in files_lines([raw]))
 
-    def recorded(self, said):
-        after = None
-        while True:
-            ran = self.signer.query(FORGE_REACH, reach_reports(said["repo"], said["commit"], after))
-            if ran.code != 0:
-                raise Refused(502, ran.err or ran.out.decode(errors="replace") or f"ducktape exited {ran.code}")
-            found, after = reports_of(ran.out)
-            if (said["context"], said["url"]) in found:
-                return True
-            if after is None:
-                return False
-
-    def reports_passed(self, name, said):
-        for newest in range(len(said) - 1, -1, -1):
-            try:
-                held = self.recorded(said[newest])
-            except Refused as refused:
-                return 0, refused.sentence
-            if held:
-                with self.lock:
-                    self.reported.setdefault(name, set()).update(each["url"] for each in said[: newest + 1])
-                return newest + 1, None
-        return 0, None
 
     def caught_up(self, name, logged):
-        reports = list(report_lines(name, logged))
-        if reports:
-            reported, why = self.reports_passed(name, reports)
-            if why is None:
-                say("pods_reports_caught_up", pod=name, already_reported=reported)
-            else:
-                say("pods_uncaught", pod=name, reports=len(reports), detail=json.dumps(why))
         passed, asked, why = self.passed(name, list(notify_lines(name, logged)))
         if why is not None:
             say("pods_uncaught", pod=name, asked=asked, detail=json.dumps(why))
@@ -3724,7 +3333,7 @@ class Notifier:
         say("pods_caught_up", pod=name, already_posted=passed, asked=asked)
 
     def lines(self, name, requester, stream, unvouched=False, concerned=None):
-        return self.each(name, requester, notify_lines(name, self.filing(name, self.reporting(name, stream))), unvouched, concerned)
+        return self.each(name, requester, notify_lines(name, self.filing(name, stream)), unvouched, concerned)
 
     def each(self, name, requester, said, unvouched=False, concerned=None):
         concerned = requester if concerned is None else concerned
@@ -3748,11 +3357,10 @@ class Notifier:
             if ran.code == 0:
                 logged = ran.out.splitlines(keepends=True)
                 self.caught_up(name, logged)
-                self.track(name, requester, logged)
             else:
                 say("pods_uncaught", pod=name, detail=json.dumps(ran.err or f"kubectl exited {ran.code}"))
             process = self.kube.follow(name)
-            self.lines(name, requester, self.tracking(name, requester, process.stdout))
+            self.lines(name, requester, process.stdout)
             process.wait()
         finally:
             with self.lock:
@@ -3763,7 +3371,6 @@ class Notifier:
         if ran.code == 0:
             logged = ran.out.splitlines(keepends=True)
             self.lines(name, requester, logged)
-            self.track(name, requester, logged)
 
     def followed(self, pod):
         meta = pod["metadata"]
@@ -3779,130 +3386,6 @@ class Notifier:
             self.following.add(name)
         self.spawn(self.follow, name, requester_of(meta.get("labels") or {}))
 
-    def track(self, name, requester, logged):
-        with self.keeping:
-            changes = {}
-            with self.lock:
-                runs = self.open.setdefault(name, {})
-                done = self.done.setdefault(name, set())
-                for step, run, channel, call in run_lines(logged):
-                    match step:
-                        case "armed":
-                            known = run in done or run in runs
-                            if known:
-                                continue
-                            runs[run] = {"pod": name, "run": run, "channel": channel, "call": call, "requester": requester}
-                            changes[kept_key(name, run)] = json.dumps(runs[run])
-                        case "done":
-                            done.add(run)
-                            if runs.pop(run, None) is not None:
-                                changes[kept_key(name, run)] = None
-                        case "argv":
-                            if run in runs and not runs[run].get("argv"):
-                                runs[run]["argv"] = call
-                                changes[kept_key(name, run)] = json.dumps(runs[run])
-            self.keep(changes)
-
-    def tracking(self, name, requester, stream):
-        for raw in stream:
-            self.track(name, requester, [raw])
-            yield raw
-
-    def keep(self, changes):
-        if not changes:
-            return
-        ran = self.kube.kept_change(changes)
-        if ran.code != 0:
-            say("pods_unkept", reason="kubectl_failed", keys=len(changes), detail=json.dumps(ran.err or f"kubectl exited {ran.code}"))
-
-    def lose(self, name, why):
-        with self.lock:
-            runs = self.open.pop(name, {})
-            self.done.pop(name, None)
-        for run, kept in runs.items():
-            if self.called_again(name, run, kept, why):
-                continue
-            again = f"; call it again: {kept['call']}" if kept["call"] else "; call it again"
-            text = f"run {run}{RUN_LOST}{name}: {why}, so nothing of it runs now{again}"
-            said = line_said(name, text, kept["requester"])
-            self.post({NOTIFY_CHANNEL: kept["channel"]}, kept["requester"], lost_id(name, kept["channel"], run), said)
-        with self.keeping:
-            self.keep({kept_key(name, run): None for run in runs})
-
-    def called_again(self, name, run, kept, why):
-        words = unpacked(kept.get("argv") or "")
-        if self.recall is None or not words or "AGAIN=1" in itertools.takewhile(SETTING.fullmatch, words):
-            return False
-        if kept.get("recalling"):
-            text = f"run {run} may have been called again by a pods service that stopped before it said so (pod {name} went before it ended: {why}): read build.sh busy on each build machine before calling it again"
-            self.post({NOTIFY_CHANNEL: kept["channel"]}, kept["requester"], lost_id(name, kept["channel"], run), line_said(name, text, kept["requester"]))
-            return True
-        with self.keeping:
-            self.keep({kept_key(name, run): json.dumps({**kept, "recalling": True})})
-        try:
-            new, reason = self.recall(words), None
-        except Refused as refused:
-            new, reason = None, refused.sentence
-        if new is None:
-            with self.lock:
-                self.pending[pending_key(name, run)] = {**kept, "why": why}
-            with self.keeping:
-                self.keep({pending_key(name, run): json.dumps({**kept, "why": why})})
-            text = f"run {run} waits to be called again: pod {name} went before it ended ({why}), and no build machine took it ({reason or 'none takes it'}); the next builds call calls it again"
-        else:
-            text = f"run {run} is now run {new}: pod {name} went before it ended ({why}), so the pods service called it again once: wait on that one"
-        self.post({NOTIFY_CHANNEL: kept["channel"]}, kept["requester"], lost_id(name, kept["channel"], run), line_said(name, text, kept["requester"]))
-        return True
-
-    def call_pending(self, recall):
-        with self.lock:
-            keys = list(self.pending)
-        for key in keys:
-            with self.lock:
-                kept = self.pending.pop(key, None)
-            if kept is None:
-                continue
-            try:
-                new = recall(unpacked(kept["argv"]))
-            except Refused as refused:
-                with self.lock:
-                    self.pending[key] = kept
-                say("pods_uncalled", run=kept["run"], detail=json.dumps(refused.sentence))
-                continue
-            with self.keeping:
-                self.keep({key: None})
-            text = f"run {kept['run']} is now run {new}: pod {kept['pod']} went before it ended ({kept['why']}), so the pods service called it again once: wait on that one"
-            self.post({NOTIFY_CHANNEL: kept["channel"]}, kept["requester"], recalled_id(kept["pod"], kept["channel"], kept["run"]), line_said(kept["pod"], text, kept["requester"]))
-
-    def resume(self):
-        if not self.resumed:
-            try:
-                kept = self.kube.kept_load()
-            except Refused as refused:
-                say("pods_unkept", reason="unread", detail=json.dumps(refused.sentence))
-                return
-            with self.lock:
-                for key, value in kept.items():
-                    record = json.loads(value)
-                    if "pod" not in record:
-                        continue
-                    if "why" in record:
-                        self.pending[key] = record
-                        continue
-                    self.open.setdefault(record["pod"], {}).setdefault(record["run"], record)
-            self.resumed = True
-        self.sweep()
-
-    def sweep(self):
-        ran = self.kube.list()
-        if ran.code != 0:
-            say("pods_unswept", reason="kubectl_failed", detail=json.dumps(ran.err or f"kubectl exited {ran.code}"))
-            return
-        live = {pod["metadata"]["name"] for pod in json.loads(ran.out).get("items", [])}
-        with self.lock:
-            gone = [name for name in self.open if name not in live]
-        for name in gone:
-            self.lose(name, "it was gone when the pods service looked")
 
     def last_read(self, pod):
         meta = pod["metadata"]
@@ -3916,7 +3399,7 @@ class Notifier:
             self.deleting.add(name)
         ran = self.kube.logs(name, ["--container", RUN])
         if ran.code == 0:
-            self.track(name, requester_of(meta.get("labels") or {}), ran.out.splitlines(keepends=True))
+            self.lines(name, requester_of(meta.get("labels") or {}), ran.out.splitlines(keepends=True))
 
     def seen(self, pod):
         self.followed(pod)
@@ -3934,11 +3417,9 @@ class Notifier:
         name = meta["name"]
         why = f"it ended before the run did, {ended_line(pod).removeprefix(f'pod {name} ended: ')}"
         if NOTIFIED in notes:
-            self.lose(name, why)
             return
         requester = requester_of(meta.get("labels") or {})
         self.read(name, requester)
-        self.lose(name, why)
         if self.post(notes, requester, f"pods-{name}-ended", ended):
             self.kube.annotate(name, NOTIFIED, "ended")
             with self.lock:
@@ -3958,17 +3439,13 @@ class Notifier:
             name = event["object"]["metadata"]["name"]
             with self.lock:
                 self.posted.pop(name, None)
-                self.reported.pop(name, None)
                 self.filed.pop(name, None)
                 self.shots.pop(name, None)
-                self.outcomes.pop(name, None)
                 self.deleting.discard(name)
-            self.lose(name, "it was deleted before the run ended")
 
     def watch(self):
         failures = 0
         while True:
-            self.resume()
             process = self.kube.watch()
             for event in json_stream(process.stdout):
                 self.event(event)
@@ -3998,14 +3475,11 @@ def json_stream(stream):
             buffer = buffer[end:]
 
 
-
-
 class Service:
     def __init__(self, kube, signer, fetching, stats, api, runners=None, warm_pod=None, building=None):
         self.kube = kube
         self.building = building
         self.warm_pod = warm_pod
-        self.uncalled = 0
         self.runners = {runner.name: runner for runner in (runners if runners is not None else [Runner(DESKTOP, Path(DESKTOP_KEYS), signer=signer)])}
         self.wanted = {name: threading.Event() for name in self.runners}
         self.followers = {}
@@ -4019,9 +3493,7 @@ class Service:
         self.api = api
         self.schemas = Schemas(api)
         self.notifier = Notifier(kube, signer, self.retry_pause)
-        self.notifier.records = self.lane_record
         self.notifier.fetched = self.machine_file
-        self.notifier.recall = lambda words: self.recalled(words, None)
         self.pause = time.sleep
         self.execs = {}
         self.lock = threading.Lock()
@@ -4029,10 +3501,6 @@ class Service:
         self.active_execs = {}
         self.background = Background()
         self.swept = threading.Event()
-        self.rerouting = threading.Lock()
-        self.picking = threading.Lock()
-        self.next_runner = 0
-        self.launched = {}
         self.notifier.spawn = self.background.start
         self.notifier.pause = self.background.pause
         self.build_notifier = Notifier(building.kube, signer, self.retry_pause) if building else None
@@ -4128,37 +3596,7 @@ class Service:
             if not self.still_waits(run):
                 with self.lock:
                     self.execs.pop(key, None)
-        self.sweep_started()
 
-    def sweep_started(self):
-        with self.lock:
-            places = {}
-            for machine, run in self.launched.values():
-                places.setdefault(machine, set()).add(run)
-        for machine, runs in places.items():
-            command = ["sh", BUILD_SH, "ended", *sorted(runs)]
-            try:
-                ran = self.runners[machine].ran(command, None) if machine in self.runners else self.kube.exec(machine, None, command)
-            except Refused:
-                continue
-            gone = ran.code != 0 and "(NotFound)" in ran.err
-            if ran.code != 0 and not gone:
-                continue
-            ended, moved = set(), {}
-            for line in ran.out.decode(errors="replace").splitlines():
-                said = line.split()
-                if len(said) == 2 and said[0] == "ended":
-                    ended.add(said[1])
-                elif len(said) == 3 and said[0] == "moved" and ":" in said[2]:
-                    moved[said[1]] = tuple(said[2].split(":", 1))
-            with self.lock:
-                for key, place in list(self.launched.items()):
-                    if place[0] != machine:
-                        continue
-                    if gone or place[1] in ended:
-                        del self.launched[key]
-                    elif place[1] in moved:
-                        self.launched[key] = moved[place[1]]
 
     def still_waits(self, run):
         try:
@@ -4182,12 +3620,7 @@ class Service:
 
     def executed(self, asked, name, container, command, again=False, alive=None, note=None):
         if name in self.runners:
-            try:
-                return self.runners[name].ran(command, alive)
-            except Cut as cut:
-                return self.read_again(asked, name, cut, "WAIT=1" in (build_settings(command, True) or []), alive)
-        if name == BUILDS:
-            return self.routed(asked, command, alive)
+            return self.runners[name].ran(command, alive)
 
         def attempt():
             return self.kube.exec(name, container, command)
@@ -4312,13 +3745,6 @@ class Service:
     def list(self):
         return 200, {"pods": [view(pod) for pod in self.items(self.kube.list(), "the pods were not listed")]}
 
-    def lane_record(self, machine, run):
-        command = ["sh", BUILD_SH, "status", run]
-        if machine in self.runners:
-            return self.runners[machine].ran(command).out.decode(errors="replace")
-        if not self.warm_pod or machine != self.warm():
-            return None
-        return self.kube.exec(machine, None, command).out.decode(errors="replace")
 
     def machine_file(self, machine, path):
         command = ["cat", "--", path]
@@ -4329,7 +3755,7 @@ class Service:
 
     def warm(self):
         if not self.warm_pod:
-            raise Refused(503, f"no build runner is free and this service names no warm pod (PODS_WARM_POD), so pod {BUILDS} has nowhere to run it")
+            raise Refused(503, f"this service names no warm pod (PODS_WARM_POD)")
         reply = self.signer.query(FILES_PROGRAM, files_read(self.warm_pod, None, 0, CHUNK_SIZE))
         if reply.code != 0:
             raise Refused(502, f"the warm pod's name was not read from {self.warm_pod}: {failed(reply)}")
@@ -4338,578 +3764,8 @@ class Service:
             raise Refused(502, f"{self.warm_pod} names no warm pod")
         return name
 
-    def pick_runner(self, asked, words, alive):
-        with self.picking:
-            names = list(self.runners)
-            if not names:
-                raise Refused(503, "this service names no build runner")
-            order = names[self.next_runner:] + names[:self.next_runner]
-            waiting, passed = [], []
-            for name in order:
-                runner = self.runners[name]
-                if not runner.takes(words):
-                    continue
-                try:
-                    state = runner.state()
-                    free, why = runner_free(name, state)
-                except Refused as refusal:
-                    passed.append(("runner_unready", name, refusal.sentence))
-                    continue
-                if not free:
-                    passed.append(("runner_busy", name, why))
-                    continue
-                ahead, why = self.ahead(asked, name, words, alive)
-                waiting.append(name)
-                if ahead is None:
-                    passed.append(("runner_unasked", name, why))
-                    continue
-                heavy = sum(1 for line in state["busy"] if (line.split()[2:3] or [""])[0] == "heavy")
-                cap = state.get("heavy_runs")
-                heavy_full = ahead[0] == "heavy" and type(cap) is int and heavy >= cap
-                full = ahead[1] != 0 or heavy_full
-                if full:
-                    passed.append(("runner_full", name, "its build slots are full"))
-                    continue
-                self.next_runner = (names.index(name) + 1) % len(names)
-                return self.went(name, name, passed), True
-            if waiting:
-                name = waiting[0]
-                self.next_runner = (names.index(name) + 1) % len(names)
-                return self.went(name, name, passed), False
-            raise Refused(503, "; ".join(sentence for _, _, sentence in passed) or "no build runner takes this call")
-
-    def pick(self, asked, words, alive):
-        if not self.warm_pod:
-            return self.pick_runner(asked, words, alive)
-        passed, readable, kept = [], [], []
-        for name, runner in self.runners.items():
-            if not runner.takes(words):
-                continue
-            try:
-                said = runner.state()
-            except Refused as refused:
-                passed.append(("runner_unready", name, refused.sentence))
-                continue
-            free, why = runner_free(name, said)
-            here = None
-            if free:
-                here, why = self.ahead(asked, name, words, alive)
-            if here is None:
-                passed.append(("runner_unasked" if free else "runner_busy", name, why))
-                kept.append(name)
-                continue
-            if here[1] == 0:
-                return self.went(name, name, passed), True
-            readable.append((name, here))
-        if not readable and not kept:
-            return self.went(self.warm(), "warm", passed), False
-        stay = soonest(readable)[0] if readable else kept[0]
-        try:
-            warm = self.warm()
-        except Refused as refused:
-            return self.went(stay, stay, [*passed, ("warm_unasked", None, refused.sentence)]), False
-        busy = any(reason == "runner_busy" for reason, _, _ in passed)
-        if not readable and not busy:
-            return self.went(warm, "warm", passed), False
-        there, why = self.ahead(asked, warm, words, alive)
-        if there is None:
-            return self.went(stay, stay, [*passed, ("warm_unasked", None, why)]), False
-        if not readable:
-            return self.went(warm, "warm", passed), False
-        machines = [*readable, (warm, there)]
-        machine, timed = soonest(machines)
-        if machine != machines[0][0]:
-            lane = machines[0][1][0]
-            if timed:
-                said = f"{lane}: ends in " + ", ".join(f"{here[2]}s on pod {name}" for name, here in machines)
-            else:
-                said = f"{lane}: " + ", ".join(f"{here[1]}{' ahead' if index == 0 else ''} on pod {name}" for index, (name, here) in enumerate(machines))
-            passed.append(("sooner_end" if timed else "shorter_wait", None, said))
-        return self.went(machine, "warm" if machine == warm else machine, passed), False
-
-    def went(self, machine, to, passed):
-        for reason, runner, sentence in passed:
-            say("pods_routed", to=to, reason=reason, **({"runner": runner} if runner else {}), detail=json.dumps(sentence))
-        return machine
-
-    def reroute(self, asked, alive):
-        with self.rerouting:
-            return self.rerouted(asked, alive)
-
-    def reroute_after(self, asked):
-        if not self.rerouting.acquire(blocking=False):
-            return
-
-        def run():
-            try:
-                self.rerouted(asked, None)
-            except Exception as error:
-                say("pods_reroute_failed", detail=json.dumps(error.sentence if isinstance(error, Refused) else repr(error)))
-            finally:
-                self.rerouting.release()
-
-        if self.background.start(run) is None:
-            self.rerouting.release()
-
-    def rerouted_runners(self, asked, alive):
-        waits, queued, said = {}, {}, []
-        for name, runner in self.runners.items():
-            try:
-                lanes = runner.ran(["sh", BUILD_SH, "lanes"], alive)
-                movable = runner.ran(["sh", BUILD_SH, "movable"], alive)
-            except Refused as refusal:
-                said.append(f"keep pod {name}: {refusal.sentence}")
-                continue
-            if lanes.code != 0 or movable.code != 0:
-                said.append(f"keep pod {name}: lanes/movable answered exit {lanes.code}/{movable.code}")
-                continue
-            waits[name], queued[name] = {}, []
-            for line in lanes.out.decode(errors="replace").splitlines():
-                found, paused = LANE_WAIT.fullmatch(line), LANE_PAUSED.fullmatch(line)
-                if found:
-                    waits[name][found.group(1)] = int(found.group(2))
-                elif paused:
-                    waits[name][paused.group(1)] = None
-            for line in movable.out.decode(errors="replace").splitlines():
-                found = MOVABLE_RUN.fullmatch(line)
-                if found:
-                    queued[name].append((found.group(2), int(found.group(3)), found.group(1), found.group(4)))
-                elif line.startswith("keep "):
-                    said.append(f"{name}: {line}")
-        for source, candidates in queued.items():
-            chosen, moved_ahead = {}, {}
-            for lane, ahead, run, words in sorted(candidates):
-                there = ahead - moved_ahead.get(lane, 0)
-                taking = [(lanes.get(lane, 0), name) for name, lanes in waits.items() if name != source and lanes.get(lane, 0) is not None and self.runners[name].takes(unpacked(words))]
-                if not taking:
-                    said.append(f"keep {source}:{run}: no other runner takes its {lane} lane")
-                    continue
-                here, name = min(taking, key=lambda pair: pair[0])
-                if here >= there:
-                    said.append(f"keep {source}:{run}: {lane} waits for {here} on pod {name} and {there} here")
-                    continue
-                chosen.setdefault(name, []).append((run, words))
-                waits[name][lane] = here + 1
-                moved_ahead[lane] = moved_ahead.get(lane, 0) + 1
-            for name, runs in chosen.items():
-                said += self.carried(asked, source, name, runs, alive)
-        moved = sum(1 for line in said if ": moved to run " in line)
-        say("pods_rerouted", moved=moved, kept=len(said) - moved)
-        return "\n".join(said) + "\n" if said else "nothing queued on the build runners to move\n"
-
-    def rerouted(self, asked, alive):
-        if not self.warm_pod:
-            return self.rerouted_runners(asked, alive)
-        warm = self.warm()
-        listed = self.executed(asked, warm, None, ["sh", BUILD_SH, "movable"], alive=alive)
-        if listed.code != 0:
-            raise Refused(502, f"build.sh movable on pod {warm} answered exit {listed.code}")
-        waits, unread = {}, []
-        for name, runner in self.runners.items():
-            try:
-                lanes = runner.ran(["sh", BUILD_SH, "lanes"], alive)
-            except Refused as refused:
-                unread.append(refused.sentence)
-                continue
-            if lanes.code != 0:
-                unread.append(f"build.sh lanes on pod {name} answered exit {lanes.code}")
-                continue
-            waits[name] = {}
-            for line in lanes.out.decode(errors="replace").splitlines():
-                found, paused = LANE_WAIT.fullmatch(line), LANE_PAUSED.fullmatch(line)
-                if found:
-                    waits[name][found.group(1)] = int(found.group(2))
-                elif paused:
-                    waits[name][paused.group(1)] = None
-        if not waits:
-            raise Refused(502, "; ".join(unread) or "this service names no build runner")
-        said, chosen, moved_ahead = [], {}, {}
-        candidates = []
-        for line in listed.out.decode(errors="replace").splitlines():
-            found = MOVABLE_RUN.fullmatch(line)
-            if found:
-                candidates.append((found.group(2), int(found.group(3)), found.group(1), found.group(4)))
-            elif line.startswith("keep "):
-                said.append(line)
-        for lane, ahead, run, words in sorted(candidates):
-            there = ahead - moved_ahead.get(lane, 0)
-            taking = [(waits[name].get(lane, 0), name) for name in waits if waits[name].get(lane, 0) is not None and self.runners[name].takes(unpacked(words))]
-            if not taking:
-                said.append(f"keep {run} no build runner that takes it says its {lane} lane's wait")
-                continue
-            here, name = min(taking, key=lambda pair: pair[0])
-            if here < there:
-                chosen.setdefault(name, []).append((run, words))
-                waits[name][lane] = here + 1
-                moved_ahead[lane] = moved_ahead.get(lane, 0) + 1
-            else:
-                said.append(f"keep {run} the {lane} lane waits for {here} runs on pod {name} and {there} here")
-        for name, runs in chosen.items():
-            said += self.carried(asked, warm, name, runs, alive)
-        moved = sum(1 for line in said if ": moved to run " in line)
-        say("pods_rerouted", moved=moved, kept=len(said) - moved)
-        return "\n".join(said) + "\n" if said else f"nothing queued on pod {warm} to move\n"
-
-    def carried(self, asked, warm, name, chosen, alive):
-        if any(notifies(words) for _, words in chosen):
-            self.follow(name)
-        try:
-            took = self.runners[name].ran(["sh", BUILD_SH, "take", *[words for _, words in chosen]], alive)
-        except Refused as refused:
-            raise Refused(502, f"{refused.sentence}; build.sh take on pod {name} may have started some of these runs, each still queued on pod {warm} ({', '.join(run for run, _ in chosen)}): read build.sh busy on pod {name} before calling reroute again") from refused
-        lines = took.out.decode(errors="replace").splitlines()
-        said, pairs = [], {}
-        for index, (run, _) in enumerate(chosen):
-            line = lines[index] if index < len(lines) else f"failed: build.sh take answered exit {took.code} and said nothing of it"
-            if line.startswith("run "):
-                pairs[run] = f"{name}:{line[4:]}"
-            else:
-                said.append(f"keep {run} pod {name} {line}")
-        if not pairs:
-            return said
-        answers, why = self.warm_moved(asked, warm, pairs, alive)
-        unread = {run: copy for run, copy in pairs.items() if run not in answers}
-        if unread:
-            more, why = self.warm_moved(asked, warm, unread, alive)
-            answers.update(more)
-        stays = {}
-        for run, copy in pairs.items():
-            line = answers.get(run)
-            if line is None:
-                said.append(f"unknown {run}: pod {warm} never said whether it ended ({why}), so {copy} may run beside it")
-            elif "so it stays here" in line:
-                stays[run] = copy
-            else:
-                said.append(line)
-        if stays:
-            said += self.yielded(warm, name, stays, alive)
-        return said
-
-    def warm_moved(self, asked, warm, pairs, alive):
-        try:
-            ran = self.asked_on(asked, warm, ["moved", *itertools.chain.from_iterable(pairs.items())], alive)
-        except Refused as refused:
-            return {}, refused.sentence
-        lines = (line.split(": ", 1) for line in ran.out.decode(errors="replace").splitlines() if ": " in line)
-        return {run: f"{run}: {rest}" for run, rest in lines if run in pairs}, f"build.sh moved on pod {warm} answered exit {ran.code} without a line for it"
-
-    def yielded(self, warm, name, stays, alive):
-        words = [word for run, copy in stays.items() for word in (copy.partition(":")[2], f"{warm}:{run}")]
-        try:
-            ran = self.runners[name].ran(["sh", BUILD_SH, "yield", *words], alive)
-            answers = dict(line.split(": ", 1) for line in ran.out.decode(errors="replace").splitlines() if ": " in line)
-            why = f"build.sh yield answered exit {ran.code}"
-        except Refused as refused:
-            answers, why = {}, refused.sentence
-        said = []
-        for run, copy in stays.items():
-            answer = answers.get(copy.partition(":")[2], "")
-            if answer.startswith("yielded to run "):
-                said.append(f"{run}: started before it moved, so it stays on pod {warm}; its copy {copy} yielded to it")
-            elif answer.startswith(ENDED_ALREADY):
-                said.append(f"{run}: started before it moved, so it stays on pod {warm}; its copy {copy} had already ended {answer[len(ENDED_ALREADY):].strip()}, so each of the two posts its own end")
-            else:
-                said.append(f"unstopped {copy}: it runs beside {warm}:{run}, which stays ({why}); stop it")
-        return said
-
-    def asked_on(self, asked, machine, words, alive):
-        command = ["sh", BUILD_SH, *words]
-        return self.runners[machine].ran(command, alive) if machine in self.runners else self.executed(asked, machine, None, command, alive=alive)
-
-    def ahead(self, asked, machine, words, alive):
-        try:
-            ran = self.asked_on(asked, machine, ["ahead", *words], alive)
-        except Refused as refused:
-            return None, refused.sentence
-        paused = AHEAD_PAUSED.fullmatch(ran.out.strip()) if ran.code == 0 else None
-        if paused is not None:
-            return None, f"build.sh ahead on pod {machine} says its {paused.group(1).decode()} runs wait on its pause"
-        found = AHEAD.fullmatch(ran.out.strip()) if ran.code == 0 else None
-        if found is None:
-            return None, f"build.sh ahead on pod {machine} answered exit {ran.code} with no ahead line"
-        ends = found.group(3)
-        return (found.group(1).decode(), int(found.group(2)), int(ends) if ends and ends != b"-" else None), None
-
-    def on(self, asked, machine, words, alive):
-        if machine in self.runners and any(word.startswith("NOTIFY=") and word != "NOTIFY=" for word in words):
-            self.follow(machine)
-        command = ["sh", BUILD_SH, *words]
-        if machine in self.runners:
-            return self.runners[machine].ran(command, alive)
-        return self.executed(asked, machine, None, command, alive=alive)
-
-    def recalled(self, words, asked):
-        settings = list(itertools.takewhile(SETTING.fullmatch, words))
-        again = [*settings, "AGAIN=1", *words[len(settings) :]]
-        reasons = []
-        for name, runner in self.runners.items():
-            if not runner.takes(again):
-                reasons.append(f"pod {name} takes no build.sh {run_kind(again)}")
-                continue
-            try:
-                ran = self.on(asked, name, again, None)
-            except Refused as refused:
-                reasons.append(refused.sentence)
-                continue
-            started = STARTED.search(ran.out)
-            if started is not None:
-                return f"{name}:{started.group(1).decode(errors='replace')}"
-            reasons.append(f"build.sh on pod {name} answered exit {ran.code} with no run")
-        if asked is not None:
-            warm = self.warm()
-            ran = self.on(asked, warm, again, None)
-            started = STARTED.search(ran.out)
-            if started is not None:
-                return f"{warm}:{started.group(1).decode(errors='replace')}"
-            reasons.append(f"build.sh on pod {warm} answered exit {ran.code} with no run")
-        raise Refused(503, "; ".join(reasons) or "this service names no build runner")
-
-    def routed(self, asked, command, alive):
-        if self.notifier.pending:
-            self.notifier.call_pending(lambda words: self.recalled(words, asked))
-        words = runner_words(command, BUILDS)
-        settings = list(itertools.takewhile(SETTING.fullmatch, words))
-        called = words[len(settings) :]
-        first = called[0] if called else ""
-        if first == REROUTE and len(called) == 1:
-            return Ran(0, self.reroute(asked, alive).encode(), f"{BUILDS}: reroute")
-        if first == "bump" and len(called) > 1:
-            return self.bumped(asked, settings, called[1:], alive)
-        if first in MACHINE_WIDE:
-            raise Refused(400, f"build.sh {first} acts on one machine, so name it ({self.machines()}, or the warm pod) rather than pod {BUILDS}")
-        if first in ADDRESSED:
-            named = called[1] if len(called) > 1 else ""
-            if not named:
-                raise Refused(400, f"build.sh {first} on pod {BUILDS} names its run, as <machine>:<run> or the bare run id")
-            machine, _, run = named.partition(":")
-            if not run:
-                run = named
-                machine, looked = self.holder(asked, run, alive)
-                if first == "status" and len(called) == 2 and not settings:
-                    return on_machine(machine, looked, started=False)
-            rest = []
-            for word in called[2:]:
-                on, colon, its = word.partition(":")
-                if colon and on != machine:
-                    raise Refused(400, f"build.sh {first} on pod {BUILDS} acts on one machine per call, and {word} names pod {on} while {named} names pod {machine}: call it once for each")
-                rest.append(its if colon else word)
-            return on_machine(machine, self.on(asked, machine, [*settings, first, run, *rest], alive), started=first == "requeue")
-        verb = first if first == "apply" else (called[2] if len(called) > 2 else first)
-        claimed = self.claim(asked, settings, words, alive)
-        if claimed is not None:
-            return claimed
-        machine, idle = self.pick(asked, words, alive)
-        named = named_commit(called)
-        if named is not None and self.warm_pod:
-            held = self.holding(asked, machine, *named, words, alive)
-            idle = idle and held == machine
-            machine = held
-        if not self.still_open(asked):
-            raise Refused(502, f"request {asked['request']}, which asked for this, is gone, so build.sh was not called on pod {machine}: nothing ran")
-        try:
-            ran = self.launched_on(asked, machine, settings, words, alive)
-            if idle:
-                self.reroute_after(asked)
-        except Refused as refused:
-            if machine not in self.runners:
-                raise
-            lost = machine
-            started = STARTED.search(refused.out) if isinstance(refused, Cut) else None
-            run = f"{lost}:{started.group(1).decode(errors='replace')}" if started else None
-            if isinstance(refused, Cut) and verb not in READ_ONLY:
-                say("pods_parked", verb=json.dumps(verb), run=run or "unstarted", detail=json.dumps(refused.sentence))
-                where = f"build.sh status {run}" if run else f"build.sh busy on pod {lost}"
-                raise Refused(502, f"{refused.sentence}; build.sh {verb} changes things, so it is parked rather than run on another machine{f' as run {run}' if run else ''}: once pod {lost} answers, read {where} before calling it again") from refused
-            if not self.still_open(asked):
-                raise Refused(502, f"{refused.sentence}; request {asked['request']}, which asked for this, is gone, so it was not run on another machine{f', and run {run} may still run there' if run else ''}") from refused
-            try:
-                machine = self.warm()
-            except Refused as unnamed:
-                say("pods_unrouted", reason="runner_lost", runner=lost, detail=json.dumps(f"{refused.sentence}; {unnamed.sentence}"))
-                still = f" as run {run}, which may still run there" if run else ""
-                where = f"status {run}" if run else f"busy on pod {lost}"
-                raise Refused(502, f"{refused.sentence}{still}; it was not run elsewhere, since {unnamed.sentence}: once pod {lost} answers, read build.sh {where} before calling it again") from refused
-            say("pods_routed", to="warm", reason="runner_lost", runner=lost, detail=json.dumps(refused.sentence))
-            ran = self.launched_on(asked, machine, settings, words, alive)
-        return on_machine(machine, ran)
-
-    def bumped(self, asked, settings, named, alive):
-        outs, errs, code = [], [], 0
-        for word in reversed(named):
-            machine, colon, run = word.partition(":")
-            if not colon:
-                run = word
-                machine, _ = self.holder(asked, run, alive)
-            seen = set()
-            while True:
-                seen.add((machine, run))
-                ran = self.on(asked, machine, [*settings, "bump", run], alive)
-                moved = MOVED_ELSEWHERE.search(ran.err + ran.out.decode(errors="replace"))
-                if ran.code == 0 or moved is None or (moved.group(1), moved.group(2)) in seen:
-                    break
-                machine, run = moved.group(1), moved.group(2)
-            outs.append(ran.out)
-            errs.append(f"{BUILDS}: {word} bumped on {machine}" + (f"\n{ran.err}" if ran.err else ""))
-            code = max(code, ran.code)
-        return Ran(code, b"".join(reversed(outs)), "\n".join(reversed(errs)))
-
-    def launched_on(self, asked, machine, settings, words, alive):
-        held = "WAIT=1" in settings
-        unheld = [word for word in settings if word != "WAIT=1"] + words[len(settings) :]
-        try:
-            ran = self.on(asked, machine, unheld if held else words, alive)
-        except Cut as cut:
-            self.record(words, machine, cut.out)
-            return self.read_again(asked, machine, cut, held, alive)
-        self.record(words, machine, ran.out)
-        started = STARTED.search(ran.out)
-        if not held or started is None:
-            return ran
-        run = started.group(1).decode(errors="replace")
-        try:
-            waited = self.asked_on(asked, machine, ["wait", run], alive)
-        except Cut as cut:
-            return self.read_again(asked, machine, Cut(cut.sentence, f"run {run}\n".encode() + cut.out), held, alive)
-        return Ran(waited.code, f"run {run}\n".encode() + waited.out, waited.err)
-
-    def read_again(self, asked, machine, cut, held, alive):
-        started = STARTED.search(cut.out)
-        if started is None or machine not in self.runners:
-            raise cut
-        run = started.group(1).decode(errors="replace")
-        verb = "wait" if held else "status"
-        pause = self.retry_pause
-        attempts = 0
-        while True:
-            try:
-                read = self.runners[machine].ran(["sh", BUILD_SH, verb, run], alive)
-                break
-            except Cut as again:
-                attempts += 1
-                if attempts & (attempts - 1) == 0:
-                    say("pods_retried", attempts=attempts, reason="runner_cut", detail=json.dumps(again.sentence))
-                if not self.still_open(asked):
-                    raise cut from again
-                self.pause(pause)
-                pause *= 2
-            except Refused as refused:
-                raise cut from refused
-        if not held and not read.out.startswith(b"job "):
-            raise cut
-        say("pods_reread", run=json.dumps(f"{machine}:{run}"), verb=verb)
-        note = f"{cut.sentence}; then run {run} was read again through {machine}:{run}"
-        if held:
-            return Ran(read.code, f"run {run}\n".encode() + read.out, f"{note}\n{read.err}".rstrip("\n"))
-        return Ran(0, cut.out, f"{note}\n{read.err}".rstrip("\n"))
-
-    def holding(self, asked, machine, repo, commit, words, alive):
-        if self.holds(asked, machine, repo, commit, alive) is not False:
-            return machine
-        others = [name for name, runner in self.runners.items() if name != machine and runner.takes(words)]
-        if machine in self.runners:
-            try:
-                others.append(self.warm())
-            except Refused:
-                pass
-        for other in others:
-            if self.holds(asked, other, repo, commit, alive) is True:
-                say("pods_routed", to=other if other in self.runners else "warm", reason="holds_commit", detail=json.dumps(f"{repo} {commit} is in pod {other}'s clone and not in pod {machine}'s"))
-                return other
-        return machine
-
-    def holds(self, asked, machine, repo, commit, alive):
-        try:
-            ran = self.asked_on(asked, machine, ["holds", repo, commit], alive)
-        except Refused:
-            return None
-        said = ran.out.decode(errors="replace").strip()
-        if ran.code == 0 and said.startswith("holds "):
-            return True
-        if ran.code == 1 and said.startswith("lacks "):
-            return False
-        return None
-
-    def still_open(self, asked):
-        try:
-            return self.waiting(asked)
-        except Refused as refused:
-            say("pods_request_unchecked", request=asked["request"], detail=json.dumps(refused.sentence))
-            return True
-
-    def record(self, words, machine, out):
-        started = STARTED.search(out)
-        if started is not None:
-            with self.lock:
-                self.launched[tuple(words)] = (machine, started.group(1).decode(errors="replace"))
-
-    def claim(self, asked, settings, words, alive):
-        key = tuple(words)
-        with self.lock:
-            place = self.launched.get(key)
-        seen = []
-        while place is not None and place not in seen:
-            seen.append(place)
-            machine, run = place
-            try:
-                ran = self.asked_on(asked, machine, ["claim", run, *words], alive)
-            except Refused as refused:
-                return self.claimed(asked, settings, key, place, f"it was not checked there ({refused.sentence})", alive)
-            said = ran.out.decode(errors="replace").strip()
-            if ran.code == 0 and said.startswith("same "):
-                return self.claimed(asked, settings, key, (machine, said[5:].strip()), "it is still queued or running there", alive)
-            if ran.code == 0 and said.startswith("moved ") and ":" in said:
-                place = tuple(said[6:].strip().split(":", 1))
-                continue
-            if ran.code == 3 and said.startswith("unknown "):
-                return self.claimed(asked, settings, key, place, f"it was not checked there ({said[8:]})", alive)
-            with self.lock:
-                if self.launched.get(key) in seen:
-                    del self.launched[key]
-            say("pods_run_unclaimed", run=json.dumps(f"{machine}:{run}"), reason=json.dumps(said.split()[0] if said else f"exit {ran.code}"))
-            return None
-        return None
-
-    def claimed(self, asked, settings, key, place, why, alive):
-        machine, run = place
-        with self.lock:
-            self.launched[key] = place
-        say("pods_run_claimed", run=json.dumps(f"{machine}:{run}"), **({"request": asked["request"]} if asked else {}))
-        note = f"the same call started run {machine}:{run} for an earlier request, and {why}, so this call gets that run rather than a second one"
-        if "WAIT=1" in settings:
-            try:
-                ran = self.asked_on(asked, machine, ["wait", run], alive)
-                return on_machine(machine, Ran(ran.code, f"run {run}\n".encode() + ran.out, f"{note}\n{ran.err}".rstrip("\n")))
-            except Refused as refused:
-                note = f"{note}; its wait was not held ({refused.sentence})"
-        return on_machine(machine, Ran(0, f"run {run}\nread it with: build.sh status {run}\n".encode(), note))
-
-    def holder(self, asked, run, alive):
-        unasked, lacking = [], []
-        for machine in (*self.runners, None):
-            where = f"pod {machine}" if machine else "the warm pod"
-            try:
-                if machine is None and not self.warm_pod:
-                    raise Refused(503, "this service names no warm pod (PODS_WARM_POD)")
-                machine = machine or self.warm()
-                where = f"pod {machine}"
-                ran = self.on(asked, machine, ["status", run], alive)
-            except Refused as refused:
-                unasked.append(f"{where} could not be asked: {refused.sentence}")
-                continue
-            if ran.out.startswith(b"job "):
-                return machine, ran
-            if ran.code == 2 and f"no run {run} in pod" in ran.err:
-                lacking.append(f"{where} has no run {run}")
-            else:
-                unasked.append(f"{where} answered build.sh status {run} with exit {ran.code} and no job line: {ran.err}")
-        said = "; ".join(unasked + lacking)
-        if unasked:
-            raise Refused(503, f"run {run} was not found, and not every machine of pod {BUILDS} could be asked ({said}): ask again, or name it as <machine>:<run>")
-        raise Refused(404, f"no machine of pod {BUILDS} holds run {run}: {said}")
 
     def status(self, name):
-        if name == BUILDS:
-            raise Refused(400, f"pod {BUILDS} routes build.sh to the machine where it ends first and is no pod itself: read {self.machines()} or the warm pod")
         if name in self.runners:
             return 200, {"pod": runner_view(name, self.runners[name].state())}
         return 200, {"pod": view(self.pod(name))}
@@ -4973,33 +3829,6 @@ class Service:
             return
         self.notifier.caught_up(name, logged.splitlines(keepends=True))
 
-    def called(self, asked, name, command):
-        scripted = name in self.runners or name == BUILDS
-        settings = build_settings(command, scripted)
-        if settings is None:
-            return command
-        if scripted:
-            command = ["sh", BUILD_SH, *build_words(command, scripted)]
-        if any(word.startswith(CALLER_WORD) for word in settings):
-            raise Refused(400, f"pods names a build.sh call's caller itself, as the account egress says sent its request: leave {CALLER_WORD}<n> out of the call")
-        a_pod_by_name = name not in self.runners and name != BUILDS
-        pinned_here = a_pod_by_name and PINNED_WORD not in settings
-        if pinned_here:
-            command = with_setting(command, PINNED_WORD)
-        try:
-            caller = self.sender(asked)
-        except Refused as refused:
-            with self.lock:
-                self.uncalled += 1
-                first = self.uncalled == 1
-            if first:
-                say("pods_uncalled", detail=json.dumps(refused.sentence))
-            return command
-        with self.lock:
-            missed, self.uncalled = self.uncalled, 0
-        if missed:
-            say("pods_called", missed=missed)
-        return command if caller is None else with_caller(command, caller)
 
     def sender(self, asked):
         reply = self.signer.query(EGRESS, egress_sender(int(asked["request"])))
@@ -5166,13 +3995,11 @@ class Service:
         asked = checked(body, EXEC, "an exec")
         inline = exec_inline(asked)
         every = exec_every(asked, headers)
-        command = self.called(asked_by, name, exec_command(asked))
+        command = exec_command(asked)
         container = asked.get("container")
-        if name in self.runners and any(word.startswith("NOTIFY=") and word != "NOTIFY=" for word in runner_words(command, name)):
-            self.follow(name)
         if every is None:
             return 200, self.exec_within(asked_by, name, container, inline, answered(self.execution(asked_by, name, container, command).get()))
-        if name not in self.runners and name != BUILDS:
+        if name not in self.runners:
             self.pod(name)
         return 200, Stream(self.exec_waited(asked_by, name, container, command, every, inline))
 
@@ -5190,7 +4017,7 @@ class Service:
     def exec_within(self, asked, name, container, inline, ran):
         streams = exec_streams(name, ran)
         fits_inline = inline is None or sum(len(data) for data in streams.values()) <= inline
-        runs_on_a_build_runner = name in self.runners or name == BUILDS
+        runs_on_a_build_runner = name in self.runners
         answered_whole = fits_inline or runs_on_a_build_runner
         if answered_whole:
             return exec_answer(name, ran)
@@ -5519,23 +4346,8 @@ class Service:
         return 200, usage_of(pods, claims, summaries, quotas, self.kube.namespace)
 
     def answer(self, method, target, headers, body):
-        try:
-            return self.route(method, target, headers, body)
-        except Refused as refusal:
-            raise self.replaced(target, refusal) from refusal
+        return self.route(method, target, headers, body)
 
-    def replaced(self, target, refusal):
-        segments = [segment for segment in urlsplit(target).path.split("/") if segment]
-        if refusal.status != 404 or segments[:2] != ["v1", "pods"] or len(segments) < 3 or segments[2] in self.runners or segments[2] == BUILDS or not self.warm_pod:
-            return refusal
-        name = segments[2]
-        try:
-            current = self.warm()
-        except Refused:
-            return refusal
-        if current == name:
-            return refusal
-        return Refused(404, f"{refusal.sentence}; if pod {name} was the warm pod, it has been replaced: the warm pod is now {current}")
 
     def fleet_scoped(self, asked, method, segments):
         if ASKER not in asked:
@@ -5547,7 +4359,7 @@ class Service:
                 pass
             case _:
                 raise Refused(403, f"a call {FLEET_PROGRAM} relays makes, reads, waits for, execs in, puts the outputs of and deletes its own run's pod only, not {method} /{'/'.join(segments)}")
-        if name in self.runners or name == BUILDS:
+        if name in self.runners:
             raise Refused(403, f"pod {name} is a build runner, which no call {FLEET_PROGRAM} relays reaches")
         labels = self.pod(name)["metadata"].get("labels") or {}
         run, attempt = asked[FLEET_RUN], asked[FLEET_ATTEMPT]

@@ -79,21 +79,13 @@ or through a member node's halo forward.
   when unnamed, the gates' own bound from J-493, as `activeDeadlineSeconds`). `GET /v1/builds/NAME/logs` reads its log as a pod's logs read, `DELETE
   /v1/builds/NAME` deletes it for its requester alone, and `notify` posts its end as a pod's.
   An `env` naming a setting the pod makes itself is refused 400.
-- A run a notified pod arms (`ducktape-run armed <channel> <run> <words>` in its log) and
-  never ends (`ducktape-run done <run>`) is posted `run <run> lost with pod <pod>: <why>` in
-  its channel, once, when the pod ends, when it is deleted, or when the service finds it gone
-  as its watch starts. The service keeps each open run in the ConfigMap `runs` in namespace
-  `pods` as it reads the line, so a rotated log or a restart of the service loses none.
-- A run whose log also holds `ducktape-run argv <run> <base64>` (its settings and words,
-  NUL-separated) is called again instead, once: on the first build runner that takes it, with
-  `AGAIN=1` added, and its channel is told `run <run> is now run <machine>:<new> …: wait on that
-  one`, never that it failed. A run no runner takes waits in the ConfigMap (`pending-…`) and is
-  called again by the next builds call, which can reach the warm pod too. A run whose words carry
-  `AGAIN=1` is posted lost as above, and a run marked as being called again when the service
-  stopped is posted with a word to read `build.sh busy` before calling it again.
-- A build.sh call sent to a pod by name (the warm pod, not `builds` or a build runner) goes with
-  `PINNED=1` added to its settings, unless it names that itself. build.sh's `movable` then keeps
-  the run, so `builds`' reroute never moves it to another machine.
+- Generic Pods run the command the caller supplies, without build.sh parsing, caller injection,
+  pinning, slot selection or worker recovery. A failed or cut workload is not silently restarted.
+- The virtual `builds` runner is removed. Named SSH runners retain status/logs, file reads
+  and fixed git resolve/pack operations; they do not accept general or build.sh execution.
+- Gate workloads retain their exact checkout and write `report.json`. The caller reads the
+  completed result and submits its explicit forge-reach Report (commit, context, state and
+  declared reach). The service does not infer or submit checks from slot/run log receipts.
 - Builds run only when explicitly requested.
   The service does not follow forge queues, choose Previews or start, bump, stop or retry checks on their behalf.
 
@@ -127,7 +119,6 @@ or through a member node's halo forward.
 - **A Kubernetes namespace and ServiceAccount.** `pods.yaml` makes namespace `pods`, which
   holds the service, and namespace `agents`, where agents' work runs. It also makes the
   ServiceAccount `pods` with a Role in `agents` (pods, exec, logs, the workload kinds), a
-  Role in `pods` for the ConfigMap `runs` (below), and
   a ClusterRole for `nodes/stats` (usage), the PriorityClass `agents`, the admission
   policies, the quota `hardcap`, the LimitRange `defaults` and the NetworkPolicies. The
   policy `node-only` admits callers only from the network's node pod (namespace
@@ -182,23 +173,16 @@ or through a member node's halo forward.
   carry `builds.ducktape/pods=true` and the `ducktape.industries/builds=latitude:NoSchedule`
   taint. A VM that also runs an SSH runner caps the runner at 64G and reserves 66Gi for the
   system in its kubelet (the 2Gi OS reserve plus that cap), so build pods never overcommit it. Build
-  notices keep their open runs in the ConfigMap `build-runs`.
+  notices use the Pod state; there is no persisted worker recovery queue.
 - **duckpond's Latitude VMs.** All eight are labelled `builds.ducktape/pods=true` and tainted
   `ducktape.industries/builds=latitude:NoSchedule`, so every pod placed by that label, build and
   fill pods included, may run on any of them. Five also run an SSH runner: `lat-1`, `lat-4`,
   `lat-5`, `lat-7` and `lat-8`, each named in `PODS_RUNNERS`. Those runner VMs reserve 66Gi in
   their kubelet for the runner and the system, as above.
-- **Runner-only placement.** With `PODS_WARM_POD` unset or empty, `builds` gives each eligible runner
-  its next turn in configuration order, skipping unreachable runners and full slots. Capacity
-  comes from `build.sh ahead` and the runner's ping (`busy`, `heavy_runs`), not predicted finish
-  times. When every reachable runner is full, the next runner holds the queued call. This path
-  does not move a new call to another clone just because that clone already holds its commit.
-  `reroute` reads queues on every runner and moves queued calls in batches to runners with
-  shorter waits; it needs no warm pod. Runs already started and pinned runs stay where they are.
-- **Optional: the warm pod for `builds`.** `PODS_WARM_POD`, a files path whose one line names
-  the warm pod `builds` falls back to. Unset or empty, `builds` uses runner-only placement;
-  duckpond's is empty.
-- **Optional: the build runners.** `PODS_RUNNERS`, `<name>=<keys path>` words in tie order
+- **Optional: warm-runner notice attribution.** `PODS_WARM_POD` may name a files path holding
+  a Pod name whose requester is used for existing SSH-runner notices. It is not execution
+  placement, fallback or scheduling authority.
+- **Optional: the build runners.** `PODS_RUNNERS`, `<name>=<keys path>` words
   (`desktop=/desktop` when unset), each keys path a mounted Secret (files `id_ed25519`,
   `id_ed25519.pub`, `known_hosts`, `user`, and `hosts` or `forward`, optionally `kinds`):
   duckpond's are `desktop-runner` at `/desktop` and, for every other runner, `runner-<name>` at

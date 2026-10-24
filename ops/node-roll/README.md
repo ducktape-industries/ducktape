@@ -39,7 +39,7 @@ The app people run never speaks a different contract from the node, in either di
 
 app's `ops/contract-gate.py` (app change 163) compares the built commit's `NODE_CONTRACT` with the contract duckpond's `/v1/status` answers, and fails on a difference or on no readable status. Every release step waits for it to pass: forge release-stable's and release-nightly's `publish`, GitHub release.yml's `publish`, and TestFlight's `upload`. Builds run whatever the node speaks, so an N+1 build can be made ahead of R, and an app on the wrong contract can't reach a phone or a desktop: before R it isn't released, and after R it is the only build that goes out. An upload is TestFlight's release to the testers, so ahead of R the N+1 phone build is signed and exported with `upload` off, and a run after R uploads it.
 
-tools' `build.sh pack` (tools change 102) checks one side only: it refuses a program built for a contract past the node's. It doesn't refuse an older-contract build after R, so it is not the same gate.
+tools' `deploy.sh pack` (tools change 102) checks one side only: it refuses a program built for a contract past the node's. It doesn't refuse an older-contract build after R, so it is not the same gate.
 
 ## 4. After
 

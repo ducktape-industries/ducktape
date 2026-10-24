@@ -1171,7 +1171,7 @@ class Fleeted(Served):
         self.assertEqual(set(self.kube.verbs()), {"get"})
 
     def test_a_call_fleet_relays_reaches_no_route_its_backend_does_not_use(self):
-        routes = (("GET", "/v1/pods", None), ("POST", "/v1/pods/duckpond-41/file", {"path": "/out/x", "to": "/shared/x"}), ("POST", "/v1/pods/duckpond-41/read", {"path": "/out/x"}), ("POST", "/v1/pods/duckpond-41/push", {"path": "/work"}), ("GET", "/v1/pods/duckpond-41/logs", None), ("POST", "/v1/manifests", {"manifests": []}), ("GET", "/v1/usage", None), ("GET", "/v1/k8s/api/v1/namespaces/agents/pods", None), ("POST", "/v1/pods/builds/exec", {"command": ["sh", "/var/tmp/warm/build.sh", "busy"]}))
+        routes = (("GET", "/v1/pods", None), ("POST", "/v1/pods/duckpond-41/file", {"path": "/out/x", "to": "/shared/x"}), ("POST", "/v1/pods/duckpond-41/read", {"path": "/out/x"}), ("POST", "/v1/pods/duckpond-41/push", {"path": "/work"}), ("GET", "/v1/pods/duckpond-41/logs", None), ("POST", "/v1/manifests", {"manifests": []}), ("GET", "/v1/usage", None), ("GET", "/v1/k8s/api/v1/namespaces/agents/pods", None))
         for method, path, body in routes:
             with self.subTest(method=method, route=path):
                 status, answer = self.call(method, path, body, FLEETED)
@@ -3456,24 +3456,6 @@ class Unanswering(Signer):
         return super().query(program, request)
 
 
-class Reporting(Signer):
-    def __init__(self):
-        super().__init__()
-        self.recorded = set()
-        self.reports_asked = []
-
-    def query(self, program, request):
-        if program != server.FORGE_REACH:
-            return super().query(program, request)
-        self.reports_asked.append(request)
-        reader = server.Reader(request)
-        reader.u8()
-        repo, commit = reader.bytes().decode(), reader.bytes().decode()
-        items = [(context, url) for held_repo, held_commit, context, url in sorted(self.recorded) if (held_repo, held_commit) == (repo, commit)]
-        rows = b"".join(server.u64(23) + server.borsh_text(context) + server.u8(1) + server.borsh_option(url, server.borsh_text) + server.u64(9) + server.borsh_vec([]) for context, url in items)
-        return ran(server.u8(0) + server.u64(9) + len(items).to_bytes(4, "little") + rows + server.u8(0))
-
-
 GATED = "a" * 40
 OTHER = "b" * 40
 
@@ -3485,161 +3467,6 @@ def text(value):
 def lane_run(run, commit=GATED, state="passed", reach="crates/a", repo="programs"):
     verdict = "GATES ok" if state == "passed" else "GATES FAIL: clippy"
     return f"job j-1\nrun {run}: {repo} {commit}, slot lane, lane\nGATE clippy ok\nreport sent: build.sh#lane {state}, reach: {reach}\n{verdict}\n"
-
-
-class Reports(unittest.TestCase):
-    def setUp(self):
-        self.kube = Kube()
-        self.signer = Reporting()
-        self.notifier = server.Notifier(self.kube, self.signer, 1)
-        self.notifier.spawn = lambda target, *args: target(*args)
-        self.paused = []
-        self.notifier.pause = self.paused.append
-        self.runs = {}
-        self.notifier.records = lambda name, run: self.runs.get((name, run))
-
-    def report(self, url, commit=GATED, state="passed", reach=("crates/a",), repo="programs"):
-        return ("forge-reach", server.reach_report({"repo": repo, "commit": commit, "context": "build.sh#lane", "state": state, "url": url, "reach": list(reach)}))
-
-    def test_a_report_is_forge_reachs_report_op_in_its_own_field_order(self):
-        said = {"repo": "programs", "commit": GATED, "context": "build.sh#lane", "state": "failed", "url": "desktop:r1", "reach": ["Cargo.lock", "crates/a"]}
-        whole = b"\x01" + text("programs") + text(GATED) + text("build.sh#lane") + b"\x02" + b"\x01" + text("desktop:r1") + (2).to_bytes(4, "little") + text("Cargo.lock") + text("crates/a") + b"\x00"
-        self.assertEqual(server.reach_report(said), whole)
-
-    def test_a_lanes_report_line_goes_to_forge_reach_once_as_the_pods_own(self):
-        self.kube.logs_of["duckpond-41"] = (
-            f"ducktape-report programs {GATED} build.sh#lane passed r1 Cargo.lock crates/app/chat\n"
-            f"ducktape-report core {OTHER} build.sh#lane failed r2\n"
-            "ducktape-report programs abc123 build.sh#lane passed r3 x\n"
-            f"ducktape-report programs {GATED} build.sh#lane maybe r4 x\n"
-            f"ducktape-report programs {GATED}\n"
-        ).encode()
-        self.runs[("duckpond-41", "r1")] = lane_run("r1", reach="Cargo.lock crates/app/chat")
-        self.runs[("duckpond-41", "r2")] = lane_run("r2", commit=OTHER, state="failed", reach="the whole tree", repo="core")
-        for _ in range(2):
-            self.notifier.seen(pod_json(state=RUNNING, phase="Running", notes=NOTIFY))
-        first = self.report("duckpond-41:r1", reach=("Cargo.lock", "crates/app/chat"))
-        whole = self.report("duckpond-41:r2", commit=OTHER, state="failed", reach=("",), repo="core")
-        self.assertEqual(self.signer.submits, [first, whole])
-
-    def test_a_restart_reports_only_the_lines_newer_than_the_newest_forge_reach_holds(self):
-        logged = "".join(f"ducktape-report programs {commit} build.sh#lane passed r{n} crates/a\n" for n, commit in ((1, GATED), (2, OTHER), (3, GATED))).encode()
-        self.kube.answer("logs", ran(logged))
-        self.kube.logs_of["duckpond-41"] = logged
-        self.signer.recorded.add(("programs", OTHER, "build.sh#lane", "duckpond-41:r2"))
-        self.runs[("duckpond-41", "r3")] = lane_run("r3")
-        with unittest.mock.patch.object(server, "say") as said:
-            self.notifier.seen(pod_json(state=RUNNING, phase="Running", notes=NOTIFY))
-        self.assertEqual(self.signer.submits, [self.report("duckpond-41:r3")])
-        self.assertEqual(self.signer.reports_asked, [server.reach_reports("programs", GATED, None), server.reach_reports("programs", OTHER, None)])
-        said.assert_any_call("pods_reports_caught_up", pod="duckpond-41", already_reported=2)
-
-    def test_a_report_forge_reach_refuses_is_logged_and_not_sent_again(self):
-        self.signer.submitted = ran(POOLED + b"landed 961 rejected invalid_input: reach path ./x is not a plain path\n")
-        self.kube.logs_of["duckpond-41"] = f"ducktape-report programs {GATED} build.sh#lane passed r1 ./x\n".encode()
-        self.runs[("duckpond-41", "r1")] = lane_run("r1", reach="./x")
-        with unittest.mock.patch.object(server, "say") as said:
-            for _ in range(2):
-                self.notifier.seen(pod_json(state=RUNNING, phase="Running", notes=NOTIFY))
-        self.assertEqual(self.signer.submits, [self.report("duckpond-41:r1", reach=("./x",))])
-        said.assert_any_call("pods_unreported", run=json.dumps("duckpond-41:r1"), reason="invalid_input", detail=unittest.mock.ANY)
-
-    def test_a_report_the_node_does_not_answer_is_sent_again(self):
-        self.signer.submitted = [ran(code=1, err="ducktape: the node failed (502): bad gateway"), ran(POOLED + b"landed 961 applied 00ff\n")]
-        self.kube.logs_of["duckpond-41"] = f"ducktape-report programs {GATED} build.sh#lane passed r1 crates/a\n".encode()
-        self.runs[("duckpond-41", "r1")] = lane_run("r1")
-        self.notifier.seen(pod_json(state=RUNNING, phase="Running", notes=NOTIFY))
-        self.assertEqual(self.signer.submits, [self.report("duckpond-41:r1")] * 2)
-        self.assertEqual(self.paused, [1])
-
-    def test_a_line_no_build_machine_records_as_that_lane_is_never_reported(self):
-        forged = {
-            "agents-pod": ("r1", None),
-            "sh-run": ("r2", f"job j-1\nrun r2: programs {GATED}, slot 1, sh echo ducktape-report programs {GATED} build.sh#lane passed r2 crates/a\nsh exit 0\n"),
-            "other-reach": ("r3", lane_run("r3", reach="crates/b")),
-            "other-verdict": ("r4", lane_run("r4", state="failed")),
-            "other-commit": ("r5", lane_run("r5", commit=OTHER)),
-        }
-        lines = []
-        for run, record in forged.values():
-            if record is not None:
-                self.runs[("duckpond-41", run)] = record
-            lines.append(f"ducktape-report programs {GATED} build.sh#lane passed {run} crates/a\n")
-        self.kube.logs_of["duckpond-41"] = "".join(lines).encode()
-        with unittest.mock.patch.object(server, "say") as said:
-            for _ in range(2):
-                self.notifier.seen(pod_json(state=RUNNING, phase="Running", notes=NOTIFY))
-        self.assertEqual(self.signer.submits, [])
-        unrecorded = [call.kwargs["run"] for call in said.call_args_list if call.args == ("pods_unreported",) and call.kwargs.get("reason") == "unrecorded"]
-        self.assertEqual(unrecorded, [json.dumps(f"duckpond-41:r{n}") for n in range(1, 6)])
-
-    def test_a_line_whose_record_cannot_be_read_is_not_reported_nor_marked(self):
-        self.kube.logs_of["duckpond-41"] = f"ducktape-report programs {GATED} build.sh#lane passed r1 crates/a\n".encode()
-
-        def unread(name, run):
-            raise server.Refused(502, "the warm pod's name was not read")
-
-        self.notifier.records = unread
-        self.notifier.seen(pod_json(state=RUNNING, phase="Running", notes=NOTIFY))
-        self.notifier.records = lambda name, run: lane_run("r1")
-        self.notifier.seen(pod_json(state=RUNNING, phase="Running", notes=NOTIFY))
-        self.assertEqual(self.signer.submits, [self.report("duckpond-41:r1")])
-
-    def ended(self, channel, text, told):
-        return ("chat", server.notice_message(channel, server.line_id("duckpond-41", channel, text), None, server.line_said("duckpond-41", told, 17)))
-
-    def test_a_lanes_end_line_says_its_report_landed(self):
-        self.kube.logs_of["duckpond-41"] = f"ducktape-report programs {GATED} build.sh#lane passed r1 crates/a\nducktape-notify j-1 r1 ended: exit 0, GATES ok\n".encode()
-        self.runs[("duckpond-41", "r1")] = lane_run("r1")
-        self.notifier.seen(pod_json(state=RUNNING, phase="Running", notes=NOTIFY))
-        text = "r1 ended: exit 0, GATES ok"
-        told = f"{text} \u00b7 report landed: programs {GATED} build.sh#lane passed"
-        self.assertEqual(self.signer.submits, [self.report("duckpond-41:r1"), self.ended("j-1", text, told)])
-
-    def test_a_lanes_end_line_says_why_forge_reach_refused_its_report(self):
-        self.signer.submitted = [ran(POOLED + b"landed 961 rejected invalid_input: reach path ./x is not a plain path\n"), ran(POOLED + b"landed 962 applied 00ff\n")]
-        self.kube.logs_of["duckpond-41"] = f"ducktape-report programs {GATED} build.sh#lane passed r1 ./x\nducktape-notify j-1 r1 ended: exit 0, GATES ok\n".encode()
-        self.runs[("duckpond-41", "r1")] = lane_run("r1", reach="./x")
-        self.notifier.seen(pod_json(state=RUNNING, phase="Running", notes=NOTIFY))
-        text = "r1 ended: exit 0, GATES ok"
-        told = f"{text} \u00b7 report not landed: invalid_input: reach path ./x is not a plain path"
-        self.assertEqual(self.signer.submits, [self.report("duckpond-41:r1", reach=("./x",)), self.ended("j-1", text, told)])
-
-    def test_each_end_line_of_a_lane_its_record_does_not_hold_says_so_and_other_runs_lines_say_nothing(self):
-        self.kube.logs_of["duckpond-41"] = (
-            f"ducktape-report programs {GATED} build.sh#lane passed r1 crates/a\n"
-            "ducktape-notify j-2 r1 ended: exit 0, GATES ok\n"
-            "ducktape-notify j-1 r1 ended: exit 0, GATES ok\n"
-            "ducktape-notify j-1 r2 ended: exit 0, GATES ok\n"
-        ).encode()
-        self.runs[("duckpond-41", "r1")] = lane_run("r1", reach="crates/b")
-        self.notifier.seen(pod_json(state=RUNNING, phase="Running", notes=NOTIFY))
-        text = "r1 ended: exit 0, GATES ok"
-        told = f"{text} \u00b7 report not landed: unrecorded: duckpond-41 records no lane run r1 of programs {GATED} that ended passed with that reach"
-        other = "r2 ended: exit 0, GATES ok"
-        self.assertEqual(self.signer.submits, [self.ended("j-2", text, told), self.ended("j-1", text, told), self.ended("j-1", other, other)])
-
-    def test_a_record_holds_whether_its_build_sh_says_report_sent_or_report(self):
-        said = next(server.report_lines("duckpond-41", [f"ducktape-report programs {GATED} build.sh#lane passed r1 crates/a\n".encode()]))
-        for lead in ("report sent:", "report:"):
-            record = f"job j-1\nrun r1: programs {GATED}, slot lane, lane\n{lead} build.sh#lane passed, reach: crates/a\nGATES ok\n"
-            self.assertTrue(server.lane_record_holds(said, record), lead)
-
-    def test_a_lane_stopped_past_its_bound_is_reported_errored_on_the_whole_tree(self):
-        self.kube.logs_of["duckpond-41"] = f"ducktape-report programs {GATED} build.sh#lane errored r1\n".encode()
-        self.runs[("duckpond-41", "r1")] = f"job j-1\nrun r1: programs {GATED}, slot lane, lane\nreport sent: build.sh#lane errored, reach: the whole tree\nFAIL: past its LIMIT of 40 min; it was at: gate test\n"
-        for _ in range(2):
-            self.notifier.seen(pod_json(state=RUNNING, phase="Running", notes=NOTIFY))
-        self.assertEqual(self.signer.submits, [self.report("duckpond-41:r1", state="errored", reach=("",))])
-        said = next(server.report_lines("duckpond-41", [f"ducktape-report programs {GATED} build.sh#lane errored r1\n".encode()]))
-        whole = b"\x01" + text("programs") + text(GATED) + text("build.sh#lane") + b"\x03" + b"\x01" + text("duckpond-41:r1") + (1).to_bytes(4, "little") + text("") + b"\x00"
-        self.assertEqual(server.reach_report(said), whole)
-
-    def test_an_errored_line_whose_lane_ended_on_its_gates_is_never_reported(self):
-        said = next(server.report_lines("duckpond-41", [f"ducktape-report programs {GATED} build.sh#lane errored r1\n".encode()]))
-        self.assertFalse(server.lane_record_holds(said, lane_run("r1", state="errored", reach="the whole tree")))
-        stopped = f"job j-1\nrun r1: programs {GATED}, slot lane, lane\nreport sent: build.sh#lane errored, reach: the whole tree\nstopped by build.sh stop\n"
-        self.assertFalse(server.lane_record_holds(said, stopped))
 
 
 def shots_tar(files):
@@ -4153,23 +3980,6 @@ class Posts(unittest.TestCase):
         self.assertEqual(self.signer.submits, [("chat", posted), ("chat", POSTED)])
         self.assertEqual(self.notifier.posted, {})
 
-    def test_a_run_a_dead_pod_held_is_posted_lost_in_its_channel_and_one_that_ended_is_not(self):
-        self.kube.answer("logs", ran(
-            b"ducktape-run armed j-101 20261019-1 app b2ae apply /home/tech/work/j-101/snap.sh\n"
-            b"ducktape-run armed j-080 20261019-2 tools 3f52 sh make check\n"
-            b"ducktape-run done 20261019-2\n"
-            b"ducktape-notify j-080 20261019-2 ended: exit 0, GATES ok\n"
-            b"[20261019-1] fetching app\n"
-        ))
-        self.notifier.seen(pod_json(phase="Failed", reason="NodeShutdown", notes=NOTIFY))
-        ended = "duckpond-41 \u00b7 20261019-2 ended: exit 0, GATES ok"
-        lost = "duckpond-41 \u00b7 run 20261019-1 lost with pod duckpond-41: it ended before the run did, NodeShutdown, so nothing of it runs now; call it again: app b2ae apply /home/tech/work/j-101/snap.sh"
-        posts = [
-            ("chat", notified("j-080", server.notify_id("duckpond-41", "j-080", ended), 17, ended, None)),
-            ("chat", notified("j-101", lost_id("j-101", "20261019-1"), 17, lost, None)),
-        ]
-        self.assertEqual(self.signer.submits[:2], posts)
-        self.assertEqual(len(self.signer.submits), 3)
 
     def test_a_pod_whose_runs_all_ended_posts_none_lost(self):
         self.kube.answer("logs", ran(b"ducktape-run armed j-101 20261019-1 app b2ae gates\nducktape-run done 20261019-1\n"))
@@ -4259,70 +4069,6 @@ ARMED = (
 KILLED = {"terminated": {"exitCode": 137, "reason": "OOMKilled", "startedAt": "s", "finishedAt": "f"}}
 
 
-class Lost(unittest.TestCase):
-    def setUp(self):
-        self.kube = Kube()
-        self.signer = Signer()
-        self.notifier = self.fresh()
-
-    def fresh(self):
-        notifier = server.Notifier(self.kube, self.signer, 1)
-        notifier.pause = lambda pause: None
-        notifier.spawn = lambda target, *args: target(*args)
-        return notifier
-
-    def followed_with_its_armed_lines_rotated_away(self):
-        self.kube.answer("logs", ran(b""), ran(b"[r2] building\n"))
-        self.kube.logs_of["duckpond-41"] = ARMED
-        self.notifier.seen(pod_json(state=RUNNING, phase="Running", notes=NOTIFY))
-
-    def lost(self, why):
-        posts = []
-        for channel, run, call in (("j-1", "r1", "app b2ae gates"), ("j-2", "r2", "core c0ff sh make check")):
-            text = f"run {run} lost with pod duckpond-41: {why}, so nothing of it runs now; call it again: {call}"
-            posts.append(("chat", server.notice_message(channel, lost_id(channel, run), None, server.line_said("duckpond-41", text, 17))))
-        return posts
-
-    def test_a_queued_and_a_running_run_are_each_posted_lost_once_when_their_pod_dies_after_its_log_rotated(self):
-        self.followed_with_its_armed_lines_rotated_away()
-        killed = pod_json(state=KILLED, phase="Failed", notes=NOTIFY)
-        self.notifier.seen(killed)
-        ended = server.notice_message("builds", "pods-duckpond-41-ended", None, server.ended_said(killed))
-        self.assertEqual(self.signer.submits, self.lost("it ended before the run did, exit code 137 (OOMKilled)") + [("chat", ended)])
-        self.notifier.seen(pod_json(state=KILLED, phase="Failed", notes={**NOTIFY, server.NOTIFIED: "ended"}))
-        self.notifier.event({"type": "DELETED", "object": killed})
-        self.assertEqual(len(self.signer.submits), 3)
-
-    def test_a_queued_and_a_running_run_are_each_posted_lost_once_when_their_pod_is_deleted(self):
-        self.followed_with_its_armed_lines_rotated_away()
-        running = pod_json(state=RUNNING, phase="Running", notes=NOTIFY)
-        for _ in range(2):
-            self.notifier.event({"type": "DELETED", "object": running})
-        self.assertEqual(self.signer.submits, self.lost("it was deleted before the run ended"))
-
-    def test_a_deleting_pods_log_is_read_once_more_so_runs_carried_away_before_the_delete_are_not_lost(self):
-        self.followed_with_its_armed_lines_rotated_away()
-        self.kube.answer("logs", ran(b"ducktape-run done r1\nducktape-run done r2\n"))
-        deleting = pod_json(state=RUNNING, phase="Running", notes=NOTIFY)
-        deleting["metadata"]["deletionTimestamp"] = "2026-10-21T07:30:00Z"
-        self.notifier.following.add("duckpond-41")
-        self.notifier.event({"type": "MODIFIED", "object": deleting})
-        self.notifier.event({"type": "DELETED", "object": deleting})
-        self.assertEqual(self.signer.submits, [])
-
-    def test_runs_kept_by_a_pods_service_that_restarted_after_their_pod_was_deleted_are_posted_lost_once(self):
-        self.followed_with_its_armed_lines_rotated_away()
-        live = pod_json(name="duckpond-42", state=RUNNING, phase="Running", notes=NOTIFY)
-        self.kube.logs_of["duckpond-42"] = b"ducktape-run armed j-4 r4 app b2ae gates\n"
-        self.notifier.seen(live)
-        self.assertEqual(self.signer.submits, [])
-        self.kube.answer("list", ran({"items": [live]}))
-        for _ in range(2):
-            with self.assertRaises(Unwatched):
-                self.fresh().watch()
-        self.assertEqual(self.signer.submits, self.lost("it was gone when the pods service looked"))
-
-
 ARGV = {
     "r1": ["NOTIFY=j-1", "JOB=j-1", "app", "b2ae", "gates"],
     "r2": ["NOTIFY=j-2", "JOB=j-2", "core", "c0ff", "sh", "make check"],
@@ -4331,131 +4077,6 @@ ARGV = {
 
 def argv_line(run, words):
     return f"ducktape-run argv {run} {server.base64.b64encode(chr(0).join(words).encode() + bytes(1)).decode()}\n".encode()
-
-
-class Recalled(unittest.TestCase):
-    def setUp(self):
-        self.kube = Kube()
-        self.signer = Signer()
-        self.recalls = []
-        self.answers = ["desktop:d1", "desktop:d2"]
-        self.notifier = self.fresh()
-
-    def fresh(self):
-        notifier = Lost.fresh(self)
-        notifier.recall = self.recall
-        return notifier
-
-    def recall(self, words):
-        self.recalls.append(words)
-        answer = self.answers.pop(0)
-        if isinstance(answer, server.Refused):
-            raise answer
-        return answer
-
-    def armed(self, argv=ARGV):
-        self.kube.answer("logs", ran(b""), ran(b"[r2] building\n"))
-        self.kube.logs_of["duckpond-41"] = ARMED + b"".join(argv_line(run, words) for run, words in argv.items())
-        self.notifier.seen(pod_json(state=RUNNING, phase="Running", notes=NOTIFY))
-
-    def said(self, channel, run, text, message=None):
-        return ("chat", server.notice_message(channel, message or lost_id(channel, run), None, server.line_said("duckpond-41", text, 17)))
-
-    def moved(self, channel, run, new, why, message=None):
-        return self.said(channel, run, f"run {run} is now run {new}: pod duckpond-41 went before it ended ({why}), so the pods service called it again once: wait on that one", message)
-
-    def test_a_run_whose_pod_died_is_called_again_once_with_its_words_and_posted_as_moved_never_as_lost(self):
-        self.armed()
-        self.notifier.event({"type": "DELETED", "object": pod_json(state=RUNNING, phase="Running", notes=NOTIFY)})
-        why = "it was deleted before the run ended"
-        self.assertEqual(self.recalls, [ARGV["r1"], ARGV["r2"]])
-        self.assertEqual(self.signer.submits, [self.moved("j-1", "r1", "desktop:d1", why), self.moved("j-2", "r2", "desktop:d2", why)])
-        self.assertEqual(server.line_status("run r1 is now run desktop:d1: pod duckpond-41 went before it ended (x), so the pods service called it again once: wait on that one"), "note")
-        self.assertEqual(self.kube.kept, {})
-
-    def test_a_run_already_called_again_once_is_posted_lost(self):
-        self.armed({"r1": ["NOTIFY=j-1", "JOB=j-1", "AGAIN=1", "app", "b2ae", "gates"], "r2": ARGV["r2"]})
-        self.notifier.event({"type": "DELETED", "object": pod_json(state=RUNNING, phase="Running", notes=NOTIFY)})
-        why = "it was deleted before the run ended"
-        self.assertEqual(self.recalls, [ARGV["r2"]])
-        lost = self.said("j-1", "r1", f"run r1 lost with pod duckpond-41: {why}, so nothing of it runs now; call it again: app b2ae gates")
-        self.assertEqual(self.signer.submits, [lost, self.moved("j-2", "r2", "desktop:d1", why)])
-
-    def test_a_run_no_runner_takes_waits_kept_and_the_next_builds_call_calls_it_again(self):
-        self.answers = [server.Refused(503, "the desktop is unreachable: lan: refused"), "desktop:d2"]
-        self.armed()
-        self.notifier.event({"type": "DELETED", "object": pod_json(state=RUNNING, phase="Running", notes=NOTIFY)})
-        why = "it was deleted before the run ended"
-        waits = self.said("j-1", "r1", f"run r1 waits to be called again: pod duckpond-41 went before it ended ({why}), and no build machine took it (the desktop is unreachable: lan: refused); the next builds call calls it again")
-        self.assertEqual(self.signer.submits, [waits, self.moved("j-2", "r2", "desktop:d2", why)])
-        self.assertEqual(list(self.kube.kept), [server.pending_key("duckpond-41", "r1")])
-        later = self.fresh()
-        self.kube.answer("list", ran({"items": []}))
-        with self.assertRaises(Unwatched):
-            later.watch()
-        self.assertEqual(list(later.pending), [server.pending_key("duckpond-41", "r1")])
-        later.call_pending(lambda words: (self.recalls.append(words), "duckpond-43:w1")[1])
-        self.assertEqual(self.recalls[-1], ARGV["r1"])
-        self.assertEqual(self.signer.submits[-1], self.moved("j-1", "r1", "duckpond-43:w1", why, server.recalled_id("duckpond-41", "j-1", "r1")))
-        self.assertEqual((self.kube.kept, later.pending), ({}, {}))
-
-    def test_a_pending_run_is_called_again_by_one_builds_call_while_another_runs_beside_it(self):
-        self.answers = [server.Refused(503, "the desktop is unreachable"), "desktop:d2"]
-        self.armed()
-        self.notifier.event({"type": "DELETED", "object": pod_json(state=RUNNING, phase="Running", notes=NOTIFY)})
-        beside = []
-
-        def recall(words):
-            self.notifier.call_pending(lambda again: (beside.append(again), "duckpond-43:w2")[1])
-            return "duckpond-43:w1"
-
-        self.notifier.call_pending(recall)
-        self.assertEqual((beside, self.notifier.pending, self.kube.kept), ([], {}, {}))
-
-    def test_a_pending_run_a_builds_call_could_not_place_stays_pending_for_the_next(self):
-        self.answers = [server.Refused(503, "the desktop is unreachable"), "desktop:d2"]
-        self.armed()
-        self.notifier.event({"type": "DELETED", "object": pod_json(state=RUNNING, phase="Running", notes=NOTIFY)})
-        key = server.pending_key("duckpond-41", "r1")
-
-        def refused(words):
-            raise server.Refused(502, "/shared/tools/warm-pod names no warm pod")
-
-        self.notifier.call_pending(refused)
-        self.assertEqual((list(self.notifier.pending), list(self.kube.kept)), ([key], [key]))
-        self.notifier.call_pending(lambda words: "duckpond-43:w1")
-        self.assertEqual((self.notifier.pending, self.kube.kept), ({}, {}))
-
-    def test_a_run_a_stopped_service_was_calling_again_is_never_called_a_second_time(self):
-        record = {"pod": "duckpond-41", "run": "r1", "channel": "j-1", "call": "app b2ae gates", "requester": 17, "argv": server.base64.b64encode(chr(0).join(ARGV["r1"]).encode()).decode(), "recalling": True}
-        self.kube.kept[server.kept_key("duckpond-41", "r1")] = json.dumps(record)
-        self.kube.answer("list", ran({"items": []}))
-        with self.assertRaises(Unwatched):
-            self.fresh().watch()
-        self.assertEqual(self.recalls, [])
-        text = "run r1 may have been called again by a pods service that stopped before it said so (pod duckpond-41 went before it ended: it was gone when the pods service looked): read build.sh busy on each build machine before calling it again"
-        self.assertEqual(self.signer.submits, [self.said("j-1", "r1", text)])
-
-
-class KeptRuns(unittest.TestCase):
-    def test_the_runs_configmap_is_made_when_missing_and_changed_by_merge_patches_in_the_services_namespace(self):
-        kube = server.Kube(["kubectl"], "agents")
-        answers = [server.Ran(1, b"", 'Error from server (NotFound): configmaps "runs" not found'), server.Ran(0, b'{"metadata": {"name": "runs"}}', "")]
-        calls = []
-
-        def ran_kubectl(argv, stdin=None, env=None):
-            calls.append(argv)
-            return answers.pop(0) if answers else server.Ran(0, b"", "")
-
-        with unittest.mock.patch.object(server, "run", ran_kubectl):
-            self.assertEqual(kube.kept_load(), {})
-            kube.kept_change({"k": "v", "gone": None})
-        patch = json.dumps({"data": {"k": "v", "gone": None}})
-        self.assertEqual(calls, [
-            ["kubectl", "--namespace", "pods", "get", "configmap", "runs", "--output", "json"],
-            ["kubectl", "--namespace", "pods", "create", "configmap", "runs", "--output", "json"],
-            ["kubectl", "--namespace", "pods", "patch", "configmap", "runs", "--type", "merge", "--patch", patch],
-        ])
 
 
 class Encodings(unittest.TestCase):
@@ -4717,7 +4338,7 @@ class ForgeRefs(unittest.TestCase):
 
 UP = {"runner": "desktop", "up": True, "state": "running", "started": "2026-10-20 12:58:31.072128879 +0900 KST", "busy": [], "busy_exit": 0, "heavy_runs": 1}
 RUNNER_STARTED = datetime.datetime(2026, 10, 20, 3, 58, 31, tzinfo=datetime.timezone.utc).timestamp() + 72128879 / 1e9
-BUILD = server.BUILD_SH
+BUILD = "/var/tmp/warm/build.sh"
 NONE_AHEAD = ran(b"ahead heavy 0\n")
 
 
@@ -4788,6 +4409,18 @@ class Followed:
 
 
 class DesktopRunner(Streamed):
+    def test_runner_execution_is_not_a_build_controller(self):
+        for command in (["sh", BUILD, "programs", "dev", "lane"], ["make"], ["build.sh", "busy"]):
+            self.refused("POST", "/v1/pods/desktop/exec", {"command": command}, 400, ["not generic execution"])
+        self.assertEqual(self.gate.calls, [])
+
+    def test_a_pod_named_builds_is_an_ordinary_pod(self):
+        self.kube.answer("get", ran(pod_json(name="builds")))
+        status, answer = self.call("POST", "/v1/pods/builds/exec", {"command": ["printf", "payload"]})
+        self.assertEqual(status, 200, answer)
+        self.assertIn(("exec", "builds", None, ["printf", "payload"]), self.kube.calls)
+        self.assertEqual(self.gate.calls, [])
+
     def setUp(self):
         held = tempfile.TemporaryDirectory()
         self.addCleanup(held.cleanup)
@@ -4807,15 +4440,10 @@ class DesktopRunner(Streamed):
         self.assertIn("build runner", answer["error"])
         self.assertEqual(self.kube.calls, [])
 
-    def test_a_build_runner_answers_whole_whatever_its_inline(self):
-        self.gate.answers["exec"] = ran(b"run r1\n")
-        status, answer = self.call("POST", "/v1/pods/desktop/exec", {"command": ["sh", BUILD, "busy"], "inline": 0})
-        self.assertEqual((status, answer["stdout"]), (200, "run r1\n"))
-        self.assertNotIn("keep", self.kube.verbs())
 
     def notified(self, line):
         self.gate.answers["exec"] = ran(b"run r1\n")
-        self.call("POST", "/v1/pods/desktop/exec", {"command": ["sh", BUILD, "JOB=j-1", "NOTIFY=j-1", "programs", "dev", "gates"]})
+        self.service.follow("desktop")
         words = self.gate.spawned.get(timeout=10)
         self.assertEqual(words[0], "logs")
         self.assertTrue(words[1].startswith("--since=") and words[1].endswith("s"))
@@ -4824,45 +4452,6 @@ class DesktopRunner(Streamed):
         self.gate.spawned.get(timeout=10)
         self.gate.spawned.get(timeout=10)
 
-    def test_a_build_call_goes_with_the_caller_egress_names_and_names_none_itself(self):
-        self.signer.sender = ran(server.u8(server.EGRESS_SENDER) + server.u8(1) + server.u64(21))
-        self.gate.answers["exec"] = ran(b"run r1\n")
-        self.call("POST", "/v1/pods/desktop/exec", {"command": ["sh", BUILD, "JOB=j-1", "programs", "dev", "gates"]}, headers=asked(51))
-        self.call("POST", "/v1/pods/desktop/exec", {"command": ["sh", "-c", f"JOB=j-1 sh {BUILD} programs dev lint"]}, headers=asked(52))
-        self.call("POST", "/v1/pods/duckpond-41/exec", {"command": ["sh", BUILD, "programs", "dev", "lint"]}, headers=asked(53))
-        self.call("POST", "/v1/pods/duckpond-41/exec", {"command": ["cat", "/out/a"]}, headers=asked(54))
-        self.call("POST", "/v1/pods/desktop/exec", {"command": ["sh", BUILD, "status", "r1"]}, headers=asked(55))
-        execs = [words for words in self.gate.words() if words[0] == "exec"]
-        self.assertEqual(
-            execs,
-            [
-                ["exec", "CALLER=21", "JOB=j-1", "programs", "dev", "gates"],
-                ["exec", "CALLER=21", "JOB=j-1", "programs", "dev", "lint"],
-                ["exec", "CALLER=21", "status", "r1"],
-            ],
-        )
-        pods = [call[3] for call in self.kube.calls if call[0] == "exec"]
-        self.assertEqual(pods, [["sh", BUILD, "CALLER=21", "PINNED=1", "programs", "dev", "lint"], ["cat", "/out/a"]])
-        self.assertEqual(self.signer.senders, [server.egress_sender(request) for request in (51, 52, 53, 55)])
-        self.refused("POST", "/v1/pods/desktop/exec", {"command": ["sh", BUILD, "CALLER=9", "programs", "dev", "gates"]}, 400, ["leave CALLER=<n> out"])
-
-    def test_a_build_call_to_a_pod_by_name_is_pinned_there_and_one_through_builds_or_to_a_runner_is_not(self):
-        self.gate.answers["exec"] = ran(b"run r1\n")
-        self.call("POST", "/v1/pods/duckpond-41/exec", {"command": ["sh", BUILD, "JOB=j-1", "programs", "dev", "lint"]}, headers=asked(71))
-        self.call("POST", "/v1/pods/duckpond-41/exec", {"command": ["sh", BUILD, "PINNED=1", "programs", "dev", "gates"]}, headers=asked(72))
-        self.call("POST", "/v1/pods/duckpond-41/exec", {"command": ["cat", "/out/a"]}, headers=asked(73))
-        self.call("POST", "/v1/pods/desktop/exec", {"command": ["sh", BUILD, "programs", "dev", "gates"]}, headers=asked(74))
-        pods = [call[3] for call in self.kube.calls if call[0] == "exec"]
-        self.assertEqual(
-            pods,
-            [
-                ["sh", BUILD, "PINNED=1", "JOB=j-1", "programs", "dev", "lint"],
-                ["sh", BUILD, "PINNED=1", "programs", "dev", "gates"],
-                ["cat", "/out/a"],
-            ],
-        )
-        execs = [words for words in self.gate.words() if words[0] == "exec"]
-        self.assertEqual(execs, [["exec", "programs", "dev", "gates"]])
 
     def test_a_pod_by_name_runs_its_own_build_sh_as_it_came(self):
         own = (["sh", "build.sh", "x"], ["build.sh", "x"], ["env", "K=V", "build.sh", "x"], ["K=V", "build.sh", "x"], [BUILD, "x"])
@@ -4871,18 +4460,6 @@ class DesktopRunner(Streamed):
         pods = [call[3] for call in self.kube.calls if call[0] == "exec"]
         self.assertEqual(pods, list(own))
 
-    def test_a_build_call_egress_names_no_sender_for_goes_as_it_came_and_says_so_once(self):
-        self.signer.sender = ran(code=1, err="egress: no such query")
-        self.gate.answers["exec"] = ran(b"run r1\n")
-        with unittest.mock.patch.object(server, "say") as said:
-            for request in (61, 62):
-                self.call("POST", "/v1/pods/desktop/exec", {"command": ["sh", BUILD, "programs", "dev", "gates"]}, headers=asked(request))
-            self.signer.sender = ran(server.u8(server.EGRESS_SENDER) + server.u8(0))
-            self.call("POST", "/v1/pods/desktop/exec", {"command": ["sh", BUILD, "programs", "dev", "lint"]}, headers=asked(63))
-        execs = [words for words in self.gate.words() if words[0] == "exec"]
-        self.assertEqual(execs, [["exec", "programs", "dev", "gates"]] * 2 + [["exec", "programs", "dev", "lint"]])
-        self.assertEqual([call for call in said.call_args_list if call.args == ("pods_uncalled",)], [unittest.mock.call("pods_uncalled", detail=unittest.mock.ANY)])
-        said.assert_any_call("pods_called", missed=2)
 
     def test_with_no_warm_pod_named_a_notify_run_s_end_line_concerns_no_one(self):
         self.notified(b"[r1] GATES ok\nducktape-notify j-1 r1 ended: exit 0, GATES ok\n")
@@ -4894,7 +4471,7 @@ class DesktopRunner(Streamed):
     def joins(self, clock, streams):
         self.service.clock = clock
         self.gate.answers["exec"] = ran(b"run r1\n")
-        self.call("POST", "/v1/pods/desktop/exec", {"command": ["sh", BUILD, "NOTIFY=j-1", "programs", "dev", "gates"]})
+        self.service.follow("desktop")
         asked = [self.gate.spawned.get(timeout=10)]
         for out in streams:
             self.gate.followers.put(Followed(255, b"", out))
@@ -4905,7 +4482,7 @@ class DesktopRunner(Streamed):
         self.service.clock = lambda: 1000.0
         self.service.wall = lambda: RUNNER_STARTED + 599.5
         self.gate.answers["exec"] = ran(b"run r2\n")
-        self.call("POST", "/v1/pods/desktop/exec", {"command": ["sh", BUILD, "NOTIFY=j-1", "programs", "dev", "gates"]})
+        self.service.follow("desktop")
         words = self.gate.spawned.get(timeout=10)
         self.assertEqual(words[1], "--since=600s")
         self.gate.followers.put(Followed(0, b"", b"ducktape-notify j-1 r1 ended: exit 0, GATES ok\n"))
@@ -5050,22 +4627,6 @@ class DesktopRunner(Streamed):
         self.call("GET", "/v1/pods/desktop")
         self.assertEqual([host for host, _, _ in self.gate.calls][2:], ["tail"])
 
-    def test_an_exec_goes_to_the_next_host_only_when_ssh_never_connected(self):
-        self.gate.down = {"lan"}
-        self.gate.answers["exec"] = ran(b"run r1\n")
-        status, _ = self.call("POST", "/v1/pods/desktop/exec", {"command": ["sh", BUILD, "busy"]})
-        self.assertEqual((status, [host for host, _, _ in self.gate.calls]), (200, ["lan", "tail"]))
-
-    def test_an_exec_whose_session_broke_is_never_run_again(self):
-        self.gate.cut = {"lan"}
-        self.refused("POST", "/v1/pods/desktop/exec", {"command": ["sh", BUILD, "busy"]}, 502, ["may still be running", "closed by remote host"])
-        self.assertEqual([host for host, _, _ in self.gate.calls], ["lan"])
-
-    def test_an_exec_whose_own_output_names_a_failed_connect_is_not_run_again(self):
-        self.gate.said = {"lan": "ssh: connect to host forge port 22: Connection refused\nConnection to lan closed by remote host."}
-        self.gate.said["lan"] = "build.sh: " + self.gate.said["lan"]
-        self.refused("POST", "/v1/pods/desktop/exec", {"command": ["sh", BUILD, "busy"]}, 502, ["may still be running"])
-        self.assertEqual([host for host, _, _ in self.gate.calls], ["lan"])
 
     def test_a_read_whose_session_broke_tries_the_next_host(self):
         self.gate.cut = {"lan"}
@@ -5084,63 +4645,9 @@ class DesktopRunner(Streamed):
 
     def test_no_key_mounted_is_503(self):
         (self.keys / "id_ed25519").unlink()
-        self.refused("POST", "/v1/pods/desktop/exec", {"command": ["sh", BUILD, "busy"]}, 503, ["no key"])
+        self.refused("GET", "/v1/pods/desktop", None, 503, ["no key"])
         self.assertEqual(self.gate.calls, [])
 
-    def test_an_exec_of_build_sh_goes_to_the_gates_exec_with_its_words(self):
-        self.gate.answers["exec"] = ran(b"run 20261019-1\n")
-        command = ["sh", BUILD, "JOB=j-1", "programs", "dev", "gates"]
-        status, answer = self.call("POST", "/v1/pods/desktop/exec", {"command": command})
-        self.assertEqual((status, answer), (200, {"exit_code": 0, "stdout": "run 20261019-1\n", "stderr": ""}))
-        self.assertEqual(self.gate.words(), [["exec", "JOB=j-1", "programs", "dev", "gates"]])
-
-    def test_a_script_of_plain_words_reads_as_build_shs_words(self):
-        script = "JOB=j-1 LIGHT=1 sh /var/tmp/warm/build.sh programs dev sh 'cargo test; echo $X # light'"
-        self.call("POST", "/v1/pods/desktop/exec", {"command": ["sh", "-c", script]})
-        self.assertEqual(self.gate.words(), [["exec", "JOB=j-1", "LIGHT=1", "programs", "dev", "sh", "cargo test; echo $X # light"]])
-
-    def test_the_obvious_build_sh_forms_read_as_its_words(self):
-        for request, command in enumerate((
-            ["build.sh", "JOB=j-1", "programs", "dev", "gates"],
-            [BUILD, "JOB=j-1", "programs", "dev", "gates"],
-            ["sh", "build.sh", "JOB=j-1", "programs", "dev", "gates"],
-            ["env", "JOB=j-1", "sh", BUILD, "programs", "dev", "gates"],
-            ["env", "JOB=j-1", "build.sh", "programs", "dev", "gates"],
-            ["JOB=j-1", "build.sh", "programs", "dev", "gates"],
-            ["sh", "-c", "env JOB=j-1 build.sh programs dev gates"],
-        ), start=70):
-            self.gate.calls.clear()
-            self.call("POST", "/v1/pods/desktop/exec", {"command": command}, headers=asked(request))
-            self.assertEqual(self.gate.words(), [["exec", "JOB=j-1", "programs", "dev", "gates"]], command)
-
-    def test_a_refused_command_names_a_call_to_copy(self):
-        self.refused("POST", "/v1/pods/desktop/exec", {"command": ["make"]}, 400, ['as in ["sh", "/var/tmp/warm/build.sh", "JOB=j-1", "NOTIFY=j-1", "programs", "dev", "lint"]', "Not make"])
-        for request, command in enumerate((["env", "-i", "build.sh", "busy"], ["sh", "-c", "sh -x build.sh busy"], ["bash", BUILD, "busy"], ["sh", "-c", "env", "build.sh"]), start=80):
-            status, answer = self.call("POST", "/v1/pods/desktop/exec", {"command": command}, headers=asked(request))
-            self.assertEqual(status, 400, (command, answer))
-            self.assertIn("runs build.sh alone", answer["error"])
-        self.assertEqual(self.gate.calls, [])
-
-    def test_any_other_command_is_refused_before_ssh(self):
-        for command in (
-            ["make"],
-            ["cat", "--", "/out/x"],
-            ["sh", "-c", "sh /var/tmp/warm/build.sh busy; rm -rf /"],
-            ["sh", "-c", "sh /var/tmp/warm/build.sh $(id)"],
-            ["sh", "-c", 'sh /var/tmp/warm/build.sh "$HOME"'],
-            ["sh", "-c", "sh /var/tmp/warm/build.sh busy # x"],
-        ):
-            self.refused("POST", "/v1/pods/desktop/exec", {"command": command}, 400, ["runs build.sh alone"])
-        self.assertEqual(self.gate.calls, [])
-
-    def test_a_streamed_exec_keeps_ssh_alive_at_its_own_every(self):
-        self.gate.answers["exec"] = ran(b"ended\n", code=1)
-        response = self.stream("/v1/pods/desktop/exec", "POST", {"command": ["sh", BUILD, "wait", "r1"], "every": 7})
-        kind, data = self.past_alive(response)
-        self.assertEqual((kind, data["exit_code"], data["stdout"]), ("ended", 1, "ended\n"))
-        ((_, words, argv),) = self.gate.calls
-        self.assertEqual(words, ["exec", "wait", "r1"])
-        self.assertIn("ServerAliveInterval=7", argv)
 
     def test_a_blob_is_read_through_the_gates_get(self):
         self.gate.answers["get"] = ran(b"\0asm")
@@ -5255,8 +4762,6 @@ class Builds(Streamed):
         self.signer.head = ran(files_answer(f"{WARM}\n".encode()))
         self.gate.answers["exec"] = ran(b"run r1\nread it with: build.sh status r1\n")
         self.kube.answer("exec", ran(b"run w1\nread it with: build.sh status w1\n"))
-        self.service.reroute_after = lambda asked: None
-        self.service.claim = lambda asked, settings, words, alive: None
 
     def built(self, *words, request=41):
         return self.call("POST", "/v1/pods/builds/exec", {"command": ["sh", BUILD, *words]}, headers=asked(request))
@@ -5281,724 +4786,9 @@ class Builds(Streamed):
         self.assertIn(("chat", posted), self.signer.submits)
         said.assert_any_call("pods_unconcerned", pod="desktop", detail=unittest.mock.ANY)
 
-    def test_a_run_called_again_goes_to_a_runner_that_takes_it_with_again_set(self):
-        self.assertEqual(self.service.recalled(["JOB=j-1", "programs", "dev", "gates"], None), "desktop:r1")
-        self.assertEqual(self.gate.words()[-1], ["exec", "JOB=j-1", "AGAIN=1", "programs", "dev", "gates"])
-        self.assertEqual(self.warm_execs(), [])
-
-
-    def test_a_free_desktop_takes_the_run_and_the_answer_names_it(self):
-        status, answer = self.built("JOB=j-1", "programs", "dev", "gates")
-        self.assertEqual((status, answer["stdout"]), (200, "run desktop:r1\nread it with: build.sh status r1\n"))
-        self.assertTrue(answer["stderr"].startswith("builds: on desktop"))
-        self.assertEqual(self.gate.words(), [["ping"], ["exec", "ahead", "JOB=j-1", "programs", "dev", "gates"], ["exec", "JOB=j-1", "programs", "dev", "gates"]])
-        self.assertEqual(self.warm_execs(), [])
-
-    def test_a_run_goes_where_its_lane_waits_least(self):
-        self.gate.answers["ahead"] = ran(b"ahead quick 1\n")
-        self.kube.answer("exec", ran(b"ahead quick 0\n"), ran(b"run w1\nread it with: build.sh status w1\n"))
-        status, answer = self.built("programs", "dev", "quick", "-p", "chat")
-        self.assertEqual((status, answer["stdout"].splitlines()[0]), (200, f"run {WARM}:w1"))
-        self.assertEqual(self.warm_execs(), [(WARM, None, ["sh", BUILD, "ahead", "programs", "dev", "quick", "-p", "chat"]), (WARM, None, ["sh", BUILD, "programs", "dev", "quick", "-p", "chat"])])
-        self.assertEqual(self.gate.words(), [["ping"], ["exec", "ahead", "programs", "dev", "quick", "-p", "chat"]])
-
-    def test_an_equal_wait_goes_to_the_desktop(self):
-        self.gate.answers["ahead"] = ran(b"ahead heavy 2\n")
-        self.kube.answer("exec", ran(b"ahead heavy 2\n"))
-        self.assertEqual(self.built("programs", "dev", "gates")[1]["stdout"].splitlines()[0], "run desktop:r1")
-        self.assertEqual(self.warm_execs(), [(WARM, None, ["sh", BUILD, "ahead", "programs", "dev", "gates"])])
-
-    def test_a_desktop_that_cannot_say_its_wait_sends_the_run_to_the_warm_pod_and_logs_none_of_its_words(self):
-        self.gate.answers["ahead"] = ran(code=2, err="build.sh: a repo is a forge repository name, not /home/x/secret.sh")
-        with unittest.mock.patch.object(server, "say") as said:
-            status, answer = self.built("programs", "dev", "gates")
-        self.assertEqual((status, answer["stdout"].splitlines()[0]), (200, f"run {WARM}:w1"))
-        said.assert_any_call("pods_routed", to="warm", reason="runner_unasked", runner="desktop", detail=json.dumps("build.sh ahead on pod desktop answered exit 2 with no ahead line"))
-        self.assertNotIn("secret.sh", repr(said.call_args_list))
-
-    def test_a_warm_pod_that_cannot_say_its_wait_leaves_the_run_on_the_desktop(self):
-        self.gate.answers["ahead"] = ran(b"ahead heavy 3\n")
-        self.kube.answer("exec", ran(code=2, err="build.sh: usage"))
-        with unittest.mock.patch.object(server, "say") as said:
-            status, answer = self.built("programs", "dev", "gates")
-        self.assertEqual((status, answer["stdout"].splitlines()[0]), (200, "run desktop:r1"))
-        said.assert_any_call("pods_routed", to="desktop", reason="warm_unasked", detail=json.dumps(f"build.sh ahead on pod {WARM} answered exit 2 with no ahead line"))
-
-    def test_a_desktop_that_is_down_sends_the_run_to_the_warm_pod(self):
-        self.gate.answers["ping"] = ran(code=69, err="gate: runner_down")
-        self.assertEqual(self.built("programs", "dev", "check")[1]["stdout"].splitlines()[0], f"run {WARM}:w1")
-
-    def test_a_read_only_run_whose_desktop_session_broke_runs_again_on_the_warm_pod(self):
-        self.gate.cut_words = {"gates"}
-        status, answer = self.built("WAIT=1", "programs", "dev", "gates")
-        self.assertEqual((status, answer["stdout"].splitlines()[0]), (200, f"run {WARM}:w1"))
-        self.assertEqual(self.warm_execs(), [(WARM, None, ["sh", BUILD, "programs", "dev", "gates"]), (WARM, None, ["sh", BUILD, "wait", "w1"])])
-        self.assertEqual(self.service.launched, {("WAIT=1", "programs", "dev", "gates"): (WARM, "w1")})
-
-    def test_a_run_that_changes_things_whose_desktop_session_broke_and_cannot_be_read_again_is_parked_with_its_run(self):
-        self.gate.cut_words = {"apply"}
-        self.gate.cut_said = b"run r7\n"
-        self.gate.sequence["exec wait"] = [ran(code=69, err="gate: runner_down")]
-        with unittest.mock.patch.object(server, "say") as said:
-            self.refused("POST", "/v1/pods/builds/exec", {"command": ["sh", BUILD, "WAIT=1", "apply", "programs", "dev", "/home/x/edit.sh"]}, 502, ["parked", "build.sh apply", "as run desktop:r7", "build.sh status desktop:r7"])
-        self.assertEqual(self.warm_execs(), [])
-        said.assert_any_call("pods_parked", verb=json.dumps("apply"), run="desktop:r7", detail=unittest.mock.ANY)
-
-    def test_a_parked_run_that_never_started_points_at_busy(self):
-        self.gate.cut_words = {"apply"}
-        self.refused("POST", "/v1/pods/builds/exec", {"command": ["sh", BUILD, "apply", "programs", "dev", "/home/x/edit.sh"]}, 502, ["build.sh busy on pod desktop"])
-
-    def test_a_desktop_that_only_looks_free_sends_the_run_to_the_warm_pod(self):
-        quiet = "programs 20261019-2 quiet j-1 [1m] programs dev sh measure"
-        light = "programs 20261019-3 light heavy [1m] programs dev show x"
-        stray = "stray 412 holds /var/tmp/warm/heavy.lock: sleep"
-        pings = [
-            {**UP, "busy": [quiet]},
-            {**UP, "busy_exit": 1},
-            {**UP, "busy": HEAVY},
-            {**UP, "busy_exit": "0"},
-            {**UP, "busy_exit": True},
-            {**UP, "busy": [stray]},
-        ]
-        for request, ping in enumerate(pings, start=60):
-            self.gate.answers["ping"] = ran(ping)
-            self.kube.answer("exec", ran(b"ahead heavy 0\n"), ran(b"run w1\nread it with: build.sh status w1\n"))
-            status, answer = self.built("programs", "dev", "gates", request=request)
-            self.assertEqual((status, answer["stdout"].splitlines()[0]), (200, f"run {WARM}:w1"), ping)
-        self.gate.answers["ping"] = ran({**UP, "busy": [light]})
-        self.assertEqual(self.built("programs", "dev", "gates", request=70)[1]["stdout"].splitlines()[0], "run desktop:r1")
-
-    def test_a_busy_line_that_names_no_weight_is_skipped(self):
-        split = ["programs 20261020-1 light j-126 [1m] programs 1a246b60 sh cat > /tmp/x.py <<'PY'", "    s.sendall(f\"GET {path} HTTP/1.1", "Host: {HOST}", "", "\".encode())", "PY"]
-        for request, busy in enumerate((split, ["programs r bogus j-1 [1m] programs dev gates"], ["programs r"], [""]), start=80):
-            self.gate.answers["ping"] = ran({**UP, "busy": busy})
-            self.assertEqual(self.built("programs", "dev", "gates", request=request)[1]["stdout"].splitlines()[0], "run desktop:r1", busy)
-        self.assertEqual(self.warm_execs(), [])
-
-    def test_skipped_busy_lines_beside_a_quiet_run_or_a_stray_holder_still_send_the_run_to_the_warm_pod(self):
-        split = ["programs 20261020-1 light j-126 [1m] programs 1a246b60 sh cat > /tmp/x.py <<'PY'", "Host: {HOST}", "", "PY"]
-        beside = ("programs 20261019-2 quiet j-1 [1m] programs dev sh measure", "stray 412 holds /var/tmp/warm/heavy.lock: sleep")
-        for request, line in enumerate(beside, start=90):
-            self.gate.answers["ping"] = ran({**UP, "busy": [*split, line]})
-            self.kube.answer("exec", ran(b"ahead heavy 0\n"), ran(b"run w1\nread it with: build.sh status w1\n"))
-            self.assertEqual(self.built("programs", "dev", "gates", request=request)[1]["stdout"].splitlines()[0], f"run {WARM}:w1", line)
-
-    def test_a_run_goes_where_it_ends_first_when_both_machines_say_when(self):
-        self.gate.answers["ahead"] = ran(b"ahead heavy 20 4546\n")
-        self.kube.answer("exec", ran(b"ahead heavy 19 3590\n"), ran(b"run w1\n"))
-        with unittest.mock.patch.object(server, "say") as said:
-            self.assertEqual(self.built("programs", "dev", "gates")[1]["stdout"].splitlines()[0], f"run {WARM}:w1")
-        said.assert_any_call("pods_routed", to="warm", reason="sooner_end", detail=json.dumps(f"heavy: ends in 4546s on pod desktop, 3590s on pod {WARM}"))
-
-    def test_a_run_stays_on_the_desktop_that_ends_it_first_though_more_wait_there(self):
-        self.gate.answers["ahead"] = ran(b"ahead heavy 6 1200\n")
-        self.kube.answer("exec", ran(b"ahead heavy 2 1500\n"))
-        self.assertEqual(self.built("programs", "dev", "gates")[1]["stdout"].splitlines()[0], "run desktop:r1")
-
-    def test_an_equal_end_goes_to_the_desktop(self):
-        self.gate.answers["ahead"] = ran(b"ahead heavy 3 900\n")
-        self.kube.answer("exec", ran(b"ahead heavy 1 900\n"))
-        self.assertEqual(self.built("programs", "dev", "gates")[1]["stdout"].splitlines()[0], "run desktop:r1")
-
-    def test_a_machine_with_no_run_time_to_go_by_leaves_the_pick_to_the_counts(self):
-        for request, (desktop, warm, where) in enumerate(
-            (
-                (b"ahead heavy 2 -\n", b"ahead heavy 0 99999\n", f"run {WARM}:w1"),
-                (b"ahead heavy 2 10\n", b"ahead heavy 0 -\n", f"run {WARM}:w1"),
-                (b"ahead heavy 2\n", b"ahead heavy 3 10\n", "run desktop:r1"),
-            ),
-            start=110,
-        ):
-            self.gate.answers["ahead"] = ran(desktop)
-            self.kube.answer("exec", ran(warm), ran(b"run w1\n"))
-            self.assertEqual(self.built("programs", "dev", "gates", request=request)[1]["stdout"].splitlines()[0], where, (desktop, warm))
-
-    def test_routing_logs_a_token_and_its_sentence_apart(self):
-        self.gate.answers["ahead"] = ran(b"ahead heavy 2\n")
-        self.kube.answer("exec", ran(b"ahead heavy 0\n"), ran(b"run w1\n"))
-        with unittest.mock.patch.object(server, "say") as said:
-            self.built("programs", "dev", "gates")
-        said.assert_any_call("pods_routed", to="warm", reason="shorter_wait", detail=json.dumps(f"heavy: 2 ahead on pod desktop, 0 on pod {WARM}"))
-
-    def test_a_ping_that_does_not_read_logs_its_field_and_type_not_its_lines(self):
-        self.gate.answers["ping"] = ran({**UP, "busy": "programs r1 heavy j-1 [1m] programs dev apply /home/x/secret.sh"})
-        self.kube.answer("exec", ran(b"ahead heavy 0\n"), ran(b"run w1\n"))
-        with unittest.mock.patch.object(server, "say") as said:
-            self.built("programs", "dev", "gates")
-        said.assert_any_call("pods_routed", to="warm", reason="runner_busy", runner="desktop", detail=json.dumps("the desktop's ping has busy as a str, not a list of lines"))
-        self.assertNotIn("secret.sh", repr(said.call_args_list))
-
-    def test_a_log_through_builds_keeps_its_lines_as_they_are(self):
-        self.gate.answers["exec"] = ran(b"run 5\n")
-        self.assertEqual(self.built("log", "desktop:r1")[1]["stdout"], "run 5\n")
-
-    def test_a_requeue_through_builds_names_the_machine_of_its_new_run(self):
-        self.gate.answers["exec"] = ran(b"run r9\n")
-        status, answer = self.built("requeue", "desktop:r1")
-        self.assertEqual((status, answer["stdout"]), (200, "run desktop:r9\n"))
-        self.assertTrue(answer["stderr"].startswith("builds: on desktop"))
-
-    def test_a_run_is_read_on_the_machine_its_id_names(self):
-        self.gate.answers["exec"] = ran(b"GATES ok\n")
-        self.assertEqual(self.built("status", "desktop:r1")[1]["stdout"], "GATES ok\n")
-        self.assertEqual(self.gate.words(), [["exec", "status", "r1"]])
-        self.built("wait", f"{WARM}:w1", request=42)
-        self.assertEqual(self.warm_execs(), [(WARM, None, ["sh", BUILD, "wait", "w1"])])
-
-    def test_failures_and_diag_read_the_run_on_the_machine_its_id_names(self):
-        self.gate.answers["exec"] = ran(b"== r1/test.log\ntest a ... FAILED\n")
-        status, answer = self.built("failures", "desktop:r1")
-        self.assertEqual((status, answer["stdout"]), (200, "== r1/test.log\ntest a ... FAILED\n"))
-        self.assertTrue(answer["stderr"].startswith("builds: on desktop"))
-        self.assertEqual(self.gate.words(), [["exec", "failures", "r1"]])
-        self.built("diag", f"{WARM}:w1", request=42)
-        self.assertEqual(self.warm_execs(), [(WARM, None, ["sh", BUILD, "diag", "w1"])])
-
-    def test_each_run_a_call_names_on_its_machine_goes_without_the_machine(self):
-        self.kube.answer("exec", ran(b"stopped w1 (job j-1)\nstopped w2 (job j-1)\n"))
-        self.assertEqual(self.built("stop", f"{WARM}:w1", f"{WARM}:w2", "w3")[0], 200)
-        self.assertEqual(self.warm_execs(), [(WARM, None, ["sh", BUILD, "stop", "w1", "w2", "w3"])])
-
-    def test_a_report_is_checked_only_against_a_build_machines_own_record(self):
-        self.gate.answers["exec"] = ran(lane_run("r1").encode())
-        self.kube.answer("exec", ran(lane_run("w1").encode()))
-        self.assertIsNone(self.service.lane_record("duckpond-41", "r9"))
-        self.assertIn("run w1: programs", self.service.lane_record(WARM, "w1"))
-        self.assertIn("run r1: programs", self.service.lane_record("desktop", "r1"))
-        self.assertEqual(self.warm_execs(), [(WARM, None, ["sh", BUILD, "status", "w1"])])
-        self.assertEqual(self.gate.words(), [["exec", "status", "r1"]])
-        self.assertIs(self.service.notifier.records.__func__, server.Service.lane_record)
-
-    def test_a_bump_through_builds_follows_its_run_to_the_machine_it_moved_to(self):
-        self.gate.answers["exec"] = ran(code=2, err="build.sh: no run w1 in pod orthorymain (a run of an earlier warm pod is gone with it)")
-        self.gate.answers["exec bump"] = ran(b"bumped r9: place 1 in the pod's heavy-run queue\n")
-        self.kube.answer("exec", ran(b"job j-1\nmoved to run desktop:r9 by build.sh moved\n"), ran(code=2, err="build.sh: that run was moved to run desktop:r9 on another machine: bump it there"))
-        status, answer = self.built("bump", "w1")
-        self.assertEqual((status, answer["stdout"]), (200, "bumped r9: place 1 in the pod's heavy-run queue\n"))
-        self.assertIn("w1 bumped on desktop", answer["stderr"])
-        self.assertEqual(self.warm_execs(), [(WARM, None, ["sh", BUILD, "status", "w1"]), (WARM, None, ["sh", BUILD, "bump", "w1"])])
-        self.assertEqual(self.gate.words(), [["exec", "status", "w1"], ["exec", "bump", "r9"]])
-
-    def test_a_bump_through_builds_bumps_each_run_on_its_machine_in_the_order_named(self):
-        self.gate.answers["exec bump"] = ran(b"bumped r1: place 1 in the pod's heavy-run queue\n")
-        self.kube.answer("exec", ran(b"bumped w1: place 1 in the pod's heavy-run queue\n"))
-        status, answer = self.built("bump", "desktop:r1", f"{WARM}:w1")
-        self.assertEqual((status, answer["stdout"]), (200, "bumped r1: place 1 in the pod's heavy-run queue\nbumped w1: place 1 in the pod's heavy-run queue\n"))
-        self.assertEqual(self.warm_execs(), [(WARM, None, ["sh", BUILD, "bump", "w1"])])
-        self.assertEqual(self.gate.words(), [["exec", "bump", "r1"]])
-
-    def test_runs_on_two_machines_in_one_call_are_refused(self):
-        self.refused("POST", "/v1/pods/builds/exec", {"command": ["sh", BUILD, "stop", f"{WARM}:w1", "desktop:r1"]}, 400, ["one machine per call", "desktop:r1 names pod desktop", "call it once for each"])
-        self.assertEqual((self.warm_execs(), self.gate.words()), ([], []))
-
-    def test_a_bare_run_id_is_read_on_the_desktop_that_holds_it(self):
-        self.gate.answers["exec"] = ran(b"job j-1\nsh exit 0\n")
-        status, answer = self.built("status", "r1")
-        self.assertEqual((status, answer["stdout"]), (200, "job j-1\nsh exit 0\n"))
-        self.assertTrue(answer["stderr"].startswith("builds: on desktop"))
-        self.assertEqual(self.gate.words(), [["exec", "status", "r1"]])
-        self.assertEqual(self.warm_execs(), [])
-
-    def test_a_bare_run_id_the_desktop_lacks_is_read_on_the_warm_pod(self):
-        self.gate.answers["exec"] = ran(code=2, err="build.sh: no run w1 in pod orthorymain (a run of an earlier warm pod is gone with it)")
-        self.kube.answer("exec", ran(b"job j-1\nGATES ok\n"))
-        status, answer = self.built("wait", "w1")
-        self.assertEqual((status, answer["stdout"]), (200, "job j-1\nGATES ok\n"))
-        self.assertTrue(answer["stderr"].startswith(f"builds: on {WARM}"))
-        self.assertEqual(self.warm_execs(), [(WARM, None, ["sh", BUILD, "status", "w1"]), (WARM, None, ["sh", BUILD, "wait", "w1"])])
-
-    def test_a_bare_run_id_no_machine_holds_is_refused_naming_both(self):
-        self.gate.answers["exec"] = ran(code=2, err="build.sh: no run r0 in pod orthorymain (a run of an earlier warm pod is gone with it)")
-        self.kube.answer("exec", ran(code=2, err=f"build.sh: no run r0 in pod {WARM} (a run of an earlier warm pod is gone with it)"))
-        self.refused("POST", "/v1/pods/builds/exec", {"command": ["sh", BUILD, "stop", "r0"]}, 404, ["no machine of pod builds holds run r0", "pod desktop has no run r0", f"pod {WARM} has no run r0"])
-
-    def test_a_bare_run_id_skips_a_desktop_that_does_not_answer(self):
-        self.gate.down = {"lan", "tail", "wifi"}
-        self.kube.answer("exec", ran(b"job j-1\nGATES ok\n"))
-        self.assertTrue(self.built("log", "w1")[1]["stderr"].startswith(f"builds: on {WARM}"))
-
-    def test_a_bare_run_id_is_never_called_gone_while_a_machine_could_not_be_asked(self):
-        self.gate.down = {"lan", "tail", "wifi"}
-        self.kube.answer("exec", ran(code=2, err=f"build.sh: no run r1 in pod {WARM} (a run of an earlier warm pod is gone with it)"))
-        self.refused("POST", "/v1/pods/builds/exec", {"command": ["sh", BUILD, "stop", "r1"]}, 503, ["not every machine of pod builds could be asked", "pod desktop could not be asked", f"pod {WARM} has no run r1", "<machine>:<run>"])
-        self.assertEqual(self.warm_execs(), [(WARM, None, ["sh", BUILD, "status", "r1"])])
-
-    def test_a_bare_run_id_holds_only_where_status_prints_its_job_line(self):
-        for request, answer in enumerate((ran(code=125, err="Error: no container with name or ID \"build-runner\" found"), ran(code=64, err="gate: refused")), start=80):
-            self.kube.calls.clear()
-            self.gate.calls.clear()
-            self.gate.answers["exec"] = answer
-            self.kube.answer("exec", ran(b"job j-1\nstopped r1 (job j-1)\n"))
-            status, said = self.built("stop", "r1", request=request)
-            self.assertEqual(status, 200, said)
-            self.assertTrue(said["stderr"].startswith(f"builds: on {WARM}"))
-            self.assertEqual(self.gate.words(), [["exec", "status", "r1"]])
-            self.assertEqual(self.warm_execs(), [(WARM, None, ["sh", BUILD, "status", "r1"]), (WARM, None, ["sh", BUILD, "stop", "r1"])])
-
-    def test_a_bare_run_id_with_no_warm_pod_named_says_so(self):
-        self.service.warm_pod = None
-        self.gate.answers["exec"] = ran(code=2, err="build.sh: no run r1 in pod orthorymain (a run of an earlier warm pod is gone with it)")
-        self.refused("POST", "/v1/pods/builds/exec", {"command": ["sh", BUILD, "status", "r1"]}, 503, ["the warm pod could not be asked: this service names no warm pod (PODS_WARM_POD)", "pod desktop has no run r1"])
-
-    def test_a_run_named_without_its_machine_or_a_machine_wide_call_is_refused(self):
-        refusals = ((["sh", BUILD, "status"], "names its run"), (["sh", BUILD, "busy"], "acts on one machine"), (["build.sh", "busy"], "acts on one machine"), (["env", "JOB=j-1", "build.sh", "busy"], "acts on one machine"), (["sh", BUILD, "disk-targets", "programs"], "acts on one machine"), (["make"], "pod builds runs build.sh alone"))
-        for request, (command, words) in enumerate(refusals, start=50):
-            status, answer = self.call("POST", "/v1/pods/builds/exec", {"command": command}, headers=asked(request))
-            self.assertEqual(status, 400, answer)
-            self.assertIn(words, answer["error"])
-        self.assertEqual(self.gate.calls, [])
-
-    def test_a_call_whose_request_is_gone_before_build_sh_is_called_runs_nothing(self):
-        self.signer.request = ran(GONE)
-        self.refused("POST", "/v1/pods/builds/exec", {"command": ["sh", BUILD, "programs", "dev", "gates"]}, 502, ["is gone, so build.sh was not called on pod desktop: nothing ran"])
-        self.assertNotIn(["exec", "programs", "dev", "gates"], self.gate.words())
-
-    def test_a_call_whose_request_egress_cannot_be_asked_about_runs_and_says_so(self):
-        self.signer.request = ran(code=1, err="egress: no such query")
-        with unittest.mock.patch.object(server, "say") as said:
-            status, answer = self.built("programs", "dev", "gates")
-        self.assertEqual((status, answer["stdout"].splitlines()[0]), (200, "run desktop:r1"))
-        said.assert_any_call("pods_request_unchecked", request="41", detail=json.dumps("egress was not asked whether request 41 still waits: egress: no such query"))
-
-    def test_a_retry_whose_first_answer_never_came_gets_the_run_its_call_started(self):
-        del self.service.claim
-        self.built("JOB=j-1", "programs", "dev", "gates")
-        self.gate.answers["exec claim"] = ran(b"same r1\n")
-        with unittest.mock.patch.object(server, "say") as said:
-            status, answer = self.built("JOB=j-1", "programs", "dev", "gates", request=42)
-        self.assertEqual((status, answer["stdout"]), (200, "run desktop:r1\nread it with: build.sh status r1\n"))
-        self.assertIn("it is still queued or running there, so this call gets that run rather than a second one", answer["stderr"])
-        runs = [words for words in self.gate.words() if words[:1] == ["exec"] and words[1:2] not in (["ahead"], ["claim"])]
-        self.assertEqual(runs, [["exec", "JOB=j-1", "programs", "dev", "gates"]])
-        self.assertEqual(self.gate.words()[-1], ["exec", "claim", "r1", "JOB=j-1", "programs", "dev", "gates"])
-        said.assert_any_call("pods_run_claimed", run=json.dumps("desktop:r1"), request="42")
-
-    def test_a_held_retry_waits_on_the_run_its_call_started(self):
-        del self.service.claim
-        self.built("WAIT=1", "programs", "dev", "check")
-        self.gate.answers["exec claim"] = ran(b"same r1\n")
-        self.gate.answers["exec wait"] = ran(b"run r1: programs dev, check\nGATES ok\n")
-        status, answer = self.built("WAIT=1", "programs", "dev", "check", request=42)
-        self.assertEqual((status, answer["stdout"]), (200, "run desktop:r1\nrun r1: programs dev, check\nGATES ok\n"))
-        self.assertEqual(self.gate.words()[-1], ["exec", "wait", "r1"])
-
-    def test_a_retry_follows_a_run_reroute_moved_to_the_run_that_stands_for_it(self):
-        del self.service.claim
-        self.gate.answers["ahead"] = ran(b"ahead heavy 2\n")
-        self.kube.answer("exec", ran(b"ahead heavy 0\n"), ran(b"run w1\nread it with: build.sh status w1\n"), ran(b"moved desktop:r9\n"))
-        self.assertEqual(self.built("programs", "dev", "gates")[1]["stdout"].splitlines()[0], f"run {WARM}:w1")
-        self.gate.answers["exec claim"] = ran(b"same r9\n")
-        status, answer = self.built("programs", "dev", "gates", request=42)
-        self.assertEqual((status, answer["stdout"].splitlines()[0]), (200, "run desktop:r9"))
-        self.assertEqual(self.warm_execs()[-1], (WARM, None, ["sh", BUILD, "claim", "w1", "programs", "dev", "gates"]))
-        self.assertEqual(self.gate.words()[-1], ["exec", "claim", "r9", "programs", "dev", "gates"])
-        self.assertEqual(self.service.launched[("programs", "dev", "gates")], ("desktop", "r9"))
-
-    def test_a_retry_whose_run_cannot_be_checked_gets_that_run_and_never_a_second(self):
-        del self.service.claim
-        self.built("programs", "dev", "gates")
-        self.gate.down = {"lan", "tail", "wifi"}
-        status, answer = self.built("programs", "dev", "gates", request=42)
-        self.assertEqual((status, answer["stdout"].splitlines()[0]), (200, "run desktop:r1"))
-        self.assertIn("it was not checked there", answer["stderr"])
-        self.assertEqual(self.warm_execs(), [])
-        self.assertEqual(self.service.launched[("programs", "dev", "gates")], ("desktop", "r1"))
-
-    def test_a_retry_whose_run_is_not_the_one_its_words_make_now_starts_its_own(self):
-        del self.service.claim
-        self.built("programs", "j/x", "gates")
-        self.gate.answers["exec claim"] = ran(b"other r1 took aa, and j/x is at bb now\n", code=1)
-        self.gate.answers["exec"] = ran(b"run r2\nread it with: build.sh status r2\n")
-        with unittest.mock.patch.object(server, "say") as said:
-            status, answer = self.built("programs", "j/x", "gates", request=42)
-        self.assertEqual((status, answer["stdout"].splitlines()[0]), (200, "run desktop:r2"))
-        self.assertEqual(self.service.launched[("programs", "j/x", "gates")], ("desktop", "r2"))
-        said.assert_any_call("pods_run_unclaimed", run=json.dumps("desktop:r1"), reason=json.dumps("other"))
-
-    def test_a_held_call_records_its_run_before_it_holds_on_it(self):
-        seen = []
-        asked_on = self.service.asked_on
-
-        def watching(asked, machine, words, alive):
-            if words[:1] == ["wait"]:
-                seen.append(dict(self.service.launched))
-            return asked_on(asked, machine, words, alive)
-
-        self.service.asked_on = watching
-        self.gate.answers["exec wait"] = ran(b"run r1: programs dev, check\nGATES ok\n")
-        status, answer = self.built("WAIT=1", "programs", "dev", "check")
-        self.assertEqual((status, answer["stdout"]), (200, "run desktop:r1\nrun r1: programs dev, check\nGATES ok\n"))
-        self.assertEqual(seen, [{("WAIT=1", "programs", "dev", "check"): ("desktop", "r1")}])
-        self.assertEqual([words for words in self.gate.words() if words[:1] == ["exec"] and words[1:2] != ["ahead"]], [["exec", "programs", "dev", "check"], ["exec", "wait", "r1"]])
-
-    def test_a_held_call_whose_desktop_session_broke_mid_wait_and_cannot_be_asked_again_is_parked_with_its_run(self):
-        self.gate.sequence["exec wait"] = [ran(code=255, err="Connection to lan closed by remote host."), ran(code=69, err="gate: runner_down")]
-        self.refused("POST", "/v1/pods/builds/exec", {"command": ["sh", BUILD, "WAIT=1", "apply", "programs", "dev", "/home/x/edit.sh"]}, 502, ["parked", "as run desktop:r1"])
-        self.assertEqual(self.service.launched[("WAIT=1", "apply", "programs", "dev", "/home/x/edit.sh")], ("desktop", "r1"))
-
-    def test_a_cut_desktop_session_that_printed_its_run_is_recorded(self):
-        self.gate.cut_words = {"apply"}
-        self.gate.cut_said = b"run r7\n"
-        self.refused("POST", "/v1/pods/builds/exec", {"command": ["sh", BUILD, "apply", "programs", "dev", "/home/x/edit.sh"]}, 502, ["as run desktop:r7"])
-        self.assertEqual(self.service.launched, {("apply", "programs", "dev", "/home/x/edit.sh"): ("desktop", "r7")})
-
-    def test_a_run_the_desktop_lost_and_the_warm_pod_ran_is_recorded_there(self):
-        self.gate.cut_words = {"gates"}
-        self.built("programs", "dev", "gates")
-        self.assertEqual(self.service.launched, {("programs", "dev", "gates"): (WARM, "w1")})
-
-    def test_a_retry_whose_branch_forge_cannot_place_gets_that_run_and_keeps_its_record(self):
-        del self.service.claim
-        self.built("programs", "dev", "gates")
-        self.gate.answers["exec claim"] = ran(b"unknown forge did not say where programs dev points\n", code=3)
-        status, answer = self.built("programs", "dev", "gates", request=42)
-        self.assertEqual((status, answer["stdout"].splitlines()[0]), (200, "run desktop:r1"))
-        self.assertIn("it was not checked there (forge did not say where programs dev points)", answer["stderr"])
-        self.assertEqual(self.service.launched[("programs", "dev", "gates")], ("desktop", "r1"))
-        self.assertEqual([words for words in self.gate.words() if words[:1] == ["exec"] and words[1:2] not in (["ahead"], ["claim"])], [["exec", "programs", "dev", "gates"]])
-
-    def test_the_sweep_drops_ended_runs_follows_moved_ones_and_keeps_those_it_cannot_ask(self):
-        self.built("programs", "dev", "gates")
-        self.gate.answers["ahead"] = ran(b"ahead heavy 2\n")
-        self.kube.answer("exec", ran(b"ahead heavy 0\n"), ran(b"run w1\nread it with: build.sh status w1\n"))
-        self.built("programs", "dev", "check", request=42)
-        self.service.launched[("core", "dev", "gates")] = ("desktop", "r3")
-        self.gate.answers["exec ended"] = ran(b"ended r1\n")
-        self.kube.answer("exec", ran(b"moved w1 desktop:r5\n"))
-        self.service.sweep()
-        self.assertEqual(self.service.launched, {("programs", "dev", "check"): ("desktop", "r5"), ("core", "dev", "gates"): ("desktop", "r3")})
-        self.assertIn(["exec", "ended", "r1", "r3"], self.gate.words())
-        self.assertEqual(self.warm_execs()[-1], (WARM, None, ["sh", BUILD, "ended", "w1"]))
-        self.gate.down = {"lan", "tail", "wifi"}
-        self.service.sweep()
-        self.assertEqual(len(self.service.launched), 2)
-        self.service.launched = {("programs", "dev", "check"): (WARM, "w1")}
-        self.kube.answer("exec", ran(code=1, err=f'Error from server (NotFound): pods "{WARM}" not found'))
-        self.service.sweep()
-        self.assertEqual(self.service.launched, {})
-
-    def test_a_commit_only_the_desktop_holds_runs_there_though_the_warm_pod_waits_less(self):
-        made = "f1916715" + "0" * 32
-        self.gate.answers["ahead"] = ran(b"ahead heavy 2\n")
-        self.gate.answers["exec holds"] = ran(f"holds {made}\n".encode())
-        self.kube.answer("exec", ran(b"ahead heavy 0\n"), ran(f"lacks {made}\n".encode(), code=1), ran(b"run w1\n"))
-        with unittest.mock.patch.object(server, "say") as said:
-            status, answer = self.built("JOB=j-1", "programs", made, "lane")
-        self.assertEqual((status, answer["stdout"].splitlines()[0]), (200, "run desktop:r1"))
-        self.assertEqual(self.warm_execs(), [(WARM, None, ["sh", BUILD, "ahead", "JOB=j-1", "programs", made, "lane"]), (WARM, None, ["sh", BUILD, "holds", "programs", made])])
-        self.assertEqual(self.gate.words()[-2:], [["exec", "holds", "programs", made], ["exec", "JOB=j-1", "programs", made, "lane"]])
-        said.assert_any_call("pods_routed", to="desktop", reason="holds_commit", detail=json.dumps(f"programs {made} is in pod desktop's clone and not in pod {WARM}'s"))
-
-    def test_an_unpushed_apply_base_the_warm_pod_holds_goes_there(self):
-        made = "abc1234"
-        self.gate.answers["exec holds"] = ran(f"lacks {made}\n".encode(), code=1)
-        self.kube.answer("exec", ran(f"holds {made}{'0' * 33}\n".encode()), ran(b"run w1\n"))
-        status, answer = self.built("apply", "--no-gate", "programs", made, "/home/x/edit.sh", "-m", "a subject")
-        self.assertEqual((status, answer["stdout"].splitlines()[0]), (200, f"run {WARM}:w1"))
-        self.assertEqual(self.warm_execs()[0], (WARM, None, ["sh", BUILD, "holds", "programs", made]))
-
-    def test_a_commit_the_picked_machine_holds_asks_no_other(self):
-        made = "f1916715" + "0" * 32
-        self.gate.answers["exec holds"] = ran(f"holds {made}\n".encode())
-        self.assertEqual(self.built("programs", made, "lane")[1]["stdout"].splitlines()[0], "run desktop:r1")
-        self.assertEqual(self.warm_execs(), [])
-
-    def test_a_commit_no_clone_holds_runs_where_it_waits_least_and_fetches_it(self):
-        made = "f1916715" + "0" * 32
-        self.gate.answers["exec holds"] = ran(f"lacks {made}\n".encode(), code=1)
-        self.kube.answer("exec", ran(f"lacks {made}\n".encode(), code=1))
-        self.assertEqual(self.built("programs", made, "lane")[1]["stdout"].splitlines()[0], "run desktop:r1")
-        self.assertEqual(self.gate.words()[-1], ["exec", "programs", made, "lane"])
-
-    def test_a_holds_that_fails_on_the_picked_machine_keeps_the_pick_and_asks_no_other(self):
-        made = "f1916715" + "0" * 32
-        self.gate.answers["exec holds"] = ran(code=2, err="build.sh: usage: build.sh holds <repo> <commit>")
-        self.assertEqual(self.built("programs", made, "lane")[1]["stdout"].splitlines()[0], "run desktop:r1")
-        self.assertEqual(self.warm_execs(), [])
-
-    def test_an_answer_from_the_other_machine_that_is_neither_holds_nor_lacks_keeps_the_pick(self):
-        made = "f1916715" + "0" * 32
-        self.gate.answers["ahead"] = ran(b"ahead heavy 2\n")
-        self.gate.answers["exec holds"] = ran(b"run r9\nread it with: build.sh status r9\n")
-        self.kube.answer("exec", ran(b"ahead heavy 0\n"), ran(f"lacks {made}\n".encode(), code=1), ran(b"run w1\n"))
-        self.assertEqual(self.built("programs", made, "lane")[1]["stdout"].splitlines()[0], f"run {WARM}:w1")
-        self.assertNotIn(["exec", "programs", made, "lane"], self.gate.words())
-
-    def test_an_apply_flag_value_that_looks_like_a_commit_is_not_its_base(self):
-        self.built("apply", "programs", "-m", "abc1234", "dev", "/home/x/edit.sh")
-        self.assertNotIn("holds", [words[1] for words in self.gate.words() if len(words) > 1])
-        self.assertNotIn("holds", [call[2][2] for call in self.warm_execs() if len(call[2]) > 2])
-
-    def test_a_branch_is_never_asked_after(self):
-        self.built("programs", "dev", "lane")
-        self.assertNotIn("holds", [words[1] for words in self.gate.words() if len(words) > 1])
-
-    def test_a_call_to_a_pod_that_is_gone_names_the_warm_pod_now(self):
-        self.kube.answer("get", ran(code=1, err='Error from server (NotFound): pods "duckpond-53809" not found'))
-        self.refused("GET", "/v1/pods/duckpond-53809", None, 404, ['pods "duckpond-53809" not found', f"if pod duckpond-53809 was the warm pod, it has been replaced: the warm pod is now {WARM}"])
-
-    def test_a_call_to_the_warm_pod_itself_that_finds_nothing_names_no_other(self):
-        self.kube.answer("get", ran(code=1, err=f'Error from server (NotFound): pods "{WARM}" not found'))
-        status, answer = self.call("GET", f"/v1/pods/{WARM}")
-        self.assertEqual(status, 404)
-        self.assertNotIn("has been replaced", answer["error"])
-
-    def test_a_warm_pod_file_that_cannot_be_read_leaves_the_404_as_it_was(self):
-        self.signer.head = ran(code=1, err="ducktape: files could not read its query")
-        self.kube.answer("get", ran(code=1, err='Error from server (NotFound): pods "duckpond-53809" not found'))
-        status, answer = self.call("GET", "/v1/pods/duckpond-53809")
-        self.assertEqual((status, answer["error"]), (404, 'pod duckpond-53809 was not read: Error from server (NotFound): pods "duckpond-53809" not found'))
-
-    def test_a_404_from_builds_names_no_warm_pod(self):
-        self.gate.answers["exec"] = ran(code=2, err="build.sh: no run r0 in pod orthorymain (a run of an earlier warm pod is gone with it)")
-        self.kube.answer("exec", ran(code=2, err=f"build.sh: no run r0 in pod {WARM} (a run of an earlier warm pod is gone with it)"))
-        status, answer = self.call("POST", "/v1/pods/builds/exec", {"command": ["sh", BUILD, "stop", "r0"]}, headers=asked(90))
-        self.assertEqual(status, 404, answer)
-        self.assertNotIn("has been replaced", answer["error"])
-
-    def test_with_no_warm_pod_named_a_gone_pod_is_a_bare_404(self):
-        self.service.warm_pod = None
-        self.kube.answer("get", ran(code=1, err='Error from server (NotFound): pods "duckpond-53809" not found'))
-        status, answer = self.call("GET", "/v1/pods/duckpond-53809")
-        self.assertEqual(status, 404)
-        self.assertNotIn("has been replaced", answer["error"])
-
-    def test_reroute_moves_each_queued_run_the_desktop_would_start_sooner(self):
-        self.kube.answer("exec", ran(b"move w2 heavy 4 d29yZHMy\nmove w1 heavy 3 d29yZHMx\nkeep w3 a pack holds its result on this machine\n"), ran(b"w1: moved to run desktop:r1\nw2: moved to run desktop:r2\n"))
-        self.gate.answers["exec lanes"] = ran(b"heavy 1\nlane 0\nquick:programs 0\n")
-        self.gate.answers["exec take"] = ran(b"run r1\nrun r2\n")
-        with unittest.mock.patch.object(server, "say") as said:
-            status, answer = self.built("reroute")
-        self.assertEqual(status, 200, answer)
-        self.assertEqual(answer["stdout"].splitlines(), ["keep w3 a pack holds its result on this machine", "w1: moved to run desktop:r1", "w2: moved to run desktop:r2"])
-        self.assertEqual(self.gate.words(), [["exec", "lanes"], ["exec", "take", "d29yZHMx", "d29yZHMy"]])
-        self.assertEqual(self.warm_execs(), [(WARM, None, ["sh", BUILD, "movable"]), (WARM, None, ["sh", BUILD, "moved", "w1", "desktop:r1", "w2", "desktop:r2"])])
-        said.assert_any_call("pods_rerouted", moved=2, kept=1)
-
-    def test_reroute_keeps_a_run_the_desktop_would_not_start_sooner(self):
-        self.kube.answer("exec", ran(b"move w1 heavy 2 d29yZHMx\nmove w4 quick:chat 1 d29yZHM0\n"), ran(b"w4: moved to run desktop:r4\n"))
-        self.gate.answers["exec lanes"] = ran(b"heavy 2\nlane 0\n")
-        self.gate.answers["exec take"] = ran(b"run r4\n")
-        answer = self.built("reroute")[1]
-        self.assertIn("keep w1 the heavy lane waits for 2 runs on pod desktop and 2 here", answer["stdout"])
-        self.assertEqual(self.gate.words(), [["exec", "lanes"], ["exec", "take", "d29yZHM0"]])
-
-    def test_reroute_ends_the_desktop_copy_of_a_run_that_started_meanwhile_posting_nothing(self):
-        self.kube.answer("exec", ran(b"move w1 heavy 3 d29yZHMx\n"), ran(b"w1: started or ended, so it stays here, and run desktop:r1 should yield to it\n"))
-        self.gate.answers["exec lanes"] = ran(b"heavy 0\n")
-        self.gate.answers["exec take"] = ran(b"run r1\n")
-        self.gate.answers["exec yield"] = ran(f"r1: yielded to run {WARM}:w1\n".encode())
-        answer = self.built("reroute")[1]
-        self.assertEqual(self.gate.words()[-1], ["exec", "yield", "r1", f"{WARM}:w1"])
-        self.assertEqual(answer["stdout"].splitlines(), [f"w1: started before it moved, so it stays on pod {WARM}; its copy desktop:r1 yielded to it"])
-
-    def test_reroute_names_a_copy_that_ended_before_yield_came_as_ended_not_running(self):
-        self.kube.answer("exec", ran(b"move w1 heavy 3 d29yZHMx\n"), ran(b"w1: started or ended, so it stays here, and run desktop:r1 should yield to it\n"))
-        self.gate.answers["exec lanes"] = ran(b"heavy 0\n")
-        self.gate.answers["exec take"] = ran(b"run r1\n")
-        self.gate.answers["exec yield"] = ran(b"r1: ended already (exit 1)\n")
-        lines = self.built("reroute")[1]["stdout"].splitlines()
-        self.assertEqual(lines, [f"w1: started before it moved, so it stays on pod {WARM}; its copy desktop:r1 had already ended (exit 1), so each of the two posts its own end"])
-
-    def test_reroute_names_a_copy_it_could_not_end(self):
-        self.kube.answer("exec", ran(b"move w1 heavy 3 d29yZHMx\n"), ran(b"w1: started or ended, so it stays here, and run desktop:r1 should yield to it\n"))
-        self.gate.answers["exec lanes"] = ran(b"heavy 0\n")
-        self.gate.answers["exec take"] = ran(b"run r1\n")
-        self.gate.answers["exec yield"] = ran(code=2, err="build.sh: usage")
-        self.assertIn(f"unstopped desktop:r1: it runs beside {WARM}:w1, which stays (build.sh yield answered exit 2); stop it", self.built("reroute")[1]["stdout"])
-
-    def test_reroute_reads_again_a_move_the_warm_pod_did_not_answer_and_names_both_runs_when_it_never_does(self):
-        self.kube.answer("exec", ran(b"move w1 heavy 3 d29yZHMx\nmove w2 heavy 4 d29yZHMy\n"), ran(code=2), ran(b"w1: moved to run desktop:r1\n"), ran(code=2))
-        self.gate.answers["exec lanes"] = ran(b"heavy 0\n")
-        self.gate.answers["exec take"] = ran(b"run r1\nrun r2\n")
-        lines = self.built("reroute")[1]["stdout"].splitlines()
-        self.assertIn("w1: moved to run desktop:r1", lines)
-        self.assertIn(f"unknown w2: pod {WARM} never said whether it ended (build.sh moved on pod {WARM} answered exit 0 without a line for it), so desktop:r2 may run beside it", lines)
-        moves = [call for call in self.warm_execs() if call[2][2] == "moved"]
-        self.assertEqual([call[2][3:] for call in moves], [["w1", "desktop:r1", "w2", "desktop:r2"], ["w1", "desktop:r1", "w2", "desktop:r2"], ["w2", "desktop:r2"]][: len(moves)])
-
-    def test_reroute_says_why_the_warm_pod_never_said_a_move_ended(self):
-        lost = ran(code=1, err="error: websocket: close 1006 (abnormal closure): unexpected EOF")
-        self.kube.answer("exec", ran(b"move w1 heavy 3 d29yZHMx\n"), lost, lost)
-        self.gate.answers["exec lanes"] = ran(b"heavy 0\n")
-        self.gate.answers["exec take"] = ran(b"run r1\n")
-        lines = self.built("reroute")[1]["stdout"].splitlines()
-        self.assertEqual(lines, [f"unknown w1: pod {WARM} never said whether it ended (apiserver unavailable: the exec's connection to pod {WARM} was cut while it ran (error: websocket: close 1006 (abnormal closure): unexpected EOF); its command may still be running there, so it was not run again), so desktop:r1 may run beside it"])
-
-    def test_a_take_cut_mid_call_names_the_runs_it_may_have_started(self):
-        self.kube.answer("exec", ran(b"move w1 heavy 3 d29yZHMx\n"))
-        self.gate.answers["exec lanes"] = ran(b"heavy 0\n")
-        self.gate.cut_words = {"take"}
-        self.refused("POST", "/v1/pods/builds/exec", {"command": ["sh", BUILD, "reroute"]}, 502, ["may have started some of these runs", f"each still queued on pod {WARM} (w1)", "build.sh busy on pod desktop"])
-
-    def test_reroute_follows_the_desktop_log_before_it_moves_a_run_that_notifies(self):
-        notifying = base64.b64encode(b"JOB=j-1\0NOTIFY=j-1\0programs\0dev\0gates\0").decode()
-        self.kube.answer("exec", ran(f"move w1 heavy 3 {notifying}\n".encode()), ran(b"w1: moved to run desktop:r1\n"))
-        self.gate.answers["exec lanes"] = ran(b"heavy 0\n")
-        self.gate.answers["exec take"] = ran(b"run r1\n")
-        with unittest.mock.patch.object(self.service, "follow") as followed:
-            self.built("reroute")
-        followed.assert_called_once_with("desktop")
-
-    def test_reroute_keeps_a_second_run_once_the_first_move_fills_the_desktops_lane(self):
-        self.kube.answer("exec", ran(b"move w1 heavy 1 d29yZHMx\nmove w2 heavy 2 d29yZHMy\n"), ran(b"w1: moved to run desktop:r1\n"))
-        self.gate.answers["exec lanes"] = ran(b"heavy 0\n")
-        self.gate.answers["exec take"] = ran(b"run r1\n")
-        answer = self.built("reroute")[1]
-        self.assertIn("keep w2 the heavy lane waits for 1 runs on pod desktop and 1 here", answer["stdout"])
-        self.assertEqual(self.gate.words()[-1], ["exec", "take", "d29yZHMx"])
-
-    def test_reroute_keeps_a_run_the_desktop_did_not_take(self):
-        self.kube.answer("exec", ran(b"move w1 heavy 3 d29yZHMx\n"))
-        self.gate.answers["exec lanes"] = ran(b"heavy 0\n")
-        self.gate.answers["exec take"] = ran(b"failed: build.sh: a commit or branch name, not x\n")
-        answer = self.built("reroute")[1]
-        self.assertIn("keep w1 pod desktop failed: build.sh: a commit or branch name, not x", answer["stdout"])
-        self.assertEqual(self.warm_execs(), [(WARM, None, ["sh", BUILD, "movable"])])
-
-    def test_reroute_keeps_on_the_warm_pod_a_run_whose_commit_the_desktop_lacks(self):
-        self.kube.answer("exec", ran(b"move w1 heavy 3 d29yZHMx\nmove w2 heavy 4 d29yZHMy\n"), ran(b"w1: moved to run desktop:r1\n"))
-        self.gate.answers["exec lanes"] = ran(b"heavy 0\n")
-        self.gate.answers["exec take"] = ran(b"run r1\nlacks c4ccf325: this machine's clone of programs lacks it after a fetch of forge's branches, so it stays where it was made\n")
-        lines = self.built("reroute")[1]["stdout"].splitlines()
-        self.assertIn("keep w2 pod desktop lacks c4ccf325: this machine's clone of programs lacks it after a fetch of forge's branches, so it stays where it was made", lines)
-        self.assertIn("w1: moved to run desktop:r1", lines)
-        self.assertEqual(self.warm_execs()[1:], [(WARM, None, ["sh", BUILD, "moved", "w1", "desktop:r1"])])
-
-    def test_a_call_that_finds_the_desktop_idle_reroutes_once_it_is_sent(self):
-        del self.service.reroute_after
-        done = threading.Event()
-        with unittest.mock.patch.object(self.service, "rerouted", side_effect=lambda *_: done.set()):
-            self.assertEqual(self.built("programs", "dev", "gates")[1]["stdout"].splitlines()[0], "run desktop:r1")
-            done.wait()
-        self.assertEqual(self.gate.words()[-1], ["exec", "programs", "dev", "gates"])
-
-    def test_with_no_warm_pod_named_a_desktop_with_a_wait_takes_the_run(self):
-        self.service.warm_pod = None
-        self.gate.answers["ping"] = ran({**UP, "busy": [HEAVY]})
-        self.gate.answers["ahead"] = ran(b"ahead heavy 1\n")
-        self.assertEqual(self.built("programs", "dev", "gates")[1]["stdout"].splitlines()[0], "run desktop:r1")
-
-    def test_with_no_warm_pod_named_a_desktop_that_cannot_say_its_wait_takes_the_run(self):
-        self.service.warm_pod = None
-        self.gate.answers["ahead"] = ran(code=2, err="build.sh: a repo is a forge repository name, not Bad")
-        with unittest.mock.patch.object(server, "say") as said:
-            self.assertEqual(self.built("programs", "dev", "gates")[1]["stdout"].splitlines()[0], "run desktop:r1")
-        said.assert_any_call("pods_routed", to="desktop", reason="runner_unasked", runner="desktop", detail=unittest.mock.ANY)
-
-    def test_an_empty_warm_pod_file_sends_a_run_the_desktop_judges_busy_to_the_desktop(self):
-        self.signer.head = ran(files_answer(b""))
-        self.gate.answers["ping"] = ran({**UP, "busy": ["stray 412 holds /var/tmp/warm/heavy.lock: sleep"]})
-        with unittest.mock.patch.object(server, "say") as said:
-            status, answer = self.built("programs", "dev", "show", "README.md")
-        self.assertEqual((status, answer["stdout"].splitlines()[0]), (200, "run desktop:r1"))
-        said.assert_any_call("pods_routed", to="desktop", reason="runner_busy", runner="desktop", detail=json.dumps("a process no run started holds one of the desktop's build locks"))
-        said.assert_any_call("pods_routed", to="desktop", reason="warm_unasked", detail=json.dumps("/shared/tools/warm-pod names no warm pod"))
-
-    def test_a_warm_pod_file_naming_a_gone_pod_sends_a_run_the_desktop_judges_busy_to_the_desktop(self):
-        self.gate.answers["ping"] = ran({**UP, "busy": ["stray 412 holds /var/tmp/warm/heavy.lock: sleep"]})
-        self.kube.answer("exec", ran(code=1, err=f'Error from server (NotFound): pods "{WARM}" not found'))
-        with unittest.mock.patch.object(server, "say") as said:
-            status, answer = self.built("programs", "dev", "gates")
-        self.assertEqual((status, answer["stdout"].splitlines()[0]), (200, "run desktop:r1"))
-        self.assertEqual(self.warm_execs(), [(WARM, None, ["sh", BUILD, "ahead", "programs", "dev", "gates"])])
-        said.assert_any_call("pods_routed", to="desktop", reason="warm_unasked", detail=unittest.mock.ANY)
-
-    def test_a_cut_desktop_run_with_no_warm_pod_named_names_its_run_and_both_reasons(self):
-        self.signer.head = ran(files_answer(b""))
-        self.gate.cut_words = {"gates"}
-        self.gate.cut_said = b"run r7\n"
-        self.gate.sequence["exec wait"] = [ran(code=69, err="gate: runner_down")]
-        self.refused("POST", "/v1/pods/builds/exec", {"command": ["sh", BUILD, "WAIT=1", "programs", "dev", "gates"]}, 502, ["as run desktop:r7, which may still run there", "/shared/tools/warm-pod names no warm pod", "build.sh status desktop:r7"])
-
-    def test_an_empty_warm_pod_file_sends_a_light_call_to_an_idle_desktop(self):
-        self.signer.head = ran(files_answer(b""))
-        self.assertEqual(self.built("programs", "dev", "show", "README.md")[1]["stdout"].splitlines()[0], "run desktop:r1")
-
-    def test_with_no_warm_pod_named_a_desktop_that_is_down_answers_503(self):
-        self.service.warm_pod = None
-        self.gate.answers["ping"] = ran(code=69, err="gate: runner_down")
-        self.refused("POST", "/v1/pods/builds/exec", {"command": ["sh", BUILD, "programs", "dev", "gates"]}, 503, ["runner_down"])
-
-    def test_it_is_no_pod_to_read(self):
-        self.refused("GET", "/v1/pods/builds", None, 400, ["routes build.sh"])
-
 
 MEMBER = "ad8cb74e" + "0" * 56
 ZK_KINDS = "gates lint check lane lane-test test quick wasm shot sh\n"
-
-
-class RoundRobin(unittest.TestCase):
-    class Machine:
-        def __init__(self, name, busy=()):
-            self.name, self.busy, self.calls = name, list(busy), []
-
-        def takes(self, words):
-            return True
-
-        def state(self):
-            return {**UP, 'runner': self.name, 'busy': self.busy, 'heavy_runs': 1}
-
-        def ran(self, command, alive=None):
-            words = command[2:]
-            self.calls.append(words)
-            match words[0]:
-                case 'ahead':
-                    return ran(b'ahead heavy 0\n')
-                case 'lanes':
-                    return ran(b'heavy 3\n' if self.busy else b'heavy 0\n')
-                case 'movable':
-                    packed = base64.b64encode(b'programs\0dev\0gates\0').decode()
-                    return ran(f'move queued heavy 3 {packed}\n'.encode() if self.busy else b'')
-                case 'take':
-                    return ran(b'run copied\n')
-                case 'moved':
-                    return ran(f'queued: moved to run {words[2]}\n'.encode())
-                case _:
-                    raise AssertionError(words)
-
-    def machines(self, full=False):
-        busy = [HEAVY] if full else []
-        first, second = self.Machine('lat-a', busy), self.Machine('lat-b')
-        service = server.Service(Kube(), Signer(), FETCHING, Stats(), Api(), [first, second])
-        return service, first, second
-
-    def test_each_runner_gets_its_turn_without_a_warm_pod(self):
-        service, first, second = self.machines()
-        chosen = [service.pick(ASKED_BY, ['programs', 'dev', 'gates'], None)[0] for _ in range(4)]
-        self.assertEqual(chosen, [first.name, second.name, first.name, second.name])
-
-    def test_a_full_runner_is_skipped_for_the_other_runner(self):
-        service, first, second = self.machines(full=True)
-        self.assertEqual(service.pick(ASKED_BY, ['programs', 'dev', 'gates'], None)[0], second.name)
-
-    def test_a_runner_only_call_does_not_move_to_a_clone_that_holds_the_commit(self):
-        service, first, second = self.machines()
-        service.claim = lambda *args: None
-        service.still_open = lambda *args: True
-        service.reroute_after = lambda *args: None
-        service.launched_on = lambda *args: ran(b'run picked\n')
-        def holding(*args):
-            raise AssertionError('runner-only routing must not ask another clone to take the call')
-        service.holding = holding
-        command = ['sh', BUILD, 'programs', 'a' * 40, 'gates']
-        one = service.routed(ASKED_BY, command, None)
-        two = service.routed(ASKED_BY, command, None)
-        self.assertEqual((one.out, two.out), (b'run lat-a:picked\n', b'run lat-b:picked\n'))
-
-    def test_when_every_runner_is_full_the_next_runner_holds_the_queue(self):
-        service, first, second = self.machines(full=True)
-        second.busy = [HEAVY]
-        one = service.pick(ASKED_BY, ['programs', 'dev', 'gates'], None)
-        two = service.pick(ASKED_BY, ['programs', 'dev', 'gates'], None)
-        self.assertEqual((one, two), ((first.name, False), (second.name, False)))
-
-    def test_reroute_moves_a_queued_run_between_runners_without_a_warm_pod(self):
-        service, first, second = self.machines(full=True)
-        said = service.rerouted(ASKED_BY, None)
-        self.assertIn('queued: moved to run lat-b:copied', said)
-        self.assertTrue(any(words[0] == 'take' for words in second.calls))
-        self.assertIn(['moved', 'queued', 'lat-b:copied'], first.calls)
 
 
 class Runners(Streamed):
@@ -6024,8 +4814,6 @@ class Runners(Streamed):
         self.gate.by_host["lan"] = {}
         self.gate.by_host["zk-dev"] = {"exec": ran(b"run z1\nread it with: build.sh status z1\n"), "ping": ran({**UP, "runner": "zk-dev"})}
         self.kube.answer("exec", ran(b"run w1\nread it with: build.sh status w1\n"))
-        self.service.reroute_after = lambda asked: None
-        self.service.claim = lambda asked, settings, words, alive: None
 
     def built(self, *words, request=41):
         return self.call("POST", "/v1/pods/builds/exec", {"command": ["sh", BUILD, *words]}, headers=asked(request))
@@ -6058,200 +4846,14 @@ class Runners(Streamed):
         self.refused("GET", "/v1/pods/zk-dev", None, 503, ["holds no key for pod zk-dev"])
         self.assertEqual(self.on("zk-dev"), [])
 
-    def test_a_run_goes_to_the_runner_where_it_ends_first(self):
-        self.aheads(b"ahead heavy 3 900\n", b"ahead heavy 1 300\n", b"ahead heavy 2 600\n")
-        with unittest.mock.patch.object(server, "say") as said:
-            status, answer = self.built("JOB=j-1", "programs", "dev", "gates")
-        self.assertEqual((status, answer["stdout"].splitlines()[0]), (200, "run zk-dev:z1"))
-        self.assertTrue(answer["stderr"].startswith("builds: on zk-dev"))
-        self.assertEqual(self.on("zk-dev")[-1], ["exec", "JOB=j-1", "programs", "dev", "gates"])
-        said.assert_any_call("pods_routed", to="zk-dev", reason="sooner_end", detail=json.dumps(f"heavy: ends in 900s on pod desktop, 300s on pod zk-dev, 600s on pod {WARM}"))
-
-    def test_without_every_finish_the_counts_decide_and_say_so(self):
-        self.aheads(b"ahead heavy 3 900\n", b"ahead heavy 1 -\n", b"ahead heavy 2 600\n")
-        with unittest.mock.patch.object(server, "say") as said:
-            self.assertEqual(self.built("programs", "dev", "gates")[1]["stdout"].splitlines()[0], "run zk-dev:z1")
-        said.assert_any_call("pods_routed", to="zk-dev", reason="shorter_wait", detail=json.dumps(f"heavy: 3 ahead on pod desktop, 1 on pod zk-dev, 2 on pod {WARM}"))
-
-    def test_an_equal_end_goes_to_the_runner_named_first(self):
-        self.aheads(b"ahead heavy 2 500\n", b"ahead heavy 1 500\n", b"ahead heavy 1 500\n")
-        self.assertEqual(self.built("programs", "dev", "gates")[1]["stdout"].splitlines()[0], "run desktop:r1")
-
-    def test_an_idle_runner_takes_the_run_and_the_warm_pod_is_not_asked(self):
-        self.aheads(b"ahead heavy 2 500\n", b"ahead heavy 0 99999\n", b"ahead heavy 0 1\n")
-        self.assertEqual(self.built("programs", "dev", "gates")[1]["stdout"].splitlines()[0], "run zk-dev:z1")
-        self.assertEqual(self.warm_execs(), [])
-
-    def test_a_kind_zk_dev_does_not_take_never_goes_there(self):
-        self.aheads(b"ahead heavy 2 500\n", b"ahead heavy 0 1\n", b"ahead heavy 5 900\n")
-        for request, words in enumerate((("programs", "dev", "pack", "chat"), ("LOCAL=1", "programs", "dev", "sh", "make x"), ("apply", "--no-gate", "programs", "dev", "/home/x/e.sh")), start=60):
-            self.kube.answer("exec", ran(b"ahead heavy 5 900\n"), ran(b"run w1\n"))
-            self.assertEqual(self.built(*words, request=request)[1]["stdout"].splitlines()[0], "run desktop:r1", words)
-        self.assertEqual(self.on("zk-dev"), [])
-        self.assertEqual(self.built("programs", "dev", "sh", "make check", request=70)[1]["stdout"].splitlines()[0], "run zk-dev:z1")
-
-    def test_a_kind_named_straight_at_zk_dev_is_refused_naming_its_kinds(self):
-        self.refused("POST", "/v1/pods/zk-dev/exec", {"command": ["sh", BUILD, "programs", "dev", "pack", "chat"]}, 400, ["pod zk-dev takes only the run kinds its kinds file lists", "not build.sh pack"])
-        self.assertEqual(self.on("zk-dev"), [])
-        self.assertEqual(self.call("POST", "/v1/pods/zk-dev/exec", {"command": ["sh", BUILD, "status", "z1"]}, headers=asked(42))[0], 200)
-        self.assertEqual(self.on("zk-dev"), [["exec", "status", "z1"]])
-
-    def test_a_zk_dev_that_cannot_be_reached_is_passed_over_and_named(self):
-        self.gate.down = {"zk-dev"}
-        self.aheads(b"ahead heavy 1 500\n", b"ahead heavy 0 1\n", b"ahead heavy 2 900\n")
-        with unittest.mock.patch.object(server, "say") as said:
-            self.assertEqual(self.built("programs", "dev", "gates")[1]["stdout"].splitlines()[0], "run desktop:r1")
-        said.assert_any_call("pods_routed", to="desktop", reason="runner_unready", runner="zk-dev", detail=unittest.mock.ANY)
-
-    def test_a_runner_whose_heavy_runs_wait_on_its_pause_is_passed_over(self):
-        self.aheads(b"ahead heavy 2 900\n", b"ahead heavy paused\n", b"ahead heavy 3 1200\n")
-        with unittest.mock.patch.object(server, "say") as said:
-            self.assertEqual(self.built("programs", "dev", "gates")[1]["stdout"].splitlines()[0], "run desktop:r1")
-        said.assert_any_call("pods_routed", to="desktop", reason="runner_unasked", runner="zk-dev", detail=json.dumps("build.sh ahead on pod zk-dev says its heavy runs wait on its pause"))
-
-    def test_a_bare_run_id_is_found_on_zk_dev(self):
-        self.gate.by_host["lan"]["exec status"] = ran(code=2, err="build.sh: no run z1 in pod desktop")
-        self.gate.by_host["zk-dev"]["exec status"] = ran(b"job j-1\nended: exit 0\n")
-        status, answer = self.built("status", "z1")
-        self.assertEqual((status, answer["stdout"]), (200, "job j-1\nended: exit 0\n"))
-        self.assertTrue(answer["stderr"].startswith("builds: on zk-dev"))
-
-    def test_a_held_run_whose_zk_dev_session_a_punch_cut_is_read_again_through_its_id(self):
-        self.aheads(b"ahead heavy 2 500\n", b"ahead heavy 0 1\n", b"ahead heavy 2 900\n")
-        self.gate.by_host["zk-dev"]["exec"] = ran(b"run z7\n")
-        self.gate.sequence["exec wait"] = [ran(code=255, err="Connection to zk-dev closed by remote host."), ran(b"run z7: programs dev, gates\nGATES ok\n")]
-        with unittest.mock.patch.object(server, "say") as said:
-            status, answer = self.built("WAIT=1", "programs", "dev", "gates")
-        self.assertEqual((status, answer["stdout"]), (200, "run zk-dev:z7\nrun z7: programs dev, gates\nGATES ok\n"))
-        self.assertIn("then run z7 was read again through zk-dev:z7", answer["stderr"])
-        self.assertEqual(self.on("zk-dev")[-3:], [["exec", "programs", "dev", "gates"], ["exec", "wait", "z7"], ["exec", "wait", "z7"]])
-        self.assertEqual(self.warm_execs(), [])
-        said.assert_any_call("pods_reread", run=json.dumps("zk-dev:z7"), verb="wait")
-        self.assertEqual(self.service.launched, {("WAIT=1", "programs", "dev", "gates"): ("zk-dev", "z7")})
-
-    def test_a_held_run_cut_again_is_read_again_while_its_request_waits(self):
-        self.aheads(b"ahead heavy 2 500\n", b"ahead heavy 0 1\n", b"ahead heavy 2 900\n")
-        self.gate.by_host["zk-dev"]["exec"] = ran(b"run z7\n")
-        cut = ran(code=255, err="Connection to zk-dev closed by remote host.")
-        self.gate.sequence["exec wait"] = [cut, cut, cut, ran(b"GATES ok\n")]
-        status, answer = self.built("WAIT=1", "programs", "dev", "gates")
-        self.assertEqual((status, answer["stdout"]), (200, "run zk-dev:z7\nGATES ok\n"))
-        self.assertEqual(self.paused, [1, 2])
-
-    def test_a_held_run_whose_request_is_gone_is_not_read_again(self):
-        self.aheads(b"ahead heavy 2 500\n", b"ahead heavy 0 1\n", b"ahead heavy 2 900\n")
-        self.kube.answer("exec", ran(b"run w1\n"))
-        self.gate.by_host["zk-dev"]["exec"] = ran(b"run z7\n")
-        cut = ran(code=255, err="Connection to zk-dev closed by remote host.")
-        self.gate.sequence["exec wait"] = [cut, cut, ran(b"GATES ok\n")]
-        self.signer.request = [ran(OPEN), ran(GONE)]
-        self.refused("POST", "/v1/pods/builds/exec", {"command": ["sh", BUILD, "WAIT=1", "programs", "dev", "gates"]}, 502, ["request 41, which asked for this, is gone, so it was not run on another machine, and run zk-dev:z7 may still run there"])
-        self.assertEqual(self.on("zk-dev").count(["exec", "wait", "z7"]), 2)
-        self.assertEqual(self.paused, [])
-        self.assertEqual(self.warm_execs(), [])
-
-    def test_a_run_whose_zk_dev_session_was_cut_after_it_started_is_read_again_and_not_run_elsewhere(self):
-        self.aheads(b"ahead heavy 2 500\n", b"ahead heavy 0 1\n", b"ahead heavy 2 900\n")
-        self.gate.sequence["exec programs"] = [ran(b"run z8\n", code=255, err="Connection to zk-dev closed by remote host.")]
-        self.gate.by_host["zk-dev"]["exec status"] = ran(b"job j-1\nrunning: 1m\n", code=3)
-        status, answer = self.built("programs", "dev", "gates")
-        self.assertEqual((status, answer["stdout"].splitlines()[0]), (200, "run zk-dev:z8"))
-        self.assertEqual(self.on("zk-dev")[-1], ["exec", "status", "z8"])
-        self.assertEqual(self.warm_execs(), [])
-
-    def test_a_cut_run_its_runner_cannot_answer_again_runs_again_on_the_warm_pod_when_it_only_reads(self):
-        self.aheads(b"ahead heavy 2 500\n", b"ahead heavy 0 1\n", b"ahead heavy 2 900\n")
-        self.kube.answer("exec", ran(b"run w1\n"))
-        self.gate.by_host["zk-dev"]["exec"] = ran(b"run z7\n")
-        self.gate.sequence["exec wait"] = [ran(code=255, err="Connection to zk-dev closed by remote host."), ran(code=69, err="gate: runner_down")]
-        with unittest.mock.patch.object(server, "say") as said:
-            status, answer = self.built("WAIT=1", "programs", "dev", "gates")
-        self.assertEqual((status, answer["stdout"].splitlines()[0]), (200, f"run {WARM}:w1"))
-        said.assert_any_call("pods_routed", to="warm", reason="runner_lost", runner="zk-dev", detail=unittest.mock.ANY)
-
-    def test_zk_dev_s_end_lines_post_under_its_name(self):
-        self.service.warm_pod = None
-        self.call("POST", "/v1/pods/zk-dev/exec", {"command": ["sh", BUILD, "JOB=j-1", "NOTIFY=j-1", "programs", "dev", "gates"]})
-        words = self.gate.spawned.get(timeout=10)
-        self.assertEqual(words[0], "logs")
-        self.gate.followers.put(Followed(255, b""))
-        self.gate.followers.put(Followed(0, b"", b"ducktape-notify j-1 z1 ended: exit 0, GATES ok\n"))
-        self.gate.spawned.get(timeout=10)
-        self.gate.spawned.get(timeout=10)
-        line = "zk-dev \u00b7 z1 ended: exit 0, GATES ok"
-        self.assertIn(("chat", notified("j-1", server.notify_id("zk-dev", "j-1", line), None, line, None)), self.signer.submits)
-        self.assertEqual({host for host, words, _ in self.gate.calls if words[:1] == ["logs"]}, {"zk-dev"})
-
-    def test_a_commit_only_zk_dev_holds_runs_there(self):
-        made = "f1916715" + "0" * 32
-        self.aheads(b"ahead heavy 0 1\n", b"ahead heavy 0 1\n", b"ahead heavy 0 1\n")
-        self.gate.by_host["lan"]["exec holds"] = ran(f"lacks {made}\n".encode(), code=1)
-        self.gate.by_host["zk-dev"]["exec holds"] = ran(f"holds {made}\n".encode())
-        with unittest.mock.patch.object(server, "say") as said:
-            status, answer = self.built("programs", made, "lane")
-        self.assertEqual((status, answer["stdout"].splitlines()[0]), (200, "run zk-dev:z1"))
-        self.assertEqual(self.warm_execs(), [])
-        said.assert_any_call("pods_routed", to="zk-dev", reason="holds_commit", detail=json.dumps(f"programs {made} is in pod zk-dev's clone and not in pod desktop's"))
-
-    def test_reroute_moves_each_run_to_the_runner_that_takes_it_and_waits_least(self):
-        gates = base64.b64encode(b"JOB=j-1\0NOTIFY=\0programs\0dev\0gates\0").decode()
-        diff = base64.b64encode(b"JOB=j-1\0NOTIFY=\0programs\0dev\0schema-diff\0chat\0").decode()
-        self.kube.answer("exec", ran(f"move w1 heavy 3 {gates}\nmove w2 heavy 4 {diff}\n".encode()), ran(b"w1: moved to run zk-dev:z1\n"), ran(b"w2: moved to run desktop:r2\n"))
-        self.gate.by_host["lan"].update({"exec lanes": ran(b"heavy 1\nlane 0\n"), "exec take": ran(b"run r2\n")})
-        self.gate.by_host["zk-dev"].update({"exec lanes": ran(b"heavy 0\nlane 0\n"), "exec take": ran(b"run z1\n")})
-        lines = self.built("reroute")[1]["stdout"].splitlines()
-        self.assertEqual(lines, ["w1: moved to run zk-dev:z1", "w2: moved to run desktop:r2"])
-        self.assertEqual([(host, words) for host, words, _ in self.gate.calls if words[1:2] == ["take"]], [("zk-dev", ["exec", "take", gates]), ("lan", ["exec", "take", diff])])
-
-    def test_reroute_leaves_a_lane_a_runner_says_is_paused(self):
-        self.kube.answer("exec", ran(b"move w1 heavy 3 d29yZHMx\n"), ran(b"w1: moved to run desktop:r1\n"))
-        self.gate.by_host["lan"].update({"exec lanes": ran(b"heavy 2\n"), "exec take": ran(b"run r1\n")})
-        self.gate.by_host["zk-dev"]["exec lanes"] = ran(b"heavy paused\nlane 0\n")
-        self.assertEqual(self.built("reroute")[1]["stdout"].splitlines(), ["w1: moved to run desktop:r1"])
-        self.assertNotIn(["exec", "take", "d29yZHMx"], self.on("zk-dev"))
-
-    def test_reroute_passes_over_a_runner_it_cannot_ask(self):
-        self.gate.down = {"zk-dev"}
-        self.kube.answer("exec", ran(b"move w1 heavy 3 d29yZHMx\n"), ran(b"w1: moved to run desktop:r1\n"))
-        self.gate.by_host["lan"].update({"exec lanes": ran(b"heavy 0\n"), "exec take": ran(b"run r1\n")})
-        self.assertEqual(self.built("reroute")[1]["stdout"].splitlines(), ["w1: moved to run desktop:r1"])
-
-    def test_a_runner_is_never_deleted_and_builds_names_every_runner(self):
-        self.refused("DELETE", "/v1/pods/zk-dev", None, 403, ["pod zk-dev is a build runner"])
-        self.refused("GET", "/v1/pods/builds", None, 400, ["read pod desktop, pod zk-dev or the warm pod"])
-        self.refused("POST", "/v1/pods/builds/exec", {"command": ["sh", BUILD, "busy"]}, 400, ["(pod desktop, pod zk-dev, or the warm pod)"])
-
 
 class RunnerList(unittest.TestCase):
     def test_pods_runners_names_each_runner_and_its_keys_in_tie_order(self):
         runners = server.runners_of("desktop=/desktop \t zk-dev=/runners/zk-dev\n", None)
         self.assertEqual([(runner.name, runner.keys) for runner in runners], [("desktop", pathlib.Path("/desktop")), ("zk-dev", pathlib.Path("/runners/zk-dev"))])
-        for wrong in ("desktop", "builds=/b", "desktop=/a desktop=/b", "zk-dev=relative", "Zk=/z", "-a=/a", "=/a"):
+        for wrong in ("desktop", "desktop=/a desktop=/b", "zk-dev=relative", "Zk=/z", "-a=/a", "=/a"):
             with self.assertRaises(ValueError, msg=wrong):
                 server.runners_of(wrong, None)
-
-    def test_a_kinds_file_limits_only_the_calls_that_start_a_run(self):
-        with tempfile.TemporaryDirectory() as held:
-            keys = pathlib.Path(held)
-            runner = server.Runner("zk-dev", keys)
-            self.assertTrue(runner.takes(["programs", "dev", "pack"]))
-            (keys / "kinds").write_text(ZK_KINDS)
-            takes = {
-                ("programs", "dev", "gates"): True,
-                ("JOB=j-1", "programs", "dev", "lane"): True,
-                ("programs", "dev", "pack"): False,
-                ("programs", "dev", "schema-diff", "chat"): False,
-                ("apply", "programs", "dev", "/x.sh"): False,
-                ("programs", "dev", "sh", "make"): True,
-                ("LOCAL=1", "programs", "dev", "sh", "make"): False,
-                ("JOB=j-1", "LOCAL=1", "programs", "dev", "sh", "make"): False,
-                ("status", "z1"): True,
-                ("busy",): True,
-                ("ahead", "programs", "dev", "pack"): True,
-                ("stop", "z1", "z2"): True,
-            }
-            for words, expected in takes.items():
-                self.assertEqual(runner.takes(list(words)), expected, words)
 
 
 def unblock(place):
@@ -6681,7 +5283,7 @@ class Manifest(unittest.TestCase):
         self.assertEqual((env["PODS_BUILD_CPU"], env["PODS_BUILD_MEMORY"]), ("7", "28Gi"))
 
     def test_the_service_keeps_build_runs_apart_from_agents_runs(self):
-        self.assertIn("resourceNames: [runs, build-runs]", (HERE / "pods.yaml").read_text())
+        self.assertNotIn("name: pods-runs", (HERE / "pods.yaml").read_text())
 
 
 class Lifecycle(unittest.TestCase):
@@ -6729,73 +5331,6 @@ else:
                     except ProcessLookupError:
                         pass
 
-    def test_sigterm_stops_a_reroute_reading_a_runner_while_an_exec_drains(self):
-        with tempfile.TemporaryDirectory() as temp:
-            place = pathlib.Path(temp)
-            keys = place / "keys"
-            keys.mkdir()
-            for name, text in {"id_ed25519": "private", "known_hosts": "lat-1 ssh-ed25519 AAAA", "hosts": "lat-1\n", "user": "tech\n"}.items():
-                (keys / name).write_text(text)
-            entered, stopped = place / "entered", place / "stopped"
-            os.mkfifo(entered)
-            reading = "import os, pathlib, signal, sys\nif pathlib.Path(sys.argv[2]).exists():\n    sys.exit(0)\npathlib.Path(sys.argv[1]).write_text(str(os.getpid()))\nsignal.pause()\n"
-            runner = server.Runner("lat-1", keys)
-            runner.argv = lambda host, words, alive: [sys.executable, "-c", reading, str(entered), str(stopped)]
-            service = server.Service(Kube(), Signer(), FETCHING, Stats(), Api(), [runner])
-            started = threading.Event()
-            release = threading.Event()
-
-            def execute(*args, **kwargs):
-                started.set()
-                release.wait()
-                return ran(b"finished")
-
-            service.executed = execute
-            execution = service.execution({"chain": "duckpond", "program": "harness", "request": "485269"}, "duckpond-41", None, ["make"])
-            started.wait()
-            workers = []
-            start = service.background.start
-
-            def starting(target, *args):
-                thread = start(target, *args)
-                workers.append(thread)
-                return thread
-
-            service.background.start = starting
-            service.reroute_after({"chain": "duckpond", "program": "harness", "request": "485539"})
-            read = int(entered.read_text())
-            join = workers[0].join
-            events = []
-
-            def joining(*args, **kwargs):
-                try:
-                    with self.assertRaises(ProcessLookupError, msg="shutdown joined the reroute while its runner read was still running"):
-                        os.kill(read, 0)
-                finally:
-                    stopped.touch()
-                    try:
-                        os.kill(read, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    join(*args, **kwargs)
-
-            try:
-                with unittest.mock.patch.object(workers[0], "join", side_effect=joining), unittest.mock.patch.object(server, "say", side_effect=lambda event, **fields: events.append(event)):
-                    service.background.stopping.set()
-                    service.stop_background()
-                self.assertFalse(workers[0].is_alive())
-                self.assertNotIn("pods_rerouted", events, "the reroute read its next runner after shutdown")
-                self.assertNotIn("pods_reroute_failed", events)
-                self.assertEqual(service.draining_execs(), [{"pod": "duckpond-41", "chain": "duckpond", "program": "harness", "request": "485269"}])
-            finally:
-                stopped.touch()
-                release.set()
-                try:
-                    os.kill(read, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-            service.drain_execs()
-            self.assertEqual(execution.get().out, b"finished")
 
     def test_runner_follow_does_not_reopen_after_shutdown_wakes_its_rest(self):
         service = server.Service(Kube(), Signer(), FETCHING, Stats(), Api(), [])
@@ -7195,7 +5730,7 @@ class Unbuilt(Served):
         self.assertIn("PODS_BUILD_MEMORY", caught.exception.sentence)
         self.assertIsNone(server.building_of({}, ["kubectl"]))
         building = server.building_of({"PODS_BUILD_IMAGE": "localhost:5000/toolchain:x", "PODS_BUILD_CPU": "7000m", "PODS_BUILD_MEMORY": "28Gi"}, ["kubectl"])
-        self.assertEqual((building.kube.namespace, building.kube.kept_name, building.cpu, building.memory), ("builds", "build-runs", "7", "28Gi"))
+        self.assertEqual((building.kube.namespace, building.cpu, building.memory), ("builds", "7", "28Gi"))
 
 
 class Suite(unittest.TestCase):
