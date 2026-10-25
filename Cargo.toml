@@ -18,6 +18,8 @@
 #                        live tracks in
 #   crates/noded/      — the daemon library: the /v1 http+ws surface, the
 #                        lookup mesh, the workspace on disk, the client
+#   crates/sandbox/    — Landlock: a run confines itself to its folders and ports
+#                        before it execs
 #   bin/node           — the `ducktape` binary: the node and its CLI
 
 [workspace]
@@ -39,6 +41,7 @@ members = [
     "crates/noded",
     "crates/keystore",
     "crates/ducktape-home",
+    "crates/sandbox",
     "bin/node",
 ]
 exclude = ["crates/kernel/fixtures"]
@@ -140,6 +143,8 @@ fixture-wasm = { path = "crates/kernel/fixture-wasm" }
 keystore = { path = "crates/keystore" }
 # `$DUCKTAPE_HOME` else `~/.ducktape`, resolved once for every reader of it.
 ducktape-home = { path = "crates/ducktape-home" }
+# Landlock confinement, which a machine's shell runs take on before they exec.
+sandbox = { path = "crates/sandbox" }
 # the daemon library the `ducktape` binary runs.
 noded = { path = "crates/noded" }
 halo = { path = "crates/networking/halo" }

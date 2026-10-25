@@ -3125,6 +3125,7 @@ dependencies = [
  "program 0.1.0 (git+https://github.com/ducktape-industries/programs?rev=0ea8dc72ea2e53d5474d6d04fab33abc2f3acc63)",
  "rand 0.10.2",
  "rand_core 0.10.1",
+ "sandbox",
  "serde",
  "serde_json",
  "tempfile",
@@ -4438,6 +4439,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93fc1dc3aaa9bfed95e02e6eadabb4baf7e3078b0bd1b4d7b6b0b68378900502"
 dependencies = [
  "winapi-util",
+]
+
+[[package]]
+name = "sandbox"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "tempfile",
+ "thiserror 2.0.18",
 ]
 
 [[package]]

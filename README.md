@@ -718,6 +718,8 @@ backend = "shell"             # shell, podman or pods
 slots = 1                     # how many runs it takes at once
 serves = [17]                 # default: a shell machine its account's manager, a podman or pods machine anyone
 service = "pods"              # pods only, and named there: the egress service this network registered for the pods service
+read = ["/usr", "/etc"]       # shell only, and required there: the folders its runs may read; never the workspace or work
+connect = [443]               # shell only; default none: its runs connect to no TCP port
 ```
 
 The top level says where the node is reached, what it logs and which CPUs
@@ -976,12 +978,31 @@ resolves both paths and refuses a `work` inside the workspace or holding it.
 elsewhere it refuses to start. A run's
 inputs sit at their paths inside its folder, it runs in a process group of its
 own under umask 077, and with an environment of only
-`OUT`, `WORK` and the workload's `env`: the command itself is found on the
+`OUT`, `WORK`, `TMPDIR`, `RES_OPTIONS=use-vc` and the workload's `env`: the command itself is found on the
 machine's `PATH`, but what it starts sees no `PATH` (the shell's own default
-applies), so a workload that needs one declares it in its `env`. It still runs as the node's user and
-can read whatever that user can, the workspace's keys included, so a `shell`
-machine serves only its account's manager unless `serves` lists whom it takes
-runs from. A shell run takes no CPU or memory of its own from the workload's
+applies), so a workload that needs one declares it in its `env`. It runs as the node's user, confined
+by Landlock before it execs: it may write only its own `work`, `out` and
+`tmp` (where `TMPDIR` points unless the workload's `env` names one) and
+`/dev/null`, `/dev/zero` and `/dev/full`; read and execute only beneath the
+folders the machine's `read` lists and `/dev/random` and `/dev/urandom`;
+connect only to the TCP ports `connect` lists, on any host, and bind or
+listen on none;
+signal no process, and reach no abstract unix socket, outside its run; and
+make no socket but a stream TCP one or an unnamed `socketpair`, since a
+seccomp filter refuses unix, UDP, raw and every other socket, `listen` and
+io_uring, with EPERM. With no UDP a run resolves names over TCP: glibc does under
+`RES_OPTIONS=use-vc` where `connect` lists 53, and a musl userland resolves
+none. So it can't read
+the workspace's keys or another run's folder. `read` is required on a `shell`
+machine and refused on the others, as is `connect`. At start the machine
+refuses a `read` path that does not resolve, or that is, holds or lies inside
+the workspace or `work`, and refuses to run a `shell` machine on a kernel
+without Landlock, below ABI 6 (Linux 6.12) or without seccomp; it logs the ABI and the rules
+it applies (`machine_confined`), and a run the kernel would not confine is
+never started. The host still fences what neither covers, the address
+behind an allowed port, SysV IPC and metadata changes (mode, owner, times),
+with its network policy and a read-only key mount. A `shell` machine serves only its account's manager unless `serves`
+lists whom it takes runs from. A shell run takes no CPU or memory of its own from the workload's
 asks: it has the machine's. A stop, and the end of the command, ends the whole
 group. `podman` runs `podman run --rm` as
 `ducktape-<genesis>-<account>-p<pid>-<run>-<attempt>`, `<pid>` being the

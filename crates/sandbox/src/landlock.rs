@@ -1,0 +1,422 @@
+//! Confinement on Linux: the Landlock ABI the kernel answers, the ruleset and the seccomp filter
+//! built from `Rules` in the parent, and the calls a child makes between fork and exec to take
+//! them on.
+use std::fs::File;
+use std::io;
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::Path;
+
+use crate::{FLOOR, Refused, Rules};
+
+const CREATE_RULESET_VERSION: libc::c_uint = 1;
+const NO_FLAGS: libc::c_uint = 0;
+const RULE_PATH_BENEATH: libc::c_uint = 1;
+const RULE_NET_PORT: libc::c_uint = 2;
+const ON: libc::c_ulong = 1;
+const UNUSED: libc::c_ulong = 0;
+
+const EXECUTE: u64 = 1 << 0;
+const WRITE_FILE: u64 = 1 << 1;
+const READ_FILE: u64 = 1 << 2;
+const READ_DIR: u64 = 1 << 3;
+const TRUNCATE: u64 = 1 << 14;
+const IOCTL_DEV: u64 = 1 << 15;
+const EVERY_FS_RIGHT_THROUGH_ABI_6: u64 = (1 << 16) - 1;
+const RIGHTS_ON_A_FILE: u64 = EXECUTE | WRITE_FILE | READ_FILE | TRUNCATE | IOCTL_DEV;
+const READ_RIGHTS: u64 = EXECUTE | READ_FILE | READ_DIR;
+const BIND_TCP: u64 = 1 << 0;
+const CONNECT_TCP: u64 = 1 << 1;
+const SCOPE_ABSTRACT_UNIX_SOCKET: u64 = 1 << 0;
+const SCOPE_SIGNAL: u64 = 1 << 1;
+
+#[cfg(target_arch = "x86_64")]
+const NATIVE_ARCH: u32 = 0xC000_003E;
+#[cfg(target_arch = "aarch64")]
+const NATIVE_ARCH: u32 = 0xC000_00B7;
+const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+const SYSCALL_NUMBER_AT: u32 = 0;
+const ARCH_AT: u32 = 4;
+const FAMILY_AT: u32 = 16;
+const TYPE_AT: u32 = 24;
+const PROTOCOL_AT: u32 = 32;
+const LOAD_WORD: u16 = 0x20;
+const AND_CONSTANT: u16 = 0x54;
+const JUMP_IF_EQUAL: u16 = 0x15;
+const JUMP_IF_AT_LEAST: u16 = 0x35;
+const RETURN: u16 = 0x06;
+const ALLOW: u32 = 0x7fff_0000;
+const REFUSE_WITH_EPERM: u32 = 0x0005_0000 | libc::EPERM as u32;
+const SOCKET_TYPE_MASK: u32 = 0xf;
+const DEFAULT_PROTOCOL: u32 = 0;
+
+#[repr(C)]
+struct RulesetAttr {
+    handled_access_fs: u64,
+    handled_access_net: u64,
+    scoped: u64,
+}
+
+#[repr(C, packed)]
+struct PathBeneathAttr {
+    allowed_access: u64,
+    parent_fd: i32,
+}
+
+#[repr(C)]
+struct NetPortAttr {
+    allowed_access: u64,
+    port: u64,
+}
+
+pub struct Confined {
+    ruleset: OwnedFd,
+    filter: Vec<libc::sock_filter>,
+}
+
+pub fn abi() -> Result<u32, Refused> {
+    // SAFETY: with no attribute and the version flag the call reads no memory and answers a number.
+    let answered = unsafe {
+        libc::syscall(
+            libc::SYS_landlock_create_ruleset,
+            std::ptr::null::<RulesetAttr>(),
+            0usize,
+            CREATE_RULESET_VERSION,
+        )
+    };
+    let found = u32::try_from(answered).map_err(|_| Refused::Absent(io::Error::last_os_error()))?;
+    if found < FLOOR {
+        return Err(Refused::BelowFloor { found });
+    }
+    Ok(found)
+}
+
+impl Rules {
+    pub fn confined(&self) -> Result<Confined, Refused> {
+        abi()?;
+        seccomp_offered()?;
+        let handled = RulesetAttr {
+            handled_access_fs: EVERY_FS_RIGHT_THROUGH_ABI_6,
+            handled_access_net: BIND_TCP | CONNECT_TCP,
+            scoped: SCOPE_ABSTRACT_UNIX_SOCKET | SCOPE_SIGNAL,
+        };
+        // SAFETY: the attribute is a live RulesetAttr and the size given is its own.
+        let made = unsafe {
+            libc::syscall(
+                libc::SYS_landlock_create_ruleset,
+                &raw const handled,
+                std::mem::size_of::<RulesetAttr>(),
+                NO_FLAGS,
+            )
+        };
+        let ruleset = owned(made)?;
+        for path in &self.read {
+            beneath(&ruleset, path, READ_RIGHTS)?;
+        }
+        for path in &self.write {
+            beneath(&ruleset, path, EVERY_FS_RIGHT_THROUGH_ABI_6)?;
+        }
+        for port in &self.connect {
+            connectable(&ruleset, *port)?;
+        }
+        Ok(Confined {
+            ruleset,
+            filter: stream_tcp_only(),
+        })
+    }
+}
+
+impl Confined {
+    pub fn restrict_self(&self) -> io::Result<()> {
+        // SAFETY: PR_SET_NO_NEW_PRIVS reads no memory and changes only this thread's flag.
+        let no_new_privs =
+            unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, ON, UNUSED, UNUSED, UNUSED) };
+        if no_new_privs != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the ruleset descriptor stays open for as long as self lives.
+        let restricted = unsafe {
+            libc::syscall(
+                libc::SYS_landlock_restrict_self,
+                self.ruleset.as_raw_fd(),
+                NO_FLAGS,
+            )
+        };
+        if restricted != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let program = libc::sock_fprog {
+            len: self.filter.len() as libc::c_ushort,
+            filter: self.filter.as_ptr().cast_mut(),
+        };
+        // SAFETY: the program points at self's filter, which the kernel copies before returning.
+        let filtered = unsafe {
+            libc::prctl(
+                libc::PR_SET_SECCOMP,
+                libc::SECCOMP_MODE_FILTER,
+                &raw const program,
+                UNUSED,
+                UNUSED,
+            )
+        };
+        if filtered != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+fn seccomp_offered() -> Result<(), Refused> {
+    // SAFETY: PR_GET_SECCOMP reads no memory and answers this thread's mode.
+    let mode = unsafe { libc::prctl(libc::PR_GET_SECCOMP, UNUSED, UNUSED, UNUSED, UNUSED) };
+    if mode < 0 {
+        return Err(Refused::NoSeccomp(io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+fn stream_tcp_only() -> Vec<libc::sock_filter> {
+    let step = |code, k, jt, jf| libc::sock_filter { code, jt, jf, k };
+    vec![
+        step(LOAD_WORD, ARCH_AT, 0, 0),
+        step(JUMP_IF_EQUAL, NATIVE_ARCH, 0, 15),
+        step(LOAD_WORD, SYSCALL_NUMBER_AT, 0, 0),
+        step(JUMP_IF_AT_LEAST, X32_SYSCALL_BIT, 13, 0),
+        step(JUMP_IF_EQUAL, libc::SYS_io_uring_setup as u32, 12, 0),
+        step(JUMP_IF_EQUAL, libc::SYS_listen as u32, 11, 0),
+        step(JUMP_IF_EQUAL, libc::SYS_socket as u32, 0, 9),
+        step(LOAD_WORD, FAMILY_AT, 0, 0),
+        step(JUMP_IF_EQUAL, libc::AF_INET as u32, 1, 0),
+        step(JUMP_IF_EQUAL, libc::AF_INET6 as u32, 0, 7),
+        step(LOAD_WORD, TYPE_AT, 0, 0),
+        step(AND_CONSTANT, SOCKET_TYPE_MASK, 0, 0),
+        step(JUMP_IF_EQUAL, libc::SOCK_STREAM as u32, 0, 4),
+        step(LOAD_WORD, PROTOCOL_AT, 0, 0),
+        step(JUMP_IF_EQUAL, DEFAULT_PROTOCOL, 1, 0),
+        step(JUMP_IF_EQUAL, libc::IPPROTO_TCP as u32, 0, 1),
+        step(RETURN, ALLOW, 0, 0),
+        step(RETURN, REFUSE_WITH_EPERM, 0, 0),
+    ]
+}
+
+fn owned(answered: libc::c_long) -> Result<OwnedFd, Refused> {
+    let fd = i32::try_from(answered)
+        .ok()
+        .filter(|fd| *fd >= 0)
+        .ok_or_else(|| refused("create_ruleset"))?;
+    // SAFETY: the kernel just answered this descriptor, and nothing else owns it.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn beneath(ruleset: &OwnedFd, path: &Path, rights: u64) -> Result<(), Refused> {
+    let unopened = |error| Refused::Unopened {
+        path: path.to_path_buf(),
+        error,
+    };
+    let opened = File::options()
+        .read(true)
+        .custom_flags(libc::O_PATH)
+        .open(path)
+        .map_err(unopened)?;
+    let is_folder = opened.metadata().map_err(unopened)?.is_dir();
+    let allowed_access = if is_folder {
+        rights
+    } else {
+        rights & RIGHTS_ON_A_FILE
+    };
+    let rule = PathBeneathAttr {
+        allowed_access,
+        parent_fd: opened.as_raw_fd(),
+    };
+    // SAFETY: the rule is a live PathBeneathAttr naming a descriptor open until the call returns.
+    let added = unsafe {
+        libc::syscall(
+            libc::SYS_landlock_add_rule,
+            ruleset.as_raw_fd(),
+            RULE_PATH_BENEATH,
+            &raw const rule,
+            NO_FLAGS,
+        )
+    };
+    checked(added, "add_rule")
+}
+
+fn connectable(ruleset: &OwnedFd, port: u16) -> Result<(), Refused> {
+    let rule = NetPortAttr {
+        allowed_access: CONNECT_TCP,
+        port: u64::from(port),
+    };
+    // SAFETY: the rule is a live NetPortAttr.
+    let added = unsafe {
+        libc::syscall(
+            libc::SYS_landlock_add_rule,
+            ruleset.as_raw_fd(),
+            RULE_NET_PORT,
+            &raw const rule,
+            NO_FLAGS,
+        )
+    };
+    checked(added, "add_rule")
+}
+
+fn checked(answered: libc::c_long, step: &'static str) -> Result<(), Refused> {
+    if answered != 0 {
+        return Err(refused(step));
+    }
+    Ok(())
+}
+
+fn refused(step: &'static str) -> Refused {
+    Refused::Syscall {
+        step,
+        error: io::Error::last_os_error(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::ErrorKind::PermissionDenied;
+    use std::io::{Read as _, Write as _};
+    use std::net::{TcpListener, TcpStream, UdpSocket};
+    use std::os::linux::net::SocketAddrExt as _;
+    use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
+
+    use crate::Rules;
+
+    fn within<T: Send + 'static>(
+        rules: &Rules,
+        probe: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<T> {
+        let confined = match (rules.confined(), super::abi()) {
+            (Ok(confined), Ok(_)) => confined,
+            (Err(refused), Err(below)) => {
+                assert_eq!(refused.to_string(), below.to_string());
+                return None;
+            }
+            (confined, abi) => panic!("{:?} at {abi:?}", confined.err()),
+        };
+        let seen = std::thread::spawn(move || {
+            confined.restrict_self().unwrap();
+            probe()
+        });
+        Some(seen.join().unwrap())
+    }
+
+    fn refusal<T>(made: std::io::Result<T>) -> Option<i32> {
+        made.err().and_then(|error| error.raw_os_error())
+    }
+
+    #[test]
+    fn a_confined_thread_reads_writes_and_connects_only_where_its_rules_say() {
+        let root = tempfile::tempdir().unwrap();
+        let readable = root.path().join("readable");
+        let writable = root.path().join("writable");
+        let hidden = root.path().join("hidden");
+        for folder in [&readable, &writable, &hidden] {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(folder.join("file"), "words").unwrap();
+        }
+        let allowed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let barred = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let to = allowed.local_addr().unwrap();
+        let rules = Rules {
+            read: vec![readable.clone()],
+            write: vec![writable.clone()],
+            connect: vec![to.port()],
+        };
+        let seen = within(&rules, move || {
+            (
+                std::fs::read_to_string(readable.join("file")).map_err(|error| error.kind()),
+                std::fs::write(readable.join("file"), "x").map_err(|error| error.kind()),
+                std::fs::write(writable.join("made"), "x").map_err(|error| error.kind()),
+                std::fs::read_to_string(hidden.join("file")).map_err(|error| error.kind()),
+                TcpStream::connect(to)
+                    .map(drop)
+                    .map_err(|error| error.kind()),
+                TcpStream::connect(barred)
+                    .map(drop)
+                    .map_err(|error| error.kind()),
+            )
+        });
+        let Some(seen) = seen else {
+            return;
+        };
+        let expected = (
+            Ok("words".to_owned()),
+            Err(PermissionDenied),
+            Ok(()),
+            Err(PermissionDenied),
+            Ok(()),
+            Err(PermissionDenied),
+        );
+        assert_eq!(seen, expected);
+    }
+
+    #[test]
+    fn a_confined_thread_makes_no_unix_or_udp_socket_no_listener_and_no_io_uring_but_a_socketpair()
+    {
+        let root = tempfile::tempdir().unwrap();
+        let hidden = root.path().join("hidden");
+        std::fs::create_dir_all(&hidden).unwrap();
+        let named = hidden.join("s.sock");
+        let _listening = UnixListener::bind(&named).unwrap();
+        let abstract_name = format!("sandbox-test-{}", std::process::id());
+        let address = SocketAddr::from_abstract_name(abstract_name.as_bytes()).unwrap();
+        let _abstract_listening = UnixListener::bind_addr(&address).unwrap();
+        let seen = within(&Rules::default(), move || {
+            let mut pair = UnixStream::pair().unwrap();
+            pair.0.write_all(b"x").unwrap();
+            let mut heard = [0u8; 1];
+            pair.1.read_exact(&mut heard).unwrap();
+            let mut params = [0u64; 15];
+            // SAFETY: params is 120 zeroed bytes, the size of io_uring_params.
+            let ring =
+                unsafe { libc::syscall(libc::SYS_io_uring_setup, 1u32, params.as_mut_ptr()) };
+            let ring = (ring < 0).then(|| std::io::Error::last_os_error().raw_os_error());
+            // SAFETY: a stream TCP socket the filter allows, closed below.
+            let tcp = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+            assert!(tcp >= 0, "{}", std::io::Error::last_os_error());
+            // SAFETY: tcp is an open socket of this thread.
+            let listening = unsafe { libc::listen(tcp, 1) };
+            let listen = (listening < 0).then(|| std::io::Error::last_os_error().raw_os_error());
+            // SAFETY: tcp is open and closed once.
+            unsafe { libc::close(tcp) };
+            (
+                refusal(UnixStream::connect(&named)),
+                refusal(UnixStream::connect_addr(&address)),
+                refusal(UdpSocket::bind("127.0.0.1:0")),
+                ring.flatten(),
+                listen.flatten(),
+                heard,
+            )
+        });
+        let Some(seen) = seen else {
+            return;
+        };
+        let refused = Some(libc::EPERM);
+        assert_eq!(seen, (refused, refused, refused, refused, refused, *b"x"));
+    }
+
+    #[test]
+    fn a_confined_thread_signals_no_process_outside_it() {
+        let mut outside = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let pid = outside.id() as libc::pid_t;
+        let seen = within(&Rules::default(), move || {
+            // SAFETY: signal 0 only asks whether the process may be signalled.
+            let answered = unsafe { libc::kill(pid, 0) };
+            (answered, std::io::Error::last_os_error().raw_os_error())
+        });
+        outside.kill().unwrap();
+        outside.wait().unwrap();
+        let Some(seen) = seen else {
+            return;
+        };
+        assert_eq!(seen, (-1, Some(libc::EPERM)));
+    }
+}

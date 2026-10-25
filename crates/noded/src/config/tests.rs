@@ -424,6 +424,7 @@ fn a_machine_table_parses_and_refuses_a_key_or_a_quantity_it_does_not_know() {
     let text = "[machine]\non = true\ncpus = \"6-7\"\nnice = 10\nmemory = \"32Gi\"\nwork = \"/var/lib/ducktape-work\"\n\
                 [[machine.machines]]\nname = \"warm\"\nlabels = [\"warm\"]\n\
                 backend = \"shell\"\nslots = 2\nserves = [17]\n\
+                read = [\"/usr\", \"/etc\"]\nconnect = [443]\n\
                 [[machine.machines]]\nname = \"fresh\"\nbackend = \"podman\"\nslots = 1\n";
     let machine = Settings::parse(text).unwrap().machine.unwrap();
     assert_eq!(
@@ -442,6 +443,8 @@ fn a_machine_table_parses_and_refuses_a_key_or_a_quantity_it_does_not_know() {
                     slots: 2,
                     serves: Some(vec![17]),
                     service: None,
+                    read: Some(vec!["/usr".into(), "/etc".into()]),
+                    connect: Some(vec![443]),
                 },
                 MachineEntry {
                     name: "fresh".into(),
@@ -450,6 +453,8 @@ fn a_machine_table_parses_and_refuses_a_key_or_a_quantity_it_does_not_know() {
                     slots: 1,
                     serves: None,
                     service: None,
+                    read: None,
+                    connect: None,
                 },
             ],
         }
@@ -460,6 +465,9 @@ fn a_machine_table_parses_and_refuses_a_key_or_a_quantity_it_does_not_know() {
         "{unknown}"
     );
     assert!(Settings::parse("[machine]\nmemory = \"lots\"\n").is_err());
+    let past_a_port =
+        "[[machine.machines]]\nname = \"a\"\nbackend = \"shell\"\nslots = 1\nconnect = [70000]\n";
+    assert!(Settings::parse(past_a_port).is_err());
     assert!(
         Settings::parse("[[machine.machines]]\nname = \"a\"\nbackend = \"k8s\"\nslots = 1\n")
             .is_err()

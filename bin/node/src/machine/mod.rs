@@ -7,7 +7,7 @@ mod out;
 mod pods;
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use borsh_json::Interface;
@@ -155,6 +155,7 @@ fn settings(workspace: &Workspace, config: Option<PathBuf>) -> Result<MachineSet
     }
     for entry in &machine.machines {
         reached(entry)?;
+        ruled(entry)?;
     }
     Ok(machine)
 }
@@ -172,6 +173,81 @@ fn reached(machine: &MachineEntry) -> Result<(), String> {
         )),
         (Backend::Pods, Some(_)) | (Backend::Shell | Backend::Podman, None) => Ok(()),
     }
+}
+
+fn ruled(machine: &MachineEntry) -> Result<(), String> {
+    let names_rules = machine.read.is_some() || machine.connect.is_some();
+    match (machine.backend, machine.read.is_some(), names_rules) {
+        (Backend::Shell, false, _) => Err(format!(
+            "machine {} runs shell commands and names no read: list the folders its runs may \
+             read, since Landlock confines each run to those and its own folder",
+            machine.name
+        )),
+        (Backend::Podman | Backend::Pods, _, true) => Err(format!(
+            "machine {} names read or connect, which only a shell machine's Landlock rules take",
+            machine.name
+        )),
+        (Backend::Shell, true, _) | (Backend::Podman | Backend::Pods, _, false) => Ok(()),
+    }
+}
+
+fn confinement(
+    workspace: &Workspace,
+    work: &Path,
+    machines: &[MachineEntry],
+) -> Result<(), String> {
+    let keys = std::fs::canonicalize(workspace.dir()).sentence()?;
+    for machine in machines {
+        let Some(read) = &machine.read else {
+            continue;
+        };
+        for path in read {
+            unshared(&machine.name, path, &keys, work)?;
+        }
+        let abi = sandbox::abi().map_err(|refused| {
+            format!(
+                "machine {} confines each run with Landlock, and {refused}",
+                machine.name
+            )
+        })?;
+        tracing::info!(
+            target: TARGET,
+            event = "machine_confined",
+            machine = %machine.name,
+            abi,
+            read = ?read,
+            write = "each run's work, out and tmp",
+            connect = ?machine.connect.as_deref().unwrap_or_default(),
+            sockets = "stream TCP only, to the ports in connect on any host; no UDP, unix, raw or \
+                       other socket, no listen and no io_uring",
+            names = "resolved over TCP (RES_OPTIONS=use-vc) where connect lists 53; a musl \
+                     userland resolves none",
+            "a shell machine confines each run with Landlock and seccomp"
+        );
+    }
+    Ok(())
+}
+
+fn unshared(machine: &str, path: &Path, keys: &Path, work: &Path) -> Result<(), String> {
+    let resolved = std::fs::canonicalize(path).map_err(|error| {
+        format!(
+            "machine {machine}'s read {} does not resolve: {error}",
+            path.display()
+        )
+    })?;
+    let reaches_keys = resolved.starts_with(keys) || keys.starts_with(&resolved);
+    let reaches_runs = resolved.starts_with(work) || work.starts_with(&resolved);
+    let overlaps = reaches_keys || reaches_runs;
+    if overlaps {
+        return Err(format!(
+            "machine {machine}'s read {} overlaps the workspace {} or the work root {}, and a run \
+             could read the machine's key or another run",
+            path.display(),
+            keys.display(),
+            work.display()
+        ));
+    }
+    Ok(())
 }
 
 fn unpacked_summary(summary: String, unpacked: &[String]) -> String {
@@ -421,6 +497,7 @@ async fn serve(
     let account = talk.account().await?;
     let manager = talk.manager(account).await?;
     let work = work_root(workspace, &settings)?;
+    confinement(workspace, &work, &settings.machines)?;
     let containers = format!("ducktape-{}-{account}-", hex::encode(&status.genesis[..4]));
     let process = std::process::id();
     let fence = fence(&settings)?;
@@ -934,7 +1011,7 @@ impl Task {
             self.shared.containers, self.shared.process
         );
         let started = backend::start(
-            self.machine.backend,
+            &self.machine,
             &dir,
             &name,
             &workload,
@@ -1040,6 +1117,8 @@ impl Task {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use clap::Parser as _;
     use serde_json::json;
 
@@ -1140,6 +1219,8 @@ mod tests {
             slots: 1,
             serves,
             service: None,
+            read: None,
+            connect: None,
         };
         let shell = super::serves(&machine(noded::Backend::Shell, None), 15);
         assert_eq!(shell, json!({ "listed": [15] }));
@@ -1149,6 +1230,78 @@ mod tests {
         assert_eq!(listed, json!({ "listed": [17, 39] }));
         let pods = super::serves(&machine(noded::Backend::Pods, None), 15);
         assert_eq!(pods, json!("anyone"));
+    }
+
+    #[test]
+    fn a_shell_machine_names_what_its_runs_read_and_no_other_machine_names_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = noded::Workspace::at(dir.path());
+        let file = dir.path().join("m.toml");
+        let cases = [
+            ("shell", "read = [\"/usr\"]\nconnect = [443]\n", None),
+            ("shell", "connect = [443]\n", Some("names no read")),
+            (
+                "podman",
+                "read = [\"/usr\"]\n",
+                Some("only a shell machine"),
+            ),
+            (
+                "pods",
+                "service = \"pods\"\nconnect = [443]\n",
+                Some("only a shell machine"),
+            ),
+        ];
+        for (backend, rules, refused) in cases {
+            let text = format!(
+                "[machine]\n[[machine.machines]]\nname = \"m\"\nbackend = \"{backend}\"\nslots = 1\n{rules}"
+            );
+            std::fs::write(&file, text).unwrap();
+            let read = super::settings(&workspace, Some(file.clone()));
+            match refused {
+                None => assert!(read.is_ok(), "{backend}: {read:?}"),
+                Some(words) => {
+                    let why = read.unwrap_err();
+                    assert!(why.contains(words), "{backend}: {why}");
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_shell_machine_starts_only_at_the_landlock_floor_and_reads_neither_keys_nor_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join(".ducktape");
+        let inside = home.join("keys");
+        std::fs::create_dir_all(&inside).unwrap();
+        let workspace = noded::Workspace::at(&home);
+        let work = super::work_root(&workspace, &super::settings_of("[machine]\n")).unwrap();
+        let machine = |read: &Path| noded::MachineEntry {
+            name: "m".into(),
+            labels: Vec::new(),
+            backend: noded::Backend::Shell,
+            slots: 1,
+            serves: None,
+            service: None,
+            read: Some(vec![read.to_path_buf()]),
+            connect: None,
+        };
+        for overlapping in [dir.path(), home.as_path(), inside.as_path(), work.as_path()] {
+            let refused =
+                super::confinement(&workspace, &work, &[machine(overlapping)]).unwrap_err();
+            assert!(refused.contains("overlaps"), "{refused}");
+        }
+        let nowhere = dir.path().join("nowhere");
+        let missing = super::confinement(&workspace, &work, &[machine(&nowhere)]).unwrap_err();
+        assert!(missing.contains("does not resolve"), "{missing}");
+        let plain = super::confinement(&workspace, &work, &[machine(Path::new("/usr"))]);
+        match (plain, sandbox::abi()) {
+            (Ok(()), Ok(_)) => {}
+            (Err(refused), Err(below)) => {
+                assert!(refused.contains(&below.to_string()), "{refused}");
+            }
+            (plain, abi) => panic!("a shell machine reading /usr: {plain:?} at {abi:?}"),
+        }
     }
 
     #[test]

@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 
 use abi::BlobId;
-use noded::Backend;
+use noded::{Backend, MachineEntry};
 use serde_json::{Value, json};
 use tokio::process::{Child, Command};
 use tokio::sync::oneshot;
@@ -18,6 +18,10 @@ use super::pods::Calls;
 use crate::Sentence as _;
 
 pub const COMMITS: &str = "commits";
+
+const READ_DEVICES: [&str; 2] = ["/dev/random", "/dev/urandom"];
+
+const WRITE_DEVICES: [&str; 3] = ["/dev/full", "/dev/null", "/dev/zero"];
 
 const GIT_REMOTE: &str = "git-remote-duck";
 
@@ -465,7 +469,7 @@ pub fn fresh(dir: &Path) -> Result<(), String> {
 }
 
 pub async fn start(
-    backend: Backend,
+    machine: &MachineEntry,
     dir: &Path,
     name: &str,
     workload: &Workload,
@@ -480,11 +484,11 @@ pub async fn start(
     blocking(move || fresh(&made)).await?;
     let log = File::create(dir.join("log")).sentence()?;
     for (index, input) in workload.inputs.iter().enumerate() {
-        if let Some(at) = host(backend, dir, index, input)? {
+        if let Some(at) = host(machine.backend, dir, index, input)? {
             place(input, &at, talk, forge, &log).await?;
         }
     }
-    launch(backend, dir, name, workload, &log, fence)
+    launch(machine, dir, name, workload, &log, fence)
 }
 
 fn host(
@@ -641,27 +645,37 @@ fn written(at: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 pub fn launch(
-    backend: Backend,
+    machine: &MachineEntry,
     dir: &Path,
     name: &str,
     workload: &Workload,
     log: &File,
     fence: &Fence,
 ) -> Result<(Child, Kill), String> {
-    match backend {
-        Backend::Shell => shell(dir, workload, log),
+    match machine.backend {
+        Backend::Shell => shell(dir, workload, log, machine),
         Backend::Podman => podman(dir, name, workload, log, fence),
         Backend::Pods => Err("a pods machine starts no process of its own".into()),
     }
 }
 
-fn shell(dir: &Path, workload: &Workload, log: &File) -> Result<(Child, Kill), String> {
+fn shell(
+    dir: &Path,
+    workload: &Workload,
+    log: &File,
+    machine: &MachineEntry,
+) -> Result<(Child, Kill), String> {
     let work = dir.join("work");
     let cwd = match &workload.workdir {
         Some(path) => inside(&work, path)?,
         None => work.clone(),
     };
     std::fs::create_dir_all(&cwd).sentence()?;
+    let tmp = dir.join("tmp");
+    std::fs::create_dir_all(&tmp).sentence()?;
+    let confined = rules(dir, machine)
+        .confined()
+        .map_err(|refused| format!("the run is not started unconfined: {refused}"))?;
     let (program, args) = workload
         .command
         .split_first()
@@ -671,6 +685,8 @@ fn shell(dir: &Path, workload: &Workload, log: &File) -> Result<(Child, Kill), S
         .args(args)
         .current_dir(&cwd)
         .env_clear()
+        .env("TMPDIR", &tmp)
+        .env("RES_OPTIONS", "use-vc")
         .envs(workload.env.iter().map(|(name, value)| (name, value)))
         .env("OUT", dir.join("out"))
         .env("WORK", &work)
@@ -679,12 +695,37 @@ fn shell(dir: &Path, workload: &Workload, log: &File) -> Result<(Child, Kill), S
         .stderr(log.try_clone().sentence()?)
         .kill_on_drop(true);
     noded::machine::own_group(&mut command);
+    confine(&mut command, confined);
     let child = command
         .spawn()
         .map_err(|error| format!("{program} does not start: {error}"))?;
     let kill = Kill::Group(child.id());
     Ok((child, kill))
 }
+
+fn rules(dir: &Path, machine: &MachineEntry) -> sandbox::Rules {
+    let mut read = machine.read.clone().unwrap_or_default();
+    read.extend(READ_DEVICES.iter().map(PathBuf::from));
+    let mut write = vec![dir.join("work"), dir.join("out"), dir.join("tmp")];
+    write.extend(WRITE_DEVICES.iter().map(PathBuf::from));
+    let connect = machine.connect.clone().unwrap_or_default();
+    sandbox::Rules {
+        read,
+        write,
+        connect,
+    }
+}
+
+#[cfg(unix)]
+fn confine(command: &mut Command, confined: sandbox::Confined) {
+    // SAFETY: restrict_self makes only prctl and landlock_restrict_self, both async-signal-safe.
+    unsafe {
+        command.pre_exec(move || confined.restrict_self());
+    }
+}
+
+#[cfg(not(unix))]
+fn confine(_: &mut Command, _: sandbox::Confined) {}
 
 fn podman(
     dir: &Path,
@@ -936,6 +977,39 @@ mod tests {
         File::create(dir.join("log")).unwrap()
     }
 
+    fn shell_machine() -> MachineEntry {
+        let system = ["/usr", "/bin", "/lib", "/lib64", "/etc"];
+        let read = system
+            .iter()
+            .map(PathBuf::from)
+            .filter(|path| path.exists())
+            .collect();
+        MachineEntry {
+            name: "m".into(),
+            labels: Vec::new(),
+            backend: Backend::Shell,
+            slots: 1,
+            serves: None,
+            service: None,
+            read: Some(read),
+            connect: None,
+        }
+    }
+
+    fn started(launched: Result<(Child, Kill), String>) -> Option<(Child, Kill)> {
+        match (launched, sandbox::abi()) {
+            (Ok(started), Ok(_)) => Some(started),
+            (Err(refused), Err(below)) => {
+                assert!(refused.contains(&below.to_string()), "{refused}");
+                None
+            }
+            (Err(refused), Ok(abi)) => {
+                panic!("a shell run does not start at Landlock ABI {abi}: {refused}")
+            }
+            (Ok(_), Err(below)) => panic!("a shell run started unconfined where {below}"),
+        }
+    }
+
     #[tokio::test]
     async fn a_shell_run_sees_only_its_own_environment_and_ends_as_its_command_exits() {
         let root = tempfile::tempdir().unwrap();
@@ -944,15 +1018,17 @@ mod tests {
         let script = "echo \"$GREETING\"; echo \"home=$HOME cargo=$CARGO_MANIFEST_DIR\"; \
                       echo made > \"$OUT/x\"; exit 3";
         let shell = workload(&["sh", "-c", script]);
-        let (child, kill) = launch(
-            Backend::Shell,
+        let launched = launch(
+            &shell_machine(),
             &dir,
             "unused",
             &shell,
             &log,
             &Fence::default(),
-        )
-        .unwrap();
+        );
+        let Some((child, kill)) = started(launched) else {
+            return;
+        };
         let (_kept, stop) = oneshot::channel();
         let (end, ending) = wait(child, kill, stop).await;
         assert_eq!((end.clone(), ending), (End::Exited(3), Ending::Running));
@@ -983,15 +1059,17 @@ mod tests {
         let log = opened(&dir);
         let script = "tail -f /dev/null & wait";
         let shell = workload(&["sh", "-c", script]);
-        let (child, kill) = launch(
-            Backend::Shell,
+        let launched = launch(
+            &shell_machine(),
             &dir,
             "unused",
             &shell,
             &log,
             &Fence::default(),
-        )
-        .unwrap();
+        );
+        let Some((child, kill)) = started(launched) else {
+            return;
+        };
         let (stopper, stop) = oneshot::channel();
         stopper.send(Ending::Stopped).unwrap();
         let (end, ending) = wait(child, kill, stop).await;
@@ -1005,19 +1083,66 @@ mod tests {
         let dir = root.path().join("3-1");
         let log = opened(&dir);
         let shell = workload(&["sh", "-c", "tail -f /dev/null & wait"]);
-        let (child, kill) = launch(
-            Backend::Shell,
+        let launched = launch(
+            &shell_machine(),
             &dir,
             "unused",
             &shell,
             &log,
             &Fence::default(),
-        )
-        .unwrap();
+        );
+        let Some((child, kill)) = started(launched) else {
+            return;
+        };
         let (stopper, stop) = oneshot::channel::<Ending>();
         drop(stopper);
         let (end, ending) = wait(child, kill, stop).await;
         assert_eq!((end, ending), (End::Signalled, Ending::Dropped));
+    }
+
+    #[tokio::test]
+    async fn a_shell_run_reads_no_key_and_no_other_run_and_signals_no_machine() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("machine.key"), "the machine's key").unwrap();
+        let other = root.path().join("work").join("m").join("1-1");
+        fresh(&other).unwrap();
+        std::fs::write(other.join("out").join("result"), "another run's output").unwrap();
+        let dir = root.path().join("work").join("m").join("2-1");
+        let log = opened(&dir);
+        let script = "cat \"$KEY\"; cat \"$THEIRS/out/result\"; \
+                      echo planted > \"$THEIRS/work/planted\"; kill -0 \"$MACHINE\"; echo ran";
+        let mut shell = workload(&["sh", "-c", script]);
+        shell.env = vec![
+            (
+                "KEY".into(),
+                workspace.join("machine.key").display().to_string(),
+            ),
+            ("THEIRS".into(), other.display().to_string()),
+            ("MACHINE".into(), std::process::id().to_string()),
+        ];
+        let launched = launch(
+            &shell_machine(),
+            &dir,
+            "unused",
+            &shell,
+            &log,
+            &Fence::default(),
+        );
+        let Some((child, kill)) = started(launched) else {
+            return;
+        };
+        let (_kept, stop) = oneshot::channel();
+        let (end, _) = wait(child, kill, stop).await;
+        let logged = std::fs::read_to_string(dir.join("log")).unwrap();
+        assert!(!logged.contains("the machine's key"), "{logged}");
+        assert!(!logged.contains("another run's output"), "{logged}");
+        assert_eq!(logged.matches("Permission denied").count(), 3, "{logged}");
+        assert!(logged.contains("Operation not permitted"), "{logged}");
+        assert!(logged.ends_with("ran\n"), "{logged}");
+        assert_eq!(end, End::Exited(0));
+        assert!(!other.join("work").join("planted").exists());
     }
 
     #[test]

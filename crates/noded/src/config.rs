@@ -103,6 +103,8 @@ pub struct MachineEntry {
     pub slots: u64,
     pub serves: Option<Vec<u64>>,
     pub service: Option<String>,
+    pub read: Option<Vec<std::path::PathBuf>>,
+    pub connect: Option<Vec<u16>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]

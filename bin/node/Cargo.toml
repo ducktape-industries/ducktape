@@ -28,6 +28,7 @@ noded = { workspace = true }
 programs-sdk = { workspace = true }
 rand = { version = "0.10", features = ["sys_rng"] }
 rand_core = { workspace = true }
+sandbox = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["signal", "io-std", "io-util", "net", "process"] }
