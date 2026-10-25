@@ -215,6 +215,11 @@ enum Verb {
         #[arg(value_parser = registered_halo)]
         halo: String,
     },
+    #[command(
+        about = "say this node has no direct halo address: members reach it relayed or punched \
+                 through and it dials no halo of its own, until `halo` registers one again"
+    )]
+    ClearHalo,
     #[command(subcommand, about = "the user keys that sign frames")]
     Wallet(WalletVerb),
     #[command(
@@ -1374,6 +1379,11 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
             println!("halo address registered at block {height}");
             Ok(())
         }
+        Verb::ClearHalo => {
+            let (height, _) = membership(workspace, client, Op::ClearHalo).await?;
+            println!("halo address cleared at block {height}");
+            Ok(())
+        }
         Verb::Wallet(WalletVerb::Consent {
             account,
             key,
@@ -1785,6 +1795,13 @@ mod tests {
             panic!("run parses");
         };
         assert_eq!(args.halo, Some("0.0.0.0:9100".parse().unwrap()));
+    }
+
+    #[test]
+    fn clearing_the_halo_address_names_no_address() {
+        let parsed = Cli::try_parse_from(["ducktape", "clear-halo"]).unwrap();
+        assert!(matches!(parsed.verb, Verb::ClearHalo));
+        assert!(Cli::try_parse_from(["ducktape", "clear-halo", "a.example.org:9100"]).is_err());
     }
 
     #[test]

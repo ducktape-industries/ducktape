@@ -784,7 +784,12 @@ from the mesh. Every member registers a halo address, `host:port`, that the
 other members dial: a founder in the founding file or with `init --halo`, a
 joiner with `join --halo`, and any member changes its own with
 `ducktape halo <host:port>`. A registered address with an unspecified or
-loopback host (`0.0.0.0`, `::`, `127.0.0.1`, `localhost`) is refused. `run
+loopback host (`0.0.0.0`, `::`, `127.0.0.1`, `localhost`) is refused. A
+member with no direct address, such as one whose host name resolves only to
+a proxy that carries no UDP, says so with `ducktape clear-halo`, signed with
+its node key: members then seat it with no halo address and reach it only
+relayed or punched through, and it dials no halo of its own, until
+`ducktape halo` registers an address again. `run
 --halo` names the UDP socket the node binds, where `0.0.0.0:<port>` is
 right. Each node dials every member once it is seated and keeps that
 connection open, and a connection carries streams both ways, so a member
@@ -798,7 +803,8 @@ that address as a member would. If it does not reach itself, it logs a
 punched through rather than directly at that address, and a network that does
 not route a host back to its own public address fails that dial while members
 still reach the node directly. `GET /v1/halo/self` answers `Unregistered`,
-`Dialing { at }`, `Reached { at }` or `Unreachable { at, reason }`.
+`Unaddressed` (it cleared its address), `Dialing { at }`, `Reached { at }`
+or `Unreachable { at, reason }`.
 
 A node takes a halo connection from any key whose certificate holds a
 well-formed node key, the way its `/v1` surface takes any client: the key may
@@ -1304,7 +1310,7 @@ carries the frame. It then prints `landed <height> applied <output>` or
 `unlanded` once the chain passes the frame's anchor window with no block
 carrying it, which is how a frame dropped at the check ends.
 A frame predicted to fail is still relayed and waits for a block. `blob put`,
-votes and `ducktape halo` never preconfirm. `ducktape logs`,
+votes, `ducktape halo` and `ducktape clear-halo` never preconfirm. `ducktape logs`,
 `ducktape log-filter`, `ducktape egress reload`, `ducktape metrics` and
 `ducktape shutdown` operate the node; the mutating ones are signed with the
 node's own identity key. Each verb's
