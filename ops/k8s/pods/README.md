@@ -63,22 +63,6 @@ or through a member node's halo forward.
   and with it the right to delete it. A `/v1/k8s/` DELETE of a collection deletes only the caller's
   own: its `labelSelector` gains `ducktape.industries/requester=<caller>`. A `/v1/k8s/` POST
   stamps the sender as requester too, as `/v1/pods` and `/v1/manifests` do.
-- `POST /v1/builds` makes one build from `{repo, commit, base, gates | command, env, notify,
-  limit}`: a bare pod in namespace `builds` named `<chain>-<request>` as any pod is, so its name,
-  the run's id, is in the create's answer (`{build: {name, phase}}`), and a lost answer is read again by that name
-  (`GET /v1/builds/NAME`). Its init container `fetch` mirrors `repo` and tools `main` into its
-  node's `/srv/build-jobs/repos` under a lock; then `run`, which mounts that mirror read-only,
-  checks `commit` out with `origin/<base>` beside it and runs tools' `gates.sh` with `GATES` set to
-  `gates` (full, check or light), or the command. A gates build keeps cargo's registry and git in
-  the node's `/srv/build-jobs/cargo`, and compiles through the toolchain image's sccache into the
-  first `/srv/build-jobs/sccache/<n>` no other build holds. It holds `<n>.lock` with `flock` for its
-  whole run, since sccache's local cache takes one server at a time; the kernel frees the lock when
-  the pod ends, so the next build takes that dir again. Its log ends with `sccache --show-stats`,
-  after the gates' own last line. A command build shares that mirror alone and keeps its
-  cargo in its own `/work`. It ends within `limit` minutes, 1 to 40 (40
-  when unnamed, the gates' own bound from J-493, as `activeDeadlineSeconds`). `GET /v1/builds/NAME/logs` reads its log as a pod's logs read, `DELETE
-  /v1/builds/NAME` deletes it for its requester alone, and `notify` posts its end as a pod's.
-  An `env` naming a setting the pod makes itself is refused 400.
 - Generic Pods run the command the caller supplies, without build.sh parsing, caller injection,
   pinning, slot selection or worker recovery. A failed or cut workload is not silently restarted.
 - The virtual `builds` runner is removed. Named SSH runners retain status/logs, file reads
@@ -157,31 +141,11 @@ or through a member node's halo forward.
   same node (`PODS_NODE`): namespace `agents`' policy `isolated` lets them reach only
   addresses outside the private ranges, and its policy `to-duckpond-node` adds TCP 8844 on
   duckpond's node pods.
-- **Optional: build pods.** `PODS_BUILD_IMAGE` (a `localhost:5000/toolchain` image),
-  `PODS_BUILD_CPU` and `PODS_BUILD_MEMORY` (each build pod's fixed request, and its memory
-  limit; duckpond's 7 and 28Gi fit four to a build-only lat VM's 32 cpu and 121.8Gi
-  allocatable, and two to a runner VM's 57.79Gi), and
-  `PODS_BUILD_NAMESPACE` (`builds` when unset). Unset, `/v1/builds` answers 503.
-  `pods.yaml`
-  writes namespace `builds`: its Role `pods-builds` lets the service create, read, watch, patch and delete pods and read their
-  logs; the policy `builds-pods` holds every pod there to what the service writes (uid 10001,
-  non-root, no privilege or added capability, `hostUsers: false`, hostPath only
-  `/srv/build-jobs/cargo`, `/srv/build-jobs/repos` and `/srv/build-jobs/sccache`, the toolchain image, class `builds`,
-  `builds.ducktape/pods=true` and the `ducktape.industries/builds` toleration). Its policy
-  `isolated` admits no traffic in and lets its pods out only to their own namespace, DNS and
-  public addresses; `to-duckpond-node` adds TCP 8844 on duckpond's node pods. All 8 lat VMs
-  carry `builds.ducktape/pods=true` and the `ducktape.industries/builds=latitude:NoSchedule`
-  taint. A VM that also runs an SSH runner caps the runner at 64G and reserves 66Gi for the
-  system in its kubelet (the 2Gi OS reserve plus that cap), so build pods never overcommit it. Build
-  notices use the Pod state; there is no persisted worker recovery queue.
 - **duckpond's Latitude VMs.** All eight are labelled `builds.ducktape/pods=true` and tainted
   `ducktape.industries/builds=latitude:NoSchedule`, so every pod placed by that label, build and
   fill pods included, may run on any of them. Five also run an SSH runner: `lat-1`, `lat-4`,
   `lat-5`, `lat-7` and `lat-8`, each named in `PODS_RUNNERS`. Those runner VMs reserve 66Gi in
   their kubelet for the runner and the system, as above.
-- **Optional: warm-runner notice attribution.** `PODS_WARM_POD` may name a files path holding
-  a Pod name whose requester is used for existing SSH-runner notices. It is not execution
-  placement, fallback or scheduling authority.
 - **Optional: the build runners.** `PODS_RUNNERS`, `<name>=<keys path>` words
   (`desktop=/desktop` when unset), each keys path a mounted Secret (files `id_ed25519`,
   `id_ed25519.pub`, `known_hosts`, `user`, and `hosts` or `forward`, optionally `kinds`):

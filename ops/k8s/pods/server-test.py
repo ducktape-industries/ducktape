@@ -497,13 +497,13 @@ class Api:
 
 
 class Served(unittest.TestCase):
-    def serve(self, signer=None, runners=None, building=None):
+    def serve(self, signer=None, runners=None):
         self.kube = Kube()
         self.kube.answer("cluster_kinds", ran(KINDS))
         self.signer = signer or Signer()
         self.stats = Stats()
         self.api = Api()
-        service = self.service = server.Service(self.kube, self.signer, FETCHING, self.stats, self.api, runners, building=building)
+        service = self.service = server.Service(self.kube, self.signer, FETCHING, self.stats, self.api, runners)
         self.paused = []
         service.pause = self.paused.append
         quiet = type("Quiet", (server.handler(service),), {"log_message": lambda *_: None})
@@ -4461,7 +4461,7 @@ class DesktopRunner(Streamed):
         self.assertEqual(pods, list(own))
 
 
-    def test_with_no_warm_pod_named_a_notify_run_s_end_line_concerns_no_one(self):
+    def test_an_unattributed_runner_end_line_concerns_no_one(self):
         self.notified(b"[r1] GATES ok\nducktape-notify j-1 r1 ended: exit 0, GATES ok\n")
         line = "desktop · r1 ended: exit 0, GATES ok"
         posted = notified("j-1", server.notify_id("desktop", "j-1", line), None, line, None)
@@ -4755,38 +4755,6 @@ WARM = "duckpond-77679"
 HEAVY = "programs 20261019-1 heavy j-1 [1m] programs dev gates"
 
 
-class Builds(Streamed):
-    def setUp(self):
-        DesktopRunner.setUp(self)
-        self.service.warm_pod = "/shared/tools/warm-pod"
-        self.signer.head = ran(files_answer(f"{WARM}\n".encode()))
-        self.gate.answers["exec"] = ran(b"run r1\nread it with: build.sh status r1\n")
-        self.kube.answer("exec", ran(b"run w1\nread it with: build.sh status w1\n"))
-
-    def built(self, *words, request=41):
-        return self.call("POST", "/v1/pods/builds/exec", {"command": ["sh", BUILD, *words]}, headers=asked(request))
-
-    def warm_execs(self):
-        return [call[1:] for call in self.kube.calls if call[0] == "exec"]
-
-    def test_a_desktop_line_concerns_the_warm_pods_requester_and_is_grouped_by_its_run(self):
-        self.kube.answer("get", ran(pod_json(name=WARM, requester="21")))
-        DesktopRunner.notified(self, b"ducktape-notify j-1 r1 ended: exit 0, GATES ok\n")
-        said = server.line_said("desktop", "r1 ended: exit 0, GATES ok", 21)
-        self.assertEqual((said["group"], said["concerns"]), ("desktop:r1", [21]))
-        message_id = server.notify_id("desktop", "j-1", "desktop \u00b7 r1 ended: exit 0, GATES ok")
-        self.assertIn(("chat", server.notice_message("j-1", message_id, None, said)), self.signer.submits)
-
-    def test_a_warm_pod_that_cannot_be_read_leaves_a_desktop_line_for_no_one_and_says_why(self):
-        self.kube.answer("get", ran(code=1, err=f'Error from server (NotFound): pods "{WARM}" not found'))
-        with unittest.mock.patch.object(server, "say") as said:
-            DesktopRunner.notified(self, b"ducktape-notify j-1 r1 ended: exit 0, GATES ok\n")
-        message_id = server.notify_id("desktop", "j-1", "desktop \u00b7 r1 ended: exit 0, GATES ok")
-        posted = server.notice_message("j-1", message_id, None, server.line_said("desktop", "r1 ended: exit 0, GATES ok", None))
-        self.assertIn(("chat", posted), self.signer.submits)
-        said.assert_any_call("pods_unconcerned", pod="desktop", detail=unittest.mock.ANY)
-
-
 MEMBER = "ad8cb74e" + "0" * 56
 ZK_KINDS = "gates lint check lane lane-test test quick wasm shot sh\n"
 
@@ -4808,7 +4776,6 @@ class Runners(Streamed):
         self.serve(signer=signer, runners=made)
         self.service.rest = lambda name, pause: self.paused.append(pause)
         self.service.wall = lambda: RUNNER_STARTED
-        self.service.warm_pod = "/shared/tools/warm-pod"
         self.signer.head = ran(files_answer(f"{WARM}\n".encode()))
         self.gate.answers["exec"] = ran(b"run r1\nread it with: build.sh status r1\n")
         self.gate.by_host["lan"] = {}
@@ -5191,6 +5158,16 @@ class Hardcap(unittest.TestCase):
 
 
 class Manifest(unittest.TestCase):
+    def test_latitude_and_actions_skip_the_default_cpu_limit(self):
+        policy = (HERE / "pods.yaml").read_text().split("  name: agents-pods-cpu\n", 1)[1].split("\n---", 1)[0]
+        self.assertIn("object.spec.nodeSelector['ducktape.industries/builds'] == 'latitude'", policy)
+        self.assertIn("object.metadata.labels['ducktape.industries/program'] == 'actions-pods'", policy)
+        expression = next(line.strip().removeprefix('expression: "').removesuffix('"') for line in policy.splitlines() if "object.spec.nodeSelector" in line)
+        latitude = "has(object.spec.nodeSelector) && 'ducktape.industries/builds' in object.spec.nodeSelector && object.spec.nodeSelector['ducktape.industries/builds'] == 'latitude'"
+        actions = "has(object.metadata.labels) && 'ducktape.industries/program' in object.metadata.labels && object.metadata.labels['ducktape.industries/program'] == 'actions-pods'"
+        self.assertEqual(expression, f"!({latitude}) && !({actions})")
+        self.assertNotIn("PODS_BUILD_", (HERE / "pods.yaml").read_text())
+
     def env(self):
         text = (HERE / "pods.yaml").read_text()
         return dict(re.findall(r'- \{name: (PODS_\w+), value: "?([^"}]*)"?\}', text))
@@ -5277,10 +5254,6 @@ class Manifest(unittest.TestCase):
         ])
         self.assertEqual([document for document in self.documents("to-duckpond-node") if "\n  namespace: agents\n" in document], [policy])
 
-    def test_build_pods_fit_four_to_a_lat_node(self):
-        env = self.env()
-        self.assertTrue(env["PODS_BUILD_IMAGE"].startswith("localhost:5000/toolchain"))
-        self.assertEqual((env["PODS_BUILD_CPU"], env["PODS_BUILD_MEMORY"]), ("7", "28Gi"))
 
     def test_the_service_keeps_build_runs_apart_from_agents_runs(self):
         self.assertNotIn("name: pods-runs", (HERE / "pods.yaml").read_text())
@@ -5515,222 +5488,6 @@ else:
                 process.kill()
                 process.wait()
                 unblock(place)
-
-
-BUILD_POD_IMAGE = "localhost:5000/toolchain@sha256:00"
-BUILT = "a" * 40
-
-
-class BuildPods(Served):
-    def setUp(self):
-        self.builds = Kube()
-        self.builds.namespace = "builds"
-        self.serve(building=server.Building(self.builds, BUILD_POD_IMAGE, "7", "28Gi"))
-        self.signer.sender = sent_by(17)
-
-    def built(self):
-        return [call[1] for call in self.builds.calls if call[0] == "create"][0]
-
-    def asked(self, **fields):
-        return {"repo": "programs", "commit": BUILT, "base": "dev", **fields}
-
-    def test_an_explicit_build_never_queries_forge_or_reserves_a_runner(self):
-        self.builds.answer("create", ran(pod_json()))
-        status, answer = self.call("POST", "/v1/builds", self.asked(command=["true"]))
-        self.assertEqual((status, answer["build"]["name"]), (201, "duckpond-41"))
-        self.assertEqual(self.builds.verbs(), ["create"])
-        self.assertEqual([program for program, _ in self.signer.queries if program in ("forge", "forge-reach")], [])
-        self.assertEqual(self.kube.calls, [])
-
-    def test_a_build_is_one_pod_named_by_its_request_and_answered_at_create(self):
-        self.builds.answer("create", ran(pod_json()))
-        status, answer = self.call("POST", "/v1/builds", self.asked(gates="check", notify={"channel": "j-532"}))
-        self.assertEqual(status, 201, answer)
-        self.assertEqual(answer["build"], {"name": "duckpond-41", "phase": "Pending"})
-        pod = self.built()
-        self.assertEqual((pod["kind"], pod["metadata"]["name"], pod["metadata"]["namespace"]), ("Pod", "duckpond-41", "builds"))
-        self.assertEqual(pod["metadata"]["labels"]["ducktape.industries/requester"], "17")
-        self.assertEqual(pod["metadata"]["labels"]["ducktape.industries/request"], "41")
-        self.assertEqual(pod["metadata"]["labels"]["app.kubernetes.io/managed-by"], "pods")
-        self.assertEqual(pod["metadata"]["annotations"]["ducktape.industries/notify-channel"], "j-532")
-        self.assertNotIn("create", self.kube.verbs())
-
-    def test_a_build_pod_holds_the_lat_contract(self):
-        self.call("POST", "/v1/builds", self.asked(gates="check"))
-        body = self.built()["spec"]
-        self.assertEqual(body["restartPolicy"], "Never")
-        self.assertEqual(body["activeDeadlineSeconds"], 2400)
-        self.assertIs(body["hostUsers"], False)
-        self.assertIs(body["automountServiceAccountToken"], False)
-        self.assertIs(body["enableServiceLinks"], False)
-        self.assertEqual(body["priorityClassName"], "builds")
-        self.assertEqual(body["nodeSelector"], {"builds.ducktape/pods": "true"})
-        self.assertEqual(body["tolerations"], [{"key": "ducktape.industries/builds", "operator": "Equal", "value": "latitude", "effect": "NoSchedule"}])
-        self.assertEqual(body["securityContext"], {"runAsNonRoot": True, "runAsUser": 10001, "runAsGroup": 10001, "seccompProfile": {"type": "RuntimeDefault"}})
-        for hostless in ("hostNetwork", "hostPID", "hostIPC", "serviceAccountName"):
-            self.assertNotIn(hostless, body)
-        (fetch,) = body["initContainers"]
-        (run,) = body["containers"]
-        for container in (fetch, run):
-            self.assertEqual(container["image"], BUILD_POD_IMAGE)
-            self.assertEqual(container["securityContext"], {"privileged": False, "allowPrivilegeEscalation": False, "capabilities": {"drop": ["ALL"]}})
-            self.assertEqual(container["resources"], {"requests": {"cpu": "7", "memory": "28Gi"}, "limits": {"memory": "28Gi"}})
-        self.assertEqual(fetch["command"], ["sh", "-euc", server.BUILD_FETCH, "fetch", "programs", BUILT, "dev", "tools", "main"])
-        self.assertEqual(fetch["volumeMounts"], [{"name": "repos", "mountPath": "/cache/repos"}, {"name": "work", "mountPath": "/work"}])
-        fetched = {item["name"]: item.get("value", item.get("valueFrom")) for item in fetch["env"]}
-        self.assertEqual(fetched["MIRRORS"], "/cache/repos")
-        self.assertEqual(set(fetched), {"NODE", "HOME", "MIRRORS", "FORGE", "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"})
-        self.assertEqual(fetched["GIT_CONFIG_VALUE_0"], FETCHING.node)
-        self.assertEqual(
-            body["volumes"],
-            [
-                {"name": "cargo", "hostPath": {"path": "/srv/build-jobs/cargo", "type": "Directory"}},
-                {"name": "repos", "hostPath": {"path": "/srv/build-jobs/repos", "type": "Directory"}},
-                {"name": "sccache", "hostPath": {"path": "/srv/build-jobs/sccache", "type": "Directory"}},
-                {"name": "work", "emptyDir": {}},
-            ],
-        )
-        self.assertEqual(run["volumeMounts"], [{"name": "cargo", "mountPath": "/cache/cargo"}, {"name": "repos", "mountPath": "/cache/repos", "readOnly": True}, {"name": "sccache", "mountPath": "/cache/sccache"}, {"name": "work", "mountPath": "/work"}])
-        env = {item["name"]: item.get("value", item.get("valueFrom")) for item in run["env"]}
-        self.assertEqual(
-            env,
-            {
-                "NODE": {"fieldRef": {"fieldPath": "spec.nodeName"}},
-                "GATES": "check",
-                "HOME": "/work",
-                "MIRRORS": "/cache/repos",
-                "CARGO_HOME": "/cache/cargo",
-                "CARGO_TARGET_DIR": "/work/target",
-                "FORGE": FETCHING.forge,
-                "GATES_OUT": "/work/out",
-                "SCCACHE_DIRS": "/cache/sccache",
-                "GIT_CONFIG_COUNT": "1",
-                "GIT_CONFIG_KEY_0": "duck.duckpond.node",
-                "GIT_CONFIG_VALUE_0": FETCHING.node,
-            },
-        )
-        self.assertEqual(run["command"], ["sh", "-euc", server.BUILD_ENTRY, "build", "programs", BUILT, "dev", "tools", "main"])
-
-    def test_a_gates_build_takes_the_first_sccache_dir_no_build_holds_and_a_killed_ones_again(self):
-        with tempfile.TemporaryDirectory() as dirs:
-            env = {**os.environ, "SCCACHE_DIRS": dirs}
-            shown = server.BUILD_CACHE_SLOT + 'echo "$SCCACHE_DIR $RUSTC_WRAPPER $CARGO_INCREMENTAL"\n'
-            with subprocess.Popen(["sh", "-euc", shown + "read held\n"], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as holder:
-                self.assertEqual(holder.stdout.readline(), f"{dirs}/0 sccache 0\n")
-                beside = subprocess.run(["sh", "-euc", shown], env=env, capture_output=True, text=True, check=True)
-                self.assertEqual(beside.stdout, f"{dirs}/1 sccache 0\n")
-                holder.kill()
-            again = subprocess.run(["sh", "-euc", shown], env=env, capture_output=True, text=True, check=True)
-            self.assertEqual(again.stdout, f"{dirs}/0 sccache 0\n")
-            self.assertEqual(sorted(os.listdir(dirs)), ["0.lock", "1.lock"])
-
-    def test_a_build_pod_passes_every_builds_pods_rule(self):
-        for asked in (self.asked(gates="full"), self.asked(command=["make"])):
-            self.builds.calls.clear()
-            self.call("POST", "/v1/builds", asked)
-            pod = self.built()
-            body = pod["spec"]
-            containers = body["containers"] + body["initContainers"]
-            context = body["securityContext"]
-            contexts = [container["securityContext"] for container in containers]
-            exact = ({"path": "/srv/build-jobs/cargo", "type": "Directory"}, {"path": "/srv/build-jobs/repos", "type": "Directory"}, {"path": "/srv/build-jobs/sccache", "type": "Directory"})
-            rules = {
-                "run-as-uid-10001": (context["runAsUser"], context["runAsGroup"]) == (10001, 10001) and all("runAsUser" not in held for held in contexts),
-                "run-as-non-root": context["runAsNonRoot"] is True,
-                "no-privilege-escalation": all(held["allowPrivilegeEscalation"] is False for held in contexts),
-                "drop-all-capabilities": all(held["capabilities"]["drop"] == ["ALL"] for held in contexts),
-                "no-added-capabilities": all("add" not in held["capabilities"] for held in contexts),
-                "not-privileged": all(held["privileged"] is False for held in contexts),
-                "host-users-false": body["hostUsers"] is False,
-                "seccomp-runtime-default": context["seccompProfile"] == {"type": "RuntimeDefault"},
-                "no-host-namespaces": not any(body.get(name) for name in ("hostNetwork", "hostPID", "hostIPC")),
-                "volume-types": all(set(volume) - {"name"} in ({"hostPath"}, {"emptyDir"}) for volume in body["volumes"]),
-                "host-paths-exact": all(volume["hostPath"] in exact for volume in body["volumes"] if "hostPath" in volume),
-                "no-host-ports": all("ports" not in container for container in containers),
-                "proc-mount-default": all("procMount" not in held for held in contexts),
-                "no-sysctls": "sysctls" not in context,
-                "apparmor-runtime-default": all("appArmorProfile" not in held for held in [context, *contexts]) and not any(key.startswith("container.apparmor") for key in pod["metadata"]["annotations"]),
-                "no-selinux-options": all("seLinuxOptions" not in held for held in [context, *contexts]),
-                "image-toolchain": all(container["image"].startswith(("localhost:5000/toolchain:", "localhost:5000/toolchain@")) for container in containers),
-                "priority-class-builds": body["priorityClassName"] == "builds",
-                "node-selector-pods": body["nodeSelector"] == {"builds.ducktape/pods": "true"},
-                "toleration-builds-taint": {"key": "ducktape.industries/builds", "operator": "Equal", "value": "latitude", "effect": "NoSchedule"} in body["tolerations"],
-                "no-service-account-token": body["automountServiceAccountToken"] is False and not any("projected" in volume for volume in body["volumes"]),
-            }
-            self.assertEqual(len(rules), 21)
-            self.assertEqual([rule for rule, held in rules.items() if not held], [], asked)
-
-    def test_a_command_build_runs_its_words_and_no_gates(self):
-        self.call("POST", "/v1/builds", self.asked(command=["cargo", "test", "-p", "blob"], env={"KEEP_GOING": "1"}, limit=25))
-        pod = self.built()
-        (run,) = pod["spec"]["containers"]
-        self.assertEqual(run["command"][3:], ["build", "programs", BUILT, "dev", "tools", "main", "cargo", "test", "-p", "blob"])
-        names = [item["name"] for item in run["env"]]
-        self.assertNotIn("GATES", names)
-        self.assertEqual(names[1], "KEEP_GOING")
-        self.assertIn({"name": "CARGO_HOME", "value": "/work/cargo"}, run["env"])
-        self.assertIn({"name": "MIRRORS", "value": "/cache/repos"}, run["env"])
-        self.assertEqual(pod["spec"]["volumes"], [{"name": "repos", "hostPath": {"path": "/srv/build-jobs/repos", "type": "Directory"}}, {"name": "work", "emptyDir": {}}])
-        (fetch,) = pod["spec"]["initContainers"]
-        self.assertEqual(fetch["volumeMounts"], [{"name": "repos", "mountPath": "/cache/repos"}, {"name": "work", "mountPath": "/work"}])
-        self.assertEqual(run["volumeMounts"], [{"name": "repos", "mountPath": "/cache/repos", "readOnly": True}, {"name": "work", "mountPath": "/work"}])
-        self.assertEqual(pod["spec"]["activeDeadlineSeconds"], 1500)
-
-    def test_a_build_made_already_answers_the_one_there(self):
-        self.builds.answer("create", ran(code=1, err='Error from server (AlreadyExists): pods "duckpond-41" already exists'))
-        self.builds.answer("get", ran(pod_json(phase="Running")))
-        status, answer = self.call("POST", "/v1/builds", self.asked(gates="light"))
-        self.assertEqual(status, 200, answer)
-        self.assertEqual((answer["build"]["name"], answer["build"]["phase"]), ("duckpond-41", "Running"))
-
-    def test_a_build_names_its_tree_and_one_way_to_run_it(self):
-        for body, words in (
-            (self.asked(), ["exactly one"]),
-            (self.asked(gates="check", command=["make"]), ["exactly one"]),
-            (self.asked(gates="fast"), ["full, check, light"]),
-            (self.asked(repo="../x", gates="check"), ["repo"]),
-            (self.asked(commit="abc", gates="check"), ["commit"]),
-            (self.asked(base="-x", gates="check"), ["base"]),
-            ({"repo": "programs", "commit": BUILT, "gates": "check"}, ["base"]),
-            (self.asked(gates="check", env={"CARGO_HOME": "/x", "HOME": "/y"}), ["CARGO_HOME, HOME"]),
-            (self.asked(gates="check", limit=0), ["limit"]),
-            (self.asked(gates="check", limit=41), ["from 1 to 40"]),
-            (self.asked(gates="check", image="ubuntu"), ["no field image"]),
-            (self.asked(gates="check", requester=9), ["requester"]),
-        ):
-            self.refused("POST", "/v1/builds", body, 400, words)
-        self.assertNotIn("create", self.builds.verbs())
-
-    def test_a_build_is_read_from_its_own_namespace(self):
-        self.builds.answer("get", ran(pod_json(phase="Succeeded")))
-        self.builds.answer("logs", ran(b"GATES ok\n"))
-        status, answer = self.call("GET", "/v1/builds/duckpond-41")
-        self.assertEqual((status, answer["build"]["phase"]), (200, "Succeeded"))
-        status, logs = self.call("GET", "/v1/builds/duckpond-41/logs?whole=1")
-        self.assertEqual((status, logs), (200, b"GATES ok\n"))
-        self.assertEqual(self.builds.verbs(), ["get", "logs"])
-        self.assertNotIn("get", self.kube.verbs())
-
-    def test_only_its_requester_deletes_a_build(self):
-        self.builds.answer("get", ran(pod_json(requester="99")))
-        self.refused("DELETE", "/v1/builds/duckpond-41", None, 403, ["99"])
-        self.assertEqual(self.api.calls, [])
-
-    def test_the_routes_are_counted_by_shape(self):
-        self.assertEqual([server.route_of(path) for path in ("/v1/builds", "/v1/builds/x", "/v1/builds/x/logs")], ["builds", "builds/NAME", "builds/NAME/logs"])
-
-
-class Unbuilt(Served):
-    def test_a_service_with_no_build_image_makes_no_builds(self):
-        self.refused("POST", "/v1/builds", {"repo": "programs", "commit": BUILT, "base": "dev", "gates": "check"}, 503, ["PODS_BUILD_IMAGE"])
-
-    def test_a_build_setting_names_what_is_unset(self):
-        with self.assertRaises(server.Refused) as caught:
-            server.building_of({"PODS_BUILD_IMAGE": "localhost:5000/toolchain:x", "PODS_BUILD_CPU": "7"}, ["kubectl"])
-        self.assertIn("PODS_BUILD_MEMORY", caught.exception.sentence)
-        self.assertIsNone(server.building_of({}, ["kubectl"]))
-        building = server.building_of({"PODS_BUILD_IMAGE": "localhost:5000/toolchain:x", "PODS_BUILD_CPU": "7000m", "PODS_BUILD_MEMORY": "28Gi"}, ["kubectl"])
-        self.assertEqual((building.kube.namespace, building.cpu, building.memory), ("builds", "7", "28Gi"))
 
 
 class Suite(unittest.TestCase):

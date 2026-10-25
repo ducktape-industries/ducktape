@@ -74,63 +74,6 @@ PINNED_WORD = "PINNED=1"
 ACCOUNT = re.compile(r"[0-9]{1,20}")
 U64_MAX = (1 << 64) - 1
 EGRESS_SENDER = 7
-BUILD_NAMESPACE = "builds"
-BUILD = {"repo": str, "commit": str, "base": str, "gates": str, "command": list, "env": dict, "notify": dict, "limit": int}
-BUILD_MODES = ("full", "check", "light")
-BUILD_UID = 10001
-BUILD_PRIORITY = "builds"
-BUILD_NODES = ("builds.ducktape/pods", "true")
-BUILD_TAINT = ("ducktape.industries/builds", "latitude")
-BUILD_CARGO = ("cargo", "/srv/build-jobs/cargo", "/cache/cargo")
-BUILD_REPOS = ("repos", "/srv/build-jobs/repos", "/cache/repos")
-BUILD_SCCACHE = ("sccache", "/srv/build-jobs/sccache", "/cache/sccache")
-BUILD_LIMIT_MINUTES = 40
-BUILD_WORK = "/work"
-BUILD_TOOLS = ("tools", "main")
-BUILD_SET = ("NODE", "HOME", "MIRRORS", "CARGO_HOME", "CARGO_TARGET_DIR", "FORGE", "GATES", "GATES_OUT", "SCCACHE_DIRS", "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0")
-REPO_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
-BRANCH_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]*")
-COMMIT_ID = re.compile(r"[0-9a-f]{40}")
-BUILD_FETCH = """repo=$1 commit=$2 base=$3 tools=$4 tools_branch=$5
-echo "build $HOSTNAME on $NODE: $repo $commit, fetching from $(date -u +%FT%T.%NZ)"
-mkdir -p "$MIRRORS"
-mirror() {
-  (
-    flock 9
-    [ -d "$MIRRORS/$1.git" ] || git init -q --bare "$MIRRORS/$1.git"
-    git -C "$MIRRORS/$1.git" config gc.auto 0
-    git -C "$MIRRORS/$1.git" fetch -q "$FORGE/$1" "+refs/heads/$2:refs/heads/$2"
-    [ -z "$3" ] || git -C "$MIRRORS/$1.git" cat-file -e "$3^{commit}" 2> /dev/null || git -C "$MIRRORS/$1.git" fetch -q "$FORGE/$1" "$3"
-  ) 9> "$MIRRORS/$1.lock"
-}
-mirror "$tools" "$tools_branch" ""
-mirror "$repo" "$base" "$commit"
-"""
-BUILD_CACHE_SLOT = """slot=0
-until { exec 7> "$SCCACHE_DIRS/$slot.lock"; flock -n 7; }; do slot=$((slot + 1)); done
-export SCCACHE_DIR="$SCCACHE_DIRS/$slot" RUSTC_WRAPPER=sccache CARGO_INCREMENTAL=0
-"""
-BUILD_ENTRY = """repo=$1 commit=$2 base=$3 tools=$4 tools_branch=$5
-shift 5
-echo "build $HOSTNAME: cloning from $(date -u +%FT%T.%NZ)"
-mkdir -p /work/src /work/out
-git clone -q --shared --branch "$tools_branch" "$MIRRORS/$tools.git" /work/tools
-git clone -q --shared --no-checkout --branch "$base" "$MIRRORS/$repo.git" "/work/src/$repo"
-git -C "/work/src/$repo" symbolic-ref refs/remotes/origin/HEAD "refs/remotes/origin/$base"
-git -C "/work/src/$repo" checkout -q --detach "$commit"
-echo "build $HOSTNAME: running from $(date -u +%FT%T.%NZ)"
-cd "/work/src/$repo"
-[ "$#" -eq 0 ] || exec "$@"
-if ! command -v sccache > /dev/null; then
-  echo "build $HOSTNAME: the image holds no sccache, so it builds without it"
-  exec sh /work/tools/gates.sh "/work/src/$repo"
-fi
-""" + BUILD_CACHE_SLOT + """echo "build $HOSTNAME: sccache in $SCCACHE_DIR"
-code=0
-sh /work/tools/gates.sh "/work/src/$repo" || code=$?
-sccache --show-stats || true
-exit "$code"
-"""
 SPEC = {
     "image": str,
     "command": list,
@@ -1485,26 +1428,6 @@ class Fetching:
     block_ms: int
 
 
-@dataclass
-class Building:
-    kube: object
-    image: str
-    cpu: str
-    memory: str
-
-
-def building_of(environ, kubectl):
-    image = environ.get("PODS_BUILD_IMAGE", "")
-    if not image:
-        return None
-    amounts = {name: environ.get(name, "") for name in ("PODS_BUILD_CPU", "PODS_BUILD_MEMORY")}
-    unset = [name for name, value in amounts.items() if not value]
-    if unset:
-        raise Refused(400, f"{', '.join(unset)} must be set beside PODS_BUILD_IMAGE: each build pod's fixed request")
-    kube = Kube(kubectl, environ.get("PODS_BUILD_NAMESPACE", BUILD_NAMESPACE))
-    return Building(kube, image, *(canonical_quantity(value, name) for name, value in amounts.items()))
-
-
 def resources_of(given):
     checked(given, RESOURCES, "resources")
     amounts = {group: checked(given[group], AMOUNTS, f"resources' {group}") for group in RESOURCES if group in given}
@@ -1614,96 +1537,6 @@ def matched(pattern, value, what):
     if not pattern.fullmatch(value):
         raise Refused(400, f"{what} {value!r} does not match {pattern.pattern}")
     return value
-
-
-def build_pod(asked, requester, body, building, fetching):
-    checked(body, BUILD, "a build")
-    named(body, ["repo", "commit", "base"], "a build")
-    repo = matched(REPO_NAME, body["repo"], "a build's repo")
-    commit = matched(COMMIT_ID, body["commit"], "a build's commit")
-    base = matched(BRANCH_NAME, body["base"], "a build's base")
-    runs = [field for field in ("gates", "command") if field in body]
-    if len(runs) != 1:
-        raise Refused(400, f"a build runs gates ({', '.join(BUILD_MODES)}) or a command, exactly one of them")
-    settings = {}
-    command = []
-    if runs == ["gates"]:
-        if body["gates"] not in BUILD_MODES:
-            raise Refused(400, f"a build's gates is one of {', '.join(BUILD_MODES)}, not {body['gates']!r}")
-        settings["GATES"] = body["gates"]
-    else:
-        command = strings(body["command"], "a build's command")
-    env = body.get("env", {})
-    if not all(isinstance(value, str) for value in env.values()):
-        raise Refused(400, "a build's env maps names to strings")
-    held = sorted(set(env) & set(BUILD_SET))
-    if held:
-        raise Refused(400, f"a build's env sets {', '.join(held)}, which the build pod sets itself")
-    limit = body.get("limit", BUILD_LIMIT_MINUTES)
-    if not 1 <= limit <= BUILD_LIMIT_MINUTES:
-        raise Refused(400, f"a build's limit is whole minutes from 1 to {BUILD_LIMIT_MINUTES}, the gates' own bound")
-    gated = "gates" in body
-    chain = urlsplit(fetching.forge).netloc
-    reach = {
-        "HOME": BUILD_WORK,
-        "MIRRORS": BUILD_REPOS[2],
-        "FORGE": fetching.forge,
-        "GIT_CONFIG_COUNT": "1",
-        "GIT_CONFIG_KEY_0": f"duck.{chain}.node",
-        "GIT_CONFIG_VALUE_0": fetching.node,
-    }
-    settings.update(reach)
-    settings.update({"CARGO_HOME": BUILD_CARGO[2] if gated else f"{BUILD_WORK}/cargo", "CARGO_TARGET_DIR": f"{BUILD_WORK}/target", "GATES_OUT": f"{BUILD_WORK}/out"})
-    if gated:
-        settings["SCCACHE_DIRS"] = BUILD_SCCACHE[2]
-    node = {"name": "NODE", "valueFrom": {"fieldRef": {"fieldPath": "spec.nodeName"}}}
-    words = [repo, commit, base, *BUILD_TOOLS]
-    requested = {"requests": {"cpu": building.cpu, "memory": building.memory}, "limits": {"memory": building.memory}}
-    unprivileged = {"privileged": False, "allowPrivilegeEscalation": False, "capabilities": {"drop": ["ALL"]}}
-    work = {"name": "work", "mountPath": BUILD_WORK}
-    fetch_container = {
-        "name": FETCH,
-        "image": building.image,
-        "command": ["sh", "-euc", BUILD_FETCH, "fetch", *words],
-        "env": [node] + [{"name": name, "value": value} for name, value in reach.items()],
-        "resources": requested,
-        "securityContext": unprivileged,
-        "volumeMounts": [{"name": BUILD_REPOS[0], "mountPath": BUILD_REPOS[2]}, work],
-    }
-    caches = [BUILD_CARGO, BUILD_REPOS, BUILD_SCCACHE] if gated else [BUILD_REPOS]
-    run_container = {
-        "name": RUN,
-        "image": building.image,
-        "command": ["sh", "-euc", BUILD_ENTRY, "build", *words, *command],
-        "env": [node] + [{"name": name, "value": value} for name, value in {**env, **settings}.items()],
-        "resources": requested,
-        "securityContext": unprivileged,
-        "volumeMounts": [{"name": name, "mountPath": mounted, **({"readOnly": True} if name == BUILD_REPOS[0] else {})} for name, _, mounted in caches] + [work],
-    }
-    return {
-        "apiVersion": "v1",
-        "kind": "Pod",
-        "metadata": {
-            "name": f"{asked['chain']}-{asked['request']}",
-            "namespace": building.kube.namespace,
-            "labels": {**dict([MANAGED]), **labels_for(asked, requester)},
-            "annotations": {DEFAULT_CONTAINER: RUN, **notify_notes(body)},
-        },
-        "spec": {
-            "restartPolicy": "Never",
-            "activeDeadlineSeconds": limit * 60,
-            "automountServiceAccountToken": False,
-            "enableServiceLinks": False,
-            "hostUsers": False,
-            "priorityClassName": BUILD_PRIORITY,
-            "nodeSelector": dict([BUILD_NODES]),
-            "tolerations": [{"key": BUILD_TAINT[0], "operator": "Equal", "value": BUILD_TAINT[1], "effect": "NoSchedule"}],
-            "securityContext": {"runAsNonRoot": True, "runAsUser": BUILD_UID, "runAsGroup": BUILD_UID, "seccompProfile": {"type": "RuntimeDefault"}},
-            "initContainers": [fetch_container],
-            "containers": [run_container],
-            "volumes": [{"name": name, "hostPath": {"path": path, "type": "Directory"}} for name, path, _ in caches] + [{"name": "work", "emptyDir": {}}],
-        },
-    }
 
 
 def refused_kind(kind):
@@ -2043,10 +1876,6 @@ def view(pod):
         "requester": requester_of(labels),
         "notify": notify_of(meta.get("annotations") or {}),
     }
-
-
-def build_answer(pod):
-    return {"name": pod["metadata"]["name"], "phase": (pod.get("status") or {}).get("phase")}
 
 
 def deleted_by_requester(pod):
@@ -3476,10 +3305,8 @@ def json_stream(stream):
 
 
 class Service:
-    def __init__(self, kube, signer, fetching, stats, api, runners=None, warm_pod=None, building=None):
+    def __init__(self, kube, signer, fetching, stats, api, runners=None):
         self.kube = kube
-        self.building = building
-        self.warm_pod = warm_pod
         self.runners = {runner.name: runner for runner in (runners if runners is not None else [Runner(DESKTOP, Path(DESKTOP_KEYS), signer=signer)])}
         self.wanted = {name: threading.Event() for name in self.runners}
         self.followers = {}
@@ -3503,10 +3330,6 @@ class Service:
         self.swept = threading.Event()
         self.notifier.spawn = self.background.start
         self.notifier.pause = self.background.pause
-        self.build_notifier = Notifier(building.kube, signer, self.retry_pause) if building else None
-        if self.build_notifier:
-            self.build_notifier.spawn = self.background.start
-            self.build_notifier.pause = self.background.pause
 
     def stop_background(self):
         self.background.stopping.set()
@@ -3705,43 +3528,6 @@ class Service:
             raise refusal
         return 200, warned({"pod": view(self.pod(pod["metadata"]["name"]))}, spec)
 
-    def built(self):
-        if self.building is None:
-            raise Refused(503, "this service makes no builds: PODS_BUILD_IMAGE is unset")
-        return self.building
-
-    def build(self, asked, body):
-        building = self.built()
-        pod = build_pod(asked, self.requester(asked), unrequested(body, "a build"), building, self.fetching)
-        ran = building.kube.create(pod)
-        if ran.code == 0:
-            return 201, {"build": build_answer(json.loads(ran.out))}
-        refusal = kube_refusal(ran, "the build was not created")
-        if refusal.status != 409 or "AlreadyExists" not in ran.err:
-            raise refusal
-        return 200, {"build": build_answer(self.build_read(pod["metadata"]["name"]))}
-
-    def build_read(self, name):
-        ran = self.built().kube.get(name)
-        if ran.code != 0:
-            raise kube_refusal(ran, f"build {name} was not read")
-        return json.loads(ran.out)
-
-    def build_logs(self, name, query):
-        ran = self.built().kube.logs(name, log_options(query))
-        if ran.code != 0:
-            raise kube_refusal(ran, f"build {name}'s logs were not read")
-        return 200, log_shown(ran.out, query)
-
-    def build_delete(self, asked, name):
-        building = self.built()
-        what = f"build {name}"
-        uid = self.whose(asked, self.build_read(name), what)
-        answered = self.unmade(f"/api/v1/namespaces/{building.kube.namespace}/pods/{quote(name, safe='')}", "", {}, uid, what)
-        if not 200 <= answered.status < 300:
-            raise api_refusal(answered, f"{what} was not deleted")
-        return 200, {"deleted": name}
-
     def list(self):
         return 200, {"pods": [view(pod) for pod in self.items(self.kube.list(), "the pods were not listed")]}
 
@@ -3752,18 +3538,6 @@ class Service:
         if ran.code != 0:
             raise kube_refusal(ran, f"{path} was not read from pod {machine}")
         return ran.out
-
-    def warm(self):
-        if not self.warm_pod:
-            raise Refused(503, f"this service names no warm pod (PODS_WARM_POD)")
-        reply = self.signer.query(FILES_PROGRAM, files_read(self.warm_pod, None, 0, CHUNK_SIZE))
-        if reply.code != 0:
-            raise Refused(502, f"the warm pod's name was not read from {self.warm_pod}: {failed(reply)}")
-        name = contents_of(reply.out)[3].decode(errors="replace").strip()
-        if not name:
-            raise Refused(502, f"{self.warm_pod} names no warm pod")
-        return name
-
 
     def status(self, name):
         if name in self.runners:
@@ -3810,9 +3584,8 @@ class Service:
             except Refused as refused:
                 say("pods_unfollowed", pod=name, detail=json.dumps(refused.sentence))
             else:
-                concerned = self.warm_requester(name)
                 with process.stdout:
-                    held = self.notifier.lines(name, None, heard_in(process.stdout, heard), unvouched=True, concerned=concerned)
+                    held = self.notifier.lines(name, None, heard_in(process.stdout, heard), unvouched=True, concerned=None)
                 say("pods_unfollowed", pod=name, code=process.wait(), already_posted=held)
             if heard:
                 since, pause = asked, self.retry_pause
@@ -3839,15 +3612,6 @@ class Service:
 
     def requester(self, asked):
         return asked[ASKER] if ASKER in asked else self.sender(asked)
-
-    def warm_requester(self, name):
-        if not self.warm_pod:
-            return None
-        try:
-            return requester_of(self.pod(self.warm()).get("metadata", {}).get("labels") or {})
-        except Refused as refused:
-            say("pods_unconcerned", pod=name, detail=json.dumps(refused.sentence))
-            return None
 
     def runner_began(self, name, since, begun, wall):
         try:
@@ -4398,14 +4162,6 @@ class Service:
                 return self.push(name, asked, parsed(body))
             case ("DELETE", "pods", name):
                 return self.delete(asked, name)
-            case ("POST", "builds"):
-                return self.build(asked, parsed(body))
-            case ("GET", "builds", name):
-                return 200, {"build": view(self.build_read(name))}
-            case ("GET", "builds", name, "logs"):
-                return self.build_logs(name, query)
-            case ("DELETE", "builds", name):
-                return self.build_delete(asked, name)
             case ("POST", "manifests"):
                 return self.apply(asked, body)
             case ("DELETE", "manifests"):
@@ -4872,14 +4628,8 @@ def main():
         runners = runners_of(os.environ.get("PODS_RUNNERS", f"{DESKTOP}={DESKTOP_KEYS}"), signer)
     except ValueError as error:
         sys.exit(str(error))
-    try:
-        building = building_of(os.environ, kube.kubectl)
-    except Refused as refusal:
-        sys.exit(refusal.sentence)
-    service = Service(kube, signer, fetching, Stats(), Api(), runners, os.environ.get("PODS_WARM_POD"), building)
+    service = Service(kube, signer, fetching, Stats(), Api(), runners)
     service.background.start(service.notifier.watch)
-    if service.build_notifier:
-        service.background.start(service.build_notifier.watch)
     service.background.start(service.sweeper)
     for runner in runners:
         if runner.held():

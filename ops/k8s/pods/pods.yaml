@@ -339,6 +339,8 @@ spec:
         operations: [CREATE]
         resources: [pods]
   matchConditions:
+    - name: not-latitude-or-actions
+      expression: "!(has(object.spec.nodeSelector) && 'ducktape.industries/builds' in object.spec.nodeSelector && object.spec.nodeSelector['ducktape.industries/builds'] == 'latitude') && !(has(object.metadata.labels) && 'ducktape.industries/program' in object.metadata.labels && object.metadata.labels['ducktape.industries/program'] == 'actions-pods')"
     - name: no-pod-cpu-limit
       expression: "!has(object.spec.resources) || !has(dyn(object.spec.resources).limits) || !('cpu' in dyn(object.spec.resources).limits)"
     - name: no-container-cpu-limit-above-50
@@ -556,10 +558,6 @@ spec:
             - {name: PODS_DUCKTAPE, value: "ducktape --workspace /home/pods --node http://node-http.duckpond.svc:8844"}
             - {name: PODS_KEYS, value: /keys}
             - {name: PODS_RUNNERS, value: "lat-7=/runners/lat-7 lat-5=/runners/lat-5 lat-1=/runners/lat-1 lat-4=/runners/lat-4 lat-8=/runners/lat-8 desktop=/desktop zk-dev=/runners/zk-dev"}
-            - {name: PODS_WARM_POD, value: ""}
-            - {name: PODS_BUILD_IMAGE, value: "localhost:5000/toolchain:436bbb1f713d@sha256:6ae72f0c210a163e5c3fbd52abd55b7638674805f2dd5796adf923b601c5beb7"}
-            - {name: PODS_BUILD_CPU, value: "7"}
-            - {name: PODS_BUILD_MEMORY, value: "28Gi"}
           resources:
             requests: {cpu: 653m}
           ports:
