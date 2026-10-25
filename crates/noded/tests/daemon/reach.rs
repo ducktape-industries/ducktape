@@ -68,7 +68,10 @@ fn a_bundle_put_on_one_validator_is_gathered_over_quic_held_by_a_quorum_and_read
         let bundle: u64 = abi::decode(&output).unwrap();
         let gathered = &live[1].client;
         // the gatherer applies the block where both validators hold the bundle
-        gathered.held(&role, bundle).await.unwrap();
+        gathered
+            .held(&role, bundle, &ed25519::PrivateKey::from_seed(PUTTER_SEED))
+            .await
+            .unwrap();
 
         let ids: Vec<BlobId> = entries.iter().map(|entry| entry.id).collect();
         let framed = [
@@ -179,7 +182,11 @@ fn a_lane_the_validators_vote_open_is_served_from_its_block() {
             .unwrap()
             .clone();
         // the gatherer gathers and receipts the bundle over the lane the vote opened
-        live[1].client.held(&role, bundle).await.unwrap();
+        live[1]
+            .client
+            .held(&role, bundle, &ed25519::PrivateKey::from_seed(PUTTER_SEED))
+            .await
+            .unwrap();
         let framed = blob::frame("page", b"gathered once the lane is open").unwrap();
         assert_eq!(
             live[1].client.blobs(&[id]).await.unwrap(),
@@ -299,11 +306,19 @@ fn a_put_through_a_member_no_one_can_dial_is_gathered_over_the_connections_it_di
             .unwrap()
             .clone();
         // both members that can be dialed gather the bundle from the one that cannot
-        live[2].client.held(&role, bundle).await.unwrap();
+        live[2]
+            .client
+            .held(&role, bundle, &ed25519::PrivateKey::from_seed(PUTTER_SEED))
+            .await
+            .unwrap();
         let framed = blob::frame("page", b"held through a hidden member").unwrap();
         for gathered in &live[..2] {
             // the gatherer applied the block that holds the bundle
-            gathered.client.held(&role, bundle).await.unwrap();
+            gathered
+                .client
+                .held(&role, bundle, &ed25519::PrivateKey::from_seed(PUTTER_SEED))
+                .await
+                .unwrap();
             assert_eq!(
                 gathered.client.blobs(&[id]).await.unwrap(),
                 vec![Some(framed.clone())]
@@ -347,14 +362,21 @@ fn a_member_that_moves_its_halo_address_is_dialed_there_within_the_epoch() {
             .unwrap()
             .clone();
         // the hidden member gathers the bundle once it dials the moved address
-        let since = client.held(&role, bundle).await.unwrap();
+        let since = client
+            .held(&role, bundle, &ed25519::PrivateKey::from_seed(PUTTER_SEED))
+            .await
+            .unwrap();
         assert_eq!(
             since / EPOCH,
             moved / EPOCH,
             "the move landed at {moved} and the bundle was held at {since}, past the epoch's end"
         );
         // the gatherer applied the block that holds the bundle
-        live[1].client.held(&role, bundle).await.unwrap();
+        live[1]
+            .client
+            .held(&role, bundle, &ed25519::PrivateKey::from_seed(PUTTER_SEED))
+            .await
+            .unwrap();
         let framed = blob::frame("page", b"gathered at the new address").unwrap();
         assert_eq!(
             live[1].client.blobs(&[id]).await.unwrap(),
@@ -390,8 +412,15 @@ fn members_no_one_can_reach_over_udp_link_over_halo_carried_on_one_members_http_
             .get(role::BLOBS)
             .unwrap()
             .clone();
-        client.held(&role, bundle).await.unwrap();
-        live[1].client.held(&role, bundle).await.unwrap();
+        client
+            .held(&role, bundle, &ed25519::PrivateKey::from_seed(PUTTER_SEED))
+            .await
+            .unwrap();
+        live[1]
+            .client
+            .held(&role, bundle, &ed25519::PrivateKey::from_seed(PUTTER_SEED))
+            .await
+            .unwrap();
         let framed = blob::frame("page", b"gathered over a relayed halo link").unwrap();
         assert_eq!(
             live[1].client.blobs(&[id]).await.unwrap(),

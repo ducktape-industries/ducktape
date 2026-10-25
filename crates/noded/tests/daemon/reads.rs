@@ -52,7 +52,7 @@ fn a_node_answers_a_read_with_the_blob_of_the_bytes_its_query_answers_and_resume
         landed(&mut answers, &[ANSWERS]).await;
 
         let kept = client
-            .get(Layer::Confirmed, "awaiter", ANSWERS)
+            .state_value("awaiter", ANSWERS)
             .await
             .unwrap()
             .expect("the awaiter kept its answer");
@@ -72,7 +72,7 @@ fn a_node_answers_a_read_with_the_blob_of_the_bytes_its_query_answers_and_resume
         );
         assert!(
             client
-                .scan(Layer::Confirmed, host::PARKED, Scan::prefix(b"read/"))
+                .state_entries(host::PARKED, Scan::prefix(b"read/"))
                 .await
                 .unwrap()
                 .is_empty(),

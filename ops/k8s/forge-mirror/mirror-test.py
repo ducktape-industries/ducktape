@@ -176,31 +176,6 @@ def serve(handler):
     return server, f"http://127.0.0.1:{server.server_address[1]}"
 
 
-class NodeGet(unittest.TestCase):
-    def test_get_posts_a_confirmed_get_and_reads_the_option(self):
-        bodies = []
-
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def do_POST(self):
-                bodies.append((self.path, self.rfile.read(int(self.headers["Content-Length"]))))
-                reply = b"\x01" + mirror.borsh_bytes(b"value") if len(bodies) == 1 else b"\x00"
-                self.send_response(200)
-                self.send_header("Content-Length", str(len(reply)))
-                self.end_headers()
-                self.wfile.write(reply)
-
-            def log_message(self, *args):
-                pass
-
-        server, url = serve(Handler)
-        node = mirror.Node(url + "/")
-        self.assertEqual(node.get("forge", b"key"), b"value")
-        self.assertIsNone(node.get("forge", b"other"))
-        server.shutdown()
-        server.server_close()
-        self.assertEqual(bodies[0], ("/v1/get", b"\x00" + mirror.borsh_text("forge") + mirror.borsh_bytes(b"key")))
-
-
 def app_key():
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric import rsa
@@ -290,14 +265,7 @@ class App(unittest.TestCase):
 
 class FakeNode:
     def __init__(self):
-        self.values = {}
         self.followed = []
-        self.down = False
-
-    def get(self, program, key):
-        if self.down:
-            raise ConnectionRefusedError(111, "Connection refused")
-        return self.values.get((program, key))
 
     def follow(self, program):
         self.followed.append(program)
@@ -358,7 +326,6 @@ class Sync(unittest.TestCase):
     def on_forge(self, oid, pair=None):
         pair = pair or self.config.pairs[0]
         self.put(self.forge, oid, pair.branch)
-        self.node.values[(mirror.FORGE, mirror.ref_key(pair))] = ref_value(oid)
 
     def change(self, program, height, writes):
         return mirror.Wrote(program, mirror.Change(height, writes))
@@ -478,11 +445,13 @@ class Sync(unittest.TestCase):
         self.assertEqual(self.mirror.attempts, {})
         self.assertEqual(self.head(self.github), forge)
 
-    def test_a_node_it_cannot_reach_is_a_failed_attempt_tried_again(self):
-        self.node.down = True
+    def test_a_forge_query_it_cannot_reach_is_a_failed_attempt_tried_again(self):
+        repo = self.mirror.mirror(self.pair)
+        forge_url = repo.forge_url
+        repo.forge_url += "/missing"
         self.assertEqual(self.mirror.sync(self.pair, "test"), "failed")
         self.assertEqual(self.mirror.attempts, {self.pair: 1})
-        self.node.down = False
+        repo.forge_url = forge_url
         ahead = self.commit("forge-only", self.base)
         self.on_forge(ahead)
         self.mirror.wake([self.tick(5)])

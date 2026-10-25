@@ -2,6 +2,9 @@
 //! their settled rows with proofs that hold under there's crosspond root, a forged peer API's rows
 //! hold under no root, the headers and proofs pass the crosspond light client across validator
 //! changes and relay restarts, refused frames, unreached bases and bases on other networks fail.
+mod support;
+use support::Client;
+
 use std::net::{IpAddr, SocketAddr, TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -20,10 +23,9 @@ use fixture_wasm::{
     ACCESS, AWAITS, BLOBS, CROSSPOND, EGRESS, HALO, IDENTITY, PROBE, PROGRAMS, RELAY, VALSET,
 };
 use futures::StreamExt as _;
-use host::Layer;
 use node::Frame;
 use noded::wire::{AcksAsk, Admin, route};
-use noded::{Client, HaloConfig, Listeners, LoadConfig, Logs, Workspace};
+use noded::{HaloConfig, Listeners, LoadConfig, Logs, Workspace};
 use programs_sdk::{MockChain, MockHost, Origin, Roles, Scheme};
 
 const TIME: u64 = 1_700_000_000;
@@ -159,13 +161,13 @@ impl Seat {
                 )
                 .await
                 .unwrap();
-                ready.send(running.http).unwrap();
+                ready.send((running.http, running.daemon.clone())).unwrap();
                 running.stopped(std::future::pending()).await.unwrap();
             });
         });
-        let http = started.recv().unwrap();
+        let (http, daemon) = started.recv().unwrap();
         Live {
-            client: Client::new(format!("http://{http}")),
+            client: Client::from((format!("http://{http}"), daemon)),
             thread,
         }
     }
@@ -328,7 +330,7 @@ async fn serves(client: &Client, key: &[u8], service: &str) {
     let node = fixture_egress::node_key(key);
     let mut changes = client.changes("egress").await.unwrap();
     loop {
-        let row = client.get(Layer::Confirmed, "egress", &node).await.unwrap();
+        let row = client.state_value("egress", &node).await.unwrap();
         let services = row
             .map(|bytes| abi::decode::<egress::NodeRow>(&bytes).unwrap().services)
             .unwrap_or_default();
@@ -364,7 +366,7 @@ async fn closed_over(client: &Client) {
 async fn held<T: borsh::BorshDeserialize>(client: &Client, program: &str, key: &[u8]) -> T {
     let mut changes = client.changes(program).await.unwrap();
     loop {
-        let value = client.get(Layer::Confirmed, program, key).await.unwrap();
+        let value = client.state_value(program, key).await.unwrap();
         if let Some(bytes) = value {
             return abi::decode(&bytes).unwrap();
         }
@@ -453,7 +455,7 @@ fn a_relayed_packet_lands_there_and_the_answer_here_carries_its_ack_after_a_refu
         }
 
         let link_key = fixture_crosspond::link_key(&here_id);
-        let link = b.get(Layer::Confirmed, PROGRAM, &link_key).await.unwrap();
+        let link = b.state_value(PROGRAM, &link_key).await.unwrap();
         let link: Link = abi::decode(&link.unwrap()).unwrap();
         let epoch = link.header.expect("the relay landed a header");
         let header: Header = held(b, PROGRAM, &header_key(&here_id, epoch)).await;
@@ -868,17 +870,13 @@ fn a_forged_peer_api_is_answered_on_as_served_and_holds_under_no_root_while_the_
         let (epoch, low): (u64, abi::role::crosspond::ProvenLow) =
             held(b, PROGRAM, &lowered_key(&here_id, 3)).await;
         for seq in [1, 2] {
-            let receipt = b
-                .get(Layer::Confirmed, PROGRAM, &receipt_key(&here_id, seq))
-                .await;
+            let receipt = b.state_value(PROGRAM, &receipt_key(&here_id, seq)).await;
             assert_eq!(
                 receipt.unwrap(),
                 None,
                 "packet {seq} is below the proven mark"
             );
-            let settled = b
-                .get(Layer::Confirmed, PROGRAM, &settled_key(&here_id, seq))
-                .await;
+            let settled = b.state_value(PROGRAM, &settled_key(&here_id, seq)).await;
             assert_eq!(
                 settled.unwrap(),
                 None,
@@ -943,7 +941,7 @@ async fn vote(seat: &Seat, client: &Client, motion: validators::Motion) -> u64 {
 
 async fn link_there(client: &Client) -> Link {
     let key = fixture_crosspond::link_key(&id_of(HERE));
-    let link = client.get(Layer::Confirmed, PROGRAM, &key).await.unwrap();
+    let link = client.state_value(PROGRAM, &key).await.unwrap();
     abi::decode(&link.unwrap()).unwrap()
 }
 
@@ -1065,7 +1063,7 @@ fn packets_cross_once_in_order_while_the_validators_turn_over_and_the_relay_rest
         let mut headers = Vec::new();
         for epoch in first..=epoch_of(halted) + 1 {
             let key = header_key(&here_id, epoch);
-            let kept = t.get(Layer::Confirmed, PROGRAM, &key).await.unwrap();
+            let kept = t.state_value(PROGRAM, &key).await.unwrap();
             let landed = kept.map(|header| (epoch, abi::decode(&header).unwrap()));
             headers.extend(landed);
         }

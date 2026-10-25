@@ -154,7 +154,7 @@ fn a_fork_runs_alone_takes_an_op_as_any_signer_and_serves_no_join() {
             matches!(receipt.outcome, Outcome::Applied { .. }),
             "{receipt:?}"
         );
-        let value = client.get(Layer::Confirmed, "probe", b"as").await.unwrap();
+        let value = client.state_value("probe", b"as").await.unwrap();
         assert_eq!(value.as_deref(), Some(b"1".as_slice()));
 
         for route in [

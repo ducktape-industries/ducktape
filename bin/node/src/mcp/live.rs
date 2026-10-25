@@ -201,7 +201,10 @@ impl Network for Live<'_> {
             }
         };
         let bundle: u64 = abi::decode(&output).map_err(|refusal| refusal.sentence)?;
-        self.client.held(&role, bundle).await.sentence()?;
+        self.client
+            .held(&role, bundle, &self.key)
+            .await
+            .sentence()?;
         Ok(ids)
     }
 }

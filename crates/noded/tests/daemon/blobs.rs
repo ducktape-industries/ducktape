@@ -296,7 +296,10 @@ fn a_block_whose_blob_no_member_gives_over_halo_applies_with_the_blob_from_the_j
         let (id, bundle) = put_page(&client, &page, 1).await;
         let status = client.status().await.unwrap();
         let role = status.roles.get(role::BLOBS).unwrap().clone();
-        client.held(&role, bundle).await.unwrap();
+        client
+            .held(&role, bundle, &ed25519::PrivateKey::from_seed(PUTTER_SEED))
+            .await
+            .unwrap();
         let mut changes = follower.client.changes("probe").await.unwrap();
         let steps = vec![Step::Op(HostOp::BlobGet(id)), set(b"read", b"1")];
         let read = frame(&client, &alice, steps).await;
@@ -723,7 +726,7 @@ fn a_follower_whose_block_reads_a_blob_no_member_holds_readopts_the_state_at_the
         let mut blocks = client.changes(host::RECENT).await.unwrap();
         while follower
             .client
-            .get(Layer::Confirmed, "probe", b"after")
+            .state_value("probe", b"after")
             .await
             .unwrap()
             .is_none()
@@ -750,7 +753,7 @@ fn a_follower_whose_block_reads_a_blob_no_member_holds_readopts_the_state_at_the
         let mut blocks = client.changes(host::RECENT).await.unwrap();
         while follower
             .client
-            .get(Layer::Confirmed, "probe", b"again")
+            .state_value("probe", b"again")
             .await
             .unwrap()
             .is_none()
@@ -857,7 +860,7 @@ fn a_follower_whose_state_lost_its_height_joins_again_from_its_source_when_it_st
         let mut blocks = client.changes(host::RECENT).await.unwrap();
         while follower
             .client
-            .get(Layer::Confirmed, "probe", b"after")
+            .state_value("probe", b"after")
             .await
             .unwrap()
             .is_none()

@@ -26,8 +26,8 @@ use tower_http::cors::{Any, CorsLayer};
 use crate::changes::{self, Fanout, Published, Subscription};
 use crate::ctx::{Ctx, EgressSigner};
 use crate::wire::{
-    AcksAsk, Admin, BlockAsk, Blocks, EgressPlan, EgressSet, FactsAsk, FactsPage, Finalized, Get,
-    Located, Network, Page, Play, Query, Range, Submit, Submitted, TxAsk, TxPage, TxRange, route,
+    AcksAsk, Admin, BlockAsk, Blocks, EgressPlan, EgressSet, FactsAsk, FactsPage, Finalized,
+    Located, Network, Page, Play, Query, Submit, Submitted, TxAsk, TxPage, TxRange, route,
 };
 use crate::{Context, Daemon, cores, offload};
 
@@ -184,8 +184,6 @@ fn router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
         .route(route::STATUS, get(status::<E>))
         .route(route::NETWORK, get(network::<E>))
         .route(route::HALO_SELF, get(halo_self::<E>))
-        .route(route::GET, post(get_value::<E>))
-        .route(route::SCAN, post(scan::<E>))
         .route(route::BLOB_GET, post(blob_get::<E>))
         .route(route::BLOBS, post(blobs::<E>))
         .route(route::BLOBS_ZSTD, post(blobs_zstd::<E>))
@@ -520,48 +518,6 @@ fn counted<E: Context>(ctx: &Ctx<E>, program: ProgramId, queried: host::Queried)
         Ok(bytes) => Reply::Answered(bytes),
         Err(refusal) => Reply::Refused(refusal),
     }
-}
-
-async fn get_value<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<Option<Vec<u8>>> {
-    let get: Get = match abi::decode(&body) {
-        Ok(get) => get,
-        Err(refusal) => return Reply::Refused(refusal),
-    };
-    let reading = match ctx.reading(get.layer) {
-        Ok(reading) => reading,
-        Err(error) => return failed(error),
-    };
-    answered(
-        offload(move || {
-            let source = reading.source();
-            match source.place_of(&get.program) {
-                Some(place) => source.view(get.layer).get(&place, &get.key),
-                None => Ok(None),
-            }
-        })
-        .await,
-    )
-}
-
-async fn scan<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<Vec<abi::Entry>> {
-    let range: Range = match abi::decode(&body) {
-        Ok(range) => range,
-        Err(refusal) => return Reply::Refused(refusal),
-    };
-    let reading = match ctx.reading(range.layer) {
-        Ok(reading) => reading,
-        Err(error) => return failed(error),
-    };
-    answered(
-        offload(move || {
-            let source = reading.source();
-            match source.place_of(&range.program) {
-                Some(place) => source.view(range.layer).scan(&place, &range.scan),
-                None => Ok(Vec::new()),
-            }
-        })
-        .await,
-    )
 }
 
 async fn blob_get<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<Option<Vec<u8>>> {

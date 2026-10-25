@@ -60,10 +60,6 @@ def borsh_bytes(data):
     return len(data).to_bytes(4, "little") + data
 
 
-def borsh_text(value):
-    return borsh_bytes(value.encode())
-
-
 def borsh_vec(items):
     return len(items).to_bytes(4, "little") + b"".join(items)
 
@@ -211,12 +207,6 @@ class Node:
     def __init__(self, url):
         self.url = url.rstrip("/")
 
-    def get(self, program, key):
-        body = u8(0) + borsh_text(program) + borsh_bytes(key)
-        request = urllib.request.Request(f"{self.url}/v1/get", data=body, method="POST", headers={"User-Agent": "forge-mirror"})
-        with urllib.request.urlopen(request) as answer:
-            return Reader(answer.read()).option_bytes()
-
     def follow(self, program):
         return Changes(self.url, program)
 
@@ -310,6 +300,10 @@ class Mirror:
         if ran.returncode != 0:
             raise Stopped("git_failed", f"git {' '.join(args[:2])} in {self.path.name}: {' / '.join(ran.stderr.strip().splitlines())}")
         return ran.stdout
+
+    def forge_head(self, branch):
+        listed = self.must("ls-remote", self.forge_url, f"refs/heads/{branch}").split()
+        return listed[0] if listed else None
 
     def github_head(self, branch, auth):
         listed = self.must("ls-remote", self.github_url, f"refs/heads/{branch}", auth=auth).split()
@@ -408,7 +402,7 @@ class Follower:
         return self.mirrors[pair.forge]
 
     def forge_head(self, pair):
-        return oid_of(self.node.get(FORGE, ref_key(pair)))
+        return self.mirror(pair).forge_head(pair.branch)
 
     def follow(self, program):
         changes = self.node.follow(program)

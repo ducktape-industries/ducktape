@@ -463,11 +463,7 @@ fn a_node_stopped_before_the_roll_runs_again_only_once_roll_syncs_it_to_a_head_p
         let status = follower.client.status().await.unwrap();
         assert!(status.height + 1 >= stamp.from, "{status:?}");
         assert_eq!(
-            follower
-                .client
-                .get(Layer::Confirmed, "probe", b"a")
-                .await
-                .unwrap(),
+            follower.client.state_value("probe", b"a").await.unwrap(),
             Some(b"while it was down".to_vec())
         );
     });
@@ -551,11 +547,7 @@ fn a_late_validator_joins_by_state_sync_and_follows() {
         let status = joined.client.status().await.unwrap();
         assert!(status.height >= first.height, "{status:?}");
         assert_eq!(
-            joined
-                .client
-                .get(Layer::Confirmed, "probe", b"a")
-                .await
-                .unwrap(),
+            joined.client.state_value("probe", b"a").await.unwrap(),
             Some(b"1".to_vec())
         );
         let mut changes = joined.client.changes("probe").await.unwrap();

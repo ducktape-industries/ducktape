@@ -1,5 +1,8 @@
 //! A node indexes why each frame its blocks carry did not apply, serves the index at
 //! `/v1/activity`, and after a stop opens the index where it left it.
+mod support;
+use support::Client;
+
 use std::net::{IpAddr, TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
@@ -13,11 +16,10 @@ use fixture_probe::Step;
 use fixture_wasm::{ACCESS, AWAITS, BLOBS, EGRESS, HALO, IDENTITY, PROBE, PROGRAMS, VALSET};
 use futures::StreamExt as _;
 use futures::channel::oneshot;
-use host::Layer;
 use node::{Frame, Preconfirm};
 use noded::wire::Blocks;
 use noded::wire::activity::{Indexed, PageRequest, Query, Reply};
-use noded::{Client, Daemon, HaloConfig, Listeners, LoadConfig, Logs, Workspace};
+use noded::{Daemon, HaloConfig, Listeners, LoadConfig, Logs, Workspace};
 
 const NETWORK: &str = "activity";
 const FRAMES: u64 = 3;
@@ -237,7 +239,7 @@ fn a_node_indexes_why_its_blocks_frames_did_not_apply_and_reopens_its_index_wher
 
     let runtime = client_runtime();
     let first = start(&workspace, bound);
-    let client = Client::new(first.http.clone());
+    let client = Client::from((first.http.clone(), first.daemon.clone()));
     let writer = ed25519::PrivateKey::from_seed(7);
     let (frames, span) = runtime.block_on(async {
         let anchor = client.status().await.unwrap().anchor();
@@ -253,12 +255,7 @@ fn a_node_indexes_why_its_blocks_frames_did_not_apply_and_reopens_its_index_wher
                 .unwrap();
         }
         let last = key(FRAMES - 1);
-        while client
-            .get(Layer::Confirmed, "probe", &last)
-            .await
-            .unwrap()
-            .is_none()
-        {
+        while client.state_value("probe", &last).await.unwrap().is_none() {
             blocks.next().await.unwrap().unwrap();
         }
         let landed = client.status().await.unwrap().height;
@@ -302,7 +299,7 @@ fn a_node_indexes_why_its_blocks_frames_did_not_apply_and_reopens_its_index_wher
     first.stopped();
 
     let second = start(&workspace, listeners());
-    let client = Client::new(second.http.clone());
+    let client = Client::from((second.http.clone(), second.daemon.clone()));
     let (reopened, again) = runtime.block_on(async {
         let span = indexed_to(&second.daemon, span.height).await;
         (span, probed(&client).await)

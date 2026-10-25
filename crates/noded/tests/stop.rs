@@ -1,5 +1,8 @@
 //! A node stopped while a state-sync request waits on it and its store compacts logs no error,
 //! and the next start opens that state with nothing to replay.
+mod support;
+use support::Client;
+
 use std::net::{IpAddr, TcpListener, UdpSocket};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
@@ -14,9 +17,8 @@ use fixture_probe::Step;
 use fixture_wasm::{ACCESS, AWAITS, BLOBS, EGRESS, HALO, IDENTITY, PROBE, PROGRAMS, VALSET};
 use futures::StreamExt as _;
 use futures::channel::oneshot;
-use host::Layer;
 use node::{Frame, Preconfirm};
-use noded::{Client, Daemon, HaloConfig, Listeners, LoadConfig, Logs, Workspace};
+use noded::{Daemon, HaloConfig, Listeners, LoadConfig, Logs, Workspace};
 use statesync::Exchange as _;
 
 const NETWORK: &str = "stop";
@@ -217,7 +219,7 @@ fn a_node_stopped_while_it_serves_state_sync_and_compacts_logs_no_error_and_open
         thread,
     } = start(&workspace, bound);
     let runtime = client_runtime();
-    let client = Client::new(http);
+    let client = Client::from((http, daemon.clone()));
     let writer = ed25519::PrivateKey::from_seed(7);
     let stopped_at = runtime.block_on(async {
         let anchor = client.status().await.unwrap().anchor();
@@ -229,12 +231,7 @@ fn a_node_stopped_while_it_serves_state_sync_and_compacts_logs_no_error_and_open
                 .unwrap();
         }
         let last = key(FRAMES - 1, SETS - 1);
-        while client
-            .get(Layer::Confirmed, "probe", &last)
-            .await
-            .unwrap()
-            .is_none()
-        {
+        while client.state_value("probe", &last).await.unwrap().is_none() {
             blocks.next().await.unwrap().unwrap();
         }
         let statesync::Response::Head(head) =
@@ -311,7 +308,7 @@ fn a_node_stopped_while_it_serves_state_sync_and_compacts_logs_no_error_and_open
 
     let second = start(&workspace, listeners());
     let reopened = runtime
-        .block_on(Client::new(second.http.clone()).status())
+        .block_on(Client::from(second.http.clone()).status())
         .unwrap();
     assert!(reopened.height >= stopped_at);
     second.stop.send(()).unwrap();

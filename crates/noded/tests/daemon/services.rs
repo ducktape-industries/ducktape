@@ -270,7 +270,7 @@ async fn lane_landed(
     key: &[u8],
 ) -> Vec<u8> {
     loop {
-        if let Some(bytes) = client.get(Layer::Confirmed, "egress", key).await.unwrap() {
+        if let Some(bytes) = client.state_value("egress", key).await.unwrap() {
             return bytes;
         }
         changes.next().await.unwrap().unwrap();
@@ -443,7 +443,7 @@ fn a_box_with_no_node_serves_egress_through_a_relay_and_its_stream_ends_unserved
     runtime.block_on(async {
         let mut changes = client.changes("egress").await.unwrap();
         let row = client
-            .get(Layer::Confirmed, "egress", &fixture_egress::request_key(id))
+            .state_value("egress", &fixture_egress::request_key(id))
             .await
             .unwrap()
             .expect("the request the box left mid-stream is still open");
@@ -456,7 +456,7 @@ fn a_box_with_no_node_serves_egress_through_a_relay_and_its_stream_ends_unserved
             egress::Answer::Failed("expired".to_owned())
         );
         let end = fixture_egress::end_key(id);
-        let ended = client.get(Layer::Confirmed, "egress", &end).await.unwrap();
+        let ended = client.state_value("egress", &end).await.unwrap();
         assert_eq!(ended, None, "the dead box ended the stream");
         for (seat, node) in seats.iter().zip(&live) {
             seat.admin(&node.client, Admin::Shutdown).await;
@@ -546,7 +546,7 @@ fn a_box_sends_an_answer_larger_than_a_block_carries_as_a_failure() {
         };
         let id: u64 = abi::decode(&output).unwrap();
         let open = client
-            .get(Layer::Confirmed, "egress", &fixture_egress::request_key(id))
+            .state_value("egress", &fixture_egress::request_key(id))
             .await
             .unwrap();
         let answer = match open {
@@ -608,7 +608,7 @@ fn a_box_answers_a_request_whose_body_no_member_holds_failed_and_serves_the_rest
         };
         let id: u64 = abi::decode(&output).unwrap();
         let row = client
-            .get(Layer::Confirmed, "egress", &fixture_egress::request_key(id))
+            .state_value("egress", &fixture_egress::request_key(id))
             .await
             .unwrap()
             .expect("the request whose body no member holds is open");
@@ -649,7 +649,7 @@ fn a_box_started_before_its_node_serves_once_the_node_answers_and_again_after_it
     seat.init(&founding);
     let runtime = client_runtime();
     let (echo, _chunks) = runtime.block_on(lane_upstream());
-    let client = Client::new(format!("http://{}", seat.http));
+    let client = Client::from(format!("http://{}", seat.http));
     let (unreached, _) = ::tokio::sync::watch::channel(0);
     let Boxed {
         key,
@@ -658,6 +658,7 @@ fn a_box_started_before_its_node_serves_once_the_node_answers_and_again_after_it
         thread,
     } = boxed(root.path(), &client, echo, unreached, &seat);
     let live = seat.start();
+    let client = live.client.clone();
     runtime.block_on(racing(&mut gone, async {
         let mut changes = client.changes("egress").await.unwrap();
         recorded(&client, &mut changes, &key, &["echo"]).await;
@@ -667,6 +668,7 @@ fn a_box_started_before_its_node_serves_once_the_node_answers_and_again_after_it
     live.thread.join().unwrap();
     *seat.held.lock().unwrap() = Some(rebound(&seat));
     let restarted = seat.start();
+    let client = restarted.client.clone();
     runtime.block_on(racing(&mut gone, async {
         let mut changes = client.changes("egress").await.unwrap();
         pinged(&client, &mut changes, "echo").await;

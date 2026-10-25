@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use abi::Receipt;
 use abi::role::crosspond::Acked;
-use abi::{BlobId, Entry, ProgramId, Refusal, Scan, reason};
+use abi::{BlobId, ProgramId, Refusal, reason};
 use borsh::{BorshDeserialize, BorshSerialize};
 use futures::{SinkExt as _, Stream, StreamExt as _};
 use host::{ANCHOR_WINDOW, Layer, RECENT, SubmissionId};
@@ -15,8 +15,8 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::wire::{
     AcksAsk, Ask, BlockAsk, BlockRef, Blocks, Change, FactsAsk, FactsPage, Finalized, Forwarded,
-    Get, HaloSelf, Head, Located, Network, Page, Play, Query, Range, Status, Submit, Submitted,
-    TxAsk, TxPage, TxRange, activity, route,
+    HaloSelf, Head, Located, Network, Page, Play, Query, Status, Submit, Submitted, TxAsk, TxPage,
+    TxRange, activity, route,
 };
 use crate::{Error, Result};
 
@@ -150,24 +150,6 @@ impl Client {
         self.post(route::QUERY, &Query { layer, ask }).await
     }
 
-    pub async fn get(&self, layer: Layer, program: &str, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        let get = Get {
-            layer,
-            program: program.to_owned(),
-            key: key.to_vec(),
-        };
-        self.post(route::GET, &get).await
-    }
-
-    pub async fn scan(&self, layer: Layer, program: &str, scan: Scan) -> Result<Vec<Entry>> {
-        let range = Range {
-            layer,
-            program: program.to_owned(),
-            scan,
-        };
-        self.post(route::SCAN, &range).await
-    }
-
     pub async fn blob(&self, id: BlobId) -> Result<Option<Vec<u8>>> {
         self.post(route::BLOB_GET, &id).await
     }
@@ -203,23 +185,38 @@ impl Client {
         answered(response).await
     }
 
-    pub async fn held(&self, role: &str, bundle: u64) -> Result<u64> {
-        let key = blob::contract::bundle_key(bundle);
+    pub async fn held(
+        &self,
+        role: &str,
+        bundle: u64,
+        key: &commonware_cryptography::ed25519::PrivateKey,
+    ) -> Result<u64> {
         let mut changes = self.changes(role).await?;
-        let recorded = self.get(Layer::Confirmed, role, &key).await?;
-        if let Some(since) = blob::contract::held_since(recorded.as_deref()) {
-            return Ok(since);
-        }
-        while let Some(change) = changes.next().await {
-            let written = change?
-                .writes
-                .into_iter()
-                .find_map(|(written, value)| (written == key).then_some(value));
-            if let Some(since) = blob::contract::held_since(written.flatten().as_deref()) {
+        loop {
+            let status = self.status().await?;
+            let frame = Frame::sign_query(
+                key,
+                status.network.as_bytes(),
+                status.anchor(),
+                role,
+                abi::encode(&blob::contract::Query::Bundle { n: bundle }),
+            );
+            let answer = self.query(Layer::Confirmed, frame.encode()).await?;
+            let reply = abi::decode(&answer).map_err(Error::Decode)?;
+            let blob::contract::Reply::Bundle(recorded) = reply else {
+                return Err(Error::Decode(Refusal::new(
+                    reason::INVALID_INPUT,
+                    "the blobs Bundle query answered a different reply",
+                )));
+            };
+            if let Some(since) = recorded.and_then(|recorded| recorded.held_since()) {
                 return Ok(since);
             }
+            let Some(change) = changes.next().await else {
+                return Err(Error::Closed);
+            };
+            change?;
         }
-        Err(Error::Closed)
     }
 
     pub async fn blobs(&self, ids: &[BlobId]) -> Result<Vec<Option<Vec<u8>>>> {

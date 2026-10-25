@@ -14,7 +14,7 @@ use node::{Preconfirm, Source, Taken};
 
 use crate::changes::Subscription;
 use crate::crosspond::{Asked, Unbuilt};
-use crate::view::{Reading, View};
+use crate::view::View;
 use crate::wire::{
     AcksAsk, BlockAsk, Blocks, FactsAsk, FactsPage, Finalized, Located, Network, Page, TxAsk,
     TxPage, TxRange, activity,
@@ -71,13 +71,6 @@ impl<E: Context> Ctx<E> {
 
     pub(crate) fn view(&self) -> &Arc<View<E>> {
         &self.view
-    }
-
-    pub(crate) fn reading(&self, layer: Layer) -> Result<Reading<E>> {
-        match layer {
-            Layer::Confirmed => Ok(Reading::Confirmed(self.view.clone())),
-            Layer::Preconfirmed => self.daemon.current.reading(layer),
-        }
     }
 
     pub(crate) fn network_id(&self) -> Vec<u8> {

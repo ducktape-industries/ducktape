@@ -2,6 +2,10 @@
 // The seats, foundings and helpers several features share live here; each feature's tests
 // are a module of their own beside this file.
 
+#[path = "../support/mod.rs"]
+mod support;
+use support::Client;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use std::io::{Read as _, Write as _};
@@ -48,7 +52,7 @@ use noded::wire::{
 };
 
 use noded::{
-    Client, Endpoint, HaloConfig, Listen, Listeners, LoadConfig, Logs, Running, Upload, Workspace,
+    Endpoint, HaloConfig, Listen, Listeners, LoadConfig, Logs, Running, Upload, Workspace,
 };
 
 use tracing::instrument::WithSubscriber as _;
@@ -244,7 +248,7 @@ impl Seat {
             noded::join(
                 context,
                 &self.workspace,
-                source.clone(),
+                noded::Client::clone(source),
                 address,
                 self.halo_address(),
                 None,
@@ -294,13 +298,15 @@ impl Seat {
                 )
                 .await
                 .unwrap();
-                ready.send((running.http, hand(&running))).unwrap();
+                ready
+                    .send((running.http, running.daemon.clone(), hand(&running)))
+                    .unwrap();
                 running.stopped(std::future::pending()).await.unwrap();
             });
         });
-        let (http, handed) = started.recv().unwrap();
+        let (http, daemon, handed) = started.recv().unwrap();
         let live = Live {
-            client: Client::new(format!("http://{http}")),
+            client: Client::from((format!("http://{http}"), daemon)),
             thread,
         };
         (live, handed)
@@ -614,7 +620,7 @@ fn reached(runtime: &::tokio::runtime::Runtime, root: &Path, dialer: Seat, diale
 
 async fn recorded_services(client: &Client, key: &[u8]) -> Vec<String> {
     let row = client
-        .get(Layer::Confirmed, "egress", &fixture_egress::node_key(key))
+        .state_value("egress", &fixture_egress::node_key(key))
         .await
         .unwrap();
     row.map(|bytes| abi::decode::<egress::NodeRow>(&bytes).unwrap().services)
@@ -663,7 +669,7 @@ async fn answered(
 ) -> egress::Answer {
     let key = fixture_egress::answer_key(id);
     loop {
-        let answer = client.get(Layer::Confirmed, "egress", &key).await.unwrap();
+        let answer = client.state_value("egress", &key).await.unwrap();
         if let Some(bytes) = answer {
             return abi::decode(&bytes).unwrap();
         }
@@ -705,3 +711,15 @@ mod reads;
 mod services;
 mod state_lane;
 mod writer;
+
+impl Client {
+    pub async fn state_entries(&self, program: &str, scan: Scan) -> noded::Result<Vec<abi::Entry>> {
+        let view = self.daemon().view()?;
+        let source = view.source();
+        let place = match program {
+            host::PARKED => program.to_owned(),
+            _ => source.place_of(program).unwrap(),
+        };
+        Ok(source.view(Layer::Confirmed).scan(&place, &scan).unwrap())
+    }
+}

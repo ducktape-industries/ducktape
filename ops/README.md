@@ -1066,7 +1066,9 @@ one up for another network.
 - `k8s/forge-mirror/mirror.py` is forge-mirror, running on fabrics-1 as
   Deployment `forge-mirror`. It follows duckpond's forge writes over
   `/v1/changes/forge`. A block that moves a followed forge branch starts one
-  job for that branch, and so does a start. A job fast-forwards GitHub's
+  job for that branch, and so does a start. Branch heads are read with
+  `git ls-remote` through git-remote-duck and forge's program queries, not
+  directly from the node's state. A job fast-forwards GitHub's
   branch of the same name to forge's head with a plain push, so it never drops
   a commit. When GitHub's branch holds a commit forge lacks, the job pushes
   nothing to that branch and logs the warning `mirror_diverged` with both

@@ -165,7 +165,15 @@ fn a_member_node_checks_a_call_itself_and_refuses_one_sent_straight_down_the_lan
     let udp = UdpSocket::bind((outbound_ip(), 0)).unwrap();
     let registered = udp.local_addr().unwrap().to_string();
     runner(&rogue.runtime_dir())
-        .start(|context| noded::enroll(context, &rogue, through.clone(), registered, None))
+        .start(|context| {
+            noded::enroll(
+                context,
+                &rogue,
+                noded::Client::clone(through),
+                registered,
+                None,
+            )
+        })
         .unwrap();
     let served = &live[1].client;
     let member = serving.identity.public_key();

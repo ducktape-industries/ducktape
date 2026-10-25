@@ -10,7 +10,7 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::PathBuf;
 
 use abi::role::validators::{Grant, Invite, Motion, Op, QueryPolicy, Voted};
-use abi::{BlobId, HashKind, Outcome, Receipt, Scan, Scheme, role};
+use abi::{BlobId, HashKind, Outcome, Receipt, Scheme, role};
 use clap::{Args, Parser, Subcommand};
 use commonware_cryptography::{Signer as _, ed25519};
 use commonware_runtime::Runner as _;
@@ -182,27 +182,6 @@ enum Verb {
                  and post each answer, signed by the active wallet key"
     )]
     Bridge(BridgeVerb),
-    #[command(about = "print a key's value; the key is hex, the value is raw")]
-    Get {
-        program: String,
-        key: String,
-        #[arg(long)]
-        confirmed: bool,
-    },
-    #[command(about = "list a key range, one hex key and value per line")]
-    Scan {
-        program: String,
-        #[arg(long, default_value = "")]
-        lo: String,
-        #[arg(long)]
-        hi: Option<String>,
-        #[arg(long)]
-        reverse: bool,
-        #[arg(long)]
-        limit: Option<u64>,
-        #[arg(long)]
-        confirmed: bool,
-    },
     #[command(subcommand, about = "the content-addressed blobs the node holds")]
     Blob(BlobVerb),
     #[command(about = "follow a program's confirmed writes, one line per key")]
@@ -1284,44 +1263,6 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
         Verb::Bridge(BridgeVerb::Relay { .. }) => {
             unreachable!("handled before the client is built")
         }
-        Verb::Get {
-            program,
-            key,
-            confirmed,
-        } => {
-            let key = hex::decode(key).sentence()?;
-            match client
-                .get(layer(confirmed), &program, &key)
-                .await
-                .sentence()?
-            {
-                Some(value) => emit(&value),
-                None => Err("absent".into()),
-            }
-        }
-        Verb::Scan {
-            program,
-            lo,
-            hi,
-            reverse,
-            limit,
-            confirmed,
-        } => {
-            let scan = Scan {
-                lo: hex::decode(lo).sentence()?,
-                hi: hi.map(hex::decode).transpose().sentence()?,
-                reverse,
-                limit,
-            };
-            for entry in client
-                .scan(layer(confirmed), &program, scan)
-                .await
-                .sentence()?
-            {
-                println!("{}\t{}", hex::encode(entry.key), hex::encode(entry.value));
-            }
-            Ok(())
-        }
         Verb::Blob(BlobVerb::Get { id }) => match client.blob(blob_id(&id)?).await.sentence()? {
             Some(framed) => emit(&framed),
             None => Err("absent".into()),
@@ -1540,7 +1481,7 @@ async fn put_blobs(
     };
     let bundle: u64 = abi::decode(&output).map_err(|refusal| refusal.sentence)?;
     println!("bundle {bundle} put at block {height}");
-    let since = client.held(role, bundle).await.sentence()?;
+    let since = client.held(role, bundle, &key).await.sentence()?;
     println!("bundle {bundle} held since block {since}");
     Ok(())
 }

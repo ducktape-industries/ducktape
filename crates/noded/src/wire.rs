@@ -1,5 +1,5 @@
 use abi::Receipt;
-use abi::{ProgramId, Refusal, Root, Scan};
+use abi::{ProgramId, Refusal, Root};
 use borsh::{BorshDeserialize, BorshSerialize};
 use host::{Layer, Tip};
 use node::Preconfirm;
@@ -14,8 +14,6 @@ pub mod route {
     pub const STATUS: &str = "/v1/status";
     pub const SUBMIT: &str = "/v1/submit";
     pub const QUERY: &str = "/v1/query";
-    pub const GET: &str = "/v1/get";
-    pub const SCAN: &str = "/v1/scan";
     pub const BLOB_GET: &str = "/v1/blob/get";
     pub const BLOB_PUT: &str = "/v1/blob/put";
     pub const BLOB_MISSING: &str = "/v1/blob/missing";
@@ -129,20 +127,6 @@ pub struct Query {
 pub enum Ask {
     Signed(Vec<u8>),
     Unsigned { target: ProgramId, payload: Vec<u8> },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub struct Get {
-    pub layer: Layer,
-    pub program: ProgramId,
-    pub key: Vec<u8>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub struct Range {
-    pub layer: Layer,
-    pub program: ProgramId,
-    pub scan: Scan,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]

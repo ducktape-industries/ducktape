@@ -1,3 +1,6 @@
+#[path = "client/held.rs"]
+mod held;
+
 use abi::Root;
 use axum::Router;
 use axum::extract::WebSocketUpgrade;

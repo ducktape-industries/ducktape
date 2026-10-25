@@ -23,6 +23,15 @@ fn a_validator_serves_its_network_over_http() {
     let alice = ed25519::PrivateKey::from_seed(11);
 
     let kept = client_runtime().block_on(async {
+        for route in ["/v1/get", "/v1/scan"] {
+            let answer = reqwest::Client::new()
+                .post(format!("{}{route}", client.base()))
+                .body(vec![0])
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(answer.status(), reqwest::StatusCode::NOT_FOUND);
+        }
         let status = client.status().await.unwrap();
         assert_eq!(status.network, NETWORK);
         assert_eq!(status.epoch_length, EPOCH_LENGTH);
@@ -91,21 +100,27 @@ fn a_validator_serves_its_network_over_http() {
             matches!(receipt.outcome, Outcome::Applied { .. }),
             "{receipt:?}"
         );
+        let request = query_frame(
+            &client,
+            &alice,
+            "probe",
+            abi::encode(&vec![Step::Op(HostOp::Get(b"a".to_vec()))]),
+        )
+        .await;
+        let answer = client.query(Layer::Preconfirmed, request).await.unwrap();
+        let replies: Vec<Reply> = abi::decode(&answer).unwrap();
         assert_eq!(
-            client
-                .get(Layer::Preconfirmed, "probe", b"a")
-                .await
-                .unwrap(),
-            Some(b"1".to_vec())
+            replies,
+            vec![Reply::Host(HostReply::Value(Some(b"1".to_vec())))]
         );
         let change = changes.next().await.unwrap().unwrap();
         assert_eq!(change.writes, vec![(b"a".to_vec(), Some(b"1".to_vec()))]);
         assert_eq!(
-            client.get(Layer::Confirmed, "probe", b"a").await.unwrap(),
+            client.state_value("probe", b"a").await.unwrap(),
             Some(b"1".to_vec())
         );
         let entries = client
-            .scan(Layer::Confirmed, "probe", Scan::prefix(b""))
+            .state_entries("probe", Scan::prefix(b""))
             .await
             .unwrap();
         assert_eq!(entries.len(), 1);

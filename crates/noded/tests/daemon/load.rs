@@ -93,7 +93,7 @@ async fn park_and_resume(client: &Client, key: &ed25519::PrivateKey, round: u64)
         .collect();
     applied_all(client, &parks).await;
     let owed = client
-        .scan(Layer::Confirmed, "oracle", Scan::prefix(b"owed/"))
+        .state_entries("oracle", Scan::prefix(b"owed/"))
         .await
         .unwrap();
     let anchor = client.status().await.unwrap().anchor();
@@ -210,7 +210,7 @@ impl statesync::Exchange for Held {
         &self,
         ids: Vec<abi::BlobId>,
     ) -> impl futures::Stream<Item = noded::Result<Option<Vec<u8>>>> + Send {
-        statesync::Exchange::stream_blobs(&self.client, ids)
+        statesync::Exchange::stream_blobs(&*self.client, ids)
     }
 }
 
@@ -254,7 +254,8 @@ pub(crate) async fn agreed(clients: &[Client]) -> Vec<u64> {
     let mut seen: Vec<BTreeMap<u64, abi::Root>> = clients.iter().map(|_| BTreeMap::new()).collect();
     loop {
         ticks.next().await.unwrap().unwrap();
-        let statuses = futures::future::join_all(clients.iter().map(Client::status)).await;
+        let statuses =
+            futures::future::join_all(clients.iter().map(|client| client.status())).await;
         for (status, heights) in statuses.into_iter().zip(seen.iter_mut()) {
             let status = status.unwrap();
             heights.insert(status.height, status.root);
@@ -423,7 +424,10 @@ async fn held_under_a_submit_flood(client: &Client, page: &Path) {
     let (_, bundle) = put_page(client, page, 1).await;
     let status = client.status().await.unwrap();
     let role = status.roles.bound(role::BLOBS).unwrap();
-    client.held(role, bundle).await.unwrap();
+    client
+        .held(role, bundle, &ed25519::PrivateKey::from_seed(PUTTER_SEED))
+        .await
+        .unwrap();
     stop.send_replace(true);
     floods.join_all().await;
 }
@@ -440,11 +444,11 @@ fn sync_flood(
         let answered = answered.clone();
         floods.spawn(async move {
             while !*stopped.borrow() {
-                let asked = statesync::Exchange::exchange(&client, statesync::Request::Head).await;
+                let asked = statesync::Exchange::exchange(&*client, statesync::Request::Head).await;
                 let Some(request) = asked.ok().as_ref().and_then(first_target) else {
                     continue;
                 };
-                let synced = statesync::Exchange::exchange(&client, request).await;
+                let synced = statesync::Exchange::exchange(&*client, request).await;
                 if matches!(synced, Ok(statesync::Response::Sync(_))) {
                     answered.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
