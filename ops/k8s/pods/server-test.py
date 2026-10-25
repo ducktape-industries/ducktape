@@ -1327,11 +1327,37 @@ class Status(Served):
         self.assertEqual(status, 404)
         self.assertIn(NOT_FOUND, answer["error"])
 
-    def test_the_list_holds_every_pod_in_the_namespace(self):
-        self.kube.answer("list", ran({"items": [pod_json(), pod_json(name="web-7c9", requester=None)]}))
+    def test_the_list_holds_the_namespaces_pods_in_name_order(self):
+        self.kube.answer("list", ran({"items": [pod_json(name="web-7c9", requester=None), pod_json()]}))
         status, answer = self.call("GET", "/v1/pods")
         self.assertEqual([pod["name"] for pod in answer["pods"]], ["duckpond-41", "web-7c9"])
         self.assertIsNone(answer["pods"][1]["requester"])
+        self.assertIsNone(answer["next"])
+
+    def test_the_list_answers_a_page_of_twenty_and_the_name_to_go_on_after(self):
+        names = [f"duckpond-{n:02}" for n in range(21)]
+        self.kube.answer("list", ran({"items": [pod_json(name=name) for name in reversed(names)]}))
+        first = self.call("GET", "/v1/pods")[1]
+        self.assertEqual([pod["name"] for pod in first["pods"]], names[:20])
+        self.assertEqual(first["next"], "duckpond-19")
+        rest = self.call("GET", "/v1/pods?after=duckpond-19")[1]
+        self.assertEqual(([pod["name"] for pod in rest["pods"]], rest["next"]), (["duckpond-20"], None))
+        self.assertEqual(len(self.call("GET", "/v1/pods?whole=1")[1]["pods"]), 21)
+        self.assertEqual(len(self.call("GET", "/v1/pods?limit=3")[1]["pods"]), 3)
+
+    def test_the_list_keeps_the_pods_a_name_prefix_or_a_label_selector_names(self):
+        self.kube.answer("list", ran({"items": [pod_json(), pod_json(name="web-7c9")]}))
+        self.assertEqual([pod["name"] for pod in self.call("GET", "/v1/pods?name=web-")[1]["pods"]], ["web-7c9"])
+        self.kube.answer("labelled", ran({"items": [pod_json()]}))
+        self.assertEqual([pod["name"] for pod in self.call("GET", "/v1/pods?selector=app%3Dweb")[1]["pods"]], ["duckpond-41"])
+        self.assertEqual(self.kube.calls[-1], ("labelled", "app=web"))
+
+    def test_the_list_refuses_what_it_does_not_take(self):
+        self.refused("GET", "/v1/pods?tail=3", None, 400, ["takes no tail"])
+        for asked in ("limit=0", "limit=x", "limit=-1"):
+            self.refused("GET", f"/v1/pods?{asked}", None, 400, ["limit is a whole number"])
+        for asked in ("whole=0", "whole=1&limit=2"):
+            self.refused("GET", f"/v1/pods?{asked}", None, 400, ["whole is whole=1"])
 
     def test_logs_answer_the_slice_the_caller_names(self):
         self.kube.answer("logs", ran(b"compiling\n"))

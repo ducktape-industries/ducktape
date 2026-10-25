@@ -105,6 +105,8 @@ REPORT = {"report": str, "push": dict}
 APPLY = {"manifests": list}
 DELETE = {"kind": str, "name": str}
 LOGS = {"tail", "bytes", "whole", "since", "container"}
+LISTED_BY = {"limit", "after", "name", "selector", "whole"}
+LISTED = 20
 WAIT = {"every", "log"}
 LOG_READ = 'wc -c < "$1" && tail -c 2048 "$1" | tail -n 1'
 ALIASES = {
@@ -2384,6 +2386,22 @@ def report_answer(report, push):
     raise Refused(502, f"forge's report names no ref: {report}")
 
 
+def list_limit(query):
+    unknown = sorted(set(query) - LISTED_BY)
+    if unknown:
+        raise Refused(400, f"the list takes no {', '.join(unknown)}; it takes limit, after, name, selector and whole")
+    if "whole" in query:
+        if "limit" in query or query["whole"][-1] != "1":
+            raise Refused(400, "whole is whole=1, named without limit")
+        return None
+    if "limit" not in query:
+        return LISTED
+    named = query["limit"][-1]
+    if not (named.isascii() and named.isdigit() and int(named) > 0):
+        raise Refused(400, "limit is a whole number above 0")
+    return int(named)
+
+
 def log_options(query):
     unknown = sorted(set(query) - LOGS)
     if unknown:
@@ -3528,8 +3546,16 @@ class Service:
             raise refusal
         return 200, warned({"pod": view(self.pod(pod["metadata"]["name"]))}, spec)
 
-    def list(self):
-        return 200, {"pods": [view(pod) for pod in self.items(self.kube.list(), "the pods were not listed")]}
+    def list(self, query):
+        limit = list_limit(query)
+        listed = self.kube.labelled(query["selector"][-1]) if "selector" in query else self.kube.list()
+        pods = sorted(self.items(listed, "the pods were not listed"), key=lambda pod: pod["metadata"]["name"])
+        prefix = query.get("name", [""])[-1]
+        after = query.get("after", [""])[-1]
+        pods = [pod for pod in pods if pod["metadata"]["name"].startswith(prefix) and pod["metadata"]["name"] > after]
+        page = pods if limit is None else pods[:limit]
+        more = len(page) < len(pods)
+        return 200, {"pods": [view(pod) for pod in page], "next": page[-1]["metadata"]["name"] if more else None}
 
 
     def machine_file(self, machine, path):
@@ -4143,7 +4169,7 @@ class Service:
             case ("POST", "pods"):
                 return self.create(asked, parsed(body))
             case ("GET", "pods"):
-                return self.list()
+                return self.list(query)
             case ("GET", "pods", name):
                 return self.status(name)
             case ("GET", "pods", name, "logs"):
