@@ -186,6 +186,7 @@ fn router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
         .route(route::HALO_SELF, get(halo_self::<E>))
         .route(route::BLOB_GET, post(blob_get::<E>))
         .route(route::BLOBS, post(blobs::<E>))
+        .route(route::BLOBS_RANGES, post(blobs_ranges::<E>))
         .route(route::BLOBS_HOLD, post(blobs_hold::<E>))
         .route(route::BLOBS_ZSTD, post(blobs_zstd::<E>))
         .route(route::BLOBS_HELD, post(blobs_held::<E>))
@@ -528,7 +529,7 @@ async fn blob_get<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<Option<V
         Err(refusal) => return Reply::Refused(refusal),
     };
     match served(&ctx, id).await {
-        Ok(Read::Framed(framed)) => Reply::Answered(Some(framed)),
+        Ok(Read::Bytes(framed)) => Reply::Answered(Some(framed)),
         Ok(Read::Unnamed) => Reply::Answered(None),
         Ok(Read::Fetching) => Reply::Refused(Refusal::new(
             reason::NOT_FOUND,
@@ -550,6 +551,49 @@ async fn blobs<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Response {
     (StatusCode::OK, Body::from_stream(answer)).into_response()
 }
 
+async fn blobs_ranges<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Response {
+    let ranges: Vec<(BlobId, u64, u64)> = match abi::decode(&body) {
+        Ok(ranges) => ranges,
+        Err(refusal) => return Reply::<()>::Refused(refusal).into_response(),
+    };
+    let count = Bytes::copy_from_slice(&(ranges.len() as u32).to_le_bytes());
+    let reads = futures::stream::iter(ranges).then(move |(id, offset, len)| {
+        let ctx = ctx.clone();
+        async move {
+            let read =
+                served_with(&ctx, id, move |store| body_range(&store, id, offset, len)).await;
+            match read.map(Read::bytes) {
+                Ok(Some(bytes)) => vec![Ok(Bytes::from_static(&[1])), Ok(Bytes::from(bytes))],
+                other => encoded(other),
+            }
+        }
+    });
+    let answer = futures::stream::once(async move { vec![Ok(count)] })
+        .chain(reads)
+        .flat_map(futures::stream::iter);
+    (StatusCode::OK, Body::from_stream(answer)).into_response()
+}
+
+fn body_range(
+    store: &blob::Blobs,
+    id: BlobId,
+    offset: u64,
+    len: u64,
+) -> crate::Result<Option<Vec<u8>>> {
+    let Some(header) = store.stat(&id)? else {
+        return Ok(None);
+    };
+    let within = offset.checked_add(len).is_some_and(|end| end <= header.len);
+    if !within {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "blob range extends beyond its body",
+        )
+        .into());
+    }
+    Ok(store.read(&id, offset, len)?)
+}
+
 fn pieces<E: Context>(
     ctx: Ctx<E>,
     ids: Vec<BlobId>,
@@ -557,7 +601,7 @@ fn pieces<E: Context>(
     let count = Bytes::copy_from_slice(&(ids.len() as u32).to_le_bytes());
     let reads = futures::stream::iter(ids).then(move |id| {
         let ctx = ctx.clone();
-        async move { encoded(served(&ctx, id).await.map(Read::framed)) }
+        async move { encoded(served(&ctx, id).await.map(Read::bytes)) }
     });
     futures::stream::once(async move { vec![Ok(count)] }).chain(reads)
 }
@@ -682,21 +726,29 @@ impl Compressor {
 }
 
 pub(crate) enum Read {
-    Framed(Vec<u8>),
+    Bytes(Vec<u8>),
     Unnamed,
     Fetching,
 }
 
 impl Read {
-    pub(crate) fn framed(self) -> Option<Vec<u8>> {
+    pub(crate) fn bytes(self) -> Option<Vec<u8>> {
         match self {
-            Read::Framed(framed) => Some(framed),
+            Read::Bytes(framed) => Some(framed),
             Read::Unnamed | Read::Fetching => None,
         }
     }
 }
 
 pub(crate) async fn served<E: Context>(ctx: &Ctx<E>, id: BlobId) -> crate::Result<Read> {
+    served_with(ctx, id, move |store| Ok(store.framed_once(&id)?)).await
+}
+
+async fn served_with<E: Context>(
+    ctx: &Ctx<E>,
+    id: BlobId,
+    read: impl FnOnce(blob::Blobs) -> crate::Result<Option<Vec<u8>>> + Send + 'static,
+) -> crate::Result<Read> {
     let view = ctx.view().clone();
     let now = ctx.now();
     let readable = offload(move || {
@@ -713,8 +765,8 @@ pub(crate) async fn served<E: Context>(ctx: &Ctx<E>, id: BlobId) -> crate::Resul
     if !held {
         return Ok(Read::Fetching);
     }
-    let framed = offload(move || store.framed_once(&id)).await??;
-    Ok(framed.map_or(Read::Unnamed, Read::Framed))
+    let framed = offload(move || read(store)).await??;
+    Ok(framed.map_or(Read::Unnamed, Read::Bytes))
 }
 
 fn encoded(read: crate::Result<Option<Vec<u8>>>) -> Vec<crate::Result<Bytes>> {

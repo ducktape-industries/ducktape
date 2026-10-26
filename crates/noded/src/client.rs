@@ -308,6 +308,23 @@ impl Client {
         self.post(route::BLOBS, &ids).await
     }
 
+    pub async fn blob_ranges(
+        &self,
+        ranges: &[(BlobId, u64, u64)],
+    ) -> Result<impl Stream<Item = Result<Option<Vec<u8>>>> + Send> {
+        let answer = Answer {
+            layout: Layout::Ranges(ranges.iter().map(|(_, _, len)| *len).collect()),
+            ..Answer::default()
+        };
+        answers(
+            self.clone(),
+            route::BLOBS_RANGES,
+            abi::encode(&ranges),
+            answer,
+        )
+        .await
+    }
+
     pub async fn blobs_held(&self, ids: &[BlobId]) -> Result<Vec<bool>> {
         self.post(route::BLOBS_HELD, &ids).await
     }
@@ -723,10 +740,19 @@ async fn blob_answers(
     client: Client,
     ids: Vec<BlobId>,
 ) -> Result<impl Stream<Item = Result<Option<Vec<u8>>>> + Send> {
+    answers(client, route::BLOBS, abi::encode(&ids), Answer::default()).await
+}
+
+async fn answers(
+    client: Client,
+    route: &'static str,
+    body: Vec<u8>,
+    answer: Answer,
+) -> Result<impl Stream<Item = Result<Option<Vec<u8>>>> + Send> {
     let response = client
         .http
-        .post(client.url(route::BLOBS))
-        .body(abi::encode(&ids))
+        .post(client.url(route))
+        .body(body)
         .send()
         .await?;
     let status = response.status();
@@ -737,7 +763,7 @@ async fn blob_answers(
     }
     let reading = Reading {
         body: Box::pin(response.bytes_stream()),
-        answer: Answer::default(),
+        answer,
     };
     Ok(futures::stream::unfold(Some(reading), next_blob))
 }
@@ -768,6 +794,14 @@ async fn next_blob(reading: Option<Reading>) -> Option<(Result<Option<Vec<u8>>>,
 struct Answer {
     held: Vec<u8>,
     left: Option<u32>,
+    layout: Layout,
+}
+
+#[derive(Default)]
+enum Layout {
+    #[default]
+    Framed,
+    Ranges(std::collections::VecDeque<u64>),
 }
 
 enum Taken {
@@ -784,7 +818,7 @@ impl Answer {
         if left == 0 {
             return Ok(Taken::Ended);
         }
-        let Some((framed, used)) = item(&self.held)? else {
+        let Some((framed, used)) = self.layout.item(&self.held)? else {
             return Ok(Taken::Wanting);
         };
         self.held.drain(..used);
@@ -796,9 +830,64 @@ impl Answer {
         let Some(count) = self.held.first_chunk::<4>() else {
             return Ok(Taken::Wanting);
         };
-        self.left = Some(u32::from_le_bytes(*count));
+        let count = u32::from_le_bytes(*count);
+        let wrong_count =
+            matches!(&self.layout, Layout::Ranges(lengths) if count as usize != lengths.len());
+        if wrong_count {
+            return Err(Error::Decode(Refusal::new(
+                reason::PROTOCOL,
+                "range answer count differs from the request",
+            )));
+        }
+        self.left = Some(count);
         self.held.drain(..4);
         self.take()
+    }
+}
+
+impl Layout {
+    fn item(&mut self, held: &[u8]) -> Result<Option<Item>> {
+        match self {
+            Layout::Framed => item(held),
+            Layout::Ranges(lengths) => {
+                let Some(len) = lengths.front() else {
+                    return Err(Error::Decode(Refusal::new(
+                        reason::PROTOCOL,
+                        "range answer has an extra item",
+                    )));
+                };
+                let read = range_item(held, *len)?;
+                if read.is_some() {
+                    lengths.pop_front();
+                }
+                Ok(read)
+            }
+        }
+    }
+}
+
+fn range_item(held: &[u8], len: u64) -> Result<Option<Item>> {
+    let Some((&tag, rest)) = held.split_first() else {
+        return Ok(None);
+    };
+    match tag {
+        0 => Ok(Some((None, 1))),
+        1 => {
+            let len = usize::try_from(len).map_err(|_| {
+                Error::Decode(Refusal::new(
+                    reason::PROTOCOL,
+                    "range length does not fit this platform",
+                ))
+            })?;
+            let Some(bytes) = rest.get(..len) else {
+                return Ok(None);
+            };
+            Ok(Some((Some(bytes.to_vec()), 1 + len)))
+        }
+        tag => Err(Error::Decode(Refusal::new(
+            reason::PROTOCOL,
+            format!("range answer starts with {tag}, not an option tag"),
+        ))),
     }
 }
 
@@ -912,3 +1001,6 @@ fn status_failure(status: u16) -> Failure {
     }
     Failure::Definite
 }
+
+#[cfg(test)]
+mod tests;

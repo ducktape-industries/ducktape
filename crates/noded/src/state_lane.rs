@@ -372,7 +372,7 @@ async fn blobs<E: crate::Context, S: AsyncRead + AsyncWrite + Unpin>(
     let ids: Vec<BlobId> = read(&mut *stream).await?;
     let ctx = Ctx::of(daemon)?;
     for id in ids {
-        let blob = crate::server::served(&ctx, id).await?.framed();
+        let blob = crate::server::served(&ctx, id).await?.bytes();
         write(&mut *stream, &Ok(blob)).await?;
     }
     stream.shutdown().await?;

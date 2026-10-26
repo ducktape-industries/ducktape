@@ -1,6 +1,7 @@
 // Bundles gathered over halo, its lanes, and the halo addresses members are dialed at.
 
 use super::*;
+use futures::TryStreamExt as _;
 
 #[test]
 fn a_bundle_put_on_one_validator_is_gathered_over_quic_held_by_a_quorum_and_read_by_a_program() {
@@ -84,6 +85,48 @@ fn a_bundle_put_on_one_validator_is_gathered_over_quic_held_by_a_quorum_and_read
         );
         let named_by_none = blob::id_of(HashKind::Sha256, b"page 1\0x").unwrap();
         assert_eq!(gathered.blobs(&[named_by_none]).await.unwrap(), vec![None]);
+        let ranges = [
+            (ids[0], 2, 5),
+            (ids[1], blob::FRAME_BYTES - 2, 5),
+            (named_by_none, 0, 0),
+            (ids[0], 12, 0),
+            (ids[0], 0, 12),
+        ];
+        let bodies: Vec<_> = gathered
+            .blob_ranges(&ranges)
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(
+            bodies,
+            vec![
+                Some(b"small".to_vec()),
+                Some(vec![7; 5]),
+                None,
+                Some(Vec::new()),
+                Some(b"a small page".to_vec())
+            ]
+        );
+        let empty: Vec<_> = gathered
+            .blob_ranges(&[])
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert!(empty.is_empty());
+        let invalid = [(ids[0], 12, 1)];
+        assert!(
+            gathered
+                .blob_ranges(&invalid)
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .is_err()
+        );
         let mut asked = ids.clone();
         asked.push(named_by_none);
         asked.push(ids[1]);

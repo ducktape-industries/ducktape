@@ -1269,7 +1269,18 @@ may not reach. A read of
 such a blob (`/v1/blob/get`, `/v1/blobs`) asks every member once, or none
 when the node already asks in the background: if none gives it, `/v1/blob/get` refuses it as not found and `/v1/blobs` answers it as
 not served and goes on to the next id, while the node keeps asking in the
-background, one fetch per blob however many read it. A blob's roster row
+background, one fetch per blob however many read it.
+`POST /v1/blobs/ranges` takes a borsh list of `(BlobId, offset, length)` in
+blob-body bytes, not framed bytes. It applies the same readable/retained and
+fetching rules as whole-blob reads. The response is a little-endian u32 count,
+then each item is `0` when unavailable or `1` followed by exactly the requested
+number of body bytes. An out-of-body or overflowing range cuts the stream;
+zero bytes at the end of a body is a valid range. Disk reads run off the RPC
+executor. `Client::blob_ranges` yields each decoded record before reading the
+next, so callers can retain completed records and resume unfinished ranges
+after a cut. Ranges cannot be checked against a whole blob's hash: clients
+use them only when they trust the node for the returned bytes.
+ A blob's roster row
 names the programs that hold it. A put holds its blob on a line the program
 names (`BlobPut { hash, kind, body, line }`: a path, a slot, or for a one-off
 the blob's own id) until a newer put by that program on the same line, or

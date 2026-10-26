@@ -19,6 +19,7 @@ pub mod route {
     pub const BLOB_PUT_PART: &str = "/v1/blob/put/part";
     pub const BLOB_MISSING: &str = "/v1/blob/missing";
     pub const BLOBS: &str = "/v1/blobs";
+    pub const BLOBS_RANGES: &str = "/v1/blobs/ranges";
     pub const BLOBS_HOLD: &str = "/v1/blobs/hold";
     pub const BLOBS_ZSTD: &str = "/v1/blobs/zstd";
     pub const BLOBS_HELD: &str = "/v1/blobs/held";
