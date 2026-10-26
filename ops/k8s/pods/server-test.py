@@ -5651,15 +5651,20 @@ class ComputeSigner:
     def __init__(self, placed):
         self.placed = placed
         self.submits = []
+        self.queries = []
         self.refusing = False
 
     def key(self):
         return b"k" * 32
 
     def query(self, program, request):
-        if program == server.IDENTITY:
+        self.queries.append((program, request))
+        if program == "identity":
             return ran(server.u8(0) + server.u8(1) + server.u64(21))
-        if program == server.EGRESS and request[:1] == server.u8(server.EGRESS_PLACED):
+        if program == "ducktape-industries/resources" and request == server.resources_kind("compute"):
+            kind = text("compute") + server.u64(17) + bytes(4) + text("one pod") + bytes([0, 0]) + server.u64(4)
+            return ran(bytes([0, 1]) + kind)
+        if program == "egress" and request[:1] == server.u8(server.EGRESS_PLACED):
             placed = server.u8(0) if self.placed is None else server.u8(1) + server.u64(self.placed[0]) + server.u32(self.placed[1])
             return ran(server.u8(server.EGRESS_PLACED) + placed)
         raise AssertionError(f"{program} was asked {request!r}")
@@ -5732,6 +5737,27 @@ class Compute(unittest.TestCase):
         with self.assertRaises(server.Refused):
             server.lapse_of(bytes([0, 0]))
 
+    def test_a_beat_reads_the_kind_and_beats_on_the_resources_program(self):
+        compute, signer, kube = offering(None)
+        compute.offered()
+        pauses = []
+
+        class Stopped(Exception):
+            pass
+
+        def pause(seconds):
+            pauses.append(seconds)
+            if len(pauses) > 1:
+                raise Stopped
+
+        compute.pause = pause
+        with self.assertRaises(Stopped):
+            compute.beats()
+        kind = ("ducktape-industries/resources", server.resources_kind("compute"))
+        self.assertEqual([asked for asked in signer.queries if asked == kind], [kind, kind])
+        self.assertEqual(signer.submits[1:], [("ducktape-industries/resources", server.resources_beat("lat1", compute.free()))])
+        self.assertEqual(pauses[0], server.EGRESS_WAIT * compute.block_ms / 2000)
+
     def test_a_placed_pod_is_named_by_its_tag_and_reports_its_end_once(self):
         compute, signer, kube = offering((12, 1))
         compute.offered()
@@ -5744,8 +5770,8 @@ class Compute(unittest.TestCase):
         noted = {**pod["metadata"], "annotations": {server.REPORTED: "reported"}}
         compute.ended({"type": "DELETED", "object": {"metadata": noted, "status": placed_exit(1)}})
         self.assertEqual(compute.reporting, set())
-        offered = (server.RESOURCES, server.resources_offer("lat1", "compute", 3, "pods-lat"))
-        self.assertEqual(signer.submits, [offered, (server.RESOURCES, server.resources_report(12, 1, 1))])
+        offered = ("ducktape-industries/resources", server.resources_offer("lat1", "compute", 3, "pods-lat"))
+        self.assertEqual(signer.submits, [offered, ("ducktape-industries/resources", server.resources_report(12, 1, 1))])
         self.assertEqual(kube.annotated, [("lat1-yd2n-7", server.REPORTED, "reported")])
 
     def test_a_pod_deleted_before_it_ends_is_cancelled_and_an_unplaced_one_reports_nothing(self):
@@ -5754,7 +5780,7 @@ class Compute(unittest.TestCase):
         pod = {"metadata": {"name": "duckpond-8", "labels": {}}}
         compute.claimed({"request": "8"}, pod)
         compute.ended({"type": "DELETED", "object": {**pod, "status": PLACED_RUNNING}})
-        self.assertEqual(signer.submits[1:], [(server.RESOURCES, server.resources_report(12, 1, server.CANCELLED))])
+        self.assertEqual(signer.submits[1:], [("ducktape-industries/resources", server.resources_report(12, 1, server.CANCELLED))])
         self.assertEqual(kube.annotated, [])
         unplaced, signer, _ = offering(None)
         unplaced.offered()
@@ -5771,7 +5797,7 @@ class Compute(unittest.TestCase):
         killed = placed_containers({"terminated": {"exitCode": 137, "finishedAt": "2026-10-26T03:00:05Z"}})
         self.assertTrue(server.deleted_by_requester({"metadata": meta, "status": killed}))
         compute.ended({"type": "MODIFIED", "object": {"metadata": meta, "status": killed}})
-        self.assertEqual(signer.submits[1:], [(server.RESOURCES, server.resources_report(12, 1, server.CANCELLED))])
+        self.assertEqual(signer.submits[1:], [("ducktape-industries/resources", server.resources_report(12, 1, server.CANCELLED))])
 
     def test_a_refused_offer_stops_the_start_and_a_refused_report_may_come_again(self):
         compute, signer, _ = offering((12, 1))
@@ -5783,7 +5809,7 @@ class Compute(unittest.TestCase):
         compute.ended({"type": "MODIFIED", "object": pod})
         signer.refusing = False
         compute.ended({"type": "MODIFIED", "object": pod})
-        report = (server.RESOURCES, server.resources_report(12, 1, server.PASSED))
+        report = ("ducktape-industries/resources", server.resources_report(12, 1, server.PASSED))
         self.assertEqual(signer.submits[1:], [report, report])
 
     def test_free_counts_placed_pods_whose_run_has_not_ended(self):
@@ -5799,7 +5825,7 @@ class Compute(unittest.TestCase):
         pod = {"metadata": {"name": "lat1-yd2n-7", "labels": {server.PLACEMENT: "12.1"}}, "status": status}
         compute.ended({"type": "MODIFIED", "object": pod})
         compute.ended({"type": "DELETED", "object": pod})
-        self.assertEqual(signer.submits[1:], [(server.RESOURCES, server.resources_report(12, 1, server.FAILED))])
+        self.assertEqual(signer.submits[1:], [("ducktape-industries/resources", server.resources_report(12, 1, server.FAILED))])
         self.assertEqual(compute.reporting, set())
 
 

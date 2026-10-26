@@ -76,7 +76,7 @@ U64_MAX = (1 << 64) - 1
 EGRESS_SENDER = 7
 EGRESS_PLACED = 9
 EGRESS_WAIT = 64
-RESOURCES = "ducktape-industries/resources"
+RESOURCES_PROGRAM = "ducktape-industries/resources"
 IDENTITY = "identity"
 RESOURCES_KIND = 0
 RESOURCES_OFFER = 4
@@ -3434,7 +3434,7 @@ class Compute:
         return reply.out
 
     def sent(self, payload, what):
-        outcome, reason, sentence, _ = receipt(self.signer.submit(RESOURCES, payload))
+        outcome, reason, sentence, _ = receipt(self.signer.submit(RESOURCES_PROGRAM, payload))
         say(f"pods_compute_{what}", offer=self.offer, outcome=outcome, reason=reason, detail=json.dumps(sentence))
         if outcome != "applied":
             raise Refused(502, f"resources did not apply offer {self.offer}'s {what}: {outcome} {reason} {sentence}".strip())
@@ -3455,7 +3455,7 @@ class Compute:
     def beats(self):
         while True:
             try:
-                lapse = lapse_of(self.asked(RESOURCES, resources_kind(self.kind), f"for kind {self.kind}"))
+                lapse = lapse_of(self.asked(RESOURCES_PROGRAM, resources_kind(self.kind), f"for kind {self.kind}"))
             except Refused as refused:
                 say("pods_compute_unread", offer=self.offer, detail=json.dumps(refused.sentence))
                 lapse = EGRESS_WAIT
