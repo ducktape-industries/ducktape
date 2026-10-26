@@ -107,6 +107,7 @@ DELETE = {"kind": str, "name": str}
 LOGS = {"tail", "bytes", "whole", "since", "container"}
 LISTED_BY = {"limit", "after", "name", "selector", "whole"}
 LISTED = 20
+LIST_ROW = ("name", "phase", "reason", "requester", "created")
 WAIT = {"every", "log"}
 LOG_READ = 'wc -c < "$1" && tail -c 2048 "$1" | tail -n 1'
 ALIASES = {
@@ -3555,7 +3556,8 @@ class Service:
         pods = [pod for pod in pods if pod["metadata"]["name"].startswith(prefix) and pod["metadata"]["name"] > after]
         page = pods if limit is None else pods[:limit]
         more = len(page) < len(pods)
-        return 200, {"pods": [view(pod) for pod in page], "next": page[-1]["metadata"]["name"] if more else None}
+        rows = [{field: shown[field] for field in LIST_ROW} for shown in map(view, page)]
+        return 200, {"pods": rows, "next": page[-1]["metadata"]["name"] if more else None}
 
 
     def machine_file(self, machine, path):

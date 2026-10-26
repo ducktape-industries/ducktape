@@ -1334,6 +1334,14 @@ class Status(Served):
         self.assertIsNone(answer["pods"][1]["requester"])
         self.assertIsNone(answer["next"])
 
+    def test_a_list_row_names_a_pod_and_its_state_and_its_status_holds_the_rest(self):
+        self.kube.answer("list", ran({"items": [pod_json()]}))
+        row = self.call("GET", "/v1/pods")[1]["pods"][0]
+        self.assertEqual(sorted(row), ["created", "name", "phase", "reason", "requester"])
+        self.assertEqual((row["name"], row["requester"]), ("duckpond-41", 17))
+        self.kube.answer("get", ran(pod_json()))
+        self.assertIn("containers", self.call("GET", "/v1/pods/duckpond-41")[1]["pod"])
+
     def test_the_list_answers_a_page_of_twenty_and_the_name_to_go_on_after(self):
         names = [f"duckpond-{n:02}" for n in range(21)]
         self.kube.answer("list", ran({"items": [pod_json(name=name) for name in reversed(names)]}))

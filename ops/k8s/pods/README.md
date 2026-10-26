@@ -6,7 +6,7 @@ them, either whole or streamed. It also serves logs, as the slice the caller nam
 (`tail` lines, the last `bytes` from a line's start, or `whole=1`; each line as a terminal
 shows it, after its last carriage return), and a wait that streams until a pod
 ends, applies and deletes manifests, passes Kubernetes API calls through inside one
-namespace, lists the namespace's pods a page at a time (`GET /v1/pods`: 20 in name order and a `next` name, `limit`, `after=<next>`, a `name` prefix, a label `selector`, or `whole=1`), puts a pod's outputs as blobs or files, reads a file out of a pod, packs a pod's commit for a forge push and reads forge's report of it,
+namespace, lists the namespace's pods a page at a time (`GET /v1/pods`: 20 rows in name order, each a pod's name, phase, reason, requester and creation time, with `GET /v1/pods/NAME` for the rest, and a `next` name; `limit`, `after=<next>`, a `name` prefix, a label `selector`, or `whole=1`), puts a pod's outputs as blobs or files, reads a file out of a pod, packs a pod's commit for a forge push and reads forge's report of it,
 posts when work ends, and reports usage. The build runners `PODS_RUNNERS` names (`desktop`
 unless it names others) are machines reserved as pods of their names, reached by ssh, straight
 or through a member node's halo forward.
