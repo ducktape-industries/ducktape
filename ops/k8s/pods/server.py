@@ -74,6 +74,23 @@ PINNED_WORD = "PINNED=1"
 ACCOUNT = re.compile(r"[0-9]{1,20}")
 U64_MAX = (1 << 64) - 1
 EGRESS_SENDER = 7
+EGRESS_PLACED = 9
+EGRESS_WAIT = 64
+RESOURCES = "ducktape-industries/resources"
+IDENTITY = "identity"
+RESOURCES_KIND = 0
+RESOURCES_OFFER = 4
+RESOURCES_BEAT = 6
+RESOURCES_REPORT = 12
+CONTAINER_ISOLATION = 1
+PASSED = 0
+FAILED = 1
+CANCELLED = 3
+PLACEMENT = NOTE + "placement"
+REPORTED = NOTE + "reported"
+CROCKFORD = "0123456789abcdefghjkmnpqrstvwxyz"
+OFFER_NAME = re.compile(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?")
+COMPUTE = ("PODS_OFFER", "PODS_KIND", "PODS_SERVICE", "PODS_CAPACITY")
 SPEC = {
     "image": str,
     "command": list,
@@ -867,6 +884,74 @@ def sender_of(reply):
     if reader.u8() != EGRESS_SENDER:
         raise Refused(502, "egress answered a sender with something else")
     return reader.u64() if reader.u8() == 1 else None
+
+
+def tag_of(provider, name):
+    digest = hashlib.sha256(provider.to_bytes(8, "big") + name.encode()).digest()
+    bits = digest[0] << 12 | digest[1] << 4 | digest[2] >> 4
+    return "".join(CROCKFORD[bits >> 5 * place & 31] for place in (3, 2, 1, 0))
+
+
+def u32(value):
+    return value.to_bytes(4, "little")
+
+
+def egress_placed(request):
+    return u8(EGRESS_PLACED) + u64(request)
+
+
+def placed_of(reply):
+    reader = Reader(reply)
+    if reader.u8() != EGRESS_PLACED:
+        raise Refused(502, "egress answered a placement with something else")
+    if reader.u8() == 0:
+        return None
+    return reader.u64(), int.from_bytes(reader.take(4), "little")
+
+
+def identity_of_key(key):
+    return u8(0) + borsh_bytes(key)
+
+
+def account_of(reply):
+    reader = Reader(reply)
+    if reader.u8() != 0:
+        raise Refused(502, "identity answered a key with something else")
+    return reader.u64() if reader.u8() == 1 else None
+
+
+def resources_kind(name):
+    return u8(RESOURCES_KIND) + borsh_text(name)
+
+
+def lapse_of(reply):
+    reader = Reader(reply)
+    if reader.u8() != RESOURCES_KIND or reader.u8() == 0:
+        raise Refused(502, "resources answered a kind with something else, or holds no such kind")
+    reader.bytes()
+    reader.u64()
+    for _ in range(int.from_bytes(reader.take(4), "little")):
+        reader.bytes()
+        reader.bytes()
+        reader.u8()
+        if reader.u8() == 1:
+            reader.u8()
+    reader.bytes()
+    return reader.u64() if reader.u8() == 1 else EGRESS_WAIT
+
+
+def resources_offer(name, kind, capacity, service):
+    reach = u8(0) + borsh_text(service) + borsh_bytes(b"")
+    terms = borsh_option(None, None) + u8(0)
+    return u8(RESOURCES_OFFER) + borsh_text(name) + borsh_text(kind) + borsh_vec([]) + u64(capacity) + reach + terms + u8(CONTAINER_ISOLATION)
+
+
+def resources_beat(name, free):
+    return u8(RESOURCES_BEAT) + borsh_text(name) + u64(free) + borsh_vec([])
+
+
+def resources_report(request, attempt, outcome):
+    return u8(RESOURCES_REPORT) + u64(request) + u32(attempt) + borsh_option(outcome, u8) + borsh_vec([]) + borsh_option(None, None)
 
 
 def objects_of(pack):
@@ -2956,6 +3041,7 @@ class Notifier:
         self.spawn = lambda target, *args: threading.Thread(target=target, args=args, daemon=True).start()
         self.pause = time.sleep
         self.retry_pause = retry_pause
+        self.ended = None
 
     def post(self, notes, requester, message_id, said, unvouched=False):
         notify = notify_of(notes)
@@ -3280,6 +3366,8 @@ class Notifier:
             self.kube.annotate(name, NOTIFIED_PENDING, "posted")
 
     def event(self, event):
+        if self.ended is not None:
+            self.ended(event)
         kind = event.get("type")
         if kind in ("ADDED", "MODIFIED"):
             self.seen(event["object"])
@@ -3323,6 +3411,123 @@ def json_stream(stream):
             buffer = buffer[end:]
 
 
+class Compute:
+    def __init__(self, signer, kube, offer, kind, service, capacity, block_ms):
+        self.signer = signer
+        self.kube = kube
+        self.offer = offer
+        self.kind = kind
+        self.service = service
+        self.capacity = capacity
+        self.block_ms = block_ms
+        self.tag = None
+        self.spawn = lambda target, *args: threading.Thread(target=target, args=args, daemon=True).start()
+        self.pause = time.sleep
+        self.lock = threading.Lock()
+        self.reporting = set()
+
+    def asked(self, program, payload, what):
+        reply = self.signer.query(program, payload)
+        why = failed(reply)
+        if why is not None:
+            raise Refused(502, f"{program} was not asked {what}: {why}")
+        return reply.out
+
+    def sent(self, payload, what):
+        outcome, reason, sentence, _ = receipt(self.signer.submit(RESOURCES, payload))
+        say(f"pods_compute_{what}", offer=self.offer, outcome=outcome, reason=reason, detail=json.dumps(sentence))
+        if outcome != "applied":
+            raise Refused(502, f"resources did not apply offer {self.offer}'s {what}: {outcome} {reason} {sentence}".strip())
+
+    def offered(self):
+        provider = account_of(self.asked(IDENTITY, identity_of_key(self.signer.key()), "whose key this service signs with"))
+        if provider is None:
+            raise Refused(502, "this service's key acts as no account, so it offers no compute")
+        self.tag = tag_of(provider, self.offer)
+        self.sent(resources_offer(self.offer, self.kind, self.capacity, self.service), "offered")
+
+    def free(self):
+        listed = self.kube.labelled(PLACEMENT)
+        pods = json.loads(listed.out).get("items", []) if listed.code == 0 else []
+        running = sum(1 for pod in pods if ended_outcome(pod) is None)
+        return max(0, self.capacity - running)
+
+    def beats(self):
+        while True:
+            try:
+                lapse = lapse_of(self.asked(RESOURCES, resources_kind(self.kind), f"for kind {self.kind}"))
+            except Refused as refused:
+                say("pods_compute_unread", offer=self.offer, detail=json.dumps(refused.sentence))
+                lapse = EGRESS_WAIT
+            self.pause(lapse * self.block_ms / 2000)
+            try:
+                self.sent(resources_beat(self.offer, self.free()), "beat")
+            except Refused:
+                pass
+
+    def claimed(self, asked, pod):
+        request = int(asked["request"])
+        pod["metadata"]["name"] = f"{self.offer}-{self.tag}-{request}"
+        placed = placed_of(self.asked(EGRESS, egress_placed(request), f"how request {request} was placed"))
+        if placed is not None:
+            pod["metadata"]["labels"][PLACEMENT] = f"{placed[0]}.{placed[1]}"
+
+    def ended(self, event):
+        pod = event.get("object") or {}
+        meta = pod.get("metadata") or {}
+        placement = (meta.get("labels") or {}).get(PLACEMENT)
+        if placement is None:
+            return
+        deleted = event.get("type") == "DELETED"
+        noted = REPORTED in (meta.get("annotations") or {})
+        outcome = ended_outcome(pod)
+        with self.lock:
+            held = placement in self.reporting
+            if deleted:
+                self.reporting.discard(placement)
+            if held or noted or (outcome is None and not deleted):
+                return
+            if not deleted:
+                self.reporting.add(placement)
+        outcome = CANCELLED if outcome is None else outcome
+        request, _, attempt = placement.partition(".")
+        self.spawn(self.reported, meta["name"], placement, int(request), int(attempt), outcome, deleted)
+
+    def reported(self, name, placement, request, attempt, outcome, deleted):
+        try:
+            self.sent(resources_report(request, attempt, outcome), "reported")
+        except Refused:
+            with self.lock:
+                self.reporting.discard(placement)
+            return
+        if not deleted:
+            self.kube.annotate(name, REPORTED, "reported")
+
+
+def ended_outcome(pod):
+    if exit_line(pod) is None:
+        return None
+    if deleted_by_requester(pod):
+        return CANCELLED
+    ran = state_of((pod.get("status") or {}).get("containerStatuses", []), RUN)
+    passed = ran is not None and ran["state"] == "terminated" and ran["exit_code"] == 0
+    return PASSED if passed else FAILED
+
+
+def compute_of(environ, signer, kube, block_ms):
+    given = {name: environ.get(name, "") for name in COMPUTE}
+    if not any(given.values()):
+        return None
+    unset = [name for name, value in given.items() if not value]
+    if unset:
+        raise ValueError(f"an offer of compute names all of {', '.join(COMPUTE)}, and {', '.join(unset)} is unset")
+    if not OFFER_NAME.fullmatch(given["PODS_OFFER"]):
+        raise ValueError(f"PODS_OFFER {given['PODS_OFFER']!r} starts every pod's name, so it is lowercase letters, digits and inner dashes")
+    if not given["PODS_CAPACITY"].isdigit() or int(given["PODS_CAPACITY"]) == 0:
+        raise ValueError(f"PODS_CAPACITY {given['PODS_CAPACITY']!r} is the slots this service offers, a number from 1")
+    return Compute(signer, kube, given["PODS_OFFER"], given["PODS_KIND"], given["PODS_SERVICE"], int(given["PODS_CAPACITY"]), block_ms)
+
+
 class Service:
     def __init__(self, kube, signer, fetching, stats, api, runners=None):
         self.kube = kube
@@ -3349,6 +3554,15 @@ class Service:
         self.swept = threading.Event()
         self.notifier.spawn = self.background.start
         self.notifier.pause = self.background.pause
+        self.compute = None
+
+    def offering(self, compute):
+        compute.spawn = self.background.start
+        compute.pause = self.background.pause
+        self.compute = compute
+        self.notifier.ended = compute.ended
+        compute.offered()
+        self.background.start(compute.beats)
 
     def stop_background(self):
         self.background.stopping.set()
@@ -3538,6 +3752,8 @@ class Service:
     def create(self, asked, body):
         spec = checked(unrequested(body, "a pod"), SPEC, "a pod")
         pod = pod_spec(asked, self.requester(asked), spec, self.fetching, self.kube.namespace)
+        if self.compute is not None:
+            self.compute.claimed(asked, pod)
         ran = self.kube.create(pod)
         if ran.code == 0:
             return 201, warned({"pod": view(json.loads(ran.out))}, spec)
@@ -4654,9 +4870,15 @@ def main():
     signer = Signer(shlex.split(os.environ.get("PODS_DUCKTAPE", "ducktape")), Path(os.environ.get("PODS_KEYS", "/keys")))
     try:
         runners = runners_of(os.environ.get("PODS_RUNNERS", f"{DESKTOP}={DESKTOP_KEYS}"), signer)
+        compute = compute_of(os.environ, signer, kube, block_ms)
     except ValueError as error:
         sys.exit(str(error))
     service = Service(kube, signer, fetching, Stats(), Api(), runners)
+    if compute is not None:
+        try:
+            service.offering(compute)
+        except Refused as refused:
+            sys.exit(f"{compute.offer} was not offered: {refused.sentence}")
     service.background.start(service.notifier.watch)
     service.background.start(service.sweeper)
     for runner in runners:

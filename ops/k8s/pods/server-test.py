@@ -5629,5 +5629,168 @@ class ClaimOwners(Served):
         self.assertEqual([(row["claim"], row["pod"], row["phase"]) for row in answer["claims"]], [("claim-0", "runner", "Running"), ("claim-1", None, None), ("claim-2", None, None)])
 
 
+OFFERED = {"PODS_OFFER": "lat1", "PODS_KIND": "compute", "PODS_SERVICE": "pods-lat", "PODS_CAPACITY": "3"}
+
+
+def text(value):
+    return len(value).to_bytes(4, "little") + value.encode()
+
+
+class ComputeSigner:
+    def __init__(self, placed):
+        self.placed = placed
+        self.submits = []
+        self.refusing = False
+
+    def key(self):
+        return b"k" * 32
+
+    def query(self, program, request):
+        if program == server.IDENTITY:
+            return ran(server.u8(0) + server.u8(1) + server.u64(21))
+        if program == server.EGRESS and request[:1] == server.u8(server.EGRESS_PLACED):
+            placed = server.u8(0) if self.placed is None else server.u8(1) + server.u64(self.placed[0]) + server.u32(self.placed[1])
+            return ran(server.u8(server.EGRESS_PLACED) + placed)
+        raise AssertionError(f"{program} was asked {request!r}")
+
+    def submit(self, program, payload):
+        self.submits.append((program, payload))
+        if self.refusing:
+            return ran(POOLED + b"landed 960 rejected not_found: no kind compute\n")
+        return ran(POOLED + b"landed 960 applied 00ff\n")
+
+
+def placed_containers(run):
+    return {"containerStatuses": [{"name": "run", "state": run}, {"name": "out", "state": {"running": {}}}]}
+
+
+PLACED_RUNNING = placed_containers({"running": {}})
+
+
+def placed_exit(code):
+    return placed_containers({"terminated": {"exitCode": code}})
+
+
+class ComputeKube:
+    def __init__(self):
+        self.annotated = []
+        self.placed = []
+
+    def labelled(self, selector):
+        return ran({"items": self.placed})
+
+    def annotate(self, name, key, value):
+        self.annotated.append((name, key, value))
+
+
+def offering(placed):
+    signer, kube = ComputeSigner(placed), ComputeKube()
+    compute = server.compute_of(OFFERED, signer, kube, 1000)
+    compute.spawn = lambda target, *args: target(*args)
+    return compute, signer, kube
+
+
+class Compute(unittest.TestCase):
+    def test_a_tag_is_the_one_resources_takes_from_the_provider_and_name(self):
+        self.assertEqual([server.tag_of(21, "lat1"), server.tag_of(69, "pods"), server.tag_of(0, "")], ["yd2n", "ta8v", "nxaq"])
+
+    def test_an_offer_names_all_four_settings_a_dns_name_and_a_slot(self):
+        self.assertIsNone(server.compute_of({}, None, None, 1000))
+        cases = (
+            ({"PODS_OFFER": "lat1"}, "PODS_KIND, PODS_SERVICE, PODS_CAPACITY is unset"),
+            ({**OFFERED, "PODS_CAPACITY": "0"}, "a number from 1"),
+            ({**OFFERED, "PODS_OFFER": "Lat_1"}, "inner dashes"),
+        )
+        for environ, words in cases:
+            with self.assertRaises(ValueError) as raised:
+                server.compute_of(environ, None, None, 1000)
+            self.assertIn(words, str(raised.exception))
+
+    def test_the_offer_beat_and_report_are_the_programs_borsh(self):
+        offer = bytes([4]) + text("lat1") + text("compute") + bytes(4) + (3).to_bytes(8, "little") + bytes([0]) + text("pods-lat") + bytes(4) + bytes([0, 0, 1])
+        self.assertEqual(server.resources_offer("lat1", "compute", 3, "pods-lat"), offer)
+        self.assertEqual(server.resources_beat("lat1", 2), bytes([6]) + text("lat1") + (2).to_bytes(8, "little") + bytes(4))
+        report = bytes([12]) + (12).to_bytes(8, "little") + (1).to_bytes(4, "little") + bytes([1, 0]) + bytes(4) + bytes([0])
+        self.assertEqual(server.resources_report(12, 1, 0), report)
+
+    def test_a_kinds_lapse_is_read_past_its_meters_or_is_the_egress_wait(self):
+        meter = text("pods") + text("pod") + bytes([2, 1, 0])
+        head = bytes([0, 1]) + text("compute") + (17).to_bytes(8, "little") + (1).to_bytes(4, "little") + meter + text("one pod")
+        self.assertEqual(server.lapse_of(head + bytes([1]) + (600).to_bytes(8, "little") + bytes([0]) + (4).to_bytes(8, "little")), 600)
+        self.assertEqual(server.lapse_of(head + bytes([0, 0]) + (4).to_bytes(8, "little")), server.EGRESS_WAIT)
+        with self.assertRaises(server.Refused):
+            server.lapse_of(bytes([0, 0]))
+
+    def test_a_placed_pod_is_named_by_its_tag_and_reports_its_end_once(self):
+        compute, signer, kube = offering((12, 1))
+        compute.offered()
+        pod = {"metadata": {"name": "duckpond-7", "labels": {}}}
+        compute.claimed({"request": "7"}, pod)
+        self.assertEqual(pod["metadata"], {"name": "lat1-yd2n-7", "labels": {server.PLACEMENT: "12.1"}})
+        compute.ended({"type": "MODIFIED", "object": {**pod, "status": PLACED_RUNNING}})
+        compute.ended({"type": "MODIFIED", "object": {**pod, "status": placed_exit(1)}})
+        compute.ended({"type": "MODIFIED", "object": {**pod, "status": placed_exit(1)}})
+        noted = {**pod["metadata"], "annotations": {server.REPORTED: "reported"}}
+        compute.ended({"type": "DELETED", "object": {"metadata": noted, "status": placed_exit(1)}})
+        self.assertEqual(compute.reporting, set())
+        offered = (server.RESOURCES, server.resources_offer("lat1", "compute", 3, "pods-lat"))
+        self.assertEqual(signer.submits, [offered, (server.RESOURCES, server.resources_report(12, 1, 1))])
+        self.assertEqual(kube.annotated, [("lat1-yd2n-7", server.REPORTED, "reported")])
+
+    def test_a_pod_deleted_before_it_ends_is_cancelled_and_an_unplaced_one_reports_nothing(self):
+        compute, signer, kube = offering((12, 1))
+        compute.offered()
+        pod = {"metadata": {"name": "duckpond-8", "labels": {}}}
+        compute.claimed({"request": "8"}, pod)
+        compute.ended({"type": "DELETED", "object": {**pod, "status": PLACED_RUNNING}})
+        self.assertEqual(signer.submits[1:], [(server.RESOURCES, server.resources_report(12, 1, server.CANCELLED))])
+        self.assertEqual(kube.annotated, [])
+        unplaced, signer, _ = offering(None)
+        unplaced.offered()
+        pod = {"metadata": {"name": "duckpond-9", "labels": {}}}
+        unplaced.claimed({"request": "9"}, pod)
+        self.assertEqual(pod["metadata"], {"name": "lat1-yd2n-9", "labels": {}})
+        unplaced.ended({"type": "MODIFIED", "object": {**pod, "status": placed_exit(0)}})
+        self.assertEqual(len(signer.submits), 1)
+
+    def test_a_run_its_requester_deleted_is_reported_cancelled_whatever_it_exited(self):
+        compute, signer, _ = offering((12, 1))
+        compute.offered()
+        meta = {"name": "lat1-yd2n-7", "uid": "u7", "deletionTimestamp": "2026-10-26T03:00:00Z", "labels": {server.PLACEMENT: "12.1"}, "annotations": {server.DELETED: "u7 2026-10-26T03:00:00+00:00"}}
+        killed = placed_containers({"terminated": {"exitCode": 137, "finishedAt": "2026-10-26T03:00:05Z"}})
+        self.assertTrue(server.deleted_by_requester({"metadata": meta, "status": killed}))
+        compute.ended({"type": "MODIFIED", "object": {"metadata": meta, "status": killed}})
+        self.assertEqual(signer.submits[1:], [(server.RESOURCES, server.resources_report(12, 1, server.CANCELLED))])
+
+    def test_a_refused_offer_stops_the_start_and_a_refused_report_may_come_again(self):
+        compute, signer, _ = offering((12, 1))
+        signer.refusing = True
+        with self.assertRaises(server.Refused) as raised:
+            compute.offered()
+        self.assertIn("not_found", raised.exception.sentence)
+        pod = {"metadata": {"name": "lat1-yd2n-7", "labels": {server.PLACEMENT: "12.1"}}, "status": placed_exit(0)}
+        compute.ended({"type": "MODIFIED", "object": pod})
+        signer.refusing = False
+        compute.ended({"type": "MODIFIED", "object": pod})
+        report = (server.RESOURCES, server.resources_report(12, 1, server.PASSED))
+        self.assertEqual(signer.submits[1:], [report, report])
+
+    def test_free_counts_placed_pods_whose_run_has_not_ended(self):
+        compute, _, kube = offering((12, 1))
+        kube.placed = [{"metadata": {"name": name}, "status": status} for name, status in (("a", PLACED_RUNNING), ("b", placed_exit(0)), ("c", {}))]
+        self.assertEqual(compute.free(), 1)
+
+    def test_a_pod_whose_inputs_failed_to_fetch_is_reported_failed(self):
+        compute, signer, _ = offering((12, 1))
+        compute.offered()
+        fetch = [{"name": "fetch", "state": {"terminated": {"exitCode": 1, "message": "no commit"}}}]
+        status = {"phase": "Failed", "initContainerStatuses": fetch, "containerStatuses": [{"name": "run", "state": {"waiting": {}}}]}
+        pod = {"metadata": {"name": "lat1-yd2n-7", "labels": {server.PLACEMENT: "12.1"}}, "status": status}
+        compute.ended({"type": "MODIFIED", "object": pod})
+        compute.ended({"type": "DELETED", "object": pod})
+        self.assertEqual(signer.submits[1:], [(server.RESOURCES, server.resources_report(12, 1, server.FAILED))])
+        self.assertEqual(compute.reporting, set())
+
+
 if __name__ == "__main__":
     unittest.main()

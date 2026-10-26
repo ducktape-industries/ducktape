@@ -63,6 +63,17 @@ or through a member node's halo forward.
   and with it the right to delete it. A `/v1/k8s/` DELETE of a collection deletes only the caller's
   own: its `labelSelector` gains `ducktape.industries/requester=<caller>`. A `/v1/k8s/` POST
   stamps the sender as requester too, as `/v1/pods` and `/v1/manifests` do.
+- Offering compute (J-566): with `PODS_OFFER` (the offer's name and the start of every pod's
+  name), `PODS_KIND` (a resources kind), `PODS_SERVICE` (this service's own egress name) and
+  `PODS_CAPACITY` (its slots) all set, the service offers itself on start through
+  `ducktape-industries/resources`, as the account its key acts as, reached by egress at
+  `PODS_SERVICE` with container isolation. It beats every half of the kind's lapse (the egress
+  wait, 64 blocks, where the kind names none). It names each pod `<offer>-<tag>-<request>`,
+  where `<tag>` is resources' tag of its offer, so egress routes a later call by that name. A pod
+  whose create egress placed (egress `Placed`) carries `ducktape.industries/placement`, and its
+  end is reported to resources once: `Passed` or `Failed` by its phase, `Cancelled` when it is
+  deleted first. With none of them set, nothing of this runs. Set some but not all, and the
+  service refuses to start.
 - Generic Pods run the command the caller supplies, without build.sh parsing, caller injection,
   pinning, slot selection or worker recovery. A failed or cut workload is not silently restarted.
 - The virtual `builds` runner is removed. Named SSH runners retain status/logs, file reads
