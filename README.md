@@ -709,7 +709,7 @@ on = false                    # default false: true has `ducktape run` start `du
 cpus = "6-7"                  # default: the CPUs block_cpus leaves to the rpc runtime, else every CPU
 nice = 10                     # default: the node's own
 memory = "32Gi"               # default none: no cap; a byte count is a number
-work = "/var/lib/ducktape-work"  # default: the workspace's folder name with -machine, beside it; never inside it
+work = "/var/lib/ducktape-work"  # default: machine inside the workspace; never the workspace or above it
 
 [[machine.machines]]
 name = "warm"
@@ -974,12 +974,12 @@ on `pods`, or a forge input with no `git-remote-duck` on `PATH` on `shell` or
 `podman`).
 
 `shell` runs the command in a work tree under
-`<work>/<machine>/<run>-<attempt>/`, outside the workspace (`work` in
-`[machine]`, else the workspace's folder name with `-machine`, beside it: a
-workspace at `~/.ducktape` runs in `~/.ducktape-machine`). The machine makes a
-missing `work` with mode 0700 and refuses one that isn't a folder its user
-owns with no access for group or others, or that is a symlink. It then
-resolves both paths and refuses a `work` inside the workspace or holding it.
+`<work>/<machine>/<run>-<attempt>/` (`work` in `[machine]`, else `machine`
+inside the workspace: a workspace at `/data` runs in `/data/machine`, so a node
+whose workspace sits in a folder it can't write still runs work). The machine
+makes a missing `work` with mode 0700 and refuses one that isn't a folder its
+user owns with no access for group or others, or that is a symlink. It then
+resolves both paths and refuses a `work` that is the workspace or holds it.
 `ducktape machine run` runs only on Linux, where it can keep each run private;
 elsewhere it refuses to start. A run's
 inputs sit at their paths inside its folder, it runs in a process group of its

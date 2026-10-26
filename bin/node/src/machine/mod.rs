@@ -76,29 +76,20 @@ pub fn run(
 fn work_root(workspace: &Workspace, settings: &MachineSettings) -> Result<PathBuf, String> {
     let work = match &settings.work {
         Some(work) => work.clone(),
-        None => beside(workspace.dir())?,
+        None => workspace.dir().join("machine"),
     };
     noded::machine::private_root(&work).sentence()?;
     let work = std::fs::canonicalize(&work).sentence()?;
     let workspace = std::fs::canonicalize(workspace.dir()).sentence()?;
-    let overlaps = work.starts_with(&workspace) || workspace.starts_with(&work);
-    if overlaps {
+    if workspace.starts_with(&work) {
         return Err(format!(
-            "[machine] work {} and the workspace {} overlap, and a shell run could read its keys",
+            "[machine] work {} is or holds the workspace {}, where run folders would sit among \
+             the node's own files",
             work.display(),
             workspace.display()
         ));
     }
     Ok(work)
-}
-
-fn beside(workspace: &std::path::Path) -> Result<PathBuf, String> {
-    let name = workspace
-        .file_name()
-        .ok_or_else(|| format!("the workspace {} has no folder name", workspace.display()))?;
-    let mut work = name.to_owned();
-    work.push("-machine");
-    Ok(workspace.with_file_name(work))
 }
 
 fn fence(settings: &MachineSettings) -> Result<backend::Fence, String> {
@@ -1127,24 +1118,52 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn the_work_root_sits_beside_the_workspace_and_never_inside_it() {
+    fn the_default_work_root_sits_inside_the_workspace_and_writes_nothing_beside_it() {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("data");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&home)
+            .unwrap();
+        let workspace = noded::Workspace::at(&home);
+        let work = super::work_root(&workspace, &super::settings_of("[machine]\n")).unwrap();
+        let inside = std::fs::canonicalize(home.join("machine")).unwrap();
+        assert_eq!(work, inside);
+        let parent: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(parent, [std::ffi::OsString::from("data")]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_named_work_root_may_sit_inside_the_workspace_but_never_be_or_hold_it() {
+        use std::os::unix::fs::DirBuilderExt as _;
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join(".ducktape");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&home)
+            .unwrap();
+        let private = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+        std::fs::set_permissions(dir.path(), private).unwrap();
         let workspace = noded::Workspace::at(&home);
-        std::fs::create_dir_all(&home).unwrap();
         let mut settings = super::settings_of("[machine]\n");
+        settings.work = Some(home.join("runs"));
         let work = super::work_root(&workspace, &settings).unwrap();
-        let beside = std::fs::canonicalize(dir.path().join(".ducktape-machine")).unwrap();
-        assert_eq!(work, beside);
+        assert_eq!(work, std::fs::canonicalize(home.join("runs")).unwrap());
         let around = dir.path().join("x");
         std::fs::create_dir_all(&around).unwrap();
-        for overlapping in [
-            home.join("runs"),
-            around.join("..").join(".ducktape").join("runs"),
+        for holding in [
+            home.clone(),
+            around.join("..").join(".ducktape"),
+            around.join(".."),
         ] {
-            settings.work = Some(overlapping);
+            settings.work = Some(holding);
             let refused = super::work_root(&workspace, &settings).unwrap_err();
-            assert!(refused.contains("overlap"), "{refused}");
+            assert!(refused.contains("is or holds the workspace"), "{refused}");
         }
     }
 
