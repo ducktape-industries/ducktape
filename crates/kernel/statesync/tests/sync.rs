@@ -1051,12 +1051,13 @@ fn a_founding_over_a_joined_dir_is_refused() {
 #[test]
 fn a_join_a_source_refused_mid_sync_resumes_when_retried() {
     deterministic::Runner::default().start(|context| async move {
-        let mut network = found(&context).await;
+        let some_operations = statesync::AnswerBounds {
+            bytes: 4096,
+            ..Default::default()
+        };
+        let mut network = found_answering_as(&context, "source", some_operations).await;
         let alice = key(11);
-        let tuning = state::Tuning::default();
-        let section = tuning.items_per_section.get() as usize;
-        let fetch = tuning.sync_fetch_batch.get() as usize;
-        let serves = 1 + 2 * section / fetch + 1;
+        let section = state::Tuning::default().items_per_section.get() as usize;
         let frames = (0..4 * section / 64)
             .map(|n| {
                 let steps = (0..64)
@@ -1066,6 +1067,8 @@ fn a_join_a_source_refused_mid_sync_resumes_when_retried() {
             })
             .collect();
         let tip = network.advance(frames).await;
+        let fetch = answered(&network, some_operations).await.0.len();
+        let serves = 1 + 2 * section / fetch + 1;
         let whole = Arc::new(AtomicUsize::new(0));
         let elsewhere = tempfile::tempdir().unwrap();
         join(
@@ -1116,6 +1119,49 @@ fn a_join_a_source_refused_mid_sync_resumes_when_retried() {
         assert!(
             retried < whole,
             "the retry asked {retried} times of {whole}"
+        );
+    });
+}
+
+#[test]
+fn a_join_asks_for_each_gap_whole_and_the_sources_byte_bound_decides_how_much_one_answer_carries() {
+    deterministic::Runner::default().start(|context| async move {
+        let mut network = found(&context).await;
+        let alice = key(11);
+        let section = state::Tuning::default().items_per_section.get() as usize;
+        let frames = (0..4 * section / 64)
+            .map(|n| {
+                let steps = (0..64)
+                    .map(|i| set(format!("{n}-{i}").as_bytes(), b"1"))
+                    .collect();
+                frame(&alice, steps)
+            })
+            .collect();
+        let tip = network.advance(frames).await;
+        let (whole, wanted) = answered(&network, statesync::AnswerBounds::default()).await;
+        assert_eq!(
+            whole.len() as u64,
+            wanted,
+            "one answer holds all {wanted} operations"
+        );
+        let asked = Arc::new(AtomicUsize::new(0));
+        let dir = tempfile::tempdir().unwrap();
+        let joined = join(
+            context.child("joiner"),
+            "joiner",
+            dir.path(),
+            NETWORK.to_vec(),
+            PAUSE,
+            network.counting(&asked, usize::MAX),
+        )
+        .await
+        .unwrap();
+        assert_eq!(joined.node.tip().unwrap(), tip);
+        assert_eq!(joined.node.host().root().unwrap(), network.root().await);
+        let asked = asked.load(Ordering::SeqCst);
+        assert_eq!(
+            asked, 2,
+            "a join asks probe once for its boundary and once for all {wanted} operations, not {asked} times"
         );
     });
 }
@@ -2544,10 +2590,10 @@ async fn answered(network: &Network, answers: statesync::AnswerBounds) -> (Vec<s
     let published = statesync::Published::of(&node, None).unwrap();
     drop(node);
     let target = published.serving("probe").unwrap().target.clone().unwrap();
-    let max_ops = state::Tuning::default().sync_fetch_batch;
     let start = target.range.start();
     let size = target.range.end();
-    let wanted = max_ops.get().min(*size - *start);
+    let wanted = *size - *start;
+    let max_ops = std::num::NonZeroU64::new(wanted).unwrap();
     let request = statesync::SyncRequest::Operations {
         size,
         start,

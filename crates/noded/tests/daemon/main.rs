@@ -691,7 +691,8 @@ fn first_target(head: &statesync::Response) -> Option<statesync::Request> {
     let request = statesync::SyncRequest::Operations {
         size: target.range.end(),
         start: target.range.start(),
-        max_ops: state::Tuning::default().sync_fetch_batch,
+        max_ops: std::num::NonZeroU64::new(*target.range.end() - *target.range.start())
+            .unwrap_or(std::num::NonZeroU64::MIN),
     };
     Some(statesync::Request::Sync {
         program: program.clone(),

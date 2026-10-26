@@ -173,7 +173,6 @@ pub struct Tuning {
     pub replay_buffer: NonZeroUsize,
     pub page_size: NonZeroU16,
     pub page_cache_pages: NonZeroUsize,
-    pub sync_fetch_batch: NonZeroU64,
     pub sync_apply_batch: NonZeroU64,
     pub sync_retained_roots: usize,
 }
@@ -188,7 +187,6 @@ impl Default for Tuning {
                 replay_buffer: NonZeroUsize::new(1 << 20).unwrap(),
                 page_size: NonZeroU16::new(128).unwrap(),
                 page_cache_pages: NonZeroUsize::new(64).unwrap(),
-                sync_fetch_batch: NonZeroU64::new(64).unwrap(),
                 sync_apply_batch: NonZeroU64::new(1024).unwrap(),
                 sync_retained_roots: 8,
             }
@@ -602,7 +600,7 @@ where
         source,
         target,
         max_outstanding_requests: 1,
-        fetch_batch_size: tuning.sync_fetch_batch,
+        fetch_batch_size: NonZeroU64::MAX,
         apply_batch_size: tuning.sync_apply_batch,
         db_config,
         update_rx: None,
