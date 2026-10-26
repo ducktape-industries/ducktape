@@ -648,6 +648,71 @@ enum VoteVerb {
     Role { role: String, op: Option<PathBuf> },
     #[command(about = "answer unsigned queries too (open), or signed ones only (signed)")]
     Queries { policy: Queries },
+    #[command(
+        subcommand,
+        about = "send the programs role an op built from flags, so no vote is hand-made bytes"
+    )]
+    Programs(ProgramsVote),
+}
+
+#[derive(Subcommand)]
+enum ProgramsVote {
+    #[command(
+        about = "schedule a Set of a program to a code at a height, refused unless the code under \
+                 its name is the expected one"
+    )]
+    ScheduleOver {
+        #[command(flatten)]
+        set: ScheduledSet,
+        #[arg(long, help = "print the op's bytes as hex and send nothing")]
+        print: bool,
+    },
+}
+
+#[derive(Args)]
+struct ScheduledSet {
+    #[arg(long, help = "the program the Set lands, by its name")]
+    program: String,
+    #[arg(
+        long,
+        value_parser = blob_id,
+        help = "the code it runs from the height on, sha256:<hex>, held as a blob of kind program"
+    )]
+    code: BlobId,
+    #[arg(
+        long,
+        help = "the code under the name the Set replaces, sha256:<hex>, or none for a free name"
+    )]
+    expected: String,
+    #[arg(long, help = "the height the Set lands at")]
+    at: u64,
+    #[arg(
+        long,
+        help = "the params it runs with from the height on, as hex, empty for none"
+    )]
+    params: String,
+}
+
+impl ScheduledSet {
+    fn op(self) -> Result<Vec<u8>, String> {
+        let expected = match self.expected.as_str() {
+            "none" => None,
+            code => Some(blob_id(code)?),
+        };
+        let entry = programs::Entry {
+            program: self.program,
+            code: self.code,
+            params: hex::decode(&self.params).sentence()?,
+        };
+        let scheduled = programs::Scheduled {
+            height: self.at,
+            change: programs::Change::Set(entry),
+        };
+        Ok(abi::encode(&programs::Op::ScheduleOver {
+            scheduled,
+            expected,
+        }))
+    }
 }
 
 #[cfg(unix)]
@@ -1014,6 +1079,10 @@ fn execute(cli: Cli) -> Result<(), String> {
                 "wrote back {} blobs; {} did not read and are left for the node to fetch again",
                 unpacked.written, unpacked.unread
             );
+            Ok(())
+        }
+        Verb::Vote(VoteVerb::Programs(ProgramsVote::ScheduleOver { set, print: true })) => {
+            println!("{}", hex::encode(set.op()?));
             Ok(())
         }
         verb => {
@@ -1585,6 +1654,10 @@ fn motion(verb: VoteVerb) -> Result<Motion, String> {
         VoteVerb::Queries { policy } => Motion::Queries {
             policy: policy.into(),
         },
+        VoteVerb::Programs(ProgramsVote::ScheduleOver { set, .. }) => Motion::Role {
+            role: role::PROGRAMS.to_owned(),
+            op: set.op()?,
+        },
     })
 }
 
@@ -1749,7 +1822,8 @@ mod tests {
     use std::num::NonZeroU64;
 
     use super::{
-        Cli, ConsensusSettings, CpuList, LoadSettings, Scheme, Settings, Verb, WalletVerb,
+        Cli, ConsensusSettings, CpuList, LoadSettings, Motion, Scheme, Settings, Verb, WalletVerb,
+        motion,
     };
 
     #[test]
@@ -1825,6 +1899,65 @@ mod tests {
         );
         assert!(query(&[]).is_err());
         assert!(query(&["\"Head\"", "--raw"]).is_err());
+    }
+
+    #[test]
+    fn a_programs_schedule_over_from_flags_is_the_set_byte_for_byte_and_none_expects_a_free_name() {
+        let vote = |expected: &str, params: &str| {
+            let parsed = Cli::try_parse_from([
+                "ducktape",
+                "vote",
+                "programs",
+                "schedule-over",
+                "--program",
+                "identity",
+                "--code",
+                "sha256:d7b70d38569bb0358681a14b5b7e9c24e38a4492e3ab3c1ccb1108fcb9b1370c",
+                "--expected",
+                expected,
+                "--at",
+                "438500",
+                "--params",
+                params,
+            ])
+            .unwrap();
+            let Verb::Vote(verb) = parsed.verb else {
+                panic!("not a vote");
+            };
+            motion(verb)
+        };
+        let live = "sha256:1e4d25ba830def4c9f5ef690d4dfed9b6994c9ced476fae329b7e40ea762f9fd";
+        let swap = vote(live, "");
+        let Ok(Motion::Role { role, op }) = swap else {
+            panic!("not a role motion");
+        };
+        assert_eq!(role, "programs");
+        assert_eq!(
+            hex::encode(&op),
+            "03e4b006000000000000080000006964656e7469747900d7b70d38569bb0358681a14b5b7e9c24e38a4492e3ab3c1ccb1108fcb9b1370c0000000001001e4d25ba830def4c9f5ef690d4dfed9b6994c9ced476fae329b7e40ea762f9fd"
+        );
+        let decoded: programs::Op = abi::decode(&op).unwrap();
+        assert_eq!(abi::encode(&decoded), op);
+        let Ok(Motion::Role { op: fresh, .. }) = vote("none", "") else {
+            panic!("not a role motion");
+        };
+        let fresh: programs::Op = abi::decode(&fresh).unwrap();
+        assert!(matches!(
+            fresh,
+            programs::Op::ScheduleOver { expected: None, .. }
+        ));
+        assert!(vote(&live["sha256:".len()..], "").is_err());
+        let Ok(Motion::Role { op: carried, .. }) = vote(live, "0aff") else {
+            panic!("not a role motion");
+        };
+        let carried: programs::Op = abi::decode(&carried).unwrap();
+        let programs::Op::ScheduleOver { scheduled, .. } = carried else {
+            panic!("not a schedule-over");
+        };
+        let programs::Change::Set(entry) = scheduled.change else {
+            panic!("not a set");
+        };
+        assert_eq!(entry.params, [0x0a, 0xff]);
     }
 
     #[test]

@@ -405,7 +405,12 @@ good for one enrollment for 72 hours (`--hours`). Validators vote with
 door), `ducktape vote queries signed|open` (whether the network answers unsigned
 queries), `ducktape vote role <role> <op>`, which runs `op` on the program bound
 to the role once it passes (`programs` takes a program change, `halo` a lane
-to open, set or close; neither takes a change from anything else). A role
+to open, set or close; neither takes a change from anything else).
+`ducktape vote programs schedule-over --program <name> --code <id> --expected
+<id>|none --at <height> --params <hex>` builds the programs op from its flags: a
+Set of the program to the code and params at that height, refused unless the
+code under its name is the expected one (`--params ""` for none; `--print`
+prints the op's hex and sends nothing). A role
 moves only with the program change that publishes the program declaring it,
 which only the validators' vote schedules. A motion passes when more than two thirds of
 the current validators vote for it. `ducktape leave` takes the node out; the last validator cannot

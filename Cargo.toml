@@ -156,6 +156,7 @@ borsh-json = { git = "https://github.com/ducktape-industries/programs", rev = "0
 crosspond = { git = "https://github.com/ducktape-industries/programs", rev = "0ea8dc72ea2e53d5474d6d04fab33abc2f3acc63" }
 files = { git = "https://github.com/ducktape-industries/programs", rev = "0ea8dc72ea2e53d5474d6d04fab33abc2f3acc63" }
 identity = { git = "https://github.com/ducktape-industries/programs", rev = "0ea8dc72ea2e53d5474d6d04fab33abc2f3acc63" }
+programs = { git = "https://github.com/ducktape-industries/programs", rev = "0ea8dc72ea2e53d5474d6d04fab33abc2f3acc63" }
 programs-sdk = { package = "program", git = "https://github.com/ducktape-industries/programs", rev = "0ea8dc72ea2e53d5474d6d04fab33abc2f3acc63" }
 store = { git = "https://github.com/ducktape-industries/programs", rev = "0ea8dc72ea2e53d5474d6d04fab33abc2f3acc63" }
 
