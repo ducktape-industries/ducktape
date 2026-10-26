@@ -22,8 +22,12 @@ const EVENT_STREAM: &str = "text/event-stream";
 const REATTACH: &str = "ducktape-reattach";
 const BY_REQUEST: &str = "request";
 const HEARD: &str = "ducktape-heard";
+const DEADLINE: &str = "ducktape-deadline-ms";
 
 pub trait Blocks {
+    fn block_time_ms(&self) -> Option<u64> {
+        None
+    }
     fn tip(&mut self) -> u64;
     fn expiry(&mut self) -> impl Future<Output = Option<u64>> + Send;
     fn changed(&mut self) -> impl Future<Output = bool> + Send;
@@ -499,6 +503,10 @@ async fn to_service(
         .chain(caller.headers())
         .chain(resumed.map(|heard| (HEARD.to_owned(), heard.to_string())))
         .collect();
+    let headers = end_to_end(headers)
+        .into_iter()
+        .filter(|(name, _)| !name.eq_ignore_ascii_case(DEADLINE))
+        .collect();
     send(&clients.services, head, url, headers, body, blocks).await
 }
 
@@ -520,6 +528,18 @@ async fn send(
         }
         if !body.is_empty() {
             request = request.body(body.clone());
+        }
+        if let Some(block_time_ms) = blocks.block_time_ms() {
+            let expiry = blocks
+                .expiry()
+                .await
+                .ok_or("the egress expiry is unavailable")?;
+            let remaining = expiry.saturating_sub(blocks.tip().saturating_add(2));
+            let milliseconds = remaining.saturating_mul(block_time_ms);
+            if milliseconds == 0 {
+                return Err("the egress deadline has passed".into());
+            }
+            request = request.header(DEADLINE, milliseconds.to_string());
         }
         let started = Instant::now();
         let error = match request.send().await {

@@ -642,7 +642,12 @@ refused as `unauthorized`, naming `private`.
 A service request goes to `base` joined with its path; a path that would leave
 `base` fails. The node adds the service's secrets, and it adds
 `ducktape-chain`, `ducktape-program` (the program that asked) and
-`ducktape-request` (the request id) so a proxy in front of the service can decide
+`ducktape-request` (the request id), plus `ducktape-deadline-ms` (remaining milliseconds
+before the last answer window, derived from the request expiry, current tip and network block
+time). The deadline is recomputed on each connection attempt; callers cannot supply it,
+and a configured service header cannot override it. A service can use one incoming budget across all its upstream work. The
+egress lane carries the block time and request expiry heights to boxes serving without a node.
+The identity headers let a proxy in front of the service decide
 what each program may do. A request may set none of those headers itself, nor
 `host`, `content-length`, `transfer-encoding` or `connection`. An `http` request
 gets no secrets and no `ducktape-*` headers, and reaches only public addresses,

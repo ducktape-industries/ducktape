@@ -35,7 +35,8 @@ use commonware_runtime::{Runner as _, Supervisor as _, tokio};
 use fixture_probe::{Reply, Step};
 
 use fixture_wasm::{
-    ACCESS, AWAITER, AWAITS, BLOBS, EGRESS, HALO, IDENTITY, ORACLE, PROBE, PROGRAMS, RELAY, VALSET,
+    ACCESS, AWAITER, AWAITS, BLOBS, EGRESS, HALO, IDENTITY, ORACLE, PROBE, PROGRAMS, RELAY,
+    SCHEDULER, VALSET,
 };
 
 use futures::channel::oneshot;
@@ -356,6 +357,7 @@ fn founding_with(
     std::fs::write(root.join("halo.wasm"), HALO).unwrap();
     std::fs::write(root.join("access.wasm"), ACCESS).unwrap();
     std::fs::write(root.join("egress.wasm"), EGRESS).unwrap();
+    std::fs::write(root.join("scheduler.wasm"), SCHEDULER).unwrap();
     let lanes = vec![
         halo::Founded {
             name: blob::contract::LANE.to_owned(),
@@ -401,6 +403,7 @@ fn founding_with(
          roles = [\"halo\"]\n\
          [[programs]]\nid = \"access\"\ncode = \"access.wasm\"\nroles = [\"access\"]\n\
          [[programs]]\nid = \"egress\"\ncode = \"egress.wasm\"\nroles = [\"egress\"]\n\
+         [[programs]]\nid = \"scheduler\"\ncode = \"scheduler.wasm\"\nroles = [\"scheduler\"]\n\
          {programs}"
     );
     let path = root.join("genesis.toml");

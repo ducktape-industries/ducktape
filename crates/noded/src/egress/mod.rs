@@ -438,29 +438,36 @@ struct Until<E: Context> {
 }
 
 impl<E: Context> call::Blocks for Until<E> {
+    fn block_time_ms(&self) -> Option<u64> {
+        Some(self.daemon.descriptor.block_time_ms)
+    }
     fn tip(&mut self) -> u64 {
         *self.tips.borrow_and_update()
     }
 
     async fn expiry(&mut self) -> Option<u64> {
-        let view = self.daemon.view().ok()?;
-        let source = view.source();
-        let scheduler = source.roles().get(role::SCHEDULER).cloned()?;
-        let query = abi::encode(&scheduler::Query::Entry { id: self.expiry });
-        let now = self.daemon.now();
-        let answer = source
-            .query(Layer::Confirmed, now, Origin::System, &scheduler, query)
-            .await
-            .ok()?
-            .ok()?;
-        match abi::decode(&answer).ok()? {
-            scheduler::Reply::Entry(entry) => entry.map(|entry| entry.height),
-            scheduler::Reply::Due { .. } => None,
-        }
+        expiry_height(&self.daemon, self.expiry).await
     }
 
     async fn changed(&mut self) -> bool {
         self.tips.changed().await.is_ok()
+    }
+}
+
+async fn expiry_height<E: Context>(daemon: &Arc<Daemon<E>>, id: scheduler::EntryId) -> Option<u64> {
+    let view = daemon.view().ok()?;
+    let source = view.source();
+    let scheduler = source.roles().get(role::SCHEDULER).cloned()?;
+    let query = abi::encode(&scheduler::Query::Entry { id });
+    let now = daemon.now();
+    let answer = source
+        .query(Layer::Confirmed, now, Origin::System, &scheduler, query)
+        .await
+        .ok()?
+        .ok()?;
+    match abi::decode(&answer).ok()? {
+        scheduler::Reply::Entry(entry) => entry.map(|entry| entry.height),
+        scheduler::Reply::Due { .. } => None,
     }
 }
 

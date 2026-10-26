@@ -137,7 +137,11 @@ impl Relay {
 
     async fn hello(&mut self) {
         let network = NETWORK.to_owned();
-        self.tell(ToBox::Hello { network }).await;
+        self.tell(ToBox::Hello {
+            network,
+            block_time_ms: 1000,
+        })
+        .await;
     }
 
     async fn body(&mut self, id: u64, body: &str) {
@@ -149,6 +153,7 @@ impl Relay {
         let message = ToBox::Read {
             tip: tip(height),
             role: ROLE.into(),
+            expiries: assigned.iter().map(|row| (row.id, height + 64)).collect(),
             assigned,
             serving: vec![SERVICE.to_owned()],
             member: true,
@@ -301,6 +306,7 @@ async fn each_message_reads_back_as_written_and_a_short_or_oversized_one_is_refu
     let to_box = [
         ToBox::Hello {
             network: NETWORK.to_owned(),
+            block_time_ms: 1000,
         },
         ToBox::Body {
             id: 1,
@@ -314,6 +320,7 @@ async fn each_message_reads_back_as_written_and_a_short_or_oversized_one_is_refu
             tip: tip(3),
             role: ROLE.into(),
             assigned: vec![whole(1)],
+            expiries: vec![(1, 67)],
             serving: vec![SERVICE.to_owned()],
             member: true,
         },
@@ -443,3 +450,5 @@ async fn a_box_holds_no_call_for_a_request_that_left_the_assigned_list() {
     assert!(served);
     assert_eq!(server.calls.running(), [4]);
 }
+
+mod deadline;

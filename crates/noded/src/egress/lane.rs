@@ -19,6 +19,7 @@ use halo::{Class, Halo, Lane, Seat};
 use host::{Layer, RECENT, Tip};
 use node::{BLOCK_BYTES, Frame, Preconfirm, Source};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use tokio::sync::watch;
 use tokio::task::{AbortHandle, JoinSet};
 
 use crate::egress::call::{self, Blocks, Caller, Crosspond};
@@ -36,6 +37,7 @@ pub const LANE: &str = "ducktape/egress";
 pub enum ToBox {
     Hello {
         network: String,
+        block_time_ms: u64,
     },
     Body {
         id: u64,
@@ -45,6 +47,7 @@ pub enum ToBox {
         tip: Tip,
         role: ProgramId,
         assigned: Vec<RequestRow>,
+        expiries: Vec<(u64, u64)>,
         serving: Vec<String>,
         member: bool,
     },
@@ -202,6 +205,7 @@ async fn push<E: Context, W: AsyncWrite + Unpin>(
 ) -> Gone {
     let hello = ToBox::Hello {
         network: daemon.descriptor.network.clone(),
+        block_time_ms: daemon.descriptor.block_time_ms,
     };
     if let Err(error) = write(&mut *writer.lock().await, &hello).await {
         return Gone::Write(error);
@@ -232,13 +236,20 @@ async fn push<E: Context, W: AsyncWrite + Unpin>(
                     let fetch = fetches.spawn(async move { (id, sought(&daemon, &parts).await) });
                     fetching.insert(id, fetch);
                 }
-                let assigned = reading
+                let assigned: Vec<RequestRow> = reading
                     .assigned
                     .into_iter()
                     .filter(|row| bodied.contains(&row.id))
                     .collect();
+                let mut expiries = Vec::new();
+                for row in &assigned {
+                    if let Some(height) = super::expiry_height(daemon, row.expiry).await {
+                        expiries.push((row.id, height));
+                    }
+                }
                 Some(ToBox::Read {
                     tip,
+                    expiries,
                     role,
                     assigned,
                     serving: reading.serving,
@@ -568,6 +579,8 @@ struct Server {
     role: Option<ProgramId>,
     tip: Option<Tip>,
     network: Option<String>,
+    block_time_ms: Option<u64>,
+    clock: watch::Sender<Clock>,
     took: bool,
     answers: mpsc::UnboundedSender<(u64, Called)>,
     answered: mpsc::UnboundedReceiver<(u64, Called)>,
@@ -586,6 +599,8 @@ impl Server {
             role: None,
             tip: None,
             network: None,
+            block_time_ms: None,
+            clock: watch::channel(Clock::default()).0,
             took: false,
             answers,
             answered,
@@ -657,7 +672,13 @@ impl Server {
 
     async fn heard<W: AsyncWrite + Unpin + Send>(&mut self, message: ToBox, link: &Link<W>) {
         match message {
-            ToBox::Hello { network } => self.network = Some(network),
+            ToBox::Hello {
+                network,
+                block_time_ms,
+            } => {
+                self.network = Some(network);
+                self.block_time_ms = Some(block_time_ms);
+            }
             ToBox::Body { id, body } => {
                 locked(&self.bodies).insert(id, body);
             }
@@ -665,6 +686,7 @@ impl Server {
                 tip,
                 role,
                 assigned,
+                expiries,
                 serving,
                 member,
             } => {
@@ -673,6 +695,10 @@ impl Server {
                     self.calls.renew(&mut self.desk, served);
                     self.role = Some(role);
                 }
+                self.clock.send_replace(Clock {
+                    tip: tip.height,
+                    expiries: expiries.into_iter().collect(),
+                });
                 self.tip = Some(tip);
                 let steps = self.desk.read(Reading {
                     assigned,
@@ -693,13 +719,17 @@ impl Server {
     }
 
     async fn steps<W: AsyncWrite + Unpin + Send>(&mut self, steps: Vec<Step>, link: &Link<W>) {
-        let (Some(role), Some(tip), Some(network)) = (&self.role, self.tip, &self.network) else {
+        let (Some(role), Some(tip), Some(network), Some(block_time_ms)) =
+            (&self.role, self.tip, &self.network, self.block_time_ms)
+        else {
             return;
         };
         let remote = Remote {
             key: &self.key,
             network,
             tip,
+            block_time_ms,
+            clock: &self.clock,
             serving: self.station.current(),
             answers: &self.answers,
             bodies: &self.bodies,
@@ -740,10 +770,42 @@ impl Crosspond for Nodeless {
     }
 }
 
+#[derive(Clone, Default)]
+struct Clock {
+    tip: u64,
+    expiries: HashMap<u64, u64>,
+}
+
+struct RemoteBlocks {
+    clock: watch::Receiver<Clock>,
+    id: u64,
+    block_time_ms: u64,
+}
+
+impl Blocks for RemoteBlocks {
+    fn block_time_ms(&self) -> Option<u64> {
+        Some(self.block_time_ms)
+    }
+
+    fn tip(&mut self) -> u64 {
+        self.clock.borrow_and_update().tip
+    }
+
+    async fn expiry(&mut self) -> Option<u64> {
+        self.clock.borrow().expiries.get(&self.id).copied()
+    }
+
+    async fn changed(&mut self) -> bool {
+        self.clock.changed().await.is_ok()
+    }
+}
+
 struct Remote<'a, W> {
     key: &'a PrivateKey,
     network: &'a str,
     tip: Tip,
+    block_time_ms: u64,
+    clock: &'a watch::Sender<Clock>,
     serving: Arc<Serving>,
     answers: &'a mpsc::UnboundedSender<(u64, Called)>,
     bodies: &'a Mutex<HashMap<u64, std::result::Result<Vec<u8>, String>>>,
@@ -758,6 +820,11 @@ impl<W: AsyncWrite + Unpin + Send> Window for Remote<'_, W> {
         let serving = self.serving.clone();
         let answers = self.answers.clone();
         let network = self.network.to_owned();
+        let mut blocks = RemoteBlocks {
+            clock: self.clock.subscribe(),
+            id: row.id,
+            block_time_ms: self.block_time_ms,
+        };
         let started = std::time::Instant::now();
         let call = tokio::spawn(async move {
             let id = row.id;
@@ -775,14 +842,13 @@ impl<W: AsyncWrite + Unpin + Send> Window for Remote<'_, W> {
                     };
                     let request = &row.request;
                     let delivery = &row.delivery;
-                    let unretried = &mut call::Unretried;
                     call::answer(
                         serving.as_ref(),
                         &caller,
                         request,
                         delivery,
                         body,
-                        unretried,
+                        &mut blocks,
                         &mut Nodeless,
                         event,
                     )

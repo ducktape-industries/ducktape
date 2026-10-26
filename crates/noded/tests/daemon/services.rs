@@ -11,7 +11,18 @@ async fn upstream() -> SocketAddr {
         .await
         .unwrap();
     let at = listener.local_addr().unwrap();
-    let router = axum::Router::new().route("/ping", axum::routing::get(|| async { PONG }));
+    let router = axum::Router::new().route(
+        "/ping",
+        axum::routing::get(|headers: axum::http::HeaderMap| async move {
+            let deadline: u64 = headers["ducktape-deadline-ms"]
+                .to_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(deadline > 0);
+            PONG
+        }),
+    );
     ::tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     at
 }
@@ -246,7 +257,18 @@ async fn lane_upstream() -> (SocketAddr, Chunks) {
         .unwrap();
     let at = listener.local_addr().unwrap();
     let router = axum::Router::new()
-        .route("/ping", axum::routing::get(|| async { PONG }))
+        .route(
+            "/ping",
+            axum::routing::get(|headers: axum::http::HeaderMap| async move {
+                let deadline: u64 = headers["ducktape-deadline-ms"]
+                    .to_str()
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                assert!(deadline > 0);
+                PONG
+            }),
+        )
         .route("/stream", axum::routing::get(streamed))
         .route(
             "/big",
@@ -448,9 +470,8 @@ fn a_box_with_no_node_serves_egress_through_a_relay_and_its_stream_ends_unserved
             .unwrap()
             .expect("the request the box left mid-stream is still open");
         let row: egress::RequestRow = abi::decode(&row).unwrap();
-        reach(&client, row.expiry).await;
-        let expired = lane_put(&client, egress::Op::Expire { id }).await;
-        assert!(matches!(expired, Outcome::Applied { .. }), "{expired:?}");
+        let expiry = request_expiry(&client, row.expiry).await;
+        reach(&client, expiry).await;
         assert_eq!(
             answered(&client, &mut changes, id).await,
             egress::Answer::Failed("expired".to_owned())
@@ -553,10 +574,11 @@ fn a_box_sends_an_answer_larger_than_a_block_carries_as_a_failure() {
             None => answered(&client, &mut changes, id).await,
             Some(row) => {
                 let row: egress::RequestRow = abi::decode(&row).unwrap();
+                let expiry = request_expiry(&client, row.expiry).await;
                 ::tokio::select! {
                     answer = answered(&client, &mut changes, id) => answer,
-                    () = reach(&client, row.expiry) => {
-                        panic!("no answer landed by the request's expiry at {}", row.expiry)
+                    () = reach(&client, expiry) => {
+                        panic!("no answer landed by the request's expiry at {}", expiry)
                     }
                 }
             }
@@ -613,12 +635,13 @@ fn a_box_answers_a_request_whose_body_no_member_holds_failed_and_serves_the_rest
             .unwrap()
             .expect("the request whose body no member holds is open");
         let row: egress::RequestRow = abi::decode(&row).unwrap();
+        let expiry = request_expiry(&client, row.expiry).await;
         let mut pings = client.changes("egress").await.unwrap();
         ::tokio::select! {
             () = pinged(&client, &mut pings, "echo") => {}
-            () = reach(&client, row.expiry) => panic!(
+            () = reach(&client, expiry) => panic!(
                 "no ping was answered by {}, the expiry of the request whose body no member holds",
-                row.expiry
+                expiry
             ),
         }
         let unsent = format!(
@@ -676,4 +699,19 @@ fn a_box_started_before_its_node_serves_once_the_node_answers_and_again_after_it
     }));
     thread.join().unwrap();
     shut_down(&runtime, &[&seat], vec![restarted]);
+}
+
+async fn request_expiry(client: &Client, id: abi::role::scheduler::EntryId) -> u64 {
+    let asked = query_frame(
+        client,
+        &ed25519::PrivateKey::from_seed(PUTTER_SEED),
+        "scheduler",
+        abi::encode(&abi::role::scheduler::Query::Entry { id }),
+    )
+    .await;
+    let answer = client.query(Layer::Confirmed, asked).await.unwrap();
+    match abi::decode(&answer).unwrap() {
+        abi::role::scheduler::Reply::Entry(Some(entry)) => entry.height,
+        other => panic!("{other:?}"),
+    }
 }

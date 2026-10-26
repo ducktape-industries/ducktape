@@ -322,6 +322,9 @@ struct Chain {
 }
 
 impl Blocks for Chain {
+    fn block_time_ms(&self) -> Option<u64> {
+        Some(1000)
+    }
     fn tip(&mut self) -> u64 {
         self.tip
     }
@@ -367,7 +370,7 @@ async fn a_refused_connection_is_tried_again_at_each_block_until_the_service_lis
 }
 
 #[tokio::test]
-async fn a_service_that_never_listens_fails_with_the_refusal_in_the_last_block_before_its_expiry() {
+async fn a_service_that_never_listens_stops_when_its_answer_window_closes() {
     let address = closed();
     let serving = served(config(&format!("http://{address}"), Reach::Private));
     let request = post("ccs", "/v1/messages", Vec::new());
@@ -379,8 +382,8 @@ async fn a_service_that_never_listens_fails_with_the_refusal_in_the_last_block_b
     let Answer::Failed(why) = ask_at(&serving, &request, b"", &mut blocks).await else {
         panic!("a closed port answered");
     };
-    assert!(why.contains("refused"), "{why}");
-    assert_eq!(blocks.tip + 1, blocks.expiry - 1);
+    assert_eq!(why, "the egress deadline has passed");
+    assert_eq!(blocks.tip + 2, blocks.expiry);
 }
 
 #[tokio::test]
@@ -472,3 +475,5 @@ fn an_unanswered_call_says_what_failed_and_after_how_long() {
         "the target was not reached after 30510 ms: dns"
     );
 }
+
+mod deadline;

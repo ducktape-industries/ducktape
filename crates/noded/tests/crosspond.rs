@@ -20,7 +20,8 @@ use commonware_cryptography::{Digestible as _, Hasher as _, Sha256, Signer as _,
 use commonware_runtime::{Runner as _, tokio};
 use fixture_crosspond::{Settle, header_key, lowered_key, proven_key, receipt_key};
 use fixture_wasm::{
-    ACCESS, AWAITS, BLOBS, CROSSPOND, EGRESS, HALO, IDENTITY, PROBE, PROGRAMS, RELAY, VALSET,
+    ACCESS, AWAITS, BLOBS, CROSSPOND, EGRESS, HALO, IDENTITY, PROBE, PROGRAMS, RELAY, SCHEDULER,
+    VALSET,
 };
 use futures::StreamExt as _;
 use node::Frame;
@@ -219,7 +220,7 @@ fn found(root: &Path, seats: &[&Seat], epoch_length: u64) {
 
 fn founding(root: &Path, seats: &[&Seat], epoch_length: u64) -> PathBuf {
     let network = seats[0].network;
-    let files: [(&str, &[u8]); 11] = [
+    let files = [
         ("programs", PROGRAMS),
         ("valset", VALSET),
         ("relay", RELAY),
@@ -230,6 +231,7 @@ fn founding(root: &Path, seats: &[&Seat], epoch_length: u64) -> PathBuf {
         ("halo", HALO),
         ("access", ACCESS),
         ("egress", EGRESS),
+        ("scheduler", SCHEDULER),
         (PROGRAM, CROSSPOND),
     ];
     for (name, code) in files {
@@ -287,6 +289,7 @@ fn founding(root: &Path, seats: &[&Seat], epoch_length: u64) -> PathBuf {
          roles = [\"halo\"]\n\
          [[programs]]\nid = \"access\"\ncode = \"access.wasm\"\nroles = [\"access\"]\n\
          [[programs]]\nid = \"egress\"\ncode = \"egress.wasm\"\nroles = [\"egress\"]\n\
+         [[programs]]\nid = \"scheduler\"\ncode = \"scheduler.wasm\"\nroles = [\"scheduler\"]\n\
          [[programs]]\nid = \"{PROGRAM}\"\ncode = \"{PROGRAM}.wasm\"\n\
          params = \"crosspond.params\"\nroles = [\"crosspond\"]\n"
     );
