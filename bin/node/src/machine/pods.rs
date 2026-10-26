@@ -402,22 +402,29 @@ pub fn sse(events: &[Vec<u8>]) -> Vec<(String, Value)> {
     let joined: Vec<u8> = events.concat();
     let text = String::from_utf8_lossy(&joined).replace("\r\n", "\n");
     let mut said = Vec::new();
-    for block in text.split("\n\n") {
-        let mut kind = None;
-        let mut data = Vec::new();
-        for line in block.lines() {
-            if let Some(name) = line.strip_prefix("event: ") {
-                kind = Some(name.to_owned());
-            }
-            if let Some(line) = line.strip_prefix("data: ") {
-                data.push(line);
-            }
+    let mut kind: Option<String> = None;
+    let mut data: Vec<&str> = Vec::new();
+    let mut close = |kind: &mut Option<String>, data: &mut Vec<&str>| {
+        if let Some(kind) = kind.take() {
+            let read = serde_json::from_str(&data.join("\n")).unwrap_or(Value::Null);
+            said.push((kind, read));
         }
-        if let Some(kind) = kind {
-            let data = serde_json::from_str(&data.join("\n")).unwrap_or(Value::Null);
-            said.push((kind, data));
+        data.clear();
+    };
+    for line in text.lines() {
+        if line.is_empty() {
+            close(&mut kind, &mut data);
+            continue;
+        }
+        if let Some(name) = line.strip_prefix("event: ") {
+            close(&mut kind, &mut data);
+            kind = Some(name.to_owned());
+        }
+        if let Some(line) = line.strip_prefix("data: ") {
+            data.push(line);
         }
     }
+    close(&mut kind, &mut data);
     said
 }
 
@@ -1222,6 +1229,22 @@ mod tests {
         assert_eq!(said[0].0, "alive");
         let ended = ended_event(&events).unwrap();
         assert_eq!(ended["exit_code"], 0);
+    }
+
+    #[test]
+    fn each_event_reads_on_its_own_when_the_stream_sends_them_with_no_blank_line_between() {
+        let events = vec![
+            b"event: note\ndata: {\"line\": \"pod p is pending\"}\n".to_vec(),
+            b"event: ended\ndata: {\"line\": \"pod p ended: exit code 0 (Completed)\", \"exit_code\": 0, \"pod\": null}\n"
+                .to_vec(),
+        ];
+        let said = sse(&events);
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert_eq!(said[0].0, "note");
+        assert_eq!(said[0].1["line"], "pod p is pending");
+        let end = ended_event(&events).unwrap();
+        assert_eq!(end["exit_code"], 0);
+        assert_eq!(ended(&end).state, "passed");
     }
 
     fn view(run: Option<(&str, Value)>, fetch: Option<(&str, Value)>) -> Value {
