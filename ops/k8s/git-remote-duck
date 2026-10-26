@@ -2,9 +2,9 @@
 # Fetches the pinned git-remote-duck release from duckpond's public node as one blob, checks its sha256 and prints the release's name.
 # Usage: ops/k8s/git-remote-duck DEST, where DUCK_NODE overrides the node it reads from.
 set -euo pipefail
-release=git-remote-duck-743b8c83
-blob=c0ea84822fbc52cbf46b102dd8974dbdb8fcadd14df56a5329ed2e3e5dfed459
-sha256=b8b3c2060f0db9cbdb8449fd8c4f734e660d0485129eb3c05b785f47c78009b7
+release=git-remote-duck-cf039a64
+blob=a99bc24703cce0b21c8bf1f459bf1440ec149a57a97089a459d740a0476047b8
+sha256=44cac3c40f343c3c30d9922f39edab9312ee8de1f512d2cb2daed86c9661de0b
 node=${DUCK_NODE:-https://duckpond.ducktape.industries}
 dest=${1:?usage: ops/k8s/git-remote-duck DEST}
 python3 - "$node" "$blob" "$sha256" "$dest" <<'PY'
