@@ -768,6 +768,53 @@ fn a_follower_whose_block_reads_a_blob_no_member_holds_readopts_the_state_at_the
 }
 
 #[test]
+fn a_follower_no_member_answers_over_halo_readopts_once_its_source_no_longer_serves_the_blob() {
+    apart!();
+    let root = tempfile::tempdir().unwrap();
+    let validator = Seat::unreachable(root.path(), "n0");
+    let mut resident = Seat::unreachable(root.path(), "n1");
+    resident.address = None;
+    let founding = founding(root.path(), &[&validator], EPOCH_LENGTH);
+    validator.init(&founding);
+    let live = validator.start();
+    let client = live.client.clone();
+    let alice = ed25519::PrivateKey::from_seed(11);
+    let runtime = client_runtime();
+    let lost = part(b"lost");
+
+    runtime.block_on(put_lost(&client, &alice));
+    resident.join(&client);
+    let read = runtime.block_on(read_then_released(&client, &alice, lost));
+
+    let follower = resident.start();
+    runtime.block_on(async {
+        let named = format!("{lost:?}");
+        let tip = client.status().await.unwrap().height;
+        let mut blocks = client.changes(host::RECENT).await.unwrap();
+        while follower.client.status().await.unwrap().height < tip {
+            blocks.next().await.unwrap().unwrap();
+        }
+        let readopted: Vec<String> = follower
+            .client
+            .logs()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|line| line.contains("state_readopted") && line.contains(&named))
+            .collect();
+        assert_eq!(readopted.len(), 1, "{readopted:?}");
+        assert!(
+            readopted[0].contains(&format!("block={read}")),
+            "the line names the block that reads the part: {readopted:?}"
+        );
+        validator.admin(&client, Admin::Shutdown).await;
+        resident.admin(&follower.client, Admin::Shutdown).await;
+    });
+    live.thread.join().unwrap();
+    follower.thread.join().unwrap();
+}
+
+#[test]
 fn a_readopting_follower_names_the_head_it_readopted_only_once_it_serves_that_heads_lanes_and_seats()
  {
     apart!();

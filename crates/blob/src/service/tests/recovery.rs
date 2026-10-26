@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn a_member_reset_is_not_an_answer_that_no_member_holds_the_blob() {
+fn a_member_that_resets_leaves_the_source_to_say_a_blob_is_unheld() {
     runtime::Runner::default().start(|context| async move {
         let (holder, holder_seat) = member(&context.child("holder"), 1);
         let (asker, asker_seat) = member(&context.child("asker"), 2);
@@ -24,26 +24,16 @@ fn a_member_reset_is_not_an_answer_that_no_member_holds_the_blob() {
         let source = Unserving {
             asked: std::sync::Mutex::default(),
         };
-        let mut fetching = pin!(service.fetch_or(id, Class::Critical, &source));
-        let checked = futures::future::poll_fn(|cx| match fetching.as_mut().poll(cx) {
-            std::task::Poll::Ready(fetched) => std::task::Poll::Ready(Some(fetched)),
-            std::task::Poll::Pending => {
-                if source.asked.lock().unwrap().is_empty() {
-                    std::task::Poll::Pending
-                } else {
-                    std::task::Poll::Ready(None)
-                }
-            }
-        });
         let reset = async {
             let inbound = lane.accept().await.unwrap();
             assert_eq!(inbound.class, Class::Critical);
             drop(inbound);
         };
-        let (fetched, ()) = tokio::join!(checked, reset);
+        let (fetched, ()) = tokio::join!(service.fetch_or(id, Class::Critical, &source), reset);
         assert_eq!(
-            fetched, None,
-            "a reset must leave the fetch pending, not unheld"
+            fetched,
+            super::super::Fetched::Unheld,
+            "a member that never answers holds back no unheld the source declares"
         );
         assert_eq!(*source.asked.lock().unwrap(), vec![id]);
     });

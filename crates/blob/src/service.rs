@@ -791,7 +791,7 @@ impl Inner {
             rounds += 1;
             let worth_a_line = rounds == 1 || rounds.is_multiple_of(10);
             if let Some(source) = source {
-                let every_member_asked = missed == NO_MEMBER_GAVE_IT;
+                let every_member_asked = missed != NO_LANE;
                 let unsourced = match self.sourced(id, class, source).await {
                     Ok(Some(Kept::Landed)) => {
                         tracing::error!(target: "ducktape::blob", event = "blob_from_source", ?id, attempts = rounds, reason = missed, "no member gave a blob this node needs over halo, so it took the blob from its source: halo does not reach the members");
