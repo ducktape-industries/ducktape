@@ -88,6 +88,9 @@ FAILED = 1
 CANCELLED = 3
 PLACEMENT = NOTE + "placement"
 REPORTED = NOTE + "reported"
+PRESERVED = NOTE + "preserved"
+LOG_KIND = "log"
+SPREAD = {"maxSkew": 1, "topologyKey": "kubernetes.io/hostname", "whenUnsatisfiable": "ScheduleAnyway", "labelSelector": {"matchLabels": dict([MANAGED])}}
 CROCKFORD = "0123456789abcdefghjkmnpqrstvwxyz"
 OFFER_NAME = re.compile(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?")
 COMPUTE = ("PODS_OFFER", "PODS_KIND", "PODS_SERVICE", "PODS_CAPACITY")
@@ -950,8 +953,8 @@ def resources_beat(name, free):
     return u8(RESOURCES_BEAT) + borsh_text(name) + u64(free) + borsh_vec([])
 
 
-def resources_report(request, attempt, outcome):
-    return u8(RESOURCES_REPORT) + u64(request) + u32(attempt) + borsh_option(outcome, u8) + borsh_vec([]) + borsh_option(None, None)
+def resources_report(request, attempt, outcome, evidence=None):
+    return u8(RESOURCES_REPORT) + u64(request) + u32(attempt) + borsh_option(outcome, u8) + borsh_vec([]) + borsh_option(evidence, blob_id)
 
 
 def objects_of(pack):
@@ -1588,6 +1591,7 @@ def pod_spec(asked, requester, spec, fetching, namespace):
     if "resources" in spec:
         body["resources"] = resources_of(spec["resources"])
     labels = {**dict([MANAGED]), **labels_for(asked, requester)}
+    body["topologySpreadConstraints"] = [SPREAD]
     body["volumes"] = [claimed(OUT, labels)] + [input_volume(index, given, labels) for index, given in enumerate(inputs)]
     if inputs:
         body["initContainers"] = [fetch_container(inputs, fetching)]
@@ -1602,6 +1606,22 @@ def pod_spec(asked, requester, spec, fetching, namespace):
         },
         "spec": body,
     }
+
+
+def nodes_of(given):
+    if not given:
+        return None
+    key, _, value = given.partition("=")
+    named = bool(key) and bool(value)
+    if not named:
+        raise ValueError(f"PODS_NODES {given!r} is the label key=value of the nodes this service's pods run on")
+    return key, value
+
+
+def placed_on(pod, nodes):
+    key, value = nodes
+    pod["spec"]["nodeSelector"] = {key: value}
+    pod["spec"]["tolerations"] = [{"key": key, "operator": "Equal", "value": value, "effect": "NoSchedule"}]
 
 
 def fetch_container(inputs, fetching):
@@ -3151,16 +3171,17 @@ class Notifier:
     def file(self, name, said):
         key = (said["run"], said["tar"])
         with self.lock:
-            if key in self.filed.get(name, ()):
-                return
+            if key in self.filed.get(name, {}):
+                return self.filed[name][key]
         try:
             outcome = self.filed_outcome(name, said)
         except Refused as refused:
             say("pods_unfiled", run=json.dumps(f"{name}:{said['run']}"), reason="refused", detail=json.dumps(refused.sentence))
             outcome = f"{SHOTS_UNWRITTEN}: {refused.sentence}"
         with self.lock:
-            self.filed.setdefault(name, set()).add(key)
+            self.filed.setdefault(name, {})[key] = outcome
             self.shots.setdefault(name, {})[said["run"]] = outcome
+        return outcome
 
     def filed_outcome(self, name, said):
         if not self.signer.held():
@@ -3255,7 +3276,9 @@ class Notifier:
                 return
             notified += len(list(notify_lines(name, [raw])))
             with self.lock:
-                self.filed.setdefault(name, set()).update((said["run"], said["tar"]) for said in files_lines([raw]))
+                known = self.filed.setdefault(name, {})
+                for said in files_lines([raw]):
+                    known.setdefault((said["run"], said["tar"]), None)
 
 
     def caught_up(self, name, logged):
@@ -3425,6 +3448,8 @@ class Compute:
         self.pause = time.sleep
         self.lock = threading.Lock()
         self.reporting = set()
+        self.reclaiming = set()
+        self.keep = lambda name, said: None
 
     def asked(self, program, payload, what):
         reply = self.signer.query(program, payload)
@@ -3479,7 +3504,10 @@ class Compute:
         if placement is None:
             return
         deleted = event.get("type") == "DELETED"
-        noted = REPORTED in (meta.get("annotations") or {})
+        notes = meta.get("annotations") or {}
+        noted = REPORTED in notes
+        if noted:
+            self.reclaim(meta, notes, deleted)
         outcome = ended_outcome(pod)
         with self.lock:
             held = placement in self.reporting
@@ -3491,17 +3519,64 @@ class Compute:
                 self.reporting.add(placement)
         outcome = CANCELLED if outcome is None else outcome
         request, _, attempt = placement.partition(".")
-        self.spawn(self.reported, meta["name"], placement, int(request), int(attempt), outcome, deleted)
+        ran = state_of((pod.get("status") or {}).get("containerStatuses", []), RUN)
+        logged = not deleted and ran is not None and ran["state"] != "waiting"
+        self.spawn(self.reported, meta["name"], placement, int(request), int(attempt), outcome, deleted, logged)
 
-    def reported(self, name, placement, request, attempt, outcome, deleted):
+    def reported(self, name, placement, request, attempt, outcome, deleted, logged):
         try:
-            self.sent(resources_report(request, attempt, outcome), "reported")
-        except Refused:
+            evidence, kept = self.preserved(name) if logged else (None, True)
+            self.sent(resources_report(request, attempt, outcome, evidence), "reported")
+        except Refused as refused:
+            say("pods_compute_unreported", offer=self.offer, pod=name, detail=json.dumps(refused.sentence))
             with self.lock:
                 self.reporting.discard(placement)
             return
-        if not deleted:
-            self.kube.annotate(name, REPORTED, "reported")
+        if deleted:
+            return
+        if kept:
+            self.kube.annotate(name, PRESERVED, evidence or "")
+        else:
+            say("pods_compute_unkept", offer=self.offer, pod=name)
+        self.kube.annotate(name, REPORTED, "reported")
+
+    def preserved(self, name):
+        logged = self.kube.logs(name, ["--container", RUN])
+        why = failed(logged)
+        if why is not None:
+            raise Refused(502, f"pod {name}'s log was not read: {why}")
+        filed = [self.keep(name, said) for said in files_lines(logged.out.splitlines(keepends=True))]
+        kept = all(outcome is not None and not outcome.startswith(SHOTS_UNWRITTEN) for outcome in filed)
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "log"
+            path.write_bytes(logged.out)
+            put = self.signer.put([path], LOG_KIND)
+        why = failed(put)
+        if why is not None:
+            raise Refused(502, f"pod {name}'s log was not put: {why}")
+        return put_answer(put.out.decode(), 1)["blobs"][0], kept
+
+    def reclaim(self, meta, notes, deleted):
+        name = meta["name"]
+        told = NOTIFY_CHANNEL not in notes or NOTIFIED in notes
+        kept = PRESERVED in notes
+        with self.lock:
+            if deleted:
+                self.reclaiming.discard(name)
+                return
+            going = "deletionTimestamp" in meta or name in self.reclaiming
+            ready = told and kept and not going
+            if not ready:
+                return
+            self.reclaiming.add(name)
+        self.spawn(self.reclaimed, name)
+
+    def reclaimed(self, name):
+        why = failed(self.kube.delete(name))
+        say("pods_compute_reclaimed", offer=self.offer, pod=name, deleted=why is None, detail=json.dumps(why))
+        if why is not None:
+            with self.lock:
+                self.reclaiming.discard(name)
 
 
 def ended_outcome(pod):
@@ -3555,9 +3630,11 @@ class Service:
         self.notifier.spawn = self.background.start
         self.notifier.pause = self.background.pause
         self.compute = None
+        self.nodes = None
 
     def offering(self, compute):
         compute.spawn = self.background.start
+        compute.keep = self.notifier.file
         compute.pause = self.background.pause
         self.compute = compute
         self.notifier.ended = compute.ended
@@ -3752,6 +3829,8 @@ class Service:
     def create(self, asked, body):
         spec = checked(unrequested(body, "a pod"), SPEC, "a pod")
         pod = pod_spec(asked, self.requester(asked), spec, self.fetching, self.kube.namespace)
+        if self.nodes is not None:
+            placed_on(pod, self.nodes)
         if self.compute is not None:
             self.compute.claimed(asked, pod)
         ran = self.kube.create(pod)
@@ -4871,9 +4950,11 @@ def main():
     try:
         runners = runners_of(os.environ.get("PODS_RUNNERS", f"{DESKTOP}={DESKTOP_KEYS}"), signer)
         compute = compute_of(os.environ, signer, kube, block_ms)
+        nodes = nodes_of(os.environ.get("PODS_NODES", ""))
     except ValueError as error:
         sys.exit(str(error))
     service = Service(kube, signer, fetching, Stats(), Api(), runners)
+    service.nodes = nodes
     if compute is not None:
         try:
             service.offering(compute)

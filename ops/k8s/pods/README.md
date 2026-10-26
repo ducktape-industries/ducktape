@@ -72,8 +72,20 @@ or through a member node's halo forward.
   where `<tag>` is resources' tag of its offer, so egress routes a later call by that name. A pod
   whose create egress placed (egress `Placed`) carries `ducktape.industries/placement`, and its
   end is reported to resources once: `Passed` or `Failed` by its phase, `Cancelled` when it is
-  deleted first. With none of them set, nothing of this runs. Set some but not all, and the
-  service refuses to start.
+  deleted first. Before that report the service keeps the run's output: it puts the run
+  container's log as a blob of kind `log` (the report's evidence) and files every
+  `ducktape-files` line the log holds, as a notified pod's are filed. Then it marks the pod
+  `ducktape.industries/preserved` (the log's blob id, empty for a run that never started) and
+  `ducktape.industries/reported`, and deletes it once its end notice, if it asked for one, is
+  posted. A run's outputs are what it logs and names that way; the rest of `/out` goes with the
+  pod. A run whose named outputs were not all written is reported but not marked preserved, so
+  it stays for its requester. With none of them set, nothing of this runs. Set some but not all, and the service
+  refuses to start.
+- Placement: every pod `POST /v1/pods` makes spreads over nodes by hostname with
+  `whenUnsatisfiable: ScheduleAnyway`, counting the pods this service manages, so Kubernetes
+  prefers the node holding fewer of them and never refuses a pod for it. With `PODS_NODES`
+  set to a node label `key=value`, each such pod also gets that nodeSelector and tolerates
+  the `key=value:NoSchedule` taint, so it runs only on those nodes.
 - Generic Pods run the command the caller supplies, without build.sh parsing, caller injection,
   pinning, slot selection or worker recovery. A failed or cut workload is not silently restarted.
 - The virtual `builds` runner is removed. Named SSH runners retain status/logs, file reads

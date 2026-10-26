@@ -865,6 +865,24 @@ class Create(Served):
         self.assertEqual(out["volumeMounts"], [{"name": "out", "mountPath": "/out"}])
         self.assertEqual(body["volumes"], [claimed("out", pod["metadata"]["labels"])])
 
+    def test_a_pod_spreads_over_nodes_and_runs_only_on_the_nodes_the_service_names(self):
+        self.signer.sender = sent_by(17)
+        self.kube.answer("create", ran(pod_json()))
+        self.call("POST", "/v1/pods", {"image": "toolchain"})
+        self.service.nodes = server.nodes_of("ducktape.industries/builds=latitude")
+        self.call("POST", "/v1/pods", {"image": "toolchain"})
+        free, placed = [call[1]["spec"] for call in self.kube.calls if call[0] == "create"]
+        spread = {"maxSkew": 1, "topologyKey": "kubernetes.io/hostname", "whenUnsatisfiable": "ScheduleAnyway", "labelSelector": {"matchLabels": {"app.kubernetes.io/managed-by": "pods"}}}
+        self.assertEqual([free["topologySpreadConstraints"], placed["topologySpreadConstraints"]], [[spread], [spread]])
+        self.assertNotIn("nodeSelector", free)
+        self.assertNotIn("tolerations", free)
+        self.assertEqual(placed["nodeSelector"], {"ducktape.industries/builds": "latitude"})
+        self.assertEqual(placed["tolerations"], [{"key": "ducktape.industries/builds", "operator": "Equal", "value": "latitude", "effect": "NoSchedule"}])
+        self.assertIsNone(server.nodes_of(""))
+        for given in ("latitude", "=latitude", "builds="):
+            with self.assertRaises(ValueError):
+                server.nodes_of(given)
+
     def test_resources_are_the_pods_own_limits_and_requests_as_given(self):
         self.kube.answer("create", ran(pod_json()))
         resources = {"limits": {"cpu": "4", "memory": "8Gi"}, "requests": {"cpu": "2"}}
@@ -5652,10 +5670,15 @@ class ComputeSigner:
         self.placed = placed
         self.submits = []
         self.queries = []
+        self.puts = []
         self.refusing = False
 
     def key(self):
         return b"k" * 32
+
+    def put(self, paths, kind):
+        self.puts.append((kind, [path.read_bytes() for path in paths]))
+        return ran(LOG_BLOB.encode() + b"\n")
 
     def query(self, program, request):
         self.queries.append((program, request))
@@ -5687,10 +5710,22 @@ def placed_exit(code):
     return placed_containers({"terminated": {"exitCode": code}})
 
 
+LOG_BLOB = "sha256:" + "cd" * 32
+LOGGED = b"built\nducktape-files 1 /out/shots.tar /shared/shots\n"
+
+
 class ComputeKube:
     def __init__(self):
         self.annotated = []
         self.placed = []
+        self.deleted = []
+
+    def logs(self, name, options):
+        return ran(LOGGED)
+
+    def delete(self, name):
+        self.deleted.append(name)
+        return ran()
 
     def labelled(self, selector):
         return ran({"items": self.placed})
@@ -5703,6 +5738,14 @@ def offering(placed):
     signer, kube = ComputeSigner(placed), ComputeKube()
     compute = server.compute_of(OFFERED, signer, kube, 1000)
     compute.spawn = lambda target, *args: target(*args)
+    compute.kept = []
+    compute.filing = "shots written: 1 files under /shared/shots at block 9"
+
+    def keep(name, said):
+        compute.kept.append((name, said))
+        return compute.filing
+
+    compute.keep = keep
     return compute, signer, kube
 
 
@@ -5728,6 +5771,7 @@ class Compute(unittest.TestCase):
         self.assertEqual(server.resources_beat("lat1", 2), bytes([6]) + text("lat1") + (2).to_bytes(8, "little") + bytes(4))
         report = bytes([12]) + (12).to_bytes(8, "little") + (1).to_bytes(4, "little") + bytes([1, 0]) + bytes(4) + bytes([0])
         self.assertEqual(server.resources_report(12, 1, 0), report)
+        self.assertEqual(server.resources_report(12, 1, 0, LOG_BLOB), report[:-1] + bytes([1, 0]) + bytes([0xCD] * 32))
 
     def test_a_kinds_lapse_is_read_past_its_meters_or_is_the_egress_wait(self):
         meter = text("pods") + text("pod") + bytes([2, 1, 0])
@@ -5771,8 +5815,59 @@ class Compute(unittest.TestCase):
         compute.ended({"type": "DELETED", "object": {"metadata": noted, "status": placed_exit(1)}})
         self.assertEqual(compute.reporting, set())
         offered = ("ducktape-industries/resources", server.resources_offer("lat1", "compute", 3, "pods-lat"))
-        self.assertEqual(signer.submits, [offered, ("ducktape-industries/resources", server.resources_report(12, 1, 1))])
-        self.assertEqual(kube.annotated, [("lat1-yd2n-7", server.REPORTED, "reported")])
+        self.assertEqual(signer.submits, [offered, ("ducktape-industries/resources", server.resources_report(12, 1, 1, LOG_BLOB))])
+        self.assertEqual(signer.puts, [("log", [LOGGED])])
+        self.assertEqual(kube.annotated, [("lat1-yd2n-7", server.PRESERVED, LOG_BLOB), ("lat1-yd2n-7", server.REPORTED, "reported")])
+        self.assertEqual(compute.kept, [("lat1-yd2n-7", {"run": "1", "tar": "/out/shots.tar", "to": "/shared/shots"})])
+
+    def test_each_named_output_answers_its_own_filing_outcome(self):
+        notifier = server.Notifier(None, None, 0)
+        outcomes = iter(["shots not written: 403 unauthorized", "shots written: 1 files under /shared/b at block 9"])
+        notifier.filed_outcome = lambda name, said: next(outcomes)
+        first = {"run": "1", "tar": "/out/a.tar", "to": "/shared/a"}
+        second = {"run": "1", "tar": "/out/b.tar", "to": "/shared/b"}
+        self.assertEqual([notifier.file("p", first), notifier.file("p", second)], ["shots not written: 403 unauthorized", "shots written: 1 files under /shared/b at block 9"])
+        self.assertEqual(notifier.file("p", first), "shots not written: 403 unauthorized")
+        notifier.filed_before("q", [b"ducktape-files 2 /out/c.tar /shared/c\n"], 1)
+        self.assertIsNone(notifier.file("q", {"run": "2", "tar": "/out/c.tar", "to": "/shared/c"}))
+        notifier.filed_before("p", [b"ducktape-files 1 /out/b.tar /shared/b\n", b"ducktape-notify j-1 done\n"], 1)
+        self.assertEqual(notifier.file("p", second), "shots written: 1 files under /shared/b at block 9")
+
+    def test_a_run_whose_named_outputs_were_not_written_is_reported_and_never_marked_preserved(self):
+        for filing in ("shots not written: 403 unauthorized", None):
+            compute, signer, kube = offering((12, 1))
+            compute.offered()
+            compute.filing = filing
+            pod = {"metadata": {"name": "lat1-yd2n-7", "labels": {server.PLACEMENT: "12.1"}}, "status": placed_exit(0)}
+            compute.ended({"type": "MODIFIED", "object": pod})
+            self.assertEqual(signer.submits[1:], [("ducktape-industries/resources", server.resources_report(12, 1, server.PASSED, LOG_BLOB))])
+            self.assertEqual(kube.annotated, [("lat1-yd2n-7", server.REPORTED, "reported")])
+            noted = {**pod, "metadata": {**pod["metadata"], "annotations": {server.REPORTED: "reported"}}}
+            compute.ended({"type": "MODIFIED", "object": noted})
+            self.assertEqual(kube.deleted, [])
+
+    def test_a_reported_run_is_deleted_once_its_log_is_kept_and_its_end_notice_posted(self):
+        compute, _, kube = offering((12, 1))
+        compute.offered()
+        labels = {server.PLACEMENT: "12.1"}
+        reported = {server.PRESERVED: LOG_BLOB, server.REPORTED: "reported"}
+        cases = (
+            ({server.REPORTED: "reported"}, []),
+            ({**reported, server.NOTIFY_CHANNEL: "j-1"}, []),
+            ({**reported, server.NOTIFY_CHANNEL: "j-1", server.NOTIFIED: "ended"}, ["lat1-yd2n-7"]),
+        )
+        for notes, deleted in cases:
+            kube.deleted = []
+            compute.reclaiming = set()
+            pod = {"metadata": {"name": "lat1-yd2n-7", "labels": labels, "annotations": notes}, "status": placed_exit(0)}
+            compute.ended({"type": "MODIFIED", "object": pod})
+            compute.ended({"type": "MODIFIED", "object": pod})
+            self.assertEqual(kube.deleted, deleted)
+        compute.ended({"type": "DELETED", "object": pod})
+        self.assertEqual(compute.reclaiming, set())
+        going = {**pod, "metadata": {**pod["metadata"], "deletionTimestamp": "2026-10-26T03:00:00Z"}}
+        compute.ended({"type": "MODIFIED", "object": going})
+        self.assertEqual(kube.deleted, ["lat1-yd2n-7"])
 
     def test_a_pod_deleted_before_it_ends_is_cancelled_and_an_unplaced_one_reports_nothing(self):
         compute, signer, kube = offering((12, 1))
@@ -5797,7 +5892,7 @@ class Compute(unittest.TestCase):
         killed = placed_containers({"terminated": {"exitCode": 137, "finishedAt": "2026-10-26T03:00:05Z"}})
         self.assertTrue(server.deleted_by_requester({"metadata": meta, "status": killed}))
         compute.ended({"type": "MODIFIED", "object": {"metadata": meta, "status": killed}})
-        self.assertEqual(signer.submits[1:], [("ducktape-industries/resources", server.resources_report(12, 1, server.CANCELLED))])
+        self.assertEqual(signer.submits[1:], [("ducktape-industries/resources", server.resources_report(12, 1, server.CANCELLED, LOG_BLOB))])
 
     def test_a_refused_offer_stops_the_start_and_a_refused_report_may_come_again(self):
         compute, signer, _ = offering((12, 1))
@@ -5809,7 +5904,7 @@ class Compute(unittest.TestCase):
         compute.ended({"type": "MODIFIED", "object": pod})
         signer.refusing = False
         compute.ended({"type": "MODIFIED", "object": pod})
-        report = ("ducktape-industries/resources", server.resources_report(12, 1, server.PASSED))
+        report = ("ducktape-industries/resources", server.resources_report(12, 1, server.PASSED, LOG_BLOB))
         self.assertEqual(signer.submits[1:], [report, report])
 
     def test_free_counts_placed_pods_whose_run_has_not_ended(self):
@@ -5826,6 +5921,7 @@ class Compute(unittest.TestCase):
         compute.ended({"type": "MODIFIED", "object": pod})
         compute.ended({"type": "DELETED", "object": pod})
         self.assertEqual(signer.submits[1:], [("ducktape-industries/resources", server.resources_report(12, 1, server.FAILED))])
+        self.assertEqual(signer.puts, [])
         self.assertEqual(compute.reporting, set())
 
 
