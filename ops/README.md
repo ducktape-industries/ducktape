@@ -761,7 +761,8 @@ one up for another network.
   good read logs `read` once.
 - `pods.toml` holds `image = "localhost:5000/pods:<tag>@sha256:<digest>"`,
   a digest already pushed (`k8s/pods/deploy` builds and pushes it), and an
-  optional `[env]` table of the `pods` container's settings, each
+  optional non-negative integer `termination_grace_seconds`, and an optional
+  `[env]` table of the `pods` container's settings, each
   `NAME = "string"` (`PODS_RUNNERS`, ...).
   `PODS_OUT_IMAGE` is not one of them: reconcile sets it to the image. A
   setting reconcile patches only the entries `[env]` names, merged by name,
@@ -770,19 +771,23 @@ one up for another network.
   change to it gets status `reconcile/pods`: refused when the file is not
   that shape, when infra's egress file serves no `pods` (the proof below
   could not run), or when a server-side dry-run patch changes more than the
-  `pods` container's image, its `PODS_OUT_IMAGE` and the `[env]` entries
+  declared termination grace, the `pods` container's image, its `PODS_OUT_IMAGE`
+  and the `[env]` entries
   (paths name env entries by name). A new `main` that
-  changes the image or a setting is patched once (strategic merge, with the
+  changes the image, termination grace or a setting is patched once (strategic merge, with the
   Deployment's `resourceVersion`); reconcile then follows the rollout on
   the Deployment's watch stream. It is proven when the rollout completes,
   the node's dry `egress set` says `pods` answered from the node, and the
   running pod's `imageID` is the declared digest; the notice in `infra`
-  also concerns `RECONCILE_PROBER` (17), who runs the functional probe (exec, a
-  tmpfs scratch, a notify post) with the pod tools, since nothing off the
-  chain reaches the pods service. A failed proof, or a rollout past
+  also concerns `RECONCILE_PROBER` (17), who verifies the authorized workload
+  with the pod tools, since nothing off the chain reaches the pods service. A failed proof, or a rollout past
   `progressDeadlineSeconds`, patches back the image it replaced and each
   `[env]` entry's value read live before the roll (deleting one that was
-  not set). A digest
+  not set), and the previous termination grace when declared. Omitted grace
+  leaves the live value unchanged. A declared grace is checked again during
+  proof; derive it from measured ordinary-Pod exec duration plus the preStop,
+  not from a claim that arbitrary-duration execs survive service replacement.
+  A digest
   the registry lacks fails to pull while the old pod serves, so it costs
   that deadline and rolls back by itself. A tick waits on the rollout, so
   egress waits behind a roll. The proof's dry `egress set` is refused while

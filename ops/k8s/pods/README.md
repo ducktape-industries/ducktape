@@ -88,11 +88,14 @@ or through a member node's halo forward.
   their background worker and are cancelled together; foreground execs remain separate.
   `pods_posted` carries the submit receipt's outcome and reason, distinguishing an applied
   submission from an `already_exists` refusal without claiming a second message was created.
-  `terminationGracePeriodSeconds` is the preStop plus
+  The bootstrap `terminationGracePeriodSeconds` is the preStop plus
   egress's wait for a whole answer (`DEFAULT_WAIT`, 64 blocks, times the network's block time,
   which `deploy` reads from `NODE_URL`'s `/v1/status`), since egress gives up on a whole answer
   then anyway. A stream has no such bound (egress's wait runs from its last event); Kubernetes
-  still ends a command that outlives the Deployment's grace period. A wait (a pod's or a build runner's) answers with
+  still ends a command that outlives the Deployment's grace period. The infra
+  `pods.toml` can declare `termination_grace_seconds` through reconcile to
+  cover the longest measured ordinary-Pod exec plus its preStop. This is
+  measured coverage, not arbitrary-duration or crash survival. A wait (a pod's or a build runner's) answers with
   `ducktape-reattach: request`, so a node that serves egress (core `README.md`, the service
   request section) sends the same request again to the new pod, which waits on the same pod
   and ends with its real end; a wait's events before its end are alive beats and at most one

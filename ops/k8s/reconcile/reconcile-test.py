@@ -77,7 +77,7 @@ def deployment_of(running):
     env = [{"name": "PODS_OUT_IMAGE", "value": running}, {"name": "PODS_NAMESPACE", "value": "agents"}]
     return {
         "metadata": {"name": "pods", "generation": 1, "resourceVersion": "100", "labels": {"app": "pods"}, "annotations": {}},
-        "spec": {"replicas": 1, "progressDeadlineSeconds": 600, "template": {"spec": {"containers": [{"name": "pods", "image": running, "env": env}]}}},
+        "spec": {"replicas": 1, "progressDeadlineSeconds": 600, "template": {"spec": {"terminationGracePeriodSeconds": 69, "containers": [{"name": "pods", "image": running, "env": env}]}}},
         "status": {"observedGeneration": 1, "replicas": 1, "updatedReplicas": 1, "availableReplicas": 1, "conditions": []},
     }
 
@@ -115,6 +115,9 @@ class FakeKube:
                 have[0]["value"] = env["value"]
             else:
                 container["env"].append({"name": env["name"], "value": env["value"]})
+        spec = body["spec"]["template"]["spec"]
+        if "terminationGracePeriodSeconds" in spec:
+            held["spec"]["template"]["spec"]["terminationGracePeriodSeconds"] = spec["terminationGracePeriodSeconds"]
         if self.stray:
             held["spec"]["replicas"] = 2
         if self.stray_env:
@@ -811,6 +814,63 @@ class PodsChanges(unittest.TestCase):
             pods_verdicts = [verdict for verdict, context in zip(forge.verdicts, forge.contexts) if context == "reconcile/pods"]
             self.assertFalse(pods_verdicts[0][2])
             self.assertIn("serves no pods service", pods_verdicts[0][3])
+
+
+class PodsMeasuredGrace(unittest.TestCase):
+    def declared(self, value):
+        return pods_toml(POD_A) + f"termination_grace_seconds = {value}\n"
+
+    def test_grace_is_dry_run_only_and_omission_preserves_live(self):
+        kube = FakeKube()
+        found = rc.pods_plan(self.declared(170), LIVE, kube)
+        self.assertEqual(found.problems, ())
+        self.assertEqual(found.changed, ("spec.template.spec.terminationGracePeriodSeconds",))
+        self.assertEqual(kube.patches, [])
+        absent = rc.pods_plan(pods_toml(POD_B), LIVE, kube)
+        self.assertNotIn("terminationGracePeriodSeconds", absent.body["spec"]["template"]["spec"])
+
+    def test_grace_validates_type_and_sign_without_inventing_a_cap(self):
+        for value in ('"170"', 'true', '-1', '1.5'):
+            with self.subTest(value=value):
+                self.assertIn("non-negative integer", str(rc.pods_plan(self.declared(value), LIVE, FakeKube()).problems))
+        for value in (0, 2 ** 31):
+            self.assertEqual(rc.pods_plan(self.declared(value), LIVE, FakeKube()).problems, ())
+
+    def rolling(self):
+        node, cli, forge, kube, reconcile, temp = world(pods_text=pods_toml(POD_A))
+        reconcile.tick()
+        forge.merge("e" * 40, {PATH: LIVE, PODS: self.declared(170)})
+        reconcile.tick()
+        return node, cli, forge, kube, reconcile, temp
+
+    def test_grace_only_roll_saves_and_proves_once(self):
+        node, cli, forge, kube, reconcile, temp = self.rolling()
+        with temp:
+            self.assertEqual(kube.live["spec"]["template"]["spec"]["terminationGracePeriodSeconds"], 170)
+            self.assertEqual(reconcile.state["pods"]["rolling"]["before_grace"], 69)
+            kube.streams = [[kube.progress()]]
+            reconcile.tick()
+            self.assertIsNone(reconcile.state["pods"]["rolling"])
+            self.assertIn("termination grace 69 to 170 seconds", cli.posts[0])
+            reconcile.tick()
+            self.assertEqual(len(kube.patches), 1)
+
+    def test_failed_grace_only_roll_restores_previous_grace(self):
+        node, cli, forge, kube, reconcile, temp = self.rolling()
+        with temp:
+            kube.streams = [[kube.progress(counts=(2, 1, 0), exceeded=True)]]
+            reconcile.tick()
+            self.assertEqual(kube.live["spec"]["template"]["spec"]["terminationGracePeriodSeconds"], 69)
+            self.assertEqual(len(kube.patches), 2)
+            self.assertIn("termination grace 69 seconds", cli.posts[0])
+
+    def test_grace_changed_during_roll_is_not_claimed_proven(self):
+        node, cli, forge, kube, reconcile, temp = self.rolling()
+        with temp:
+            kube.live["spec"]["template"]["spec"]["terminationGracePeriodSeconds"] = 69
+            kube.streams = [[kube.progress()]]
+            reconcile.tick()
+            self.assertNotIn("proven", "\n".join(cli.posts))
 
 
 class PodsRoll(unittest.TestCase):

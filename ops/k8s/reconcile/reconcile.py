@@ -359,13 +359,16 @@ def rollout_of(deployment):
     return Rollout(image, complete, exceeded, spec["progressDeadlineSeconds"], deployment["metadata"]["resourceVersion"])
 
 
-def pods_patch(image, out, env, resource_version):
+def pods_patch(image, out, env, resource_version, grace=None):
     container = {"name": PODS_CONTAINER, "image": image}
     entries = [] if out is None else [{"name": PODS_OUT, "value": out}]
     entries += [{"name": name, "$patch": "delete"} if value is None else {"name": name, "value": value} for name, value in env.items()]
     if entries:
         container["env"] = entries
-    return {"metadata": {"resourceVersion": resource_version}, "spec": {"template": {"spec": {"containers": [container]}}}}
+    spec = {"containers": [container]}
+    if grace is not None:
+        spec["terminationGracePeriodSeconds"] = grace
+    return {"metadata": {"resourceVersion": resource_version}, "spec": {"template": {"spec": spec}}}
 
 
 def differences(before, after, path=""):
@@ -393,11 +396,14 @@ def changed_paths(live, dry):
     return differences(compared(live), compared(dry))
 
 
-def pods_paths(deployment, names):
+def pods_paths(deployment, names, grace=None):
     containers = deployment["spec"]["template"]["spec"]["containers"]
     at = [held["name"] for held in containers].index(PODS_CONTAINER)
     base = f"spec.template.spec.containers.{at}"
-    return {f"{base}.image", f"{base}.env.{PODS_OUT}.value", *[f"{base}.env.{name}{tail}" for name in names for tail in ("", ".value")]}
+    paths = {f"{base}.image", f"{base}.env.{PODS_OUT}.value", *[f"{base}.env.{name}{tail}" for name in names for tail in ("", ".value")]}
+    if grace is not None:
+        paths.add("spec.template.spec.terminationGracePeriodSeconds")
+    return paths
 
 
 def digest_of(image):
@@ -414,6 +420,8 @@ class PodsPlan:
     body: dict | None = None
     env: dict | None = None
     live_env: dict | None = None
+    grace: int | None = None
+    live_grace: int | None = None
 
 
 def pods_moves(found):
@@ -422,6 +430,8 @@ def pods_moves(found):
         before = found.live_env[name]
         if before != value:
             moves.append(f"{name} from {'unset' if before is None else before} to {value}")
+    if found.grace is not None and found.live_grace != found.grace:
+        moves.append(f"termination grace {found.live_grace} to {found.grace} seconds")
     return "; ".join(moves)
 
 
@@ -433,8 +443,8 @@ def pods_declared(text):
     except tomllib.TOMLDecodeError as error:
         return None, f"the file does not parse: {error}"
     env = document.get("env", {})
-    if "image" not in document or set(document) - {"image", "env"} or not isinstance(document["image"], str) or not isinstance(env, dict):
-        return None, "the file does not parse: pods.toml holds one string, image, and an optional [env] table"
+    if "image" not in document or set(document) - {"image", "env", "termination_grace_seconds"} or not isinstance(document["image"], str) or not isinstance(env, dict):
+        return None, "the file does not parse: pods.toml holds one string, image, optional termination_grace_seconds, and an optional [env] table"
     image = document["image"]
     if not PODS_IMAGE.fullmatch(image):
         return None, f"the image {image} is not localhost:5000/pods:<tag>@sha256:<digest>, a digest already pushed"
@@ -443,7 +453,12 @@ def pods_declared(text):
         return None, f"the [env] entries {unread} are not NAME = \"string\", an environment variable of the pods container"
     if PODS_OUT in env:
         return None, f"[env] sets {PODS_OUT}, which reconcile sets to the image"
-    return (image, env), None
+    grace = document.get("termination_grace_seconds")
+    if "termination_grace_seconds" in document:
+        valid = type(grace) is int and grace >= 0
+        if not valid:
+            return None, "termination_grace_seconds must be a non-negative integer"
+    return (image, env, grace), None
 
 
 def serves_pods(egress_text):
@@ -460,7 +475,7 @@ def pods_plan(text, egress_text, kube):
     declared, problem = pods_declared(text)
     if problem is not None:
         return PodsPlan((problem,))
-    image, env = declared
+    image, env, grace = declared
     if not serves_pods(egress_text):
         return PodsPlan(("infra's egress file serves no pods service, so the roll's proof that the node reaches pods cannot run",))
     try:
@@ -473,15 +488,15 @@ def pods_plan(text, egress_text, kube):
         sourced = sorted(entry["name"] for entry in container.get("env", []) if entry["name"] in env and "valueFrom" in entry)
         if sourced:
             return PodsPlan((f"[env] names {sourced}, which the live pods container sets from valueFrom",))
-        body = pods_patch(image, image, env, deployment["metadata"]["resourceVersion"])
+        body = pods_patch(image, image, env, deployment["metadata"]["resourceVersion"], grace)
         dry = kube.patch(body, dry_run=True)
     except KubeRefused as refused:
         return PodsPlan((f"Kubernetes refuses the dry run: {refused}",))
     changed = changed_paths(deployment, dry)
-    stray = [path for path in changed if path not in pods_paths(deployment, env)]
+    stray = [path for path in changed if path not in pods_paths(deployment, env, grace)]
     if stray:
-        return PodsPlan((f"the server-side dry run changes {stray}, beyond the pods container's image, {PODS_OUT} and the [env] entries",))
-    return PodsPlan((), image, live, out_image(template), tuple(changed), body, env, env_of(template, env))
+        return PodsPlan((f"the server-side dry run changes {stray}, beyond the declared image, {PODS_OUT}, [env] entries and termination grace",))
+    return PodsPlan((), image, live, out_image(template), tuple(changed), body, env, env_of(template, env), grace, template["spec"].get("terminationGracePeriodSeconds"))
 
 
 def pods_verdict_body(found):
@@ -640,14 +655,14 @@ class Reconcile:
             return say("pods_unchanged", commit=tip, image=found.image)
         if self.mode == "report":
             return self.report(f"pods-would-roll-{short}", [f"infra main {short}: would roll the pods service: {pods_moves(found)}. Report mode, so it is unchanged."])
-        pods["rolling"] = {"commit": tip, "image": found.image, "before": found.live, "before_out": found.out, "env": found.env, "before_env": found.live_env, "problems": None}
+        pods["rolling"] = {"commit": tip, "image": found.image, "before": found.live, "before_out": found.out, "env": found.env, "before_env": found.live_env, "grace": found.grace, "before_grace": found.live_grace, "problems": None}
         self.store.save(self.state)
         try:
             self.kube.patch(found.body, dry_run=False)
         except KubeRefused as refused:
             pods["rolling"] = None
             return self.report(f"pods-refused-{short}", [f"infra main {short}: Kubernetes refused the roll, so the pods service runs {found.live}: {refused}"])
-        say("pods_rolling", commit=tip, image=found.image, before=found.live)
+        say("pods_rolling", commit=tip, image=found.image, before=found.live, changes=pods_moves(found))
 
     def rollouts(self, deployment):
         yield rollout_of(deployment)
@@ -695,14 +710,24 @@ class Reconcile:
             return self.roll_back_pods(rolling)
         self.state["pods"]["rolling"] = None
         self.state["pods"]["applied"] = {"commit": rolling["commit"], "image": rolling["image"]}
+        grace = rolling.get("grace")
+        grace_line = "" if grace is None else f"termination grace {rolling['before_grace']} to {grace} seconds; "
+        rollback = with_env(rolling["before"], rolling.get("before_env") or {})
+        if grace is not None:
+            rollback += f" with termination grace {rolling['before_grace']} seconds"
         lines = [
-            f"infra main {short}: the pods service runs {rolling['image']}, proven: the rollout completed, the node reaches pods, and the running pod's imageID is {digest_of(rolling['image'])}.",
-            f"Run the functional probe now (one exec, a tmpfs scratch input, one notify post). If it fails, roll back by hand to {with_env(rolling['before'], rolling.get('before_env') or {})}.",
+            f"infra main {short}: {grace_line}the pods service runs {rolling['image']}, proven: the rollout completed, the node reaches pods, and the running pod's imageID is {digest_of(rolling['image'])}.",
+            f"Verify the authorized workload now. If it fails, roll back by hand to {rollback}.",
         ]
         self.report(f"pods-proven-{short}", lines, mention=self.prober)
 
     def pods_proof(self, rolling):
         problems = []
+        grace = rolling.get("grace")
+        if grace is not None:
+            actual = self.kube.deployment()["spec"]["template"]["spec"].get("terminationGracePeriodSeconds")
+            if actual != grace:
+                problems.append(f"the pods Deployment termination grace is {actual} seconds, not {grace}")
         egress_text = self.state["main_text"]
         if egress_text is None:
             problems.append("infra holds no egress file, so the node's reach to pods cannot be read")
@@ -724,13 +749,17 @@ class Reconcile:
         short = rolling["commit"][:12]
         problems = rolling["problems"]
         before_env = rolling.get("before_env") or {}
+        before_grace = rolling.get("before_grace") if rolling.get("grace") is not None else None
         before = with_env(rolling["before"], before_env)
+        if before_grace is not None:
+            before += f" with termination grace {before_grace} seconds"
         rolled = with_env(rolling["image"], rolling.get("env") or {})
         try:
             deployment = self.kube.deployment()
             template = deployment["spec"]["template"]
-            if container_image(template) != rolling["before"] or env_of(template, before_env) != before_env:
-                self.kube.patch(pods_patch(rolling["before"], rolling["before_out"], before_env, deployment["metadata"]["resourceVersion"]), dry_run=False)
+            grace_changed = before_grace is not None and template["spec"].get("terminationGracePeriodSeconds") != before_grace
+            if container_image(template) != rolling["before"] or env_of(template, before_env) != before_env or grace_changed:
+                self.kube.patch(pods_patch(rolling["before"], rolling["before_out"], before_env, deployment["metadata"]["resourceVersion"], before_grace), dry_run=False)
         except KubeRefused as refused:
             self.state["pods"]["rolling"] = None
             return self.report(f"pods-stuck-{short}", [f"infra main {short}: rolled the pods service to {rolled}, its proof failed, and the rollback to {before} was refused: {refused}", *problems])
