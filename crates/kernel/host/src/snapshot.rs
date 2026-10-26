@@ -33,7 +33,8 @@ where
     pub(crate) preconfirmed: Option<&'a Preconfirmed>,
     pub(crate) layout_from: u64,
     pub(crate) reads_from: u64,
-    pub(crate) preparation_responder: Option<crate::PreparationResponder>,
+    pub(crate) preparation_responder: Option<crate::Responder>,
+    pub(crate) read_responder: Option<crate::Responder>,
     pub(crate) measured_depth_from: u64,
 }
 
@@ -340,7 +341,8 @@ pub struct Snapshot<E> {
     pub(crate) preconfirmed: Arc<Preconfirmed>,
     pub(crate) layout_from: u64,
     pub(crate) reads_from: u64,
-    pub(crate) preparation_responder: Option<crate::PreparationResponder>,
+    pub(crate) preparation_responder: Option<crate::Responder>,
+    pub(crate) read_responder: Option<crate::Responder>,
     pub(crate) measured_depth_from: u64,
     pub(crate) context: PhantomData<fn() -> E>,
 }
@@ -357,6 +359,7 @@ impl<E> Clone for Snapshot<E> {
             layout_from: self.layout_from,
             reads_from: self.reads_from,
             preparation_responder: self.preparation_responder,
+            read_responder: self.read_responder,
             measured_depth_from: self.measured_depth_from,
             context: PhantomData,
         }
@@ -378,6 +381,7 @@ where
             layout_from: self.layout_from,
             reads_from: self.reads_from,
             preparation_responder: self.preparation_responder,
+            read_responder: self.read_responder,
             measured_depth_from: self.measured_depth_from,
         }
     }

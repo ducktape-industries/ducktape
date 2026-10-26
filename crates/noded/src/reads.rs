@@ -100,7 +100,7 @@ async fn pass<E: Context>(
     let next = view.tip().height + 1;
     let mut mine = BTreeMap::new();
     for (id, row) in source.reads()? {
-        let assigned = source.reader(id, next)?;
+        let assigned = source.reader(id, row.made, next)?;
         if assigned.as_deref() == Some(daemon.identity.as_slice()) {
             mine.insert(id, row);
         }

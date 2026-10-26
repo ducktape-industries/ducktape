@@ -14,6 +14,9 @@ fn reads_activate_for_duckpond_and_its_descendants_without_changing_other_gates(
             0x53, 0xaf, 0xe3, 0x7d
         ]
     );
+    let reads = duckpond.read_responder.unwrap();
+    assert_eq!(reads.key, responder.key);
+    assert_eq!(reads.from, 763050);
     assert_eq!(duckpond.layout_from, u64::MAX);
     assert_eq!(duckpond.measured_depth_from, 700000);
     assert_eq!(Activations::of(b"lab", Some(b"duckpond")), duckpond);
@@ -22,6 +25,7 @@ fn reads_activate_for_duckpond_and_its_descendants_without_changing_other_gates(
     assert_eq!(sealpond.reads_from, u64::MAX);
     assert_eq!(sealpond.layout_from, u64::MAX);
     assert_eq!(sealpond.measured_depth_from, u64::MAX);
+    assert_eq!(sealpond.read_responder, None);
     assert_eq!(Activations::of(b"lab", Some(b"sealpond")), sealpond);
     assert_eq!(Activations::of(b"independent", None).reads_from, 0);
 }

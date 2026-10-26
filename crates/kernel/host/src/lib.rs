@@ -24,7 +24,7 @@ use borsh::{BorshDeserialize, BorshSerialize};
 use commonware_runtime::Spawner;
 use commonware_runtime::telemetry::metrics::{MetricsExt as _, histogram::Buckets};
 use commonware_storage::Context;
-pub use namespace::PreparationResponder;
+pub use namespace::Responder;
 use runtime::{Fault, Suspended};
 use sha2::{Digest as _, Sha256};
 use state::{
@@ -281,7 +281,8 @@ where
     spent: Spent,
     layout_from: u64,
     reads_from: u64,
-    preparation_responder: Option<PreparationResponder>,
+    preparation_responder: Option<Responder>,
+    read_responder: Option<Responder>,
     measured_depth_from: u64,
 }
 
@@ -547,6 +548,7 @@ where
             layout_from,
             reads_from,
             preparation_responder,
+            read_responder,
             measured_depth_from,
         } = namespace::Activations::of(&genesis.network, None);
         let mut host = Host {
@@ -565,6 +567,7 @@ where
             layout_from,
             reads_from,
             preparation_responder,
+            read_responder,
             measured_depth_from,
         };
         let mut receipts = Vec::new();
@@ -645,11 +648,13 @@ where
             layout_from,
             reads_from,
             preparation_responder,
+            read_responder,
             measured_depth_from,
         } = namespace::Activations::of(network.as_bytes(), Some(parent.as_slice()));
         host.layout_from = layout_from;
         host.reads_from = reads_from;
         host.preparation_responder = preparation_responder;
+        host.read_responder = read_responder;
         host.measured_depth_from = measured_depth_from;
         host.network = network.as_bytes().to_vec();
         host.parent = Some(parent);
@@ -731,6 +736,7 @@ where
             layout_from,
             reads_from,
             preparation_responder,
+            read_responder,
             measured_depth_from,
         } = namespace::Activations::of(&network, parent.as_deref());
         let tidier = tidier_of(&store, &blobs)?;
@@ -750,6 +756,7 @@ where
             layout_from,
             reads_from,
             preparation_responder,
+            read_responder,
             measured_depth_from,
         };
         host.sync_code()?;
@@ -822,6 +829,7 @@ where
             layout_from: self.layout_from,
             reads_from: self.reads_from,
             preparation_responder: self.preparation_responder,
+            read_responder: self.read_responder,
             measured_depth_from: self.measured_depth_from,
         }
     }
@@ -842,8 +850,12 @@ where
         self.reads_from = height;
     }
 
-    pub fn set_preparation_responder(&mut self, responder: Option<PreparationResponder>) {
+    pub fn set_preparation_responder(&mut self, responder: Option<Responder>) {
         self.preparation_responder = responder;
+    }
+
+    pub fn set_read_responder(&mut self, responder: Option<Responder>) {
+        self.read_responder = responder;
     }
 
     pub fn snapshot(&self) -> Result<Snapshot<E>> {
@@ -857,6 +869,7 @@ where
             layout_from: self.layout_from,
             reads_from: self.reads_from,
             preparation_responder: self.preparation_responder,
+            read_responder: self.read_responder,
             measured_depth_from: self.measured_depth_from,
             context: std::marker::PhantomData,
         })

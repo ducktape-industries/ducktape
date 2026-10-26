@@ -38,7 +38,13 @@ fn row(view: &View<'_>, id: Ticket) -> Result<Option<Row>> {
         .transpose()
 }
 
-fn assignee(view: &View<'_>, id: Ticket, height: u64) -> Result<Option<Vec<u8>>> {
+fn responder(
+    view: &View<'_>,
+    pin: Option<namespace::Responder>,
+    id: Ticket,
+    made: u64,
+    height: u64,
+) -> Result<Option<Vec<u8>>> {
     let Some(length) = view.get(NETWORK, namespace::EPOCH_LENGTH)? else {
         return Ok(None);
     };
@@ -49,7 +55,10 @@ fn assignee(view: &View<'_>, id: Ticket, height: u64) -> Result<Option<Vec<u8>>>
     };
     let members: Vec<validators::Member> = abi::decode(&members).map_err(corrupt)?;
     let keys: Vec<Vec<u8>> = members.into_iter().map(|member| member.key).collect();
-    Ok(reads::assigned(id, &keys).map(<[u8]>::to_vec))
+    Ok(match pin.filter(|pin| made >= pin.from) {
+        Some(pin) => keys.into_iter().find(|key| key.as_slice() == pin.key),
+        None => reads::assigned(id, &keys).map(<[u8]>::to_vec),
+    })
 }
 
 fn kernel(outcome: Outcome) -> Receipt {
@@ -113,8 +122,9 @@ where
         Ok(open)
     }
 
-    pub fn reader(&self, id: Ticket, height: u64) -> Result<Option<Vec<u8>>> {
-        assignee(&self.committed.view(Vec::new()), id, height)
+    pub fn reader(&self, id: Ticket, made: u64, height: u64) -> Result<Option<Vec<u8>>> {
+        let view = self.committed.view(Vec::new());
+        responder(&view, self.read_responder, id, made, height)
     }
 
     pub async fn holds(&self, blob: &BlobId, time: u64) -> Result<bool> {
@@ -170,7 +180,7 @@ where
         };
         let unserved = {
             let view = self.committed.view(vec![&*overlay]);
-            assignee(&view, ticket, height)?.is_none()
+            responder(&view, self.read_responder, ticket, height, height)?.is_none()
         };
         if unserved {
             return Ok(Run::finished(refused(reads::unserved())));
@@ -230,7 +240,12 @@ where
         let Answer { id, at, outcome } = answer;
         let (open, member) = {
             let view = self.committed.view(vec![&*overlay]);
-            (row(&view, id)?, assignee(&view, id, height)?)
+            let open = row(&view, id)?;
+            let member = match &open {
+                Some(open) => responder(&view, self.read_responder, id, open.made, height)?,
+                None => None,
+            };
+            (open, member)
         };
         let Some(mut open) = open else {
             return Ok(refused(not_open(id)));

@@ -1,9 +1,9 @@
 use super::preparation::{one_preparation, prepare, prepared};
 use super::*;
-use host::PreparationResponder;
+use host::Responder;
 
 fn pin(host: &mut Host<Ctx>, from: u64, key: &'static [u8]) {
-    host.set_preparation_responder(Some(PreparationResponder { from, key }));
+    host.set_preparation_responder(Some(Responder { from, key }));
 }
 
 #[test]
@@ -16,7 +16,7 @@ fn preparation_pin_replaces_both_nonworker_mappings_but_not_ordinary_reads() {
         for id in 0..members.len() as u64 {
             assert_eq!(host.source().preparer(id, 1, 1).unwrap(), Some(V1.to_vec()));
             assert_eq!(
-                host.source().reader(id, 1).unwrap().as_deref(),
+                host.source().reader(id, 1, 1).unwrap().as_deref(),
                 reads::assigned(id, &members)
             );
             let snapshot = host.snapshot().unwrap();
@@ -142,7 +142,7 @@ fn missing_preparation_pin_refuses_without_an_epoch_fallback_or_parked_frame() {
         assert!(host.source().preparations().unwrap().is_empty());
         assert_eq!(frames(&host), 0);
         assert_eq!(host.source().preparer(1, 1, 1).unwrap(), None);
-        assert_eq!(host.source().reader(1, 1).unwrap(), Some(V2.to_vec()));
+        assert_eq!(host.source().reader(1, 1, 1).unwrap(), Some(V2.to_vec()));
     });
 }
 
@@ -254,5 +254,90 @@ fn an_unavailable_pinned_worker_expires_without_another_member_answering() {
         )
         .await;
         assert_eq!(refusal(&late.submissions[0]).reason, reason::NOT_FOUND);
+    });
+}
+
+#[test]
+fn read_pin_sends_reads_made_from_its_height_to_the_pinned_member_and_keeps_earlier_rows_elected() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let members = [V1.to_vec(), V2.to_vec(), b"v3".to_vec()];
+        let mut host = found(context, dir.path(), &[V1, V2, b"v3"]).await;
+        host.set_read_responder(Some(Responder { from: 2, key: V1 }));
+        for id in 0..members.len() as u64 {
+            assert_eq!(
+                host.source().reader(id, 1, 1).unwrap().as_deref(),
+                reads::assigned(id, &members)
+            );
+            assert_eq!(host.source().reader(id, 2, 2).unwrap(), Some(V1.to_vec()));
+            let snapshot = host.snapshot().unwrap();
+            assert_eq!(
+                snapshot.clone().source().reader(id, 2, 2).unwrap(),
+                Some(V1.to_vec())
+            );
+            assert_eq!(
+                snapshot.source().reader(id, 1, 1).unwrap().as_deref(),
+                reads::assigned(id, &members)
+            );
+        }
+        let failure = Refusal::new(reason::INVALID_INPUT, "answered");
+        apply(&mut host, 1, vec![read(b"made before the pin")]).await;
+        let (early, _) = one_read(&host);
+        let elected = reads::assigned(early, &members).unwrap().to_vec();
+        let answered = apply(
+            &mut host,
+            2,
+            vec![answer_at(&elected, early, 1, Err(failure.clone()))],
+        )
+        .await;
+        applied(&answered.submissions[0]);
+        assert!(open_reads(&host).is_empty());
+        let mut remaining = std::collections::BTreeSet::from([1, 2]);
+        let mut height = 3;
+        while !remaining.is_empty() {
+            let query = format!("made under the pin at {height}");
+            apply(&mut host, height, vec![read(query.as_bytes())]).await;
+            let (id, row) = one_read(&host);
+            assert_eq!(row.made, height);
+            remaining.remove(&(id % members.len() as u64));
+            let ordinary = reads::assigned(id, &members).unwrap();
+            let wrong = if ordinary == V1 { V2 } else { ordinary };
+            let rejected = apply(
+                &mut host,
+                height + 1,
+                vec![answer_at(wrong, id, height, Err(failure.clone()))],
+            )
+            .await;
+            assert_eq!(
+                refusal(&rejected.submissions[0]).reason,
+                reason::UNAUTHORIZED
+            );
+            let accepted = apply(
+                &mut host,
+                height + 2,
+                vec![answer_at(V1, id, height, Err(failure.clone()))],
+            )
+            .await;
+            applied(&accepted.submissions[0]);
+            assert!(open_reads(&host).is_empty());
+            height += 3;
+        }
+    });
+}
+
+#[test]
+fn a_read_pinned_to_a_key_outside_the_epoch_is_refused_at_once() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context, dir.path(), &[V1, V2]).await;
+        host.set_read_responder(Some(Responder {
+            from: 1,
+            key: b"missing",
+        }));
+        let block = apply(&mut host, 1, vec![read(b"nobody serves this")]).await;
+        let done = finished(&block.submissions[0]);
+        assert_eq!(done.answers, vec![Err(reads::unserved())]);
+        assert!(open_reads(&host).is_empty());
+        assert_eq!(host.source().reader(0, 1, 1).unwrap(), None);
     });
 }
