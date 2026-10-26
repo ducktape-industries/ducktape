@@ -872,7 +872,7 @@ class Create(Served):
         self.service.nodes = server.nodes_of("ducktape.industries/builds=latitude")
         self.call("POST", "/v1/pods", {"image": "toolchain"})
         free, placed = [call[1]["spec"] for call in self.kube.calls if call[0] == "create"]
-        spread = {"maxSkew": 1, "topologyKey": "kubernetes.io/hostname", "whenUnsatisfiable": "ScheduleAnyway", "labelSelector": {"matchLabels": {"app.kubernetes.io/managed-by": "pods"}}}
+        spread = {"maxSkew": 1, "topologyKey": "kubernetes.io/hostname", "whenUnsatisfiable": "ScheduleAnyway", "labelSelector": {"matchExpressions": [{"key": "ducktape.industries/chain", "operator": "Exists"}]}}
         self.assertEqual([free["topologySpreadConstraints"], placed["topologySpreadConstraints"]], [[spread], [spread]])
         self.assertNotIn("nodeSelector", free)
         self.assertNotIn("tolerations", free)
@@ -882,6 +882,33 @@ class Create(Served):
         for given in ("latitude", "=latitude", "builds="):
             with self.assertRaises(ValueError):
                 server.nodes_of(given)
+
+    def test_a_pods_keep_is_its_annotation_and_a_malformed_one_is_refused(self):
+        self.signer.sender = sent_by(17)
+        self.kube.answer("create", ran(pod_json()))
+        self.call("POST", "/v1/pods", {"image": "toolchain", "keep": {"to": "/shared/k/", "paths": ["/out/a"]}})
+        notes = self.created()["metadata"]["annotations"]
+        self.assertEqual(json.loads(notes[server.KEEP]), {"to": "/shared/k", "paths": ["/out/a"]})
+        malformed = (({"paths": ["/out/a"]}, "names to"), ({"to": "k"}, "absolute"), ({"to": "/k", "paths": ["a"]}, "absolute"), ({"to": "/k", "paths": [1]}, "strings"))
+        for keep, words in malformed:
+            self.refused("POST", "/v1/pods", {"image": "toolchain", "keep": keep}, 400, [words])
+
+    def test_a_manifests_pods_spread_once_and_land_on_the_named_nodes_unless_they_name_their_own(self):
+        nodes = server.nodes_of("ducktape.industries/builds=latitude")
+        def pod(spec):
+            return {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "p"}, "spec": json.loads(json.dumps(spec))}
+
+        bare = {"containers": [], "tolerations": [{"key": "x", "operator": "Exists"}]}
+        made = server.confine_manifest(pod(bare), "m", set(), "agents", {}, nodes)["spec"]
+        self.assertEqual(made["nodeSelector"], {"ducktape.industries/builds": "latitude"})
+        self.assertEqual([given["key"] for given in made["tolerations"]], ["x", "ducktape.industries/builds"])
+        self.assertEqual(made["topologySpreadConstraints"], [server.SPREAD])
+        again = server.confine_manifest(pod(made), "m", set(), "agents", {}, nodes)["spec"]
+        self.assertEqual(again["topologySpreadConstraints"], [server.SPREAD])
+        own = pod({"containers": [], "nodeSelector": {"gpu": "yes"}})
+        self.assertEqual(server.confine_manifest(own, "m", set(), "agents", {}, nodes)["spec"]["nodeSelector"], {"gpu": "yes"})
+        unset = server.confine_manifest(pod(bare), "m", set(), "agents", {})["spec"]
+        self.assertNotIn("nodeSelector", unset)
 
     def test_resources_are_the_pods_own_limits_and_requests_as_given(self):
         self.kube.answer("create", ran(pod_json()))
@@ -1425,6 +1452,33 @@ class Delete(Served):
         self.assertEqual(self.call("DELETE", "/v1/pods/duckpond-41"), (200, {"deleted": "duckpond-41"}))
         self.assertEqual(self.kube.calls, [("get", "duckpond-41"), DELETE_MARKED])
         self.assertEqual([call[:2] for call in self.api.calls], [("DELETE", "/api/v1/namespaces/agents/pods/duckpond-41")])
+
+    def test_a_kept_runs_delete_stops_it_so_its_own_end_keeps_and_reclaims_it(self):
+        keep = {server.KEEP: json.dumps({"to": "/shared/k", "paths": []})}
+        self.kube.answer("get", ran(pod_json(state=RUNNING, phase="Running", notes=keep)))
+        self.signer.sender = sent_by(17)
+        self.assertEqual(self.call("DELETE", "/v1/pods/duckpond-41"), (202, {"stopping": "duckpond-41", "signal": "TERM"}))
+        stops = [call for call in self.kube.calls if call[0] == "exec"]
+        self.assertEqual(stops, [("exec", "duckpond-41", "run", ["sh", "-c", server.STOP_RUN, "sh", "TERM"])])
+        self.assertEqual([call[:3] for call in self.kube.calls if call[0] == "annotate"], [("annotate", "duckpond-41", server.DELETED)])
+        marked = {**keep, server.DELETED: "u 2026-10-26T03:00:00+00:00"}
+        self.kube.answer("get", ran(pod_json(state=RUNNING, phase="Running", notes=marked)))
+        self.assertEqual(self.call("DELETE", "/v1/pods/duckpond-41"), (202, {"stopping": "duckpond-41", "signal": "KILL"}))
+        self.assertEqual(self.api.calls, [])
+
+    def test_an_ended_kept_pod_whose_keep_failed_is_kept_again_before_a_delete_or_given_up_by_name(self):
+        unwritten = {server.KEEP: json.dumps({"to": "/shared/k", "paths": []}), server.KEPT: "shots not written: 403 unauthorized"}
+        self.kube.answer("get", ran(pod_json(state={"terminated": {"exitCode": 0}}, notes=unwritten)))
+        self.signer.sender = sent_by(17)
+        outcomes = ["shots not written: 403 unauthorized", "shots written: 1 files under /shared/k at block 9"]
+        self.service.notifier.keep = lambda name, kept, started: outcomes.pop(0)
+        self.refused("DELETE", "/v1/pods/duckpond-41", None, 502, ["were not kept", "403 unauthorized", "unkept=1"])
+        self.assertEqual(self.api.calls, [])
+        self.assertEqual(self.call("DELETE", "/v1/pods/duckpond-41")[0], 200)
+        self.assertIn(("annotate", "duckpond-41", server.KEPT, "shots written: 1 files under /shared/k at block 9"), self.kube.calls)
+        self.assertEqual(self.call("DELETE", "/v1/pods/duckpond-41?unkept=1")[0], 200)
+        self.assertEqual(outcomes, [])
+        self.assertEqual([call[:2] for call in self.api.calls], [("DELETE", "/api/v1/namespaces/agents/pods/duckpond-41")] * 2)
 
     def test_deleting_a_missing_pod_is_not_found(self):
         self.kube.answer("get", ran(code=1, err=NOT_FOUND))
@@ -3594,6 +3648,86 @@ class Shots(unittest.TestCase):
         self.seen(times=2)
         self.assertEqual(self.sent("files"), [self.written()])
         self.assertEqual(len(self.read), 1)
+
+    def test_a_kept_run_writes_its_log_and_named_paths_under_to_and_then_marks_the_pod(self):
+        self.kube.answer("logs", ran(b"built\n"))
+        self.kube.answer("exec", ran(shots_tar({"out/app.wasm": b"wasm"})))
+        notes = {server.KEEP: json.dumps({"to": "/shared/k", "paths": ["/out/app.wasm"]})}
+        self.notifier.seen(pod_json(state={"terminated": {"exitCode": 0}}, phase="Running", notes=notes))
+        (packing,) = [call for call in self.kube.calls if call[0] == "exec"]
+        self.assertEqual(packing[:3], ("exec", "duckpond-41", "out"))
+        self.assertEqual(packing[3][:2] + packing[3][3:], ["python3", "-c", "/out/app.wasm"])
+        items = [("/shared/k/log", 6, CHUNKS[:2]), ("/shared/k/out/app.wasm", 4, CHUNKS[2:3])]
+        self.assertEqual(self.sent("files"), [server.files_commit_many(SNAPSHOT, "pods: duckpond-41 run keep wrote /shared/k", items)])
+        kept = [call for call in self.kube.calls if call[:3] == ("annotate", "duckpond-41", server.KEPT)]
+        self.assertEqual(len(kept), 1)
+        self.assertTrue(kept[0][3].startswith("shots written: 2 files under /shared/k"), kept)
+
+    def test_packing_skips_a_path_never_written_and_fails_on_one_that_cannot_be_read(self):
+        with tempfile.TemporaryDirectory() as temp:
+            written, unreadable = pathlib.Path(temp) / "app.wasm", pathlib.Path(temp) / "secret"
+            written.write_bytes(b"wasm")
+            unreadable.write_bytes(b"x")
+            unreadable.chmod(0)
+            packed = subprocess.run([sys.executable, "-c", server.PACK_KEPT, str(written), f"{temp}/never"], capture_output=True)
+            self.assertEqual(packed.returncode, 0, packed.stderr)
+            self.assertEqual([path for path, _ in server.shot_files(packed.stdout, "/k")], [f"/k{temp}/app.wasm"])
+            closed = pathlib.Path(temp) / "closed"
+            closed.mkdir()
+            (closed / "app.wasm").write_bytes(b"wasm")
+            closed.chmod(0)
+            readable_anyway = os.geteuid() == 0
+            for path in (unreadable, closed / "app.wasm"):
+                refused = subprocess.run([sys.executable, "-c", server.PACK_KEPT, str(path)], capture_output=True)
+                self.assertEqual(refused.returncode == 0, readable_anyway, (path, refused.stderr))
+            closed.chmod(0o700)
+
+    def test_a_kept_run_whose_inputs_failed_keeps_the_fetch_log_and_packs_nothing(self):
+        self.kube.answer("logs", ran(b"no commit\n"))
+        notes = {server.KEEP: json.dumps({"to": "/shared/k", "paths": ["/out/app.wasm"]})}
+        self.notifier.seen(pod_json(phase="Failed", init={"terminated": {"exitCode": 1, "message": "no commit"}}, notes=notes))
+        self.assertEqual([call for call in self.kube.calls if call[0] == "logs"], [("logs", "duckpond-41", ["--container", "fetch"])])
+        self.assertEqual([call for call in self.kube.calls if call[0] == "exec"], [])
+        items = [("/shared/k/fetch.log", 10, CHUNKS[:3])]
+        self.assertEqual(self.sent("files"), [server.files_commit_many(SNAPSHOT, "pods: duckpond-41 run keep wrote /shared/k", items)])
+        kept = [call for call in self.kube.calls if call[:3] == ("annotate", "duckpond-41", server.KEPT)]
+        self.assertTrue(kept[0][3].startswith("shots written: 1 files under /shared/k"), kept)
+
+    def test_a_kept_run_whose_chunks_or_anything_else_fail_ends_unkept(self):
+        notes = {server.KEEP: json.dumps({"to": "/shared/k", "paths": []})}
+        ended = pod_json(state={"terminated": {"exitCode": 0}}, phase="Running", notes=notes)
+        self.kube.answer("logs", ran(b"built\n"))
+        self.signer.put_ran = ran(code=1, err="chunk upload refused")
+        self.notifier.seen(ended)
+        (refused,) = [call[3] for call in self.kube.calls if call[:3] == ("annotate", "duckpond-41", server.KEPT)]
+        self.assertTrue(refused.startswith("shots not written: the shots' chunks were not put"), refused)
+        self.notifier.keeps.discard("duckpond-41")
+        self.kube.calls.clear()
+        self.notifier.filed_with_retries = lambda *_: 1 / 0
+        self.notifier.seen(ended)
+        (broken,) = [call[3] for call in self.kube.calls if call[:3] == ("annotate", "duckpond-41", server.KEPT)]
+        self.assertTrue(broken.startswith("shots not written: ZeroDivisionError"), broken)
+
+    def test_a_kept_run_whose_log_cannot_be_read_ends_unkept_and_stays(self):
+        self.kube.answer("logs", ran(code=1, err="Error from server (ServiceUnavailable)"))
+        notes = {server.KEEP: json.dumps({"to": "/shared/k", "paths": []})}
+        self.notifier.seen(pod_json(state={"terminated": {"exitCode": 0}}, phase="Running", notes=notes))
+        self.assertEqual(self.sent("files"), [])
+        (kept,) = [call for call in self.kube.calls if call[:3] == ("annotate", "duckpond-41", server.KEPT)]
+        self.assertTrue(kept[3].startswith("shots not written: its log was not read"), kept)
+        ended = pod_json(state={"terminated": {"exitCode": 0}}, notes={**notes, server.KEPT: kept[3]})
+        self.assertEqual(server.ended_event(ended)["kept"], kept[3])
+        self.assertFalse(server.reclaimable(ended))
+
+    def test_an_ended_kept_pod_ends_only_once_its_outcome_is_written(self):
+        keep = {server.KEEP: json.dumps({"to": "/shared/k", "paths": []})}
+        state = {"terminated": {"exitCode": 0}}
+        self.assertIsNone(server.ended_event(pod_json(state=state, notes=keep)))
+        deleted = server.ended_event(pod_json(state=state, notes=keep), deleted=True)
+        self.assertEqual((deleted["exit_code"], deleted["kept"]), (0, None))
+        outcome = "shots written: 1 files under /shared/k at block 9"
+        self.assertEqual(server.ended_event(pod_json(state=state, notes={**keep, server.KEPT: outcome}))["kept"], outcome)
+        self.assertNotIn("kept", server.ended_event(pod_json(state=state)))
 
     def test_a_restart_writes_only_the_shots_of_runs_whose_end_chat_does_not_hold_yet(self):
         self.tars[("duckpond-41", "/w/runs/r2/shots.tar")] = shots_tar({"c.png": b"c"})
@@ -5846,28 +5980,40 @@ class Compute(unittest.TestCase):
             compute.ended({"type": "MODIFIED", "object": noted})
             self.assertEqual(kube.deleted, [])
 
-    def test_a_reported_run_is_deleted_once_its_log_is_kept_and_its_end_notice_posted(self):
-        compute, _, kube = offering((12, 1))
-        compute.offered()
-        labels = {server.PLACEMENT: "12.1"}
+    def test_a_finished_run_is_deleted_once_its_outputs_are_kept_and_its_end_notice_posted(self):
+        kube = ComputeKube()
+        reclaimer = server.Reclaimer(kube)
+        reclaimer.spawn = lambda target, *args: target(*args)
+        placed = {server.PLACEMENT: "12.1"}
         reported = {server.PRESERVED: LOG_BLOB, server.REPORTED: "reported"}
+        keep = {server.KEEP: json.dumps({"to": "/shared/k", "paths": []})}
+        written = {**keep, server.KEPT: "shots written: 1 files under /shared/k at block 9"}
+        told = {server.NOTIFY_CHANNEL: "j-1", server.NOTIFIED: "ended"}
         cases = (
-            ({server.REPORTED: "reported"}, []),
-            ({**reported, server.NOTIFY_CHANNEL: "j-1"}, []),
-            ({**reported, server.NOTIFY_CHANNEL: "j-1", server.NOTIFIED: "ended"}, ["lat1-yd2n-7"]),
+            ({}, {}, placed_exit(0), False),
+            (placed, reported, PLACED_RUNNING, False),
+            (placed, {server.REPORTED: "reported"}, placed_exit(0), False),
+            (placed, {**reported, server.NOTIFY_CHANNEL: "j-1"}, placed_exit(0), False),
+            (placed, {**reported, **told}, placed_exit(0), True),
+            ({}, keep, placed_exit(1), False),
+            ({}, {**keep, server.KEPT: "shots not written: 403 unauthorized"}, placed_exit(1), False),
+            ({}, written, placed_exit(1), True),
+            (placed, {**reported, **keep}, placed_exit(0), False),
+            (placed, {**reported, **written}, placed_exit(0), True),
         )
-        for notes, deleted in cases:
+        for labels, notes, status, deleted in cases:
             kube.deleted = []
-            compute.reclaiming = set()
-            pod = {"metadata": {"name": "lat1-yd2n-7", "labels": labels, "annotations": notes}, "status": placed_exit(0)}
-            compute.ended({"type": "MODIFIED", "object": pod})
-            compute.ended({"type": "MODIFIED", "object": pod})
-            self.assertEqual(kube.deleted, deleted)
-        compute.ended({"type": "DELETED", "object": pod})
-        self.assertEqual(compute.reclaiming, set())
+            reclaimer.reclaiming = set()
+            pod = {"metadata": {"name": "p", "labels": labels, "annotations": notes}, "status": status}
+            reclaimer.event({"type": "MODIFIED", "object": pod})
+            reclaimer.event({"type": "MODIFIED", "object": pod})
+            self.assertEqual(kube.deleted, ["p"] if deleted else [], (labels, notes))
+        reclaimer.event({"type": "DELETED", "object": pod})
+        self.assertEqual(reclaimer.reclaiming, set())
         going = {**pod, "metadata": {**pod["metadata"], "deletionTimestamp": "2026-10-26T03:00:00Z"}}
-        compute.ended({"type": "MODIFIED", "object": going})
-        self.assertEqual(kube.deleted, ["lat1-yd2n-7"])
+        kube.deleted = []
+        reclaimer.event({"type": "MODIFIED", "object": going})
+        self.assertEqual(kube.deleted, [])
 
     def test_a_pod_deleted_before_it_ends_is_cancelled_and_an_unplaced_one_reports_nothing(self):
         compute, signer, kube = offering((12, 1))

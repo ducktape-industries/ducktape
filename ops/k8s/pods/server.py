@@ -89,8 +89,13 @@ CANCELLED = 3
 PLACEMENT = NOTE + "placement"
 REPORTED = NOTE + "reported"
 PRESERVED = NOTE + "preserved"
+KEEP = NOTE + "keep"
+KEPT = NOTE + "kept"
+SHOTS_WRITTEN = "shots written"
 LOG_KIND = "log"
-SPREAD = {"maxSkew": 1, "topologyKey": "kubernetes.io/hostname", "whenUnsatisfiable": "ScheduleAnyway", "labelSelector": {"matchLabels": dict([MANAGED])}}
+SPREAD = {"maxSkew": 1, "topologyKey": "kubernetes.io/hostname", "whenUnsatisfiable": "ScheduleAnyway", "labelSelector": {"matchExpressions": [{"key": NOTE + "chain", "operator": "Exists"}]}}
+PACK_KEPT = "import os, sys, tarfile\nwith tarfile.open(fileobj=sys.stdout.buffer, mode='w|') as packed:\n    for path in sys.argv[1:]:\n        try:\n            os.lstat(path)\n        except (FileNotFoundError, NotADirectoryError):\n            continue\n        packed.add(path, arcname=path.lstrip('/'))\n"
+STOP_RUN = 'me=$(cat /proc/self/cgroup); for p in /proc/[0-9]*; do n=${p#/proc/}; [ "$n" = "$$" ] && continue; [ "$(cat "$p/cgroup" 2>/dev/null)" = "$me" ] && kill -"$1" "$n" 2>/dev/null; done; true'
 CROCKFORD = "0123456789abcdefghjkmnpqrstvwxyz"
 OFFER_NAME = re.compile(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?")
 COMPUTE = ("PODS_OFFER", "PODS_KIND", "PODS_SERVICE", "PODS_CAPACITY")
@@ -103,10 +108,12 @@ SPEC = {
     "resources": dict,
     "inputs": list,
     "notify": dict,
+    "keep": dict,
 }
 RESOURCES = {"limits": dict, "requests": dict}
 AMOUNTS = {"cpu": str, "memory": str}
 NOTIFY = {"channel": str, "thread": int}
+KEEP_SPEC = {"to": str, "paths": list}
 INPUT = {"path": str, "forge": dict, "files": dict, "blob": str, "scratch": dict}
 SOURCES = ("forge", "files", "blob", "scratch")
 SCRATCH = "scratch"
@@ -1591,7 +1598,7 @@ def pod_spec(asked, requester, spec, fetching, namespace):
     if "resources" in spec:
         body["resources"] = resources_of(spec["resources"])
     labels = {**dict([MANAGED]), **labels_for(asked, requester)}
-    body["topologySpreadConstraints"] = [SPREAD]
+    spread(body)
     body["volumes"] = [claimed(OUT, labels)] + [input_volume(index, given, labels) for index, given in enumerate(inputs)]
     if inputs:
         body["initContainers"] = [fetch_container(inputs, fetching)]
@@ -1602,10 +1609,24 @@ def pod_spec(asked, requester, spec, fetching, namespace):
             "name": f"{asked['chain']}-{asked['request']}",
             "namespace": namespace,
             "labels": labels,
-            "annotations": {DEFAULT_CONTAINER: RUN, **notify_notes(spec)},
+            "annotations": {DEFAULT_CONTAINER: RUN, **notify_notes(spec), **keep_notes(spec)},
         },
         "spec": body,
     }
+
+
+def keep_notes(spec):
+    if "keep" not in spec:
+        return {}
+    keep = checked(spec["keep"], KEEP_SPEC, "keep")
+    if "to" not in keep:
+        raise Refused(400, "keep names to, the files folder the run's log and outputs are written under")
+    paths = keep.get("paths", [])
+    if paths:
+        strings(paths, "keep's paths")
+    to = absolute(keep["to"], "keep's to").rstrip("/") or "/"
+    kept = {"to": to, "paths": [absolute(path, "each of keep's paths") for path in paths]}
+    return {KEEP: json.dumps(kept)}
 
 
 def nodes_of(given):
@@ -1621,7 +1642,15 @@ def nodes_of(given):
 def placed_on(pod, nodes):
     key, value = nodes
     pod["spec"]["nodeSelector"] = {key: value}
-    pod["spec"]["tolerations"] = [{"key": key, "operator": "Equal", "value": value, "effect": "NoSchedule"}]
+    toleration = {"key": key, "operator": "Equal", "value": value, "effect": "NoSchedule"}
+    pod["spec"]["tolerations"] = [*(pod["spec"].get("tolerations") or []), toleration]
+
+
+def spread(spec):
+    spreads = spec.get("topologySpreadConstraints") or []
+    by_host = any(given.get("topologyKey") == SPREAD["topologyKey"] and given.get("whenUnsatisfiable") == SPREAD["whenUnsatisfiable"] for given in spreads)
+    if not by_host:
+        spec["topologySpreadConstraints"] = [*spreads, SPREAD]
 
 
 def fetch_container(inputs, fetching):
@@ -1692,7 +1721,7 @@ def confine_pod(spec, where):
     spec["automountServiceAccountToken"] = False
 
 
-def confine_manifest(manifest, what, cluster_kinds, namespace, labels):
+def confine_manifest(manifest, what, cluster_kinds, namespace, labels, nodes=None):
     if not isinstance(manifest, dict) or not all(isinstance(manifest.get(field), str) and manifest[field] for field in ("apiVersion", "kind")):
         raise Refused(400, f"{what} is a Kubernetes object with an apiVersion and a kind")
     kind = manifest["kind"]
@@ -1719,6 +1748,10 @@ def confine_manifest(manifest, what, cluster_kinds, namespace, labels):
         template.setdefault("metadata", {})
         template["metadata"]["labels"] = {**(template["metadata"].get("labels") or {}), **labels}
         confine_pod(spec, where)
+        spread(spec)
+        unplaced = nodes is not None and not spec.get("nodeSelector")
+        if unplaced:
+            placed_on({"spec": spec}, nodes)
     return manifest
 
 
@@ -1883,10 +1916,10 @@ def api_refusal(answered, what):
     return Refused(answered.status, f"{what}: Kubernetes answered {answered.status}" + (f": {said}" if said else ""))
 
 
-def confined_as_given(manifest, what, cluster_kinds, namespace, labels):
+def confined_as_given(manifest, what, cluster_kinds, namespace, labels, nodes=None):
     decoded = as_decoded(manifest, what)[0]
     given = stamps(decoded)
-    return confine_manifest(decoded, what, cluster_kinds, namespace, labels), given
+    return confine_manifest(decoded, what, cluster_kinds, namespace, labels, nodes), given
 
 
 def state_of(statuses, name):
@@ -1989,7 +2022,7 @@ def view(pod):
 def deleted_by_requester(pod):
     meta = pod["metadata"]
     uid, _, asked = ((meta.get("annotations") or {}).get(DELETED) or "").partition(" ")
-    deleting = "deletionTimestamp" in meta
+    deleting = "deletionTimestamp" in meta or KEEP in (meta.get("annotations") or {})
     marked_as_itself = uid != "" and uid == meta.get("uid")
     asked_at = moment(asked)
     finished = finished_at(pod)
@@ -2183,20 +2216,23 @@ def ended_status(pod):
     return "passed" if passed else "failed"
 
 
-def ended_event(pod):
+def ended_event(pod, deleted=False):
     line = ended_line(pod)
-    if line is None:
+    notes = (pod.get("metadata") or {}).get("annotations") or {}
+    keeping = KEEP in notes and KEPT not in notes and not deleted
+    if line is None or keeping:
         return None
     ran = state_of(pod.get("status", {}).get("containerStatuses", []), RUN)
     run_ended = ran is not None and ran["state"] == "terminated"
-    return {"line": line, "exit_code": ran["exit_code"] if run_ended else None, "pod": view(pod)}
+    kept = {"kept": notes.get(KEPT)} if KEEP in notes else {}
+    return {"line": line, "exit_code": ran["exit_code"] if run_ended else None, "pod": view(pod), **kept}
 
 
 def watch_ended(name, event):
     pod = event.get("object") or {}
     match event.get("type"):
         case "DELETED":
-            return ended_event(pod) or {"line": f"pod {name} was deleted", "exit_code": None, "pod": view(pod)}
+            return ended_event(pod, deleted=True) or {"line": f"pod {name} was deleted", "exit_code": None, "pod": view(pod)}
         case "ADDED" | "MODIFIED":
             return ended_event(pod)
         case _:
@@ -3055,6 +3091,8 @@ class Notifier:
         self.posted = {}
         self.shots = {}
         self.filed = {}
+        self.keeps = set()
+        self.reclaimer = None
         self.fetched = None
         self.deleting = set()
         self.lock = threading.Lock()
@@ -3187,7 +3225,9 @@ class Notifier:
         if not self.signer.held():
             say("pods_unfiled", run=json.dumps(f"{name}:{said['run']}"), reason="no_key")
             return f"{SHOTS_UNWRITTEN}: no_key"
-        items = shot_files(self.fetched(name, said["tar"]), said["to"])
+        return self.filed_with_retries(name, said, shot_files(self.fetched(name, said["tar"]), said["to"]))
+
+    def filed_with_retries(self, name, said, items):
         pause = self.retry_pause
         attempts = 0
         while True:
@@ -3199,6 +3239,52 @@ class Notifier:
                     say("pods_retried", attempts=attempts, reason="node_unanswered", run=json.dumps(f"{name}:{said['run']}"), detail=json.dumps(str(why)))
                 self.pause(pause)
                 pause *= 2
+
+    def keep(self, name, keep, started=True):
+        container, log = (RUN, "log") if started else (FETCH, "fetch.log")
+        logged = self.kube.logs(name, ["--container", container])
+        why = failed(logged)
+        if why is not None:
+            say("pods_unkept", pod=name, reason="log_unread", detail=json.dumps(why))
+            return f"{SHOTS_UNWRITTEN}: its {log} was not read: {why}"
+        if not self.signer.held():
+            return f"{SHOTS_UNWRITTEN}: no_key"
+        try:
+            packed = self.packed(name, keep["paths"], keep["to"]) if started else []
+            items = [(f"{keep['to'].rstrip('/')}/{log}", logged.out), *packed]
+            return self.filed_with_retries(name, {"run": "keep", "to": keep["to"]}, items)
+        except Refused as refused:
+            return f"{SHOTS_UNWRITTEN}: {refused.sentence}"
+
+    def packed(self, name, paths, to):
+        if not paths:
+            return []
+        ran = self.kube.exec(name, OUT, ["python3", "-c", PACK_KEPT, *paths])
+        why = failed(ran)
+        if why is not None:
+            raise Refused(502, f"{', '.join(paths)} were not packed in pod {name}: {why}")
+        return shot_files(ran.out, to)
+
+    def keeping(self, pod):
+        meta = pod["metadata"]
+        notes = meta.get("annotations") or {}
+        due = KEEP in notes and KEPT not in notes and ended_line(pod) is not None and "deletionTimestamp" not in meta
+        if not due:
+            return
+        name = meta["name"]
+        with self.lock:
+            if name in self.keeps:
+                return
+            self.keeps.add(name)
+        self.spawn(self.kept, name, json.loads(notes[KEEP]), run_started(pod))
+
+    def kept(self, name, keep, started):
+        try:
+            outcome = self.keep(name, keep, started)
+        except Exception as error:
+            say("pods_unkept", pod=name, reason="failed", detail=json.dumps(repr(error)))
+            outcome = f"{SHOTS_UNWRITTEN}: {error!r}"
+        self.kube.annotate(name, KEPT, outcome)
 
     def archive_query(self, query):
         answer = self.signer.query(FILES_PROGRAM, query)
@@ -3261,7 +3347,7 @@ class Notifier:
             outcome, reason, sentence, height = receipt(self.signer.submit(FILES_PROGRAM, files_commit_many(base, message, listed, removed)))
             if outcome == "applied":
                 say("pods_filed", run=json.dumps(f"{name}:{said['run']}"), files=len(listed), height=height)
-                return f"shots written: {len(listed)} files under {said['to']} at block {height}"
+                return f"{SHOTS_WRITTEN}: {len(listed)} files under {said['to']} at block {height}"
             if moved_under(outcome, reason, sentence):
                 continue
             if outcome in ("unknown", "unlanded") or (outcome == "failed" and unanswered(sentence)):
@@ -3361,6 +3447,7 @@ class Notifier:
     def seen(self, pod):
         self.followed(pod)
         self.last_read(pod)
+        self.keeping(pod)
         meta = pod["metadata"]
         notes = meta.get("annotations") or {}
         pending = pending_said(pod)
@@ -3368,9 +3455,12 @@ class Notifier:
         if unsaid:
             self.said_pending(pod, pending)
         ended = ended_said(pod)
-        watched = ended is not None and NOTIFY_CHANNEL in notes
+        keeping = KEEP in notes and KEPT not in notes
+        watched = ended is not None and NOTIFY_CHANNEL in notes and not keeping
         if not watched:
             return
+        if KEPT in notes:
+            ended = {**ended, "detail": f"{ended['detail']} \u00b7 {notes[KEPT]}"}
         name = meta["name"]
         why = f"it ended before the run did, {ended_line(pod).removeprefix(f'pod {name} ended: ')}"
         if NOTIFIED in notes:
@@ -3401,6 +3491,9 @@ class Notifier:
                 self.filed.pop(name, None)
                 self.shots.pop(name, None)
                 self.deleting.discard(name)
+                self.keeps.discard(name)
+        if self.reclaimer is not None:
+            self.reclaimer.event(event)
 
     def watch(self):
         failures = 0
@@ -3434,6 +3527,53 @@ def json_stream(stream):
             buffer = buffer[end:]
 
 
+def run_started(pod):
+    ran = state_of((pod.get("status") or {}).get("containerStatuses", []), RUN)
+    return ran is not None and ran["state"] != "waiting"
+
+
+def reclaimable(pod):
+    meta = pod.get("metadata") or {}
+    notes = meta.get("annotations") or {}
+    labels = meta.get("labels") or {}
+    finite = PLACEMENT in labels or KEEP in notes
+    reported = PLACEMENT not in labels or PRESERVED in notes
+    kept = KEEP not in notes or notes.get(KEPT, "").startswith(SHOTS_WRITTEN)
+    told = NOTIFY_CHANNEL not in notes or NOTIFIED in notes
+    going = "deletionTimestamp" in meta
+    return finite and reported and kept and told and not going and ended_line(pod) is not None
+
+
+class Reclaimer:
+    def __init__(self, kube):
+        self.kube = kube
+        self.spawn = lambda target, *args: threading.Thread(target=target, args=args, daemon=True).start()
+        self.lock = threading.Lock()
+        self.reclaiming = set()
+
+    def event(self, event):
+        pod = event.get("object") or {}
+        name = (pod.get("metadata") or {}).get("name")
+        if event.get("type") == "DELETED":
+            with self.lock:
+                self.reclaiming.discard(name)
+            return
+        if not reclaimable(pod):
+            return
+        with self.lock:
+            if name in self.reclaiming:
+                return
+            self.reclaiming.add(name)
+        self.spawn(self.reclaimed, name)
+
+    def reclaimed(self, name):
+        why = failed(self.kube.delete(name))
+        say("pods_reclaimed", pod=name, deleted=why is None, detail=json.dumps(why))
+        if why is not None:
+            with self.lock:
+                self.reclaiming.discard(name)
+
+
 class Compute:
     def __init__(self, signer, kube, offer, kind, service, capacity, block_ms):
         self.signer = signer
@@ -3448,7 +3588,6 @@ class Compute:
         self.pause = time.sleep
         self.lock = threading.Lock()
         self.reporting = set()
-        self.reclaiming = set()
         self.keep = lambda name, said: None
 
     def asked(self, program, payload, what):
@@ -3504,10 +3643,7 @@ class Compute:
         if placement is None:
             return
         deleted = event.get("type") == "DELETED"
-        notes = meta.get("annotations") or {}
-        noted = REPORTED in notes
-        if noted:
-            self.reclaim(meta, notes, deleted)
+        noted = REPORTED in (meta.get("annotations") or {})
         outcome = ended_outcome(pod)
         with self.lock:
             held = placement in self.reporting
@@ -3555,28 +3691,6 @@ class Compute:
         if why is not None:
             raise Refused(502, f"pod {name}'s log was not put: {why}")
         return put_answer(put.out.decode(), 1)["blobs"][0], kept
-
-    def reclaim(self, meta, notes, deleted):
-        name = meta["name"]
-        told = NOTIFY_CHANNEL not in notes or NOTIFIED in notes
-        kept = PRESERVED in notes
-        with self.lock:
-            if deleted:
-                self.reclaiming.discard(name)
-                return
-            going = "deletionTimestamp" in meta or name in self.reclaiming
-            ready = told and kept and not going
-            if not ready:
-                return
-            self.reclaiming.add(name)
-        self.spawn(self.reclaimed, name)
-
-    def reclaimed(self, name):
-        why = failed(self.kube.delete(name))
-        say("pods_compute_reclaimed", offer=self.offer, pod=name, deleted=why is None, detail=json.dumps(why))
-        if why is not None:
-            with self.lock:
-                self.reclaiming.discard(name)
 
 
 def ended_outcome(pod):
@@ -3629,6 +3743,8 @@ class Service:
         self.swept = threading.Event()
         self.notifier.spawn = self.background.start
         self.notifier.pause = self.background.pause
+        self.notifier.reclaimer = Reclaimer(kube)
+        self.notifier.reclaimer.spawn = self.background.start
         self.compute = None
         self.nodes = None
 
@@ -4024,12 +4140,15 @@ class Service:
             return None
         return ended_event(json.loads(ran.out))
 
-    def delete(self, asked, name):
+    def delete(self, asked, name, query=None):
         if name in self.runners:
             raise Refused(403, f"pod {name} is a build runner, a machine and not a pod, so nothing deletes it")
         what = f"pod {name}"
         held = self.pod(name)
         uid = self.whose(asked, held, what)
+        cancelled = self.cancelled(name, held, uid, query or {})
+        if cancelled is not None:
+            return cancelled
         marked = self.marked(name, uid) if ended_line(held) is None else False
         answered = self.unmade(f"/api/v1/namespaces/{self.kube.namespace}/pods/{quote(name, safe='')}", "", {}, uid, what)
         if not 200 <= answered.status < 300:
@@ -4037,6 +4156,26 @@ class Service:
                 self.unmarked(name)
             raise api_refusal(answered, f"{what} was not deleted")
         return 200, {"deleted": name}
+
+    def cancelled(self, name, held, uid, query):
+        notes = mapping(mapping(held).get("metadata")).get("annotations") or {}
+        written = notes.get(KEPT, "").startswith(SHOTS_WRITTEN)
+        keeping = KEEP in notes and not written and "unkept" not in query
+        if not keeping:
+            return None
+        if ended_line(held) is None:
+            signal = "KILL" if DELETED in notes else "TERM"
+            if DELETED not in notes:
+                self.marked(name, uid)
+            why = failed(self.kube.exec(name, RUN, ["sh", "-c", STOP_RUN, "sh", signal]))
+            if why is not None:
+                raise Refused(502, f"pod {name}'s run was not stopped: {why}")
+            return 202, {"stopping": name, "signal": signal}
+        outcome = self.notifier.keep(name, json.loads(notes[KEEP]), run_started(held))
+        self.kube.annotate(name, KEPT, outcome)
+        if not outcome.startswith(SHOTS_WRITTEN):
+            raise Refused(502, f"pod {name}'s log and outputs were not kept, so it was not deleted: {outcome}; DELETE /v1/pods/{name}?unkept=1 deletes it without them")
+        return None
 
     def marked(self, name, uid):
         ran = self.kube.annotate(name, DELETED, f"{uid} {stamped(self.wall())}")
@@ -4277,7 +4416,7 @@ class Service:
         namespace = self.kube.namespace
         confined = []
         for index, manifest in enumerate(request["manifests"]):
-            made, given = confined_as_given(manifest, f"manifest {index}", kinds, namespace, labels)
+            made, given = confined_as_given(manifest, f"manifest {index}", kinds, namespace, labels, self.nodes)
             unmoved({}, given, f"manifest {index}")
             confined.append(made)
         reading = self.schemas.reading()
@@ -4358,7 +4497,7 @@ class Service:
                 return self.patched(asked, target, query, whole, kind, media, reading.body(home, operation, media, kept(body)))
             if whole:
                 requester = self.requester(asked) if method == "POST" else None
-                made, given = confined_as_given(kept(body), "the object", self.cluster_kinds(), self.kube.namespace, labels_for(asked, requester))
+                made, given = confined_as_given(kept(body), "the object", self.cluster_kinds(), self.kube.namespace, labels_for(asked, requester), self.nodes)
                 made, kind = reading.object(made, "the object"), "application/json"
             else:
                 made = reading.body(home, operation, media, kept(body))
@@ -4484,7 +4623,7 @@ class Service:
             case ("POST", "pods", name, "push"):
                 return self.push(name, asked, parsed(body))
             case ("DELETE", "pods", name):
-                return self.delete(asked, name)
+                return self.delete(asked, name, query)
             case ("POST", "manifests"):
                 return self.apply(asked, body)
             case ("DELETE", "manifests"):

@@ -77,15 +77,30 @@ or through a member node's halo forward.
   `ducktape-files` line the log holds, as a notified pod's are filed. Then it marks the pod
   `ducktape.industries/preserved` (the log's blob id, empty for a run that never started) and
   `ducktape.industries/reported`, and deletes it once its end notice, if it asked for one, is
-  posted. A run's outputs are what it logs and names that way; the rest of `/out` goes with the
+  posted (and, with `keep`, once that is written too). A run's outputs are what it logs and names that way; the rest of `/out` goes with the
   pod. A run whose named outputs were not all written is reported but not marked preserved, so
   it stays for its requester. With none of them set, nothing of this runs. Set some but not all, and the service
   refuses to start.
-- Placement: every pod `POST /v1/pods` makes spreads over nodes by hostname with
-  `whenUnsatisfiable: ScheduleAnyway`, counting the pods this service manages, so Kubernetes
-  prefers the node holding fewer of them and never refuses a pod for it. With `PODS_NODES`
-  set to a node label `key=value`, each such pod also gets that nodeSelector and tolerates
-  the `key=value:NoSchedule` taint, so it runs only on those nodes.
+- Keeping a run's results: a pod `POST /v1/pods` makes with `keep: {"to": <files folder>,
+  "paths": [<absolute paths in the pod>]}` is a finite run whose results the service gathers.
+  Once its run container ends, passed or failed, the service writes the run's log to
+  `<to>/log` and the named paths (packed from the `out` container, a missing one skipped) under
+  `<to>`, as pods (23), so `to` must be a path pods may write. A named path the run never wrote
+  is skipped; one that can't be read fails the write. A requester's `DELETE` while the run
+  still runs stops it (TERM, KILL on a second `DELETE`) and answers 202, so the run's own end
+  keeps its final results; it then reads as deleted by its requester. A `DELETE` of an ended pod
+  whose write failed writes again first and is refused 502, deleting nothing, if that fails
+  too; `DELETE ?unkept=1` deletes it without them. The outcome is the pod's
+  `ducktape.industries/kept`. Its `ended` event and end notice wait for it
+  and carry it, and once it is written and the notice posted the service deletes the pod. A
+  write files refuses leaves the pod for its requester. A pod naming no `keep`, an interactive
+  session among them, is left to its requester.
+- Placement: every pod the service makes, by `POST /v1/pods` or as a manifest's pod or pod
+  template, spreads over nodes by hostname with `whenUnsatisfiable: ScheduleAnyway`, counting
+  every pod it made, so Kubernetes prefers the node holding fewer of them and never refuses a
+  pod for it. With `PODS_NODES` set to a node label `key=value`, each such pod that names no
+  nodeSelector of its own also gets that one and tolerates the `key=value:NoSchedule` taint,
+  so it runs only on those nodes.
 - Generic Pods run the command the caller supplies, without build.sh parsing, caller injection,
   pinning, slot selection or worker recovery. A failed or cut workload is not silently restarted.
 - The virtual `builds` runner is removed. Named SSH runners retain status/logs, file reads
