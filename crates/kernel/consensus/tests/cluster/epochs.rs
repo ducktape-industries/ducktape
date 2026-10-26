@@ -293,3 +293,54 @@ fn the_new_epochs_first_view_finalizes_while_its_newcomer_is_cut_off() {
         assert!(joiner.roster.participates(epoch));
     });
 }
+
+#[test]
+fn retiring_epochs_releases_inline_proposal_tasks_and_metrics() {
+    use commonware_runtime::Metrics as _;
+
+    runner().start(|context| async move {
+        let keys: Vec<_> = (1..=3).map(key).collect();
+        let members: Vec<_> = keys.iter().map(member).collect();
+        let oracle = mesh(&context, &keys).await;
+        let network = network(4);
+        let peers = validators(&context, &oracle, &keys, &members, &network).await;
+        let holds: Vec<_> = peers
+            .iter()
+            .map(|peer| peer.stall_at(network.first(4) + 2))
+            .collect();
+        let mut releases = Vec::new();
+        for (held, release) in holds {
+            held.await.unwrap();
+            releases.push(release);
+        }
+        assert!(
+            context
+                .encode()
+                .lines()
+                .any(|line| line.contains("inline_build_duration_count"))
+        );
+        drop(releases);
+        for peer in peers {
+            peer.pump.await.unwrap();
+            peer.marshal.stop().await;
+        }
+        let metrics = context.encode();
+        assert!(
+            metrics
+                .lines()
+                .any(|line| line.starts_with("runtime_tasks_spawned_total{")
+                    && line.contains("inline_propose"))
+        );
+        let retained: Vec<_> = metrics
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .filter(|line| line.contains("inline_build_duration_count"))
+            .collect();
+        assert!(retained.is_empty(), "retained epoch metrics: {retained:?}");
+        for line in metrics.lines().filter(|line| {
+            line.starts_with("runtime_tasks_running{") && line.contains("inline_propose")
+        }) {
+            assert!(line.ends_with(" 0"), "retained proposal task: {line}");
+        }
+    });
+}

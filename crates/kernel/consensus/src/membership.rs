@@ -16,7 +16,7 @@ use crate::catchup::{self, Signal};
 use crate::chain::{Chain, Opening, required_after};
 use crate::engine::{Engine, Epoch, floor, sweep};
 use crate::lanes::{EngineMux, Lanes};
-use crate::marshal::{Marshal, MarshalMailbox};
+use crate::marshal::{Marshal, MarshalMailbox, Reports};
 use crate::roster::{Roster, validators_of};
 use crate::votes::Votes;
 use crate::{Context, Network};
@@ -46,6 +46,7 @@ pub struct Membership<E, S: Sender, R: Receiver, B, C> {
     roster: Roster,
     lanes: Lanes<S, R, B>,
     marshal: MarshalMailbox,
+    reports: Reports,
     anchor: Anchor,
     chain: C,
     votes: Votes,
@@ -96,6 +97,7 @@ where
             roster,
             lanes,
             marshal: marshal.mailbox().clone(),
+            reports: marshal.reports(),
             anchor: marshal.anchor().clone(),
             chain,
             votes: Votes::default(),
@@ -169,6 +171,7 @@ where
                 floor,
                 votes: self.votes.clone(),
                 opening,
+                reports: self.reports.clone(),
             },
             lanes,
             &self.marshal,

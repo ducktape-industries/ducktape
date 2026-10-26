@@ -1,4 +1,9 @@
 use std::num::{NonZeroU16, NonZeroU64, NonZeroUsize};
+use std::sync::{Arc, Mutex, Weak};
+
+use commonware_actor::Feedback;
+use commonware_consensus::Reporter;
+use commonware_consensus::marshal::Update;
 
 use commonware_broadcast::buffered;
 use commonware_consensus::marshal::Config;
@@ -44,8 +49,54 @@ pub(crate) const VALUE_LEVEL: u8 = zstd::DEFAULT_COMPRESSION_LEVEL as u8;
 pub type Certificate = Finalization<Scheme, Digest>;
 pub type MarshalMailbox = Mailbox<Scheme, Standard<Block>>;
 
+type Report = Box<dyn FnMut(Update<Block>) -> Feedback + Send>;
+
+#[derive(Clone, Default)]
+pub(crate) struct Reports(Arc<Mutex<Weak<Mutex<Report>>>>);
+
+impl Reports {
+    pub(crate) fn attach<R>(&self, mut reporter: R) -> Arc<Mutex<Report>>
+    where
+        R: Reporter<Activity = Update<Block>>,
+    {
+        let report: Report = Box::new(move |update| reporter.report(update));
+        let report = Arc::new(Mutex::new(report));
+        *self.0.lock().expect("report route lock") = Arc::downgrade(&report);
+        report
+    }
+
+    fn wrap<R>(&self, fallback: R) -> Reporting<R> {
+        Reporting {
+            reports: self.clone(),
+            fallback,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Reporting<R> {
+    reports: Reports,
+    fallback: R,
+}
+
+impl<R> Reporter for Reporting<R>
+where
+    R: Reporter<Activity = Update<Block>>,
+{
+    type Activity = Update<Block>;
+
+    fn report(&mut self, update: Self::Activity) -> Feedback {
+        let report = self.reports.0.lock().expect("report route lock").upgrade();
+        let Some(report) = report else {
+            return self.fallback.report(update);
+        };
+        report.lock().expect("epoch report lock")(update)
+    }
+}
+
 pub struct Marshal {
     mailbox: MarshalMailbox,
+    reports: Reports,
     anchor: Anchor,
     actor: Handle<()>,
     broadcast: Handle<()>,
@@ -178,15 +229,22 @@ impl Marshal {
         )
         .await;
         let fed = Some((buffer.clone(), resolver.1.clone()));
-        let actor = actor.start(App::<E, C>::new(chain, cadence, None), buffer, resolver);
+        let reports = Reports::default();
+        let reporter = reports.wrap(App::<E, C>::new(chain, cadence, None));
+        let actor = actor.start(reporter, buffer, resolver);
         Ok(Marshal {
             mailbox,
+            reports,
             anchor,
             actor,
             broadcast,
             backfill,
             fed,
         })
+    }
+
+    pub(crate) fn reports(&self) -> Reports {
+        self.reports.clone()
     }
 
     pub fn mailbox(&self) -> &MarshalMailbox {
@@ -288,3 +346,6 @@ pub(crate) fn archive_config<C>(
         ordinal_write_buffer: BUFFER,
     }
 }
+
+#[cfg(test)]
+mod tests;

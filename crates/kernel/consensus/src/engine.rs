@@ -20,7 +20,7 @@ use crate::anchor::Anchor;
 use crate::chain::{App, Chain, Opening};
 use crate::elector::Continuing;
 use crate::lanes::EngineLanes;
-use crate::marshal::{Certificate, MarshalMailbox};
+use crate::marshal::{Certificate, MarshalMailbox, Reports};
 use crate::votes::Votes;
 use crate::{Context, Network};
 
@@ -40,6 +40,7 @@ pub(crate) struct Epoch {
     /// The book the engine counts each finalize vote it hears into.
     pub votes: Votes,
     pub opening: Opening,
+    pub reports: Reports,
 }
 
 pub(crate) struct Engine {
@@ -74,54 +75,62 @@ impl Engine {
         R: Receiver<PublicKey = PublicKey>,
         B: Blocker<PublicKey = PublicKey>,
     {
-        let cadence = network.cadence;
-        let inline = Inline::new(
-            context.child("inline"),
-            App::<E, C>::new(chain, cadence, Some(epoch.opening)),
-            marshal.clone(),
-            FixedEpocher::new(
-                NonZeroU64::new(network.epoch_length).expect("an epoch spans blocks"),
-            ),
-        );
-        let page_cache = CacheRef::from_pooler(
-            &context,
-            NonZeroU16::new(PAGE_SIZE).expect("nonzero"),
-            NonZeroUsize::new(PAGE_CACHE_PAGES).expect("nonzero"),
-        );
-        let reporter = epoch
-            .votes
-            .recorder(marshal.clone(), epoch.scheme.participants().clone());
-        let engine = commonware_consensus::simplex::Engine::new(
-            context.child("simplex"),
-            Config {
-                scheme: epoch.scheme,
-                elector: Continuing::new(epoch.number, epoch.previous),
-                blocker: lanes.blocker,
-                automaton: inline.clone(),
-                relay: inline,
-                reporter,
-                strategy: Sequential,
-                partition: journal(partition, epoch.number),
-                mailbox_size: MAILBOX,
-                epoch: EpochNumber::new(epoch.number),
-                floor: epoch.floor,
-                leader_timeout: cadence.leader_timeout(),
-                certification_timeout: cadence.certification_timeout(),
-                timeout_retry: cadence.timeout_retry(),
-                fetch_timeout: cadence.fetch_timeout(),
-                view_retention: ViewDelta::new(VIEW_RETENTION),
-                skip: SkipPolicy::Enabled {
-                    timeout: cadence.skip_timeout(),
-                    budget: SkipBudget::default(),
+        let network = network.clone();
+        let partition = partition.to_owned();
+        let marshal = marshal.clone();
+        let handle = context.spawn(move |context| async move {
+            let cadence = network.cadence;
+            let inline = Inline::new(
+                context.child("inline"),
+                App::<E, C>::new(chain, cadence, Some(epoch.opening)),
+                marshal.clone(),
+                FixedEpocher::new(
+                    NonZeroU64::new(network.epoch_length).expect("an epoch spans blocks"),
+                ),
+            );
+            let page_cache = CacheRef::from_pooler(
+                &context,
+                NonZeroU16::new(PAGE_SIZE).expect("nonzero"),
+                NonZeroUsize::new(PAGE_CACHE_PAGES).expect("nonzero"),
+            );
+            let _report = epoch.reports.attach(inline.clone());
+            let reporter = epoch
+                .votes
+                .recorder(marshal.clone(), epoch.scheme.participants().clone());
+            let engine = commonware_consensus::simplex::Engine::new(
+                context.child("simplex"),
+                Config {
+                    scheme: epoch.scheme,
+                    elector: Continuing::new(epoch.number, epoch.previous),
+                    blocker: lanes.blocker,
+                    automaton: inline.clone(),
+                    relay: inline,
+                    reporter,
+                    strategy: Sequential,
+                    partition: journal(&partition, epoch.number),
+                    mailbox_size: MAILBOX,
+                    epoch: EpochNumber::new(epoch.number),
+                    floor: epoch.floor,
+                    leader_timeout: cadence.leader_timeout(),
+                    certification_timeout: cadence.certification_timeout(),
+                    timeout_retry: cadence.timeout_retry(),
+                    fetch_timeout: cadence.fetch_timeout(),
+                    view_retention: ViewDelta::new(VIEW_RETENTION),
+                    skip: SkipPolicy::Enabled {
+                        timeout: cadence.skip_timeout(),
+                        budget: SkipBudget::default(),
+                    },
+                    track_historical_votes: false,
+                    replay_buffer: BUFFER,
+                    write_buffer: BUFFER,
+                    page_cache,
+                    forward: ForwardPolicy::Disabled,
                 },
-                track_historical_votes: false,
-                replay_buffer: BUFFER,
-                write_buffer: BUFFER,
-                page_cache,
-                forward: ForwardPolicy::Disabled,
-            },
-        );
-        let handle = engine.start(lanes.vote, lanes.certificate, lanes.resolver);
+            );
+            let _ = engine
+                .start(lanes.vote, lanes.certificate, lanes.resolver)
+                .await;
+        });
         Engine { handle }
     }
 }

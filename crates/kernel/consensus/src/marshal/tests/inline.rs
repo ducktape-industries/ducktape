@@ -1,0 +1,121 @@
+use super::*;
+use crate::chain::Chain;
+use crate::{Ancestry, Cadence, SimMesh, Timeouts};
+use commonware_consensus::Automaton as _;
+use commonware_consensus::marshal::standard::Inline;
+use commonware_consensus::simplex::types::Context as Proposal;
+use commonware_cryptography::{Digestible as _, Signer as _, ed25519};
+use commonware_p2p::simulated;
+use commonware_runtime::{Metrics as _, Quota, Runner as _, Supervisor as _, deterministic};
+use commonware_utils::{NZU32, NZUsize};
+use futures::StreamExt as _;
+use futures::channel::mpsc;
+use std::time::Duration;
+
+#[derive(Clone)]
+struct Building(mpsc::UnboundedSender<()>);
+
+impl Drop for Building {
+    fn drop(&mut self) {
+        let _ = self.0.unbounded_send(());
+    }
+}
+
+impl Chain for Building {
+    async fn propose(
+        &mut self,
+        parent: Arc<Block>,
+        _: impl Ancestry<Block>,
+        time: u64,
+    ) -> Option<Block> {
+        Some(Block::next(parent.tip(), time, Vec::new()))
+    }
+
+    fn deliver(&mut self, _: Arc<Block>, ack: Exact) {
+        ack.acknowledge();
+    }
+}
+
+#[test]
+fn finalized_reports_release_a_staged_proposal_without_a_broadcast() {
+    deterministic::Runner::timed(Duration::from_secs(30)).start(|context| async move {
+        let key = ed25519::PrivateKey::from_seed(1);
+        let (network, oracle) = simulated::Network::new_with_peers(
+            context.child("network"),
+            simulated::Config {
+                max_size: 1 << 20,
+                disconnect_on_block: true,
+                max_peers_per_set: NZUsize!(1),
+                tracked_peer_sets: NZUsize!(1),
+            },
+            vec![key.public_key()],
+        )
+        .await;
+        network.start();
+        let mesh = SimMesh::new(oracle, key.public_key(), Quota::per_second(NZU32!(1024)));
+        let network = Network {
+            epoch_length: 64,
+            cadence: Cadence::new(Duration::from_millis(1000), Timeouts::default()).unwrap(),
+        };
+        let genesis = Block::genesis(b"inline-report", 0);
+        let (dropped, mut drops) = mpsc::unbounded();
+        let chain = Building(dropped);
+        let marshal = Marshal::start(
+            context.child("marshal"),
+            "inline-report",
+            &network,
+            Roster::new(b"inline-report".to_vec(), Some(key.clone())),
+            Anchor::Genesis(genesis.clone()),
+            Transport {
+                me: key.public_key(),
+                provider: mesh.provider(),
+                blocker: mesh.blocker(),
+                lanes: mesh.marshal_lanes().await,
+            },
+            chain.clone(),
+        )
+        .await
+        .unwrap();
+        let mut inline = Inline::new(
+            context.child("staged"),
+            App::<deterministic::Context, _>::new(chain.clone(), network.cadence, None),
+            marshal.mailbox().clone(),
+            FixedEpocher::new(NonZeroU64::new(network.epoch_length).unwrap()),
+        );
+        let reports = marshal.reports();
+        let registration = reports.attach(inline.clone());
+        let round = Round::new(Epoch::new(0), View::new(1));
+        let digest = inline
+            .propose(Proposal {
+                round,
+                leader: key.public_key(),
+                parent: (View::new(0), genesis.digest()),
+            })
+            .await
+            .await
+            .unwrap();
+        let active = || {
+            context.encode().lines().any(|line| {
+                line.starts_with("runtime_tasks_running{")
+                    && line.contains("staged_propose")
+                    && !line.ends_with(" 0")
+            })
+        };
+        assert!(active());
+        let mut reporting = reports.wrap(App::<deterministic::Context, _>::new(
+            chain,
+            network.cadence,
+            None,
+        ));
+        assert_eq!(
+            reporting.report(Update::Tip(round, Height::new(1), digest)),
+            Feedback::Ok
+        );
+        while active() {
+            drops.next().await.unwrap();
+        }
+        drop(registration);
+        drop(inline);
+        marshal.stop().await;
+    });
+}

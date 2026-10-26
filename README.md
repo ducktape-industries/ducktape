@@ -398,6 +398,12 @@ closes the epoch before, so each holds that root, and each refuses a first
 block whose record names another root, and a record on any other block.
 The record is no frame: nothing runs it.
 
+Each epoch owns its consensus engine and inline proposal tasks in one runtime
+scope. Retiring the epoch cancels both. While an epoch runs, marshal routes
+finalized-block and tip reports through its inline application, releasing
+staged proposals for decided rounds before forwarding to the chain. A
+follower receives those reports directly; reporting retains no retired epoch.
+
 Membership changes only by the validators' vote. The door starts closed, so
 a stranger needs an invite a validator signed: `ducktape invite` prints one,
 good for one enrollment for 72 hours (`--hours`). Validators vote with
