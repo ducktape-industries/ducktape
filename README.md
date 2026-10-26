@@ -187,6 +187,10 @@ the role answers with it, so a program account whose script calls a program
 acts through that program with no key held anywhere. The interfaces are `abi::role::{programs,
 validators, identity, awaits, egress, scheduler, halo, access, ownership}`; the programs repository's `docs/roles.md` walks through them.
 
+Egress delivery can answer whole, deliver events individually, or deliver batches of
+ready events. Both streaming modes use the same node-side SSE transport; the egress
+program owns callback encoding and ordered delivery.
+
 A program can wait for another program's answer. Its `execute` is an async
 Rust function (the program SDK's `awaiting_program!`), and each
 `ctx.call(target, op).await` takes a ticket from the host. A call may act as

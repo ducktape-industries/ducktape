@@ -56,6 +56,15 @@ async fn target() -> String {
             any(|| async { Redirect::temporary("/elsewhere") }),
         )
         .route("/names", any(names))
+        .route(
+            "/events",
+            any(|| async {
+                (
+                    [("content-type", "text/event-stream")],
+                    "data: first\n\ndata: second\n\n",
+                )
+            }),
+        )
         .fallback(any(echo));
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     format!("http://{address}")
@@ -477,3 +486,35 @@ fn an_unanswered_call_says_what_failed_and_after_how_long() {
 }
 
 mod deadline;
+
+#[tokio::test]
+async fn event_and_batch_deliveries_share_the_live_sse_transport() {
+    let base = target().await;
+    let serving = served(config(&base, Reach::Private));
+    let request = post("ccs", "/events", Vec::new());
+    for delivery in [
+        Delivery::Events { deliver: vec![7] },
+        Delivery::Batches { deliver: vec![7] },
+    ] {
+        let mut heard = Vec::new();
+        let called = answer(
+            &serving,
+            &CALLER,
+            &request,
+            &delivery,
+            Vec::new(),
+            &mut Unretried,
+            &mut Relayed,
+            |event| heard.push(event),
+        )
+        .await;
+        assert!(
+            matches!(called, Called::End(StreamEnd::Complete { status: 200, .. })),
+            "{called:?}"
+        );
+        assert_eq!(
+            heard,
+            [b"data: first\n".to_vec(), b"data: second\n".to_vec()]
+        );
+    }
+}

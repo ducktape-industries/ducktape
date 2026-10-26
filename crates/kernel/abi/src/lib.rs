@@ -1224,6 +1224,7 @@ pub mod role {
         pub enum Delivery {
             Whole,
             Events { deliver: Vec<u8> },
+            Batches { deliver: Vec<u8> },
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -2450,6 +2451,21 @@ mod tests {
         assert_eq!(encode(&Reply::Requests(Vec::new())), [0, 0, 0, 0, 0]);
         assert_eq!(encode(&Reply::Node(None)), [1, 0]);
         assert_eq!(encode(&Reply::Serving(Vec::new())), [2, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn stream_deliveries_keep_event_and_batch_callbacks_distinct() {
+        use role::egress::Delivery;
+        let modes = [
+            Delivery::Whole,
+            Delivery::Events { deliver: vec![7] },
+            Delivery::Batches { deliver: vec![7] },
+        ];
+        for (tag, mode) in modes.into_iter().enumerate() {
+            let bytes = encode(&mode);
+            assert_eq!(bytes[0], tag as u8);
+            assert_eq!(borsh::from_slice::<Delivery>(&bytes).unwrap(), mode);
+        }
     }
 
     #[test]

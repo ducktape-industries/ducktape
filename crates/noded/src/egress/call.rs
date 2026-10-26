@@ -314,7 +314,7 @@ pub async fn answer(
     let headers = end_to_end(received(&response));
     let streams = headers.iter().any(event_stream);
     match (delivery, streams) {
-        (Delivery::Events { .. }, true) => {
+        (Delivery::Events { .. } | Delivery::Batches { .. }, true) => {
             let (mut status, mut headers) = (status, headers);
             let mut heard = 0;
             loop {
@@ -334,7 +334,7 @@ pub async fn answer(
                 (status, headers, response) = next;
             }
         }
-        (Delivery::Events { .. }, false) | (Delivery::Whole, _) => {
+        (Delivery::Events { .. } | Delivery::Batches { .. }, false) | (Delivery::Whole, _) => {
             let whole = match response.bytes().await {
                 Ok(body) => Answer::Output(abi::encode(&Response {
                     status,
