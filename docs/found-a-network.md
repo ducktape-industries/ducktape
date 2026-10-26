@@ -5,7 +5,7 @@ first accounts, and agents that answer. They go in order. Each step gives the
 command, what you must decide, and where the answer lives. The example values
 are a second network on the machine that runs duckpond: Kubernetes context
 `fabrics-1`, network `sealpond`, reachable only on the host's Tailscale
-address `100.65.253.102`, with its agents on duckpond's ccs.
+address `100.65.253.102`, with its own ccs in namespace `sealpond`.
 
 `$CORE` is a checkout of forge `core` and `$PROGRAMS` one of forge
 `programs`. Both come from duckpond's forge (`AGENTS.md` § Branching and
@@ -21,7 +21,7 @@ Write these down before you build anything. Two of them are fixed for good.
 | How it is reached | step 4 | a public name through a Cloudflare tunnel, or only a host address such as a Tailscale IP |
 | Its validators | the founding file's `[[validators]]` | one node is a network; more join later (`ducktape join`) |
 | Its limits | the founding file's `[limits]` | a hosted network with agents founds unmetered, as duckpond does: leave `[limits]` out (its nodes still meter queries: `load.query_fuel`) |
-| Who manages the first agent | step 8 | fixed for good: identity refuses `SetOwnership` |
+| Who manages the first agent | step 8 | the creator initially; identity `SetManager` can transfer it, including to itself |
 | The model gateway | step 5 | the egress service the provider's route names (`SetRoute`, § 10 step 6) |
 
 ## 1. Pick the commits
@@ -110,34 +110,44 @@ that fronts that service in its
 for every tool call. The service name is yours to choose. duckpond's is
 `anthropic`, and sealpond uses the same.
 
-On fabrics-1 the gateway is ccs, in namespace `duckpond`. ccs binds only
-`127.0.0.1:4141`, so a socat sidecar forwards its pod's port 4142 to it. The
-Service `ccs` takes 4141 to 4142, and the NetworkPolicy `ccs-node-only`
-admits only pods labelled `app: node` in the namespaces it lists. ccs runs
-without `--require-key`, so it answers every request that NetworkPolicy lets
-through, and the node sends no gateway key. A second network needs one thing
-before its node calls ccs, the NetworkPolicy entry. It touches duckpond's
-objects, so ask duckpond's operator first:
+On fabrics-1, duckpond's gateway runs `ccs serve --port 4141 --bind 0.0.0.0`
+in one container, with no sidecar. Its Service `ccs` maps port 4141 to
+`targetPort: api`, the container's port 4141. `duckpond/ccs-node-only` admits
+`app: node` pods in duckpond itself on port 4141, with no namespace selector.
+Sealpond has its own ccs in namespace `sealpond`, behind
+`sealpond/ccs-sealpond-only`, admitting `app: node` and
+`app: harness-model-adapter` on port 4141. Duckpond's policy has no sealpond
+entry.
+
+ccs runs without `--require-key`: it answers every request NetworkPolicy
+lets through, and the node sends no gateway key. An `app: node` selector is
+safe only in a namespace where agents cannot create pods. An agent-writable
+namespace needs an operator- or service-controlled selector instead. To share
+duckpond's gateway with a second network, ask its operator to authorize the
+namespace and selector before adding an entry. The following example assumes
+an operator-controlled namespace `other-network`; it is not sealpond's setup:
 
 ```sh
-kubectl -n duckpond patch networkpolicy ccs-node-only --type=json -p '[{"op":"add","path":"/spec/ingress/-","value":{"from":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"sealpond"}},"podSelector":{"matchLabels":{"app":"node"}}}],"ports":[{"port":4142,"protocol":"TCP"}]}}]'
+kubectl -n duckpond patch networkpolicy ccs-node-only --type=json -p '[{"op":"add","path":"/spec/ingress/-","value":{"from":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"other-network"}},"podSelector":{"matchLabels":{"app":"node"}}}],"ports":[{"port":4141,"protocol":"TCP"}]}}]'
 ```
 
 The node's pod resolves names through public resolvers only (`dnsPolicy:
 None` in `ops/k8s/node.yaml`), so a cluster name such as `ccs.duckpond.svc`
-does not resolve there. Name the Service by its ClusterIP:
+does not resolve there. Name the selected gateway Service by its ClusterIP
+(`sealpond` for this network's own gateway, `duckpond` only when sharing was
+authorized):
 
 ```sh
-kubectl -n duckpond get svc ccs -o jsonpath='{.spec.clusterIP}'   # 10.43.41.41
+kubectl -n sealpond get svc ccs -o jsonpath='{.spec.clusterIP}'
 ```
 
-The node's `egress.toml`:
+Substitute the selected Service's ClusterIP in the node's `egress.toml`:
 
 ```toml
 relay = true
 
 [services.anthropic]
-base = "http://10.43.41.41:4141"
+base = "http://<selected-Service-ClusterIP>:4141"
 ```
 
 It carries no `secrets`. So `ducktape egress set` can also send it to the
@@ -185,14 +195,15 @@ decides the order:
 - `ducktape invite` admits a node to the validators' set. It has nothing to
   do with accounts.
 - harness runs only a program account whose script calls harness. That
-  account comes only from `CreateAgent`, and its signer becomes its manager
-  for good. `SetScript` refuses a user account.
-- So the first agent needs a manager that is not itself: a **bootstrap** user
-  account (`founder`) whose one job is to create it. The manager then adds a
-  key to the agent with `AddKey`, and from there the agent signs as itself.
-  An agent's own record lists it, so it may `SetScript` and `SetName` on
-  itself. Its manager keeps `Suspend`, `Revoke` and the list of who the agent
-  answers.
+  account comes from `CreateAgent`, and its signer initially becomes its
+  manager. `SetScript` refuses a user account.
+- A **bootstrap** account creates the first agent and assigns its harness
+  configuration. Harness execution needs no signing key on the agent. A key
+  is needed only if an external client must sign as that agent.
+- The current manager may transfer management with `SetManager`. Naming
+  the agent itself makes it self-managed: it controls its script, profile
+  and whom it answers, while only a validator vote can suspend, resume,
+  revoke, add a signing key to or change the manager of that account.
 - The first agent creates every later agent, and so manages them.
 - The desktop app keeps one key per network and makes it the first time it
   connects to that network. A person gets an account on the new network from
@@ -243,6 +254,20 @@ unset w
 ```
 
 ## 10. Make the bootstrap account and the first agent
+
+New founding bundles include an optional `default-agents/` setup. To select
+it, use an account on the running network and configure that network's model
+gateway and harness provider route. From the directory where step 6 extracted
+`founding/`, read `founding/default-agents/README.md`, then run
+`python3 founding/default-agents/setup.py --workspace YOUR_WORKSPACE --node YOUR_NODE --config /absolute/path/to/model.toml`.
+Your local TOML supplies model settings, not gateway credentials. This creates
+self-managed chief and installs tech/reviewer templates; chief creates their
+accounts only when needed. Skipping the command creates no default agents.
+The creator relinquishes chief's management and configuration-file control;
+understand the validator-only standing and key changes before selecting it.
+This replaces manual chief/tech creation below, not gateway configuration.
+
+For a custom, creator-managed setup, the existing manual path is:
 
 `ops/found/seed.sh` runs this whole step. It sends each op with `ducktape op
 … --land`, keeps what each printed in a step folder so a rerun skips what
@@ -341,8 +366,10 @@ The desktop app's harness view builds the same sequence for an agent
   Secrets in the network's namespace, never in an agent's pod, as step 9
   makes them.
 
-- `founder` signs nothing after step 10.4. Its Secret is the way back in if
-  chief's key is lost, because only the manager adds a key to chief.
+- For the custom creator-managed path, `founder` signs nothing after step
+  10.4 and can add a replacement chief key. For self-managed chief, the
+  creator has no such authority: adding a signing key requires a validator
+  vote. The optional default setup creates no chief key to keep.
 - Write down, in files where the agents read it, who holds each account's
   key and who reads that account's rooms and DMs. A DM to an account whose key
   sits in a Secret nobody watches reaches nobody, and an agent that asks there
@@ -351,9 +378,12 @@ The desktop app's harness view builds the same sequence for an agent
 ## 12. Check it is healthy
 
 - `ducktape --node <url> status`: the height climbs.
-- harness `{"agent": {"agent": C}}` and the same for T: each answers its
-  configuration Ready.
-- identity `{"of_key": {"key": <chief's key>}}` answers C.
+- harness `{"card": {"agent": C}}`: chief's configuration is routed. The
+  optional setup creates only chief; check tech/reviewer the same way after
+  chief creates them. The custom path creates both C and T, so check both.
+- For the optional path, identity `{"get": {"number": C}}` shows chief's
+  manager is C. Chief is keyless; no signing-key lookup is required. For the
+  custom keyed path, identity `{"of_key": {"key": <chief's key>}}` answers C.
 - egress `{"serving": {"service": "relay"}}` and the same for `anthropic`
   each list the node's key.
 - A message to chief gets an answer. Then harness `"budget_facts"` holds a
@@ -365,8 +395,8 @@ The desktop app's harness view builds the same sequence for an agent
   (`http://100.65.253.102:8845`). The app names the network
   `<network>+<genesis time>`. Inside the cluster the node is
   `node-http.<network>.svc:8844`.
-- Write each agent's prompt, memory and skills into files as the agent's
-  manager or the agent itself (step 10.7's chunk-and-commit; one `Commit`
+- For the custom path, write each agent's prompt, memory and skills into
+  files as the agent's manager or the agent itself (step 10.7's chunk-and-commit; one `Commit`
   takes a `Put` per file). A `Put` makes
   every parent folder it needs; an empty folder takes `{"mkdir": {"path"}}`
   in the same commit (programs `crates/app/files/src/tree.rs`). Read back
