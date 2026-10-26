@@ -5289,6 +5289,17 @@ class Manifest(unittest.TestCase):
         self.assertEqual([document for document in self.documents("to-duckpond-node") if "\n  namespace: agents\n" in document], [policy])
 
 
+    def test_latitude_pods_request_no_cpu_or_memory_on_create_or_resize(self):
+        policy, = [document for document in self.documents("latitude-requests") if "\nkind: ValidatingAdmissionPolicy\n" in document]
+        binding, = [document for document in self.documents("latitude-requests") if "\nkind: ValidatingAdmissionPolicyBinding\n" in document]
+        self.assertIn("\n  policyName: latitude-requests\n  validationActions: [Deny]", binding)
+        self.assertIn("\n      matchLabels: {kubernetes.io/metadata.name: agents}\n", policy)
+        self.assertEqual(re.findall(r"operations: \[(\w+)\]\n        resources: \[([\w/]+)\]", policy), [("CREATE", "pods"), ("UPDATE", "pods/resize")])
+        self.assertIn("expression: \"has(object.spec.nodeSelector) && object.spec.nodeSelector[?'ducktape.industries/builds'].orValue('') == 'latitude'\"", policy)
+        holders = "[dyn(object.spec)] + object.spec.containers.map(container, dyn(container)) + (has(object.spec.initContainers) ? object.spec.initContainers.map(container, dyn(container)) : [])"
+        zero = "['cpu', 'memory'].all(name, !(name in holder.resources.requests) || !quantity(holder.resources.requests[name]).isGreaterThan(quantity('0')))"
+        self.assertIn(f"expression: \"({holders}).all(holder, !has(holder.resources) || !has(holder.resources.requests) || {zero})\"", policy)
+
     def test_the_service_keeps_build_runs_apart_from_agents_runs(self):
         self.assertNotIn("name: pods-runs", (HERE / "pods.yaml").read_text())
 

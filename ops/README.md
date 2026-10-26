@@ -513,6 +513,16 @@ one up for another network.
   gives it class `latitude-builds`, the nodeSelector and toleration
   `ducktape.industries/builds=latitude`, and turns a memory-backed emptyDir
   into one on disk; `agents-pods` refuses one placed otherwise.
+- A pod in `agents` with nodeSelector `ducktape.industries/builds=latitude`
+  reserves no CPU or memory. The ValidatingAdmissionPolicy
+  `latitude-requests` refuses one whose pod-level cpu or memory request, or
+  any container's or init container's, is above 0, both when the pod is
+  created and when `pods/resize` changes a running one. Kubernetes copies a
+  limit stated without a request into the request, so a Latitude pod that
+  states only a limit is refused too. A request of 0, which `defaults` gives
+  every container that states none, is admitted. It reads the nodeSelector
+  after `latitude-builds-ci` has set it, so an actions-pods pod is checked
+  too; a pod without that nodeSelector is not.
 - The service signs blob puts, files commits and chat posts as the program
   account `pods`, whose key and password are the Secret `blob-key` (files
   `key` and `password`) in namespace `pods`:
