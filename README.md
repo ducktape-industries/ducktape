@@ -39,6 +39,11 @@ delegates the desktop installation to the pinned
 commit on `main` as the prerelease `bin-<commit>`, is still in the tree, but
 the workflow is disabled: build the binary with `make install-node`.
 
+On Linux GNU targets, the node binary links jemalloc for Rust and native
+allocations instead of glibc malloc, which can retain freed buffers in
+per-thread arenas after bursts of work. Other targets keep the system
+allocator. No preload library or allocator tuning is required.
+
 ## Found a network
 
 A founding file names the network, its cadence, its validators and the

@@ -24,6 +24,10 @@ use noded::{
     NodeConfig, Settings, Upload, Workspace,
 };
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[global_allocator]
+static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 const CLIENT: &str = concat!("ducktape-cli/", env!("CARGO_PKG_VERSION"));
 
 #[derive(Parser)]

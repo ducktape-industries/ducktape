@@ -36,6 +36,9 @@ tokio = { workspace = true, features = ["signal", "io-std", "io-util", "net", "p
 tracing = { workspace = true }
 wasmparser = { workspace = true }
 
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+tikv-jemallocator = { workspace = true }
+
 [dev-dependencies]
 borsh = { workspace = true }
 fixture-wasm = { workspace = true }
