@@ -4444,3 +4444,30 @@ fn a_node_that_caps_no_query_fuel_refuses_to_watch_a_query() {
         assert_eq!(reads, host::ReadSet::default());
     });
 }
+
+#[test]
+fn a_blob_a_hold_keeps_is_not_dropped_as_unnamed_until_no_hold_keeps_it() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let host = found(context, "net", dir.path(), standard()).await;
+        let framed = blob::frame("part", b"released past a hold").unwrap();
+        let id = blob::id_of(abi::HashKind::Sha256, &framed).unwrap();
+        host.blobs().write(&id, &framed).unwrap();
+        let ids = std::collections::BTreeSet::from([id]);
+        let retention = host.blobs().retention();
+        let held = retention.hold(1);
+        retention.keep(id, 2).unwrap();
+        host.drop_unnamed(&ids, TIME).await.unwrap();
+        assert!(
+            host.blobs().has(&id),
+            "a kept blob outlives the drop of unnamed ones"
+        );
+        drop(held);
+        retention.forget(&[id]).unwrap();
+        host.drop_unnamed(&ids, TIME).await.unwrap();
+        assert!(
+            !host.blobs().has(&id),
+            "with no hold keeping it, it is unnamed"
+        );
+    });
+}

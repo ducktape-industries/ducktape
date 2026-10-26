@@ -915,6 +915,122 @@ fn a_follower_whose_block_reads_a_blob_no_member_holds_readopts_the_state_at_the
     follower.thread.join().unwrap();
 }
 
+fn cycle_part(n: u8) -> Vec<u8> {
+    [b"cycle-".as_slice(), &[n]].concat()
+}
+
+const CYCLES: u8 = 6;
+
+async fn put_cycles(client: &Client, alice: &ed25519::PrivateKey) -> Vec<BlobId> {
+    reach(client, 1).await;
+    let mut changes = client.changes("probe").await.unwrap();
+    let mut put = Vec::new();
+    for n in 0..CYCLES {
+        let key = [b'p', n];
+        let steps = vec![put_part(&cycle_part(n)), set(&key, b"1")];
+        client
+            .submit(frame(client, alice, steps).await, Preconfirm::Off)
+            .await
+            .unwrap();
+        landed(&mut changes, &[&key]).await;
+        put.push(part(&cycle_part(n)));
+    }
+    put
+}
+
+async fn read_and_release_cycles(client: &Client, alice: &ed25519::PrivateKey, parts: &[BlobId]) {
+    let mut changes = client.changes("probe").await.unwrap();
+    for (n, id) in (0u8..).zip(parts) {
+        let (read, gone) = ([b'r', n], [b'g', n]);
+        let steps = vec![Step::Op(HostOp::BlobGet(*id)), set(&read, b"1")];
+        client
+            .submit(frame(client, alice, steps).await, Preconfirm::Off)
+            .await
+            .unwrap();
+        landed(&mut changes, &[&read]).await;
+        let steps = vec![Step::Op(HostOp::BlobRelease(*id)), set(&gone, b"1")];
+        client
+            .submit(frame(client, alice, steps).await, Preconfirm::Off)
+            .await
+            .unwrap();
+        landed(&mut changes, &[&gone]).await;
+    }
+    let later = frame(client, alice, vec![set(b"later", b"1")]).await;
+    client.submit(later, Preconfirm::Off).await.unwrap();
+    landed(&mut changes, &[b"later"]).await;
+}
+
+#[test]
+fn a_follower_its_source_holds_released_blobs_for_replays_reads_of_parts_put_before_its_head_to_the_tip_and_the_source_lets_them_go_after()
+ {
+    apart!();
+    let root = tempfile::tempdir().unwrap();
+    let validator = Seat::unreachable(root.path(), "n0");
+    let mut resident = Seat::unreachable(root.path(), "n1");
+    resident.address = None;
+    let founding = founding(root.path(), &[&validator], EPOCH_LENGTH);
+    validator.init(&founding);
+    let live = validator.start();
+    let client = live.client.clone();
+    let alice = ed25519::PrivateKey::from_seed(11);
+    let runtime = client_runtime();
+
+    let parts = runtime.block_on(put_cycles(&client, &alice));
+    resident.join(&client);
+    let held = runtime.block_on(async {
+        let head = client.status().await.unwrap().height;
+        let held = client.hold_blobs(head).await.unwrap();
+        read_and_release_cycles(&client, &alice, &parts).await;
+        held
+    });
+
+    let follower = resident.start();
+    runtime.block_on(async {
+        let tip = client.status().await.unwrap().height;
+        let mut blocks = client.changes(host::RECENT).await.unwrap();
+        while follower.client.status().await.unwrap().height < tip {
+            blocks.next().await.unwrap().unwrap();
+        }
+        let lines = follower.client.logs().await.unwrap();
+        let readopted: Vec<&String> = lines
+            .iter()
+            .filter(|line| line.contains("state_readopted"))
+            .collect();
+        assert!(
+            readopted.is_empty(),
+            "a follower its source holds released blobs for replays every block: {readopted:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("blobs_retained")),
+            "the follower holds the blobs released past its own tip at its source"
+        );
+        let mut changes = follower.client.changes("probe").await.unwrap();
+        let after = frame(&client, &alice, vec![set(b"after", b"1")]).await;
+        client.submit(after, Preconfirm::Off).await.unwrap();
+        landed(&mut changes, &[b"after"]).await;
+        resident.admin(&follower.client, Admin::Shutdown).await;
+
+        drop(held);
+        let mut changes = client.changes("probe").await.unwrap();
+        let gone = frame(&client, &alice, vec![set(b"gone", b"1")]).await;
+        client.submit(gone, Preconfirm::Off).await.unwrap();
+        landed(&mut changes, &[b"gone"]).await;
+        let mut blocks = client.changes(host::RECENT).await.unwrap();
+        while client
+            .blobs(&parts)
+            .await
+            .unwrap()
+            .iter()
+            .any(Option::is_some)
+        {
+            blocks.next().await.unwrap().unwrap();
+        }
+        validator.admin(&client, Admin::Shutdown).await;
+    });
+    live.thread.join().unwrap();
+    follower.thread.join().unwrap();
+}
+
 #[test]
 fn a_follower_no_member_answers_over_halo_readopts_once_its_source_no_longer_serves_the_blob() {
     apart!();

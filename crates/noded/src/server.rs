@@ -186,6 +186,7 @@ fn router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
         .route(route::HALO_SELF, get(halo_self::<E>))
         .route(route::BLOB_GET, post(blob_get::<E>))
         .route(route::BLOBS, post(blobs::<E>))
+        .route(route::BLOBS_HOLD, post(blobs_hold::<E>))
         .route(route::BLOBS_ZSTD, post(blobs_zstd::<E>))
         .route(route::BLOBS_HELD, post(blobs_held::<E>))
         .route(route::BLOB_MISSING, get(blob_missing::<E>))
@@ -702,10 +703,12 @@ pub(crate) async fn served<E: Context>(ctx: &Ctx<E>, id: BlobId) -> crate::Resul
         tokio::runtime::Handle::current().block_on(view.source().readable(&id, now))
     })
     .await??;
-    if !readable {
+    let store = ctx.blobs().store().clone();
+    let retained = store.retention().kept(&id);
+    let unserved = !readable && !retained;
+    if unserved {
         return Ok(Read::Unnamed);
     }
-    let store = ctx.blobs().store().clone();
     let held = store.has(&id) || ctx.blobs().seek(id).await;
     if !held {
         return Ok(Read::Fetching);
@@ -1354,6 +1357,35 @@ async fn sync_hold<E: Context>(ctx: Ctx<E>) -> Response {
     let answer = futures::stream::once(async move { Ok::<_, std::io::Error>(head) }).chain(heights);
     let named = [(crate::wire::HOLD_HEADER, number)];
     (StatusCode::OK, named, Body::from_stream(answer)).into_response()
+}
+
+async fn blobs_hold<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Response {
+    let from: u64 = match abi::decode(&body) {
+        Ok(from) => from,
+        Err(refusal) => return Reply::<()>::Refused(refusal).into_response(),
+    };
+    let retaining = ctx.blobs().store().retention().hold(from);
+    let tips = ctx.tips();
+    let now = Bytes::from(length_framed(&tips.borrow().to_le_bytes()));
+    let open = Retained {
+        tips,
+        _retaining: retaining,
+    };
+    let first = futures::stream::once(async move { Ok::<_, std::io::Error>(now) });
+    let heights = first.chain(futures::stream::unfold(open, retained_heights));
+    (StatusCode::OK, Body::from_stream(heights)).into_response()
+}
+
+struct Retained {
+    tips: tokio::sync::watch::Receiver<u64>,
+    _retaining: blob::Retaining,
+}
+
+async fn retained_heights(mut open: Retained) -> Option<(std::io::Result<Bytes>, Retained)> {
+    open.tips.changed().await.ok()?;
+    let height = *open.tips.borrow_and_update();
+    let line = Bytes::from(length_framed(&height.to_le_bytes()));
+    Some((Ok(line), open))
 }
 
 async fn applied(mut open: Open) -> Option<(std::io::Result<Bytes>, Open)> {

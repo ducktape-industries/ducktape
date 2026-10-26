@@ -1232,14 +1232,26 @@ over every member brings nothing, a joined node asks the node it joined
 through (the workspace's `source`) for it on `/v1/blobs`, keeps it only if its
 bytes hash to its id, and logs `blob_from_source` as an error once for that
 blob, since halo is not reaching the members. Until one of them gives it, the
-node asks the members and then the source again after each pause. When one
-pass has asked every member and none gave it, and the source answers that it
-does not serve it, the blob was released after the block that reads it: the
+node asks the members and then the source again after each pause. When a
+pass has asked the members (whether or not each answered), and the source
+answers that it does not serve it, the blob was released after the block that reads it: the
 node waits until the source's head has applied that block, re-adopts the
 state at that head through the join's own sync (each program's op log
 resumes from what the node holds, so only what changed is fetched), logs
 `state_readopted` with the height, the block and the blob, and goes on: the
-blocks up to that head are replayed, not applied. It ends every
+blocks up to that head are replayed, not applied. So that a follower behind
+its source replays such blocks instead, a joined node with a source holds
+there the blobs released past its own tip: `POST /v1/blobs/hold` names the
+height it has applied, and the source answers with its own height as it
+moves, for as long as the request stays open. The node moves the hold to its
+tip once an epoch and logs `blobs_retained` when its first hold opens. While
+a hold is open, the source keeps the bytes of each blob a block above the
+hold's height releases and still answers them on `/v1/blobs`, though no
+program holds them; once no hold is below a blob's release, it drops them on
+its next block. Nothing on chain changes: the roster, what a program reads and
+the roots are as they were. The source's list of kept blobs survives a
+restart, and since no hold does, it drops what the list names on its first
+block after. It ends every
 `/v1/changes`, `/v1/heads` and `/v1/watch` socket then, since the blocks it
 skipped are told to none of them, so a follower subscribes again and reads at
 the new head (a heads socket opens on it, as the source names it), and the live relay re-reads every grant and key it admitted. A

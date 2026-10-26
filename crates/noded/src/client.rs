@@ -275,6 +275,35 @@ impl Client {
         }
     }
 
+    pub async fn hold_blobs(&self, from: u64) -> Result<Heights> {
+        let response = self
+            .http
+            .post(self.url(route::BLOBS_HOLD))
+            .body(abi::encode(&from))
+            .send()
+            .await?;
+        let status = response.status();
+        if status != StatusCode::OK {
+            let body = response.bytes().await?;
+            return Err(unanswered(status, &body));
+        }
+        let body: Body = Box::pin(response.bytes_stream());
+        let heights =
+            futures::stream::unfold((body, Vec::new()), |(mut body, mut read)| async move {
+                loop {
+                    if let Some(height) = framed_height(&mut read) {
+                        return Some((height, (body, read)));
+                    }
+                    match body.next().await {
+                        Some(Ok(bytes)) => read.extend_from_slice(&bytes),
+                        Some(Err(error)) => return Some((Err(error.into()), (body, read))),
+                        None => return None,
+                    }
+                }
+            });
+        Ok(Box::pin(heights))
+    }
+
     pub async fn blobs(&self, ids: &[BlobId]) -> Result<Vec<Option<Vec<u8>>>> {
         self.post(route::BLOBS, &ids).await
     }
@@ -658,6 +687,23 @@ async fn held(client: &Client) -> Result<Held> {
             }
         }
     }
+}
+
+pub type Heights = std::pin::Pin<Box<dyn Stream<Item = Result<u64>> + Send>>;
+
+fn framed_height(read: &mut Vec<u8>) -> Option<Result<u64>> {
+    let len = u32::from_le_bytes(*read.first_chunk::<4>()?) as usize;
+    let height = read.get(4..4 + len)?;
+    let parsed = <[u8; 8]>::try_from(height)
+        .map(u64::from_le_bytes)
+        .map_err(|_| {
+            Error::Decode(Refusal::new(
+                reason::PROTOCOL,
+                "a held height is not eight bytes",
+            ))
+        });
+    read.drain(..4 + len);
+    Some(parsed)
 }
 
 fn framed_head(read: &[u8]) -> Result<Option<Response>> {

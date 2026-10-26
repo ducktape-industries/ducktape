@@ -164,7 +164,9 @@ where
         let running: BTreeSet<BlobId> = self.programs()?.into_values().collect();
         let mut unnamed = Vec::new();
         for id in ids {
-            let named = running.contains(id) || self.readable(id, time).await?;
+            let named = running.contains(id)
+                || self.blobs.retention().kept(id)
+                || self.readable(id, time).await?;
             if !named {
                 unnamed.push(*id);
             }

@@ -1168,7 +1168,7 @@ where
             slowest,
         };
         let applied = applied?;
-        self.unlink(&applied.writes, block.time).await;
+        self.unlink(&applied.writes, block.height, block.time).await;
         self.tidier.wake();
         Ok(applied)
     }
@@ -2607,22 +2607,31 @@ where
         Ok(())
     }
 
-    async fn unlink(&self, writes: &Writes, time: u64) {
-        let Some(roster) = writes.programs.get(BLOBS) else {
-            return;
-        };
-        let dropped: Vec<&Vec<u8>> = roster
-            .iter()
+    async fn unlink(&self, writes: &Writes, height: u64, time: u64) {
+        let dropped: Vec<&Vec<u8>> = writes
+            .programs
+            .get(BLOBS)
+            .into_iter()
+            .flatten()
             .filter(|(key, slot)| slot.is_none() && !namespace::is_index(key))
             .map(|(key, _)| key)
             .collect();
-        if dropped.is_empty() {
+        let retention = self.blobs.retention();
+        let due = retention.due();
+        let nothing_to_unlink = dropped.is_empty() && due.is_empty();
+        if nothing_to_unlink {
             return;
         }
         let running: BTreeSet<BlobId> = match self.programs() {
             Ok(programs) => programs.into_values().collect(),
             Err(error) => return kept_on_disk("running_unread", None, &error.to_string()),
         };
+        for id in &due {
+            self.unheld(id, &running, time).await;
+        }
+        if let Err(error) = retention.forget(&due) {
+            kept_on_disk("retention_unwritten", None, &error.to_string());
+        }
         for key in dropped {
             let id = match abi::decode::<BlobId>(key) {
                 Ok(id) => id,
@@ -2644,9 +2653,30 @@ where
             if still_read {
                 continue;
             }
+            if retention.keeps(height) {
+                if let Err(error) = retention.keep(id, height) {
+                    kept_on_disk("retention_unwritten", Some(id), &error.to_string());
+                }
+                continue;
+            }
             if let Err(error) = self.blobs.remove(&id) {
                 kept_on_disk("remove_failed", Some(id), &error.to_string());
             }
+        }
+    }
+
+    async fn unheld(&self, id: &BlobId, running: &BTreeSet<BlobId>, time: u64) {
+        if running.contains(id) {
+            return;
+        }
+        match self.readable(id, time).await {
+            Ok(true) => {}
+            Ok(false) => {
+                if let Err(error) = self.blobs.remove(id) {
+                    kept_on_disk("remove_failed", Some(*id), &error.to_string());
+                }
+            }
+            Err(error) => kept_on_disk("readable_unread", Some(*id), &error.to_string()),
         }
     }
 

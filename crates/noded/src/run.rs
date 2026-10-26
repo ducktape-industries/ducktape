@@ -862,6 +862,7 @@ async fn start<E: Context>(
         load.rpc_blocking_threads,
     )?;
     if let (Some(source), Some(handle)) = (source, rpc.handle()) {
+        handle.spawn(crate::retain::hold(daemon.clone(), source.clone()));
         handle.spawn(crate::fill::fill(daemon.clone(), source));
     }
     if let Some(handle) = rpc.handle() {

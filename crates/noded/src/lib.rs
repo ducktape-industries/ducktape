@@ -26,6 +26,7 @@ mod pool;
 mod query;
 mod reads;
 mod relay;
+mod retain;
 mod roll;
 mod run;
 mod server;

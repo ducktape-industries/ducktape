@@ -3,6 +3,7 @@
 // lies until a commit moves it in. Every whole read is checked against the blob's id.
 
 mod frames;
+mod retention;
 mod segments;
 mod tidier;
 
@@ -21,6 +22,8 @@ use abi::{Blob, BlobHeader, BlobId, HashKind, Refusal, reason};
 use crate::contract::Entry;
 use crate::{Collision, Hasher, frame, header, id_of, is_kind, name_of, parse, parse_header};
 use segments::{Copier, Hit, Log, Plan, Round};
+
+pub use retention::{Retaining, Retention};
 pub use tidier::{Tidied, Tidier};
 
 #[derive(Debug, thiserror::Error)]
@@ -106,6 +109,7 @@ pub struct Blobs {
 
 struct Shared {
     dir: PathBuf,
+    retention: Retention,
     sizes: Sizes,
     log: Mutex<Log>,
     copier: Mutex<Copier>,
@@ -220,8 +224,10 @@ impl Blobs {
         for (id, kind, len) in frames::held(&dir.join(FRAMED))? {
             log.hold_framed(id, &kind, len);
         }
+        let retention = Retention::open(dir.clone())?;
         let shared = Arc::new(Shared {
             dir: dir.clone(),
+            retention,
             sizes,
             log: Mutex::new(log),
             copier: Mutex::new(copier),
@@ -363,6 +369,10 @@ impl Blobs {
         }
         let hit = lock().hit(id);
         hit.map(Found::Held)
+    }
+
+    pub fn retention(&self) -> &Retention {
+        &self.shared.retention
     }
 
     pub fn has(&self, id: &BlobId) -> bool {
