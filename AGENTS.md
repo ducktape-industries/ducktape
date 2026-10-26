@@ -171,7 +171,9 @@ under `ops/`.
 - **Gate what you touched, not the tree.** Run the per-crate clippy gate and
   the tests of the crates the diff changes. A whole-workspace run is for a
   change that spans the workspace. Never run the e2e node suites for a change
-  that cannot reach them.
+  that cannot reach them. `crates/kernel/fixtures/` is no member, yet an edit
+  there changes the bytes fixture-wasm hands the suites, so it runs runtime's
+  golden ledger: `cargo test -p runtime --test runtime`.
 - **One session, one task, end to end.** The session that implements a unit
   also gates it, opens and merges its forge change, and closes the GitHub
   issue by hand (a forge merge closes nothing on GitHub). No
