@@ -4471,3 +4471,6 @@ fn a_blob_a_hold_keeps_is_not_dropped_as_unnamed_until_no_hold_keeps_it() {
         );
     });
 }
+
+#[path = "host/blob_hold.rs"]
+mod blob_hold;

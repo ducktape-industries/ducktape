@@ -350,12 +350,7 @@ where
         self.world.store.view(Vec::new())
     }
 
-    async fn blob<T>(
-        &self,
-        id: &BlobId,
-        fuel: &mut Option<u64>,
-        read: impl FnOnce(&Layered<'r>) -> blob::Result<Option<T>>,
-    ) -> Result<Option<T>> {
+    async fn readable(&self, id: &BlobId, fuel: &mut Option<u64>) -> Result<bool> {
         let rostered = self
             .view()
             .get(namespace::BLOBS, &namespace::blob(id))?
@@ -372,7 +367,16 @@ where
                 fuel,
             )
             .await?;
-        if !readable {
+        Ok(readable)
+    }
+
+    async fn blob<T>(
+        &self,
+        id: &BlobId,
+        fuel: &mut Option<u64>,
+        read: impl FnOnce(&Layered<'r>) -> blob::Result<Option<T>>,
+    ) -> Result<Option<T>> {
+        if !self.readable(id, fuel).await? {
             return Ok(None);
         }
         let layered = Layered {
@@ -461,6 +465,7 @@ where
             | HostOp::BlobRelease(_)
             | HostOp::BlobPut { .. }
             | HostOp::BlobReleaseLines { .. }
+            | HostOp::BlobHold { .. }
             | HostOp::Emit(_)
             | HostOp::EmitForeign { .. }
             | HostOp::Event(_)
@@ -873,11 +878,16 @@ where
             Ok(id) => id,
             Err(refusal) => return Ok(HostReply::Refused(refusal)),
         };
+        self.hold_on(id, line)?;
+        Ok(HostReply::BlobId(id))
+    }
+
+    fn hold_on(&mut self, id: BlobId, line: &[u8]) -> Result<()> {
         let me = self.place();
         let key = namespace::line(&me, line);
         let before = namespace::latest(self.roster(&key)?.as_deref())?;
         if before == Some(id) {
-            return Ok(HostReply::BlobId(id));
+            return Ok(());
         }
         self.overlay
             .set(namespace::BLOBS, key, namespace::blob(&id));
@@ -889,7 +899,25 @@ where
                 .delete(namespace::BLOBS, namespace::on(&old, &me, line));
             self.change(&old, namespace::Change::Unlist)?;
         }
-        Ok(HostReply::BlobId(id))
+        Ok(())
+    }
+
+    async fn hold(&mut self, id: BlobId, line: &[u8], fuel: &mut Option<u64>) -> Result<HostReply> {
+        let reader = Reader {
+            world: self.world,
+            layers: vec![&*self.overlay],
+            stage: &*self.stage,
+            env: &self.env,
+            stack: &[],
+        };
+        if !reader.readable(&id, fuel).await? {
+            return Ok(HostReply::Refused(Refusal::new(
+                reason::NOT_FOUND,
+                "no readable blob",
+            )));
+        }
+        self.hold_on(id, line)?;
+        Ok(HostReply::Done)
     }
 
     fn release(&mut self, id: &BlobId) -> Result<HostReply> {
@@ -1043,6 +1071,7 @@ where
                 line,
             } => self.keep(hash, &kind, &body, &line),
             HostOp::BlobReleaseLines { prefix } => self.release_lines(&prefix),
+            HostOp::BlobHold { id, line } => self.hold(id, &line, fuel).await,
             HostOp::Emit(message) => {
                 *fuel = fuel.map(|left| left.saturating_sub(EMIT_FUEL));
                 Ok(self.emit(message, None))

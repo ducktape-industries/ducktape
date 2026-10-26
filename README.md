@@ -1286,7 +1286,11 @@ names (`BlobPut { hash, kind, body, line }`: a path, a slot, or for a one-off
 the blob's own id) until a newer put by that program on the same line, or
 until the program lets go with the host op `BlobRelease`. `BlobPutAlone { hash,
 kind, body }` holds a blob on its own line, until released, and so does every
-row written before lines existed. A program that holds one blob on several
+row written before lines existed. `BlobHold { id, line }` attaches an already
+readable blob to the caller's line without uploading, copying or hashing its bytes.
+It uses the same replacement and release rules as a put, refuses IDs not readable
+from current program holds or held bundles, and changes no upload-bundle custody.
+A failed frame rolls back its line changes. A program that holds one blob on several
 lines holds it while any of them does, and `BlobRelease` lets go of it on all of
 them. `BlobReleaseLines { prefix }` lets go, in one op, of every line the program
 holds whose name starts with `prefix` (a dropped scratchpad's `scratch/<branch>/`;

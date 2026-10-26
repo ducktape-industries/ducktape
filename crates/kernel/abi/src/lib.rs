@@ -492,6 +492,10 @@ pub enum HostOp {
         message: Message,
         foreign: Foreign,
     },
+    BlobHold {
+        id: BlobId,
+        line: Vec<u8>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -558,7 +562,8 @@ impl HostOp {
             | HostOp::BlobRelease(_)
             | HostOp::BlobReleaseLines { .. }
             | HostOp::Client
-            | HostOp::EmitForeign { .. } => None,
+            | HostOp::EmitForeign { .. }
+            | HostOp::BlobHold { .. } => None,
         }
     }
 }
