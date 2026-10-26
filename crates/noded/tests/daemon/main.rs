@@ -2,6 +2,8 @@
 // The seats, foundings and helpers several features share live here; each feature's tests
 // are a module of their own beside this file.
 
+#![recursion_limit = "256"]
+
 #[path = "../support/mod.rs"]
 mod support;
 use support::Client;

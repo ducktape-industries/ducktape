@@ -530,6 +530,154 @@ async fn landed_page(client: &Client, path: &Path, salt: u64) -> u64 {
     height
 }
 
+const PROXY_BODY_CAP: usize = 100_000_000;
+
+struct CappedProxy {
+    node: String,
+    http: reqwest::Client,
+    largest_body: AtomicUsize,
+    lose_one_answer: std::sync::atomic::AtomicBool,
+    lose_whole_answer: std::sync::atomic::AtomicBool,
+}
+
+async fn capped_forward(
+    axum::extract::State(proxy): axum::extract::State<Arc<CappedProxy>>,
+    uri: axum::http::Uri,
+    body: axum::body::Body,
+) -> (axum::http::StatusCode, Vec<u8>) {
+    let Ok(body) = axum::body::to_bytes(body, PROXY_BODY_CAP).await else {
+        let refused = axum::http::StatusCode::PAYLOAD_TOO_LARGE;
+        return (refused, b"the body is over the proxy's cap".to_vec());
+    };
+    proxy.largest_body.fetch_max(body.len(), Ordering::Relaxed);
+    let answer = proxy
+        .http
+        .post(format!("{}{}", proxy.node, uri.path()))
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    let status = axum::http::StatusCode::from_u16(answer.status().as_u16()).unwrap();
+    let answered = answer.bytes().await.unwrap().to_vec();
+    let a_part = uri.path() == noded::wire::route::BLOB_PUT_PART;
+    let whole = matches!(
+        abi::decode::<noded::wire::PartPut>(&answered),
+        Ok(noded::wire::PartPut::Submitted(_))
+    );
+    let lost_first = a_part && proxy.lose_one_answer.swap(false, Ordering::Relaxed);
+    let lost_whole = whole && proxy.lose_whole_answer.swap(false, Ordering::Relaxed);
+    let lost = lost_first || lost_whole;
+    if lost {
+        let gateway = axum::http::StatusCode::BAD_GATEWAY;
+        return (gateway, b"the node's answer was lost".to_vec());
+    }
+    (status, answered)
+}
+
+async fn capped_proxy(node: &Client) -> (Arc<CappedProxy>, Client) {
+    let proxy = Arc::new(CappedProxy {
+        node: node.base().to_string(),
+        http: reqwest::Client::new(),
+        largest_body: AtomicUsize::new(0),
+        lose_one_answer: std::sync::atomic::AtomicBool::new(true),
+        lose_whole_answer: std::sync::atomic::AtomicBool::new(true),
+    });
+    let listener = ::tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let router = axum::Router::new()
+        .fallback(capped_forward)
+        .with_state(proxy.clone());
+    ::tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (proxy, Client::from(base))
+}
+
+fn write_noise(path: &Path, len: usize, seed: u64) {
+    let mut state = seed;
+    let mut noise = Vec::with_capacity(len + 8);
+    while noise.len() < len {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        noise.extend_from_slice(&state.to_le_bytes());
+    }
+    noise.truncate(len);
+    std::fs::write(path, noise).unwrap();
+}
+
+#[test]
+fn a_put_bigger_than_a_proxy_body_cap_lands_through_that_proxy() {
+    apart!();
+    let root = tempfile::tempdir().unwrap();
+    let seat = Seat::new(root.path(), "n0");
+    let founding = founding(root.path(), &[&seat], EPOCH_LENGTH);
+    seat.init(&founding);
+    let live = seat.start();
+    let client = live.client.clone();
+    let staging = seat.workspace.dir().join(host::BLOBS_DIR).join(".staging");
+    let wide = root.path().join("wide");
+    let narrow = root.path().join("narrow");
+    write_noise(&wide, 100 << 20, 1);
+    write_noise(&narrow, 40 << 20, 2);
+
+    client_runtime().block_on(async {
+        reach(&client, 1).await;
+        let (proxy, through) = capped_proxy(&client).await;
+        let paths = [&wide, &narrow];
+        let entries: Vec<Entry> = paths
+            .iter()
+            .map(|path| blob::file_entry("output", path).unwrap())
+            .collect();
+        let uploads: Vec<Upload> = paths
+            .iter()
+            .map(|path| Upload {
+                kind: "output".into(),
+                path: path.to_path_buf(),
+            })
+            .collect();
+        let status = client.status().await.unwrap();
+        let put = put_frame(&status, entries.clone(), 1);
+        let blocks = client.changes(host::RECENT).await.unwrap();
+        through.put_blobs(&put, uploads).await.unwrap();
+        let (height, receipt) = client.landed(&put, blocks).await.unwrap();
+        let Outcome::Applied { output } = receipt.outcome else {
+            panic!("the put applies: {receipt:?}");
+        };
+        let bundle: u64 = abi::decode(&output).unwrap();
+        let blobs_role = status.roles.get(role::BLOBS).unwrap();
+        let putter = ed25519::PrivateKey::from_seed(PUTTER_SEED);
+        client.held(blobs_role, bundle, &putter).await.unwrap();
+        let read = client.blob(entries[1].id).await.unwrap().unwrap();
+        assert_eq!(
+            blob::id_of(HashKind::Sha256, &read).unwrap(),
+            entries[1].id,
+            "the blob cut across two slices reads back whole"
+        );
+        let largest = proxy.largest_body.load(Ordering::Relaxed);
+        assert!(
+            largest <= PROXY_BODY_CAP,
+            "no request through the proxy is over its cap: {largest}"
+        );
+        assert!(
+            !proxy.lose_one_answer.load(Ordering::Relaxed),
+            "one slice's answer was lost, and the put resumed from what the node held"
+        );
+        assert!(
+            !proxy.lose_whole_answer.load(Ordering::Relaxed),
+            "the answer to the slice that made the put whole was lost, and the put still went on"
+        );
+        reach(&client, height + 1).await;
+        let left = staged(&staging);
+        assert!(
+            left.is_empty(),
+            "a landed put leaves nothing staged: {left:?}"
+        );
+        seat.admin(&client, Admin::Shutdown).await;
+    });
+    live.thread.join().unwrap();
+}
+
 #[test]
 fn an_upload_leaves_nothing_staged_once_its_put_lands_names_a_held_blob_or_is_refused() {
     apart!();

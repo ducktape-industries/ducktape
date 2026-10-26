@@ -16,6 +16,7 @@ pub mod route {
     pub const QUERY: &str = "/v1/query";
     pub const BLOB_GET: &str = "/v1/blob/get";
     pub const BLOB_PUT: &str = "/v1/blob/put";
+    pub const BLOB_PUT_PART: &str = "/v1/blob/put/part";
     pub const BLOB_MISSING: &str = "/v1/blob/missing";
     pub const BLOBS: &str = "/v1/blobs";
     pub const BLOBS_ZSTD: &str = "/v1/blobs/zstd";
@@ -115,6 +116,12 @@ pub struct Play {
 pub enum Submitted {
     Pooled,
     Preconfirmed(Receipt),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub enum PartPut {
+    Held(u64),
+    Submitted(Submitted),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]

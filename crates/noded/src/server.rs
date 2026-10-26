@@ -27,7 +27,7 @@ use crate::changes::{self, Fanout, Published, Subscription};
 use crate::ctx::{Ctx, EgressSigner};
 use crate::wire::{
     AcksAsk, Admin, BlockAsk, Blocks, EgressPlan, EgressSet, FactsAsk, FactsPage, Finalized,
-    Located, Network, Page, Play, Query, Submit, Submitted, TxAsk, TxPage, TxRange, route,
+    Located, Network, Page, PartPut, Play, Query, Submit, Submitted, TxAsk, TxPage, TxRange, route,
 };
 use crate::{Context, Daemon, cores, offload};
 
@@ -206,6 +206,7 @@ fn router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
         .route(route::QUERY, post(query::<E>))
         .route(route::SUBMIT, post(submit::<E>))
         .route(route::BLOB_PUT, post(blob_put::<E>))
+        .route(route::BLOB_PUT_PART, post(blob_put_part::<E>))
         .route(
             &format!("{}/{{*program}}", route::CHANGES),
             get(changes::<E>),
@@ -738,40 +739,134 @@ fn encoded(read: crate::Result<Option<Vec<u8>>>) -> Vec<crate::Result<Bytes>> {
 }
 
 async fn blob_put<E: Context>(ctx: Ctx<E>, request: Request) -> Reply<Submitted> {
+    let mut body = upload_body(request);
+    let put = match verified_put(&ctx, &mut body).await {
+        Ok(put) => put,
+        Err(unput) => return unput.reply(),
+    };
+    let staged = match ctx
+        .blobs()
+        .stage(&put.entries, &mut body, put.last_landing)
+        .await
+    {
+        Ok(staged) => staged,
+        Err(refusal) => return Reply::Refused(refusal),
+    };
+    submit_staged(&ctx, put.frame, staged).await
+}
+
+async fn blob_put_part<E: Context>(ctx: Ctx<E>, request: Request) -> Reply<PartPut> {
+    use tokio::io::AsyncReadExt as _;
+    let mut body = upload_body(request);
+    let put = match verified_put(&ctx, &mut body).await {
+        Ok(put) => put,
+        Err(unput) => return unput.reply(),
+    };
+    let from = match body.read_u64_le().await {
+        Ok(from) => from,
+        Err(error) => {
+            return Reply::Refused(Refusal::new(
+                reason::INVALID_INPUT,
+                format!("the part does not say where in the put it starts: {error}"),
+            ));
+        }
+    };
+    let parted = ctx
+        .blobs()
+        .stage_part(put.id, &put.entries, from, &mut body, put.last_landing)
+        .await;
+    let (staged, settling) = match parted {
+        Ok(blob::service::Parted::Held(held)) => return Reply::Answered(PartPut::Held(held)),
+        Ok(blob::service::Parted::Whole { staged, settling }) => (staged, settling),
+        Ok(blob::service::Parted::Taken(settled)) => return taken_before(settled),
+        Err(refusal) => return Reply::Refused(refusal),
+    };
+    let submitted = submit_staged(&ctx, put.frame, staged).await;
+    settling.settle(submit_outcome(&submitted));
+    match submitted {
+        Reply::Answered(submitted) => Reply::Answered(PartPut::Submitted(submitted)),
+        Reply::Refused(refusal) => Reply::Refused(refusal),
+        Reply::Failed(sentence) => Reply::Failed(sentence),
+    }
+}
+
+fn taken_before(settled: Result<(), Refusal>) -> Reply<PartPut> {
+    match settled {
+        Ok(()) => Reply::Answered(PartPut::Submitted(Submitted::Pooled)),
+        Err(refusal) => Reply::Refused(refusal),
+    }
+}
+
+fn submit_outcome(submitted: &Reply<Submitted>) -> Result<(), Refusal> {
+    match submitted {
+        Reply::Answered(_) => Ok(()),
+        Reply::Refused(refusal) => Err(refusal.clone()),
+        Reply::Failed(sentence) => Err(Refusal::new(reason::NOT_FOUND, sentence.clone())),
+    }
+}
+
+fn upload_body(request: Request) -> impl tokio::io::AsyncRead + Unpin {
     let stream = request
         .into_body()
         .into_data_stream()
         .map(|chunk| chunk.map_err(std::io::Error::other));
-    let mut body = tokio_util::io::StreamReader::new(stream);
-    let frame = match framed_put(&mut body).await {
-        Ok(frame) => frame,
-        Err(refusal) => return Reply::Refused(refusal),
-    };
-    let submission = match node::verify(&frame, &ctx.network_id()) {
-        Ok(submission) => submission,
-        Err(refusal) => return Reply::Refused(refusal),
-    };
-    let bound = ctx.view().source().roles().bound(role::BLOBS).cloned();
-    let role = match bound {
-        Ok(role) => role,
-        Err(refusal) => return Reply::Refused(refusal),
-    };
-    let entries = match put_entries(&role, &submission) {
-        Ok(entries) => entries,
-        Err(refusal) => return Reply::Refused(refusal),
-    };
-    let fresh = match ctx.view().source().fresh(&submission) {
-        Ok(fresh) => fresh,
-        Err(error) => return failed(error),
-    };
-    if let Err(refusal) = fresh {
-        return Reply::Refused(refusal);
+    tokio_util::io::StreamReader::new(stream)
+}
+
+struct VerifiedPut {
+    frame: Vec<u8>,
+    id: host::SubmissionId,
+    entries: Vec<blob::contract::Entry>,
+    last_landing: u64,
+}
+
+enum Unput {
+    Refused(Refusal),
+    Failed(String),
+}
+
+impl Unput {
+    fn reply<T>(self) -> Reply<T> {
+        match self {
+            Unput::Refused(refusal) => Reply::Refused(refusal),
+            Unput::Failed(sentence) => Reply::Failed(sentence),
+        }
     }
-    let last_landing = submission.anchor.height + host::ANCHOR_WINDOW;
-    let staged = match ctx.blobs().stage(&entries, &mut body, last_landing).await {
-        Ok(staged) => staged,
-        Err(refusal) => return Reply::Refused(refusal),
-    };
+}
+
+async fn verified_put<E: Context>(
+    ctx: &Ctx<E>,
+    body: &mut (impl tokio::io::AsyncRead + Unpin),
+) -> Result<VerifiedPut, Unput> {
+    let frame = framed_put(body).await.map_err(Unput::Refused)?;
+    let submission = node::verify(&frame, &ctx.network_id()).map_err(Unput::Refused)?;
+    let role = ctx
+        .view()
+        .source()
+        .roles()
+        .bound(role::BLOBS)
+        .cloned()
+        .map_err(Unput::Refused)?;
+    let entries = put_entries(&role, &submission).map_err(Unput::Refused)?;
+    let fresh = ctx
+        .view()
+        .source()
+        .fresh(&submission)
+        .map_err(|error| Unput::Failed(error.to_string()))?;
+    fresh.map_err(Unput::Refused)?;
+    Ok(VerifiedPut {
+        frame,
+        id: submission.id(),
+        entries,
+        last_landing: submission.anchor.height + host::ANCHOR_WINDOW,
+    })
+}
+
+async fn submit_staged<E: Context>(
+    ctx: &Ctx<E>,
+    frame: Vec<u8>,
+    staged: blob::service::Staged,
+) -> Reply<Submitted> {
     let submitted = ctx.submit(frame, Preconfirm::Off).await;
     if let Ok(Err(_)) = &submitted {
         staged.refused();

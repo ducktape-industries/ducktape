@@ -147,6 +147,8 @@ pub enum Error {
     Short,
     #[error("no block carried the frame before its anchor aged out")]
     Unlanded,
+    #[error("the node took none of the put's bytes from {held} on")]
+    Unheld { held: u64 },
     #[error("the node stopped")]
     Stopped,
     #[error("the node's reader stopped: {0}")]

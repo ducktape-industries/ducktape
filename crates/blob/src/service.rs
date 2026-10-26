@@ -184,6 +184,7 @@ struct Inner {
     pulls: Mutex<Pulls>,
     uploads: AtomicU64,
     staged_uploads: Mutex<HashMap<BlobId, BTreeMap<u64, u64>>>,
+    parted_puts: Mutex<HashMap<[u8; 32], PartedPut>>,
     applied: watch::Sender<u64>,
     landed: watch::Sender<u64>,
 }
@@ -226,6 +227,7 @@ impl Service {
             }),
             uploads: AtomicU64::new(0),
             staged_uploads: Mutex::default(),
+            parted_puts: Mutex::default(),
             applied: watch::Sender::new(0),
             landed: watch::Sender::new(0),
         });
@@ -251,6 +253,7 @@ impl Service {
         }
         self.inner.unsent(height);
         self.inner.unstage_unlandable(height);
+        self.inner.unpart_unlandable(height);
         self.inner.applied.send_replace(height);
         self.inner.due()
     }
@@ -327,6 +330,86 @@ impl Service {
         })
     }
 
+    pub async fn stage_part(
+        &self,
+        put: [u8; 32],
+        entries: &[Entry],
+        from: u64,
+        body: &mut (impl AsyncRead + Unpin),
+        last_landing: u64,
+    ) -> Result<Parted, Refusal> {
+        let total = entries
+            .iter()
+            .try_fold(0u64, |total, entry| total.checked_add(entry.len))
+            .ok_or_else(|| {
+                Refusal::new(
+                    reason::INVALID_INPUT,
+                    "the put names more bytes than a u64 counts",
+                )
+            })?;
+        let names_no_bytes = total == 0;
+        if names_no_bytes {
+            return Err(Refusal::new(
+                reason::INVALID_INPUT,
+                "a put sent in parts names no bytes",
+            ));
+        }
+        let PartWriter {
+            upload,
+            state,
+            mut superseded,
+        } = self.inner.part_writer(put, last_landing);
+        let mut state = state.lock_owned().await;
+        if let Some(settled) = state.settled.clone() {
+            return Ok(Parted::Taken(settled));
+        }
+        let path = self.inner.store.parting(upload).map_err(unstored)?;
+        let bytes_left = state.held < total;
+        if bytes_left {
+            let starts_where_held = from == state.held;
+            if !starts_where_held {
+                return Ok(Parted::Held(state.held));
+            }
+            let written = tokio::select! {
+                biased;
+                () = landing_passed(&self.inner.applied, last_landing) => {
+                    return Err(Refusal::new(reason::ANCHOR, "the upload's put can no longer land"));
+                }
+                written = unless_superseded(&mut superseded, write_part(&path, &mut state.held, total, body)) => written,
+            };
+            let Some(written) = written else {
+                return Ok(Parted::Held(state.held));
+            };
+            written?;
+        }
+        let whole = state.held == total;
+        if !whole {
+            return Ok(Parted::Held(state.held));
+        }
+        let staged = self.stage_parted(entries, &path, last_landing).await;
+        self.inner.remove_parted(upload);
+        match staged {
+            Ok(staged) => Ok(Parted::Whole {
+                staged,
+                settling: Settling { state },
+            }),
+            Err(refusal) => {
+                self.inner.unpart(&put, upload);
+                Err(refusal)
+            }
+        }
+    }
+
+    async fn stage_parted(
+        &self,
+        entries: &[Entry],
+        path: &Path,
+        last_landing: u64,
+    ) -> Result<Staged, Refusal> {
+        let mut file = tokio::fs::File::open(path).await.map_err(unstored)?;
+        self.stage(entries, &mut file, last_landing).await
+    }
+
     pub fn store(&self) -> &Blobs {
         &self.inner.store
     }
@@ -334,6 +417,54 @@ impl Service {
     pub fn landed(&self) -> watch::Receiver<u64> {
         self.inner.landed.subscribe()
     }
+}
+
+pub enum Parted {
+    Held(u64),
+    Whole { staged: Staged, settling: Settling },
+    Taken(Result<(), Refusal>),
+}
+
+#[derive(Default)]
+struct PartState {
+    held: u64,
+    settled: Option<Result<(), Refusal>>,
+}
+
+pub struct Settling {
+    state: tokio::sync::OwnedMutexGuard<PartState>,
+}
+
+impl Settling {
+    pub fn settle(mut self, submitted: Result<(), Refusal>) {
+        self.state.settled = Some(submitted);
+    }
+}
+
+impl Drop for Settling {
+    fn drop(&mut self) {
+        self.state.settled.get_or_insert_with(|| Err(unsettled()));
+    }
+}
+
+fn unsettled() -> Refusal {
+    Refusal::new(
+        reason::NOT_FOUND,
+        "the node stopped submitting the put before it knew whether the put was taken",
+    )
+}
+
+struct PartedPut {
+    upload: u64,
+    last_landing: u64,
+    state: Arc<tokio::sync::Mutex<PartState>>,
+    writer: watch::Sender<()>,
+}
+
+struct PartWriter {
+    upload: u64,
+    state: Arc<tokio::sync::Mutex<PartState>>,
+    superseded: watch::Receiver<()>,
 }
 
 pub struct Staged {
@@ -562,6 +693,64 @@ impl Inner {
         self.staged_uploads
             .lock()
             .expect("the staged uploads lock is never poisoned")
+    }
+
+    fn parted_puts(&self) -> MutexGuard<'_, HashMap<[u8; 32], PartedPut>> {
+        self.parted_puts
+            .lock()
+            .expect("the parted puts lock is never poisoned")
+    }
+
+    fn part_writer(&self, put: [u8; 32], last_landing: u64) -> PartWriter {
+        let mut parted_puts = self.parted_puts();
+        let (writer, superseded) = watch::channel(());
+        let parted = parted_puts.entry(put).or_insert_with(|| PartedPut {
+            upload: self.uploads.fetch_add(1, Ordering::Relaxed),
+            last_landing,
+            state: Arc::default(),
+            writer: watch::Sender::new(()),
+        });
+        parted.writer = writer;
+        PartWriter {
+            upload: parted.upload,
+            state: parted.state.clone(),
+            superseded,
+        }
+    }
+
+    fn unpart(&self, put: &[u8; 32], upload: u64) {
+        let mut parted_puts = self.parted_puts();
+        let ours = parted_puts
+            .get(put)
+            .is_some_and(|parted| parted.upload == upload);
+        if ours {
+            parted_puts.remove(put);
+        }
+    }
+
+    fn unpart_unlandable(&self, height: u64) {
+        let mut unlandable = Vec::new();
+        self.parted_puts().retain(|_, parted| {
+            let still_landable = parted.last_landing > height;
+            if !still_landable {
+                unlandable.push(parted.upload);
+            }
+            still_landable
+        });
+        for upload in unlandable {
+            self.remove_parted(upload);
+        }
+    }
+
+    fn remove_parted(&self, upload: u64) {
+        let removed = std::fs::remove_file(self.store.parted(upload));
+        let Err(error) = removed else {
+            return;
+        };
+        if error.kind() == std::io::ErrorKind::NotFound {
+            return;
+        }
+        tracing::warn!(target: "ducktape::blob", event = "blob_unstaged", upload, %error, reason = "parted_put_unremoved", "a parted put no request writes any more could not be removed");
     }
 
     fn claim(&self, id: BlobId, upload: u64, last_landing: u64, temp: Temp) -> std::io::Result<()> {
@@ -1143,6 +1332,51 @@ impl Inner {
             .map_err(unstored)?;
         Ok(Some(upload))
     }
+}
+
+async fn write_part(
+    path: &Path,
+    held: &mut u64,
+    total: u64,
+    body: &mut (impl AsyncRead + Unpin),
+) -> Result<(), Refusal> {
+    use tokio::io::AsyncSeekExt as _;
+    let mut file = tokio::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .await
+        .map_err(unstored)?;
+    file.set_len(*held).await.map_err(unstored)?;
+    file.seek(std::io::SeekFrom::Start(*held))
+        .await
+        .map_err(unstored)?;
+    let mut chunk = vec![0u8; CHUNK];
+    while *held < total {
+        let want = (total - *held).min(CHUNK as u64) as usize;
+        let read = match body.read(&mut chunk[..want]).await {
+            Ok(read) => read,
+            Err(_cut) => return Ok(()),
+        };
+        let ended = read == 0;
+        if ended {
+            return Ok(());
+        }
+        file.write_all(&chunk[..read]).await.map_err(unstored)?;
+        file.flush().await.map_err(unstored)?;
+        *held += read as u64;
+    }
+    let mut past = [0u8; 1];
+    let trailing = body.read(&mut past).await.map_err(unread)?;
+    let carries_more = trailing > 0;
+    if carries_more {
+        return Err(Refusal::new(
+            reason::INVALID_INPUT,
+            "the part carries bytes past the blobs its put names",
+        ));
+    }
+    Ok(())
 }
 
 async fn streamed(

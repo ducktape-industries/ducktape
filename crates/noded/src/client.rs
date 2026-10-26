@@ -4,7 +4,7 @@ use abi::Receipt;
 use abi::role::crosspond::Acked;
 use abi::{BlobId, ProgramId, Refusal, reason};
 use borsh::{BorshDeserialize, BorshSerialize};
-use futures::{SinkExt as _, Stream, StreamExt as _};
+use futures::{SinkExt as _, Stream, StreamExt as _, TryStreamExt as _};
 use host::{ANCHOR_WINDOW, Layer, RECENT, SubmissionId};
 use node::{Frame, Preconfirm};
 use reqwest::StatusCode;
@@ -15,8 +15,8 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::wire::{
     AcksAsk, Ask, BlockAsk, BlockRef, Blocks, Change, FactsAsk, FactsPage, Finalized, Forwarded,
-    HaloSelf, Head, Located, Network, Page, Play, Query, Status, Submit, Submitted, TxAsk, TxPage,
-    TxRange, activity, route,
+    HaloSelf, Head, Located, Network, Page, PartPut, Play, Query, Status, Submit, Submitted, TxAsk,
+    TxPage, TxRange, activity, route,
 };
 use crate::{Error, Result};
 
@@ -155,33 +155,89 @@ impl Client {
     }
 
     pub async fn put_blobs(&self, frame: &Frame, uploads: Vec<Upload>) -> Result<Submitted> {
-        let mut parts: Vec<Part> = Vec::new();
+        let mut pieces = Vec::new();
         for upload in uploads {
-            let file = tokio::fs::File::open(&upload.path).await?;
-            let len = file.metadata().await?.len();
-            parts.push(once(blob::header(&upload.kind, len)));
-            parts.push(Box::pin(tokio_util::io::ReaderStream::new(file)));
+            let len = tokio::fs::metadata(&upload.path).await?.len();
+            pieces.push(Piece::Bytes(blob::header(&upload.kind, len).into()));
+            pieces.push(Piece::File {
+                path: upload.path,
+                len,
+            });
         }
-        self.put_parts(frame, parts).await
+        self.put_pieces(frame, &pieces).await
     }
 
     pub async fn put_framed(&self, frame: &Frame, framed: Vec<Vec<u8>>) -> Result<Submitted> {
-        let parts = framed.into_iter().map(once).collect();
-        self.put_parts(frame, parts).await
+        let pieces: Vec<Piece> = framed
+            .into_iter()
+            .map(|bytes| Piece::Bytes(bytes.into()))
+            .collect();
+        self.put_pieces(frame, &pieces).await
     }
 
-    async fn put_parts(&self, frame: &Frame, parts: Vec<Part>) -> Result<Submitted> {
+    async fn put_pieces(&self, frame: &Frame, pieces: &[Piece]) -> Result<Submitted> {
         let encoded = frame.encode();
         let mut opening = (encoded.len() as u32).to_le_bytes().to_vec();
         opening.extend_from_slice(&encoded);
-        let parts = std::iter::once(once(opening)).chain(parts);
+        let total: u64 = pieces.iter().map(Piece::size).sum();
+        let fits_one_request = total <= PUT_SLICE_BYTES;
+        if fits_one_request {
+            let body = std::iter::once(once(opening)).chain(spans(pieces, 0, total));
+            return self.put_body(route::BLOB_PUT, body.collect()).await;
+        }
+        self.put_sliced(&opening, pieces, total).await
+    }
+
+    async fn put_sliced(&self, opening: &[u8], pieces: &[Piece], total: u64) -> Result<Submitted> {
+        let mut held: u64 = 0;
+        loop {
+            let end = held.saturating_add(PUT_SLICE_BYTES).min(total);
+            let sent = self.put_part(opening, held, spans(pieces, held, end)).await;
+            let answer = match sent {
+                Ok(answer) => answer,
+                Err(cut) => self.resumed(opening, held, cut).await?,
+            };
+            let now = match answer {
+                PartPut::Submitted(submitted) => return Ok(submitted),
+                PartPut::Held(now) => now,
+            };
+            let progressed = now > held;
+            if !progressed {
+                return Err(Error::Unheld { held });
+            }
+            held = now;
+        }
+    }
+
+    async fn resumed(&self, opening: &[u8], held: u64, cut: Error) -> Result<PartPut> {
+        let refused = matches!(cut, Error::Refused(_));
+        if refused {
+            return Err(cut);
+        }
+        let answer = match self.put_part(opening, held, Vec::new()).await {
+            Ok(answer) => answer,
+            Err(Error::Refused(refusal)) => return Err(Error::Refused(refusal)),
+            Err(_) => return Err(cut),
+        };
+        let PartPut::Held(now) = answer else {
+            return Ok(answer);
+        };
+        let progressed = now > held;
+        if !progressed {
+            return Err(cut);
+        }
+        Ok(answer)
+    }
+
+    async fn put_part(&self, opening: &[u8], from: u64, spans: Vec<Part>) -> Result<PartPut> {
+        let head = [opening, &from.to_le_bytes()].concat();
+        let body = std::iter::once(once(head)).chain(spans);
+        self.put_body(route::BLOB_PUT_PART, body.collect()).await
+    }
+
+    async fn put_body<T: BorshDeserialize>(&self, route: &str, parts: Vec<Part>) -> Result<T> {
         let body = reqwest::Body::wrap_stream(futures::stream::iter(parts).flatten());
-        let response = self
-            .http
-            .post(self.url(route::BLOB_PUT))
-            .body(body)
-            .send()
-            .await?;
+        let response = self.http.post(self.url(route)).body(body).send().await?;
         answered(response).await
     }
 
@@ -450,6 +506,62 @@ async fn read_changes<T: BorshDeserialize>(
 
 type Part = std::pin::Pin<Box<dyn Stream<Item = std::io::Result<bytes::Bytes>> + Send>>;
 
+const PUT_SLICE_BYTES: u64 = 64 << 20;
+
+enum Piece {
+    Bytes(bytes::Bytes),
+    File { path: std::path::PathBuf, len: u64 },
+}
+
+impl Piece {
+    fn size(&self) -> u64 {
+        match self {
+            Piece::Bytes(bytes) => bytes.len() as u64,
+            Piece::File { len, .. } => *len,
+        }
+    }
+
+    fn span(&self, lo: u64, hi: u64) -> Part {
+        match self {
+            Piece::Bytes(bytes) => Box::pin(futures::stream::once(futures::future::ready(Ok(
+                bytes.slice(lo as usize..hi as usize),
+            )))),
+            Piece::File { path, .. } => {
+                let opened = file_span(path.clone(), lo, hi);
+                Box::pin(futures::stream::once(opened).try_flatten())
+            }
+        }
+    }
+}
+
+async fn file_span(
+    path: std::path::PathBuf,
+    lo: u64,
+    hi: u64,
+) -> std::io::Result<tokio_util::io::ReaderStream<tokio::io::Take<tokio::fs::File>>> {
+    use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
+    let mut file = tokio::fs::File::open(&path).await?;
+    file.seek(std::io::SeekFrom::Start(lo)).await?;
+    Ok(tokio_util::io::ReaderStream::new(file.take(hi - lo)))
+}
+
+fn spans(pieces: &[Piece], start: u64, end: u64) -> Vec<Part> {
+    let mut spans = Vec::new();
+    let mut at = 0;
+    for piece in pieces {
+        let size = piece.size();
+        let lo = start.saturating_sub(at).min(size);
+        let hi = end.saturating_sub(at).min(size);
+        at += size;
+        let outside = lo == hi;
+        if outside {
+            continue;
+        }
+        spans.push(piece.span(lo, hi));
+    }
+    spans
+}
+
 fn once(bytes: Vec<u8>) -> Part {
     Box::pin(futures::stream::once(futures::future::ready(Ok(
         bytes::Bytes::from(bytes),
@@ -700,6 +812,7 @@ impl Fault for Error {
             | Error::Refused(_)
             | Error::Closed
             | Error::Unlanded
+            | Error::Unheld { .. }
             | Error::Stopped
             | Error::Offloaded(_)
             | Error::Egress(_)

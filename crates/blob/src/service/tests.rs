@@ -12,7 +12,7 @@ use commonware_cryptography::ed25519::PrivateKey;
 use commonware_runtime::{Runner as _, Supervisor as _, tokio as runtime};
 use halo::{Class, Halo, Lane, Queues, Seat};
 
-use super::{Config, Kept, Service, Source, Turn, answer, generation_path, seed};
+use super::{Config, Kept, Parted, Service, Source, Turn, answer, generation_path, seed};
 use crate::contract::LANE;
 use crate::{Blobs, frame, id_of};
 
@@ -317,6 +317,145 @@ fn quiet(context: &runtime::Context) -> (Service, tempfile::TempDir) {
 fn partials_left(service: &Service) -> usize {
     let partials = service.store().partials().unwrap();
     std::fs::read_dir(partials).unwrap().count()
+}
+
+async fn made_whole(service: &Service, put: [u8; 32], framed: &[u8]) -> Parted {
+    let entry = crate::contract::Entry::of(framed).unwrap();
+    let entries = vec![entry];
+    let half = framed.len() / 2;
+    let mut first = &framed[..half];
+    let held = service
+        .stage_part(put, &entries, 0, &mut first, u64::MAX)
+        .await
+        .unwrap();
+    assert!(matches!(held, Parted::Held(at) if at == half as u64));
+    let mut rest = &framed[half..];
+    service
+        .stage_part(put, &entries, half as u64, &mut rest, u64::MAX)
+        .await
+        .unwrap()
+}
+
+async fn resumed(service: &Service, put: [u8; 32], framed: &[u8]) -> Parted {
+    let entries = vec![crate::contract::Entry::of(framed).unwrap()];
+    let mut nothing: &[u8] = &[];
+    service
+        .stage_part(put, &entries, 0, &mut nothing, u64::MAX)
+        .await
+        .unwrap()
+}
+
+#[test]
+fn a_part_after_a_put_was_made_whole_answers_how_its_submit_ended() {
+    runtime::Runner::default().start(|context| async move {
+        let (service, _dir) = quiet(&context);
+        let refusal = abi::Refusal::new("stale", "the pool refused it");
+        let cases = [
+            ([1; 32], b"taken".as_slice(), Some(Ok(()))),
+            ([2; 32], b"refused".as_slice(), Some(Err(refusal.clone()))),
+            ([3; 32], b"dropped".as_slice(), None),
+        ];
+        for (put, body, submitted) in cases {
+            let framed = frame("output", body).unwrap();
+            let Parted::Whole { settling, .. } = made_whole(&service, put, &framed).await else {
+                panic!("the second part makes the put whole");
+            };
+            let dropped_unsettled = submitted.is_none();
+            match submitted {
+                Some(submitted) => settling.settle(submitted),
+                None => drop(settling),
+            }
+            let Parted::Taken(settled) = resumed(&service, put, &framed).await else {
+                panic!("a part for a whole put answers it taken");
+            };
+            match (put[0], settled) {
+                (1, Ok(())) => {}
+                (2, Err(answered)) => assert_eq!(answered, refusal),
+                (3, Err(answered)) => assert!(dropped_unsettled, "{answered:?}"),
+                (_, other) => panic!("put {put:?} answered {other:?}"),
+            }
+        }
+    });
+}
+
+#[test]
+fn a_part_from_an_offset_the_node_does_not_hold_answers_what_it_holds_and_writes_nothing() {
+    runtime::Runner::default().start(|context| async move {
+        let (service, _dir) = quiet(&context);
+        let framed = frame("output", b"held up to its middle").unwrap();
+        let entries = vec![crate::contract::Entry::of(&framed).unwrap()];
+        let half = framed.len() / 2;
+        let put = [4; 32];
+        let mut first = &framed[..half];
+        let held = service
+            .stage_part(put, &entries, 0, &mut first, u64::MAX)
+            .await
+            .unwrap();
+        assert!(matches!(held, Parted::Held(at) if at == half as u64));
+        let garbage = vec![0xa5; framed.len() - 1];
+        let mut stale = garbage.as_slice();
+        let answered = service
+            .stage_part(put, &entries, 1, &mut stale, u64::MAX)
+            .await
+            .unwrap();
+        assert!(
+            matches!(answered, Parted::Held(at) if at == half as u64),
+            "a part from an offset the node does not hold answers what it holds"
+        );
+        let mut rest = &framed[half..];
+        let whole = service
+            .stage_part(put, &entries, half as u64, &mut rest, u64::MAX)
+            .await
+            .unwrap();
+        assert!(
+            matches!(whole, Parted::Whole { .. }),
+            "the stale part wrote nothing, so the put is whole under its id"
+        );
+    });
+}
+
+#[test]
+fn a_cut_after_every_named_byte_still_stages_and_submits_the_put_on_resume() {
+    struct CutAfterTheBytes(std::io::Cursor<Vec<u8>>);
+
+    impl tokio::io::AsyncRead for CutAfterTheBytes {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            task: &mut Task<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let every_byte_read = self.0.position() == self.0.get_ref().len() as u64;
+            if every_byte_read {
+                let cut = std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "cut after the final byte",
+                );
+                return std::task::Poll::Ready(Err(cut));
+            }
+            std::pin::Pin::new(&mut self.0).poll_read(task, buf)
+        }
+    }
+
+    runtime::Runner::default().start(|context| async move {
+        let (service, _dir) = quiet(&context);
+        let framed = frame("output", b"every byte arrived before the request was cut").unwrap();
+        let entries = vec![crate::contract::Entry::of(&framed).unwrap()];
+        let put = [5; 32];
+        let mut cut = CutAfterTheBytes(std::io::Cursor::new(framed));
+        let first = service
+            .stage_part(put, &entries, 0, &mut cut, u64::MAX)
+            .await;
+        assert!(first.is_err(), "the upload's request was cut");
+        let mut nothing: &[u8] = &[];
+        let resumed = service
+            .stage_part(put, &entries, 0, &mut nothing, u64::MAX)
+            .await
+            .unwrap();
+        assert!(
+            matches!(resumed, Parted::Whole { .. }),
+            "a resume stages and submits a put whose every byte arrived"
+        );
+    });
 }
 
 #[test]

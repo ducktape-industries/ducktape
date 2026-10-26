@@ -888,6 +888,15 @@ impl Blobs {
         Ok(dir.join(format!("{}.{upload}", name_of(id))))
     }
 
+    pub fn parted(&self, upload: u64) -> PathBuf {
+        self.dir().join(STAGING).join(format!("put.{upload}"))
+    }
+
+    pub fn parting(&self, upload: u64) -> Result<PathBuf> {
+        fs::create_dir_all(self.dir().join(STAGING))?;
+        Ok(self.parted(upload))
+    }
+
     pub fn clear_staging(&self) -> Result<()> {
         gone(fs::remove_dir_all(self.dir().join(STAGING)))
     }
