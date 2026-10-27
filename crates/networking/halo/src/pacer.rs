@@ -138,6 +138,7 @@ impl Pacer {
             bucket: self.bucket.clone(),
             class,
             throttle: None,
+            traffic: None,
         }
     }
 }
@@ -147,9 +148,15 @@ pub struct Paced<S> {
     bucket: Option<Arc<Bucket>>,
     class: Class,
     throttle: Option<Throttle>,
+    traffic: Option<crate::traffic::Active>,
 }
 
 impl<S> Paced<S> {
+    pub(crate) fn measured(mut self, meter: crate::traffic::Meter) -> Self {
+        self.traffic = Some(meter.opened());
+        self
+    }
+
     pub fn class(&self) -> Class {
         self.class
     }
@@ -166,7 +173,16 @@ impl<S: AsyncRead + Unpin> AsyncRead for Paced<S> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let result = Pin::new(&mut this.inner).poll_read(cx, buf);
+        if let Some(traffic) = &this.traffic {
+            traffic.bytes_received((buf.filled().len() - before) as u64);
+            if let Poll::Ready(Err(_)) = &result {
+                traffic.read_failures(1);
+            }
+        }
+        result
     }
 }
 
@@ -177,6 +193,29 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Paced<S> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
+        let result = this.poll_paced_write(cx, buf);
+        if let Some(traffic) = &this.traffic {
+            match &result {
+                Poll::Ready(Ok(wrote)) => traffic.bytes_sent(*wrote as u64),
+                Poll::Ready(Err(_)) => traffic.write_failures(1),
+                Poll::Pending => {}
+            }
+        }
+        result
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> Paced<S> {
+    fn poll_paced_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        let this = self;
         let Some(bucket) = this.bucket.clone() else {
             return Pin::new(&mut this.inner).poll_write(cx, buf);
         };
@@ -210,14 +249,6 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Paced<S> {
             }
             return written;
         }
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
     }
 }
 

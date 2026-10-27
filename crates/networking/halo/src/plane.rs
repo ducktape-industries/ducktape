@@ -41,6 +41,7 @@ struct Shared<T: Transport> {
     transport: Arc<T>,
     members: Arc<Members>,
     pacer: Pacer,
+    traffic: crate::traffic::TrafficLog,
     /// `None` until the first table.
     lanes: RwLock<Option<Vec<Lane>>>,
     streams: Mutex<HashMap<String, Backlog<T::Stream>>>,
@@ -99,6 +100,7 @@ impl<T: Transport> Plane<T> {
             transport,
             members,
             pacer,
+            traffic: crate::traffic::TrafficLog::default(),
             lanes: RwLock::default(),
             streams: Mutex::default(),
             datagrams: Mutex::default(),
@@ -111,7 +113,10 @@ impl<T: Transport> Plane<T> {
         Plane { shared, tasks }
     }
 
-    /// The node's one egress bucket, so a service with streams of its own paces them with it.
+    pub fn traffic(&self, after: Option<&crate::TrafficKey>, limit: usize) -> crate::TrafficPage {
+        self.shared.traffic.page(after, limit)
+    }
+
     pub fn pacer(&self) -> &Pacer {
         &self.shared.pacer
     }
@@ -252,7 +257,10 @@ async fn arrived<T: Transport>(shared: Arc<Shared<T>>, from: PublicKey, mut stre
         from: from.clone(),
         class,
         meta: hello.meta,
-        stream: shared.pacer.pace(stream, class),
+        stream: shared
+            .pacer
+            .pace(stream, class)
+            .measured(shared.traffic.at(&lane.name, &from)),
     };
     let queued = backlog.try_send(inbound);
     if queued.is_err() {
@@ -298,6 +306,22 @@ pub struct Streams<T: Transport> {
 
 impl<T: Transport> Streams<T> {
     pub async fn open(
+        &self,
+        to: &PublicKey,
+        class: Class,
+        meta: &[u8],
+    ) -> Result<Paced<T::Stream>, Error> {
+        let meter = self.shared.traffic.at(&self.name, to);
+        match self.open_stream(to, class, meta).await {
+            Ok(stream) => Ok(stream.measured(meter)),
+            Err(error) => {
+                meter.open_failures(1);
+                Err(error)
+            }
+        }
+    }
+
+    async fn open_stream(
         &self,
         to: &PublicKey,
         class: Class,
@@ -359,7 +383,13 @@ async fn demuxing<T: Transport>(shared: Arc<Shared<T>>) {
         let Some(queues) = queues else {
             continue;
         };
-        queues.push(from, payload.to_vec());
+        let meter = shared.traffic.at(&lane.name, &from);
+        meter.bytes_received(payload.len() as u64);
+        meter.datagrams_received(1);
+        let dropped = queues.push(from, payload.to_vec());
+        if dropped {
+            meter.datagrams_dropped(1);
+        }
     }
 }
 
@@ -371,6 +401,19 @@ pub struct Datagrams<T: Transport> {
 
 impl<T: Transport> Datagrams<T> {
     pub async fn send(&self, to: &PublicKey, payload: &[u8]) -> Result<(), Error> {
+        let meter = self.shared.traffic.at(&self.name, to);
+        let sent = self.send_datagram(to, payload).await;
+        match &sent {
+            Ok(()) => {
+                meter.bytes_sent(payload.len() as u64);
+                meter.datagrams_sent(1);
+            }
+            Err(_) => meter.datagram_failures(1),
+        }
+        sent
+    }
+
+    async fn send_datagram(&self, to: &PublicKey, payload: &[u8]) -> Result<(), Error> {
         let Some(lane) = self.shared.named(&self.name) else {
             return Err(Error::NoLane(self.name.clone()));
         };
@@ -427,7 +470,7 @@ impl Queues {
         }
     }
 
-    fn push(&self, from: PublicKey, payload: Vec<u8>) {
+    fn push(&self, from: PublicKey, payload: Vec<u8>) -> bool {
         let mut waiting = self
             .waiting
             .lock()
@@ -445,6 +488,7 @@ impl Queues {
         }
         drop(waiting);
         self.ready.notify_one();
+        full
     }
 
     fn take(&self) -> Option<(PublicKey, Vec<u8>)> {

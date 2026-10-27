@@ -1502,6 +1502,27 @@ once.
 | Network | `crates/networking/halo/`, `crates/networking/live-wire/` | `halo`, the network between members off consensus: QUIC on UDP at each member's registered halo address, admission of current members by node key, lanes bound by name over the halo role's table, the egress pacer and its priority classes; `live-wire`, the messages a desktop client and a node speak to publish and subscribe to live tracks, which a client links on its own |
 | Daemon | `crates/noded/`, `bin/node/` | The `/v1` HTTP and WebSocket surface, the lookup mesh, the workspace on disk, the client, and the `ducktape` binary |
 
+
+### Halo lane traffic
+
+`Plane::traffic(after, limit)` reads cumulative payload counters and a peer/lane
+page sorted by `TrafficKey` (lane name, then peer key). The exclusive `next` key
+continues the page; a zero limit returns only the total, with no continuation.
+Rows and totals last for the Plane lifetime, including after a lane is unbound
+or its table changes. Each call observes current counters, not a frozen snapshot
+across pages. Compare observations from the same Plane lifetime to derive rates;
+there is no earlier history in this API.
+
+Bytes count successful stream reads/writes and datagram payloads, excluding lane
+hellos, metadata, QUIC framing and retransmissions. Blob payload belongs to its
+Halo lane and must not be added to the Halo total again. Datagram sends mean the
+transport accepted them, not proof of remote delivery. Received datagrams count
+before the lane queue, whose discarded datagrams are counted separately. Open
+failures count local outgoing attempts; read/write failures count failed payload
+I/O polls. Active streams are metered handles: dropping one or taking its
+`into_inner()` ends accounting, not necessarily its underlying connection.
+Connection health and validator signed-height lag are separate observations.
+
 ## Develop
 
 ```sh

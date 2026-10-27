@@ -15,7 +15,9 @@ pub mod reach;
 pub mod relay;
 #[cfg(feature = "sim")]
 pub mod sim;
+mod traffic;
 pub mod transport;
+pub use traffic::{Traffic, TrafficKey, TrafficPage, TrafficRow};
 
 use std::net::SocketAddr;
 use std::sync::Arc;
