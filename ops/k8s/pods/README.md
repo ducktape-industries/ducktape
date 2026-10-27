@@ -74,7 +74,17 @@ or through a member node's halo forward.
   `ducktape.industries/reported`, and deletes it once its end notice, if it asked for one, is
   posted (and, with `keep`, once that is written too). A run's outputs are what it logs and names that way; the rest of `/out` goes with the
   pod. A run whose named outputs were not all written is reported but not marked preserved, so
-  it stays for its requester. With none of them set, nothing of this runs. Set some but not all, and the service
+  it stays for its requester. A pod egress did not place (one `/v1/pods`, `/v1/manifests` or a
+  `/v1/k8s/` POST made for a requester) is recorded with resources `Took` on the offer as its
+  requester's run and carries what `Took` answers as `ducktape.industries/took`. Its end is
+  reported once, `Passed` or `Failed` by its run container for a pod the service made from a
+  spec and by its phase for a manifest's, `Cancelled` when it is deleted first, with no log kept and nothing deleted: it stays its requester's as before. One
+  Took refuses is made unrecorded, and one whose create fails is reported `Cancelled`. A watch of
+  its own follows such pods the service's managed watch does not select. On start the service
+  records the same way every running pod it made for a requester before it offered. Each beat carries the
+  load of the nodes `PODS_NODES` selects, read from each node's allocatable and its kubelet
+  summary: `node.<name>.cpu_used_m`, `cpu_m`, `memory_used` and `memory` (bytes), which the
+  Compute view draws per node. With none of them set, nothing of this runs. Set some but not all, and the service
   refuses to start.
 - Keeping a run's results: a pod `POST /v1/pods` makes with `keep: {"to": <files folder>,
   "paths": [<absolute paths in the pod>]}` is a finite run whose results the service gathers.

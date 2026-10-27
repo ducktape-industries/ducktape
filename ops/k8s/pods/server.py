@@ -75,11 +75,14 @@ RESOURCES_KIND = 0
 RESOURCES_OFFER = 4
 RESOURCES_BEAT = 6
 RESOURCES_REPORT = 12
+RESOURCES_TOOK = 20
+PARK = 1
 CONTAINER_ISOLATION = 1
 PASSED = 0
 FAILED = 1
 CANCELLED = 3
 PLACEMENT = NOTE + "placement"
+TOOK = NOTE + "took"
 REPORTED = NOTE + "reported"
 PRESERVED = NOTE + "preserved"
 KEEP = NOTE + "keep"
@@ -949,8 +952,40 @@ def resources_offer(name, kind, capacity, service):
     return u8(RESOURCES_OFFER) + borsh_text(name) + borsh_text(kind) + borsh_vec([]) + u64(capacity) + reach + terms + u8(CONTAINER_ISOLATION)
 
 
-def resources_beat(name, free):
-    return u8(RESOURCES_BEAT) + borsh_text(name) + u64(free) + borsh_vec([])
+def resources_beat(name, free, readings=()):
+    read = [borsh_text(key) + u64(value) for key, value in readings]
+    return u8(RESOURCES_BEAT) + borsh_text(name) + u64(free) + borsh_vec(read)
+
+
+def resources_took(name, by, kind):
+    needs = u64(1) + borsh_vec([]) + u8(0) + u8(CONTAINER_ISOLATION) + u8(0)
+    spec = borsh_text(kind) + needs + borsh_text("") + u8(PARK) + u8(0)
+    return u8(RESOURCES_TOOK) + borsh_text(name) + u64(by) + spec
+
+
+def took_of(returned):
+    data = bytes.fromhex(returned)
+    if len(data) < 12:
+        raise Refused(502, "resources answered Took with no placement")
+    return int.from_bytes(data[:8], "little"), int.from_bytes(data[8:12], "little")
+
+
+def node_load(node, summary):
+    allocatable = (node.get("status") or {}).get("allocatable") or {}
+    used = summary.get("node") or {}
+    name = node["metadata"]["name"]
+    readings = [
+        (f"node.{name}.cpu_used_m", ((used.get("cpu") or {}).get("usageNanoCores") or 0) // 1_000_000),
+        (f"node.{name}.cpu_m", int(quantity(allocatable.get("cpu", "0")) * 1000)),
+        (f"node.{name}.memory_used", (used.get("memory") or {}).get("workingSetBytes") or 0),
+        (f"node.{name}.memory", int(quantity(allocatable.get("memory", "0")))),
+    ]
+    return [(key, int(value)) for key, value in readings]
+
+
+def internal_ip(node):
+    addresses = (node.get("status") or {}).get("addresses") or []
+    return next((given["address"] for given in addresses if given.get("type") == "InternalIP"), None)
 
 
 def resources_report(request, attempt, outcome, evidence=None):
@@ -1022,6 +1057,13 @@ class Kube:
     def annotate(self, name, key, value):
         return self.call("annotate", "pod", name, f"{key}={value}", "--overwrite")
 
+    def label(self, name, key, value):
+        return self.call("label", "pod", name, f"{key}={value}", "--overwrite")
+
+    def nodes(self, selector):
+        chosen = ["--selector", selector] if selector else []
+        return self.call("get", "nodes", *chosen, "--output", "json")
+
     def unannotate(self, name, key):
         return self.call("annotate", "pod", name, f"{key}-")
 
@@ -1049,8 +1091,8 @@ class Kube:
     def cluster_kinds(self):
         return run([*self.kubectl, "api-resources", "--namespaced=false", "--no-headers"])
 
-    def watch(self):
-        argv = self.argv("get", "pods", "--selector", "=".join(MANAGED), "--watch", "--output-watch-events", "--output", "json")
+    def watch(self, selector):
+        argv = self.argv("get", "pods", "--selector", selector, "--watch", "--output-watch-events", "--output", "json")
         return popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
     def exec_process(self, name, container, command):
@@ -3473,12 +3515,12 @@ class Notifier:
         if self.reclaimer is not None:
             self.reclaimer.event(event)
 
-    def watch(self):
+    def watch(self, selector="=".join(MANAGED), handle=None):
         failures = 0
         while True:
-            process = self.kube.watch()
+            process = self.kube.watch(selector)
             for event in json_stream(process.stdout):
-                self.event(event)
+                (handle or self.event)(event)
             code = process.wait()
             if code == 0:
                 failures = 0
@@ -3567,6 +3609,7 @@ class Compute:
         self.lock = threading.Lock()
         self.reporting = set()
         self.keep = lambda name, said: None
+        self.load = lambda: []
 
     def asked(self, program, payload, what):
         reply = self.signer.query(program, payload)
@@ -3603,26 +3646,70 @@ class Compute:
                 lapse = EGRESS_WAIT
             self.pause(lapse * self.block_ms / 2000)
             try:
-                self.sent(resources_beat(self.offer, self.free()), "beat")
+                self.sent(resources_beat(self.offer, self.free(), self.load()), "beat")
             except Refused:
                 pass
 
-    def claimed(self, asked, pod):
+    def claimed(self, asked, pod, requester):
         request = int(asked["request"])
         pod["metadata"]["name"] = f"{self.offer}-{self.tag}-{request}"
         placed = placed_of(self.asked(EGRESS, egress_placed(request), f"how request {request} was placed"))
-        if placed is not None:
-            pod["metadata"]["labels"][PLACEMENT] = f"{placed[0]}.{placed[1]}"
+        if placed is None:
+            return self.took(pod, requester)
+        pod["metadata"]["labels"][PLACEMENT] = f"{placed[0]}.{placed[1]}"
+        return None
+
+    def untook(self, placement):
+        request, _, attempt = placement.partition(".")
+        try:
+            self.sent(resources_report(int(request), int(attempt), CANCELLED), "reported")
+        except Refused:
+            pass
+
+    def took(self, pod, requester):
+        if requester is None:
+            return None
+        name = pod["metadata"].get("name", "")
+        ran = self.signer.submit(RESOURCES_PROGRAM, resources_took(self.offer, requester, self.kind))
+        outcome, returned, sentence, _ = receipt(ran)
+        if outcome != "applied":
+            say("pods_compute_untook", offer=self.offer, pod=name, outcome=outcome, detail=json.dumps(sentence or returned))
+            return None
+        try:
+            request, attempt = took_of(returned)
+        except Refused as refused:
+            say("pods_compute_untook", offer=self.offer, pod=name, outcome=outcome, detail=json.dumps(refused.sentence))
+            return None
+        placement = f"{request}.{attempt}"
+        pod["metadata"].setdefault("labels", {})[TOOK] = placement
+        return placement
+
+    def adopted(self):
+        listed = self.kube.labelled(REQUESTER)
+        pods = json.loads(listed.out).get("items", []) if listed.code == 0 else []
+        for pod in pods:
+            meta = pod.get("metadata") or {}
+            labels = meta.get("labels") or {}
+            if PLACEMENT in labels or TOOK in labels or took_outcome(pod) is not None or "deletionTimestamp" in meta:
+                continue
+            placement = self.took({"metadata": {"name": meta["name"], "labels": {}}}, requester_of(labels))
+            if placement is not None:
+                why = failed(self.kube.label(meta["name"], TOOK, placement))
+                if why is not None:
+                    self.untook(placement)
+                say("pods_compute_adopted", offer=self.offer, pod=meta["name"], placement=placement, labelled=why is None, detail=json.dumps(why))
 
     def ended(self, event):
         pod = event.get("object") or {}
         meta = pod.get("metadata") or {}
-        placement = (meta.get("labels") or {}).get(PLACEMENT)
+        labels = meta.get("labels") or {}
+        placement = labels.get(PLACEMENT, labels.get(TOOK))
         if placement is None:
             return
+        preserving = PLACEMENT in labels
         deleted = event.get("type") == "DELETED"
         noted = REPORTED in (meta.get("annotations") or {})
-        outcome = ended_outcome(pod)
+        outcome = ended_outcome(pod) if preserving else took_outcome(pod)
         with self.lock:
             held = placement in self.reporting
             if deleted:
@@ -3634,10 +3721,10 @@ class Compute:
         outcome = CANCELLED if outcome is None else outcome
         request, _, attempt = placement.partition(".")
         ran = state_of((pod.get("status") or {}).get("containerStatuses", []), RUN)
-        logged = not deleted and ran is not None and ran["state"] != "waiting"
-        self.spawn(self.reported, meta["name"], placement, int(request), int(attempt), outcome, deleted, logged)
+        logged = preserving and not deleted and ran is not None and ran["state"] != "waiting"
+        self.spawn(self.reported, meta["name"], placement, int(request), int(attempt), outcome, deleted, logged, preserving)
 
-    def reported(self, name, placement, request, attempt, outcome, deleted, logged):
+    def reported(self, name, placement, request, attempt, outcome, deleted, logged, preserving=True):
         try:
             evidence, kept = self.preserved(name) if logged else (None, True)
             self.sent(resources_report(request, attempt, outcome, evidence), "reported")
@@ -3648,9 +3735,9 @@ class Compute:
             return
         if deleted:
             return
-        if kept:
+        if preserving and kept:
             self.kube.annotate(name, PRESERVED, evidence or "")
-        else:
+        elif preserving:
             say("pods_compute_unkept", offer=self.offer, pod=name)
         self.kube.annotate(name, REPORTED, "reported")
 
@@ -3679,6 +3766,17 @@ def ended_outcome(pod):
     ran = state_of((pod.get("status") or {}).get("containerStatuses", []), RUN)
     passed = ran is not None and ran["state"] == "terminated" and ran["exit_code"] == 0
     return PASSED if passed else FAILED
+
+
+def took_outcome(pod):
+    if ((pod.get("metadata") or {}).get("labels") or {}).get(MANAGED[0]) == MANAGED[1]:
+        return ended_outcome(pod)
+    phase = (pod.get("status") or {}).get("phase")
+    if phase not in ("Succeeded", "Failed"):
+        return None
+    if deleted_by_requester(pod):
+        return CANCELLED
+    return PASSED if phase == "Succeeded" else FAILED
 
 
 def compute_of(environ, signer, kube, block_ms):
@@ -3731,8 +3829,11 @@ class Service:
         compute.keep = self.notifier.file
         compute.pause = self.background.pause
         self.compute = compute
+        compute.load = self.node_load
         self.notifier.ended = compute.ended
         compute.offered()
+        self.background.start(self.notifier.watch, f"{TOOK},{MANAGED[0]}!={MANAGED[1]}", compute.ended)
+        self.background.start(compute.adopted)
         self.background.start(compute.beats)
 
     def stop_background(self):
@@ -3925,11 +4026,12 @@ class Service:
         pod = pod_spec(asked, self.requester(asked), spec, self.fetching, self.kube.namespace)
         if self.nodes is not None:
             placed_on(pod, self.nodes)
-        if self.compute is not None:
-            self.compute.claimed(asked, pod)
+        took = self.compute.claimed(asked, pod, self.requester(asked)) if self.compute is not None else None
         ran = self.kube.create(pod)
         if ran.code == 0:
             return 201, warned({"pod": view(json.loads(ran.out))}, spec)
+        if took is not None:
+            self.compute.untook(took)
         refusal = kube_refusal(ran, "the pod was not created")
         repeated = refusal.status == 409 and "AlreadyExists" in ran.err
         if not repeated:
@@ -4405,8 +4507,13 @@ class Service:
         tried = self.kube.apply(objects, dry=True)
         if tried.code != 0:
             raise kube_refusal(tried, "the manifests were not applied")
+        made = [manifest for manifest in objects if manifest.get("kind") == "Pod" and "uid" not in manifest["metadata"]]
+        took = [self.compute.took(manifest, self.requester(asked)) for manifest in made] if self.compute is not None else []
         ran = self.kube.apply(objects, dry=False)
         if ran.code != 0:
+            for placement in took:
+                if placement is not None:
+                    self.compute.untook(placement)
             raise kube_refusal(ran, "the manifests were not applied")
         applied = json.loads(ran.out)
         items = applied.get("items", [applied]) if applied.get("kind") == "List" else [applied]
@@ -4465,7 +4572,7 @@ class Service:
             body = written(evicting(kept(body), self.owned_at(asked, target, method)[1])).encode()
         judged = target.named is not None and not evicted and (method in WRITES or connecting)
         whole = target.subresource in (None, "ephemeralcontainers")
-        operation = None
+        operation, took = None, None
         if method in WRITES and (whole or body):
             reading = self.schemas.reading()
             home, operation = reading.operation(segments, method)
@@ -4486,10 +4593,15 @@ class Service:
                 self.owned_at(asked, target, method)
             if whole:
                 self.tried(made, "the object")
+            dry = any(key == "dryRun" for key, _ in parse_qsl(query or "", keep_blank_values=True))
+            if method == "POST" and whole and target.resource == "pods" and not dry and self.compute is not None:
+                took = self.compute.took(made, requester)
             body = written(held_to(made, version, None, "the body")).encode()
         elif judged:
             self.owned_at(asked, target, method)
         answered = self.api.call(method, target.path, query, body, kind)
+        if took is not None and not 200 <= answered.status < 300:
+            self.compute.untook(took)
         return answered.status, answered
 
     def passed_delete(self, asked, target, query, body, kind):
@@ -4537,6 +4649,23 @@ class Service:
                 403,
                 f"{what} ({result.get('kind')} {name}) would run outside priority class {PRIORITY} or mount a service account token: a patch can't be confined, only refused, so send the whole object with PUT",
             )
+
+    def node_load(self):
+        selector = "=".join(self.nodes) if self.nodes is not None else None
+        listed = self.kube.nodes(selector)
+        if listed.code != 0:
+            say("pods_load_unread", detail=json.dumps(failed(listed)))
+            return []
+        readings = []
+        for node in json.loads(listed.out).get("items", []):
+            host = internal_ip(node)
+            if host is None:
+                continue
+            try:
+                readings += node_load(node, self.stats.summary(host))
+            except (OSError, ValueError, Refused) as error:
+                say("pods_load_unread", node=node["metadata"]["name"], detail=json.dumps(str(error)))
+        return readings
 
     def usage(self):
         pods = self.items(self.kube.list(), "the pods were not listed")

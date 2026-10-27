@@ -242,7 +242,7 @@ class Kube:
                 self.kept[key] = value
         return ran()
 
-    def watch(self):
+    def watch(self, selector):
         raise Unwatched()
 
 
@@ -1541,6 +1541,32 @@ class Owned(Served):
         ((method, _, _, body, _),) = self.api.calls
         self.assertEqual(method, "POST")
         self.assertEqual(json.loads(body)["metadata"]["labels"].get("ducktape.industries/requester"), "21")
+
+    def test_a_pod_made_through_the_passthrough_is_recorded_as_its_senders_run_and_ended_when_kube_refuses_it(self):
+        took, untook = [], []
+
+        class Recording:
+            def took(self, pod, requester):
+                took.append((pod["metadata"]["name"], requester))
+                pod["metadata"]["labels"][server.TOOK] = "31.1"
+                return "31.1"
+
+            def untook(self, placement):
+                untook.append(placement)
+
+        self.service.compute = Recording()
+        self.signer.sender = sent_by(21)
+        pod = {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "p"}, "spec": {"containers": [{"name": "run", "image": "busybox"}]}}
+        self.call("POST", "/v1/k8s/api/v1/namespaces/agents/pods", pod)
+        self.call("POST", "/v1/k8s/api/v1/namespaces/agents/configmaps", {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "m"}})
+        self.call("POST", "/v1/k8s/api/v1/namespaces/agents/pods?dryRun=All", pod)
+        self.assertEqual(untook, [])
+        self.assertEqual(len(took), 1)
+        self.api.answers.append(server.Answered(409, "application/json", b"{}"))
+        self.call("POST", "/v1/k8s/api/v1/namespaces/agents/pods", pod)
+        self.assertEqual(took, [("p", 21), ("p", 21)])
+        self.assertEqual(json.loads(self.api.calls[0][3])["metadata"]["labels"][server.TOOK], "31.1")
+        self.assertEqual(untook, ["31.1"])
 
     def test_a_passthrough_put_or_patch_is_its_objects_requesters_alone_held_to_the_version_judged(self):
         path = "/api/v1/namespaces/agents/configmaps/m"
@@ -5702,6 +5728,7 @@ class ComputeSigner:
         self.queries = []
         self.puts = []
         self.refusing = False
+        self.returned = "00ff"
 
     def key(self):
         return b"k" * 32
@@ -5726,7 +5753,7 @@ class ComputeSigner:
         self.submits.append((program, payload))
         if self.refusing:
             return ran(POOLED + b"landed 960 rejected not_found: no kind compute\n")
-        return ran(POOLED + b"landed 960 applied 00ff\n")
+        return ran(POOLED + f"landed 960 applied {self.returned}\n".encode())
 
 
 def placed_containers(run):
@@ -5749,6 +5776,7 @@ class ComputeKube:
         self.annotated = []
         self.placed = []
         self.deleted = []
+        self.labels = []
 
     def logs(self, name, options):
         return ran(LOGGED)
@@ -5762,6 +5790,12 @@ class ComputeKube:
 
     def annotate(self, name, key, value):
         self.annotated.append((name, key, value))
+
+    def label(self, name, key, value):
+        self.labels.append((name, key, value))
+        if getattr(self, "refusing_label", False):
+            return ran("", code=1, err="Error from server (NotFound): pods \"old-1\" not found")
+        return ran()
 
 
 def offering(placed):
@@ -5836,7 +5870,7 @@ class Compute(unittest.TestCase):
         compute, signer, kube = offering((12, 1))
         compute.offered()
         pod = {"metadata": {"name": "duckpond-7", "labels": {}}}
-        compute.claimed({"request": "7"}, pod)
+        compute.claimed({"request": "7"}, pod, None)
         self.assertEqual(pod["metadata"], {"name": "lat1-yd2n-7", "labels": {server.PLACEMENT: "12.1"}})
         compute.ended({"type": "MODIFIED", "object": {**pod, "status": PLACED_RUNNING}})
         compute.ended({"type": "MODIFIED", "object": {**pod, "status": placed_exit(1)}})
@@ -5915,17 +5949,88 @@ class Compute(unittest.TestCase):
         compute, signer, kube = offering((12, 1))
         compute.offered()
         pod = {"metadata": {"name": "duckpond-8", "labels": {}}}
-        compute.claimed({"request": "8"}, pod)
+        compute.claimed({"request": "8"}, pod, None)
         compute.ended({"type": "DELETED", "object": {**pod, "status": PLACED_RUNNING}})
         self.assertEqual(signer.submits[1:], [("ducktape-industries/resources", server.resources_report(12, 1, server.CANCELLED))])
         self.assertEqual(kube.annotated, [])
         unplaced, signer, _ = offering(None)
         unplaced.offered()
         pod = {"metadata": {"name": "duckpond-9", "labels": {}}}
-        unplaced.claimed({"request": "9"}, pod)
+        unplaced.claimed({"request": "9"}, pod, None)
         self.assertEqual(pod["metadata"], {"name": "lat1-yd2n-9", "labels": {}})
         unplaced.ended({"type": "MODIFIED", "object": {**pod, "status": placed_exit(0)}})
         self.assertEqual(len(signer.submits), 1)
+
+    def test_a_pod_resources_did_not_place_is_recorded_as_its_requesters_run_and_reports_its_end(self):
+        compute, signer, kube = offering(None)
+        signer.returned = (server.u64(31) + server.u32(1) + b"rest").hex()
+        compute.offered()
+        pod = {"metadata": {"name": "duckpond-9", "labels": dict([server.MANAGED])}}
+        self.assertEqual(compute.claimed({"request": "9"}, pod, 56), "31.1")
+        self.assertEqual(pod["metadata"]["labels"], {**dict([server.MANAGED]), server.TOOK: "31.1"})
+        self.assertEqual(signer.submits[1], ("ducktape-industries/resources", server.resources_took("lat1", 56, "compute")))
+        compute.ended({"type": "MODIFIED", "object": {**pod, "status": placed_exit(0)}})
+        self.assertEqual(signer.submits[2], ("ducktape-industries/resources", server.resources_report(31, 1, server.PASSED)))
+        self.assertEqual(kube.annotated, [("lat1-yd2n-9", server.REPORTED, "reported")])
+        self.assertEqual(compute.kept, [])
+        compute.untook("31.1")
+        self.assertEqual(signer.submits[3], ("ducktape-industries/resources", server.resources_report(31, 1, server.CANCELLED)))
+
+    def test_a_running_pod_made_before_the_offer_is_adopted_once_as_its_requesters_run(self):
+        compute, signer, kube = offering(None)
+        signer.returned = (server.u64(40) + server.u32(1)).hex()
+        managed = {server.MANAGED[0]: server.MANAGED[1]}
+        kube.placed = [
+            {"metadata": {"name": "old-1", "labels": {**managed, server.REQUESTER: "56"}}, "status": PLACED_RUNNING},
+            {"metadata": {"name": "old-2", "labels": {**managed, server.REQUESTER: "38", server.PLACEMENT: "7.1"}}, "status": PLACED_RUNNING},
+            {"metadata": {"name": "old-3", "labels": {**managed}}, "status": PLACED_RUNNING},
+            {"metadata": {"name": "old-4", "labels": {**managed, server.REQUESTER: "21"}}, "status": placed_exit(0)},
+        ]
+        compute.adopted()
+        self.assertEqual(signer.submits, [("ducktape-industries/resources", server.resources_took("lat1", 56, "compute"))])
+        self.assertEqual(kube.labels, [("old-1", server.TOOK, "40.1")])
+        kube.refusing_label = True
+        signer.submits.clear()
+        compute.adopted()
+        self.assertEqual(signer.submits, [
+            ("ducktape-industries/resources", server.resources_took("lat1", 56, "compute")),
+            ("ducktape-industries/resources", server.resources_report(40, 1, server.CANCELLED)),
+        ])
+
+    def test_a_manifest_pod_recorded_with_took_ends_by_its_phase_and_keeps_its_log_and_itself(self):
+        compute, signer, kube = offering(None)
+        meta = {"name": "web", "labels": {server.TOOK: "12.1"}}
+        compute.ended({"type": "MODIFIED", "object": {"metadata": meta, "status": {"phase": "Running"}}})
+        worker = {"phase": "Running", "containerStatuses": [
+            {"name": "run", "state": {"terminated": {"exitCode": 0}}},
+            {"name": "worker", "state": {"running": {}}},
+        ]}
+        compute.ended({"type": "MODIFIED", "object": {"metadata": meta, "status": worker}})
+        self.assertEqual(signer.submits, [])
+        failed_meta = {"name": "job", "labels": {server.TOOK: "14.1"}}
+        compute.ended({"type": "MODIFIED", "object": {"metadata": failed_meta, "status": {"phase": "Failed"}}})
+        self.assertEqual(signer.submits, [("ducktape-industries/resources", server.resources_report(14, 1, server.FAILED))])
+        signer.submits.clear()
+        kube.annotated.clear()
+        compute.ended({"type": "MODIFIED", "object": {"metadata": meta, "status": {"phase": "Succeeded"}}})
+        self.assertEqual(signer.submits, [("ducktape-industries/resources", server.resources_report(12, 1, server.PASSED))])
+        self.assertEqual(kube.annotated, [("web", server.REPORTED, "reported")])
+        self.assertFalse(server.reclaimable({"metadata": {**meta, "annotations": {server.REPORTED: "reported"}}, "status": {"phase": "Succeeded"}}))
+        compute.ended({"type": "DELETED", "object": {"metadata": {"name": "gone", "labels": {server.TOOK: "13.1"}}, "status": {"phase": "Running"}}})
+        self.assertEqual(signer.submits[1], ("ducktape-industries/resources", server.resources_report(13, 1, server.CANCELLED)))
+
+    def test_a_beat_carries_each_nodes_load_read_from_its_allocatable_and_kubelet_summary(self):
+        node = {"metadata": {"name": "lat-build-1"}, "status": {"allocatable": {"cpu": "63500m", "memory": "512Gi"}, "addresses": [{"type": "Hostname", "address": "h"}, {"type": "InternalIP", "address": "10.0.0.1"}]}}
+        summary = {"node": {"cpu": {"usageNanoCores": 12_345_678_901}, "memory": {"workingSetBytes": 7}}}
+        self.assertEqual(server.internal_ip(node), "10.0.0.1")
+        self.assertEqual(server.node_load(node, summary), [
+            ("node.lat-build-1.cpu_used_m", 12_345),
+            ("node.lat-build-1.cpu_m", 63_500),
+            ("node.lat-build-1.memory_used", 7),
+            ("node.lat-build-1.memory", 512 << 30),
+        ])
+        beat = server.resources_beat("lat1", 3, [("k", 5)])
+        self.assertEqual(beat, server.u8(server.RESOURCES_BEAT) + server.borsh_text("lat1") + server.u64(3) + server.u32(1) + server.borsh_text("k") + server.u64(5))
 
     def test_a_run_its_requester_deleted_is_reported_cancelled_whatever_it_exited(self):
         compute, signer, _ = offering((12, 1))
