@@ -546,7 +546,12 @@ of its node fails (status, seating, the halo program's changes or the next
 block), or it reaches every validator and none serves the lane, the round
 ends and the box tries again a block time later, for as long as it runs,
 logging `egress_node_lost` at the first failure and at each power of two
-after. Before its first status read answers it knows no block time, so it
+after. A round in which the relays tell the box nothing (no session message
+of any kind) for one egress wait of blocks (`DEFAULT_WAIT`, 64), counted on
+its node's own block changes, ends as `Silent`: a healthy relay tells the box
+something on every tip, and egress's default wait is the span a request that
+names no wait of its own lives, so a session, dial or link that never answers
+after a relay restarts holds the box no longer than that. Before its first status read answers it knows no block time, so it
 tries again each time its halo link to `--relay-key` changes: while halo
 stays linked and the node's HTTP keeps failing, it waits for the next link
 change. It stops only when its identity, its `egress.toml` or the halo socket

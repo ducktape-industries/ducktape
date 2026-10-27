@@ -7,14 +7,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use abi::role::egress::{Answer, CROSSPOND, Op, RequestRow};
+use abi::role::egress::{Answer, CROSSPOND, DEFAULT_WAIT, Op, RequestRow};
 use abi::role::{self, validators};
 use abi::{BlobId, NetworkId, ProgramId, Refusal};
 use borsh::{BorshDeserialize, BorshSerialize};
 use commonware_codec::DecodeExt as _;
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use futures::channel::{mpsc, oneshot};
-use futures::{FutureExt as _, StreamExt as _};
+use futures::{FutureExt as _, Stream, StreamExt as _};
 use halo::{Class, Halo, Lane, Seat};
 use host::{Layer, RECENT, Tip};
 use node::{BLOCK_BYTES, Frame, Preconfirm, Source};
@@ -449,6 +449,7 @@ pub async fn serve_box<E: commonware_runtime::Metrics>(
     let mut lost: u64 = 0;
     let mut attempts: u64 = 0;
     loop {
+        let heard = server.heard.clone();
         let round = serve_round(
             &halo,
             &streams,
@@ -456,8 +457,11 @@ pub async fn serve_box<E: commonware_runtime::Metrics>(
             client,
             &mut block_time,
             &mut lost,
-        )
-        .await;
+        );
+        let round = tokio::select! {
+            round = round => round,
+            silent = silence(client, &heard) => Err(silent),
+        };
         let Err(error) = round else {
             attempts = 0;
             continue;
@@ -479,6 +483,34 @@ pub async fn serve_box<E: commonware_runtime::Metrics>(
             }
         }
     }
+}
+
+async fn silence(client: &Client, heard: &AtomicU64) -> Error {
+    match client.changes(RECENT).await {
+        Ok(blocks) => silent(blocks, heard, DEFAULT_WAIT).await,
+        Err(error) => error,
+    }
+}
+
+async fn silent<T, S: Stream<Item = Result<T>> + Unpin>(
+    mut blocks: S,
+    heard: &AtomicU64,
+    wait: u64,
+) -> Error {
+    let mut last = heard.load(Ordering::Relaxed);
+    let mut quiet = 0;
+    while let Some(block) = blocks.next().await {
+        if let Err(error) = block {
+            return error;
+        }
+        let now = heard.load(Ordering::Relaxed);
+        quiet = if now == last { quiet + 1 } else { 0 };
+        last = now;
+        if quiet >= wait {
+            return Error::Silent(quiet);
+        }
+    }
+    Error::Closed
 }
 
 async fn serve_round(
@@ -582,6 +614,7 @@ struct Server {
     block_time_ms: Option<u64>,
     clock: watch::Sender<Clock>,
     took: bool,
+    heard: Arc<AtomicU64>,
     answers: mpsc::UnboundedSender<(u64, Called)>,
     answered: mpsc::UnboundedReceiver<(u64, Called)>,
     calls: Calls<AbortHandle>,
@@ -602,6 +635,7 @@ impl Server {
             block_time_ms: None,
             clock: watch::channel(Clock::default()).0,
             took: false,
+            heard: Arc::new(AtomicU64::new(0)),
             answers,
             answered,
             calls: Calls::default(),
@@ -618,12 +652,14 @@ impl Server {
             took: AtomicBool::new(false),
         };
         let (heard, mut hearing) = mpsc::unbounded();
+        let count = self.heard.clone();
         let reading = async {
             loop {
                 let message = match read::<_, ToBox>(&mut reader, u32::MAX as usize).await {
                     Ok(message) => message,
                     Err(_) => break,
                 };
+                count.fetch_add(1, Ordering::Relaxed);
                 if let ToBox::Taken { tag, verdict } = message {
                     link.took.store(true, Ordering::Relaxed);
                     let waiter = locked(&link.waiting)
@@ -735,7 +771,10 @@ impl Server {
             bodies: &self.bodies,
             link,
         };
-        for step in steps {
+        let (sends, starts): (Vec<Step>, Vec<Step>) = steps
+            .into_iter()
+            .partition(|step| matches!(step, Step::Send(_)));
+        for step in starts.into_iter().chain(sends) {
             execute(&remote, &mut self.desk, &mut self.calls, step, role).await;
         }
     }

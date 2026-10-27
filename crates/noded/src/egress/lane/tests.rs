@@ -452,3 +452,88 @@ async fn a_box_holds_no_call_for_a_request_that_left_the_assigned_list() {
 }
 
 mod deadline;
+
+fn blocks<'a>(
+    heard: &'a AtomicU64,
+    plan: Vec<(bool, Result<()>)>,
+) -> impl Stream<Item = Result<()>> + Unpin + 'a {
+    futures::stream::iter(plan).map(move |(told, block)| {
+        if told {
+            heard.fetch_add(1, Ordering::Relaxed);
+        }
+        block
+    })
+}
+
+#[tokio::test]
+async fn a_round_whose_relays_tell_the_box_nothing_for_one_wait_of_blocks_is_silent() {
+    let heard = AtomicU64::new(0);
+    let plan = (0..5).map(|_| (false, Ok(()))).collect();
+    let said = silent(blocks(&heard, plan), &heard, 3).await;
+    assert!(matches!(said, Error::Silent(3)), "{said}");
+}
+
+#[tokio::test]
+async fn a_relay_heard_between_blocks_keeps_the_round_until_the_node_closes_its_stream() {
+    let heard = AtomicU64::new(0);
+    let plan = (0..12).map(|block| (block % 2 == 0, Ok(()))).collect();
+    let said = silent(blocks(&heard, plan), &heard, 2).await;
+    assert!(matches!(said, Error::Closed), "{said}");
+    assert_eq!(heard.load(Ordering::Relaxed), 6);
+}
+
+#[tokio::test]
+async fn a_block_stream_that_fails_ends_the_round_with_its_error() {
+    let heard = AtomicU64::new(0);
+    let plan = vec![(false, Ok(())), (false, Err(Error::Stopped))];
+    let said = silent(blocks(&heard, plan), &heard, 3).await;
+    assert!(matches!(said, Error::Stopped), "{said}");
+}
+
+#[tokio::test]
+async fn a_session_dropped_while_a_resent_answer_waits_has_started_every_call_its_read_launched() {
+    let (base, _chunks, _) = service().await;
+    let (_dir, mut server) = server(&base);
+    let (mut relay, stream) = Relay::new();
+    let first = async move {
+        relay.hello().await;
+        relay.body(1, "ping").await;
+        relay.reading(5, vec![whole(1)]).await;
+        relay.op(Verdict::Pending).await;
+    };
+    let (served, ()) = tokio::join!(server.session(stream), first);
+    assert!(served);
+    let (mut relay, stream) = Relay::new();
+    let second = async move {
+        relay.hello().await;
+        relay.body(2, "ping").await;
+        relay.reading(6, vec![whole(1), whole(2)]).await;
+        relay.frame().await;
+        relay
+    };
+    let held = tokio::select! {
+        _ = server.session(stream) => panic!("the relay keeps the session open"),
+        relay = second => relay,
+    };
+    assert!(
+        server.calls.running().contains(&2),
+        "request 2 has its call"
+    );
+    drop(held);
+}
+
+#[tokio::test]
+async fn every_message_a_relay_tells_the_box_counts_as_heard() {
+    let (base, _chunks, _) = service().await;
+    let (_dir, mut server) = server(&base);
+    let (mut relay, stream) = Relay::new();
+    let relaying = async move {
+        relay.hello().await;
+        relay.body(1, "ping").await;
+        relay.reading(5, vec![whole(1)]).await;
+        relay.op(Verdict::Pending).await;
+    };
+    let (served, ()) = tokio::join!(server.session(stream), relaying);
+    assert!(served);
+    assert_eq!(server.heard.load(Ordering::Relaxed), 4);
+}

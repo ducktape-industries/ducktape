@@ -952,6 +952,7 @@ impl Fault for Error {
             | Error::Offloaded(_)
             | Error::Egress(_)
             | Error::Unrelayed
+            | Error::Silent(_)
             | Error::MachineIsIdentity
             | Error::Unrolled(_)
             | Error::Cut

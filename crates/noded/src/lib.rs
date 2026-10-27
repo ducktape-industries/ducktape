@@ -158,6 +158,8 @@ pub enum Error {
     Egress(#[from] egress::Refused),
     #[error("no relay node serves the egress lane")]
     Unrelayed,
+    #[error("the egress relays told this box nothing for {0} blocks")]
+    Silent(u64),
     #[error("machine.key is this workspace's identity key: a machine signs with a key of its own")]
     MachineIsIdentity,
     #[error("{0}")]
