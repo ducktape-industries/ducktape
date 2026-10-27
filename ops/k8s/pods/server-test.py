@@ -5729,6 +5729,8 @@ class ComputeSigner:
         self.puts = []
         self.refusing = False
         self.returned = "00ff"
+        self.pages = {None: ([], None)}
+        self.states = {}
 
     def key(self):
         return b"k" * 32
@@ -5744,6 +5746,16 @@ class ComputeSigner:
         if program == "ducktape-industries/resources" and request == server.resources_kind("compute"):
             kind = text("compute") + server.u64(17) + bytes(4) + text("one pod") + bytes([0, 0]) + server.u64(4)
             return ran(bytes([0, 1]) + kind)
+        if program == "ducktape-industries/resources" and request[:1] == server.u8(server.RESOURCES_HOLDS):
+            for after, (items, then) in self.pages.items():
+                if request == server.resources_holds(21, "lat1", after):
+                    page = b"".join(holding(*item) for item in items)
+                    return ran(bytes([9]) + server.u64(960) + server.u32(len(items)) + page + server.borsh_option(then, server.borsh_bytes))
+        if program == "ducktape-industries/resources" and request[:1] == server.u8(server.RESOURCES_ASSIGNMENT):
+            for (asked, attempt), state in self.states.items():
+                if request == server.resources_assignment(asked, attempt):
+                    return ran(bytes([8, 1]) + holding(asked, attempt, False, state))
+            return ran(bytes([8, 0]))
         if program == "egress" and request[:1] == server.u8(server.EGRESS_PLACED):
             placed = server.u8(0) if self.placed is None else server.u8(1) + server.u64(self.placed[0]) + server.u32(self.placed[1])
             return ran(server.u8(server.EGRESS_PLACED) + placed)
@@ -5754,6 +5766,12 @@ class ComputeSigner:
         if self.refusing:
             return ran(POOLED + b"landed 960 rejected not_found: no kind compute\n")
         return ran(POOLED + f"landed 960 applied {self.returned}\n".encode())
+
+
+def holding(request, attempt, notary, state=(1,)):
+    noted = server.u8(1) + server.u64(5) + text("notary") if notary else server.u8(0)
+    reason = text("default") + text("56") + server.u64(0) + server.u32(1) + server.u8(4)
+    return server.u64(request) + server.u32(attempt) + server.u64(21) + text("lat1") + noted + server.u64(900) + reason + bytes(state)
 
 
 def placed_containers(run):
@@ -5863,8 +5881,55 @@ class Compute(unittest.TestCase):
             compute.beats()
         kind = ("ducktape-industries/resources", server.resources_kind("compute"))
         self.assertEqual([asked for asked in signer.queries if asked == kind], [kind, kind])
-        self.assertEqual(signer.submits[1:], [("ducktape-industries/resources", server.resources_beat("lat1", compute.free()))])
-        self.assertEqual(pauses[0], server.EGRESS_WAIT * compute.block_ms / 2000)
+        beat = ("ducktape-industries/resources", server.resources_beat("lat1", compute.free()))
+        self.assertEqual(signer.submits[1:], [beat, beat])
+        self.assertEqual(pauses[0], server.EGRESS_WAIT * compute.block_ms / 3000)
+
+    def test_a_beat_still_unlanded_holds_back_no_beat_after_it(self):
+        compute, signer, kube = offering(None)
+        compute.offered()
+        spawned, pauses = [], []
+
+        class Stopped(Exception):
+            pass
+
+        def pause(seconds):
+            pauses.append(seconds)
+            if len(pauses) > 2:
+                raise Stopped
+
+        compute.spawn = lambda target, *args: spawned.append(target)
+        compute.pause = pause
+        with self.assertRaises(Stopped):
+            compute.beats()
+        self.assertEqual(spawned, [compute.beat] * 3)
+        self.assertEqual(len(signer.submits), 1)
+
+    def test_a_took_pod_whose_run_the_offer_no_longer_holds_is_took_again_after_a_beat(self):
+        compute, signer, kube = offering(None)
+        compute.offered()
+        signer.returned = (server.u64(40) + server.u32(1)).hex()
+        signer.pages = {None: ([(12, 1, True)], b"next"), b"next": ([(15, 2, False)], None)}
+        signer.states = {(13, 1): (server.LOST,), (16, 1): (3, 0)}
+        requester = {server.REQUESTER: "56"}
+        kube.placed = [
+            {"metadata": {"name": "held", "labels": {**requester, server.TOOK: "12.1"}}, "status": {"phase": "Running"}},
+            {"metadata": {"name": "paged", "labels": {**requester, server.TOOK: "15.2"}}, "status": {"phase": "Running"}},
+            {"metadata": {"name": "lost", "labels": {**requester, server.TOOK: "13.1"}}, "status": {"phase": "Running"}},
+            {"metadata": {"name": "ended", "labels": {**requester, server.TOOK: "14.1"}}, "status": {"phase": "Succeeded"}},
+            {"metadata": {"name": "reported", "labels": {**requester, server.TOOK: "16.1"}}, "status": {"phase": "Running"}},
+            {"metadata": {"name": "unknown", "labels": {**requester, server.TOOK: "17.1"}}, "status": {"phase": "Running"}},
+        ]
+        compute.beat()
+        self.assertEqual(signer.submits[1:], [
+            ("ducktape-industries/resources", server.resources_beat("lat1", 0)),
+            ("ducktape-industries/resources", server.resources_took("lat1", 56, "compute")),
+        ])
+        self.assertEqual(kube.labels, [("lost", server.TOOK, "40.1")])
+        signer.refusing = True
+        kube.labels.clear()
+        compute.beat()
+        self.assertEqual(kube.labels, [])
 
     def test_a_placed_pod_is_named_by_its_tag_and_reports_its_end_once(self):
         compute, signer, kube = offering((12, 1))
@@ -6054,10 +6119,19 @@ class Compute(unittest.TestCase):
         report = ("ducktape-industries/resources", server.resources_report(12, 1, server.PASSED, LOG_BLOB))
         self.assertEqual(signer.submits[1:], [report, report])
 
-    def test_free_counts_placed_pods_whose_run_has_not_ended(self):
+    def test_free_counts_every_run_the_offer_holds_whether_placed_or_took(self):
         compute, _, kube = offering((12, 1))
-        kube.placed = [{"metadata": {"name": name}, "status": status} for name, status in (("a", PLACED_RUNNING), ("b", placed_exit(0)), ("c", {}))]
+        managed = dict([server.MANAGED])
+        kube.placed = [
+            {"metadata": {"name": "a", "labels": {**managed, server.PLACEMENT: "1.1"}}, "status": PLACED_RUNNING},
+            {"metadata": {"name": "b", "labels": {**managed, server.PLACEMENT: "2.1"}}, "status": placed_exit(0)},
+            {"metadata": {"name": "c", "labels": {**managed, server.TOOK: "3.1"}}, "status": PLACED_RUNNING},
+            {"metadata": {"name": "d", "labels": {server.TOOK: "4.1"}}, "status": {"phase": "Succeeded"}},
+            {"metadata": {"name": "e", "labels": {**managed}}, "status": PLACED_RUNNING},
+        ]
         self.assertEqual(compute.free(), 1)
+        kube.placed.append({"metadata": {"name": "f", "labels": {server.TOOK: "5.1"}}, "status": {"phase": "Running"}})
+        self.assertEqual(compute.free(), 0)
 
     def test_a_pod_whose_inputs_failed_to_fetch_is_reported_failed(self):
         compute, signer, _ = offering((12, 1))

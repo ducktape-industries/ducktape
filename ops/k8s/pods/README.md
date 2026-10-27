@@ -62,8 +62,9 @@ or through a member node's halo forward.
   name), `PODS_KIND` (a resources kind), `PODS_SERVICE` (this service's own egress name) and
   `PODS_CAPACITY` (its slots) all set, the service offers itself on start through
   `ducktape-industries/resources`, as the account its key acts as, reached by egress at
-  `PODS_SERVICE` with container isolation. It beats every half of the kind's lapse (the egress
-  wait, 64 blocks, where the kind names none). It names each pod `<offer>-<tag>-<request>`,
+  `PODS_SERVICE` with container isolation. It beats every third of the kind's lapse (the egress
+  wait, 64 blocks, where the kind names none), each beat sent on its own so a slow or unlanded one
+  holds back none after it. It names each pod `<offer>-<tag>-<request>`,
   where `<tag>` is resources' tag of its offer, so egress routes a later call by that name. A pod
   whose create egress placed (egress `Placed`) carries `ducktape.industries/placement`, and its
   end is reported to resources once: `Passed` or `Failed` by its phase, `Cancelled` when it is
@@ -80,9 +81,11 @@ or through a member node's halo forward.
   reported once, `Passed` or `Failed` by its run container for a pod the service made from a
   spec and by its phase for a manifest's, `Cancelled` when it is deleted first, with no log kept and nothing deleted: it stays its requester's as before. One
   Took refuses is made unrecorded, and one whose create fails is reported `Cancelled`. A watch of
-  its own follows such pods the service's managed watch does not select. On start the service
-  records the same way every running pod it made for a requester before it offered. Each beat carries the
-  load of the nodes `PODS_NODES` selects, read from each node's allocatable and its kubelet
+  its own follows such pods the service's managed watch does not select. After each beat that lands the service
+  records the same way every running pod it made for a requester that holds no run: one it made
+  before it offered, and one whose took run resources no longer holds and reads as lost (when the offer
+  lapsed), which is took again and relabelled. Each beat says its slots free
+  less every run it holds, placed or took, and carries the load of the nodes `PODS_NODES` selects, read from each node's allocatable and its kubelet
   summary: `node.<name>.cpu_used_m`, `cpu_m`, `memory_used` and `memory` (bytes), which the
   Compute view draws per node. With none of them set, nothing of this runs. Set some but not all, and the service
   refuses to start.

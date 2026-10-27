@@ -76,6 +76,9 @@ RESOURCES_OFFER = 4
 RESOURCES_BEAT = 6
 RESOURCES_REPORT = 12
 RESOURCES_TOOK = 20
+RESOURCES_ASSIGNMENT = 8
+RESOURCES_HOLDS = 9
+LOST = 6
 PARK = 1
 CONTAINER_ISOLATION = 1
 PASSED = 0
@@ -968,6 +971,50 @@ def took_of(returned):
     if len(data) < 12:
         raise Refused(502, "resources answered Took with no placement")
     return int.from_bytes(data[:8], "little"), int.from_bytes(data[8:12], "little")
+
+
+def resources_holds(provider, name, after):
+    return u8(RESOURCES_HOLDS) + u64(provider) + borsh_text(name) + borsh_option(after, borsh_bytes) + u8(0)
+
+
+def resources_assignment(request, attempt):
+    return u8(RESOURCES_ASSIGNMENT) + u64(request) + u32(attempt)
+
+
+def assignment_of(reader):
+    request = reader.u64()
+    attempt = int.from_bytes(reader.take(4), "little")
+    reader.u64()
+    reader.bytes()
+    if reader.u8() == 1:
+        reader.u64()
+        reader.bytes()
+    reader.u64()
+    reader.bytes()
+    reader.bytes()
+    reader.u64()
+    reader.take(4)
+    reader.u8()
+    state = reader.u8()
+    if state == 3:
+        reader.u8()
+    return f"{request}.{attempt}", state
+
+
+def assignment_state(reply):
+    reader = Reader(reply)
+    if reader.u8() != RESOURCES_ASSIGNMENT:
+        raise Refused(502, "resources answered an assignment with something else")
+    return assignment_of(reader)[1] if reader.u8() == 1 else None
+
+
+def holds_of(reply):
+    reader = Reader(reply)
+    if reader.u8() != RESOURCES_HOLDS:
+        raise Refused(502, "resources answered an offer's holds with something else")
+    reader.u64()
+    held = {assignment_of(reader)[0] for _ in range(int.from_bytes(reader.take(4), "little"))}
+    return held, (reader.bytes() if reader.u8() == 1 else None)
 
 
 def node_load(node, summary):
@@ -3604,6 +3651,8 @@ class Compute:
         self.capacity = capacity
         self.block_ms = block_ms
         self.tag = None
+        self.provider = None
+        self.adopting = threading.Lock()
         self.spawn = lambda target, *args: threading.Thread(target=target, args=args, daemon=True).start()
         self.pause = time.sleep
         self.lock = threading.Lock()
@@ -3628,13 +3677,14 @@ class Compute:
         provider = account_of(self.asked(IDENTITY, identity_of_key(self.signer.key()), "whose key this service signs with"))
         if provider is None:
             raise Refused(502, "this service's key acts as no account, so it offers no compute")
+        self.provider = provider
         self.tag = tag_of(provider, self.offer)
         self.sent(resources_offer(self.offer, self.kind, self.capacity, self.service), "offered")
 
     def free(self):
-        listed = self.kube.labelled(PLACEMENT)
+        listed = self.kube.labelled(REQUESTER)
         pods = json.loads(listed.out).get("items", []) if listed.code == 0 else []
-        running = sum(1 for pod in pods if ended_outcome(pod) is None)
+        running = sum(1 for pod in pods if holding(pod))
         return max(0, self.capacity - running)
 
     def beats(self):
@@ -3644,11 +3694,36 @@ class Compute:
             except Refused as refused:
                 say("pods_compute_unread", offer=self.offer, detail=json.dumps(refused.sentence))
                 lapse = EGRESS_WAIT
-            self.pause(lapse * self.block_ms / 2000)
-            try:
-                self.sent(resources_beat(self.offer, self.free(), self.load()), "beat")
-            except Refused:
-                pass
+            self.spawn(self.beat)
+            self.pause(lapse * self.block_ms / 3000)
+
+    def beat(self):
+        try:
+            self.sent(resources_beat(self.offer, self.free(), self.load()), "beat")
+        except Refused:
+            return
+        self.adopted()
+
+    def held(self):
+        held, after = set(), None
+        try:
+            while True:
+                page, after = holds_of(self.asked(RESOURCES_PROGRAM, resources_holds(self.provider, self.offer, after), f"what offer {self.offer} holds"))
+                held |= page
+                if after is None:
+                    return held
+        except Refused as refused:
+            say("pods_compute_unread", offer=self.offer, detail=json.dumps(refused.sentence))
+            return None
+
+    def lost(self, placement):
+        request, _, attempt = placement.partition(".")
+        try:
+            state = assignment_state(self.asked(RESOURCES_PROGRAM, resources_assignment(int(request), int(attempt)), f"run {placement}'s state"))
+        except Refused as refused:
+            say("pods_compute_unread", offer=self.offer, detail=json.dumps(refused.sentence))
+            return False
+        return state == LOST
 
     def claimed(self, asked, pod, requester):
         request = int(asked["request"])
@@ -3685,12 +3760,24 @@ class Compute:
         return placement
 
     def adopted(self):
+        if not self.adopting.acquire(blocking=False):
+            return
+        try:
+            self.adopt()
+        finally:
+            self.adopting.release()
+
+    def adopt(self):
         listed = self.kube.labelled(REQUESTER)
         pods = json.loads(listed.out).get("items", []) if listed.code == 0 else []
+        took = any(TOOK in ((pod.get("metadata") or {}).get("labels") or {}) for pod in pods)
+        held = self.held() if took else set()
         for pod in pods:
             meta = pod.get("metadata") or {}
             labels = meta.get("labels") or {}
-            if PLACEMENT in labels or TOOK in labels or took_outcome(pod) is not None or "deletionTimestamp" in meta:
+            if PLACEMENT in labels or took_outcome(pod) is not None or "deletionTimestamp" in meta:
+                continue
+            if TOOK in labels and (held is None or labels[TOOK] in held or not self.lost(labels[TOOK])):
                 continue
             placement = self.took({"metadata": {"name": meta["name"], "labels": {}}}, requester_of(labels))
             if placement is not None:
@@ -3768,6 +3855,15 @@ def ended_outcome(pod):
     return PASSED if passed else FAILED
 
 
+def holding(pod):
+    labels = (pod.get("metadata") or {}).get("labels") or {}
+    if PLACEMENT in labels:
+        return ended_outcome(pod) is None
+    if TOOK in labels:
+        return took_outcome(pod) is None
+    return False
+
+
 def took_outcome(pod):
     if ((pod.get("metadata") or {}).get("labels") or {}).get(MANAGED[0]) == MANAGED[1]:
         return ended_outcome(pod)
@@ -3833,7 +3929,6 @@ class Service:
         self.notifier.ended = compute.ended
         compute.offered()
         self.background.start(self.notifier.watch, f"{TOOK},{MANAGED[0]}!={MANAGED[1]}", compute.ended)
-        self.background.start(compute.adopted)
         self.background.start(compute.beats)
 
     def stop_background(self):
