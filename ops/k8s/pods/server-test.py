@@ -6086,16 +6086,95 @@ class Compute(unittest.TestCase):
 
     def test_a_beat_carries_each_nodes_load_read_from_its_allocatable_and_kubelet_summary(self):
         node = {"metadata": {"name": "lat-build-1"}, "status": {"allocatable": {"cpu": "63500m", "memory": "512Gi"}, "addresses": [{"type": "Hostname", "address": "h"}, {"type": "InternalIP", "address": "10.0.0.1"}]}}
-        summary = {"node": {"cpu": {"usageNanoCores": 12_345_678_901}, "memory": {"workingSetBytes": 7}}}
+        summary = {"node": {"cpu": {"usageNanoCores": 12_345_678_901}, "memory": {"workingSetBytes": 7}, "fs": {"usedBytes": 9, "capacityBytes": 99}}}
         self.assertEqual(server.internal_ip(node), "10.0.0.1")
         self.assertEqual(server.node_load(node, summary), [
             ("node.lat-build-1.cpu_used_m", 12_345),
             ("node.lat-build-1.cpu_m", 63_500),
             ("node.lat-build-1.memory_used", 7),
             ("node.lat-build-1.memory", 512 << 30),
+            ("node.lat-build-1.disk_used", 9),
+            ("node.lat-build-1.disk", 99),
         ])
         beat = server.resources_beat("lat1", 3, [("k", 5)])
         self.assertEqual(beat, server.u8(server.RESOURCES_BEAT) + server.borsh_text("lat1") + server.u64(3) + server.u32(1) + server.borsh_text("k") + server.u64(5))
+
+    def test_a_beat_names_each_held_runs_load_and_node_by_its_placement_and_leaves_other_pods_out(self):
+        summary = {"pods": [
+            {"podRef": {"name": "a.b", "namespace": "ns"}, "cpu": {"usageNanoCores": 2_500_000_000}, "memory": {"workingSetBytes": 5}, "ephemeral-storage": {"usedBytes": 6}},
+            {"podRef": {"name": "b", "namespace": "other"}, "cpu": {"usageNanoCores": 1}},
+            {"podRef": {"name": "c", "namespace": "ns"}},
+        ]}
+        used = server.pods_load(summary, "ns", "x.pod.y")
+        self.assertEqual(used, {"a.b": ("x.pod.y", 2500, 5, 6), "c": ("x.pod.y", 0, 0, 0)})
+        pods = [
+            {"metadata": {"name": "a.b", "labels": {server.TOOK: "12.1"}}, "status": {"phase": "Running"}},
+            {"metadata": {"name": "c", "labels": {}}, "status": {"phase": "Running"}},
+            {"metadata": {"name": "gone", "labels": {server.TOOK: "13.1"}}, "status": {"phase": "Running"}},
+        ]
+        self.assertEqual(server.run_readings(used, pods), [
+            ("run.12.1.cpu_used_m", 2500), ("run.12.1.memory_used", 5), ("run.12.1.disk_used", 6), ("run.12.1.node.x.pod.y", 1),
+        ])
+
+    def test_a_deleted_run_leaves_nothing_behind_in_what_the_service_described(self):
+        compute, signer, _ = offering(None)
+        compute.offered()
+        spec = {"nodeName": "n", "containers": []}
+        for request in range(1, 4):
+            meta = {"name": f"w{request}", "labels": {server.TOOK: f"{request}.1"}}
+            signer.refusing = request == 2
+            compute.ended({"type": "MODIFIED", "object": {"metadata": meta, "spec": spec, "status": {"phase": "Running"}}})
+            compute.ended({"type": "DELETED", "object": {"metadata": meta, "spec": spec, "status": {"phase": "Running"}}})
+        self.assertEqual((compute.described, compute.undescribed), (set(), set()))
+        pending = []
+        compute.spawn = lambda target, *args: pending.append((target, args))
+        meta = {"name": "w9", "labels": {server.TOOK: "9.1"}}
+        compute.ended({"type": "MODIFIED", "object": {"metadata": meta, "spec": spec, "status": {"phase": "Running"}}})
+        compute.ended({"type": "DELETED", "object": {"metadata": meta, "spec": spec, "status": {"phase": "Running"}}})
+        signer.refusing = True
+        for target, args in pending:
+            target(*args)
+        self.assertEqual((compute.described, compute.undescribed), (set(), set()), "a describe refused after its pod was deleted marks nothing")
+
+    def test_a_run_on_a_node_is_described_once_with_its_card_and_a_refused_one_again(self):
+        compute, signer, _ = offering(None)
+        compute.offered()
+        inputs = [{"path": "/work", "forge": {"repo": "core", "commit": "c"}}]
+        meta = {"name": "w", "labels": {server.TOOK: "12.1", server.REQUESTER: "21"}, "annotations": {server.NOTIFY_CHANNEL: "j-566", server.NOTIFY_THREAD: "736"}, "creationTimestamp": "2026-10-27T15:00:00Z"}
+        spec = {
+            "nodeName": "lat-build-1",
+            "containers": [{"name": "run", "image": "img", "command": ["sleep", "infinity"], "env": [{"name": "TOKEN", "value": "secret"}]}],
+            "initContainers": [{"name": server.FETCH, "env": [{"name": "PODS_INPUTS", "value": json.dumps(inputs)}]}],
+        }
+        compute.ended({"type": "MODIFIED", "object": {"metadata": meta, "spec": {**spec, "nodeName": None}, "status": {"phase": "Pending"}}})
+        self.assertEqual(signer.puts, [])
+        running = {"metadata": meta, "spec": spec, "status": {"phase": "Running"}}
+        signer.refusing = True
+        compute.ended({"type": "MODIFIED", "object": running})
+        signer.refusing = False
+        compute.ended({"type": "MODIFIED", "object": running})
+        compute.ended({"type": "MODIFIED", "object": running})
+        self.assertEqual(len(signer.puts), 2)
+        kind, [card] = signer.puts[1]
+        self.assertEqual(kind, server.CARD_KIND)
+        self.assertNotIn(b"secret", card)
+        self.assertEqual(json.loads(card), {
+            "pod": "w", "node": "lat-build-1", "requester": "21", "notify": {"channel": "j-566", "thread": "736"}, "inputs": inputs,
+            "containers": [{"name": "run", "image": "img", "command": ["sleep", "infinity"], "args": [], "workdir": None, "env": ["TOKEN"]}],
+            "created": "2026-10-27T15:00:00Z",
+        })
+        described = ("ducktape-industries/resources", server.resources_describe(12, 1, LOG_BLOB))
+        self.assertEqual(signer.submits[1:], [described, described])
+        signer.submits.clear()
+        later = {**meta, "labels": {server.TOOK: "13.1", server.REQUESTER: "21"}}
+        signer.refusing = True
+        compute.ended({"type": "MODIFIED", "object": {"metadata": later, "spec": spec, "status": {"phase": "Running"}}})
+        signer.refusing = False
+        compute.ended({"type": "MODIFIED", "object": {"metadata": later, "spec": spec, "status": {"phase": "Succeeded"}}})
+        retried = ("ducktape-industries/resources", server.resources_describe(13, 1, LOG_BLOB))
+        self.assertIn(retried, signer.submits[1:], "a card refused while running is tried again when the run ends")
+        compute.ended({"type": "MODIFIED", "object": {"metadata": later, "spec": spec, "status": {"phase": "Succeeded"}}})
+        self.assertEqual(signer.submits.count(retried), 2, "refused once, kept once: once it is kept, an ended run's later events describe it no more")
 
     def test_a_run_its_requester_deleted_is_reported_cancelled_whatever_it_exited(self):
         compute, signer, _ = offering((12, 1))

@@ -86,8 +86,12 @@ or through a member node's halo forward.
   before it offered, and one whose took run resources no longer holds and reads as lost (when the offer
   lapsed), which is took again and relabelled. Each beat says its slots free
   less every run it holds, placed or took, and carries the load of the nodes `PODS_NODES` selects, read from each node's allocatable and its kubelet
-  summary: `node.<name>.cpu_used_m`, `cpu_m`, `memory_used` and `memory` (bytes), which the
-  Compute view draws per node. With none of them set, nothing of this runs. Set some but not all, and the service
+  summary: `node.<name>.cpu_used_m`, `cpu_m`, `memory_used`, `memory`, `disk_used` and `disk` (bytes, the node's
+  filesystem), and each held run's own use from the same summaries, as `run.<request>.<attempt>.cpu_used_m`,
+  `memory_used` and `disk_used` (its pod's ephemeral storage) with `run.<request>.<attempt>.node.<name>` (1) naming its node, which the Compute view draws per node and run.
+  Once a run's pod is on a node, the service describes it once with resources `Describe`: a blob of kind
+  `card` holding its pod, node, requester, notify channel and thread, inputs, and each container's image,
+  command, args, workdir and env names (never values). With none of them set, nothing of this runs. Set some but not all, and the service
   refuses to start.
 - Keeping a run's results: a pod `POST /v1/pods` makes with `keep: {"to": <files folder>,
   "paths": [<absolute paths in the pod>]}` is a finite run whose results the service gathers.

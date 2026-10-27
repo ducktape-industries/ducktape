@@ -78,6 +78,8 @@ RESOURCES_REPORT = 12
 RESOURCES_TOOK = 20
 RESOURCES_ASSIGNMENT = 8
 RESOURCES_HOLDS = 9
+RESOURCES_DESCRIBE = 21
+CARD_KIND = "card"
 LOST = 6
 PARK = 1
 CONTAINER_ISOLATION = 1
@@ -1026,8 +1028,73 @@ def node_load(node, summary):
         (f"node.{name}.cpu_m", int(quantity(allocatable.get("cpu", "0")) * 1000)),
         (f"node.{name}.memory_used", (used.get("memory") or {}).get("workingSetBytes") or 0),
         (f"node.{name}.memory", int(quantity(allocatable.get("memory", "0")))),
+        (f"node.{name}.disk_used", (used.get("fs") or {}).get("usedBytes") or 0),
+        (f"node.{name}.disk", (used.get("fs") or {}).get("capacityBytes") or 0),
     ]
     return [(key, int(value)) for key, value in readings]
+
+
+def pods_load(summary, namespace, node):
+    used = {}
+    for pod in summary.get("pods") or []:
+        ref = pod.get("podRef") or {}
+        if ref.get("namespace") != namespace:
+            continue
+        used[ref.get("name")] = (
+            node,
+            ((pod.get("cpu") or {}).get("usageNanoCores") or 0) // 1_000_000,
+            (pod.get("memory") or {}).get("workingSetBytes") or 0,
+            (pod.get("ephemeral-storage") or {}).get("usedBytes") or 0,
+        )
+    return used
+
+
+def run_readings(used, pods):
+    readings = []
+    for pod in pods:
+        name = (pod.get("metadata") or {}).get("name")
+        labels = (pod.get("metadata") or {}).get("labels") or {}
+        placement = labels.get(PLACEMENT, labels.get(TOOK))
+        if placement is None or not holding(pod) or name not in used:
+            continue
+        node, cpu, memory, disk = used[name]
+        readings += [
+            (f"run.{placement}.cpu_used_m", int(cpu)),
+            (f"run.{placement}.memory_used", int(memory)),
+            (f"run.{placement}.disk_used", int(disk)),
+            (f"run.{placement}.node.{node}", 1),
+        ]
+    return readings
+
+
+def resources_describe(request, attempt, card):
+    return u8(RESOURCES_DESCRIBE) + u64(request) + u32(attempt) + blob_id(card)
+
+
+def card_of(pod):
+    meta = pod.get("metadata") or {}
+    spec = pod.get("spec") or {}
+    notes = meta.get("annotations") or {}
+
+    def shown(container):
+        return {
+            "name": container.get("name"),
+            "image": container.get("image"),
+            "command": container.get("command") or [],
+            "args": container.get("args") or [],
+            "workdir": container.get("workingDir"),
+            "env": sorted(item["name"] for item in container.get("env") or []),
+        }
+
+    return {
+        "pod": meta.get("name"),
+        "node": spec.get("nodeName"),
+        "requester": (meta.get("labels") or {}).get(REQUESTER),
+        "notify": {"channel": notes.get(NOTIFY_CHANNEL), "thread": notes.get(NOTIFY_THREAD)},
+        "inputs": inputs_of(spec),
+        "containers": [shown(container) for container in spec.get("containers") or []],
+        "created": meta.get("creationTimestamp"),
+    }
 
 
 def internal_ip(node):
@@ -3652,13 +3719,15 @@ class Compute:
         self.block_ms = block_ms
         self.tag = None
         self.provider = None
+        self.described = set()
+        self.undescribed = set()
         self.adopting = threading.Lock()
         self.spawn = lambda target, *args: threading.Thread(target=target, args=args, daemon=True).start()
         self.pause = time.sleep
         self.lock = threading.Lock()
         self.reporting = set()
         self.keep = lambda name, said: None
-        self.load = lambda: []
+        self.load = lambda: ([], {})
 
     def asked(self, program, payload, what):
         reply = self.signer.query(program, payload)
@@ -3681,9 +3750,12 @@ class Compute:
         self.tag = tag_of(provider, self.offer)
         self.sent(resources_offer(self.offer, self.kind, self.capacity, self.service), "offered")
 
-    def free(self):
+    def requested(self):
         listed = self.kube.labelled(REQUESTER)
-        pods = json.loads(listed.out).get("items", []) if listed.code == 0 else []
+        return json.loads(listed.out).get("items", []) if listed.code == 0 else []
+
+    def free(self, pods=None):
+        pods = self.requested() if pods is None else pods
         running = sum(1 for pod in pods if holding(pod))
         return max(0, self.capacity - running)
 
@@ -3699,7 +3771,9 @@ class Compute:
 
     def beat(self):
         try:
-            self.sent(resources_beat(self.offer, self.free(), self.load()), "beat")
+            pods = self.requested()
+            readings, used = self.load()
+            self.sent(resources_beat(self.offer, self.free(pods), readings + run_readings(used, pods)), "beat")
         except Refused:
             return
         self.adopted()
@@ -3797,10 +3871,14 @@ class Compute:
         deleted = event.get("type") == "DELETED"
         noted = REPORTED in (meta.get("annotations") or {})
         outcome = ended_outcome(pod) if preserving else took_outcome(pod)
+        if not deleted and (outcome is None or placement in self.undescribed) and (pod.get("spec") or {}).get("nodeName"):
+            self.describing(pod, placement)
         with self.lock:
             held = placement in self.reporting
             if deleted:
                 self.reporting.discard(placement)
+                self.described.discard(placement)
+                self.undescribed.discard(placement)
             if held or noted or (outcome is None and not deleted):
                 return
             if not deleted:
@@ -3810,6 +3888,34 @@ class Compute:
         ran = state_of((pod.get("status") or {}).get("containerStatuses", []), RUN)
         logged = preserving and not deleted and ran is not None and ran["state"] != "waiting"
         self.spawn(self.reported, meta["name"], placement, int(request), int(attempt), outcome, deleted, logged, preserving)
+
+    def describing(self, pod, placement):
+        with self.lock:
+            if placement in self.described:
+                return
+            self.described.add(placement)
+        self.spawn(self.describe, pod, placement)
+
+    def describe(self, pod, placement):
+        request, _, attempt = placement.partition(".")
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "card.json"
+            path.write_text(json.dumps(card_of(pod), sort_keys=True))
+            put = self.signer.put([path], CARD_KIND)
+        why = failed(put)
+        try:
+            if why is not None:
+                raise Refused(502, f"run {placement}'s card was not put: {why}")
+            self.sent(resources_describe(int(request), int(attempt), put_answer(put.out.decode(), 1)["blobs"][0]), "described")
+        except Refused as refused:
+            say("pods_compute_undescribed", offer=self.offer, placement=placement, detail=json.dumps(refused.sentence))
+            with self.lock:
+                if placement in self.described:
+                    self.described.discard(placement)
+                    self.undescribed.add(placement)
+            return
+        with self.lock:
+            self.undescribed.discard(placement)
 
     def reported(self, name, placement, request, attempt, outcome, deleted, logged, preserving=True):
         try:
@@ -4750,17 +4856,19 @@ class Service:
         listed = self.kube.nodes(selector)
         if listed.code != 0:
             say("pods_load_unread", detail=json.dumps(failed(listed)))
-            return []
-        readings = []
+            return [], {}
+        readings, used = [], {}
         for node in json.loads(listed.out).get("items", []):
             host = internal_ip(node)
             if host is None:
                 continue
             try:
-                readings += node_load(node, self.stats.summary(host))
+                summary = self.stats.summary(host)
+                readings += node_load(node, summary)
+                used.update(pods_load(summary, self.kube.namespace, node["metadata"]["name"]))
             except (OSError, ValueError, Refused) as error:
                 say("pods_load_unread", node=node["metadata"]["name"], detail=json.dumps(str(error)))
-        return readings
+        return readings, used
 
     def usage(self):
         pods = self.items(self.kube.list(), "the pods were not listed")
