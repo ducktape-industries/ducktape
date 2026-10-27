@@ -3,6 +3,9 @@
 // lies until a commit moves it in. Every whole read is checked against the blob's id.
 
 mod frames;
+mod pack;
+#[cfg(test)]
+mod packing_tests;
 mod retention;
 mod segments;
 mod tidier;
@@ -23,6 +26,7 @@ use crate::contract::Entry;
 use crate::{Collision, Hasher, frame, header, id_of, is_kind, name_of, parse, parse_header};
 use segments::{Copier, Hit, Log, Plan, Round};
 
+pub use pack::{Packed, Packer};
 pub use retention::{Retaining, Retention};
 pub use tidier::{Tidied, Tidier};
 
@@ -114,6 +118,7 @@ struct Shared {
     log: Mutex<Log>,
     copier: Mutex<Copier>,
     moving: Mutex<Moving>,
+    bases: Mutex<pack::Bases>,
     partials: AtomicU64,
     held: fs::File,
     #[cfg(any(test, feature = "testkit"))]
@@ -232,6 +237,7 @@ impl Blobs {
             log: Mutex::new(log),
             copier: Mutex::new(copier),
             moving: Mutex::default(),
+            bases: Mutex::default(),
             partials: AtomicU64::new(0),
             held,
             #[cfg(any(test, feature = "testkit"))]
@@ -385,7 +391,7 @@ impl Blobs {
 
     pub fn write(&self, id: &BlobId, framed: &[u8]) -> Result<()> {
         if self.has(id) {
-            return Ok(());
+            return self.log().undoom(id);
         }
         self.keep(*id, framed)?;
         self.sync()
@@ -419,6 +425,7 @@ impl Blobs {
     pub fn promote(&self, stage: Stage) -> Result<Promoted> {
         let mut promoted = Promoted::default();
         let mut records = Vec::new();
+        let mut again = Vec::new();
         for (id, framed) in stage.framed {
             let waited_before = promoted.waiting;
             let looked = Instant::now();
@@ -428,6 +435,7 @@ impl Blobs {
             let waited = promoted.waiting - waited_before;
             promoted.looking += looked.elapsed().saturating_sub(waited);
             if held {
+                again.push(id);
                 continue;
             }
             let over = framed.len() as u64 > self.shared.sizes.segment;
@@ -441,6 +449,9 @@ impl Blobs {
             }
         }
         let mut log = self.locked(&mut promoted.waiting);
+        for id in &again {
+            log.undoom(id)?;
+        }
         log.rolled();
         let began = Instant::now();
         for record in &records {
@@ -754,9 +765,17 @@ impl Blobs {
 
     fn whole(&self, id: &BlobId, hit: Hit, once: bool) -> Result<Option<Vec<u8>>> {
         match hit {
-            Hit::Logged { file, logged, kind } => {
-                segments::framed(&file, id, &logged, &kind, once).map(Some)
+            Hit::Logged {
+                file,
+                logged,
+                kind,
+                chain,
+            } if logged.base().is_some() => {
+                self.rebuild(id, &file, &logged, &kind, &chain).map(Some)
             }
+            Hit::Logged {
+                file, logged, kind, ..
+            } => segments::framed(&file, id, &logged, &kind, once).map(Some),
             Hit::Framed { .. } => frames::whole(&self.framed_path(id), id),
         }
     }
@@ -831,9 +850,21 @@ impl Blobs {
 
     fn read_held(&self, id: &BlobId, hit: Hit, offset: u64, want: u64) -> Result<Option<Vec<u8>>> {
         match hit {
-            Hit::Logged { file, logged, kind } => {
-                segments::range(&file, id, &logged, &kind, offset, want).map(Some)
+            Hit::Logged {
+                file,
+                logged,
+                kind,
+                chain,
+            } if logged.base().is_some() => {
+                let framed = self.rebuild(id, &file, &logged, &kind, &chain)?;
+                let (header, body) = parse(&framed)
+                    .ok_or_else(|| Error::Corrupt(*id, "the frame does not parse".into()))?;
+                let (start, end) = window(header.len, offset, want);
+                Ok(Some(body[start as usize..end as usize].to_vec()))
             }
+            Hit::Logged {
+                file, logged, kind, ..
+            } => segments::range(&file, id, &logged, &kind, offset, want).map(Some),
             Hit::Framed { .. } => frames::read(&self.framed_path(id), id, offset, want),
         }
     }
@@ -877,7 +908,18 @@ impl Blobs {
 
     fn pieces(&self, id: &BlobId, hit: Hit) -> Result<Option<Pieces>> {
         match hit {
-            Hit::Logged { file, logged, kind } => {
+            Hit::Logged {
+                file,
+                logged,
+                kind,
+                chain,
+            } if logged.base().is_some() => {
+                let framed = self.rebuild(id, &file, &logged, &kind, &chain)?;
+                Ok(Some(Pieces::Whole(framed)))
+            }
+            Hit::Logged {
+                file, logged, kind, ..
+            } => {
                 let framed = segments::framed(&file, id, &logged, &kind, true)?;
                 Ok(Some(Pieces::Whole(framed)))
             }
@@ -886,6 +928,227 @@ impl Blobs {
                 Ok(frames.map(Pieces::Frames))
             }
         }
+    }
+
+    /// A record's frame. A delta's is rebuilt from `chain`, the bases its hit captured: the base's
+    /// frame first (from the cache, or rebuilt the same way), then the delta applied and the result
+    /// checked against `id`.
+    fn rebuild(
+        &self,
+        id: &BlobId,
+        file: &fs::File,
+        logged: &segments::Logged,
+        kind: &str,
+        chain: &[segments::Link],
+    ) -> Result<Vec<u8>> {
+        let Some(base) = logged.base() else {
+            return segments::framed(file, id, logged, kind, false);
+        };
+        let body = segments::delta_body(file, id, logged)?;
+        let base_framed = self.based_on(id, base, chain)?;
+        let framed = segments::undelta(id, kind, logged, &body, &base_framed)?;
+        verified(id, framed)
+    }
+
+    fn based_on(
+        &self,
+        id: &BlobId,
+        base: BlobId,
+        chain: &[segments::Link],
+    ) -> Result<Arc<Vec<u8>>> {
+        let cached = self.bases().get(&base);
+        if let Some(framed) = cached {
+            return Ok(framed);
+        }
+        let Some((link, rest)) = chain.split_first().filter(|(link, _)| link.id == base) else {
+            return Err(Error::Corrupt(
+                *id,
+                format!(
+                    "its delta base {} was not held when it was read, or lies past {} deltas",
+                    name_of(&base),
+                    pack::READ_DEPTH
+                ),
+            ));
+        };
+        let framed =
+            Arc::new(self.rebuild(&link.id, &link.file, &link.logged, &link.kind, rest)?);
+        self.bases().keep(base, framed.clone());
+        Ok(framed)
+    }
+
+    fn bases(&self) -> MutexGuard<'_, pack::Bases> {
+        self.shared
+            .bases
+            .lock()
+            .expect("the base cache is never poisoned")
+    }
+
+    /// `id`'s frame as a pack's base: logged records only, as a pin requires.
+    fn base_framed(&self, id: &BlobId) -> Result<Option<Arc<Vec<u8>>>> {
+        let cached = self.bases().get(id);
+        if let Some(framed) = cached {
+            return Ok(Some(framed));
+        }
+        let hit = self.log().hit(id);
+        let Some(Hit::Logged {
+            file,
+            logged,
+            kind,
+            chain,
+        }) = hit
+        else {
+            return Ok(None);
+        };
+        let framed = Arc::new(self.rebuild(id, &file, &logged, &kind, &chain)?);
+        self.bases().keep(*id, framed.clone());
+        Ok(Some(framed))
+    }
+
+    /// One bounded pass of packing: see `pack.rs`. Records it rewrites land as a tidy round's
+    /// copies do, each only if its whole record and its base are both still held then.
+    pub fn pack(&self, packer: &mut Packer) -> Result<Packed> {
+        let mut packed = Packed::default();
+        if packer.queue.is_empty() {
+            let page = self.log().packable(&mut packer.cursor, pack::REFILL);
+            packer.exhausted = page.ended;
+            packer.queue = page
+                .ids
+                .into_iter()
+                .filter(|id| !packer.seen.contains(id))
+                .collect();
+        }
+        if packer.queue.is_empty() {
+            packed.more = !packer.exhausted;
+            return Ok(packed);
+        }
+        let mut copier = self
+            .shared
+            .copier
+            .lock()
+            .expect("the copy stream is never poisoned");
+        let mut round = Round::default();
+        let mut pinned = Vec::new();
+        let batch = self.pack_batch(packer, &mut copier, &mut round, &mut pinned, &mut packed);
+        if let Err(error) = batch.and_then(|()| copier.sync()) {
+            let mut log = self.log();
+            log.strays(round, &mut copier);
+            log.unpin(&pinned)?;
+            return Err(error);
+        }
+        self.copied();
+        let landed = {
+            let mut log = self.log();
+            let landed = log.land(round, &mut copier);
+            log.unpin(&pinned)?;
+            landed
+        };
+        drop(copier);
+        for path in landed.drained.into_iter().chain(landed.unlink) {
+            gone(fs::remove_file(path))?;
+        }
+        packed.more = !packer.queue.is_empty() || !packer.exhausted;
+        Ok(packed)
+    }
+
+    /// Reads, fingerprints and maybe rewrites queued records up to the budget, pushing each delta
+    /// into `round` and each base it pinned into `pinned`, which the caller releases however this
+    /// ends.
+    fn pack_batch(
+        &self,
+        packer: &mut Packer,
+        copier: &mut Copier,
+        round: &mut Round,
+        pinned: &mut Vec<BlobId>,
+        packed: &mut Packed,
+    ) -> Result<()> {
+        let mut bases: BTreeMap<BlobId, Arc<Vec<u8>>> = BTreeMap::new();
+        let mut pending: BTreeMap<BlobId, BlobId> = BTreeMap::new();
+        while packed.read < pack::BUDGET {
+            let Some(id) = packer.queue.pop_front() else {
+                break;
+            };
+            let hit = self.log().hit(&id);
+            let Some(Hit::Logged {
+                file,
+                logged,
+                kind,
+                chain,
+            }) = hit
+            else {
+                continue;
+            };
+            let framed = match self.rebuild(&id, &file, &logged, &kind, &chain) {
+                Ok(framed) => framed,
+                Err(Error::Corrupt(..) | Error::Collision(_)) => continue,
+                Err(error) => return Err(error),
+            };
+            packer.seen.insert(id);
+            packed.read += framed.len() as u64;
+            let prints = pack::prints(&kind, &framed);
+            let whole = logged.base().is_none();
+            let wanted = whole && framed.len() >= pack::MIN_LEN && self.log().dependents(&id) == 0;
+            if wanted {
+                let mut best: Option<(BlobId, Vec<u8>)> = None;
+                for base in packer.candidates(&prints) {
+                    let usable = {
+                        let log = self.log();
+                        let mut at = base;
+                        let mut ahead = 0;
+                        while let Some(next) = pending.get(&at) {
+                            ahead += 1;
+                            at = *next;
+                        }
+                        let shallow = log
+                            .depth(&at, pack::PACK_DEPTH)
+                            .is_some_and(|depth| ahead + depth < pack::PACK_DEPTH);
+                        base != id && shallow && !log.doomed(&base)
+                    };
+                    if !usable {
+                        continue;
+                    }
+                    if let std::collections::btree_map::Entry::Vacant(slot) = bases.entry(base) {
+                        match self.base_framed(&base) {
+                            Ok(Some(framed)) => {
+                                slot.insert(framed);
+                            }
+                            Ok(None) | Err(Error::Corrupt(..) | Error::Collision(_)) => continue,
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    let base_framed = &bases[&base];
+                    let same_kind =
+                        parse(base_framed).is_some_and(|(header, _)| header.kind == kind);
+                    if !same_kind {
+                        continue;
+                    }
+                    let body = segments::delta(&framed, base_framed, pack::LEVEL)?;
+                    let smaller = best
+                        .as_ref()
+                        .is_none_or(|(_, kept)| body.len() < kept.len());
+                    if smaller {
+                        best = Some((base, body));
+                    }
+                }
+                if let Some((base, body)) = best {
+                    let saves = (body.len() as u64) * 10 < logged.encoded() * 9;
+                    let back = segments::undelta(&id, &kind, &logged, &body, &bases[&base]);
+                    let exact = back.is_ok_and(|back| back == framed);
+                    let held = saves && exact && self.log().pin(&base);
+                    if held {
+                        pinned.push(base);
+                        packed.written += round.delta(copier, id, &kind, logged, &body, base)?;
+                        pending.insert(id, base);
+                        packed.replaced += logged.encoded();
+                        packed.packed += 1;
+                    }
+                }
+            }
+            packer.remember(id, &prints);
+            if bases.len() > 64 {
+                bases.clear();
+            }
+        }
+        Ok(())
     }
 
     pub fn staged(&self, id: &BlobId) -> PathBuf {
@@ -922,7 +1185,9 @@ impl Blobs {
     }
 
     pub fn adopt(&self, id: &BlobId, from: &Path) -> Result<()> {
-        if !self.has(id) {
+        if self.has(id) {
+            self.log().undoom(id)?;
+        } else {
             let len = fs::metadata(from)?.len();
             let over = len > self.shared.sizes.segment;
             match over {

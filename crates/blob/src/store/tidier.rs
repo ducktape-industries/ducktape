@@ -6,7 +6,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use super::{Blobs, Result};
+use super::{Blobs, Packer, Result};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Tidied {
@@ -105,7 +105,16 @@ impl Drop for Tidier {
     }
 }
 
+/// Whether this node packs its blob store into deltas between tidy rounds: off unless
+/// `DUCKTAPE_BLOB_PACK=1`, so a build that carries packing still rolls back to one that cannot
+/// read a delta until an operator turns it on.
+fn packing() -> bool {
+    std::env::var_os("DUCKTAPE_BLOB_PACK").is_some_and(|value| value == "1")
+}
+
 fn tidying(blobs: &Blobs, bell: &Bell, said: &mut impl FnMut(&Tidied, Duration)) {
+    let packs = packing();
+    let mut packer = Packer::new();
     loop {
         let mut state = bell.state();
         while !state.due && !state.stop && state.placing.is_none() {
@@ -139,6 +148,34 @@ fn tidying(blobs: &Blobs, bell: &Bell, said: &mut impl FnMut(&Tidied, Duration))
                 %error,
                 "the blob store kept a worn segment or an old file this round; the next wake tries again"
             ),
+        }
+        if packs {
+            let began = Instant::now();
+            match blobs.pack(&mut packer) {
+                Ok(packed) => {
+                    if packed.packed > 0 {
+                        tracing::info!(
+                            target: "ducktape::blobs",
+                            event = "blob_packed",
+                            read = packed.read,
+                            packed = packed.packed,
+                            written = packed.written,
+                            replaced = packed.replaced,
+                            spent_ms = began.elapsed().as_millis() as u64,
+                            "the blob store rewrote records as deltas against similar ones"
+                        );
+                    }
+                    if packed.more {
+                        bell.state().due = true;
+                    }
+                }
+                Err(error) => tracing::warn!(
+                    target: "ducktape::blobs",
+                    event = "blob_pack_failed",
+                    %error,
+                    "the blob store kept its records whole this round; the next wake tries again"
+                ),
+            }
         }
         #[cfg(test)]
         {

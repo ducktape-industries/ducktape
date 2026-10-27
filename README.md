@@ -1459,6 +1459,18 @@ lies and moves them into segments, at most 16 MiB of them a block. Before an
 older build starts on the same workspace, `ducktape blob unpack`, run with the
 node stopped, writes every blob back as one framed file.
 
+With `DUCKTAPE_BLOB_PACK=1` the tidy thread also packs the segments, a bounded
+batch of records a round: it rewrites a record as a zstd delta against a similar
+record of the same kind already held (chosen by its lines' smallest hashes,
+never more than 10 deltas from a whole record) where that saves a tenth. A
+blob's id, kind and bytes never change, and every read rebuilds the frame and
+checks it against the id; peers and state sync get the original bytes. A
+removal of a blob some delta still names as its base waits, recorded in
+`blobs/seg/doomed`, until its last delta goes. The programs history packs from
+377 MB of records to 105 MB (Git's aggressive pack: 97 MB). A build without
+packing cannot read a packed record, so run `ducktape blob unpack` before
+rolling a packing node back to one.
+
 `/v1/heads` is a WebSocket of the chain's finalized heads, for a client that
 needs the chain's height and time without its blocks: one borsh `Head { height,
 id, time }` for each block the node applies. It opens with the newest head the

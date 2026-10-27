@@ -22,6 +22,9 @@ const APPLIED: [u8; 8] = *b"dtblobs1";
 const COPIED: [u8; 8] = *b"dtblobc1";
 const MARKED: u64 = APPLIED.len() as u64;
 const LEGACY: Origin = Origin { segment: 0, at: 0 };
+/// The file naming the blobs a removal found still serving as a delta's base: each line `+name`
+/// or `-name`, replayed at open. Losing it only keeps a base's bytes longer than needed.
+const DOOMED: &str = "doomed";
 
 #[derive(BorshSerialize, BorshDeserialize)]
 enum Head {
@@ -63,6 +66,18 @@ enum Head {
         crc: u32,
         frame: u64,
         frames: Vec<Frame>,
+        origin_segment: u64,
+        origin_at: u64,
+    },
+    /// A copy whose body is the blob's frame compressed against `base`'s frame as a zstd
+    /// raw-content dictionary: the tidy pass that packs writes it, never a block's put.
+    DeltaCopy {
+        id: BlobId,
+        kind: String,
+        len: u64,
+        encoded: u64,
+        crc: u32,
+        base: BlobId,
         origin_segment: u64,
         origin_at: u64,
     },
@@ -271,6 +286,57 @@ fn inflated_whole(id: &BlobId, kind: &str, logged: &Logged, body: &[u8]) -> Resu
     Ok(framed)
 }
 
+/// The encoded body of a delta record, checked against its checksum.
+pub(super) fn delta_body(file: &fs::File, id: &BlobId, logged: &Logged) -> Result<Vec<u8>> {
+    let mut body = vec![0u8; logged.encoded as usize];
+    read_at(file, &mut body, logged.body())?;
+    let intact = crc32fast::hash(&body) == logged.crc;
+    if !intact {
+        return Err(Error::Corrupt(
+            *id,
+            "its record's checksum disagrees with the bytes on disk".into(),
+        ));
+    }
+    Ok(body)
+}
+
+fn window_log(len: usize) -> u32 {
+    let bits = usize::BITS - len.max(1 << 10).saturating_sub(1).leading_zeros();
+    bits.clamp(10, WINDOW_LOG_MAX)
+}
+
+const WINDOW_LOG_MAX: u32 = 27;
+
+/// `framed` compressed with `base` as a zstd raw-content dictionary, its window wide enough to
+/// reach all of `base`.
+pub(super) fn delta(framed: &[u8], base: &[u8], level: i32) -> Result<Vec<u8>> {
+    let mut compressor = zstd::bulk::Compressor::with_dictionary(level, base)?;
+    let window = window_log(base.len() + framed.len());
+    compressor.set_parameter(zstd::stream::raw::CParameter::WindowLog(window))?;
+    Ok(compressor.compress(framed)?)
+}
+
+/// The frame a delta record holds, given its base's frame.
+pub(super) fn undelta(
+    id: &BlobId,
+    kind: &str,
+    logged: &Logged,
+    body: &[u8],
+    base: &[u8],
+) -> Result<Vec<u8>> {
+    let corrupt =
+        |error: io::Error| Error::Corrupt(*id, format!("its delta does not decode: {error}"));
+    let mut decompressor = zstd::bulk::Decompressor::with_dictionary(base).map_err(corrupt)?;
+    decompressor
+        .set_parameter(zstd::stream::raw::DParameter::WindowLogMax(WINDOW_LOG_MAX))
+        .map_err(corrupt)?;
+    let framed = decompressor
+        .decompress(body, framed_len(kind, logged.len) as usize)
+        .map_err(corrupt)?;
+    super::inflated(framed.len());
+    Ok(framed)
+}
+
 fn inflated_frames(
     file: &fs::File,
     id: &BlobId,
@@ -350,15 +416,31 @@ pub(super) struct Logged {
     len: u64,
     frame: u64,
     origin: Origin,
+    base: Option<BlobId>,
 }
 
 impl Logged {
+    /// The bytes its body takes on disk.
+    pub(super) fn encoded(&self) -> u64 {
+        self.encoded
+    }
+
+    /// The blob this record's body is a delta against, or none for a whole record.
+    pub(super) fn base(&self) -> Option<BlobId> {
+        self.base
+    }
+
     fn size(&self) -> u64 {
         8 + u64::from(self.head) + self.encoded
     }
 
     fn body(&self) -> u64 {
         self.at + 8 + u64::from(self.head)
+    }
+
+    /// A whole record of one zstd frame, which a tidy round reframes; a delta is never reframed.
+    fn unframed(&self) -> bool {
+        self.frame == 0 && self.base.is_none()
     }
 
     fn grows(&self) -> u64 {
@@ -380,11 +462,23 @@ enum Held {
     Framed { kind: u32, len: u64 },
 }
 
+/// One record of a delta's base chain, as the lock that found the delta saw it.
+#[derive(Clone)]
+pub(super) struct Link {
+    pub(super) id: BlobId,
+    pub(super) file: Arc<fs::File>,
+    pub(super) logged: Logged,
+    pub(super) kind: String,
+}
+
 pub(super) enum Hit {
     Logged {
         file: Arc<fs::File>,
         logged: Logged,
         kind: String,
+        /// For a delta, its bases from the nearest to the whole record, so a read rebuilds it from
+        /// the files they lay in then even if a release takes them meanwhile.
+        chain: Vec<Link>,
     },
     Framed {
         kind: String,
@@ -480,6 +574,27 @@ impl Plan {
                 round.spoiled.push(logged);
                 continue;
             }
+            if let Some(base) = logged.base {
+                let head = borsh::to_vec(&Head::DeltaCopy {
+                    id,
+                    kind,
+                    len: logged.len,
+                    encoded: logged.encoded,
+                    crc: logged.crc,
+                    base,
+                    origin_segment: logged.origin.segment,
+                    origin_at: logged.origin.at,
+                })?;
+                let (segment, at) = copier.append(&laid(&head, &body))?;
+                let copy = Logged {
+                    segment,
+                    at,
+                    head: head.len() as u32,
+                    ..logged
+                };
+                round.records.push((id, logged, copy));
+                continue;
+            }
             let carried = match logged.frame {
                 0 => reframed(&id, &kind, &logged, &body, copier.frame),
                 _ => frames_of(&self.file, &id, &logged, &kind).map(|frames| Encoded {
@@ -537,6 +652,45 @@ impl Plan {
 }
 
 impl Round {
+    /// Writes `id`'s frame as `body`, a delta against `base`'s frame, beside `from`, the whole
+    /// record it replaces once the round lands.
+    pub(super) fn delta(
+        &mut self,
+        copier: &mut Copier,
+        id: BlobId,
+        kind: &str,
+        from: Logged,
+        body: &[u8],
+        base: BlobId,
+    ) -> Result<u64> {
+        let crc = crc32fast::hash(body);
+        let encoded = body.len() as u64;
+        let head = borsh::to_vec(&Head::DeltaCopy {
+            id,
+            kind: kind.to_owned(),
+            len: from.len,
+            encoded,
+            crc,
+            base,
+            origin_segment: from.origin.segment,
+            origin_at: from.origin.at,
+        })?;
+        let bytes = laid(&head, body);
+        let (segment, at) = copier.append(&bytes)?;
+        let copy = Logged {
+            segment,
+            at,
+            head: head.len() as u32,
+            encoded,
+            crc,
+            frame: 0,
+            base: Some(base),
+            ..from
+        };
+        self.records.push((id, from, copy));
+        Ok(bytes.len() as u64)
+    }
+
     pub(super) fn moved(
         &mut self,
         copier: &mut Copier,
@@ -554,6 +708,7 @@ impl Round {
             len: record.len,
             frame: record.frame,
             origin: LEGACY,
+            base: None,
         };
         self.moved.push((record.id, record.kind, logged, path));
         Ok(())
@@ -663,6 +818,13 @@ pub(super) struct Log {
     dirty: BTreeSet<u64>,
     made: bool,
     rolling: Duration,
+    dependents: HashMap<BlobId, u32>,
+    pins: HashMap<BlobId, u32>,
+    /// Each stream's segment numbers, so packing walks one stream without stepping over the other.
+    applied: BTreeSet<u64>,
+    copied: BTreeSet<u64>,
+    doomed: BTreeSet<BlobId>,
+    freed: Vec<BlobId>,
 }
 
 enum Scanned {
@@ -706,6 +868,12 @@ impl Log {
             dirty: BTreeSet::new(),
             made: false,
             rolling: Duration::ZERO,
+            dependents: HashMap::new(),
+            pins: HashMap::new(),
+            applied: BTreeSet::new(),
+            copied: BTreeSet::new(),
+            doomed: BTreeSet::new(),
+            freed: Vec::new(),
         };
         let mut streams = Vec::new();
         for n in numbers {
@@ -737,6 +905,7 @@ impl Log {
             None => log.roll()?,
         }
         log.copying = copied;
+        log.load_doomed()?;
         let active = log.copying.map(|n| {
             let segment = log.segment(n);
             (n, segment.file.clone(), segment.len)
@@ -762,6 +931,32 @@ impl Log {
     pub(super) fn appended(&self) -> Vec<PathBuf> {
         let streams = std::iter::once(self.active).chain(self.copying);
         streams.map(|n| self.path(n)).collect()
+    }
+
+    #[cfg(test)]
+    pub(super) fn empty_segments(&self) -> usize {
+        let newest = [self.applied.last(), self.copied.last()];
+        self.segments
+            .iter()
+            .filter(|(n, segment)| segment.held.is_empty() && !newest.contains(&Some(*n)))
+            .count()
+    }
+
+    #[cfg(test)]
+    pub(super) fn applied_segments(&self) -> usize {
+        self.applied.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn copied_segments(&self) -> usize {
+        self.copied.len()
+    }
+
+    fn stream_mut(&mut self, stream: Stream) -> &mut BTreeSet<u64> {
+        match stream {
+            Stream::Applied => &mut self.applied,
+            Stream::Copied => &mut self.copied,
+        }
     }
 
     fn segment(&self, n: u64) -> &Segment {
@@ -803,6 +998,7 @@ impl Log {
             return Ok(None);
         }
         let segment = Segment::opened(file, len, stream.unwrap_or(Stream::Applied));
+        self.stream_mut(segment.stream).insert(n);
         self.segments.insert(n, segment);
         if stream.is_none() {
             self.damage(n, 0);
@@ -845,7 +1041,7 @@ impl Log {
                     len,
                     encoded,
                     crc,
-                } => Some((id, kind, len, encoded, crc, 0, here)),
+                } => Some((id, kind, len, encoded, crc, 0, here, None)),
                 Head::Copy {
                     id,
                     kind,
@@ -859,7 +1055,7 @@ impl Log {
                         segment: origin_segment,
                         at: origin_at,
                     };
-                    Some((id, kind, len, encoded, crc, 0, origin))
+                    Some((id, kind, len, encoded, crc, 0, origin, None))
                 }
                 Head::Framed {
                     id,
@@ -869,7 +1065,7 @@ impl Log {
                     crc,
                     frame,
                     ..
-                } => Some((id, kind, len, encoded, crc, frame, here)),
+                } => Some((id, kind, len, encoded, crc, frame, here, None)),
                 Head::FramedCopy {
                     id,
                     kind,
@@ -885,7 +1081,23 @@ impl Log {
                         segment: origin_segment,
                         at: origin_at,
                     };
-                    Some((id, kind, len, encoded, crc, frame, origin))
+                    Some((id, kind, len, encoded, crc, frame, origin, None))
+                }
+                Head::DeltaCopy {
+                    id,
+                    kind,
+                    len,
+                    encoded,
+                    crc,
+                    base,
+                    origin_segment,
+                    origin_at,
+                } => {
+                    let origin = Origin {
+                        segment: origin_segment,
+                        at: origin_at,
+                    };
+                    Some((id, kind, len, encoded, crc, 0, origin, Some(base)))
                 }
                 Head::Tomb {
                     id,
@@ -902,7 +1114,7 @@ impl Log {
                     None
                 }
             };
-            if let Some((id, kind, body, encoded, crc, frame, origin)) = blob {
+            if let Some((id, kind, body, encoded, crc, frame, origin, base)) = blob {
                 let kind = self.kind(&kind);
                 let logged = Logged {
                     segment: n,
@@ -914,6 +1126,7 @@ impl Log {
                     len: body,
                     frame,
                     origin,
+                    base,
                 };
                 found.records.push((id, logged));
                 at += logged.size();
@@ -969,11 +1182,14 @@ impl Log {
                 false => live.entry(id).or_default().push(logged),
             }
         }
-        for (id, mut logged) in live {
+        for logged in live.values_mut() {
             logged.sort_by_key(|logged| {
                 let copied = self.segment(logged.segment).stream == Stream::Copied;
                 (logged.origin, copied, logged.segment, logged.at)
             });
+        }
+        let unbased = unbased(&mut live);
+        for (id, mut logged) in live {
             let Some(winner) = logged.pop() else {
                 continue;
             };
@@ -982,6 +1198,27 @@ impl Log {
                 self.segment_mut(other.segment).dead += other.size();
                 self.stray(id, other.origin, other.segment);
             }
+        }
+        for (id, delta) in unbased {
+            let kept = self.holds(&id);
+            tracing::warn!(
+                target: "ducktape::blobs",
+                event = "blob_delta_unbased",
+                blob = %crate::name_of(&id),
+                kept,
+                "a delta record whose base is no longer held (a pack round that failed after its \
+                 copy was written) gives way to the blob's other records"
+            );
+            self.segment_mut(delta.segment).dead += delta.size();
+            self.stray(id, delta.origin, delta.segment);
+        }
+    }
+
+    /// The cursor's place in `stream`.
+    fn place(cursor: &mut Cursor, stream: Stream) -> &mut Option<(u64, u64)> {
+        match stream {
+            Stream::Applied => &mut cursor.applied,
+            Stream::Copied => &mut cursor.copied,
         }
     }
 
@@ -1014,10 +1251,13 @@ impl Log {
     }
 
     fn held(&mut self, id: BlobId, logged: Logged) {
+        if let Some(base) = logged.base {
+            *self.dependents.entry(base).or_default() += 1;
+        }
         let segment = self.segment_mut(logged.segment);
         segment.live += logged.size();
         segment.records += 1;
-        segment.whole += u64::from(logged.frame == 0);
+        segment.whole += u64::from(logged.unframed());
         if let Some(Held::Logged(old)) = self.index.insert(id, Held::Logged(logged)) {
             self.dropped(&old);
             if old.origin == logged.origin {
@@ -1032,8 +1272,21 @@ impl Log {
         segment.live = segment.live.saturating_sub(old.size());
         segment.dead += old.size();
         segment.records -= 1;
-        segment.whole -= u64::from(old.frame == 0);
+        segment.whole -= u64::from(old.unframed());
         segment.held.remove(&old.at);
+        let Some(base) = old.base else {
+            return;
+        };
+        let left = self.dependents.get_mut(&base).map(|n| {
+            *n = n.saturating_sub(1);
+            *n
+        });
+        if left == Some(0) {
+            self.dependents.remove(&base);
+            if self.doomed.contains(&base) {
+                self.freed.push(base);
+            }
+        }
     }
 
     fn kill(&mut self, id: &BlobId) {
@@ -1095,6 +1348,7 @@ impl Log {
         write_at(&file, &APPLIED, 0)?;
         self.segments
             .insert(n, Segment::opened(Arc::new(file), MARKED, Stream::Applied));
+        self.applied.insert(n);
         self.active = n;
         self.dirty.insert(n);
         self.made = true;
@@ -1132,12 +1386,116 @@ impl Log {
         self.index.keys().copied().collect()
     }
 
+    fn chain(&self, logged: &Logged) -> Vec<Link> {
+        let mut chain = Vec::new();
+        let mut next = logged.base;
+        while let Some(base) = next {
+            if chain.len() >= super::pack::READ_DEPTH as usize {
+                break;
+            }
+            let Some(Held::Logged(held)) = self.index.get(&base) else {
+                break;
+            };
+            chain.push(Link {
+                id: base,
+                file: self.segment(held.segment).file.clone(),
+                logged: *held,
+                kind: self.kinds[held.kind as usize].clone(),
+            });
+            next = held.base;
+        }
+        chain
+    }
+
+    /// How many deltas name `id` as their base.
+    pub(super) fn dependents(&self, id: &BlobId) -> u32 {
+        self.dependents.get(id).copied().unwrap_or(0)
+    }
+
+    pub(super) fn doomed(&self, id: &BlobId) -> bool {
+        self.doomed.contains(id)
+    }
+
+    /// How many deltas lie between `id` and a whole record, or none where `id` is not held or
+    /// its chain does not end within `limit`.
+    pub(super) fn depth(&self, id: &BlobId, limit: u32) -> Option<u32> {
+        let mut at = *id;
+        let mut depth = 0;
+        loop {
+            match self.index.get(&at)? {
+                Held::Framed { .. } => return Some(depth),
+                Held::Logged(logged) => match logged.base {
+                    None => return Some(depth),
+                    Some(base) => {
+                        depth += 1;
+                        if depth > limit {
+                            return None;
+                        }
+                        at = base;
+                    }
+                },
+            }
+        }
+    }
+
+    /// At most `limit` records held past `cursor`, applied stream first, each stream over its own
+    /// segments in the order they hold them, visiting at most `limit` segments of each; the cursor moves
+    /// past what it took. A stream only appends to its newest segment, so the cursor moves past an
+    /// older one it has read to its end, and a cursor at a stream's end finds only what that
+    /// stream wrote since.
+    pub(super) fn packable(&self, cursor: &mut Cursor, limit: usize) -> Page {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let mut page = Page::default();
+        for stream in [Stream::Applied, Stream::Copied] {
+            let numbers = match stream {
+                Stream::Applied => &self.applied,
+                Stream::Copied => &self.copied,
+            };
+            let newest = numbers.last().copied();
+            let place = Log::place(cursor, stream);
+            let from = match *place {
+                None => 0,
+                Some((segment, u64::MAX)) => segment + 1,
+                Some((segment, _)) => segment,
+            };
+            for (visited, n) in numbers.range(from..).enumerate() {
+                if visited >= limit {
+                    return page;
+                }
+                page.examined += 1;
+                let segment = self.segment(*n);
+                let held = match *place {
+                    Some((at_segment, at)) if at_segment == *n => {
+                        segment.held.range((Excluded(at), Unbounded))
+                    }
+                    _ => segment.held.range(..),
+                };
+                for (at, id) in held {
+                    if page.ids.len() >= limit {
+                        return page;
+                    }
+                    page.ids.push(*id);
+                    *place = Some((*n, *at));
+                }
+                let reached = place.is_none_or(|(at_segment, _)| at_segment < *n);
+                match Some(*n) == newest {
+                    false => *place = Some((*n, u64::MAX)),
+                    true if reached => *place = Some((*n, 0)),
+                    true => {}
+                }
+            }
+        }
+        page.ended = true;
+        page
+    }
+
     pub(super) fn hit(&self, id: &BlobId) -> Option<Hit> {
         match self.index.get(id)? {
             Held::Logged(logged) => Some(Hit::Logged {
                 file: self.segment(logged.segment).file.clone(),
                 logged: *logged,
                 kind: self.kinds[logged.kind as usize].clone(),
+                chain: self.chain(logged),
             }),
             Held::Framed { kind, len } => Some(Hit::Framed {
                 kind: self.kinds[*kind as usize].clone(),
@@ -1162,6 +1520,7 @@ impl Log {
             len: record.len,
             frame: record.frame,
             origin: Origin { segment, at },
+            base: None,
         };
         self.held(record.id, logged);
         Ok(())
@@ -1183,7 +1542,157 @@ impl Log {
         framed
     }
 
+    /// Removes `id`. A blob some delta still names as its base keeps its record until no delta
+    /// does: it is doomed instead, and buried once its last dependent goes.
     pub(super) fn bury(&mut self, id: &BlobId) -> Result<()> {
+        if self.based(id) {
+            return self.doom(*id);
+        }
+        self.bury_one(id)?;
+        self.bury_freed()
+    }
+
+    fn bury_freed(&mut self) -> Result<()> {
+        while let Some(base) = self.freed.pop() {
+            if self.based(&base) || !self.doomed.contains(&base) {
+                continue;
+            }
+            if let Err(error) = self.note_doomed('-', &base) {
+                self.freed.push(base);
+                return Err(error);
+            }
+            self.doomed.remove(&base);
+            self.bury_one(&base)?;
+        }
+        Ok(())
+    }
+
+    fn based(&self, id: &BlobId) -> bool {
+        self.dependents.contains_key(id) || self.pins.contains_key(id)
+    }
+
+    /// Holds `base` as a pack's base until `unpin`: it must stay held from before a delta on it is
+    /// written until that delta has landed, or a stop between the two leaves a delta whose base a
+    /// removal took. A base not held, or doomed already, is refused.
+    pub(super) fn pin(&mut self, base: &BlobId) -> bool {
+        let held = matches!(self.index.get(base), Some(Held::Logged(_)));
+        if !held || self.doomed.contains(base) {
+            return false;
+        }
+        *self.pins.entry(*base).or_default() += 1;
+        true
+    }
+
+    pub(super) fn unpin(&mut self, bases: &[BlobId]) -> Result<()> {
+        for base in bases {
+            let left = self.pins.get_mut(base).map(|n| {
+                *n -= 1;
+                *n
+            });
+            if left == Some(0) {
+                self.pins.remove(base);
+                self.freed.push(*base);
+            }
+        }
+        self.bury_freed()
+    }
+
+    /// Each change to the doomed set reaches its file before memory, so a write that fails leaves
+    /// memory as it was and a retry writes it again.
+    fn doom(&mut self, id: BlobId) -> Result<()> {
+        if self.doomed.contains(&id) {
+            return Ok(());
+        }
+        self.note_doomed('+', &id)?;
+        self.doomed.insert(id);
+        Ok(())
+    }
+
+    /// `id` is put again: a removal that waited on its dependents no longer applies.
+    pub(super) fn undoom(&mut self, id: &BlobId) -> Result<()> {
+        if !self.doomed.contains(id) {
+            return Ok(());
+        }
+        self.note_doomed('-', id)?;
+        self.doomed.remove(id);
+        Ok(())
+    }
+
+    /// Removes `id` without burying the bases its removal frees: the state a stop leaves between
+    /// a last dependent's tomb and its base's.
+    #[cfg(test)]
+    pub(super) fn bury_undrained(&mut self, id: &BlobId) -> Result<()> {
+        self.bury_one(id)
+    }
+
+    /// Tombs `id` whatever names it as a base: the state a failed round's durable copy leaves
+    /// once its base, unpinned, is removed.
+    #[cfg(test)]
+    pub(super) fn bury_regardless(&mut self, id: &BlobId) -> Result<()> {
+        self.dependents.remove(id);
+        self.bury_one(id)
+    }
+
+    fn note_doomed(&self, op: char, id: &BlobId) -> Result<()> {
+        let path = self.dir.join(DOOMED);
+        let made = !path.exists();
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)?;
+        io::Write::write_all(
+            &mut file,
+            format!("{op}{}\n", crate::name_of(id)).as_bytes(),
+        )?;
+        file.sync_data()?;
+        if made {
+            synced_dir(&self.dir)?;
+        }
+        Ok(())
+    }
+
+    fn load_doomed(&mut self) -> Result<()> {
+        let path = self.dir.join(DOOMED);
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(error) => return Err(error.into()),
+        };
+        let mut doomed = BTreeSet::new();
+        for line in text.lines() {
+            let (op, name) = line.split_at(line.len().min(1));
+            let Some(id) = super::named(name) else {
+                continue;
+            };
+            match op {
+                "+" => doomed.insert(id),
+                "-" => doomed.remove(&id),
+                _ => false,
+            };
+        }
+        self.freed.clear();
+        self.doomed = doomed.into_iter().filter(|id| self.holds(id)).collect();
+        let part = self.dir.join(format!("{DOOMED}.part"));
+        let lines: String = self
+            .doomed
+            .iter()
+            .map(|id| format!("+{}\n", crate::name_of(id)))
+            .collect();
+        fs::write(&part, lines)?;
+        fs::File::open(&part)?.sync_data()?;
+        fs::rename(&part, &path)?;
+        synced_dir(&self.dir)?;
+        let free: Vec<BlobId> = self
+            .doomed
+            .iter()
+            .filter(|id| !self.dependents.contains_key(id))
+            .copied()
+            .collect();
+        self.freed.extend(free);
+        self.bury_freed()
+    }
+
+    fn bury_one(&mut self, id: &BlobId) -> Result<()> {
         let Some(Held::Logged(logged)) = self.index.get(id).copied() else {
             return Ok(());
         };
@@ -1360,6 +1869,7 @@ impl Log {
                 .entry(n)
                 .and_modify(|segment| segment.len = len)
                 .or_insert_with(|| Segment::opened(file, len, Stream::Copied));
+            self.copied.insert(n);
         }
         self.copying = copier.active();
     }
@@ -1370,7 +1880,13 @@ impl Log {
             self.damage(logged.segment, logged.at);
         }
         for (id, from, copy) in round.records {
-            let still = matches!(self.index.get(&id), Some(Held::Logged(now)) if *now == from);
+            let new_delta = from.base.is_none() && copy.base.is_some();
+            let base_held = copy.base.is_none_or(|base| {
+                let held = matches!(self.index.get(&base), Some(Held::Logged(_)));
+                base != id && held
+            });
+            let still = matches!(self.index.get(&id), Some(Held::Logged(now)) if *now == from)
+                && (!new_delta || base_held);
             match still {
                 true => self.held(id, copy),
                 false => {
@@ -1466,6 +1982,8 @@ impl Log {
 
     fn retire(&mut self, n: u64) -> PathBuf {
         let retired = self.segments.remove(&n);
+        self.applied.remove(&n);
+        self.copied.remove(&n);
         self.dirty.remove(&n);
         let Some(retired) = retired else {
             return self.path(n);
@@ -1607,7 +2125,8 @@ fn whole_at(bytes: &[u8]) -> Option<()> {
         Head::Blob { encoded, crc, .. }
         | Head::Copy { encoded, crc, .. }
         | Head::Framed { encoded, crc, .. }
-        | Head::FramedCopy { encoded, crc, .. } => (encoded, crc),
+        | Head::FramedCopy { encoded, crc, .. }
+        | Head::DeltaCopy { encoded, crc, .. } => (encoded, crc),
         Head::Tomb { .. } => return Some(()),
     };
     let start = head_end + 4;
@@ -1621,6 +2140,55 @@ fn filled(reader: &mut impl Read, bytes: &mut [u8]) -> io::Result<bool> {
         Ok(()) => Ok(true),
         Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
         Err(error) => Err(error),
+    }
+}
+
+/// What one refill took: the records, how many segments it visited, and whether it reached
+/// both streams' ends.
+#[derive(Debug, Default)]
+pub(super) struct Page {
+    pub(super) ids: Vec<BlobId>,
+    pub(super) examined: usize,
+    pub(super) ended: bool,
+}
+
+/// Where packing has read each stream to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Cursor {
+    applied: Option<(u64, u64)>,
+    copied: Option<(u64, u64)>,
+}
+
+/// Takes from each blob's records, best last, every delta whose base the others leave unheld: a
+/// delta wins at open only over a base that is held, so a copy a failed pack round wrote never
+/// replaces a whole record with bytes that cannot be rebuilt. Until nothing changes, since a blob
+/// left with no record frees no base.
+fn unbased(live: &mut HashMap<BlobId, Vec<Logged>>) -> Vec<(BlobId, Logged)> {
+    let mut unbased = Vec::new();
+    loop {
+        let orphans: Vec<BlobId> = live
+            .iter()
+            .filter(|(id, logged)| {
+                let based = |base: &BlobId| {
+                    *base != **id && live.get(base).is_some_and(|logged| !logged.is_empty())
+                };
+                logged
+                    .last()
+                    .and_then(|top| top.base)
+                    .is_some_and(|base| !based(&base))
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        if orphans.is_empty() {
+            return unbased;
+        }
+        for id in orphans {
+            let delta = live
+                .get_mut(&id)
+                .and_then(Vec::pop)
+                .expect("an orphan has its delta on top");
+            unbased.push((id, delta));
+        }
     }
 }
 
@@ -1654,7 +2222,8 @@ fn next(reader: &mut BufReader<&fs::File>, at: u64, len: u64, newest: bool) -> R
         Head::Blob { encoded, crc, .. }
         | Head::Copy { encoded, crc, .. }
         | Head::Framed { encoded, crc, .. }
-        | Head::FramedCopy { encoded, crc, .. } => (*encoded, *crc),
+        | Head::FramedCopy { encoded, crc, .. }
+        | Head::DeltaCopy { encoded, crc, .. } => (*encoded, *crc),
         Head::Tomb { .. } => (0, crc32fast::hash(&[])),
     };
     let body_fits = at + 8 + u64::from(head_len) + encoded <= len;
@@ -1693,7 +2262,8 @@ pub(super) fn heads(path: &Path) -> Vec<(u64, u64)> {
             Head::Blob { encoded, .. }
             | Head::Copy { encoded, .. }
             | Head::Framed { encoded, .. }
-            | Head::FramedCopy { encoded, .. } => encoded as usize,
+            | Head::FramedCopy { encoded, .. }
+            | Head::DeltaCopy { encoded, .. } => encoded as usize,
             Head::Tomb { .. } => 0,
         };
         let size = 8 + head_len + encoded;
