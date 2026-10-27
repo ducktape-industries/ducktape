@@ -1,3 +1,5 @@
+pub mod traffic;
+
 use abi::Receipt;
 use abi::{ProgramId, Refusal, Root};
 use borsh::{BorshDeserialize, BorshSerialize};
@@ -12,6 +14,7 @@ pub const MOST_LISTED: u32 = crate::history::WINDOW as u32 + 1;
 
 pub mod route {
     pub const STATUS: &str = "/v1/status";
+    pub const TRAFFIC: &str = "/v1/traffic";
     pub const SUBMIT: &str = "/v1/submit";
     pub const QUERY: &str = "/v1/query";
     pub const BLOB_GET: &str = "/v1/blob/get";

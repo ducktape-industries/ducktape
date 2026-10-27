@@ -35,6 +35,7 @@ mod standing;
 pub mod state_lane;
 #[cfg(feature = "testkit")]
 pub mod testkit;
+mod traffic;
 mod transport;
 mod view;
 pub mod wire;

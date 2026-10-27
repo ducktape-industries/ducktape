@@ -206,6 +206,7 @@ fn router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
         .route(route::ACTIVITY, post(activity::<E>))
         .route(route::LOGS, get(logs::<E>))
         .route(route::HEALTH, get(health::<E>))
+        .route(route::TRAFFIC, post(traffic::<E>))
         .route(route::ADMIN, post(admin::<E>))
         .route(route::EGRESS_SET, post(egress_set::<E>))
         .route(route::METRICS, get(metrics::<E>))
@@ -1209,6 +1210,18 @@ async fn activity<E: Context>(
 
 async fn logs<E: Context>(ctx: Ctx<E>) -> Reply<Vec<String>> {
     Reply::Answered(ctx.logs())
+}
+
+async fn traffic<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<crate::wire::traffic::Page> {
+    let ask = match abi::decode(&body) {
+        Ok(ask) => ask,
+        Err(refusal) => return Reply::Refused(refusal),
+    };
+    match ctx.traffic(ask).await {
+        Ok(Ok(page)) => Reply::Answered(page),
+        Ok(Err(refusal)) => Reply::Refused(refusal),
+        Err(error) => failed(error),
+    }
 }
 
 async fn health<E: Context>(ctx: Ctx<E>, RawQuery(query): RawQuery) -> Response {

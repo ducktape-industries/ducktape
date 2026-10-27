@@ -1601,4 +1601,31 @@ collection or stream event splitting, including partial data before failure and
 raw resumed-stream payload. These are not TCP/TLS wire bytes, acknowledgements
 or physical connection lifetimes. Configuration reach probes, relay and crosspond
 traffic are outside this program HTTP boundary. Derive rates only from readings
-of the same Station lifetime; this API does not add a node route or history.
+of the same Station lifetime; this accessor keeps no earlier history.
+
+### Current traffic observations
+
+`POST /v1/traffic` takes `wire::traffic::Ask` and returns its `Page`, Borsh in
+and out like the other typed node reads. `halo_limit`, `peer_limit` and
+`egress_limit` independently bound lane/peer, member-connectivity and service
+pages. Each has its own exclusive cursor; zero returns that collection's totals
+with no rows or continuation, so paging one need not resend the others. There is no
+server-selected maximum or hidden earlier history. Malformed bodies or an
+invalid Halo cursor key are refused through the ordinary typed HTTP refusal.
+The additive route does not change the existing node contract or network reply.
+
+Observations carry the node key, node start time/height, observation time and
+current tip height. Compare cumulative readings only from the same node/start
+identity. Pages observe current non-atomic counters, not one frozen snapshot
+across subsequent requests. Bytes have the application-payload meanings above;
+Blob throughput overlaps Halo, not another additive total. HTTP request counts
+include requests to this route itself. Status classes, body outcomes and active
+lifetimes stay separate; the API does not manufacture rates from one reading.
+
+The member page retains the existing `PeerStatus` signed-height observation and
+reports authenticated Halo paths independently. A valid remote key with no paths
+has no observed Halo connection; uninterpretable key bytes give unknown paths,
+not disconnected. The explicit local marker distinguishes this node from a
+remote peer without a link. A signed height is not connectivity or a checked
+vote signature; it has the same meaning as `/v1/network`. Reads do not start a
+background sampler.

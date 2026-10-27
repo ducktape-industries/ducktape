@@ -152,6 +152,13 @@ impl<E: Context> Ctx<E> {
         self.daemon.network().await
     }
 
+    pub(crate) async fn traffic(
+        &self,
+        ask: crate::wire::traffic::Ask,
+    ) -> Result<std::result::Result<crate::wire::traffic::Page, Refusal>> {
+        self.daemon.traffic(ask).await
+    }
+
     pub(crate) async fn blocks(&self, page: Blocks) -> Result<Page> {
         self.daemon.blocks(page).await
     }

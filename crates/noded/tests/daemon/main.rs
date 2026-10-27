@@ -716,6 +716,7 @@ mod reach;
 mod reads;
 mod services;
 mod state_lane;
+mod traffic;
 mod writer;
 
 impl Client {
