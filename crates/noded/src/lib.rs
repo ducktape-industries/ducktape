@@ -66,6 +66,7 @@ pub use roll::{Rolled, roll};
 pub use run::{
     HaloConfig, Listen, Listeners, LoadConfig, Running, enroll, init, invite, join, run, run_on,
 };
+pub use server::HttpTraffic;
 pub use view::{View, Views};
 pub use wire::{NODE_CONTRACT, Status};
 pub use workspace::{Descriptor, Founding, Stamp, Workspace};
@@ -206,6 +207,7 @@ pub struct Daemon<E: Context> {
     pub live: Arc<live::Relay<E>>,
     egress: egress::Station,
     crosspond: crosspond::Closes,
+    http: server::HttpLog,
     answered: tokio::sync::mpsc::UnboundedSender<server::Answered>,
     queried: tokio::sync::mpsc::UnboundedSender<census::Queried>,
     key: commonware_cryptography::ed25519::PrivateKey,
@@ -229,6 +231,10 @@ pub struct HeldHead {
 }
 
 impl<E: Context> Daemon<E> {
+    pub fn http_traffic(&self) -> HttpTraffic {
+        self.http.read()
+    }
+
     pub fn view(&self) -> Result<Arc<View<E>>> {
         self.current.view()
     }

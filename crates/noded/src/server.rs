@@ -1,3 +1,7 @@
+mod traffic;
+pub(crate) use traffic::HttpLog;
+pub use traffic::HttpTraffic;
+
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -180,6 +184,7 @@ enum Heard {
 }
 
 fn router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
+    let http = daemon.http.clone();
     let routes = Router::new()
         .route(route::STATUS, get(status::<E>))
         .route(route::NETWORK, get(network::<E>))
@@ -239,6 +244,7 @@ fn router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
         ))
         .with_state(daemon)
         .layer(cors())
+        .layer(axum::middleware::from_fn_with_state(http, traffic::counted))
 }
 
 fn cors() -> CorsLayer {

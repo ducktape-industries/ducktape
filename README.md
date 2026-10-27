@@ -1539,6 +1539,20 @@ attempt actually dropped is cancelled. Reads are current, non-atomic cumulative
 observations, not retained history. Transfer throughput comes from Halo's blob
 lane, not an additional byte total here.
 
+### HTTP request traffic
+
+`Daemon::http_traffic()` reads cumulative HTTP request-lifetime counts for that
+node instance. Requests remain in flight until their response body ends, fails
+or is dropped; returning headers alone does not complete a streaming response.
+Empty bodies and responses whose method/status forbids a body complete at
+headers; this includes HEAD, successful CONNECT and informational/204/304
+responses. Upgrades complete the HTTP handshake, not the upgraded connection. Client/server error counts describe response-head
+status classes; body errors and unfinished cancellation are separate terminal
+outcomes. Completed means body completion, not a successful status. The outer
+HTTP middleware also observes CORS answers and extractor rejections. Snapshots
+are current non-atomic observations, not retained history or physical wire
+bytes. Existing slow-request logging still measures time to response headers.
+
 ## Develop
 
 ```sh

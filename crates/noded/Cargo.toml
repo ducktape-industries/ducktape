@@ -24,6 +24,7 @@ halo = { workspace = true }
 hex = "0.4"
 keyscheme = { workspace = true }
 live-wire = { workspace = true }
+http-body = "1"
 http-body-util = "0.1"
 host = { workspace = true }
 node = { workspace = true }
@@ -52,6 +53,7 @@ zstd = { workspace = true }
 rustix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
 crosspond = { workspace = true, features = ["program"] }
 fixture-awaiter = { path = "../kernel/fixtures/awaiter" }
 fixture-crosspond = { path = "../kernel/fixtures/crosspond" }

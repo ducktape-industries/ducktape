@@ -732,6 +732,7 @@ async fn start<E: Context>(
         identity: identity_key,
         holds: statesync::Holds::default(),
         holds_ended: Default::default(),
+        http: Default::default(),
         snapshot: snapshot_removals.served(),
         history,
         recent: crate::blocks::Recent::new(),
