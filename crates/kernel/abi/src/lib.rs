@@ -1218,6 +1218,7 @@ pub mod role {
         pub enum Answer {
             Output(Vec<u8>),
             Failed(String),
+            Declined(String),
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]

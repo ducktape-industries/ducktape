@@ -187,14 +187,13 @@ async fn a_service_request_reaches_its_base_with_the_secret_and_who_asked() {
 }
 
 #[tokio::test]
-async fn a_service_request_that_climbs_out_sets_a_secret_or_names_an_unserved_service_fails() {
+async fn a_climbing_or_secret_setting_service_request_fails_and_an_unserved_one_is_declined() {
     let base = target().await;
     let config = config(&format!("{base}/api"), Reach::Public);
     let serving = served(config);
     let failures = [
         post("ccs", "/%2e%2e/admin", Vec::new()),
         post("ccs", "/v1/messages", vec![("x-api-key", "theirs")]),
-        post("other", "/v1/messages", Vec::new()),
         post(RELAY, "/", Vec::new()),
     ];
     for request in failures {
@@ -204,6 +203,11 @@ async fn a_service_request_that_climbs_out_sets_a_secret_or_names_an_unserved_se
             "{request:?}: {failed:?}"
         );
     }
+    let other = ask(&serving, &post("other", "/v1/messages", Vec::new()), b"").await;
+    assert_eq!(
+        other,
+        Answer::Declined("this node does not serve other".into())
+    );
     assert!(join(&Url::parse(&format!("{base}/api")).unwrap(), "x").is_err());
 }
 
@@ -217,7 +221,10 @@ async fn the_relay_answers_empty_and_a_node_answers_only_what_it_serves() {
     assert_eq!(ask(&serving, &relay, b"").await, Answer::Output(Vec::new()));
     let crosspond = Request::Crosspond { link: [5; 32] };
     let unserved = ask(&serving, &crosspond, b"").await;
-    assert!(matches!(unserved, Answer::Failed(_)), "{unserved:?}");
+    assert_eq!(
+        unserved,
+        Answer::Declined("this node does not serve crosspond".into())
+    );
     let peer = Peer {
         network: [5; 32],
         base: Url::parse(&base).unwrap(),
@@ -233,7 +240,7 @@ async fn the_relay_answers_empty_and_a_node_answers_only_what_it_serves() {
     let internet = post(HTTP, &format!("{base}/v1/messages"), Vec::new());
     for request in [relay, internet] {
         let unserved = ask(&serving, &request, b"").await;
-        assert!(matches!(unserved, Answer::Failed(_)), "{unserved:?}");
+        assert!(matches!(unserved, Answer::Declined(_)), "{unserved:?}");
     }
 }
 

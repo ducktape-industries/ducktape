@@ -294,9 +294,17 @@ pub async fn answer(
         clients,
         traffic,
     } = serving;
+    let unserved = !config
+        .served()
+        .iter()
+        .any(|served| served == request.service());
+    if unserved {
+        let reason = format!("this node does not serve {}", request.service());
+        return Called::Whole(Answer::Declined(reason));
+    }
     let body = bytes::Bytes::from(body);
     let sent = match request {
-        Request::Relay { .. } => return Called::Whole(relay(config)),
+        Request::Relay { .. } => return Called::Whole(Answer::Output(Vec::new())),
         Request::Crosspond { link } => {
             let answered = match config.peer(link) {
                 Some((name, peer)) => crosspond.relay(name, peer, link, blocks).await,
@@ -425,13 +433,6 @@ fn received(response: &Incoming) -> Vec<(String, String)> {
         .collect()
 }
 
-fn relay(config: &Config) -> Answer {
-    match config.relay {
-        true => Answer::Output(Vec::new()),
-        false => Answer::Failed("this node does not serve relay".to_owned()),
-    }
-}
-
 fn literal(url: &Url) -> Option<IpAddr> {
     let host = url.host_str()?;
     host.trim_start_matches('[')
@@ -447,9 +448,6 @@ async fn to_internet(
     head: &Head,
     body: bytes::Bytes,
 ) -> Result<Incoming, String> {
-    if !config.http {
-        return Err(format!("this node does not serve {HTTP}"));
-    }
     head.check_url().map_err(|refusal| refusal.sentence)?;
     let url =
         Url::parse(&head.target).map_err(|error| format!("the URL does not parse: {error}"))?;

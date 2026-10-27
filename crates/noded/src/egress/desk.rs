@@ -37,6 +37,7 @@ impl Called {
         match self {
             Called::Whole(Answer::Output(_)) => "output",
             Called::Whole(Answer::Failed(_)) => "failed",
+            Called::Whole(Answer::Declined(_)) => "declined",
             Called::Event(_) => "event",
             Called::End(StreamEnd::Complete { .. }) => "complete",
             Called::End(StreamEnd::Cut { reason }) => reason,

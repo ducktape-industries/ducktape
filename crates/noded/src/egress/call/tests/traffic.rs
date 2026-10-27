@@ -38,7 +38,7 @@ async fn whole_payload_observations_match_actual_bodies_not_encoded_answers() {
         b"not dispatched",
     )
     .await;
-    assert!(matches!(refused, Answer::Failed(_)));
+    assert!(matches!(refused, Answer::Declined(_)));
     assert_eq!(serving.traffic.read(None, 2), all);
 }
 
