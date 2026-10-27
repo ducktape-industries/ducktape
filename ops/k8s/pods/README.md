@@ -24,14 +24,9 @@ or through a member node's halo forward.
   `status.used` says agents' pods already hold (a raise still applies), naming the pods holding it, so `deploy`
   stops before it builds.
 - The requester of what `POST /v1/pods` and `POST /v1/manifests` make is the account egress
-  says sent the request (egress `Sender`, asked once per create), or a fleet call's asker. A
+  says sent the request (egress `Sender`, asked once per create). A
   body naming a `requester` is refused 400; a create egress could not be asked about is refused
   502 and makes nothing; a request egress names no account for makes it with no requester.
-- A call fleet relays for a machine (`ducktape-program` is `ducktape-industries/fleet`) names its run's asker in
-  `fleet-asker`, which fleet stamps on every call it relays. The service makes that account the
-  requester of what the call makes, and refuses such a call with no account there. Such a call reaches only its own run's pod: a pod it makes carries its
-  `fleet-run` and `fleet-attempt` as labels, and it may read, wait for, exec in, put the outputs
-  of and delete only a pod labelled with both; anything else, a build runner included, is 403.
 - Only the service writes `ducktape.industries/*` labels and annotations, which say whose object
   it is. A `/v1/manifests` manifest or a `/v1/k8s/` POST that names one is refused 403. A
   `/v1/k8s/` PUT must name exactly those the object holds, read from the same path first, and a
@@ -46,7 +41,7 @@ or through a member node's halo forward.
   service reads itself), and a `/v1/k8s/` call of any method to a pod's or service's `exec`,
   `attach`, `portforward` or `proxy` (judged by that pod or service, a proxy's `NAME:PORT` or
   `SCHEME:NAME:PORT` split as Kubernetes splits it and any other form refused 400, then sent on
-  as it came, its body and query unread) go through only when the account egress says sent the request (a call fleet relays: its run's asker) is the object's `requester` label,
+  as it came, its body and query unread) go through only when the account egress says sent the request is the object's `requester` label,
   and anyone else is refused 403 naming whose it is. The program that made a pod deletes it as its
   own account, which is that pod's requester. An object with no requester label (made before pods
   stamped one) is changed or deleted by no call: the operator removes it with kubectl. The service

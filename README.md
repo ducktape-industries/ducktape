@@ -1049,9 +1049,7 @@ with the run (`fleet-run`, `fleet-attempt`, `fleet-asker`, `fleet-machine`), and
 the machine reads the answer from the run's pieces (fleet `Pieces`) when fleet's
 writes touch them, never by polling. The steps are `POST /v1/pods` (the workload's
 image, its command with its output in `/out/.fleet/log`, `OUT=/out`, its inputs
-and its asks as the pod's requests; pods makes the run's asker, from
-`fleet-asker`, the pod's requester, and lets a call reach only the pod labelled
-with its own run and attempt), then `GET /v1/pods/NAME/wait` streamed until
+and its asks as the pod's requests), then `GET /v1/pods/NAME/wait` streamed until
 its `ended` event, beating every half egress wait (`DEFAULT_WAIT` blocks of the
 network's block time, in whole seconds); a wait that ends without one reads the
 pod and waits again while it runs. The pod's `out` container then cuts the log
