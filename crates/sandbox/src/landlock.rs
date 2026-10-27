@@ -1,13 +1,17 @@
 //! Confinement on Linux: the Landlock ABI the kernel answers, the ruleset and the seccomp filter
 //! built from `Rules` in the parent, and the calls a child makes between fork and exec to take
 //! them on.
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::process::CommandExt as _;
 use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
 
-use crate::{FLOOR, Refused, Rules};
+use crate::{Backend, FLOOR, Refused, Rules};
 
 const CREATE_RULESET_VERSION: libc::c_uint = 1;
 const NO_FLAGS: libc::c_uint = 0;
@@ -69,12 +73,13 @@ struct NetPortAttr {
     port: u64,
 }
 
+#[derive(Clone)]
 pub struct Confined {
-    ruleset: OwnedFd,
-    filter: Vec<libc::sock_filter>,
+    ruleset: Arc<OwnedFd>,
+    filter: Arc<Vec<libc::sock_filter>>,
 }
 
-pub fn abi() -> Result<u32, Refused> {
+fn abi() -> Result<u32, Refused> {
     // SAFETY: with no attribute and the version flag the call reads no memory and answers a number.
     let answered = unsafe {
         libc::syscall(
@@ -91,10 +96,15 @@ pub fn abi() -> Result<u32, Refused> {
     Ok(found)
 }
 
+pub fn backend() -> Result<Backend, Refused> {
+    let abi = abi()?;
+    seccomp_offered()?;
+    Ok(Backend::Landlock { abi })
+}
+
 impl Rules {
     pub fn confined(&self) -> Result<Confined, Refused> {
-        abi()?;
-        seccomp_offered()?;
+        backend()?;
         let handled = RulesetAttr {
             handled_access_fs: EVERY_FS_RIGHT_THROUGH_ABI_6,
             handled_access_net: BIND_TCP | CONNECT_TCP,
@@ -120,14 +130,23 @@ impl Rules {
             connectable(&ruleset, *port)?;
         }
         Ok(Confined {
-            ruleset,
-            filter: stream_tcp_only(),
+            ruleset: Arc::new(ruleset),
+            filter: Arc::new(stream_tcp_only()),
         })
     }
 }
 
 impl Confined {
-    pub fn restrict_self(&self) -> io::Result<()> {
+    pub fn command(self, program: impl AsRef<OsStr>) -> Command {
+        let mut command = Command::new(program);
+        // SAFETY: restrict_self makes only prctl and Landlock calls, all async-signal-safe.
+        unsafe {
+            command.pre_exec(move || self.restrict_self());
+        }
+        command
+    }
+
+    fn restrict_self(&self) -> io::Result<()> {
         // SAFETY: PR_SET_NO_NEW_PRIVS reads no memory and changes only this thread's flag.
         let no_new_privs =
             unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, ON, UNUSED, UNUSED, UNUSED) };
@@ -398,6 +417,50 @@ mod tests {
         };
         let refused = Some(libc::EPERM);
         assert_eq!(seen, (refused, refused, refused, refused, refused, *b"x"));
+    }
+
+    #[test]
+    fn rules_hold_the_folders_they_named_when_made_whatever_a_path_names_later() {
+        let root = tempfile::tempdir().unwrap();
+        let readable = root.path().join("readable");
+        let hidden = root.path().join("hidden");
+        for folder in [&readable, &hidden] {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(folder.join("file"), "words").unwrap();
+        }
+        let rules = Rules {
+            read: vec![readable.clone()],
+            write: Vec::new(),
+            connect: Vec::new(),
+        };
+        let made = match (rules.confined(), super::abi()) {
+            (Ok(confined), Ok(_)) => confined,
+            (Err(refused), Err(below)) => {
+                assert_eq!(refused.to_string(), below.to_string());
+                return;
+            }
+            (confined, abi) => panic!("{:?} at {abi:?}", confined.err()),
+        };
+        let moved = root.path().join("moved");
+        std::fs::rename(&readable, &moved).unwrap();
+        std::os::unix::fs::symlink(&hidden, &readable).unwrap();
+        let seen: Vec<_> = (0..2)
+            .map(|_| {
+                let confined = made.clone();
+                let (moved, aliased) = (moved.join("file"), readable.join("file"));
+                std::thread::spawn(move || {
+                    confined.restrict_self().unwrap();
+                    (
+                        std::fs::read_to_string(moved).map_err(|error| error.kind()),
+                        std::fs::read_to_string(aliased).map_err(|error| error.kind()),
+                    )
+                })
+                .join()
+                .unwrap()
+            })
+            .collect();
+        let each = (Ok("words".to_owned()), Err(PermissionDenied));
+        assert_eq!(seen, [each.clone(), each]);
     }
 
     #[test]

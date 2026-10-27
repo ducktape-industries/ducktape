@@ -680,7 +680,7 @@ fn shell(
         .command
         .split_first()
         .ok_or("the workload names no command")?;
-    let mut command = Command::new(resolved(program));
+    let mut command = Command::from(confined.command(resolved(program)));
     command
         .args(args)
         .current_dir(&cwd)
@@ -695,7 +695,6 @@ fn shell(
         .stderr(log.try_clone().sentence()?)
         .kill_on_drop(true);
     noded::machine::own_group(&mut command);
-    confine(&mut command, confined);
     let child = command
         .spawn()
         .map_err(|error| format!("{program} does not start: {error}"))?;
@@ -715,17 +714,6 @@ fn rules(dir: &Path, machine: &MachineEntry) -> sandbox::Rules {
         connect,
     }
 }
-
-#[cfg(unix)]
-fn confine(command: &mut Command, confined: sandbox::Confined) {
-    // SAFETY: restrict_self makes only prctl and landlock_restrict_self, both async-signal-safe.
-    unsafe {
-        command.pre_exec(move || confined.restrict_self());
-    }
-}
-
-#[cfg(not(unix))]
-fn confine(_: &mut Command, _: sandbox::Confined) {}
 
 fn podman(
     dir: &Path,
@@ -997,14 +985,14 @@ mod tests {
     }
 
     fn started(launched: Result<(Child, Kill), String>) -> Option<(Child, Kill)> {
-        match (launched, sandbox::abi()) {
+        match (launched, sandbox::backend()) {
             (Ok(started), Ok(_)) => Some(started),
             (Err(refused), Err(below)) => {
                 assert!(refused.contains(&below.to_string()), "{refused}");
                 None
             }
-            (Err(refused), Ok(abi)) => {
-                panic!("a shell run does not start at Landlock ABI {abi}: {refused}")
+            (Err(refused), Ok(backend)) => {
+                panic!("a shell run does not start under {backend}: {refused}")
             }
             (Ok(_), Err(below)) => panic!("a shell run started unconfined where {below}"),
         }

@@ -1,0 +1,176 @@
+//! The Seatbelt profile for `Rules`: deny everything, then read and execute beneath `read`, all
+//! of it beneath `write`, outbound TCP to each port in `connect`, and signals inside the sandbox.
+use std::path::Path;
+
+use crate::{Refused, Rules};
+
+const NAME_SERVER_PORT: u16 = 53;
+const NAME_SERVER_SOCKET: &str = "/private/var/run/mDNSResponder";
+const BASE: [&str; 7] = [
+    "(version 1)",
+    "(deny default)",
+    "(allow process-fork)",
+    "(allow signal (target same-sandbox))",
+    "(allow sysctl-read)",
+    "(allow file-read-metadata)",
+    "(allow file-read-data (literal \"/\"))",
+];
+
+pub fn profile(rules: &Rules) -> Result<String, Refused> {
+    let mut lines: Vec<String> = BASE.iter().map(|line| (*line).to_owned()).collect();
+    for path in &rules.read {
+        let at = beneath(path)?;
+        lines.push(format!(
+            "(allow file-read* file-map-executable process-exec {at})"
+        ));
+    }
+    for path in &rules.write {
+        let at = beneath(path)?;
+        lines.push(format!(
+            "(allow file* file-map-executable process-exec {at})"
+        ));
+    }
+    for port in &rules.connect {
+        lines.push(format!(
+            "(allow network-outbound (remote tcp \"*:{port}\"))"
+        ));
+    }
+    let resolves_names = rules.connect.contains(&NAME_SERVER_PORT);
+    if resolves_names {
+        lines.push(format!(
+            "(allow network-outbound (literal \"{NAME_SERVER_SOCKET}\"))"
+        ));
+    }
+    Ok(lines.join("\n"))
+}
+
+fn beneath(path: &Path) -> Result<String, Refused> {
+    let resolved = std::fs::canonicalize(path).map_err(|error| Refused::Unopened {
+        path: path.to_path_buf(),
+        error,
+    })?;
+    let text = resolved.to_str().ok_or_else(|| Refused::NotUtf8 {
+        path: path.to_path_buf(),
+    })?;
+    let quoted = text.replace('\\', "\\\\").replace('"', "\\\"");
+    let filter = match resolved.is_dir() {
+        true => "subpath",
+        false => "literal",
+    };
+    Ok(format!("({filter} \"{quoted}\")"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::profile;
+    use crate::{Refused, Rules};
+
+    fn unescaped_quotes(line: &str) -> usize {
+        let mut count = 0;
+        let mut escaped = false;
+        for character in line.chars() {
+            match (escaped, character) {
+                (true, _) => escaped = false,
+                (false, '\\') => escaped = true,
+                (false, '"') => count += 1,
+                (false, _) => {}
+            }
+        }
+        count
+    }
+
+    #[test]
+    fn a_profile_denies_everything_first_and_opens_only_the_ports_its_rules_name() {
+        let root = tempfile::tempdir().unwrap();
+        let rules = Rules {
+            read: vec![root.path().to_path_buf()],
+            write: Vec::new(),
+            connect: vec![443],
+        };
+        let made = profile(&rules).unwrap();
+        let lines: Vec<&str> = made.lines().collect();
+        assert_eq!(lines[..2], ["(version 1)", "(deny default)"]);
+        let network: Vec<&str> = made
+            .lines()
+            .filter(|line| line.contains("network"))
+            .collect();
+        assert_eq!(network, ["(allow network-outbound (remote tcp \"*:443\"))"]);
+        let resolves_names = made.contains("mDNSResponder");
+        assert!(!resolves_names, "{made}");
+        let signals: Vec<&str> = made
+            .lines()
+            .filter(|line| line.contains("signal"))
+            .collect();
+        assert_eq!(signals, ["(allow signal (target same-sandbox))"]);
+    }
+
+    #[test]
+    fn a_profile_reaches_the_name_server_only_where_connect_lists_53() {
+        let rules = Rules {
+            read: Vec::new(),
+            write: Vec::new(),
+            connect: vec![53],
+        };
+        let made = profile(&rules).unwrap();
+        let socket = "(allow network-outbound (literal \"/private/var/run/mDNSResponder\"))";
+        assert!(made.lines().any(|line| line == socket), "{made}");
+    }
+
+    #[test]
+    fn a_folder_reads_beneath_a_file_reads_itself_and_writing_allows_all_of_it() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = std::fs::canonicalize(root.path()).unwrap();
+        let file = folder.join("tool");
+        std::fs::write(&file, "").unwrap();
+        let rules = Rules {
+            read: vec![folder.clone(), file.clone()],
+            write: vec![folder.clone()],
+            connect: Vec::new(),
+        };
+        let made = profile(&rules).unwrap();
+        let (folder, file) = (folder.display(), file.display());
+        let read_folder =
+            format!("(allow file-read* file-map-executable process-exec (subpath \"{folder}\"))");
+        let read_file =
+            format!("(allow file-read* file-map-executable process-exec (literal \"{file}\"))");
+        let write_folder =
+            format!("(allow file* file-map-executable process-exec (subpath \"{folder}\"))");
+        for line in [read_folder, read_file, write_folder] {
+            assert!(made.lines().any(|made| made == line), "{line} in {made}");
+        }
+    }
+
+    #[test]
+    fn a_path_that_would_close_its_string_stays_one_path() {
+        let root = tempfile::tempdir().unwrap();
+        let sly = root.path().join("x\") (allow default) (\"");
+        std::fs::create_dir_all(&sly).unwrap();
+        let rules = Rules {
+            read: vec![sly],
+            write: Vec::new(),
+            connect: Vec::new(),
+        };
+        let made = profile(&rules).unwrap();
+        let opened = made
+            .lines()
+            .filter(|line| *line == "(allow default)")
+            .count();
+        assert_eq!(opened, 0, "{made}");
+        let path_lines = made.lines().filter(|line| line.contains("subpath"));
+        for line in path_lines {
+            assert_eq!(unescaped_quotes(line), 2, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_path_that_is_not_there_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let rules = Rules {
+            read: vec![root.path().join("nowhere")],
+            write: Vec::new(),
+            connect: Vec::new(),
+        };
+        let refused = profile(&rules).unwrap_err();
+        assert!(matches!(refused, Refused::Unopened { .. }), "{refused}");
+    }
+}

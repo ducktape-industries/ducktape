@@ -1,7 +1,6 @@
 //! Runs one command under `sandbox::Rules` taken from its arguments, to try a real workload under
 //! them: `confined --read PATH --write PATH --connect PORT -- PROGRAM ARGS...`.
 use std::os::unix::process::CommandExt as _;
-use std::process::Command;
 
 fn main() {
     let mut rules = sandbox::Rules::default();
@@ -29,12 +28,6 @@ fn main() {
     let confined = rules
         .confined()
         .unwrap_or_else(|refused| panic!("{refused}"));
-    let mut child = Command::new(program);
-    child.args(rest);
-    // SAFETY: restrict_self makes only prctl and Landlock calls, all async-signal-safe.
-    unsafe {
-        child.pre_exec(move || confined.restrict_self());
-    }
-    let error = child.exec();
+    let error = confined.command(program).args(rest).exec();
     panic!("{program} does not start: {error}");
 }

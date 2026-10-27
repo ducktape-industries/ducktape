@@ -195,17 +195,14 @@ fn confinement(
         for path in read {
             unshared(&machine.name, path, &keys, work)?;
         }
-        let abi = sandbox::abi().map_err(|refused| {
-            format!(
-                "machine {} confines each run with Landlock, and {refused}",
-                machine.name
-            )
+        let backend = sandbox::backend().map_err(|refused| {
+            format!("machine {} confines each run, and {refused}", machine.name)
         })?;
         tracing::info!(
             target: TARGET,
             event = "machine_confined",
             machine = %machine.name,
-            abi,
+            backend = %backend,
             read = ?read,
             write = "each run's work, out and tmp",
             connect = ?machine.connect.as_deref().unwrap_or_default(),
@@ -1264,12 +1261,14 @@ mod tests {
         let missing = super::confinement(&workspace, &work, &[machine(&nowhere)]).unwrap_err();
         assert!(missing.contains("does not resolve"), "{missing}");
         let plain = super::confinement(&workspace, &work, &[machine(Path::new("/usr"))]);
-        match (plain, sandbox::abi()) {
+        match (plain, sandbox::backend()) {
             (Ok(()), Ok(_)) => {}
             (Err(refused), Err(below)) => {
                 assert!(refused.contains(&below.to_string()), "{refused}");
             }
-            (plain, abi) => panic!("a shell machine reading /usr: {plain:?} at {abi:?}"),
+            (plain, backend) => {
+                panic!("a shell machine reading /usr: {plain:?} under {backend:?}")
+            }
         }
     }
 

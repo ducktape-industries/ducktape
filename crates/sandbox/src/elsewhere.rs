@@ -1,9 +1,14 @@
-//! Elsewhere than Linux there is no Landlock, so no ruleset is built and nothing confined starts.
-use crate::{Refused, Rules};
+//! Elsewhere than Linux and macOS no run is confined: no rules are built and nothing confined
+//! starts.
+use std::ffi::OsStr;
+use std::process::Command;
 
-pub struct Confined(());
+use crate::{Backend, Refused, Rules};
 
-pub fn abi() -> Result<u32, Refused> {
+#[derive(Clone)]
+pub enum Confined {}
+
+pub fn backend() -> Result<Backend, Refused> {
     Err(Refused::Unsupported)
 }
 
@@ -14,7 +19,7 @@ impl Rules {
 }
 
 impl Confined {
-    pub fn restrict_self(&self) -> std::io::Result<()> {
-        Err(std::io::ErrorKind::Unsupported.into())
+    pub fn command(self, _: impl AsRef<OsStr>) -> Command {
+        match self {}
     }
 }
