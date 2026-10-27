@@ -32,6 +32,7 @@ use halo::{Class, Halo, Lane, Seat};
 use host::Layer;
 use node::{Block, Frame, Node, Sequenced};
 use statesync::Anchors as _;
+use statesync::{Failure, Fault as _};
 use tokio::sync::watch;
 
 use crate::changes::Changes;
@@ -370,6 +371,7 @@ async fn adopt<E: Context>(
     halo: String,
     invite: Option<Invite>,
 ) -> Result<()> {
+    contracted(&source).await?;
     let status = enrolled(&mut context, workspace, &source, address, halo, invite).await?;
     let descriptor = Descriptor {
         network: status.network,
@@ -407,16 +409,47 @@ async fn enrolled<E: Context>(
     invite: Option<Invite>,
 ) -> Result<crate::Status> {
     let halo = crate::workspace::halo_address(&halo)?;
-    let status = source.status().await?;
     let identity = workspace.identity_or_create(&mut *context)?;
-    let salt = rand_core::Rng::next_u64(&mut *context);
-    let enroll = Op::Enroll {
+    let enroll = abi::encode(&Op::Enroll {
         address: address.as_ref().map(Endpoint::to_string),
         halo,
         invite,
-    };
+    });
+    let pause = Duration::from_millis(source.status().await?.block_time_ms);
+    let mut attempts: u64 = 0;
+    loop {
+        let error = match enrolling(context, &identity, source, &enroll).await {
+            Ok(status) => return Ok(status),
+            Err(error) => error,
+        };
+        let Failure::Transient(reason) = error.failure() else {
+            return Err(error);
+        };
+        attempts += 1;
+        let worth_a_line = attempts == 1 || attempts.is_multiple_of(statesync::ATTEMPTS_PER_LINE);
+        if worth_a_line {
+            tracing::warn!(
+                target: "ducktape::node",
+                event = "enroll_unanswered",
+                reason,
+                attempts,
+                "the source did not answer the enrollment; it asks again"
+            );
+        }
+        context.sleep(pause).await;
+    }
+}
+
+async fn enrolling<E: Context>(
+    context: &mut E,
+    identity: &PrivateKey,
+    source: &Client,
+    enroll: &[u8],
+) -> Result<crate::Status> {
+    let status = source.status().await?;
+    let salt = rand_core::Rng::next_u64(&mut *context);
     let frame = Frame::sign(
-        &identity,
+        identity,
         status.network.as_bytes(),
         status.anchor(),
         Some(salt),
@@ -424,7 +457,7 @@ async fn enrolled<E: Context>(
             .roles
             .bound(role::VALIDATORS)
             .map_err(Error::Refused)?,
-        abi::encode(&enroll),
+        enroll.to_vec(),
     );
     let (_, receipt) = source.land(&frame).await?;
     if let Outcome::Rejected(refusal) = receipt.outcome {
@@ -432,6 +465,33 @@ async fn enrolled<E: Context>(
     }
     seated(source, identity.public_key().as_ref()).await?;
     Ok(status)
+}
+
+async fn contracted(source: &Client) -> Result<()> {
+    let contract = source.status().await?.contract;
+    let build = source.build().await.ok().flatten();
+    let own = crate::health::commit();
+    tracing::info!(
+        target: "ducktape::node",
+        event = "join_source",
+        source = source.base(),
+        contract,
+        ?build,
+        own_contract = crate::wire::NODE_CONTRACT,
+        own_build = ?own,
+        "the join's source and this binary"
+    );
+    if contract == crate::wire::NODE_CONTRACT {
+        return Ok(());
+    }
+    Err(Error::Unrolled(format!(
+        "the source {} runs contract {contract}, build {}, and this binary speaks contract {}, \
+         build {}: join with a binary of the source's build",
+        source.base(),
+        build.as_deref().unwrap_or("unnamed"),
+        crate::wire::NODE_CONTRACT,
+        own.unwrap_or("unnamed"),
+    )))
 }
 
 async fn seated(source: &Client, key: &[u8]) -> Result<()> {
@@ -492,6 +552,7 @@ async fn start<E: Context>(
     let descriptor = workspace.descriptor()?;
     let identity = workspace.identity()?;
     let egress = crate::egress::Station::open(workspace.clone())?;
+    crate::roll::resynced(&context, workspace, &descriptor).await?;
     let mut node = opened(&context, workspace, &descriptor).await?;
     node.meter_queries(load.query_fuel.map(NonZeroU64::get));
     crate::roll::admits(workspace.stamp()?, node.tip()?.height)?;
@@ -648,6 +709,7 @@ async fn start<E: Context>(
         pool: pooling.clone(),
         inbox: inbox.clone(),
         finalized: Arc::new(finalized),
+        history: history.clone(),
     };
     let steered = match solo {
         true => None,
@@ -689,6 +751,7 @@ async fn start<E: Context>(
         epoch,
         solo,
         ?standing,
+        build = ?crate::health::commit(),
         block_time_ms = cadence.block_time_ms(),
         leader_timeout_ms = cadence.leader_timeout().as_millis() as u64,
         certification_timeout_ms = cadence.certification_timeout().as_millis() as u64,
@@ -1166,6 +1229,7 @@ pub struct Participant<E: Context> {
     pool: Pooling<E>,
     inbox: mpsc::UnboundedSender<Delivery>,
     finalized: Arc<watch::Sender<u64>>,
+    history: History,
 }
 
 impl<E: Context> Clone for Participant<E> {
@@ -1174,6 +1238,7 @@ impl<E: Context> Clone for Participant<E> {
             pool: self.pool.clone(),
             inbox: self.inbox.clone(),
             finalized: self.finalized.clone(),
+            history: self.history.clone(),
         }
     }
 }
@@ -1196,6 +1261,13 @@ impl<E: Context> Chain for Participant<E> {
 
     fn finalized(&mut self, height: u64) {
         self.finalized.send_replace(height);
+    }
+
+    fn applied_id(&self, height: u64) -> Option<[u8; 32]> {
+        let summary = self.history.summary(height).ok()??;
+        crate::blocks::places_of(&summary)
+            .ok()
+            .map(|landed| landed.id)
     }
 }
 

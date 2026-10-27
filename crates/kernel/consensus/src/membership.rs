@@ -26,7 +26,7 @@ pub enum Error {
     #[error("epoch {epoch} names a validator key no validator scheme decodes")]
     Validators { epoch: u64 },
     #[error(
-        "epoch {epoch} has no floor: marshal holds no finalization at the tip and not the block the epoch opens on"
+        "epoch {epoch} has no floor: marshal holds no finalization at the tip, and neither marshal nor the node's applied history holds the block the epoch opens on"
     )]
     Floor { epoch: u64 },
     #[error("epoch {epoch} follows an epoch the roster never seated")]
@@ -153,7 +153,7 @@ where
             return Ok(Standing::Follower);
         };
         let previous = self.previous(epoch)?;
-        let floor = floor(&self.marshal, &self.anchor, &self.network, tip)
+        let floor = floor(&self.marshal, &self.anchor, &self.network, tip, &self.chain)
             .await
             .ok_or(Error::Floor { epoch })?;
         let lanes = self.lanes.register(epoch).await;

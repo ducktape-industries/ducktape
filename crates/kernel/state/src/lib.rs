@@ -237,33 +237,63 @@ where
     ) -> Result<Store<E>> {
         let first = adoption.adopted.is_empty();
         let mut earlier = std::mem::take(&mut adoption.adopted);
+        let started = Instant::now();
+        let reads = commitments.iter().map(|(program, commitment)| {
+            let end = earlier.remove(program).map(|adopted| adopted.end);
+            let storage = &storage;
+            async move {
+                let changed = match end {
+                    Some(end) => commitment.changes(end).await?,
+                    None => None,
+                };
+                let (keys, whole) = match changed {
+                    Some((mut keys, unnamed)) => {
+                        deleted_by_digest(storage, program, unnamed, &mut keys)?;
+                        (keys, false)
+                    }
+                    None => (commitment.indexed().await?, true),
+                };
+                if whole {
+                    tracing::info!(
+                        target: "ducktape::state",
+                        event = "state_indexed",
+                        program = program.as_str(),
+                        keys = keys.len(),
+                        "the node read every key of a synced program's commitment"
+                    );
+                }
+                Ok::<_, Error>((program, keys, whole, commitment.end()?))
+            }
+        });
+        let reads = futures::future::try_join_all(reads).await?;
+        let read_ms = started.elapsed().as_millis();
         let mut writes = Writes::default();
         let mut replaced = BTreeSet::new();
-        for (program, commitment) in &commitments {
-            let changed = match earlier.remove(program) {
-                Some(Adopted { end }) => commitment.changes(end).await?,
-                None => None,
-            };
-            let keys = match changed {
-                Some((mut keys, unnamed)) => {
-                    deleted_by_digest(&storage, program, unnamed, &mut keys)?;
-                    keys
-                }
-                None => {
-                    replaced.insert(program.clone());
-                    commitment.indexed().await?
-                }
-            };
+        for (program, keys, whole, end) in reads {
+            if whole {
+                replaced.insert(program.clone());
+            }
             writes.programs.insert(program.clone(), keys);
-            let end = commitment.end()?;
             adoption.adopted.insert(program.clone(), Adopted { end });
         }
         replaced.extend(earlier.into_keys());
+        let keys: usize = writes.programs.values().map(BTreeMap::len).sum();
+        let installing = Instant::now();
         if first {
             storage.install(height, &writes)?;
         } else {
             storage.advance(height, &writes, &replaced)?;
         }
+        tracing::info!(
+            target: "ducktape::state",
+            event = "state_adopted",
+            height,
+            programs = commitments.len(),
+            keys,
+            read_ms,
+            install_ms = installing.elapsed().as_millis(),
+            "the node wrote the synced commitments' keys into its store"
+        );
         adoption.replaced = replaced;
         Ok(Store {
             context,

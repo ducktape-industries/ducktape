@@ -136,6 +136,10 @@ impl Workspace {
         write_private(&self.dir.join(name), hex::encode(seed).as_bytes())
     }
 
+    pub fn joined(&self) -> bool {
+        self.dir.join(DESCRIPTOR).exists()
+    }
+
     pub fn descriptor(&self) -> Result<Descriptor> {
         self.read_record(DESCRIPTOR)
     }

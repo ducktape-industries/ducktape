@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use arc_swap::ArcSwapOption;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::logs::RING;
 use crate::wire::{Head, NODE_CONTRACT};
@@ -106,6 +106,24 @@ pub(crate) struct Health {
     roles: BTreeMap<String, String>,
 }
 
+#[derive(Deserialize)]
+struct Built {
+    build: BuiltBy,
+}
+
+#[derive(Deserialize)]
+struct BuiltBy {
+    commit: Option<String>,
+}
+
+pub(crate) fn commit() -> Option<&'static str> {
+    COMMIT.filter(|commit| !commit.is_empty())
+}
+
+pub(crate) fn built(body: &[u8]) -> Option<String> {
+    serde_json::from_slice::<Built>(body).ok()?.build.commit
+}
+
 #[derive(Serialize)]
 struct Build {
     commit: Option<&'static str>,
@@ -199,7 +217,7 @@ impl<E: Context> Daemon<E> {
             network: self.descriptor.network.clone(),
             contract: NODE_CONTRACT,
             build: Build {
-                commit: COMMIT.filter(|commit| !commit.is_empty()),
+                commit: commit(),
                 started_ms: self.started.at_ms,
                 started_at: self.started.height,
             },
@@ -301,6 +319,14 @@ fn json(status: StatusCode, body: Vec<u8>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_health_answer_names_its_build_and_anything_else_names_none() {
+        let answer = br#"{"network":"n","contract":12,"build":{"commit":"141006b4","started_ms":1,"started_at":2},"now_ms":3}"#;
+        assert_eq!(built(answer), Some("141006b4".to_string()));
+        assert_eq!(built(br#"{"build":{"commit":null}}"#), None);
+        assert_eq!(built(b"not json"), None);
+    }
 
     fn slow(height: u64, slowest: Option<(&str, u64)>) -> Slow {
         Slow {

@@ -27,6 +27,9 @@ pub trait Chain: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = Option<Block>> + Send;
     fn deliver(&mut self, block: Arc<Block>, ack: Exact);
     fn finalized(&mut self, _height: u64) {}
+    fn applied_id(&self, _height: u64) -> Option<[u8; 32]> {
+        None
+    }
     fn seal(&mut self, block: &mut Block, settled: Settled) {
         block.settle(settled);
     }

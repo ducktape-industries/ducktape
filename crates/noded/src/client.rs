@@ -42,6 +42,12 @@ impl Client {
         self.fetch(route::STATUS).await
     }
 
+    pub async fn build(&self) -> Result<Option<String>> {
+        let response = self.http.get(self.url(route::HEALTH)).send().await?;
+        let body = response.error_for_status()?.bytes().await?;
+        Ok(crate::health::built(&body))
+    }
+
     /// The current epoch's members and, for each validator, the newest
     /// block this node applied that it heard the validator's finalize vote
     /// for (`wire::PeerStatus`).

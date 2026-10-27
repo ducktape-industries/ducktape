@@ -152,11 +152,12 @@ pub fn proposer(
     validators.get(elected.get() as usize).cloned()
 }
 
-pub(crate) async fn floor(
+pub(crate) async fn floor<C: Chain>(
     marshal: &MarshalMailbox,
     anchor: &Anchor,
     network: &Network,
     tip: Tip,
+    chain: &C,
 ) -> Option<EngineFloor> {
     let epoch = network.epoch_after(tip.height);
     let tip_anchors_the_epoch = tip.height == network.anchor(epoch);
@@ -169,10 +170,12 @@ pub(crate) async fn floor(
     if let Some(floor) = anchored_in(anchor, epoch) {
         return Some(floor);
     }
-    let opened_on = marshal
-        .get_block(Height::new(network.anchor(epoch)))
-        .await?;
-    Some(Floor::Genesis(sha256::Digest(opened_on.tip().id)))
+    let opening = network.anchor(epoch);
+    if let Some(opened_on) = marshal.get_block(Height::new(opening)).await {
+        return Some(Floor::Genesis(sha256::Digest(opened_on.tip().id)));
+    }
+    let applied = chain.applied_id(opening)?;
+    Some(Floor::Genesis(sha256::Digest(applied)))
 }
 
 fn anchored_in(anchor: &Anchor, epoch: u64) -> Option<EngineFloor> {

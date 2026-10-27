@@ -63,11 +63,61 @@ pub async fn roll<E: Context>(context: E, workspace: &Workspace, height: u64) ->
             "this workspace's tip {tip} is past the roll height {height}: a binary before \
              contract {NODE_CONTRACT} applied blocks after the roll, so its state is not the \
              network's; move every file but identity.key and runtime/{network}-simplex-* aside, \
-             then `ducktape join` again",
+             then `ducktape run --join <source>` again",
             network = descriptor.network
         ))),
         Ordering::Less => synced(context, workspace, &descriptor, height, tip).await,
     }
+}
+
+pub(crate) async fn resynced<E: Context>(
+    context: &E,
+    workspace: &Workspace,
+    descriptor: &Descriptor,
+) -> Result<()> {
+    let stamp = workspace.stamp()?;
+    let older = stamp.contract < NODE_CONTRACT;
+    if !older {
+        return Ok(());
+    }
+    let Some(base) = workspace.source()? else {
+        return Ok(());
+    };
+    let source = Client::new(base);
+    let speaks_this_contract = source.status().await?.contract == NODE_CONTRACT;
+    if !speaks_this_contract {
+        return Ok(());
+    }
+    let name = (0..)
+        .map(|n| format!("pre-contract-{NODE_CONTRACT}-{n}"))
+        .find(|name| !workspace.dir().join(name).exists())
+        .unwrap_or_default();
+    let aside = workspace.set_aside(&name)?;
+    let joined = statesync::join(
+        context.child("resync"),
+        &descriptor.network,
+        workspace.dir(),
+        descriptor.id(),
+        Duration::from_millis(descriptor.block_time_ms),
+        source,
+    )
+    .await?;
+    let head = joined.node.tip()?.height;
+    workspace.write_anchor(&joined.anchor)?;
+    workspace.write_stamp(&Stamp {
+        contract: NODE_CONTRACT,
+        from: head + 1,
+    })?;
+    tracing::warn!(
+        target: "ducktape::node",
+        event = "state_resynced",
+        stamped = stamp.contract,
+        contract = NODE_CONTRACT,
+        height = head,
+        aside = %aside.display(),
+        "this workspace's state was applied under an older contract; the node set it aside and synced again from its source"
+    );
+    Ok(())
 }
 
 async fn synced<E: Context>(

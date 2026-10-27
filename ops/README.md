@@ -42,7 +42,7 @@ A roll to a new node contract follows `node-roll/README.md`: who is told, what i
   ```sh
   kubectl -n NETWORK exec found -- ducktape identity
   kubectl cp founding NETWORK/found:/data/founding
-  kubectl -n NETWORK exec found -- ducktape init /data/founding/founding.toml --halo node.example.org:9100
+  kubectl -n NETWORK exec found -- ducktape init /data/founding/founding.toml --halo-address node.example.org:9100
   kubectl -n NETWORK delete pod found
   ```
 
@@ -64,7 +64,7 @@ A roll to a new node contract follows `node-roll/README.md`: who is told, what i
   is the deployment `tunnel`: cloudflared, which carries `node-http`, and the
   WebSocket on it that peers dial, through a Cloudflare tunnel. The founding
   file's `address` is `wss://` and the tunnel's hostname. The node binds halo
-  at `0.0.0.0:9100` and registers the host:port given to `init --halo`.
+  at `0.0.0.0:9100` and registers the host:port given to `init --halo-address`.
   A node whose registered halo address takes no inbound UDP still takes part by dialing out.
   The tunnel's token is the Secret `tunnel`:
 

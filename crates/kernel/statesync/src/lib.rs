@@ -30,7 +30,7 @@ pub use wire::{Head, Manifest, Request, Response};
 pub type SyncRequest = sync::Request<state::Family>;
 pub type SyncResponse = sync::Response<state::Family, state::Op, Digest>;
 
-const ATTEMPTS_PER_LINE: u64 = 10;
+pub const ATTEMPTS_PER_LINE: u64 = 10;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -40,6 +40,8 @@ pub enum Error {
     Node(#[from] node::Error),
     #[error(transparent)]
     State(#[from] state::Error),
+    #[error("the old state store could not be removed: {0}")]
+    Emptied(std::io::Error),
     #[error("the exchange failed: {0}")]
     Exchange(Box<dyn std::error::Error + Send + Sync>),
     #[error("the peer refused: {}: {}", .0.reason, .0.sentence)]
@@ -259,11 +261,21 @@ enum Over<'a> {
 impl Over<'_> {
     fn opened(&mut self) -> Result<host::Parts> {
         let parts = match self {
-            Over::Dir(dir) => host::Parts::open(dir)?,
+            Over::Dir(dir) => {
+                emptied(&dir.join(host::STATE_DIR))?;
+                host::Parts::open(dir)?
+            }
             Over::Parts(parts) => return Ok(parts.clone()),
         };
         *self = Over::Parts(parts.clone());
         Ok(parts)
+    }
+}
+
+fn emptied(state: &Path) -> Result<()> {
+    match std::fs::remove_dir_all(state) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(Error::Emptied(error)),
+        _ => Ok(()),
     }
 }
 
@@ -533,31 +545,39 @@ async fn synced_to<E: Context, X: Exchange>(
     targets: &BTreeMap<ProgramId, SyncTarget>,
     hold: Option<u64>,
 ) -> Result<BTreeMap<ProgramId, Commitment<E>>> {
+    let mut syncing: futures::stream::FuturesUnordered<_> = targets
+        .iter()
+        .map(|(program, target)| async move {
+            let source = Remote {
+                asking: asking.clone(),
+                program: program.clone(),
+            };
+            let partition = commitment_name(name, program);
+            let commitment = Commitment::sync_from(
+                context
+                    .child("sync")
+                    .with_attribute("program", program.as_str()),
+                &partition,
+                target.clone(),
+                source,
+            )
+            .await
+            .map_err(|failure| match failure {
+                SyncFailure::Source(error) => error,
+                SyncFailure::State(error) => Error::State(error),
+            })?;
+            Ok::<_, Error>((program, commitment))
+        })
+        .collect();
     let mut commitments = BTreeMap::new();
-    for (synced, (program, target)) in targets.iter().enumerate() {
-        let source = Remote {
-            asking: asking.clone(),
-            program: program.clone(),
-        };
-        let commitment = Commitment::sync_from(
-            context
-                .child("sync")
-                .with_attribute("program", program.as_str()),
-            &commitment_name(name, program),
-            target.clone(),
-            source,
-        )
-        .await
-        .map_err(|failure| match failure {
-            SyncFailure::Source(error) => error,
-            SyncFailure::State(error) => Error::State(error),
-        })?;
+    while let Some(synced) = syncing.next().await {
+        let (program, commitment) = synced?;
         commitments.insert(program.clone(), commitment);
         tracing::debug!(
             target: "ducktape::sync",
             event = "join_synced",
             program = program.as_str(),
-            synced = synced + 1,
+            synced = commitments.len(),
             programs = targets.len(),
             "the join synced a program's commitment"
         );

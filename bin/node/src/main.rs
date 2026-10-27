@@ -59,34 +59,12 @@ enum Verb {
     Init {
         founding: PathBuf,
         #[arg(
-            long,
+            long = "halo-address",
             value_parser = registered_halo,
             help = "host:port where members reach this node over halo (QUIC on UDP); it seats \
                     this node's validator entry in the founding file, or must match it"
         )]
         halo: String,
-    },
-    #[command(about = "enroll this node in a network, then sync its state from a running node")]
-    Join {
-        source: String,
-        #[arg(
-            long,
-            help = "where peers dial this node: tcp://host:port, tls://host:port, \
-                    ws://host[:port] or wss://host[:port]; without it the node dials \
-                    the others and is never dialed"
-        )]
-        address: Option<Endpoint>,
-        #[arg(
-            long,
-            value_parser = registered_halo,
-            help = "host:port where members reach this node over halo (QUIC on UDP)"
-        )]
-        halo: String,
-        #[arg(
-            long,
-            help = "a validator's invite, in hex; none when the door is open"
-        )]
-        invite: Option<String>,
     },
     #[command(
         about = "enroll this workspace's key as a resident member that runs no node; nothing is \
@@ -95,7 +73,7 @@ enum Verb {
     Enroll {
         source: String,
         #[arg(
-            long,
+            long = "halo-address",
             value_parser = registered_halo,
             help = "host:port where members reach this key over halo (QUIC on UDP)"
         )]
@@ -270,8 +248,43 @@ enum ForkVerb {
     Advance { height: u64 },
 }
 
+#[derive(Args, Default)]
+struct JoinArgs {
+    #[arg(
+        long = "join",
+        value_name = "SOURCE",
+        help = "a running node's URL: a workspace that joined no network enrolls this node there \
+                and syncs its state from it, then runs; a joined workspace runs as it is"
+    )]
+    source: Option<String>,
+    #[arg(
+        long,
+        requires = "source",
+        help = "with --join, where peers dial this node: tcp://host:port, tls://host:port, \
+                ws://host[:port] or wss://host[:port]; without it the node dials the others \
+                and is never dialed"
+    )]
+    address: Option<Endpoint>,
+    #[arg(
+        long = "halo-address",
+        value_parser = registered_halo,
+        requires = "source",
+        help = "with --join, the host:port where members reach this node over halo (QUIC on \
+                UDP); --halo's socket when its host is one members can dial"
+    )]
+    halo_address: Option<String>,
+    #[arg(
+        long,
+        requires = "source",
+        help = "with --join, a validator's invite, in hex; none when the door is open"
+    )]
+    invite: Option<String>,
+}
+
 #[derive(Args)]
 struct RunArgs {
+    #[command(flatten)]
+    join: JoinArgs,
     #[arg(long, help = setting("the socket peers reach over tcp", "listen"))]
     listen: Option<SocketAddr>,
     #[arg(
@@ -297,7 +310,7 @@ struct RunArgs {
     #[arg(
         long,
         help = setting(
-            "the UDP socket halo binds; members reach it at the halo address this node registered",
+            "the UDP socket halo binds; members dial the --halo-address this node registered",
             "halo"
         )
     )]
@@ -897,29 +910,6 @@ fn execute(cli: Cli) -> Result<(), String> {
                     .sentence()
             })
         }
-        Verb::Join {
-            source,
-            address,
-            halo,
-            invite,
-        } => {
-            let invite = invite.map(|hex| decode_invite(&hex)).transpose()?;
-            let log = workspace.settings().sentence()?.log;
-            let log = log.unwrap_or_else(|| noded::DEFAULT_LOG.to_string());
-            Runner::new(runtime_config(&workspace)).start(|context| async move {
-                Logs::install(&log)?;
-                noded::join(
-                    context,
-                    &workspace,
-                    Client::new(source),
-                    address,
-                    halo,
-                    invite,
-                )
-                .await
-                .sentence()
-            })
-        }
         Verb::Enroll {
             source,
             halo,
@@ -949,8 +939,17 @@ fn execute(cli: Cli) -> Result<(), String> {
                     .sentence()
             })
         }
-        Verb::Run(args) => {
-            let mut config = NodeConfig::load(&workspace, args.settings()).sentence()?;
+        Verb::Run(mut args) => {
+            let join = std::mem::take(&mut args.join);
+            let flags = args.settings();
+            let joining = join.source.clone().filter(|_| !workspace.joined());
+            if let Some(source) = joining {
+                let stopped = joined_first(&workspace, source, join, &flags)?;
+                if stopped {
+                    return Ok(());
+                }
+            }
+            let mut config = NodeConfig::load(&workspace, flags).sentence()?;
             if let Some(block) = &config.block_cpus {
                 config.load.rpc_cpus = Some(noded::pin_block_threads(block).sentence()?);
             }
@@ -1495,7 +1494,6 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
         Verb::Version
         | Verb::Identity
         | Verb::Init { .. }
-        | Verb::Join { .. }
         | Verb::Enroll { .. }
         | Verb::Egress(EgressVerb::Serve { .. })
         | Verb::Run(_)
@@ -1675,6 +1673,53 @@ fn permits(text: &str) -> Result<NonZeroUsize, String> {
     noded::permits(count).sentence()
 }
 
+fn joined_first(
+    workspace: &Workspace,
+    source: String,
+    join: JoinArgs,
+    flags: &Settings,
+) -> Result<bool, String> {
+    let invite = join.invite.map(|hex| decode_invite(&hex)).transpose()?;
+    let settings = workspace.settings().sentence()?;
+    let halo = match join.halo_address {
+        Some(halo) => halo,
+        None => halo_bound(flags.halo.or(settings.halo))?,
+    };
+    let log = flags.log.clone().or(settings.log);
+    let log = log.unwrap_or_else(|| noded::DEFAULT_LOG.to_string());
+    Runner::new(runtime_config(workspace)).start(|context| async move {
+        Logs::install(&log)?;
+        let mut signalled = Box::pin(signalled().sentence()?);
+        let joining = noded::join(
+            context,
+            workspace,
+            Client::new(source),
+            join.address,
+            halo,
+            invite,
+        );
+        tokio::select! {
+            joined = joining => joined.sentence().map(|()| false),
+            () = &mut signalled => {
+                stopped_starting();
+                Ok(true)
+            }
+        }
+    })
+}
+
+fn halo_bound(bound: Option<SocketAddr>) -> Result<String, String> {
+    let Some(bound) = bound else {
+        return Err(
+            "a join registers where members reach this node over halo: give --halo-address \
+             host:port"
+                .to_string(),
+        );
+    };
+    registered_halo(&bound.to_string())
+        .map_err(|refused| format!("{refused}; give --halo-address host:port"))
+}
+
 fn decode_invite(text: &str) -> Result<Invite, String> {
     let bytes = hex::decode(text).sentence()?;
     abi::decode(&bytes).map_err(|refusal| refusal.sentence)
@@ -1827,14 +1872,14 @@ mod tests {
 
     use super::{
         Cli, ConsensusSettings, CpuList, LoadSettings, Motion, Scheme, Settings, Verb, WalletVerb,
-        motion,
+        halo_bound, motion,
     };
 
     #[test]
     fn a_registered_halo_address_refuses_a_bind_only_host_and_run_binds_one() {
         let verbs: [&[&str]; 3] = [
-            &["init", "founding.toml", "--halo"],
-            &["join", "https://a.example.org", "--halo"],
+            &["init", "founding.toml", "--halo-address"],
+            &["run", "--join", "https://a.example.org", "--halo-address"],
             &["halo"],
         ];
         let parsed = |verb: &[&str], halo: &str| {
@@ -1873,6 +1918,31 @@ mod tests {
             panic!("run parses");
         };
         assert_eq!(args.halo, Some("0.0.0.0:9100".parse().unwrap()));
+    }
+
+    #[test]
+    fn a_join_flag_needs_join_and_a_bound_halo_registers_only_a_dialable_host() {
+        let joining = run(&["--join", "https://a.example.org", "--halo", "0.0.0.0:9100"]);
+        let Verb::Run(args) = joining.unwrap().verb else {
+            panic!("run parses");
+        };
+        assert_eq!(args.join.source.as_deref(), Some("https://a.example.org"));
+        assert_eq!(args.join.halo_address, None);
+        for unjoined in [
+            ["--halo-address", "a.example.org:9100"],
+            ["--invite", "00"],
+            ["--address", "tcp://a.example.org:9000"],
+        ] {
+            assert!(run(&unjoined).is_err(), "{unjoined:?}");
+        }
+        let unbound = halo_bound(None).unwrap_err();
+        assert!(unbound.contains("--halo-address"), "{unbound}");
+        let unspecified = halo_bound(Some("0.0.0.0:9100".parse().unwrap())).unwrap_err();
+        assert!(unspecified.contains("--halo-address"), "{unspecified}");
+        assert_eq!(
+            halo_bound(Some("198.51.100.7:9100".parse().unwrap())),
+            Ok("198.51.100.7:9100".to_string())
+        );
     }
 
     #[test]

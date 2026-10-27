@@ -110,7 +110,7 @@ secrets = { x-api-key = "MODEL_API_KEY" }
 `MODEL_API_KEY` names an environment variable in the node process, not its value. Supply it through your own secret store. Omit `secrets` for a gateway that needs no key; do not put credentials on chain. The endpoint must implement the chosen model wire, not just accept arbitrary HTTP.
 
 ```sh
-ducktape --workspace "$ROOT/node" init "$MANIFEST" --halo "$HALO"
+ducktape --workspace "$ROOT/node" init "$MANIFEST" --halo-address "$HALO"
 ducktape --workspace "$ROOT/node" run --listen 127.0.0.1:9000 --http 127.0.0.1:8844 --halo "$HALO"
 ```
 

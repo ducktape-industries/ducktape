@@ -70,7 +70,7 @@ hooks = ["activity"]          # optional: founding programs the kernel tells of 
 [[validators]]
 key = "…"                     # hex ed25519 public key: `ducktape identity`
 address = "tcp://a.example.org:9000"  # optional: where peers dial it; see Reach a node
-halo = "a.example.org:9100"   # host:port where members reach it over halo; `init --halo` fills this node's
+halo = "a.example.org:9100"   # host:port where members reach it over halo; `init --halo-address` fills this node's
 
 [[programs]]
 id = "programs"               # one entry per program; the programs and validators roles' params are the kernel's
@@ -355,14 +355,24 @@ make -C programs wasm-founding                      # a programs checkout; a hos
 tar xzf programs/target/wasm32-unknown-unknown/release/founding.tar.gz
 ducktape identity                                   # mint this workspace's node key
 $EDITOR founding/founding.toml                      # network, time (`date +%s000`), that key, this node's address
-ducktape init founding/founding.toml --halo a.example.org:9100   # found the network in $DUCKTAPE_HOME
+ducktape init founding/founding.toml --halo-address a.example.org:9100   # found the network in $DUCKTAPE_HOME
 ducktape run --listen 127.0.0.1:9000 --http 127.0.0.1:8844 --halo 0.0.0.0:9100
 ```
 
-Any node joins through a running one. `join` signs an enrollment with the
-node's key and sends it to the program in the validators role. Once the
-epoch that seats the node begins, `join` adopts the network's state and
-fetches every program's code, and the node runs like a founder. It asks its
+Any node joins through a running one: `ducktape run --join <source>` on a
+workspace that joined no network signs an enrollment with the node's key and
+sends it to the program in the validators role. Once the epoch that seats the
+node begins, the join adopts the network's state and fetches every program's
+code, and the same process runs the node like a founder. A joined workspace
+skips the join, so one command starts the node the first time and every time
+after. A source on another contract is refused before anything is sent, naming
+its build (`/v1/health`) beside this binary's (`join_source`). A source that
+does not answer (no connection, a dropped answer, 429 or 5xx) is asked again a
+block time later, the enrollment as the sync (`enroll_unanswered`,
+`join_unanswered`); enrolling a member again only rewrites its addresses, so a
+join cut off anywhere starts over cleanly. The join syncs every program's
+commitment at once, then reads each one's keys into the store
+(`state_indexed`, then `state_adopted` with how long each part took). It asks its
 source for a snapshot first: it downloads it into `joining/` in its workspace
 (a cut download resumes), moves each program's commitment files into its
 runtime storage, opens each and compares the root and op range it opens at
@@ -391,13 +401,13 @@ A hold the source let go of while its connection stays open shows as the next
 sync the source refuses as pruned, and the join reads the head again then. `run` fetches every other blob the state names
 afterwards (see the blobs below). A stranger joins as a resident: it follows the
 chain and never votes or proposes. A validator named in the file joins the
-same way and keeps its seat. `ducktape enroll` takes the same source, `--halo` and
+same way and keeps its seat. `ducktape enroll` takes the same source, `--halo-address` and
 `--invite` and sends only the enrollment, with nothing synced, for a key that
 runs no node (an egress box, below).
 
 ```sh
-ducktape join https://a.example.org --halo b.example.org:9100 --invite <hex>
-ducktape run --listen 127.0.0.1:9000 --http 127.0.0.1:8844 --halo 0.0.0.0:9100
+ducktape run --join https://a.example.org --halo-address b.example.org:9100 --invite <hex> \
+  --listen 127.0.0.1:9000 --http 127.0.0.1:8844 --halo 0.0.0.0:9100
 ```
 
 Each epoch's first block carries, as its last frame, the root of the
@@ -815,8 +825,10 @@ carries its own authority, so an origin proves nothing a node would check.
 
 Halo is the network members move blobs over. It runs QUIC on UDP, apart
 from the mesh. Every member registers a halo address, `host:port`, that the
-other members dial: a founder in the founding file or with `init --halo`, a
-joiner with `join --halo`, and any member changes its own with
+other members dial: a founder in the founding file or with `init
+--halo-address`, a joiner with `run --join <source> --halo-address` (without
+it, the `--halo` socket when its host is one members can dial), and any member
+changes its own with
 `ducktape halo <host:port>`. A registered address with an unspecified or
 loopback host (`0.0.0.0`, `::`, `127.0.0.1`, `localhost`) is refused. A
 member with no direct address, such as one whose host name resolves only to
@@ -1177,7 +1189,12 @@ key as a real one.
 A workspace records the contract its state was applied under (the file
 `contract`: the contract and the first height applied under it; a workspace
 without one reads as contract 9). `ducktape run` refuses a workspace stamped
-with another contract than its own, or whose tip is below that first height.
+with a newer contract than its own, or whose tip is below that first height.
+One stamped with an older contract whose `source` runs this binary's contract
+is set aside to `pre-contract-<contract>-<n>/` by the rule below, synced again
+from that source and stamped from the head after it, then runs
+(`state_resynced`); with no source, or a source on another contract, it is
+refused.
 A contract bump that changes how blocks decode rolls as a stop at one announced
 height R: with the node stopped, `ducktape roll R` stamps a workspace whose tip
 is R; one behind R state-syncs from its `source` to a head at or past R, served
@@ -1279,7 +1296,9 @@ the new head (a heads socket opens on it, as the source names it), and the live 
 stop asked while it waits or re-adopts is answered at once. A stop while it re-adopts
 leaves a state with no height: when the node starts again, it joins again
 from its source by itself, writes the anchor it joined at, and logs
-`state_rejoined`. A re-adoption that ends writes its anchor too, so a plain
+`state_rejoined`. Every join over a directory removes the state store it
+finds there before it adopts, keeping the blobs, so a damaged or half-written
+store never ends a join and is never read. A re-adoption that ends writes its anchor too, so a plain
 restart starts marshal from the adopted head, which marshal's own archive
 may not reach. A read of
 such a blob (`/v1/blob/get`, `/v1/blobs`) asks every member once, or none

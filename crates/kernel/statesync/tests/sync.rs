@@ -912,6 +912,62 @@ fn a_join_resyncs_what_another_chain_left_under_its_name() {
     });
 }
 
+#[test]
+fn a_join_over_a_damaged_state_store_reads_none_of_it_and_adopts_the_sources() {
+    deterministic::Runner::default().start(|context| async move {
+        let alice = key(11);
+        let mut network = found(&context).await;
+        network
+            .advance(vec![frame(&alice, vec![set(b"a", b"1")])])
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let first = join(
+            context.child("first"),
+            "joiner",
+            dir.path(),
+            NETWORK.to_vec(),
+            PAUSE,
+            network.exchange(),
+        )
+        .await
+        .unwrap();
+        drop(first);
+        let state = dir.path().join("state");
+        assert!(damaged(&state) > 0);
+
+        let tip = network
+            .advance(vec![frame(&alice, vec![set(b"a", b"2")])])
+            .await;
+        let joined = join(
+            context.child("joined"),
+            "joiner",
+            dir.path(),
+            NETWORK.to_vec(),
+            PAUSE,
+            network.exchange(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(joined.node.tip().unwrap(), tip);
+        assert_eq!(joined.node.host().root().unwrap(), network.root().await);
+    });
+}
+
+fn damaged(dir: &Path) -> usize {
+    let mut overwritten = 0;
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            overwritten += damaged(&path);
+        } else {
+            let len = std::fs::metadata(&path).unwrap().len() as usize;
+            std::fs::write(&path, vec![0xa5; len.max(1)]).unwrap();
+            overwritten += 1;
+        }
+    }
+    overwritten
+}
+
 /// A join that failed after it adopted one chain's state leaves none of
 /// that state to another chain's join under the same name.
 #[test]
