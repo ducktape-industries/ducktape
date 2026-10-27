@@ -156,6 +156,8 @@ running node. That verb refuses any file whose services carry secrets (README
 
 ## 6. Found the network into its claim
 
+If this network will run harness agents in private chat, explicitly select the bundled `agent-ready.toml` wherever the steps below name `founding.toml`. It names only the installed harness as chat's reader proxy. Ordinary founding grants no proxy trust. This runtime choice creates no agents and is separate from the optional setup in step10; that installer never changes chat permissions.
+
 ```sh
 CONTEXT=fabrics-1 EGRESS=egress.toml ops/k8s/deploy sealpond <core commit> --found   # namespace, claim `home`, pod `found`, /data/egress.toml
 K="kubectl -n sealpond"
@@ -255,8 +257,9 @@ unset w
 
 ## 10. Make the bootstrap account and the first agent
 
-New founding bundles include an optional `default-agents/` setup. To select
-it, use an account on the running network and configure that network's model
+New founding bundles include an optional `default-agents/` setup. With the
+agent-ready runtime explicitly selected before founding in step6, use an account
+on the running network and configure that network's model
 gateway and harness provider route. From the directory where step 6 extracted
 `founding/`, read `founding/default-agents/README.md`, then run
 `python3 founding/default-agents/setup.py --workspace YOUR_WORKSPACE --node YOUR_NODE --config /absolute/path/to/model.toml`.
