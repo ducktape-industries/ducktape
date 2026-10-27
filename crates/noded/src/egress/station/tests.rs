@@ -36,6 +36,17 @@ fn a_reload_serves_what_the_file_now_names_and_tells_each_subscriber() {
 }
 
 #[test]
+fn a_join_sets_aside_the_egress_toml_it_finds_and_serves_nothing() {
+    let (_dir, workspace) = workspace();
+    write(&workspace, "relay = true\n");
+    let aside = workspace.egress_aside().unwrap().unwrap();
+    assert_eq!(std::fs::read_to_string(aside).unwrap(), "relay = true\n");
+    let station = Station::open(workspace.clone()).unwrap();
+    assert!(served(&station).is_empty());
+    assert_eq!(workspace.egress_aside().unwrap(), None);
+}
+
+#[test]
 fn a_file_that_does_not_load_leaves_the_services_served_before() {
     let (_dir, workspace) = workspace();
     write(&workspace, "relay = true\n");

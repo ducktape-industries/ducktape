@@ -574,7 +574,8 @@ fails at start. A service's owner takes a box down with egress
 
 ```toml
 # $DUCKTAPE_HOME/egress.toml: read when the node starts and on `ducktape egress reload`;
-# absent means it serves nothing
+# absent means it serves nothing. `run --join` on a workspace that has not joined yet renames
+# one it finds to egress.toml.before-join, so a join serves nothing until its operator asks
 relay = true                  # answer `relay` requests
 http = true                   # answer `http` requests, to the public internet
 private = false               # optional: let `http` reach loopback, private and link-local addresses
@@ -1296,7 +1297,13 @@ the new head (a heads socket opens on it, as the source names it), and the live 
 stop asked while it waits or re-adopts is answered at once. A stop while it re-adopts
 leaves a state with no height: when the node starts again, it joins again
 from its source by itself, writes the anchor it joined at, and logs
-`state_rejoined`. Every join over a directory removes the state store it
+`state_rejoined` with reason `state_unmarked`. A state store that fails its
+own checks (a block whose checksum no longer matches what was written) is
+joined over the same way, with reason `state_corrupt`: a node that meets one
+while it applies a block logs `state_corrupt`, removes the store and stops
+with an error, so its supervisor starts it again and it joins from its source;
+one met as the node opens its state is joined over at once. A node with no
+source keeps the store and stops. Every join over a directory removes the state store it
 finds there before it adopts, keeping the blobs, so a damaged or half-written
 store never ends a join and is never read. A re-adoption that ends writes its anchor too, so a plain
 restart starts marshal from the adopted head, which marshal's own archive

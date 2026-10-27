@@ -372,6 +372,14 @@ async fn adopt<E: Context>(
     invite: Option<Invite>,
 ) -> Result<()> {
     contracted(&source).await?;
+    if let Some(aside) = workspace.egress_aside()? {
+        tracing::warn!(
+            target: "ducktape::node",
+            event = "egress_set_aside",
+            aside = %aside.display(),
+            "a join serves no egress until its operator asks; the node set aside the egress.toml it found"
+        );
+    }
     let status = enrolled(&mut context, workspace, &source, address, halo, invite).await?;
     let descriptor = Descriptor {
         network: status.network,
@@ -512,11 +520,20 @@ async fn opened<E: Context>(
     descriptor: &Descriptor,
 ) -> Result<Node<E>> {
     let opened = Node::open(context.child("node"), &descriptor.network, workspace.dir()).await;
-    let Err(node::Error::Host(host::Error::Unfounded)) = opened else {
-        return Ok(opened?);
+    let error = match opened {
+        Ok(node) => return Ok(node),
+        Err(error) => error,
+    };
+    let reason = match &error {
+        node::Error::Host(host::Error::Unfounded) => Some("state_unmarked"),
+        failed if state::corrupt(failed) => Some("state_corrupt"),
+        _ => None,
+    };
+    let Some(reason) = reason else {
+        return Err(error.into());
     };
     let Some(source) = workspace.source()? else {
-        return Err(node::Error::Host(host::Error::Unfounded).into());
+        return Err(error.into());
     };
     let joined = Box::pin(statesync::join(
         context.child("rejoin"),
@@ -532,8 +549,9 @@ async fn opened<E: Context>(
         target: "ducktape::node",
         event = "state_rejoined",
         height = joined.node.tip()?.height,
-        reason = "state_unmarked",
-        "the state records no height, as a stop while the node re-adopted it leaves it; the node joined again from its source"
+        reason,
+        %error,
+        "the state records no height, as a stop while the node re-adopted it leaves it, or fails its own checks; the node joined again from its source"
     );
     Ok(joined.node)
 }
@@ -902,6 +920,7 @@ async fn start<E: Context>(
             query_fuel: load.query_fuel.map(NonZeroU64::get),
             rpc_cpus,
             unmarked: None,
+            corrupt: false,
             workspace: workspace.clone(),
             closed: None,
         };
@@ -1282,6 +1301,7 @@ struct Writing<E: Context> {
     query_fuel: Option<u64>,
     rpc_cpus: Vec<usize>,
     unmarked: Option<u64>,
+    corrupt: bool,
     workspace: Workspace,
     closed: Option<Arc<statesync::Published<E>>>,
 }
@@ -1593,10 +1613,13 @@ async fn delivered<E: Context>(
         Ok(Flow::Closing(closer)) => Flow::Closing(closer),
         Ok(Flow::Unasked) => Flow::Unasked,
         Err(error) => {
+            let corrupt = state::corrupt(&error);
+            writing.corrupt = corrupt;
             tracing::error!(
                 target: "ducktape::node",
                 event = "apply_failed",
                 height = block.height,
+                corrupt,
                 %error,
                 "the node cannot apply a finalized block and stops"
             );
@@ -1641,6 +1664,8 @@ async fn closing<E: Context>(writing: Writing<E>, closer: Closer) {
         consensus,
         tracker,
         unmarked,
+        corrupt,
+        workspace,
         ..
     } = writing;
     daemon.hang_up().await;
@@ -1670,7 +1695,31 @@ async fn closing<E: Context>(writing: Writing<E>, closer: Closer) {
     };
     daemon.readers.closed().await;
     drop(node);
+    let closed = match corrupt {
+        true => corrupted(&workspace),
+        false => closed,
+    };
     let _ = closer.send(closed);
+}
+
+fn corrupted(workspace: &Workspace) -> Result<u64> {
+    let rejoins = workspace.source()?.is_some();
+    if rejoins {
+        std::fs::remove_dir_all(workspace.dir().join(host::STATE_DIR))?;
+    }
+    tracing::error!(
+        target: "ducktape::node",
+        event = "state_corrupt",
+        rejoins,
+        "the state store failed its own checks"
+    );
+    let then = match rejoins {
+        true => "the node removed it and joins again from its source when it starts",
+        false => "the node has no source to join again from, so it keeps it",
+    };
+    Err(Error::Corrupt(format!(
+        "the state store failed its own checks; {then}"
+    )))
 }
 
 fn published<E: Context>(node: &Node<E>, daemon: &Daemon<E>, anchor: Option<Anchor>) {
@@ -2169,6 +2218,34 @@ mod tests {
         Event, Phases, Slowest, commit_parts, halo_cleared, listing, ms, next, relay_address,
         rewrites, seats, slow_of, slowest_of,
     };
+
+    #[test]
+    fn a_store_corruption_under_the_node_and_host_errors_reads_as_corrupt() {
+        let stored =
+            || state::Error::Storage(fluent31::Error::Corruption("block crc mismatch".into()));
+        let nested = crate::Error::from(node::Error::Host(host::Error::State(stored())));
+        assert!(state::corrupt(&nested));
+        let hosted = crate::Error::from(host::Error::State(stored()));
+        assert!(state::corrupt(&hosted));
+        let unfloored = crate::Error::Corrupt("epoch 3 has no floor".into());
+        assert!(!state::corrupt(&unfloored));
+        let failed = state::Error::Storage(fluent31::Error::Background("wal sync failed".into()));
+        let unsynced = crate::Error::from(host::Error::State(failed));
+        assert!(!state::corrupt(&unsynced));
+    }
+
+    #[test]
+    fn a_corrupt_state_is_removed_only_where_a_source_can_join_it_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = crate::workspace::Workspace::at(dir.path());
+        let state = dir.path().join(host::STATE_DIR);
+        std::fs::create_dir(&state).unwrap();
+        assert!(super::corrupted(&workspace).is_err());
+        assert!(state.exists());
+        workspace.write_source("https://source.example").unwrap();
+        assert!(super::corrupted(&workspace).is_err());
+        assert!(!state.exists());
+    }
 
     #[test]
     fn a_member_that_cleared_its_halo_address_is_seated_with_none() {

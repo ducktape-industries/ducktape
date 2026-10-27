@@ -54,6 +54,11 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+pub fn corrupt(error: &(dyn std::error::Error + 'static)) -> bool {
+    std::iter::successors(Some(error), |error| error.source())
+        .any(|error| matches!(error.downcast_ref(), Some(fluent31::Error::Corruption(_))))
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum SyncFailure<X: std::error::Error + 'static> {
     #[error("the sync source failed: {0}")]
@@ -607,5 +612,20 @@ where
             Committed::Live(store) => store.roots(),
             Committed::Pinned(pinned) => Ok(pinned.roots()),
         }
+    }
+}
+
+#[cfg(test)]
+mod corrupt_tests {
+    use super::{Error, corrupt};
+
+    #[test]
+    fn only_a_store_that_fails_its_own_checks_is_corrupt() {
+        let stored = Error::Storage(fluent31::Error::Corruption("block crc mismatch".into()));
+        assert!(corrupt(&stored));
+        let failed = Error::Storage(fluent31::Error::Background("wal sync failed".into()));
+        assert!(!corrupt(&failed));
+        let unknown = Error::Corrupt("a write reached the unknown program p".into());
+        assert!(!corrupt(&unknown));
     }
 }

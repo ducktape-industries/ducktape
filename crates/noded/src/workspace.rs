@@ -25,6 +25,7 @@ const SOURCE: &str = "source";
 const RUNTIME: &str = "runtime";
 const EGRESS: &str = "egress.toml";
 const EGRESS_FRESH: &str = "egress.toml.fresh";
+const EGRESS_BEFORE_JOIN: &str = "egress.toml.before-join";
 const EGRESS_GRANTS: &str = "egress-grants";
 const FORWARD: &str = "forward.toml";
 const NODE: &str = "node.toml";
@@ -180,6 +181,15 @@ impl Workspace {
         }
         self.runtime_aside(&aside.join(RUNTIME), &journals)?;
         Ok(aside)
+    }
+
+    pub(crate) fn egress_aside(&self) -> Result<Option<PathBuf>> {
+        let aside = self.dir.join(EGRESS_BEFORE_JOIN);
+        match std::fs::rename(self.dir.join(EGRESS), &aside) {
+            Ok(()) => Ok(Some(aside)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
     }
 
     fn runtime_aside(&self, to: &Path, journals: &str) -> Result<()> {
