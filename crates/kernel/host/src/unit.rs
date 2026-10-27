@@ -21,6 +21,8 @@ use crate::{Error, Result, crypto, namespace, parked};
 #[derive(Clone)]
 pub struct Loaded {
     runtime: Runtime,
+    counted: Runtime,
+    counted_depth_from: u64,
     queries: Runtime,
     query_fuel: Option<u64>,
     programs: BTreeMap<ProgramId, Slot>,
@@ -59,24 +61,27 @@ enum Slot {
     Running {
         code: BlobId,
         module: Code,
-        metered: Metered,
+        counted: Compiled,
+        metered: Compiled,
     },
     Awaiting {
         code: BlobId,
     },
 }
 
-type Metered = Arc<OnceLock<std::result::Result<Code, Fault>>>;
+type Compiled = Arc<OnceLock<std::result::Result<Code, Fault>>>;
 
 impl Loaded {
-    pub fn new(limits: Limits, query_fuel: Option<u64>) -> Loaded {
+    pub fn new(limits: Limits, query_fuel: Option<u64>, counted_depth_from: u64) -> Loaded {
         let metered = Limits {
             fuel: Some(u64::MAX),
             ..limits
         };
         Loaded {
             runtime: Runtime::new(limits),
-            queries: Runtime::new(metered),
+            counted: Runtime::counted(limits),
+            counted_depth_from,
+            queries: Runtime::counted(metered),
             query_fuel,
             programs: BTreeMap::new(),
             places: Places::default(),
@@ -87,8 +92,23 @@ impl Loaded {
         self.runtime.limits()
     }
 
-    pub fn runtime(&self) -> &Runtime {
-        &self.runtime
+    pub fn runtime(&self, height: u64) -> &Runtime {
+        match self.counts_depth_at(height) {
+            true => &self.counted,
+            false => &self.runtime,
+        }
+    }
+
+    fn counts_depth_at(&self, height: u64) -> bool {
+        height >= self.counted_depth_from
+    }
+
+    pub fn counted_depth_from(&self) -> u64 {
+        self.counted_depth_from
+    }
+
+    pub fn count_depth_from(&mut self, height: u64) {
+        self.counted_depth_from = height;
     }
 
     pub fn queries(&self) -> &Runtime {
@@ -159,23 +179,40 @@ impl Loaded {
         let Some(Slot::Running { code, metered, .. }) = self.programs.get(program) else {
             return Ok(None);
         };
-        if let Some(compiled) = metered.get() {
-            return Ok(Some(compiled.clone()));
+        compiled_once(&self.queries, metered, code, blobs, stage).map(Some)
+    }
+
+    pub fn module_at(
+        &self,
+        program: &str,
+        height: u64,
+        blobs: &Blobs,
+        stage: &Stage,
+    ) -> Result<Option<std::result::Result<Cow<'_, Code>, Fault>>> {
+        let Some(Slot::Running {
+            code,
+            module,
+            counted,
+            ..
+        }) = self.programs.get(program)
+        else {
+            return Ok(None);
+        };
+        if !self.counts_depth_at(height) {
+            return Ok(Some(Ok(Cow::Borrowed(module))));
         }
-        let layered = Layered { stage, blobs };
-        let compiled =
-            compile(&self.queries, &layered, code)?.ok_or(Error::BlobUnavailable(*code))?;
-        Ok(Some(metered.get_or_init(|| compiled).clone()))
+        let compiled = compiled_once(&self.counted, counted, code, blobs, stage)?;
+        Ok(Some(compiled.map(Cow::Owned)))
     }
 
     pub fn admit(&mut self, program: ProgramId, code: BlobId, module: Code) {
-        let metered = Metered::default();
         self.programs.insert(
             program,
             Slot::Running {
                 code,
                 module,
-                metered,
+                counted: Compiled::default(),
+                metered: Compiled::default(),
             },
         );
     }
@@ -242,13 +279,29 @@ impl Loaded {
                 Some(Ok(module)) => Slot::Running {
                     code: *code,
                     module,
-                    metered: Metered::default(),
+                    counted: Compiled::default(),
+                    metered: Compiled::default(),
                 },
             };
             self.programs.insert(program.clone(), slot);
         }
         Ok(())
     }
+}
+
+fn compiled_once(
+    runtime: &Runtime,
+    cell: &Compiled,
+    code: &BlobId,
+    blobs: &Blobs,
+    stage: &Stage,
+) -> Result<std::result::Result<Code, Fault>> {
+    if let Some(compiled) = cell.get() {
+        return Ok(compiled.clone());
+    }
+    let layered = Layered { stage, blobs };
+    let compiled = compile(runtime, &layered, code)?.ok_or(Error::BlobUnavailable(*code))?;
+    Ok(cell.get_or_init(|| compiled).clone())
 }
 
 fn compile(
@@ -636,7 +689,7 @@ where
     E: Context + Spawner,
 {
     world.note(|reads| reads.point(namespace::PROGRAMS, env.me.as_bytes()));
-    let (runtime, module) = match runner(world, stage, &env.me)? {
+    let (runtime, module) = match runner(world, stage, &env.me, env.height)? {
         Ok(runner) => runner,
         Err(refusal) => return Ok(Err(refusal)),
     };
@@ -670,6 +723,7 @@ fn runner<'a, E>(
     world: World<'a, E>,
     stage: &Stage,
     program: &str,
+    height: u64,
 ) -> Result<std::result::Result<Runner<'a>, Refusal>>
 where
     E: Context + Spawner,
@@ -677,10 +731,8 @@ where
     let loaded = world.loaded;
     let (runtime, code) = match world.runs {
         Runs::Chain => (
-            loaded.runtime(),
-            loaded
-                .module(program)
-                .map(|module| Ok(Cow::Borrowed(module))),
+            loaded.runtime(height),
+            loaded.module_at(program, height, world.blobs, stage)?,
         ),
         Runs::Query => (
             loaded.queries(),
@@ -1140,11 +1192,24 @@ pub async fn execute<E>(
 where
     E: Context + Spawner,
 {
-    let Some(module) = world.loaded.module(program) else {
-        return Ok((
-            crate::rejected(program, unknown(program)),
-            Effects::default(),
-        ));
+    let height = invocation.env.height;
+    let module = match world
+        .loaded
+        .module_at(program, height, world.blobs, &*stage)?
+    {
+        None => {
+            return Ok((
+                crate::rejected(program, unknown(program)),
+                Effects::default(),
+            ));
+        }
+        Some(Err(fault)) => {
+            return Ok((
+                crate::rejected(program, refusal_of(fault)),
+                Effects::default(),
+            ));
+        }
+        Some(Ok(module)) => module,
     };
     let checkpoint = overlay.checkpoint();
     let mut fuel = frame.fuel;
@@ -1173,7 +1238,7 @@ where
             guardian,
             touched: BTreeMap::new(),
         };
-        let runtime = world.loaded.runtime();
+        let runtime = world.loaded.runtime(height);
         let verdict = match (suspended, may_park) {
             (Some(suspended), _) => {
                 runtime
@@ -1182,11 +1247,11 @@ where
             }
             (None, true) => {
                 runtime
-                    .start(module, invocation, &mut unit, &mut fuel)
+                    .start(&module, invocation, &mut unit, &mut fuel)
                     .await
             }
             (None, false) => runtime
-                .run(module, invocation, &mut unit, &mut fuel)
+                .run(&module, invocation, &mut unit, &mut fuel)
                 .await
                 .map(Ran::Done),
         };
@@ -1278,4 +1343,18 @@ pub(crate) fn discard_unrostered(
     }
     stage.retain(|id| kept.contains(id));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Loaded;
+    use runtime::Limits;
+
+    #[test]
+    fn a_frame_below_the_activation_runs_on_the_native_runtime_and_one_at_it_on_the_counted() {
+        let loaded = Loaded::new(Limits::default(), None, 10);
+        assert!(std::ptr::eq(loaded.runtime(9), &loaded.runtime));
+        assert!(std::ptr::eq(loaded.runtime(10), &loaded.counted));
+        assert!(std::ptr::eq(loaded.runtime(u64::MAX), &loaded.counted));
+    }
 }

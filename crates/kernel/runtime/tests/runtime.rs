@@ -624,11 +624,34 @@ async fn ledger() -> String {
         };
         lines.push(format!("proposal {name}: {admitted}"));
     }
-    let descends = runtime.load(&wat::parse_str(DESCENDS).unwrap()).unwrap();
-    let deepest = deepest_descent(&runtime, &descends).await;
+    let counted = Runtime::counted(limits);
+    for (name, wasm) in fixture_wasm::ALL {
+        let code = counted.load(wasm).unwrap();
+        let calls = [
+            ("init", ProgramCall::Init(Vec::new())),
+            ("execute", ProgramCall::Execute(Vec::new())),
+            ("query", ProgramCall::Query(Vec::new())),
+        ];
+        for (kind, call) in calls {
+            let (_, line) = ledger_run(&counted, &code, call, LEDGER_FUEL).await;
+            lines.push(format!("counted {name} {kind}: {line}"));
+        }
+    }
+    let descends = wat::parse_str(DESCENDS).unwrap();
+    let native_descends = runtime.load(&descends).unwrap();
+    let counted_descends = counted.load(&descends).unwrap();
+    let deepest = deepest_descent(&counted, &counted_descends).await;
     lines.push(format!(
-        "descent: the longest input that does not exhaust the stack is {deepest} bytes"
+        "descent: the longest input the depth count admits is {deepest} bytes"
     ));
+    for input in [1_000, 10_000] {
+        let call = || ProgramCall::Execute(vec![0; input]);
+        let (native, _) = ledger_run(&runtime, &native_descends, call(), LEDGER_FUEL).await;
+        let (counted_spent, _) = ledger_run(&counted, &counted_descends, call(), LEDGER_FUEL).await;
+        lines.push(format!(
+            "descent {input}: spends {native} native, {counted_spent} counted"
+        ));
+    }
     lines.join("\n") + "\n"
 }
 
@@ -641,4 +664,167 @@ async fn fuel_crossings_verdicts_and_stack_depth_match_the_golden_ledger() {
     }
     let golden = std::fs::read_to_string(path).unwrap();
     assert_eq!(ledger, golden);
+}
+
+fn descends_wide() -> String {
+    format!(
+        r#"
+(module
+  (memory (export "memory") 64)
+  (func (export "alloc") (param i32) (result i32) i32.const 0)
+  (func $down (param i32) (result i64) (local {})
+    (if (result i64) (i32.eqz (local.get 0))
+      (then (i64.const 0))
+      (else (i64.add (i64.const 1) (call $down (i32.sub (local.get 0) (i32.const 1)))))))
+  (func (export "call") (param i32 i32) (result i64)
+    (drop (call $down (local.get 1)))
+    (i64.const 0)))
+"#,
+        "i64 ".repeat(64)
+    )
+}
+
+#[tokio::test]
+async fn the_count_not_the_native_stack_decides_how_deep_a_run_descends() {
+    let runtime = Runtime::counted(Limits {
+        fuel: Some(LEDGER_FUEL),
+        memory_bytes: None,
+    });
+    let narrow = runtime.load(&wat::parse_str(DESCENDS).unwrap()).unwrap();
+    let wide = runtime
+        .load(&wat::parse_str(descends_wide()).unwrap())
+        .unwrap();
+    let entry_cost = 4;
+    let request_beyond_the_input = abi::encode(&invocation(ProgramCall::Execute(Vec::new()))).len();
+    let longest_input_admitted = |frame_cost: usize| {
+        (runtime::DEPTH_UNITS as usize - entry_cost) / frame_cost - 1 - request_beyond_the_input
+    };
+    let descents = (
+        deepest_descent(&runtime, &narrow).await,
+        deepest_descent(&runtime, &wide).await,
+    );
+    assert_eq!(
+        descents,
+        (longest_input_admitted(5), longest_input_admitted(69))
+    );
+}
+
+fn hoisting_descent(invariants: u64) -> String {
+    let divisions: String = (3..3 + invariants)
+        .map(|by| {
+            format!(
+                "(local.set $sum (i64.add (local.get $sum) (i64.div_u (local.get $seed) (i64.const {by}))))\n"
+            )
+        })
+        .collect();
+    format!(
+        r#"
+(module
+  (memory (export "memory") 1)
+  (data (i32.const 32768) "\01")
+  (func (export "alloc") (param i32) (result i32) i32.const 0)
+  (func $down (param $n i32) (param $seed i64) (result i64)
+    (local $i i32) (local $sum i64)
+    (if (result i64) (i32.eqz (local.get $n))
+      (then i64.const 0)
+      (else
+        (loop $again
+          (if (i32.eqz (local.get $i))
+            (then (local.set $sum (call $down (i32.sub (local.get $n) (i32.const 1)) (local.get $seed)))))
+          {divisions}
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br_if $again (i32.lt_u (local.get $i) (i32.const 2))))
+        (local.get $sum))))
+  (func (export "call") (param $ptr i32) (param $len i32) (result i64)
+    (drop (call $down (local.get $len) (i64.load (local.get $ptr))))
+    i64.const 140737488355329))
+"#
+    )
+}
+
+#[tokio::test]
+async fn values_the_compiler_hoists_out_of_a_loop_do_not_let_the_native_stack_decide() {
+    let runtime = Runtime::counted(Limits::default());
+    let code = runtime
+        .load(&wat::parse_str(hoisting_descent(12_000)).unwrap())
+        .unwrap();
+    let entry_cost = 4;
+    let frame_cost = 8;
+    let request_beyond_the_input = abi::encode(&invocation(ProgramCall::Execute(Vec::new()))).len();
+    let longest_input_admitted =
+        (runtime::DEPTH_UNITS as usize - entry_cost) / frame_cost - 1 - request_beyond_the_input;
+    let mut verdicts = Vec::new();
+    for input in [longest_input_admitted, longest_input_admitted + 1] {
+        let verdict = runtime
+            .run(
+                &code,
+                invocation(ProgramCall::Execute(vec![0; input])),
+                &mut Bench::default(),
+                &mut None,
+            )
+            .await;
+        verdicts.push(verdict);
+    }
+    assert_eq!(
+        verdicts,
+        [
+            Ok(Ok(())),
+            Err(Fault::Trap("the run trapped: call stack exhausted".into()))
+        ]
+    );
+}
+
+#[test]
+fn the_counted_runtime_loads_what_the_native_one_loads() {
+    let native = Runtime::new(Limits::default());
+    let counted = Runtime::counted(Limits::default());
+    let mut modules: Vec<(&str, Vec<u8>)> = PROPOSALS
+        .iter()
+        .map(|(name, fields)| (*name, wat::parse_str(format!("(module {fields})")).unwrap()))
+        .collect();
+    modules.extend(
+        fixture_wasm::ALL
+            .iter()
+            .map(|(name, wasm)| (*name, wasm.to_vec())),
+    );
+    let differ: Vec<&str> = modules
+        .iter()
+        .filter(|(_, bytes)| native.load(bytes).is_ok() != counted.load(bytes).is_ok())
+        .map(|(name, _)| *name)
+        .collect();
+    assert!(differ.is_empty(), "loaded by one runtime only: {differ:?}");
+}
+
+const RETURNS_EARLY: &str = r#"
+(module
+  (memory (export "memory") 1)
+  (func (export "alloc") (param i32) (result i32) i32.const 0)
+  (func $early (param i32) (result i32)
+    (if (local.get 0) (then (return (i32.const 1))))
+    (br 0 (i32.const 2)))
+  (func (export "call") (param i32 i32) (result i64)
+    (local $calls i32)
+    (loop $again
+      (drop (call $early (i32.and (local.get $calls) (i32.const 1))))
+      (local.set $calls (i32.add (local.get $calls) (i32.const 1)))
+      (br_if $again (i32.lt_u (local.get $calls) (i32.const 100000))))
+    (i64.const 0)))
+"#;
+
+#[tokio::test]
+async fn a_function_that_returns_or_branches_out_refunds_its_frame() {
+    let runtime = Runtime::counted(Limits::default());
+    let code = runtime
+        .load(&wat::parse_str(RETURNS_EARLY).unwrap())
+        .unwrap();
+    let verdict = runtime
+        .run(
+            &code,
+            invocation(ProgramCall::Execute(Vec::new())),
+            &mut Bench::default(),
+            &mut None,
+        )
+        .await;
+    let trapped = matches!(verdict, Err(Fault::Trap(_)));
+    assert!(!trapped, "{verdict:?}");
 }

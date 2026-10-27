@@ -173,9 +173,7 @@ under `ops/`.
   change that spans the workspace. Never run the e2e node suites for a change
   that cannot reach them. `crates/kernel/fixtures/` is no member, yet an edit
   there changes the bytes fixture-wasm hands the suites, so it runs runtime's
-  golden ledger: `cargo test -p runtime --test runtime`. Until J-592 lands, its
-  descent line alone is red on dev (10686 against the golden 10689; the depth
-  varies by build); any other line it reports differing is the change's.
+  golden ledger: `cargo test -p runtime --test runtime`.
 - **One session, one task, end to end.** The session that implements a unit
   also gates it, opens and merges its forge change, and closes the GitHub
   issue by hand (a forge merge closes nothing on GitHub). No

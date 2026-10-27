@@ -248,7 +248,7 @@ where
         frame: &mut Frame,
         depth: u32,
     ) -> Result<Run> {
-        let image = match self.loaded.runtime().freeze(&suspended).await {
+        let image = match self.loaded.runtime(env.height).freeze(&suspended).await {
             Ok(image) => image,
             Err(fault) => {
                 return self
@@ -572,7 +572,10 @@ where
         }
         let running = self.loaded.code(&program);
         let same_code = running == Some(record.code);
-        let module = self.loaded.module(&program);
+        let module = self
+            .loaded
+            .module_at(&program, height, self.blobs, &*stage)?
+            .and_then(std::result::Result::ok);
         let (true, Some(module)) = (same_code, module) else {
             let cancelled = awaits::cancelled(&program);
             let ran = self
@@ -592,8 +595,8 @@ where
         }
         let suspended = match self
             .loaded
-            .runtime()
-            .thaw(module, &image, &mut frame.fuel)
+            .runtime(height)
+            .thaw(&module, &image, &mut frame.fuel)
             .await
         {
             Ok(suspended) => suspended,

@@ -1,3 +1,4 @@
+mod depth;
 mod image;
 mod stacks;
 
@@ -9,7 +10,7 @@ use borsh::{BorshDeserialize, BorshSerialize};
 use futures::future::{Either, select};
 use tokio::sync::{OnceCell, mpsc, oneshot};
 use wasmtime::{
-    Caller, Config, Engine, InstancePre, Linker, Memory, Module, Store, StoreLimits,
+    Caller, Config, Engine, InstancePre, Linker, Memory, Module, OptLevel, Store, StoreLimits,
     StoreLimitsBuilder, WasmBacktraceDetails,
 };
 
@@ -50,6 +51,7 @@ pub trait Host {
     async fn call(&mut self, op: HostOp, fuel: &mut Option<u64>) -> HostReply;
 }
 
+pub use depth::DEPTH_UNITS;
 pub use image::{Codec, Image, PACK_LEVEL, PAGE_BYTES, Packed, Page};
 
 #[derive(Clone)]
@@ -89,7 +91,17 @@ impl core::fmt::Debug for Suspended {
 pub struct Runtime {
     engine: Engine,
     limits: Limits,
+    depth: Depth,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Depth {
+    Native,
+    Counted,
+}
+
+const COUNTED_NATIVE_STACK: usize = 256 << 20;
+const HOST_HEADROOM: usize = (2 << 20) - (512 << 10);
 
 type Request = (
     HostOp,
@@ -106,6 +118,14 @@ struct Data {
 
 impl Runtime {
     pub fn new(limits: Limits) -> Runtime {
+        Runtime::with(limits, Depth::Native)
+    }
+
+    pub fn counted(limits: Limits) -> Runtime {
+        Runtime::with(limits, Depth::Counted)
+    }
+
+    fn with(limits: Limits, depth: Depth) -> Runtime {
         let mut config = Config::new();
         config
             .consume_fuel(limits.fuel.is_some())
@@ -135,9 +155,19 @@ impl Runtime {
             .wasm_branch_hinting(false)
             .wasm_component_model(false)
             .with_host_stack(Arc::new(stacks::Stacks::default()));
+        match depth {
+            Depth::Native => {}
+            Depth::Counted => {
+                config
+                    .cranelift_opt_level(OptLevel::None)
+                    .max_wasm_stack(COUNTED_NATIVE_STACK)
+                    .async_stack_size(COUNTED_NATIVE_STACK + HOST_HEADROOM);
+            }
+        }
         Runtime {
             engine: Engine::new(&config).expect("a fixed wasmtime configuration"),
             limits,
+            depth,
         }
     }
 
@@ -146,8 +176,16 @@ impl Runtime {
     }
 
     pub fn load(&self, bytes: &[u8]) -> Result<Code, Fault> {
-        let module = Module::new(&self.engine, bytes).map_err(load(NOT_A_MODULE))?;
-        let linked = linker(&self.engine)
+        let module = match self.depth {
+            Depth::Native => Module::new(&self.engine, bytes),
+            Depth::Counted => {
+                let counted =
+                    depth::counted(bytes).map_err(|_| Fault::Load(NOT_A_MODULE.into()))?;
+                Module::new(&self.engine, &counted)
+            }
+        }
+        .map_err(load(NOT_A_MODULE))?;
+        let linked = linker(&self.engine, self.depth)
             .ok()
             .and_then(|linker| linker.instantiate_pre(&module).ok());
         Ok(Code {
@@ -260,7 +298,7 @@ impl Runtime {
                 .instantiate_async(&mut store)
                 .await
                 .map_err(instantiation),
-            None => linker(&self.engine)?
+            None => linker(&self.engine, self.depth)?
                 .instantiate_async(&mut store, &code.module)
                 .await
                 .map_err(instantiation),
@@ -325,14 +363,30 @@ async fn drive(
     verdict
 }
 
-fn linker(engine: &Engine) -> Result<Linker<Data>, Fault> {
+fn linker(engine: &Engine, counting: Depth) -> Result<Linker<Data>, Fault> {
     let mut linker = Linker::new(engine);
     linker
         .func_wrap_async("ducktape", "host_call", host_call)
         .and_then(|linker| linker.func_wrap("ducktape", "host_take", host_take))
         .and_then(|linker| linker.func_wrap("ducktape", "host_park", host_park))
         .map_err(load("the kernel's host functions do not link"))?;
+    match counting {
+        Depth::Native => {}
+        Depth::Counted => {
+            linker
+                .func_wrap(
+                    depth::EXHAUSTED_MODULE,
+                    depth::EXHAUSTED_NAME,
+                    stack_exhausted,
+                )
+                .map_err(load("the kernel's host functions do not link"))?;
+        }
+    }
     Ok(linker)
+}
+
+fn stack_exhausted(_caller: Caller<'_, Data>) -> wasmtime::Result<()> {
+    Err(wasmtime::Trap::StackOverflow.into())
 }
 
 fn host_park(mut caller: Caller<'_, Data>) {

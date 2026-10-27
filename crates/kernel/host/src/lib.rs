@@ -550,6 +550,7 @@ where
             preparation_responder,
             read_responder,
             measured_depth_from,
+            counted_depth_from,
         } = namespace::Activations::of(&genesis.network, None);
         let mut host = Host {
             store,
@@ -558,7 +559,7 @@ where
             network: genesis.network,
             parent: None,
             roles: roles.clone(),
-            loaded: Loaded::new(genesis.limits, None),
+            loaded: Loaded::new(genesis.limits, None, counted_depth_from),
             hook_streaks: BTreeMap::new(),
             scheduler_streak: 0,
             roster_streak: 0,
@@ -650,12 +651,14 @@ where
             preparation_responder,
             read_responder,
             measured_depth_from,
+            counted_depth_from,
         } = namespace::Activations::of(network.as_bytes(), Some(parent.as_slice()));
         host.layout_from = layout_from;
         host.reads_from = reads_from;
         host.preparation_responder = preparation_responder;
         host.read_responder = read_responder;
         host.measured_depth_from = measured_depth_from;
+        host.loaded.count_depth_from(counted_depth_from);
         host.network = network.as_bytes().to_vec();
         host.parent = Some(parent);
         host.commit(
@@ -738,6 +741,7 @@ where
             preparation_responder,
             read_responder,
             measured_depth_from,
+            counted_depth_from,
         } = namespace::Activations::of(&network, parent.as_deref());
         let tidier = tidier_of(&store, &blobs)?;
         let mut host = Host {
@@ -747,7 +751,7 @@ where
             network,
             parent,
             roles,
-            loaded: Loaded::new(limits, None),
+            loaded: Loaded::new(limits, None, counted_depth_from),
             hook_streaks: BTreeMap::new(),
             scheduler_streak: 0,
             roster_streak: 0,
@@ -2986,7 +2990,7 @@ pub(crate) fn sync_code(loaded: &mut Loaded, view: &View<'_>, blobs: &Blobs) -> 
     let limits = limits_of(view)?;
     let limits_changed = loaded.limits() != limits;
     if limits_changed {
-        *loaded = Loaded::new(limits, loaded.query_fuel());
+        *loaded = Loaded::new(limits, loaded.query_fuel(), loaded.counted_depth_from());
     }
     let wanted = programs_of(view)?;
     loaded.set_places(places_of(view)?);

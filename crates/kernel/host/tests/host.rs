@@ -1656,11 +1656,37 @@ fn duckpond_nests_eight_deep_until_a_roll_announces_its_measured_depth() {
     });
 }
 
+fn budget_label(fuel: u64) -> &'static str {
+    Box::leak(format!("budget_{fuel}").into_boxed_str())
+}
+
+async fn one_round_trip_applies_on(context: Ctx, fuel: u64) -> bool {
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = found(context, "net", dir.path(), metered_on(fuel)).await;
+    let applied = host
+        .apply(block(1, vec![submit("ping", abi::encode(&chain(1)))]))
+        .await
+        .unwrap();
+    matches!(applied.submissions[0].outcome, Outcome::Applied { .. })
+}
+
 #[test]
 fn a_frame_runs_on_one_fuel_budget() {
     deterministic::Runner::default().start(|context| async move {
+        let mut enough = FRAME_FUEL;
+        while !one_round_trip_applies_on(context.child(budget_label(enough)), enough).await {
+            enough *= 2;
+        }
+        let mut short = 0;
+        while enough - short > 1 {
+            let middle = short + (enough - short) / 2;
+            match one_round_trip_applies_on(context.child(budget_label(middle)), middle).await {
+                true => enough = middle,
+                false => short = middle,
+            }
+        }
         let dir = tempfile::tempdir().unwrap();
-        let mut host = found(context, "net", dir.path(), metered()).await;
+        let mut host = found(context, "net", dir.path(), metered_on(enough)).await;
         let applied = host
             .apply(block(
                 1,
@@ -1695,9 +1721,13 @@ fn spent() -> Refusal {
 }
 
 fn metered() -> Genesis {
+    metered_on(FRAME_FUEL)
+}
+
+fn metered_on(fuel: u64) -> Genesis {
     let mut metered = standard();
     metered.limits = Limits {
-        fuel: Some(FRAME_FUEL),
+        fuel: Some(fuel),
         memory_bytes: None,
     };
     metered

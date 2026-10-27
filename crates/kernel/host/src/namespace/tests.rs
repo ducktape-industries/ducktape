@@ -29,3 +29,15 @@ fn reads_activate_for_duckpond_and_its_descendants_without_changing_other_gates(
     assert_eq!(Activations::of(b"lab", Some(b"sealpond")), sealpond);
     assert_eq!(Activations::of(b"independent", None).reads_from, 0);
 }
+
+#[test]
+fn depth_is_counted_only_from_an_announced_height_on_duckpond_and_sealpond() {
+    for network in [&b"duckpond"[..], b"sealpond"] {
+        assert_eq!(Activations::of(network, None).counted_depth_from, u64::MAX);
+        assert_eq!(
+            Activations::of(b"lab", Some(network)).counted_depth_from,
+            u64::MAX
+        );
+    }
+    assert_eq!(Activations::of(b"independent", None).counted_depth_from, 0);
+}

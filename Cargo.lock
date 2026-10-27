@@ -4339,6 +4339,8 @@ dependencies = [
  "rustix",
  "sha2 0.10.9",
  "tokio",
+ "wasm-encoder 0.262.0",
+ "wasmparser 0.262.0",
  "wasmtime",
  "wat",
  "zstd",
@@ -5761,8 +5763,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "974d643b125b272607e2fff8012ea14a8328acd7621e4bafa7afb32500052b1b"
 dependencies = [
  "bitflags",
+ "hashbrown 0.17.1",
  "indexmap",
  "semver",
+ "serde",
 ]
 
 [[package]]

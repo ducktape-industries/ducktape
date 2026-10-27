@@ -40,6 +40,8 @@ const READS_FROM: [(&[u8], Option<u64>); 2] =
     [(b"duckpond", Some(553015)), (b"sealpond", UNANNOUNCED)];
 const MEASURED_DEPTH_FROM: [(&[u8], Option<u64>); 2] =
     [(b"duckpond", Some(700000)), (b"sealpond", UNANNOUNCED)];
+const COUNTED_DEPTH_FROM: [(&[u8], Option<u64>); 2] =
+    [(b"duckpond", UNANNOUNCED), (b"sealpond", UNANNOUNCED)];
 const DUCKPOND_RESPONDER: &[u8] = &[
     0x75, 0xbf, 0x26, 0x5d, 0x1e, 0x35, 0x10, 0x36, 0x77, 0xd0, 0x09, 0xf4, 0xfb, 0xba, 0x04, 0x01,
     0x99, 0x6c, 0x43, 0x7f, 0x56, 0xe0, 0x48, 0x1b, 0x3a, 0x9f, 0x9c, 0x1e, 0x53, 0xaf, 0xe3, 0x7d,
@@ -61,6 +63,7 @@ pub struct Activations {
     pub preparation_responder: Option<Responder>,
     pub read_responder: Option<Responder>,
     pub measured_depth_from: u64,
+    pub counted_depth_from: u64,
 }
 
 impl Activations {
@@ -84,6 +87,7 @@ impl Activations {
                 _ => None,
             },
             measured_depth_from: announced(&MEASURED_DEPTH_FROM, lineage),
+            counted_depth_from: announced(&COUNTED_DEPTH_FROM, lineage),
         }
     }
 }
