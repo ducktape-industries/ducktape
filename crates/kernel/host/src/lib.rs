@@ -2639,12 +2639,8 @@ where
             Ok(programs) => programs.into_values().collect(),
             Err(error) => return kept_on_disk("running_unread", None, &error.to_string()),
         };
-        for id in &due {
-            self.unheld(id, &running, time).await;
-        }
-        if let Err(error) = retention.forget(&due) {
-            kept_on_disk("retention_unwritten", None, &error.to_string());
-        }
+        let mut released = BTreeSet::new();
+        let mut kept = BTreeSet::new();
         for key in dropped {
             let id = match abi::decode::<BlobId>(key) {
                 Ok(id) => id,
@@ -2653,6 +2649,7 @@ where
                     continue;
                 }
             };
+            released.insert(id);
             if running.contains(&id) {
                 continue;
             }
@@ -2670,11 +2667,19 @@ where
                 if let Err(error) = retention.keep(id, height) {
                     kept_on_disk("retention_unwritten", Some(id), &error.to_string());
                 }
+                kept.insert(id);
                 continue;
             }
             if let Err(error) = self.blobs.remove(&id) {
                 kept_on_disk("remove_failed", Some(id), &error.to_string());
             }
+        }
+        for id in due.iter().filter(|id| !released.contains(*id)) {
+            self.unheld(id, &running, time).await;
+        }
+        let lapsed: Vec<BlobId> = due.into_iter().filter(|id| !kept.contains(id)).collect();
+        if let Err(error) = retention.forget(&lapsed) {
+            kept_on_disk("retention_unwritten", None, &error.to_string());
         }
     }
 

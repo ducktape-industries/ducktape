@@ -4474,3 +4474,45 @@ fn a_blob_a_hold_keeps_is_not_dropped_as_unnamed_until_no_hold_keeps_it() {
 
 #[path = "host/blob_hold.rs"]
 mod blob_hold;
+
+#[test]
+fn a_blob_released_again_past_a_lapsed_release_keeps_its_bytes_for_the_newer_hold() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let founded = genesis(vec![founding("probe", PROBE, script(Vec::new()))]);
+        let mut host = found(context, "net", dir.path(), founded).await;
+        let run = |steps: Vec<Step>, salt: u64| Submission {
+            salt: Some(salt),
+            ..submit("probe", script(steps))
+        };
+        let body = b"released twice";
+        let id = blob_id("part", body);
+        let retention = host.blobs().retention().clone();
+        let first = retention.hold(0, u64::MAX);
+        host.apply(block(1, vec![run(vec![put_blob("part", body)], 1)]))
+            .await
+            .unwrap();
+        host.apply(block(2, vec![run(vec![op(HostOp::BlobRelease(id))], 2)]))
+            .await
+            .unwrap();
+        assert!(retention.kept(&id));
+        host.apply(block(3, vec![run(vec![put_blob("part", body)], 3)]))
+            .await
+            .unwrap();
+        let second = retention.hold(3, u64::MAX);
+        drop(first);
+
+        host.apply(block(4, vec![run(vec![op(HostOp::BlobRelease(id))], 4)]))
+            .await
+            .unwrap();
+        assert!(
+            retention.kept(&id),
+            "the release at 4 is kept for the hold from 3"
+        );
+        assert!(
+            host.blobs().has(&id),
+            "the lapse of the release at 2 takes no bytes the release at 4 keeps"
+        );
+        drop(second);
+    });
+}
