@@ -65,6 +65,17 @@ pub struct Promoted {
     pub syncing: Duration,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub segments: u64,
+    pub segment_bytes: u64,
+    pub live_bytes: u64,
+    pub dead_bytes: u64,
+    pub records: u64,
+    pub framed_files: u64,
+    pub framed_bytes: u64,
+}
+
 #[derive(Clone, Default)]
 pub struct Stage {
     framed: BTreeMap<BlobId, Vec<u8>>,
@@ -383,6 +394,32 @@ impl Blobs {
 
     pub fn has(&self, id: &BlobId) -> bool {
         self.found(id).is_some()
+    }
+
+    pub fn usage(&self) -> Result<Usage> {
+        let mut usage = self.log().usage();
+        let framed = match fs::read_dir(self.dir().join(FRAMED)) {
+            Ok(framed) => framed,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(usage),
+            Err(error) => return Err(error.into()),
+        };
+        for entry in framed {
+            let entry = entry?;
+            let held = entry
+                .file_name()
+                .to_str()
+                .and_then(named)
+                .is_some_and(|id| self.has(&id));
+            if !held {
+                continue;
+            }
+            let Some(len) = size_of(&entry.path())? else {
+                continue;
+            };
+            usage.framed_files += 1;
+            usage.framed_bytes += len;
+        }
+        Ok(usage)
     }
 
     pub fn holds_named(&self, name: &str) -> bool {
@@ -1571,6 +1608,50 @@ mod tests {
         assert_eq!(blobs.framed_once(&BlobId::Sha1([0; 20])).unwrap(), None);
         assert_eq!(blobs.get(&BlobId::Sha1([0; 20])).unwrap(), None);
         assert_eq!(blobs.stat(&BlobId::Sha1([0; 20])).unwrap(), None);
+    }
+
+    #[test]
+    fn usage_counts_logged_records_and_framed_files_and_moves_a_removed_record_to_dead() {
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = Blobs::open(dir.path()).unwrap();
+        let empty = blobs.usage().unwrap();
+        assert_eq!(
+            (empty.records, empty.live_bytes, empty.dead_bytes),
+            (0, 0, 0)
+        );
+        assert_eq!((empty.framed_files, empty.framed_bytes), (0, 0));
+        let mut stage = Stage::default();
+        let first = stage.put(HashKind::Sha256, "page", &text(1)).unwrap();
+        stage.put(HashKind::Sha256, "page", &text(2)).unwrap();
+        let big = stage
+            .put(HashKind::Sha256, "part", &noise(SEGMENT_BYTES + 5, 3))
+            .unwrap();
+        blobs.promote(stage).unwrap();
+        let framed = dir.path().join(FRAMED);
+        let partial = format!("{}.0{PARTIAL}", name_of(&big));
+        std::fs::write(framed.join(partial), noise(SEGMENT_BYTES, 4)).unwrap();
+        std::fs::write(framed.join("stray"), b"not a blob").unwrap();
+        let held = blobs.usage().unwrap();
+        assert_eq!(held.records, 2);
+        assert!(held.segments >= 1);
+        assert!(held.live_bytes > 0);
+        assert!(held.segment_bytes >= held.live_bytes);
+        assert_eq!(held.dead_bytes, 0);
+        assert_eq!(held.framed_files, 1);
+        assert!(held.framed_bytes > SEGMENT_BYTES);
+        blobs.remove(&first).unwrap();
+        blobs.remove(&big).unwrap();
+        let removed = blobs.usage().unwrap();
+        assert_eq!(removed.records, 1);
+        assert!(removed.live_bytes < held.live_bytes);
+        let tombs = removed.segment_bytes - held.segment_bytes;
+        assert!(tombs > 0);
+        assert_eq!(
+            removed.dead_bytes,
+            held.live_bytes - removed.live_bytes + tombs
+        );
+        assert_eq!(removed.framed_files, 0);
+        assert_eq!(removed.framed_bytes, 0);
     }
 
     #[test]

@@ -14,7 +14,8 @@ use abi::{BlobHeader, BlobId};
 use borsh::{BorshDeserialize, BorshSerialize};
 
 use super::{
-    Error, Result, framed_len, gone, not_kept, read_at, synced_dir, verified, window, write_at,
+    Error, Result, Usage, framed_len, gone, not_kept, read_at, synced_dir, verified, window,
+    write_at,
 };
 use crate::parse;
 
@@ -1786,6 +1787,18 @@ impl Log {
             segment.dead += kept.size;
             segment.tombs -= 1;
         }
+    }
+
+    pub(super) fn usage(&self) -> Usage {
+        let mut usage = Usage::default();
+        for segment in self.segments.values() {
+            usage.segments += 1;
+            usage.segment_bytes += segment.len;
+            usage.live_bytes += segment.live;
+            usage.dead_bytes += segment.dead;
+            usage.records += segment.records;
+        }
+        usage
     }
 
     pub(super) fn worn(&self) -> Vec<u64> {

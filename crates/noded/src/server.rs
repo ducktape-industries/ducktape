@@ -207,6 +207,7 @@ fn router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
         .route(route::LOGS, get(logs::<E>))
         .route(route::HEALTH, get(health::<E>))
         .route(route::TRAFFIC, post(traffic::<E>))
+        .route(route::STORAGE, post(storage::<E>))
         .route(route::ADMIN, post(admin::<E>))
         .route(route::EGRESS_SET, post(egress_set::<E>))
         .route(route::METRICS, get(metrics::<E>))
@@ -1220,6 +1221,17 @@ async fn traffic<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<crate::wi
     match ctx.traffic(ask).await {
         Ok(Ok(page)) => Reply::Answered(page),
         Ok(Err(refusal)) => Reply::Refused(refusal),
+        Err(error) => failed(error),
+    }
+}
+
+async fn storage<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<crate::wire::storage::Page> {
+    let ask = match abi::decode(&body) {
+        Ok(ask) => ask,
+        Err(refusal) => return Reply::Refused(refusal),
+    };
+    match ctx.storage(ask).await {
+        Ok(page) => Reply::Answered(page),
         Err(error) => failed(error),
     }
 }

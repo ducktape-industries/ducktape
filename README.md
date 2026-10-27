@@ -1659,3 +1659,26 @@ not disconnected. The explicit local marker distinguishes this node from a
 remote peer without a link. A signed height is not connectivity or a checked
 vote signature; it has the same meaning as `/v1/network`. Reads do not start a
 background sampler.
+
+### Current storage observations
+
+`POST /v1/storage` takes `wire::storage::Ask` and returns its `Page`, Borsh in
+and out. Physical figures come from the filesystem: `disk` is the statvfs of the
+filesystem holding the workspace (total, free and available to the node's user;
+unknown where the platform has no statvfs), and each top-level workspace entry
+carries the bytes its tree allocates on disk, unknown when it vanished during the
+read. The blob log reports its own accounting: segments and their file lengths,
+live and dead record bytes (dead bytes wait for a tidy round) and the framed
+files a large blob takes.
+
+Logical state is counted per state namespace from the confirmed view, keys and
+the key and value bytes the namespace serves, with the programs whose place it
+is; reserved host namespaces carry no program. `namespace_limit` bounds the
+page, at most `MOST_LISTED` rows, and `namespace_after` is its exclusive cursor; zero returns the namespace
+total with no rows, so a reader that wants only physical figures never pays for
+counting. Counting reads every row of each namespace on the page off the
+executor; it is not a constant-time read, so a node counts for one request at
+a time and a second waits its turn. Framed files count only when they hold a
+blob the store holds, never a write in flight. The reply holds one observation with
+its time and tip height. The node keeps no storage history: growth needs two
+observations, and a reader that has none earlier has no growth to show.

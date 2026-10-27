@@ -159,6 +159,13 @@ impl<E: Context> Ctx<E> {
         self.daemon.traffic(ask).await
     }
 
+    pub(crate) async fn storage(
+        &self,
+        ask: crate::wire::storage::Ask,
+    ) -> Result<crate::wire::storage::Page> {
+        self.daemon.storage(ask).await
+    }
+
     pub(crate) async fn blocks(&self, page: Blocks) -> Result<Page> {
         self.daemon.blocks(page).await
     }

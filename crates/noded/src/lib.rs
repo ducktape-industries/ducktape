@@ -33,6 +33,7 @@ mod server;
 mod snapshot;
 mod standing;
 pub mod state_lane;
+mod storage;
 #[cfg(feature = "testkit")]
 pub mod testkit;
 mod traffic;
@@ -201,6 +202,8 @@ pub struct Daemon<E: Context> {
     recent: blocks::Recent,
     slowed: health::Slowed,
     started: health::Started,
+    dir: std::path::PathBuf,
+    counting: std::sync::Arc<tokio::sync::Semaphore>,
     activity: activity::Index,
     pub logs: Logs,
     pub shutdown: watch::Sender<bool>,

@@ -822,6 +822,8 @@ async fn start<E: Context>(
             at_ms: millis(&context),
             height: tip.height,
         },
+        dir: workspace.dir().to_path_buf(),
+        counting: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
         activity,
         logs,
         shutdown,
