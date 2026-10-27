@@ -19,9 +19,9 @@ use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use commonware_runtime::Metrics;
 use commonware_runtime::telemetry::metrics::Registered;
 use commonware_runtime::telemetry::metrics::raw::Counter;
-use futures::StreamExt as _;
 use futures::future::Either;
 use futures::stream::FuturesUnordered;
+use futures::{FutureExt as _, StreamExt as _};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, ReadBuf};
 use tokio::sync::{Notify, mpsc, watch};
 
@@ -163,7 +163,6 @@ struct Peer {
     links: Mutex<Vec<Link>>,
     changed: watch::Sender<()>,
     kept: AtomicBool,
-    relaying: AtomicBool,
     told: watch::Sender<Vec<SocketAddr>>,
     outbox: Mutex<Outbox>,
     posted: watch::Sender<()>,
@@ -176,7 +175,6 @@ impl Default for Peer {
             links: Mutex::default(),
             changed: watch::channel(()).0,
             kept: AtomicBool::new(false),
-            relaying: AtomicBool::new(false),
             told: watch::channel(Vec::new()).0,
             outbox: Mutex::default(),
             posted: watch::channel(()).0,
@@ -552,8 +550,20 @@ impl Links {
         }
         let mut attempts: FuturesUnordered<_> = targets
             .into_iter()
-            .map(|at| async move { self.quic.dial(to, at).await })
+            .map(|at| {
+                async move {
+                    let connection = self.quic.dial(to, at).await?;
+                    tracing::debug!(target: "ducktape::halo", peer = %to, "halo dialed a member directly");
+                    self.carry(to, connection, Side::Dialed, Path::Direct, None);
+                    Ok(())
+                }
+                .boxed()
+            })
             .collect();
+        let https = self.members.https(to).filter(|_| peer.live().is_none());
+        if let Some(https) = https {
+            attempts.push(async move { self.relay(to, &https).await }.boxed());
+        }
         if attempts.is_empty() {
             return Attempt::Refused;
         }
@@ -563,11 +573,7 @@ impl Links {
             futures::pin_mut!(heard);
             match futures::future::select(attempts.next(), heard).await {
                 Either::Left((None, _)) => break,
-                Either::Left((Some(Ok(connection)), _)) => {
-                    tracing::debug!(target: "ducktape::halo", peer = %to, "halo dialed a member directly");
-                    self.carry(to, connection, Side::Dialed, Path::Direct, None);
-                    return Attempt::Linked;
-                }
+                Either::Left((Some(Ok(())), _)) => return Attempt::Linked,
                 Either::Left((Some(Err(error)), _)) => unanswered |= error.unanswered(),
                 Either::Right(_) => return Attempt::Told,
             }
@@ -590,32 +596,6 @@ impl Links {
             Some(quic.endpoint().clone()),
         );
         Ok(())
-    }
-
-    fn relay_unlinked(self: &Arc<Self>, key: &PublicKey, peer: &Arc<Peer>) {
-        if peer.live().is_some() {
-            return;
-        }
-        let Some(https) = self.members.https(key) else {
-            return;
-        };
-        if peer.relaying.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let links = Arc::downgrade(self);
-        let key = key.clone();
-        let peer = peer.clone();
-        tokio::spawn(async move {
-            let Some(strong) = links.upgrade() else {
-                return;
-            };
-            let relayed = strong.relay(&key, &https).await;
-            drop(strong);
-            peer.relaying.store(false, Ordering::Release);
-            if let Err(error) = relayed {
-                tracing::debug!(target: "ducktape::halo", peer = %key, %error, reason = "unrelayed", "halo did not reach a member over its https address");
-            }
-        });
     }
 
     fn introduce(&self, key: &PublicKey, peer: &Peer) {
@@ -807,11 +787,11 @@ impl Links {
             *tries = 0;
             return Next::Wait;
         }
-        self.relay_unlinked(key, &peer);
         self.introduce(key, &peer);
         let mut told = peer.told.subscribe();
         let targets = self.targets(key, &peer).await;
-        if targets.is_empty() {
+        let unaddressed = targets.is_empty() && self.members.https(key).is_none();
+        if unaddressed {
             return Next::Wait;
         }
         let dials_first = preferred(&self.me, key, Side::Dialed);

@@ -540,6 +540,9 @@ out as a failure here too. The relay runs each box's session on its RPC
 runtime, beside the block threads. While the box's lane table does not list
 the lane enabled (before the vote opens it, or after a vote pauses or closes
 it), the box waits for the next change to the halo program and reads again.
+A connection attempt with no live link tries the relay's UDP addresses and
+its HTTPS address, when listed. A failed HTTPS attempt does not suppress
+later demands while the relay's membership and addresses stay the same.
 With no validator reachable it waits until one links; after a round in which
 every relay it reached dropped it, it waits for the next block. When a read
 of its node fails (status, seating, the halo program's changes or the next

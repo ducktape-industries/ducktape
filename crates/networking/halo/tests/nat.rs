@@ -32,6 +32,7 @@ struct Web {
     pipes: Arc<watch::Sender<usize>>,
     seeing: Arc<watch::Sender<bool>>,
     cut: Arc<watch::Sender<bool>>,
+    relays: Arc<watch::Sender<usize>>,
 }
 
 impl Web {
@@ -42,6 +43,7 @@ impl Web {
             pipes: Arc::new(watch::channel(0).0),
             seeing: Arc::new(watch::channel(true).0),
             cut: Arc::new(watch::channel(false).0),
+            relays: Arc::new(watch::channel(0).0),
         }
     }
 }
@@ -79,6 +81,7 @@ struct Caller {
 impl Reach for Caller {
     fn relay(&self, https: &str) -> Reached<Pipe> {
         let server = self.web.served.lock().unwrap().get(https).cloned();
+        self.web.relays.send_modify(|attempts| *attempts += 1);
         let pipes = self.web.pipes.clone();
         let cut = self.web.cut.clone();
         Box::pin(async move {
@@ -440,6 +443,38 @@ fn behind_a_symmetric_router_the_punch_is_dropped_and_the_relayed_link_carries_t
         assert_eq!(boxed.halo.path(&node.key), Some(Path::Relayed));
         assert_eq!(pulled(&boxed, &node.key).await, PULLED);
         assert_eq!(pulled(&node, &boxed.key).await, PULLED);
+        assert_eq!(boxed.halo.path(&node.key), Some(Path::Relayed));
+    });
+}
+
+#[test]
+fn an_https_connection_demand_retries_after_an_earlier_relay_refusal() {
+    runtime::Runner::default().start(|context| async move {
+        let web = Web::new();
+        web.seeing.send_replace(false);
+        let node = member(
+            &context.child("node"),
+            1,
+            Kind::Cone,
+            NODE,
+            Some("wss://node.test"),
+            &web,
+        );
+        let boxed = member(&context.child("box"), 2, Kind::Symmetric, BOX, None, &web);
+        let served = web
+            .served
+            .lock()
+            .unwrap()
+            .remove("wss://node.test")
+            .unwrap();
+        let mut attempted = web.relays.subscribe();
+        seat_with(&[&node, &boxed], |_| None);
+        attempted.wait_for(|attempts| *attempts > 0).await.unwrap();
+        web.served
+            .lock()
+            .unwrap()
+            .insert("wss://node.test".into(), served);
+        assert_eq!(pulled(&boxed, &node.key).await, PULLED);
         assert_eq!(boxed.halo.path(&node.key), Some(Path::Relayed));
     });
 }
