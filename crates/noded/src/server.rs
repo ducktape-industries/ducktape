@@ -1412,15 +1412,20 @@ async fn sync_hold<E: Context>(ctx: Ctx<E>) -> Response {
 }
 
 async fn blobs_hold<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Response {
-    let from: u64 = match abi::decode(&body) {
-        Ok(from) => from,
+    let admitted = match ctx.admit_hold(&body).await {
+        Ok(admitted) => admitted,
         Err(refusal) => return Reply::<()>::Refused(refusal).into_response(),
     };
-    let retaining = ctx.blobs().store().retention().hold(from);
+    let retaining = ctx
+        .blobs()
+        .store()
+        .retention()
+        .hold(admitted.from, admitted.lapses_past);
     let tips = ctx.tips();
     let now = Bytes::from(length_framed(&tips.borrow().to_le_bytes()));
     let open = Retained {
         tips,
+        lapses_past: admitted.lapses_past,
         _retaining: retaining,
     };
     let first = futures::stream::once(async move { Ok::<_, std::io::Error>(now) });
@@ -1430,12 +1435,17 @@ async fn blobs_hold<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Response {
 
 struct Retained {
     tips: tokio::sync::watch::Receiver<u64>,
+    lapses_past: u64,
     _retaining: blob::Retaining,
 }
 
 async fn retained_heights(mut open: Retained) -> Option<(std::io::Result<Bytes>, Retained)> {
     open.tips.changed().await.ok()?;
     let height = *open.tips.borrow_and_update();
+    let lapsed = height > open.lapses_past;
+    if lapsed {
+        return None;
+    }
     let line = Bytes::from(length_framed(&height.to_le_bytes()));
     Some((Ok(line), open))
 }
@@ -1568,6 +1578,31 @@ mod tests {
     async fn read(bytes: usize) -> Result<Capped<CAP>, Reply<()>> {
         let request = Request::new(Body::from(vec![0; bytes]));
         Capped::<CAP>::from_request(request, &()).await
+    }
+
+    #[tokio::test]
+    async fn a_hold_ends_once_the_tip_passes_where_its_anchor_lapses_and_lets_its_blobs_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = blob::Blobs::open(dir.path()).unwrap();
+        let (tips, watching) = tokio::sync::watch::channel(4);
+        let open = Retained {
+            tips: watching,
+            lapses_past: 5,
+            _retaining: blobs.retention().hold(4, 5),
+        };
+        let mut heights = std::pin::pin!(futures::stream::unfold(open, retained_heights));
+        assert!(
+            blobs.retention().keeps(5),
+            "the hold keeps what is released above it"
+        );
+        tips.send_replace(5);
+        assert!(
+            heights.next().await.is_some(),
+            "the hold goes on at the height its anchor lapses after"
+        );
+        tips.send_replace(6);
+        assert!(heights.next().await.is_none(), "past it the hold ends");
+        assert!(!blobs.retention().keeps(5), "and what it kept is let go");
     }
 
     #[tokio::test]

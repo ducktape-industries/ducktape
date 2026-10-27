@@ -1,6 +1,6 @@
 // The bytes of released blobs a node keeps while a follower that has not yet applied their
-// release holds them: each hold names the height it has applied, and a blob released above the
-// lowest one stays on disk and served until no hold is below its release.
+// release holds them: each hold names the height it has applied and the block past which it
+// lapses, and a blob released above the lowest live one stays on disk and served until none is.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -26,12 +26,12 @@ struct Shared {
 
 #[derive(Default)]
 struct Retained {
-    floors: BTreeMap<u64, usize>,
+    floors: BTreeMap<(u64, u64), usize>,
     kept: BTreeMap<BlobId, u64>,
 }
 
 pub struct Retaining {
-    from: u64,
+    floor: (u64, u64),
     shared: Arc<Shared>,
 }
 
@@ -56,10 +56,11 @@ impl Retention {
         })
     }
 
-    pub fn hold(&self, from: u64) -> Retaining {
-        *self.shared.state().floors.entry(from).or_default() += 1;
+    pub fn hold(&self, from: u64, lapses_past: u64) -> Retaining {
+        let floor = (from, lapses_past);
+        *self.shared.state().floors.entry(floor).or_default() += 1;
         Retaining {
-            from,
+            floor,
             shared: self.shared.clone(),
         }
     }
@@ -67,10 +68,8 @@ impl Retention {
     pub fn keeps(&self, released: u64) -> bool {
         let state = self.shared.state();
         state
-            .floors
-            .keys()
-            .next()
-            .is_some_and(|lowest| *lowest < released)
+            .lowest_live(released)
+            .is_some_and(|lowest| lowest < released)
     }
 
     pub fn keep(&self, id: BlobId, released: u64) -> Result<()> {
@@ -83,9 +82,9 @@ impl Retention {
         self.shared.state().kept.contains_key(id)
     }
 
-    pub fn due(&self) -> Vec<BlobId> {
+    pub fn due(&self, height: u64) -> Vec<BlobId> {
         let state = self.shared.state();
-        let lowest = state.floors.keys().next().copied();
+        let lowest = state.lowest_live(height);
         state
             .kept
             .iter()
@@ -103,6 +102,15 @@ impl Retention {
             state.kept.remove(id);
         }
         self.shared.write(&state)
+    }
+}
+
+impl Retained {
+    fn lowest_live(&self, height: u64) -> Option<u64> {
+        self.floors
+            .keys()
+            .find(|(_, lapses_past)| *lapses_past >= height)
+            .map(|(from, _)| *from)
     }
 }
 
@@ -131,12 +139,12 @@ impl Shared {
 impl Drop for Retaining {
     fn drop(&mut self) {
         let mut state = self.shared.state();
-        let Some(count) = state.floors.get_mut(&self.from) else {
+        let Some(count) = state.floors.get_mut(&self.floor) else {
             return;
         };
         *count -= 1;
         if *count == 0 {
-            state.floors.remove(&self.from);
+            state.floors.remove(&self.floor);
         }
     }
 }

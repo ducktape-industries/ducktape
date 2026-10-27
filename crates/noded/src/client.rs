@@ -275,11 +275,11 @@ impl Client {
         }
     }
 
-    pub async fn hold_blobs(&self, from: u64) -> Result<Heights> {
+    pub async fn hold_blobs(&self, hold: &Frame) -> Result<Heights> {
         let response = self
             .http
             .post(self.url(route::BLOBS_HOLD))
-            .body(abi::encode(&from))
+            .body(hold.encode())
             .send()
             .await?;
         let status = response.status();

@@ -2630,7 +2630,7 @@ where
             .map(|(key, _)| key)
             .collect();
         let retention = self.blobs.retention();
-        let due = retention.due();
+        let due = retention.due(height);
         let nothing_to_unlink = dropped.is_empty() && due.is_empty();
         if nothing_to_unlink {
             return;

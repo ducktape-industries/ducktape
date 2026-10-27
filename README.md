@@ -1254,10 +1254,15 @@ resumes from what the node holds, so only what changed is fetched), logs
 `state_readopted` with the height, the block and the blob, and goes on: the
 blocks up to that head are replayed, not applied. So that a follower behind
 its source replays such blocks instead, a joined node with a source holds
-there the blobs released past its own tip: `POST /v1/blobs/hold` names the
-height it has applied, and the source answers with its own height as it
-moves, for as long as the request stays open. The node moves the hold to its
-tip once an epoch and logs `blobs_retained` when its first hold opens. While
+there the blobs released past its own tip: `POST /v1/blobs/hold` takes a
+frame the node signs with its node key, naming the height it has applied and
+anchored to a recent block of the source. The source admits it only for a
+member of the network (a validator or a resident halo seats), refuses a stale
+anchor, and answers with its own height as it moves until that anchor leaves
+the window a submission's anchor has, or the request closes. A hold past that
+block keeps nothing, whether or not its answer is still being read. The node renews
+the hold at its tip once half that window has passed and logs
+`blobs_retained` when its first hold opens. While
 a hold is open, the source keeps the bytes of each blob a block above the
 hold's height releases and still answers them on `/v1/blobs`, though no
 program holds them; once no hold is below a blob's release, it drops them on

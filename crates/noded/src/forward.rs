@@ -170,7 +170,7 @@ async fn verified<E: Context>(
     Ok(submission)
 }
 
-async fn fresh<E: Context>(
+pub(crate) async fn fresh<E: Context>(
     current: &Current<E>,
     tips: watch::Receiver<u64>,
     finalized: &watch::Receiver<u64>,

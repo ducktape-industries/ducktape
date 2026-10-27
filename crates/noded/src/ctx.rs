@@ -220,6 +220,13 @@ impl<E: Context> Ctx<E> {
         &self.daemon.blobs
     }
 
+    pub(crate) async fn admit_hold(
+        &self,
+        frame: &[u8],
+    ) -> std::result::Result<crate::retain::Admitted, abi::Refusal> {
+        self.daemon.admit_hold(frame).await
+    }
+
     pub(crate) fn logs(&self) -> Vec<String> {
         self.daemon.logs.lines()
     }

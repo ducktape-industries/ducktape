@@ -9,6 +9,7 @@ use keyscheme::KeyScheme;
 pub const NAMESPACE: &[u8] = b"ducktape:frame";
 pub const QUERY_NAMESPACE: &[u8] = b"ducktape:query";
 pub const FORWARD_NAMESPACE: &[u8] = b"ducktape:forward";
+pub const HOLD_NAMESPACE: &[u8] = b"ducktape:blobs-hold";
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct Body {
@@ -131,6 +132,24 @@ impl Frame {
         )
     }
 
+    pub fn sign_hold(
+        key: &ed25519::PrivateKey,
+        network: &[u8],
+        anchor: Tip,
+        payload: Vec<u8>,
+    ) -> Frame {
+        Frame::signed(
+            HOLD_NAMESPACE,
+            None,
+            key,
+            network,
+            anchor,
+            None,
+            "",
+            payload,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn signed(
         namespace: &[u8],
@@ -176,6 +195,10 @@ impl Frame {
         self.verified(FORWARD_NAMESPACE, network)
     }
 
+    pub fn verify_hold(&self, network: &[u8]) -> Result<Submission, Refusal> {
+        self.verified(HOLD_NAMESPACE, network)
+    }
+
     fn verified(&self, namespace: &[u8], network: &[u8]) -> Result<Submission, Refusal> {
         let on_this_network = self.body.network == network;
         if !on_this_network {
@@ -210,6 +233,10 @@ pub fn verify_query(bytes: &[u8], network: &[u8]) -> Result<Submission, Refusal>
 
 pub fn verify_forward(bytes: &[u8], network: &[u8]) -> Result<Submission, Refusal> {
     Frame::decode(bytes)?.verify_forward(network)
+}
+
+pub fn verify_hold(bytes: &[u8], network: &[u8]) -> Result<Submission, Refusal> {
+    Frame::decode(bytes)?.verify_hold(network)
 }
 
 #[derive(Clone, Debug)]

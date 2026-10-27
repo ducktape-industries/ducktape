@@ -979,7 +979,35 @@ fn a_follower_its_source_holds_released_blobs_for_replays_reads_of_parts_put_bef
     resident.join(&client);
     let held = runtime.block_on(async {
         let head = client.status().await.unwrap().height;
-        let held = client.hold_blobs(head).await.unwrap();
+        let signed = |key: &ed25519::PrivateKey, anchor: Tip| {
+            Frame::sign_hold(key, NETWORK.as_bytes(), anchor, abi::encode(&head))
+        };
+        let mut blocks = client.changes(host::RECENT).await.unwrap();
+        let held = loop {
+            let anchor = client.status().await.unwrap().anchor();
+            match client.hold_blobs(&signed(&resident.identity, anchor)).await {
+                Ok(held) => break held,
+                Err(noded::Error::Refused(refusal)) if refusal.reason == reason::UNAUTHORIZED => {
+                    blocks.next().await.unwrap().unwrap();
+                }
+                Err(error) => panic!("a member's hold is refused: {error}"),
+            }
+        };
+        let anchor = client.status().await.unwrap().anchor();
+        let stranger = client.hold_blobs(&signed(&alice, anchor)).await;
+        let Err(noded::Error::Refused(refusal)) = stranger else {
+            panic!("a hold signed by a key that is no member is refused");
+        };
+        assert_eq!(refusal.reason, reason::UNAUTHORIZED);
+        let stale = Tip {
+            height: 0,
+            id: [7; 32],
+        };
+        let replayed = client.hold_blobs(&signed(&resident.identity, stale)).await;
+        assert!(
+            matches!(replayed, Err(noded::Error::Refused(_))),
+            "a member's hold anchored to no recent block is refused"
+        );
         read_and_release_cycles(&client, &alice, &parts).await;
         held
     });

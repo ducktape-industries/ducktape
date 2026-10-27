@@ -1000,6 +1000,20 @@ fn a_forward_frame_verifies_only_as_a_forward() {
 }
 
 #[test]
+fn a_hold_frame_verifies_only_as_a_hold() {
+    let signer = key(7);
+    let hold = Frame::sign_hold(&signer, NETWORK, origin(), vec![1]).encode();
+    assert!(node::verify_hold(&hold, NETWORK).is_ok());
+    let as_forward = node::verify_forward(&hold, NETWORK).unwrap_err();
+    assert_eq!(as_forward.reason, reason::INVALID_INPUT);
+    let as_op = node::verify(&hold, NETWORK).unwrap_err();
+    assert_eq!(as_op.reason, reason::INVALID_INPUT);
+    let forward = Frame::sign_forward(&signer, NETWORK, origin(), "", vec![1]).encode();
+    let as_hold = node::verify_hold(&forward, NETWORK).unwrap_err();
+    assert_eq!(as_hold.reason, reason::INVALID_INPUT);
+}
+
+#[test]
 fn a_block_applies_only_the_frames_that_verify() {
     deterministic::Runner::default().start(|context| async move {
         let dir = tempfile::tempdir().unwrap();

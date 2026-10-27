@@ -4455,7 +4455,7 @@ fn a_blob_a_hold_keeps_is_not_dropped_as_unnamed_until_no_hold_keeps_it() {
         host.blobs().write(&id, &framed).unwrap();
         let ids = std::collections::BTreeSet::from([id]);
         let retention = host.blobs().retention();
-        let held = retention.hold(1);
+        let held = retention.hold(1, u64::MAX);
         retention.keep(id, 2).unwrap();
         host.drop_unnamed(&ids, TIME).await.unwrap();
         assert!(
