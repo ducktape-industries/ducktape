@@ -823,7 +823,8 @@ class Service:
         try:
             queued = self.queued()
             self.unnamed &= {check["id"] for check in queued}
-            covered = [check for check in queued if set(check["job"]["runs_on"]) <= set(self.labels) and check["id"] not in self.unnamed]
+            only = self.mac["facts"].get("only")
+            covered = [check for check in queued if set(check["job"]["runs_on"]) <= set(self.labels) and check["id"] not in self.unnamed and (only is None or set(check["job"]["steps"]) <= set(only))]
             for check in sorted(covered, key=lambda check: check["id"]):
                 outcome, reason, sentence = receipt(self.signer.submit(ACTIONS, actions_claim(check["id"])))
                 if outcome == "applied":

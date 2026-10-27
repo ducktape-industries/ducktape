@@ -431,6 +431,23 @@ class Mac(unittest.TestCase):
         log = [piece for pieces in self.signer.puts for piece in pieces if b"$ sh -c" in piece][0]
         self.assertNotIn(b"never", log)
 
+    def test_a_check_with_a_step_the_mac_does_not_list_runs_none_of_its_steps(self):
+        self.service.needed = lambda check: []
+        self.mac.only = ("true",)
+        self.start()
+        self.service.checked(self.a_check(["true", "cargo build"]))
+        run = self.ended("check-7")
+        self.assertEqual((run["state"], run["reason"]), ("failed", "this Mac runs only true, and cargo build is not one of them"))
+        self.assertEqual(self.put(b"$ sh -c"), [])
+
+    def test_a_build_the_mac_does_not_list_is_not_fetched_or_made(self):
+        self.mac.only = ("make -C phone ios-check",)
+        self.start()
+        run = self.ended(self.ask(self.build()))
+        self.assertEqual((run["state"], run["reason"]), ("failed", "this Mac runs only make -C phone ios-check, and make -C phone ios-sim is not one of them"))
+        self.assertEqual([call for call in self.calls() if call[0] == "make"], [])
+        self.assertFalse((self.root / "mac" / "runs" / run["id"] / "src").exists())
+
     def test_changed_ends_on_the_first_changed_frame_that_holds_still(self):
         state = self.sim_state()
         state["screen"] = ["room", "room", "zooming", "sheet", "sheet", "later"]
@@ -645,6 +662,15 @@ class Mac(unittest.TestCase):
         self.mac.hear_power(["sh", "-c", "echo did-wake"])
         self.assertTrue(self.mac.awake.is_set())
         self.until(lambda: self.service.mac["connected"])
+
+
+class LaunchAgent(unittest.TestCase):
+    def test_the_rust_tools_on_the_services_path_refuse_before_any_installed_rust(self):
+        agent = plistlib.loads((HERE / "com.ducktape.mac.plist").read_bytes())
+        self.assertTrue(agent["EnvironmentVariables"]["PATH"].startswith("@CORE@/ops/mac/no-rust:"))
+        for tool in ("cargo", "rustc", "rustup", "rustdoc"):
+            ran = subprocess.run([HERE / "no-rust" / tool, "--version"], capture_output=True, text=True)
+            self.assertEqual((ran.returncode, ran.stderr), (1, f"this Mac builds no Rust: {tool} is refused\n"))
 
 
 if __name__ == "__main__":

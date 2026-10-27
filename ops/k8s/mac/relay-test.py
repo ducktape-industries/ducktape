@@ -118,9 +118,9 @@ class Relay(unittest.TestCase):
     def mac(self, method, target, body=None, token=TOKEN):
         return self.call(1, method, target, body, {"authorization": f"Bearer {token}"})
 
-    def work(self, runs=()):
+    def work(self, runs=(), **facts):
         connection = http.client.HTTPConnection(*self.servers[1].server_address)
-        hello = json.dumps({"facts": {"xcode": "26.0"}, "runs": list(runs)}).encode()
+        hello = json.dumps({"facts": {"xcode": "26.0", **facts}, "runs": list(runs)}).encode()
         connection.request("POST", "/v1/mac/work", body=hello, headers={"authorization": f"Bearer {TOKEN}"})
         answer = connection.getresponse()
         self.assertEqual(answer.status, 200)
@@ -646,6 +646,14 @@ class Checks(unittest.TestCase):
         self.signer.queue = []
         self.service.pull()
         self.assertEqual(self.service.unnamed, set(), "forgotten once actions no longer queues it")
+        connection.close()
+
+    def test_a_check_with_a_step_the_macs_only_list_lacks_is_never_claimed(self):
+        self.signer.queue = [(3, {"steps": ("ops/release-macos.sh",)}), (4, {"steps": ("make -C phone ios-check",)})]
+        connection, answer = self.work(only=["make -C phone ios-check"])
+        self.service.pull()
+        self.assertEqual(self.event(answer)[1]["run"]["id"], "check-4")
+        self.assertEqual([int.from_bytes(claim[1:9], "little") for claim in self.actions(3)], [4])
         connection.close()
 
     def test_deleting_the_run_that_held_the_mac_takes_the_next_check(self):

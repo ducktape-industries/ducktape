@@ -649,11 +649,20 @@ class Job:
     def needs_driver(self):
         return any("system" in step for step in self.record.get("script") or [])
 
+    def made(self, target):
+        variables = [f"{name}={value}" for name, value in sorted((self.record["run"].get("vars") or {}).items())]
+        return ["make", "-C", "phone", target, *variables]
+
+    def allowed(self, line):
+        only = self.mac.only
+        unlisted = only is not None and line not in only
+        if unlisted:
+            raise Failed(f"this Mac runs only {' | '.join(only) or 'nothing'}, and {line} is not one of them")
+
     def make(self, target, log):
-        run = self.record["run"]
         src = Path(self.record["src"])
-        variables = [f"{name}={value}" for name, value in sorted((run.get("vars") or {}).items())]
-        argv = ["make", "-C", "phone", target, *variables]
+        argv = self.made(target)
+        self.allowed(shlex.join(argv))
         self.report("building", shlex.join(argv))
         env = dict(os.environ, CARGO_TARGET_DIR=str(self.mac.home / "target" / self.record["repo"]))
         code, last = self.command(argv, log, cwd=src, env=env)
@@ -671,6 +680,7 @@ class Job:
                 raise Failed(f"run {run['from']}'s build is not on the Mac: it never built, or was deleted")
             self.save(product=built["product"], src=built["src"], repo=built["repo"], driver=built.get("driver"))
         else:
+            self.allowed(shlex.join(self.made(run["build"])))
             src = self.folder / "src"
             self.report("building", f"fetching {run['repo']} at {run['commit']}")
             self.mac.sources.worktree(self, run["repo"], run["commit"], src, log)
@@ -681,6 +691,8 @@ class Job:
 
     def steps(self):
         run, job = self.record["run"], self.record["job"]
+        for step in job.get("steps") or []:
+            self.allowed(step)
         log = self.out / "log"
         src = self.folder / "src"
         self.report("building", f"fetching {run['repo']} at {run['commit']}")
@@ -780,8 +792,9 @@ class Job:
 
 
 class Mac:
-    def __init__(self, relay, home, device, crashes=CRASHES, watcher=Kqueue):
+    def __init__(self, relay, home, device, crashes=CRASHES, watcher=Kqueue, only=None):
         self.relay = relay
+        self.only = only
         self.home = home
         self.sources = Sources(home / "repos", relay)
         self.device = device
@@ -826,6 +839,8 @@ class Mac:
         except Failed as failure:
             kept = {"error": failure.sentence}
         facts["device"] = None if kept is None else {field: kept.get(field) for field in ("name", "udid", "deviceTypeIdentifier", "runtime", "error")}
+        if self.only is not None:
+            facts["only"] = list(self.only)
         return facts
 
     def recover(self):
@@ -995,7 +1010,9 @@ def main():
     home = Path(os.environ.get("MAC_HOME") or Path.home() / "Library/Application Support/ducktape-mac")
     relay = Relay(os.environ["MAC_RELAY"], Path(os.environ.get("MAC_TOKEN_FILE") or home / "token"))
     crashes = Path(os.environ.get("MAC_CRASHES") or CRASHES)
-    mac = Mac(relay, home, os.environ.get("MAC_DEVICE", "ducktape-j089"), crashes=crashes)
+    only = os.environ.get("MAC_ONLY")
+    only = None if only is None else tuple(line.strip() for line in only.splitlines() if line.strip())
+    mac = Mac(relay, home, os.environ.get("MAC_DEVICE", "ducktape-j089"), crashes=crashes, only=only)
     power = shlex.split(os.environ.get("MAC_POWER") or shlex.join(["/usr/bin/swift", str(HERE / "power.swift")]))
     threading.Thread(target=mac.hear_power, args=(power,), daemon=True).start()
     say("mac_serving", relay=os.environ["MAC_RELAY"], home=str(home))
