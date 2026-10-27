@@ -574,6 +574,9 @@ class Checks(unittest.TestCase):
         self.assertEqual(outputs, relay.actions_outputs(3, [("dist/app.tar.gz", f"sha256:{0:064x}", 3)]))
         [report] = self.actions(4)
         self.assertEqual(report, relay.actions_report(3, "passed", "every step passed", log))
+        self.assertEqual(self.event(answer), ("forget", {"id": "check-3"}), "a passed check's outputs are delivered, so the Mac lets its folder go")
+        self.assertNotIn("check-3", self.service.runs)
+        self.assertFalse(self.service.store.run_dir("check-3").exists())
         kind, handed = self.event(answer)
         self.assertEqual((kind, handed["run"]["id"]), ("run", "check-4"), "the next check once the Mac is idle")
         self.assertEqual([int.from_bytes(claim[1:9], "little") for claim in self.actions(3)], [3, 4])
@@ -585,7 +588,8 @@ class Checks(unittest.TestCase):
         self.event(answer)
         self.mac("POST", "/v1/mac/runs/check-3/state", {"state": "failed", "reason": "step 1 (make app) exited 2: no rule", "exit": 2})
         self.assertEqual(self.actions(4)[0], relay.actions_report(3, "failed", "step 1 (make app) exited 2: no rule", None))
-        self.event(answer)
+        self.assertEqual(self.event(answer)[1]["run"]["id"], "check-4", "a failed check is kept on the Mac, not forgotten")
+        self.assertEqual(self.service.runs["check-3"]["state"], "failed")
         self.mac("POST", "/v1/mac/runs/check-4/state", {"state": "failed", "reason": "the Mac's side failed: OSError()"})
         self.assertEqual(self.actions(4)[1], relay.actions_report(4, "errored", "the Mac's side failed: OSError()", None))
         connection.close()
@@ -687,10 +691,27 @@ class Checks(unittest.TestCase):
         self.service.pull()
         self.assertEqual(self.reach(), [told, told], "telling forge-reach again replaces what it was told")
         self.assertEqual(self.actions(4), [relay.actions_report(3, "passed", "every step passed", log)])
+        self.assertEqual(self.event(answer), ("forget", {"id": "check-3"}), "reported, so its folder goes")
         self.assertEqual(self.event(answer)[1]["run"]["id"], "check-4")
         self.mac("POST", "/v1/mac/runs/check-4/state", {"state": "succeeded"})
         self.assertEqual(len(self.reach()), 2, "a job that names no reach tells forge-reach nothing")
         self.assertEqual(len(self.actions(4)), 2)
+        connection.close()
+
+    def test_a_passed_check_whose_report_or_outputs_were_refused_stays_on_the_relay_and_the_mac(self):
+        self.signer.queue = [(3, {}), (4, {})]
+        connection, answer = self.work()
+        self.event(answer)
+        self.signer.answers = [ran(b"preconfirmed rejected invalid_input: no such check")]
+        self.mac("POST", "/v1/mac/runs/check-3/state", {"state": "succeeded"})
+        self.assertEqual(self.actions(4), [relay.actions_report(3, "passed", "every step passed", None)])
+        self.assertEqual(self.service.runs["check-3"]["state"], "succeeded", "a refused report is kept")
+        self.assertEqual(self.event(answer)[1]["run"]["id"], "check-4", "and not forgotten on the Mac")
+        self.mac("PUT", "/v1/mac/runs/check-4/outputs/dist/app.tar.gz", b"tar")
+        self.signer.answers = [ran(b"preconfirmed rejected invalid_input: outputs refused")]
+        self.mac("POST", "/v1/mac/runs/check-4/state", {"state": "succeeded"})
+        self.assertIn("check-4", self.service.runs, "refused outputs keep the run")
+        self.assertTrue(self.service.store.run_dir("check-4").exists())
         connection.close()
 
     def test_a_report_forge_reach_refuses_is_said_in_the_checks_summary(self):

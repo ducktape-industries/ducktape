@@ -414,9 +414,7 @@ class Mac(unittest.TestCase):
         self.start()
         steps = ['test "$(cat "$NEEDS/build/app.txt")" = built', 'test "$MODE" = dist', 'test -f README.md', 'echo made > "$OUT/app.tar.gz"']
         self.service.checked(self.a_check(steps))
-        run = self.ended("check-7")
-        self.assertEqual((run["state"], run["reason"]), ("succeeded", None))
-        self.assertEqual(run["outputs"], ["app.tar.gz", "log"])
+        self.until(lambda: "check-7" not in self.service.runs)
         self.assertIn([b"made\n"], self.signer.puts)
         actions = [payload for program, payload in self.signer.submits if program == relay.ACTIONS]
         self.assertEqual([payload[0] for payload in actions], [7, 4])

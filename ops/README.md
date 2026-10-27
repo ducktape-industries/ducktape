@@ -864,8 +864,11 @@ one up for another network.
   reach and the log's files path as its url, so its status reads
   `<mac's account>/<workflow file>#<job>`; a refusal is said in the check's
   summary, and a report not sent holds the check as an unsent actions report
-  does (telling forge-reach again replaces it). A check that ends elsewhere
-  (superseded) is forgotten on the Mac; deleting its run errs it. The Mac
+  does (telling forge-reach again replaces it). A check reported passed,
+  its log, outputs and report all taken, is retired: the relay drops its run,
+  tells the Mac to forget it (the Mac deletes its folder) and deletes its own
+  copy. A failed or errored check is kept on both, as evidence. A check that
+  ends elsewhere (superseded) is forgotten on the Mac; deleting its run errs it. The Mac
   holds no key and the relay signs nothing but what `mac` already did, so
   any commit builds; signing is the separate signer's (J-074). The relay
   reads actions once per height `ducktape changes` prints (its first

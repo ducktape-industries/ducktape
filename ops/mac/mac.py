@@ -939,6 +939,8 @@ class Mac:
         match status:
             case 200 | 409:
                 record = loaded(folder)
+                if record is None:
+                    return
                 record["reported"] = True
                 written(folder / "state.json", json.dumps(record).encode())
             case 404:

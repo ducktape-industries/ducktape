@@ -911,10 +911,11 @@ class Service:
     def reported_now(self, check, state, summary, log):
         outcome, reason, sentence = receipt(self.signer.submit(ACTIONS, actions_report(check, state, summary, log)))
         if outcome == "failed":
-            return sentence
+            return sentence, False
         if outcome == "rejected":
             say("mac_unreported", check=check, reason=reason, detail=json.dumps(sentence))
-        return None
+            return None, True
+        return None, False
 
     def presence(self):
         mac = dict(self.mac)
@@ -1300,20 +1301,24 @@ class Service:
             if outcome == "rejected":
                 notes.append(f"forge-reach refused its report: {reason}: {sentence}")
         summary = "; ".join(part for part in (final.get("reason") or "every step passed", *notes) if part)
-        unreported = self.reported_now(final["check"], state, summary, log)
+        unreported, rejected = self.reported_now(final["check"], state, summary, log)
         if unreported is not None:
             return self.unsent(name, unreported)
         final["outputs"] = [path.relative_to(root).as_posix() for path in found]
+        kept = state == "passed" and not notes and not rejected
+        retired = final.get("deleted") or kept
         with self.changed:
             if name not in self.runs:
                 return
             final.pop("ending")
-            if final.get("deleted"):
+            if retired:
                 self.runs.pop(name)
+                if self.work is not None:
+                    self.work.send(sse("forget", {"id": name}))
             else:
                 self.runs[name] = final
             self.saved()
-        if final.get("deleted"):
+        if retired:
             shutil.rmtree(self.store.run_dir(name), ignore_errors=True)
         self.pull()
 
