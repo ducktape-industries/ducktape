@@ -1851,12 +1851,16 @@ fn a_definite_failure_ends_the_join_at_once() {
     });
 }
 
-struct Kept(Vec<BlobId>);
+struct Kept(Vec<BlobId>, u64);
 
 impl statesync::Install for Kept {
     async fn install(&mut self, id: BlobId, _: Vec<u8>) -> statesync::Result<()> {
         self.0.push(id);
         Ok(())
+    }
+
+    fn cut(&mut self) {
+        self.1 += 1;
     }
 }
 
@@ -1870,7 +1874,7 @@ fn a_fill_cut_mid_way_asks_for_what_it_lacks_and_installs_each_blob_once() {
         assert!(ids.len() > 1, "the network names {} blobs", ids.len());
         let transient = Failure::Transient("source_down");
         let (broken, mut told) = cut(&network, past_the_first_blob, transient);
-        let mut kept = Kept(Vec::new());
+        let mut kept = Kept(Vec::new(), 0);
         let filling = statesync::fill(
             context.child("fill"),
             PAUSE,
@@ -1887,6 +1891,7 @@ fn a_fill_cut_mid_way_asks_for_what_it_lacks_and_installs_each_blob_once() {
         let (filled, ()) = futures::join!(filling, restoring);
         assert_eq!(filled.unwrap(), Vec::<BlobId>::new());
         assert_eq!(kept.0, ids);
+        assert!(kept.1 > 0, "the installer heard of no cut");
     });
 }
 

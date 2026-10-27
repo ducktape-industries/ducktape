@@ -1,10 +1,14 @@
-// After a join, run fetches the blobs the joined state names and this node lacks: one streamed
-// /v1/blobs from the node the join read its state from, on the rpc runtime, beside the blocks.
-// A block that needs a blob no member gives over halo asks that node for it too.
+// At every start, run fetches the blobs its state names and this node lacks before it applies a
+// block: one streamed /v1/blobs from the node the join read its state from, installed several at
+// once on the rpc runtime. A block that needs a blob no member gives over halo asks that node too.
 
 use std::collections::BTreeSet;
+use std::num::NonZeroUsize;
+use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use futures::stream::{FuturesUnordered, StreamExt as _};
 
 use abi::BlobId;
 use blob::service::{Kept, Service, Source};
@@ -12,7 +16,11 @@ use statesync::{Failure, Fault as _};
 
 use crate::{Client, Context, Daemon, Error, Result, View, offload};
 
-pub(crate) async fn fill<E: Context>(daemon: Arc<Daemon<E>>, source: Client) {
+pub(crate) async fn fill<E: Context>(
+    daemon: Arc<Daemon<E>>,
+    source: Client,
+    following: futures::channel::oneshot::Sender<()>,
+) {
     let missing = match missing(&daemon).await {
         Ok(missing) => missing,
         Err(error) => return unfilled("missing_unread", &error),
@@ -20,13 +28,32 @@ pub(crate) async fn fill<E: Context>(daemon: Arc<Daemon<E>>, source: Client) {
     if missing.is_empty() {
         return;
     }
+    let blobs = missing.len();
+    let began = Instant::now();
     let pause = Duration::from_millis(daemon.descriptor.block_time_ms);
     let mut held = Held {
         blobs: &daemon.blobs,
         landed: BTreeSet::new(),
+        keeping: FuturesUnordered::new(),
+        width: std::thread::available_parallelism().map_or(1, NonZeroUsize::get),
+        following: Some(following),
     };
     let context = daemon.context.child("fill");
-    let filled = statesync::fill(context, pause, source, missing, &mut held).await;
+    let streamed = statesync::fill(context, pause, source, missing, &mut held).await;
+    let drained = held.drained().await;
+    let filled = streamed.and_then(|unserved| drained.map(|()| unserved));
+    held.follow();
+    match &filled {
+        Ok(unserved) => tracing::info!(
+            target: "ducktape::sync",
+            event = "blobs_filled",
+            blobs,
+            unserved = unserved.len(),
+            elapsed_s = began.elapsed().as_secs(),
+            "the node fetched every blob its state named when it started that its source still served; it applies blocks from now"
+        ),
+        Err(error) => unfilled("fill_failed", error),
+    }
     if let Err(error) = settled(&daemon, held.landed).await {
         tracing::warn!(
             target: "ducktape::sync",
@@ -36,15 +63,6 @@ pub(crate) async fn fill<E: Context>(daemon: Arc<Daemon<E>>, source: Client) {
             "the node keeps the blobs it fetched without knowing that its state still names each"
         );
     }
-    match filled {
-        Ok(unserved) => tracing::info!(
-            target: "ducktape::sync",
-            event = "blobs_filled",
-            unserved = unserved.len(),
-            "the node fetched every blob its state named when it started that its source still served"
-        ),
-        Err(error) => unfilled("fill_failed", &error),
-    }
 }
 
 fn unfilled(reason: &'static str, error: &dyn std::fmt::Display) {
@@ -53,7 +71,7 @@ fn unfilled(reason: &'static str, error: &dyn std::fmt::Display) {
         event = "blobs_unfilled",
         %error,
         reason,
-        "the node stopped fetching the blobs it lacks; it fetches each when it is first read"
+        "the node stopped fetching the blobs it lacks; it applies blocks and fetches each when it is first read"
     );
 }
 
@@ -62,20 +80,70 @@ async fn missing<E: Context>(daemon: &Daemon<E>) -> Result<Vec<BlobId>> {
     Ok(offload(move || view.source().missing_blobs()).await??)
 }
 
+type Keep = (BlobId, std::result::Result<Kept, &'static str>);
+
 struct Held<'a> {
     blobs: &'a Service,
     landed: BTreeSet<BlobId>,
+    keeping: FuturesUnordered<Pin<Box<dyn Future<Output = Keep> + Send + 'a>>>,
+    width: usize,
+    following: Option<futures::channel::oneshot::Sender<()>>,
 }
 
-impl statesync::Install for Held<'_> {
-    async fn install(&mut self, id: BlobId, framed: Vec<u8>) -> statesync::Result<()> {
-        match self.blobs.keep(id, framed).await {
+impl Held<'_> {
+    fn follow(&mut self) -> bool {
+        let Some(following) = self.following.take() else {
+            return false;
+        };
+        let _ = following.send(());
+        true
+    }
+
+    fn kept(&mut self, (id, kept): Keep) -> statesync::Result<()> {
+        match kept {
             Ok(Kept::Landed) => {
                 self.landed.insert(id);
                 Ok(())
             }
             Ok(Kept::Elsewhere) => Ok(()),
             Err(reason) => Err(statesync::Error::Install(id, reason.into())),
+        }
+    }
+
+    async fn drained(&mut self) -> statesync::Result<()> {
+        let mut first = Ok(());
+        while let Some(keep) = self.keeping.next().await {
+            let kept = self.kept(keep);
+            first = first.and(kept);
+        }
+        first
+    }
+}
+
+impl statesync::Install for Held<'_> {
+    async fn install(&mut self, id: BlobId, framed: Vec<u8>) -> statesync::Result<()> {
+        let blobs = self.blobs;
+        self.keeping
+            .push(Box::pin(async move { (id, blobs.keep(id, framed).await) }));
+        let full = self.keeping.len() >= self.width;
+        if !full {
+            return Ok(());
+        }
+        match self.keeping.next().await {
+            Some(keep) => self.kept(keep),
+            None => Ok(()),
+        }
+    }
+
+    fn cut(&mut self) {
+        let released = self.follow();
+        if released {
+            tracing::warn!(
+                target: "ducktape::sync",
+                event = "blobs_deferred",
+                reason = "source_cut",
+                "the source did not answer the whole fill; the node applies blocks while it keeps asking"
+            );
         }
     }
 }

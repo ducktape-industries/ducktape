@@ -1361,8 +1361,12 @@ of it, it deletes each blob it fetched that the state it ends at no longer
 names. A source that refuses code its own tip names ends the join. Every other
 blob comes after: when a joined node starts, `run` asks the node it joined
 through (the workspace's `source`) for every blob its state names and it
-lacks, in one stream on the RPC threads, beside the blocks. It writes each
-blob through the same per-blob owner a fetch over halo takes, so it leaves a
+lacks, in one stream on the RPC threads, and applies no block until that stream
+ends or the source first fails to answer it (`blobs_deferred`), after which it
+goes on beside the blocks: a joined node holds the blobs its state names before it follows, so
+catching up never waits on them one at a time, and a restart fetches only the
+remainder (`blobs_filled` logs how many it asked for and the seconds it took).
+It writes as many blobs at once as the machine has threads, each through the same per-blob owner a fetch over halo takes, so it leaves a
 blob another fetch is pulling to that fetch, and a block that needs a blob
 takes it over. It goes past each blob the source no longer serves. Once the
 stream ends and the next block has applied, it finds each blob it fetched

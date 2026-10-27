@@ -908,6 +908,7 @@ async fn start<E: Context>(
     }
 
     let source = workspace.source()?.map(Client::new);
+    let (following, filling) = futures::channel::oneshot::channel();
     let pump = context.child("pump").spawn({
         let writing = Writing {
             daemon: daemon.clone(),
@@ -924,7 +925,7 @@ async fn start<E: Context>(
             workspace: workspace.clone(),
             closed: None,
         };
-        move |_| write(writing, deliveries)
+        move |_| write(writing, deliveries, filling)
     });
     let relayed = context.child("relay").spawn({
         let daemon = daemon.clone();
@@ -946,7 +947,7 @@ async fn start<E: Context>(
     )?;
     if let (Some(source), Some(handle)) = (source, rpc.handle()) {
         handle.spawn(crate::retain::hold(daemon.clone(), source.clone()));
-        handle.spawn(crate::fill::fill(daemon.clone(), source));
+        handle.spawn(crate::fill::fill(daemon.clone(), source, following));
     }
     if let Some(handle) = rpc.handle() {
         crate::forward::spawn(daemon.clone(), handle);
@@ -1524,6 +1525,7 @@ fn slow_of(
 }
 
 enum Event<D = Delivery, C = Command> {
+    Filled,
     Delivered(D),
     Unfed,
     Asked(Option<C>),
@@ -1543,11 +1545,17 @@ enum Held {
     Unasked,
 }
 
-async fn write<E: Context>(mut writing: Writing<E>, deliveries: mpsc::UnboundedReceiver<Delivery>) {
+async fn write<E: Context>(
+    mut writing: Writing<E>,
+    deliveries: mpsc::UnboundedReceiver<Delivery>,
+    filling: futures::channel::oneshot::Receiver<()>,
+) {
+    let mut filling = Some(filling);
     let mut deliveries = Some(deliveries);
     loop {
-        let event = next(&mut deliveries, &mut writing.commands).await;
+        let event = next(&mut filling, &mut deliveries, &mut writing.commands).await;
         let flow = match event {
+            Event::Filled => filled(&mut filling),
             Event::Delivered(delivery) => delivered(&mut writing, &mut deliveries, delivery).await,
             Event::Unfed => unfed(&mut deliveries),
             Event::Asked(command) => commanded(&mut writing, command).await,
@@ -1561,9 +1569,16 @@ async fn write<E: Context>(mut writing: Writing<E>, deliveries: mpsc::UnboundedR
 }
 
 async fn next<D, C>(
+    filling: &mut Option<futures::channel::oneshot::Receiver<()>>,
     deliveries: &mut Option<mpsc::UnboundedReceiver<D>>,
     commands: &mut mpsc::UnboundedReceiver<C>,
 ) -> Event<D, C> {
+    if let Some(waiting) = filling {
+        return tokio::select! {
+            _ = waiting => Event::Filled,
+            command = commands.next() => Event::Asked(command),
+        };
+    }
     let Some(fed) = deliveries else {
         return Event::Asked(commands.next().await);
     };
@@ -1572,6 +1587,11 @@ async fn next<D, C>(
         delivery = fed.next() => delivery.map_or(Event::Unfed, Event::Delivered),
         command = commands.next() => Event::Asked(command),
     }
+}
+
+fn filled(filling: &mut Option<futures::channel::oneshot::Receiver<()>>) -> Flow {
+    *filling = None;
+    Flow::Writing
 }
 
 fn unfed(deliveries: &mut Option<mpsc::UnboundedReceiver<Delivery>>) -> Flow {
@@ -2325,11 +2345,30 @@ mod tests {
         }
         let mut deliveries = Some(fed);
         for turn in 0..turns {
-            let event = next(&mut deliveries, &mut asked).await;
+            let event = next(&mut None, &mut deliveries, &mut asked).await;
             assert!(matches!(event, Event::Delivered(block) if block == turn));
         }
-        let event = next(&mut deliveries, &mut asked).await;
+        let event = next(&mut None, &mut deliveries, &mut asked).await;
         assert!(matches!(event, Event::Asked(Some(0))));
+    }
+
+    #[tokio::test]
+    async fn no_block_is_delivered_before_the_fill_ends_while_commands_are_answered() {
+        let (blocks, fed) = mpsc::unbounded();
+        let (commands, mut asked) = mpsc::unbounded();
+        let (following, waiting) = futures::channel::oneshot::channel();
+        blocks.unbounded_send(7).unwrap();
+        commands.unbounded_send(0).unwrap();
+        let mut deliveries = Some(fed);
+        let mut filling = Some(waiting);
+        let event = next(&mut filling, &mut deliveries, &mut asked).await;
+        assert!(matches!(event, Event::Asked(Some(0))));
+        following.send(()).unwrap();
+        let event = next(&mut filling, &mut deliveries, &mut asked).await;
+        assert!(matches!(event, Event::Filled));
+        let mut filled = None;
+        let event = next(&mut filled, &mut deliveries, &mut asked).await;
+        assert!(matches!(event, Event::Delivered(7)));
     }
 
     #[test]
