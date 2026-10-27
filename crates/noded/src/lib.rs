@@ -57,6 +57,10 @@ pub use config::{
 };
 pub use cores::{CpuList, pin_block_threads};
 pub use egress::lane::{LANE as EGRESS_LANE, Seating, seating, serve_box};
+pub use egress::{
+    TrafficCounts as EgressTraffic, TrafficPage as EgressTrafficPage,
+    TrafficRow as EgressTrafficRow,
+};
 pub use endpoint::{Endpoint, Scheme};
 pub use fork::{Forked, fork};
 pub use forward::LANE as FORWARD_LANE;
@@ -231,6 +235,10 @@ pub struct HeldHead {
 }
 
 impl<E: Context> Daemon<E> {
+    pub fn egress_traffic(&self, after: Option<&str>, limit: usize) -> EgressTrafficPage {
+        self.egress.traffic(after, limit)
+    }
+
     pub fn http_traffic(&self) -> HttpTraffic {
         self.http.read()
     }

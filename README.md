@@ -1573,3 +1573,29 @@ and on half of that stack in release.
 grouped by the question it answers; [`ops/README.md`](ops/README.md) covers
 the operator scripts. There is no docs site: the code and its comments are the
 record.
+
+### Egress HTTP traffic
+
+`Daemon::egress_traffic(after, limit)` reads cumulative program HTTP attempt
+counts and application payload bytes, with service rows sorted by name. The
+exclusive `next` name continues a page; zero limit returns totals without rows
+or continuation. Counters belong to the Station lifetime, surviving configuration
+reloads, service removal and calls using an older configuration. Observations
+are current and non-atomic, not retained history or frozen across pages.
+Only configured destinations and the reserved public `http` destination create
+rows; refused unknown names do not.
+
+Each actual send attempt starts one request, including connection-refused retries
+and resumed stream requests. It stays in flight through response-body EOF,
+failure or cancellation. Response heads and client/server status classes are
+counted separately from completed, failed and cancelled attempts: a completed
+body is not necessarily a successful status. A known-empty body completes at
+headers. Dropping an unread nonempty response cancels its attempt.
+
+Sent bytes count body data frames actually polled by the HTTP client, not offered
+request lengths. Received bytes count actual response chunks before whole-body
+collection or stream event splitting, including partial data before failure and
+raw resumed-stream payload. These are not TCP/TLS wire bytes, acknowledgements
+or physical connection lifetimes. Configuration reach probes, relay and crosspond
+traffic are outside this program HTTP boundary. Derive rates only from readings
+of the same Station lifetime; this API does not add a node route or history.

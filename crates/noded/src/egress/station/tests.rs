@@ -199,3 +199,29 @@ fn a_reload_serves_crosspond_while_the_file_links_a_network_and_counts_a_moved_b
     station.reload().unwrap();
     assert_eq!(served(&station), ["relay"]);
 }
+
+#[test]
+fn traffic_and_old_active_calls_survive_reload_and_configuration_put() {
+    let (_dir, workspace) = workspace();
+    write(
+        &workspace,
+        "[services.pods]\nbase = \"http://127.0.0.1:1\"\n",
+    );
+    let station = Station::open(workspace.clone()).unwrap();
+    let old = station.current();
+    let attempt = old.traffic.service("pods").start();
+    write(&workspace, "relay = true\n");
+    station.reload().unwrap();
+    let planned = station.plan("relay = false\n".to_owned()).unwrap();
+    station.put(planned).unwrap();
+    assert_eq!(station.traffic(None, 1).total.requests, 1);
+    assert_eq!(station.traffic(None, 1).total.in_flight, 1);
+    attempt.failed();
+    let page = station.traffic(None, 1);
+    assert_eq!(page.rows[0].service, "pods");
+    assert_eq!(page.total.failed, 1);
+    assert_eq!(page.total.in_flight, 0);
+    assert_eq!(page.total.cancelled, 0);
+    assert_eq!(page.rows[0].counts, page.total);
+    assert_eq!(old.traffic.read(None, 1), page);
+}

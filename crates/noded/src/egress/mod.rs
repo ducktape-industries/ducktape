@@ -8,6 +8,7 @@ mod desk;
 pub mod lane;
 mod station;
 mod stream;
+mod traffic;
 
 use std::sync::Arc;
 
@@ -24,6 +25,7 @@ use tokio::sync::watch;
 
 pub use config::{Config, Refused, Withheld, withheld};
 pub use station::{Planned, Station, Tally};
+pub use traffic::{TrafficCounts, TrafficPage, TrafficRow};
 
 use crate::egress::call::Caller;
 use crate::egress::calls::{Call, Calls};

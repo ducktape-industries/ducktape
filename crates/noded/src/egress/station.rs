@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 
+use super::traffic::{Traffic, TrafficPage};
 use crate::Workspace;
 use crate::egress::TARGET;
 use crate::egress::call::Clients;
@@ -15,13 +16,18 @@ use crate::wire::Reached;
 pub struct Serving {
     pub config: Config,
     pub clients: Clients,
+    pub(super) traffic: Traffic,
 }
 
 impl Serving {
-    fn load(workspace: &Workspace) -> Result<Serving, Refused> {
+    fn load(workspace: &Workspace, traffic: Traffic) -> Result<Serving, Refused> {
         let config = workspace.egress()?;
         let clients = Clients::new(config.reach)?;
-        Ok(Serving { config, clients })
+        Ok(Serving {
+            config,
+            clients,
+            traffic,
+        })
     }
 }
 
@@ -48,16 +54,19 @@ impl Planned {
 
 pub struct Station {
     workspace: Workspace,
+    traffic: Traffic,
     serving: watch::Sender<Arc<Serving>>,
     writing: Mutex<()>,
 }
 
 impl Station {
     pub fn open(workspace: Workspace) -> Result<Station, Refused> {
-        let serving = Serving::load(&workspace)?;
+        let traffic = Traffic::default();
+        let serving = Serving::load(&workspace, traffic.clone())?;
         let (serving, _) = watch::channel(Arc::new(serving));
         Ok(Station {
             workspace,
+            traffic,
             serving,
             writing: Mutex::new(()),
         })
@@ -68,7 +77,7 @@ impl Station {
             .writing
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let serving = match Serving::load(&self.workspace) {
+        let serving = match Serving::load(&self.workspace, self.traffic.clone()) {
             Ok(serving) => serving,
             Err(refused) => {
                 tracing::warn!(
@@ -104,13 +113,17 @@ impl Station {
         let clients = Clients::new(config.reach)?;
         let tally = Tally::between(&self.current().config, &config);
         Ok(Planned {
-            serving: Serving { config, clients },
+            serving: Serving {
+                config,
+                clients,
+                traffic: self.traffic.clone(),
+            },
             text,
             tally,
         })
     }
 
-    pub fn put(&self, planned: Planned) -> Result<Tally, Refused> {
+    pub fn put(&self, mut planned: Planned) -> Result<Tally, Refused> {
         let _writing = self
             .writing
             .lock()
@@ -118,6 +131,7 @@ impl Station {
         self.workspace
             .write_egress(&planned.text)
             .map_err(Refused::Unwritten)?;
+        planned.serving.traffic = self.traffic.clone();
         self.serving.send_replace(Arc::new(planned.serving));
         let tally = planned.tally;
         tracing::info!(
@@ -130,6 +144,10 @@ impl Station {
             "the node serves the egress.toml it was sent"
         );
         Ok(tally)
+    }
+
+    pub fn traffic(&self, after: Option<&str>, limit: usize) -> TrafficPage {
+        self.traffic.read(after, limit)
     }
 
     pub fn current(&self) -> Arc<Serving> {

@@ -95,7 +95,11 @@ fn call(row: &RequestRow) -> mpsc::UnboundedReceiver<Called> {
             crosspond: BTreeMap::new(),
         };
         let clients = Clients::new(config.reach).unwrap();
-        let serving = Serving { config, clients };
+        let serving = Serving {
+            config,
+            clients,
+            traffic: crate::egress::traffic::Traffic::default(),
+        };
         let caller = Caller {
             chain: "dognet-b5b6ea90",
             program: "harness",
@@ -240,7 +244,11 @@ fn pods_serving(base: &str) -> Serving {
         crosspond: BTreeMap::new(),
     };
     let clients = Clients::new(config.reach).unwrap();
-    Serving { config, clients }
+    Serving {
+        config,
+        clients,
+        traffic: crate::egress::traffic::Traffic::default(),
+    }
 }
 
 async fn rejoined(
@@ -292,6 +300,16 @@ async fn a_stream_the_service_marked_reattachable_is_asked_again_and_its_events_
         desk.called(5, Called::Event(data));
     }
     desk.called(5, ended.clone());
+    let counts = serving.traffic.read(None, 1).total;
+    assert_eq!(counts.requests, 2);
+    assert_eq!(counts.response_heads, 2);
+    assert_eq!(counts.completed, 1);
+    assert_eq!(counts.failed, 1);
+    assert_eq!(counts.cancelled, 0);
+    assert_eq!(counts.in_flight, 0);
+    assert_eq!(counts.bytes_sent, 0);
+    let payload = "data: 1\n\ndata: 2\n\ndata: cut".len() + "data: 3\n\n".len();
+    assert_eq!(counts.bytes_received, payload as u64);
     assert_eq!(*asked.lock().unwrap(), ["5:-", "5:2"]);
     assert_eq!(blocks.tip, 11);
     assert_eq!(desk.launch(), [Step::Send(flight(5, 0))]);

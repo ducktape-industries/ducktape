@@ -1,3 +1,5 @@
+mod traffic;
+
 use std::collections::BTreeMap;
 use std::net::TcpListener as Bound;
 
@@ -86,7 +88,11 @@ fn config(base: &str, reach: Reach) -> Config {
 
 fn served(config: Config) -> Serving {
     let clients = Clients::new(config.reach).unwrap();
-    Serving { config, clients }
+    Serving {
+        config,
+        clients,
+        traffic: crate::egress::traffic::Traffic::default(),
+    }
 }
 
 const CALLER: Caller<'static> = Caller {
@@ -372,6 +378,14 @@ async fn a_refused_connection_is_tried_again_at_each_block_until_the_service_lis
     };
     let answered = ask_at(&serving, &request, b"{}", &mut blocks).await;
     assert_eq!(blocks.tip, 13);
+    let counts = serving.traffic.read(None, 1).total;
+    assert_eq!(counts.requests, 4);
+    assert_eq!(counts.failed, 3);
+    assert_eq!(counts.completed, 1);
+    assert_eq!(counts.cancelled, 0);
+    assert_eq!(counts.in_flight, 0);
+    assert_eq!(counts.response_heads, 1);
+    assert_eq!(counts.bytes_sent, b"{}".len() as u64);
     assert_eq!(
         text(output(answered)),
         "POST /api/v1/messages gateway-key dognet-b5b6ea90 harness 7 {}"

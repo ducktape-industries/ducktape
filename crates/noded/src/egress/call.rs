@@ -16,6 +16,7 @@ use crate::egress::config::{Config, Peer, Reach, Refused, Upstream};
 use crate::egress::desk::Called;
 use crate::egress::station::Serving;
 use crate::egress::stream::Splitter;
+use crate::egress::traffic::{Counters, Incoming, Traffic};
 use crate::wire::Reached;
 
 const EVENT_STREAM: &str = "text/event-stream";
@@ -288,7 +289,11 @@ pub async fn answer(
     crosspond: &mut impl Crosspond,
     mut event: impl FnMut(Vec<u8>),
 ) -> Called {
-    let Serving { config, clients } = serving;
+    let Serving {
+        config,
+        clients,
+        traffic,
+    } = serving;
     let body = bytes::Bytes::from(body);
     let sent = match request {
         Request::Relay { .. } => return Called::Whole(relay(config)),
@@ -302,7 +307,7 @@ pub async fn answer(
             return Called::Whole(answered);
         }
         Request::Http { service, head, .. } => match service.as_str() {
-            HTTP => to_internet(clients, config, head, body.clone()).await,
+            HTTP => to_internet(clients, config, traffic, head, body.clone()).await,
             named => to_service(serving, caller, named, head, body.clone(), None, blocks).await,
         },
     };
@@ -364,7 +369,7 @@ async fn rejoin(
     body: &bytes::Bytes,
     heard: u64,
     blocks: &mut impl Blocks,
-) -> Option<(u16, Vec<(String, String)>, reqwest::Response)> {
+) -> Option<(u16, Vec<(String, String)>, Incoming)> {
     let Request::Http { service, head, .. } = request else {
         return None;
     };
@@ -392,11 +397,7 @@ async fn rejoin(
     streams.then(|| (response.status().as_u16(), headers, response))
 }
 
-async fn stream(
-    response: &mut reqwest::Response,
-    event: &mut impl FnMut(Vec<u8>),
-    heard: &mut u64,
-) -> bool {
+async fn stream(response: &mut Incoming, event: &mut impl FnMut(Vec<u8>), heard: &mut u64) -> bool {
     let mut splitter = Splitter::default();
     loop {
         let (events, completed) = match response.chunk().await {
@@ -414,7 +415,7 @@ async fn stream(
     }
 }
 
-fn received(response: &reqwest::Response) -> Vec<(String, String)> {
+fn received(response: &Incoming) -> Vec<(String, String)> {
     response
         .headers()
         .iter()
@@ -442,9 +443,10 @@ fn literal(url: &Url) -> Option<IpAddr> {
 async fn to_internet(
     clients: &Clients,
     config: &Config,
+    traffic: &Traffic,
     head: &Head,
     body: bytes::Bytes,
-) -> Result<reqwest::Response, String> {
+) -> Result<Incoming, String> {
     if !config.http {
         return Err(format!("this node does not serve {HTTP}"));
     }
@@ -456,7 +458,16 @@ async fn to_internet(
         return Err(format!("{url} is not a public address"));
     }
     let headers = head.headers.clone();
-    send(&clients.internet, head, url, headers, body, &mut Unretried).await
+    send(
+        &clients.internet,
+        head,
+        url,
+        headers,
+        body,
+        &mut Unretried,
+        traffic.service(HTTP),
+    )
+    .await
 }
 
 fn join(base: &Url, target: &str) -> Result<Url, String> {
@@ -481,8 +492,12 @@ async fn to_service(
     body: bytes::Bytes,
     resumed: Option<u64>,
     blocks: &mut impl Blocks,
-) -> Result<reqwest::Response, String> {
-    let Serving { config, clients } = serving;
+) -> Result<Incoming, String> {
+    let Serving {
+        config,
+        clients,
+        traffic,
+    } = serving;
     let Some(Upstream { base, secrets }) = config.services.get(name) else {
         return Err(format!("this node does not serve {name}"));
     };
@@ -507,7 +522,16 @@ async fn to_service(
         .into_iter()
         .filter(|(name, _)| !name.eq_ignore_ascii_case(DEADLINE))
         .collect();
-    send(&clients.services, head, url, headers, body, blocks).await
+    send(
+        &clients.services,
+        head,
+        url,
+        headers,
+        body,
+        blocks,
+        traffic.service(name),
+    )
+    .await
 }
 
 async fn send(
@@ -517,7 +541,8 @@ async fn send(
     headers: Vec<(String, String)>,
     body: bytes::Bytes,
     blocks: &mut impl Blocks,
-) -> Result<reqwest::Response, String> {
+    counters: Counters,
+) -> Result<Incoming, String> {
     let method = reqwest::Method::from_bytes(head.method.as_str().as_bytes())
         .map_err(|error| error.to_string())?;
     let headers = end_to_end(headers);
@@ -525,9 +550,6 @@ async fn send(
         let mut request = client.request(method.clone(), url.clone());
         for (name, value) in &headers {
             request = request.header(name, value);
-        }
-        if !body.is_empty() {
-            request = request.body(body.clone());
         }
         if let Some(block_time_ms) = blocks.block_time_ms() {
             let expiry = blocks
@@ -541,10 +563,17 @@ async fn send(
             }
             request = request.header(DEADLINE, milliseconds.to_string());
         }
+        let attempt = counters.start();
+        if !body.is_empty() {
+            request = request.body(attempt.body(body.clone()));
+        }
         let started = Instant::now();
         let error = match request.send().await {
-            Ok(response) => return Ok(response),
-            Err(error) => error,
+            Ok(response) => return Ok(attempt.incoming(response)),
+            Err(error) => {
+                attempt.failed();
+                error
+            }
         };
         let took = started.elapsed();
         if !refused(&error) || !again(blocks).await {
