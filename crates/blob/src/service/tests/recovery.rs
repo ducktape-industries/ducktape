@@ -85,7 +85,10 @@ fn an_explicit_lacks_after_a_reset_does_not_erase_the_failed_answer() {
         let served = async {
             drop(reset_lane.accept().await.unwrap());
             let inbound = lacking_lane.accept().await.unwrap();
-            assert_eq!(answer(&store, inbound).await, Err("lacks"));
+            assert_eq!(
+                answer(&store, inbound).await,
+                Err(TransferFailure::Unserved)
+            );
         };
         let (round, ()) = tokio::join!(service.inner.round(&id, None, Class::Critical), served);
         assert_ne!(round, Err(super::super::NO_MEMBER_GAVE_IT));

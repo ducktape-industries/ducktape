@@ -1523,6 +1523,22 @@ I/O polls. Active streams are metered handles: dropping one or taking its
 `into_inner()` ends accounting, not necessarily its underlying connection.
 Connection health and validator signed-height lag are separate observations.
 
+
+### Blob transfer outcomes
+
+`Service::transfers()` reads cumulative fetching and serving outcomes for that
+service lifetime. Fetching counts owned peer-transfer attempts, not callers that
+join the same pull, cache hits, or the retrying high-level fetch operation.
+Serving counts accepted requests through their worker's answer completion.
+Both report started, in-flight, completed, unserved, failed, superseded and
+cancelled attempts. Protocol `Lacks` replies (including an offset past the end)
+are unserved; transport, storage and validation failures are failed. A higher
+priority pull superseding another attempt is not a success or a failure. Dropping
+a joining caller does not cancel the worker it joined; only an unfinished
+attempt actually dropped is cancelled. Reads are current, non-atomic cumulative
+observations, not retained history. Transfer throughput comes from Halo's blob
+lane, not an additional byte total here.
+
 ## Develop
 
 ```sh

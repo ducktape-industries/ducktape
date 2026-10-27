@@ -21,6 +21,10 @@ use tokio::time::Instant;
 use crate::contract::{Bundle, Entry, bundle_of};
 use crate::{Blobs, Collision, Error, names, size_of};
 
+mod transfers;
+use transfers::{Outcome, TransferFailure, TransferLog};
+pub use transfers::{TransferCounts, Transfers};
+
 const BACKLOG: NonZeroUsize = NonZeroUsize::new(64).expect("nonzero");
 const SERVING: NonZeroUsize = NonZeroUsize::new(64).expect("nonzero");
 const GATHERERS: NonZeroUsize = NonZeroUsize::new(4).expect("nonzero");
@@ -187,6 +191,7 @@ struct Inner {
     parted_puts: Mutex<HashMap<[u8; 32], PartedPut>>,
     applied: watch::Sender<u64>,
     landed: watch::Sender<u64>,
+    transfers: TransferLog,
 }
 
 pub struct Service {
@@ -230,6 +235,7 @@ impl Service {
             parted_puts: Mutex::default(),
             applied: watch::Sender::new(0),
             landed: watch::Sender::new(0),
+            transfers: TransferLog::default(),
         });
         for (n, bundle) in bundles {
             inner.record(n, bundle);
@@ -239,6 +245,10 @@ impl Service {
             tasks.push(tokio::spawn(gathering(inner.clone())).abort_handle());
         }
         Ok(Service { inner, tasks })
+    }
+
+    pub fn transfers(&self) -> Transfers {
+        self.inner.transfers.read()
     }
 
     pub fn applied(&self, height: u64, writes: &BTreeMap<Vec<u8>, Option<Vec<u8>>>) -> Vec<Due> {
@@ -1175,20 +1185,44 @@ impl Inner {
             return Err("overrun");
         }
         let ask = Ask { id: *id, offset };
-        let Some(asked) = unless_superseded(superseded, self.asked(peer, class, &ask)).await else {
+        let attempt = self.transfers.fetching();
+        let result = self
+            .transferred(peer, &ask, declared, class, partial, superseded)
+            .await;
+        let outcome = match &result {
+            Ok(Pulled::Landed) => Outcome::Completed,
+            Ok(Pulled::Superseded) => Outcome::Superseded,
+            Err(error) => error.outcome(),
+        };
+        attempt.finish(outcome);
+        result.map_err(TransferFailure::reason)
+    }
+
+    async fn transferred(
+        &self,
+        peer: &PublicKey,
+        ask: &Ask,
+        declared: Option<&Entry>,
+        class: Class,
+        partial: &Path,
+        superseded: &mut watch::Receiver<()>,
+    ) -> Result<Pulled, TransferFailure> {
+        let id = &ask.id;
+        let offset = ask.offset;
+        let Some(asked) = unless_superseded(superseded, self.asked(peer, class, ask)).await else {
             return Ok(Pulled::Superseded);
         };
         let (answer, mut stream) = asked?;
         let Answer::Have { len } = answer else {
-            return Err("lacks");
+            return Err(TransferFailure::Unserved);
         };
         let sized = declared.is_none_or(|entry| entry.len == len);
         if !sized {
-            return Err("missized");
+            return Err("missized".into());
         }
         if offset > len {
             let _ = tokio::fs::remove_file(partial).await;
-            return Err("overrun");
+            return Err("overrun".into());
         }
         let mut file = tokio::fs::OpenOptions::new()
             .create(true)
@@ -1211,7 +1245,7 @@ impl Inner {
         };
         if let Some(reason) = refused {
             let _ = tokio::fs::remove_file(partial).await;
-            return Err(reason);
+            return Err(reason.into());
         }
         adopted(&self.store, id, partial).await?;
         self.landed.send_modify(|landed| *landed += 1);
@@ -1471,11 +1505,17 @@ async fn serving(inner: Arc<Inner>, serving: NonZeroUsize) {
             return;
         };
         let store = inner.store.clone();
+        let attempt = inner.transfers.serving();
         tokio::spawn(async move {
             let from = inbound.from.clone();
             let answered = answer(&store, inbound).await;
+            let outcome = match &answered {
+                Ok(()) => Outcome::Completed,
+                Err(error) => error.outcome(),
+            };
+            attempt.finish(outcome);
             if let Err(reason) = answered {
-                tracing::debug!(target: "ducktape::blob", %from, reason, "the node did not give a blob");
+                tracing::debug!(target: "ducktape::blob", %from, reason = reason.reason(), "the node did not give a blob");
             }
             drop(permit);
         });
@@ -1512,7 +1552,7 @@ async fn write_answer<S: AsyncWrite + Unpin>(
 async fn answer<S: AsyncRead + AsyncWrite + Unpin>(
     store: &Blobs,
     inbound: Inbound<S>,
-) -> Result<(), &'static str> {
+) -> Result<(), TransferFailure> {
     let Inbound {
         meta, mut stream, ..
     } = inbound;
@@ -1523,12 +1563,12 @@ async fn answer<S: AsyncRead + AsyncWrite + Unpin>(
     let opened = opened.map_err(|_| "unread")?.map_err(|_| "unread")?;
     let Some(mut reader) = opened else {
         write_answer(&mut stream, &Answer::Lacks).await?;
-        return Err("lacks");
+        return Err(TransferFailure::Unserved);
     };
     let len = reader.framed_len();
     if offset > len {
         write_answer(&mut stream, &Answer::Lacks).await?;
-        return Err("offset_past_end");
+        return Err(TransferFailure::OffsetPastEnd);
     }
     write_answer(&mut stream, &Answer::Have { len }).await?;
     loop {
@@ -1543,7 +1583,10 @@ async fn answer<S: AsyncRead + AsyncWrite + Unpin>(
         };
         stream.write_all(&piece).await.map_err(|_| "broken")?;
     }
-    stream.shutdown().await.map_err(|_| "broken")
+    stream
+        .shutdown()
+        .await
+        .map_err(|_| TransferFailure::Failed("broken"))
 }
 
 #[cfg(test)]

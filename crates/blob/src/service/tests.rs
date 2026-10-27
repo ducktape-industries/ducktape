@@ -12,11 +12,14 @@ use commonware_cryptography::ed25519::PrivateKey;
 use commonware_runtime::{Runner as _, Supervisor as _, tokio as runtime};
 use halo::{Class, Halo, Lane, Queues, Seat};
 
-use super::{Config, Kept, Parted, Service, Source, Turn, answer, generation_path, seed};
+use super::{
+    Config, Kept, Parted, Service, Source, TransferFailure, Turn, answer, generation_path, seed,
+};
 use crate::contract::LANE;
 use crate::{Blobs, frame, id_of};
 
 mod recovery;
+mod transfers;
 
 fn member(context: &runtime::Context, seed: u64) -> (Arc<Halo>, Seat) {
     let identity = PrivateKey::from_seed(seed);
@@ -134,8 +137,15 @@ fn a_client_pull_whose_request_is_dropped_mid_answer_runs_to_its_end_and_lands()
         };
         answer(&store, inbound).await.unwrap();
         landed.wait_for(|landed| *landed == 1).await.unwrap();
+        service.inner.transfers.fetching_idle().await;
         assert_eq!(service.store().framed(&id).unwrap(), Some(framed));
+        let counted = service.transfers().fetching;
+        assert_eq!(counted.started, 1);
+        assert_eq!(counted.completed, 1);
+        assert_eq!(counted.cancelled, 0);
+        assert_eq!(counted.in_flight, 0);
         service.fetch(id, Class::Critical).await;
+        assert_eq!(service.transfers().fetching, counted);
     });
 }
 
@@ -248,7 +258,10 @@ fn a_seek_no_member_answers_ends_after_one_round_and_the_service_gathers_the_blo
         let lacked = async {
             let inbound = lane.accept().await.unwrap();
             assert_eq!(inbound.class, Class::Client);
-            assert_eq!(answer(&store, inbound).await, Err("lacks"));
+            assert_eq!(
+                answer(&store, inbound).await,
+                Err(TransferFailure::Unserved)
+            );
         };
         let (sought, ()) = tokio::join!(service.seek(id), lacked);
         assert!(
@@ -540,7 +553,10 @@ fn a_fetch_no_member_gives_takes_the_blob_from_its_source_after_one_round() {
         let lacked = async {
             let inbound = lane.accept().await.unwrap();
             assert_eq!(inbound.class, Class::Critical);
-            assert_eq!(answer(&store, inbound).await, Err("lacks"));
+            assert_eq!(
+                answer(&store, inbound).await,
+                Err(TransferFailure::Unserved)
+            );
         };
         tokio::join!(service.fetch_or(id, Class::Critical, &source), lacked);
         assert_eq!(*source.asked.lock().unwrap(), vec![id]);
@@ -579,7 +595,10 @@ fn bytes_a_source_offers_that_do_not_hash_to_the_id_are_refused_and_the_fetch_as
         };
         let given_on_the_second_round = async {
             let inbound = lane.accept().await.unwrap();
-            assert_eq!(answer(&store, inbound).await, Err("lacks"));
+            assert_eq!(
+                answer(&store, inbound).await,
+                Err(TransferFailure::Unserved)
+            );
             store.write(&id, &framed).unwrap();
             let inbound = lane.accept().await.unwrap();
             answer(&store, inbound).await.unwrap();
@@ -634,7 +653,10 @@ fn a_fetch_no_member_gives_and_its_source_does_not_serve_is_unheld_after_one_rou
         };
         let lacked = async {
             let inbound = lane.accept().await.unwrap();
-            assert_eq!(answer(&store, inbound).await, Err("lacks"));
+            assert_eq!(
+                answer(&store, inbound).await,
+                Err(TransferFailure::Unserved)
+            );
         };
         let (fetched, ()) = tokio::join!(service.fetch_or(id, Class::Critical, &source), lacked);
         assert_eq!(fetched, super::Fetched::Unheld);
