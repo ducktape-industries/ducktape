@@ -939,6 +939,7 @@ impl Fault for Error {
             | Error::Address(_)
             | Error::Tls(_)
             | Error::Corrupt(_)
+            | Error::Diverged { .. }
             | Error::Node(_)
             | Error::Host(_)
             | Error::Blob(_)

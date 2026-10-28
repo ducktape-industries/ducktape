@@ -1295,8 +1295,11 @@ stop asked while it waits or re-adopts is answered at once. A stop while it re-a
 leaves a state with no height: when the node starts again, it joins again
 from its source by itself, writes the anchor it joined at, and logs
 `state_rejoined` with reason `state_unmarked`. A state store that fails its
-own checks (a block whose checksum no longer matches what was written) is
-joined over the same way, with reason `state_corrupt`: a node that meets one
+own checks (a block, journal entry or page whose checksum no longer matches
+what was written) is joined over the same way, with reason `state_corrupt`. So
+is the state of a node with a source whose root, at the last block of an
+epoch, is not the root the next epoch's first finalized block carries for it
+(`apply_failed` names the two roots): a node that meets one
 while it applies a block logs `state_corrupt`, removes the store and stops
 with an error, so its supervisor starts it again and it joins from its source;
 one met as the node opens its state is joined over at once. A node with no

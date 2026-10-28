@@ -55,8 +55,25 @@ pub enum Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 pub fn corrupt(error: &(dyn std::error::Error + 'static)) -> bool {
-    std::iter::successors(Some(error), |error| error.source())
-        .any(|error| matches!(error.downcast_ref(), Some(fluent31::Error::Corruption(_))))
+    std::iter::successors(Some(error), |error| error.source()).any(failed_its_checks)
+}
+
+fn failed_its_checks(error: &(dyn std::error::Error + 'static)) -> bool {
+    use commonware_storage::journal::Error as Journal;
+    let store = matches!(error.downcast_ref(), Some(fluent31::Error::Corruption(_)));
+    let journal = matches!(
+        error.downcast_ref(),
+        Some(
+            Journal::Corruption(_)
+                | Journal::ChecksumMismatch(..)
+                | Journal::OffsetDataMismatch { .. }
+        )
+    );
+    let page = matches!(
+        error.downcast_ref(),
+        Some(commonware_runtime::Error::InvalidChecksum)
+    );
+    store || journal || page
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -627,5 +644,18 @@ mod corrupt_tests {
         assert!(!corrupt(&failed));
         let unknown = Error::Corrupt("a write reached the unknown program p".into());
         assert!(!corrupt(&unknown));
+    }
+
+    #[test]
+    fn a_commitment_page_or_journal_entry_that_fails_its_checksum_is_corrupt() {
+        use commonware_storage::journal::Error as Journal;
+        let page = Journal::Runtime(commonware_runtime::Error::InvalidChecksum);
+        assert!(corrupt(&page));
+        assert!(corrupt(&Journal::ChecksumMismatch(1, 2)));
+        assert!(corrupt(&Journal::Corruption("torn".into())));
+        assert!(!corrupt(&Journal::ItemPruned(7)));
+        assert!(!corrupt(&Journal::Runtime(
+            commonware_runtime::Error::Closed
+        )));
     }
 }

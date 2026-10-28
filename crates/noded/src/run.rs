@@ -1638,7 +1638,8 @@ async fn delivered<E: Context>(
         Ok(Flow::Closing(closer)) => Flow::Closing(closer),
         Ok(Flow::Unasked) => Flow::Unasked,
         Err(error) => {
-            let corrupt = state::corrupt(&error);
+            let diverged = matches!(error, Error::Diverged { .. });
+            let corrupt = diverged || state::corrupt(&error);
             writing.corrupt = corrupt;
             tracing::error!(
                 target: "ducktape::node",
@@ -2002,6 +2003,28 @@ fn receipts_for<E: Context>(
     Ok(())
 }
 
+fn vouched<E: Context>(writing: &Writing<E>, block: &Block) -> Result<()> {
+    if writing.source.is_none() {
+        return Ok(());
+    }
+    let tip = writing.node.tip()?;
+    let carried = block
+        .records()
+        .find(|(_, settled)| settled.height == tip.height);
+    let Some((_, settled)) = carried else {
+        return Ok(());
+    };
+    let held = writing.node.host().root()?.0;
+    if held == settled.root {
+        return Ok(());
+    }
+    Err(Error::Diverged {
+        height: block.height,
+        held: abi::hex(&held),
+        carried: abi::hex(&settled.root),
+    })
+}
+
 async fn applied<E: Context>(
     writing: &mut Writing<E>,
     block: &Block,
@@ -2009,6 +2032,7 @@ async fn applied<E: Context>(
 ) -> Result<Flow> {
     let clock = writing.daemon.clone();
     let mut lap = Lap::start(&clock.context);
+    vouched(writing, block)?;
     let sequenced = match holding(writing, block).await? {
         Held::Sequenced(sequenced) => sequenced,
         Held::Closing(closer) => return Ok(Flow::Closing(closer)),

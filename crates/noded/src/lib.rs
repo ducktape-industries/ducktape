@@ -121,6 +121,12 @@ pub enum Error {
     Tls(String),
     #[error("the workspace is corrupt: {0}")]
     Corrupt(String),
+    #[error("the state's root {held} is not the root {carried} block {height} carries for it")]
+    Diverged {
+        height: u64,
+        held: String,
+        carried: String,
+    },
     #[error(transparent)]
     Node(#[from] node::Error),
     #[error(transparent)]
