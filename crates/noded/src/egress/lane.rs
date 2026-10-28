@@ -503,12 +503,24 @@ pub async fn serve_box<E: commonware_runtime::Metrics>(
             );
         }
         match block_time {
-            Some(block_time) => tokio::time::sleep(block_time).await,
+            Some(block_time) => {
+                let backoff = block_time.saturating_mul(blocks_before_the_next_round(attempts));
+                tokio::select! {
+                    () = tokio::time::sleep(backoff) => {}
+                    _ = linked.changed() => {}
+                }
+            }
             None => {
                 let _ = linked.changed().await;
             }
         }
     }
+}
+
+fn blocks_before_the_next_round(failed_rounds: u64) -> u32 {
+    let doublings = u32::try_from(failed_rounds.saturating_sub(1)).unwrap_or(u32::MAX);
+    let doubled = 2u64.saturating_pow(doublings).min(DEFAULT_WAIT);
+    u32::try_from(doubled).unwrap_or(u32::MAX)
 }
 
 fn moved_to_a_fresh_port(halo: &Halo) -> std::io::Result<std::net::SocketAddr> {

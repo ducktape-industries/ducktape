@@ -548,3 +548,10 @@ fn a_lost_stream_is_said_with_the_reason_its_connection_ended() {
     let lost = std::io::Error::new(std::io::ErrorKind::NotConnected, Lost(timed_out));
     assert_eq!(with_causes(&lost), "connection lost: timed out");
 }
+
+#[test]
+fn a_failing_box_waits_twice_as_long_each_round_up_to_one_egress_wait() {
+    let waits: Vec<u32> = (1..=9).map(blocks_before_the_next_round).collect();
+    assert_eq!(waits, [1, 2, 4, 8, 16, 32, 64, 64, 64]);
+    assert_eq!(blocks_before_the_next_round(u64::MAX), 64);
+}
