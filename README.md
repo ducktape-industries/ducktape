@@ -1670,9 +1670,10 @@ background sampler.
 `POST /v1/storage` takes `wire::storage::Ask` and returns its `Page`, Borsh in
 and out. Physical figures come from the filesystem: `disk` is the statvfs of the
 filesystem holding the workspace (total, free and available to the node's user;
-unknown where the platform has no statvfs), and each top-level workspace entry
-carries the bytes its tree allocates on disk, unknown when it vanished during the
-read. The blob log reports its own accounting: segments and their file lengths,
+unknown where the platform has no statvfs), and each of the store's own
+directories in the workspace (`activity`, `blobs`, `history`, `runtime`,
+`snapshots`, `state`) that exists carries the bytes its tree allocates on disk. Nothing else
+in the workspace is named, since the answer is unsigned and public. The blob log reports its own accounting: segments and their file lengths,
 live and dead record bytes (dead bytes wait for a tidy round) and the framed
 files a large blob takes.
 

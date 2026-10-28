@@ -10,6 +10,7 @@ use host::Layer;
 use crate::view::View;
 use crate::wire::MOST_LISTED;
 use crate::wire::storage::{Ask, BlobLog, Disk, Namespace, NamespacePage, Page, WorkspaceEntry};
+use crate::workspace::STORE_DIRS;
 use crate::{Context, Daemon, Result};
 
 const STATE_ROWS_PER_READ: u64 = 4096;
@@ -97,17 +98,15 @@ fn disk(_: &Path) -> Result<Option<Disk>> {
 
 fn workspace(dir: &Path) -> Result<Vec<WorkspaceEntry>> {
     let mut entries = Vec::new();
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let Ok(name) = entry.file_name().into_string() else {
+    for name in STORE_DIRS {
+        let Some(allocated_bytes) = allocated(&dir.join(name))? else {
             continue;
         };
         entries.push(WorkspaceEntry {
-            name,
-            allocated_bytes: allocated(&entry.path())?,
+            name: name.to_owned(),
+            allocated_bytes: Some(allocated_bytes),
         });
     }
-    entries.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(entries)
 }
 

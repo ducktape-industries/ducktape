@@ -31,17 +31,15 @@ const FORWARD: &str = "forward.toml";
 const NODE: &str = "node.toml";
 const MACHINE: &str = "machine.key";
 const STAMP: &str = "contract";
-const APPLIED: [&str; 9] = [
-    host::STATE_DIR,
+pub(crate) const STORE_DIRS: [&str; 6] = [
+    crate::activity::DIR,
     host::BLOBS_DIR,
     crate::history::DIR,
-    crate::activity::DIR,
-    crate::snapshot::DIR,
     RUNTIME,
-    ANCHOR,
-    HTTP,
-    STAMP,
+    crate::snapshot::DIR,
+    host::STATE_DIR,
 ];
+const APPLIED_FILES: [&str; 3] = [ANCHOR, HTTP, STAMP];
 const UNSTAMPED: Stamp = Stamp {
     contract: 9,
     from: 0,
@@ -173,7 +171,8 @@ impl Workspace {
         let journals = consensus::journals(&self.descriptor()?.network);
         let aside = self.dir.join(name);
         std::fs::create_dir(&aside)?;
-        for applied in APPLIED.into_iter().filter(|applied| *applied != RUNTIME) {
+        let applied = STORE_DIRS.into_iter().chain(APPLIED_FILES);
+        for applied in applied.filter(|applied| *applied != RUNTIME) {
             let path = self.dir.join(applied);
             if path.exists() {
                 std::fs::rename(path, aside.join(applied))?;

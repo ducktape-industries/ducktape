@@ -27,16 +27,20 @@ fn allocated_counts_blocks_on_disk_not_a_sparse_length() {
 }
 
 #[test]
-fn workspace_lists_each_top_entry_by_name_with_its_own_bytes() {
+fn workspace_lists_only_the_stores_own_directories_with_their_bytes() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir(dir.path().join("state")).unwrap();
+    std::fs::create_dir(dir.path().join(host::BLOBS_DIR)).unwrap();
+    std::fs::create_dir(dir.path().join("runtime")).unwrap();
+    std::fs::create_dir(dir.path().join(host::STATE_DIR)).unwrap();
     std::fs::write(dir.path().join("state").join("rows"), vec![1u8; 4096]).unwrap();
     std::fs::write(dir.path().join("anchor"), b"a").unwrap();
+    std::fs::write(dir.path().join(".bash_history"), b"ls").unwrap();
+    std::fs::create_dir(dir.path().join("operator")).unwrap();
     let entries = workspace(dir.path()).unwrap();
     let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
-    assert_eq!(names, ["anchor", "state"]);
+    assert_eq!(names, [host::BLOBS_DIR, "runtime", host::STATE_DIR]);
     assert_eq!(
-        entries[1].allocated_bytes,
+        entries[2].allocated_bytes,
         allocated(&dir.path().join("state")).unwrap()
     );
 }
