@@ -101,6 +101,7 @@ PLACEMENT = NOTE + "placement"
 TOOK = NOTE + "took"
 REPORTED = NOTE + "reported"
 PRESERVED = NOTE + "preserved"
+HOLD = NOTE + "hold"
 KEEP = NOTE + "keep"
 KEPT = NOTE + "kept"
 UNPULLED = NOTE + "unpulled"
@@ -122,6 +123,7 @@ SPEC = {
     "inputs": list,
     "notify": dict,
     "keep": dict,
+    "hold": bool,
 }
 RESOURCES = {"limits": dict, "requests": dict}
 AMOUNTS = {"cpu": str, "memory": str}
@@ -1828,10 +1830,14 @@ def pod_spec(asked, requester, spec, fetching, namespace):
             "name": f"{asked['chain']}-{asked['request']}",
             "namespace": namespace,
             "labels": labels,
-            "annotations": {DEFAULT_CONTAINER: RUN, **notify_notes(spec), **keep_notes(spec)},
+            "annotations": {DEFAULT_CONTAINER: RUN, **notify_notes(spec), **keep_notes(spec), **hold_notes(spec)},
         },
         "spec": body,
     }
+
+
+def hold_notes(spec):
+    return {HOLD: "requester"} if spec.get("hold") else {}
 
 
 def keep_notes(spec):
@@ -3789,7 +3795,8 @@ def reclaimable(pod):
     kept = KEEP not in notes or notes.get(KEPT, "").startswith(SHOTS_WRITTEN)
     told = NOTIFY_CHANNEL not in notes or NOTIFIED in notes
     going = "deletionTimestamp" in meta
-    return finite and reported and kept and told and not going and ended_line(pod) is not None
+    held = HOLD in notes
+    return finite and reported and kept and told and not going and not held and ended_line(pod) is not None
 
 
 def held_for(pod, now):
@@ -4094,7 +4101,7 @@ class Compute:
         request, _, attempt = placement.partition(".")
         ran = state_of((pod.get("status") or {}).get("containerStatuses", []), RUN)
         logged = preserving and not deleted and ran is not None and ran["state"] != "waiting"
-        self.spawn(self.reported, meta["name"], placement, int(request), int(attempt), outcome, deleted, logged, preserving)
+        self.spawn(self.reported, meta["name"], placement, int(request), int(attempt), outcome, deleted, logged, preserving, HOLD in (meta.get("annotations") or {}))
 
     def describing(self, pod, placement):
         with self.lock:
@@ -4124,7 +4131,7 @@ class Compute:
         with self.lock:
             self.undescribed.discard(placement)
 
-    def reported(self, name, placement, request, attempt, outcome, deleted, logged, preserving=True):
+    def reported(self, name, placement, request, attempt, outcome, deleted, logged, preserving=True, holding=False):
         try:
             evidence, kept = self.preserved(name) if logged else (None, True)
             self.sent(resources_report(request, attempt, outcome, evidence), "reported")
@@ -4139,6 +4146,7 @@ class Compute:
             self.kube.annotate(name, PRESERVED, evidence or "")
         elif preserving:
             say("pods_compute_unkept", offer=self.offer, pod=name)
+        if preserving and (holding or not kept):
             self.kube.annotate(name, HELD_UNTIL, stamped(self.wall() + HOLD_SECONDS))
         self.kube.annotate(name, REPORTED, "reported")
 

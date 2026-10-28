@@ -6104,6 +6104,21 @@ class Compute(unittest.TestCase):
             compute.ended({"type": "MODIFIED", "object": noted})
             self.assertEqual(kube.deleted, [])
 
+    def test_a_run_its_requester_holds_is_reported_preserved_and_left_a_day_for_its_requester(self):
+        self.assertEqual([server.hold_notes({"hold": True}), server.hold_notes({})], [{server.HOLD: "requester"}, {}])
+        compute, signer, kube = offering((12, 1))
+        compute.offered()
+        compute.wall = lambda: 1000
+        notes = {server.HOLD: "requester"}
+        pod = {"metadata": {"name": "lat1-yd2n-7", "labels": {server.PLACEMENT: "12.1"}, "annotations": notes}, "status": placed_exit(0)}
+        compute.ended({"type": "MODIFIED", "object": pod})
+        self.assertEqual(signer.submits[1:], [("ducktape-industries/resources", server.resources_report(12, 1, server.PASSED, LOG_BLOB))])
+        self.assertEqual([(name, key) for name, key, _ in kube.annotated], [("lat1-yd2n-7", server.PRESERVED), ("lat1-yd2n-7", server.HELD_UNTIL), ("lat1-yd2n-7", server.REPORTED)])
+        self.assertIn(("lat1-yd2n-7", server.HELD_UNTIL, server.stamped(1000 + server.HOLD_SECONDS)), kube.annotated)
+        marked = {server.PRESERVED: "", server.REPORTED: "reported"}
+        self.assertFalse(server.reclaimable({**pod, "metadata": {**pod["metadata"], "annotations": {**notes, **marked}}}))
+        self.assertTrue(server.reclaimable({**pod, "metadata": {**pod["metadata"], "annotations": marked}}))
+
     def test_a_pod_held_for_reading_is_deleted_once_its_hold_ends_and_its_notice_is_out(self):
         kube = ComputeKube()
         reclaimer = server.Reclaimer(kube)

@@ -91,7 +91,9 @@ or through a member node's halo forward.
   `ducktape.industries/reported`, and deletes it once its end notice, if it asked for one, is
   posted (and, with `keep`, once that is written too). A run's outputs are what it logs and names that way; the rest of `/out` goes with the
   pod. A run whose named outputs were not all written is reported but not marked preserved, so
-  it stays for its requester. A `/v1/pods` create egress did not place is refused (403) and
+  it stays for its requester. A pod made with `"hold": true` is its requester's to delete, as actions-pods
+  asks so it reads `/out` after the run ends: it is reported and marked preserved, and deleted
+  only a day (`HOLD_SECONDS`) after its end if its requester has not. A `/v1/pods` create egress did not place is refused (403) and
   makes nothing: a run is made only through the egress service routed to the kind's offers, and
   `PODS_SERVICE` takes the cluster's other calls. A pod a `/v1/manifests` or `/v1/k8s/` POST made
   for a requester is recorded with resources `Took` on the offer as its
