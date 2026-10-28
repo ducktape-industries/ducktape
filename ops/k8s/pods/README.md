@@ -149,9 +149,8 @@ or through a member node's halo forward.
   pinning, slot selection or worker recovery. A failed or cut workload is not silently restarted.
 - The virtual `builds` runner is removed. Named SSH runners retain status/logs, file reads
   and fixed git resolve/pack operations; they do not accept general or build.sh execution.
-- Gate workloads retain their exact checkout and write `report.json`. The caller reads the
-  completed result and submits its explicit forge-reach Report (commit, context, state and
-  declared reach). The service does not infer or submit checks from slot/run log receipts.
+- Gate workloads retain their exact checkout and write `report.json`, which the caller reads.
+  The service does not infer or submit checks from slot/run log receipts.
 - Builds run only when explicitly requested.
   The service does not follow forge queues, choose Previews or start, bump, stop or retry checks on their behalf.
 

@@ -843,13 +843,7 @@ one up for another network.
   `/shared/actions/<repo>/<commit>/<workflow>/<job>-<attempt>/log`, every
   other output is put as a blob of kind `output` in one bundle and recorded
   with actions `Outputs`, and the check is reported: passed, failed when a
-  step exited non-zero, errored otherwise. A job whose env names
-  `FORGE_REACH` (paths, space-separated) is reported to forge-reach first,
-  as `mac`'s `Report` in the context `<workflow file>#<job>` with that
-  reach and the log's files path as its url, so its status reads
-  `<mac's account>/<workflow file>#<job>`; a refusal is said in the check's
-  summary, and a report not sent holds the check as an unsent actions report
-  does (telling forge-reach again replaces it). A check reported passed,
+  step exited non-zero, errored otherwise. A check reported passed,
   its log, outputs and report all taken, is retired: the relay drops its run,
   tells the Mac to forget it (the Mac deletes its folder) and deletes its own
   copy. A failed or errored check is kept on both, as evidence. A check that
