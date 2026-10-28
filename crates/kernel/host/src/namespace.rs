@@ -35,7 +35,7 @@ pub const READS_DUE: &[u8] = b"read-due/";
 
 const UNANNOUNCED: Option<u64> = None;
 const LAYOUT_FROM: [(&[u8], Option<u64>); 2] =
-    [(b"duckpond", UNANNOUNCED), (b"sealpond", UNANNOUNCED)];
+    [(b"duckpond", Some(905000)), (b"sealpond", UNANNOUNCED)];
 const READS_FROM: [(&[u8], Option<u64>); 2] =
     [(b"duckpond", Some(553015)), (b"sealpond", UNANNOUNCED)];
 const MEASURED_DEPTH_FROM: [(&[u8], Option<u64>); 2] =

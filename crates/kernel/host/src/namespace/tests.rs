@@ -17,7 +17,7 @@ fn reads_activate_for_duckpond_and_its_descendants_without_changing_other_gates(
     let reads = duckpond.read_responder.unwrap();
     assert_eq!(reads.key, responder.key);
     assert_eq!(reads.from, 763050);
-    assert_eq!(duckpond.layout_from, u64::MAX);
+    assert_eq!(duckpond.layout_from, 905000);
     assert_eq!(duckpond.measured_depth_from, 700000);
     assert_eq!(Activations::of(b"lab", Some(b"duckpond")), duckpond);
 
