@@ -5935,7 +5935,7 @@ class Compute(unittest.TestCase):
         compute, signer, kube = offering((12, 1))
         compute.offered()
         pod = {"metadata": {"name": "duckpond-7", "labels": {}}}
-        compute.claimed({"request": "7"}, pod, None)
+        compute.claimed({"request": "7"}, pod)
         self.assertEqual(pod["metadata"], {"name": "lat1-yd2n-7", "labels": {server.PLACEMENT: "12.1"}})
         compute.ended({"type": "MODIFIED", "object": {**pod, "status": PLACED_RUNNING}})
         compute.ended({"type": "MODIFIED", "object": {**pod, "status": placed_exit(1)}})
@@ -6010,36 +6010,25 @@ class Compute(unittest.TestCase):
         reclaimer.event({"type": "MODIFIED", "object": going})
         self.assertEqual(kube.deleted, [])
 
-    def test_a_pod_deleted_before_it_ends_is_cancelled_and_an_unplaced_one_reports_nothing(self):
+    def test_a_pod_deleted_before_it_ends_is_cancelled(self):
         compute, signer, kube = offering((12, 1))
         compute.offered()
         pod = {"metadata": {"name": "duckpond-8", "labels": {}}}
-        compute.claimed({"request": "8"}, pod, None)
+        compute.claimed({"request": "8"}, pod)
         compute.ended({"type": "DELETED", "object": {**pod, "status": PLACED_RUNNING}})
         self.assertEqual(signer.submits[1:], [("ducktape-industries/resources", server.resources_report(12, 1, server.CANCELLED))])
         self.assertEqual(kube.annotated, [])
-        unplaced, signer, _ = offering(None)
-        unplaced.offered()
-        pod = {"metadata": {"name": "duckpond-9", "labels": {}}}
-        unplaced.claimed({"request": "9"}, pod, None)
-        self.assertEqual(pod["metadata"], {"name": "lat1-yd2n-9", "labels": {}})
-        unplaced.ended({"type": "MODIFIED", "object": {**pod, "status": placed_exit(0)}})
-        self.assertEqual(len(signer.submits), 1)
 
-    def test_a_pod_resources_did_not_place_is_recorded_as_its_requesters_run_and_reports_its_end(self):
-        compute, signer, kube = offering(None)
-        signer.returned = (server.u64(31) + server.u32(1) + b"rest").hex()
+    def test_a_create_resources_did_not_place_is_refused_and_records_nothing(self):
+        compute, signer, _ = offering(None)
         compute.offered()
         pod = {"metadata": {"name": "duckpond-9", "labels": dict([server.MANAGED])}}
-        self.assertEqual(compute.claimed({"request": "9"}, pod, 56), "31.1")
-        self.assertEqual(pod["metadata"]["labels"], {**dict([server.MANAGED]), server.TOOK: "31.1"})
-        self.assertEqual(signer.submits[1], ("ducktape-industries/resources", server.resources_took("lat1", 56, "compute")))
-        compute.ended({"type": "MODIFIED", "object": {**pod, "status": placed_exit(0)}})
-        self.assertEqual(signer.submits[2], ("ducktape-industries/resources", server.resources_report(31, 1, server.PASSED)))
-        self.assertEqual(kube.annotated, [("lat1-yd2n-9", server.REPORTED, "reported")])
-        self.assertEqual(compute.kept, [])
-        compute.untook("31.1")
-        self.assertEqual(signer.submits[3], ("ducktape-industries/resources", server.resources_report(31, 1, server.CANCELLED)))
+        with self.assertRaises(server.Refused) as refused:
+            compute.claimed({"request": "9"}, pod)
+        self.assertEqual(refused.exception.status, 403)
+        self.assertIn("pods-lat takes this cluster's other calls", refused.exception.sentence)
+        self.assertEqual(pod["metadata"]["labels"], dict([server.MANAGED]))
+        self.assertEqual(len(signer.submits), 1)
 
     def test_a_running_pod_made_before_the_offer_is_adopted_once_as_its_requesters_run(self):
         compute, signer, kube = offering(None)

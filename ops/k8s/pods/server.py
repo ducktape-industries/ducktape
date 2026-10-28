@@ -3799,14 +3799,13 @@ class Compute:
             return False
         return state == LOST
 
-    def claimed(self, asked, pod, requester):
+    def claimed(self, asked, pod):
         request = int(asked["request"])
         pod["metadata"]["name"] = f"{self.offer}-{self.tag}-{request}"
         placed = placed_of(self.asked(EGRESS, egress_placed(request), f"how request {request} was placed"))
         if placed is None:
-            return self.took(pod, requester)
+            raise Refused(403, f"request {request} was not placed by resources: a pod is made only through the egress service routed to {self.kind} offers, which places it; {self.service} takes this cluster's other calls")
         pod["metadata"]["labels"][PLACEMENT] = f"{placed[0]}.{placed[1]}"
-        return None
 
     def untook(self, placement):
         request, _, attempt = placement.partition(".")
@@ -4227,12 +4226,11 @@ class Service:
         pod = pod_spec(asked, self.requester(asked), spec, self.fetching, self.kube.namespace)
         if self.nodes is not None:
             placed_on(pod, self.nodes)
-        took = self.compute.claimed(asked, pod, self.requester(asked)) if self.compute is not None else None
+        if self.compute is not None:
+            self.compute.claimed(asked, pod)
         ran = self.kube.create(pod)
         if ran.code == 0:
             return 201, warned({"pod": view(json.loads(ran.out))}, spec)
-        if took is not None:
-            self.compute.untook(took)
         refusal = kube_refusal(ran, "the pod was not created")
         repeated = refusal.status == 409 and "AlreadyExists" in ran.err
         if not repeated:

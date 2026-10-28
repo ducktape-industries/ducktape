@@ -75,8 +75,10 @@ or through a member node's halo forward.
   `ducktape.industries/reported`, and deletes it once its end notice, if it asked for one, is
   posted (and, with `keep`, once that is written too). A run's outputs are what it logs and names that way; the rest of `/out` goes with the
   pod. A run whose named outputs were not all written is reported but not marked preserved, so
-  it stays for its requester. A pod egress did not place (one `/v1/pods`, `/v1/manifests` or a
-  `/v1/k8s/` POST made for a requester) is recorded with resources `Took` on the offer as its
+  it stays for its requester. A `/v1/pods` create egress did not place is refused (403) and
+  makes nothing: a run is made only through the egress service routed to the kind's offers, and
+  `PODS_SERVICE` takes the cluster's other calls. A pod a `/v1/manifests` or `/v1/k8s/` POST made
+  for a requester is recorded with resources `Took` on the offer as its
   requester's run and carries what `Took` answers as `ducktape.industries/took`. Its end is
   reported once, `Passed` or `Failed` by its run container for a pod the service made from a
   spec and by its phase for a manifest's, `Cancelled` when it is deleted first, with no log kept and nothing deleted: it stays its requester's as before. One
