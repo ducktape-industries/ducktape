@@ -60,6 +60,8 @@ NOTIFY_CHANNEL = NOTE + "notify-channel"
 NOTIFY_THREAD = NOTE + "notify-thread"
 NOTIFIED = NOTE + "notified"
 NOTIFIED_PENDING = NOTE + "notified-pending"
+HELD_UNTIL = NOTE + "held-until"
+HOLD_SECONDS = 24 * 3600
 DELETED = NOTE + "deleted-by-requester"
 UNMEASURED = "1970-01-01T00:00:00Z"
 UNSCHEDULABLE = "Unschedulable"
@@ -3329,6 +3331,7 @@ class Notifier:
         self.pause = time.sleep
         self.retry_pause = retry_pause
         self.ended = None
+        self.wall = time.time
 
     def post(self, notes, requester, message_id, said, unvouched=False):
         notify = notify_of(notes)
@@ -3469,18 +3472,23 @@ class Notifier:
                 self.pause(pause)
                 pause *= 2
 
-    def keep(self, name, keep, started=True):
-        container, log = (RUN, "log") if started else (FETCH, "fetch.log")
-        logged = self.kube.logs(name, ["--container", container])
-        why = failed(logged)
-        if why is not None:
-            say("pods_unkept", pod=name, reason="log_unread", detail=json.dumps(why))
-            return f"{SHOTS_UNWRITTEN}: its {log} was not read: {why}"
+    def keep(self, name, keep, started=True, ended=None):
+        said = not started and ended is not None
+        log = "fetch.log" if not started and not said else "log"
+        if said:
+            out = ended.encode()
+        else:
+            logged = self.kube.logs(name, ["--container", RUN if started else FETCH])
+            why = failed(logged)
+            if why is not None:
+                say("pods_unkept", pod=name, reason="log_unread", detail=json.dumps(why))
+                return f"{SHOTS_UNWRITTEN}: its {log} was not read: {why}"
+            out = logged.out
         if not self.signer.held():
             return f"{SHOTS_UNWRITTEN}: no_key"
         try:
             packed = self.packed(name, keep["paths"], keep["to"]) if started else []
-            items = [(f"{keep['to'].rstrip('/')}/{log}", logged.out), *packed]
+            items = [(f"{keep['to'].rstrip('/')}/{log}", out), *packed]
             return self.filed_with_retries(name, {"run": "keep", "to": keep["to"]}, items)
         except Refused as refused:
             return f"{SHOTS_UNWRITTEN}: {refused.sentence}"
@@ -3505,14 +3513,18 @@ class Notifier:
             if name in self.keeps:
                 return
             self.keeps.add(name)
-        self.spawn(self.kept, name, json.loads(notes[KEEP]), run_started(pod))
+        self.spawn(self.kept, name, json.loads(notes[KEEP]), run_started(pod), unfetched(pod))
 
-    def kept(self, name, keep, started):
+    def kept(self, name, keep, started, ended=None):
         try:
-            outcome = self.keep(name, keep, started)
+            outcome = self.keep(name, keep, started, ended)
         except Exception as error:
             say("pods_unkept", pod=name, reason="failed", detail=json.dumps(repr(error)))
             outcome = f"{SHOTS_UNWRITTEN}: {error!r}"
+        if not outcome.startswith(SHOTS_WRITTEN):
+            until = stamped(self.wall() + HOLD_SECONDS)
+            self.kube.annotate(name, HELD_UNTIL, until)
+            outcome = f"{outcome}; the pod is kept for reading until {until}, then deleted"
         self.kube.annotate(name, KEPT, outcome)
 
     def archive_query(self, query):
@@ -3761,6 +3773,13 @@ def run_started(pod):
     return ran is not None and ran["state"] != "waiting"
 
 
+def unfetched(pod):
+    named = [*((pod.get("spec") or {}).get("initContainers") or []), *((pod.get("status") or {}).get("initContainerStatuses") or [])]
+    if any(container.get("name") == FETCH for container in named):
+        return None
+    return f"{exit_line(pod) or ''}\n"
+
+
 def reclaimable(pod):
     meta = pod.get("metadata") or {}
     notes = meta.get("annotations") or {}
@@ -3773,12 +3792,25 @@ def reclaimable(pod):
     return finite and reported and kept and told and not going and ended_line(pod) is not None
 
 
+def held_for(pod, now):
+    meta = pod.get("metadata") or {}
+    notes = meta.get("annotations") or {}
+    until = moment(notes.get(HELD_UNTIL))
+    told = NOTIFY_CHANNEL not in notes or NOTIFIED in notes
+    if until is None or not told or "deletionTimestamp" in meta or ended_line(pod) is None:
+        return None
+    return max(0.0, until.timestamp() - now)
+
+
 class Reclaimer:
     def __init__(self, kube):
         self.kube = kube
         self.spawn = lambda target, *args: threading.Thread(target=target, args=args, daemon=True).start()
+        self.later = lambda seconds, target, *args: threading.Timer(seconds, target, args).start()
+        self.wall = time.time
         self.lock = threading.Lock()
         self.reclaiming = set()
+        self.timed = set()
 
     def event(self, event):
         pod = event.get("object") or {}
@@ -3786,14 +3818,37 @@ class Reclaimer:
         if event.get("type") == "DELETED":
             with self.lock:
                 self.reclaiming.discard(name)
+                self.timed.discard(name)
             return
         if not reclaimable(pod):
+            self.holding(name, held_for(pod, self.wall()))
             return
         with self.lock:
             if name in self.reclaiming:
                 return
             self.reclaiming.add(name)
         self.spawn(self.reclaimed, name)
+
+    def holding(self, name, wait):
+        if wait is None:
+            return
+        with self.lock:
+            if name in self.reclaiming or name in self.timed:
+                return
+            self.timed.add(name)
+        if wait > 0:
+            self.later(wait, self.expired, name)
+        else:
+            self.expired(name)
+
+    def expired(self, name):
+        with self.lock:
+            self.timed.discard(name)
+            if name in self.reclaiming:
+                return
+            self.reclaiming.add(name)
+        say("pods_hold_ended", pod=name)
+        self.reclaimed(name)
 
     def reclaimed(self, name):
         why = failed(self.kube.delete(name))
@@ -3824,6 +3879,7 @@ class Compute:
         self.pause = time.sleep
         self.lock = threading.Lock()
         self.reporting = set()
+        self.wall = time.time
         self.keep = lambda name, said: None
         self.load = lambda: ([], {})
 
@@ -4082,6 +4138,7 @@ class Compute:
             self.kube.annotate(name, PRESERVED, evidence or "")
         elif preserving:
             say("pods_compute_unkept", offer=self.offer, pod=name)
+            self.kube.annotate(name, HELD_UNTIL, stamped(self.wall() + HOLD_SECONDS))
         self.kube.annotate(name, REPORTED, "reported")
 
     def preserved(self, name):
@@ -4602,7 +4659,7 @@ class Service:
             if why is not None:
                 raise Refused(502, f"pod {name}'s run was not stopped: {why}")
             return 202, {"stopping": name, "signal": signal}
-        outcome = self.notifier.keep(name, json.loads(notes[KEEP]), run_started(held))
+        outcome = self.notifier.keep(name, json.loads(notes[KEEP]), run_started(held), unfetched(held))
         self.kube.annotate(name, KEPT, outcome)
         if not outcome.startswith(SHOTS_WRITTEN):
             raise Refused(502, f"pod {name}'s log and outputs were not kept, so it was not deleted: {outcome}; DELETE /v1/pods/{name}?unkept=1 deletes it without them")
@@ -5568,10 +5625,27 @@ def pod_requests(pod):
     }
 
 
-def hardcap(nodes, pods, namespace):
-    free = {name: sum((quantity(node["status"]["allocatable"][name]) for node in nodes["items"]), Fraction(0)) for name in HARDCAP}
+def selected(node, chosen):
+    key, value = chosen
+    return ((node.get("metadata") or {}).get("labels") or {}).get(key) == value
+
+
+def lands_on(pod, names, chosen):
+    spec = pod.get("spec") or {}
+    if spec.get("nodeName"):
+        return spec["nodeName"] in names
+    key, value = chosen
+    return (spec.get("nodeSelector") or {}).get(key, value) == value
+
+
+def hardcap(nodes, pods, namespace, chosen=None):
+    ours = [node for node in nodes["items"] if chosen is None or selected(node, chosen)]
+    names = {(node.get("metadata") or {}).get("name") for node in ours}
+    free = {name: sum((quantity(node["status"]["allocatable"][name]) for node in ours), Fraction(0)) for name in HARDCAP}
     for pod in pods["items"]:
         if pod["metadata"]["namespace"] == namespace or (pod.get("status") or {}).get("phase") not in HELD_PHASES:
+            continue
+        if chosen is not None and not lands_on(pod, names, chosen):
             continue
         for name, value in pod_requests(pod).items():
             free[name] -= value
@@ -5624,7 +5698,7 @@ def hardcap_main():
     listed = [json.loads(subprocess.run([*kubectl, "get", *kind, "-o", "json"], check=True, stdout=subprocess.PIPE, text=True).stdout) for kind in (["nodes"], ["pods", "--all-namespaces"])]
     quota = held_quota(kubectl, namespace)
     try:
-        cpu, memory = hardcap(*listed, namespace)
+        cpu, memory = hardcap(*listed, namespace, nodes_of(os.environ.get("PODS_NODES", "")))
     except Refused as refusal:
         sys.exit(refusal.sentence)
     refused = under_held({"cpu": cpu, "memory": memory}, quota, listed[1], namespace)

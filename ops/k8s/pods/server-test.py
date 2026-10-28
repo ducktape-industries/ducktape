@@ -1391,7 +1391,7 @@ class Delete(Served):
         self.kube.answer("get", ran(pod_json(state={"terminated": {"exitCode": 0}}, notes=unwritten)))
         self.signer.sender = sent_by(17)
         outcomes = ["shots not written: 403 unauthorized", "shots written: 1 files under /shared/k at block 9"]
-        self.service.notifier.keep = lambda name, kept, started: outcomes.pop(0)
+        self.service.notifier.keep = lambda name, kept, started, ended: outcomes.pop(0)
         self.refused("DELETE", "/v1/pods/duckpond-41", None, 502, ["were not kept", "403 unauthorized", "unkept=1"])
         self.assertEqual(self.api.calls, [])
         self.assertEqual(self.call("DELETE", "/v1/pods/duckpond-41")[0], 200)
@@ -3639,6 +3639,13 @@ class Shots(unittest.TestCase):
         kept = [call for call in self.kube.calls if call[:3] == ("annotate", "duckpond-41", server.KEPT)]
         self.assertTrue(kept[0][3].startswith("shots written: 1 files under /shared/k"), kept)
 
+    def test_a_kept_run_with_no_inputs_that_never_started_keeps_its_ended_line_as_its_log(self):
+        why = "provider lat1 doesn't hold its image t; no other compute offer reports holding it"
+        notes = {server.KEEP: json.dumps({"to": "/shared/k", "paths": ["/out/app.wasm"]}), server.UNPULLED: why}
+        self.notifier.seen(pod_json(state={"waiting": {"reason": "ImagePullBackOff"}}, notes=notes))
+        self.assertEqual([call for call in self.kube.calls if call[0] in ("logs", "exec")], [])
+        self.assertEqual(b"".join(self.signer.puts[0][0]), f"pod duckpond-41 ended: {why}\n".encode())
+
     def test_a_kept_run_whose_chunks_or_anything_else_fail_ends_unkept(self):
         notes = {server.KEEP: json.dumps({"to": "/shared/k", "paths": []})}
         ended = pod_json(state={"terminated": {"exitCode": 0}}, phase="Running", notes=notes)
@@ -3647,6 +3654,8 @@ class Shots(unittest.TestCase):
         self.notifier.seen(ended)
         (refused,) = [call[3] for call in self.kube.calls if call[:3] == ("annotate", "duckpond-41", server.KEPT)]
         self.assertTrue(refused.startswith("shots not written: the shots' chunks were not put"), refused)
+        self.assertIn("; the pod is kept for reading until ", refused)
+        self.assertIn(server.HELD_UNTIL, [call[2] for call in self.kube.calls if call[0] == "annotate"])
         self.notifier.keeps.discard("duckpond-41")
         self.kube.calls.clear()
         self.notifier.filed_with_retries = lambda *_: 1 / 0
@@ -5276,6 +5285,22 @@ class Hardcap(unittest.TestCase):
     def test_every_running_or_pending_pod_outside_agents_comes_off_the_allocatable(self):
         self.assertEqual(server.hardcap(FABRICS, CLUSTER, "agents"), ("38688m", "113Gi"))
 
+    def test_with_pods_nodes_only_those_nodes_and_the_pods_that_land_on_them_count(self):
+        node = lambda name, host, cpu: {"metadata": {"name": name, "labels": {"kubernetes.io/hostname": host}}, "status": {"allocatable": {"cpu": cpu, "memory": "64Gi"}}}
+        nodes = {"items": [node("zk1", "zk1", "16"), node("zk2", "zk2", "32")]}
+        placed = lambda namespace, where, cpu, **spec: {**cluster_pod(namespace, "Running", [{"cpu": cpu, "memory": "1Gi"}]), "spec": {**cluster_pod(namespace, "Running", [{"cpu": cpu, "memory": "1Gi"}])["spec"], "nodeName": where, **spec}}
+        pods = {"items": [
+            placed("pods-zk2", "zk2", "653m"),
+            placed("pods", "zk1", "500m"),
+            placed("agents", "zk1", "8"),
+            placed("kube-system", "", "1"),
+            placed("elsewhere", "", "2", nodeSelector={"kubernetes.io/hostname": "zk1"}),
+        ]}
+        zk2 = ("kubernetes.io/hostname", "zk2")
+        self.assertEqual(server.hardcap(nodes, pods, "agents-zk2", zk2), ("30347m", "62Gi"))
+        self.assertEqual(server.hardcap(nodes, pods, "agents", ("kubernetes.io/hostname", "zk1")), ("12500m", "61Gi"))
+        self.assertEqual(server.hardcap(nodes, pods, "agents")[0], "43847m")
+
     def test_a_pod_level_request_stands_for_its_containers_one_resource_at_a_time(self):
         pod = cluster_pod("duckpond", "Running", [{"cpu": "7", "memory": "312Mi"}], level={"cpu": "1"})
         self.assertEqual(server.pod_requests(pod), {"cpu": 1, "memory": 312 * 1024 * 1024})
@@ -6063,18 +6088,44 @@ class Compute(unittest.TestCase):
         notifier.filed_before("p", [b"ducktape-files 1 /out/b.tar /shared/b\n", b"ducktape-notify j-1 done\n"], 1)
         self.assertEqual(notifier.file("p", second), "shots written: 1 files under /shared/b at block 9")
 
-    def test_a_run_whose_named_outputs_were_not_written_is_reported_and_never_marked_preserved(self):
+    def test_a_run_whose_named_outputs_were_not_written_is_reported_held_and_never_marked_preserved(self):
         for filing in ("shots not written: 403 unauthorized", None):
             compute, signer, kube = offering((12, 1))
             compute.offered()
             compute.filing = filing
+            compute.wall = lambda: 1000
             pod = {"metadata": {"name": "lat1-yd2n-7", "labels": {server.PLACEMENT: "12.1"}}, "status": placed_exit(0)}
             compute.ended({"type": "MODIFIED", "object": pod})
             self.assertEqual(signer.submits[1:], [("ducktape-industries/resources", server.resources_report(12, 1, server.PASSED, LOG_BLOB))])
-            self.assertEqual(kube.annotated, [("lat1-yd2n-7", server.REPORTED, "reported")])
+            held = ("lat1-yd2n-7", server.HELD_UNTIL, server.stamped(1000 + server.HOLD_SECONDS))
+            self.assertEqual(kube.annotated, [held, ("lat1-yd2n-7", server.REPORTED, "reported")])
             noted = {**pod, "metadata": {**pod["metadata"], "annotations": {server.REPORTED: "reported"}}}
             compute.ended({"type": "MODIFIED", "object": noted})
             self.assertEqual(kube.deleted, [])
+
+    def test_a_pod_held_for_reading_is_deleted_once_its_hold_ends_and_its_notice_is_out(self):
+        kube = ComputeKube()
+        reclaimer = server.Reclaimer(kube)
+        reclaimer.spawn = lambda target, *args: target(*args)
+        timers = []
+        reclaimer.later = lambda seconds, target, *args: timers.append((seconds, target, args))
+        reclaimer.wall = lambda: 1000.0
+        keep = {server.KEEP: json.dumps({"to": "/shared/k", "paths": []}), server.KEPT: "shots not written: 403 unauthorized"}
+
+        def held(until, **notes):
+            return {"metadata": {"name": "p", "labels": {}, "annotations": {**keep, server.HELD_UNTIL: server.stamped(until), **notes}}, "status": placed_exit(1)}
+
+        reclaimer.event({"type": "MODIFIED", "object": held(1060, **{server.NOTIFY_CHANNEL: "j-1"})})
+        self.assertEqual((timers, kube.deleted), ([], []))
+        reclaimer.event({"type": "MODIFIED", "object": held(1060)})
+        reclaimer.event({"type": "MODIFIED", "object": held(1060)})
+        self.assertEqual([(seconds, args) for seconds, _, args in timers], [(60.0, ("p",))])
+        self.assertEqual(kube.deleted, [])
+        timers[0][1](*timers[0][2])
+        self.assertEqual(kube.deleted, ["p"])
+        reclaimer.event({"type": "DELETED", "object": held(1060)})
+        reclaimer.event({"type": "MODIFIED", "object": held(900)})
+        self.assertEqual((len(timers), kube.deleted), (1, ["p", "p"]))
 
     def test_a_finished_run_is_deleted_once_its_outputs_are_kept_and_its_end_notice_posted(self):
         kube = ComputeKube()

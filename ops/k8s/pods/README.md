@@ -31,9 +31,12 @@ or through a member node's halo forward.
   runs on the mirrors without hooks or fsmonitor. Nothing is evicted. Its image follows the pods
   Deployment's, since deploy applies both.
 - `server.py hardcap` prints the cpu and memory `deploy` gives the quota `hardcap`: the
-  nodes' allocatable minus the requests of every Running or Pending pod outside `agents`
-  (its pod-level request where it states one, else its containers' summed), read with
-  `PODS_KUBECTL` (`kubectl` when unset). It refuses a cap that lowers `hardcap` below what its
+  nodes' allocatable minus the requests of every Running or Pending pod outside the
+  instance's namespace (`PODS_NAMESPACE`, `agents` when unset; its pod-level request where it
+  states one, else its containers' summed), read with `PODS_KUBECTL` (`kubectl` when unset).
+  With `PODS_NODES` exported in the deploy's shell, only the nodes it selects count, and only
+  the pods bound to them or unscheduled with no nodeSelector naming another node, so each of
+  two instances in one cluster caps to its own nodes; unset, every node counts. It refuses a cap that lowers `hardcap` below what its
   `status.used` says agents' pods already hold (a raise still applies), naming the pods holding it, so `deploy`
   stops before it builds.
 - The requester of what `POST /v1/pods` and `POST /v1/manifests` make is the account egress
@@ -129,7 +132,11 @@ or through a member node's halo forward.
   too; `DELETE ?unkept=1` deletes it without them. The outcome is the pod's
   `ducktape.industries/kept`. Its `ended` event and end notice wait for it
   and carry it, and once it is written and the notice posted the service deletes the pod. A
-  write files refuses leaves the pod for its requester. A pod naming no `keep`, an interactive
+  write files refuses leaves the pod for its requester to read for 24 hours: the service
+  annotates it `ducktape.industries/held-until`, `kept` names that time, and once it has passed
+  and the end notice is posted the service deletes the pod. A placed run whose log names shots
+  that weren't kept is held the same way. A run with no inputs that never started (its image
+  missing) keeps its ended line as its `log`. A pod naming no `keep`, an interactive
   session among them, is left to its requester.
 - Placement: every pod the service makes, by `POST /v1/pods` or as a manifest's pod or pod
   template, spreads over nodes by hostname with `whenUnsatisfiable: ScheduleAnyway`, counting
