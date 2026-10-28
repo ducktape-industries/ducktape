@@ -26,18 +26,14 @@ sudo apt install build-essential pkg-config libclang-dev libasound2-dev \
 On macOS, `xcode-select --install`. `make` checks the prerequisites up front.
 
 ```sh
-git clone https://github.com/ducktape-industries/ducktape.git
+git clone duck://duckpond-725bcad1/forge/core ducktape
 cd ducktape
 make install-node
 ```
 
 This puts the `ducktape` binary in `~/.cargo/bin`. `make install` also
-delegates the desktop installation to the pinned
-[ducktape-app](https://github.com/ducktape-industries/ducktape-app) checkout.
-
-`.github/workflows/release.yml`, which published a built `ducktape` for each
-commit on `main` as the prerelease `bin-<commit>`, is still in the tree, but
-the workflow is disabled: build the binary with `make install-node`.
+delegates the desktop installation to the pinned checkout of forge's `app`.
+The clone and that checkout need git-remote-duck on `PATH`.
 
 On Linux GNU targets, the node binary links jemalloc for Rust and native
 allocations instead of glibc malloc, which can retain freed buffers in
@@ -54,9 +50,7 @@ only its network, time, key, address and halo address left to fill. A local
 network and a hosted one both found from it. A hosted network runs it at a
 commit on forge `programs` `dev` (`AGENTS.md` § Branching and Delivery), and
 [`docs/found-a-network.md`](docs/found-a-network.md) walks it through every
-step, from the founding to agents that answer. programs' release workflow,
-which published a founding as the GitHub release `wasm-<commit>`, is still
-in its tree, but the workflow is disabled. The fields:
+step, from the founding to agents that answer. The fields:
 
 ```toml
 network = "mynet"
@@ -1535,7 +1529,7 @@ once.
 | Layer | Where | What |
 | --- | --- | --- |
 | Kernel | `crates/kernel/` | `abi` (the bytes ABI), `program` (the small program SDK the fixtures compile against), `runtime` (the wasmtime embedding), `state` (the authenticated store and its commitments), `host` (the sandbox: submit, query, and the messages a frame emits, run in that frame), `node` (frames, blocks, the mempool), `consensus` (Simplex BFT over marshal, per-epoch engines, catch-up), `statesync` (a joiner adopts a network's state); `fixtures/` is its own workspace of wasm32 test programs, which `fixture-wasm` compiles from source whenever the test suites build |
-| Programs | [`ducktape-industries/programs`](https://github.com/ducktape-industries/programs) | The contracts a program compiles against (`crates/kernel/abi` here, which it takes by git at the core rev it pins, and `crates/sdk/program`, the full program SDK), the boot set (`crates/system/`: `programs`, `valset`, `identity`, `blobs`, `awaits` and `halo`, whose suite founds this host over their bytes) and the app programs. The system programs beyond the boot set are archived at `ducktape-industries/ducktape-system-modules-archive` |
+| Programs | forge `programs` (`duck://duckpond-725bcad1/forge/programs`) | The contracts a program compiles against (`crates/kernel/abi` here, which it takes by git at the core rev it pins, and `crates/sdk/program`, the full program SDK), the boot set (`crates/system/`: `programs`, `valset`, `identity`, `blobs`, `awaits` and `halo`, whose suite founds this host over their bytes) and the app programs. The system programs beyond the boot set are archived at `ducktape-industries/ducktape-system-modules-archive` |
 | Blobs | `crates/blob/` | `blob`: the framing a blob's id hashes and the blobs program's contract (wasm32, no features); the content-addressed store (feature `store`); and the service a node gathers, serves and receipts blobs with over halo (feature `node`) |
 | Network | `crates/networking/halo/`, `crates/networking/live-wire/` | `halo`, the network between members off consensus: QUIC on UDP at each member's registered halo address, admission of current members by node key, lanes bound by name over the halo role's table, the egress pacer and its priority classes; `live-wire`, the messages a desktop client and a node speak to publish and subscribe to live tracks, which a client links on its own |
 | Daemon | `crates/noded/`, `bin/node/` | The `/v1` HTTP and WebSocket surface, the lookup mesh, the workspace on disk, the client, and the `ducktape` binary |

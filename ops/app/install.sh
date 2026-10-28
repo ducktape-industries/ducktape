@@ -9,7 +9,7 @@ die() {
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 pin_file=${APP_REV_FILE:-$repo_root/ops/app/APP_REV}
 checkout=${APP_CHECKOUT_DIR:-$repo_root/target/unified-install/ducktape-app}
-app_repo=${APP_REPO:-https://github.com/ducktape-industries/ducktape-app.git}
+app_repo=${APP_REPO:-duck://duckpond-725bcad1/forge/app}
 app_make=${APP_MAKE:-make}
 export CARGO_TARGET_DIR=${APP_CARGO_TARGET_DIR:-$repo_root/target/unified-install/app-target}
 export CARGO_BUILD_JOBS

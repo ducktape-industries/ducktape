@@ -7,7 +7,8 @@ scripts back a `make` target; see the repository `Makefile`.
 
 - `app/` — `install.sh` (`make install-app`) installs the desktop app at the
   immutable revision `app/APP_REV` names, from its own repository
-  ([ducktape-app](https://github.com/ducktape-industries/ducktape-app));
+  (forge's `app`, `duck://duckpond-725bcad1/forge/app`, with git-remote-duck
+  on `PATH`);
   `install-test.sh` holds that contract.
 - `macos-icon.swift` — rasterizes the app's SVG icon into the `.icns` sizes.
 
@@ -22,10 +23,7 @@ A roll to a new node contract follows `node-roll/README.md`: who is told, what i
   stage rewrites that URL to forge
   (`url.duck://duckpond-725bcad1/forge/fluent31.insteadOf`) and fetches it
   with the pinned git-remote-duck (`k8s/git-remote-duck`), so our images
-  take fluent31 from forge. While duckpond is down, build with that one
-  `insteadOf` line taken out of the Containerfile: the stage then fetches
-  the same commit from GitHub, which forge-mirror keeps in step with
-  forge's fluent31 master. It pushes the image to
+  take fluent31 from forge. It pushes the image to
   the registry on the cluster node (`DEPLOY_NODE`, default
   `fabrics@fabrics-1`, at its `127.0.0.1:5000`), and applies
   `k8s/network.yaml`: the namespace `NETWORK` and the claim `home`, whose
@@ -539,7 +537,7 @@ one up for another network.
   installed from the x86_64 Linux release archive after its pinned SHA-256
   is checked. The image build verifies the installed command's version.
 - `k8s/git-remote-duck DEST` is the one pin of git-remote-duck that every
-  image takes (toolchain, pods, mac, forge-mirror, and the build stage of
+  image takes (toolchain, pods, mac, and the build stage of
   every image that builds ducktape, which fetches fluent31 from forge): a
   release name, the network blob that holds its x86_64 Linux binary and
   that binary's sha256.
@@ -595,26 +593,13 @@ one up for another network.
     so a disk sitting on its line posts once. The 10 GB node-volume row
     clears at 10.5 GB, twice the 0.2–0.3 GB it swings while it sits on
     the line; the other rows have none.
-  - each release `WATCH_RELEASES` names, as a workflow and the runs that
-    build its channel. The desktop app's `release.yml` builds the nightly
-    on a `dev` push, on its daily `schedule` and on `workflow_dispatch`
-    (each of those builds dev's head), and stable on a `main` push.
-    GitHub's API lists the finished runs of each kind, and the newest
-    (by `created_at`) that passed or failed decides, so a cancelled or
-    skipped run is passed over. A failed release posts its event, branch,
-    commit and run link, and the next one that passes posts good again.
-    GitHub answers 60 unsigned calls an hour per address, shared with
-    everything else that leaves fabrics-1. So watch asks again only once
-    the `remaining` calls its last answer reported, spread over the time
-    to its `reset`, cover one more read of every kind of run; between
-    reads it keeps the last readings. A refused or unreadable answer (a
-    spent limit answers 403) is unread.
   - once a UTC day, each app release channel `WATCH_CHANGELOG` names: the
     desktop nightly and stable by the `sequence` and the `display` commit
-    of `dl.ducktape.industries/app/<channel>.json`, which GitHub's
-    `release.yml` and the forge release workflows both publish, and
-    TestFlight by its newest `refs/tags/testflight-<build>`, read from
-    GitHub's git `info/refs` (not the API, so not its limit). When a
+    of `dl.ducktape.industries/app/<channel>.json`, which the forge release
+    workflows publish, and TestFlight by its newest forge tag
+    `refs/tags/<prefix><build>` (`testflight/`, which the signer pushes
+    for each upload): forge `RefNames` under that prefix, then a
+    one-commit `Log` from the tag for the commit it names. When a
     channel has moved past the commit its last entry named (a higher
     sequence naming the same commit, a nightly with nothing new, only
     moves the sequence it holds), one forge
@@ -923,10 +908,11 @@ one up for another network.
   iOS simulator runtime, XcodeGen, rustup's cargo first on `PATH` (so the
   app's `rust-toolchain.toml` holds) and Rust's iOS targets. The app pins
   its git dependencies by forge URL (`duck://duckpond-725bcad1/forge/<repo>`)
-  and git-remote-duck has no macOS build, so the plist's `GIT_CONFIG_*` env
-  rewrites those URLs to GitHub's mirrors (`url.<github>.insteadOf`), as
-  the app's GitHub workflows do: a Mac build fetches only commits
-  forge-mirror has pushed to GitHub (forge's `dev` and `main`). Its work
+  and cargo fetches them with git-remote-duck, built for macOS from core on
+  the Mac, on the LaunchAgent's `PATH`. `MAC_ONLY` names the only commands
+  the Mac runs: the phone's `ios-check` and `ios-driver`, the desktop
+  release's `ops/release-macos.sh` and TestFlight's
+  `ops/testflight-archive.sh` (app `.forge/workflows/`). Its work
   directory (`MAC_HOME`) holds the relay's token (`token`), a bare
   repository per repo filled from the relay's bundles, one cargo target dir
   per repo, and each run's worktree, outputs and `state.json`.
@@ -1047,14 +1033,14 @@ one up for another network.
    "tools": {"developer-id": ["<app checkout>/ops/signer/developer-id.sh"],
              "release-manifest": ["<app checkout>/ops/signer/release-manifest.sh"],
              "r2-mirror": ["<app checkout>/ops/signer/r2-mirror.sh"],
-             "testflight": ["/path/to/testflight"]},
-   "publish": {"app": {"release-manifest": {"files": "/shared/releases/app/", "tags": "release/"}}}}
+             "testflight": ["<app checkout>/ops/signer/testflight.sh"]},
+   "publish": {"app": {"release-manifest": {"files": "/shared/releases/app/", "tags": "release/"},
+                       "testflight": {"tags": "testflight/"}}}}
   ```
 
   The app's tools live in app's `ops/signer/`, run from a checkout of app
   at a fixed `main` commit (never the built one); its README there says
   what each reads and writes and which keychain items hold their keys.
-  `testflight` has no tool yet.
 
   Every answer the signer checks, blobs included, comes from the node in
   `SIGNER_DUCKTAPE`, and the CLI checks it against nothing else: that node
@@ -1069,52 +1055,12 @@ one up for another network.
   `signer/signer-test.py` covers it against a fake network and a real tool
   process.
 
-## Forge and GitHub
+## Forge
 
 - dev and main of ducktape, programs and app, and fluent31's master, are held
   by duckpond's forge (repositories `core`, `programs`, `app`, `fluent31`).
-  GitHub's `ducktape-industries/ducktape`, `programs`, `app` and `fluent31`
-  are a release mirror of them: forge-mirror fast-forwards GitHub's
-  dev, main and master to forge's (`FORGE_MIRROR_BRANCHES` names branches for
-  every repository in `FORGE_MIRROR_REPOS` at once, so master is followed in
-  each; a branch forge doesn't hold is skipped and GitHub's is left alone),
-  GitHub Actions run CI and build releases from the mirrored commits, and the
-  ruleset `k8s/forge-mirror/protect` puts on dev and main lets only the App
-  write them (ducktape, programs and app; fluent31's master has no ruleset).
-- `k8s/forge-mirror/mirror.py` is forge-mirror, running on fabrics-1 as
-  Deployment `forge-mirror`. It follows duckpond's forge writes over
-  `/v1/changes/forge`. A block that moves a followed forge branch starts one
-  job for that branch, and so does a start. Branch heads are read with
-  `git ls-remote` through git-remote-duck and forge's program queries, not
-  directly from the node's state. A job fast-forwards GitHub's
-  branch of the same name to forge's head with a plain push, so it never drops
-  a commit. When GitHub's branch holds a commit forge lacks, the job pushes
-  nothing to that branch and logs the warning `mirror_diverged` with both
-  heads: the branch is held until a person makes GitHub's head one that
-  forge's head contains. A person carries what GitHub's branch holds that is
-  worth keeping onto forge through a forge change, then pushes forge's head to
-  GitHub as the App, with `--force-with-lease` on GitHub's head, from inside
-  the pod (`kubectl -n forge-mirror exec deploy/forge-mirror`), which holds
-  the App's key. A push that loses a race with another GitHub push runs
-  again. A held branch, and a job that fails otherwise, runs again at each
-  later block that writes forge or the clock program (`FORGE_MIRROR_CLOCK`,
-  `scheduler`), and logs its first attempt and every tenth with an `attempts`
-  field. `k8s/forge-mirror/mirror-test.py` covers it.
-- forge-mirror pushes over HTTPS as the GitHub App "ducktape forge-mirror"
-  (App ID 5370470), with an installation token it mints from the App's key
-  for the repositories `FORGE_MIRROR_REPOS` names, so the token writes only
-  ducktape, programs, app and fluent31. The Secret `forge-mirror/github-app` holds
-  `app_id`, `installation_id` and `private_key`, nothing else.
-- `k8s/forge-mirror/deploy` builds the forge-mirror image around `mirror.py`
-  and the pinned git-remote-duck, pushes it to the cluster node's registry, and
-  applies `forge-mirror.yaml`: namespace `forge-mirror`, its state claim, a
-  policy closing every inbound port, and Deployment `forge-mirror`. Create the
-  Secret apart from it:
-  `kubectl -n forge-mirror create secret generic github-app --from-literal=app_id=APP_ID --from-literal=installation_id=INSTALLATION_ID --from-file=private_key=APP.pem`.
-- `k8s/forge-mirror/protect APP_ID [--apply]` puts one ruleset on dev and
-  main of each repository that blocks update, force push and deletion for
-  everyone but the App, and deletes the classic protection it replaces.
-  Without `--apply` it prints both.
+  Their CI and releases run from forge's `.forge/workflows/`; nothing is
+  mirrored to GitHub.
 
 ## Worktrees
 

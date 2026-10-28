@@ -1,12 +1,9 @@
 """Exercise watch against a recorded /v1/status and simulated node, Kubernetes API, disks and CLI: each check, each transition, and posts that land, fail or land unseen; run by `make test`."""
-import email.message
 import importlib.util
-import io
 import json
 import pathlib
 import tempfile
 import unittest
-import urllib.error
 from collections import namedtuple
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -129,10 +126,11 @@ class FakeKube:
 
 
 class FakeCli:
-    def __init__(self, budget=BUDGET, files=None, forge=None):
+    def __init__(self, budget=BUDGET, files=None, forge=None, tags=None):
         self.budget = budget
         self.files = {} if files is None else files
         self.forge = {} if forge is None else forge
+        self.tags = {} if tags is None else tags
         self.logs = []
         self.reads = []
         self.asked = []
@@ -154,6 +152,8 @@ class FakeCli:
             return {"budget_facts": {"budget": self.budget, "facts": []}}
         if program == "files":
             return self.files_answer(query)
+        if program == "forge" and "ref_names" in query:
+            return self.ref_names_answer(query["ref_names"])
         if program == "forge":
             return self.forge_answer(query["log"])
         named = query["message_by_id"]["message_id"]
@@ -170,6 +170,13 @@ class FakeCli:
         items = [{"oid": commit, "message": text.encode().hex(), "parents": parents, "tree": ""} for commit, text, parents in rows[start : start + FORGE_PAGE]]
         more = start + FORGE_PAGE < len(rows)
         return {"log": {"height": 1, "page": {"height": 1, "items": items, "next": str(start + FORGE_PAGE) if more else None}, "tip": rows[0][0]}}
+
+    def ref_names_answer(self, asked):
+        names = sorted(name for name in self.tags if name.startswith(asked["prefix"]))
+        start = int(asked["page"]["after"] or "0")
+        items = [{"name": name, "target": self.tags[name]} for name in names[start : start + FORGE_PAGE]]
+        more = start + FORGE_PAGE < len(names)
+        return {"ref_names": {"height": 1, "page": {"height": 1, "items": items, "next": str(start + FORGE_PAGE) if more else None}}}
 
     def files_answer(self, query):
         if isinstance(self.files, Exception):
@@ -403,109 +410,6 @@ class WarmPod(unittest.TestCase):
         for files, answer, api in cases:
             reading, _ = warm_read(files, answer, api)
             self.assertEqual(reading.seen, watch.UNREAD, (answer, reading.value))
-
-
-NIGHTLY = watch.Release.of({"check": "release-nightly", "label": "desktop nightly", "repo": "ducktape-industries/app", "workflow": "release.yml", "runs": [{"branch": "dev", "event": "push"}, {"event": "schedule"}, {"event": "workflow_dispatch"}]})
-STABLE = watch.Release.of({"check": "release-stable", "label": "desktop stable", "repo": "ducktape-industries/app", "workflow": "release.yml", "runs": [{"event": "push", "branch": "main"}]})
-RUNS = "https://api.github.com/repos/ducktape-industries/app/actions/workflows/release.yml/runs"
-PUSHES = RUNS + "?branch=dev&event=push&status=completed"
-SCHEDULED = RUNS + "?event=schedule&status=completed"
-DISPATCHED = RUNS + "?event=workflow_dispatch&status=completed"
-STABLE_URL = RUNS + "?branch=main&event=push&status=completed"
-FAILED = ("4c70294b1cf2824712bb754125bb03f6cca2d33e", "failure", 39649540423, "push", "dev", "2026-10-21T18:05:12Z")
-CANCELLED = ("6bb7bf45cbf883827dbd01173889e0585577c37c", "cancelled", 39575615673, "push", "dev", "2026-10-21T09:16:01Z")
-PASSED = ("1d89fa74248a980835cfab95c8e675608c2549f8", "success", 39453514359, "push", "dev", "2026-10-20T16:00:01Z")
-SCHEDULE_FAILED = ("437f74979ebcfc3445e2330a13842eb2f4a59eca", "failure", 39570749340, "schedule", "main", "2026-10-21T08:38:02Z")
-SCHEDULE_PASSED = ("437f74979ebcfc3445e2330a13842eb2f4a59eca", "success", 39700000000, "schedule", "main", "2026-10-22T03:17:30Z")
-RATE_LIMITED = json.dumps({"message": "API rate limit exceeded for 203.0.113.7. (But here's the good news: Authenticated requests get a higher rate limit. Check out the documentation for more details.)", "documentation_url": "https://docs.github.com/rest/overview/resources-in-the-rest-api#rate-limiting"}).encode()
-LIMIT = {"x-ratelimit-limit": "60", "x-ratelimit-remaining": "60", "x-ratelimit-reset": "3600", "x-ratelimit-used": "0"}
-
-
-def runs(*rows):
-    found = [
-        {"id": number, "name": "release", "head_branch": branch, "head_sha": sha, "path": ".github/workflows/release.yml", "event": event, "status": "completed", "conclusion": conclusion, "created_at": created, "html_url": f"https://github.com/ducktape-industries/app/actions/runs/{number}"}
-        for sha, conclusion, number, event, branch, created in rows
-    ]
-    return json.dumps({"total_count": len(found), "workflow_runs": found}).encode()
-
-
-def message(pairs):
-    held = email.message.Message()
-    for name, value in pairs:
-        held[name] = value
-    return held
-
-
-class Releases(unittest.TestCase):
-    def test_each_kind_of_run_is_asked_for_its_finished_runs(self):
-        self.assertEqual(NIGHTLY.urls(), [PUSHES, SCHEDULED, DISPATCHED])
-        self.assertEqual(STABLE.urls(), [STABLE_URL])
-
-    def test_the_newest_run_that_passed_or_failed_decides_and_a_cancelled_one_is_passed_over(self):
-        failed = watch.release_reading(NIGHTLY, [(200, runs(CANCELLED, FAILED, PASSED)), (200, runs()), (200, runs())])
-        self.assertEqual((failed.check, failed.seen, failed.value), ("release-nightly", watch.BAD, "release.yml's push run on dev at 4c70294b failed: https://github.com/ducktape-industries/app/actions/runs/39649540423"))
-        passed = watch.release_reading(NIGHTLY, [(200, runs(CANCELLED, PASSED)), (200, runs()), (200, runs())])
-        self.assertEqual((passed.seen, passed.value), (watch.OK, "release.yml's push run on dev at 1d89fa74 passed: https://github.com/ducktape-industries/app/actions/runs/39453514359"))
-
-    def test_a_scheduled_nightly_newer_than_the_last_push_decides_either_way(self):
-        rebuilt = watch.release_reading(NIGHTLY, [(200, runs(FAILED)), (200, runs(SCHEDULE_PASSED)), (200, runs())])
-        self.assertEqual((rebuilt.seen, rebuilt.value), (watch.OK, "release.yml's schedule run on main at 437f7497 passed: https://github.com/ducktape-industries/app/actions/runs/39700000000"))
-        broken = watch.release_reading(NIGHTLY, [(200, runs(PASSED)), (200, runs(SCHEDULE_FAILED)), (200, runs())])
-        self.assertEqual((broken.seen, broken.value), (watch.BAD, "release.yml's schedule run on main at 437f7497 failed: https://github.com/ducktape-industries/app/actions/runs/39570749340"))
-
-    def test_no_decided_run_a_refusal_or_another_shape_is_unread(self):
-        cases = [
-            [(200, runs(CANCELLED))],
-            [(200, runs())],
-            [(403, RATE_LIMITED)],
-            [(200, runs(PASSED)), (502, b"<html>bad gateway</html>")],
-            [(200, b"<html>")],
-            [(200, b"[]")],
-            [(200, b'{"total_count": 0}')],
-        ]
-        for answers in cases:
-            self.assertEqual(watch.release_reading(NIGHTLY, answers).seen, watch.UNREAD, answers)
-        self.assertTrue(watch.release_reading(NIGHTLY, [(403, RATE_LIMITED)]).value.startswith("GitHub answered 403: API rate limit exceeded for 203.0.113.7."))
-
-    def test_reads_are_spaced_by_the_limit_github_reports(self):
-        self.assertEqual(watch.next_read_ms(0, LIMIT, 2), 120_000)
-        self.assertEqual(watch.next_read_ms(0, {**LIMIT, "x-ratelimit-remaining": "1"}, 2), 3_600_000)
-        self.assertEqual(watch.next_read_ms(5_000_000, LIMIT, 2), 5_000_000)
-        self.assertEqual(watch.next_read_ms(7, {}, 2), 7)
-
-    def test_an_unanswered_read_is_unread_and_asks_again_at_the_next_sample(self):
-        readings, due = watch.releases_read(FakeHttp({PUSHES: watch.Unread("timed out")}), (NIGHTLY,), 40_000)
-        self.assertEqual(([reading.seen for reading in readings], due), ([watch.UNREAD], 40_000))
-
-    def test_the_real_adapter_hands_back_githubs_headers_lowercased_on_an_answer_and_on_a_refusal(self):
-        seen = []
-        limit = [("X-RateLimit-Remaining", "59"), ("X-RateLimit-Reset", "1792610000")]
-
-        class Answer:
-            status = 200
-            headers = message(limit)
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *rest):
-                return False
-
-            def read(self):
-                return runs(FAILED)
-
-        def answers(request, timeout, context):
-            seen.append((request.full_url, request.get_header("Accept"), timeout))
-            return Answer()
-
-        def refuses(request, timeout, context):
-            raise urllib.error.HTTPError(request.full_url, 403, "rate limit exceeded", message([("X-RateLimit-Remaining", "0"), ("X-RateLimit-Reset", "1792610000")]), io.BytesIO(RATE_LIMITED))
-
-        readings, due = watch.releases_read(watch.Http(answers), (STABLE,), 1_792_609_000_000)
-        self.assertEqual(seen, [(STABLE_URL, "application/vnd.github+json", watch.SAMPLE_S)])
-        self.assertEqual(([reading.seen for reading in readings], due), ([watch.BAD], 1_792_609_000_000 + 1_000_000 // 59))
-        readings, due = watch.releases_read(watch.Http(refuses), (STABLE,), 1_792_609_000_000)
-        self.assertEqual(([reading.seen for reading in readings], due), ([watch.UNREAD], 1_792_610_000_000))
 
 
 def reading(seen, check="rate"):
@@ -862,31 +766,6 @@ class Whole(unittest.TestCase):
         line = "bad under 10 GB free, good again at 10.5 GB free"
         self.assertEqual(texts, [f"🔴 node volume: 10.0 GB free of 29.7 GB (33% free), {line}", f"🟢 node volume is good again: 10.6 GB free of 29.7 GB (35% free), {line}"])
 
-    def test_a_failed_nightly_posts_once_with_its_run_and_good_again_once_one_passes_reading_github_only_as_its_limit_allows(self):
-        config = watch.Config(NODE, PUBLIC, "", "alerts", (), (), releases=(NIGHTLY,))
-        http = FakeHttp({NODE + "/v1/status": (200, status(1)), PUBLIC + "/v1/status": (200, status(1))})
-        cli = FakeCli()
-        clock = Clock()
-        posted = []
-        with tempfile.TemporaryDirectory() as temp:
-            watcher = watch.Watch(config, http, ready_kube(), cli, watch.Store(pathlib.Path(temp) / "state.json"), watch.Pager([]), clock)
-            for at in range(19):
-                http.answers[PUSHES] = (200, LIMIT, runs(FAILED))
-                http.answers[SCHEDULED] = (200, LIMIT, runs(SCHEDULE_PASSED) if at == 18 else runs())
-                http.answers[DISPATCHED] = (200, LIMIT, runs())
-                http.answers[NODE + "/v1/status"] = (200, status(at * 10))
-                watcher.tick()
-                clock.now += watch.SAMPLE_S
-                posted.append(len(cli.ops))
-        texts = [op["post_message"]["blocks"][0]["paragraph"][0]["text"] for op in cli.ops]
-        self.assertEqual([http.asked.count(url) for url in (PUSHES, SCHEDULED, DISPATCHED)], [2, 2, 2])
-        self.assertEqual(posted, [1] * 18 + [2])
-        self.assertEqual(texts, [
-            "🔴 desktop nightly: release.yml's push run on dev at 4c70294b failed: https://github.com/ducktape-industries/app/actions/runs/39649540423",
-            "🟢 desktop nightly is good again: release.yml's schedule run on main at 437f7497 passed: https://github.com/ducktape-industries/app/actions/runs/39700000000",
-        ])
-
-
 def oid(n):
     return str(n) * 40
 
@@ -896,8 +775,6 @@ def squash(subject, number, *body):
 
 
 NIGHTLY_JSON = "https://dl.ducktape.industries/app/nightly.json"
-REFS = "https://github.com/ducktape-industries/app.git"
-REFS_URL = REFS + watch.UPLOAD_PACK
 STABLE_JSON = "https://dl.ducktape.industries/app/stable.json"
 STABLE_CHANNEL = {"check": "stable", "label": "Desktop stable", "tags": "#app", "emoji": "🦆", "branch": "main", "manifest": STABLE_JSON}
 MERGED_BACK = "release: main reaches dev again: merge of the squashed stable cut with dev, dev tree unchanged\n"
@@ -913,7 +790,7 @@ CUTS = [
     (oid(1), "app: the first commit\n", []),
 ]
 NIGHTLY_CHANNEL = {"check": "nightly", "label": "Desktop nightly", "tags": "#app", "emoji": "🌙", "branch": "dev", "manifest": NIGHTLY_JSON}
-TESTFLIGHT_CHANNEL = {"check": "testflight", "label": "TestFlight", "tags": "#mobile", "emoji": "📱", "branch": "dev", "refs": REFS, "prefix": "testflight-"}
+TESTFLIGHT_CHANNEL = {"check": "testflight", "label": "TestFlight", "tags": "#mobile", "emoji": "📱", "branch": "dev", "prefix": "testflight/"}
 DEV = [
     (oid(5), squash("host: a long press opens the menu", 205, "Release note: A long press on a message opens its menu.")),
     (oid(4), squash("phone tests: seat a program of their own", 204, "Release note: none")),
@@ -925,20 +802,8 @@ DEV = [
 
 
 def manifest(sequence, commit, at="2026-10-22T05:02:38Z"):
-    signed = {"schema": 1, "channel": "nightly", "sequence": sequence, "published_at": at, "release": {"sha256_id": "acf9", "display": f"0.1.0+{commit[:7]}", "notes_url": f"https://github.com/ducktape-industries/app/releases/tag/bin-{commit}"}, "artifacts": {}, "successor_key": None}
+    signed = {"schema": 1, "channel": "nightly", "sequence": sequence, "published_at": at, "release": {"sha256_id": "acf9", "display": f"0.1.0+{commit[:7]}", "notes_url": "duck://duckpond-725bcad1/forge/app"}, "artifacts": {}, "successor_key": None}
     return (200, json.dumps({"manifest": json.dumps(signed), "signature": "00"}).encode())
-
-
-def pkt(text):
-    return f"{len(text) + 4:04x}".encode() + text
-
-
-def advertisement(refs):
-    lines = [pkt(b"# service=git-upload-pack\n"), b"0000"]
-    for at, (name, sha) in enumerate(refs):
-        caps = b"\0multi_ack thin-pack side-band ofs-delta" if at == 0 else b""
-        lines.append(pkt(f"{sha} {name}".encode() + caps + b"\n"))
-    return (200, b"".join(lines) + b"0000")
 
 
 def changelog_watch(path, http, cli, clock, *channels):
@@ -973,14 +838,17 @@ class Notes(unittest.TestCase):
         self.assertEqual(watch.manifest_published(http, NIGHTLY_JSON), watch.Published(1792644023, "1708042", "0.1.0+1708042", "2026-10-22T05:02:38Z"))
 
     def test_the_newest_build_tag_names_the_build_and_an_annotated_one_its_peeled_commit(self):
-        refs = [("HEAD", oid(9)), ("refs/heads/dev", oid(9)), ("refs/tags/bin-" + oid(8), oid(8)), ("refs/tags/testflight-1792636487", oid(7)), ("refs/tags/testflight-1792645567", oid(6)), ("refs/tags/testflight-1792645567^{}", oid(5)), ("refs/tags/testflight-x", oid(4))]
+        builds = [f"refs/tags/testflight/{build}" for build in range(1792636487, 1792636487 + FORGE_PAGE + 2)] + ["refs/tags/testflight/1792645567"]
+        tags = {**{name: oid(7) for name in builds}, "refs/tags/testflight/1792645567": oid(6), "refs/tags/testflight/x": oid(4), "refs/tags/bin-" + oid(8): oid(8)}
+        cli = FakeCli(tags=tags, forge={"refs/tags/testflight/1792645567": [(oid(5), "the tagged commit\n")]})
         channel = watch.Channel.of(TESTFLIGHT_CHANNEL)
-        self.assertEqual(watch.tags_published(FakeHttp({REFS_URL: advertisement(refs)}), channel), watch.Published(1792645567, oid(5), "build 1792645567", ""))
+        self.assertEqual(watch.tags_published(cli, "app", channel), watch.Published(1792645567, oid(5), "build 1792645567", ""))
+        self.assertEqual(cli.logs[-1]["page"]["limit"], 1)
         with self.assertRaises(watch.Unread):
-            watch.tags_published(FakeHttp({REFS_URL: advertisement(refs[:3])}), channel)
+            watch.tags_published(FakeCli(tags={"refs/tags/bin-" + oid(8): oid(8)}), "app", channel)
 
     def test_a_channel_names_one_of_a_manifest_and_tags(self):
-        for row in ({**NIGHTLY_CHANNEL, "refs": REFS}, {key: value for key, value in NIGHTLY_CHANNEL.items() if key != "manifest"}):
+        for row in ({**NIGHTLY_CHANNEL, "prefix": "testflight/"}, {key: value for key, value in NIGHTLY_CHANNEL.items() if key != "manifest"}):
             with self.assertRaises(ValueError):
                 watch.Channel.of(row)
 
@@ -1069,9 +937,8 @@ class ChangelogPosts(unittest.TestCase):
             self.assertEqual(watcher.state["changelog"]["nightly"]["commit"], oid(4))
 
     def test_without_a_seed_the_first_read_marks_where_the_channel_is_and_posts_nothing(self):
-        refs = [("refs/tags/testflight-1792645567", oid(3))]
-        http = FakeHttp({REFS_URL: advertisement(refs)})
-        cli = FakeCli(forge={"refs/heads/dev": DEV})
+        http = FakeHttp({})
+        cli = FakeCli(forge={"refs/heads/dev": DEV, "refs/tags/testflight/1792645567": [(oid(3), "the tagged commit\n")]}, tags={"refs/tags/testflight/1792645567": oid(9)})
         with tempfile.TemporaryDirectory() as temp:
             watcher = changelog_watch(pathlib.Path(temp) / "state.json", http, cli, Clock(), TESTFLIGHT_CHANNEL)
             watcher.tick()

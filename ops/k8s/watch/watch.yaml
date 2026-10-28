@@ -130,16 +130,12 @@ spec:
                 {"check": "disk-node-fallback", "label": "node volume, at the fallback line", "path": "/disks/node", "rule": "free_bytes_under", "limit": 6000000000},
                 {"check": "disk-root", "label": "fabrics-1 root disk", "path": "/disks/root", "rule": "free_percent_under", "limit": @NODEFS_PERCENT@},
                 {"check": "disk-home", "label": "rlm-home disk", "path": "/disks/home", "rule": "used_percent_at", "limit": @IMAGE_GC_PERCENT@}]
-            - name: WATCH_RELEASES
-              value: >-
-                [{"check": "release-nightly", "label": "desktop nightly", "repo": "ducktape-industries/app", "workflow": "release.yml", "runs": [{"branch": "dev", "event": "push"}, {"event": "schedule"}, {"event": "workflow_dispatch"}]},
-                {"check": "release-stable", "label": "desktop stable", "repo": "ducktape-industries/app", "workflow": "release.yml", "runs": [{"branch": "main", "event": "push"}]}]
             - name: WATCH_CHANGELOG
               value: >-
                 {"channel": "release", "repo": "app", "channels": [
                 {"check": "nightly", "label": "Desktop nightly", "tags": "#app", "emoji": "🌙", "branch": "dev", "manifest": "https://dl.ducktape.industries/app/nightly.json", "since": "8ee76ca2f7cbe369a11d6b1639e1b2b71b96a3aa", "since_sequence": 1792648502},
                 {"check": "stable", "label": "Desktop stable", "tags": "#app", "emoji": "🦆", "branch": "main", "manifest": "https://dl.ducktape.industries/app/stable.json", "since": "88b3210455149e8dcafe6dca64c626ab147acacb", "since_sequence": 1792650405},
-                {"check": "testflight", "label": "TestFlight", "tags": "#mobile", "emoji": "📱", "branch": "dev", "refs": "https://github.com/ducktape-industries/app.git", "prefix": "testflight-", "since": "1e4dfff64016783bed3d602747a559933a2826dd", "since_sequence": 1792648428}]}
+                {"check": "testflight", "label": "TestFlight", "tags": "#mobile", "emoji": "📱", "branch": "dev", "prefix": "testflight/", "since": "1e4dfff64016783bed3d602747a559933a2826dd", "since_sequence": 1792648428}]}
             - {name: WATCH_STATE, value: /state}
             - {name: WATCH_KEYS, value: /keys}
             - {name: WATCH_WORKSPACE, value: /tmp/ducktape}

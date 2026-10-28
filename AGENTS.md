@@ -89,11 +89,8 @@ under `ops/`.
 ## Branching and Delivery
 
 - This repository lives on duckpond's forge as `core`, and forge's `dev` and
-  `main` are its branches of record. GitHub's `ducktape-industries/ducktape`
-  is a read-only release mirror: forge-mirror fast-forwards its `dev` and
-  `main` to forge's (`ops/README.md` § Forge and GitHub), its Actions run CI
-  and build releases from those commits, and a ruleset refuses every other
-  write to its `dev` and `main`. Nobody opens or merges a pull request there.
+  `main` are its branches of record (`ops/README.md` § Forge); nothing is
+  mirrored to GitHub, and nobody opens or merges a pull request there.
   Issues stay on GitHub.
 - Nobody pushes to forge's `dev` or `main`. Every piece of work, from anyone,
   lands through a forge change: push the work as a branch, open a change from
@@ -128,17 +125,15 @@ under `ops/`.
   duckpond account: operator workers set
   `DUCKTAPE_HOME=/mnt/data/code/qa/.local/duckpond/operator DUCKTAPE_DEVICE_KEY_STORE=file`
   (`forge-change.sh` sets both itself), the workspace holding account 22's
-  "operator git" key. `origin` may stay GitHub, which holds forge's commits
-  once forge-mirror has pushed them.
+  "operator git" key.
 - A program reaches a hosted network (duckpond) as a build of a commit on
   that network's forge, on the repo's `dev`, which holds only merged work.
   Two builders make it: the network's pods service, or eddy-claude (account
   24). The builder builds it with the repo's pinned toolchain and `--locked`,
   packs it the way a founding packs a program (its view, describe module and
-  any notifier embedded), and puts the blob itself. GitHub releases
-  (`wasm-<commit>`) and programs' `main` play no part in a deploy; the
-  programs release workflow that published them is disabled, and a local
-  founding (kit, qa) builds with `make wasm-founding`. Never deploy a build of a branch that is not merged,
+  any notifier embedded), and puts the blob itself. programs' `main`
+  plays no part in a deploy, and a local founding (kit, qa) builds with
+  `make wasm-founding`. Never deploy a build of a branch that is not merged,
   a build of a working tree with local changes, or a build made by any other
   builder. A role program (programs, identity, valset, blobs, awaits, halo,
   access, scheduler, egress) changes only by the validators' vote, which the
@@ -165,9 +160,9 @@ under `ops/`.
 - **Local gates decide the merge; CI is not waited on.** When the touched
   crates' gates are green locally and the change is understood, merge the
   forge change at once. Do not wait for a review round, do not open a
-  follow-up "verify" pass. CI runs on the GitHub mirror after the merge and
-  catches what the box missed after the fact; a red there is a new issue, not
-  a reason to have waited.
+  follow-up "verify" pass. core has no CI workflow: the local gates are
+  the check, and a break found after the merge is a new issue, not a reason
+  to have waited.
 - **Gate what you touched, not the tree.** Run the per-crate clippy gate and
   the tests of the crates the diff changes. A whole-workspace run is for a
   change that spans the workspace. Never run the e2e node suites for a change
