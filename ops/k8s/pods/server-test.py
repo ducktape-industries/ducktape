@@ -5967,6 +5967,7 @@ class Compute(unittest.TestCase):
             ({"PODS_OFFER": "lat1"}, "PODS_KIND, PODS_SERVICE, PODS_CAPACITY is unset"),
             ({**OFFERED, "PODS_CAPACITY": "0"}, "a number from 1"),
             ({**OFFERED, "PODS_OFFER": "Lat_1"}, "inner dashes"),
+            ({**OFFERED, "PODS_OFFER_LABELS": "builds"}, "key=value"),
         )
         for environ, words in cases:
             with self.assertRaises(ValueError) as raised:
@@ -6381,6 +6382,19 @@ class Compute(unittest.TestCase):
         both = server.image_labels(images)
         again = ("ducktape-industries/resources", server.resources_offer("lat1", "compute", 3, "pods-lat", both))
         self.assertEqual(signer.submits[2:], [again, beat])
+
+    def test_an_offer_carries_its_own_labels_ahead_of_its_images(self):
+        signer, kube = ComputeSigner(None), ComputeKube()
+        compute = server.compute_of({**OFFERED, "PODS_OFFER_LABELS": "builds=yes,disk=ssd"}, signer, kube, 1000)
+        images = {"localhost:5000/toolchain@sha256:aa"}
+        compute.images = lambda: set(images)
+        compute.offered()
+        images.add("localhost:5000/toolchain@sha256:bb")
+        compute.relabelled()
+        own = [("builds", "yes"), ("disk", "ssd")]
+        first = server.resources_offer("lat1", "compute", 3, "pods-lat", own + [("image", "localhost:5000/toolchain@sha256:aa")])
+        again = server.resources_offer("lat1", "compute", 3, "pods-lat", own + server.image_labels(images))
+        self.assertEqual(signer.submits, [("ducktape-industries/resources", first), ("ducktape-industries/resources", again)])
 
     def test_a_kinds_offers_are_read_with_their_labels(self):
         signer = ComputeSigner(None)

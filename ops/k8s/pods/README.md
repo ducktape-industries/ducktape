@@ -110,7 +110,8 @@ or through a member node's halo forward.
   The offer labels the `localhost:5000/` images the nodes `PODS_NODES` selects hold, as their `status.images` list them
   (read through the kube API, never the registry; the kubelet lists at most `nodeStatusMaxImages`, 50 by default,
   largest first, so a node holding more leaves its smallest out and another offer's run may miss it as a holder) as `("image", "<repo>@<digest>")` or `("image", "<repo>:<tag>")`,
-  and a beat offers again when that set changes. A placed run whose run container the kubelet can't pull
+  and a beat offers again when that set changes. `PODS_OFFER_LABELS` (`key=value[,key=value]`) adds the offer's
+  own labels ahead of those, such as `builds=yes` on the offers CI may run on, which egress's `pods-builds` route asks for. A placed run whose run container the kubelet can't pull
   because its image isn't found (`ErrImagePull` with a not-found message) ends at once: the service
   annotates the pod `ducktape.industries/unpulled` with "provider <offer> doesn't hold its image <image>;
   offers that hold it: <name> (provider <n>), …" (the other offers of the kind labelled with that image),

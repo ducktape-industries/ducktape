@@ -3859,7 +3859,7 @@ class Reclaimer:
 
 
 class Compute:
-    def __init__(self, signer, kube, offer, kind, service, capacity, block_ms):
+    def __init__(self, signer, kube, offer, kind, service, capacity, block_ms, marks=()):
         self.signer = signer
         self.kube = kube
         self.offer = offer
@@ -3867,6 +3867,7 @@ class Compute:
         self.service = service
         self.capacity = capacity
         self.block_ms = block_ms
+        self.marks = list(marks)
         self.tag = None
         self.provider = None
         self.described = set()
@@ -3903,12 +3904,12 @@ class Compute:
         self.provider = provider
         self.tag = tag_of(provider, self.offer)
         self.labelled = self.images()
-        self.sent(resources_offer(self.offer, self.kind, self.capacity, self.service, image_labels(self.labelled)), "offered")
+        self.sent(resources_offer(self.offer, self.kind, self.capacity, self.service, self.marks + image_labels(self.labelled)), "offered")
 
     def relabelled(self):
         images = self.images()
         if images != self.labelled:
-            self.sent(resources_offer(self.offer, self.kind, self.capacity, self.service, image_labels(images)), "offered")
+            self.sent(resources_offer(self.offer, self.kind, self.capacity, self.service, self.marks + image_labels(images)), "offered")
             self.labelled = images
 
     def holders(self, image):
@@ -4188,6 +4189,16 @@ def took_outcome(pod):
     return PASSED if phase == "Succeeded" else FAILED
 
 
+def offer_labels_of(given):
+    labels = []
+    for pair in filter(None, given.split(",")):
+        key, _, value = pair.partition("=")
+        if not key or not value:
+            raise ValueError(f"PODS_OFFER_LABELS {given!r} is the offer's own labels, key=value[,key=value]")
+        labels.append((key, value))
+    return labels
+
+
 def compute_of(environ, signer, kube, block_ms):
     given = {name: environ.get(name, "") for name in COMPUTE}
     if not any(given.values()):
@@ -4199,7 +4210,8 @@ def compute_of(environ, signer, kube, block_ms):
         raise ValueError(f"PODS_OFFER {given['PODS_OFFER']!r} starts every pod's name, so it is lowercase letters, digits and inner dashes")
     if not given["PODS_CAPACITY"].isdigit() or int(given["PODS_CAPACITY"]) == 0:
         raise ValueError(f"PODS_CAPACITY {given['PODS_CAPACITY']!r} is the slots this service offers, a number from 1")
-    return Compute(signer, kube, given["PODS_OFFER"], given["PODS_KIND"], given["PODS_SERVICE"], int(given["PODS_CAPACITY"]), block_ms)
+    marks = offer_labels_of(environ.get("PODS_OFFER_LABELS", ""))
+    return Compute(signer, kube, given["PODS_OFFER"], given["PODS_KIND"], given["PODS_SERVICE"], int(given["PODS_CAPACITY"]), block_ms, marks)
 
 
 class Service:
