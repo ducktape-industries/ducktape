@@ -969,6 +969,23 @@ class Create(Served):
         labels = self.created()["metadata"]["labels"]
         self.assertEqual(body["volumes"], [claimed(name, labels) for name in ("out", "in-0", "in-1", "in-2")])
 
+    def test_with_a_forge_cache_the_fetch_step_is_told_its_host_and_nothing_is_mounted(self):
+        self.service.fetching = server.Fetching(image=FETCHING.image, node=FETCHING.node, forge=FETCHING.forge, block_ms=FETCHING.block_ms, forge_cache="forge-cache.pods.svc")
+        self.kube.answer("create", ran(pod_json()))
+        self.call("POST", "/v1/pods", {"image": "toolchain", "inputs": [{"path": "/work/programs", "forge": {"repo": "programs", "commit": "83b18766"}}]})
+        body = self.created()["spec"]
+        (fetch,) = body["initContainers"]
+        self.assertIn({"name": "PODS_FORGE_CACHE", "value": "forge-cache.pods.svc"}, fetch["env"])
+        self.assertEqual([mount["name"] for mount in fetch["volumeMounts"]], ["in-0"])
+        self.assertEqual([volume["name"] for volume in body["volumes"]], ["out", "in-0"])
+
+    def test_with_a_forge_cache_a_pod_without_a_forge_input_is_not_told_of_it(self):
+        self.service.fetching = server.Fetching(image=FETCHING.image, node=FETCHING.node, forge=FETCHING.forge, block_ms=FETCHING.block_ms, forge_cache="forge-cache.pods.svc")
+        self.kube.answer("create", ran(pod_json()))
+        self.call("POST", "/v1/pods", {"image": "toolchain", "inputs": [{"path": "/w/a.wasm", "blob": CHUNKS[0]}]})
+        (fetch,) = self.created()["spec"]["initContainers"]
+        self.assertNotIn("PODS_FORGE_CACHE", [entry["name"] for entry in fetch["env"]])
+
     def test_a_scratch_input_is_an_empty_directory_in_memory_that_nothing_fetches(self):
         self.kube.answer("create", ran(pod_json()))
         inputs = [
@@ -4449,6 +4466,70 @@ class ForgeRefs(unittest.TestCase):
     def test_a_branch_commit_is_checked_out_from_the_clone_alone(self):
         self.assertEqual(self.fetched(self.dev), (self.dev, ["base", "dev"]))
         self.assertEqual(self.log.getvalue().splitlines(), [f"cloned duck://duckpond/forge/programs at {self.dev}"])
+
+    def cached(self):
+        cache = self.base / "cache"
+        cache.mkdir(exist_ok=True)
+        keeper = server.Fetcher(["ducktape"], "https://node.example", "duck://duckpond/forge", self.base / "keeper", block_ms=1000)
+        http = server.ThreadingHTTPServer(("127.0.0.1", 0), server.forge_cache_handler(server.ForgeCache(keeper, cache)))
+        threading.Thread(target=http.serve_forever, daemon=True).start()
+        self.addCleanup(http.server_close)
+        self.addCleanup(http.shutdown)
+        self.enterContext(contextlib.redirect_stderr(io.StringIO()))
+        client = server.ForgeCacheClient(f"http://127.0.0.1:{http.server_address[1]}", cache.as_uri())
+        self.fetcher = server.Fetcher(["ducktape"], "https://node.example", "duck://duckpond/forge", self.base / "home", block_ms=1000, cache=client)
+        return cache
+
+    def test_a_cached_fetch_checks_out_the_commit_with_the_forge_as_origin(self):
+        self.cached()
+        self.assertEqual(self.fetched(self.dev), (self.dev, ["base", "dev"]))
+        data = self.root / "0" / "data"
+        self.assertEqual(self.git("config", "remote.origin.url", cwd=data), "duck://duckpond/forge/programs")
+        self.assertEqual(self.git("rev-parse", "origin/dev", cwd=data), self.dev)
+        self.assertEqual(self.log.getvalue().splitlines(), [f"cloned duck://duckpond/forge/programs at {self.dev} through the forge cache"])
+
+    def test_a_later_cached_fetch_takes_the_new_branch_commits_into_the_kept_mirror(self):
+        cache = self.cached()
+        self.fetched(self.dev)
+        (mirror,) = cache.glob("*.git")
+        work = self.base / "work"
+        self.commit(work, "later")
+        self.git("push", "-q", str(self.base / "forge" / "programs"), "dev", cwd=work)
+        later = self.git("rev-parse", "dev", cwd=work)
+        self.assertEqual(self.fetched(later), (later, ["base", "dev", "later"]))
+        self.assertEqual(self.git("rev-parse", "dev", cwd=mirror), later)
+        self.assertEqual(list(cache.glob("*.git")), [mirror])
+
+    def test_a_commit_only_a_merge_ref_holds_is_fetched_by_its_id_once_then_comes_from_the_cache(self):
+        self.cached()
+        self.assertEqual(self.fetched(self.merge), (self.merge, ["base", "dev", "topic"]))
+        self.assertEqual(self.fetched(self.merge), (self.merge, ["base", "dev", "topic"]))
+        self.assertEqual(self.log.getvalue().count("so it was fetched by its id"), 1)
+
+    def test_a_mirror_that_does_not_refresh_is_dropped_and_the_input_is_cloned_from_the_forge(self):
+        cache = self.cached()
+        self.fetched(self.dev)
+        (mirror,) = cache.glob("*.git")
+        (mirror / "config").write_text("[remote \"origin\"]\n\turl = duck://duckpond/forge/nowhere\n")
+        self.assertEqual(self.fetched(self.dev), (self.dev, ["base", "dev"]))
+        self.assertFalse(mirror.exists())
+        self.assertIn("did not come from the forge cache, so it is cloned from the forge", self.log.getvalue())
+
+    def test_a_cache_that_does_not_answer_leaves_the_input_cloned_from_the_forge(self):
+        self.fetcher = server.Fetcher(["ducktape"], "https://node.example", "duck://duckpond/forge", self.base / "home", block_ms=1000, cache=server.ForgeCacheClient("http://127.0.0.1:9", "git://127.0.0.1:9"))
+        self.assertEqual(self.fetched(self.dev), (self.dev, ["base", "dev"]))
+        self.assertIn("did not come from the forge cache, so it is cloned from the forge", self.log.getvalue())
+
+    def test_the_cache_refuses_a_refresh_without_a_full_commit(self):
+        keeper = server.Fetcher(["ducktape"], "https://node.example", "duck://duckpond/forge", self.base / "keeper", block_ms=1000)
+        with self.assertRaises(server.Refused) as caught:
+            server.ForgeCache(keeper, self.base).refreshed("programs", self.dev[:12])
+        self.assertEqual(caught.exception.status, 400)
+
+    def test_a_short_commit_id_skips_the_cache(self):
+        self.cached()
+        self.assertEqual(self.fetched(self.dev[:12])[0], self.dev)
+        self.assertIn("keeps commits by their full id", self.log.getvalue())
 
 
 UP = {"runner": "desktop", "up": True, "state": "running", "started": "2026-10-20 12:58:31.072128879 +0900 KST", "busy": [], "busy_exit": 0, "heavy_runs": 1}

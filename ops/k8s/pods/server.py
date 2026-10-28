@@ -41,6 +41,11 @@ OUT = "out"
 FETCH = "fetch"
 OUT_PATH = "/out"
 IN_ROOT = "/in"
+FORGE_CACHE_HTTP = 8080
+FORGE_CACHE_GIT = 9418
+FORGE_CACHE_WAIT = 900
+FULL_COMMIT = re.compile(r"[0-9a-f]{40}")
+UNHOOKED = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "safe.directory=*"]
 CLAIM_CLASS = "local-path"
 CLAIM_STORAGE = "1"
 SERVER = "/usr/local/lib/pods/server.py"
@@ -1658,6 +1663,7 @@ class Fetching:
     node: str
     forge: str
     block_ms: int
+    forge_cache: str = ""
 
 
 def resources_of(given):
@@ -1787,18 +1793,27 @@ def spread(spec):
         spec["topologySpreadConstraints"] = [*spreads, SPREAD]
 
 
+def forge_cached(inputs, fetching):
+    has_a_forge_input = any("forge" in given for given in inputs)
+    return bool(fetching.forge_cache) and has_a_forge_input
+
+
 def fetch_container(inputs, fetching):
+    env = [
+        {"name": "PODS_INPUTS", "value": json.dumps(inputs)},
+        {"name": "PODS_NODE", "value": fetching.node},
+        {"name": "PODS_FORGE", "value": fetching.forge},
+        {"name": "PODS_BLOCK_MS", "value": str(fetching.block_ms)},
+    ]
+    mounts = [{"name": f"in-{index}", "mountPath": f"{IN_ROOT}/{index}"} for index, given in enumerate(inputs) if SCRATCH not in given]
+    if forge_cached(inputs, fetching):
+        env.append({"name": "PODS_FORGE_CACHE", "value": fetching.forge_cache})
     return {
         "name": FETCH,
         "image": fetching.image,
         "command": ["python3", SERVER, "fetch"],
-        "env": [
-            {"name": "PODS_INPUTS", "value": json.dumps(inputs)},
-            {"name": "PODS_NODE", "value": fetching.node},
-            {"name": "PODS_FORGE", "value": fetching.forge},
-            {"name": "PODS_BLOCK_MS", "value": str(fetching.block_ms)},
-        ],
-        "volumeMounts": [{"name": f"in-{index}", "mountPath": f"{IN_ROOT}/{index}"} for index, given in enumerate(inputs) if SCRATCH not in given],
+        "env": env,
+        "volumeMounts": mounts,
         "terminationMessagePolicy": "FallbackToLogsOnError",
         "securityContext": confined(),
     }
@@ -5138,7 +5153,7 @@ def handler(service, drain=None):
 
 
 class Fetcher:
-    def __init__(self, ducktape, node, forge, home, runner=run, block_ms=None):
+    def __init__(self, ducktape, node, forge, home, runner=run, block_ms=None, cache=None):
         self.retry_pause = (node_block_ms(node) if block_ms is None else block_ms) / 1000
         self.ducktape = ducktape
         self.node = node
@@ -5147,6 +5162,7 @@ class Fetcher:
         self.runner = runner
         self.password = secrets.token_hex(16)
         self.pause = time.sleep
+        self.cache = cache
 
     def env(self):
         return dict(os.environ, DUCKTAPE_PASSWORD=self.password, NO_COLOR="1", DUCKTAPE_DEVICE_KEY_STORE="file")
@@ -5177,11 +5193,72 @@ class Fetcher:
         if not minted:
             self.must(lambda: self.cli("wallet", "new", "fetch"), "a reading key was not minted")
 
-    def forge_input(self, forge, target):
+    def forge_git(self):
         chain = urlsplit(self.forge).netloc
-        remote = f"{self.forge.rstrip('/')}/{forge['repo']}"
+        return ["git", "-c", f"duck.{chain}.node={self.node}"]
+
+    def forge_remote(self, forge):
+        return f"{self.forge.rstrip('/')}/{forge['repo']}"
+
+    def forge_input(self, forge, target):
+        if self.cache is None:
+            self.cloned(forge, target)
+            return
+        try:
+            self.copied_from_cache(forge, target)
+        except (Refused, OSError, ValueError) as error:
+            why = error.sentence if isinstance(error, Refused) else str(error)
+            print(f"{forge['repo']} at {forge['commit']} did not come from the forge cache, so it is cloned from the forge: {why}", flush=True)
+            self.cloned(forge, target)
+
+    def mirrored(self, git, remote, mirror):
+        partial = mirror.with_suffix(".partial")
+        for left in (partial, mirror):
+            if left.exists():
+                shutil.rmtree(left)
+        ran = self.runner([*git, "clone", "--bare", remote, str(partial)], env=self.env())
+        if ran.code == 0:
+            partial.rename(mirror)
+        return ran
+
+    def refreshed(self, git, remote, mirror):
+        in_mirror = [*git, "-C", str(mirror)]
+        if (mirror / "HEAD").exists():
+            refetch = lambda: self.runner([*in_mirror, "fetch", "--prune", "origin", "+refs/heads/*:refs/heads/*"], env=self.env())
+            doing = f"the forge cache did not take {remote}'s branches"
+        else:
+            refetch = lambda: self.mirrored(git, remote, mirror)
+            doing = f"{remote} was not mirrored into the forge cache"
+        try:
+            self.must(refetch, doing)
+        except Refused:
+            shutil.rmtree(mirror, ignore_errors=True)
+            raise
+
+    def copied_from_cache(self, forge, target):
         commit = forge["commit"]
-        git = ["git", "-c", f"duck.{chain}.node={self.node}"]
+        if not FULL_COMMIT.fullmatch(commit):
+            raise Refused(400, f"the forge cache keeps commits by their full id, and {commit} is not one")
+        remote = self.forge_remote(forge)
+        source, fetched_by_id = self.cache.refreshed(forge["repo"], commit)
+        if fetched_by_id:
+            print(f"{commit} is on no branch of {remote}, so it was fetched by its id", flush=True)
+        git = [*self.forge_git(), *UNHOOKED]
+        inside = [*git, "-C", str(target)]
+        if target.exists():
+            shutil.rmtree(target)
+        self.must(lambda: self.runner([*git, "clone", "--no-checkout", source, str(target)], env=self.env()), f"the forge cache's {forge['repo']} was not copied")
+        on_a_branch = self.runner([*inside, "cat-file", "-e", f"{commit}^{{commit}}"], env=self.env()).code == 0
+        if not on_a_branch:
+            self.must(lambda: self.runner([*inside, "fetch", source, f"refs/fetched/{commit}"], env=self.env()), f"the forge cache's {commit} was not copied")
+        self.must(lambda: self.runner([*inside, "remote", "set-url", "origin", remote], env=self.env()), f"{target}'s origin was not set to {remote}")
+        self.must(lambda: self.runner([*inside, "checkout", "--detach", commit], env=self.env()), f"{forge['repo']} has no commit {commit}")
+        print(f"cloned {remote} at {commit} through the forge cache", flush=True)
+
+    def cloned(self, forge, target):
+        remote = self.forge_remote(forge)
+        commit = forge["commit"]
+        git = self.forge_git()
         inside = [*git, "-C", str(target)]
 
         def clone():
@@ -5238,6 +5315,85 @@ class Fetcher:
                 case other:
                     raise Refused(400, f"input {index} names {other}, not one source")
             shared(target)
+
+
+class ForgeCacheClient:
+    def __init__(self, http, git):
+        self.http = http
+        self.git = git
+
+    def refreshed(self, repo, commit):
+        body = json.dumps({"repo": repo, "commit": commit}).encode()
+        request = urllib.request.Request(f"{self.http}/v1/refresh", data=body, headers={"content-type": "application/json"}, method="POST")
+        with urllib.request.urlopen(request, timeout=FORGE_CACHE_WAIT) as answer:
+            told = json.loads(answer.read())
+        mirror = told.get("mirror") if isinstance(told, dict) else None
+        if not isinstance(mirror, str):
+            raise ValueError(f"the forge cache answered {told!r}, which names no mirror")
+        return f"{self.git}/{mirror}", told.get("fetched_by_id") is True
+
+
+class ForgeCache:
+    def __init__(self, fetcher, root):
+        self.fetcher = fetcher
+        self.root = root
+        self.guard = threading.Lock()
+        self.locks = {}
+
+    def lock_of(self, name):
+        with self.guard:
+            return self.locks.setdefault(name, threading.Lock())
+
+    def refreshed(self, repo, commit):
+        named = isinstance(repo, str) and isinstance(commit, str)
+        if not named:
+            raise Refused(400, "a refresh names a repo and a commit")
+        if not FULL_COMMIT.fullmatch(commit):
+            raise Refused(400, f"the forge cache keeps commits by their full id, and {commit} is not one")
+        name = f"{hashlib.sha256(repo.encode()).hexdigest()}.git"
+        mirror = self.root / name
+        remote = self.fetcher.forge_remote({"repo": repo})
+        git = [*self.fetcher.forge_git(), *UNHOOKED]
+        in_mirror = [*git, "-C", str(mirror)]
+        kept = f"refs/fetched/{commit}"
+        ran = lambda argv: self.fetcher.runner(argv, env=self.fetcher.env())
+        with self.lock_of(name):
+            self.fetcher.refreshed(git, remote, mirror)
+            held = ran([*in_mirror, "cat-file", "-e", f"{commit}^{{commit}}"]).code == 0
+            if held:
+                self.fetcher.must(lambda: ran([*in_mirror, "update-ref", kept, commit]), f"the forge cache did not keep {commit}")
+            else:
+                self.fetcher.must(lambda: ran([*in_mirror, "fetch", "origin", f"+{commit}:{kept}"]), f"{repo} has no commit {commit} on any ref")
+        return {"mirror": name, "fetched_by_id": not held}
+
+
+def forge_cache_handler(cache):
+    class Handler(BaseHTTPRequestHandler):
+        def answer(self, status, body):
+            data = json.dumps(body).encode()
+            self.send_response(status)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_POST(self):
+            if self.path != "/v1/refresh":
+                self.answer(404, {"error": f"{self.path} is not the forge cache's route, POST /v1/refresh"})
+                return
+            try:
+                given = json.loads(self.rfile.read(int(self.headers.get("content-length") or 0)) or b"null")
+                asked = given if isinstance(given, dict) else {}
+                self.answer(200, cache.refreshed(asked.get("repo"), asked.get("commit")))
+            except Refused as refused:
+                self.answer(refused.status, {"error": refused.sentence})
+            except ValueError as error:
+                self.answer(400, {"error": f"the body is not JSON: {error}"})
+
+        def log_message(self, form, *args):
+            say("forge_cache_request", route=self.path, status=args[1] if len(args) > 1 else "")
+
+    return Handler
 
 
 def shared(target):
@@ -5334,13 +5490,27 @@ def hardcap_main():
 
 def fetch_main():
     ducktape = shlex.split(os.environ.get("PODS_DUCKTAPE_CLI", "ducktape"))
-    fetcher = Fetcher(ducktape, os.environ["PODS_NODE"], os.environ["PODS_FORGE"], Path(tempfile.mkdtemp()), block_ms=int(os.environ["PODS_BLOCK_MS"]))
+    host = os.environ.get("PODS_FORGE_CACHE")
+    cache = ForgeCacheClient(f"http://{host}:{FORGE_CACHE_HTTP}", f"git://{host}:{FORGE_CACHE_GIT}") if host else None
+    fetcher = Fetcher(ducktape, os.environ["PODS_NODE"], os.environ["PODS_FORGE"], Path(tempfile.mkdtemp()), block_ms=int(os.environ["PODS_BLOCK_MS"]), cache=cache)
     try:
         fetcher.fetch(json.loads(os.environ["PODS_INPUTS"]), Path(IN_ROOT))
     except Refused as refusal:
         print(refusal.sentence, file=sys.stderr, flush=True)
         Path("/dev/termination-log").write_text(refusal.sentence)
         sys.exit(1)
+
+
+def forge_cache_main():
+    root = Path(os.environ.get("PODS_FORGE_CACHE_ROOT", "/cache"))
+    ducktape = shlex.split(os.environ.get("PODS_DUCKTAPE_CLI", "ducktape"))
+    fetcher = Fetcher(ducktape, os.environ["PODS_NODE"], os.environ["PODS_FORGE"], Path(tempfile.mkdtemp()))
+    cache = ForgeCache(fetcher, root)
+    daemon = subprocess.Popen(["git", *UNHOOKED, "daemon", "--reuseaddr", "--export-all", "--informative-errors", f"--base-path={root}", f"--port={FORGE_CACHE_GIT}", str(root)])
+    server = ThreadingHTTPServer(("0.0.0.0", FORGE_CACHE_HTTP), forge_cache_handler(cache))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    say("forge_cache_serving", root=str(root), http=FORGE_CACHE_HTTP, git=FORGE_CACHE_GIT)
+    sys.exit(f"git daemon ended, exit code {daemon.wait()}")
 
 
 def signal_woken(number, frame):
@@ -5372,7 +5542,8 @@ def main():
         block_ms = node_block_ms(named["PODS_NODE"])
     except (OSError, Refused) as error:
         sys.exit(f"the network's block time was not read from {named['PODS_NODE']}/v1/status, and every retry pauses from it: {error}")
-    fetching = Fetching(image=named["PODS_OUT_IMAGE"], node=named["PODS_NODE"], forge=named["PODS_FORGE"], block_ms=block_ms)
+    forge_cache = os.environ.get("PODS_FORGE_CACHE", "")
+    fetching = Fetching(image=named["PODS_OUT_IMAGE"], node=named["PODS_NODE"], forge=named["PODS_FORGE"], block_ms=block_ms, forge_cache=forge_cache)
     kube = Kube(shlex.split(os.environ.get("PODS_KUBECTL", "kubectl")), os.environ.get("PODS_NAMESPACE", "agents"))
     signer = Signer(shlex.split(os.environ.get("PODS_DUCKTAPE", "ducktape")), Path(os.environ.get("PODS_KEYS", "/keys")))
     try:
@@ -5422,7 +5593,9 @@ if __name__ == "__main__":
             fetch_main()
         case ["hardcap"]:
             hardcap_main()
+        case ["forge-cache"]:
+            forge_cache_main()
         case []:
             main()
         case other:
-            sys.exit(f"usage: server.py [fetch|hardcap], not {' '.join(other)}")
+            sys.exit(f"usage: server.py [fetch|hardcap|forge-cache], not {' '.join(other)}")

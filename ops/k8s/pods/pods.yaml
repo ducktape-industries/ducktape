@@ -670,3 +670,110 @@ spec:
     app: pods
   ports:
     - {name: http, port: 8080, targetPort: http}
+---
+# The forge cache (server.py forge-cache): the fetch step of a pod with a forge input reads its repo from here when
+# the pods service runs with PODS_FORGE_CACHE=forge-cache.pods.svc. Only this pod mounts the claim.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: forge-cache
+  namespace: pods
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: local-path-retain
+  resources:
+    requests:
+      storage: 50Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: forge-cache
+  namespace: pods
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels:
+      app: forge-cache
+  template:
+    metadata:
+      labels:
+        app: forge-cache
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        fsGroup: 1000
+      nodeSelector: {ducktape.industries/builds: latitude}
+      tolerations:
+        - {key: ducktape.industries/builds, operator: Equal, value: latitude, effect: NoSchedule}
+      containers:
+        - name: forge-cache
+          image: "@IMAGE@"
+          command: [python3, /usr/local/lib/pods/server.py, forge-cache]
+          env:
+            - {name: PODS_NODE, value: "http://node-http.duckpond.svc:8844"}
+            - {name: PODS_FORGE, value: "@FORGE@"}
+          ports:
+            - {name: http, containerPort: 8080}
+            - {name: git, containerPort: 9418}
+          readinessProbe:
+            tcpSocket: {port: git}
+          volumeMounts:
+            - {name: mirrors, mountPath: /cache}
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            capabilities: {drop: [ALL]}
+            seccompProfile: {type: RuntimeDefault}
+      volumes:
+        - name: mirrors
+          persistentVolumeClaim: {claimName: forge-cache}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: forge-cache
+  namespace: pods
+spec:
+  selector:
+    app: forge-cache
+  ports:
+    - {name: http, port: 8080, targetPort: http}
+    - {name: git, port: 9418, targetPort: git}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: forge-cache-from-agents
+  namespace: pods
+spec:
+  podSelector:
+    matchLabels: {app: forge-cache}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: agents}
+      ports:
+        - {protocol: TCP, port: 8080}
+        - {protocol: TCP, port: 9418}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: to-forge-cache
+  namespace: agents
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: pods}
+          podSelector:
+            matchLabels: {app: forge-cache}
+      ports:
+        - {protocol: TCP, port: 8080}
+        - {protocol: TCP, port: 9418}

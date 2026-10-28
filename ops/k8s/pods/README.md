@@ -16,7 +16,20 @@ or through a member node's halo forward.
   `../../README.md`, section "Agents' computing on Kubernetes".
 - `server-test.py` covers the service over real HTTP against a recording kubectl, ducktape
   and kubelet: `python3 ops/k8s/pods/server-test.py` (also part of `make test`).
-- `server.py fetch` is each pod's init container, which fetches its inputs.
+- `server.py fetch` is each pod's init container, which fetches its inputs. With
+  `PODS_FORGE_CACHE` set to a host, a pod with a forge input is told that host in its fetch step.
+  The fetch step asks `POST http://HOST:8080/v1/refresh {repo, commit}`, clones the input from
+  `git://HOST:9418/<mirror>` (a commit on no branch from its `refs/fetched/<id>`), and sets the
+  copy's `origin` back to the forge. A pack over the network has every object checked again. Any
+  failure (a refusal, an error, no answer) leaves that input cloned from the forge, as without the
+  cache. The fetch step mounts nothing for it, so the cache constrains no pod's placement.
+- `server.py forge-cache` is that host (`forge-cache` in pods.yaml). It keeps one bare mirror per
+  repo under `PODS_FORGE_CACHE_ROOT` (`/cache`) and serves the mirrors read-only with `git
+  daemon`. Under a per-repo lock, a refresh fetches the mirror's branches (an incremental fetch,
+  or one clone the first time) and keeps the commit as `refs/fetched/<id>`, fetching a commit that
+  is on no branch by its id. A mirror that won't refresh is dropped and cloned again next time. Git
+  runs on the mirrors without hooks or fsmonitor. Nothing is evicted. Its image follows the pods
+  Deployment's, since deploy applies both.
 - `server.py hardcap` prints the cpu and memory `deploy` gives the quota `hardcap`: the
   nodes' allocatable minus the requests of every Running or Pending pod outside `agents`
   (its pod-level request where it states one, else its containers' summed), read with
