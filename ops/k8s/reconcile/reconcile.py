@@ -461,14 +461,18 @@ def pods_declared(text):
     return (image, env, grace), None
 
 
-def serves_pods(egress_text):
+def pods_service(env):
+    return env.get("PODS_SERVICE", "pods")
+
+
+def serves(egress_text, service):
     if egress_text is None:
         return False
     try:
         services = tomllib.loads(egress_text).get("services", {})
     except ValueError:
         return False
-    return isinstance(services, dict) and "pods" in services
+    return isinstance(services, dict) and service in services
 
 
 def pods_plan(text, egress_text, kube):
@@ -476,8 +480,9 @@ def pods_plan(text, egress_text, kube):
     if problem is not None:
         return PodsPlan((problem,))
     image, env, grace = declared
-    if not serves_pods(egress_text):
-        return PodsPlan(("infra's egress file serves no pods service, so the roll's proof that the node reaches pods cannot run",))
+    service = pods_service(env)
+    if not serves(egress_text, service):
+        return PodsPlan((f"infra's egress file serves no {service} service, so the roll's proof that the node reaches {service} cannot run",))
     try:
         deployment = kube.deployment()
         template = deployment["spec"]["template"]
@@ -716,7 +721,7 @@ class Reconcile:
         if grace is not None:
             rollback += f" with termination grace {rolling['before_grace']} seconds"
         lines = [
-            f"infra main {short}: {grace_line}the pods service runs {rolling['image']}, proven: the rollout completed, the node reaches pods, and the running pod's imageID is {digest_of(rolling['image'])}.",
+            f"infra main {short}: {grace_line}the pods service runs {rolling['image']}, proven: the rollout completed, the node reaches {pods_service(rolling.get('env') or {})}, and the running pod's imageID is {digest_of(rolling['image'])}.",
             f"Verify the authorized workload now. If it fails, roll back by hand to {rollback}.",
         ]
         self.report(f"pods-proven-{short}", lines, mention=self.prober)
@@ -728,16 +733,17 @@ class Reconcile:
             actual = self.kube.deployment()["spec"]["template"]["spec"].get("terminationGracePeriodSeconds")
             if actual != grace:
                 problems.append(f"the pods Deployment termination grace is {actual} seconds, not {grace}")
+        service = pods_service(rolling.get("env") or {})
         egress_text = self.state["main_text"]
         if egress_text is None:
-            problems.append("infra holds no egress file, so the node's reach to pods cannot be read")
+            problems.append(f"infra holds no egress file, so the node's reach to {service} cannot be read")
         else:
             try:
-                said = self.cli.egress_set(egress_text, dry=True)["reach"].get("pods", "not in the egress file")
+                said = self.cli.egress_set(egress_text, dry=True)["reach"].get(service, "not in the egress file")
             except Refused as refused:
                 said = f"the node refused the dry run: {refused}"
             if not said.startswith("answered"):
-                problems.append(f"the node does not reach pods: {said}")
+                problems.append(f"the node does not reach {service}: {said}")
         digest = digest_of(rolling["image"])
         running = [pod for pod in self.kube.pods() if not pod["metadata"].get("deletionTimestamp")]
         ids = [held.get("imageID", "") for pod in running for held in pod.get("status", {}).get("containerStatuses", []) if held["name"] == PODS_CONTAINER]

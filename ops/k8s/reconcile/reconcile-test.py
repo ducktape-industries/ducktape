@@ -20,6 +20,7 @@ LIVE = 'relay = true\n[services.pods]\nbase = "http://10.43.80.80:8080"\n'
 SECRETED = LIVE + '[services.anthropic]\nbase = "http://10.43.41.41:4141"\nsecrets = { x-api-key = "CCS_KEY" }\n'
 WITH_MAC = LIVE + '[services.mac]\nbase = "http://10.43.80.81:8080"\n'
 NO_PODS = 'relay = true\n[services.mac]\nbase = "http://10.43.80.81:8080"\n'
+OWN_NAME = 'relay = true\n[services.pods-lat1]\nbase = "http://10.43.80.80:8080"\n'
 PROBER = 17
 CONCERNS = (22,)
 
@@ -815,6 +816,18 @@ class PodsChanges(unittest.TestCase):
             self.assertFalse(pods_verdicts[0][2])
             self.assertIn("serves no pods service", pods_verdicts[0][3])
 
+    def test_a_pods_service_with_its_own_name_needs_that_name_served_not_pods(self):
+        node, cli, forge, kube, reconcile, temp = world()
+        with temp:
+            self.change(forge, 13, pods_toml(POD_B, {"PODS_SERVICE": "pods-lat1"}), OWN_NAME)
+            self.change(forge, 14, pods_toml(POD_B, {"PODS_SERVICE": "pods-lat1"}), LIVE)
+            reconcile.tick()
+            pods_verdicts = [verdict for verdict, context in zip(forge.verdicts, forge.contexts) if context == "reconcile/pods"]
+            by_change = {verdict[0]: verdict for verdict in pods_verdicts}
+            self.assertTrue(by_change[13][2], by_change[13][3])
+            self.assertFalse(by_change[14][2])
+            self.assertIn("serves no pods-lat1 service", by_change[14][3])
+
 
 class PodsMeasuredGrace(unittest.TestCase):
     def declared(self, value):
@@ -933,6 +946,20 @@ class PodsRoll(unittest.TestCase):
             reconcile.tick()
             self.assertEqual(kube.patches, [POD_B, POD_A])
             self.assertIn("the node does not reach pods: failed: refused", cli.posts[0])
+
+    def test_a_pods_service_with_its_own_name_is_proven_by_the_reach_of_that_name(self):
+        node, cli, forge, kube, reconcile, temp = world(pods_text=pods_toml(POD_A))
+        with temp:
+            reconcile.tick()
+            forge.merge("e" * 40, {PATH: OWN_NAME, PODS: pods_toml(POD_B, {"PODS_SERVICE": "pods-lat1"})})
+            reconcile.tick()
+            kube.pod_image = POD_B
+            node.down.add("pods-lat1")
+            kube.streams = [[kube.progress()]]
+            reconcile.tick()
+            self.assertEqual(kube.patches, [POD_B, POD_A])
+            pods_posts = [post for post in cli.posts if "pods" in post and "egress applied" not in post]
+            self.assertIn("the node does not reach pods-lat1: failed: refused", pods_posts[0])
 
     def test_a_running_pod_on_another_digest_rolls_back(self):
         node, cli, forge, kube, reconcile, temp = self.rolled()
