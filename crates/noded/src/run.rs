@@ -1782,7 +1782,7 @@ async fn holding<E: Context>(writing: &mut Writing<E>, block: &Block) -> Result<
         let fetching = async {
             match &source {
                 Some(source) => {
-                    crate::fill::batch(&daemon, source, id, &batching);
+                    crate::fill::batch(&daemon, source, id, block, &batching);
                     daemon
                         .blobs
                         .fetch_or(id, halo::Class::Critical, source)

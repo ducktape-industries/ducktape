@@ -66,32 +66,64 @@ pub(crate) async fn fill<E: Context>(
     }
 }
 
+pub(crate) fn put_by<E: Context>(daemon: &Daemon<E>, block: &node::Block) -> Vec<BlobId> {
+    let Ok(view) = daemon.view() else {
+        return Vec::new();
+    };
+    let Some(role) = view.source().roles().get(abi::role::BLOBS).cloned() else {
+        return Vec::new();
+    };
+    block
+        .frames
+        .iter()
+        .filter_map(|bytes| node::Frame::decode(bytes).ok())
+        .map(|frame| frame.body.submission())
+        .filter(|submission| submission.target == role)
+        .filter_map(|submission| match abi::decode(&submission.payload) {
+            Ok(blob::contract::Op::Put { blobs }) => Some(blobs),
+            _ => None,
+        })
+        .flatten()
+        .map(|entry| entry.id)
+        .filter(|id| !daemon.blobs.store().has(id))
+        .collect()
+}
+
 pub(crate) fn batch<E: Context>(
     daemon: &Arc<Daemon<E>>,
     source: &Client,
     id: BlobId,
+    block: &node::Block,
     batching: &Arc<AtomicBool>,
 ) {
     let busy = batching.swap(true, Ordering::AcqRel);
     if busy {
         return;
     }
+    let mut first = vec![id];
+    for put in put_by(daemon, block) {
+        if !first.contains(&put) {
+            first.push(put);
+        }
+    }
     let asking = daemon.clone();
     let source = source.clone();
     let batching = batching.clone();
     daemon.context.child("batch").spawn(move |_| async move {
-        wanted(&asking, &source, id).await;
+        wanted(&asking, &source, first).await;
         batching.store(false, Ordering::Release);
     });
 }
 
-async fn wanted<E: Context>(daemon: &Daemon<E>, source: &Client, id: BlobId) {
-    let others = daemon
+async fn wanted<E: Context>(daemon: &Daemon<E>, source: &Client, first: Vec<BlobId>) {
+    let mut ids = first;
+    let others: Vec<BlobId> = daemon
         .blobs
         .wanted()
         .into_iter()
-        .filter(|wanted| *wanted != id);
-    let ids: Vec<BlobId> = std::iter::once(id).chain(others).collect();
+        .filter(|wanted| !ids.contains(wanted))
+        .collect();
+    ids.extend(others);
     let asked = ids.len();
     let mut held = Held {
         blobs: &daemon.blobs,
@@ -130,7 +162,7 @@ async fn wanted<E: Context>(daemon: &Daemon<E>, source: &Client, id: BlobId) {
             event = "blobs_batched",
             asked,
             landed,
-            "a block read a blob this node lacks; beside fetching it, the node asked its source in one stream for it and every blob it still wants"
+            "a block read a blob this node lacks; beside fetching it, the node asked its source in one stream for it, every blob the block puts, and every blob it still wants"
         ),
         Some(error) => tracing::warn!(
             target: "ducktape::sync",
