@@ -665,12 +665,16 @@ class Mac(unittest.TestCase):
 
 
 class LaunchAgent(unittest.TestCase):
-    def test_the_rust_tools_on_the_services_path_refuse_before_any_installed_rust(self):
+    def test_rust_comes_first_and_only_the_phone_checks_and_the_two_release_builds_run(self):
         agent = plistlib.loads((HERE / "com.ducktape.mac.plist").read_bytes())
-        self.assertTrue(agent["EnvironmentVariables"]["PATH"].startswith("@CORE@/ops/mac/no-rust:"))
-        for tool in ("cargo", "rustc", "rustup", "rustdoc"):
-            ran = subprocess.run([HERE / "no-rust" / tool, "--version"], capture_output=True, text=True)
-            self.assertEqual((ran.returncode, ran.stderr), (1, f"this Mac builds no Rust: {tool} is refused\n"))
+        env = agent["EnvironmentVariables"]
+        self.assertTrue(env["PATH"].startswith("@RUST@:"))
+        self.assertEqual(env["MAC_ONLY"].splitlines(), [
+            "make -C phone ios-check",
+            "make -C phone ios-driver",
+            'ops/release-macos.sh "$OUT"',
+            'ops/testflight-archive.sh "$OUT"',
+        ])
 
 
 if __name__ == "__main__":

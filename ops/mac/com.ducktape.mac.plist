@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- The mac service's LaunchAgent: ops/mac/mac.py, started at login and again whenever it ends (a crash, a wake that found it gone).
-     The operator replaces @CORE@ (this checkout), @PYTHON@ (a python3.11 or later), @PATH@ (XcodeGen's and the system's, no rustup;
-     ops/mac/no-rust comes first, so cargo, rustc, rustup and rustdoc are refused whichever Rust is installed, rustup's or Homebrew's), @RELAY@ (the relay's Mac port), @DEVICE@ (the kept simulator) and @HOME_DIR@ (with the token in token). MAC_ONLY lists, one per line, the only commands this Mac runs (a check's step,
+     The operator replaces @CORE@ (this checkout), @PYTHON@ (a python3.11 or later), @RUST@ (rustup's proxies, ~/.cargo/bin, first on PATH, so each
+     checkout's rust-toolchain.toml picks its toolchain), @PATH@ (git-remote-duck's, XcodeGen's and the system's), @RELAY@ (the relay's Mac port), @DEVICE@ (the kept simulator) and @HOME_DIR@ (with the token in token). MAC_ONLY lists, one per line, the only commands this Mac runs (a check's step,
      or make -C phone <target> with a build's variables); the Mac fails any other run before it starts and the relay claims no check outside it. Then: cp com.ducktape.mac.plist ~/Library/LaunchAgents/ && launchctl load -w ~/Library/LaunchAgents/com.ducktape.mac.plist -->
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -16,7 +16,7 @@
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key>
-    <string>@CORE@/ops/mac/no-rust:@PATH@</string>
+    <string>@RUST@:@PATH@</string>
     <key>MAC_RELAY</key>
     <string>@RELAY@</string>
     <key>MAC_HOME</key>

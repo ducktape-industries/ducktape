@@ -1,4 +1,0 @@
-#!/bin/sh
-# First on the Mac service's PATH: this Mac builds no Rust, whichever toolchain (rustup's or Homebrew's) is installed.
-echo "this Mac builds no Rust: $(basename "$0") is refused" >&2
-exit 1
