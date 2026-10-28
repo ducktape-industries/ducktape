@@ -50,14 +50,16 @@ impl Reach for Https {
                 .headers_mut()
                 .insert(USER_AGENT, HeaderValue::from_static(AGENT));
             let connector = tokio_tungstenite::Connector::Rustls(unverified()?);
-            let (socket, _) = tokio_tungstenite::connect_async_tls_with_config(
+            let connecting = tokio_tungstenite::connect_async_tls_with_config(
                 request,
                 None,
                 true,
                 Some(connector),
-            )
-            .await
-            .map_err(io::Error::other)?;
+            );
+            let (socket, _) = tokio::time::timeout(crate::quic::IDLE, connecting)
+                .await
+                .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+                .map_err(io::Error::other)?;
             let (sink, stream) = socket.split();
             let send = sink.sink_map_err(io::Error::other).with(|packet: Bytes| {
                 futures::future::ready(Ok::<Message, io::Error>(Message::Binary(packet.to_vec())))

@@ -355,6 +355,19 @@ impl Links {
         self.quic.local()
     }
 
+    pub fn rebind(&self, udp: std::net::UdpSocket) -> io::Result<()> {
+        self.quic.endpoint().rebind(udp)
+    }
+
+    pub fn unlink(&self, key: &PublicKey) {
+        let Some(peer) = self.known(key) else {
+            return;
+        };
+        for link in peer.held().iter() {
+            link.connection.close(0u32.into(), b"let go");
+        }
+    }
+
     pub fn reached_at(&self) -> watch::Receiver<Vec<SocketAddr>> {
         self.mine.subscribe()
     }

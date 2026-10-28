@@ -1,5 +1,5 @@
-// Two keys no one seated, on one host, each holding one stream to the same member and writing
-// answers of tens of kilobytes on it while the other does: every answer arrives whole.
+// Keys no one seated holding streams to one member: two on one host each get every large answer
+// through while the other writes, and one moved to a fresh UDP port or let go reaches it again.
 
 use std::sync::Arc;
 
@@ -105,5 +105,42 @@ fn two_unseated_boxes_on_one_host_each_get_every_large_answer_through_one_member
         };
         assert_eq!(firsts.await.unwrap(), wanted(1));
         assert_eq!(seconds.await.unwrap(), wanted(2));
+    });
+}
+
+#[test]
+fn a_box_moved_to_a_fresh_port_reaches_its_member_again_from_it() {
+    runtime::Runner::default().start(|context| async move {
+        let (relay, relay_halo, relay_seat) = started(&context.child("relay"), 1);
+        relay_halo.seat([relay_seat.clone()]);
+        acknowledge_every_answer(relay_halo.plane().streams(LANE, 64).unwrap());
+        let (_, boxed, _) = started(&context.child("box"), 2);
+        boxed.seat([relay_seat]);
+        let before = boxed.udp().unwrap();
+        let first = answer_from_a_box(boxed.clone(), relay.clone(), 1).await;
+        let fresh = std::net::UdpSocket::bind(std::net::SocketAddr::new(before.ip(), 0)).unwrap();
+        boxed.rebind(fresh).unwrap();
+        let after = boxed.udp().unwrap();
+        assert_ne!(after.port(), before.port());
+        let second = answer_from_a_box(boxed, relay, 2).await;
+        assert_eq!(first.len(), ANSWERS);
+        assert!(second.iter().all(|(mark, _)| *mark == 2), "{second:?}");
+    });
+}
+
+#[test]
+fn a_box_that_lets_its_member_go_reaches_it_again_on_a_fresh_link() {
+    runtime::Runner::default().start(|context| async move {
+        let (relay, relay_halo, relay_seat) = started(&context.child("relay"), 1);
+        relay_halo.seat([relay_seat.clone()]);
+        acknowledge_every_answer(relay_halo.plane().streams(LANE, 64).unwrap());
+        let (_, boxed, _) = started(&context.child("box"), 2);
+        boxed.seat([relay_seat]);
+        let first = answer_from_a_box(boxed.clone(), relay.clone(), 1).await;
+        boxed.unlink(&relay);
+        boxed.unlinked(&relay).await;
+        let second = answer_from_a_box(boxed, relay, 2).await;
+        assert_eq!(first.len(), ANSWERS);
+        assert!(second.iter().all(|(mark, _)| *mark == 2), "{second:?}");
     });
 }

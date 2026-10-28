@@ -14,7 +14,7 @@ use borsh::{BorshDeserialize, BorshSerialize};
 use commonware_codec::DecodeExt as _;
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use futures::channel::{mpsc, oneshot};
-use futures::{FutureExt as _, Stream, StreamExt as _};
+use futures::{Stream, StreamExt as _};
 use halo::{Class, Halo, Lane, Seat};
 use host::{Layer, RECENT, Tip};
 use node::{BLOCK_BYTES, Frame, Preconfirm, Source};
@@ -478,6 +478,12 @@ pub async fn serve_box<E: commonware_runtime::Metrics>(
             attempts = 0;
             continue;
         };
+        let relays_told_nothing = matches!(error, Error::Silent(_));
+        if relays_told_nothing {
+            for member in halo.members().candidates(halo.me(), None) {
+                halo.unlink(&member);
+            }
+        }
         attempts += 1;
         if attempts.is_power_of_two() {
             tracing::info!(
@@ -488,6 +494,14 @@ pub async fn serve_box<E: commonware_runtime::Metrics>(
                 "the box could not read its node or reach a relay; it tries again"
             );
         }
+        if let Err(error) = moved_to_a_fresh_port(&halo) {
+            tracing::info!(
+                target: TARGET,
+                event = "egress_box_unmoved",
+                %error,
+                "the box could not move halo to a fresh UDP port; it tries again from the one it has"
+            );
+        }
         match block_time {
             Some(block_time) => tokio::time::sleep(block_time).await,
             None => {
@@ -495,6 +509,13 @@ pub async fn serve_box<E: commonware_runtime::Metrics>(
             }
         }
     }
+}
+
+fn moved_to_a_fresh_port(halo: &Halo) -> std::io::Result<std::net::SocketAddr> {
+    let bound = halo.udp()?;
+    let fresh = std::net::UdpSocket::bind(std::net::SocketAddr::new(bound.ip(), 0))?;
+    halo.rebind(fresh)?;
+    halo.udp()
 }
 
 async fn silence(client: &Client, heard: &AtomicU64) -> Error {
@@ -576,7 +597,7 @@ async fn serve_round(
                 if unlisted {
                     break;
                 }
-                unreached.push(relay);
+                unreached.push(format!("{relay}: {error}"));
                 continue;
             }
         };
@@ -599,21 +620,10 @@ async fn serve_round(
         return Ok(());
     }
     drop(relisted);
-    if !served && unreached.is_empty() {
-        return Err(Error::Unrelayed);
+    if !served {
+        return Err(Error::Unrelayed(unreached.join("; ")));
     }
-    let unlinked: Vec<&PublicKey> = unreached
-        .iter()
-        .filter(|relay| halo.linked(relay).now_or_never().is_none())
-        .collect();
-    if served || unlinked.is_empty() {
-        return next_block(client).await;
-    }
-    let linked = unlinked
-        .into_iter()
-        .map(|relay| Box::pin(halo.linked(relay)));
-    futures::future::select_all(linked).await;
-    Ok(())
+    next_block(client).await
 }
 
 struct Server {

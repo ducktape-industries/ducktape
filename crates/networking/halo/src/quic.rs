@@ -20,7 +20,7 @@ use crate::members::Members;
 
 pub const ALPN: &[u8] = b"ducktape-halo";
 const NAME: &str = "ducktape-halo";
-const IDLE: Duration = Duration::from_secs(30);
+pub(crate) const IDLE: Duration = Duration::from_secs(30);
 const KEEP_ALIVE: Duration = Duration::from_secs(10);
 const ED25519_PKCS8: [u8; 16] = [
     0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
@@ -46,7 +46,11 @@ pub enum Error {
 
 impl Error {
     pub fn unanswered(&self) -> bool {
-        matches!(self, Error::Connection(quinn::ConnectionError::TimedOut))
+        match self {
+            Error::Connection(quinn::ConnectionError::TimedOut) => true,
+            Error::Io(error) => error.kind() == std::io::ErrorKind::TimedOut,
+            _ => false,
+        }
     }
 }
 
