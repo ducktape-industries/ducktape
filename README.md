@@ -1248,8 +1248,10 @@ node together with a `Put` frame, signed by the active wallet key's account,
 that names each blob by id, length and kind. The node keeps the bytes only
 when the frame is a valid put naming exactly those blobs, then submits it.
 The program in the blobs role records the put as a numbered bundle. Every
-member gathers every bundle over halo, asking the member that relayed the
-put first, then the validators, then the residents. A validator that holds
+member gathers every bundle over halo. A validator gathering a bundle not yet
+held asks the member that relayed the put first, the one node that holds it
+then; everything else, a resident's gathering and a block's read, asks the
+validators first, then that member, then the residents. A validator that holds
 every blob of a bundle, each checked against its id and declared kind, signs
 a receipt with its node key. Once two thirds of the current validators have
 receipted a bundle, the blobs program marks it held, and stops listing who

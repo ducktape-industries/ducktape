@@ -73,7 +73,12 @@ impl Members {
             .collect()
     }
 
-    pub fn candidates(&self, me: &PublicKey, first: Option<&PublicKey>) -> Vec<PublicKey> {
+    pub fn candidates(
+        &self,
+        me: &PublicKey,
+        sender: Option<&PublicKey>,
+        sender_first: bool,
+    ) -> Vec<PublicKey> {
         let seats = self.read();
         let mut validators: Vec<&PublicKey> = Vec::new();
         let mut residents: Vec<&PublicKey> = Vec::new();
@@ -87,7 +92,15 @@ impl Members {
         }
         validators.sort();
         residents.sort();
-        let ordered = first.into_iter().chain(validators).chain(residents);
+        let (early, late) = match sender_first {
+            true => (sender, None),
+            false => (None, sender),
+        };
+        let ordered = early
+            .into_iter()
+            .chain(validators)
+            .chain(late)
+            .chain(residents);
         let mut candidates: Vec<PublicKey> = Vec::new();
         for key in ordered {
             let askable = key != me && seats.contains_key(key);
@@ -146,24 +159,24 @@ mod tests {
     }
 
     #[test]
-    fn a_fetch_asks_the_sender_then_the_validators_then_the_residents_never_itself() {
+    fn a_fetch_asks_the_sender_first_only_when_told_and_otherwise_after_the_validators() {
         let members = Members::default();
         members.seat([seat(0, true), seat(1, true), seat(2, false), seat(3, false)]);
+        assert_eq!(
+            members.candidates(&key(1), Some(&key(3)), true),
+            [key(3), key(0), key(2)]
+        );
+        assert_eq!(
+            members.candidates(&key(1), Some(&key(3)), false),
+            [key(0), key(3), key(2)]
+        );
         let mut validators = vec![key(0), key(1)];
         validators.sort();
-        let mut residents = vec![key(2), key(3)];
-        residents.sort();
-        let asked = members.candidates(&key(1), Some(&key(3)));
-        let others: Vec<PublicKey> = validators
-            .into_iter()
-            .chain(residents)
-            .filter(|other| *other != key(1) && *other != key(3))
-            .collect();
-        let expected: Vec<PublicKey> = std::iter::once(key(3)).chain(others).collect();
-        assert_eq!(asked, expected);
+        let expected: Vec<PublicKey> = validators.into_iter().chain([key(3)]).collect();
+        assert_eq!(members.candidates(&key(2), Some(&key(1)), false), expected);
         assert!(
             members
-                .candidates(&key(0), Some(&key(9)))
+                .candidates(&key(0), Some(&key(9)), true)
                 .iter()
                 .all(|k| *k != key(9))
         );

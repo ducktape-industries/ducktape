@@ -950,6 +950,12 @@ impl Inner {
         })
     }
 
+    fn unheld(&self, id: &BlobId) -> bool {
+        self.state().open.values().any(|open| {
+            !open.bundle.held() && open.bundle.blobs.iter().any(|entry| entry.id == *id)
+        })
+    }
+
     /// Asks each candidate member in turn until one gives the blob; failing that, the reason
     /// the round names.
     async fn round(
@@ -965,8 +971,14 @@ impl Inner {
         }
         let me = self.halo.me();
         let sender = self.sender(id);
+        let receipting = self.halo.members().validator(me) && class != Class::Critical;
+        let sender_first = receipting && self.unheld(id);
         let mut missed = NO_MEMBER_GAVE_IT;
-        for peer in self.halo.members().candidates(me, sender.as_ref()) {
+        for peer in self
+            .halo
+            .members()
+            .candidates(me, sender.as_ref(), sender_first)
+        {
             let pulled = self.pull(&peer, id, declared, class).await;
             let Err(reason) = pulled else {
                 return Ok(());
