@@ -56,8 +56,12 @@ fn acknowledge_every_answer(lane: Streams<Arc<Links>>) {
                     if stream.read_exact(&mut answer).await.is_err() {
                         return;
                     }
-                    let whole = answer.iter().all(|byte| *byte == answer[0]);
+                    let mark = answer[0];
+                    let whole = answer.iter().all(|byte| *byte == mark);
                     let ack = if whole { len } else { 0 };
+                    if stream.write_u8(mark).await.is_err() {
+                        return;
+                    }
                     if stream.write_u32_le(ack).await.is_err() {
                         return;
                     }
@@ -67,7 +71,7 @@ fn acknowledge_every_answer(lane: Streams<Arc<Links>>) {
     });
 }
 
-async fn answer_from_a_box(halo: Arc<Halo>, relay: PublicKey, mark: u8) -> Vec<u32> {
+async fn answer_from_a_box(halo: Arc<Halo>, relay: PublicKey, mark: u8) -> Vec<(u8, u32)> {
     let lane = halo.plane().streams(LANE, 0).unwrap();
     let mut stream = lane.open(&relay, Class::Member, b"").await.unwrap();
     let mut acknowledged = Vec::new();
@@ -76,7 +80,8 @@ async fn answer_from_a_box(halo: Arc<Halo>, relay: PublicKey, mark: u8) -> Vec<u
         let mut framed = (len as u32).to_le_bytes().to_vec();
         framed.extend(std::iter::repeat_n(mark, len));
         stream.write_all(&framed).await.unwrap();
-        acknowledged.push(stream.read_u32_le().await.unwrap());
+        let marked = stream.read_u8().await.unwrap();
+        acknowledged.push((marked, stream.read_u32_le().await.unwrap()));
     }
     acknowledged
 }
@@ -93,10 +98,12 @@ fn two_unseated_boxes_on_one_host_each_get_every_large_answer_through_one_member
         second.seat([relay_seat]);
         let firsts = tokio::spawn(answer_from_a_box(first, relay.clone(), 1));
         let seconds = tokio::spawn(answer_from_a_box(second, relay, 2));
-        let wanted: Vec<u32> = (0..ANSWERS)
-            .map(|answer| ((2 << 10) + answer * (16 << 10)) as u32)
-            .collect();
-        assert_eq!(firsts.await.unwrap(), wanted);
-        assert_eq!(seconds.await.unwrap(), wanted);
+        let wanted = |mark: u8| -> Vec<(u8, u32)> {
+            (0..ANSWERS)
+                .map(|answer| (mark, ((2 << 10) + answer * (16 << 10)) as u32))
+                .collect()
+        };
+        assert_eq!(firsts.await.unwrap(), wanted(1));
+        assert_eq!(seconds.await.unwrap(), wanted(2));
     });
 }
