@@ -537,3 +537,14 @@ async fn every_message_a_relay_tells_the_box_counts_as_heard() {
     assert!(served);
     assert_eq!(server.heard.load(Ordering::Relaxed), 4);
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("connection lost")]
+struct Lost(#[source] std::io::Error);
+
+#[test]
+fn a_lost_stream_is_said_with_the_reason_its_connection_ended() {
+    let timed_out = std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out");
+    let lost = std::io::Error::new(std::io::ErrorKind::NotConnected, Lost(timed_out));
+    assert_eq!(with_causes(&lost), "connection lost: timed out");
+}

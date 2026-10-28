@@ -94,6 +94,17 @@ impl Verdict {
     }
 }
 
+fn with_causes(error: &std::io::Error) -> String {
+    let mut said = error.to_string();
+    let mut cause = std::error::Error::source(error);
+    while let Some(underneath) = cause {
+        said.push_str(": ");
+        said.push_str(&underneath.to_string());
+        cause = underneath.source();
+    }
+    said
+}
+
 pub async fn write<W: AsyncWrite + Unpin>(
     writer: &mut W,
     message: &impl BorshSerialize,
@@ -188,12 +199,13 @@ async fn relay<E: Context, S: AsyncRead + AsyncWrite + Send + 'static>(
         gone = push(&daemon, key, &writer) => gone,
         gone = take(&daemon, reader, &writer) => gone,
     };
+    let error = gone.error().map(with_causes);
     tracing::info!(
         target: TARGET,
         event = "egress_box_gone",
         %from,
         reason = gone.reason(),
-        error = gone.error().map(tracing::field::display),
+        error = error.as_deref(),
         "a box serving egress over the lane left this node"
     );
 }
@@ -657,7 +669,15 @@ impl Server {
             loop {
                 let message = match read::<_, ToBox>(&mut reader, u32::MAX as usize).await {
                     Ok(message) => message,
-                    Err(_) => break,
+                    Err(error) => {
+                        tracing::info!(
+                            target: TARGET,
+                            event = "egress_relay_unread",
+                            error = %with_causes(&error),
+                            "the box's stream from its relay node ended"
+                        );
+                        break;
+                    }
                 };
                 count.fetch_add(1, Ordering::Relaxed);
                 if let ToBox::Taken { tag, verdict } = message {

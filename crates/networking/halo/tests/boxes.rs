@@ -1,0 +1,102 @@
+// Two keys no one seated, on one host, each holding one stream to the same member and writing
+// answers of tens of kilobytes on it while the other does: every answer arrives whole.
+
+use std::sync::Arc;
+
+use commonware_cryptography::Signer as _;
+use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
+use commonware_runtime::{Runner as _, Supervisor as _, tokio as runtime};
+use halo::{Class, Config, Halo, Lane, Links, Queues, Seat, Streams};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+const LANE: &str = "box";
+const ANSWERS: usize = 24;
+
+fn table() -> Vec<Lane> {
+    vec![Lane {
+        name: LANE.into(),
+        id: 0,
+        cap: Class::Member,
+        enabled: true,
+        pinned: false,
+        since: 0,
+    }]
+}
+
+fn started(context: &runtime::Context, seed: u64) -> (PublicKey, Arc<Halo>, Seat) {
+    let identity = PrivateKey::from_seed(seed);
+    let key = identity.public_key();
+    let config = Config {
+        egress_bytes_per_sec: None,
+        udp: std::net::UdpSocket::bind("0.0.0.0:0").unwrap().into(),
+        reach: halo::Https::shared(),
+        queues: Queues::default(),
+    };
+    let halo = Arc::new(Halo::start(context, identity, config).unwrap());
+    halo.plane().lanes(table());
+    let seat = Seat {
+        key: key.clone(),
+        halo: Some(format!("127.0.0.1:{}", halo.udp().unwrap().port())),
+        https: None,
+        validator: true,
+    };
+    (key, halo, seat)
+}
+
+fn acknowledge_every_answer(lane: Streams<Arc<Links>>) {
+    tokio::spawn(async move {
+        while let Some(inbound) = lane.accept().await {
+            let mut stream = inbound.stream;
+            tokio::spawn(async move {
+                loop {
+                    let Ok(len) = stream.read_u32_le().await else {
+                        return;
+                    };
+                    let mut answer = vec![0u8; len as usize];
+                    if stream.read_exact(&mut answer).await.is_err() {
+                        return;
+                    }
+                    let whole = answer.iter().all(|byte| *byte == answer[0]);
+                    let ack = if whole { len } else { 0 };
+                    if stream.write_u32_le(ack).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+}
+
+async fn answer_from_a_box(halo: Arc<Halo>, relay: PublicKey, mark: u8) -> Vec<u32> {
+    let lane = halo.plane().streams(LANE, 0).unwrap();
+    let mut stream = lane.open(&relay, Class::Member, b"").await.unwrap();
+    let mut acknowledged = Vec::new();
+    for answer in 0..ANSWERS {
+        let len = (2 << 10) + answer * (16 << 10);
+        let mut framed = (len as u32).to_le_bytes().to_vec();
+        framed.extend(std::iter::repeat_n(mark, len));
+        stream.write_all(&framed).await.unwrap();
+        acknowledged.push(stream.read_u32_le().await.unwrap());
+    }
+    acknowledged
+}
+
+#[test]
+fn two_unseated_boxes_on_one_host_each_get_every_large_answer_through_one_member() {
+    runtime::Runner::default().start(|context| async move {
+        let (relay, relay_halo, relay_seat) = started(&context.child("relay"), 1);
+        relay_halo.seat([relay_seat.clone()]);
+        acknowledge_every_answer(relay_halo.plane().streams(LANE, 64).unwrap());
+        let (_, first, _) = started(&context.child("first"), 2);
+        let (_, second, _) = started(&context.child("second"), 3);
+        first.seat([relay_seat.clone()]);
+        second.seat([relay_seat]);
+        let firsts = tokio::spawn(answer_from_a_box(first, relay.clone(), 1));
+        let seconds = tokio::spawn(answer_from_a_box(second, relay, 2));
+        let wanted: Vec<u32> = (0..ANSWERS)
+            .map(|answer| ((2 << 10) + answer * (16 << 10)) as u32)
+            .collect();
+        assert_eq!(firsts.await.unwrap(), wanted);
+        assert_eq!(seconds.await.unwrap(), wanted);
+    });
+}
