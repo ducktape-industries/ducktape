@@ -84,6 +84,10 @@ RESOURCES_TOOK = 20
 RESOURCES_ASSIGNMENT = 8
 RESOURCES_HOLDS = 9
 RESOURCES_DESCRIBE = 21
+RESOURCES_OFFERS = 5
+IMAGE_LABEL = "image"
+LOCAL_IMAGES = "localhost:5000/"
+UNFOUND = re.compile(r"not ?found", re.IGNORECASE)
 CARD_KIND = "card"
 LOST = 6
 PARK = 1
@@ -97,6 +101,7 @@ REPORTED = NOTE + "reported"
 PRESERVED = NOTE + "preserved"
 KEEP = NOTE + "keep"
 KEPT = NOTE + "kept"
+UNPULLED = NOTE + "unpulled"
 SHOTS_WRITTEN = "shots written"
 LOG_KIND = "log"
 SPREAD = {"maxSkew": 1, "topologyKey": "kubernetes.io/hostname", "whenUnsatisfiable": "ScheduleAnyway", "labelSelector": {"matchExpressions": [{"key": NOTE + "chain", "operator": "Exists"}]}}
@@ -956,10 +961,82 @@ def lapse_of(reply):
     return reader.u64() if reader.u8() == 1 else EGRESS_WAIT
 
 
-def resources_offer(name, kind, capacity, service):
+def resources_offer(name, kind, capacity, service, labels=()):
     reach = u8(0) + borsh_text(service) + borsh_bytes(b"")
     terms = borsh_option(None, None) + u8(0)
-    return u8(RESOURCES_OFFER) + borsh_text(name) + borsh_text(kind) + borsh_vec([]) + u64(capacity) + reach + terms + u8(CONTAINER_ISOLATION)
+    marked = borsh_vec([borsh_text(key) + borsh_text(value) for key, value in labels])
+    return u8(RESOURCES_OFFER) + borsh_text(name) + borsh_text(kind) + marked + u64(capacity) + reach + terms + u8(CONTAINER_ISOLATION)
+
+
+def image_labels(images):
+    return [(IMAGE_LABEL, image) for image in sorted(images)]
+
+
+def resources_offers(kind, after):
+    return u8(RESOURCES_OFFERS) + borsh_text(kind) + borsh_option(after, borsh_bytes) + u8(0)
+
+
+def count_of(reader):
+    return int.from_bytes(reader.take(4), "little")
+
+
+def offer_of(reader):
+    provider = reader.u64()
+    name = reader.bytes().decode(errors="replace")
+    reader.bytes()
+    labels = [(reader.bytes().decode(errors="replace"), reader.bytes().decode(errors="replace")) for _ in range(count_of(reader))]
+    reader.u64()
+    if reader.u8() == 0:
+        reader.bytes()
+        reader.bytes()
+    if reader.u8() == 1:
+        reader.u64()
+    reader.u8()
+    if reader.u8() == 2:
+        reader.take(4)
+    reader.u8()
+    reader.u64()
+    if reader.u8() == 1:
+        reader.u64()
+    reader.u64()
+    if reader.u8() == 1:
+        reader.u64()
+        reader.u64()
+        for _ in range(count_of(reader)):
+            reader.bytes()
+            reader.u64()
+    reader.u8()
+    return provider, name, labels
+
+
+def offers_of(reply):
+    reader = Reader(reply)
+    if reader.u8() != RESOURCES_OFFERS:
+        raise Refused(502, "resources answered a kind's offers with something else")
+    reader.u64()
+    offers = [offer_of(reader) for _ in range(count_of(reader))]
+    return offers, (reader.bytes() if reader.u8() == 1 else None)
+
+
+def image_ref(name):
+    named, at, digest = name.partition("@")
+    if not at:
+        return name
+    head, slash, last = named.rpartition("/")
+    return f"{head}{slash}{last.partition(':')[0]}@{digest}"
+
+
+def node_images(node):
+    images = (node.get("status") or {}).get("images") or []
+    return {image_ref(name) for image in images for name in image.get("names") or [] if name.startswith(LOCAL_IMAGES)}
+
+
+def unpulled(pod):
+    ran = state_of((pod.get("status") or {}).get("containerStatuses", []), RUN)
+    if ran is None or ran["state"] != "waiting" or ran["reason"] != "ErrImagePull" or UNFOUND.search(ran["message"] or "") is None:
+        return None
+    images = [container.get("image") for container in (pod.get("spec") or {}).get("containers") or [] if container.get("name") == RUN]
+    return images[0] if images else None
 
 
 def resources_beat(name, free, readings=()):
@@ -2222,6 +2299,9 @@ def exit_line(pod):
         why = (fetched["message"] or "").strip().splitlines()
         detail = f": {why[-1]}" if why else ""
         return f"pod {name} ended: fetching its inputs failed, exit code {fetched['exit_code']}{detail}"
+    lacked = (pod["metadata"].get("annotations") or {}).get(UNPULLED)
+    if lacked:
+        return f"pod {name} ended: {lacked}"
     if status.get("phase") == "Failed":
         return f"pod {name} ended: {status.get('reason') or 'failed'}"
     return None
@@ -3736,6 +3816,9 @@ class Compute:
         self.provider = None
         self.described = set()
         self.undescribed = set()
+        self.images = lambda: set()
+        self.labelled = set()
+        self.unpulling = set()
         self.adopting = threading.Lock()
         self.spawn = lambda target, *args: threading.Thread(target=target, args=args, daemon=True).start()
         self.pause = time.sleep
@@ -3763,7 +3846,51 @@ class Compute:
             raise Refused(502, "this service's key acts as no account, so it offers no compute")
         self.provider = provider
         self.tag = tag_of(provider, self.offer)
-        self.sent(resources_offer(self.offer, self.kind, self.capacity, self.service), "offered")
+        self.labelled = self.images()
+        self.sent(resources_offer(self.offer, self.kind, self.capacity, self.service, image_labels(self.labelled)), "offered")
+
+    def relabelled(self):
+        images = self.images()
+        if images != self.labelled:
+            self.sent(resources_offer(self.offer, self.kind, self.capacity, self.service, image_labels(images)), "offered")
+            self.labelled = images
+
+    def holders(self, image):
+        found, after = [], None
+        try:
+            while True:
+                offers, after = offers_of(self.asked(RESOURCES_PROGRAM, resources_offers(self.kind, after), f"the {self.kind} offers"))
+                found += [f"{name} (provider {provider})" for provider, name, labels in offers if (IMAGE_LABEL, image) in labels and (provider, name) != (self.provider, self.offer)]
+                if after is None:
+                    return found
+        except Refused as refused:
+            say("pods_compute_unread", offer=self.offer, detail=json.dumps(refused.sentence))
+            return None
+
+    def lacking(self, name, image):
+        with self.lock:
+            if name in self.unpulling:
+                return
+            self.unpulling.add(name)
+        self.spawn(self.lacked, name, image)
+
+    def lacked(self, name, image):
+        annotated = False
+        try:
+            holders = self.holders(image_ref(image))
+            if holders is None:
+                them = f"which {self.kind} offers hold it was not read"
+            elif holders:
+                them = f"offers that hold it: {', '.join(holders)}"
+            else:
+                them = f"no other {self.kind} offer reports holding it"
+            why = f"provider {self.offer} doesn't hold its image {image}; {them}"
+            say("pods_compute_unpulled", offer=self.offer, pod=name, detail=json.dumps(why))
+            annotated = self.kube.annotate(name, UNPULLED, why).code == 0
+        finally:
+            if not annotated:
+                with self.lock:
+                    self.unpulling.discard(name)
 
     def requested(self):
         listed = self.kube.labelled(REQUESTER)
@@ -3785,6 +3912,10 @@ class Compute:
             self.pause(lapse * self.block_ms / 3000)
 
     def beat(self):
+        try:
+            self.relabelled()
+        except Refused:
+            pass
         try:
             pods = self.requested()
             readings, used = self.load()
@@ -3884,6 +4015,10 @@ class Compute:
         preserving = PLACEMENT in labels
         deleted = event.get("type") == "DELETED"
         noted = REPORTED in (meta.get("annotations") or {})
+        lacking = None if deleted or not preserving or UNPULLED in (meta.get("annotations") or {}) else unpulled(pod)
+        if lacking is not None:
+            self.lacking(meta["name"], lacking)
+            return
         outcome = ended_outcome(pod) if preserving else took_outcome(pod)
         if not deleted and (outcome is None or placement in self.undescribed) and (pod.get("spec") or {}).get("nodeName"):
             self.describing(pod, placement)
@@ -3893,6 +4028,7 @@ class Compute:
                 self.reporting.discard(placement)
                 self.described.discard(placement)
                 self.undescribed.discard(placement)
+                self.unpulling.discard(meta["name"])
             if held or noted or (outcome is None and not deleted):
                 return
             if not deleted:
@@ -4046,6 +4182,7 @@ class Service:
         compute.pause = self.background.pause
         self.compute = compute
         compute.load = self.node_load
+        compute.images = self.node_images
         self.notifier.ended = compute.ended
         compute.offered()
         self.background.start(self.notifier.watch, f"{TOOK},{MANAGED[0]}!={MANAGED[1]}", compute.ended)
@@ -4882,6 +5019,14 @@ class Service:
             except (OSError, ValueError, Refused) as error:
                 say("pods_load_unread", node=node["metadata"]["name"], detail=json.dumps(str(error)))
         return readings, used
+
+    def node_images(self):
+        selector = "=".join(self.nodes) if self.nodes is not None else None
+        listed = self.kube.nodes(selector)
+        if listed.code != 0:
+            say("pods_images_unread", detail=json.dumps(failed(listed)))
+            return self.compute.labelled if self.compute is not None else set()
+        return set().union(*(node_images(node) for node in json.loads(listed.out).get("items", [])))
 
     def usage(self):
         pods = self.items(self.kube.list(), "the pods were not listed")

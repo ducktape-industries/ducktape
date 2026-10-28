@@ -104,6 +104,15 @@ or through a member node's halo forward.
   summary: `node.<name>.cpu_used_m`, `cpu_m`, `memory_used`, `memory`, `disk_used` and `disk` (bytes, the node's
   filesystem), and each held run's own use from the same summaries, as `run.<request>.<attempt>.cpu_used_m`,
   `memory_used` and `disk_used` (its pod's ephemeral storage) with `run.<request>.<attempt>.node.<name>` (1) naming its node, which the Compute view draws per node and run.
+  The offer labels the `localhost:5000/` images the nodes `PODS_NODES` selects hold, as their `status.images` list them
+  (read through the kube API, never the registry; the kubelet lists at most `nodeStatusMaxImages`, 50 by default,
+  largest first, so a node holding more leaves its smallest out and another offer's run may miss it as a holder) as `("image", "<repo>@<digest>")` or `("image", "<repo>:<tag>")`,
+  and a beat offers again when that set changes. A placed run whose run container the kubelet can't pull
+  because its image isn't found (`ErrImagePull` with a not-found message) ends at once: the service
+  annotates the pod `ducktape.industries/unpulled` with "provider <offer> doesn't hold its image <image>;
+  offers that hold it: <name> (provider <n>), …" (the other offers of the kind labelled with that image),
+  that sentence is its end line, and it is reported `Failed` and goes like any ended run. Any other pull
+  failure is left to the kubelet's retries.
   Once a run's pod is on a node, the service describes it once with resources `Describe`: a blob of kind
   `card` holding its pod, node, requester, notify channel and thread, inputs, and each container's image,
   command, args, workdir and env names (never values). With none of them set, nothing of this runs. Set some but not all, and the service

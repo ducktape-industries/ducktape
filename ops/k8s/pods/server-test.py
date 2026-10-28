@@ -5812,6 +5812,7 @@ class ComputeSigner:
         self.returned = "00ff"
         self.pages = {None: ([], None)}
         self.states = {}
+        self.offers = None
 
     def key(self):
         return b"k" * 32
@@ -5837,6 +5838,8 @@ class ComputeSigner:
                 if request == server.resources_assignment(asked, attempt):
                     return ran(bytes([8, 1]) + holding(asked, attempt, False, state))
             return ran(bytes([8, 0]))
+        if program == "ducktape-industries/resources" and request == server.resources_offers("compute", None) and self.offers is not None:
+            return ran(self.offers)
         if program == "egress" and request[:1] == server.u8(server.EGRESS_PLACED):
             placed = server.u8(0) if self.placed is None else server.u8(1) + server.u64(self.placed[0]) + server.u32(self.placed[1])
             return ran(server.u8(server.EGRESS_PLACED) + placed)
@@ -5853,6 +5856,20 @@ def holding(request, attempt, notary, state=(1,)):
     noted = server.u8(1) + server.u64(5) + text("notary") if notary else server.u8(0)
     reason = text("default") + text("56") + server.u64(0) + server.u32(1) + server.u8(4)
     return server.u64(request) + server.u32(attempt) + server.u64(21) + text("lat1") + noted + server.u64(900) + reason + bytes(state)
+
+
+def offers_reply(offers):
+    views = b""
+    for provider, name, labels, odd in offers:
+        marked = server.borsh_vec([text(key) + text(value) for key, value in labels])
+        terms = (server.u8(1) + server.u64(7) if odd else server.u8(0)) + server.u8(0)
+        isolation = server.u8(2) + server.u32(5) if odd else server.u8(1)
+        offer = text(name) + text("compute") + marked + server.u64(4) + server.u8(0) + text("pods-x") + server.borsh_bytes(b"") + terms + isolation
+        idle = server.u8(1) + server.u64(5) if odd else server.u8(0)
+        row = server.u64(provider) + offer + server.u8(0) + server.u64(1) + idle + server.u64(9)
+        beat = server.u8(1) + server.u64(10) + server.u64(2) + server.borsh_vec([text("node.a.cpu_m") + server.u64(1)]) if odd else server.u8(0)
+        views += row + beat + server.u8(1)
+    return bytes([server.RESOURCES_OFFERS]) + server.u64(960) + server.u32(len(offers)) + views + server.u8(0)
 
 
 def placed_containers(run):
@@ -5889,6 +5906,9 @@ class ComputeKube:
 
     def annotate(self, name, key, value):
         self.annotated.append((name, key, value))
+        if getattr(self, "refusing_annotate", False):
+            return ran("", code=1, err="Error from server (Conflict)")
+        return ran()
 
     def label(self, name, key, value):
         self.labels.append((name, key, value))
@@ -6281,6 +6301,90 @@ class Compute(unittest.TestCase):
         self.assertEqual(compute.free(), 1)
         kube.placed.append({"metadata": {"name": "f", "labels": {server.TOOK: "5.1"}}, "status": {"phase": "Running"}})
         self.assertEqual(compute.free(), 0)
+
+    def test_an_offer_labels_the_local_images_its_nodes_hold(self):
+        self.assertEqual(server.image_ref("localhost:5000/toolchain:0d51@sha256:aa"), "localhost:5000/toolchain@sha256:aa")
+        self.assertEqual(server.image_ref("localhost:5000/toolchain:0d51"), "localhost:5000/toolchain:0d51")
+        node = {"status": {"images": [
+            {"names": ["localhost:5000/toolchain@sha256:aa", "localhost:5000/toolchain:0d51"]},
+            {"names": ["docker.io/library/busybox@sha256:cc"]},
+        ]}}
+        self.assertEqual(server.node_images(node), {"localhost:5000/toolchain@sha256:aa", "localhost:5000/toolchain:0d51"})
+        labelled = server.resources_offer("lat1", "compute", 3, "pods-lat", [("image", "x")])
+        bare = server.resources_offer("lat1", "compute", 3, "pods-lat")
+        head = bytes([4]) + text("lat1") + text("compute")
+        self.assertEqual(labelled, head + server.u32(1) + text("image") + text("x") + bare[len(head) + 4:])
+
+    def test_a_beat_offers_again_only_when_its_nodes_images_change(self):
+        compute, signer, _ = offering(None)
+        images = {"localhost:5000/toolchain@sha256:aa"}
+        compute.images = lambda: set(images)
+        compute.offered()
+        first = ("ducktape-industries/resources", server.resources_offer("lat1", "compute", 3, "pods-lat", [("image", "localhost:5000/toolchain@sha256:aa")]))
+        self.assertEqual(signer.submits, [first])
+        compute.beat()
+        beat = ("ducktape-industries/resources", server.resources_beat("lat1", compute.free()))
+        self.assertEqual(signer.submits[1:], [beat])
+        images.add("localhost:5000/toolchain@sha256:bb")
+        compute.beat()
+        both = server.image_labels(images)
+        again = ("ducktape-industries/resources", server.resources_offer("lat1", "compute", 3, "pods-lat", both))
+        self.assertEqual(signer.submits[2:], [again, beat])
+
+    def test_a_kinds_offers_are_read_with_their_labels(self):
+        signer = ComputeSigner(None)
+        signer.offers = offers_reply([(92, "zk2", [("image", "i")], False), (39, "zk1", [], True)])
+        offers, after = server.offers_of(signer.query("ducktape-industries/resources", server.resources_offers("compute", None)).out)
+        self.assertEqual(offers, [(92, "zk2", [("image", "i")]), (39, "zk1", [])])
+        self.assertIsNone(after)
+
+    def test_a_run_whose_image_its_provider_lacks_ends_failed_naming_who_holds_it(self):
+        compute, signer, kube = offering((12, 1))
+        compute.offered()
+        held = "localhost:5000/toolchain@sha256:bb"
+        signer.offers = offers_reply([(21, "lat1", [("image", held)], False), (92, "zk2", [("image", held)], True), (39, "zk1", [("image", "localhost:5000/toolchain@sha256:aa")], False)])
+        image = "localhost:5000/toolchain:b240@sha256:bb"
+        spec = {"containers": [{"name": "run", "image": image}, {"name": "out", "image": "localhost:5000/pods@sha256:00"}]}
+        meta = {"name": "lat1-yd2n-7", "labels": {server.PLACEMENT: "12.1"}}
+        missing = {"waiting": {"reason": "ErrImagePull", "message": f'failed to pull and unpack image "{image}": failed to resolve reference "{image}": {image}: not found'}}
+        for state in ({"waiting": {"reason": "ErrImagePull", "message": "dial tcp 127.0.0.1:5000: i/o timeout"}}, {"waiting": {"reason": "ImagePullBackOff", "message": f'Back-off pulling image "{image}"'}}):
+            compute.ended({"type": "MODIFIED", "object": {"metadata": meta, "spec": spec, "status": placed_containers(state)}})
+        self.assertEqual(kube.annotated, [])
+        pod = {"metadata": meta, "spec": spec, "status": placed_containers(missing)}
+        compute.ended({"type": "MODIFIED", "object": pod})
+        compute.ended({"type": "MODIFIED", "object": pod})
+        why = f"provider lat1 doesn't hold its image {image}; offers that hold it: zk2 (provider 92)"
+        self.assertEqual(kube.annotated, [("lat1-yd2n-7", server.UNPULLED, why)])
+        self.assertEqual(signer.submits[1:], [])
+        lacked = {**meta, "annotations": {server.UNPULLED: why}}
+        backoff = placed_containers({"waiting": {"reason": "ImagePullBackOff", "message": "Back-off"}})
+        ended = {"metadata": lacked, "spec": spec, "status": backoff}
+        self.assertEqual(server.exit_line(ended), f"pod lat1-yd2n-7 ended: {why}")
+        compute.ended({"type": "MODIFIED", "object": ended})
+        self.assertEqual(signer.submits[1:], [("ducktape-industries/resources", server.resources_report(12, 1, server.FAILED))])
+        self.assertEqual(kube.annotated[1:], [("lat1-yd2n-7", server.PRESERVED, ""), ("lat1-yd2n-7", server.REPORTED, "reported")])
+        self.assertEqual(compute.free(), 3)
+        signer.offers = offers_reply([], )
+        other = {**meta, "name": "lat1-yd2n-8"}
+        compute.ended({"type": "MODIFIED", "object": {"metadata": other, "spec": spec, "status": placed_containers(missing)}})
+        self.assertEqual(kube.annotated[-1], ("lat1-yd2n-8", server.UNPULLED, f"provider lat1 doesn't hold its image {image}; no other compute offer reports holding it"))
+
+    def test_an_unpulled_run_whose_annotation_failed_is_tried_again_on_its_next_pull_error(self):
+        compute, signer, kube = offering((12, 1))
+        compute.offered()
+        signer.offers = bytes([server.RESOURCES_OFFERS]) + bytes(3)
+        image = "localhost:5000/toolchain:b240@sha256:bb"
+        spec = {"containers": [{"name": "run", "image": image}, {"name": "out", "image": "localhost:5000/pods@sha256:00"}]}
+        meta = {"name": "lat1-yd2n-7", "labels": {server.PLACEMENT: "12.1"}}
+        missing = {"waiting": {"reason": "ErrImagePull", "message": f'failed to pull and unpack image "{image}": failed to resolve reference "{image}": {image}: not found'}}
+        pod = {"metadata": meta, "spec": spec, "status": placed_containers(missing)}
+        kube.refusing_annotate = True
+        compute.ended({"type": "MODIFIED", "object": pod})
+        kube.refusing_annotate = False
+        compute.ended({"type": "MODIFIED", "object": pod})
+        compute.ended({"type": "MODIFIED", "object": pod})
+        why = f"provider lat1 doesn't hold its image {image}; which compute offers hold it was not read"
+        self.assertEqual(kube.annotated, [("lat1-yd2n-7", server.UNPULLED, why)] * 2)
 
     def test_a_pod_whose_inputs_failed_to_fetch_is_reported_failed(self):
         compute, signer, _ = offering((12, 1))
