@@ -306,9 +306,10 @@ directory takes a reflink, keeps a snapshot of its state in
 `snapshots/<height>/`; a validator makes none, since the clone holds its
 writer up. At the last block of each epoch, after that block's commit and
 the next epoch's seating, and before the next block's commit, the writer
-clones every program's
-commitment files (every runtime partition under `state::partition_prefix`)
-into the snapshot's `runtime/` and
+clones each of every program's commitment files (every runtime partition
+under `state::partition_prefix`) whose device, inode, length or times moved
+since the snapshot before it into the snapshot's `runtime/`; a thread of its
+own then hard-links the unchanged files from that snapshot and
 writes its `manifest`, a borsh `statesync::Manifest`: the tip and each
 program's sync target, the root and op range its copy opens at. Beside it,
 `anchor` holds the borsh `statesync::Anchor` that finalized that tip, captured

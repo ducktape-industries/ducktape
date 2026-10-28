@@ -891,6 +891,7 @@ async fn start<E: Context>(
                     workspace.dir().join(crate::snapshot::DIR),
                     workspace.runtime_dir(),
                     crate::snapshot::reflink,
+                    crate::snapshot::tick,
                     snapshot_removals,
                     known,
                     daemon.network.epoch_length,

@@ -15,8 +15,8 @@ use statesync::{Anchor, Head, Manifest};
 
 use super::place::{discarded, moved};
 use super::{
-    ANCHOR, DIR, Kept, MANIFEST, RUNTIME, Reflink, Refused, Removals, Snapshots, fetched, resumed,
-    served, swept,
+    ANCHOR, DIR, Kept, MANIFEST, RUNTIME, Reflink, Refused, Removals, Snapshots, Tick, fetched,
+    resumed, served, swept,
 };
 use crate::wire::snapshot::{Ask, Part, Resume};
 
@@ -61,10 +61,28 @@ fn runner(dir: &Path) -> tokio::Runner {
 
 const EPOCH: u64 = 8;
 
+fn settled(_: &Path) -> io::Result<(i64, i64)> {
+    Ok((i64::MAX, 0))
+}
+
+fn same_tick(_: &Path) -> io::Result<(i64, i64)> {
+    Ok((i64::MIN, 0))
+}
+
 fn following(
     dir: &Path,
     runtime: &Path,
     reflink: Reflink,
+    finalized: watch::Receiver<u64>,
+) -> Snapshots {
+    ticking(dir, runtime, reflink, settled, finalized)
+}
+
+fn ticking(
+    dir: &Path,
+    runtime: &Path,
+    reflink: Reflink,
+    tick: Tick,
     finalized: watch::Receiver<u64>,
 ) -> Snapshots {
     let removals = Removals::start(dir.to_owned()).unwrap();
@@ -72,6 +90,7 @@ fn following(
         dir.to_owned(),
         runtime.to_owned(),
         reflink,
+        tick,
         removals,
         finalized,
         EPOCH,
@@ -217,7 +236,7 @@ fn a_follower_replaying_finalized_epochs_clones_nothing_until_it_reaches_the_new
     assert_eq!(cloned, [0, 0, 0, 0, 0, 0, 0, 1]);
     finalized.send_replace(9 * EPOCH);
     kept.keep(9 * EPOCH - 1, &prefixes(), &empty_head(9 * EPOCH - 1));
-    assert_eq!(CLONED.load(Ordering::SeqCst), 2);
+    assert_eq!(CLONED.load(Ordering::SeqCst), 1);
     drop(kept);
     assert_eq!(listed(&snapshots_dir), [(9 * EPOCH - 1).to_string()]);
 }
@@ -453,7 +472,7 @@ async fn a_snapshot_a_download_reads_stays_until_its_answer_ends_and_goes_then()
     let mut answer = Box::pin(served(kept, Ask::default()));
     let head = answer.next().await.unwrap().unwrap();
     snapshots.keep(15, &prefixes(), &empty_head(15));
-    snapshots.removals.settled();
+    snapshots.settled();
     assert_eq!(listed(&snapshots_dir), ["15", "7"]);
     let serving = snapshots.removals.served().load_full().unwrap();
     assert_eq!(serving.height, 15);
@@ -482,6 +501,7 @@ async fn a_download_resumed_after_a_newer_snapshot_took_over_holds_the_newer_one
     let short = fetched(pieces(&whole[..whole.len() / 2], 7), &into).await;
     assert!(short.is_err());
     snapshots.keep(15, &prefixes(), &empty_head(15));
+    snapshots.settled();
     let resume = resumed(&into).await.unwrap();
     assert_eq!(resume.as_ref().map(|resume| resume.height), Some(7));
     let newer = snapshots.removals.served().load_full().unwrap();
@@ -523,14 +543,14 @@ async fn a_stalled_download_is_cut_once_two_newer_snapshots_land_and_its_snapsho
         2 * unit + 1
     );
     snapshots.keep(15, &prefixes(), &empty_head(15));
-    snapshots.removals.settled();
+    snapshots.settled();
     assert_eq!(
         listed(&snapshots_dir),
         ["15", "7"],
         "the one before the newest stays"
     );
     snapshots.keep(23, &prefixes(), &empty_head(23));
-    snapshots.removals.settled();
+    snapshots.settled();
     assert_eq!(
         listed(&snapshots_dir),
         ["23"],
@@ -679,4 +699,67 @@ fn a_placed_snapshot_replaces_the_commitments_it_names_in_the_runtime_and_a_disc
     assert!(!staging.exists(), "the download stays after a discard");
     let left = BTreeMap::from([("elsewhere/0".to_owned(), b"the node's".to_vec())]);
     assert_eq!(tree(&runtime), left);
+}
+
+static CHANGED: AtomicUsize = AtomicUsize::new(0);
+
+fn changed(copy: &File, source: &File) -> Result<(), Refused> {
+    CHANGED.fetch_add(1, Ordering::SeqCst);
+    copied(copy, source)
+}
+
+#[test]
+fn a_snapshot_clones_only_what_changed_since_the_one_before_it_and_links_the_rest() {
+    use std::io::Write as _;
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = temp.path().join("runtime");
+    partition_with_a_file(&runtime);
+    let tail = runtime.join(partition()).join("0001");
+    std::fs::write(&tail, b"tail").unwrap();
+    let snapshots_dir = temp.path().join(DIR);
+    let mut kept = snapshots(&snapshots_dir, &runtime, changed);
+    kept.keep(7, &prefixes(), &empty_head(7));
+    assert_eq!(CHANGED.load(Ordering::SeqCst), 2);
+    let mut appended = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&tail)
+        .unwrap();
+    appended.write_all(b"+").unwrap();
+    kept.keep(15, &prefixes(), &empty_head(15));
+    assert_eq!(CHANGED.load(Ordering::SeqCst), 3);
+    kept.settled();
+    let held = snapshots_dir.join("15").join(RUNTIME).join(partition());
+    assert_eq!(std::fs::read(held.join("0000")).unwrap(), b"ops");
+    assert_eq!(std::fs::read(held.join("0001")).unwrap(), b"tail+");
+    drop(kept);
+    assert_eq!(listed(&snapshots_dir), ["15"]);
+}
+
+static REWRITTEN: AtomicUsize = AtomicUsize::new(0);
+
+fn rewritten(copy: &File, source: &File) -> Result<(), Refused> {
+    REWRITTEN.fetch_add(1, Ordering::SeqCst);
+    copied(copy, source)
+}
+
+#[test]
+fn a_file_last_changed_in_the_tick_of_a_cut_is_cloned_again_at_the_next_one() {
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = temp.path().join("runtime");
+    partition_with_a_file(&runtime);
+    let snapshots_dir = temp.path().join(DIR);
+    let mut kept = ticking(
+        &snapshots_dir,
+        &runtime,
+        rewritten,
+        same_tick,
+        watch::channel(0).1,
+    );
+    kept.keep(7, &prefixes(), &empty_head(7));
+    std::fs::write(runtime.join(partition()).join("0000"), b"opz").unwrap();
+    kept.keep(15, &prefixes(), &empty_head(15));
+    assert_eq!(REWRITTEN.load(Ordering::SeqCst), 2);
+    kept.settled();
+    let held = snapshots_dir.join("15").join(RUNTIME).join(partition());
+    assert_eq!(std::fs::read(held.join("0000")).unwrap(), b"opz");
 }
