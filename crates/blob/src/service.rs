@@ -298,6 +298,14 @@ impl Service {
         self.inner.fetch(id, class, None::<&Nowhere>).await
     }
 
+    pub fn wanted(&self) -> Vec<BlobId> {
+        let wanted: Vec<BlobId> = self.inner.state().wanted.keys().copied().collect();
+        wanted
+            .into_iter()
+            .filter(|id| !self.inner.store.has(id))
+            .collect()
+    }
+
     pub async fn fetch_or(&self, id: BlobId, class: Class, source: &impl Source) -> Fetched {
         self.inner.fetch(id, class, Some(source)).await
     }

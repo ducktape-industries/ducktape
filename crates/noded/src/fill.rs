@@ -6,13 +6,14 @@ use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use futures::stream::{FuturesUnordered, StreamExt as _};
 
 use abi::BlobId;
 use blob::service::{Kept, Service, Source};
-use statesync::{Failure, Fault as _};
+use statesync::{Exchange as _, Failure, Fault as _, Install as _};
 
 use crate::{Client, Context, Daemon, Error, Result, View, offload};
 
@@ -35,7 +36,7 @@ pub(crate) async fn fill<E: Context>(
         blobs: &daemon.blobs,
         landed: BTreeSet::new(),
         keeping: FuturesUnordered::new(),
-        width: std::thread::available_parallelism().map_or(1, NonZeroUsize::get),
+        width: width(),
         following: Some(following),
     };
     let context = daemon.context.child("fill");
@@ -63,6 +64,87 @@ pub(crate) async fn fill<E: Context>(
             "the node keeps the blobs it fetched without knowing that its state still names each"
         );
     }
+}
+
+pub(crate) fn batch<E: Context>(
+    daemon: &Arc<Daemon<E>>,
+    source: &Client,
+    id: BlobId,
+    batching: &Arc<AtomicBool>,
+) {
+    let busy = batching.swap(true, Ordering::AcqRel);
+    if busy {
+        return;
+    }
+    let asking = daemon.clone();
+    let source = source.clone();
+    let batching = batching.clone();
+    daemon.context.child("batch").spawn(move |_| async move {
+        wanted(&asking, &source, id).await;
+        batching.store(false, Ordering::Release);
+    });
+}
+
+async fn wanted<E: Context>(daemon: &Daemon<E>, source: &Client, id: BlobId) {
+    let others = daemon
+        .blobs
+        .wanted()
+        .into_iter()
+        .filter(|wanted| *wanted != id);
+    let ids: Vec<BlobId> = std::iter::once(id).chain(others).collect();
+    let asked = ids.len();
+    let mut held = Held {
+        blobs: &daemon.blobs,
+        landed: BTreeSet::new(),
+        keeping: FuturesUnordered::new(),
+        width: width(),
+        following: None,
+    };
+    let answers = source.stream_blobs(ids.clone());
+    futures::pin_mut!(answers);
+    let mut failed: Option<String> = None;
+    for id in ids {
+        let answer = match answers.next().await {
+            Some(Ok(answer)) => answer,
+            Some(Err(error)) => {
+                failed = Some(error.to_string());
+                break;
+            }
+            None => break,
+        };
+        let Some(framed) = answer else {
+            continue;
+        };
+        if let Err(error) = held.install(id, framed).await {
+            failed = Some(error.to_string());
+            break;
+        }
+    }
+    if let Err(error) = held.drained().await {
+        failed.get_or_insert(error.to_string());
+    }
+    let landed = held.landed.len();
+    match failed {
+        None => tracing::info!(
+            target: "ducktape::sync",
+            event = "blobs_batched",
+            asked,
+            landed,
+            "a block read a blob this node lacks; beside fetching it, the node asked its source in one stream for it and every blob it still wants"
+        ),
+        Some(error) => tracing::warn!(
+            target: "ducktape::sync",
+            event = "blobs_unbatched",
+            asked,
+            landed,
+            %error,
+            "the source did not stream every blob the node asked for, or one did not install; each block still fetches what it reads on its own"
+        ),
+    }
+}
+
+fn width() -> usize {
+    std::thread::available_parallelism().map_or(1, NonZeroUsize::get)
 }
 
 fn unfilled(reason: &'static str, error: &dyn std::fmt::Display) {

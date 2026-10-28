@@ -3,12 +3,14 @@
 // key, admitted only for a member, and lapses once its anchor leaves the window; the follower renews it.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use abi::{Refusal, reason};
 use commonware_codec::DecodeExt as _;
 use commonware_cryptography::ed25519::PublicKey;
 use futures::StreamExt as _;
 use host::ANCHOR_WINDOW;
+use statesync::{Failure, Fault as _};
 
 use crate::client::Heights;
 use crate::{Client, Context, Daemon};
@@ -68,6 +70,8 @@ async fn opened<E: Context>(
 
 pub(crate) async fn hold<E: Context>(daemon: Arc<Daemon<E>>, source: Client) {
     let epoch = daemon.network.epoch_length.max(1);
+    let pause = Duration::from_millis(daemon.descriptor.block_time_ms);
+    let mut unanswered: u64 = 0;
     let mut tips = daemon.tips.subscribe();
     let mut held: Option<Holding> = None;
     let mut refused_in: Option<u64> = None;
@@ -86,11 +90,26 @@ pub(crate) async fn hold<E: Context>(daemon: Arc<Daemon<E>>, source: Client) {
                     }
                     held = Some(holding);
                     refused_in = None;
+                    unanswered = 0;
                 }
-                Err(error) => {
-                    unheld(tip, &error);
-                    refused_in = Some(tip / epoch);
-                }
+                Err(error) => match error.failure() {
+                    Failure::Transient(_) => {
+                        unanswered += 1;
+                        let worth_a_line = unanswered == 1
+                            || unanswered.is_multiple_of(statesync::ATTEMPTS_PER_LINE);
+                        if worth_a_line {
+                            unheld(tip, &error);
+                        }
+                        retained_once = false;
+                        daemon.context.sleep(pause).await;
+                        continue;
+                    }
+                    Failure::Definite => {
+                        unheld(tip, &error);
+                        retained_once = false;
+                        refused_in = Some(tip / epoch);
+                    }
+                },
             }
         }
         let next = async {
@@ -128,6 +147,6 @@ fn unheld(from: u64, error: &crate::Error) {
         event = "blobs_unretained",
         from,
         %error,
-        "the source did not hold the blobs released past this node's tip; it asks again next epoch, and a block that reads a blob the source let go re-adopts the state"
+        "the source did not hold the blobs released past this node's tip; it asks again every block time while the source does not answer, next epoch when it refuses, and a block that reads a blob the source let go re-adopts the state"
     );
 }

@@ -1366,6 +1366,11 @@ ends or the source first fails to answer it (`blobs_deferred`), after which it
 goes on beside the blocks: a joined node holds the blobs its state names before it follows, so
 catching up never waits on them one at a time, and a restart fetches only the
 remainder (`blobs_filled` logs how many it asked for and the seconds it took).
+A re-adoption is followed by the same fill before the next block. A block that
+reads a blob the node still lacks fetches it as before and, beside that, asks the
+source in one stream (one at a time) for it and every blob the node still wants
+from the bundles it applied and does not hold (`blobs_batched`), and a hold the source failed to answer is asked again
+every block time.
 It writes as many blobs at once as the machine has threads, each through the same per-blob owner a fetch over halo takes, so it leaves a
 blob another fetch is pulling to that fetch, and a block that needs a blob
 takes it over. It goes past each blob the source no longer serves. Once the

@@ -924,6 +924,7 @@ async fn start<E: Context>(
             rpc_cpus,
             unmarked: None,
             corrupt: false,
+            batching: Arc::default(),
             workspace: workspace.clone(),
             closed: None,
         };
@@ -1305,6 +1306,7 @@ struct Writing<E: Context> {
     rpc_cpus: Vec<usize>,
     unmarked: Option<u64>,
     corrupt: bool,
+    batching: Arc<std::sync::atomic::AtomicBool>,
     workspace: Workspace,
     closed: Option<Arc<statesync::Published<E>>>,
 }
@@ -1775,9 +1777,11 @@ async fn holding<E: Context>(writing: &mut Writing<E>, block: &Block) -> Result<
         );
         let daemon = writing.daemon.clone();
         let source = writing.source.clone();
+        let batching = writing.batching.clone();
         let fetching = async {
             match &source {
                 Some(source) => {
+                    crate::fill::batch(&daemon, source, id, &batching);
                     daemon
                         .blobs
                         .fetch_or(id, halo::Class::Critical, source)
@@ -1841,6 +1845,15 @@ async fn holding<E: Context>(writing: &mut Writing<E>, block: &Block) -> Result<
             Raced::Held(held) => return Ok(held),
         };
         Box::pin(readopted(writing, joined.anchor, head, past, block, id)).await?;
+        let (following, filling) = futures::channel::oneshot::channel();
+        let filler = daemon.clone();
+        daemon
+            .context
+            .child("refill")
+            .spawn(move |_| crate::fill::fill(filler, source, following));
+        if let Raced::Held(held) = racing(writing, filling).await {
+            return Ok(held);
+        }
     }
 }
 
