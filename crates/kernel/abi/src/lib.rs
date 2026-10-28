@@ -2057,6 +2057,29 @@ pub mod role {
             pub closed: bool,
         }
 
+        /// Who, beside the validators' vote, opens, repins and closes links and sets ports.
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+        #[borsh(use_discriminant = true)]
+        #[repr(u8)]
+        pub enum Holder {
+            /// The validators' vote alone.
+            Vote = 0,
+            /// One account, beside the vote.
+            Account(AccountNumber) = 1,
+            /// Any of several accounts, beside the vote.
+            Accounts(Vec<AccountNumber>) = 2,
+        }
+
+        impl Holder {
+            pub fn lists(&self, account: AccountNumber) -> bool {
+                match self {
+                    Holder::Vote => false,
+                    Holder::Account(held) => *held == account,
+                    Holder::Accounts(held) => held.contains(&account),
+                }
+            }
+        }
+
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
         #[borsh(use_discriminant = true)]
         #[repr(u8)]
@@ -2108,6 +2131,9 @@ pub mod role {
                 low: Option<ProvenLow>,
                 packets: Vec<Proven>,
             } = 9,
+            Hold {
+                holder: Holder,
+            } = 10,
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -2123,6 +2149,7 @@ pub mod role {
             Named { network: NetworkId, name: String } = 6,
             Home = 7,
             Linked { name: String } = 8,
+            Holder = 9,
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -2138,6 +2165,7 @@ pub mod role {
             Named(Vec<AccountNumber>) = 6,
             Home(NetworkId) = 7,
             Linked(Vec<NetworkId>) = 8,
+            Holder(Holder) = 9,
         }
     }
 }

@@ -1,5 +1,5 @@
 use abi::role::crosspond::{
-    Acked, CertificateKind, Header, Op, Packet, Proven, ProvenAck, ProvenLow, Query, Reply,
+    Acked, CertificateKind, Header, Holder, Op, Packet, Proven, ProvenAck, ProvenLow, Query, Reply,
     Settled, StateProof, Status, commitment_key, low_key, settled_key,
 };
 use abi::{Foreign, Refusal};
@@ -238,6 +238,12 @@ fn the_crosspond_role_takes_its_ops_at_their_tags() {
                 }],
             },
         ),
+        (
+            10,
+            Op::Hold {
+                holder: Holder::Account(17),
+            },
+        ),
     ];
     for (expected, op) in ops {
         assert_eq!(tag(&op), expected, "{op:?}");
@@ -279,6 +285,7 @@ fn the_crosspond_role_asks_and_answers_at_its_tags() {
         Query::Linked {
             name: "sealpond".into(),
         },
+        Query::Holder,
     ];
     for (expected, query) in queries.into_iter().enumerate() {
         assert_eq!(usize::from(tag(&query)), expected, "{query:?}");
@@ -295,7 +302,14 @@ fn the_crosspond_role_asks_and_answers_at_its_tags() {
         Reply::Named(vec![18]),
         Reply::Home(network),
         Reply::Linked(vec![network]),
+        Reply::Holder(Holder::Accounts(vec![17, 21])),
     ];
+    let holders = [Holder::Vote, Holder::Account(17), Holder::Accounts(vec![17])];
+    for (expected, holder) in holders.into_iter().enumerate() {
+        assert_eq!(usize::from(tag(&holder)), expected, "{holder:?}");
+    }
+    assert!(Holder::Accounts(vec![17, 22]).lists(22));
+    assert!(!Holder::Vote.lists(17));
     for (expected, reply) in replies.into_iter().enumerate() {
         assert_eq!(usize::from(tag(&reply)), expected, "{reply:?}");
         assert_eq!(abi::decode::<Reply>(&abi::encode(&reply)).unwrap(), reply);
