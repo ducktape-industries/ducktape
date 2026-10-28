@@ -183,7 +183,7 @@ impl<E: crate::Context> Lanes<E> {
 
     /// An announce to every member.
     pub fn announce(&mut self, forward: Forward) {
-        for member in self.halo.members().candidates(&self.me, None) {
+        for member in self.halo.members().candidates(&self.me, None, false) {
             self.hand(member, ToPeer::Control(forward.clone()));
         }
     }
@@ -244,7 +244,7 @@ impl<E: crate::Context> Lanes<E> {
             self.resets.clear();
             return None;
         }
-        let seated = self.halo.members().candidates(&self.me, None);
+        let seated = self.halo.members().candidates(&self.me, None, false);
         self.peers.retain(|member, _| seated.contains(member));
         self.resets.retain(|member, _| seated.contains(member));
         Some(seated)

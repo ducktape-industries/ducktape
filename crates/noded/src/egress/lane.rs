@@ -480,7 +480,7 @@ pub async fn serve_box<E: commonware_runtime::Metrics>(
         };
         let relays_told_nothing = matches!(error, Error::Silent(_));
         if relays_told_nothing {
-            for member in halo.members().candidates(halo.me(), None) {
+            for member in halo.members().candidates(halo.me(), None, false) {
                 halo.unlink(&member);
             }
         }
@@ -585,7 +585,7 @@ async fn serve_round(
     halo.plane().lanes(seating.lanes);
     let order: Vec<PublicKey> = halo
         .members()
-        .candidates(halo.me(), None)
+        .candidates(halo.me(), None, false)
         .into_iter()
         .filter(|key| relays.contains(key))
         .collect();
