@@ -152,3 +152,29 @@ fn serve_of_registered_services_alone_is_sent_without_membership() {
     let mut own = Desk::new(vec!["echo".into(), "relay".into()]);
     assert!(own.read(reading(&[], &[], false)).is_empty());
 }
+
+fn evicted(desk: &mut Desk) -> Vec<Step> {
+    desk.read(reading(&[], &[], true))
+}
+
+#[test]
+fn a_carried_serve_is_signed_again_while_the_chain_still_records_other_services() {
+    let mut desk = served();
+    assert_eq!(evicted(&mut desk), [Step::Send(Purpose::Serve)]);
+    desk.sent(&Purpose::Serve, Sent::Carried);
+    assert!(desk.read(reading(&[], &["relay"], true)).is_empty());
+    assert_eq!(evicted(&mut desk), [Step::Send(Purpose::Serve)]);
+    desk.sent(&Purpose::Serve, Sent::Carried);
+    assert_eq!(evicted(&mut desk), [Step::Send(Purpose::Serve)]);
+}
+
+#[test]
+fn a_refused_serve_waits_for_the_next_session_and_is_signed_again_on_it() {
+    let mut desk = served();
+    assert_eq!(evicted(&mut desk), [Step::Send(Purpose::Serve)]);
+    let refused = Refusal::new(reason::UNAUTHORIZED, "not assigned");
+    desk.sent(&Purpose::Serve, Sent::Refused(refused));
+    assert!(evicted(&mut desk).is_empty());
+    desk.reconnected();
+    assert_eq!(evicted(&mut desk), [Step::Send(Purpose::Serve)]);
+}

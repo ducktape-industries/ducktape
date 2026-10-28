@@ -656,6 +656,7 @@ impl Server {
     }
 
     async fn session<S: AsyncRead + AsyncWrite + Send>(&mut self, stream: S) -> bool {
+        self.desk.reconnected();
         let (mut reader, writer) = tokio::io::split(stream);
         let link = Link {
             writer: tokio::sync::Mutex::new(writer),

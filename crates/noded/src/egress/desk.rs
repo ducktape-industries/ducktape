@@ -303,6 +303,12 @@ impl Desk {
         self.serve = Sending::Unsigned;
     }
 
+    pub fn reconnected(&mut self) {
+        if self.serve == Sending::Done {
+            self.serve = Sending::Unsigned;
+        }
+    }
+
     pub fn read(&mut self, reading: Reading) -> Vec<Step> {
         let mut steps = Vec::new();
         let assigned: BTreeSet<u64> = reading.assigned.iter().map(|row| row.id).collect();
@@ -406,7 +412,11 @@ impl Desk {
                 Some(Step::Send(Purpose::Serve))
             }
             Sent::Untaken => None,
-            Sent::Carried | Sent::Refused(_) => {
+            Sent::Carried => {
+                self.serve = Sending::Unsigned;
+                None
+            }
+            Sent::Refused(_) => {
                 self.serve = Sending::Done;
                 None
             }
