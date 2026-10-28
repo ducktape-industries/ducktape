@@ -1,5 +1,6 @@
 """Exercise watch against a recorded /v1/status and simulated node, Kubernetes API, disks and CLI: each check, each transition, and posts that land, fail or land unseen; run by `make test`."""
 import importlib.util
+import hashlib
 import json
 import pathlib
 import tempfile
@@ -52,7 +53,19 @@ HOVER = [
     (1792580558874, 10_100_000_000),
     (1792580658698, 9_990_000_000),
 ]
-NODE_LOW = {"check": "disk-node-low", "label": "node volume", "path": "/disks/node", "rule": "free_bytes_under", "limit": 10_000_000_000, "clear": 10_500_000_000}
+NODE_LOW = {"name": "disk-node-low", "label": "node volume", "metric": "disk_free_bytes", "path": "/disks/node", "under": 10_000_000_000, "clear": 10_500_000_000}
+RATE = watch.Rule.of({"name": "rate", "label": "block rate", "metric": "block_rate", "under": 0.7})
+RULES_FILE = "/shared/ops/alerts/rules.json"
+SPIKE = {"name": "tokens", "label": "conversation tokens", "metric": "conversation_tokens", "at": 1000, "clear": 800, "times_before": 2, "tokens": ["input", "output"], "channel": "spend"}
+HOUR = watch.HOUR_MS // 1000
+
+
+def rule(metric, **line):
+    return watch.Rule.of({"name": "d", "label": "d", "metric": metric, "path": "/d", **line})
+
+
+def spent(agent, conversation, input, output=0):
+    return {"hour": 0, "agent": agent, "conversation": conversation, "usage": {"input": input, "output": output, "cache_read": 10**9, "cache_write": 0}}
 
 
 def hover_samples():
@@ -85,7 +98,7 @@ def deployment(ready, reason="MinimumReplicasAvailable"):
 def file_entry(path, held):
     if held is None:
         return None
-    return {"meta": [], "node": {"file": {"exec": False, "file": {"sha256": "2fa87f0d297ac133358c60908e6e726948d2c768c35b6bff2ae0627b4d818e6c"}, "size": len(held)}}, "path": path}
+    return {"meta": [], "node": {"file": {"exec": False, "file": {"sha256": hashlib.sha256(held).hexdigest()}, "size": len(held)}}, "path": path}
 
 
 def warm_pod(run):
@@ -141,10 +154,32 @@ class FakeCli:
         self.dying = False
         self.stalled = False
         self.refusing = set()
+        self.meter = {}
+        self.meter_hours = []
+        self.names = {21: "tech"}
+        self.places = {7: "chat/j-713"}
+
+    def harness_answer(self, query):
+        if "thread" in query:
+            conversation = query["thread"]["thread"]
+            return {"thread": {"id": conversation, "place": self.places[conversation]} if conversation in self.places else None}
+        if isinstance(self.meter, Exception):
+            raise self.meter
+        asked = query["meter"]
+        self.meter_hours.append(asked["hour"])
+        rows = self.meter.get(asked["hour"], [])
+        start = int(asked["page"]["after"] or "0")
+        more = start + FORGE_PAGE < len(rows)
+        return {"meter": {"height": 1, "items": rows[start : start + FORGE_PAGE], "next": str(start + FORGE_PAGE) if more else None}}
 
     def query(self, program, query, confirmed=False):
+        if program == "identity":
+            number = query["profile"]["number"]
+            return {"profile": {"number": number, "name": self.names[number]} if number in self.names else None}
         if program == "harness":
             self.asked.append(query)
+            if isinstance(query, dict):
+                return self.harness_answer(query)
             if isinstance(self.budget, Exception):
                 raise self.budget
             if query != "budget_facts":
@@ -232,39 +267,39 @@ class Rate(unittest.TestCase):
     def test_the_rate_waits_for_a_whole_window(self):
         samples = []
         for second in (0, 10, 20, 30):
-            samples, reading = watch.rate_reading(samples, second * 1000, 100 + second)
+            samples, reading = watch.rate_reading(samples, second * 1000, 100 + second, RATE)
             self.assertEqual(reading.seen, watch.UNREAD)
-        samples, reading = watch.rate_reading(samples, 40_000, 140)
+        samples, reading = watch.rate_reading(samples, 40_000, 140, RATE)
         self.assertEqual(reading.seen, watch.OK)
         self.assertIn("1.00 blocks/s over the last 40 s", reading.value)
 
     def test_a_rate_under_the_floor_is_bad_and_old_samples_go(self):
         samples = [(0, 100), (10_000, 103), (20_000, 106), (30_000, 109)]
-        samples, reading = watch.rate_reading(samples, 40_000, 112)
+        samples, reading = watch.rate_reading(samples, 40_000, 112, RATE)
         self.assertEqual(reading.seen, watch.BAD)
         self.assertIn("0.30 blocks/s", reading.value)
-        samples, _ = watch.rate_reading(samples, 50_000, 115)
+        samples, _ = watch.rate_reading(samples, 50_000, 115, RATE)
         self.assertEqual(samples[0], (10_000, 103))
 
     def test_a_stall_reads_as_zero(self):
         samples = [(0, 100), (40_000, 100)]
-        _, reading = watch.rate_reading(samples, 80_000, 100)
+        _, reading = watch.rate_reading(samples, 80_000, 100, RATE)
         self.assertEqual((reading.seen, reading.value[:4]), (watch.BAD, "0.00"))
 
     def test_no_height_is_unread_and_starts_the_window_again(self):
-        samples, reading = watch.rate_reading([(0, 1)], 50_000, None)
+        samples, reading = watch.rate_reading([(0, 1)], 50_000, None, RATE)
         self.assertEqual((reading.seen, samples), (watch.UNREAD, []))
 
     def test_a_node_back_from_a_restart_posts_no_stale_stall(self):
         samples = []
         for second, height in ((0, 100), (40, 140)):
-            samples, reading = watch.rate_reading(samples, second * 1000, height)
+            samples, reading = watch.rate_reading(samples, second * 1000, height, RATE)
         self.assertEqual(reading.seen, watch.OK)
-        samples, reading = watch.rate_reading(samples, 640_000, None)
+        samples, reading = watch.rate_reading(samples, 640_000, None, RATE)
         for second, height in ((650, 150), (680, 180)):
-            samples, reading = watch.rate_reading(samples, second * 1000, height)
+            samples, reading = watch.rate_reading(samples, second * 1000, height, RATE)
             self.assertEqual(reading.seen, watch.UNREAD)
-        samples, reading = watch.rate_reading(samples, 690_000, 190)
+        samples, reading = watch.rate_reading(samples, 690_000, 190, RATE)
         self.assertEqual(reading.seen, watch.OK)
 
 
@@ -305,7 +340,7 @@ class Budget(unittest.TestCase):
 
 class Disks(unittest.TestCase):
     def test_free_bytes_are_dfs_avail(self):
-        disk = watch.Disk("disk-node-low", "node volume", "/disks/node", "free_bytes_under", 10_000_000_000)
+        disk = watch.Rule.of({**NODE_LOW, "clear": None})
         enough = Stat(7_250_000, 2_500_000, 2_441_407, 4096)
         short = Stat(7_250_000, 2_500_000, 2_441_406, 4096)
         self.assertEqual(watch.disk_reading(disk, enough).seen, watch.OK)
@@ -314,17 +349,17 @@ class Disks(unittest.TestCase):
         self.assertIn("bad under 10 GB free", reading.value)
 
     def test_a_free_percent_is_the_kubelets_nodefs_available(self):
-        disk = watch.Disk("disk-root", "root", "/disks/root", "free_percent_under", 5)
+        disk = rule("disk_free_percent", under=5)
         self.assertEqual(watch.disk_reading(disk, Stat(100, 20, 5, 4096)).seen, watch.OK)
         self.assertEqual(watch.disk_reading(disk, Stat(100, 20, 4, 4096)).seen, watch.BAD)
 
     def test_a_used_percent_is_the_kubelets_image_gc_usage(self):
-        disk = watch.Disk("disk-home", "rlm-home", "/disks/home", "used_percent_at", 85)
+        disk = rule("disk_used_percent", at=85)
         self.assertEqual(watch.disk_reading(disk, Stat(100, 20, 15, 4096)).seen, watch.BAD)
         self.assertEqual(watch.disk_reading(disk, Stat(100, 20, 16, 4096)).seen, watch.OK)
 
     def test_a_row_with_a_clear_line_turns_good_only_past_it_and_bad_only_past_its_line(self):
-        disk = watch.Disk.of(NODE_LOW)
+        disk = watch.Rule.of(NODE_LOW)
 
         def seen(free, posted):
             return watch.disk_reading(disk, Stat(29_700_000_000, 0, free, 1), posted).seen
@@ -333,24 +368,24 @@ class Disks(unittest.TestCase):
         self.assertEqual([seen(free, watch.BAD) for free in (10_499_999_999, 10_500_000_000)], [watch.BAD, watch.OK])
         self.assertEqual(seen(9_999_999_999, watch.OK), watch.BAD)
         self.assertIn("bad under 10 GB free, good again at 10.5 GB free", watch.disk_reading(disk, Stat(29_700_000_000, 0, 1, 1)).value)
-        used = watch.Disk.of({"check": "disk-home", "label": "h", "path": "/disks/home", "rule": "used_percent_at", "limit": 85, "clear": 80})
+        used = rule("disk_used_percent", at=85, clear=80)
         self.assertEqual([watch.disk_reading(used, Stat(100, 0, free, 4096), watch.BAD).seen for free in (19, 21)], [watch.BAD, watch.OK])
         self.assertIn("bad at 85% used, good again under 80% used", watch.disk_reading(used, Stat(100, 0, 21, 4096)).value)
 
     def test_a_clear_line_on_the_bad_side_of_its_line_is_refused_at_start(self):
-        for rule, limit, clear in (("free_bytes_under", 10, 9), ("free_bytes_under", 10, 10), ("free_percent_under", 5, 4), ("used_percent_at", 85, 90)):
+        for metric, side, line, clear in (("disk_free_bytes", "under", 10, 9), ("disk_free_bytes", "under", 10, 10), ("disk_free_percent", "under", 5, 4), ("disk_used_percent", "at", 85, 90)):
             with self.assertRaises(ValueError):
-                watch.Disk.of({"check": "d", "label": "d", "path": "/", "rule": rule, "limit": limit, "clear": clear})
+                rule(metric, **{side: line, "clear": clear})
 
     def test_an_unknown_rule_is_refused_at_start(self):
         with self.assertRaises(ValueError):
-            watch.Disk.of({"check": "d", "label": "d", "path": "/", "rule": "most", "limit": 1})
+            rule("most", under=1)
 
     def test_a_missing_mount_is_unread(self):
         def gone(path):
             raise FileNotFoundError(path)
 
-        reading = watch.disk_read(watch.Disk("disk-root", "root", "/nowhere", "free_percent_under", 5), gone)
+        reading = watch.disk_read(rule("disk_free_percent", under=5), gone)
         self.assertEqual(reading.seen, watch.UNREAD)
 
 
@@ -418,8 +453,8 @@ def reading(seen, check="rate"):
 
 class Holds(unittest.TestCase):
     def test_the_checks_with_a_line_and_the_flaky_ones_wait_turn_after_samples_and_the_rest_one(self):
-        _, rate = watch.rate_reading([(0, 100)], 40_000, 140)
-        disks = [watch.disk_reading(watch.Disk("d", "d", "/d", rule, 5), Stat(100, 20, 5, 4096)) for rule in watch.RULES]
+        _, rate = watch.rate_reading([(0, 100)], 40_000, 140, RATE)
+        disks = [watch.disk_reading(rule(metric, under=5), Stat(100, 20, 5, 4096)) for metric in watch.DISK_METRICS]
         public = watch.public_reading(FakeHttp({PUBLIC + "/v1/status": (200, status(1))}), PUBLIC, watch.Reading("node", "node", watch.OK, ""))
         warm, _ = warm_read({WARM_FILE: f"{WARM}\n".encode()}, (200, warm_pod(RUNNING)))
         node, _ = watch.status_reading("node", "node", FakeHttp({NODE + "/v1/status": (200, status(1))}), NODE)
@@ -653,7 +688,7 @@ class Clock:
 
 class Whole(unittest.TestCase):
     def test_a_stall_posts_once_and_its_end_posts_once(self):
-        config = watch.Config(NODE, PUBLIC, "", "alerts", (), ("duckpond/node",))
+        config = watch.Config(NODE, PUBLIC, "", "alerts", (RATE,), ("duckpond/node",))
         heights = iter([100, 110, 120, 130, 140, 140, 140, 140, 140, 150, 160, 170, 180])
         http = FakeHttp({PUBLIC + "/v1/status": (200, status(1))})
         cli = FakeCli()
@@ -669,7 +704,7 @@ class Whole(unittest.TestCase):
             self.assertEqual(len(texts), 2)
             self.assertTrue(texts[0].startswith("🔴 block rate: 0.25 blocks/s"))
             self.assertTrue(texts[1].startswith("🟢 block rate is good again"))
-            self.assertEqual(json.loads(store.path.read_text())["checks"]["rate"]["seen"], watch.OK)
+            self.assertEqual(json.loads(store.path.read_text())["checks"]["rule-rate"]["seen"], watch.OK)
 
     def test_one_failed_public_sample_is_silent_and_two_in_a_row_post_across_a_restart(self):
         config = watch.Config(NODE, PUBLIC, "", "alerts", (), ())
@@ -725,7 +760,7 @@ class Whole(unittest.TestCase):
         self.assertEqual(texts, [f"🔴 warm pod: {WARM}'s run container ended: OOMKilled, exit 137", f"🟢 warm pod is good again: {WARM}'s run container is running"])
 
     def test_a_disk_hovering_on_its_line_posts_bad_once_and_good_again_only_after_as_many_good_samples_in_a_row(self):
-        disk = watch.Disk("disk-node-low", "node volume", "/disks/node", "free_bytes_under", 10_000_000_000)
+        disk = watch.Rule.of({**NODE_LOW, "clear": None})
         config = watch.Config(NODE, PUBLIC, "", "alerts", (disk,), ())
         http = FakeHttp({NODE + "/v1/status": (200, status(1)), PUBLIC + "/v1/status": (200, status(1))})
         cli = FakeCli()
@@ -745,7 +780,7 @@ class Whole(unittest.TestCase):
         self.assertEqual(texts, [f"🔴 node volume: {shown}", f"🟢 node volume is good again: {shown}"])
 
     def test_the_node_volume_replaying_its_real_hover_posts_bad_once_and_good_again_once_over_its_clear_line(self):
-        config = watch.Config(NODE, PUBLIC, "", "alerts", (watch.Disk.of(NODE_LOW),), ())
+        config = watch.Config(NODE, PUBLIC, "", "alerts", (watch.Rule.of(NODE_LOW),), ())
         http = FakeHttp({PUBLIC + "/v1/status": (200, status(1))})
         cli = FakeCli()
         clock = Clock()
@@ -765,6 +800,113 @@ class Whole(unittest.TestCase):
         self.assertEqual(posted[-3:], [1, 1, 2])
         line = "bad under 10 GB free, good again at 10.5 GB free"
         self.assertEqual(texts, [f"🔴 node volume: 10.0 GB free of 29.7 GB (33% free), {line}", f"🟢 node volume is good again: 10.6 GB free of 29.7 GB (35% free), {line}"])
+
+class Rules(unittest.TestCase):
+    def test_a_rule_names_a_known_metric_one_line_and_what_its_metric_reads(self):
+        good = {"name": "r", "label": "r", "metric": "agent_tokens", "at": 1}
+        self.assertEqual(watch.Rule.of(good).after, watch.TURN_AFTER)
+        broken = [
+            {**good, "under": 2},
+            {"name": "r", "label": "r", "metric": "agent_tokens"},
+            {**good, "metric": "most"},
+            {**good, "name": "r/1"},
+            {"name": "r", "label": "r", "metric": "agent_tokens", "under": 1},
+            {"name": "r", "label": "r", "metric": "disk_free_bytes", "under": 1},
+            {"name": "r", "label": "r", "metric": "block_rate", "under": 1, "times_before": 2},
+            {**good, "tokens": ["prompt"]},
+            {**good, "tokens": []},
+            {**good, "after": 0},
+            {**good, "clear": 2},
+        ]
+        for row in broken:
+            with self.subTest(row=row), self.assertRaises(ValueError):
+                watch.Rule.of(row)
+        with self.assertRaises(ValueError):
+            watch.deployed_rules([good, good])
+
+    def test_a_rule_named_as_a_status_check_keeps_a_check_of_its_own(self):
+        named_node = watch.Rule.of({"name": "node", "label": "n", "metric": "block_rate", "under": 0.7})
+        _, reading = watch.rate_reading([(0, 100)], 40_000, 140, named_node)
+        self.assertEqual(reading.check, "rule-node")
+
+    def test_a_deploy_that_now_names_a_file_rule_drops_it_and_posts(self):
+        cli = FakeCli(files={RULES_FILE: json.dumps([{**SPIKE, "name": "rate"}]).encode()})
+        held = {"file": None, "rows": [], "error": ""}
+        held, reading = watch.rules_file_step(cli, RULES_FILE, (), held)
+        self.assertEqual((reading.seen, len(held["rows"])), (watch.OK, 1))
+        held, reading = watch.rules_file_step(cli, RULES_FILE, (RATE,), held)
+        self.assertEqual((reading.seen, held["rows"]), (watch.BAD, []))
+        self.assertIn("rules named twice: rate; holding the 0 rules", reading.value)
+
+
+class Tokens(unittest.TestCase):
+    def watcher(self, cli, clock, temp, rules, **more):
+        config = watch.Config(NODE, PUBLIC, "", "alerts", rules, (), **more)
+        http = FakeHttp({NODE + "/v1/status": (200, status(1)), PUBLIC + "/v1/status": (200, status(1))})
+        store = watch.Store(pathlib.Path(temp) / "state.json")
+        return watch.Watch(config, http, ready_kube(), cli, store, watch.Pager([]), clock), store
+
+    def test_a_conversation_past_its_line_and_twice_its_hour_before_posts_once_naming_agent_and_place_and_is_good_again_in_the_next_hour(self):
+        cli = FakeCli()
+        clock = Clock()
+        clock.now = 10 * HOUR
+        cli.meter = {9: [spent(21, 7, 400), spent(22, 9, 3000)], 10: [spent(21, 7, 500), spent(22, 9, 5000), spent(23, 11, 1)]}
+        posted = []
+        with tempfile.TemporaryDirectory() as temp:
+            watcher, store = self.watcher(cli, clock, temp, (watch.Rule.of(SPIKE),))
+            watcher.tick()
+            posted.append(len(cli.ops))
+            cli.meter[10] = [spent(21, 7, 900, 300), spent(22, 9, 5000), spent(23, 11, 1)]
+            for _ in range(2):
+                watcher.tick()
+                posted.append(len(cli.ops))
+            meter, cli.meter = cli.meter, watch.Unread("harness down")
+            watcher.tick()
+            posted.append(len(cli.ops))
+            cli.meter = {**meter, 11: []}
+            clock.now += HOUR
+            for _ in range(2):
+                watcher.tick()
+                posted.append(len(cli.ops))
+            checks = json.loads(store.path.read_text())["checks"]
+        self.assertEqual(posted, [0, 0, 1, 1, 1, 2])
+        self.assertEqual({op["post_message"]["channel_id"] for op in cli.ops}, {"spend"})
+        texts = [op["post_message"]["blocks"][0]["paragraph"][0]["text"] for op in cli.ops]
+        line = "(input, output); bad at 1,000 tokens and 2× the hour before, good again under 800 tokens"
+        named = "conversation tokens: tech (21), conversation 7 in chat/j-713"
+        self.assertEqual(texts, [f"🔴 {named}: 1,200 tokens this UTC hour, 400 the hour before {line}", f"🟢 {named} is good again: 0 tokens this UTC hour, 1,200 the hour before {line}"])
+        self.assertEqual(cli.meter_hours.count(9), 1)
+        self.assertNotIn({"thread": {"thread": 9}}, cli.asked)
+        self.assertEqual([check for check in checks if "/" in check], [])
+
+    def test_a_rule_channel_chat_refuses_never_holds_back_an_alert_to_alerts(self):
+        cli = FakeCli()
+        cli.refusing = {"spend"}
+        outbox = [{"id": "a", "text": "to spend", "tried": 0, "channel": "spend"}, {"id": "b", "text": "to alerts", "tried": 0}]
+        for _ in range(2):
+            outbox = watch.flush(cli, "alerts", outbox, watch.Pager([]))
+        self.assertEqual(([item["id"] for item in outbox], cli.posted), (["a"], {"b": "to alerts"}))
+        self.assertTrue(outbox[0]["paged"])
+
+    def test_a_rules_file_adds_its_rules_and_a_broken_edit_posts_while_the_rules_read_before_hold(self):
+        cli = FakeCli(files={RULES_FILE: json.dumps([SPIKE]).encode()})
+        clock = Clock()
+        clock.now = HOUR
+        cli.meter = {1: [spent(21, 7, 1200)]}
+        with tempfile.TemporaryDirectory() as temp:
+            watcher, store = self.watcher(cli, clock, temp, (RATE,), rules_file=RULES_FILE)
+            watcher.tick()
+            watcher.tick()
+            cli.files[RULES_FILE] = json.dumps([{**SPIKE, "name": "rate"}]).encode()
+            watcher.tick()
+            watcher.tick()
+            held = json.loads(store.path.read_text())["rules_file"]
+        texts = [op["post_message"]["blocks"][0]["paragraph"][0]["text"] for op in cli.ops]
+        self.assertEqual(len(texts), 2)
+        self.assertTrue(texts[0].startswith("🔴 conversation tokens: tech (21), conversation 7 in chat/j-713: 1,200 tokens"))
+        self.assertEqual(texts[1], f"🔴 alert rules {RULES_FILE}: ValueError: rules named twice: rate; holding the 1 rules it held before")
+        self.assertEqual(held["rows"], [SPIKE])
+
 
 def oid(n):
     return str(n) * 40

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# watch: duckpond's alarms, off the chain and read-only. Each sample reads the block rate, the node's and the public /v1/status, ccs, harness's model budget, the Kubernetes API, the disks, the Deployments duckpond runs on, the run container of the warm pod /shared/tools/warm-pod names; once a UTC day it reads what each app release channel WATCH_CHANGELOG names has published.
-# It posts to chat channel `alerts` when a check turns bad and when it is good again, never waiting on a block, and hands an alert that no block carries by the next sample to the pager command `WATCH_PAGER` names; a channel that published posts one entry of the release notes merged since its last one to the changelog's channel.
+# watch: duckpond's alarms, off the chain and read-only. Each sample reads the node's and the public /v1/status, ccs, harness's model budget, the Kubernetes API, the Deployments duckpond runs on, the run container of the warm pod /shared/tools/warm-pod names, and judges each alert rule (a metric, its line and its channel: block rate, disks, tokens per agent or conversation) that WATCH_RULES and the files document WATCH_RULES_FILE declare; once a UTC day it reads what each app release channel WATCH_CHANGELOG names has published.
+# It posts to chat channel `alerts`, or a rule's own channel, when a check turns bad and when it is good again, never waiting on a block, and hands an alert that no block carries by the next sample to the pager command `WATCH_PAGER` names; a channel that published posts one entry of the release notes merged since its last one to the changelog's channel.
 # ops/k8s/watch/watch.yaml runs it on fabrics-1, watch-test.py tests it, and `watch.py once` prints one sample.
 import json
 import os
@@ -19,11 +19,14 @@ from pathlib import Path
 
 SAMPLE_S = 10
 RATE_WINDOW_S = 40
-RATE_FLOOR = 0.7
 ATTEMPTS_PER_LINE = 10
 ALLOWED = "allowed"
 GB = 10**9
-RULES = ("free_bytes_under", "free_percent_under", "used_percent_at")
+METRICS = ("block_rate", "disk_free_bytes", "disk_free_percent", "disk_used_percent", "conversation_tokens", "agent_tokens")
+DISK_METRICS = ("disk_free_bytes", "disk_free_percent", "disk_used_percent")
+TOKEN_METRICS = ("conversation_tokens", "agent_tokens")
+TOKENS = ("input", "output", "cache_read", "cache_write")
+HOUR_MS = 3_600_000
 SERVICE_ACCOUNT = Path("/var/run/secrets/kubernetes.io/serviceaccount")
 LEVELS = {"alert_unposted": "warn", "check_unread": "warn", "page_failed": "warn"}
 OK, BAD, UNREAD = "ok", "bad", "unread"
@@ -54,6 +57,7 @@ class Reading:
     seen: str
     value: str
     after: int = 1
+    channel: str = ""
 
 
 def judged(check, label, bad, value, after=1):
@@ -106,20 +110,30 @@ def status_reading(check, label, http, url):
     return judged(check, label, False, f"height {height}"), height
 
 
-def rate_reading(samples, now_ms, height):
-    label = "block rate"
+def block_rate(samples, now_ms, height):
     if height is None:
-        return [], unread("rate", label, "the node did not answer")
+        return [], "the node did not answer"
     samples = [*samples, (now_ms, height)]
     old = [sample for sample in samples if now_ms - sample[0] >= RATE_WINDOW_S * 1000]
     if not old:
-        return samples, unread("rate", label, f"measuring its first {RATE_WINDOW_S} s")
+        return samples, f"measuring its first {RATE_WINDOW_S} s"
     since, base = old[-1]
     kept = samples[samples.index(old[-1]) :]
     seconds = (now_ms - since) / 1000
-    rate = (height - base) / seconds
-    value = f"{rate:.2f} blocks/s over the last {seconds:.0f} s (floor {RATE_FLOOR})"
-    return kept, judged("rate", label, rate < RATE_FLOOR, value, TURN_AFTER)
+    return kept, ((height - base) / seconds, seconds)
+
+
+def rate_judged(rule, measured, posted=None):
+    if isinstance(measured, str):
+        return unread(rule_check(rule), rule.label, measured)
+    rate, seconds = measured
+    value = f"{rate:.2f} blocks/s over the last {seconds:.0f} s, {rule_text(rule)}"
+    return rule_reading(rule, rule_check(rule), rule.label, is_bad(rule, rate, posted), value)
+
+
+def rate_reading(samples, now_ms, height, rule, posted=None):
+    kept, measured = block_rate(samples, now_ms, height)
+    return kept, rate_judged(rule, measured, posted)
 
 
 def public_reading(http, url, direct):
@@ -159,73 +173,133 @@ def budget_reading(report):
 
 
 @dataclass(frozen=True)
-class Disk:
-    check: str
+class Rule:
+    name: str
     label: str
-    path: str
-    rule: str
-    limit: int
-    clear: int | None = None
+    metric: str
+    line: float
+    bad_at_or_over: bool
+    clear: float | None = None
+    after: int = TURN_AFTER
+    path: str = ""
+    times_before: float | None = None
+    tokens: tuple = TOKENS
+    channel: str = ""
 
     @staticmethod
     def of(row):
-        if row["rule"] not in RULES:
-            raise ValueError(f"disk {row['check']}'s rule is one of {', '.join(RULES)}, not {row['rule']}")
-        clear = None if row.get("clear") is None else int(row["clear"])
-        disk = Disk(row["check"], row["label"], row["path"], row["rule"], int(row["limit"]), clear)
-        on_the_bad_side = clear is not None and not past_on_the_good_side(disk.rule, clear, disk.limit)
+        name, metric = row["name"], row.get("metric")
+        if "/" in name:
+            raise ValueError(f"rule {name}'s name holds a /, which watch keeps for the agent and conversation a check names")
+        if metric not in METRICS:
+            raise ValueError(f"rule {name}'s metric is one of {', '.join(METRICS)}, not {metric}")
+        sides = [side for side in ("under", "at") if side in row]
+        if len(sides) != 1:
+            raise ValueError(f"rule {name} names one line, under or at, not {' and '.join(sides) or 'none'}")
+        bad_at_or_over = sides[0] == "at"
+        counts_tokens = metric in TOKEN_METRICS
+        tokens_under_a_line = counts_tokens and not bad_at_or_over
+        if tokens_under_a_line:
+            raise ValueError(f"rule {name} judges tokens at a line, not under one")
+        reads_a_disk_it_does_not_name = metric in DISK_METRICS and not row.get("path")
+        if reads_a_disk_it_does_not_name:
+            raise ValueError(f"rule {name}'s metric {metric} reads the disk at path, which it does not name")
+        times_before = row.get("times_before")
+        compares_without_tokens = times_before is not None and not counts_tokens
+        if compares_without_tokens:
+            raise ValueError(f"rule {name} compares with the hour before, which only token metrics have")
+        tokens = tuple(row.get("tokens", TOKENS))
+        unknown = [kind for kind in tokens if kind not in TOKENS]
+        counts_nothing = not tokens or bool(unknown)
+        if counts_nothing:
+            raise ValueError(f"rule {name}'s tokens are some of {', '.join(TOKENS)}, not {', '.join(unknown) or 'none'}")
+        after = int(row.get("after", TURN_AFTER))
+        if after < 1:
+            raise ValueError(f"rule {name} turns after one sample or more, not {after}")
+        clear = None if row.get("clear") is None else float(row["clear"])
+        spike = None if times_before is None else float(times_before)
+        rule = Rule(name, row["label"], metric, float(row[sides[0]]), bad_at_or_over, clear, after, row.get("path", ""), spike, tokens, row.get("channel", ""))
+        on_the_bad_side = clear is not None and not past_on_the_good_side(rule, clear)
         if on_the_bad_side:
-            raise ValueError(f"disk {disk.check}'s clear line {clear} is not past its line {disk.limit} on the good side")
-        return disk
+            raise ValueError(f"rule {name}'s clear line {clear:g} is not past its line {rule.line:g} on the good side")
+        return rule
 
 
-def past_on_the_good_side(rule, clear, limit):
-    return clear < limit if rule == "used_percent_at" else clear > limit
+def deployed_rules(rows):
+    rules = tuple(Rule.of(row) for row in rows)
+    twice = names_twice(rules)
+    if twice:
+        raise ValueError(f"rules named twice: {', '.join(twice)}")
+    return rules
 
 
-def disk_bad(rule, line, stat):
-    match rule:
-        case "free_bytes_under":
-            return stat.f_bavail * stat.f_frsize < line
-        case "free_percent_under":
-            return stat.f_bavail * 100 < line * stat.f_blocks
-        case "used_percent_at":
-            return 100 - stat.f_bavail * 100 // stat.f_blocks >= line
+def names_twice(rules):
+    names = [rule.name for rule in rules]
+    return sorted({name for name in names if names.count(name) > 1})
 
 
-def amount(rule, line):
-    match rule:
-        case "free_bytes_under":
+def past_on_the_good_side(rule, clear):
+    return clear < rule.line if rule.bad_at_or_over else clear > rule.line
+
+
+def is_bad(rule, value, posted=None):
+    banded = posted == BAD and rule.clear is not None
+    line = rule.clear if banded else rule.line
+    return value >= line if rule.bad_at_or_over else value < line
+
+
+def rule_check(rule):
+    return f"rule-{rule.name}"
+
+
+def rule_reading(rule, check, label, bad, value):
+    return Reading(check, label, BAD if bad else OK, value, rule.after, rule.channel)
+
+
+def amount(metric, line):
+    match metric:
+        case "disk_free_bytes":
             return f"{line / GB:g} GB free"
-        case "free_percent_under":
-            return f"{line}% free"
-        case "used_percent_at":
-            return f"{line}% used"
+        case "disk_free_percent":
+            return f"{line:g}% free"
+        case "disk_used_percent":
+            return f"{line:g}% used"
+        case "block_rate":
+            return f"{line:g} blocks/s"
+        case _:
+            return f"{line:,.0f} tokens"
 
 
-def rule_text(disk):
-    bad, good = ("bad at", "good again under") if disk.rule == "used_percent_at" else ("bad under", "good again at")
-    text = f"{bad} {amount(disk.rule, disk.limit)}"
-    return text if disk.clear is None else f"{text}, {good} {amount(disk.rule, disk.clear)}"
+def rule_text(rule):
+    bad, good = ("bad at", "good again under") if rule.bad_at_or_over else ("bad under", "good again at")
+    text = f"{bad} {amount(rule.metric, rule.line)}"
+    if rule.times_before is not None:
+        text = f"{text} and {rule.times_before:g}× the hour before"
+    return text if rule.clear is None else f"{text}, {good} {amount(rule.metric, rule.clear)}"
 
 
-def disk_line(disk, posted):
-    banded = posted == BAD and disk.clear is not None
-    return disk.clear if banded else disk.limit
+def disk_value(metric, stat):
+    match metric:
+        case "disk_free_bytes":
+            return stat.f_bavail * stat.f_frsize
+        case "disk_free_percent":
+            return stat.f_bavail * 100 / stat.f_blocks
+        case "disk_used_percent":
+            return 100 - stat.f_bavail * 100 // stat.f_blocks
 
 
-def disk_reading(disk, stat, posted=None):
+def disk_reading(rule, stat, posted=None):
     free = stat.f_bavail * stat.f_frsize
     capacity = stat.f_blocks * stat.f_frsize
-    shown = f"{free / GB:.1f} GB free of {capacity / GB:.1f} GB ({stat.f_bavail * 100 // stat.f_blocks}% free), {rule_text(disk)}"
-    return judged(disk.check, disk.label, disk_bad(disk.rule, disk_line(disk, posted), stat), shown, TURN_AFTER)
+    shown = f"{free / GB:.1f} GB free of {capacity / GB:.1f} GB ({stat.f_bavail * 100 // stat.f_blocks}% free), {rule_text(rule)}"
+    return rule_reading(rule, rule_check(rule), rule.label, is_bad(rule, disk_value(rule.metric, stat), posted), shown)
 
 
-def disk_read(disk, stat=os.statvfs, posted=None):
+def disk_read(rule, stat=os.statvfs, posted=None):
     try:
-        return disk_reading(disk, stat(disk.path), posted)
+        return disk_reading(rule, stat(rule.path), posted)
     except OSError as error:
-        return unread(disk.check, disk.label, f"{disk.path} does not read: {error}")
+        return unread(rule_check(rule), rule.label, f"{rule.path} does not read: {error}")
 
 
 class Kube:
@@ -275,14 +349,19 @@ def deployment_reading(kube, api, name):
     return judged(check, label, condition["status"] != "True", value)
 
 
-def warm_pod_named(cli, path):
+def file_held(cli, path):
     stat = cli.query("files", {"stat": {"at": None, "path": path}})["stat"]
     file = (stat["entry"] or {"node": {}})["node"].get("file")
-    holds_no_bytes = file is None or file["size"] == 0
-    if holds_no_bytes:
-        return ""
+    if file is None:
+        return None, ""
+    if file["size"] == 0:
+        return file["file"], ""
     read = {"read": {"at": stat["snapshot"], "len": file["size"], "offset": 0, "path": path}}
-    return bytes.fromhex(cli.query("files", read)["contents"]["bytes"]).decode(errors="replace").strip()
+    return file["file"], bytes.fromhex(cli.query("files", read)["contents"]["bytes"]).decode(errors="replace")
+
+
+def warm_pod_named(cli, path):
+    return file_held(cli, path)[1].strip()
 
 
 def run_container_reading(check, label, name, pod):
@@ -564,17 +643,146 @@ def budget_read(cli):
     return budget_reading(report)
 
 
+def meter_rows(cli, hour):
+    rows, after = [], None
+    while True:
+        page = cli.query("harness", {"meter": {"hour": hour, "agent": None, "page": {"after": after, "limit": None}}})["meter"]
+        rows.extend(page["items"])
+        after = page["next"]
+        if after is None:
+            return rows
+
+
+def token_key(rule, row):
+    return (row["agent"], row["conversation"]) if rule.metric == "conversation_tokens" else (row["agent"],)
+
+
+def token_totals(rule, rows):
+    totals = {}
+    for row in rows:
+        key = token_key(rule, row)
+        totals[key] = totals.get(key, 0) + sum(row["usage"][kind] for kind in rule.tokens)
+    return totals
+
+
+def token_check(rule, key):
+    return "/".join([rule_check(rule), *map(str, key)])
+
+
+def is_per_entity(check):
+    return "/" in check
+
+
+def followed_keys(rule, held):
+    prefix = f"{rule_check(rule)}/"
+    return {tuple(int(part) for part in check.split("/")[1:]) for check in held if check.startswith(prefix)}
+
+
+def token_bad(rule, spent, before, posted):
+    over_the_line = is_bad(rule, spent, posted)
+    spiked = rule.times_before is None or spent >= rule.times_before * before
+    return over_the_line and spiked
+
+
+def token_text(rule, spent, before):
+    return f"{spent:,} tokens this UTC hour, {before:,} the hour before ({', '.join(rule.tokens)}); {rule_text(rule)}"
+
+
+def token_readings(rule, meter, held, names):
+    if meter is None:
+        return []
+    now, before = (token_totals(rule, rows) for rows in meter)
+    followed = followed_keys(rule, held)
+    readings = []
+    for key in sorted(set(now) | followed):
+        check = token_check(rule, key)
+        spent, earlier = now.get(key, 0), before.get(key, 0)
+        bad = token_bad(rule, spent, earlier, held.get(check))
+        quiet = not bad and key not in followed
+        if quiet:
+            continue
+        readings.append(rule_reading(rule, check, names.label(rule, key), bad, token_text(rule, spent, earlier)))
+    return readings
+
+
+def without_good_entities(state):
+    checks = {check: row for check, row in state["checks"].items() if row["seen"] == BAD or not is_per_entity(check)}
+    return {**state, "checks": checks}
+
+
+class Names:
+    def __init__(self, cli):
+        self.cli = cli
+        self.agents = {}
+        self.places = {}
+
+    def agent(self, number):
+        if number not in self.agents:
+            profile = self.cli.query("identity", {"profile": {"number": number}})["profile"]
+            self.agents[number] = f"account {number}" if profile is None else f"{profile['name']} ({number})"
+        return self.agents[number]
+
+    def place(self, conversation):
+        if conversation not in self.places:
+            thread = self.cli.query("harness", {"thread": {"thread": conversation}})["thread"]
+            self.places[conversation] = "" if thread is None else thread["place"]
+        return self.places[conversation]
+
+    def label(self, rule, key):
+        try:
+            agent = self.agent(key[0])
+            place = self.place(key[1]) if len(key) > 1 else ""
+        except Unread:
+            agent, place = f"account {key[0]}", ""
+        if len(key) == 1:
+            return f"{rule.label}: {agent}"
+        where = f" in {place}" if place else ""
+        return f"{rule.label}: {agent}, conversation {key[1]}{where}"
+
+
+def rules_file_parsed(file, text, deployed, held):
+    try:
+        rows = json.loads(text) if text.strip() else []
+        if not isinstance(rows, list):
+            raise ValueError("it holds no JSON list of rules")
+        twice = names_twice([*deployed, *(Rule.of(row) for row in rows)])
+        if twice:
+            raise ValueError(f"rules named twice: {', '.join(twice)}")
+    except SHAPE_ERRORS as error:
+        deployed_names = {rule.name for rule in deployed}
+        kept = [row for row in held["rows"] if row["name"] not in deployed_names]
+        return {"file": file, "rows": kept, "error": f"{error.__class__.__name__}: {error}"}
+    return {"file": file, "rows": rows, "error": ""}
+
+
+def rules_file_step(cli, path, deployed, held):
+    label = f"alert rules {path}"
+    try:
+        file, text = file_held(cli, path)
+    except Unread as error:
+        return held, unread("rules", label, f"files did not answer: {error}")
+    deployed_names = sorted(rule.name for rule in deployed)
+    read_against_other_rules = held["file"] != file or held.get("deployed") != deployed_names
+    if read_against_other_rules:
+        held = {**rules_file_parsed(file, text, deployed, held), "deployed": deployed_names}
+    count = len(held["rows"])
+    if held["error"]:
+        return held, judged("rules", label, True, f"{held['error']}; holding the {count} rules it held before")
+    return held, judged("rules", label, False, f"{count} rules")
+
+
 @dataclass(frozen=True)
 class Config:
     node: str
     public: str
     ccs: str
     channel: str
-    disks: tuple
+    rules: tuple
     deployments: tuple
     warm_pod_file: str = ""
     warm_pod_namespace: str = ""
     changelog: object = None
+    rules_file: str = ""
 
     @staticmethod
     def from_env(env):
@@ -583,16 +791,17 @@ class Config:
             public=env["WATCH_PUBLIC"].rstrip("/"),
             ccs=env.get("WATCH_CCS", "").rstrip("/"),
             channel=env["WATCH_CHANNEL"],
-            disks=tuple(Disk.of(row) for row in json.loads(env["WATCH_DISKS"])),
+            rules=deployed_rules(json.loads(env.get("WATCH_RULES", "[]"))),
             deployments=tuple(env["WATCH_DEPLOYMENTS"].split()),
             warm_pod_file=env["WATCH_WARM_POD_FILE"],
             warm_pod_namespace=env["WATCH_WARM_POD_NAMESPACE"],
             changelog=Changelog.of(json.loads(env["WATCH_CHANGELOG"])) if env.get("WATCH_CHANGELOG") else None,
+            rules_file=env.get("WATCH_RULES_FILE", ""),
         )
 
 
 def fresh_state():
-    return {"checks": {}, "unread": [], "streaks": {}, "outbox": [], "posts": [], "changelog": {}, "changelog_unread": []}
+    return {"checks": {}, "unread": [], "streaks": {}, "outbox": [], "posts": [], "changelog": {}, "changelog_unread": [], "rules_file": {"file": None, "rows": [], "error": ""}}
 
 
 def message_text(reading):
@@ -633,7 +842,8 @@ def decide(state, readings, now_ms):
         if quiet_start:
             continue
         say("turned", check=reading.check, seen=reading.seen, value=reading.value)
-        outbox.append({"id": f"watch-{reading.check}-{reading.seen}-{now_ms}", "text": message_text(reading), "tried": 0})
+        posted_to = {"channel": reading.channel} if reading.channel else {}
+        outbox.append({"id": f"watch-{reading.check.replace('/', '-')}-{reading.seen}-{now_ms}", "text": message_text(reading), "tried": 0, **posted_to})
     return {**state, "checks": checks, "unread": sorted(unread_now), "streaks": streaks, "outbox": outbox}
 
 
@@ -644,7 +854,7 @@ def post_op(channel, item):
 
 def post_of(channel, item, thread):
     if not item.get("markdown"):
-        return post_op(channel, item)
+        return post_op(item.get("channel") or channel, item)
     return {"post": {"channel_id": item["channel"], "message_id": item["id"], "text": item["text"], "thread": thread}}
 
 
@@ -681,10 +891,11 @@ class Pager:
 
 def flush(cli, channel, outbox, pager):
     left = []
-    chat_down = None
+    down = set()
     for item in outbox:
         item = {**item, "tried": item["tried"] + 1}
-        if chat_down is not None:
+        target = item.get("channel") or channel
+        if target in down:
             if not item.get("paged"):
                 item = pager.page(item)
             left.append(item)
@@ -703,7 +914,7 @@ def flush(cli, channel, outbox, pager):
             problem = "sent, and no block carries it yet" if sent_before else None
         except Unread as error:
             problem = str(error)
-            chat_down = problem
+            down.add(target)
         if problem is not None:
             if worth_a_line(item["tried"]):
                 say("alert_unposted", id=item["id"], attempts=item["tried"], detail=problem)
@@ -738,23 +949,60 @@ class Watch:
         self.stat = stat
         self.samples = []
         self.state = store.load()
+        self.hours = {}
+        self.names = Names(cli)
+
+    def rules(self):
+        if not self.config.rules_file:
+            return self.config.rules, []
+        held, reading = rules_file_step(self.cli, self.config.rules_file, self.config.rules, self.state["rules_file"])
+        self.state = {**self.state, "rules_file": held}
+        return (*self.config.rules, *(Rule.of(row) for row in held["rows"])), [reading]
+
+    def meter(self, now_ms):
+        hour = now_ms // HOUR_MS
+        try:
+            now = meter_rows(self.cli, hour)
+            if hour - 1 not in self.hours:
+                self.hours = {hour - 1: meter_rows(self.cli, hour - 1)}
+        except Unread as error:
+            return unread("meter", "harness meter", f"harness did not answer: {error}"), None
+        return Reading("meter", "harness meter", OK, f"{len(now)} conversations this UTC hour"), (now, self.hours[hour - 1])
+
+    def rule_readings(self, rules, rate, now_ms):
+        held = {**{check: None for check in self.state["streaks"]}, **{check: row["seen"] for check, row in self.state["checks"].items()}}
+        readings, meter = [], None
+        if any(rule.metric in TOKEN_METRICS for rule in rules):
+            meter_seen, meter = self.meter(now_ms)
+            readings.append(meter_seen)
+        for rule in rules:
+            match rule.metric:
+                case "block_rate":
+                    readings.append(rate_judged(rule, rate, held.get(rule_check(rule))))
+                case metric if metric in DISK_METRICS:
+                    readings.append(disk_read(rule, self.stat, held.get(rule_check(rule))))
+                case _:
+                    readings.extend(token_readings(rule, meter, held, self.names))
+        return readings
 
     def sample(self, now_ms):
         direct, height = status_reading("node", "node /v1/status", self.http, self.config.node)
-        self.samples, rate = rate_reading(self.samples, now_ms, height)
+        self.samples, rate = block_rate(self.samples, now_ms, height)
         api = api_reading(self.kube)
-        readings = [direct, rate, public_reading(self.http, self.config.public, direct), budget_read(self.cli), api]
+        rules, rules_seen = self.rules()
+        readings = [direct, public_reading(self.http, self.config.public, direct), budget_read(self.cli), api, *rules_seen]
         if self.config.ccs:
             readings.append(ccs_reading(self.http, self.config.ccs))
         readings.extend(deployment_reading(self.kube, api, name) for name in self.config.deployments)
         if self.config.warm_pod_file:
             readings.append(warm_pod_reading(self.cli, self.kube, api, self.config.warm_pod_file, self.config.warm_pod_namespace))
-        readings.extend(disk_read(disk, self.stat, self.state["checks"].get(disk.check, {}).get("seen")) for disk in self.config.disks)
+        readings.extend(self.rule_readings(rules, rate, now_ms))
         return readings
 
     def tick(self):
         now_ms = int(self.clock() * 1000)
-        self.state = decide(self.state, self.sample(now_ms), now_ms)
+        readings = self.sample(now_ms)
+        self.state = without_good_entities(decide(self.state, readings, now_ms))
         if self.config.changelog is not None:
             self.state = changelog_step(self.state, self.config.changelog, self.http, self.cli, now_ms)
         self.store.save(self.state)
@@ -764,7 +1012,7 @@ class Watch:
         self.store.save(self.state)
 
     def run(self, pause=time.sleep):
-        say("watching", channel=self.config.channel, deployments=list(self.config.deployments), warm_pod=self.config.warm_pod_file, disks=[disk.check for disk in self.config.disks])
+        say("watching", channel=self.config.channel, deployments=list(self.config.deployments), warm_pod=self.config.warm_pod_file, rules=[rule.name for rule in self.config.rules], rules_file=self.config.rules_file)
         while True:
             began = self.clock()
             self.tick()

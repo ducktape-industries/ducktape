@@ -551,17 +551,35 @@ one up for another network.
 ## duckpond's alarms
 
 - `k8s/watch/watch.py` is watch, a read-only daemon off the chain. It
-  samples every 10 s and posts to chat channel `alerts` once when a check
-  turns bad and once when it is good again, never while a check stays as
-  it was. The block rate, the public `/v1/status`, the warm pod and every
-  disk row turn either way only on their second sample in a row that
+  samples every 10 s and posts to chat channel `alerts` (or a rule's own
+  `channel`) once when a check turns bad and once when it is good again,
+  never while a check stays as it was. The public `/v1/status`, the warm
+  pod and every rule (unless it names its own `after`) turn either way
+  only on their second sample in a row that
   differs from what was posted: a first logs `turn_held`, and an unread
   sample or one that agrees with what was posted ends the row, which its
   claim `state` keeps across a restart. The other checks turn on their
   first. Its checks:
-  - the block rate over the last 40 s, from the height in the node's
-    `/v1/status` at `node-http.duckpond.svc:8844`: bad under 0.7 blocks/s;
-    a sample the node does not answer starts the window again;
+  - every alert rule: a metric, one line (`under` or `at`), an optional
+    `clear` line past it on the good side (once bad, good again only past
+    `clear`), `after` and `channel`. Rules come from the deploy
+    (`WATCH_RULES` in watch.yaml) and from the files document
+    `WATCH_RULES_FILE` names (`/shared/ops/alerts/rules.json`), a JSON list
+    anyone may edit; watch reads it again when its file changes, and an edit
+    that does not parse, or names a rule twice, posts as `alert rules` while
+    the rules read before stay. The metrics:
+    - `block_rate`, over the last 40 s, from the height in the node's
+      `/v1/status` at `node-http.duckpond.svc:8844`; a sample the node does
+      not answer starts the window again. The deploy's rule: bad under 0.7
+      blocks/s;
+    - `disk_free_bytes`, `disk_free_percent` and `disk_used_percent` of the
+      disk mounted at the rule's `path` (the rows below);
+    - `conversation_tokens` and `agent_tokens`: the tokens (`tokens`, some
+      of input, output, cache_read and cache_write; all four by default)
+      each conversation or agent spent this UTC hour, from harness's `Meter`
+      for this hour and the one before. Judged `at` a line, and with
+      `times_before` only while also that many times the hour before. An
+      alert names the agent and the conversation's place;
   - the node's `/v1/status`, and the public one at
     `duckpond.ducktape.industries` while the node's answers;
   - harness's `BudgetFacts`: bad while any account or window has an Anthropic
@@ -588,9 +606,7 @@ one up for another network.
     filesystem, bad at its `imageGCHighThresholdPercent` as the kubelet
     counts usage. Each is read with `statvfs` on an empty host directory
     on that filesystem, mounted read-only, so the pod sees no file there.
-    A row in `WATCH_DISKS` may name a `clear` line past its `limit` on the
-    good side: once it has posted bad, it is good again only past `clear`,
-    so a disk sitting on its line posts once. The 10 GB node-volume row
+    A disk rule's `clear` line keeps a disk sitting on its line to one post. The 10 GB node-volume row
     clears at 10.5 GB, twice the 0.2–0.3 GB it swings while it sits on
     the line; the other rows have none.
   - once a UTC day, each app release channel `WATCH_CHANGELOG` names: the

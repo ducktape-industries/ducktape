@@ -124,12 +124,14 @@ spec:
             - {name: WATCH_DEPLOYMENTS, value: duckpond/node duckpond/ccs duckpond/tunnel pods/pods}
             - {name: WATCH_WARM_POD_FILE, value: /shared/tools/warm-pod}
             - {name: WATCH_WARM_POD_NAMESPACE, value: agents}
-            - name: WATCH_DISKS
+            - name: WATCH_RULES
               value: >-
-                [{"check": "disk-node-low", "label": "node volume", "path": "/disks/node", "rule": "free_bytes_under", "limit": 10000000000, "clear": 10500000000},
-                {"check": "disk-node-fallback", "label": "node volume, at the fallback line", "path": "/disks/node", "rule": "free_bytes_under", "limit": 6000000000},
-                {"check": "disk-root", "label": "fabrics-1 root disk", "path": "/disks/root", "rule": "free_percent_under", "limit": @NODEFS_PERCENT@},
-                {"check": "disk-home", "label": "rlm-home disk", "path": "/disks/home", "rule": "used_percent_at", "limit": @IMAGE_GC_PERCENT@}]
+                [{"name": "rate", "label": "block rate", "metric": "block_rate", "under": 0.7},
+                {"name": "disk-node-low", "label": "node volume", "metric": "disk_free_bytes", "path": "/disks/node", "under": 10000000000, "clear": 10500000000},
+                {"name": "disk-node-fallback", "label": "node volume, at the fallback line", "metric": "disk_free_bytes", "path": "/disks/node", "under": 6000000000},
+                {"name": "disk-root", "label": "fabrics-1 root disk", "metric": "disk_free_percent", "path": "/disks/root", "under": @NODEFS_PERCENT@},
+                {"name": "disk-home", "label": "rlm-home disk", "metric": "disk_used_percent", "path": "/disks/home", "at": @IMAGE_GC_PERCENT@}]
+            - {name: WATCH_RULES_FILE, value: /shared/ops/alerts/rules.json}
             - name: WATCH_CHANGELOG
               value: >-
                 {"channel": "release", "repo": "app", "channels": [
