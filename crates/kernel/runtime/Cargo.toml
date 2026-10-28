@@ -8,6 +8,7 @@ abi = { workspace = true }
 async-trait = { workspace = true }
 borsh = { workspace = true }
 futures = { workspace = true }
+rayon = "1.12"
 rustix = { workspace = true, features = ["mm", "param"] }
 tokio = { workspace = true, features = ["sync"] }
 wasm-encoder = { version = "0.262", features = ["wasmparser"] }

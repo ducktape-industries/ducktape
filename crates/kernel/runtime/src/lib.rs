@@ -1,3 +1,4 @@
+mod compile;
 mod depth;
 mod image;
 mod stacks;
@@ -177,11 +178,11 @@ impl Runtime {
 
     pub fn load(&self, bytes: &[u8]) -> Result<Code, Fault> {
         let module = match self.depth {
-            Depth::Native => Module::new(&self.engine, bytes),
+            Depth::Native => compile::on_compile_threads(|| Module::new(&self.engine, bytes)),
             Depth::Counted => {
                 let counted =
                     depth::counted(bytes).map_err(|_| Fault::Load(NOT_A_MODULE.into()))?;
-                Module::new(&self.engine, &counted)
+                compile::on_compile_threads(|| Module::new(&self.engine, &counted))
             }
         }
         .map_err(load(NOT_A_MODULE))?;

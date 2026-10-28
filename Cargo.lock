@@ -4336,6 +4336,7 @@ dependencies = [
  "fixture-probe",
  "fixture-wasm",
  "futures",
+ "rayon",
  "rustix",
  "sha2 0.10.9",
  "tokio",
