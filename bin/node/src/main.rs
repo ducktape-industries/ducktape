@@ -287,6 +287,19 @@ struct JoinArgs {
 struct RunArgs {
     #[command(flatten)]
     join: JoinArgs,
+    #[arg(
+        long,
+        help = "on a workspace that founded and joined no network, the programs folder setup \
+                founds from (its agent-ready.toml, else founding.toml); left out, `programs` \
+                beside this binary, else the programs archive this build names, downloaded"
+    )]
+    programs: Option<PathBuf>,
+    #[arg(
+        long,
+        help = "the web app this node serves at /, a folder; left out, `web` beside this binary, \
+                else the web app archive this build names, downloaded"
+    )]
+    web: Option<PathBuf>,
     #[arg(long, help = setting("the socket peers reach over tcp", "listen"))]
     listen: Option<SocketAddr>,
     #[arg(
@@ -926,6 +939,13 @@ impl From<Queries> for QueryPolicy {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some(local_tools::VERB) {
+        if let Err(error) = local_tools::tool() {
+            eprintln!("ducktape: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let cli = Cli::parse();
     if let Err(error) = execute(cli) {
         eprintln!("ducktape: {error}");
@@ -1002,6 +1022,8 @@ fn execute(cli: Cli) -> Result<(), String> {
         }
         Verb::Run(mut args) => {
             let join = std::mem::take(&mut args.join);
+            let programs = args.programs.take();
+            let page = page_of(args.web.take())?;
             let flags = args.settings();
             let joining = join.source.clone().filter(|_| !workspace.joined());
             if let Some(source) = joining {
@@ -1009,6 +1031,14 @@ fn execute(cli: Cli) -> Result<(), String> {
                 if stopped {
                     return Ok(());
                 }
+            }
+            let mut set_up_http = None;
+            let unfounded = !workspace.joined();
+            if unfounded {
+                let Some(http) = set_up_first(&workspace, programs, page.as_ref(), &flags)? else {
+                    return Ok(());
+                };
+                set_up_http = Some(http);
             }
             let mut config = NodeConfig::load(&workspace, flags).sentence()?;
             if let Some(block) = &config.block_cpus {
@@ -1028,11 +1058,13 @@ fn execute(cli: Cli) -> Result<(), String> {
             Runner::new(runtime).start(|context| async move {
                 let logs = Logs::install(&config.log)?;
                 let mut signalled = Box::pin(signalled().sentence()?);
-                let starting = noded::run(
+                served_page(&workspace, page.as_ref()).await;
+                let listeners = config.listen.bind_over(set_up_http).sentence()?;
+                let starting = noded::run_on(
                     context,
                     &workspace,
                     logs,
-                    config.listen,
+                    listeners,
                     config.halo,
                     config.load,
                     config.cadence,
@@ -1773,6 +1805,183 @@ fn joined_first(
                 Ok(true)
             }
         }
+    })
+}
+
+fn set_up_first(
+    workspace: &Workspace,
+    programs: Option<PathBuf>,
+    page: Option<&noded::Page>,
+    flags: &Settings,
+) -> Result<Option<std::net::TcpListener>, String> {
+    let programs = programs_of(programs)?;
+    let (http, halo) = noded::settle_sockets(workspace, flags).sentence()?;
+    let http = std::net::TcpListener::bind(http).sentence()?;
+    let kept = http.try_clone().sentence()?;
+    let code = node_seal::SetupCode::mint();
+    let ink = Ink::of_stdout();
+    let address = format!("http://{}", http.local_addr().sentence()?);
+    let settings = workspace.settings().sentence()?;
+    let log = flags.log.clone().or(settings.log);
+    let log = log.unwrap_or_else(|| noded::DEFAULT_LOG.to_string());
+    let founded = Runner::new(runtime_config(workspace)).start(|context| async move {
+        Logs::install(&log)?;
+        let mut signalled = Box::pin(signalled().sentence()?);
+        let served = served_page(workspace, page).await;
+        let code_shown = code.to_string();
+        print!(
+            "{}",
+            waiting_to_be_set_up(&ink, &address, &code_shown, served)
+        );
+        let setting_up = noded::set_up(context, workspace, http, halo, &programs, code);
+        tokio::select! {
+            set_up = setting_up => {
+                let set_up = set_up.sentence()?;
+                print!("{}", founded_here(&ink, &set_up));
+                Ok::<bool, String>(true)
+            }
+            () = &mut signalled => {
+                stopped_starting();
+                Ok(false)
+            }
+        }
+    })?;
+    Ok(founded.then_some(kept))
+}
+
+struct Ink {
+    styled: bool,
+}
+
+impl Ink {
+    fn of_stdout() -> Ink {
+        use std::io::IsTerminal as _;
+        Ink {
+            styled: std::io::stdout().is_terminal(),
+        }
+    }
+
+    fn styled(&self, style: &str, text: &str) -> String {
+        match self.styled {
+            true => format!("\x1b[{style}m{text}\x1b[0m"),
+            false => text.to_owned(),
+        }
+    }
+
+    fn bold(&self, text: &str) -> String {
+        self.styled("1", text)
+    }
+
+    fn dim(&self, text: &str) -> String {
+        self.styled("2", text)
+    }
+
+    fn done(&self, text: &str) -> String {
+        self.styled("32", text)
+    }
+}
+
+fn waiting_to_be_set_up(ink: &Ink, address: &str, code: &str, served: bool) -> String {
+    let opened = match served {
+        true => format!(
+            "  {}     {}\n\n  {}\n  {}\n",
+            ink.dim("Open"),
+            ink.bold(&format!("{address}/#setup={code}")),
+            "Open the link in a browser, or in the Ducktape app choose",
+            "Connect → Set up a new node and enter the address and the code.",
+        ),
+        false => format!(
+            "\n  {}\n  {}\n",
+            "In the Ducktape app, choose Connect → Set up a new node",
+            "and enter the address and the code.",
+        ),
+    };
+    format!(
+        "\n  {}\n\n  {}  {}\n  {}     {}\n{opened}  {}\n\n",
+        ink.bold("ducktape · a new node, waiting to be set up"),
+        ink.dim("Address"),
+        ink.bold(address),
+        ink.dim("Code"),
+        ink.bold(code),
+        ink.dim("Leave this running. Running it again keeps the same address."),
+    )
+}
+
+async fn served_page(workspace: &Workspace, page: Option<&noded::Page>) -> bool {
+    let Some(page) = page else {
+        return noded::page_served(workspace);
+    };
+    if let Err(error) = noded::place_page(workspace, page).await {
+        tracing::warn!(%error, "the web app is not placed, so the node serves what it held");
+    }
+    noded::page_served(workspace)
+}
+
+const WEB_URL: Option<&str> = option_env!("DUCKTAPE_WEB_URL");
+const WEB_SHA256: Option<&str> = option_env!("DUCKTAPE_WEB_SHA256");
+
+fn page_of(web: Option<PathBuf>) -> Result<Option<noded::Page>, String> {
+    if let Some(folder) = web {
+        return Ok(Some(noded::Page::Folder(folder)));
+    }
+    let binary = std::env::current_exe().sentence()?;
+    let beside = binary.parent().ok_or("the binary sits in no folder")?;
+    let beside = beside.join("web");
+    if beside.is_dir() {
+        return Ok(Some(noded::Page::Folder(beside)));
+    }
+    let Some((url, sum)) = WEB_URL.zip(WEB_SHA256) else {
+        return Ok(None);
+    };
+    let sha256 = hex::decode(sum)
+        .ok()
+        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+        .ok_or("this build's web app checksum is not 32 bytes of hex")?;
+    Ok(Some(noded::Page::Archive {
+        url: url.to_owned(),
+        sha256,
+    }))
+}
+
+fn founded_here(ink: &Ink, set_up: &noded::SetUp) -> String {
+    format!(
+        "  {} {}\n    {}\n\n",
+        ink.done("✓"),
+        ink.bold(&format!(
+            "{} is founded. This computer is its node.",
+            set_up.network
+        )),
+        ink.dim(&format!("Members reach it at {}", set_up.halo)),
+    )
+}
+
+const PROGRAMS_URL: Option<&str> = option_env!("DUCKTAPE_PROGRAMS_URL");
+const PROGRAMS_SHA256: Option<&str> = option_env!("DUCKTAPE_PROGRAMS_SHA256");
+
+fn programs_of(programs: Option<PathBuf>) -> Result<noded::Programs, String> {
+    if let Some(folder) = programs {
+        return Ok(noded::Programs::Folder(folder));
+    }
+    let binary = std::env::current_exe().sentence()?;
+    let beside = binary.parent().ok_or("the binary sits in no folder")?;
+    let beside = beside.join("programs");
+    if beside.is_dir() {
+        return Ok(noded::Programs::Folder(beside));
+    }
+    let Some((url, sum)) = PROGRAMS_URL.zip(PROGRAMS_SHA256) else {
+        return Err(
+            "this build names no programs to download: put a programs folder beside the binary \
+             or pass --programs"
+                .to_owned(),
+        );
+    };
+    let sha256 = hex::decode(sum)
+        .ok()
+        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+        .ok_or("this build's programs checksum is not 32 bytes of hex")?;
+    Ok(noded::Programs::Archive {
+        url: url.to_owned(),
+        sha256,
     })
 }
 

@@ -10,6 +10,7 @@ use node::Preconfirm;
 pub const NODE_CONTRACT: u32 = 10;
 pub const ADMIN: &str = "$admin";
 pub const EGRESS: &str = "$egress";
+pub const MODEL_ACCOUNTS: &str = "$model-accounts";
 pub const HOLD_HEADER: &str = "ducktape-hold";
 pub const MOST_LISTED: u32 = crate::history::WINDOW as u32 + 1;
 
@@ -46,6 +47,8 @@ pub mod route {
     pub const HEALTH: &str = "/v1/health";
     pub const ADMIN: &str = "/v1/admin";
     pub const EGRESS_SET: &str = "/v1/egress/set";
+    pub const MODEL_ACCOUNTS: &str = "/v1/model/accounts";
+    pub const SETUP: &str = "/v1/setup";
     pub const SYNC: &str = "/v1/sync";
     pub const SYNC_HOLD: &str = "/v1/sync/hold";
     pub const SNAPSHOT: &str = "/v1/snapshot";
@@ -159,6 +162,108 @@ pub struct EgressPlan {
     pub removed: u64,
     pub changed: u64,
     pub reach: Vec<(String, Reached)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct Found {
+    pub network: String,
+    pub time: u64,
+    pub founder: Vec<u8>,
+    pub halo: String,
+    pub services: Vec<String>,
+    pub left_out: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub enum SetupAsk {
+    Facts,
+    Found(Found),
+    Accounts(AccountsAsk),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub enum SetupAnswer {
+    Facts {
+        node: Vec<u8>,
+        seal: [u8; 32],
+        halo: Vec<String>,
+    },
+    Founded {
+        node: Vec<u8>,
+        seal: [u8; 32],
+    },
+    Refused(String),
+    Accounts(AccountsAnswer),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct Sealed {
+    pub from: [u8; 32],
+    pub text: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub enum AccountsAsk {
+    List {
+        after: Option<String>,
+        limit: Option<u32>,
+    },
+    AddKey {
+        name: String,
+        service: String,
+        base: String,
+        header: String,
+        key: Sealed,
+        headers: Vec<(String, String)>,
+    },
+    BeginLogin {
+        facts: String,
+    },
+    FinishLogin {
+        login: String,
+        pasted: Sealed,
+    },
+    Remove {
+        name: String,
+    },
+    Caught {
+        login: String,
+    },
+    LocalTools {
+        dir: Option<String>,
+        manager: u64,
+        agents: Vec<u64>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct ListedAccount {
+    pub name: String,
+    pub service: String,
+    pub base: String,
+    pub kind: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub enum AccountsAnswer {
+    Accounts {
+        accounts: Vec<ListedAccount>,
+        next: Option<String>,
+        seal: [u8; 32],
+    },
+    Begun {
+        login: String,
+        url: String,
+    },
+    Added {
+        name: String,
+    },
+    Removed {
+        name: String,
+    },
+    LocalTools {
+        service: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]

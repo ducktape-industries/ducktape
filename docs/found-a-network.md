@@ -193,7 +193,7 @@ decides the order:
 - A founding makes no user account. Any key makes its own with `Create`.
   Each founding program gets an account first, numbered from 1, so the first
   user account's number is one past the count of `[[programs]]` in the
-  founding file (17 for programs' `crates/sdk/founding/founding.toml`).
+  founding file (20 for programs' `crates/sdk/founding/founding.toml`, which founds 19).
 - `ducktape invite` admits a node to the validators' set. It has nothing to
   do with accounts.
 - harness runs only a program account whose script calls harness. That

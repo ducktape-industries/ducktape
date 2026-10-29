@@ -1,0 +1,20 @@
+[package]
+name = "model-gateway"
+edition.workspace = true
+version.workspace = true
+
+# The model accounts a node holds and serves an egress service with: each account's base, its
+# credential (none, a key, or an OAuth2 grant the node refreshes itself), and the browser login
+# that mints a grant. It knows no provider: every provider fact arrives as data.
+[dependencies]
+base64 = { workspace = true }
+rand = "0.8"
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+url = "2"
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true }

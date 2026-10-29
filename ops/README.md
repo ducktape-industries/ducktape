@@ -12,6 +12,33 @@ scripts back a `make` target; see the repository `Makefile`.
   `install-test.sh` holds that contract.
 - `macos-icon.swift` — rasterizes the app's SVG icon into the `.icns` sizes.
 
+## A ducktape release
+
+`.forge/workflows/release-ducktape.toml` runs on an actions `Trigger` at a
+core commit. Its `programs` check clones programs at the workflow's
+`PROGRAMS_COMMIT`, builds the founding (`make wasm-founding`) and packs
+that folder's contents as a zstd tar named by its sha256,
+`programs-<sha256>.tar.zst`. Each platform's check then builds `ducktape`
+with `DUCKTAPE_PROGRAMS_URL` set to that name under `DUCKTAPE_PUBLISHED`
+(`https://dl.ducktape.industries/ducktape`) and `DUCKTAPE_PROGRAMS_SHA256` to
+its sha256, so a setup-mode founding downloads exactly that pack (README §
+Run a node). The `web` check packs the web app the same way, and each build
+names it in `DUCKTAPE_WEB_URL` and `DUCKTAPE_WEB_SHA256`. `ops/release-ducktape.sh` is both steps.
+
+| check | runs on | output |
+|---|---|---|
+| `programs` | pods | `programs-<sha256>.tar.zst`, `programs.sha256`, `release.json` (this core commit and its time, the programs commit, the pack's name) |
+| `web` | pods, app's toolchain image | `web-<sha256>.tar.zst` (app `ops/web/build.sh` at the workflow's `APP_COMMIT`), `web.sha256` |
+| `linux-x86_64` | pods | `ducktape-linux-x86_64` and its `.sha256` |
+| `linux-aarch64` | pods, cross-linked with Debian's `gcc-aarch64-linux-gnu` | `ducktape-linux-aarch64` and its `.sha256` |
+| `macos-aarch64` | the mac relay (44), once it lists the step | `ducktape-macos-aarch64` and its `.sha256` |
+
+| `mirror` | the signer (63), app `ops/signer/ducktape-mirror.sh` | uploads to R2 under `ducktape/`: both packs, each binary and its `.sha256`, then `release.json` |
+
+`mirror` publishes only over an older release (`release.json`'s time), so a
+rerun of an older commit changes nothing. `ducktape.industries/start` links
+each binary at `DUCKTAPE_PUBLISHED` by those names.
+
 ## A network's node on Kubernetes
 
 A roll to a new node contract follows `node-roll/README.md`: who is told, what is staged, and the order that keeps the app and the node on one contract.

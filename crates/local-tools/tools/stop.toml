@@ -1,0 +1,11 @@
+name = "stop"
+description = "Stop a command bash_background started on the computer, by the id it answered: its whole process group is killed. Answers {id, stopped, exit_code, signal}; stopped is false when it had already ended."
+
+[input]
+id = { type = "integer", description = "the command's id" }
+
+[[step]]
+service = "local-harness"
+target = "/v1/stop"
+body = { id = "$id" }
+as = "stopped"

@@ -399,6 +399,31 @@ impl Client {
         self.post_raw(route::EGRESS_SET, frame).await
     }
 
+    pub async fn model_accounts(&self, frame: Vec<u8>) -> Result<crate::wire::AccountsAnswer> {
+        self.post_raw(route::MODEL_ACCOUNTS, frame).await
+    }
+
+    pub async fn set_up(
+        &self,
+        code: &node_seal::SetupCode,
+        ask: &crate::wire::SetupAsk,
+    ) -> Result<crate::wire::SetupAnswer> {
+        let unsealed = |unsealed: node_seal::Unsealed| crate::Error::Setup(unsealed.to_string());
+        let closed = code.close(&abi::encode(ask)).map_err(unsealed)?;
+        let asked = self.http.post(self.url(route::SETUP)).body(closed);
+        let response = asked.send().await?;
+        let status = response.status();
+        let bytes = response.bytes().await?;
+        if !status.is_success() {
+            return Err(crate::Error::Failed {
+                status: status.as_u16(),
+                sentence: String::from_utf8_lossy(&bytes).into_owned(),
+            });
+        }
+        let opened = code.open(&bytes).map_err(unsealed)?;
+        abi::decode(&opened).map_err(crate::Error::Decode)
+    }
+
     pub async fn metrics(&self) -> Result<String> {
         let response = self.http.get(self.url(route::METRICS)).send().await?;
         Ok(response.error_for_status()?.text().await?)
@@ -958,7 +983,8 @@ impl Fault for Error {
             | Error::MachineIsIdentity
             | Error::Unrolled(_)
             | Error::Cut
-            | Error::Unforked => Failure::Definite,
+            | Error::Unforked
+            | Error::Setup(_) => Failure::Definite,
         }
     }
 }

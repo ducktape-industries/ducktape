@@ -1,3 +1,4 @@
+mod gateway;
 mod traffic;
 
 use std::collections::BTreeMap;
@@ -83,6 +84,7 @@ fn config(base: &str, reach: Reach) -> Config {
         reach,
         services: BTreeMap::from([("ccs".to_owned(), upstream)]),
         crosspond: BTreeMap::new(),
+        gateway: Default::default(),
     }
 }
 
@@ -92,6 +94,7 @@ fn served(config: Config) -> Serving {
         config,
         clients,
         traffic: crate::egress::traffic::Traffic::default(),
+        gateway: crate::egress::gateway::holding_none(),
     }
 }
 

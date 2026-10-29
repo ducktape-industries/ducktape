@@ -4,29 +4,37 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use model_gateway::Gateway;
 use tokio::sync::watch;
 
+use super::accounts::Accounts;
 use super::traffic::{Traffic, TrafficPage};
 use crate::Workspace;
 use crate::egress::TARGET;
 use crate::egress::call::Clients;
-use crate::egress::config::{Config, Refused};
+use crate::egress::config::{Config, Refused, Upstream};
 use crate::wire::Reached;
 
 pub struct Serving {
     pub config: Config,
     pub clients: Clients,
     pub(super) traffic: Traffic,
+    pub(super) gateway: Arc<Gateway>,
 }
 
 impl Serving {
-    fn load(workspace: &Workspace, traffic: Traffic) -> Result<Serving, Refused> {
+    fn load(
+        workspace: &Workspace,
+        traffic: Traffic,
+        gateway: Arc<Gateway>,
+    ) -> Result<Serving, Refused> {
         let config = workspace.egress()?;
         let clients = Clients::new(config.reach)?;
         Ok(Serving {
             config,
             clients,
             traffic,
+            gateway,
         })
     }
 }
@@ -55,21 +63,69 @@ impl Planned {
 pub struct Station {
     workspace: Workspace,
     traffic: Traffic,
+    gateway: Arc<Gateway>,
+    accounts: Accounts,
     serving: watch::Sender<Arc<Serving>>,
     writing: Mutex<()>,
+    local: Mutex<Option<(String, local_tools::Serving)>>,
 }
 
 impl Station {
     pub fn open(workspace: Workspace) -> Result<Station, Refused> {
         let traffic = Traffic::default();
-        let serving = Serving::load(&workspace, traffic.clone())?;
+        let gateway = crate::egress::gateway::opened(&workspace)?;
+        let seal = workspace.seal_key();
+        let seal = Arc::new(seal.map_err(|error| Refused::Seal(error.to_string()))?);
+        let serving = Serving::load(&workspace, traffic.clone(), gateway.clone())?;
         let (serving, _) = watch::channel(Arc::new(serving));
+        let accounts = Accounts::new(gateway.clone(), seal.clone());
         Ok(Station {
             workspace,
             traffic,
+            gateway,
+            accounts,
             serving,
             writing: Mutex::new(()),
+            local: Mutex::new(None),
         })
+    }
+
+    pub(crate) fn serve_local(
+        &self,
+        local: Option<(String, local_tools::Serving)>,
+    ) -> Result<(), Refused> {
+        let was = {
+            let mut held = self
+                .local
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::replace(&mut *held, local)
+        };
+        drop(was);
+        self.reload()
+    }
+
+    fn with_local(&self, config: &mut Config) {
+        let held = self
+            .local
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some((name, serving)) = held.as_ref() else {
+            return;
+        };
+        let base = format!("http://{}/", serving.address);
+        let Ok(base) = url::Url::parse(&base) else {
+            return;
+        };
+        let upstream = Upstream {
+            base,
+            secrets: Vec::new(),
+        };
+        config.services.insert(name.clone(), upstream);
+    }
+
+    pub(crate) fn accounts(&self) -> Accounts {
+        self.accounts.clone()
     }
 
     pub fn reload(&self) -> Result<(), Refused> {
@@ -77,8 +133,12 @@ impl Station {
             .writing
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let serving = match Serving::load(&self.workspace, self.traffic.clone()) {
-            Ok(serving) => serving,
+        let loaded = Serving::load(&self.workspace, self.traffic.clone(), self.gateway.clone());
+        let serving = match loaded {
+            Ok(mut serving) => {
+                self.with_local(&mut serving.config);
+                serving
+            }
             Err(refused) => {
                 tracing::warn!(
                     target: TARGET,
@@ -108,6 +168,10 @@ impl Station {
         self.workspace.egress_grants()
     }
 
+    pub fn founder(&self) -> std::io::Result<Option<Vec<u8>>> {
+        self.workspace.founder()
+    }
+
     pub fn plan(&self, text: String) -> Result<Planned, Refused> {
         let config = self.workspace.egress_from(&text)?;
         let clients = Clients::new(config.reach)?;
@@ -117,6 +181,7 @@ impl Station {
                 config,
                 clients,
                 traffic: self.traffic.clone(),
+                gateway: self.gateway.clone(),
             },
             text,
             tally,
@@ -132,6 +197,7 @@ impl Station {
             .write_egress(&planned.text)
             .map_err(Refused::Unwritten)?;
         planned.serving.traffic = self.traffic.clone();
+        self.with_local(&mut planned.serving.config);
         self.serving.send_replace(Arc::new(planned.serving));
         let tally = planned.tally;
         tracing::info!(

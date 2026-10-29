@@ -26,6 +26,8 @@ keyscheme = { workspace = true }
 keystore = { workspace = true }
 node = { workspace = true }
 noded = { workspace = true }
+local-tools = { workspace = true }
+node-seal = { path = "../../crates/networking/node-seal" }
 programs = { workspace = true }
 programs-sdk = { workspace = true }
 rand = { version = "0.10", features = ["sys_rng"] }

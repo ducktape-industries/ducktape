@@ -1,0 +1,16 @@
+[package]
+name = "local-tools"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+abi = { workspace = true }
+anyhow = "1"
+grep = "0.3"
+ignore = "0.4"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

@@ -1,0 +1,73 @@
+# A ducktape release, by hand (actions Trigger at a commit): the programs a founding unpacks and the web app a node serves, each packed once, then the node for each platform built to fetch both, each kept as its check's outputs.
+# macos needs the mac relay to list its step; mirror is the signer's ducktape-mirror, which puts them at DUCKTAPE_PUBLISHED (ops/README.md § A ducktape release).
+name = "release-ducktape"
+
+[on]
+trigger = true
+supersede = "unstarted"
+
+[notify]
+channel = "ci"
+
+[[jobs]]
+id = "programs"
+runs-on = ["pods"]
+runners = [38]
+image = "localhost:5000/toolchain:0d5138eeecd4@sha256:9ffda01c87729532d41ae2034b4291b83c40dd02664f2948c25907ad6c6ba4f3"
+steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.sh programs \"$OUT\""]
+
+[jobs.env]
+DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape"
+PROGRAMS_REPO = "duck://duckpond-725bcad1/forge/programs"
+PROGRAMS_COMMIT = "59c8ca77fa089ca0fd33b457fe9da530d57f3a29"
+
+[[jobs]]
+id = "web"
+runs-on = ["pods"]
+runners = [38]
+image = "localhost:5000/toolchain:b240e4516c93@sha256:d80bfd948f37f381542c720e3f67a39c06606e88aec9f66f88aefb295468136b"
+steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.sh web \"$OUT\""]
+
+[jobs.env]
+DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape"
+APP_REPO = "duck://duckpond-725bcad1/forge/app"
+APP_COMMIT = "cc03a473a831a1f7841b9b89e3f76d87a6fc76be"
+
+[[jobs]]
+id = "linux-x86_64"
+runs-on = ["pods"]
+runners = [38]
+needs = ["programs", "web"]
+image = "localhost:5000/toolchain:0d5138eeecd4@sha256:9ffda01c87729532d41ae2034b4291b83c40dd02664f2948c25907ad6c6ba4f3"
+steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.sh x86_64-unknown-linux-gnu \"$OUT\""]
+
+[jobs.env]
+DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape"
+
+[[jobs]]
+id = "linux-aarch64"
+runs-on = ["pods"]
+runners = [38]
+needs = ["programs", "web"]
+image = "localhost:5000/toolchain:0d5138eeecd4@sha256:9ffda01c87729532d41ae2034b4291b83c40dd02664f2948c25907ad6c6ba4f3"
+steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.sh aarch64-unknown-linux-gnu \"$OUT\""]
+
+[jobs.env]
+DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape"
+
+[[jobs]]
+id = "macos-aarch64"
+runs-on = ["mac"]
+runners = [44]
+needs = ["programs", "web"]
+steps = ["ops/release-ducktape.sh aarch64-apple-darwin \"$OUT\""]
+
+[jobs.env]
+DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape"
+
+[[jobs]]
+id = "mirror"
+runs-on = ["sign:dev.ducktape.app"]
+runners = [63]
+needs = ["programs", "web", "linux-x86_64", "linux-aarch64", "macos-aarch64"]
+steps = ["ducktape-mirror"]

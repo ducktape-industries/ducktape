@@ -37,7 +37,10 @@ struct Linked {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Service {
-    base: String,
+    #[serde(default)]
+    base: Option<String>,
+    #[serde(default)]
+    gateway: bool,
     #[serde(default)]
     secrets: BTreeMap<String, Secret>,
 }
@@ -97,6 +100,14 @@ pub enum Refused {
     Client(#[source] reqwest::Error),
     #[error("egress.toml was not written: {0}")]
     Unwritten(#[source] std::io::Error),
+    #[error(
+        "{service} names either a base or `gateway = true`, its model accounts, and a gateway takes no secrets"
+    )]
+    Gateway { service: String },
+    #[error("{0}")]
+    Accounts(#[from] model_gateway::Refused),
+    #[error("the node's seal key: {0}")]
+    Seal(String),
 }
 
 impl Refused {
@@ -111,8 +122,10 @@ impl Refused {
             | Refused::Unfit { .. }
             | Refused::Network { .. }
             | Refused::Twice { .. }
-            | Refused::Unaddressed { .. } => reason::INVALID_INPUT,
+            | Refused::Unaddressed { .. }
+            | Refused::Gateway { .. } => reason::INVALID_INPUT,
             Refused::Client(_) | Refused::Unwritten(_) => reason::UNSUPPORTED,
+            Refused::Accounts(_) | Refused::Seal(_) => reason::CORRUPT,
         }
     }
 }
@@ -176,6 +189,7 @@ pub struct Config {
     pub reach: Reach,
     pub services: BTreeMap<String, Upstream>,
     pub crosspond: BTreeMap<String, Peer>,
+    pub gateway: std::collections::BTreeSet<String>,
 }
 
 impl Config {
@@ -186,10 +200,20 @@ impl Config {
     ) -> Result<Config, Refused> {
         let file: File = toml::from_str(text)?;
         let mut services = BTreeMap::new();
+        let mut gateway = std::collections::BTreeSet::new();
         for (name, service) in file.services {
             if RESERVED.contains(&name.as_str()) {
                 return Err(Refused::Reserved { service: name });
             }
+            let unsecreted = service.secrets.is_empty();
+            let based = match (service.base, service.gateway) {
+                (Some(base), false) => base,
+                (None, true) if unsecreted => {
+                    gateway.insert(name);
+                    continue;
+                }
+                _ => return Err(Refused::Gateway { service: name }),
+            };
             let secrets = service
                 .secrets
                 .into_iter()
@@ -199,7 +223,7 @@ impl Config {
                 })
                 .collect::<Result<_, Refused>>()?;
             let upstream = Upstream {
-                base: base(&name, &service.base)?,
+                base: base(&name, &based)?,
                 secrets,
             };
             services.insert(name, upstream);
@@ -214,6 +238,7 @@ impl Config {
             reach,
             services,
             crosspond: peers(file.crosspond)?,
+            gateway,
         })
     }
 
@@ -224,6 +249,7 @@ impl Config {
             .filter(|(on, _)| *on)
             .map(|(_, name)| name.to_owned())
             .chain(self.services.keys().cloned())
+            .chain(self.gateway.iter().cloned())
             .collect();
         served.sort();
         served

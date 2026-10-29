@@ -1326,6 +1326,8 @@ pub mod role {
             Assigned { key: Vec<u8> } = 0,
             Node { key: Vec<u8> } = 1,
             Serving { service: String } = 2,
+            Request { id: u64 } = 3,
+            Sender { id: u64 } = 7,
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -1335,6 +1337,8 @@ pub mod role {
             Requests(Vec<RequestRow>) = 0,
             Node(Option<NodeRow>) = 1,
             Serving(Vec<Vec<u8>>) = 2,
+            Request(Option<RequestRow>) = 3,
+            Sender(Option<u64>) = 7,
         }
 
         pub mod http {

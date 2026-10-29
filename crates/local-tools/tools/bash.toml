@@ -1,0 +1,11 @@
+name = "bash"
+description = "Run a shell command (bash -c) on the computer, in its working directory. The call answers at once and streams: harness keeps it alive with heartbeats, and the conversation hears once when the command ends, with its id, exit code, stdout and stderr (stdout_hex or stderr_hex where they are not UTF-8). For a command that should keep running (a server, a watcher), use bash_background."
+
+[input]
+command = { type = "string", description = "the shell text, run with bash -c" }
+
+[[step]]
+service = "local-harness"
+target = "/v1/bash"
+body = { command = "$command" }
+stream = true

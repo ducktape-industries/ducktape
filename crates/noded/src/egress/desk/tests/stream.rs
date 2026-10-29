@@ -79,12 +79,14 @@ fn call(row: &RequestRow) -> mpsc::UnboundedReceiver<Called> {
             reach: Reach::Private,
             services: BTreeMap::new(),
             crosspond: BTreeMap::new(),
+            gateway: Default::default(),
         };
         let clients = Clients::new(config.reach).unwrap();
         let serving = Serving {
             config,
             clients,
             traffic: crate::egress::traffic::Traffic::default(),
+            gateway: crate::egress::gateway::holding_none(),
         };
         let caller = Caller {
             chain: "dognet-b5b6ea90",
@@ -227,12 +229,14 @@ fn pods_serving(base: &str) -> Serving {
         reach: Reach::Private,
         services: BTreeMap::from([("pods".to_owned(), upstream)]),
         crosspond: BTreeMap::new(),
+        gateway: Default::default(),
     };
     let clients = Clients::new(config.reach).unwrap();
     Serving {
         config,
         clients,
         traffic: crate::egress::traffic::Traffic::default(),
+        gateway: crate::egress::gateway::holding_none(),
     }
 }
 

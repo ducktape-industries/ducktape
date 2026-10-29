@@ -77,6 +77,10 @@ pub struct Listeners {
 impl Listen {
     /// Binds every socket, so one in use refuses the start before the node does any work.
     pub fn bind(&self) -> Result<Listeners> {
+        self.bind_over(None)
+    }
+
+    pub fn bind_over(&self, http: Option<std::net::TcpListener>) -> Result<Listeners> {
         let halo = std::net::UdpSocket::bind(self.halo)
             .map_err(|error| Error::Address(format!("--halo {}: {error}", self.halo)))?;
         let live = self
@@ -87,9 +91,13 @@ impl Listen {
             })
             .transpose()?;
         let tcp = std::net::TcpListener::bind;
+        let http = match http {
+            Some(http) => http,
+            None => tcp(self.http)?,
+        };
         Ok(Listeners {
             p2p: tcp(self.p2p)?,
-            http: tcp(self.http)?,
+            http,
             tls: self.tls.map(tcp).transpose()?,
             halo,
             live,
@@ -338,16 +346,26 @@ pub fn run_on<'a, E: Context>(
 }
 
 async fn found<E: Context>(
-    mut context: E,
+    context: E,
     workspace: &Workspace,
     founding: &Path,
     halo: &str,
 ) -> Result<()> {
-    let (mut founding, base) = Founding::read(founding)?;
+    let (founding, base) = Founding::read(founding)?;
+    founded(context, workspace, founding, &base, halo).await
+}
+
+pub(crate) async fn founded<E: Context>(
+    mut context: E,
+    workspace: &Workspace,
+    mut founding: Founding,
+    base: &Path,
+    halo: &str,
+) -> Result<()> {
     let identity = workspace.identity_or_create(&mut context)?;
     founding.seat_halo(identity.public_key().as_ref(), halo)?;
     let descriptor = founding.descriptor();
-    let genesis = founding.genesis(&base)?;
+    let genesis = founding.genesis(base)?;
     let (_, block, _) = Node::found(
         context.child("node"),
         &descriptor.network,
@@ -966,6 +984,14 @@ async fn start<E: Context>(
     let anchors = marshal.as_ref().map(|marshal| marshal.mailbox().clone());
     let egressing = crate::egress::spawn(daemon.clone());
     let relaying = crate::crosspond::relay::spawn(daemon.clone(), anchors);
+    if let Err(error) = crate::egress::local::serve(&daemon) {
+        tracing::warn!(
+            target: "ducktape::egress",
+            event = "local_tools_unserved",
+            %error,
+            "the node serves no local tools"
+        );
+    }
     let reading = crate::reads::spawn(daemon.clone());
     let dialing = context.child("halo_self").spawn({
         let daemon = daemon.clone();

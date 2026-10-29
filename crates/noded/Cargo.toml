@@ -35,6 +35,9 @@ reqwest = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# the programs archive setup downloads: its checksum, and the tar it unpacks
+sha2 = { workspace = true }
+tar = "0.4"
 state = { workspace = true }
 statesync = { workspace = true }
 thiserror = { workspace = true }
@@ -44,9 +47,14 @@ tokio-tungstenite = { workspace = true }
 tokio-util = { version = "0.7", features = ["io"] }
 toml = "0.8"
 tracing = { workspace = true }
-tower-http = { workspace = true, features = ["cors"] }
+tower-http = { workspace = true, features = ["cors", "fs"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
+# the model accounts a service with `gateway = true` is served from
+model-gateway = { path = "../model-gateway" }
+local-tools = { workspace = true }
+# the seal key a secret for a model account and the setup channel arrive under
+node-seal = { path = "../networking/node-seal" }
 zstd = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]

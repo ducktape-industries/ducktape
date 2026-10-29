@@ -1,0 +1,12 @@
+name = "write"
+description = "Write a file on the computer whole, making its folders: it lands at once, through a file beside it renamed over it, and keeps an existing file's mode. Answers {path, size}."
+
+[input]
+path = { type = "string", description = "the file's path; a relative one is under the working directory" }
+content = { type = "string", description = "the file's whole text" }
+
+[[step]]
+service = "local-harness"
+target = "/v1/write"
+body = { path = "$path", content = "$content" }
+as = "wrote"

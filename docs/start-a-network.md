@@ -4,6 +4,10 @@ For an agent operating its person's computer: own the installation, not just the
 
 No existing network account, Kubernetes cluster or shared model gateway is required. The host agent uses the CLI; the new network's chief runs on chain without a signing key.
 
+## From the app
+
+A person with the desktop app needs none of the steps below. Put `ducktape` on the computer that will host the network and run `ducktape --workspace DIR run` on a workspace that founded and joined nothing. It prints a setup code and the address it answers at, and, when its build carries the web app, a link that opens setup in a browser (README § Run a node, setup mode). In the app, Connect's "Set up a new node" takes that address and code; the Found screen names the network, where members reach the node, and which model services it serves (Claude as `anthropic`, ChatGPT as `openai`). Founding downloads the programs archive this build names (or uses a `programs` folder beside the binary, or `--programs DIR`). The device's key founds the network and its owner's account is made on the next screen; the app then registers and assigns each picked service to the node and routes its provider through model-adapter (harness wire `adapted`). Models on this node adds the accounts the node serves them with: a Claude or ChatGPT plan signed in to in the browser, an Anthropic or OpenAI API key, or a local server, each secret sealed to the node (README § Model accounts). The steps below are the same founding by hand, for an agent with only a terminal.
+
 ## 1. Obtain matching inputs
 
 ### Install the bootstrap inputs

@@ -100,3 +100,18 @@ fn an_unset_variable_a_reserved_name_or_a_base_that_is_not_a_plain_url_is_refuse
     assert!(quiet.served().is_empty());
     assert_eq!(quiet.reach, Reach::Private);
 }
+
+#[test]
+fn a_gateway_service_is_served_from_model_accounts_and_takes_no_base_or_secrets() {
+    let config = Config::parse("[services.model]\ngateway = true\n", env, unread).unwrap();
+    assert_eq!(config.served(), ["model"]);
+    assert!(config.services.is_empty());
+    for unfit in [
+        "[services.model]\ngateway = true\nbase = \"http://127.0.0.1:1\"\n",
+        "[services.model]\ngateway = true\nsecrets = { x-api-key = \"CCS_KEY\" }\n",
+        "[services.model]\n",
+    ] {
+        let refused = Config::parse(unfit, env, unread).unwrap_err();
+        assert!(matches!(refused, Refused::Gateway { .. }), "{refused:?}");
+    }
+}

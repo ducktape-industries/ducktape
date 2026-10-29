@@ -236,6 +236,15 @@ mod program {
                         .collect();
                     Reply::Serving(serving)
                 }
+                Ask::Request { id } => {
+                    let rows: Vec<(Vec<u8>, RequestRow)> = ctx.records(Scan::prefix(REQUEST))?;
+                    let row = rows
+                        .into_iter()
+                        .map(|(_, row)| row)
+                        .find(|row| row.id == id);
+                    Reply::Request(row)
+                }
+                Ask::Sender { .. } => Reply::Sender(None),
             };
             ctx.reply(&reply);
             Ok(())

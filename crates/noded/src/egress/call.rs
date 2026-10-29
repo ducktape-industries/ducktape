@@ -21,8 +21,8 @@ use crate::wire::Reached;
 const EVENT_STREAM: &str = "text/event-stream";
 const REATTACH: &str = "ducktape-reattach";
 const BY_REQUEST: &str = "request";
-const HEARD: &str = "ducktape-heard";
-const DEADLINE: &str = "ducktape-deadline-ms";
+pub(super) const HEARD: &str = "ducktape-heard";
+pub(super) const DEADLINE: &str = "ducktape-deadline-ms";
 
 pub trait Blocks {
     fn block_time_ms(&self) -> Option<u64> {
@@ -76,6 +76,10 @@ impl Clients {
             internet: built(internet)?,
             services: built(builder())?,
         })
+    }
+
+    pub(super) fn services(&self) -> &reqwest::Client {
+        &self.services
     }
 
     pub async fn reach(&self, base: &Url, wait: Duration) -> Reached {
@@ -155,7 +159,7 @@ const HOP_BY_HOP: [&str; 8] = [
     "proxy-authorization",
 ];
 
-fn end_to_end(headers: Vec<(String, String)>) -> Vec<(String, String)> {
+pub(super) fn end_to_end(headers: Vec<(String, String)>) -> Vec<(String, String)> {
     let named: Vec<String> = headers
         .iter()
         .filter(|(name, _)| name.eq_ignore_ascii_case("connection"))
@@ -258,7 +262,7 @@ pub struct Caller<'a> {
 }
 
 impl Caller<'_> {
-    fn headers(&self) -> [(String, String); 3] {
+    pub(super) fn headers(&self) -> [(String, String); 3] {
         [
             ("ducktape-chain".to_owned(), self.chain.to_owned()),
             ("ducktape-program".to_owned(), self.program.to_owned()),
@@ -281,6 +285,7 @@ pub async fn answer(
         config,
         clients,
         traffic,
+        ..
     } = serving;
     let unserved = !config
         .served()
@@ -451,7 +456,7 @@ async fn to_internet(
     .await
 }
 
-fn join(base: &Url, target: &str) -> Result<Url, String> {
+pub(super) fn join(base: &Url, target: &str) -> Result<Url, String> {
     let root = base.as_str().trim_end_matches('/');
     let url = Url::parse(&format!("{root}{target}"))
         .map_err(|error| format!("the target does not join the service's base: {error}"))?;
@@ -478,8 +483,13 @@ async fn to_service(
         config,
         clients,
         traffic,
+        ..
     } = serving;
     let Some(Upstream { base, secrets }) = config.services.get(name) else {
+        if config.gateway.contains(name) {
+            let to_gateway = crate::egress::gateway::to_gateway;
+            return to_gateway(serving, caller, name, head, body, resumed, blocks).await;
+        }
         return Err(format!("this node does not serve {name}"));
     };
     head.check_path().map_err(|refusal| refusal.sentence)?;
@@ -515,7 +525,23 @@ async fn to_service(
     .await
 }
 
-async fn send(
+pub(super) fn merged_into(
+    mut headers: Vec<(String, String)>,
+    added: Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    for (name, value) in added {
+        let same = headers
+            .iter_mut()
+            .find(|(held, _)| held.eq_ignore_ascii_case(&name));
+        match same {
+            Some((_, held)) => *held = format!("{held}, {value}"),
+            None => headers.push((name, value)),
+        }
+    }
+    headers
+}
+
+pub(super) async fn send(
     client: &reqwest::Client,
     head: &Head,
     url: Url,

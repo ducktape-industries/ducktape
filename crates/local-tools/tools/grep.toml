@@ -1,0 +1,19 @@
+name = "grep"
+description = "Search file contents on the computer as ripgrep does (a Rust regex; .gitignore honoured, hidden files skipped). output_mode files_with_matches (the default) lists the files, content prints path:line:text with before/after/context lines, count prints path:count."
+
+[input]
+pattern = { type = "string", description = "the regular expression" }
+path = { type = "string", description = "a file or folder to search; the working directory when left out", optional = true }
+glob = { type = "string", description = "only files matching this glob, as rg -g", optional = true }
+ignore_case = { type = "boolean", description = "match without case", optional = true }
+output_mode = { type = "string", description = "content, files_with_matches or count", optional = true }
+before = { type = "integer", description = "lines shown before each match (content)", optional = true }
+after = { type = "integer", description = "lines shown after each match (content)", optional = true }
+context = { type = "integer", description = "lines shown around each match (content)", optional = true }
+multiline = { type = "boolean", description = "let a match span lines, . matching newlines", optional = true }
+
+[[step]]
+service = "local-harness"
+target = "/v1/grep"
+body = { pattern = "$pattern", path = "$path", glob = "$glob", ignore_case = "$ignore_case", output_mode = "$output_mode", before = "$before", after = "$after", context = "$context", multiline = "$multiline" }
+as = "found"

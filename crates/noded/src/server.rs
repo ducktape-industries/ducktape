@@ -29,8 +29,9 @@ use tower_http::cors::{Any, CorsLayer};
 use crate::changes::{self, Fanout, Published, Subscription};
 use crate::ctx::{Ctx, EgressSigner};
 use crate::wire::{
-    Admin, BlockAsk, Blocks, EgressPlan, EgressSet, FactsAsk, FactsPage, Finalized, Located,
-    Network, Page, PartPut, Play, Query, Submit, Submitted, TxAsk, TxPage, TxRange, route,
+    AccountsAnswer, AccountsAsk, Admin, BlockAsk, Blocks, EgressPlan, EgressSet, FactsAsk,
+    FactsPage, Finalized, Located, Network, Page, PartPut, Play, Query, Submit, Submitted, TxAsk,
+    TxPage, TxRange, route,
 };
 use crate::{Context, Daemon, cores, offload};
 
@@ -208,6 +209,7 @@ fn router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
         .route(route::STORAGE, post(storage::<E>))
         .route(route::ADMIN, post(admin::<E>))
         .route(route::EGRESS_SET, post(egress_set::<E>))
+        .route(route::MODEL_ACCOUNTS, post(model_accounts::<E>))
         .route(route::METRICS, get(metrics::<E>))
         .route(live_wire::PORT_ROUTE, get(live_port::<E>))
         .route(route::QUERY, post(query::<E>))
@@ -227,7 +229,8 @@ fn router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
         .route(live_wire::ROUTE, get(live_socket::<E>))
         .route(halo::RELAY_ROUTE, get(halo_relay::<E>))
         .route(halo::SEEN_ROUTE, get(seen))
-        .route(route::FORWARD, get(forward::<E>));
+        .route(route::FORWARD, get(forward::<E>))
+        .fallback_service(crate::page::service(&daemon.dir));
     let routes = match daemon.forked() {
         true => routes
             .route(route::FORK_AS, post(fork_as::<E>))
@@ -256,11 +259,12 @@ async fn unrouted(method: axum::http::Method, uri: axum::http::Uri) -> Response 
     (StatusCode::NOT_FOUND, sentence).into_response()
 }
 
-fn cors() -> CorsLayer {
+pub(crate) fn cors() -> CorsLayer {
     CorsLayer::new()
         .allow_origin(Any)
         .allow_methods(Any)
         .allow_headers(Any)
+        .allow_private_network(true)
 }
 
 async fn timed<E: Context>(
@@ -1306,41 +1310,85 @@ async fn admin<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<()> {
     }
 }
 
-async fn egress_set<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<EgressPlan> {
-    let submission = match node::verify(&body, &ctx.network_id()) {
-        Ok(submission) => submission,
+async fn model_accounts<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<AccountsAnswer> {
+    let signed = operator_signed(
+        &ctx,
+        &body,
+        crate::wire::MODEL_ACCOUNTS,
+        "a model accounts ask",
+    );
+    let (signer, payload) = match signed {
+        Ok(signed) => signed,
+        Err(reply) => return reply,
+    };
+    if let EgressSigner::Granted = signer {
+        return Reply::Refused(Refusal::new(
+            reason::UNAUTHORIZED,
+            "the node's model accounts take asks signed by the node's own key or its founder's"
+                .to_owned(),
+        ));
+    }
+    let asked: AccountsAsk = match abi::decode(&payload) {
+        Ok(asked) => asked,
         Err(refusal) => return Reply::Refused(refusal),
     };
-    let addressed_to_egress = submission.target == crate::wire::EGRESS;
-    if !addressed_to_egress {
-        return Reply::Refused(Refusal::new(
+    match ctx.model_accounts(asked).await {
+        Ok(answer) => Reply::Answered(answer),
+        Err(refusal) => Reply::Refused(refusal),
+    }
+}
+
+fn operator_signed<E: Context, T>(
+    ctx: &Ctx<E>,
+    body: &[u8],
+    target: &str,
+    what: &str,
+) -> Result<(EgressSigner, Vec<u8>), Reply<T>> {
+    let submission = match node::verify(body, &ctx.network_id()) {
+        Ok(submission) => submission,
+        Err(refusal) => return Err(Reply::Refused(refusal)),
+    };
+    let addressed = submission.target == target;
+    if !addressed {
+        return Err(Reply::Refused(Refusal::new(
             reason::INVALID_INPUT,
-            "an egress set is addressed to $egress",
-        ));
+            format!("{what} is addressed to {target}"),
+        )));
     }
     let signer = match ctx.egress_signer(&submission.signer) {
         Ok(signer) => signer,
         Err(error) => {
-            return Reply::Refused(Refusal::new(
+            return Err(Reply::Refused(Refusal::new(
                 reason::CORRUPT,
                 format!("the workspace's egress-grants does not read: {error}"),
-            ));
+            )));
         }
     };
     if let EgressSigner::Stranger = signer {
-        return Reply::Refused(Refusal::new(
+        return Err(Reply::Refused(Refusal::new(
             reason::UNAUTHORIZED,
-            "an egress set is signed by the node's own key or a key the workspace's egress-grants lists",
-        ));
+            format!(
+                "{what} is signed by the node's own key or a key the workspace's egress-grants lists"
+            ),
+        )));
     }
     let fresh = match ctx.view().source().fresh(&submission) {
         Ok(fresh) => fresh,
-        Err(error) => return failed(error),
+        Err(error) => return Err(failed(error)),
     };
     if let Err(refusal) = fresh {
-        return Reply::Refused(refusal);
+        return Err(Reply::Refused(refusal));
     }
-    let asked: EgressSet = match abi::decode(&submission.payload) {
+    Ok((signer, submission.payload))
+}
+
+async fn egress_set<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<EgressPlan> {
+    let (signer, payload) = match operator_signed(&ctx, &body, crate::wire::EGRESS, "an egress set")
+    {
+        Ok(signed) => signed,
+        Err(reply) => return reply,
+    };
+    let asked: EgressSet = match abi::decode(&payload) {
         Ok(asked) => asked,
         Err(refusal) => return Reply::Refused(refusal),
     };
@@ -1384,7 +1432,7 @@ fn withheld_from(signer: &EgressSigner, text: &str) -> Option<Refusal> {
 fn refused_for(signer: &EgressSigner, withheld: &crate::egress::Withheld) -> bool {
     match (withheld, signer) {
         (crate::egress::Withheld::Secrets { .. }, _) => true,
-        (crate::egress::Withheld::Private, EgressSigner::Granted) => true,
+        (crate::egress::Withheld::Private, EgressSigner::Granted | EgressSigner::Founder) => true,
         (crate::egress::Withheld::Private, EgressSigner::Node | EgressSigner::Stranger) => false,
     }
 }

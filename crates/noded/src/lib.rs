@@ -1,4 +1,5 @@
 mod activity;
+mod archive;
 mod blocks;
 mod carry;
 mod census;
@@ -22,6 +23,7 @@ mod logs;
 pub mod machine;
 mod mesh;
 mod network;
+mod page;
 mod pool;
 mod query;
 mod reads;
@@ -30,6 +32,7 @@ mod retain;
 mod roll;
 mod run;
 mod server;
+mod setup;
 mod snapshot;
 mod standing;
 pub mod state_lane;
@@ -68,11 +71,13 @@ pub use fork::{Forked, fork};
 pub use forward::LANE as FORWARD_LANE;
 pub use logs::Logs;
 pub use mesh::Mesh;
+pub use page::{Page, place as place_page, served as page_served};
 pub use roll::{Rolled, roll};
 pub use run::{
     HaloConfig, Listen, Listeners, LoadConfig, Running, enroll, init, invite, join, run, run_on,
 };
 pub use server::HttpTraffic;
+pub use setup::{Programs, SetUp, set_up, settle_sockets};
 pub use view::{View, Views};
 pub use wire::{NODE_CONTRACT, Status};
 pub use workspace::{Descriptor, Founding, Stamp, Workspace};
@@ -181,6 +186,8 @@ pub enum Error {
     Cut,
     #[error("this node runs consensus, and only a fork makes a block by hand")]
     Unforked,
+    #[error("setup: {0}")]
+    Setup(String),
 }
 
 impl From<tokio_tungstenite::tungstenite::Error> for Error {

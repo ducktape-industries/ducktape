@@ -1,0 +1,12 @@
+name = "glob"
+description = "Find files on the computer by a glob pattern (as rg --files -g: .gitignore honoured, hidden files skipped), newest first."
+
+[input]
+pattern = { type = "string", description = "the glob, like **/*.rs" }
+path = { type = "string", description = "the folder to search; the working directory when left out", optional = true }
+
+[[step]]
+service = "local-harness"
+target = "/v1/glob"
+body = { pattern = "$pattern", path = "$path" }
+as = "files"

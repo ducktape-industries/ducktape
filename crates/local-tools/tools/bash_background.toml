@@ -1,0 +1,11 @@
+name = "bash_background"
+description = "Start a shell command (bash -c) on the computer that runs on in the background. Answers at once with {id, pid, log}: its stdout and stderr go to the log file, which read reads, and stop ends it by its id."
+
+[input]
+command = { type = "string", description = "the shell text, run with bash -c" }
+
+[[step]]
+service = "local-harness"
+target = "/v1/bash"
+body = { command = "$command", background = true }
+as = "started"

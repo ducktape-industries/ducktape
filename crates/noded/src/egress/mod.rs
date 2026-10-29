@@ -1,10 +1,13 @@
 //! The node's egress worker: after each applied block it reads the program bound to the egress
 //! role and answers and serves through it with the node's key. Spawned by `run.rs`.
+pub(crate) mod accounts;
 mod call;
 mod calls;
 pub(crate) mod config;
 mod desk;
+mod gateway;
 pub mod lane;
+pub(crate) mod local;
 mod station;
 mod stream;
 mod traffic;
@@ -202,7 +205,7 @@ async fn requests<E: Context>(
 ) -> Result<Vec<RequestRow>> {
     match ask(daemon, source, role, query).await? {
         Reply::Requests(rows) => Ok(rows),
-        Reply::Node(_) | Reply::Serving(_) => Err(Error::Corrupt(
+        _ => Err(Error::Corrupt(
             "the egress program answered a request listing with something else".into(),
         )),
     }

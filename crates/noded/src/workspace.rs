@@ -18,6 +18,7 @@ use crate::endpoint::Endpoint;
 use crate::{Error, Result};
 
 const IDENTITY: &str = "identity.key";
+const SEAL: &str = "seal.key";
 const DESCRIPTOR: &str = "network";
 const ANCHOR: &str = "anchor";
 const HTTP: &str = "http";
@@ -27,6 +28,7 @@ const EGRESS: &str = "egress.toml";
 const EGRESS_FRESH: &str = "egress.toml.fresh";
 const EGRESS_BEFORE_JOIN: &str = "egress.toml.before-join";
 const EGRESS_GRANTS: &str = "egress-grants";
+const FOUNDER: &str = "founder";
 const FORWARD: &str = "forward.toml";
 const NODE: &str = "node.toml";
 const MACHINE: &str = "machine.key";
@@ -99,6 +101,21 @@ impl Workspace {
         self.identity()
     }
 
+    pub fn seal_key(&self) -> Result<node_seal::SealKey> {
+        let path = self.dir.join(SEAL);
+        let minted = path.exists();
+        if !minted {
+            std::fs::create_dir_all(&self.dir)?;
+            write_private(&path, hex::encode(node_seal::seed()).as_bytes())?;
+        }
+        let text = std::fs::read_to_string(&path)?;
+        let seed = hex::decode(text.trim())
+            .ok()
+            .and_then(|seed| seed.try_into().ok());
+        let seed = seed.ok_or_else(|| Error::Corrupt(format!("{SEAL} is not 32 bytes in hex")))?;
+        Ok(node_seal::SealKey::from_seed(seed))
+    }
+
     pub fn machine_key(&self) -> Result<ed25519::PrivateKey> {
         let key = self.key(MACHINE)?;
         let has_identity = self.dir.join(IDENTITY).exists();
@@ -133,6 +150,29 @@ impl Workspace {
         let mut seed = [0u8; 32];
         rng.fill_bytes(&mut seed);
         write_private(&self.dir.join(name), hex::encode(seed).as_bytes())
+    }
+
+    pub(crate) fn prepend_settings(&self, lines: &str) -> Result<()> {
+        if lines.is_empty() {
+            return Ok(());
+        }
+        let path = self.dir.join(NODE);
+        let kept = match std::fs::read_to_string(&path) {
+            Ok(kept) => kept,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(error) => return Err(error.into()),
+        };
+        std::fs::create_dir_all(&self.dir)?;
+        std::fs::write(&path, format!("{lines}{kept}"))?;
+        Ok(())
+    }
+
+    pub(crate) fn set_up_egress(&self, text: &str, founder: &[u8]) -> Result<()> {
+        std::fs::write(self.dir.join(EGRESS), text)?;
+        let granted = format!("{}\n", hex::encode(founder));
+        std::fs::write(self.dir.join(EGRESS_GRANTS), &granted)?;
+        std::fs::write(self.dir.join(FOUNDER), granted)?;
+        Ok(())
     }
 
     pub fn joined(&self) -> bool {
@@ -274,6 +314,18 @@ impl Workspace {
                 })
             })
             .collect()
+    }
+
+    pub(crate) fn founder(&self) -> std::io::Result<Option<Vec<u8>>> {
+        let text = match std::fs::read_to_string(self.dir.join(FOUNDER)) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let line = text.trim();
+        hex::decode(line).map(Some).map_err(|error| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{line}: {error}"))
+        })
     }
 
     pub(crate) fn forward_offers(&self) -> PathBuf {

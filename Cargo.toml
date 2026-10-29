@@ -15,7 +15,8 @@
 #   crates/networking/ — halo: the network between members, off consensus
 #                        (QUIC links, the egress pacer and its classes);
 #                        live-wire: the types a client and a node speak
-#                        live tracks in
+#                        live tracks in; node-seal: what a client seals to
+#                        a node and the setup channel before it is founded
 #   crates/noded/      — the daemon library: the /v1 http+ws surface, the
 #                        lookup mesh, the workspace on disk, the client
 #   crates/sandbox/    — a run's command confined to its folders and ports, by
@@ -38,10 +39,13 @@ members = [
     "crates/blob",
     "crates/networking/halo",
     "crates/networking/live-wire",
+    "crates/networking/node-seal",
     "crates/noded",
     "crates/keystore",
+    "crates/model-gateway",
     "crates/ducktape-home",
     "crates/sandbox",
+    "crates/local-tools",
     "bin/node",
 ]
 exclude = ["crates/kernel/fixtures"]
@@ -146,6 +150,8 @@ keystore = { path = "crates/keystore" }
 ducktape-home = { path = "crates/ducktape-home" }
 # confinement (Landlock and seccomp, or Seatbelt), which a machine's shell runs take on.
 sandbox = { path = "crates/sandbox" }
+# an agent's tools on the node's own computer, which the node serves for a folder its owner names.
+local-tools = { path = "crates/local-tools" }
 # the daemon library the `ducktape` binary runs.
 noded = { path = "crates/noded" }
 halo = { path = "crates/networking/halo" }

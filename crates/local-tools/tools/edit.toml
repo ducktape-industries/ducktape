@@ -1,0 +1,14 @@
+name = "edit"
+description = "Replace text in a file on the computer: old must occur exactly once, unless all is true, which replaces every occurrence. Answers {path, replaced}; refused when old is not there or occurs more than once."
+
+[input]
+path = { type = "string", description = "the file's path; a relative one is under the working directory" }
+old = { type = "string", description = "the text to replace, exactly as the file holds it" }
+new = { type = "string", description = "the text that takes its place" }
+all = { type = "boolean", description = "replace every occurrence", optional = true }
+
+[[step]]
+service = "local-harness"
+target = "/v1/edit"
+body = { path = "$path", old = "$old", new = "$new", all = "$all" }
+as = "edited"

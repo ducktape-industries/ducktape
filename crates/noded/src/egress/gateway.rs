@@ -1,0 +1,176 @@
+//! A service this node serves from its own model accounts: each call goes to an account's base
+//! with its credential, a refused grant is refreshed once, and a limited account falls over to the
+//! next unless the call is pinned to it.
+use std::sync::Arc;
+
+use abi::role::egress::http::Head;
+use model_gateway::{ACCOUNT, Exchange, Exchanged, Gateway, POOL, PREFER, Pin};
+use url::Url;
+
+use crate::egress::call::{Blocks, Caller, DEADLINE, HEARD, end_to_end, join, merged_into, send};
+use crate::egress::station::Serving;
+use crate::egress::traffic::Incoming;
+
+const UNAUTHORIZED: u16 = 401;
+const LIMITED: u16 = 429;
+
+pub(crate) struct Tokens<'a>(pub &'a reqwest::Client);
+
+impl Exchange for Tokens<'_> {
+    async fn post(
+        &self,
+        url: &str,
+        form: bool,
+        fields: &[(String, String)],
+    ) -> Result<Exchanged, String> {
+        let request = self.0.post(url);
+        let request = match form {
+            true => request.form(fields),
+            false => {
+                let object: serde_json::Map<String, serde_json::Value> = fields
+                    .iter()
+                    .map(|(name, value)| (name.clone(), serde_json::Value::String(value.clone())))
+                    .collect();
+                request.json(&object)
+            }
+        };
+        let response = request.send().await.map_err(|error| error.to_string())?;
+        let status = response.status().as_u16();
+        let body = response.bytes().await.map_err(|error| error.to_string())?;
+        Ok(Exchanged {
+            status,
+            body: body.to_vec(),
+        })
+    }
+}
+
+pub(super) fn now_ms() -> u64 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    since.map_or(0, |since| since.as_millis() as u64)
+}
+
+fn gateway_header(name: &str) -> bool {
+    [ACCOUNT, PREFER, POOL]
+        .iter()
+        .any(|header| name.eq_ignore_ascii_case(header))
+}
+
+pub(super) async fn to_gateway(
+    serving: &Serving,
+    caller: &Caller<'_>,
+    name: &str,
+    head: &Head,
+    body: bytes::Bytes,
+    resumed: Option<u64>,
+    blocks: &mut impl Blocks,
+) -> Result<Incoming, String> {
+    head.check_path().map_err(|refusal| refusal.sentence)?;
+    let gateway = &serving.gateway;
+    let candidates = gateway.candidates(name, &Pin::of(&head.headers));
+    let Some(last) = candidates.len().checked_sub(1) else {
+        return Err(format!("this node holds no account that serves {name}"));
+    };
+    let pool = gateway.pool(name).join(", ");
+    for (at, account) in candidates.iter().enumerate() {
+        let asked = Asked {
+            serving,
+            caller,
+            name,
+            head,
+            body: &body,
+            resumed,
+            account,
+        };
+        let mut incoming = asked.send(blocks, false).await?;
+        let refused_credential = incoming.status().as_u16() == UNAUTHORIZED;
+        if refused_credential {
+            incoming = asked.send(blocks, true).await?;
+        }
+        let limited = incoming.status().as_u16() == LIMITED;
+        let another_left = at < last;
+        let falls_over = limited && another_left;
+        if falls_over {
+            continue;
+        }
+        name_the_answer(&mut incoming, account, &pool);
+        return Ok(incoming);
+    }
+    Err(format!("no account that serves {name} answered"))
+}
+
+struct Asked<'a> {
+    serving: &'a Serving,
+    caller: &'a Caller<'a>,
+    name: &'a str,
+    head: &'a Head,
+    body: &'a bytes::Bytes,
+    resumed: Option<u64>,
+    account: &'a str,
+}
+
+impl Asked<'_> {
+    async fn send(&self, blocks: &mut impl Blocks, stale: bool) -> Result<Incoming, String> {
+        let Serving {
+            clients,
+            traffic,
+            gateway,
+            ..
+        } = self.serving;
+        let tokens = Tokens(clients.services());
+        let reached = gateway.reach(self.account, &tokens, now_ms(), stale).await;
+        let (base, credential) = reached.map_err(|refused| refused.to_string())?;
+        let base =
+            Url::parse(&base).map_err(|error| format!("{}'s base: {error}", self.account))?;
+        let url = join(&base, &self.head.target)?;
+        let asked = self
+            .head
+            .headers
+            .iter()
+            .filter(|(name, _)| !gateway_header(name))
+            .cloned()
+            .collect();
+        let headers = merged_into(asked, credential)
+            .into_iter()
+            .chain(self.caller.headers())
+            .chain(
+                self.resumed
+                    .map(|heard| (HEARD.to_owned(), heard.to_string())),
+            )
+            .collect();
+        let headers = end_to_end(headers)
+            .into_iter()
+            .filter(|(name, _)| !name.eq_ignore_ascii_case(DEADLINE))
+            .collect();
+        send(
+            clients.services(),
+            self.head,
+            url,
+            headers,
+            self.body.clone(),
+            blocks,
+            traffic.service(self.name),
+        )
+        .await
+    }
+}
+
+fn name_the_answer(incoming: &mut Incoming, account: &str, pool: &str) {
+    let headers = incoming.headers_mut();
+    let named = [(ACCOUNT, account), (POOL, pool)];
+    for (name, value) in named {
+        if let Ok(value) = reqwest::header::HeaderValue::from_str(value) {
+            headers.insert(name, value);
+        }
+    }
+}
+
+pub(crate) fn opened(workspace: &crate::Workspace) -> Result<Arc<Gateway>, model_gateway::Refused> {
+    let path = workspace.dir().join("model-accounts.json");
+    Gateway::open(path).map(Arc::new)
+}
+
+#[cfg(test)]
+pub(crate) fn holding_none() -> Arc<Gateway> {
+    let path = std::env::temp_dir().join("ducktape-no-model-accounts.json");
+    Arc::new(Gateway::open(path).expect("no accounts file reads as none"))
+}

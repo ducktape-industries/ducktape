@@ -36,6 +36,7 @@ pub(crate) struct Stopped(Error);
 
 pub(crate) enum EgressSigner {
     Node,
+    Founder,
     Granted,
     Stranger,
 }
@@ -231,9 +232,40 @@ impl<E: Context> Ctx<E> {
             return Ok(EgressSigner::Node);
         }
         let grants = self.daemon.egress.grants()?;
-        match grants.iter().any(|key| key.as_slice() == signer) {
-            true => Ok(EgressSigner::Granted),
-            false => Ok(EgressSigner::Stranger),
+        if !grants.iter().any(|key| key.as_slice() == signer) {
+            return Ok(EgressSigner::Stranger);
+        }
+        match self.daemon.egress.founder()?.as_deref() == Some(signer) {
+            true => Ok(EgressSigner::Founder),
+            false => Ok(EgressSigner::Granted),
+        }
+    }
+
+    pub(crate) async fn model_accounts(
+        &self,
+        asked: crate::wire::AccountsAsk,
+    ) -> std::result::Result<crate::wire::AccountsAnswer, abi::Refusal> {
+        let crate::wire::AccountsAsk::LocalTools {
+            dir,
+            manager,
+            agents,
+        } = asked
+        else {
+            return crate::egress::accounts::answer(&self.daemon.egress, asked).await;
+        };
+        let local = crate::egress::local::SERVICE.to_owned();
+        let service = dir.is_some().then_some(local);
+        let settings = dir.map(|dir| crate::egress::local::Settings {
+            dir: dir.into(),
+            manager,
+            agents: agents.into_iter().collect(),
+        });
+        let daemon = self.daemon.clone();
+        let set =
+            tokio::task::spawn_blocking(move || crate::egress::local::set(&daemon, settings)).await;
+        match set.map_err(|error| error.to_string()).and_then(|set| set) {
+            Ok(()) => Ok(crate::wire::AccountsAnswer::LocalTools { service }),
+            Err(error) => Err(abi::Refusal::new(abi::reason::INVALID_INPUT, error)),
         }
     }
 

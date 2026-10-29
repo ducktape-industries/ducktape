@@ -86,6 +86,10 @@ impl Incoming {
         self.response.headers()
     }
 
+    pub(in crate::egress) fn headers_mut(&mut self) -> &mut reqwest::header::HeaderMap {
+        self.response.headers_mut()
+    }
+
     pub(in crate::egress) async fn chunk(&mut self) -> Result<Option<Bytes>, reqwest::Error> {
         let read = self.response.chunk().await;
         match &read {

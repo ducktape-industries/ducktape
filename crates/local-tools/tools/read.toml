@@ -1,0 +1,14 @@
+name = "read"
+description = "Read a file on the computer: text with its line numbers (from offset, limit lines, all of it when left out); a png, jpeg, gif or webp image is shown to you; a PDF reads as its text page by page, or with pages one page drawn as an image. A relative path is under the working directory."
+
+[input]
+path = { type = "string", description = "the file's path" }
+offset = { type = "integer", description = "the first line to read, counted from 1", optional = true }
+limit = { type = "integer", description = "how many lines to read", optional = true }
+pages = { type = "integer", description = "a PDF's page to draw as an image, counted from 1", optional = true }
+
+[[step]]
+service = "local-harness"
+target = "/v1/read"
+body = { path = "$path", offset = "$offset", limit = "$limit", pages = "$pages" }
+as = "read"

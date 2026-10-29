@@ -355,6 +355,39 @@ ducktape init founding/founding.toml --halo-address a.example.org:9100   # found
 ducktape run --listen 127.0.0.1:9000 --http 127.0.0.1:8844 --halo 0.0.0.0:9100
 ```
 
+Or found it from the app: `ducktape run` on a workspace that founded and
+joined no network, with no `--join`, sets the node up first. It keeps in
+`node.toml` a socket for each of `listen`, `http` and `halo` that neither a flag
+nor the file names (`listen` and `http` on 127.0.0.1, `halo` on every address,
+each on a port the system picks), prints a setup code (32 of the letters A to
+Z and digits 2 to 7, in groups of four) and the URL it answers at, and answers
+nothing but `POST /v1/setup` and its web app until it is founded. The web app
+is the workspace's `web` folder, served at `/` before and after founding with
+its brotli and gzip copies (a path no route takes reads `index.html`), and
+filled at each start from `--web DIR`, else `web` beside the binary, else the
+web app archive the build names (`DUCKTAPE_WEB_URL` and `DUCKTAPE_WEB_SHA256`,
+a zstd tar fetched as the programs are); while it serves one, the node prints
+`<URL>/#setup=<code>`, which opens setup in the browser. Each ask and answer there is
+sealed under the code (`node_seal::SetupCode`: ChaCha20-Poly1305 under
+SHA-256 of a domain tag and the code, a fresh nonce before each), so only who
+holds the code asks; any other ask is refused 403. It answers a browser's
+preflight from any origin, a private network's included, as the running node's
+API does, so a hosted web app sets a node on the same computer up. `Facts` answers the node's
+key, its seal key and the halo addresses members could dial it at (its halo
+socket's address, or, on every address, this host's outbound address at its
+port). `Found { network, time, founder, halo, services }` founds the network from
+a programs folder (its `agent-ready.toml`, else its `founding.toml`): `--programs`,
+else `programs` beside the binary, else the programs archive the build names
+(`DUCKTAPE_PROGRAMS_URL` and `DUCKTAPE_PROGRAMS_SHA256` at build time, a
+zstd-compressed tar), downloaded, checked against its sha256 and unpacked into
+the workspace's `programs`, where a retry finds it under the network's name and the
+time the ask names (a device binds a network's keys to both), and this node as its one validator at `halo`; then it writes
+`egress.toml` relaying and serving each of `services` as a gateway and
+`egress-grants` and `founder` naming the founder's key, answers `Founded`, and the process
+runs the node on the same http socket, so an app that connects as soon as it
+hears `Founded` waits in the socket's backlog rather than being refused. A `Found` that fails answers why and the node waits for the
+next.
+
 Any node joins through a running one: `ducktape run --join <source>` on a
 workspace that joined no network signs an enrollment with the node's key and
 sends it to the program in the validators role. Once the epoch that seats the
@@ -673,6 +706,40 @@ reaches `egress.toml` only when the operator writes it there; a service
 that needs one sits behind a proxy in the cluster that holds it. Only the
 node's own key may set `private = true`; from a granted key the set is
 refused as `unauthorized`, naming `private`.
+
+A service with `gateway = true` in place of a `base` is served from the
+node's own model accounts (`model-accounts.json` in the workspace, readable by
+its owner alone) and takes no `secrets`. Each account names the service it
+serves, its base, any headers it adds and its credential: none, a key header,
+or an OAuth2 grant the node refreshes itself a minute before it expires and
+once more when the provider answers 401. A call goes to the account
+`x-gateway-account` pins it to, else first to the one `x-gateway-prefer`
+names, then the rest in the order they were added; a 429 falls over to the next
+unless the call is pinned or none is left. The node drops the `x-gateway-*`
+headers it was sent, adds the account's headers (joined to the caller's of the
+same name) and its credential, and names the account that answered in
+`x-gateway-account` and every account it holds for the service in
+`x-gateway-pool`. The node knows no provider: every provider fact arrives as
+data.
+
+`/v1/model/accounts` takes a frame addressed to `$model-accounts` carrying a
+borsh `AccountsAsk`, signed by the node's own key or the founder's (the key the
+workspace's `founder` names; any other key `egress-grants` lists is refused
+`unauthorized`): `List { after, limit }` answers the accounts by
+name, 20 a page unless `limit` says otherwise, each with its service, base and
+kind and never a secret, and the node's seal key; `AddKey` adds an account
+whose key arrives sealed; `BeginLogin { facts }` (JSON: the account's name,
+service, base and credential header, and the provider's authorize and token
+URLs, client id, scopes, redirect URI, extra authorize parameters and the ID
+token claims an account header takes) answers a login id and the URL to sign
+in at, the node keeping the PKCE verifier and state; `FinishLogin { login,
+pasted }` trades the pasted code, `code#state` or redirect URL, sealed, for
+the grant and adds the account; `Remove { name }` removes one. An account's
+service must be one `egress.toml` serves as a gateway. A secret is sealed to
+the node's seal key (X25519, `seal.key` in the workspace, made when the node
+first opens it): the sender's one-time X25519 key agrees a secret with it, and
+SHA-256 of a domain tag, that secret and both public keys keys
+ChaCha20-Poly1305 over the plain text; `node_seal::seal` seals one.
 
 A service request goes to `base` joined with its path; a path that would leave
 `base` fails. The node adds the service's secrets, and it adds
