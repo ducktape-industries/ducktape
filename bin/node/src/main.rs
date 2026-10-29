@@ -866,7 +866,8 @@ enum WalletVerb {
 const EXPIRES: &str = "the unix time in milliseconds past which identity refuses the consent; \
                        without it the consent never expires, which gives a leaked one to nobody: \
                        the add_key that uses it still needs the signature of the account's manager \
-                       (or of the joining key, on a user's account), and the consent is bound to \
+                       (or of the joining key, when a key already on the account consents), and \
+                       the consent is bound to \
                        the joining key's generation, the account and the network";
 
 #[derive(Clone, Copy, clap::ValueEnum)]

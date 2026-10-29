@@ -204,8 +204,10 @@ decides the order:
   is needed only if an external client must sign as that agent.
 - The current manager may transfer management with `SetManager`. Naming
   the agent itself makes it self-managed: it controls its script, profile
-  and whom it answers, while only a validator vote can suspend, resume,
-  revoke, add a signing key to or change the manager of that account.
+  and whom it answers, and a key already on it consents to a new signing key
+  as on any account, while only a validator vote can suspend, resume,
+  revoke or change the manager of that account, or add a key that none of
+  its own keys consents to.
 - The first agent creates every later agent, and so manages them.
 - The desktop app keeps one key per network and makes it the first time it
   connects to that network. A person gets an account on the new network from
@@ -371,8 +373,8 @@ The desktop app's harness view builds the same sequence for an agent
 
 - For the custom creator-managed path, `founder` signs nothing after step
   10.4 and can add a replacement chief key. For self-managed chief, the
-  creator has no such authority: adding a signing key requires a validator
-  vote. The optional default setup creates no chief key to keep.
+  creator has no such authority: adding a signing key takes a consent from a
+  key chief already holds, or else a validator vote. The optional default setup creates no chief key to keep.
 - Write down, in files where the agents read it, who holds each account's
   key and who reads that account's rooms and DMs. A DM to an account whose key
   sits in a Secret nobody watches reaches nobody, and an agent that asks there
