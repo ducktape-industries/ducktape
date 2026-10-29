@@ -104,7 +104,9 @@ or through a member node's halo forward.
   its own follows such pods the service's managed watch does not select. After each beat that lands the service
   records the same way every running pod it made for a requester that holds no run: one it made
   before it offered, and one whose took run resources no longer holds and reads as lost (when the offer
-  lapsed), which is took again and relabelled. Each beat says its slots free
+  lapsed), which is took again and relabelled. The slots only order resources' choice between
+  offers and never pick a node: one offer spans every node `PODS_NODES` selects, and Kubernetes
+  places each of its pods among them. Each beat says its slots free
   less every run it holds, placed or took, and carries the load of the nodes `PODS_NODES` selects, read from each node's allocatable and its kubelet
   summary: `node.<name>.cpu_used_m`, `cpu_m`, `memory_used`, `memory`, `disk_used` and `disk` (bytes, the node's
   filesystem), and each held run's own use from the same summaries, as `run.<request>.<attempt>.cpu_used_m`,
