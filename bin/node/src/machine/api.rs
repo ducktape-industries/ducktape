@@ -28,6 +28,7 @@ const REQUEST: &str = "ducktape-request";
 
 pub struct Held {
     pub requester: u64,
+    pub placement: (u64, u32),
     pub log: PathBuf,
     pub hold: bool,
     pub forget: AtomicBool,
@@ -154,8 +155,10 @@ async fn started(
         .join(&name)
         .join("log");
     let hold = workload.hold;
+    let attempt = u32::try_from(attempt).unwrap_or(u32::MAX);
     let held = Arc::new(Held {
         requester,
+        placement: (placement, attempt),
         log,
         hold,
         forget: AtomicBool::new(false),
@@ -179,7 +182,6 @@ async fn started(
             format!("run {name} is already there"),
         ));
     }
-    let attempt = u32::try_from(attempt).unwrap_or(u32::MAX);
     tokio::spawn(offered.clone().ran(
         name.clone(),
         workload,

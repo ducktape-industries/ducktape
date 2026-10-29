@@ -112,6 +112,13 @@ pub fn note(name: &str, phase: &Phase) -> Option<(&'static str, Value)> {
     }
 }
 
+pub fn attempt_live(reply: &Value, attempt: u32) -> bool {
+    let view = &reply["request"];
+    let placed = view["state"] == "placed";
+    let same = view["attempt"].as_u64() == Some(u64::from(attempt));
+    placed && same
+}
+
 pub fn beat_due(height: u64, last: u64) -> bool {
     height.saturating_sub(last) >= DEFAULT_WAIT / 2
 }
@@ -134,6 +141,19 @@ pub fn run_name(offer: &str, tag: &str, request: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_attempt_is_live_only_while_resources_holds_it_placed() {
+        let view = |state: &str, attempt: u32| json!({ "request": { "attempt": attempt, "request": {}, "state": state } });
+        assert!(attempt_live(&view("placed", 2), 2));
+        assert!(
+            !attempt_live(&view("placed", 3), 2),
+            "requeued as a later attempt"
+        );
+        assert!(!attempt_live(&view("lost", 2), 2));
+        assert!(!attempt_live(&view("cancelled", 2), 2));
+        assert!(!attempt_live(&json!({ "request": null }), 2));
+    }
 
     #[test]
     fn an_end_reads_as_passed_failed_errored_or_cancelled() {

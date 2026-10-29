@@ -274,6 +274,10 @@ impl Talk {
             .await
     }
 
+    async fn resources_ask(&self, query: Value) -> Result<Value, String> {
+        self.ask(RESOURCES, &self.resources_schema, query).await
+    }
+
     async fn egress_ask(&self, query: Value) -> Result<Value, String> {
         self.ask(EGRESS, &self.egress_schema, query).await
     }
@@ -465,6 +469,45 @@ impl Offered {
         }
     }
 
+    async fn stop_lost(&self) {
+        let held: Vec<Arc<api::Held>> = match self.runs.lock() {
+            Ok(runs) => runs.values().cloned().collect(),
+            Err(_) => Vec::new(),
+        };
+        for run in held {
+            let (request, attempt) = run.placement;
+            let asked = json!({ "request": { "id": request } });
+            let live = match self.shared.talk.resources_ask(asked).await {
+                Ok(reply) => decide::attempt_live(&reply, attempt),
+                Err(error) => {
+                    tracing::warn!(
+                        target: TARGET,
+                        event = "machine_attempt_unread",
+                        request,
+                        attempt,
+                        %error,
+                        "resources was not asked whether the run's attempt still holds"
+                    );
+                    continue;
+                }
+            };
+            if live {
+                continue;
+            }
+            let stop = run.stop.lock().ok().and_then(|mut stop| stop.take());
+            if let Some(stop) = stop {
+                tracing::warn!(
+                    target: TARGET,
+                    event = "machine_run_lost",
+                    request,
+                    attempt,
+                    "resources no longer holds the run's attempt, so the machine stops it"
+                );
+                let _ = stop.send(Ending::Stopped);
+            }
+        }
+    }
+
     async fn ran(
         self: Arc<Self>,
         name: String,
@@ -475,7 +518,9 @@ impl Offered {
         stop: oneshot::Receiver<Ending>,
     ) {
         self.running.fetch_add(1, Ordering::SeqCst);
-        let ended = self.through(&name, requester, &workload, &phase, stop).await;
+        let ended = self
+            .through(&name, requester, &workload, &phase, stop)
+            .await;
         self.running.fetch_sub(1, Ordering::SeqCst);
         let report = json!({ "report": {
             "request": request,
@@ -724,7 +769,7 @@ async fn serve(
         servers.spawn(async move { axum::serve(listener, app).await });
         offers.push(offered);
     }
-    let served = beaten(&client, &offers, &mut servers).await;
+    let served = beaten(&client, &offers, &mut servers, status.block_time_ms).await;
     for offered in &offers {
         offered.stop_all().await;
         if let Err(error) = offered.withdraw().await {
@@ -744,16 +789,33 @@ async fn beaten(
     client: &Client,
     offers: &[Arc<Offered>],
     servers: &mut JoinSet<std::io::Result<()>>,
+    block_time_ms: u64,
 ) -> Result<(), String> {
-    let mut blocks = client.changes(RECENT).await.sentence()?;
-    let stopped = stopped();
-    tokio::pin!(stopped);
+    tokio::select! {
+        never = beating(client, offers, block_time_ms) => match never {},
+        ended = servers.join_next() => Err(format!("a machine's run API stopped: {ended:?}")),
+        () = stopped() => Ok(()),
+    }
+}
+
+async fn beating(
+    client: &Client,
+    offers: &[Arc<Offered>],
+    block_time_ms: u64,
+) -> std::convert::Infallible {
     let mut last = 0;
+    let mut lost = false;
     loop {
-        tokio::select! {
-            block = blocks.next() => {
-                let height = block.ok_or("the node closed its block stream")?.sentence()?.height;
-                if !decide::beat_due(height, last) {
+        let why = match client.changes(RECENT).await {
+            Ok(mut blocks) => loop {
+                let height = match blocks.next().await {
+                    Some(Ok(change)) => change.height,
+                    Some(Err(error)) => break error.to_string(),
+                    None => break "the node closed its block stream".to_owned(),
+                };
+                let found_again = std::mem::take(&mut lost);
+                let due = found_again || decide::beat_due(height, last);
+                if !due {
                     continue;
                 }
                 for offered in offers {
@@ -766,14 +828,23 @@ async fn beaten(
                             "the machine's beat was not sent"
                         );
                     }
+                    if found_again {
+                        offered.stop_lost().await;
+                    }
                 }
                 last = height;
-            }
-            ended = servers.join_next() => {
-                return Err(format!("a machine's run API stopped: {ended:?}"));
-            }
-            () = &mut stopped => return Ok(()),
-        }
+            },
+            Err(error) => error.to_string(),
+        };
+        lost = true;
+        tracing::warn!(
+            target: TARGET,
+            event = "machine_node_lost",
+            %why,
+            "the machine lost its node's block stream; its runs and run API go on, and it follows \
+             again after a block"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(block_time_ms)).await;
     }
 }
 

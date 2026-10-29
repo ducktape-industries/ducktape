@@ -1020,7 +1020,12 @@ to resources (`Offer`: kind `compute`, its `labels` and `runner=landlock` and
 the egress service `service`, isolated by the Landlock ABI the kernel
 answers), beats every `DEFAULT_WAIT / 2` blocks (`abi::role::egress::DEFAULT_WAIT`),
 counted on the blocks it follows, with its capacity less the runs it holds as
-free, and withdraws when it stops. Resources alone places runs: the machine
+free, and withdraws when it stops. A machine that loses its node's block stream
+keeps its runs and run API going and follows again a block time later, as often
+as it takes. On the first block it hears again it beats at once, which makes a
+lapsed offer ready again, and asks resources (`request`) after each run it holds:
+a run whose attempt is no longer placed (lapsed into `lost`, requeued or
+cancelled) is stopped. Resources alone places runs: the machine
 starts each one it is given at once. It serves the run API on `listen`, the
 loopback address the egress halo node beside it calls as `service`'s upstream;
 every call carries the machine's secret (the file `[machine] secret` names) in

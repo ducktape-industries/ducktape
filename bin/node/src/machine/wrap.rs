@@ -55,7 +55,9 @@ fn env_read(at: &Path) -> Result<Vec<(OsString, OsString)>, String> {
     use std::os::unix::ffi::OsStrExt as _;
     let bytes =
         std::fs::read(at).map_err(|error| format!("{} is not read: {error}", at.display()))?;
-    let entries = bytes.split(|byte| *byte == 0).filter(|entry| !entry.is_empty());
+    let entries = bytes
+        .split(|byte| *byte == 0)
+        .filter(|entry| !entry.is_empty());
     entries
         .map(|entry| {
             let equals = entry
