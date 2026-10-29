@@ -178,3 +178,19 @@ async fn asks_and_answers_read_back_as_written_and_an_oversized_one_is_refused()
     let huge = u32::try_from(2 * BLOCK_BYTES + 1).unwrap().to_le_bytes();
     assert!(read::<_, Ask>(&mut huge.as_slice()).await.is_err());
 }
+
+#[test]
+fn a_link_in_its_round_holds_back_only_itself_and_waits_out_its_next_height() {
+    let (stalled, other) = ([1; 32], [2; 32]);
+    let mut turns = Turns::default();
+    assert!(turns.take(stalled, 5).is_some());
+    assert!(turns.take(stalled, 6).is_none());
+    let state = turns
+        .take(other, 6)
+        .expect("another link starts while one is in its round");
+    turns.put(other, Owed { after: 64, ..state });
+    assert!(turns.take(other, 63).is_none());
+    assert!(turns.take(other, 64).is_some());
+    turns.put(stalled, Owed::default());
+    assert!(turns.take(stalled, 7).is_some());
+}

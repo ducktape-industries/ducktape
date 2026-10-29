@@ -15,6 +15,8 @@ use commonware_cryptography::Digestible as _;
 use commonware_cryptography::ed25519::PublicKey;
 use commonware_runtime::Handle;
 use consensus::MarshalMailbox;
+use futures::StreamExt as _;
+use futures::stream::FuturesUnordered;
 use halo::{Carried, Class, Inbound, Links, Paced, Seat};
 use host::{ANCHOR_WINDOW, Layer};
 use node::{BLOCK_BYTES, Block, Frame, Preconfirm, Source};
@@ -65,6 +67,40 @@ struct Owed {
     acked_below: u64,
 }
 
+#[derive(Default)]
+struct Turns {
+    idle: BTreeMap<NetworkId, Owed>,
+    busy: BTreeSet<NetworkId>,
+}
+
+impl Turns {
+    fn take(&mut self, link: NetworkId, tip: u64) -> Option<Owed> {
+        if self.busy.contains(&link) {
+            return None;
+        }
+        let state = self.idle.remove(&link).unwrap_or_default();
+        if tip < state.after {
+            self.idle.insert(link, state);
+            return None;
+        }
+        self.busy.insert(link);
+        Some(state)
+    }
+
+    fn put(&mut self, link: NetworkId, state: Owed) {
+        self.busy.remove(&link);
+        self.idle.insert(link, state);
+    }
+}
+
+struct Round {
+    name: String,
+    link: NetworkId,
+    trusted: Vec<Vec<u8>>,
+    links: Arc<[NetworkId]>,
+    state: Owed,
+}
+
 pub fn spawn<E: Context>(daemon: Arc<Daemon<E>>, anchors: Option<MarshalMailbox>) -> Handle<()> {
     daemon
         .context
@@ -97,42 +133,71 @@ async fn relaying<E: Context>(
     streams: &Streams,
 ) {
     let mut tips = daemon.tips.subscribe();
-    let mut owed: BTreeMap<NetworkId, Owed> = BTreeMap::new();
-    while tips.changed().await.is_ok() {
-        let tip = *tips.borrow_and_update();
-        let peers = daemon.egress.current().config.crosspond.clone();
-        let rows = linked(daemon, &peers).await;
-        daemon.halo.peer(seats(&peers, &rows));
-        let Some(anchors) = anchors else {
-            continue;
-        };
-        let links: Vec<NetworkId> = peers.values().map(|peer| peer.network).collect();
-        for (name, row) in rows.iter().filter(|(_, row)| !row.closed) {
-            let Some(peer) = peers.get(name) else {
-                continue;
-            };
-            let state = owed.entry(peer.network).or_default();
-            if tip < state.after {
-                continue;
-            }
-            let pusher = Pusher {
-                daemon,
-                anchors,
-                streams,
-                name,
-                link: peer.network,
-                trusted: &row.validators,
-                links: &links,
-            };
-            match pusher.round(state).await {
-                Ok(()) => {}
-                Err(Stop::Unclosed(height)) => state.after = height,
-                Err(Stop::Failed(reason) | Stop::Unreached(reason)) => {
-                    tracing::debug!(target: TARGET, event = "crosspond_unrelayed", link = name, %reason, "the relay to a linked network did not finish; it tries again at the next block");
+    let mut turns = Turns::default();
+    let mut rounds = FuturesUnordered::new();
+    loop {
+        tokio::select! {
+            changed = tips.changed() => {
+                if changed.is_err() {
+                    return;
                 }
+                let tip = *tips.borrow_and_update();
+                let peers = daemon.egress.current().config.crosspond.clone();
+                let rows = linked(daemon, &peers).await;
+                daemon.halo.peer(seats(&peers, &rows));
+                let Some(anchors) = anchors else {
+                    continue;
+                };
+                let links: Arc<[NetworkId]> = peers.values().map(|peer| peer.network).collect();
+                for (name, row) in rows.into_iter().filter(|(_, row)| !row.closed) {
+                    let Some(peer) = peers.get(&name) else {
+                        continue;
+                    };
+                    let Some(state) = turns.take(peer.network, tip) else {
+                        continue;
+                    };
+                    let round = Round {
+                        name,
+                        link: peer.network,
+                        trusted: row.validators,
+                        links: links.clone(),
+                        state,
+                    };
+                    rounds.push(relay(daemon, anchors, streams, round));
+                }
+            }
+            Some((round, ended)) = rounds.next(), if !rounds.is_empty() => {
+                let Round { name, link, mut state, .. } = round;
+                match ended {
+                    Ok(()) => {}
+                    Err(Stop::Unclosed(height)) => state.after = height,
+                    Err(Stop::Failed(reason) | Stop::Unreached(reason)) => {
+                        tracing::debug!(target: TARGET, event = "crosspond_unrelayed", link = name, %reason, "the relay to a linked network did not finish; it tries again at the next block");
+                    }
+                }
+                turns.put(link, state);
             }
         }
     }
+}
+
+async fn relay<E: Context>(
+    daemon: &Arc<Daemon<E>>,
+    anchors: &MarshalMailbox,
+    streams: &Streams,
+    mut round: Round,
+) -> (Round, Result<(), Stop>) {
+    let pusher = Pusher {
+        daemon,
+        anchors,
+        streams,
+        name: &round.name,
+        link: round.link,
+        trusted: &round.trusted,
+        links: &round.links,
+    };
+    let ended = pusher.round(&mut round.state).await;
+    (round, ended)
 }
 
 async fn linked<E: Context>(

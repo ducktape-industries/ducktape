@@ -1,7 +1,7 @@
 use abi::role::crosspond::{
-    Acked, Body, Bound, Callback, CertificateKind, Channel, ChannelId, ChannelState, Header, Holder,
-    Op, Packet, Proven, ProvenAck, ProvenLow, Query, Received, Reply, Settled, StateProof, Status,
-    commitment_key, low_key, settled_key,
+    Acked, Body, Bound, Callback, CertificateKind, Channel, ChannelId, ChannelState, Header,
+    Holder, Op, Packet, Proven, ProvenAck, ProvenLow, Query, Received, Reply, Settled, StateProof,
+    Status, commitment_key, low_key, settled_key,
 };
 use abi::{Foreign, Refusal};
 
@@ -514,6 +514,12 @@ fn a_channel_packet_its_callbacks_and_its_outcome_read_at_their_tags() {
     }
     assert_eq!(
         abi::encode(&channel()),
-        [&[1u8; 32][..], &4u32.to_le_bytes(), b"chat", &3u64.to_le_bytes()].concat()
+        [
+            &[1u8; 32][..],
+            &4u32.to_le_bytes(),
+            b"chat",
+            &3u64.to_le_bytes()
+        ]
+        .concat()
     );
 }
