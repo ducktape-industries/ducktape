@@ -14,6 +14,30 @@ pub fn program_id_shaped(id: &str) -> bool {
     }
 }
 
+pub const KERNEL_OWNER: &str = "kernel";
+
+pub fn owned_by_the_kernel(id: &str) -> bool {
+    id.split_once('/')
+        .is_some_and(|(owner, _)| owner == KERNEL_OWNER)
+}
+
+pub const KERNEL_NAMES: [(&str, &str); 7] = [
+    ("$programs", "kernel/programs"),
+    ("$network", "kernel/config"),
+    ("$blobs", "kernel/blobs"),
+    ("$recent", "kernel/anchors"),
+    ("$spent", "kernel/replay"),
+    ("$parked", "kernel/async"),
+    (role::reads::PROGRAM, "kernel/reads"),
+];
+
+pub fn shown_name(program: &str) -> &str {
+    KERNEL_NAMES
+        .iter()
+        .find(|(kernel, _)| *kernel == program)
+        .map_or(program, |&(_, shown)| shown)
+}
+
 pub const BLOCK_BYTES: usize = 16 << 20;
 
 #[derive(

@@ -50,3 +50,15 @@ fn depth_is_counted_from_1100000_on_duckpond_and_unannounced_on_sealpond() {
     );
     assert_eq!(Activations::of(b"independent", None).counted_depth_from, 0);
 }
+
+#[test]
+fn every_kernel_namespace_shows_under_a_kernel_name_and_a_program_as_itself() {
+    for kernel in super::RESERVED
+        .into_iter()
+        .chain([abi::role::reads::PROGRAM])
+    {
+        let shown = abi::shown_name(kernel);
+        assert!(abi::owned_by_the_kernel(shown), "{kernel} shows as {shown}");
+    }
+    assert_eq!(abi::shown_name("chat"), "chat");
+}

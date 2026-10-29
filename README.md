@@ -1436,7 +1436,10 @@ time to apply, with its `apply_slow` phases and slowest frame, and for a
 slow commit its slowest step (`commit_step`: the blob store's lookups, record
 encoding, large-blob file, record write, segment roll, lock wait or fsync, the state store's
 write, or one program commitment's merkleize, apply, commit, prune or reader,
-with that program). It tallies
+with that program). A kernel namespace is named as people read it
+(`abi::KERNEL_NAMES`: `$reads` as `kernel/reads`, `$parked` as `kernel/async`, and so on) on the
+way out; its state key keeps the `$` name, the tally counts by it, and the programs role takes no
+id under the kernel's owner `kernel/`. It tallies
 every slow block the node still remembers by slowest program: the node keeps,
 in memory since its start, as many slow blocks as its log ring holds lines.
 It also names the build's commit (`DUCKTAPE_COMMIT` at compile time, which

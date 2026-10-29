@@ -21,6 +21,7 @@ const COMMIT: Option<&str> = option_env!("DUCKTAPE_COMMIT");
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct Slowest {
     pub(crate) ms: u64,
+    #[serde(serialize_with = "shown")]
     pub(crate) program: String,
     pub(crate) position: u32,
     pub(crate) tx: String,
@@ -29,6 +30,7 @@ pub(crate) struct Slowest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct CommitStep {
     pub(crate) step: String,
+    #[serde(serialize_with = "shown_if_named")]
     pub(crate) program: Option<String>,
     pub(crate) ms: u64,
 }
@@ -158,6 +160,7 @@ struct Remembered {
 
 #[derive(Debug, PartialEq, Serialize)]
 struct ByProgram {
+    #[serde(serialize_with = "shown")]
     program: String,
     blocks: u64,
     slowest_ms: u64,
@@ -296,6 +299,23 @@ pub(crate) fn since(query: Option<&str>) -> std::result::Result<Option<u64>, Str
         .parse()
         .map(Some)
         .map_err(|_| format!("since={height} is no height"))
+}
+
+fn shown<S: serde::Serializer>(
+    program: &str,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    serializer.serialize_str(abi::shown_name(program))
+}
+
+fn shown_if_named<S: serde::Serializer>(
+    program: &Option<String>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    match program {
+        Some(program) => serializer.serialize_some(abi::shown_name(program)),
+        None => serializer.serialize_none(),
+    }
 }
 
 pub(crate) fn answered(health: &Health) -> Response {
@@ -454,6 +474,27 @@ mod tests {
                 by_program: Vec::new(),
             }
         );
+    }
+
+    #[test]
+    fn a_kernel_namespace_answers_by_its_kernel_name_and_tallies_by_its_own_id() {
+        let mut kernel = slow(3, Some(("$reads", 50)));
+        kernel.commit_step = Some(CommitStep {
+            step: "merkleize".into(),
+            program: Some("$blobs".into()),
+            ms: 1,
+        });
+        let remembered: Vec<Arc<Slow>> = [kernel, slow(4, Some(("kernel/reads", 40)))]
+            .into_iter()
+            .map(Arc::new)
+            .collect();
+        let answered = serde_json::to_value(&*remembered[0]).unwrap();
+        assert_eq!(answered["slowest"]["program"], "kernel/reads");
+        assert_eq!(answered["commit_step"]["program"], "kernel/blobs");
+        let tallied = serde_json::to_value(tally(&remembered)).unwrap();
+        assert_eq!(tallied["by_program"][0]["program"], "kernel/reads");
+        assert_eq!(tallied["by_program"][0]["slowest_ms"], 50);
+        assert_eq!(tallied["by_program"][1]["slowest_ms"], 40);
     }
 
     #[test]
