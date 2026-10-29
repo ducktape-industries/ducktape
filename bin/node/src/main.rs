@@ -1,6 +1,7 @@
 #[cfg(unix)]
 mod bridge;
 mod json;
+mod lineage;
 mod machine;
 mod mcp;
 
@@ -662,7 +663,12 @@ enum VoteVerb {
     #[command(
         about = "send the program bound to a role an op, a file or stdin: `programs` schedules or cancels a program change, `halo` opens, sets or closes a lane"
     )]
-    Role { role: String, op: Option<PathBuf> },
+    Role {
+        role: String,
+        op: Option<PathBuf>,
+        #[arg(long, help = ROLLBACK)]
+        rollback: bool,
+    },
     #[command(about = "answer unsigned queries too (open), or signed ones only (signed)")]
     Queries { policy: Queries },
     #[command(
@@ -683,7 +689,28 @@ enum ProgramsVote {
         set: ScheduledSet,
         #[arg(long, help = "print the op's bytes as hex and send nothing")]
         print: bool,
+        #[arg(long, help = ROLLBACK)]
+        rollback: bool,
     },
+}
+
+const ROLLBACK: &str = "an explicit rollback: a programs Set may run code built from an ancestor \
+                        of the source live under its name; without it the code must descend \
+                        from that source";
+
+impl VoteVerb {
+    fn rollback(&self) -> bool {
+        match self {
+            VoteVerb::Role { rollback, .. } => *rollback,
+            VoteVerb::Programs(ProgramsVote::ScheduleOver { rollback, .. }) => *rollback,
+            VoteVerb::Promote { .. }
+            | VoteVerb::Demote { .. }
+            | VoteVerb::Remove { .. }
+            | VoteVerb::Open
+            | VoteVerb::Close
+            | VoteVerb::Queries { .. } => false,
+        }
+    }
 }
 
 #[derive(Args)]
@@ -1084,7 +1111,9 @@ fn execute(cli: Cli) -> Result<(), String> {
             );
             Ok(())
         }
-        Verb::Vote(VoteVerb::Programs(ProgramsVote::ScheduleOver { set, print: true })) => {
+        Verb::Vote(VoteVerb::Programs(ProgramsVote::ScheduleOver {
+            set, print: true, ..
+        })) => {
             println!("{}", hex::encode(set.op()?));
             Ok(())
         }
@@ -1431,7 +1460,9 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
             Ok(())
         }
         Verb::Vote(verb) => {
+            let rollback = verb.rollback();
             let motion = motion(verb)?;
+            lineage::checked(workspace, client, &motion, rollback).await?;
             let (height, output) = membership(workspace, client, Op::Vote(motion)).await?;
             match abi::decode(&output).map_err(|refusal| refusal.sentence)? {
                 Voted::Counted { votes, needed } => {
@@ -1649,7 +1680,7 @@ fn motion(verb: VoteVerb) -> Result<Motion, String> {
         VoteVerb::Remove { key: member } => Motion::Remove { key: key(member)? },
         VoteVerb::Open => Motion::Door { open: true },
         VoteVerb::Close => Motion::Door { open: false },
-        VoteVerb::Role { role, op } => Motion::Role {
+        VoteVerb::Role { role, op, .. } => Motion::Role {
             role,
             op: bytes(op)?,
         },

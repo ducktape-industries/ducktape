@@ -1,0 +1,257 @@
+//! A programs vote's Set held to the source live under its name before the node signs it: the
+//! candidate's stamped commit descends from live Sources, or is its ancestor in a rollback vote.
+use abi::role;
+use abi::role::validators::Motion;
+use host::Layer;
+use noded::{Client, Workspace};
+use programs_sdk::source::{SECTION, Source};
+use serde_json::json;
+
+use crate::{Sentence as _, json as spoken};
+
+const FORGE: &str = "forge";
+
+pub async fn checked(
+    workspace: &Workspace,
+    client: &Client,
+    motion: &Motion,
+    rollback: bool,
+) -> Result<(), String> {
+    let Some(candidate) = set(motion)? else {
+        return Ok(());
+    };
+    let status = client.status().await.sentence()?;
+    let key = workspace.identity().sentence()?;
+    let programs_role = status
+        .roles
+        .bound(role::PROGRAMS)
+        .map_err(|refusal| refusal.sentence)?
+        .clone();
+    let sources = abi::encode(&programs::Query::Sources);
+    let asked = spoken::ask(
+        client,
+        &key,
+        &status,
+        &programs_role,
+        sources,
+        Layer::Preconfirmed,
+    )
+    .await?;
+    let programs::Reply::Sources {
+        programs: running, ..
+    } = abi::decode(&asked).map_err(|refusal| refusal.sentence)?
+    else {
+        return Err("programs answered Sources with another reply".to_owned());
+    };
+    let Some(live) = running
+        .into_iter()
+        .find(|live| live.program == candidate.program)
+    else {
+        return Ok(());
+    };
+    if live.code == candidate.code {
+        return Ok(());
+    }
+    let refused = |why: &str| format!("Set {} refused: {why}", candidate.program);
+    let programs::Provenance::Commit(live_source) = live.source else {
+        return Err(refused("live Sources has no readable source commit"));
+    };
+    let framed = client
+        .blob(candidate.code)
+        .await
+        .sentence()?
+        .ok_or_else(|| refused("the node holds no candidate code"))?;
+    let (_, module) = blob::parse(&framed)
+        .ok_or_else(|| refused("the candidate code does not read as a blob"))?;
+    let stamp = spoken::section(module, SECTION)
+        .sentence()?
+        .ok_or_else(|| refused("candidate has no source commit"))?;
+    let stamped: Source = abi::decode(stamp).map_err(|refusal| refused(&refusal.sentence))?;
+    if stamped.repo != live_source.repo {
+        return Err(refused(&format!(
+            "candidate repository {} differs from live Sources {}",
+            stamped.repo, live_source.repo
+        )));
+    }
+    let forge = spoken::interface(workspace, client, FORGE).await?;
+    let request = forge
+        .encode_query(&json!({"compare": {
+            "repo": live_source.repo,
+            "from": {"oid": live_source.commit},
+            "into": {"oid": stamped.commit},
+        }}))
+        .sentence()?;
+    let answer = spoken::ask(client, &key, &status, FORGE, request, Layer::Preconfirmed).await?;
+    let compared = spoken::reply(&forge, FORGE, &answer)?;
+    let comparison = &compared["compare"]["comparison"];
+    let text = |field: &str| comparison[field].as_str().map(str::to_owned);
+    let (Some(from), Some(into)) = (text("from"), text("into")) else {
+        return Err(refused(&format!("forge answered Compare as {compared}")));
+    };
+    verdict(
+        &candidate.program,
+        &from,
+        &into,
+        text("base").as_deref(),
+        rollback,
+    )
+}
+
+fn set(motion: &Motion) -> Result<Option<programs::Entry>, String> {
+    let Motion::Role { role: voted, op } = motion else {
+        return Ok(None);
+    };
+    if voted != role::PROGRAMS {
+        return Ok(None);
+    }
+    let change = match abi::decode::<programs::Op>(op).map_err(|refusal| refusal.sentence)? {
+        programs::Op::ScheduleOver { scheduled, .. } => scheduled.change,
+        programs::Op::ScheduleOverIn { change, .. } => change,
+        _ => return Ok(None),
+    };
+    Ok(match change {
+        programs::Change::Set(entry) | programs::Change::Publish { entry, .. } => Some(entry),
+        _ => None,
+    })
+}
+
+fn verdict(
+    program: &str,
+    from: &str,
+    into: &str,
+    base: Option<&str>,
+    rollback: bool,
+) -> Result<(), String> {
+    let descends = base == Some(from);
+    if descends {
+        return Ok(());
+    }
+    let ancestor = base == Some(into);
+    match (rollback, ancestor) {
+        (true, true) => Ok(()),
+        (true, false) => Err(format!(
+            "Set {program} refused: rollback candidate {into} is no ancestor of live Sources {from}"
+        )),
+        (false, _) => Err(format!(
+            "Set {program} refused: candidate {into} does not descend from live Sources {from}; a rollback to an ancestor is voted with --rollback"
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use abi::BlobId;
+    use abi::role::validators::Motion;
+    use clap::Parser as _;
+
+    use super::{set, verdict};
+    use crate::{Cli, Verb};
+
+    fn entry() -> programs::Entry {
+        programs::Entry {
+            program: "chat".into(),
+            code: BlobId::Sha256([7; 32]),
+            params: Vec::new(),
+        }
+    }
+
+    fn voted(role: &str, op: &programs::Op) -> Motion {
+        Motion::Role {
+            role: role.into(),
+            op: abi::encode(op),
+        }
+    }
+
+    #[test]
+    fn only_a_programs_set_or_publish_voted_through_the_programs_role_is_held_to_live_sources() {
+        let over = programs::Op::ScheduleOver {
+            scheduled: programs::Scheduled {
+                height: 9,
+                change: programs::Change::Set(entry()),
+            },
+            expected: None,
+        };
+        let over_in = programs::Op::ScheduleOverIn {
+            blocks: 60,
+            change: programs::Change::Set(entry()),
+            expected: None,
+        };
+        assert_eq!(set(&voted("programs", &over)).unwrap(), Some(entry()));
+        assert_eq!(set(&voted("programs", &over_in)).unwrap(), Some(entry()));
+        let publish = programs::Op::ScheduleOverIn {
+            blocks: 60,
+            change: programs::Change::Publish {
+                entry: entry(),
+                roles: Vec::new(),
+            },
+            expected: None,
+        };
+        assert_eq!(set(&voted("programs", &publish)).unwrap(), Some(entry()));
+        assert_eq!(set(&voted("halo", &over)).unwrap(), None);
+        assert_eq!(set(&Motion::Door { open: true }).unwrap(), None);
+        let unreadable = Motion::Role {
+            role: "programs".into(),
+            op: vec![0xff],
+        };
+        assert!(set(&unreadable).is_err());
+    }
+
+    #[test]
+    fn a_set_passes_a_descendant_and_an_ancestor_only_as_an_explicit_rollback() {
+        let (live, older, newer, other) = ("a1", "o1", "n1", "x1");
+        assert!(verdict("chat", live, newer, Some(live), false).is_ok());
+        assert!(verdict("chat", live, live, Some(live), false).is_ok());
+        let regression = verdict("chat", live, older, Some(older), false).unwrap_err();
+        assert!(regression.contains("does not descend"), "{regression}");
+        assert!(verdict("chat", live, older, Some(older), true).is_ok());
+        for rollback in [false, true] {
+            assert!(verdict("chat", live, other, Some("b1"), rollback).is_err());
+            assert!(verdict("chat", live, other, None, rollback).is_err());
+        }
+    }
+
+    #[test]
+    fn rollback_is_a_flag_of_a_programs_vote() {
+        let rollback = |args: &[&str]| {
+            let Verb::Vote(verb) = Cli::try_parse_from(args).unwrap().verb else {
+                panic!("not a vote");
+            };
+            verb.rollback()
+        };
+        let code = format!("sha256:{}", "11".repeat(32));
+        let schedule_over = |flag: Option<&str>| {
+            let mut args = vec![
+                "ducktape",
+                "vote",
+                "programs",
+                "schedule-over",
+                "--program",
+                "chat",
+                "--code",
+                &code,
+                "--expected",
+                "none",
+                "--at",
+                "9",
+                "--params",
+                "",
+            ];
+            args.extend(flag);
+            rollback(&args)
+        };
+        assert!(rollback(&[
+            "ducktape",
+            "vote",
+            "role",
+            "programs",
+            "op.bin",
+            "--rollback"
+        ]));
+        assert!(!rollback(&[
+            "ducktape", "vote", "role", "programs", "op.bin"
+        ]));
+        assert!(schedule_over(Some("--rollback")));
+        assert!(!schedule_over(None));
+        assert!(!rollback(&["ducktape", "vote", "open"]));
+    }
+}

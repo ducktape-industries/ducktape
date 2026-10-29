@@ -86,7 +86,7 @@ fn absent(program: &str, code: &BlobId) -> String {
     )
 }
 
-fn section<'a>(
+pub fn section<'a>(
     module: &'a [u8],
     name: &str,
 ) -> Result<Option<&'a [u8]>, wasmparser::BinaryReaderError> {

@@ -431,7 +431,11 @@ to open, set or close; neither takes a change from anything else).
 <id>|none --at <height> --params <hex>` builds the programs op from its flags: a
 Set of the program to the code and params at that height, refused unless the
 code under its name is the expected one (`--params ""` for none; `--print`
-prints the op's hex and sends nothing). A role
+prints the op's hex and sends nothing). Before it signs a programs vote that Sets
+or Publishes a program, `ducktape vote` reads live Sources and refuses code whose stamped commit
+does not descend from the one live under that name, as forge's Compare tells;
+`--rollback` (on `vote role` and `vote programs schedule-over`) also passes code
+built from an ancestor of it, and never divergent or unprovable code. A role
 moves only with the program change that publishes the program declaring it,
 which only the validators' vote schedules. A motion passes when more than two thirds of
 the current validators vote for it. `ducktape leave` takes the node out; the last validator cannot
