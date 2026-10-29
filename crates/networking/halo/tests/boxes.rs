@@ -109,7 +109,7 @@ fn two_unseated_boxes_on_one_host_each_get_every_large_answer_through_one_member
 }
 
 #[test]
-fn a_box_moved_to_a_fresh_port_reaches_its_member_again_from_it() {
+fn a_halo_node_moved_to_a_fresh_port_reaches_its_member_again_from_it() {
     runtime::Runner::default().start(|context| async move {
         let (relay, relay_halo, relay_seat) = started(&context.child("relay"), 1);
         relay_halo.seat([relay_seat.clone()]);
@@ -129,7 +129,7 @@ fn a_box_moved_to_a_fresh_port_reaches_its_member_again_from_it() {
 }
 
 #[test]
-fn a_box_that_lets_its_member_go_reaches_it_again_on_a_fresh_link() {
+fn a_halo_node_that_lets_its_member_go_reaches_it_again_on_a_fresh_link() {
     runtime::Runner::default().start(|context| async move {
         let (relay, relay_halo, relay_seat) = started(&context.child("relay"), 1);
         relay_halo.seat([relay_seat.clone()]);

@@ -179,7 +179,7 @@ impl Relay {
 }
 
 #[tokio::test]
-async fn a_box_answers_its_assigned_request_whole_with_a_frame_it_signs_at_the_relays_tip() {
+async fn a_halo_node_answers_its_assigned_request_whole_with_a_frame_it_signs_at_the_relays_tip() {
     let (base, _chunks, _) = service().await;
     let (_dir, mut server) = server(&base);
     let (mut relay, stream) = Relay::new();
@@ -196,7 +196,7 @@ async fn a_box_answers_its_assigned_request_whole_with_a_frame_it_signs_at_the_r
 }
 
 #[tokio::test]
-async fn a_box_whose_egress_links_a_network_neither_offers_crosspond_nor_relays_to_it() {
+async fn a_halo_node_whose_egress_links_a_network_neither_offers_crosspond_nor_relays_to_it() {
     let (base, _chunks, _) = service().await;
     let link = [5; 32];
     let linked = format!(
@@ -226,7 +226,7 @@ async fn a_box_whose_egress_links_a_network_neither_offers_crosspond_nor_relays_
 }
 
 #[tokio::test]
-async fn a_box_streams_each_event_once_the_frame_before_it_is_carried_and_then_ends_the_stream() {
+async fn a_halo_node_streams_each_event_once_the_frame_before_it_is_carried_then_ends() {
     let (base, chunks, _) = service().await;
     let (_dir, mut server) = server(&base);
     let (mut relay, stream) = Relay::new();
@@ -264,8 +264,7 @@ async fn a_box_streams_each_event_once_the_frame_before_it_is_carried_and_then_e
 }
 
 #[tokio::test]
-async fn a_box_that_loses_its_relay_signs_the_answer_again_for_the_next_and_takes_carried_as_done()
-{
+async fn a_halo_node_that_loses_its_relay_signs_again_for_the_next_and_takes_carried_as_done() {
     let (base, _chunks, _) = service().await;
     let (_dir, mut server) = server(&base);
     let (silent, stream) = Relay::new();
@@ -381,7 +380,7 @@ async fn streaming(relay: &mut Relay, chunks: &Chunks) {
 }
 
 #[tokio::test]
-async fn a_box_ends_a_call_whose_request_leaves_the_assigned_list() {
+async fn a_halo_node_ends_a_call_whose_request_leaves_the_assigned_list() {
     let (base, chunks, hung_up) = service().await;
     let (_dir, mut server) = server(&base);
     let (mut relay, stream) = Relay::new();
@@ -395,7 +394,7 @@ async fn a_box_ends_a_call_whose_request_leaves_the_assigned_list() {
 }
 
 #[tokio::test]
-async fn a_box_ends_every_call_when_the_relay_says_the_network_binds_no_egress_role() {
+async fn a_halo_node_ends_every_call_when_the_relay_says_the_network_binds_no_egress_role() {
     let (base, chunks, hung_up) = service().await;
     let (_dir, mut server) = server(&base);
     let (mut relay, stream) = Relay::new();
@@ -409,7 +408,7 @@ async fn a_box_ends_every_call_when_the_relay_says_the_network_binds_no_egress_r
 }
 
 #[tokio::test]
-async fn a_box_keeps_its_calls_past_a_lost_relay_and_ends_them_when_it_is_dropped() {
+async fn a_halo_node_keeps_its_calls_past_a_lost_relay_and_ends_them_when_it_is_dropped() {
     let (base, chunks, hung_up) = service().await;
     let (_dir, mut server) = server(&base);
     let (mut relay, stream) = Relay::new();
@@ -425,7 +424,7 @@ async fn a_box_keeps_its_calls_past_a_lost_relay_and_ends_them_when_it_is_droppe
 }
 
 #[tokio::test]
-async fn a_box_holds_no_call_for_a_request_that_left_the_assigned_list() {
+async fn a_halo_node_holds_no_call_for_a_request_that_left_the_assigned_list() {
     let (base, _chunks, _) = service().await;
     let (_dir, mut server) = server(&base);
     let (mut relay, stream) = Relay::new();

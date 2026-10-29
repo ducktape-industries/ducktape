@@ -466,7 +466,7 @@ struct RunArgs {
         long,
         value_parser = permits,
         help = defaulted(
-            "the egress lane streams boxes opened that wait for this node to take them",
+            "the egress lane streams halo nodes opened that wait for this node to take them",
             "load.egress_lane_backlog",
             LoadConfig::default().egress_lane_backlog
         )
@@ -632,12 +632,12 @@ enum EgressVerb {
     Serve {
         #[arg(
             long,
-            help = "the local UDP address halo binds; the box only dials out from it"
+            help = "the local UDP address halo binds; the halo node only dials out from it"
         )]
         halo: std::net::SocketAddr,
         #[arg(
             long,
-            help = "the node key, in hex, of the validator --node names, as the validators program lists it: the box seats and dials it at start"
+            help = "the node key, in hex, of the validator --node names, as the validators program lists it: the halo node seats and dials it at start"
         )]
         relay_key: String,
         #[arg(
@@ -961,7 +961,7 @@ fn execute(cli: Cli) -> Result<(), String> {
             let log = log.unwrap_or_else(|| noded::DEFAULT_LOG.to_string());
             Runner::new(runtime_config(&workspace)).start(|context| async move {
                 Logs::install(&log)?;
-                noded::serve_box(&context, workspace, &client, udp, &relay_key, relay_halo)
+                noded::serve_halo_node(&context, workspace, &client, udp, &relay_key, relay_halo)
                     .await
                     .sentence()
             })

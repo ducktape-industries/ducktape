@@ -398,7 +398,7 @@ afterwards (see the blobs below). A stranger joins as a resident: it follows the
 chain and never votes or proposes. A validator named in the file joins the
 same way and keeps its seat. `ducktape enroll` takes the same source, `--halo-address` and
 `--invite` and sends only the enrollment, with nothing synced, for a key that
-runs no node (an egress box, below).
+runs no node (an egress halo node, below).
 
 ```sh
 ducktape run --join https://a.example.org --halo-address b.example.org:9100 --invite <hex> \
@@ -508,21 +508,21 @@ failure; one event or an end larger than a block carries ends the stream `Cut`
 (`event_too_large`, `end_too_large`) and the node drops the rest. On a network that binds no egress
 role the node does none of this.
 
-Both a node and a box log `egress_called` at debug under `ducktape::egress`
+Both a node and a halo node log `egress_called` at debug under `ducktape::egress`
 when a call ends. Its `call_ms` measures local time from scheduling the call
 through reading its answer, and `first_ms` is the time to its first complete
 stream event (`None` for a whole answer or a stream with no complete event).
-`served_by` is `node` or `box`. These times include local scheduling and body
+`served_by` is `node` or `halo node`. These times include local scheduling and body
 preparation, not the time to elect the serving key or commit the answer. Turn
 on the plane with `ducktape log-filter 'info,ducktape::egress=debug'` before
-measuring on a node; for a box, set `log = 'info,ducktape::egress=debug'` in
+measuring on a node; for a halo node, set `log = 'info,ducktape::egress=debug'` in
 its `node.toml` before starting it. An aborted call has no ending event.
 
-A key with no node of its own, a box, serves egress the same way over halo's
+A key with no node of its own, a halo node, serves egress the same way over halo's
 lane `ducktape/egress`, which the validators' vote opens. It needs no valset
 row: halo takes any key's connection, and egress lets the keys a registered
-service's owner `Assign`s serve it, so nothing about where the box runs goes
-on chain. A box that is no member sends `Serve` only when every service it
+service's owner `Assign`s serve it, so nothing about where the halo node runs goes
+on chain. A halo node that is no member sends `Serve` only when every service it
 offers is a registered one (none of `http`, `relay`, `crosspond`). It runs
 `ducktape egress serve --halo <bind> --relay-key <hex> --relay-halo
 <host:port>`, naming the validator behind `--node` by its node key and its
@@ -530,25 +530,25 @@ registered halo address, both public in valset. It seats and dials that
 validator at start, then reads the members and halo's lane table from
 `--node` over HTTP, seats the validators and opens the lane to one of them.
 That node, its relay, sends it
-after each block the tip, the requests egress assigned to the box's key with
-their bodies, and the box's service row. The box decides and calls as a node
+after each block the tip, the requests egress assigned to the halo node's key with
+their bodies, and the halo node's service row. The halo node decides and calls as a node
 does, from its own `egress.toml`, signs each frame with its own key at the
 relay's tip, and sends it over the lane; the relay pools and relays it as its
 own and answers whether it took it. The relay gathers each body apart from
 its push, asking every member once for a part it lacks; a part no member
-gives fails only its own request, and the box hears of a request only once
+gives fails only its own request, and the halo node hears of a request only once
 its body is sent. A request that leaves the assigned list ends its call, and
-a role change, `Unbound` or the box's end ends every call, as on a node. The
-box trusts every validator with its upstream: it calls what a relay lists,
-unchecked against the chain. When the relay goes, the box keeps what
+a role change, `Unbound` or the halo node's end ends every call, as on a node. The
+halo node trusts every validator with its upstream: it calls what a relay lists,
+unchecked against the chain. When the relay goes, the halo node keeps what
 it holds and opens the lane to the next validator: a frame not yet taken is
 signed again at the new relay's tip, and one a block already carried counts
-as done. A frame no block carries is refused on the box itself with the
+as done. A frame no block carries is refused on the halo node itself with the
 refusal a node's pool gives, so an answer larger than a block carries goes
-out as a failure here too. The relay runs each box's session on its RPC
-runtime, beside the block threads. While the box's lane table does not list
+out as a failure here too. The relay runs each halo node's session on its RPC
+runtime, beside the block threads. While the halo node's lane table does not list
 the lane enabled (before the vote opens it, or after a vote pauses or closes
-it), the box waits for the next change to the halo program and reads again.
+it), the halo node waits for the next change to the halo program and reads again.
 A connection attempt with no live link tries the relay's UDP addresses and
 its HTTPS address, when listed. A failed HTTPS attempt does not suppress
 later demands while the relay's membership and addresses stay the same.
@@ -556,18 +556,18 @@ With no validator reachable it waits until one links; after a round in which
 every relay it reached dropped it, it waits for the next block. When a read
 of its node fails (status, seating, the halo program's changes or the next
 block), or it reaches every validator and none serves the lane, the round
-ends and the box tries again a block time later, for as long as it runs,
+ends and the halo node tries again a block time later, for as long as it runs,
 logging `egress_node_lost` at the first failure and at each power of two
-after. A round in which the relays tell the box nothing (no session message
+after. A round in which the relays tell the halo node nothing (no session message
 of any kind) for one egress wait of blocks (`DEFAULT_WAIT`, 64), counted on
-its node's own block changes, ends as `Silent`: a healthy relay tells the box
+its node's own block changes, ends as `Silent`: a healthy relay tells the halo node
 something on every tip, and egress's default wait is the span a request that
 names no wait of its own lives, so a session, dial or link that never answers
-after a relay restarts holds the box no longer than that. Before its first status read answers it knows no block time, so it
+after a relay restarts holds the halo node no longer than that. Before its first status read answers it knows no block time, so it
 tries again each time its halo link to `--relay-key` changes: while halo
 stays linked and the node's HTTP keeps failing, it waits for the next link
 change. It stops only when its identity, its `egress.toml` or the halo socket
-fails at start. A service's owner takes a box down with egress
+fails at start. A service's owner takes a halo node down with egress
 `Assign { service, nodes: [] }`, which stops electing its key, then
 `remove_key` if the key was ever added to an account.
 
@@ -627,7 +627,7 @@ at each block while an answer still lands before the request's expiry. A
 relaying node drops a record once every linked network holds a header of its
 epoch or later; a node with no `[crosspond.*]` entry keeps only its newest
 close and opening. A node does not serve `crosspond` through
-`ducktape egress serve`: a box has no node of its own to prove from.
+`ducktape egress serve`: a halo node has no node of its own to prove from.
 
 `/v1/crosspond/acks` takes a borsh `AcksAsk { from, seqs, held }` and answers
 a borsh `Acked { epoch, header, acks }`: the crosspond program's settled row
@@ -680,7 +680,7 @@ A service request goes to `base` joined with its path; a path that would leave
 before the last answer window, derived from the request expiry, current tip and network block
 time). The deadline is recomputed on each connection attempt; callers cannot supply it,
 and a configured service header cannot override it. A service can use one incoming budget across all its upstream work. The
-egress lane carries the block time and request expiry heights to boxes serving without a node.
+egress lane carries the block time and request expiry heights to halo nodes serving without a node.
 The identity headers let a proxy in front of the service decide
 what each program may do. A request may set none of those headers itself, nor
 `host`, `content-length`, `transfer-encoding` or `connection`. An `http` request
@@ -907,7 +907,7 @@ it the group is dropped short), `--live-peer-queue`, `--live-lane-backlog` and
 peers' streams waiting to be taken and the datagrams waiting per peer.
 `--live-linger-ms` is how long a
 closed session's last message gets to reach the client before the connection
-is closed under it. `--egress-lane-backlog` is how many streams egress boxes
+is closed under it. `--egress-lane-backlog` is how many streams egress halo nodes
 opened wait for the node to take them. `--query-fuel` is the fuel one query this node
 answers off the chain may burn (`/v1/query` and the node's own reads), the queries it makes
 included; past it the query is refused as a `trap`, "the run spent its fuel". Frames never
@@ -931,7 +931,7 @@ vote pauses or closes a pinned lane. Pin `ducktape/blobs`: a node fetches the bl
 reads over it, so a vote that paused it would cut a node off from the very block that undoes
 the vote. A stream is served at the lower of the class it asks and its lane's cap. A stream
 already open when its lane is paused or closed runs on. Every node binds `ducktape/egress` at
-start, for egress boxes (above); it carries streams once a vote opens it.
+start, for egress halo nodes (above); it carries streams once a vote opens it.
 
 Every node also binds `ducktape/state` at start, and it carries streams once a vote opens it
 (`Open { name: "ducktape/state", cap: Member }`). When a node applies an epoch's first block at

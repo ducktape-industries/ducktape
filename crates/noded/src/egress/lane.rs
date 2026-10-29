@@ -1,6 +1,6 @@
 //! The `ducktape/egress` lane: a key with no node of its own serves egress through relay
 //! nodes. The relay streams it the tip, its assigned requests and their bodies, and pools the
-//! frames it signs; `serve_box` is the far end, run by `ducktape egress serve`.
+//! frames it signs; `serve_halo_node` is the far end, run by `ducktape egress serve`.
 use std::collections::{BTreeSet, HashMap};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -202,11 +202,12 @@ async fn relay<E: Context, S: AsyncRead + AsyncWrite + Send + 'static>(
     let error = gone.error().map(with_causes);
     tracing::info!(
         target: TARGET,
-        event = "egress_box_gone",
+        event = "egress_halo_node_gone",
+        was = "egress_box_gone",
         %from,
         reason = gone.reason(),
         error = error.as_deref(),
-        "a box serving egress over the lane left this node"
+        "a halo node serving egress over the lane left this node"
     );
 }
 
@@ -275,7 +276,7 @@ async fn push<E: Context, W: AsyncWrite + Unpin>(
                     event = "egress_lane_unread",
                     reason = "egress_query_failed",
                     %error,
-                    "the node could not read the egress program for a box"
+                    "the node could not read the egress program for a halo node"
                 );
                 None
             }
@@ -428,7 +429,7 @@ async fn next_block(client: &Client) -> Result<()> {
     Ok(())
 }
 
-pub async fn serve_box<E: commonware_runtime::Metrics>(
+pub async fn serve_halo_node<E: commonware_runtime::Metrics>(
     context: &E,
     workspace: Workspace,
     client: &Client,
@@ -491,15 +492,16 @@ pub async fn serve_box<E: commonware_runtime::Metrics>(
                 event = "egress_node_lost",
                 %error,
                 attempts,
-                "the box could not read its node or reach a relay; it tries again"
+                "the halo node could not read its node or reach a relay; it tries again"
             );
         }
         if let Err(error) = moved_to_a_fresh_port(&halo) {
             tracing::info!(
                 target: TARGET,
-                event = "egress_box_unmoved",
+                event = "egress_halo_node_unmoved",
+                was = "egress_box_unmoved",
                 %error,
-                "the box could not move halo to a fresh UDP port; it tries again from the one it has"
+                "the halo node could not move halo to a fresh UDP port; it tries again from the one it has"
             );
         }
         match block_time {
@@ -604,7 +606,7 @@ async fn serve_round(
                     %relay,
                     %error,
                     reason,
-                    "the box could not open the egress lane to a relay node"
+                    "the halo node could not open the egress lane to a relay node"
                 );
                 if unlisted {
                     break;
@@ -622,7 +624,7 @@ async fn serve_round(
                 %relay,
                 heard,
                 attempts = *lost,
-                "the box lost its relay node; it tries the next"
+                "the halo node lost its relay node; it tries the next"
             );
         }
         served |= heard;
@@ -697,7 +699,7 @@ impl Server {
                             target: TARGET,
                             event = "egress_relay_unread",
                             error = %with_causes(&error),
-                            "the box's stream from its relay node ended"
+                            "the halo node's stream from its relay node ended"
                         );
                         break;
                     }
@@ -847,7 +849,7 @@ impl Crosspond for Nodeless {
         _: &mut (impl Blocks + Send),
     ) -> Answer {
         Answer::Failed(format!(
-            "an egress box has no node of its own to relay crosspond packets to {name} from"
+            "an egress halo node has no node of its own to relay crosspond packets to {name} from"
         ))
     }
 }
@@ -948,7 +950,7 @@ impl<W: AsyncWrite + Unpin + Send> Window for Remote<'_, W> {
                 ending = called.ending(),
                 call_ms = started.elapsed().as_millis() as u64,
                 ?first_ms,
-                served_by = "box",
+                served_by = "halo node",
             );
             let _ = answers.unbounded_send((id, called));
         });

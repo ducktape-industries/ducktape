@@ -1,4 +1,4 @@
-// Egress a node or a box serves.
+// Egress a node or a halo node serves.
 
 use super::*;
 
@@ -299,7 +299,7 @@ async fn lane_landed(
     }
 }
 
-fn box_lanes(egress: bool) -> halo::Genesis {
+fn halo_node_lanes(egress: bool) -> halo::Genesis {
     let mut lanes = vec![halo::Founded {
         name: blob::contract::LANE.to_owned(),
         cap: halo::Class::Critical,
@@ -315,10 +315,14 @@ fn box_lanes(egress: bool) -> halo::Genesis {
     halo::Genesis { lanes }
 }
 
-fn box_network(root: &Path, egress: bool) -> (Vec<Seat>, Vec<Live>) {
+fn halo_node_network(root: &Path, egress: bool) -> (Vec<Seat>, Vec<Live>) {
     let seats: Vec<Seat> = (0..2).map(|i| Seat::new(root, &format!("n{i}"))).collect();
     let founding = founding(root, &seats.iter().collect::<Vec<_>>(), EPOCH_LENGTH);
-    std::fs::write(root.join("halo.params"), abi::encode(&box_lanes(egress))).unwrap();
+    std::fs::write(
+        root.join("halo.params"),
+        abi::encode(&halo_node_lanes(egress)),
+    )
+    .unwrap();
     for seat in &seats {
         seat.init(&founding);
     }
@@ -364,7 +368,7 @@ fn boxed(
     unreached: ::tokio::sync::watch::Sender<usize>,
     relay: &Seat,
 ) -> Boxed {
-    let boxed = Workspace::at(root.join("box"));
+    let boxed = Workspace::at(root.join("halo-node"));
     let udp = UdpSocket::bind((outbound_ip(), 0)).unwrap();
     let identity = runner(&boxed.runtime_dir()).start({
         let boxed = boxed.clone();
@@ -381,10 +385,11 @@ fn boxed(
         let _alive = alive;
         let counted = tracing_subscriber::registry().with(Unreached(unreached));
         runner(&boxed.runtime_dir()).start(|context| async move {
-            let serving = noded::serve_box(&context, boxed, &client, udp, &relay_key, relay_halo)
-                .with_subscriber(counted);
+            let serving =
+                noded::serve_halo_node(&context, boxed, &client, udp, &relay_key, relay_halo)
+                    .with_subscriber(counted);
             ::tokio::select! {
-                served = serving => panic!("the box stopped serving: {served:?}"),
+                served = serving => panic!("the halo node stopped serving: {served:?}"),
                 _ = dying => {}
             }
         })
@@ -400,15 +405,15 @@ fn boxed(
 async fn racing<T>(gone: &mut oneshot::Receiver<()>, waited: impl Future<Output = T>) -> T {
     ::tokio::select! {
         done = waited => done,
-        _ = gone => panic!("the box ended while the test waited on it"),
+        _ = gone => panic!("the halo node ended while the test waited on it"),
     }
 }
 
 #[test]
-fn a_box_with_no_node_serves_egress_through_a_relay_and_its_stream_ends_unserved_when_it_dies() {
+fn a_halo_node_serves_egress_through_a_relay_and_its_stream_ends_unserved_when_it_dies() {
     apart!();
     let root = tempfile::tempdir().unwrap();
-    let (seats, live) = box_network(root.path(), true);
+    let (seats, live) = halo_node_network(root.path(), true);
     let client = live[0].client.clone();
     let runtime = client_runtime();
     let (echo, chunks) = runtime.block_on(lane_upstream());
@@ -432,7 +437,7 @@ fn a_box_with_no_node_serves_egress_through_a_relay_and_its_stream_ends_unserved
             .seats
             .iter()
             .all(|seat| seat.key.as_ref() != key.as_slice());
-        assert!(rowless, "the box serves with no valset row");
+        assert!(rowless, "the halo node serves with no valset row");
 
         let streamed = egress::Op::Request {
             request: egress::Request::Http {
@@ -468,7 +473,7 @@ fn a_box_with_no_node_serves_egress_through_a_relay_and_its_stream_ends_unserved
             .state_value("egress", &fixture_egress::request_key(id))
             .await
             .unwrap()
-            .expect("the request the box left mid-stream is still open");
+            .expect("the request the halo node left mid-stream is still open");
         let row: egress::RequestRow = abi::decode(&row).unwrap();
         let expiry = request_expiry(&client, row.expiry).await;
         reach(&client, expiry).await;
@@ -478,7 +483,7 @@ fn a_box_with_no_node_serves_egress_through_a_relay_and_its_stream_ends_unserved
         );
         let end = fixture_egress::end_key(id);
         let ended = client.state_value("egress", &end).await.unwrap();
-        assert_eq!(ended, None, "the dead box ended the stream");
+        assert_eq!(ended, None, "the dead halo node ended the stream");
         for (seat, node) in seats.iter().zip(&live) {
             seat.admin(&node.client, Admin::Shutdown).await;
         }
@@ -489,11 +494,11 @@ fn a_box_with_no_node_serves_egress_through_a_relay_and_its_stream_ends_unserved
 }
 
 #[test]
-fn a_box_whose_lane_is_unlisted_reads_again_only_when_halo_changes_and_serves_once_the_vote_opens_it()
+fn a_halo_node_whose_lane_is_unlisted_reads_again_only_when_halo_changes_and_serves_once_the_vote_opens_it()
  {
     apart!();
     let root = tempfile::tempdir().unwrap();
-    let (seats, live) = box_network(root.path(), false);
+    let (seats, live) = halo_node_network(root.path(), false);
     let client = live[0].client.clone();
     let runtime = client_runtime();
     let (echo, _chunks) = runtime.block_on(lane_upstream());
@@ -511,7 +516,7 @@ fn a_box_whose_lane_is_unlisted_reads_again_only_when_halo_changes_and_serves_on
         assert_eq!(
             *counted.borrow(),
             first,
-            "the box tried its relays again with nothing changed on the chain"
+            "the halo node tried its relays again with nothing changed on the chain"
         );
         let mut changes = client.changes("egress").await.unwrap();
         let open = halo::Op::Open {
@@ -532,10 +537,10 @@ fn a_box_whose_lane_is_unlisted_reads_again_only_when_halo_changes_and_serves_on
 }
 
 #[test]
-fn a_box_sends_an_answer_larger_than_a_block_carries_as_a_failure() {
+fn a_halo_node_sends_an_answer_larger_than_a_block_carries_as_a_failure() {
     apart!();
     let root = tempfile::tempdir().unwrap();
-    let (seats, live) = box_network(root.path(), true);
+    let (seats, live) = halo_node_network(root.path(), true);
     let client = live[0].client.clone();
     let runtime = client_runtime();
     let (echo, _chunks) = runtime.block_on(lane_upstream());
@@ -594,10 +599,10 @@ fn a_box_sends_an_answer_larger_than_a_block_carries_as_a_failure() {
 }
 
 #[test]
-fn a_box_answers_a_request_whose_body_no_member_holds_failed_and_serves_the_rest() {
+fn a_halo_node_answers_a_request_whose_body_no_member_holds_failed_and_serves_the_rest() {
     apart!();
     let root = tempfile::tempdir().unwrap();
-    let (seats, live) = box_network(root.path(), true);
+    let (seats, live) = halo_node_network(root.path(), true);
     let client = live[0].client.clone();
     let runtime = client_runtime();
     let (echo, _chunks) = runtime.block_on(lane_upstream());
@@ -659,14 +664,14 @@ fn a_box_answers_a_request_whose_body_no_member_holds_failed_and_serves_the_rest
 }
 
 #[test]
-fn a_box_started_before_its_node_serves_once_the_node_answers_and_again_after_it_restarts() {
+fn a_halo_node_started_before_its_node_serves_once_the_node_answers_and_again_after_it_restarts() {
     apart!();
     let root = tempfile::tempdir().unwrap();
     let seat = Seat::new(root.path(), "n0");
     let founding = founding(root.path(), &[&seat], EPOCH_LENGTH);
     std::fs::write(
         root.path().join("halo.params"),
-        abi::encode(&box_lanes(true)),
+        abi::encode(&halo_node_lanes(true)),
     )
     .unwrap();
     seat.init(&founding);

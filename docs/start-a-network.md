@@ -186,7 +186,7 @@ To stop your node cleanly, use `ducktape --workspace "$ROOT/node" --node "$URL" 
 
 ## 6. Connect a computer through local-harness
 
-Obtain a matching `ducktape-local-harness` binary and its `local-harness/tools/` files from your distributor's `services` source. Linux and macOS are supported; its node client and box wire must match your node. With a compatible services checkout, the source build is `cargo build --release --locked -p local-harness` at that checkout's root. Its README describes the source dependencies.
+Obtain a matching `ducktape-local-harness` binary and its `local-harness/tools/` files from your distributor's `services` source. Linux and macOS are supported; its node client and halo node wire must match your node. With a compatible services checkout, the source build is `cargo build --release --locked -p local-harness` at that checkout's root. Its README describes the source dependencies.
 
 Run this under a dedicated OS user without wallets or secrets. Commands and file contents returned by tools become public chain data. The working directory is not a sandbox: commands and paths are not confined to it. Keep the listener on its default loopback address; do not publish it through a tunnel, public hostname or `--listen-beyond-loopback`.
 

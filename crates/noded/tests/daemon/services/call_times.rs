@@ -84,10 +84,10 @@ async fn timed_calls(client: &Client, chunks: Chunks, served_by: &str) {
 }
 
 #[test]
-fn node_and_box_log_call_and_first_event_times() {
+fn node_and_halo_node_log_call_and_first_event_times() {
     apart!();
     let root = tempfile::tempdir().unwrap();
-    let (seats, live) = box_network(root.path(), true);
+    let (seats, live) = halo_node_network(root.path(), true);
     let client = live[0].client.clone();
     let runtime = client_runtime();
     runtime.block_on(async {
@@ -111,7 +111,7 @@ fn node_and_box_log_call_and_first_event_times() {
         recorded(&client, &mut changes, &seats[0].key(), &[]).await;
     });
     let (echo, chunks) = runtime.block_on(lane_upstream());
-    let workspace = Workspace::at(root.path().join("timed-box"));
+    let workspace = Workspace::at(root.path().join("timed-halo-node"));
     let identity = runner(&workspace.runtime_dir()).start({
         let workspace = workspace.clone();
         |mut context| async move { workspace.identity_or_create(&mut context).unwrap() }
@@ -126,12 +126,12 @@ fn node_and_box_log_call_and_first_event_times() {
     let (relay_key, relay_halo) = (seats[0].key(), seats[0].halo_address());
     let (die, dying) = oneshot::channel::<()>();
     let (alive, mut gone) = oneshot::channel::<()>();
-    let box_client = client.clone();
+    let halo_node_client = client.clone();
     let thread = std::thread::spawn(move || {
         let _alive = alive;
         runner(&workspace.runtime_dir()).start(|context| async move {
             ::tokio::select! {
-                result = noded::serve_box(&context, workspace, &box_client, udp, &relay_key, relay_halo) => panic!("box stopped: {result:?}"),
+                result = noded::serve_halo_node(&context, workspace, &halo_node_client, udp, &relay_key, relay_halo) => panic!("halo node stopped: {result:?}"),
                 _ = dying => {}
             }
         });
@@ -139,7 +139,7 @@ fn node_and_box_log_call_and_first_event_times() {
     runtime.block_on(racing(&mut gone, async {
         let mut changes = client.changes("egress").await.unwrap();
         recorded(&client, &mut changes, &key, &["echo"]).await;
-        timed_calls(&client, chunks, "box").await;
+        timed_calls(&client, chunks, "halo node").await;
     }));
     die.send(()).unwrap();
     thread.join().unwrap();

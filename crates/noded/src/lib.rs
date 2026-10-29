@@ -58,7 +58,7 @@ pub use config::{
     MachineSettings, NodeConfig, Settings, memory_quantity, permits,
 };
 pub use cores::{CpuList, pin_block_threads};
-pub use egress::lane::{LANE as EGRESS_LANE, Seating, seating, serve_box};
+pub use egress::lane::{LANE as EGRESS_LANE, Seating, seating, serve_halo_node};
 pub use egress::{
     TrafficCounts as EgressTraffic, TrafficPage as EgressTrafficPage,
     TrafficRow as EgressTrafficRow,
@@ -171,7 +171,7 @@ pub enum Error {
     Egress(#[from] egress::Refused),
     #[error("no relay node serves the egress lane: {0}")]
     Unrelayed(String),
-    #[error("the egress relays told this box nothing for {0} blocks")]
+    #[error("the egress relays told this halo node nothing for {0} blocks")]
     Silent(u64),
     #[error("machine.key is this workspace's identity key: a machine signs with a key of its own")]
     MachineIsIdentity,

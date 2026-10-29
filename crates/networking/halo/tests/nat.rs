@@ -246,7 +246,7 @@ const BOX: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 3);
 const OTHER_BOX: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 4);
 
 #[test]
-fn a_box_with_no_https_punches_through_to_a_node_it_first_reaches_over_the_nodes_https() {
+fn a_halo_node_with_no_https_punches_through_to_a_node_it_first_reaches_over_the_nodes_https() {
     runtime::Runner::default().start(|context| async move {
         let web = Web::new();
         let node = member(
@@ -401,7 +401,7 @@ fn two_boxes_meet_when_the_relay_that_carried_their_introductions_drops_them_and
 }
 
 #[test]
-fn a_box_reaches_a_node_seated_with_no_halo_address_over_its_https_then_punches_through() {
+fn a_halo_node_reaches_a_node_seated_with_no_halo_address_over_its_https_then_punches_through() {
     runtime::Runner::default().start(|context| async move {
         let web = Web::new();
         let node = member(
