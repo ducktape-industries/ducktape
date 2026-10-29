@@ -240,6 +240,7 @@ fn router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
             .route(route::SNAPSHOT, post(snapshot::<E>)),
     };
     routes
+        .fallback(unrouted)
         .layer(axum::middleware::from_fn_with_state(
             daemon.clone(),
             timed::<E>,
@@ -247,6 +248,14 @@ fn router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
         .with_state(daemon)
         .layer(cors())
         .layer(axum::middleware::from_fn_with_state(http, traffic::counted))
+}
+
+async fn unrouted(method: axum::http::Method, uri: axum::http::Uri) -> Response {
+    let sentence = format!(
+        "this node serves no {method} {}: a client built before the node dropped that route asked for it; use a ducktape CLI built from current core",
+        uri.path()
+    );
+    (StatusCode::NOT_FOUND, sentence).into_response()
 }
 
 fn cors() -> CorsLayer {
@@ -608,10 +617,12 @@ fn pieces<E: Context>(
 ) -> impl futures::Stream<Item = Vec<crate::Result<Bytes>>> + Send + 'static {
     let count = Bytes::copy_from_slice(&(ids.len() as u32).to_le_bytes());
     let patient = Arc::new(AtomicBool::new(true));
+    let listed: Arc<[BlobId]> = ids.clone().into();
     let reads = futures::stream::iter(ids).then(move |id| {
         let ctx = ctx.clone();
         let patient = patient.clone();
-        async move { encoded(awaited(&ctx, id, &patient).await.map(Read::bytes)) }
+        let listed = listed.clone();
+        async move { encoded(awaited(&ctx, id, &listed, &patient).await.map(Read::bytes)) }
     });
     futures::stream::once(async move { vec![Ok(count)] }).chain(reads)
 }
@@ -619,6 +630,7 @@ fn pieces<E: Context>(
 async fn awaited<E: Context>(
     ctx: &Ctx<E>,
     id: BlobId,
+    listed: &[BlobId],
     patient: &AtomicBool,
 ) -> crate::Result<Read> {
     let read = served(ctx, id).await?;
@@ -626,7 +638,7 @@ async fn awaited<E: Context>(
     if !fetching || !patient.load(Ordering::Relaxed) {
         return Ok(read);
     }
-    let arrived = ctx.blobs().arrived(&id, ctx.block_time()).await;
+    let arrived = ctx.blobs().arrived(&id, listed, ctx.block_time()).await;
     if !arrived {
         patient.store(false, Ordering::Relaxed);
         return Ok(read);
@@ -785,7 +797,7 @@ async fn served_with<E: Context>(
     .await??;
     let store = ctx.blobs().store().clone();
     let retained = store.retention().kept(&id);
-    let unserved = !readable && !retained;
+    let unserved = !readable && !retained && !ctx.blobs().opened(&id);
     if unserved {
         return Ok(Read::Unnamed);
     }

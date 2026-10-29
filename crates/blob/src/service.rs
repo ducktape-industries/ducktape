@@ -329,9 +329,24 @@ impl Service {
         self.inner.seek(id).await
     }
 
-    pub async fn arrived(&self, id: &BlobId, pause: std::time::Duration) -> bool {
+    pub fn opened(&self, id: &BlobId) -> bool {
+        self.inner
+            .state()
+            .open
+            .values()
+            .any(|open| open.bundle.blobs.iter().any(|entry| entry.id == *id))
+    }
+
+    pub async fn arrived(
+        &self,
+        id: &BlobId,
+        listed: &[BlobId],
+        pause: std::time::Duration,
+    ) -> bool {
         let mut landed = self.inner.landed.subscribe();
-        let deadline = tokio::time::Instant::now() + pause;
+        let held = |listed: &[BlobId]| listed.iter().filter(|id| self.inner.store.has(id)).count();
+        let mut progress = held(listed);
+        let mut deadline = tokio::time::Instant::now() + pause;
         loop {
             if self.inner.store.has(id) {
                 return true;
@@ -339,6 +354,11 @@ impl Service {
             let landing = tokio::time::timeout_at(deadline, landed.changed()).await;
             if !matches!(landing, Ok(Ok(()))) {
                 return self.inner.store.has(id);
+            }
+            let now = held(listed);
+            if now > progress {
+                progress = now;
+                deadline = tokio::time::Instant::now() + pause;
             }
         }
     }
