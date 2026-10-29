@@ -329,6 +329,20 @@ impl Service {
         self.inner.seek(id).await
     }
 
+    pub async fn arrived(&self, id: &BlobId, pause: std::time::Duration) -> bool {
+        let mut landed = self.inner.landed.subscribe();
+        let deadline = tokio::time::Instant::now() + pause;
+        loop {
+            if self.inner.store.has(id) {
+                return true;
+            }
+            let landing = tokio::time::timeout_at(deadline, landed.changed()).await;
+            if !matches!(landing, Ok(Ok(()))) {
+                return self.inner.store.has(id);
+            }
+        }
+    }
+
     pub async fn keep(&self, id: BlobId, framed: Vec<u8>) -> Result<Kept, &'static str> {
         self.inner.keep(id, framed, Class::Client).await
     }

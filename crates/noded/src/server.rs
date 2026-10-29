@@ -4,7 +4,7 @@ pub use traffic::HttpTraffic;
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use abi::Receipt;
@@ -607,11 +607,31 @@ fn pieces<E: Context>(
     ids: Vec<BlobId>,
 ) -> impl futures::Stream<Item = Vec<crate::Result<Bytes>>> + Send + 'static {
     let count = Bytes::copy_from_slice(&(ids.len() as u32).to_le_bytes());
+    let patient = Arc::new(AtomicBool::new(true));
     let reads = futures::stream::iter(ids).then(move |id| {
         let ctx = ctx.clone();
-        async move { encoded(served(&ctx, id).await.map(Read::bytes)) }
+        let patient = patient.clone();
+        async move { encoded(awaited(&ctx, id, &patient).await.map(Read::bytes)) }
     });
     futures::stream::once(async move { vec![Ok(count)] }).chain(reads)
+}
+
+async fn awaited<E: Context>(
+    ctx: &Ctx<E>,
+    id: BlobId,
+    patient: &AtomicBool,
+) -> crate::Result<Read> {
+    let read = served(ctx, id).await?;
+    let fetching = matches!(read, Read::Fetching);
+    if !fetching || !patient.load(Ordering::Relaxed) {
+        return Ok(read);
+    }
+    let arrived = ctx.blobs().arrived(&id, ctx.block_time()).await;
+    if !arrived {
+        patient.store(false, Ordering::Relaxed);
+        return Ok(read);
+    }
+    served(ctx, id).await
 }
 
 struct Compressor {

@@ -276,6 +276,10 @@ impl<E: Context> Ctx<E> {
         }
     }
 
+    pub(crate) fn block_time(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.daemon.network.cadence.block_time_ms())
+    }
+
     pub(crate) fn egress_wait(&self) -> std::time::Duration {
         let block = self.daemon.network.cadence.block_time_ms();
         std::time::Duration::from_millis(abi::role::egress::DEFAULT_WAIT * block)

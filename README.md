@@ -1373,7 +1373,10 @@ remainder (`blobs_filled` logs how many it asked for and the seconds it took).
 A re-adoption is followed by the same fill before the next block. A follower
 asks its source in one stream for every blob a block's puts name that it lacks as
 the block arrives, before it applies it (`blobs_batched` with `cause=put_landed`),
-so a bundle's bytes move from the block that puts it on. A block that reads a blob
+so a bundle's bytes move from the block that puts it on. A source still fetching a
+blob it is asked for holds that answer until the blob lands, for at most a block
+time, after which the rest of that stream answers at once, so
+a follower's stream carries the bytes as they reach its source. A block that reads a blob
 the node still lacks fetches it as before and, beside that, asks the source in one
 stream for it, every other blob of the open bundle that names it, and every blob
 the node still wants from the bundles it applied and does not hold

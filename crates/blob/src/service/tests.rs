@@ -502,6 +502,30 @@ fn a_blob_names_every_other_blob_of_its_open_bundle_the_node_lacks() {
 }
 
 #[test]
+fn a_wait_for_a_blob_being_fetched_ends_when_it_lands() {
+    runtime::Runner::default().start(|context| async move {
+        let (service, _dir) = quiet(&context);
+        let framed = frame("chunk", b"arriving").unwrap();
+        let id = id_of(abi::HashKind::Sha256, &framed).unwrap();
+        let (arrived, kept) = tokio::join!(
+            service.arrived(&id, std::time::Duration::from_secs(3600)),
+            service.keep(id, framed)
+        );
+        assert_eq!(kept, Ok(Kept::Landed));
+        assert!(arrived);
+    });
+}
+
+#[test]
+fn a_wait_for_a_blob_ends_unheld_once_its_pause_has_passed() {
+    runtime::Runner::default().start(|context| async move {
+        let (service, _dir) = quiet(&context);
+        let id = id_of(abi::HashKind::Sha256, &frame("chunk", b"never").unwrap()).unwrap();
+        assert!(!service.arrived(&id, std::time::Duration::ZERO).await);
+    });
+}
+
+#[test]
 fn a_kept_blob_lands_under_its_id_and_leaves_no_partial() {
     runtime::Runner::default().start(|context| async move {
         let (service, _dir) = quiet(&context);
