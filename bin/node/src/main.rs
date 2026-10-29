@@ -218,7 +218,8 @@ enum Verb {
     },
     #[command(
         subcommand,
-        about = "run the work fleet assigns to the machines [machine] names, signed by machine.key"
+        about = "offer the machines [machine] names to resources as kind compute and run what \
+                 egress brings them, signed by machine.key"
     )]
     Machine(MachineVerb),
 }
@@ -800,8 +801,9 @@ enum MachineVerb {
     )]
     Init,
     #[command(
-        about = "say each machine is ready to fleet, run what fleet assigns it, beat while it holds \
-                 a running run, and report how each run ended once its log and outputs are in files"
+        about = "offer each machine to resources and beat, serve its run API to the egress halo \
+                 node beside it, start each run in bubblewrap, and report how each run ended once \
+                 its log and outputs are kept"
     )]
     Run {
         #[arg(
@@ -814,6 +816,27 @@ enum MachineVerb {
             help = "run as the node's child, whose CPU set, nice and memory cap the node set already"
         )]
         child: bool,
+    },
+    #[command(
+        hide = true,
+        about = "inside a run's bubblewrap namespaces: set Landlock and seccomp to these paths \
+                 and ports, then exec the run's command"
+    )]
+    Confine {
+        #[arg(long, help = "a path the run reads")]
+        read: Vec<PathBuf>,
+        #[arg(long, help = "a path the run writes")]
+        write: Vec<PathBuf>,
+        #[arg(long, help = "a TCP port the run connects to")]
+        connect: Vec<u16>,
+        #[arg(
+            long,
+            help = "the file of NUL-separated NAME=VALUE entries, the whole environment the \
+                    command runs with"
+        )]
+        env: PathBuf,
+        #[arg(last = true, required = true)]
+        command: Vec<std::ffi::OsString>,
     },
     #[command(
         about = "sign with machine.key its consent to joining the machine's account, and print it as \
@@ -918,6 +941,16 @@ fn execute(cli: Cli) -> Result<(), String> {
             noded::NODE_CONTRACT
         );
         return Ok(());
+    }
+    if let Verb::Machine(MachineVerb::Confine {
+        read,
+        write,
+        connect,
+        env,
+        command,
+    }) = cli.verb
+    {
+        return machine::confine(read, write, connect, env, command);
     }
     let workspace = match cli.workspace {
         Some(dir) => Workspace::at(dir),
@@ -1041,6 +1074,9 @@ fn execute(cli: Cli) -> Result<(), String> {
             })
         }
         Verb::Machine(MachineVerb::Init) => machine::init(&workspace),
+        Verb::Machine(MachineVerb::Confine { .. }) => {
+            Err("confine runs before any workspace".into())
+        }
         Verb::Machine(MachineVerb::Run { config, child }) => {
             let client = client(&workspace, cli.node)?;
             machine::run(&workspace, client, config, child)

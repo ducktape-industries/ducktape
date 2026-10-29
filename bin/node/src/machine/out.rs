@@ -16,8 +16,9 @@ use super::{Landing, Talk};
 use crate::Sentence as _;
 
 const CHUNK: &str = "chunk";
+const OUTPUT: &str = "output";
 pub const CHUNK_SIZE: u64 = 1 << 20;
-const PACKS: &str = "/shared/fleet/packs";
+const PACKS: &str = "/shared/compute/packs";
 
 struct Chunked {
     entries: Vec<blob::contract::Entry>,
@@ -47,10 +48,11 @@ pub async fn written(
     folder: &str,
     message: String,
     packs: Vec<Packed>,
+    with_out: bool,
 ) -> Result<(Value, Vec<String>), String> {
     let root = dir.to_path_buf();
     let into = folder.to_owned();
-    let (chunked, unpacked) = blocking(move || gathered(&root, &into, &packs)).await?;
+    let (chunked, unpacked) = blocking(move || gathered(&root, &into, &packs, with_out)).await?;
     if !chunked.entries.is_empty() {
         put(talk, chunked.entries, chunked.uploads).await?;
     }
@@ -102,7 +104,12 @@ pub async fn committed(
     }
 }
 
-fn gathered(dir: &Path, folder: &str, packs: &[Packed]) -> Result<(Chunked, Vec<String>), String> {
+fn gathered(
+    dir: &Path,
+    folder: &str,
+    packs: &[Packed],
+    with_out: bool,
+) -> Result<(Chunked, Vec<String>), String> {
     let out = dir.join("out");
     let linked = std::fs::symlink_metadata(&out)
         .sentence()?
@@ -117,7 +124,9 @@ fn gathered(dir: &Path, folder: &str, packs: &[Packed]) -> Result<(Chunked, Vec<
     let under = |name: &str| format!("{}/{name}", folder.trim_end_matches('/'));
     let mut files = vec![(dir.join("log"), under("log"))];
     let mut names = Vec::new();
-    listed(&out, "", &mut names)?;
+    if with_out {
+        listed(&out, "", &mut names)?;
+    }
     files.extend(names.into_iter().map(|(path, name)| (path, under(&name))));
     let mut unpacked = Vec::new();
     for (index, pack) in packs.iter().enumerate() {
@@ -209,6 +218,36 @@ fn chunked(files: &[(PathBuf, String)], pieces: &Path) -> Result<Chunked, String
         chunked.changes.push(put_change(to.clone(), size, chunks));
     }
     Ok(chunked)
+}
+
+pub async fn outputs(talk: &Talk, dir: &Path) -> Result<Vec<Value>, String> {
+    let out = dir.join("out");
+    let (entries, uploads, named) = blocking(move || {
+        let mut files = Vec::new();
+        listed(&out, "", &mut files)?;
+        let mut entries: Vec<blob::contract::Entry> = Vec::new();
+        let mut uploads = Vec::new();
+        let mut named = Vec::new();
+        for (path, name) in files {
+            let entry = blob::file_entry(OUTPUT, &path).map_err(|refusal| refusal.sentence)?;
+            let under = name.strip_prefix("out/").unwrap_or(&name).to_owned();
+            let size = std::fs::metadata(&path).sentence()?.len();
+            named.push(json!({ "path": under, "blob": blob_json(&entry.id), "size": size }));
+            if !entries.iter().any(|held| held.id == entry.id) {
+                entries.push(entry);
+                uploads.push(Upload {
+                    kind: OUTPUT.to_owned(),
+                    path,
+                });
+            }
+        }
+        Ok((entries, uploads, named))
+    })
+    .await?;
+    if !entries.is_empty() {
+        put(talk, entries, uploads).await?;
+    }
+    Ok(named)
 }
 
 fn split(path: &Path, size: u64, pieces: &Path, first: usize) -> Result<Vec<PathBuf>, String> {
@@ -342,8 +381,28 @@ pub(super) mod tests {
         std::fs::create_dir_all(&run).unwrap();
         std::fs::write(run.join("log"), "").unwrap();
         std::os::unix::fs::symlink(root.path(), run.join("out")).unwrap();
-        let refused = gathered(&run, "/shared/fleet/1/", &[]).err().unwrap();
+        let refused = gathered(&run, "/shared/c/1/", &[], true).err().unwrap();
         assert!(refused.contains("symlink"), "{refused}");
+    }
+
+    #[test]
+    fn a_run_whose_outputs_are_blobs_keeps_only_its_log_in_files() {
+        let root = tempfile::tempdir().unwrap();
+        let run = root.path().join("run");
+        std::fs::create_dir_all(run.join("out")).unwrap();
+        std::fs::write(run.join("log"), "l").unwrap();
+        std::fs::write(run.join("out/a"), "a").unwrap();
+        let paths = |with_out| {
+            let (chunked, _) = gathered(&run, "/shared/c/1/", &[], with_out).unwrap();
+            let puts = chunked
+                .changes
+                .iter()
+                .map(|change| change["put"]["path"].clone());
+            puts.map(|path| path.as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(paths(true), ["/shared/c/1/log", "/shared/c/1/out/a"]);
+        assert_eq!(paths(false), ["/shared/c/1/log"]);
     }
 
     pub fn git_in(dir: &Path, args: &[&str]) -> String {
@@ -352,7 +411,7 @@ pub(super) mod tests {
                 "-c",
                 "user.name=machine",
                 "-c",
-                "user.email=machine@fleet",
+                "user.email=machine@compute",
                 "-c",
                 "init.defaultBranch=main",
             ])
@@ -404,7 +463,7 @@ pub(super) mod tests {
                 commit: "ab".repeat(20),
             },
         ];
-        let (chunked, unpacked) = gathered(&run, "/shared/fleet/3/", &packs).unwrap();
+        let (chunked, unpacked) = gathered(&run, "/shared/fleet/3/", &packs, true).unwrap();
         let paths: Vec<&str> = chunked
             .changes
             .iter()

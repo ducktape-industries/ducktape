@@ -755,16 +755,19 @@ cpus = "6-7"                  # default: the CPUs block_cpus leaves to the rpc r
 nice = 10                     # default: the node's own
 memory = "32Gi"               # default none: no cap; a byte count is a number
 work = "/var/lib/ducktape-work"  # default: machine inside the workspace; never the workspace or above it
+secret = "/etc/ducktape-machine/secret"  # required: the file holding the secret every run API call carries
+bwrap = "/opt/bwrap/bin/bwrap"  # default: bwrap on the machine's PATH
 
 [[machine.machines]]
-name = "warm"
-labels = ["warm", "heavy"]
-backend = "shell"             # shell, podman or pods
-slots = 1                     # how many runs it takes at once
-serves = [17]                 # default: a shell machine its account's manager, a podman or pods machine anyone
-service = "pods"              # pods only, and named there: the egress service this network registered for the pods service
-read = ["/usr", "/etc"]       # shell only, and required there: the folders its runs may read; never the workspace or work
-connect = [443]               # shell only; default none: its runs connect to no TCP port
+name = "lat1"
+labels = ["2v1k"]
+capacity = 8                  # how many runs it holds at once; its beats report capacity less those as free
+service = "compute-lat1"      # the egress service whose halo upstream is listen
+listen = "127.0.0.1:8850"     # where it serves the run API, on loopback
+read = ["/usr", "/etc"]       # required: the folders its runs may read; never the workspace or work
+connect = [443]               # default none: its runs connect to no TCP port
+cache = "/var/lib/ducktape-machine/cache"  # default none: its runs share no build cache
+toolchains = { "rust-1.96.1" = "/opt/toolchains/rust-1.96.1" }  # each a name and a folder the host holds
 ```
 
 The top level says where the node is reached, what it logs and which CPUs
@@ -780,7 +783,7 @@ halo; "Reach a node" describes each of its keys, and `ducktape run --help`
 shows each default. A count in `[load]` is above zero, and every count but
 `blob_gatherers` is at most what a tokio semaphore holds. `[consensus]`
 holds the consensus timeouts. `[machine]` names the machines this workspace
-runs for fleet ("Run work for fleet") and, with `on`, has the node run them
+offers as compute ("Run compute work") and, with `on`, has the node run them
 as its child.
 
 The block time is the network's, from the founding file, so the defaults
@@ -999,11 +1002,10 @@ socket open by the pongs it answers.
 ducktape run --listen 127.0.0.1:9000 --http 127.0.0.1:8844 --halo 0.0.0.0:9100   # the tunnel serves https://b.example.org from 127.0.0.1:8844
 ```
 
-## Run work for fleet
+## Run compute work
 
-fleet (`ducktape-industries/fleet`) is the program that holds what someone asked to run, which machine
-took each run and how it ended. A machine is an account with a key that runs
-that work: `ducktape machine init` mints `machine.key` in the workspace (mode
+A machine is a resources provider of kind `compute`: an account with a key
+that runs work others place on it through egress: `ducktape machine init` mints `machine.key` in the workspace (mode
 0600) and prints its public half, and the account's owner makes the account
 with identity's `CreateAgent`. `ducktape machine consent --account <n>` then
 prints machine.key's consent to joining account `n`, as the JSON identity's
@@ -1011,25 +1013,59 @@ prints machine.key's consent to joining account `n`, as the JSON identity's
 `machine.key` that is the workspace's `identity.key` is refused.
 
 `ducktape machine run` runs the machines `[machine]` names (`node.toml`, or
-`--config FILE`), against `--node` or the workspace's node, talking to fleet
-in JSON through its schema. Each machine says it is ready (`Ready`: its
-labels, `slots` and whose runs it `serves`). The process follows fleet's
-writes, and when a write touches what a machine holds it reads the machine's
-`Holds`: an assigned run is claimed and started, a run being stopped is
-stopped, and a run held as running that the process does not know (it
-restarted) is reported `Errored`. While a machine holds a running run it
-beats every `DEFAULT_WAIT / 2` blocks (`abi::role::egress::DEFAULT_WAIT`),
-counted on the blocks it follows. When a run ends, its log and every file it
-wrote to `$OUT` (`/out` in a container) go into files as one commit, under
-the workload's `out` or `/shared/fleet/<run>/`, and the machine reports the
-end with that folder and snapshot: exit 0 is `Passed`, any other exit or a
-signal `Failed`, a run it was told to stop `Cancelled`, and one it could not
-start or wait for `Errored`. A run is declined when its machine's backend
-cannot run it (an image on `shell`, none on `podman` or `pods`, a disk scratch
-on `pods`, or a forge input with no `git-remote-duck` on `PATH` on `shell` or
-`podman`).
+`--config FILE`), against `--node` or the workspace's node, talking to
+resources and egress in JSON through their schemas. Each machine offers itself
+to resources (`Offer`: kind `compute`, its `labels` and `runner=landlock` and
+`toolchain=<name>` for each toolchain it holds, its `capacity`, reached through
+the egress service `service`, isolated by the Landlock ABI the kernel
+answers), beats every `DEFAULT_WAIT / 2` blocks (`abi::role::egress::DEFAULT_WAIT`),
+counted on the blocks it follows, with its capacity less the runs it holds as
+free, and withdraws when it stops. Resources alone places runs: the machine
+starts each one it is given at once. It serves the run API on `listen`, the
+loopback address the egress halo node beside it calls as `service`'s upstream;
+every call carries the machine's secret (the file `[machine] secret` names) in
+its `ducktape-machine` header and egress's request id in `ducktape-request`,
+from which the machine reads who sent it (egress `Sender`) and which
+resources placement it is (egress `Placed`).
 
-`shell` runs the command in a work tree under
+- `POST /v1/runs` `{toolchain, command, env, inputs, workdir, keep: {to,
+  outputs}, hold}`, each input `{path, forge: {repo, commit}}`, `{path, files: {path,
+  snapshot}}` or `{path, blob}`, starts a run named `<machine>-<tag>-<request>`
+  and answers 201 `{run: {name, requester, placement}}`; a toolchain the
+  machine does not hold, or a forge input with no `git-remote-duck` on its
+  `PATH`, is refused 422.
+- `GET /v1/runs/NAME/wait?every=S` streams a `note` as the run places its
+  inputs, runs and keeps its log, an `alive` every `S` seconds (else a quarter
+  egress wait) naming the log's size and last line, and `ended`: `{line,
+  outcome, exit_code, kept, outputs, tail}`.
+- `GET /v1/runs/NAME` answers where the run stands, as the event a wait would
+  send now.
+- `DELETE /v1/runs/NAME`, from the run's requester alone, stops a live run and
+  answers its log's tail (the last 80 lines, at most 2048 bytes). A run asked
+  with `hold: true` is let go only once it has ended and its requester has
+  deleted it, so a wait cut short still reads its end; any other run is let go
+  once a wait has sent its end whole.
+
+When a run ends, its log goes into files under `keep.to` as one commit, with
+every file it wrote to `$OUT` unless `keep.outputs` is `blobs`, which puts
+each as a blob of kind `output` and names it in the end (`{path, blob,
+size}`). Exit 0 is `passed`, any other exit or a signal `failed`, a run it was
+told to stop `cancelled`, and one it could not start or wait for `errored`;
+the machine reports that outcome to resources.
+
+Each run starts inside bubblewrap (`[machine] bwrap`, an absolute path, else
+`bwrap` found on the machine's `PATH` at start; 0.10 or later, for `--overlay`),
+started from `/` with no environment at all: in user, pid, ipc and uts
+namespaces of its own and a mount namespace that binds only the machine's
+`read` paths, the machine's own program and the run's `work`, `out`, `tmp`
+and `cache`, dying with the machine. Inside it `ducktape machine confine` sets
+Landlock and seccomp and execs the command with exactly the environment below,
+which the machine writes to the run's `env` file (mode 0600, bound read-only);
+nothing a requester asks for reaches bubblewrap or `confine`, and an `env` name
+holding `=` or NUL, or a value holding NUL, is refused. The machine tries bubblewrap at
+start, with each machine's cache overlay, and refuses to run where it can't.
+
+A run works in a work tree under
 `<work>/<machine>/<run>-<attempt>/` (`work` in `[machine]`, else `machine`
 inside the workspace: a workspace at `/data` runs in `/data/machine`, so a node
 whose workspace sits in a folder it can't write still runs work). The machine
@@ -1038,11 +1074,16 @@ user owns with no access for group or others, or that is a symlink. It then
 resolves both paths and refuses a `work` that is the workspace or holds it.
 `ducktape machine run` runs only on Linux, where it can keep each run private;
 elsewhere it refuses to start. A run's
-inputs sit at their paths inside its folder, it runs in a process group of its
-own under umask 077, and with an environment of only
-`OUT`, `WORK`, `TMPDIR`, `RES_OPTIONS=use-vc` and the workload's `env`: the command itself is found on the
-machine's `PATH`, but what it starts sees no `PATH` (the shell's own default
-applies), so a workload that needs one declares it in its `env`. It runs as the node's user, confined
+inputs sit at their paths inside its work tree, it runs in a process group of its
+own under umask 077, and with an environment of only `OUT`, `WORK`, `CACHE`,
+`TMPDIR` and `HOME` (both its `tmp`), `RES_OPTIONS=use-vc`, its toolchain's
+and the workload's `env`. A run names a toolchain from the machine's
+`toolchains` (a name and a folder the host holds); the folder joins `read`,
+its `bin` comes first on the run's `PATH` (then `/usr/bin` and `/bin`), and
+each `NAME=VALUE` line of its `env` file is set with `${TOOLCHAIN}`,
+`${WORK}`, `${OUT}`, `${TMPDIR}` and `${CACHE}` filled in. Without a
+toolchain the command is found on the machine's `PATH`, and what it starts
+sees none. It runs as the node's user, confined
 by Landlock before it execs: it may write only its own `work`, `out` and
 `tmp` (where `TMPDIR` points unless the workload's `env` names one) and
 `/dev/null`, `/dev/zero` and `/dev/full`; read and execute only beneath the
@@ -1055,62 +1096,45 @@ seccomp filter refuses unix, UDP, raw and every other socket, `listen` and
 io_uring, with EPERM. With no UDP a run resolves names over TCP: glibc does under
 `RES_OPTIONS=use-vc` where `connect` lists 53, and a musl userland resolves
 none. So it can't read
-the workspace's keys or another run's folder. `read` is required on a `shell`
-machine and refused on the others, as is `connect`. At start the machine
-refuses a `read` path that does not resolve, or that is, holds or lies inside
-the workspace or `work`, and refuses to run a `shell` machine on a kernel
+the workspace's keys or another run's folder. `read` is required. At start the
+machine refuses a `read` path that does not resolve, or that is, holds or lies
+inside the workspace, `work` or a machine's `cache`, and refuses to run on a kernel
 without Landlock, below ABI 6 (Linux 6.12) or without seccomp; it logs the ABI and the rules
 it applies (`machine_confined`), and a run the kernel would not confine is
 never started. The host still fences what neither covers, the address
 behind an allowed port, SysV IPC and metadata changes (mode, owner, times),
-with its network policy and a read-only key mount. A `shell` machine serves only its account's manager unless `serves`
-lists whom it takes runs from. A shell run takes no CPU or memory of its own from the workload's
-asks: it has the machine's. A stop, and the end of the command, ends the whole
-group. `podman` runs `podman run --rm` as
-`ducktape-<genesis>-<account>-p<pid>-<run>-<attempt>`, `<pid>` being the
-machine process's own, with the image, each input
-mounted at its path, `out` at `/out`, and `--cpus` and `--memory` from the
-workload's asks; a podman machine serves anyone unless `serves` lists whom. A
-stop is `podman kill`, and every end `podman rm -f`.
+with its network policy and a read-only key mount. A run has the machine's
+CPU and memory. A stop, and the end of the command, ends the whole group.
 
-`pods` runs each run as a pod of the pods service, through fleet. Each step is one
-fleet `Call`: fleet sends it to `service` as an egress request of its own, stamped
-with the run (`fleet-run`, `fleet-attempt`, `fleet-asker`, `fleet-machine`), and
-the machine reads the answer from the run's pieces (fleet `Pieces`) when fleet's
-writes touch them, never by polling. The steps are `POST /v1/pods` (the workload's
-image, its command with its output in `/out/.fleet/log`, `OUT=/out`, its inputs
-and its asks as the pod's requests), then `GET /v1/pods/NAME/wait` streamed until
-its `ended` event, beating every half egress wait (`DEFAULT_WAIT` blocks of the
-network's block time, in whole seconds); a wait that ends without one reads the
-pod and waits again while it runs. The pod's `out` container then cuts the log
-and every file in `/out` into 1 MiB pieces, which pods puts in one `/blob` bundle,
-the machine commits them to files as the other backends do, and the pod is
-deleted. A stop deletes the pod and reports `Cancelled`. A pods machine serves
-anyone unless `serves` lists whom: pods' own limits fence the pod.
+A machine with a `cache` keeps a build cache there for each requester, under
+`accounts/<account>`, that each run of that requester sees at `$CACHE`, so no
+run reads what another account's runs wrote; at start it clears all else under
+`cache`. Each requester's cache is numbered versions, each read-only once made. A run sees the newest
+through an overlay of its own whose upper layer only it writes; when the run
+passes, the machine makes the next version from hard links to the newest with
+that layer applied (its whiteouts removing, an opaque folder replacing), and
+a failed run's layer is dropped. A version neither newest nor seen by a run is
+removed, and a layer left by a stopped machine is cleared at its start. A
+toolchain's `env` points a tool's cache into it, as `CARGO_HOME=${CACHE}/cargo`.
 
 A run that made commits lists each as a line `<repo> <commit> <path>` in
 `$OUT/commits`, `<path>` being the repository's work tree as the run's inputs
 name it. Each is packed against the repository's remote refs, which forge
-already holds, into `/shared/fleet/packs/<repo>/<commit>.pack` in the run's files
+already holds, into `/shared/compute/packs/<repo>/<commit>.pack` in the run's files
 commit, and a line the machine can't pack is named in the run's summary (`not
-packed: …`). On `shell` and `podman` such a repository and its objects lie
-inside the run's folder, with no link among the objects, no `commondir` and no
+packed: …`). Such a repository and its objects lie inside the run's folder,
+with no link among the objects, no `commondir` and no
 `objects/info/alternates`, so a run never has the machine publish objects from
-elsewhere on its host. A forge input whose commit forge
-lacks is filled from its pack: `shell` and `podman` lay the pack into the clone
-and check the commit out again, and `pods`, once a pod's fetch fails, makes the
-pod once more with that input at its default branch and the pack laid in before
-the command runs.
+elsewhere on its host. A forge input whose commit forge lacks is filled from
+its pack: the machine lays the pack into the clone and checks the commit out
+again.
 
 When the machine stops it first stops every run it holds (their folders stay
-under `work`), and when it starts it removes the containers named for its
-account whose machine process is gone, and leaves those of a machine process
-still running. A machine killed outright (SIGKILL) leaves its shell runs' background
-processes behind; fleet hears of each lost run when the machine, started
-again, reports it `Errored`. A run's folder is removed once its outputs are in
-files and its end is reported, and never before: a folder kept because its
-outputs, its report or its start failed is named in the run's summary or the
-machine's `machine_op_failed` warning. An `out` that is a symlink is refused.
+under `work`) and withdraws its offers. bubblewrap's `--die-with-parent` ends
+a run whose machine is killed outright; resources hears nothing of it and
+places its request again once the offer lapses. A run's folder is removed once
+its log and outputs are kept, and never before: a folder kept because keeping
+failed is named in the run's end. An `out` that is a symlink is refused.
 When another commit lands first, the outputs are committed again on the new
 head (`machine_commit_stale`, logged at the first attempt and each power of
 two). The machine starts and ends each run in a task of its own, and the work
@@ -1118,7 +1142,7 @@ on a run's files that grows with them (making its folder fresh, writing
 inputs, listing, cutting and hashing outputs, removing folders) runs on
 tokio's blocking pool, so neither the network nor that disk work holds back
 the loop that beats. A task that panics is settled: what it started is
-stopped as on the machine's own stop, and fleet hears its run `Errored`.
+stopped as on the machine's own stop.
 
 With `on = true`, `ducktape run` starts `ducktape machine run --child` against
 its own HTTP surface once it is up, on `cpus` (else the CPUs `block_cpus`
@@ -1135,17 +1159,7 @@ the address-space limit. The `machine_limits` event says which (`memory`:
 `memory_undelegated`, `cgroup_unmade` or `cgroup_unset`). `cpus`, `nice` and
 `memory` are applied only on Linux; elsewhere a node with any of them set
 refuses to start. The machine itself sits in the leaf `machine/agent`, and a
-shell run inherits all of these limits. Podman starts each container outside
-the machine's own processes, so a podman machine hands the limits on: each
-container runs with `--cgroup-parent` set to the `machine` cgroup, so its
-`memory.max` and `cpuset.cpus` bound the containers and the machine together,
-and with `--cpuset-cpus` set to the machine's own CPU set when that is
-narrower than the CPUs online. Every podman call for such a container (its
-run, kill and removal, and the start's sweep) names the `cgroupfs` cgroup
-manager its run was made with. A podman machine with `memory` set runs only
-inside that cgroup: run standalone, or where the node fell back to the
-address-space limit, it refuses to start. `nice` reaches the podman client,
-not its containers. When the
+run inherits all of these limits. When the
 child exits, the node starts it again at the next block it applies, logging
 the first exit and then each one whose count is a power of two
 (`machine_exited`, with `attempts` and a `reason`); a child that exits
@@ -1176,7 +1190,7 @@ ducktape blob put code.wasm --kind program --wait  # put a bundle, print its ids
 ducktape blob unpack                    # with the node stopped, every blob back as one file, for an older build
 ducktape machine init                   # mint machine.key and print its public key
 ducktape machine consent --account 64   # machine.key's consent to joining account 64, as AddKey's JSON
-ducktape machine run                    # run the work fleet assigns to the machines [machine] names
+ducktape machine run                    # offer the machines [machine] names as compute and run what resources places
 ```
 
 A query is a call to a program's `query`, which changes nothing. A signed

@@ -3120,6 +3120,7 @@ name = "node-bin"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "axum",
  "blob",
  "borsh",
  "borsh-json",
@@ -3143,6 +3144,7 @@ dependencies = [
  "programs",
  "rand 0.10.2",
  "rand_core 0.10.1",
+ "rustix",
  "sandbox",
  "serde",
  "serde_json",

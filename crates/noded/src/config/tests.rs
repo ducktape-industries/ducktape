@@ -422,10 +422,11 @@ fn load_reads_the_file_under_the_flags() {
 #[test]
 fn a_machine_table_parses_and_refuses_a_key_or_a_quantity_it_does_not_know() {
     let text = "[machine]\non = true\ncpus = \"6-7\"\nnice = 10\nmemory = \"32Gi\"\nwork = \"/var/lib/ducktape-work\"\n\
-                [[machine.machines]]\nname = \"warm\"\nlabels = [\"warm\"]\n\
-                backend = \"shell\"\nslots = 2\nserves = [17]\n\
-                read = [\"/usr\", \"/etc\"]\nconnect = [443]\n\
-                [[machine.machines]]\nname = \"fresh\"\nbackend = \"podman\"\nslots = 1\n";
+                secret = \"/etc/ducktape/machine.secret\"\nbwrap = \"/opt/bwrap/bin/bwrap\"\n\
+                [[machine.machines]]\nname = \"lat\"\nlabels = [\"builds=yes\"]\n\
+                capacity = 2\nservice = \"compute-lat\"\nlisten = \"127.0.0.1:8850\"\n\
+                read = [\"/usr\", \"/etc\"]\nconnect = [443]\ncache = \"/var/cache/ducktape\"\n\
+                [machine.machines.toolchains]\nrust = \"/opt/toolchains/rust\"\n";
     let machine = Settings::parse(text).unwrap().machine.unwrap();
     assert_eq!(
         machine,
@@ -435,28 +436,19 @@ fn a_machine_table_parses_and_refuses_a_key_or_a_quantity_it_does_not_know() {
             nice: Some(10),
             memory: Some(32 << 30),
             work: Some("/var/lib/ducktape-work".into()),
-            machines: vec![
-                MachineEntry {
-                    name: "warm".into(),
-                    labels: vec!["warm".into()],
-                    backend: Backend::Shell,
-                    slots: 2,
-                    serves: Some(vec![17]),
-                    service: None,
-                    read: Some(vec!["/usr".into(), "/etc".into()]),
-                    connect: Some(vec![443]),
-                },
-                MachineEntry {
-                    name: "fresh".into(),
-                    labels: Vec::new(),
-                    backend: Backend::Podman,
-                    slots: 1,
-                    serves: None,
-                    service: None,
-                    read: None,
-                    connect: None,
-                },
-            ],
+            secret: Some("/etc/ducktape/machine.secret".into()),
+            bwrap: Some("/opt/bwrap/bin/bwrap".into()),
+            machines: vec![MachineEntry {
+                name: "lat".into(),
+                labels: vec!["builds=yes".into()],
+                capacity: 2,
+                service: "compute-lat".into(),
+                listen: "127.0.0.1:8850".parse().unwrap(),
+                read: vec!["/usr".into(), "/etc".into()],
+                connect: Some(vec![443]),
+                cache: Some("/var/cache/ducktape".into()),
+                toolchains: [("rust".to_owned(), "/opt/toolchains/rust".into())].into(),
+            }],
         }
     );
     let unknown = Settings::parse("[machine]\nram = 1\n").unwrap_err();
@@ -465,24 +457,13 @@ fn a_machine_table_parses_and_refuses_a_key_or_a_quantity_it_does_not_know() {
         "{unknown}"
     );
     assert!(Settings::parse("[machine]\nmemory = \"lots\"\n").is_err());
-    let past_a_port =
-        "[[machine.machines]]\nname = \"a\"\nbackend = \"shell\"\nslots = 1\nconnect = [70000]\n";
-    assert!(Settings::parse(past_a_port).is_err());
-    assert!(
-        Settings::parse("[[machine.machines]]\nname = \"a\"\nbackend = \"k8s\"\nslots = 1\n")
-            .is_err()
-    );
-    let pods = Settings::parse(
-        "[[machine.machines]]\nname = \"p\"\nbackend = \"pods\"\nslots = 2\nservice = \"pods\"\n",
-    )
-    .unwrap()
-    .machine
-    .unwrap();
-    let entry = &pods.machines[0];
-    assert_eq!(
-        (entry.backend, entry.service.as_deref()),
-        (Backend::Pods, Some("pods"))
-    );
+    let entry = "[[machine.machines]]\nname = \"a\"\ncapacity = 1\nservice = \"s\"\nlisten = \"127.0.0.1:1\"\nread = []\n";
+    assert!(Settings::parse(entry).is_ok());
+    assert!(Settings::parse(&format!("{entry}connect = [70000]\n")).is_err());
+    assert!(Settings::parse(&format!("{entry}backend = \"shell\"\n")).is_err());
+    assert!(Settings::parse(&entry.replace("capacity", "slots")).is_err());
+    let unread = "[[machine.machines]]\nname = \"a\"\ncapacity = 1\nservice = \"s\"\nlisten = \"127.0.0.1:1\"\n";
+    assert!(Settings::parse(unread).is_err());
     assert_eq!(Settings::parse("").unwrap().machine, None);
 }
 

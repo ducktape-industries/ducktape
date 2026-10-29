@@ -1,56 +1,17 @@
-//! What a machine does about the runs fleet says it holds, decided apart from doing it: claim and
-//! start an assigned run, stop one being stopped, report one it lost track of, drop one fleet no
-//! longer gives it; when it beats; and how a run's end reads as fleet's state.
-use std::collections::BTreeMap;
-
+//! What a machine decides apart from doing it: how a run's end reads as a resources outcome, the
+//! phases a wait on a run hears, when an offer beats, and the tag and run names egress routes by.
 use abi::role::egress::DEFAULT_WAIT;
-use serde_json::Value;
+use commonware_cryptography::{Hasher as _, Sha256};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Seen {
-    Assigned,
-    Running,
-    Stopping,
-}
+use serde_json::{Value, json};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Held {
-    pub run: u64,
-    pub attempt: u32,
-    pub seen: Seen,
-}
+const CROCKFORD: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ending {
     Running,
     Stopped,
     Dropped,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Local {
-    pub attempt: u32,
-    pub ending: Ending,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Act {
-    Take {
-        run: u64,
-        attempt: u32,
-    },
-    Stop {
-        run: u64,
-    },
-    Drop {
-        run: u64,
-    },
-    Settle {
-        run: u64,
-        attempt: u32,
-        state: &'static str,
-        summary: &'static str,
-    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,67 +21,94 @@ pub enum End {
     Unwaited(String),
 }
 
-pub const RESTARTED: &str = "the machine restarted and lost the run";
-pub const UNSTARTED: &str = "stopped before this machine ran it";
-pub const LOST: &str = "the machine lost the task running it and stopped what it had started";
-
-pub fn held(row: &Value) -> Result<Held, String> {
-    let run = row["id"].as_u64().ok_or("a held run has no id")?;
-    let attempt = row["attempt"]
-        .as_u64()
-        .and_then(|attempt| u32::try_from(attempt).ok())
-        .ok_or("a held run has no attempt")?;
-    let seen = match row["state"].as_str() {
-        Some("assigned") => Seen::Assigned,
-        Some("running") => Seen::Running,
-        Some("stopping") => Seen::Stopping,
-        other => return Err(format!("run {run} is held as {other:?}")),
-    };
-    Ok(Held { run, attempt, seen })
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Passed,
+    Failed,
+    Errored,
+    Cancelled,
 }
 
-pub fn acts(held: &[Held], local: &BTreeMap<u64, Local>) -> Vec<Act> {
-    let mut acts = Vec::new();
-    for (run, mine) in local {
-        let still = held
-            .iter()
-            .any(|held| held.run == *run && held.attempt == mine.attempt);
-        let unheld = !still && mine.ending != Ending::Dropped;
-        if unheld {
-            acts.push(Act::Drop { run: *run });
+impl Outcome {
+    pub fn word(self) -> &'static str {
+        match self {
+            Outcome::Passed => "passed",
+            Outcome::Failed => "failed",
+            Outcome::Errored => "errored",
+            Outcome::Cancelled => "cancelled",
         }
     }
-    for held in held {
-        let mine = local
-            .get(&held.run)
-            .filter(|mine| mine.attempt == held.attempt);
-        acts.extend(act(held, mine.map(|mine| mine.ending)));
-    }
-    acts
 }
 
-fn act(held: &Held, mine: Option<Ending>) -> Option<Act> {
-    let (run, attempt) = (held.run, held.attempt);
-    match (held.seen, mine) {
-        (Seen::Assigned, None) => Some(Act::Take { run, attempt }),
-        (Seen::Running, None) => Some(Act::Settle {
-            run,
-            attempt,
-            state: "errored",
-            summary: RESTARTED,
-        }),
-        (Seen::Stopping, None) => Some(Act::Settle {
-            run,
-            attempt,
-            state: "cancelled",
-            summary: UNSTARTED,
-        }),
-        (Seen::Stopping, Some(Ending::Running)) => Some(Act::Stop { run }),
-        (Seen::Stopping, Some(Ending::Stopped | Ending::Dropped)) => None,
-        (
-            Seen::Assigned | Seen::Running,
-            Some(Ending::Running | Ending::Stopped | Ending::Dropped),
-        ) => None,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ended {
+    pub outcome: Outcome,
+    pub line: String,
+    pub exit_code: Option<i32>,
+    pub kept: Option<Value>,
+    pub outputs: Option<Vec<Value>>,
+    pub tail: String,
+}
+
+pub const TAIL_LINES: usize = 80;
+pub const TAIL_BYTES: u64 = 2048;
+
+pub fn tail(end: &[u8]) -> String {
+    let text = String::from_utf8_lossy(end);
+    let lines: Vec<&str> = text.trim_end().lines().collect();
+    let kept = lines[lines.len().saturating_sub(TAIL_LINES)..].join("\n");
+    let cut = kept.len().saturating_sub(TAIL_BYTES as usize);
+    let start = (cut..kept.len())
+        .find(|at| kept.is_char_boundary(*at))
+        .unwrap_or(kept.len());
+    kept[start..].to_owned()
+}
+
+pub fn last_line(end: &[u8]) -> String {
+    let text = String::from_utf8_lossy(end);
+    text.trim_end()
+        .lines()
+        .last()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Placing,
+    Running,
+    Keeping,
+    Ended(Ended),
+}
+
+pub fn ended(end: &End, ending: Ending) -> (Outcome, Option<i32>, String) {
+    match (ending, end) {
+        (Ending::Stopped, _) => (Outcome::Cancelled, None, "stopped".to_owned()),
+        (_, End::Exited(0)) => (Outcome::Passed, Some(0), "exit code 0".to_owned()),
+        (_, End::Exited(code)) => (Outcome::Failed, Some(*code), format!("exit code {code}")),
+        (_, End::Signalled) => (Outcome::Failed, None, "ended by a signal".to_owned()),
+        (_, End::Unwaited(why)) => (Outcome::Errored, None, why.clone()),
+    }
+}
+
+pub fn note(name: &str, phase: &Phase) -> Option<(&'static str, Value)> {
+    let said = |line: String| json!({ "line": line });
+    match phase {
+        Phase::Placing => Some(("note", said(format!("run {name} places its inputs")))),
+        Phase::Running => Some(("note", said(format!("run {name} is running")))),
+        Phase::Keeping => Some(("note", said(format!("run {name} keeps its log and out")))),
+        Phase::Ended(ended) => Some((
+            "ended",
+            json!({
+                "line": format!("run {name} ended: {}", ended.line),
+                "outcome": ended.outcome.word(),
+                "exit_code": ended.exit_code,
+                "kept": ended.kept,
+                "outputs": ended.outputs,
+                "tail": ended.tail,
+                "run": name,
+            }),
+        )),
     }
 }
 
@@ -128,136 +116,96 @@ pub fn beat_due(height: u64, last: u64) -> bool {
     height.saturating_sub(last) >= DEFAULT_WAIT / 2
 }
 
-pub fn state_of(end: &End, ending: Ending) -> (&'static str, String) {
-    match ending {
-        Ending::Stopped => ("cancelled", "stopped".to_owned()),
-        Ending::Running | Ending::Dropped => match end {
-            End::Exited(0) => ("passed", "exit 0".to_owned()),
-            End::Exited(code) => ("failed", format!("exit {code}")),
-            End::Signalled => ("failed", "ended by a signal".to_owned()),
-            End::Unwaited(why) => ("errored", why.clone()),
-        },
-    }
+pub fn tag_of(provider: u64, name: &str) -> String {
+    let digest = Sha256::hash(&[&provider.to_be_bytes()[..], name.as_bytes()]);
+    let digest: &[u8] = digest.as_ref();
+    let bits =
+        (u32::from(digest[0]) << 12) | (u32::from(digest[1]) << 4) | (u32::from(digest[2]) >> 4);
+    (0..4)
+        .rev()
+        .map(|at| char::from(CROCKFORD[((bits >> (at * 5)) & 31) as usize]))
+        .collect()
 }
 
-pub fn touches(writes: &[(Vec<u8>, Option<Vec<u8>>)]) -> bool {
-    writes
-        .iter()
-        .any(|(key, _)| key.starts_with(b"h/") || key.starts_with(b"r/"))
-}
-
-pub fn heard(writes: &[(Vec<u8>, Option<Vec<u8>>)]) -> bool {
-    writes.iter().any(|(key, _)| key.starts_with(b"p/"))
+pub fn run_name(offer: &str, tag: &str, request: u64) -> String {
+    format!("{offer}-{tag}-{request}")
 }
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
-
-    fn held(run: u64, attempt: u32, seen: Seen) -> Held {
-        Held { run, attempt, seen }
-    }
-
-    fn local(entries: &[(u64, u32, Ending)]) -> BTreeMap<u64, Local> {
-        entries
-            .iter()
-            .map(|(run, attempt, ending)| {
-                let mine = Local {
-                    attempt: *attempt,
-                    ending: *ending,
-                };
-                (*run, mine)
-            })
-            .collect()
-    }
-
-    #[test]
-    fn an_assignment_is_taken_a_stop_stops_and_a_run_fleet_no_longer_gives_is_dropped() {
-        let fleet = [
-            held(1, 1, Seen::Assigned),
-            held(2, 1, Seen::Stopping),
-            held(3, 2, Seen::Running),
-        ];
-        let mine = local(&[
-            (2, 1, Ending::Running),
-            (3, 2, Ending::Running),
-            (4, 1, Ending::Running),
-        ]);
-        assert_eq!(
-            acts(&fleet, &mine),
-            [
-                Act::Drop { run: 4 },
-                Act::Take { run: 1, attempt: 1 },
-                Act::Stop { run: 2 },
-            ]
-        );
-        let stopped = local(&[(2, 1, Ending::Stopped), (4, 1, Ending::Dropped)]);
-        assert!(acts(&[held(2, 1, Seen::Stopping)], &stopped).is_empty());
-    }
-
-    #[test]
-    fn a_held_run_the_machine_does_not_know_is_reported_and_a_new_attempt_replaces_an_old_one() {
-        let fleet = [held(5, 1, Seen::Running), held(6, 1, Seen::Stopping)];
-        assert_eq!(
-            acts(&fleet, &BTreeMap::new()),
-            [
-                Act::Settle {
-                    run: 5,
-                    attempt: 1,
-                    state: "errored",
-                    summary: RESTARTED,
-                },
-                Act::Settle {
-                    run: 6,
-                    attempt: 1,
-                    state: "cancelled",
-                    summary: UNSTARTED,
-                },
-            ]
-        );
-        let again = [held(7, 2, Seen::Assigned)];
-        assert_eq!(
-            acts(&again, &local(&[(7, 1, Ending::Running)])),
-            [Act::Drop { run: 7 }, Act::Take { run: 7, attempt: 2 }]
-        );
-    }
-
-    #[test]
-    fn a_machine_beats_every_half_wait_whether_or_not_it_holds_a_run() {
-        let half = DEFAULT_WAIT / 2;
-        assert!(!beat_due(10 + half - 1, 10));
-        assert!(beat_due(10 + half, 10));
-        assert!(beat_due(half, 0));
-    }
 
     #[test]
     fn an_end_reads_as_passed_failed_errored_or_cancelled() {
         let running = Ending::Running;
-        assert_eq!(state_of(&End::Exited(0), running).0, "passed");
+        assert_eq!(ended(&End::Exited(0), running).0, Outcome::Passed);
         assert_eq!(
-            state_of(&End::Exited(3), running),
-            ("failed", "exit 3".to_owned())
+            ended(&End::Exited(3), running),
+            (Outcome::Failed, Some(3), "exit code 3".to_owned())
         );
-        assert_eq!(state_of(&End::Signalled, running).0, "failed");
+        assert_eq!(ended(&End::Signalled, running).0, Outcome::Failed);
         assert_eq!(
-            state_of(&End::Unwaited("gone".into()), running).0,
-            "errored"
+            ended(&End::Unwaited("gone".into()), running).0,
+            Outcome::Errored
         );
-        assert_eq!(state_of(&End::Signalled, Ending::Stopped).0, "cancelled");
+        assert_eq!(
+            ended(&End::Exited(0), Ending::Stopped).0,
+            Outcome::Cancelled
+        );
     }
 
     #[test]
-    fn a_held_row_reads_from_fleets_json_and_only_holds_and_runs_wake_a_machine() {
-        let row = json!({"id": 9, "attempt": 2, "state": "stopping", "summary": ""});
-        assert_eq!(super::held(&row).unwrap(), held(9, 2, Seen::Stopping));
-        assert!(super::held(&json!({"id": 9, "attempt": 2, "state": "passed"})).is_err());
-        assert!(touches(&[(b"h/abc".to_vec(), None)]));
-        assert!(touches(&[(b"r/abc".to_vec(), Some(vec![1]))]));
-        assert!(!touches(&[(b"b/abc".to_vec(), Some(vec![1]))]));
-        assert!(heard(&[(b"p/abc".to_vec(), Some(vec![1]))]));
-        assert!(!heard(&[(b"h/abc".to_vec(), None)]));
-        assert!(!touches(&[(b"p/abc".to_vec(), Some(vec![1]))]));
+    fn a_wait_hears_a_note_for_each_phase_and_one_end_naming_what_was_kept() {
+        let kept = json!({ "path": "/shared/x", "snapshot": "ab" });
+        let end = Phase::Ended(Ended {
+            outcome: Outcome::Failed,
+            line: "exit code 2".into(),
+            exit_code: Some(2),
+            kept: Some(kept.clone()),
+            outputs: None,
+            tail: "last".into(),
+        });
+        let (event, said) = note("lat-x0a1-7", &end).unwrap();
+        assert_eq!(event, "ended");
+        assert_eq!(said["exit_code"], 2);
+        assert_eq!(said["outcome"], "failed");
+        assert_eq!(said["kept"], kept);
+        assert_eq!(said["tail"], "last");
+        assert_eq!(said["line"], "run lat-x0a1-7 ended: exit code 2");
+        for phase in [Phase::Placing, Phase::Running, Phase::Keeping] {
+            assert_eq!(note("r", &phase).unwrap().0, "note");
+        }
+    }
+
+    #[test]
+    fn a_tail_keeps_the_last_eighty_lines_within_2048_bytes_and_a_last_line_its_last() {
+        let lines: Vec<String> = (0..100).map(|at| format!("line {at}")).collect();
+        let log = format!("{}\n", lines.join("\n"));
+        let kept = tail(log.as_bytes());
+        assert_eq!(kept.lines().count(), TAIL_LINES);
+        assert!(
+            kept.starts_with("line 20\n") && kept.ends_with("line 99"),
+            "{kept}"
+        );
+        let long = "é".repeat(2000);
+        let cut = tail(long.as_bytes());
+        assert!(cut.len() <= TAIL_BYTES as usize && cut.len() >= TAIL_BYTES as usize - 1);
+        assert_eq!(last_line(log.as_bytes()), "line 99");
+        assert_eq!(last_line(b""), "");
+    }
+
+    #[test]
+    fn an_offer_beats_every_half_wait() {
+        let half = DEFAULT_WAIT / 2;
+        assert!(!beat_due(10 + half - 1, 10));
+        assert!(beat_due(10 + half, 10));
+    }
+
+    #[test]
+    fn a_tag_is_four_crockford_characters_from_the_provider_and_the_name() {
+        let tag = tag_of(23, "lat1");
+        assert_eq!(tag, "cce2");
+        assert_ne!(tag_of(24, "lat1"), tag);
+        assert_eq!(run_name("lat1", &tag, 949911), "lat1-cce2-949911");
     }
 }

@@ -1,12 +1,13 @@
 //! Where a run's work happens: its folder (the work tree, its inputs, `out` and the log) and the
-//! process that runs it, a shell command in its own process group or a podman container, and how
-//! each one is stopped and cleared away.
+//! process that runs it: a shell command in its own process group, wrapped in bubblewrap and confined
+//! by `sandbox` inside, with the toolchain folder it names first on its PATH, and how it is stopped.
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 
 use abi::BlobId;
-use noded::{Backend, MachineEntry};
+use noded::MachineEntry;
 use serde_json::{Value, json};
 use tokio::process::{Child, Command};
 use tokio::sync::oneshot;
@@ -14,7 +15,7 @@ use tokio::sync::oneshot;
 use super::Talk;
 use super::decide::{End, Ending};
 use super::out::{self, Packed};
-use super::pods::Calls;
+use super::wrap::{self, Overlay};
 use crate::Sentence as _;
 
 pub const COMMITS: &str = "commits";
@@ -27,14 +28,14 @@ const GIT_REMOTE: &str = "git-remote-duck";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Workload {
-    pub image: Option<String>,
+    pub toolchain: Option<String>,
     pub command: Vec<String>,
     pub env: Vec<(String, String)>,
     pub workdir: Option<String>,
     pub inputs: Vec<Input>,
-    pub cpu: Option<String>,
-    pub memory: Option<String>,
-    pub out: Option<String>,
+    pub keep: String,
+    pub outputs: bool,
+    pub hold: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,11 +54,6 @@ pub enum Input {
         path: String,
         blob: BlobId,
     },
-    Scratch {
-        path: String,
-        memory: bool,
-        size: Option<String>,
-    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,10 +66,9 @@ pub struct Commit {
 impl Input {
     fn path(&self) -> &str {
         match self {
-            Input::Forge { path, .. }
-            | Input::Files { path, .. }
-            | Input::Blob { path, .. }
-            | Input::Scratch { path, .. } => path,
+            Input::Forge { path, .. } | Input::Files { path, .. } | Input::Blob { path, .. } => {
+                path
+            }
         }
     }
 }
@@ -86,65 +81,58 @@ pub struct Forge {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Kill {
     Group(Option<u32>),
-    Container(Container),
-    Pod { name: String, calls: Calls },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Container {
-    pub name: String,
-    pub manager: Vec<String>,
-}
-
-impl Container {
-    fn args(&self, verb: &[&str]) -> Vec<String> {
-        let mut args = self.manager.clone();
-        args.extend(verb.iter().map(|word| word.to_string()));
-        args.push(self.name.clone());
-        args
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Fence {
-    pub cgroup: Option<String>,
-    pub cpus: Option<String>,
-}
-
-impl Fence {
-    fn manager(&self) -> Vec<String> {
-        match self.cgroup {
-            Some(_) => vec!["--cgroup-manager".into(), "cgroupfs".into()],
-            None => Vec::new(),
-        }
-    }
 }
 
 impl Workload {
-    pub fn read(workload: &Value) -> Result<Workload, String> {
-        let spec = &workload["spec"];
-        if spec.is_null() {
-            return Err("fleet holds no such workload".into());
+    pub fn read(asked: &Value) -> Result<Workload, String> {
+        let env = match &asked["env"] {
+            Value::Null => Vec::new(),
+            Value::Object(named) => named
+                .iter()
+                .map(|(name, value)| {
+                    let value = value
+                        .as_str()
+                        .ok_or_else(|| format!("env {name} is no text"))?;
+                    let named = !name.is_empty() && !name.contains(['=', '\0']);
+                    let valued = !value.contains('\0');
+                    match named && valued {
+                        true => Ok((name.clone(), value.to_owned())),
+                        false => Err(format!(
+                            "env {name:?} is no NAME=VALUE: a name is not empty and holds no = \
+                             or NUL, and a value holds no NUL"
+                        )),
+                    }
+                })
+                .collect::<Result<_, String>>()?,
+            other => return Err(format!("env {other} is no object of texts")),
+        };
+        let inputs = match &asked["inputs"] {
+            Value::Null => Vec::new(),
+            Value::Array(inputs) => inputs.iter().map(input).collect::<Result<_, String>>()?,
+            other => return Err(format!("inputs {other} is no list")),
+        };
+        let command = texts(&asked["command"]);
+        if command.is_empty() {
+            return Err("the run names no command".into());
         }
-        let env = spec["env"]
-            .as_array()
-            .map(|pairs| pairs.iter().map(pair).collect::<Result<Vec<_>, String>>())
-            .transpose()?
-            .unwrap_or_default();
-        let inputs = spec["inputs"]
-            .as_array()
-            .map(|inputs| inputs.iter().map(input).collect::<Result<Vec<_>, String>>())
-            .transpose()?
-            .unwrap_or_default();
+        let keep = optional(&asked["keep"]["to"]).ok_or(
+            "the run names no keep.to, the files folder its log and out are written under",
+        )?;
+        let outputs = match &asked["keep"]["outputs"] {
+            Value::Null => false,
+            Value::String(how) if how == "files" => false,
+            Value::String(how) if how == "blobs" => true,
+            other => return Err(format!("keep.outputs {other} is neither files nor blobs")),
+        };
         Ok(Workload {
-            image: optional(&spec["image"]),
-            command: texts(&spec["command"]),
+            toolchain: optional(&asked["toolchain"]),
+            command,
             env,
-            workdir: optional(&spec["workdir"]),
+            workdir: optional(&asked["workdir"]),
             inputs,
-            cpu: optional(&spec["asks"]["cpu"]),
-            memory: optional(&spec["asks"]["memory"]),
-            out: optional(&spec["out"]),
+            keep,
+            outputs,
+            hold: asked["hold"].as_bool().unwrap_or(false),
         })
     }
 }
@@ -162,16 +150,6 @@ fn text(value: &Value, field: &str) -> Result<String, String> {
     optional(&value[field]).ok_or_else(|| format!("a workload input has no {field}"))
 }
 
-fn pair(value: &Value) -> Result<(String, String), String> {
-    match value.as_array().map(Vec::as_slice) {
-        Some([name, value]) => match (name.as_str(), value.as_str()) {
-            (Some(name), Some(value)) => Ok((name.to_owned(), value.to_owned())),
-            _ => Err(format!("an environment entry is no pair of texts: {value}")),
-        },
-        _ => Err(format!("an environment entry is no pair: {value}")),
-    }
-}
-
 pub fn variant(value: &Value) -> Result<(&str, &Value), String> {
     let object = value.as_object().filter(|object| object.len() == 1);
     let named = object.and_then(|object| object.iter().next());
@@ -181,28 +159,29 @@ pub fn variant(value: &Value) -> Result<(&str, &Value), String> {
 }
 
 fn input(value: &Value) -> Result<Input, String> {
-    let (name, body) = variant(value)?;
-    match name {
-        "forge" => Ok(Input::Forge {
-            path: text(body, "path")?,
-            repo: text(body, "repo")?,
-            commit: text(body, "commit")?,
+    let path = text(value, "path")?;
+    let named: Vec<&str> = ["forge", "files", "blob"]
+        .into_iter()
+        .filter(|source| !value[*source].is_null())
+        .collect();
+    match named.as_slice() {
+        ["forge"] => Ok(Input::Forge {
+            repo: text(&value["forge"], "repo")?,
+            commit: text(&value["forge"], "commit")?,
+            path,
         }),
-        "files" => Ok(Input::Files {
-            path: text(body, "path")?,
-            files: text(body, "files")?,
-            snapshot: body["snapshot"].clone(),
+        ["files"] => Ok(Input::Files {
+            files: text(&value["files"], "path")?,
+            snapshot: value["files"]["snapshot"].clone(),
+            path,
         }),
-        "blob" => Ok(Input::Blob {
-            path: text(body, "path")?,
-            blob: blob_of(&body["blob"])?,
+        ["blob"] => Ok(Input::Blob {
+            blob: blob_of(&value["blob"])?,
+            path,
         }),
-        "scratch" => Ok(Input::Scratch {
-            path: text(body, "path")?,
-            memory: body["memory"].as_bool().unwrap_or(false),
-            size: optional(&body["size"]),
-        }),
-        other => Err(format!("an input this machine does not know: {other}")),
+        _ => Err(format!(
+            "input {path} names not exactly one of forge, files and blob"
+        )),
     }
 }
 
@@ -219,32 +198,26 @@ pub fn blob_json(id: &BlobId) -> Value {
     }
 }
 
-pub fn refuses(backend: Backend, workload: &Workload, git: bool) -> Option<String> {
+pub fn refuses(
+    workload: &Workload,
+    toolchains: &BTreeMap<String, PathBuf>,
+    git: bool,
+) -> Option<String> {
+    let lacking = workload
+        .toolchain
+        .as_ref()
+        .filter(|named| !toolchains.contains_key(*named));
+    if let Some(named) = lacking {
+        let held: Vec<&str> = toolchains.keys().map(String::as_str).collect();
+        return Some(format!(
+            "this machine holds no toolchain {named}; it holds [{}]",
+            held.join(", ")
+        ));
+    }
     let forges = workload
         .inputs
         .iter()
         .any(|input| matches!(input, Input::Forge { .. }));
-    match (backend, &workload.image) {
-        (Backend::Shell, Some(_)) => {
-            return Some("this machine runs work as a shell, which runs no image".into());
-        }
-        (Backend::Podman, None) => {
-            return Some("this machine runs work in podman, which needs an image".into());
-        }
-        (Backend::Pods, None) => {
-            return Some("this machine runs work on the pods service, which needs an image".into());
-        }
-        (Backend::Shell, None) | (Backend::Podman | Backend::Pods, Some(_)) => {}
-    }
-    if backend == Backend::Pods {
-        let disk = workload
-            .inputs
-            .iter()
-            .any(|input| matches!(input, Input::Scratch { memory: false, .. }));
-        return disk.then(|| {
-            "this machine runs work on the pods service, whose scratch is memory only".into()
-        });
-    }
     let unclonable = forges && !git;
     unclonable
         .then(|| format!("{GIT_REMOTE} is not on this machine's PATH, so it clones no forge input"))
@@ -291,47 +264,12 @@ pub fn commits(text: &str) -> (Vec<Commit>, Vec<String>) {
     (read, refused)
 }
 
-pub fn git_dir(
-    backend: Backend,
-    dir: &Path,
-    inputs: &[Input],
-    path: &str,
-) -> Result<PathBuf, String> {
-    match backend {
-        Backend::Shell => inside(&dir.join("work"), path),
-        Backend::Podman => mounted(dir, inputs, path),
-        Backend::Pods => Err(format!("{path} is packed in its pod")),
-    }
+pub fn git_dir(dir: &Path, path: &str) -> Result<PathBuf, String> {
+    inside(&dir.join("work"), path)
 }
 
-fn mounted(dir: &Path, inputs: &[Input], path: &str) -> Result<PathBuf, String> {
-    let under = inputs
-        .iter()
-        .enumerate()
-        .filter_map(|(index, input)| {
-            let rest = Path::new(path).strip_prefix(input.path()).ok()?;
-            Some((index, input, rest))
-        })
-        .max_by_key(|(_, input, _)| input.path().len());
-    let Some((index, input, rest)) = under else {
-        return Err(format!("{path} lies under no input of the run"));
-    };
-    if matches!(input, Input::Scratch { memory: true, .. }) {
-        return Err(format!(
-            "{path} lies in memory scratch, which the machine does not reach"
-        ));
-    }
-    let root = dir.join("mounts").join(index.to_string());
-    inside(&root, &rest.to_string_lossy())
-}
-
-fn repository(
-    backend: Backend,
-    dir: &Path,
-    inputs: &[Input],
-    path: &str,
-) -> Result<PathBuf, String> {
-    let at = git_dir(backend, dir, inputs, path)?;
+fn repository(dir: &Path, path: &str) -> Result<PathBuf, String> {
+    let at = git_dir(dir, path)?;
     let root = std::fs::canonicalize(dir).sentence()?;
     let git = std::fs::canonicalize(at.join(".git"))
         .map_err(|error| format!("{path} holds no git repository: {error}"))?;
@@ -383,7 +321,7 @@ fn linked(dir: &Path) -> Result<Option<PathBuf>, String> {
     Ok(None)
 }
 
-pub fn packs(backend: Backend, dir: &Path, inputs: &[Input]) -> (Vec<Packed>, Vec<String>) {
+pub fn packs(dir: &Path) -> (Vec<Packed>, Vec<String>) {
     let listed = dir.join("out").join(COMMITS);
     let plain = match std::fs::symlink_metadata(&listed) {
         Ok(meta) => meta.file_type().is_file(),
@@ -413,7 +351,7 @@ pub fn packs(backend: Backend, dir: &Path, inputs: &[Input]) -> (Vec<Packed>, Ve
     let (lines, mut refused) = commits(&text);
     let mut packs = Vec::new();
     for line in lines {
-        match repository(backend, dir, inputs, &line.path) {
+        match repository(dir, &line.path) {
             Ok(git) => packs.push(Packed {
                 git,
                 repo: line.repo,
@@ -429,19 +367,68 @@ pub fn clones() -> bool {
     on_path(GIT_REMOTE).is_some()
 }
 
-fn on_path(program: &str) -> Option<PathBuf> {
+pub fn on_path(program: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     std::env::split_paths(&path)
         .map(|dir| dir.join(program))
         .find(|found| found.is_file())
 }
 
-fn resolved(program: &str) -> PathBuf {
+fn resolved(program: &str, toolchain: Option<&Path>) -> PathBuf {
     let named = program.contains('/');
     if named {
         return PathBuf::from(program);
     }
-    on_path(program).unwrap_or_else(|| PathBuf::from(program))
+    let held = toolchain
+        .map(|folder| folder.join("bin").join(program))
+        .filter(|found| found.is_file());
+    held.or_else(|| on_path(program))
+        .unwrap_or_else(|| PathBuf::from(program))
+}
+
+fn toolchained(
+    folder: Option<&Path>,
+    dir: &Path,
+) -> Result<Vec<(String, std::ffi::OsString)>, String> {
+    let Some(folder) = folder else {
+        return Ok(Vec::new());
+    };
+    let bins = [
+        folder.join("bin"),
+        PathBuf::from("/usr/local/bin"),
+        PathBuf::from("/usr/bin"),
+        PathBuf::from("/bin"),
+    ];
+    let path = std::env::join_paths(bins).unwrap_or_default();
+    let mut env = vec![
+        ("PATH".to_owned(), path),
+        ("TOOLCHAIN".to_owned(), folder.as_os_str().to_owned()),
+    ];
+    let named = folder.join("env");
+    let text = match std::fs::read_to_string(&named) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(format!("{} is not read: {error}", named.display())),
+    };
+    let places = [
+        ("${TOOLCHAIN}", folder.to_path_buf()),
+        ("${WORK}", dir.join("work")),
+        ("${OUT}", dir.join("out")),
+        ("${TMPDIR}", dir.join("tmp")),
+        ("${CACHE}", dir.join("cache")),
+    ];
+    let lines = text.lines().map(str::trim);
+    for line in lines.filter(|line| !line.is_empty() && !line.starts_with('#')) {
+        let (name, value) = line
+            .split_once('=')
+            .ok_or_else(|| format!("{} line {line:?} is no NAME=VALUE", named.display()))?;
+        let mut value = value.to_owned();
+        for (mark, path) in &places {
+            value = value.replace(mark, &path.to_string_lossy());
+        }
+        env.push((name.to_owned(), value.into()));
+    }
+    Ok(env)
 }
 
 pub fn inside(root: &Path, path: &str) -> Result<PathBuf, String> {
@@ -464,45 +451,28 @@ pub fn fresh(dir: &Path) -> Result<(), String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.to_string()),
     }
-    std::fs::create_dir_all(dir.join("work")).sentence()?;
-    std::fs::create_dir_all(dir.join("out")).sentence()
+    for part in ["work", "out", "cache"] {
+        std::fs::create_dir_all(dir.join(part)).sentence()?;
+    }
+    Ok(())
 }
 
 pub async fn start(
     machine: &MachineEntry,
     dir: &Path,
-    name: &str,
     workload: &Workload,
     talk: &Talk,
     forge: &Forge,
-    fence: &Fence,
+    wrapping: Wrapping<'_>,
 ) -> Result<(Child, Kill), String> {
-    if workload.command.is_empty() {
-        return Err("the workload names no command".into());
-    }
     let made = dir.to_path_buf();
     blocking(move || fresh(&made)).await?;
     let log = File::create(dir.join("log")).sentence()?;
-    for (index, input) in workload.inputs.iter().enumerate() {
-        if let Some(at) = host(machine.backend, dir, index, input)? {
-            place(input, &at, talk, forge, &log).await?;
-        }
+    for input in &workload.inputs {
+        let at = inside(&dir.join("work"), input.path())?;
+        place(input, &at, talk, forge, &log).await?;
     }
-    launch(machine, dir, name, workload, &log, fence)
-}
-
-fn host(
-    backend: Backend,
-    dir: &Path,
-    index: usize,
-    input: &Input,
-) -> Result<Option<PathBuf>, String> {
-    match (backend, input) {
-        (Backend::Podman, Input::Scratch { memory: true, .. }) => Ok(None),
-        (Backend::Podman, _) => Ok(Some(dir.join("mounts").join(index.to_string()))),
-        (Backend::Shell, input) => inside(&dir.join("work"), input.path()).map(Some),
-        (Backend::Pods, _) => Err("a pods machine places no input on its own disk".into()),
-    }
+    launch(machine, dir, workload, &log, wrapping)
 }
 
 async fn place(
@@ -518,7 +488,6 @@ async fn place(
             files, snapshot, ..
         } => read_file(at, files, snapshot, talk).await,
         Input::Blob { blob, .. } => fetch_blob(at, *blob, talk).await,
-        Input::Scratch { .. } => std::fs::create_dir_all(at).sentence(),
     }
 }
 
@@ -644,27 +613,77 @@ fn written(at: &Path, bytes: &[u8]) -> Result<(), String> {
     std::fs::write(at, bytes).sentence()
 }
 
+pub enum Wrapping<'a> {
+    Bubblewrap {
+        bwrap: &'a Path,
+        overlay: Option<&'a Overlay>,
+    },
+    #[cfg_attr(all(target_os = "linux", not(test)), expect(dead_code))]
+    Bare,
+}
+
+pub fn log_end(log: &Path) -> std::io::Result<(u64, Vec<u8>)> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut file = File::open(log)?;
+    let size = file.metadata()?.len();
+    let from = size.saturating_sub(super::decide::TAIL_BYTES);
+    file.seek(SeekFrom::Start(from))?;
+    let mut end = Vec::new();
+    file.take(super::decide::TAIL_BYTES).read_to_end(&mut end)?;
+    Ok((size, end))
+}
+
+struct Prepared {
+    rules: sandbox::Rules,
+    program: PathBuf,
+    args: Vec<String>,
+    env: Vec<(String, std::ffi::OsString)>,
+    cwd: PathBuf,
+}
+
 pub fn launch(
     machine: &MachineEntry,
     dir: &Path,
-    name: &str,
     workload: &Workload,
     log: &File,
-    fence: &Fence,
+    wrapping: Wrapping<'_>,
 ) -> Result<(Child, Kill), String> {
-    match machine.backend {
-        Backend::Shell => shell(dir, workload, log, machine),
-        Backend::Podman => podman(dir, name, workload, log, fence),
-        Backend::Pods => Err("a pods machine starts no process of its own".into()),
-    }
+    let prepared = prepared(machine, dir, workload)?;
+    let Prepared {
+        rules,
+        program,
+        args,
+        env,
+        cwd,
+    } = prepared;
+    let command = match wrapping {
+        Wrapping::Bubblewrap { bwrap, overlay } => {
+            let env_file = dir.join("env");
+            wrap::env_file(&env_file, &env)?;
+            wrap::wrapped(bwrap, &rules, overlay, &cwd, &env_file, &program, &args)?
+        }
+        Wrapping::Bare => {
+            let mut command = wrap::inner(&rules, &program, &args)?;
+            command.current_dir(&cwd).env_clear().envs(env);
+            command
+        }
+    };
+    let started = command.get_program().to_string_lossy().into_owned();
+    let mut command = Command::from(command);
+    command
+        .stdin(Stdio::null())
+        .stdout(log.try_clone().sentence()?)
+        .stderr(log.try_clone().sentence()?)
+        .kill_on_drop(true);
+    noded::machine::own_group(&mut command);
+    let child = command
+        .spawn()
+        .map_err(|error| format!("{started} does not start: {error}"))?;
+    let kill = Kill::Group(child.id());
+    Ok((child, kill))
 }
 
-fn shell(
-    dir: &Path,
-    workload: &Workload,
-    log: &File,
-    machine: &MachineEntry,
-) -> Result<(Child, Kill), String> {
+fn prepared(machine: &MachineEntry, dir: &Path, workload: &Workload) -> Result<Prepared, String> {
     let work = dir.join("work");
     let cwd = match &workload.workdir {
         Some(path) => inside(&work, path)?,
@@ -673,137 +692,50 @@ fn shell(
     std::fs::create_dir_all(&cwd).sentence()?;
     let tmp = dir.join("tmp");
     std::fs::create_dir_all(&tmp).sentence()?;
-    let confined = rules(dir, machine)
-        .confined()
-        .map_err(|refused| format!("the run is not started unconfined: {refused}"))?;
+    let toolchain = match &workload.toolchain {
+        Some(named) => Some(
+            machine
+                .toolchains
+                .get(named)
+                .ok_or_else(|| format!("this machine holds no toolchain {named}"))?
+                .clone(),
+        ),
+        None => None,
+    };
+    let mut env = toolchained(toolchain.as_deref(), dir)?;
     let (program, args) = workload
         .command
         .split_first()
         .ok_or("the workload names no command")?;
-    let mut command = Command::from(confined.command(resolved(program)));
-    command
-        .args(args)
-        .current_dir(&cwd)
-        .env_clear()
-        .env("TMPDIR", &tmp)
-        .env("RES_OPTIONS", "use-vc")
-        .envs(workload.env.iter().map(|(name, value)| (name, value)))
-        .env("OUT", dir.join("out"))
-        .env("WORK", &work)
-        .stdin(Stdio::null())
-        .stdout(log.try_clone().sentence()?)
-        .stderr(log.try_clone().sentence()?)
-        .kill_on_drop(true);
-    noded::machine::own_group(&mut command);
-    let child = command
-        .spawn()
-        .map_err(|error| format!("{program} does not start: {error}"))?;
-    let kill = Kill::Group(child.id());
-    Ok((child, kill))
+    env.push(("HOME".into(), tmp.clone().into_os_string()));
+    env.push(("TMPDIR".into(), tmp.into_os_string()));
+    env.push(("RES_OPTIONS".into(), "use-vc".into()));
+    let asked = workload.env.iter();
+    env.extend(asked.map(|(name, value)| (name.clone(), value.into())));
+    env.push(("OUT".into(), dir.join("out").into_os_string()));
+    env.push(("WORK".into(), work.into_os_string()));
+    env.push(("CACHE".into(), dir.join("cache").into_os_string()));
+    Ok(Prepared {
+        rules: rules(dir, machine, toolchain.as_deref()),
+        program: resolved(program, toolchain.as_deref()),
+        args: args.to_vec(),
+        env,
+        cwd,
+    })
 }
 
-fn rules(dir: &Path, machine: &MachineEntry) -> sandbox::Rules {
-    let mut read = machine.read.clone().unwrap_or_default();
+fn rules(dir: &Path, machine: &MachineEntry, toolchain: Option<&Path>) -> sandbox::Rules {
+    let mut read = machine.read.clone();
+    read.extend(toolchain.map(Path::to_path_buf));
     read.extend(READ_DEVICES.iter().map(PathBuf::from));
-    let mut write = vec![dir.join("work"), dir.join("out"), dir.join("tmp")];
+    let parts = ["work", "out", "tmp", "cache"];
+    let mut write: Vec<PathBuf> = parts.iter().map(|part| dir.join(part)).collect();
     write.extend(WRITE_DEVICES.iter().map(PathBuf::from));
     let connect = machine.connect.clone().unwrap_or_default();
     sandbox::Rules {
         read,
         write,
         connect,
-    }
-}
-
-fn podman(
-    dir: &Path,
-    name: &str,
-    workload: &Workload,
-    log: &File,
-    fence: &Fence,
-) -> Result<(Child, Kill), String> {
-    let args = podman_args(dir, name, workload, fence)?;
-    let mut command = Command::new("podman");
-    command
-        .args(&args)
-        .stdin(Stdio::null())
-        .stdout(log.try_clone().sentence()?)
-        .stderr(log.try_clone().sentence()?)
-        .kill_on_drop(true);
-    noded::machine::own_group(&mut command);
-    let child = command
-        .spawn()
-        .map_err(|error| format!("podman does not start: {error}"))?;
-    let container = Container {
-        name: name.to_owned(),
-        manager: fence.manager(),
-    };
-    Ok((child, Kill::Container(container)))
-}
-
-fn podman_args(
-    dir: &Path,
-    name: &str,
-    workload: &Workload,
-    fence: &Fence,
-) -> Result<Vec<String>, String> {
-    let image = workload
-        .image
-        .as_ref()
-        .ok_or("podman runs an image, and the workload names none")?;
-    let mut args = fence.manager();
-    args.extend([
-        "run".into(),
-        "--rm".into(),
-        "--name".into(),
-        name.to_owned(),
-    ]);
-    if let Some(cgroup) = &fence.cgroup {
-        args.extend(["--cgroup-parent".into(), cgroup.clone()]);
-    }
-    if let Some(cpus) = &fence.cpus {
-        args.extend(["--cpuset-cpus".into(), cpus.clone()]);
-    }
-    args.extend(["-v".into(), format!("{}:/out", dir.join("out").display())]);
-    for (index, input) in workload.inputs.iter().enumerate() {
-        match host(Backend::Podman, dir, index, input)? {
-            Some(at) => args.extend(["-v".into(), format!("{}:{}", at.display(), input.path())]),
-            None => args.extend(["--tmpfs".into(), input.path().to_owned()]),
-        }
-    }
-    if let Some(workdir) = &workload.workdir {
-        args.extend(["-w".into(), workdir.clone()]);
-    }
-    if let Some(cpu) = &workload.cpu {
-        args.extend(["--cpus".into(), cpus(cpu)?]);
-    }
-    if let Some(memory) = &workload.memory {
-        let bytes = noded::memory_quantity(memory)
-            .ok_or_else(|| format!("{memory} is no memory quantity"))?;
-        args.extend(["--memory".into(), bytes.to_string()]);
-    }
-    for (variable, value) in &workload.env {
-        args.extend(["-e".into(), format!("{variable}={value}")]);
-    }
-    args.push(image.clone());
-    args.extend(workload.command.iter().cloned());
-    Ok(args)
-}
-
-pub fn cpus(quantity: &str) -> Result<String, String> {
-    let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
-    let refused = || format!("{quantity} is no CPU quantity");
-    match quantity.strip_suffix('m') {
-        Some(milli) if digits(milli) => {
-            let milli: u64 = milli.parse().map_err(|_| refused())?;
-            Ok(format!("{}.{:03}", milli / 1000, milli % 1000))
-        }
-        Some(_) => Err(refused()),
-        None => {
-            let (whole, fraction) = quantity.split_once('.').unwrap_or((quantity, "0"));
-            let decimal = digits(whole) && digits(fraction);
-            decimal.then(|| quantity.to_owned()).ok_or_else(refused)
-        }
     }
 }
 
@@ -833,130 +765,34 @@ pub async fn wait(mut child: Child, kill: Kill, stop: oneshot::Receiver<Ending>)
 }
 
 async fn killed(kill: &Kill, child: &mut Child) {
-    let ended = match kill {
-        Kill::Group(Some(pid)) => noded::machine::kill_group(*pid).is_ok(),
-        Kill::Group(None) => false,
-        Kill::Container(container) => podman_quiet(container.args(&["kill"])).await,
-        Kill::Pod { .. } => false,
-    };
+    let Kill::Group(pid) = kill;
+    let ended = pid.is_some_and(|pid| noded::machine::kill_group(pid).is_ok());
     if !ended {
         let _ = child.start_kill();
     }
 }
 
-pub async fn abandoned(kill: &Kill) {
-    if let Kill::Container(container) = kill {
-        podman_quiet(container.args(&["kill"])).await;
-    }
-    cleared(kill).await;
-}
-
 async fn cleared(kill: &Kill) {
-    match kill {
-        Kill::Group(Some(pid)) => {
-            let _ = noded::machine::kill_group(*pid);
-        }
-        Kill::Group(None) => {}
-        Kill::Container(container) => {
-            podman_quiet(container.args(&["rm", "-f"])).await;
-        }
-        Kill::Pod { .. } => {}
-    }
-}
-
-async fn podman_quiet<S: AsRef<std::ffi::OsStr>>(args: Vec<S>) -> bool {
-    Command::new("podman")
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .await
-        .is_ok_and(|status| status.success())
-}
-
-fn listing(fence: &Fence, prefix: &str) -> Vec<String> {
-    let mut args = fence.manager();
-    args.extend(["ps", "-a", "--format", "{{.Names}}", "--filter"].map(str::to_owned));
-    args.push(format!("name=^{prefix}"));
-    args
-}
-
-fn removal(fence: &Fence, names: &[&str]) -> Vec<String> {
-    let mut args = fence.manager();
-    args.extend(["rm", "-f"].map(str::to_owned));
-    args.extend(names.iter().map(|name| name.to_string()));
-    args
-}
-
-pub async fn swept(prefix: &str, fence: &Fence) -> Result<usize, String> {
-    let listed = Command::new("podman")
-        .args(listing(fence, prefix))
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .await
-        .sentence()?;
-    if !listed.status.success() {
-        return Err(format!("podman ps failed: {}", listed.status));
-    }
-    let text = String::from_utf8_lossy(&listed.stdout);
-    let names: Vec<&str> = text
-        .lines()
-        .filter(|name| left(name, prefix, noded::machine::alive))
-        .collect();
-    if names.is_empty() {
-        return Ok(0);
-    }
-    let removed = podman_quiet(removal(fence, &names)).await;
-    if !removed {
-        return Err(format!(
-            "podman rm -f of {} leftover containers failed",
-            names.len()
-        ));
-    }
-    Ok(names.len())
-}
-
-fn left(name: &str, prefix: &str, alive: impl Fn(u32) -> bool) -> bool {
-    let Some(rest) = name.strip_prefix(prefix) else {
-        return false;
-    };
-    let owner = rest
-        .strip_prefix('p')
-        .and_then(|rest| rest.split('-').next())
-        .and_then(|pid| pid.parse::<u32>().ok());
-    match owner {
-        Some(pid) => !alive(pid),
-        None => true,
+    if let Kill::Group(Some(pid)) = kill {
+        let _ = noded::machine::kill_group(*pid);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::machine::decide::state_of;
-
-    #[test]
-    fn the_sweep_leaves_the_containers_of_a_machine_process_still_running() {
-        let prefix = "ducktape-ab12cd34-31-";
-        let alive = |pid| pid == 700;
-        assert!(!left("ducktape-ab12cd34-31-p700-5-1", prefix, alive));
-        assert!(left("ducktape-ab12cd34-31-p699-5-1", prefix, alive));
-        assert!(left("ducktape-ab12cd34-31-5-1", prefix, alive));
-        assert!(!left("ducktape-ab12cd34-32-p699-5-1", prefix, alive));
-    }
+    use crate::machine::decide::{Outcome, ended};
 
     fn workload(command: &[&str]) -> Workload {
         Workload {
-            image: None,
+            toolchain: None,
             command: command.iter().map(|part| part.to_string()).collect(),
             env: vec![("GREETING".into(), "hi".into())],
             workdir: None,
             inputs: Vec::new(),
-            cpu: None,
-            memory: None,
-            out: None,
+            keep: "/shared/x".into(),
+            outputs: false,
+            hold: false,
         }
     }
 
@@ -975,12 +811,13 @@ mod tests {
         MachineEntry {
             name: "m".into(),
             labels: Vec::new(),
-            backend: Backend::Shell,
-            slots: 1,
-            serves: None,
-            service: None,
-            read: Some(read),
+            capacity: 1,
+            service: "compute-m".into(),
+            listen: "127.0.0.1:0".parse().unwrap(),
+            read,
             connect: None,
+            cache: None,
+            toolchains: BTreeMap::new(),
         }
     }
 
@@ -1006,25 +843,19 @@ mod tests {
         let script = "echo \"$GREETING\"; echo \"home=$HOME cargo=$CARGO_MANIFEST_DIR\"; \
                       echo made > \"$OUT/x\"; exit 3";
         let shell = workload(&["sh", "-c", script]);
-        let launched = launch(
-            &shell_machine(),
-            &dir,
-            "unused",
-            &shell,
-            &log,
-            &Fence::default(),
-        );
+        let launched = launch(&shell_machine(), &dir, &shell, &log, Wrapping::Bare);
         let Some((child, kill)) = started(launched) else {
             return;
         };
         let (_kept, stop) = oneshot::channel();
         let (end, ending) = wait(child, kill, stop).await;
         assert_eq!((end.clone(), ending), (End::Exited(3), Ending::Running));
-        assert_eq!(state_of(&end, ending).0, "failed");
+        assert_eq!(ended(&end, ending).0, Outcome::Failed);
         let logged = std::fs::read_to_string(dir.join("log")).unwrap();
         let lines: Vec<&str> = logged.lines().collect();
         assert_eq!(lines[0], "hi");
-        assert_eq!(lines[1], "home= cargo=", "{logged}");
+        let home = format!("home={} cargo=", dir.join("tmp").display());
+        assert_eq!(lines[1], home, "a run's home is its own tmp: {logged}");
         assert_eq!(
             std::fs::read_to_string(dir.join("out/x")).unwrap(),
             "made\n"
@@ -1047,14 +878,7 @@ mod tests {
         let log = opened(&dir);
         let script = "tail -f /dev/null & wait";
         let shell = workload(&["sh", "-c", script]);
-        let launched = launch(
-            &shell_machine(),
-            &dir,
-            "unused",
-            &shell,
-            &log,
-            &Fence::default(),
-        );
+        let launched = launch(&shell_machine(), &dir, &shell, &log, Wrapping::Bare);
         let Some((child, kill)) = started(launched) else {
             return;
         };
@@ -1062,7 +886,7 @@ mod tests {
         stopper.send(Ending::Stopped).unwrap();
         let (end, ending) = wait(child, kill, stop).await;
         assert_eq!((end.clone(), ending), (End::Signalled, Ending::Stopped));
-        assert_eq!(state_of(&end, ending).0, "cancelled");
+        assert_eq!(ended(&end, ending).0, Outcome::Cancelled);
     }
 
     #[tokio::test]
@@ -1071,14 +895,7 @@ mod tests {
         let dir = root.path().join("3-1");
         let log = opened(&dir);
         let shell = workload(&["sh", "-c", "tail -f /dev/null & wait"]);
-        let launched = launch(
-            &shell_machine(),
-            &dir,
-            "unused",
-            &shell,
-            &log,
-            &Fence::default(),
-        );
+        let launched = launch(&shell_machine(), &dir, &shell, &log, Wrapping::Bare);
         let Some((child, kill)) = started(launched) else {
             return;
         };
@@ -1110,14 +927,7 @@ mod tests {
             ("THEIRS".into(), other.display().to_string()),
             ("MACHINE".into(), std::process::id().to_string()),
         ];
-        let launched = launch(
-            &shell_machine(),
-            &dir,
-            "unused",
-            &shell,
-            &log,
-            &Fence::default(),
-        );
+        let launched = launch(&shell_machine(), &dir, &shell, &log, Wrapping::Bare);
         let Some((child, kill)) = started(launched) else {
             return;
         };
@@ -1134,198 +944,11 @@ mod tests {
     }
 
     #[test]
-    fn a_workload_reads_from_fleets_json() {
-        let row = json!({
-            "id": 4,
-            "by": 11,
-            "height": 9,
-            "spec": {
-                "kind": "job",
-                "image": null,
-                "command": ["make", "check"],
-                "env": [["A", "1"]],
-                "workdir": "/src",
-                "inputs": [
-                    {"forge": {"path": "/src", "repo": "core", "commit": "abc"}},
-                    {"blob": {"path": "/in/b", "blob": {"sha256": "00".repeat(32)}}},
-                    {"scratch": {"path": "/tmp", "memory": true, "size": null}}
-                ],
-                "asks": {"cpu": "500m", "memory": "1Gi"},
-                "on": null,
-                "out": null,
-                "on_loss": "retry",
-                "notify": null
-            }
-        });
-        let read = Workload::read(&row).unwrap();
-        assert_eq!(read.command, ["make", "check"]);
-        assert_eq!(read.env, [("A".to_owned(), "1".to_owned())]);
-        assert_eq!(read.workdir.as_deref(), Some("/src"));
-        assert_eq!(read.inputs.len(), 3);
-        assert_eq!(
-            read.inputs[1],
-            Input::Blob {
-                path: "/in/b".into(),
-                blob: BlobId::Sha256([0; 32]),
-            }
-        );
-        assert_eq!(
-            (read.cpu.as_deref(), read.memory.as_deref()),
-            (Some("500m"), Some("1Gi"))
-        );
-        assert_eq!(
-            blob_json(&BlobId::Sha256([0; 32])),
-            json!({"sha256": "00".repeat(32)})
-        );
-        assert!(Workload::read(&json!(null)).is_err());
-    }
-
-    #[test]
-    fn a_machine_declines_what_its_backend_cannot_run() {
-        let plain = workload(&["true"]);
-        let imaged = Workload {
-            image: Some("toolchain".into()),
-            ..plain.clone()
-        };
-        assert!(refuses(Backend::Shell, &plain, false).is_none());
-        assert!(refuses(Backend::Shell, &imaged, true).is_some());
-        assert!(refuses(Backend::Podman, &plain, true).is_some());
-        assert!(refuses(Backend::Podman, &imaged, true).is_none());
-        let cloning = Workload {
-            inputs: vec![Input::Forge {
-                path: "/src".into(),
-                repo: "core".into(),
-                commit: "abc".into(),
-            }],
-            ..plain
-        };
-        let refused = refuses(Backend::Shell, &cloning, false).unwrap();
-        assert!(refused.contains(GIT_REMOTE), "{refused}");
-        assert!(refuses(Backend::Shell, &cloning, true).is_none());
-    }
-
-    #[test]
     fn an_input_lands_inside_the_work_tree_and_never_above_it() {
         let root = Path::new("/w");
         assert_eq!(inside(root, "/src/a").unwrap(), Path::new("/w/src/a"));
         assert_eq!(inside(root, "out").unwrap(), Path::new("/w/out"));
         assert!(inside(root, "/src/../../key").is_err());
-    }
-
-    #[test]
-    fn a_podman_run_goes_under_the_machines_cgroup_and_cpus_when_the_machine_has_them() {
-        let imaged = Workload {
-            image: Some("toolchain".into()),
-            ..workload(&["make"])
-        };
-        let dir = Path::new("/w/1-1");
-        let open = podman_args(dir, "n", &imaged, &Fence::default()).unwrap();
-        assert_eq!(&open[..4], ["run", "--rm", "--name", "n"]);
-        let fenced_flag = |arg: &String| arg.starts_with("--cgroup") || arg == "--cpuset-cpus";
-        assert!(!open.iter().any(fenced_flag), "{open:?}");
-        let fence = Fence {
-            cgroup: Some("/system.slice/node.service/machine".into()),
-            cpus: Some("6,7".into()),
-        };
-        let fenced = podman_args(dir, "n", &imaged, &fence).unwrap();
-        assert_eq!(
-            &fenced[..10],
-            [
-                "--cgroup-manager",
-                "cgroupfs",
-                "run",
-                "--rm",
-                "--name",
-                "n",
-                "--cgroup-parent",
-                "/system.slice/node.service/machine",
-                "--cpuset-cpus",
-                "6,7"
-            ]
-        );
-    }
-
-    #[test]
-    fn every_podman_call_for_a_fenced_container_names_the_manager_its_run_did() {
-        let fence = Fence {
-            cgroup: Some("/n/machine".into()),
-            cpus: None,
-        };
-        let container = Container {
-            name: "n".into(),
-            manager: fence.manager(),
-        };
-        let manager = ["--cgroup-manager", "cgroupfs"];
-        assert_eq!(
-            container.args(&["kill"]),
-            [manager[0], manager[1], "kill", "n"]
-        );
-        assert_eq!(
-            container.args(&["rm", "-f"]),
-            [manager[0], manager[1], "rm", "-f", "n"]
-        );
-        assert_eq!(&listing(&fence, "p-")[..3], [manager[0], manager[1], "ps"]);
-        assert_eq!(
-            removal(&fence, &["a"]),
-            [manager[0], manager[1], "rm", "-f", "a"]
-        );
-        let ran = podman_args(
-            Path::new("/w/1-1"),
-            "n",
-            &Workload {
-                image: Some("toolchain".into()),
-                ..workload(&["make"])
-            },
-            &fence,
-        )
-        .unwrap();
-        assert_eq!(&ran[..2], manager);
-        let open = Fence::default();
-        assert_eq!(listing(&open, "p-")[0], "ps");
-        assert_eq!(removal(&open, &["a"]), ["rm", "-f", "a"]);
-        let unfenced = Container {
-            name: "n".into(),
-            manager: open.manager(),
-        };
-        assert_eq!(unfenced.args(&["kill"]), ["kill", "n"]);
-    }
-
-    #[test]
-    fn a_cpu_quantity_reads_as_podmans_decimal() {
-        assert_eq!(cpus("500m").unwrap(), "0.500");
-        assert_eq!(cpus("2").unwrap(), "2");
-        assert_eq!(cpus("1.5").unwrap(), "1.5");
-        assert!(cpus("lots").is_err());
-    }
-
-    #[test]
-    fn a_pods_machine_declines_a_workload_with_no_image_or_a_disk_scratch() {
-        let imaged = Workload {
-            image: Some("toolchain".into()),
-            ..workload(&["make"])
-        };
-        assert!(refuses(Backend::Pods, &workload(&["make"]), true).is_some());
-        assert!(refuses(Backend::Pods, &imaged, false).is_none());
-        let forged = Workload {
-            inputs: vec![Input::Forge {
-                path: "/src".into(),
-                repo: "core".into(),
-                commit: "abc".into(),
-            }],
-            ..imaged.clone()
-        };
-        assert!(refuses(Backend::Pods, &forged, false).is_none());
-        let scratch = |memory| Workload {
-            inputs: vec![Input::Scratch {
-                path: "/w".into(),
-                memory,
-                size: None,
-            }],
-            ..imaged.clone()
-        };
-        let disk = refuses(Backend::Pods, &scratch(false), true).unwrap();
-        assert!(disk.contains("memory"), "{disk}");
-        assert!(refuses(Backend::Pods, &scratch(true), true).is_none());
     }
 
     #[test]
@@ -1347,36 +970,102 @@ mod tests {
     }
 
     #[test]
-    fn a_commits_path_maps_to_the_input_it_lies_under_on_the_host() {
+    fn a_commits_path_lies_in_the_runs_work_tree() {
         let dir = Path::new("/w/1-1");
-        let inputs = vec![
-            Input::Forge {
-                path: "/src".into(),
-                repo: "core".into(),
-                commit: "abc".into(),
-            },
-            Input::Forge {
-                path: "/src/app".into(),
-                repo: "app".into(),
-                commit: "abc".into(),
-            },
-            Input::Scratch {
-                path: "/tmp".into(),
-                memory: true,
-                size: None,
-            },
-        ];
-        let podman = |path| git_dir(Backend::Podman, dir, &inputs, path);
-        assert_eq!(podman("/src").unwrap(), Path::new("/w/1-1/mounts/0"));
+        assert_eq!(git_dir(dir, "/src").unwrap(), Path::new("/w/1-1/work/src"));
+        assert!(git_dir(dir, "/src/../../etc").is_err());
+    }
+
+    #[test]
+    fn a_run_reads_as_the_pods_shape_and_is_refused_a_toolchain_the_machine_lacks() {
+        let asked = json!({
+            "toolchain": "rust-1.92",
+            "command": ["cargo", "test"],
+            "env": {"CARGO_TERM_COLOR": "never"},
+            "inputs": [
+                {"path": "/src", "forge": {"repo": "core", "commit": "ab"}},
+                {"path": "/in/a", "files": {"path": "/shared/a"}},
+            ],
+            "keep": {"to": "/shared/jobs/J-1/runs/r1"},
+        });
+        let read = Workload::read(&asked).unwrap();
+        assert_eq!(read.toolchain.as_deref(), Some("rust-1.92"));
         assert_eq!(
-            podman("/src/app/x").unwrap(),
-            Path::new("/w/1-1/mounts/1/x")
+            read.env,
+            [("CARGO_TERM_COLOR".to_owned(), "never".to_owned())]
         );
-        assert!(podman("/srcx").is_err());
-        assert!(podman("/tmp/r").is_err());
-        assert!(podman("/src/../etc").is_err());
-        let shell = git_dir(Backend::Shell, dir, &inputs, "/src").unwrap();
-        assert_eq!(shell, Path::new("/w/1-1/work/src"));
+        assert_eq!(
+            (read.keep.as_str(), read.outputs),
+            ("/shared/jobs/J-1/runs/r1", false)
+        );
+        let blobs = json!({"command": ["x"], "keep": {"to": "/a", "outputs": "blobs"}});
+        assert!(Workload::read(&blobs).unwrap().outputs);
+        let neither = json!({"command": ["x"], "keep": {"to": "/a", "outputs": "both"}});
+        assert!(Workload::read(&neither).unwrap_err().contains("neither"));
+        assert!(matches!(read.inputs[0], Input::Forge { .. }));
+        assert!(matches!(read.inputs[1], Input::Files { .. }));
+        let two = json!({
+            "command": ["x"],
+            "keep": {"to": "/a"},
+            "inputs": [{"path": "/a", "blob": {"sha256": "00"}, "files": {"path": "/b"}}],
+        });
+        assert!(Workload::read(&two).unwrap_err().contains("exactly one"));
+        let unkept = Workload::read(&json!({"command": ["x"]})).unwrap_err();
+        assert!(unkept.contains("keep.to"), "{unkept}");
+        let mut held = BTreeMap::new();
+        held.insert(
+            "rust-1.91".to_owned(),
+            PathBuf::from("/opt/toolchains/rust-1.91"),
+        );
+        let refused = refuses(&read, &held, true).unwrap();
+        assert!(refused.contains("no toolchain rust-1.92"), "{refused}");
+        held.insert(
+            "rust-1.92".to_owned(),
+            PathBuf::from("/opt/toolchains/rust-1.92"),
+        );
+        assert_eq!(refuses(&read, &held, true), None);
+        assert!(refuses(&read, &held, false).unwrap().contains(GIT_REMOTE));
+    }
+
+    #[test]
+    fn a_toolchain_puts_its_bin_first_and_its_programs_are_found_there() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("cargo"), "").unwrap();
+        assert_eq!(resolved("cargo", Some(root.path())), bin.join("cargo"));
+        assert_eq!(
+            resolved("/x/cargo", Some(root.path())),
+            Path::new("/x/cargo")
+        );
+        let dir = Path::new("/w/1-1");
+        let env = toolchained(Some(root.path()), dir).unwrap();
+        let path: Vec<PathBuf> = std::env::split_paths(&env[0].1).collect();
+        assert_eq!((env[0].0.as_str(), path[0].clone()), ("PATH", bin));
+        assert_eq!(
+            path[1],
+            Path::new("/usr/local/bin"),
+            "what the host installs itself, as git-remote-duck, is found"
+        );
+        assert!(toolchained(None, dir).unwrap().is_empty());
+        let lines = "# rustup\nRUSTUP_HOME=${TOOLCHAIN}/rustup\n\nCARGO_HOME=${TMPDIR}/cargo\n";
+        std::fs::write(root.path().join("env"), lines).unwrap();
+        let env = toolchained(Some(root.path()), dir).unwrap();
+        let named: Vec<(&str, String)> = env[2..]
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.to_string_lossy().into_owned()))
+            .collect();
+        let rustup = format!("{}/rustup", root.path().display());
+        assert_eq!(
+            named,
+            [
+                ("RUSTUP_HOME", rustup),
+                ("CARGO_HOME", "/w/1-1/tmp/cargo".to_owned())
+            ]
+        );
+        std::fs::write(root.path().join("env"), "NOEQUALS\n").unwrap();
+        let refused = toolchained(Some(root.path()), dir).unwrap_err();
+        assert!(refused.contains("no NAME=VALUE"), "{refused}");
     }
 
     #[cfg(unix)]
@@ -1411,7 +1100,7 @@ mod tests {
             "core {commit} /src\ncore {commit} /away\ncore {commit} /linked\ncore {commit} /common\ncore {commit} /loose\n"
         );
         std::fs::write(dir.join("out").join(COMMITS), lines).unwrap();
-        let (packs, refused) = packs(Backend::Shell, &dir, &[]);
+        let (packs, refused) = packs(&dir);
         assert_eq!(packs.len(), 1, "{refused:?}");
         let inside = std::fs::canonicalize(work.join("src/.git")).unwrap();
         assert_eq!(packs[0].git, inside);

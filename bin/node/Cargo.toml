@@ -9,6 +9,7 @@ path = "src/main.rs"
 
 [dependencies]
 abi = { workspace = true }
+axum = "0.8"
 blob = { workspace = true, features = ["store"] }
 borsh-json = { workspace = true }
 clap = { workspace = true }
@@ -29,6 +30,7 @@ programs = { workspace = true }
 programs-sdk = { workspace = true }
 rand = { version = "0.10", features = ["sys_rng"] }
 rand_core = { workspace = true }
+rustix = { workspace = true }
 sandbox = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

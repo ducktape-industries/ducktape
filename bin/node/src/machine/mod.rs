@@ -1,31 +1,36 @@
-//! `ducktape machine`: the machines `[machine]` names, talking to fleet in JSON through its own
-//! schema. Each says it is ready, claims what fleet assigns it, runs it on its backend in a task of
-//! its own, beats while idle too, and reports each end once the run's outputs are in files.
+//! `ducktape machine`: each machine `[machine]` names is a resources offer of kind `compute`. It
+//! offers and beats, serves the run API (`api.rs`) the egress halo node beside it calls, runs each
+//! run wrapped and confined, keeps its log and out in files and reports the run's end to resources.
+mod api;
 mod backend;
+mod cache;
 mod decide;
 mod out;
-mod pods;
+mod wrap;
 
-use std::collections::BTreeMap;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use abi::role::egress::DEFAULT_WAIT;
 use borsh_json::Interface;
 use commonware_cryptography::{Signer as _, ed25519};
-use futures::{Stream, StreamExt as _};
+use futures::StreamExt as _;
 use host::{Layer, RECENT};
 use node::{Frame, Preconfirm};
-use noded::wire::Change;
-use noded::{Backend, Client, MachineEntry, MachineSettings, Settings, Workspace};
+use noded::{Client, MachineEntry, MachineSettings, Settings, Workspace};
 use serde_json::{Value, json};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
 
 use crate::{Sentence as _, json as said};
-use backend::{Forge, Workload};
-use decide::{Act, Ending, Held, Local};
+use backend::{Forge, Workload, Wrapping};
+use decide::{End, Ended, Ending, Outcome, Phase};
 
-const FLEET: &str = "ducktape-industries/fleet";
+const RESOURCES: &str = "ducktape-industries/resources";
+const EGRESS: &str = "egress";
+const KIND: &str = "compute";
 const FILES: &str = "files";
 const TARGET: &str = "ducktape::machine";
 
@@ -35,6 +40,16 @@ pub fn init(workspace: &Workspace) -> Result<(), String> {
         .sentence()?;
     println!("{}", hex::encode(key.public_key().as_ref()));
     Ok(())
+}
+
+pub fn confine(
+    read: Vec<PathBuf>,
+    write: Vec<PathBuf>,
+    connect: Vec<u16>,
+    env: PathBuf,
+    command: Vec<std::ffi::OsString>,
+) -> Result<(), String> {
+    wrap::confine(read, write, connect, env, command)
 }
 
 pub fn consent(
@@ -92,40 +107,6 @@ fn work_root(workspace: &Workspace, settings: &MachineSettings) -> Result<PathBu
     Ok(work)
 }
 
-fn fence(settings: &MachineSettings) -> Result<backend::Fence, String> {
-    let podman = settings
-        .machines
-        .iter()
-        .any(|machine| machine.backend == Backend::Podman);
-    if !podman {
-        return Ok(backend::Fence::default());
-    }
-    let cgroup = noded::machine::runs_cgroup().sentence()?;
-    let cpus = noded::machine::narrowed().sentence()?;
-    fenced(settings.memory, cgroup, cpus)
-}
-
-fn fenced(
-    memory: Option<u64>,
-    cgroup: Option<String>,
-    cpus: Option<Vec<usize>>,
-) -> Result<backend::Fence, String> {
-    let uncapped = memory.is_some() && cgroup.is_none();
-    if uncapped {
-        return Err(
-            "[machine] memory bounds a podman machine's containers only through the cgroup the \
-             node makes for its child, and this machine runs outside one: run it as the node's \
-             child where the node may make that cgroup, or leave memory unset"
-                .into(),
-        );
-    }
-    let cpus = cpus.map(|cpus| {
-        let list: Vec<String> = cpus.iter().map(usize::to_string).collect();
-        list.join(",")
-    });
-    Ok(backend::Fence { cgroup, cpus })
-}
-
 #[cfg(test)]
 fn settings_of(text: &str) -> MachineSettings {
     Settings::parse(text).unwrap().machine.unwrap()
@@ -145,40 +126,40 @@ fn settings(workspace: &Workspace, config: Option<PathBuf>) -> Result<MachineSet
         return Err("[machine] names no machines".into());
     }
     for entry in &machine.machines {
-        reached(entry)?;
-        ruled(entry)?;
+        for label in &entry.labels {
+            label_of(label).map_err(|why| format!("machine {}'s {why}", entry.name))?;
+        }
     }
     Ok(machine)
 }
 
-fn reached(machine: &MachineEntry) -> Result<(), String> {
-    match (machine.backend, &machine.service) {
-        (Backend::Pods, None) => Err(format!(
-            "machine {} runs on the pods service and names no service: name the egress service \
-             this network registered for it",
-            machine.name
-        )),
-        (Backend::Shell | Backend::Podman, Some(service)) => Err(format!(
-            "machine {} names service {service}, which only a pods machine reaches",
-            machine.name
-        )),
-        (Backend::Pods, Some(_)) | (Backend::Shell | Backend::Podman, None) => Ok(()),
-    }
+fn label_of(label: &str) -> Result<(String, String), String> {
+    label
+        .split_once('=')
+        .filter(|(key, value)| !key.is_empty() && !value.is_empty())
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .ok_or_else(|| format!("label {label:?} is no key=value"))
 }
 
-fn ruled(machine: &MachineEntry) -> Result<(), String> {
-    let names_rules = machine.read.is_some() || machine.connect.is_some();
-    match (machine.backend, machine.read.is_some(), names_rules) {
-        (Backend::Shell, false, _) => Err(format!(
-            "machine {} runs shell commands and names no read: list the folders its runs may \
-             read, since Landlock confines each run to those and its own folder",
-            machine.name
-        )),
-        (Backend::Podman | Backend::Pods, _, true) => Err(format!(
-            "machine {} names read or connect, which only a shell machine's Landlock rules take",
-            machine.name
-        )),
-        (Backend::Shell, true, _) | (Backend::Podman | Backend::Pods, _, false) => Ok(()),
+fn secret_of(settings: &MachineSettings) -> Result<Vec<u8>, String> {
+    let path = settings.secret.as_ref().ok_or(
+        "[machine] names no secret: the file holding what the egress halo node sends in the \
+         ducktape-machine header of every call",
+    )?;
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| format!("[machine] secret {} is not read: {error}", path.display()))?;
+    let secret = text.trim().as_bytes().to_vec();
+    if secret.is_empty() {
+        return Err(format!("[machine] secret {} is empty", path.display()));
+    }
+    Ok(secret)
+}
+
+fn isolation() -> Result<Value, String> {
+    let backend = sandbox::backend().map_err(|refused| refused.to_string())?;
+    match backend {
+        sandbox::Backend::Landlock { abi } => Ok(json!({ "landlock": { "abi": abi } })),
+        sandbox::Backend::Seatbelt => Ok(json!("seatbelt")),
     }
 }
 
@@ -187,13 +168,16 @@ fn confinement(
     work: &Path,
     machines: &[MachineEntry],
 ) -> Result<(), String> {
-    let keys = std::fs::canonicalize(workspace.dir()).sentence()?;
+    let mut kept = vec![
+        std::fs::canonicalize(workspace.dir()).sentence()?,
+        work.to_path_buf(),
+    ];
+    let caches = machines.iter().filter_map(|machine| machine.cache.as_ref());
+    kept.extend(caches.map(|cache| std::fs::canonicalize(cache).unwrap_or(cache.clone())));
     for machine in machines {
-        let Some(read) = &machine.read else {
-            continue;
-        };
+        let read = &machine.read;
         for path in read {
-            unshared(&machine.name, path, &keys, work)?;
+            unshared(&machine.name, path, &kept)?;
         }
         let backend = sandbox::backend().map_err(|refused| {
             format!("machine {} confines each run, and {refused}", machine.name)
@@ -216,26 +200,51 @@ fn confinement(
     Ok(())
 }
 
-fn unshared(machine: &str, path: &Path, keys: &Path, work: &Path) -> Result<(), String> {
+fn unshared(machine: &str, path: &Path, kept: &[PathBuf]) -> Result<(), String> {
     let resolved = std::fs::canonicalize(path).map_err(|error| {
         format!(
             "machine {machine}'s read {} does not resolve: {error}",
             path.display()
         )
     })?;
-    let reaches_keys = resolved.starts_with(keys) || keys.starts_with(&resolved);
-    let reaches_runs = resolved.starts_with(work) || work.starts_with(&resolved);
-    let overlaps = reaches_keys || reaches_runs;
-    if overlaps {
+    let overlaps = kept
+        .iter()
+        .find(|kept| resolved.starts_with(kept) || kept.starts_with(&resolved));
+    if let Some(overlapped) = overlaps {
         return Err(format!(
-            "machine {machine}'s read {} overlaps the workspace {} or the work root {}, and a run \
-             could read the machine's key or another run",
+            "machine {machine}'s read {} overlaps {}, the workspace, the work root or a cache, and \
+             a run could read the machine's key, another run or a cache layer being written",
             path.display(),
-            keys.display(),
-            work.display()
+            overlapped.display()
         ));
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn namespaced(bwrap: &Path, caches: &[Arc<cache::Cache>]) -> Result<(), String> {
+    wrap::probe(bwrap, None)?;
+    for cache in caches {
+        wrap::probe(bwrap, Some(&cache.scratch()))?;
+    }
+    tracing::info!(
+        target: TARGET,
+        event = "machine_wrapped",
+        bwrap = %bwrap.display(),
+        caches = caches.len(),
+        "each run starts in bubblewrap's user, mount and pid namespaces, confined inside"
+    );
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn namespaced(_: &Path, caches: &[Arc<cache::Cache>]) -> Result<(), String> {
+    match caches.is_empty() {
+        true => Ok(()),
+        false => {
+            Err("a machine's cache is an overlay bubblewrap mounts, and only Linux has it".into())
+        }
+    }
 }
 
 fn unpacked_summary(summary: String, unpacked: &[String]) -> String {
@@ -254,17 +263,19 @@ pub enum Landing {
 pub struct Talk {
     client: Client,
     key: ed25519::PrivateKey,
-    fleet_schema: Interface,
+    resources_schema: Interface,
+    egress_schema: Interface,
     files_schema: Interface,
 }
 
 impl Talk {
-    async fn fleet(&self, op: Value, landing: Landing) -> Result<Value, String> {
-        self.send(FLEET, &self.fleet_schema, op, landing).await
+    async fn resources(&self, op: Value, landing: Landing) -> Result<Value, String> {
+        self.send(RESOURCES, &self.resources_schema, op, landing)
+            .await
     }
 
-    async fn fleet_ask(&self, query: Value) -> Result<Value, String> {
-        self.ask(FLEET, &self.fleet_schema, query).await
+    async fn egress_ask(&self, query: Value) -> Result<Value, String> {
+        self.ask(EGRESS, &self.egress_schema, query).await
     }
 
     async fn files(&self, op: Value, landing: Landing) -> Result<Value, String> {
@@ -357,102 +368,274 @@ impl Talk {
             _ => Err("identity answered OfKey with another reply".into()),
         }
     }
-
-    async fn manager(&self, account: u64) -> Result<u64, String> {
-        let asked = identity::Query::Profile { number: account };
-        let profile = match self.identity(&asked).await? {
-            identity::Reply::Profile(Some(profile)) => profile,
-            identity::Reply::Profile(None) => {
-                return Err(format!("identity holds no account {account}"));
-            }
-            _ => return Err("identity answered Profile with another reply".into()),
-        };
-        match profile.kind {
-            identity::Kind::Program { manager, .. } => Ok(manager),
-            identity::Kind::User => Ok(account),
-            identity::Kind::System(program) => Err(format!(
-                "account {account} is program {program}'s own, which no machine.key acts as"
-            )),
-        }
-    }
 }
 
 struct Shared {
     talk: Talk,
     forge: Forge,
+    bwrap: PathBuf,
     clones: bool,
     work: PathBuf,
-    containers: String,
-    process: u32,
-    fence: backend::Fence,
-    heard: watch::Sender<u64>,
-    block_ms: u64,
+    secret: Vec<u8>,
+    alive_ms: u64,
 }
 
-struct Running {
-    machine: String,
-    attempt: u32,
-    ending: Ending,
-    stopper: Option<oneshot::Sender<Ending>>,
-    kill: Option<backend::Kill>,
-}
-
-enum Done {
-    Claimed {
-        machine: String,
-        height: u64,
-    },
-    Started {
-        run: u64,
-        attempt: u32,
-        kill: backend::Kill,
-    },
-    Finished {
-        run: u64,
-        attempt: u32,
-    },
-    Failed {
-        reason: &'static str,
-        run: u64,
-        error: String,
-    },
-    Cleared,
-}
-
-const TASK_REASONS: [&str; 5] = [
-    "workload_unread",
-    "decline_refused",
-    "claim_refused",
-    "report_refused",
-    "task_lost",
-];
-
-type Failure = (&'static str, String);
-
-enum Event {
-    Changed(Option<noded::Result<Change>>),
-    Block(Option<noded::Result<Change>>),
-    Done(Option<Done>),
-    Joined(Option<Result<(tokio::task::Id, ()), tokio::task::JoinError>>),
-    Signalled,
-}
-
-enum Flow {
-    Serving,
-    Stopped,
-}
-
-struct Serving {
+pub struct Offered {
     shared: Arc<Shared>,
-    account: u64,
-    manager: u64,
-    machines: Vec<MachineEntry>,
-    local: BTreeMap<u64, Running>,
-    beats: BTreeMap<String, u64>,
-    failures: BTreeMap<&'static str, u64>,
-    done: mpsc::UnboundedSender<Done>,
-    tasks: JoinSet<()>,
-    tasked: std::collections::HashMap<tokio::task::Id, (u64, u32)>,
+    machine: MachineEntry,
+    tag: String,
+    runs: api::Runs,
+    running: AtomicU64,
+    cache: Option<Arc<cache::Cache>>,
+}
+
+impl Offered {
+    fn refuses(&self, workload: &Workload) -> Option<String> {
+        backend::refuses(workload, &self.machine.toolchains, self.shared.clones)
+    }
+
+    fn labels(&self) -> Vec<(String, String)> {
+        let mut labels: Vec<(String, String)> = self
+            .machine
+            .labels
+            .iter()
+            .filter_map(|label| label_of(label).ok())
+            .collect();
+        labels.push(("runner".into(), "landlock".into()));
+        let toolchains = self.machine.toolchains.keys();
+        labels.extend(toolchains.map(|named| ("toolchain".to_owned(), named.clone())));
+        labels
+    }
+
+    async fn offer(&self, isolation: &Value) -> Result<(), String> {
+        let offer = json!({ "offer": { "offer": {
+            "name": self.machine.name,
+            "kind": KIND,
+            "labels": self.labels(),
+            "capacity": self.machine.capacity,
+            "reach": { "egress": { "node": "", "service": self.machine.service } },
+            "terms": { "notarizes": false, "serves": null },
+            "isolation": isolation,
+        }}});
+        let offered = self.shared.talk.resources(offer, Landing::Land).await;
+        offered.map(|_| ()).map_err(|error| {
+            format!(
+                "machine {} is not offered to resources: {error}",
+                self.machine.name
+            )
+        })
+    }
+
+    async fn beat(&self) -> Result<(), String> {
+        let running = self.running.load(Ordering::SeqCst);
+        let free = self.machine.capacity.saturating_sub(running);
+        let beat = json!({ "beat": { "name": self.machine.name, "free": free, "readings": [] } });
+        self.shared
+            .talk
+            .resources(beat, Landing::Pool)
+            .await
+            .map(|_| ())
+    }
+
+    async fn withdraw(&self) -> Result<(), String> {
+        let withdraw = json!({ "withdraw": { "name": self.machine.name } });
+        self.shared
+            .talk
+            .resources(withdraw, Landing::Land)
+            .await
+            .map(|_| ())
+    }
+
+    async fn stop_all(&self) {
+        let held: Vec<Arc<api::Held>> = match self.runs.lock() {
+            Ok(runs) => runs.values().cloned().collect(),
+            Err(_) => Vec::new(),
+        };
+        for run in &held {
+            let stop = run.stop.lock().ok().and_then(|mut stop| stop.take());
+            if let Some(stop) = stop {
+                let _ = stop.send(Ending::Stopped);
+            }
+        }
+        for run in held {
+            let mut phase = run.phase.clone();
+            let _ = phase
+                .wait_for(|phase| matches!(phase, Phase::Ended(_)))
+                .await;
+        }
+    }
+
+    async fn ran(
+        self: Arc<Self>,
+        name: String,
+        workload: Workload,
+        requester: u64,
+        (request, attempt): (u64, u32),
+        phase: watch::Sender<Phase>,
+        stop: oneshot::Receiver<Ending>,
+    ) {
+        self.running.fetch_add(1, Ordering::SeqCst);
+        let ended = self.through(&name, requester, &workload, &phase, stop).await;
+        self.running.fetch_sub(1, Ordering::SeqCst);
+        let report = json!({ "report": {
+            "request": request,
+            "attempt": attempt,
+            "outcome": ended.outcome.word(),
+            "readings": [],
+            "evidence": null,
+        }});
+        if let Err(error) = self.shared.talk.resources(report, Landing::Land).await {
+            tracing::warn!(
+                target: TARGET,
+                event = "machine_report_refused",
+                run = %name,
+                %error,
+                "resources took no report of the run's end"
+            );
+        }
+        let _ = phase.send(Phase::Ended(ended));
+        if let Ok(mut runs) = self.runs.lock() {
+            let let_go = runs
+                .get(&name)
+                .is_some_and(|held| held.forget.load(Ordering::SeqCst));
+            if let_go {
+                runs.remove(&name);
+            }
+        }
+    }
+
+    async fn leased(
+        &self,
+        name: &str,
+        requester: u64,
+        dir: &Path,
+    ) -> Result<Option<cache::Lease>, String> {
+        let Some(cache) = self.cache.clone() else {
+            return Ok(None);
+        };
+        let (run, at) = (name.to_owned(), dir.join("cache"));
+        backend::blocking(move || cache.lease(&run, requester, at))
+            .await
+            .map(Some)
+    }
+
+    fn wrapping<'a>(&'a self, lease: Option<&'a cache::Lease>) -> Wrapping<'a> {
+        #[cfg(target_os = "linux")]
+        {
+            Wrapping::Bubblewrap {
+                bwrap: &self.shared.bwrap,
+                overlay: lease.map(|lease| &lease.overlay),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = lease;
+            Wrapping::Bare
+        }
+    }
+
+    async fn through(
+        &self,
+        name: &str,
+        requester: u64,
+        workload: &Workload,
+        phase: &watch::Sender<Phase>,
+        stop: oneshot::Receiver<Ending>,
+    ) -> Ended {
+        let shared = &self.shared;
+        let dir = shared.work.join(&self.machine.name).join(name);
+        let leased = self.leased(name, requester, &dir).await;
+        let started = match &leased {
+            Ok(lease) => {
+                let wrapping = self.wrapping(lease.as_ref());
+                let (talk, forge) = (&shared.talk, &shared.forge);
+                backend::start(&self.machine, &dir, workload, talk, forge, wrapping).await
+            }
+            Err(error) => Err(error.clone()),
+        };
+        let (end, ending) = match started {
+            Ok((child, kill)) => {
+                let _ = phase.send(Phase::Running);
+                backend::wait(child, kill, stop).await
+            }
+            Err(error) => {
+                let why = format!("the run did not start: {error}");
+                let log = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(dir.join("log"));
+                let _ = log.and_then(|mut log| writeln!(log, "{why}"));
+                (End::Unwaited(why), Ending::Running)
+            }
+        };
+        let _ = phase.send(Phase::Keeping);
+        let (outcome, exit_code, line) = decide::ended(&end, ending);
+        if let (Ok(Some(lease)), Some(cache)) = (leased, self.cache.clone()) {
+            let passed = outcome == Outcome::Passed;
+            let run = name.to_owned();
+            tokio::task::spawn_blocking(move || {
+                if let Err(error) = cache.release(lease, passed) {
+                    tracing::warn!(
+                        target: TARGET,
+                        event = "machine_cache_unkept",
+                        %run,
+                        %error,
+                        "the run's cache layer was neither merged nor cleared"
+                    );
+                }
+            });
+        }
+        let listed = dir.clone();
+        let (packs, mut unpacked) = backend::blocking(move || Ok(backend::packs(&listed)))
+            .await
+            .unwrap_or_else(|error| (Vec::new(), vec![error]));
+        let outputs = match workload.outputs {
+            false => None,
+            true => match out::outputs(&shared.talk, &dir).await {
+                Ok(named) => Some(named),
+                Err(error) => {
+                    unpacked.push(format!("the outputs were not put: {error}"));
+                    None
+                }
+            },
+        };
+        let log = dir.join("log");
+        let tail = backend::blocking(move || {
+            backend::log_end(&log)
+                .map(|(_, end)| decide::tail(&end))
+                .map_err(|error| error.to_string())
+        })
+        .await
+        .unwrap_or_else(|error| format!("the log's last lines were not read: {error}"));
+        let message = format!("compute run {name}: {}", outcome.word());
+        let with_out = !workload.outputs;
+        match out::written(&shared.talk, &dir, &workload.keep, message, packs, with_out).await {
+            Ok((written, refused)) => {
+                unpacked.extend(refused);
+                let gone = dir.clone();
+                let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(gone)).await;
+                Ended {
+                    outcome,
+                    exit_code,
+                    line: unpacked_summary(line, &unpacked),
+                    kept: Some(written),
+                    outputs,
+                    tail,
+                }
+            }
+            Err(error) => Ended {
+                outcome,
+                exit_code,
+                line: format!(
+                    "{line}; its log and out were not kept and stay in {} on machine {}: {error}",
+                    dir.display(),
+                    self.machine.name
+                ),
+                kept: None,
+                outputs,
+                tail,
+            },
+        }
+    }
 }
 
 async fn serve(
@@ -461,596 +644,155 @@ async fn serve(
     key: ed25519::PrivateKey,
     settings: MachineSettings,
 ) -> Result<(), String> {
-    let fleet_schema = said::interface(workspace, &client, FLEET).await?;
-    let files_schema = said::interface(workspace, &client, FILES).await?;
+    let talk = Talk {
+        resources_schema: said::interface(workspace, &client, RESOURCES).await?,
+        egress_schema: said::interface(workspace, &client, EGRESS).await?,
+        files_schema: said::interface(workspace, &client, FILES).await?,
+        client: client.clone(),
+        key,
+    };
     let status = client.status().await.sentence()?;
     let chain = format!("{}-{}", status.network, hex::encode(&status.genesis[..4]));
     let forge = Forge {
         chain,
         node: client.base().to_owned(),
     };
-    let follow = client.clone();
-    let talk = Talk {
-        client,
-        key,
-        fleet_schema,
-        files_schema,
-    };
     let account = talk.account().await?;
-    let manager = talk.manager(account).await?;
     let work = work_root(workspace, &settings)?;
+    let mut caches = std::collections::BTreeMap::new();
+    for machine in &settings.machines {
+        if let Some(root) = &machine.cache {
+            let opened = cache::Cache::open(root)
+                .map_err(|error| format!("machine {}'s cache: {error}", machine.name))?;
+            caches.insert(machine.name.clone(), Arc::new(opened));
+        }
+    }
     confinement(workspace, &work, &settings.machines)?;
-    let containers = format!("ducktape-{}-{account}-", hex::encode(&status.genesis[..4]));
-    let process = std::process::id();
-    let fence = fence(&settings)?;
+    let bwrap = match settings.bwrap.clone() {
+        Some(named) if named.is_absolute() => named,
+        Some(named) => {
+            return Err(format!(
+                "[machine] bwrap {} is no absolute path",
+                named.display()
+            ));
+        }
+        None => backend::on_path("bwrap")
+            .ok_or("bwrap is on no folder of the machine's PATH: name it with [machine] bwrap")?,
+    };
+    let opened: Vec<Arc<cache::Cache>> = caches.values().cloned().collect();
+    namespaced(&bwrap, &opened)?;
+    let isolation = isolation()?;
     let shared = Arc::new(Shared {
         talk,
         forge,
+        bwrap,
         clones: backend::clones(),
         work,
-        containers,
-        process,
-        fence,
-        heard: watch::channel(0).0,
-        block_ms: status.block_time_ms,
+        secret: secret_of(&settings)?,
+        alive_ms: (DEFAULT_WAIT / 4).saturating_mul(status.block_time_ms),
     });
-    let mut changes = follow.changes(FLEET).await.sentence()?;
-    let mut blocks = follow.changes(RECENT).await.sentence()?;
-    let (done, mut finished) = mpsc::unbounded_channel();
-    let mut serving = Serving {
-        shared,
-        account,
-        manager,
-        machines: settings.machines,
-        local: BTreeMap::new(),
-        beats: BTreeMap::new(),
-        failures: BTreeMap::new(),
-        done,
-        tasks: JoinSet::new(),
-        tasked: std::collections::HashMap::new(),
-    };
-    serving.swept().await;
-    let served = serving
-        .served(&mut changes, &mut blocks, &mut finished)
-        .await;
-    serving.close().await;
+    let mut servers = JoinSet::new();
+    let mut offers = Vec::new();
+    for machine in settings.machines {
+        let listener = tokio::net::TcpListener::bind(machine.listen)
+            .await
+            .map_err(|error| {
+                format!(
+                    "machine {} does not listen on {}: {error}",
+                    machine.name, machine.listen
+                )
+            })?;
+        let offered = Arc::new(Offered {
+            tag: decide::tag_of(account, &machine.name),
+            running: AtomicU64::new(0),
+            cache: caches.get(&machine.name).cloned(),
+            runs: api::Runs::default(),
+            machine,
+            shared: shared.clone(),
+        });
+        offered.offer(&isolation).await?;
+        tracing::info!(
+            target: TARGET,
+            event = "machine_offered",
+            machine = %offered.machine.name,
+            tag = %offered.tag,
+            listen = %offered.machine.listen,
+            service = %offered.machine.service,
+            "the machine offers itself to resources as kind compute"
+        );
+        let app = api::router(offered.clone());
+        servers.spawn(async move { axum::serve(listener, app).await });
+        offers.push(offered);
+    }
+    let served = beaten(&client, &offers, &mut servers).await;
+    for offered in &offers {
+        offered.stop_all().await;
+        if let Err(error) = offered.withdraw().await {
+            tracing::warn!(
+                target: TARGET,
+                event = "machine_withdraw_refused",
+                machine = %offered.machine.name,
+                %error,
+                "resources took no withdrawal; the offer lapses instead"
+            );
+        }
+    }
     served
 }
 
-impl Serving {
-    async fn served(
-        &mut self,
-        changes: &mut (impl Stream<Item = noded::Result<Change>> + Unpin),
-        blocks: &mut (impl Stream<Item = noded::Result<Change>> + Unpin),
-        finished: &mut mpsc::UnboundedReceiver<Done>,
-    ) -> Result<(), String> {
-        self.ready().await?;
-        self.reconcile().await;
-        let mut signalled = Box::pin(crate::signalled().sentence()?);
-        loop {
-            let event = tokio::select! {
-                change = changes.next() => Event::Changed(change),
-                block = blocks.next() => Event::Block(block),
-                done = finished.recv() => Event::Done(done),
-                joined = self.tasks.join_next_with_id(), if !self.tasks.is_empty() => {
-                    Event::Joined(joined)
-                }
-                () = &mut signalled => Event::Signalled,
-            };
-            let flow = match event {
-                Event::Changed(change) => self.changed(change).await?,
-                Event::Block(block) => self.block(block).await?,
-                Event::Done(done) => self.finished(done)?,
-                Event::Joined(joined) => self.joined(joined).await,
-                Event::Signalled => Flow::Stopped,
-            };
-            if let Flow::Stopped = flow {
-                return Ok(());
-            }
-        }
-    }
-
-    async fn close(&mut self) {
-        for running in std::mem::take(&mut self.local).into_values() {
-            if let Some(stopper) = running.stopper {
-                let _ = stopper.send(Ending::Dropped);
-            }
-        }
-        while self.tasks.join_next().await.is_some() {}
-    }
-
-    async fn swept(&mut self) {
-        let podman = self
-            .machines
-            .iter()
-            .any(|machine| machine.backend == Backend::Podman);
-        if !podman {
-            return;
-        }
-        match backend::swept(&self.shared.containers, &self.shared.fence).await {
-            Ok(removed) => tracing::info!(
-                target: TARGET,
-                event = "machine_swept",
-                removed,
-                "the machine removed the containers an earlier run of it left"
-            ),
-            Err(error) => self.failed("containers_unswept", 0, &error),
-        }
-    }
-
-    fn failed(&mut self, reason: &'static str, run: u64, error: &str) {
-        let attempts = self.failures.entry(reason).or_default();
-        *attempts += 1;
-        if !attempts.is_power_of_two() {
-            return;
-        }
-        tracing::warn!(
-            target: TARGET,
-            event = "machine_op_failed",
-            run,
-            reason,
-            attempts = *attempts,
-            %error,
-            "the machine could not do what fleet asked of a run"
-        );
-    }
-
-    async fn ready(&self) -> Result<(), String> {
-        for machine in &self.machines {
-            let ready = json!({ "ready": {
-                "name": machine.name,
-                "labels": machine.labels,
-                "slots": machine.slots,
-                "serves": serves(machine, self.manager),
-            }});
-            self.shared.talk.fleet(ready, Landing::Land).await?;
-        }
-        tracing::info!(
-            target: TARGET,
-            event = "machine_serving",
-            account = self.account,
-            machines = self.machines.len(),
-            "the machine told fleet it is ready"
-        );
-        Ok(())
-    }
-
-    async fn changed(&mut self, change: Option<noded::Result<Change>>) -> Result<Flow, String> {
-        let change = change
-            .ok_or("the node closed fleet's change stream")?
-            .sentence()?;
-        if decide::heard(&change.writes) {
-            self.shared
-                .heard
-                .send_modify(|seen| *seen = seen.wrapping_add(1));
-        }
-        if decide::touches(&change.writes) {
-            self.reconcile().await;
-        }
-        Ok(Flow::Serving)
-    }
-
-    async fn block(&mut self, block: Option<noded::Result<Change>>) -> Result<Flow, String> {
-        let height = block
-            .ok_or("the node closed its block stream")?
-            .sentence()?
-            .height;
-        let due: Vec<MachineEntry> = self
-            .machines
-            .iter()
-            .filter(|machine| {
-                let last = self.beats.get(&machine.name).copied().unwrap_or(0);
-                decide::beat_due(height, last)
-            })
-            .cloned()
-            .collect();
-        if due.is_empty() {
-            return Ok(Flow::Serving);
-        }
-        for machine in due {
-            let beat = json!({ "beat": { "name": machine.name } });
-            match self.shared.talk.fleet(beat, Landing::Pool).await {
-                Ok(_) => {
-                    self.failures.remove("beat_unsent");
-                    self.beats.insert(machine.name, height);
-                }
-                Err(error) => self.failed("beat_unsent", 0, &error),
-            }
-        }
-        Ok(Flow::Serving)
-    }
-
-    async fn reconcile(&mut self) {
-        for machine in self.machines.clone() {
-            let held = match self.holds(&machine.name).await {
-                Ok(held) => {
-                    self.failures.remove("holds_unread");
-                    held
-                }
-                Err(error) => {
-                    self.failed("holds_unread", 0, &error);
+async fn beaten(
+    client: &Client,
+    offers: &[Arc<Offered>],
+    servers: &mut JoinSet<std::io::Result<()>>,
+) -> Result<(), String> {
+    let mut blocks = client.changes(RECENT).await.sentence()?;
+    let stopped = stopped();
+    tokio::pin!(stopped);
+    let mut last = 0;
+    loop {
+        tokio::select! {
+            block = blocks.next() => {
+                let height = block.ok_or("the node closed its block stream")?.sentence()?.height;
+                if !decide::beat_due(height, last) {
                     continue;
                 }
-            };
-            let local = self.locals(&machine.name);
-            for act in decide::acts(&held, &local) {
-                self.act(&machine, act);
-            }
-        }
-    }
-
-    async fn holds(&self, name: &str) -> Result<Vec<Held>, String> {
-        let mut held = Vec::new();
-        let mut after = Value::Null;
-        loop {
-            let query = json!({ "holds": {
-                "machine": { "account": self.account, "name": name },
-                "page": { "after": after, "limit": null },
-            }});
-            let reply = self.shared.talk.fleet_ask(query).await?;
-            let page = &reply["runs"];
-            let items = page["items"]
-                .as_array()
-                .ok_or("fleet answered Holds with no runs")?;
-            for item in items {
-                held.push(decide::held(item)?);
-            }
-            match &page["next"] {
-                Value::Null => return Ok(held),
-                next => after = next.clone(),
-            }
-        }
-    }
-
-    fn locals(&self, name: &str) -> BTreeMap<u64, Local> {
-        self.local
-            .iter()
-            .filter(|(_, run)| run.machine == name)
-            .map(|(id, run)| {
-                let mine = Local {
-                    attempt: run.attempt,
-                    ending: run.ending,
-                };
-                (*id, mine)
-            })
-            .collect()
-    }
-
-    fn act(&mut self, machine: &MachineEntry, act: Act) {
-        match act {
-            Act::Take { run, attempt } => self.take(machine, run, attempt),
-            Act::Stop { run } => self.stop(run, Ending::Stopped),
-            Act::Drop { run } => self.stop(run, Ending::Dropped),
-            Act::Settle {
-                run,
-                attempt,
-                state,
-                summary,
-            } => self.settle(machine, run, attempt, state, summary),
-        }
-    }
-
-    fn take(&mut self, machine: &MachineEntry, run: u64, attempt: u32) {
-        let (stopper, stop) = oneshot::channel();
-        let running = Running {
-            machine: machine.name.clone(),
-            attempt,
-            ending: Ending::Running,
-            stopper: Some(stopper),
-            kill: None,
-        };
-        self.local.insert(run, running);
-        let task = Task {
-            shared: self.shared.clone(),
-            done: self.done.clone(),
-            machine: machine.clone(),
-            run,
-            attempt,
-        };
-        let spawned = self.tasks.spawn(task.taken(stop));
-        self.tasked.insert(spawned.id(), (run, attempt));
-    }
-
-    fn settle(
-        &mut self,
-        machine: &MachineEntry,
-        run: u64,
-        attempt: u32,
-        state: &'static str,
-        summary: &'static str,
-    ) {
-        let settling = Running {
-            machine: machine.name.clone(),
-            attempt,
-            ending: Ending::Running,
-            stopper: None,
-            kill: None,
-        };
-        self.local.insert(run, settling);
-        let task = Task {
-            shared: self.shared.clone(),
-            done: self.done.clone(),
-            machine: machine.clone(),
-            run,
-            attempt,
-        };
-        let spawned = self.tasks.spawn(task.settled(state, summary));
-        self.tasked.insert(spawned.id(), (run, attempt));
-    }
-
-    async fn joined(
-        &mut self,
-        joined: Option<Result<(tokio::task::Id, ()), tokio::task::JoinError>>,
-    ) -> Flow {
-        let (id, lost) = match joined {
-            Some(Ok((id, ()))) => (id, None),
-            Some(Err(error)) => (error.id(), Some(error.to_string())),
-            None => return Flow::Serving,
-        };
-        let Some((run, attempt)) = self.tasked.remove(&id) else {
-            return Flow::Serving;
-        };
-        if let Some(error) = lost {
-            self.failed("task_lost", run, &error);
-            self.lost(run, attempt).await;
-        }
-        Flow::Serving
-    }
-
-    async fn lost(&mut self, run: u64, attempt: u32) {
-        let current = self
-            .local
-            .get(&run)
-            .filter(|running| running.attempt == attempt);
-        let Some(running) = current else {
-            return;
-        };
-        let name = running.machine.clone();
-        let kill = running.kill.clone();
-        let machine = self
-            .machines
-            .iter()
-            .find(|machine| machine.name == name)
-            .cloned();
-        match (&kill, &machine) {
-            (Some(backend::Kill::Pod { name: pod, calls }), Some(machine)) => {
-                let service = machine.service.as_deref().unwrap_or_default();
-                pods::abandoned(&self.shared.talk, service, run, attempt, pod, calls).await;
-            }
-            (Some(kill), _) => backend::abandoned(kill).await,
-            (None, _) => {}
-        }
-        self.local.remove(&run);
-        if let Some(machine) = machine {
-            self.settle(&machine, run, attempt, "errored", decide::LOST);
-        }
-    }
-
-    fn stop(&mut self, run: u64, ending: Ending) {
-        let Some(running) = self.local.get_mut(&run) else {
-            return;
-        };
-        running.ending = ending;
-        if let Some(stopper) = running.stopper.take() {
-            let _ = stopper.send(ending);
-        }
-    }
-
-    fn finished(&mut self, done: Option<Done>) -> Result<Flow, String> {
-        let done = done.ok_or("the machine lost its runs' end channel")?;
-        match done {
-            Done::Claimed { machine, height } => {
-                self.beats.insert(machine, height);
-            }
-            Done::Started { run, attempt, kill } => {
-                let current = self
-                    .local
-                    .get_mut(&run)
-                    .filter(|running| running.attempt == attempt);
-                if let Some(running) = current {
-                    running.kill = Some(kill);
+                for offered in offers {
+                    if let Err(error) = offered.beat().await {
+                        tracing::warn!(
+                            target: TARGET,
+                            event = "machine_beat_unsent",
+                            machine = %offered.machine.name,
+                            %error,
+                            "the machine's beat was not sent"
+                        );
+                    }
                 }
+                last = height;
             }
-            Done::Finished { run, attempt } => self.forget(run, attempt),
-            Done::Failed { reason, run, error } => self.failed(reason, run, &error),
-            Done::Cleared => {
-                for reason in TASK_REASONS {
-                    self.failures.remove(reason);
-                }
+            ended = servers.join_next() => {
+                return Err(format!("a machine's run API stopped: {ended:?}"));
             }
-        }
-        Ok(Flow::Serving)
-    }
-
-    fn forget(&mut self, run: u64, attempt: u32) {
-        let current = self
-            .local
-            .get(&run)
-            .is_some_and(|running| running.attempt == attempt);
-        if current {
-            self.local.remove(&run);
+            () = &mut stopped => return Ok(()),
         }
     }
 }
 
-fn serves(machine: &MachineEntry, manager: u64) -> Value {
-    match (&machine.serves, machine.backend) {
-        (Some(accounts), _) => json!({ "listed": accounts }),
-        (None, Backend::Shell) => json!({ "listed": [manager] }),
-        (None, Backend::Podman | Backend::Pods) => json!("anyone"),
+#[cfg(unix)]
+async fn stopped() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let Ok(mut terminate) = signal(SignalKind::terminate()) else {
+        let _ = tokio::signal::ctrl_c().await;
+        return;
+    };
+    tokio::select! {
+        _ = terminate.recv() => {}
+        _ = tokio::signal::ctrl_c() => {}
     }
 }
 
-struct Task {
-    shared: Arc<Shared>,
-    done: mpsc::UnboundedSender<Done>,
-    machine: MachineEntry,
-    run: u64,
-    attempt: u32,
-}
-
-impl Task {
-    async fn taken(self, stop: oneshot::Receiver<Ending>) {
-        let outcome = self.took(stop).await;
-        self.ended(outcome);
-    }
-
-    async fn settled(self, state: &'static str, summary: &'static str) {
-        let outcome = self.report(state, summary.to_owned(), None).await;
-        self.ended(outcome);
-    }
-
-    fn ended(&self, outcome: Result<(), Failure>) {
-        let (run, attempt) = (self.run, self.attempt);
-        let told = match outcome {
-            Ok(()) => Done::Cleared,
-            Err((reason, error)) => Done::Failed { reason, run, error },
-        };
-        let _ = self.done.send(told);
-        let _ = self.done.send(Done::Finished { run, attempt });
-    }
-
-    async fn took(&self, stop: oneshot::Receiver<Ending>) -> Result<(), Failure> {
-        let talk = &self.shared.talk;
-        let (run, attempt) = (self.run, self.attempt);
-        let asked = json!({ "workload": { "id": run } });
-        let reply = talk
-            .fleet_ask(asked)
-            .await
-            .map_err(|error| ("workload_unread", error))?;
-        let workload =
-            Workload::read(&reply["workload"]).map_err(|error| ("workload_unread", error))?;
-        if let Some(why) = backend::refuses(self.machine.backend, &workload, self.shared.clones) {
-            let decline = json!({ "decline": { "run": run, "attempt": attempt, "why": why } });
-            talk.fleet(decline, Landing::Land)
-                .await
-                .map_err(|error| ("decline_refused", error))?;
-            return Ok(());
-        }
-        let claim = json!({ "claim": { "run": run, "attempt": attempt } });
-        let claimed = talk
-            .fleet(claim, Landing::Land)
-            .await
-            .map_err(|error| ("claim_refused", error))?;
-        if let Some(height) = claimed["landed"].as_u64() {
-            let machine = self.machine.name.clone();
-            let _ = self.done.send(Done::Claimed { machine, height });
-        }
-        let dir = self
-            .shared
-            .work
-            .join(&self.machine.name)
-            .join(format!("{run}-{attempt}"));
-        if self.machine.backend == Backend::Pods {
-            return pods::ran(self, &workload, dir, stop).await;
-        }
-        let name = format!(
-            "{}p{}-{run}-{attempt}",
-            self.shared.containers, self.shared.process
-        );
-        let started = backend::start(
-            &self.machine,
-            &dir,
-            &name,
-            &workload,
-            talk,
-            &self.shared.forge,
-            &self.shared.fence,
-        )
-        .await;
-        let (child, kill) = match started {
-            Ok(started) => started,
-            Err(error) => {
-                let kept = format!("{error}; its folder stays in {}", dir.display());
-                return self.report("errored", kept, None).await;
-            }
-        };
-        let started = Done::Started {
-            run,
-            attempt,
-            kill: kill.clone(),
-        };
-        let _ = self.done.send(started);
-        let (end, ending) = backend::wait(child, kill, stop).await;
-        match ending {
-            Ending::Dropped => Ok(()),
-            Ending::Running | Ending::Stopped => {
-                let backend = self.machine.backend;
-                let (listed, inputs) = (dir.clone(), workload.inputs.clone());
-                let (packs, unpacked) =
-                    backend::blocking(move || Ok(backend::packs(backend, &listed, &inputs)))
-                        .await
-                        .unwrap_or_else(|error| (Vec::new(), vec![error]));
-                let out = workload
-                    .out
-                    .unwrap_or_else(|| format!("/shared/fleet/{run}/"));
-                let end = decide::state_of(&end, ending);
-                self.told(&dir, &out, end, packs, unpacked).await
-            }
-        }
-    }
-
-    async fn told(
-        &self,
-        dir: &std::path::Path,
-        out: &str,
-        (state, summary): (&'static str, String),
-        packs: Vec<out::Packed>,
-        mut unpacked: Vec<String>,
-    ) -> Result<(), Failure> {
-        let message = format!(
-            "fleet run {} attempt {}: {}",
-            self.run,
-            self.attempt,
-            state.to_lowercase()
-        );
-        match out::written(&self.shared.talk, dir, out, message, packs).await {
-            Ok((written, refused)) => {
-                unpacked.extend(refused);
-                let summary = unpacked_summary(summary, &unpacked);
-                self.report(state, summary, Some(written))
-                    .await
-                    .map_err(|(reason, error)| {
-                        (
-                            reason,
-                            format!("{error}; its folder stays in {}", dir.display()),
-                        )
-                    })?;
-                let gone = dir.to_path_buf();
-                let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(gone)).await;
-                Ok(())
-            }
-            Err(error) => {
-                let kept = format!(
-                    "{summary}; outputs not written, kept in {} on machine {}: {error}",
-                    dir.display(),
-                    self.machine.name
-                );
-                self.report(state, kept, None).await
-            }
-        }
-    }
-
-    async fn report(
-        &self,
-        state: &str,
-        summary: String,
-        out: Option<Value>,
-    ) -> Result<(), Failure> {
-        let report = json!({ "report": {
-            "run": self.run,
-            "attempt": self.attempt,
-            "state": state,
-            "summary": summary,
-            "out": out,
-        }});
-        self.shared
-            .talk
-            .fleet(report, Landing::Land)
-            .await
-            .map(|_| ())
-            .map_err(|error| ("report_refused", error))
-    }
+#[cfg(not(unix))]
+async fn stopped() {
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 #[cfg(test)]
@@ -1058,7 +800,6 @@ mod tests {
     use std::path::Path;
 
     use clap::Parser as _;
-    use serde_json::json;
 
     use crate::{Cli, MachineVerb, Verb};
 
@@ -1103,12 +844,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let workspace = noded::Workspace::at(dir.path());
         let file = dir.path().join("m.toml");
-        let text =
-            "[machine]\n[[machine.machines]]\nname = \"desk\"\nbackend = \"podman\"\nslots = 2\n";
+        let text = "[machine]\n[[machine.machines]]\nname = \"desk\"\ncapacity = 2\nservice = \"compute-desk\"\nlisten = \"127.0.0.1:8850\"\nread = [\"/usr\"]\n";
         std::fs::write(&file, text).unwrap();
         let read = super::settings(&workspace, Some(file)).unwrap();
         assert_eq!(read.machines[0].name, "desk");
-        assert_eq!(read.machines[0].backend, noded::Backend::Podman);
+        assert_eq!(read.machines[0].service, "compute-desk");
         let empty = super::settings(&workspace, None).unwrap_err();
         assert!(empty.contains("no [machine]"), "{empty}");
     }
@@ -1165,72 +905,51 @@ mod tests {
     }
 
     #[test]
-    fn a_podman_machine_with_memory_runs_only_under_the_nodes_cgroup() {
-        let refused = super::fenced(Some(1 << 30), None, None).unwrap_err();
-        assert!(refused.contains("cgroup"), "{refused}");
-        let open = super::fenced(None, None, None).unwrap();
-        assert_eq!(open, super::backend::Fence::default());
-        let cgroup = Some("/n/machine".to_owned());
-        let fenced = super::fenced(Some(1 << 30), cgroup, Some(vec![6, 7])).unwrap();
-        assert_eq!(fenced.cgroup.as_deref(), Some("/n/machine"));
-        assert_eq!(fenced.cpus.as_deref(), Some("6,7"));
-    }
-
-    #[test]
-    fn a_shell_machine_serves_its_manager_unless_it_lists_whom_and_podman_serves_anyone() {
-        let machine = |backend, serves| noded::MachineEntry {
-            name: "m".into(),
-            labels: Vec::new(),
-            backend,
-            slots: 1,
-            serves,
-            service: None,
-            read: None,
-            connect: None,
-        };
-        let shell = super::serves(&machine(noded::Backend::Shell, None), 15);
-        assert_eq!(shell, json!({ "listed": [15] }));
-        let podman = super::serves(&machine(noded::Backend::Podman, None), 15);
-        assert_eq!(podman, json!("anyone"));
-        let listed = super::serves(&machine(noded::Backend::Shell, Some(vec![17, 39])), 15);
-        assert_eq!(listed, json!({ "listed": [17, 39] }));
-        let pods = super::serves(&machine(noded::Backend::Pods, None), 15);
-        assert_eq!(pods, json!("anyone"));
-    }
-
-    #[test]
-    fn a_shell_machine_names_what_its_runs_read_and_no_other_machine_names_rules() {
+    fn a_machine_labels_its_offer_by_key_and_value_and_refuses_any_other_label() {
         let dir = tempfile::tempdir().unwrap();
         let workspace = noded::Workspace::at(dir.path());
         let file = dir.path().join("m.toml");
-        let cases = [
-            ("shell", "read = [\"/usr\"]\nconnect = [443]\n", None),
-            ("shell", "connect = [443]\n", Some("names no read")),
-            (
-                "podman",
-                "read = [\"/usr\"]\n",
-                Some("only a shell machine"),
-            ),
-            (
-                "pods",
-                "service = \"pods\"\nconnect = [443]\n",
-                Some("only a shell machine"),
-            ),
-        ];
-        for (backend, rules, refused) in cases {
-            let text = format!(
-                "[machine]\n[[machine.machines]]\nname = \"m\"\nbackend = \"{backend}\"\nslots = 1\n{rules}"
-            );
-            std::fs::write(&file, text).unwrap();
+        let entry = "[machine]\n[[machine.machines]]\nname = \"m\"\ncapacity = 1\nservice = \"s\"\nlisten = \"127.0.0.1:1\"\nread = [\"/usr\"]\n";
+        for (labels, refused) in [
+            ("[\"builds=yes\"]", None),
+            ("[\"builds\"]", Some("no key=value")),
+            ("[\"=x\"]", Some("no key=value")),
+        ] {
+            std::fs::write(&file, format!("{entry}labels = {labels}\n")).unwrap();
             let read = super::settings(&workspace, Some(file.clone()));
             match refused {
-                None => assert!(read.is_ok(), "{backend}: {read:?}"),
+                None => assert!(read.is_ok(), "{labels}: {read:?}"),
                 Some(words) => {
                     let why = read.unwrap_err();
-                    assert!(why.contains(words), "{backend}: {why}");
+                    assert!(why.contains(words), "{labels}: {why}");
                 }
             }
         }
+        assert_eq!(
+            super::label_of("a=b=c").unwrap(),
+            ("a".into(), "b=c".into())
+        );
+    }
+
+    #[test]
+    fn a_machine_reads_its_secret_trimmed_and_refuses_none_or_an_empty_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = super::settings_of("[machine]\n");
+        assert!(
+            super::secret_of(&settings)
+                .unwrap_err()
+                .contains("names no secret")
+        );
+        let path = dir.path().join("secret");
+        std::fs::write(&path, "\n").unwrap();
+        settings.secret = Some(path.clone());
+        assert!(
+            super::secret_of(&settings)
+                .unwrap_err()
+                .contains("is empty")
+        );
+        std::fs::write(&path, "s3cret\n").unwrap();
+        assert_eq!(super::secret_of(&settings).unwrap(), b"s3cret");
     }
 
     #[cfg(target_os = "linux")]
@@ -1245,18 +964,28 @@ mod tests {
         let machine = |read: &Path| noded::MachineEntry {
             name: "m".into(),
             labels: Vec::new(),
-            backend: noded::Backend::Shell,
-            slots: 1,
-            serves: None,
-            service: None,
-            read: Some(vec![read.to_path_buf()]),
+            capacity: 1,
+            service: "compute-m".into(),
+            listen: "127.0.0.1:0".parse().unwrap(),
+            read: vec![read.to_path_buf()],
             connect: None,
+            cache: Some(std::path::PathBuf::from("/var/cache/ducktape-test")),
+            toolchains: Default::default(),
         };
         for overlapping in [dir.path(), home.as_path(), inside.as_path(), work.as_path()] {
             let refused =
                 super::confinement(&workspace, &work, &[machine(overlapping)]).unwrap_err();
             assert!(refused.contains("overlaps"), "{refused}");
         }
+        let tools = dir.path().join("tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        let mut caching = machine(&tools);
+        caching.cache = Some(tools.join("cache"));
+        let cached = super::confinement(&workspace, &work, &[caching]).unwrap_err();
+        assert!(
+            cached.contains("overlaps"),
+            "a run never reads a cache's layers: {cached}"
+        );
         let nowhere = dir.path().join("nowhere");
         let missing = super::confinement(&workspace, &work, &[machine(&nowhere)]).unwrap_err();
         assert!(missing.contains("does not resolve"), "{missing}");
@@ -1268,33 +997,6 @@ mod tests {
             }
             (plain, backend) => {
                 panic!("a shell machine reading /usr: {plain:?} under {backend:?}")
-            }
-        }
-    }
-
-    #[test]
-    fn a_pods_machine_names_its_service_and_no_other_machine_names_one() {
-        let dir = tempfile::tempdir().unwrap();
-        let workspace = noded::Workspace::at(dir.path());
-        let file = dir.path().join("m.toml");
-        let cases = [
-            ("pods", "service = \"pods\"\n", None),
-            ("pods", "", Some("names no service")),
-            ("shell", "service = \"pods\"\n", Some("only a pods machine")),
-            ("podman", "", None),
-        ];
-        for (backend, service, refused) in cases {
-            let text = format!(
-                "[machine]\n[[machine.machines]]\nname = \"m\"\nbackend = \"{backend}\"\nslots = 1\n{service}"
-            );
-            std::fs::write(&file, text).unwrap();
-            let read = super::settings(&workspace, Some(file.clone()));
-            match refused {
-                None => assert!(read.is_ok(), "{backend}: {read:?}"),
-                Some(words) => {
-                    let why = read.unwrap_err();
-                    assert!(why.contains(words), "{backend}: {why}");
-                }
             }
         }
     }

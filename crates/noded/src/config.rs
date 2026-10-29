@@ -89,6 +89,8 @@ pub struct MachineSettings {
     #[serde(default, deserialize_with = "memory")]
     pub memory: Option<u64>,
     pub work: Option<std::path::PathBuf>,
+    pub secret: Option<std::path::PathBuf>,
+    pub bwrap: Option<std::path::PathBuf>,
     #[serde(default)]
     pub machines: Vec<MachineEntry>,
 }
@@ -99,20 +101,14 @@ pub struct MachineEntry {
     pub name: String,
     #[serde(default)]
     pub labels: Vec<String>,
-    pub backend: Backend,
-    pub slots: u64,
-    pub serves: Option<Vec<u64>>,
-    pub service: Option<String>,
-    pub read: Option<Vec<std::path::PathBuf>>,
+    pub capacity: u64,
+    pub service: String,
+    pub listen: std::net::SocketAddr,
+    pub read: Vec<std::path::PathBuf>,
     pub connect: Option<Vec<u16>>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Backend {
-    Shell,
-    Podman,
-    Pods,
+    pub cache: Option<std::path::PathBuf>,
+    #[serde(default)]
+    pub toolchains: std::collections::BTreeMap<String, std::path::PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

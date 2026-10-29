@@ -54,8 +54,8 @@ use tokio::sync::watch;
 pub use carry::{Carry, carry_history, restore_archives, restore_history};
 pub use client::{Client, Upload};
 pub use config::{
-    Backend, ConsensusSettings, DEFAULT_HTTP, DEFAULT_LOG, LoadSettings, MachineEntry,
-    MachineSettings, NodeConfig, Settings, memory_quantity, permits,
+    ConsensusSettings, DEFAULT_HTTP, DEFAULT_LOG, LoadSettings, MachineEntry, MachineSettings,
+    NodeConfig, Settings, memory_quantity, permits,
 };
 pub use cores::{CpuList, pin_block_threads};
 pub use egress::lane::{LANE as EGRESS_LANE, Seating, seating, serve_halo_node};

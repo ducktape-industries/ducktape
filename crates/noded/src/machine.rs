@@ -360,39 +360,6 @@ pub fn supported(limits: &Limits) -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(any(target_os = "linux", test))]
-fn runs_parent(own: &str) -> Option<String> {
-    let path = own.lines().find_map(|line| line.strip_prefix("0::"))?;
-    let machine = path.strip_suffix(AGENT)?.strip_suffix('/')?;
-    let named = machine.rsplit('/').next() == Some(MACHINE);
-    named.then(|| machine.to_owned())
-}
-
-#[cfg(target_os = "linux")]
-pub fn runs_cgroup() -> std::io::Result<Option<String>> {
-    let own = std::fs::read_to_string("/proc/self/cgroup")?;
-    Ok(runs_parent(&own))
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn runs_cgroup() -> std::io::Result<Option<String>> {
-    Ok(None)
-}
-
-#[cfg(target_os = "linux")]
-pub fn narrowed() -> std::io::Result<Option<Vec<usize>>> {
-    let usable = crate::cores::usable()?;
-    let online = std::fs::read_to_string("/sys/devices/system/cpu/online")?;
-    let online = crate::cores::CpuList::parse(online.trim()).map_err(std::io::Error::other)?;
-    let fewer = online.cpus().iter().any(|cpu| !usable.contains(cpu));
-    Ok(fewer.then_some(usable))
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn narrowed() -> std::io::Result<Option<Vec<usize>>> {
-    Ok(None)
-}
-
 pub fn keep(
     workspace: &Workspace,
     http: SocketAddr,
@@ -552,18 +519,6 @@ mod tests {
         assert_eq!(Limits::of(&pinned, Some(&rpc)).cpus, Some(vec![2]));
         let unset = cap(&Limits::default());
         assert_eq!((unset.cap.word(), unset.reason), ("none", "memory_unset"));
-    }
-
-    #[test]
-    fn a_machine_finds_the_cgroup_its_runs_go_under_only_in_the_one_the_node_made() {
-        let made = "0::/system.slice/node.service/machine/agent\n";
-        assert_eq!(
-            runs_parent(made).as_deref(),
-            Some("/system.slice/node.service/machine")
-        );
-        assert_eq!(runs_parent("0::/user.slice/session-2.scope\n"), None);
-        assert_eq!(runs_parent("0::/x/agent\n"), None);
-        assert_eq!(runs_parent("12:memory:/machine/agent\n"), None);
     }
 
     #[cfg(unix)]
