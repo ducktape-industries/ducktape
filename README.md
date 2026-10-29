@@ -984,7 +984,9 @@ key's certificate) or the WebSocket `/v1/live`; nodes carry a track between
 their clients over halo's lane `ducktape/live`. `GET /v1/live/port` names the QUIC port, or
 none without `--live`, and then clients take the WebSocket. The clocks a client must honour are `live-wire`'s:
 `HANDSHAKE_WAIT` for each step of the handshake, `KEEP_ALIVE` and `IDLE` (a connection silent
-that long is closed, on either path), and `IDLE_SESSION` for a session holding nothing.
+that long is closed, on either path), and `IDLE_SESSION` for a session holding nothing. The node
+pings a websocket every `KEEP_ALIVE` too, so a browser, which cannot send a ping, keeps its
+socket open by the pongs it answers.
 
 ```sh
 ducktape run --listen 127.0.0.1:9000 --http 127.0.0.1:8844 --halo 0.0.0.0:9100   # the tunnel serves https://b.example.org from 127.0.0.1:8844

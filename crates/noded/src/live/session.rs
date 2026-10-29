@@ -12,8 +12,8 @@ use bytes::Bytes;
 use futures::{SinkExt as _, StreamExt as _};
 use halo::{Class, Pacer};
 use live_wire::{
-    Alias, CONTROL_BYTES, Control, DatagramHeader, Ending, GroupHeader, IDLE, MAX_STREAM_OBJECT,
-    Priority, WS_MESSAGE, WsFrame,
+    Alias, CONTROL_BYTES, Control, DatagramHeader, Ending, GroupHeader, IDLE, KEEP_ALIVE,
+    MAX_STREAM_OBJECT, Priority, WS_MESSAGE, WsFrame,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::futures::Notified;
@@ -774,8 +774,18 @@ fn ws_group_frames(header: GroupHeader, objects: &[Bytes], end: Option<bool>) ->
 }
 
 async fn ws_writing(mut sink: WsSink, mut egress: Egress) {
+    let mut ping = tokio::time::interval(KEEP_ALIVE);
     loop {
-        let frames = match egress.next().await {
+        let drained = tokio::select! {
+            drained = egress.next() => drained,
+            _ = ping.tick() => {
+                if sink.send(Message::Ping(Default::default())).await.is_err() {
+                    return;
+                }
+                continue;
+            }
+        };
+        let frames = match drained {
             Drained::Out(Out::Control(control)) => vec![WsFrame::Control(control)],
             Drained::Out(Out::Object { header, body, .. }) => vec![WsFrame::Group {
                 header,
