@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# watch: duckpond's alarms, off the chain and read-only. Each sample reads the node's and the public /v1/status, ccs, harness's model budget, the Kubernetes API, the Deployments duckpond runs on, the run container of the warm pod /shared/tools/warm-pod names, and judges each alert rule (a metric, its line and its channel: block rate, disks, each conversation's cache hit rate) that WATCH_RULES and the files document WATCH_RULES_FILE declare; once a UTC day it reads what each app release channel WATCH_CHANGELOG names has published.
+# watch: duckpond's alarms, off the chain and read-only. Each sample reads the node's and the public /v1/status, ccs, harness's model budget, the Kubernetes API, the Deployments duckpond runs on, the run container of the warm pod /shared/tools/warm-pod names, and judges each alert rule (a metric, its line and its channel: block rate, disks, each conversation's cache hit rate, booked wakes overdue) that WATCH_RULES and the files document WATCH_RULES_FILE declare; once a UTC day it reads what each app release channel WATCH_CHANGELOG names has published.
 # It posts to chat channel `alerts`, or a rule's own channel, when a check turns bad and when it is good again, never waiting on a block, and hands an alert that no block carries by the next sample to the pager command `WATCH_PAGER` names; a channel that published posts one entry of the release notes merged since its last one to the changelog's channel.
 # ops/k8s/watch/watch.yaml runs it on fabrics-1, watch-test.py tests it, and `watch.py once` prints one sample.
 import json
@@ -22,9 +22,11 @@ RATE_WINDOW_S = 40
 ATTEMPTS_PER_LINE = 10
 ALLOWED = "allowed"
 GB = 10**9
-METRICS = ("block_rate", "disk_free_bytes", "disk_free_percent", "disk_used_percent", "conversation_hit_rate")
+METRICS = ("block_rate", "disk_free_bytes", "disk_free_percent", "disk_used_percent", "conversation_hit_rate", "overdue_wakes")
 DISK_METRICS = ("disk_free_bytes", "disk_free_percent", "disk_used_percent")
 HIT_RATE = "conversation_hit_rate"
+OVERDUE = "overdue_wakes"
+WAKE = "ducktape-industries/wake"
 HOUR_MS = 3_600_000
 SERVICE_ACCOUNT = Path("/var/run/secrets/kubernetes.io/serviceaccount")
 LEVELS = {"alert_unposted": "warn", "check_unread": "warn", "page_failed": "warn"}
@@ -183,6 +185,7 @@ class Rule:
     path: str = ""
     floor: float = 0
     channel: str = ""
+    blocks: int = 0
 
     @staticmethod
     def of(row):
@@ -205,11 +208,17 @@ class Rule:
         floor_without_hit_rate = floor is not None and metric != HIT_RATE
         if floor_without_hit_rate:
             raise ValueError(f"rule {name} sets a floor of uncached tokens, which only {HIT_RATE} has")
+        blocks = row.get("blocks")
+        blocks_without_overdue = blocks is not None and metric != OVERDUE
+        if blocks_without_overdue:
+            raise ValueError(f"rule {name} counts wakes some blocks past their block, which only {OVERDUE} reads")
+        if int(blocks or 0) < 0:
+            raise ValueError(f"rule {name} counts wakes 0 blocks or more past their block, not {blocks}")
         after = int(row.get("after", TURN_AFTER))
         if after < 1:
             raise ValueError(f"rule {name} turns after one sample or more, not {after}")
         clear = None if row.get("clear") is None else float(row["clear"])
-        rule = Rule(name, row["label"], metric, float(row[sides[0]]), bad_at_or_over, clear, after, row.get("path", ""), float(floor or 0), row.get("channel", ""))
+        rule = Rule(name, row["label"], metric, float(row[sides[0]]), bad_at_or_over, clear, after, row.get("path", ""), float(floor or 0), row.get("channel", ""), int(blocks or 0))
         on_the_bad_side = clear is not None and not past_on_the_good_side(rule, clear)
         if on_the_bad_side:
             raise ValueError(f"rule {name}'s clear line {clear:g} is not past its line {rule.line:g} on the good side")
@@ -259,6 +268,8 @@ def amount(metric, line):
             return f"{line:g} blocks/s"
         case "conversation_hit_rate":
             return f"{line:g}% hit rate"
+        case "overdue_wakes":
+            return f"{line:g} wake" if line == 1 else f"{line:g} wakes"
 
 
 def rule_text(rule):
@@ -266,6 +277,8 @@ def rule_text(rule):
     text = f"{bad} {amount(rule.metric, rule.line)}"
     if rule.floor:
         text = f"{text} once {rule.floor:,.0f} tokens are uncached"
+    if rule.metric == OVERDUE:
+        text = f"{text} more than {rule.blocks} blocks past its block"
     return text if rule.clear is None else f"{text}, {good} {amount(rule.metric, rule.clear)}"
 
 
@@ -690,6 +703,34 @@ def hit_rate_readings(rule, rows, held, names):
     return readings
 
 
+def overdue_rows(cli, blocks):
+    rows, after = [], None
+    while True:
+        page = cli.query(WAKE, {"overdue": {"blocks": blocks, "page": {"after": after, "limit": None}}})["overdue"]
+        rows.extend(page["items"])
+        after = page["next"]
+        if after is None:
+            return rows, page["height"]
+
+
+def overdue_text(rule, rows, height, names):
+    if not rows:
+        return f"no booked wake is more than {rule.blocks} blocks past its block at block {height}; {rule_text(rule)}"
+    oldest = min(rows, key=lambda row: (row["event"]["height"]["height"], row["id"]))
+    due = oldest["event"]["height"]["height"]
+    count = "1 booked wake is" if len(rows) == 1 else f"{len(rows)} booked wakes are"
+    return f"{count} more than {rule.blocks} blocks past their block at block {height}; the oldest, wake {oldest['id']} of {names.agent(oldest['account'])}, was due at block {due}, {height - due} blocks ago; {rule_text(rule)}"
+
+
+def overdue_read(rule, cli, names, posted=None):
+    try:
+        rows, height = overdue_rows(cli, rule.blocks)
+        text = overdue_text(rule, rows, height, names)
+    except Unread as error:
+        return unread(rule_check(rule), rule.label, f"wake did not answer: {error}")
+    return rule_reading(rule, rule_check(rule), rule.label, is_bad(rule, len(rows), posted), text)
+
+
 def without_good_entities(state):
     checks = {check: row for check, row in state["checks"].items() if row["seen"] == BAD or not is_per_entity(check)}
     return {**state, "checks": checks}
@@ -963,6 +1004,8 @@ class Watch:
                     readings.append(disk_read(rule, self.stat, held.get(rule_check(rule))))
                 case "conversation_hit_rate":
                     readings.extend(hit_rate_readings(rule, meter, held, self.names))
+                case "overdue_wakes":
+                    readings.append(overdue_read(rule, self.cli, self.names, held.get(rule_check(rule))))
         return readings
 
     def sample(self, now_ms):

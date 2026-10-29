@@ -58,6 +58,7 @@ RATE = watch.Rule.of({"name": "rate", "label": "block rate", "metric": "block_ra
 RULES_FILE = "/shared/ops/alerts/rules.json"
 HITS = {"name": "hits", "label": "cache hits", "metric": "conversation_hit_rate", "under": 80, "clear": 85, "floor": 1000, "channel": "spend"}
 HOUR = watch.HOUR_MS // 1000
+LATE = {"name": "late", "label": "booked wakes overdue", "metric": "overdue_wakes", "at": 1, "blocks": 60}
 
 
 def rule(metric, **line):
@@ -66,6 +67,10 @@ def rule(metric, **line):
 
 def spent(agent, conversation, read, written):
     return {"hour": 0, "agent": agent, "conversation": conversation, "usage": {"input": written // 2, "output": 10**9, "cache_read": read, "cache_write": written - written // 2}}
+
+
+def booked(wake, account, height):
+    return {"id": wake, "account": account, "made": height - 10, "event": {"height": {"height": height}}, "ended": None}
 
 
 def hover_samples():
@@ -156,6 +161,9 @@ class FakeCli:
         self.refusing = set()
         self.meter = {}
         self.meter_hours = []
+        self.wakes = []
+        self.wake_height = 1
+        self.wake_blocks = []
         self.names = {21: "tech"}
         self.places = {7: "chat/j-713"}
 
@@ -172,7 +180,19 @@ class FakeCli:
         more = start + FORGE_PAGE < len(rows)
         return {"meter": {"height": 1, "items": rows[start : start + FORGE_PAGE], "next": str(start + FORGE_PAGE) if more else None}}
 
+    def wake_answer(self, query):
+        if isinstance(self.wakes, Exception):
+            raise self.wakes
+        asked = query["overdue"]
+        self.wake_blocks.append(asked["blocks"])
+        rows = [row for row in self.wakes if row["event"]["height"]["height"] + asked["blocks"] < self.wake_height]
+        start = int(asked["page"]["after"] or "0")
+        more = start + FORGE_PAGE < len(rows)
+        return {"overdue": {"height": self.wake_height, "items": rows[start : start + FORGE_PAGE], "next": str(start + FORGE_PAGE) if more else None}}
+
     def query(self, program, query, confirmed=False):
+        if program == watch.WAKE:
+            return self.wake_answer(query)
         if program == "identity":
             number = query["profile"]["number"]
             return {"profile": {"number": number, "name": self.names[number]} if number in self.names else None}
@@ -805,6 +825,7 @@ class Rules(unittest.TestCase):
     def test_a_rule_names_a_known_metric_one_line_and_what_its_metric_reads(self):
         good = {"name": "r", "label": "r", "metric": "conversation_hit_rate", "under": 80}
         self.assertEqual((watch.Rule.of(good).after, watch.Rule.of(good).floor), (watch.TURN_AFTER, 0))
+        self.assertEqual((watch.Rule.of(LATE).blocks, watch.Rule.of(good).blocks), (60, 0))
         broken = [
             {**good, "at": 2},
             {"name": "r", "label": "r", "metric": "conversation_hit_rate"},
@@ -813,6 +834,8 @@ class Rules(unittest.TestCase):
             {"name": "r", "label": "r", "metric": "conversation_hit_rate", "at": 80},
             {"name": "r", "label": "r", "metric": "disk_free_bytes", "under": 1},
             {"name": "r", "label": "r", "metric": "block_rate", "under": 1, "floor": 2},
+            {"name": "r", "label": "r", "metric": "block_rate", "under": 1, "blocks": 60},
+            {**LATE, "blocks": -1},
             {**good, "after": 0},
             {**good, "clear": 70},
         ]
@@ -905,6 +928,41 @@ class HitRate(unittest.TestCase):
         self.assertTrue(texts[0].startswith("🔴 cache hits: tech (21), conversation 7 in chat/j-713: 10.0% hit rate"))
         self.assertEqual(texts[1], f"🔴 alert rules {RULES_FILE}: ValueError: rules named twice: rate; holding the 1 rules it held before")
         self.assertEqual(held["rows"], [HITS])
+
+
+class OverdueWakes(unittest.TestCase):
+    watcher = HitRate.watcher
+
+    def test_booked_wakes_past_their_block_by_more_than_blocks_post_once_naming_the_oldest_and_are_good_again_once_none_is(self):
+        cli = FakeCli()
+        cli.names[17] = "chief"
+        cli.wake_height = 1000
+        cli.wakes = [booked(11, 21, 950)]
+        posted = []
+        with tempfile.TemporaryDirectory() as temp:
+            watcher, _ = self.watcher(cli, Clock(), temp, (watch.Rule.of(LATE),))
+            watcher.tick()
+            posted.append(len(cli.ops))
+            cli.wake_height = 1100
+            cli.wakes = [booked(11, 21, 950), booked(4, 17, 900), booked(12, 21, 950), booked(13, 21, 1090)]
+            for _ in range(2):
+                watcher.tick()
+                posted.append(len(cli.ops))
+            wakes, cli.wakes = cli.wakes, watch.Unread("wake down")
+            watcher.tick()
+            posted.append(len(cli.ops))
+            cli.wakes = [wakes[-1]]
+            for _ in range(2):
+                watcher.tick()
+                posted.append(len(cli.ops))
+        self.assertEqual(posted, [0, 0, 1, 1, 1, 2])
+        self.assertEqual(set(cli.wake_blocks), {60})
+        self.assertEqual({op["post_message"]["channel_id"] for op in cli.ops}, {"alerts"})
+        texts = [op["post_message"]["blocks"][0]["paragraph"][0]["text"] for op in cli.ops]
+        line = "bad at 1 wake more than 60 blocks past its block"
+        bad = f"🔴 booked wakes overdue: 3 booked wakes are more than 60 blocks past their block at block 1100; the oldest, wake 4 of chief (17), was due at block 900, 200 blocks ago; {line}"
+        good = f"🟢 booked wakes overdue is good again: no booked wake is more than 60 blocks past its block at block 1100; {line}"
+        self.assertEqual(texts, [bad, good])
 
 
 def oid(n):

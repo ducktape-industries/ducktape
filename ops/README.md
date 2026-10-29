@@ -580,6 +580,11 @@ one up for another network.
       and only once the conversation's uncached tokens (cache_write + input)
       this hour reach the rule's `floor` (0 by default). An alert names the
       agent and the conversation's place;
+    - `overdue_wakes`: how many open height wakes are more than the rule's
+      `blocks` (0 by default) past their block, from wake's `Overdue`, which
+      reads only the wakes still booked. Such a wake's scheduler entry ran,
+      or went elsewhere, without ending it. An alert names the oldest
+      one, its account and how late it is;
   - the node's `/v1/status`, and the public one at
     `duckpond.ducktape.industries` while the node's answers;
   - harness's `BudgetFacts`: bad while any account or window has an Anthropic
