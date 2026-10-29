@@ -1,4 +1,4 @@
-use abi::role::crosspond::{LONGEST_OP_PROOF, PROGRAM_ID, StateProof, max_packet};
+use abi::role::crosspond::{Body, LONGEST_OP_PROOF, PROGRAM_ID, StateProof, max_packet};
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
 
@@ -13,9 +13,11 @@ fn packet(op: Vec<u8>) -> Packet {
         seq: u64::MAX,
         from: u64::MAX,
         name: "chief".into(),
-        via: None,
-        port: "chat".into(),
-        op,
+        body: Body::Op {
+            via: None,
+            port: "chat".into(),
+            op,
+        },
         sent: u64::MAX,
         deadline: None,
     }

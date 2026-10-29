@@ -1,6 +1,7 @@
 use abi::role::crosspond::{
-    Acked, CertificateKind, Header, Holder, Op, Packet, Proven, ProvenAck, ProvenLow, Query, Reply,
-    Settled, StateProof, Status, commitment_key, low_key, settled_key,
+    Acked, Body, Bound, Callback, CertificateKind, Channel, ChannelId, ChannelState, Header, Holder,
+    Op, Packet, Proven, ProvenAck, ProvenLow, Query, Received, Reply, Settled, StateProof, Status,
+    commitment_key, low_key, settled_key,
 };
 use abi::{Foreign, Refusal};
 
@@ -15,11 +16,21 @@ fn packet() -> Packet {
         seq: 1,
         from: 18,
         name: "chief".into(),
-        via: None,
-        port: "chat".into(),
-        op: vec![7],
+        body: Body::Op {
+            via: None,
+            port: "chat".into(),
+            op: vec![7],
+        },
         sent: 9,
         deadline: None,
+    }
+}
+
+fn channel() -> ChannelId {
+    ChannelId {
+        opener: [1; 32],
+        port: "chat".into(),
+        number: 3,
     }
 }
 
@@ -256,6 +267,32 @@ fn the_crosspond_role_takes_its_ops_at_their_tags() {
                 },
             },
         ),
+        (
+            12,
+            Op::Bind {
+                port: "chat".into(),
+                callback: vec![40],
+            },
+        ),
+        (
+            13,
+            Op::OpenChannel {
+                port: "chat".into(),
+                number: 3,
+                to: network,
+                to_port: "dm".into(),
+                account: None,
+            },
+        ),
+        (
+            14,
+            Op::Transmit {
+                channel: channel(),
+                data: vec![7],
+                deadline: Some(5),
+                account: Some(18),
+            },
+        ),
     ];
     for (expected, op) in ops {
         assert_eq!(tag(&op), expected, "{op:?}");
@@ -299,6 +336,10 @@ fn the_crosspond_role_asks_and_answers_at_its_tags() {
         },
         Query::Holder,
         Query::Alias(Foreign::ALIASES | 7),
+        Query::Channel(channel()),
+        Query::Bound {
+            port: "chat".into(),
+        },
     ];
     for (expected, query) in queries.into_iter().enumerate() {
         assert_eq!(usize::from(tag(&query)), expected, "{query:?}");
@@ -319,6 +360,16 @@ fn the_crosspond_role_asks_and_answers_at_its_tags() {
         Reply::Alias(Some(Foreign {
             network,
             account: 18,
+        })),
+        Reply::Channel(Some(Channel {
+            port: "dm".into(),
+            network,
+            counterparty_port: "chat".into(),
+            state: ChannelState::Open,
+        })),
+        Reply::Bound(Some(Bound {
+            owner: "chat".into(),
+            callback: vec![40],
         })),
     ];
     let holders = [
@@ -394,4 +445,75 @@ fn a_foreign_alias_is_in_the_alias_range_and_names_one_network_and_account() {
     assert_eq!(of(1, 18), of(1, 18));
     assert_ne!(aliases[0], aliases[1]);
     assert_ne!(aliases[0], aliases[2]);
+}
+
+#[test]
+fn a_channel_packet_its_callbacks_and_its_outcome_read_at_their_tags() {
+    let bodies = [
+        packet().body,
+        Body::Open {
+            channel: channel(),
+            to_port: "dm".into(),
+        },
+        Body::Data {
+            channel: channel(),
+            data: vec![7],
+        },
+    ];
+    for (expected, body) in bodies.into_iter().enumerate() {
+        assert_eq!(usize::from(tag(&body)), expected, "{body:?}");
+        assert_eq!(abi::decode::<Body>(&abi::encode(&body)).unwrap(), body);
+    }
+    let refused = Refusal::new("unauthorized", "dm takes no channel from chat");
+    let callbacks = [
+        Callback::Open {
+            channel: channel(),
+            port: "dm".into(),
+            network: [2; 32],
+        },
+        Callback::Opened {
+            channel: channel(),
+            result: Err(refused.clone()),
+        },
+        Callback::Recv {
+            channel: channel(),
+            seq: 1,
+            data: vec![7],
+        },
+        Callback::Ack {
+            channel: channel(),
+            seq: 1,
+            data: vec![7],
+            result: Ok(vec![8]),
+        },
+        Callback::Timeout {
+            channel: channel(),
+            seq: 1,
+            data: vec![7],
+        },
+    ];
+    for (expected, callback) in callbacks.into_iter().enumerate() {
+        assert_eq!(usize::from(tag(&callback)), expected, "{callback:?}");
+        assert_eq!(
+            abi::decode::<Callback>(&abi::encode(&callback)).unwrap(),
+            callback
+        );
+    }
+    let received = [Received::Ran(Err(refused.clone())), Received::Late];
+    for (expected, outcome) in received.into_iter().enumerate() {
+        assert_eq!(usize::from(tag(&outcome)), expected, "{outcome:?}");
+    }
+    let states = [
+        ChannelState::Opening,
+        ChannelState::Accepting,
+        ChannelState::Open,
+        ChannelState::Refused(refused),
+    ];
+    for (expected, state) in states.into_iter().enumerate() {
+        assert_eq!(usize::from(tag(&state)), expected, "{state:?}");
+    }
+    assert_eq!(
+        abi::encode(&channel()),
+        [&[1u8; 32][..], &4u32.to_le_bytes(), b"chat", &3u64.to_le_bytes()].concat()
+    );
 }
