@@ -304,7 +304,11 @@ fn the_crosspond_role_asks_and_answers_at_its_tags() {
         Reply::Linked(vec![network]),
         Reply::Holder(Holder::Accounts(vec![17, 21])),
     ];
-    let holders = [Holder::Vote, Holder::Account(17), Holder::Accounts(vec![17])];
+    let holders = [
+        Holder::Vote,
+        Holder::Account(17),
+        Holder::Accounts(vec![17]),
+    ];
     for (expected, holder) in holders.into_iter().enumerate() {
         assert_eq!(usize::from(tag(&holder)), expected, "{holder:?}");
     }
