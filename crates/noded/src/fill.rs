@@ -5,8 +5,7 @@
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use futures::stream::{FuturesUnordered, StreamExt as _};
@@ -38,6 +37,7 @@ pub(crate) async fn fill<E: Context>(
         keeping: FuturesUnordered::new(),
         width: width(),
         following: Some(following),
+        streams: None,
     };
     let context = daemon.context.child("fill");
     let streamed = statesync::fill(context, pause, source, missing, &mut held).await;
@@ -89,41 +89,123 @@ pub(crate) fn put_by<E: Context>(daemon: &Daemon<E>, block: &node::Block) -> Vec
         .collect()
 }
 
+#[derive(Default)]
+pub(crate) struct Streams {
+    asked: Mutex<BTreeSet<BlobId>>,
+    answered: tokio::sync::Notify,
+}
+
+impl Streams {
+    fn asked(&self) -> MutexGuard<'_, BTreeSet<BlobId>> {
+        self.asked
+            .lock()
+            .expect("the streamed blob ids are never poisoned")
+    }
+
+    fn claim(&self, ids: impl IntoIterator<Item = BlobId>) -> Vec<BlobId> {
+        let mut asked = self.asked();
+        ids.into_iter().filter(|id| asked.insert(*id)).collect()
+    }
+
+    fn answered(&self, ids: &[BlobId]) {
+        let mut asked = self.asked();
+        for id in ids {
+            asked.remove(id);
+        }
+        drop(asked);
+        self.answered.notify_waiters();
+    }
+
+    fn in_flight(&self, ids: &[BlobId]) -> usize {
+        let asked = self.asked();
+        ids.iter().filter(|id| asked.contains(id)).count()
+    }
+
+    pub(crate) async fn settled(&self, ids: &[BlobId], pause: Duration) {
+        let mut left = self.in_flight(ids);
+        let mut deadline = tokio::time::Instant::now() + pause;
+        loop {
+            let mut answered = std::pin::pin!(self.answered.notified());
+            answered.as_mut().enable();
+            let still_in_flight = self.in_flight(ids);
+            if still_in_flight == 0 {
+                return;
+            }
+            let some_were_answered = still_in_flight < left;
+            if some_were_answered {
+                left = still_in_flight;
+                deadline = tokio::time::Instant::now() + pause;
+            }
+            let stalled = tokio::time::timeout_at(deadline, answered).await.is_err();
+            if stalled {
+                tracing::warn!(
+                    target: "ducktape::sync",
+                    event = "bundle_stalled",
+                    left,
+                    pause_ms = pause.as_millis() as u64,
+                    "no blob of the bundle a block reads was answered for a block time; the block applies again without waiting for the rest"
+                );
+                return;
+            }
+        }
+    }
+}
+
+pub(crate) fn landing<E: Context>(
+    daemon: &Arc<Daemon<E>>,
+    source: &Client,
+    block: &node::Block,
+    streams: &Arc<Streams>,
+) {
+    let puts = streams.claim(put_by(daemon, block));
+    if puts.is_empty() {
+        return;
+    }
+    stream(daemon, source, puts, streams, "put_landed");
+}
+
 pub(crate) fn batch<E: Context>(
     daemon: &Arc<Daemon<E>>,
     source: &Client,
     id: BlobId,
-    block: &node::Block,
-    batching: &Arc<AtomicBool>,
+    streams: &Arc<Streams>,
+) -> Vec<BlobId> {
+    let bundle = daemon.blobs.bundled(&id);
+    let mut named = BTreeSet::new();
+    let wanted: Vec<BlobId> = std::iter::once(id)
+        .chain(bundle.iter().copied())
+        .chain(daemon.blobs.wanted())
+        .filter(|wanted| named.insert(*wanted))
+        .collect();
+    let ids = streams.claim(wanted);
+    if !ids.is_empty() {
+        stream(daemon, source, ids, streams, "block_missed");
+    }
+    bundle
+}
+
+fn stream<E: Context>(
+    daemon: &Arc<Daemon<E>>,
+    source: &Client,
+    ids: Vec<BlobId>,
+    streams: &Arc<Streams>,
+    cause: &'static str,
 ) {
-    let busy = batching.swap(true, Ordering::AcqRel);
-    if busy {
-        return;
-    }
-    let mut first = vec![id];
-    for put in put_by(daemon, block) {
-        if !first.contains(&put) {
-            first.push(put);
-        }
-    }
     let asking = daemon.clone();
     let source = source.clone();
-    let batching = batching.clone();
+    let streams = streams.clone();
     daemon.context.child("batch").spawn(move |_| async move {
-        wanted(&asking, &source, first).await;
-        batching.store(false, Ordering::Release);
+        streamed(&asking, &source, ids, &streams, cause).await;
     });
 }
 
-async fn wanted<E: Context>(daemon: &Daemon<E>, source: &Client, first: Vec<BlobId>) {
-    let mut ids = first;
-    let others: Vec<BlobId> = daemon
-        .blobs
-        .wanted()
-        .into_iter()
-        .filter(|wanted| !ids.contains(wanted))
-        .collect();
-    ids.extend(others);
+async fn streamed<E: Context>(
+    daemon: &Daemon<E>,
+    source: &Client,
+    ids: Vec<BlobId>,
+    streams: &Streams,
+    cause: &'static str,
+) {
     let asked = ids.len();
     let mut held = Held {
         blobs: &daemon.blobs,
@@ -131,11 +213,12 @@ async fn wanted<E: Context>(daemon: &Daemon<E>, source: &Client, first: Vec<Blob
         keeping: FuturesUnordered::new(),
         width: width(),
         following: None,
+        streams: Some(streams),
     };
     let answers = source.stream_blobs(ids.clone());
     futures::pin_mut!(answers);
     let mut failed: Option<String> = None;
-    for id in ids {
+    for id in ids.iter().copied() {
         let answer = match answers.next().await {
             Some(Ok(answer)) => answer,
             Some(Err(error)) => {
@@ -145,6 +228,7 @@ async fn wanted<E: Context>(daemon: &Daemon<E>, source: &Client, first: Vec<Blob
             None => break,
         };
         let Some(framed) = answer else {
+            streams.answered(&[id]);
             continue;
         };
         if let Err(error) = held.install(id, framed).await {
@@ -155,18 +239,21 @@ async fn wanted<E: Context>(daemon: &Daemon<E>, source: &Client, first: Vec<Blob
     if let Err(error) = held.drained().await {
         failed.get_or_insert(error.to_string());
     }
+    streams.answered(&ids);
     let landed = held.landed.len();
     match failed {
         None => tracing::info!(
             target: "ducktape::sync",
             event = "blobs_batched",
+            cause,
             asked,
             landed,
-            "a block read a blob this node lacks; beside fetching it, the node asked its source in one stream for it, every blob the block puts, and every blob it still wants"
+            "the node asked its source in one stream for blobs a block put or read that it lacks, with every blob it still wants"
         ),
         Some(error) => tracing::warn!(
             target: "ducktape::sync",
             event = "blobs_unbatched",
+            cause,
             asked,
             landed,
             %error,
@@ -202,6 +289,7 @@ struct Held<'a> {
     keeping: FuturesUnordered<Pin<Box<dyn Future<Output = Keep> + Send + 'a>>>,
     width: usize,
     following: Option<futures::channel::oneshot::Sender<()>>,
+    streams: Option<&'a Streams>,
 }
 
 impl Held<'_> {
@@ -214,6 +302,9 @@ impl Held<'_> {
     }
 
     fn kept(&mut self, (id, kept): Keep) -> statesync::Result<()> {
+        if let Some(streams) = self.streams {
+            streams.answered(&[id]);
+        }
         match kept {
             Ok(Kept::Landed) => {
                 self.landed.insert(id);
@@ -331,5 +422,70 @@ impl<E: Context> Daemon<E> {
             self.blobs.store().remove(&id)?;
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use abi::BlobId;
+    use futures::FutureExt as _;
+
+    use super::Streams;
+
+    const PAUSE: Duration = Duration::from_secs(1);
+
+    fn id(n: u8) -> BlobId {
+        BlobId::Sha256([n; 32])
+    }
+
+    #[test]
+    fn a_blob_already_in_a_stream_is_not_claimed_again_until_it_is_answered() {
+        let streams = Streams::default();
+        assert_eq!(streams.claim([id(1), id(2)]), vec![id(1), id(2)]);
+        assert_eq!(streams.claim([id(2), id(3)]), vec![id(3)]);
+        streams.answered(&[id(2)]);
+        assert_eq!(streams.claim([id(2)]), vec![id(2)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_read_waits_until_every_blob_of_its_bundle_in_a_stream_is_answered() {
+        let streams = Streams::default();
+        streams.claim([id(1), id(2)]);
+        let bundle = [id(1), id(2), id(9)];
+        let settled = streams.settled(&bundle, PAUSE);
+        let mut settled = std::pin::pin!(settled);
+        assert_eq!(settled.as_mut().now_or_never(), None);
+        streams.answered(&[id(1)]);
+        assert_eq!(settled.as_mut().now_or_never(), None);
+        streams.answered(&[id(2)]);
+        assert_eq!(settled.as_mut().now_or_never(), Some(()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_read_of_a_bundle_no_stream_carries_does_not_wait() {
+        let streams = Streams::default();
+        streams.claim([id(5)]);
+        let bundle = [id(1), id(2)];
+        assert_eq!(streams.settled(&bundle, PAUSE).now_or_never(), Some(()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_read_stops_waiting_once_its_bundle_goes_a_block_time_unanswered() {
+        let streams = Streams::default();
+        streams.claim([id(1), id(2)]);
+        let bundle = [id(1), id(2)];
+        let settled = streams.settled(&bundle, PAUSE);
+        let mut settled = std::pin::pin!(settled);
+        assert_eq!(settled.as_mut().now_or_never(), None);
+        tokio::time::advance(PAUSE * 3 / 5).await;
+        streams.answered(&[id(1)]);
+        assert_eq!(settled.as_mut().now_or_never(), None);
+        tokio::time::advance(PAUSE * 3 / 5).await;
+        assert_eq!(settled.as_mut().now_or_never(), None);
+        tokio::time::advance(PAUSE * 2 / 5).await;
+        assert_eq!(settled.as_mut().now_or_never(), Some(()));
+        assert_eq!(streams.in_flight(&bundle), 1);
     }
 }

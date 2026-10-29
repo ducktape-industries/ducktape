@@ -925,7 +925,7 @@ async fn start<E: Context>(
             rpc_cpus,
             unmarked: None,
             corrupt: false,
-            batching: Arc::default(),
+            streams: Arc::default(),
             workspace: workspace.clone(),
             closed: None,
         };
@@ -1310,7 +1310,7 @@ struct Writing<E: Context> {
     rpc_cpus: Vec<usize>,
     unmarked: Option<u64>,
     corrupt: bool,
-    batching: Arc<std::sync::atomic::AtomicBool>,
+    streams: Arc<crate::fill::Streams>,
     workspace: Workspace,
     closed: Option<Arc<statesync::Published<E>>>,
 }
@@ -1767,6 +1767,9 @@ fn published<E: Context>(node: &Node<E>, daemon: &Daemon<E>, anchor: Option<Anch
 }
 
 async fn holding<E: Context>(writing: &mut Writing<E>, block: &Block) -> Result<Held> {
+    if let Some(source) = &writing.source {
+        crate::fill::landing(&writing.daemon, source, block, &writing.streams);
+    }
     loop {
         let applied = writing.node.apply(block).await;
         let Err(node::Error::Host(host::Error::BlobUnavailable(id))) = applied else {
@@ -1782,15 +1785,18 @@ async fn holding<E: Context>(writing: &mut Writing<E>, block: &Block) -> Result<
         );
         let daemon = writing.daemon.clone();
         let source = writing.source.clone();
-        let batching = writing.batching.clone();
+        let streams = writing.streams.clone();
         let fetching = async {
             match &source {
                 Some(source) => {
-                    crate::fill::batch(&daemon, source, id, block, &batching);
-                    daemon
+                    let bundle = crate::fill::batch(&daemon, source, id, &streams);
+                    let fetched = daemon
                         .blobs
                         .fetch_or(id, halo::Class::Critical, source)
-                        .await
+                        .await;
+                    let pause = Duration::from_millis(daemon.descriptor.block_time_ms);
+                    streams.settled(&bundle, pause).await;
+                    fetched
                 }
                 None => daemon.blobs.fetch(id, halo::Class::Critical).await,
             }

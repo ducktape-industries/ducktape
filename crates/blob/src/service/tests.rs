@@ -15,7 +15,7 @@ use halo::{Class, Halo, Lane, Queues, Seat};
 use super::{
     Config, Kept, Parted, Service, Source, TransferFailure, Turn, answer, generation_path, seed,
 };
-use crate::contract::LANE;
+use crate::contract::{Bundle, Custody, Entry, LANE};
 use crate::{Blobs, frame, id_of};
 
 mod recovery;
@@ -468,6 +468,36 @@ fn a_cut_after_every_named_byte_still_stages_and_submits_the_put_on_resume() {
             matches!(resumed, Parted::Whole { .. }),
             "a resume stages and submits a put whose every byte arrived"
         );
+    });
+}
+
+#[test]
+fn a_blob_names_every_other_blob_of_its_open_bundle_the_node_lacks() {
+    runtime::Runner::default().start(|context| async move {
+        let (asker, _) = member(&context.child("asker"), 2);
+        let dir = tempfile::tempdir().unwrap();
+        let store = Blobs::open(dir.path()).unwrap();
+        let framed: Vec<Vec<u8>> = (0..3u8).map(|n| frame("chunk", &[n]).unwrap()).collect();
+        let entries: Vec<Entry> = framed
+            .iter()
+            .map(|framed| Entry::of(framed).unwrap())
+            .collect();
+        let bundle = Bundle {
+            putter: 63,
+            height: 1,
+            blobs: entries.clone(),
+            custody: Custody::Held { since: 1 },
+        };
+        let service = Service::start(asker, store, vec![(7, bundle)], Config::default()).unwrap();
+        assert_eq!(
+            service.keep(entries[2].id, framed[2].clone()).await,
+            Ok(Kept::Landed)
+        );
+        let mut absent = vec![entries[0].id, entries[1].id];
+        absent.sort();
+        assert_eq!(service.bundled(&entries[1].id), absent);
+        let alone = id_of(abi::HashKind::Sha256, &frame("chunk", b"alone").unwrap()).unwrap();
+        assert!(service.bundled(&alone).is_empty());
     });
 }
 

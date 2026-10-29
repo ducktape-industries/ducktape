@@ -2,7 +2,7 @@
 // halo and receipts what it holds. noded starts it, tells it each applied block and asks it
 // for a blob it lacks, from the members and then from a source it names.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -303,6 +303,21 @@ impl Service {
         wanted
             .into_iter()
             .filter(|id| !self.inner.store.has(id))
+            .collect()
+    }
+
+    pub fn bundled(&self, id: &BlobId) -> Vec<BlobId> {
+        let named: BTreeSet<BlobId> = self
+            .inner
+            .state()
+            .open
+            .values()
+            .filter(|open| open.bundle.blobs.iter().any(|entry| entry.id == *id))
+            .flat_map(|open| open.bundle.blobs.iter().map(|entry| entry.id))
+            .collect();
+        named
+            .into_iter()
+            .filter(|named| !self.inner.store.has(named))
             .collect()
     }
 
