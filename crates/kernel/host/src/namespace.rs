@@ -37,7 +37,7 @@ const UNANNOUNCED: Option<u64> = None;
 const LAYOUT_FROM: [(&[u8], Option<u64>); 2] =
     [(b"duckpond", Some(905000)), (b"sealpond", UNANNOUNCED)];
 const READS_FROM: [(&[u8], Option<u64>); 2] =
-    [(b"duckpond", Some(553015)), (b"sealpond", UNANNOUNCED)];
+    [(b"duckpond", Some(553015)), (b"sealpond", Some(857000))];
 const MEASURED_DEPTH_FROM: [(&[u8], Option<u64>); 2] =
     [(b"duckpond", Some(700000)), (b"sealpond", UNANNOUNCED)];
 const COUNTED_DEPTH_FROM: [(&[u8], Option<u64>); 2] =

@@ -1,7 +1,7 @@
 use super::Activations;
 
 #[test]
-fn reads_activate_for_duckpond_and_its_descendants_without_changing_other_gates() {
+fn reads_activate_for_duckpond_sealpond_and_their_descendants_without_changing_other_gates() {
     let duckpond = Activations::of(b"duckpond", None);
     assert_eq!(duckpond.reads_from, 553015);
     let responder = duckpond.preparation_responder.unwrap();
@@ -22,7 +22,7 @@ fn reads_activate_for_duckpond_and_its_descendants_without_changing_other_gates(
     assert_eq!(Activations::of(b"lab", Some(b"duckpond")), duckpond);
 
     let sealpond = Activations::of(b"sealpond", None);
-    assert_eq!(sealpond.reads_from, u64::MAX);
+    assert_eq!(sealpond.reads_from, 857000);
     assert_eq!(sealpond.layout_from, u64::MAX);
     assert_eq!(sealpond.measured_depth_from, u64::MAX);
     assert_eq!(sealpond.read_responder, None);

@@ -238,7 +238,8 @@ Replay retains these heights and the earlier reads activation; a binary
 without the pin semantics cannot safely replay blocks at or after them. Answer-height checks remain unchanged; the responder
 does not receive target mutation authority. The reads lifecycle uses `reads::WAIT` for an unanswered
 ticket. Duckpond and its descendants activate `$reads` at block 553015,
-compiled in `host::namespace`; sealpond has no announced `READS_FROM` height.
+compiled in `host::namespace`; sealpond activates it at block 857000, with no
+responder pin, so each read goes to the epoch's assigned member.
 Every block applier must install these semantics before the activation block.
 Historical replay must retain that height after activation. The native worker
 is part of the node executable; installing program code does not install it.
