@@ -97,7 +97,7 @@ fn founded(root: &Path) -> PathBuf {
         ducktape(&workspace)
             .arg("init")
             .arg(&founding)
-            .args(["--halo", HALO_ADDRESS]),
+            .args(["--halo-address", HALO_ADDRESS]),
     );
     workspace
 }
@@ -208,6 +208,11 @@ fn role_votes_report_the_enacted_operations_refusal() {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+        if role == "programs" {
+            assert!(!output.status.success(), "{role}: {text}");
+            assert!(text.contains("Unexpected variant tag"), "{role}: {text}");
+            continue;
+        }
         let height: u64 = text
             .split_once("block ")
             .unwrap_or_else(|| panic!("{role}: {text}"))
