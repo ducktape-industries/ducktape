@@ -153,13 +153,13 @@ halo = { path = "crates/networking/halo" }
 # publish and subscribe to tracks; a client links this and nothing of the node.
 live-wire = { path = "crates/networking/live-wire" }
 blob = { path = "crates/blob", default-features = false }
-borsh-json = { git = "duck://duckpond-725bcad1/forge/programs", rev = "9d256c299a2852dbc0f2364b88c9fc4f9da72c3b" }
-crosspond = { git = "duck://duckpond-725bcad1/forge/programs", rev = "9d256c299a2852dbc0f2364b88c9fc4f9da72c3b" }
-files = { git = "duck://duckpond-725bcad1/forge/programs", rev = "9d256c299a2852dbc0f2364b88c9fc4f9da72c3b" }
-identity = { git = "duck://duckpond-725bcad1/forge/programs", rev = "9d256c299a2852dbc0f2364b88c9fc4f9da72c3b" }
-programs = { git = "duck://duckpond-725bcad1/forge/programs", rev = "9d256c299a2852dbc0f2364b88c9fc4f9da72c3b" }
-programs-sdk = { package = "program", git = "duck://duckpond-725bcad1/forge/programs", rev = "9d256c299a2852dbc0f2364b88c9fc4f9da72c3b" }
-store = { git = "duck://duckpond-725bcad1/forge/programs", rev = "9d256c299a2852dbc0f2364b88c9fc4f9da72c3b" }
+borsh-json = { git = "duck://duckpond-725bcad1/forge/programs", rev = "07ad64425328d4c24841805f76fe9586d1035367" }
+crosspond = { git = "duck://duckpond-725bcad1/forge/programs", rev = "07ad64425328d4c24841805f76fe9586d1035367" }
+files = { git = "duck://duckpond-725bcad1/forge/programs", rev = "07ad64425328d4c24841805f76fe9586d1035367" }
+identity = { git = "duck://duckpond-725bcad1/forge/programs", rev = "07ad64425328d4c24841805f76fe9586d1035367" }
+programs = { git = "duck://duckpond-725bcad1/forge/programs", rev = "07ad64425328d4c24841805f76fe9586d1035367" }
+programs-sdk = { package = "program", git = "duck://duckpond-725bcad1/forge/programs", rev = "07ad64425328d4c24841805f76fe9586d1035367" }
+store = { git = "duck://duckpond-725bcad1/forge/programs", rev = "07ad64425328d4c24841805f76fe9586d1035367" }
 
 # the rng bounds commonware-runtime 2026.9.0 depends on (a different
 # semver-major would be a different trait).
