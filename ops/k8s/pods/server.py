@@ -1105,6 +1105,24 @@ def holds_of(reply):
     return held, (reader.bytes() if reader.u8() == 1 else None)
 
 
+PHYSICAL_INTERFACE_NAMES = ("en", "eth", "wl")
+
+
+def physical_interfaces(network):
+    interfaces = (network or {}).get("interfaces") or []
+    return [interface for interface in interfaces if (interface.get("name") or "").startswith(PHYSICAL_INTERFACE_NAMES)]
+
+
+def network_load(name, network):
+    physical = physical_interfaces(network)
+    if not physical:
+        return []
+    return [
+        (f"node.{name}.network_received", sum(interface.get("rxBytes") or 0 for interface in physical)),
+        (f"node.{name}.network_sent", sum(interface.get("txBytes") or 0 for interface in physical)),
+    ]
+
+
 def node_load(node, summary):
     allocatable = (node.get("status") or {}).get("allocatable") or {}
     used = summary.get("node") or {}
@@ -1116,6 +1134,7 @@ def node_load(node, summary):
         (f"node.{name}.memory", int(quantity(allocatable.get("memory", "0")))),
         (f"node.{name}.disk_used", (used.get("fs") or {}).get("usedBytes") or 0),
         (f"node.{name}.disk", (used.get("fs") or {}).get("capacityBytes") or 0),
+        *network_load(name, used.get("network")),
     ]
     return [(key, int(value)) for key, value in readings]
 

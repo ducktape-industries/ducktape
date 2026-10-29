@@ -109,7 +109,9 @@ or through a member node's halo forward.
   places each of its pods among them. Each beat says its slots free
   less every run it holds, placed or took, and carries the load of the nodes `PODS_NODES` selects, read from each node's allocatable and its kubelet
   summary: `node.<name>.cpu_used_m`, `cpu_m`, `memory_used`, `memory`, `disk_used` and `disk` (bytes, the node's
-  filesystem), and each held run's own use from the same summaries, as `run.<request>.<attempt>.cpu_used_m`,
+  filesystem), `network_received` and `network_sent` (bytes since the interfaces came up, summed over the summary's
+  physical interfaces, the ones named `en*`, `eth*` or `wl*`: the pod bridge, the overlay and the tailnet ride over
+  those and are left out; a node listing none sends neither), and each held run's own use from the same summaries, as `run.<request>.<attempt>.cpu_used_m`,
   `memory_used` and `disk_used` (its pod's ephemeral storage) with `run.<request>.<attempt>.node.<name>` (1) naming its node, which the Compute view draws per node and run.
   The offer labels the `localhost:5000/` images the nodes `PODS_NODES` selects hold, as their `status.images` list them
   (read through the kube API, never the registry; the kubelet lists at most `nodeStatusMaxImages`, 50 by default,

@@ -6253,6 +6253,21 @@ class Compute(unittest.TestCase):
             ("node.lat-build-1.disk_used", 9),
             ("node.lat-build-1.disk", 99),
         ])
+        network = {"name": "", "interfaces": [
+            {"name": "enp5s0", "rxBytes": 0, "txBytes": 0},
+            {"name": "enp6s0", "rxBytes": 1_515, "txBytes": 3_851},
+            {"name": "flannel.1", "rxBytes": 13, "txBytes": 559},
+            {"name": "cni0", "rxBytes": 3_343, "txBytes": 1_194},
+            {"name": "tailscale0", "rxBytes": 67, "txBytes": 747},
+            {"name": "wg0", "rxBytes": 34, "txBytes": 9},
+            {"name": "lo", "rxBytes": 5, "txBytes": 5},
+        ]}
+        self.assertEqual(server.node_load(node, {**summary, "node": {**summary["node"], "network": network}})[6:], [
+            ("node.lat-build-1.network_received", 1_515),
+            ("node.lat-build-1.network_sent", 3_851),
+        ])
+        unlinked = {"interfaces": [{"name": "cni0", "rxBytes": 1, "txBytes": 1}]}
+        self.assertEqual(len(server.node_load(node, {**summary, "node": {**summary["node"], "network": unlinked}})), 6)
         beat = server.resources_beat("lat1", 3, [("k", 5)])
         self.assertEqual(beat, server.u8(server.RESOURCES_BEAT) + server.borsh_text("lat1") + server.u64(3) + server.u32(1) + server.borsh_text("k") + server.u64(5))
 
