@@ -13,6 +13,7 @@ mod table;
 mod tests;
 mod tracks;
 
+use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -25,7 +26,7 @@ use halo::Halo;
 use keyscheme::KeyScheme;
 use live_wire::{
     ALPN, Account, Challenge, Code, Control, HANDSHAKE_WAIT, Hello, IDLE, IDLE_SESSION, KEEP_ALIVE,
-    NAMESPACE, Proof, RequestId, proof_preimage,
+    LaneMeta, NAMESPACE, Proof, RequestId, proof_preimage,
 };
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
@@ -34,7 +35,7 @@ use tokio::time::Instant;
 pub use grants::Chain;
 use grants::{Grants, place};
 pub use session::ws_upgrade;
-use session::{Inbound, Link, Out};
+use session::{Carry, Inbound, Link, Out, Sent};
 use table::{Dirty, Event, Table};
 use tracks::{Ask, GoingAway, SessionId, State};
 
@@ -84,12 +85,14 @@ impl Default for Config {
 const GOAWAY_MS: u32 = 1000;
 
 /// The chain the relay serves: its id as namespaces spell it, its genesis digest as a hello
-/// names it, and the program bound to the identity role.
+/// names it, the program bound to the identity role, and the one bound to the crosspond role,
+/// whose links decide which carried sessions stay.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Network {
     pub id: String,
     pub genesis: [u8; 32],
     pub identity: ProgramId,
+    pub crosspond: Option<ProgramId>,
 }
 
 impl Network {
@@ -220,6 +223,10 @@ impl<E: crate::Context> Relay<E> {
             if wrote_identity {
                 dirty.identity = true;
                 self.grants.identity_moved();
+            }
+            let wrote_links = self.network.crosspond.as_ref() == Some(program);
+            if wrote_links {
+                self.grants.links_moved();
             }
             let wrote_grants = keys.keys().any(|key| grants::is_grant_row(key));
             if wrote_grants {
@@ -513,6 +520,9 @@ enum Handshake {
     /// The account the key acts as, the key, and the identity generation the account was read
     /// at, so a block that moved the identity table while the session registered is re-checked.
     Welcomed(Account, Vec<u8>, u64),
+    /// Proved for a linked network's chain: carried there, as the account the key acts as here,
+    /// and the key.
+    Carried([u8; 32], Account, Vec<u8>),
     Refused(Code),
     /// Held for an account while the node went away: it hears when to re-open.
     GoingAway(u32),
@@ -537,8 +547,17 @@ async fn proven<E: crate::Context>(relay: &Relay<E>, link: &mut Link) -> Result<
     // that cannot verify.
     let scheme = KeyScheme::from_scheme(hello.scheme);
     let this_chain = hello.chain == relay.network.genesis;
+    let linked = match this_chain {
+        true => false,
+        false => relay
+            .grants
+            .link(hello.chain)
+            .await
+            .is_some_and(|row| !row.closed),
+    };
+    let served = this_chain || linked;
     let key_shaped = scheme.is_none_or(|scheme| scheme.pubkey_wellformed(&hello.key));
-    if !(this_chain && key_shaped) {
+    if !(served && key_shaped) {
         return Err(Handshake::Refused(Code::Malformed));
     }
     let mut nonce = [0u8; 32];
@@ -583,7 +602,11 @@ async fn handshake<E: crate::Context>(relay: &Weak<Relay<E>>, link: &mut Link) -
         };
         let generation = strong.grants.identity_generation();
         if let Some(account) = strong.grants.account(&hello.key).await {
-            return Handshake::Welcomed(account, hello.key, generation);
+            let carried = hello.chain != strong.network.genesis;
+            return match carried {
+                true => Handshake::Carried(hello.chain, account, hello.key),
+                false => Handshake::Welcomed(account, hello.key, generation),
+            };
         }
         if let Some(GoingAway { in_ms }) = strong.going_away().await {
             return Handshake::GoingAway(in_ms);
@@ -653,10 +676,180 @@ fn going_away(link: &Link, in_ms: u32) {
 async fn serve<E: crate::Context>(relay: Weak<Relay<E>>, mut link: Link) {
     let (account, key, generation) = match handshake(&relay, &mut link).await {
         Handshake::Welcomed(account, key, generation) => (account, key, generation),
+        Handshake::Carried(chain, account, key) => {
+            return carry(&relay, link, chain, account, key).await;
+        }
         Handshake::Refused(code) => return refused(&link, code),
         Handshake::GoingAway(in_ms) => return going_away(&link, in_ms),
         Handshake::Gone => return link.outlet.close("no_handshake"),
     };
+    session(relay, link, account, key, generation).await;
+}
+
+/// A session a linked network's validator carries here: taken only from a key the link to that
+/// network trusts, and acting as the foreign account's alias.
+pub(super) async fn guest<E: crate::Context>(
+    relay: Weak<Relay<E>>,
+    inbound: halo::Inbound<halo::Carried>,
+    network: [u8; 32],
+    account: Account,
+) {
+    let Some(strong) = relay.upgrade() else {
+        return;
+    };
+    let carrier = inbound.from.as_ref().to_vec();
+    if !strong.grants.trusts(network, &carrier).await {
+        tracing::debug!(target: "ducktape::live", from = %inbound.from, reason = "untrusted", "the live lane dropped a carried session from a key the link to its network does not trust");
+        return;
+    }
+    let link = Link::carried(inbound.stream, &strong.config);
+    let outlet = link.outlet.clone();
+    let held = strong.grants.held();
+    let generation = strong.grants.identity_generation();
+    drop(strong);
+    let alias = abi::Foreign { network, account }.alias();
+    let served = session(relay.clone(), link, alias, carrier.clone(), generation);
+    tokio::pin!(served);
+    tokio::select! {
+        () = &mut served => return,
+        reason = untrusted(&relay, &held, network, &carrier) => outlet.close(reason),
+    }
+    served.await;
+}
+
+/// Until the link to `network` closes or stops trusting `carrier`, the key a carried session
+/// came from: read again on every move of the identity table or the links.
+async fn untrusted<E: crate::Context>(
+    relay: &Weak<Relay<E>>,
+    held: &Notify,
+    network: [u8; 32],
+    carrier: &[u8],
+) -> &'static str {
+    loop {
+        let moved = held.notified();
+        tokio::pin!(moved);
+        moved.as_mut().enable();
+        let Some(strong) = relay.upgrade() else {
+            return "relay_gone";
+        };
+        let trusted = strong.grants.trusts(network, carrier).await;
+        drop(strong);
+        if !trusted {
+            return "untrusted";
+        }
+        moved.await;
+    }
+}
+
+/// Until the key a carried session proved stops acting as its account here, or the link it is
+/// carried over closes: read again on every move of the identity table or the links.
+async fn disowned<E: crate::Context>(
+    relay: &Weak<Relay<E>>,
+    held: &Notify,
+    key: &[u8],
+    account: Account,
+    chain: [u8; 32],
+) -> &'static str {
+    loop {
+        let moved = held.notified();
+        tokio::pin!(moved);
+        moved.as_mut().enable();
+        let Some(strong) = relay.upgrade() else {
+            return "relay_gone";
+        };
+        let owned = strong.grants.account(key).await == Some(account);
+        let linked = strong
+            .grants
+            .link(chain)
+            .await
+            .is_some_and(|row| !row.closed);
+        drop(strong);
+        if !owned {
+            return "no_account";
+        }
+        if !linked {
+            return "unlinked";
+        }
+        moved.await;
+    }
+}
+
+/// A client proved here for a linked network: its session is carried whole over the live lane
+/// to a validator the link trusts, which runs it, and this node passes frames both ways until
+/// either end closes.
+async fn carry<E: crate::Context>(
+    relay: &Weak<Relay<E>>,
+    mut link: Link,
+    chain: [u8; 32],
+    account: Account,
+    key: Vec<u8>,
+) {
+    let Some(strong) = relay.upgrade() else {
+        return link.outlet.close("relay_gone");
+    };
+    let meta = LaneMeta::Guest {
+        network: strong.network.genesis,
+        account,
+    };
+    let held = strong.grants.held();
+    let opened = match strong.grants.link(chain).await {
+        Some(row) => strong.plane.carry(&row.validators, &meta).await,
+        None => None,
+    };
+    drop(strong);
+    let Some(stream) = opened else {
+        tracing::debug!(target: "ducktape::live", event = "live_refused", reason = "unreached", path = link.path, "no validator the link trusts took a carried session");
+        return link.outlet.close("unreached");
+    };
+    tracing::info!(target: "ducktape::live", event = "live_session_carried", account, path = link.path, "a live session is carried to a linked network");
+    let (mut reading, mut writing) = tokio::io::split(stream);
+    let datagrams = link.datagrams;
+    let inbound = &mut link.inbound;
+    let outlet = &link.outlet;
+    let up = async {
+        while let Some(event) = inbound.recv().await {
+            let frame = match session::carried_frame(event) {
+                Carry::Pass(frame) => frame,
+                Carry::Skip => continue,
+                Carry::End => return,
+            };
+            if session::write_carried(&mut writing, &frame).await.is_err() {
+                return;
+            }
+        }
+    };
+    let down = async {
+        let mut counting = HashMap::new();
+        loop {
+            let read = session::read_carried(&mut reading).await;
+            for event in session::carried_arrived(read, &mut counting) {
+                let out = match session::carried_out(event, datagrams) {
+                    Carry::Pass(out) => out,
+                    Carry::Skip => continue,
+                    Carry::End => return,
+                };
+                if outlet.send(out) == Sent::Behind {
+                    return;
+                }
+            }
+        }
+    };
+    let reason = tokio::select! {
+        () = up => "closed",
+        () = down => "closed",
+        reason = disowned(relay, &held, &key, account, chain) => reason,
+    };
+    link.outlet.close(reason);
+}
+
+/// A welcomed session, from its registration to its close.
+async fn session<E: crate::Context>(
+    relay: Weak<Relay<E>>,
+    mut link: Link,
+    account: Account,
+    key: Vec<u8>,
+    generation: u64,
+) {
     let Some(strong) = relay.upgrade() else {
         return link.outlet.close("relay_gone");
     };
@@ -817,6 +1010,9 @@ async fn rechecking<E: crate::Context>(relay: Weak<Relay<E>>, rechecks: Arc<Noti
                 return;
             };
             for (id, key, account) in sessions {
+                if !grants::of_this_chain(account) {
+                    continue;
+                }
                 let still = relay.grants.account(&key).await == Some(account);
                 if !still {
                     relay.send(Event::CloseSession {

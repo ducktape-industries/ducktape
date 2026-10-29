@@ -678,6 +678,7 @@ async fn start<E: Context>(
             ),
             genesis: descriptor.genesis_block().digest().0,
             identity: identity_role,
+            crosspond: node.host().role(role::CROSSPOND).ok().cloned(),
         },
         Arc::new(Views::new(current.clone(), context.child("views"))),
         halo.clone(),
@@ -963,13 +964,14 @@ async fn start<E: Context>(
         crate::egress::lane::spawn(daemon.clone(), handle, load.egress_lane_backlog)?;
     }
     let anchors = marshal.as_ref().map(|marshal| marshal.mailbox().clone());
-    let egressing = crate::egress::spawn(daemon.clone(), anchors);
+    let egressing = crate::egress::spawn(daemon.clone());
+    let relaying = crate::crosspond::relay::spawn(daemon.clone(), anchors);
     let reading = crate::reads::spawn(daemon.clone());
     let dialing = context.child("halo_self").spawn({
         let daemon = daemon.clone();
         move |_| crate::halo_self::dialing(daemon)
     });
-    let mut tasks = vec![pump, relayed, egressing, reading, dialing];
+    let mut tasks = vec![pump, relayed, egressing, relaying, reading, dialing];
     if let Some(driving) = driving {
         let driven = context
             .child("solo")

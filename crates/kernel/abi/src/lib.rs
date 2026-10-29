@@ -158,6 +158,21 @@ pub struct Foreign {
     pub account: role::identity::AccountNumber,
 }
 
+impl Foreign {
+    pub const ALIASES: role::identity::AccountNumber = 1 << 63;
+
+    pub fn alias(&self) -> role::identity::AccountNumber {
+        use sha2::{Digest as _, Sha256};
+        let digest = Sha256::new()
+            .chain_update(self.network)
+            .chain_update(self.account.to_le_bytes())
+            .finalize();
+        let mut low = [0u8; 8];
+        low.copy_from_slice(&digest[..8]);
+        Foreign::ALIASES | u64::from_le_bytes(low)
+    }
+}
+
 #[derive(
     Clone,
     Debug,
@@ -2079,6 +2094,7 @@ pub mod role {
             pub next_out: u64,
             pub refused: Option<String>,
             pub closed: bool,
+            pub validators: Vec<Vec<u8>>,
         }
 
         /// Who, beside the validators' vote, opens, repins and closes links and sets ports.
@@ -2142,9 +2158,6 @@ pub mod role {
                 deadline: Option<u64>,
                 account: AccountNumber,
             } = 5,
-            Pump {
-                to: NetworkId,
-            } = 6,
             Header {
                 from: NetworkId,
                 header: Header,
@@ -2158,6 +2171,10 @@ pub mod role {
             Hold {
                 holder: Holder,
             } = 10,
+            Acked {
+                from: NetworkId,
+                acked: Acked,
+            } = 11,
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -2174,6 +2191,7 @@ pub mod role {
             Home = 7,
             Linked { name: String } = 8,
             Holder = 9,
+            Alias(AccountNumber) = 10,
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -2190,6 +2208,7 @@ pub mod role {
             Home(NetworkId) = 7,
             Linked(Vec<NetworkId>) = 8,
             Holder(Holder) = 9,
+            Alias(Option<Foreign>) = 10,
         }
     }
 }
@@ -2204,7 +2223,9 @@ pub mod live {
 
     /// The reserved table a program writes live grants in: key
     /// `live/<room>/<who>`, `who` the account number in decimal or `*` for
-    /// every account that acts on this chain; value a borsh [`Grant`].
+    /// every account of this chain; value a borsh [`Grant`]. A linked
+    /// network's user, acting as its [`crate::Foreign::alias`], is let in by
+    /// its own row alone.
     pub const TABLE: &str = "live";
 
     /// A track name, in bytes: UTF-8, `/`-separated segments, none empty.

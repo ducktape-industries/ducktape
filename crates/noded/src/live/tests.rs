@@ -47,6 +47,7 @@ struct Ledger {
     grant_reads: Mutex<Vec<Row>>,
     parked: Mutex<Option<Parked>>,
     parked_account: Mutex<Option<Parked>>,
+    links: Mutex<HashMap<[u8; 32], abi::role::crosspond::Link>>,
 }
 
 /// A grant read the test holds once its row is read: it says so, then waits for the word to
@@ -111,6 +112,29 @@ impl Ledger {
         (was_read, answers)
     }
 
+    /// An open crosspond link to `network` whose trusted set is `validator` alone.
+    fn links_to(&self, network: [u8; 32], validator: &PublicKey) {
+        let row = abi::role::crosspond::Link {
+            name: "linked".into(),
+            epoch_length: 1,
+            trusted: 0,
+            header: None,
+            next_in: 1,
+            next_out: 1,
+            refused: None,
+            closed: false,
+            validators: vec![validator.as_ref().to_vec()],
+        };
+        self.links.lock().unwrap().insert(network, row);
+    }
+
+    /// The link to `network` closed.
+    fn unlinks(&self, network: [u8; 32]) {
+        if let Some(row) = self.links.lock().unwrap().get_mut(&network) {
+            row.closed = true;
+        }
+    }
+
     fn unseat(&self, key: &PrivateKey) {
         self.accounts
             .lock()
@@ -139,9 +163,10 @@ impl Chain for Ledger {
             .push((program.to_owned(), room.to_owned(), Some(account)));
         let grants = self.grants.lock().unwrap();
         let own = grants.get(&(program.to_owned(), room.to_owned(), Some(account)));
-        let grant = own
-            .or_else(|| grants.get(&(program.to_owned(), room.to_owned(), None)))
-            .cloned();
+        let everyone = super::grants::of_this_chain(account)
+            .then(|| grants.get(&(program.to_owned(), room.to_owned(), None)))
+            .flatten();
+        let grant = own.or(everyone).cloned();
         let parked = self.parked.lock().unwrap().take();
         Box::pin(async move {
             if let Some(parked) = parked {
@@ -150,6 +175,11 @@ impl Chain for Ledger {
             }
             grant
         })
+    }
+
+    fn link(&self, network: [u8; 32]) -> Answered<'_, Option<abi::role::crosspond::Link>> {
+        let row = self.links.lock().unwrap().get(&network).cloned();
+        Box::pin(async move { row })
     }
 }
 
@@ -222,6 +252,7 @@ fn node(context: Context, seed: u64, ledger: Arc<Ledger>) -> Node {
             id: Network::chain_id(NETWORK, &GENESIS),
             genesis: GENESIS,
             identity: "identity".into(),
+            crosspond: None,
         },
         ledger,
         halo.clone(),
@@ -2539,5 +2570,144 @@ fn a_key_that_is_no_member_gets_no_writer_and_keeps_its_tracks_past_a_peer_gone_
         assert!(ended.contains(&heard(track("room", "second"), 50, false)));
         assert!(ended.contains(&heard(track("room", "third"), 50, false)));
         node.shutdown.send_replace(true);
+    });
+}
+
+// ---- a session carried from a linked network ----
+
+const HOSTED: [u8; 32] = [8; 32];
+
+/// A host whose link trusts the carrier, and a carrier linked to the host's network, each
+/// peering the other as their `[crosspond.*]` entries do.
+fn linked(context: &Context, ledger: &Arc<Ledger>) -> (Node, Node) {
+    let host = node(context.child("host"), 1, ledger.clone());
+    let carrier = node(context.child("carrier"), 2, ledger.clone());
+    host.halo.seat([host.seat()]);
+    carrier.halo.seat([carrier.seat()]);
+    carrier.halo.peer(vec![host.seat()]);
+    host.halo.peer(vec![carrier.seat()]);
+    ledger.links_to(HOSTED, &host.key);
+    ledger.links_to(GENESIS, &carrier.key);
+    (host, carrier)
+}
+
+/// Reads what the node sends a client until it ends the stream.
+async fn ended(client: &mut Client) {
+    loop {
+        let Ok(len) = client.recv.read_u32_le().await else {
+            return;
+        };
+        let mut bytes = vec![0u8; len as usize];
+        if client.recv.read_exact(&mut bytes).await.is_err() {
+            return;
+        }
+    }
+}
+
+#[test]
+fn a_client_proved_for_a_linked_chain_is_carried_to_a_validator_its_link_trusts_as_its_alias() {
+    runtime::Runner::default().start(|context| async move {
+        let ledger = Arc::new(Ledger::default());
+        let alice = seated(&ledger, 11, 42);
+        let bob = seated(&ledger, 12, 43);
+        ledger.grant("room", None, Grant::all());
+        let (host, carrier) = linked(&context, &ledger);
+
+        let as_alias = abi::Foreign {
+            network: GENESIS,
+            account: 42,
+        }
+        .alias();
+        ledger.grant("room", Some(as_alias), Grant::all());
+        let mut guest = Client::dial(&carrier).await;
+        let Control::Welcome(welcome) = guest.handshake(&alice, HOSTED, &carrier.key, &alice).await
+        else {
+            panic!("a key with an account here is welcomed for a linked chain");
+        };
+        assert_eq!(welcome.account, as_alias);
+        let (mut bob, _) = Client::open(&host, &bob).await;
+
+        let moves = track("room", "moves");
+        let alias = guest.publish(1, moves.clone(), Mode::Stream).await;
+        let (_, by, _) = bob.subscribe(1, moves, Start::Next).await;
+        assert_eq!(by, as_alias);
+        guest.recv().await;
+        guest.group(alias, 1, &[b"left", b"drop"]).await;
+        let (_, objects, complete) = bob.received_group().await;
+        assert_eq!(
+            (objects, complete),
+            (vec![b"left".to_vec(), b"drop".to_vec()], true)
+        );
+
+        let board = track("room", "board");
+        let alias = bob.publish(2, board.clone(), Mode::Stream).await;
+        guest.subscribe(2, board, Start::Next).await;
+        bob.recv().await;
+        bob.group(alias, 1, &[b"lines"]).await;
+        let (_, objects, complete) = guest.received_group().await;
+        assert_eq!((objects, complete), (vec![b"lines".to_vec()], true));
+        host.shutdown.send_replace(true);
+        carrier.shutdown.send_replace(true);
+    });
+}
+
+#[test]
+fn a_carried_session_ends_once_its_link_closes_or_its_key_leaves_its_account_at_home() {
+    runtime::Runner::default().start(|context| async move {
+        let ledger = Arc::new(Ledger::default());
+        let alice = seated(&ledger, 11, 42);
+        ledger.grant("room", None, Grant::all());
+        let (host, carrier) = linked(&context, &ledger);
+
+        let mut unlinked = Client::dial(&carrier).await;
+        let welcomed = unlinked
+            .handshake(&alice, HOSTED, &carrier.key, &alice)
+            .await;
+        assert!(matches!(welcomed, Control::Welcome(_)), "{welcomed:?}");
+        ledger.unlinks(GENESIS);
+        host.relay.grants.links_moved();
+        ended(&mut unlinked).await;
+
+        ledger.links_to(GENESIS, &carrier.key);
+        let mut disowned = Client::dial(&carrier).await;
+        let welcomed = disowned
+            .handshake(&alice, HOSTED, &carrier.key, &alice)
+            .await;
+        assert!(matches!(welcomed, Control::Welcome(_)), "{welcomed:?}");
+        ledger.unseat(&alice);
+        carrier.relay.grants.identity_moved();
+        ended(&mut disowned).await;
+        host.shutdown.send_replace(true);
+        carrier.shutdown.send_replace(true);
+    });
+}
+
+#[test]
+fn a_carried_session_from_a_key_the_link_does_not_trust_is_dropped_unread() {
+    runtime::Runner::default().start(|context| async move {
+        let ledger = Arc::new(Ledger::default());
+        ledger.grant("room", None, Grant::all());
+        let host = node(context.child("host"), 1, ledger.clone());
+        host.halo.seat([host.seat()]);
+        let carrier = stranger(&context, 5, &host);
+        ledger.links_to(GENESIS, &PrivateKey::from_seed(6).public_key());
+        let lane = carrier.plane().streams(LANE, 1).unwrap();
+        let meta = LaneMeta::Guest {
+            network: GENESIS,
+            account: 42,
+        };
+        let mut stream = lane
+            .open(&host.key, Class::Client, &abi::encode(&meta))
+            .await
+            .unwrap();
+        let hello = Control::Subscribe {
+            request: 1,
+            track: track("room", "moves"),
+            from: Start::Next,
+        };
+        super::session::write_carried(&mut stream, &WsFrame::Control(hello))
+            .await
+            .unwrap();
+        assert!(stream.read_u32_le().await.is_err());
     });
 }

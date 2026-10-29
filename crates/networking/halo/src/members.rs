@@ -1,5 +1,6 @@
 //! The current member set halo seats and dials: each member's key, the halo address it
-//! registered on the chain if it has one, the HTTPS address it serves if any, and whether it votes.
+//! registered on the chain if it has one, the HTTPS address it serves if any, and whether it votes;
+//! and the peers, members of linked networks halo dials for lanes, which are no members here.
 
 use std::collections::HashMap;
 use std::sync::RwLock;
@@ -17,46 +18,74 @@ pub struct Seat {
 #[derive(Default)]
 pub struct Members {
     seats: RwLock<HashMap<PublicKey, Seat>>,
+    peers: RwLock<HashMap<PublicKey, Seat>>,
+}
+
+fn replace(
+    table: &RwLock<HashMap<PublicKey, Seat>>,
+    seats: impl IntoIterator<Item = Seat>,
+) -> Vec<PublicKey> {
+    let seated: HashMap<PublicKey, Seat> = seats
+        .into_iter()
+        .map(|seat| (seat.key.clone(), seat))
+        .collect();
+    let mut held = table.write().expect("the seats lock is never poisoned");
+    let removed = held.keys().filter(|key| !seated.contains_key(*key));
+    let moved = seated
+        .iter()
+        .filter(|(key, seat)| held.get(*key) != Some(*seat))
+        .map(|(key, _)| key);
+    let changed = removed.chain(moved).cloned().collect();
+    *held = seated;
+    changed
 }
 
 impl Members {
     pub fn seat(&self, seats: impl IntoIterator<Item = Seat>) -> Vec<PublicKey> {
-        let seated: HashMap<PublicKey, Seat> = seats
-            .into_iter()
-            .map(|seat| (seat.key.clone(), seat))
-            .collect();
-        let mut held = self
-            .seats
-            .write()
-            .expect("the seats lock is never poisoned");
-        let removed = held.keys().filter(|key| !seated.contains_key(*key));
-        let moved = seated
-            .iter()
-            .filter(|(key, seat)| held.get(*key) != Some(*seat))
-            .map(|(key, _)| key);
-        let changed = removed.chain(moved).cloned().collect();
-        *held = seated;
-        changed
+        replace(&self.seats, seats)
+    }
+
+    pub fn peer(&self, peers: impl IntoIterator<Item = Seat>) -> Vec<PublicKey> {
+        replace(&self.peers, peers)
     }
 
     fn read(&self) -> std::sync::RwLockReadGuard<'_, HashMap<PublicKey, Seat>> {
         self.seats.read().expect("the seats lock is never poisoned")
     }
 
+    fn peers(&self) -> std::sync::RwLockReadGuard<'_, HashMap<PublicKey, Seat>> {
+        self.peers.read().expect("the seats lock is never poisoned")
+    }
+
     pub fn seated(&self, key: &PublicKey) -> bool {
         self.read().contains_key(key)
+    }
+
+    pub fn peered(&self, key: &PublicKey) -> bool {
+        self.peers().contains_key(key)
+    }
+
+    pub fn dialable(&self, key: &PublicKey) -> bool {
+        self.seated(key) || self.peered(key)
     }
 
     pub fn validator(&self, key: &PublicKey) -> bool {
         self.read().get(key).is_some_and(|seat| seat.validator)
     }
 
+    fn address(&self, key: &PublicKey, of: impl Fn(&Seat) -> Option<String>) -> Option<String> {
+        if let Some(seat) = self.read().get(key) {
+            return of(seat);
+        }
+        self.peers().get(key).and_then(of)
+    }
+
     pub fn halo(&self, key: &PublicKey) -> Option<String> {
-        self.read().get(key)?.halo.clone()
+        self.address(key, |seat| seat.halo.clone())
     }
 
     pub fn https(&self, key: &PublicKey) -> Option<String> {
-        self.read().get(key)?.https.clone()
+        self.address(key, |seat| seat.https.clone())
     }
 
     pub fn https_asked(&self, me: &PublicKey) -> Vec<String> {
@@ -212,5 +241,31 @@ mod tests {
         assert!(members.seated(&key(1)));
         assert_eq!(members.halo(&key(1)), None);
         assert_eq!(members.halo(&key(0)).as_deref(), Some("localhost:0"));
+    }
+
+    #[test]
+    fn a_peer_is_dialed_at_its_addresses_but_is_no_member_and_never_a_candidate() {
+        let members = Members::default();
+        members.seat([seat(0, true), seat(1, false)]);
+        let changed = members.peer([Seat {
+            https: Some("wss://peer.example".into()),
+            ..seat(7, false)
+        }]);
+        assert_eq!(changed, vec![key(7)]);
+        assert!(members.peered(&key(7)) && members.dialable(&key(7)));
+        assert!(!members.seated(&key(7)) && !members.validator(&key(7)));
+        assert_eq!(members.halo(&key(7)).as_deref(), Some("localhost:7"));
+        assert_eq!(
+            members.https(&key(7)).as_deref(),
+            Some("wss://peer.example")
+        );
+        assert!(
+            !members
+                .candidates(&key(0), Some(&key(7)), false)
+                .contains(&key(7))
+        );
+        assert!(!members.peered(&key(1)) && members.dialable(&key(1)));
+        assert_eq!(members.peer([]), vec![key(7)]);
+        assert!(!members.dialable(&key(7)));
     }
 }

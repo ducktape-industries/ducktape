@@ -1,6 +1,6 @@
 //! halo's lanes over one medium: a stream opens with a hello naming its lane, class and meta,
 //! and a datagram carries its lane's id first. Any linked key uses a lane capped below `Critical`;
-//! a lane capped `Critical`, and every open and send from this node, is for seated members alone.
+//! this node opens and sends to seated members, and below `Critical` to peers at the ids they told.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -67,6 +67,18 @@ impl<T: Transport> Shared<T> {
     }
 
     /// The lane wire id `id` names, while the table lists it enabled.
+    async fn id_at(&self, to: &PublicKey, lane: &Lane) -> Result<LaneId, Error> {
+        let member = self.members.seated(to);
+        if member {
+            return Ok(lane.id);
+        }
+        let peer = self.members.peered(to) && lane.cap != Class::Critical;
+        if !peer {
+            return Err(Error::Unreachable(to.clone()));
+        }
+        self.transport.lane_of(to, &lane.name).await
+    }
+
     fn numbered(&self, id: LaneId) -> Option<Lane> {
         self.served(|lane| lane.id == id)
     }
@@ -130,6 +142,12 @@ impl<T: Transport> Plane<T> {
             .filter(|lane| lane.enabled)
             .map(|lane| lane.name.clone())
             .collect();
+        let ids = lanes
+            .iter()
+            .filter(|lane| lane.enabled)
+            .map(|lane| (lane.name.clone(), lane.id))
+            .collect();
+        self.shared.transport.served(ids);
         let before = self
             .shared
             .lanes
@@ -330,12 +348,9 @@ impl<T: Transport> Streams<T> {
         let Some(lane) = self.shared.named(&self.name) else {
             return Err(Error::NoLane(self.name.clone()));
         };
-        let member = self.shared.members.seated(to);
-        if !member {
-            return Err(Error::Unreachable(to.clone()));
-        }
+        let id = self.shared.id_at(to, &lane).await?;
         let mut stream = self.shared.transport.connect(to).await?;
-        write_hello(&mut stream, lane.id, class, meta).await?;
+        write_hello(&mut stream, id, class, meta).await?;
         Ok(self.shared.pacer.pace(stream, capped(class, lane.cap)))
     }
 
@@ -417,12 +432,9 @@ impl<T: Transport> Datagrams<T> {
         let Some(lane) = self.shared.named(&self.name) else {
             return Err(Error::NoLane(self.name.clone()));
         };
-        let member = self.shared.members.seated(to);
-        if !member {
-            return Err(Error::Unreachable(to.clone()));
-        }
+        let id = self.shared.id_at(to, &lane).await?;
         let mut frame = Vec::with_capacity(1 + payload.len());
-        frame.push(lane.id);
+        frame.push(id);
         frame.extend_from_slice(payload);
         self.shared
             .transport

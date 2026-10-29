@@ -116,21 +116,6 @@ fn post(service: &str, target: &str, headers: Vec<(&str, &str)>) -> Request {
     }
 }
 
-struct Relayed;
-
-impl Crosspond for Relayed {
-    async fn relay(
-        &mut self,
-        name: &str,
-        peer: &Peer,
-        link: &NetworkId,
-        _: &mut (impl Blocks + Send),
-    ) -> Answer {
-        let relayed = format!("{name} {} {}", peer.base, abi::hex(link));
-        Answer::Output(relayed.into_bytes())
-    }
-}
-
 async fn ask(serving: &Serving, request: &Request, body: &[u8]) -> Answer {
     ask_at(serving, request, body, &mut Unretried).await
 }
@@ -150,7 +135,6 @@ async fn ask_at(
         &delivery,
         body.to_vec(),
         blocks,
-        &mut Relayed,
         unstreamed,
     )
     .await;
@@ -224,16 +208,6 @@ async fn the_relay_answers_empty_and_a_node_answers_only_what_it_serves() {
     assert_eq!(
         unserved,
         Answer::Declined("this node does not serve crosspond".into())
-    );
-    let peer = Peer {
-        network: [5; 32],
-        base: Url::parse(&base).unwrap(),
-    };
-    serving.config.crosspond.insert("pond".into(), peer);
-    let relayed = format!("pond {base}/ {}", "05".repeat(32));
-    assert_eq!(
-        ask(&serving, &crosspond, b"").await,
-        Answer::Output(relayed.into_bytes())
     );
     serving.config.relay = false;
     serving.config.http = false;
@@ -525,7 +499,6 @@ async fn event_and_batch_deliveries_share_the_live_sse_transport() {
             &delivery,
             Vec::new(),
             &mut Unretried,
-            &mut Relayed,
             |event| heard.push(event),
         )
         .await;

@@ -99,6 +99,11 @@ impl Halo {
         self.membership.subscribe()
     }
 
+    pub fn peer(&self, peers: impl IntoIterator<Item = Seat>) {
+        let changed = self.members.peer(peers);
+        self.links.peered(changed);
+    }
+
     pub async fn linked(&self, member: &PublicKey) {
         self.links.linked(member).await;
     }

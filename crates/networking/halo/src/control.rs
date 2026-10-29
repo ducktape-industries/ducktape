@@ -1,6 +1,6 @@
 //! What two linked members say below the lanes, on one unidirectional stream each way per
 //! connection: where each is reached directly, and the same passed on for a member they do not
-//! share a link with. `reply` asks the one introduced to answer once with its own.
+//! share a link with (`reply` asks for one answer); and to a peer, the ids this node's lanes take.
 
 use std::io;
 use std::net::SocketAddr;
@@ -24,6 +24,9 @@ pub(crate) enum Said {
         from: Vec<u8>,
         addrs: Vec<String>,
         reply: bool,
+    },
+    Lanes {
+        lanes: Vec<(String, u8)>,
     },
 }
 
@@ -82,6 +85,9 @@ mod tests {
                 from: vec![9; 32],
                 addrs: Vec::new(),
                 reply: false,
+            },
+            Said::Lanes {
+                lanes: vec![("ducktape/live".into(), 3)],
             },
         ];
         let mut wire = Vec::new();

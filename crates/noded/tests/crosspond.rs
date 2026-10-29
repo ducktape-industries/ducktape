@@ -1,7 +1,6 @@
-//! The crosspond relay between two networks: packets land there and the egress answer here carries
-//! their settled rows with proofs that hold under there's crosspond root, a forged peer API's rows
-//! hold under no root, the headers and proofs pass the crosspond light client across validator
-//! changes and relay restarts, refused frames, unreached bases and bases on other networks fail.
+//! The crosspond relay between two networks over halo: packets land there and their settled rows
+//! land here with proofs that hold under there's crosspond root, the low-water mark crosses proven,
+//! and the headers and proofs pass the crosspond light client across validator changes and restarts.
 mod support;
 use support::Client;
 
@@ -11,21 +10,21 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 
 use abi::role::crosspond::{
-    Acked, CertificateKind, Header, Link, Op, Packet, Proven, ProvenAck, Query, Receipt, Reply,
+    CertificateKind, Header, Link, Op, Packet, Proven, ProvenAck, Query, Receipt, Reply,
     commitment_key, low_key, settled_key,
 };
-use abi::role::{self, egress, halo, validators};
+use abi::role::{self, halo, validators};
 use abi::{NetworkId, Outcome, Root, reason};
 use commonware_cryptography::{Digestible as _, Hasher as _, Sha256, Signer as _, ed25519};
 use commonware_runtime::{Runner as _, tokio};
-use fixture_crosspond::{Settle, header_key, lowered_key, proven_key, receipt_key};
+use fixture_crosspond::{Settle, acked_key, header_key, lowered_key, proven_key, receipt_key};
 use fixture_wasm::{
     ACCESS, AWAITS, BLOBS, CROSSPOND, EGRESS, HALO, IDENTITY, PROBE, PROGRAMS, RELAY, SCHEDULER,
     VALSET,
 };
 use futures::StreamExt as _;
 use node::Frame;
-use noded::wire::{AcksAsk, Admin, route};
+use noded::wire::Admin;
 use noded::{HaloConfig, Listeners, LoadConfig, Logs, Workspace};
 use programs_sdk::{MockChain, MockHost, Origin, Roles, Scheme};
 
@@ -248,6 +247,11 @@ fn founding(root: &Path, seats: &[&Seat], epoch_length: u64) -> PathBuf {
             cap: halo::Class::Client,
             pinned: false,
         },
+        halo::Founded {
+            name: "ducktape/crosspond".to_owned(),
+            cap: halo::Class::Member,
+            pinned: false,
+        },
     ];
     std::fs::write(
         root.join("halo.params"),
@@ -298,9 +302,9 @@ fn founding(root: &Path, seats: &[&Seat], epoch_length: u64) -> PathBuf {
     path
 }
 
-fn linked(name: &str, network: &NetworkId, base: SocketAddr) -> String {
+fn linked(name: &str, network: &NetworkId, halo: SocketAddr) -> String {
     format!(
-        "[crosspond.{name}]\nnetwork = \"{}\"\nbase = \"http://{base}\"\n",
+        "[crosspond.{name}]\nnetwork = \"{}\"\nhalo = \"{halo}\"\n",
         hex::encode(network)
     )
 }
@@ -329,43 +333,6 @@ fn send(to: &NetworkId, port: &str, op: &[u8]) -> Op {
     }
 }
 
-async fn serves(client: &Client, key: &[u8], service: &str) {
-    let node = fixture_egress::node_key(key);
-    let mut changes = client.changes("egress").await.unwrap();
-    loop {
-        let row = client.state_value("egress", &node).await.unwrap();
-        let services = row
-            .map(|bytes| abi::decode::<egress::NodeRow>(&bytes).unwrap().services)
-            .unwrap_or_default();
-        if services.iter().any(|served| served == service) {
-            return;
-        }
-        changes.next().await.unwrap().unwrap();
-    }
-}
-
-async fn relay(seat: &Seat, client: &Client, link: &NetworkId) -> egress::Answer {
-    let id = requested(seat, client, link).await;
-    held(client, "egress", &fixture_egress::answer_key(id)).await
-}
-
-async fn requested(seat: &Seat, client: &Client, link: &NetworkId) -> u64 {
-    let request = egress::Op::Request {
-        request: egress::Request::Crosspond { link: *link },
-        delivery: egress::Delivery::Whole,
-        wait: None,
-    };
-    let output = seat.applied(client, "egress", abi::encode(&request)).await;
-    abi::decode(&output).unwrap()
-}
-
-async fn closed_over(client: &Client) {
-    let tip = client.status().await.unwrap().height;
-    let opened = (tip / EPOCH_LENGTH + 1) * EPOCH_LENGTH;
-    let mut heads = client.heads().await.unwrap();
-    while heads.next().await.unwrap().unwrap().height <= opened {}
-}
-
 async fn held<T: borsh::BorshDeserialize>(client: &Client, program: &str, key: &[u8]) -> T {
     let mut changes = client.changes(program).await.unwrap();
     loop {
@@ -385,19 +352,19 @@ fn client_runtime() -> ::tokio::runtime::Runtime {
 }
 
 #[test]
-fn a_relayed_packet_lands_there_and_the_answer_here_carries_its_ack_after_a_refused_header() {
+fn a_packet_relayed_over_halo_lands_there_and_its_proven_ack_lands_here() {
     let (here_dir, there_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let here = Seat::new(here_dir.path(), HERE);
     let there = Seat::new(there_dir.path(), THERE);
     here.found(here_dir.path());
     there.found(there_dir.path());
     let (here_id, there_id) = (id_of(HERE), id_of(THERE));
-    here.egress(&linked(THERE, &there_id, there.http));
+    here.egress(&linked(THERE, &there_id, there.halo));
+    there.egress(&linked(HERE, &here_id, here.halo));
     let (near, far) = (here.start(), there.start());
     let runtime = client_runtime();
     let landed = runtime.block_on(async {
         let (a, b) = (&near.client, &far.client);
-        serves(a, &here.key(), egress::CROSSPOND).await;
         here.applied(a, PROGRAM, abi::encode(&open(&there))).await;
         let first = here
             .applied(a, PROGRAM, abi::encode(&send(&there_id, PROGRAM, b"hello")))
@@ -412,16 +379,12 @@ fn a_relayed_packet_lands_there_and_the_answer_here_carries_its_ack_after_a_refu
             ),
             (1, 2)
         );
-
-        let refused = relay(&here, a, &there_id).await;
-        let egress::Answer::Failed(sentence) = &refused else {
-            panic!("a header there holds no link for was answered: {refused:?}");
-        };
-        assert!(sentence.starts_with(reason::NOT_FOUND), "{sentence}");
+        let owed = [
+            outbound(a, &there_id, 1).await,
+            outbound(a, &there_id, 2).await,
+        ];
 
         there.applied(b, PROGRAM, abi::encode(&open(&here))).await;
-        closed_over(a).await;
-        let asked = relay(&here, a, &there_id);
         let settled = async {
             let proven: Proven = held(b, PROGRAM, &proven_key(&here_id, 2)).await;
             assert_eq!(proven.packet.op, b"wait");
@@ -434,34 +397,34 @@ fn a_relayed_packet_lands_there_and_the_answer_here_carries_its_ack_after_a_refu
                 .applied(b, PROGRAM, fixture_crosspond::settle(&settle))
                 .await;
         };
-        let (answer, ()) = futures::join!(asked, settled);
-        let egress::Answer::Output(bytes) = answer else {
-            panic!("the relay failed: {answer:?}");
-        };
-        let acked: Acked = abi::decode(&bytes).unwrap();
-        let owed = [
-            outbound(a, &there_id, 1).await,
-            outbound(a, &there_id, 2).await,
-        ];
+        settled.await;
+        let acked = acks(a, &there_id, 2).await;
         let results: Vec<(u64, Result<Vec<u8>, abi::Refusal>)> = acked
-            .acks
             .iter()
-            .map(|ack| (ack.settled.seq, ack.settled.result.clone()))
+            .map(|(_, ack)| (ack.settled.seq, ack.settled.result.clone()))
             .collect();
         assert_eq!(
             results,
             [(1, Ok(b"hello".to_vec())), (2, Ok(b"waited".to_vec()))]
         );
-        let root = trusted_root(&there, &acked);
-        for (ack, packet) in acked.acks.iter().zip(&owed) {
+        for ((epoch, ack), packet) in acked.iter().zip(&owed) {
+            let header: Header = held(a, PROGRAM, &header_key(&there_id, *epoch)).await;
+            let root = trusted_root(&there, header);
             assert_eq!(binding(ack, packet, &root), Ok(()));
         }
 
         let link_key = fixture_crosspond::link_key(&here_id);
         let link = b.state_value(PROGRAM, &link_key).await.unwrap();
         let link: Link = abi::decode(&link.unwrap()).unwrap();
-        let epoch = link.header.expect("the relay landed a header");
-        let header: Header = held(b, PROGRAM, &header_key(&here_id, epoch)).await;
+        let last = link.header.expect("the relay landed a header");
+        let mut headers = Vec::new();
+        for epoch in 0..=last {
+            let kept = b.state_value(PROGRAM, &header_key(&here_id, epoch)).await;
+            let landed = kept
+                .unwrap()
+                .map(|header| (epoch, abi::decode(&header).unwrap()));
+            headers.extend(landed);
+        }
         let mut proven = Vec::new();
         for seq in [1, 2] {
             let each: Proven = held(b, PROGRAM, &proven_key(&here_id, seq)).await;
@@ -469,12 +432,12 @@ fn a_relayed_packet_lands_there_and_the_answer_here_carries_its_ack_after_a_refu
         }
         here.stop(a).await;
         there.stop(b).await;
-        (epoch, header, proven)
+        (headers, proven)
     });
     near.thread.join().unwrap();
     far.thread.join().unwrap();
-    let (epoch, header, proven) = landed;
-    let receipts = light_client(&here, epoch, header, proven);
+    let (headers, proven) = landed;
+    let receipts = light_client(&here, headers, proven);
     let unported: Vec<(u64, String)> = receipts
         .into_iter()
         .map(|Receipt { seq, result }| {
@@ -529,21 +492,29 @@ fn receipts(chain: &MockChain) -> Vec<Receipt> {
     }
 }
 
-fn light_client(here: &Seat, epoch: u64, header: Header, proven: Vec<Proven>) -> Vec<Receipt> {
+fn light_client(here: &Seat, headers: Vec<(u64, Header)>, mut proven: Vec<Proven>) -> Vec<Receipt> {
     let chain = light_chain(&open(here));
     let here_id = id_of(HERE);
-    let header = Op::Header {
-        from: here_id,
-        header,
-    };
-    relayed(&chain, header).unwrap();
-    let deliver = Op::DeliverProven {
-        from: here_id,
-        epoch,
-        low: None,
-        packets: proven,
-    };
-    relayed(&chain, deliver).unwrap();
+    for (epoch, header) in headers {
+        let header = Op::Header {
+            from: here_id,
+            header,
+        };
+        relayed(&chain, header).unwrap();
+        proven.retain(|each| {
+            let deliver = Op::DeliverProven {
+                from: here_id,
+                epoch,
+                low: None,
+                packets: vec![each.clone()],
+            };
+            relayed(&chain, deliver).is_err()
+        });
+    }
+    assert!(
+        proven.is_empty(),
+        "each proven packet binds under a header the far chain took"
+    );
     receipts(&chain)
 }
 
@@ -551,15 +522,19 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
     Sha256::hash(&[bytes]).0
 }
 
+async fn acks(client: &Client, from: &NetworkId, last: u64) -> Vec<(u64, ProvenAck)> {
+    let mut acks = Vec::new();
+    for seq in 1..=last {
+        acks.push(held(client, PROGRAM, &acked_key(from, seq)).await);
+    }
+    acks
+}
+
 async fn outbound(client: &Client, to: &NetworkId, seq: u64) -> Packet {
     held(client, PROGRAM, &commitment_key(to, seq)).await
 }
 
-fn trusted_root(there: &Seat, acked: &Acked) -> Root {
-    let header = acked
-        .header
-        .clone()
-        .expect("no link here holds a header of there, so the acks carry one");
+fn trusted_root(there: &Seat, header: Header) -> Root {
     let chain = light_chain_at(&id_of(HERE), &open(there));
     let taken = relayed(
         &chain,
@@ -614,161 +589,6 @@ fn binding(ack: &ProvenAck, owed: &Packet, root: &Root) -> Result<(), Unbound> {
     }
 }
 
-#[test]
-fn an_unreached_base_and_a_base_on_another_network_answer_failed() {
-    let dir = tempfile::tempdir().unwrap();
-    let here = Seat::new(dir.path(), HERE);
-    here.found(dir.path());
-    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
-    let gone = closed.local_addr().unwrap();
-    drop(closed);
-    let (unheard, elsewhere) = ([0x11; 32], [0x22; 32]);
-    let text = [
-        linked("gone", &unheard, gone),
-        linked("mirror", &elsewhere, here.http),
-    ]
-    .concat();
-    here.egress(&text);
-    let near = here.start();
-    let runtime = client_runtime();
-    runtime.block_on(async {
-        let a = &near.client;
-        serves(a, &here.key(), egress::CROSSPOND).await;
-
-        let unreached = relay(&here, a, &unheard).await;
-        let egress::Answer::Failed(sentence) = &unreached else {
-            panic!("an unreached base answered: {unreached:?}");
-        };
-        assert!(sentence.starts_with("gone was not reached"), "{sentence}");
-
-        let mirrored = relay(&here, a, &elsewhere).await;
-        let egress::Answer::Failed(sentence) = &mirrored else {
-            panic!("a base on another network answered: {mirrored:?}");
-        };
-        let named = format!(
-            "is here#{}, not {}",
-            abi::hex(&id_of(HERE)[..4]),
-            abi::hex(&elsewhere)
-        );
-        assert!(sentence.contains(&named), "{sentence}");
-        here.stop(a).await;
-    });
-    near.thread.join().unwrap();
-}
-
-struct Forging {
-    upstream: SocketAddr,
-    http: reqwest::Client,
-    served: std::sync::Mutex<Vec<(Acked, Acked)>>,
-}
-
-fn forged(acked: &mut Acked) {
-    let Some(first) = acked.acks.first().cloned() else {
-        return;
-    };
-    for ack in &mut acked.acks {
-        let seq = ack.settled.seq;
-        match seq == first.settled.seq {
-            true => ack.settled.result = Ok(b"forged".to_vec()),
-            false => {
-                *ack = first.clone();
-                ack.settled.seq = seq;
-            }
-        }
-    }
-    let mut unsent = first;
-    unsent.settled.seq = 9;
-    acked.acks.push(unsent);
-}
-
-async fn forwarded(
-    axum::extract::State(forging): axum::extract::State<std::sync::Arc<Forging>>,
-    request: axum::extract::Request,
-) -> axum::response::Response {
-    use axum::response::IntoResponse as _;
-    let path = request
-        .uri()
-        .path_and_query()
-        .map_or_else(String::new, |path| path.as_str().to_owned());
-    let method = request.method().clone();
-    let body = axum::body::to_bytes(request.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let url = format!("http://{}{path}", forging.upstream);
-    let response = forging
-        .http
-        .request(method, url)
-        .body(body.to_vec())
-        .send()
-        .await
-        .unwrap();
-    let status = response.status();
-    let mut bytes = response.bytes().await.unwrap().to_vec();
-    let acks = path == route::CROSSPOND_ACKS && status.is_success();
-    if acks {
-        let genuine: Acked = abi::decode(&bytes).unwrap();
-        let mut tampered = genuine.clone();
-        forged(&mut tampered);
-        bytes = abi::encode(&tampered);
-        forging.served.lock().unwrap().push((genuine, tampered));
-    }
-    (status, bytes).into_response()
-}
-
-async fn forwarded_socket(
-    axum::extract::State(forging): axum::extract::State<std::sync::Arc<Forging>>,
-    uri: axum::http::Uri,
-    upgrade: axum::extract::ws::WebSocketUpgrade,
-) -> axum::response::Response {
-    let path = uri
-        .path_and_query()
-        .map_or_else(String::new, |path| path.as_str().to_owned());
-    let url = format!("ws://{}{path}", forging.upstream);
-    upgrade.on_upgrade(move |mut socket| async move {
-        let Ok((mut upstream, _)) = tokio_tungstenite::connect_async(url).await else {
-            return;
-        };
-        while let Some(Ok(message)) = upstream.next().await {
-            let tokio_tungstenite::tungstenite::Message::Binary(bytes) = message else {
-                continue;
-            };
-            let sent = socket
-                .send(axum::extract::ws::Message::Binary(bytes.into()))
-                .await;
-            if sent.is_err() {
-                return;
-            }
-        }
-    })
-}
-
-fn forge(
-    runtime: &::tokio::runtime::Runtime,
-    upstream: SocketAddr,
-) -> (SocketAddr, std::sync::Arc<Forging>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let forging = std::sync::Arc::new(Forging {
-        upstream,
-        http: reqwest::Client::builder().no_proxy().build().unwrap(),
-        served: std::sync::Mutex::new(Vec::new()),
-    });
-    let router = axum::Router::new()
-        .route(route::HEADS, axum::routing::get(forwarded_socket))
-        .route(
-            &format!("{}/{{program}}", route::CHANGES),
-            axum::routing::get(forwarded_socket),
-        )
-        .fallback(forwarded)
-        .with_state(forging.clone());
-    runtime.spawn(async move {
-        let listener = ::tokio::net::TcpListener::from_std(listener).unwrap();
-        axum::serve(listener, router).await.unwrap();
-    });
-    (address, forging)
-}
-
 fn low_client(
     here: &Seat,
     epoch: u64,
@@ -797,8 +617,7 @@ fn low_client(
 }
 
 #[test]
-fn a_forged_peer_api_is_answered_on_as_served_and_holds_under_no_root_while_the_low_water_mark_crosses_proven()
- {
+fn the_low_water_mark_crosses_proven_and_drops_the_rows_below_it_there() {
     let (here_dir, there_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let here = Seat::new(here_dir.path(), HERE);
     let there = Seat::new(there_dir.path(), THERE);
@@ -806,70 +625,22 @@ fn a_forged_peer_api_is_answered_on_as_served_and_holds_under_no_root_while_the_
     there.found(there_dir.path());
     let (here_id, there_id) = (id_of(HERE), id_of(THERE));
     let runtime = client_runtime();
-    let (forger, forging) = forge(&runtime, there.http);
-    here.egress(&linked(THERE, &there_id, forger));
+    here.egress(&linked(THERE, &there_id, there.halo));
+    there.egress(&linked(HERE, &here_id, here.halo));
     let (near, far) = (here.start(), there.start());
     let (lowered, header) = runtime.block_on(async {
         let (a, b) = (&near.client, &far.client);
-        serves(a, &here.key(), egress::CROSSPOND).await;
         here.applied(a, PROGRAM, abi::encode(&open(&there))).await;
         there.applied(b, PROGRAM, abi::encode(&open(&here))).await;
         for op in [b"one".as_slice(), b"two"] {
             here.applied(a, PROGRAM, abi::encode(&send(&there_id, PROGRAM, op)))
                 .await;
         }
-        closed_over(a).await;
-        let owed = [
-            outbound(a, &there_id, 1).await,
-            outbound(a, &there_id, 2).await,
-        ];
-
-        let answer = relay(&here, a, &there_id).await;
-        let egress::Answer::Output(bytes) = answer else {
-            panic!("the relay failed: {answer:?}");
-        };
-        let answered: Acked = abi::decode(&bytes).unwrap();
-        let (genuine, tampered) = forging.served.lock().unwrap().last().cloned().unwrap();
-        assert_eq!(answered, tampered);
-        let root = trusted_root(&there, &genuine);
-        for (ack, packet) in genuine.acks.iter().zip(&owed) {
-            assert_eq!(binding(ack, packet, &root), Ok(()));
-        }
-        let flipped = &answered.acks[0];
-        assert_eq!(flipped.settled.result, Ok(b"forged".to_vec()));
-        assert_eq!(binding(flipped, &owed[0], &root), Err(Unbound::Proof));
-        let borrowed = &answered.acks[1];
-        assert_eq!(binding(borrowed, &owed[1], &root), Err(Unbound::Packet));
-        let mut rehashed = borrowed.clone();
-        rehashed.settled.packet = sha256(&abi::encode(&owed[1]));
-        rehashed.settled.result = genuine.acks[1].settled.result.clone();
-        assert_eq!(binding(&rehashed, &owed[1], &root), Err(Unbound::Proof));
-        let unsent = &answered.acks[2];
-        assert_eq!(unsent.settled.seq, 9);
-        let proof = state::OpProof {
-            location: unsent.proof.location,
-            proof: unsent.proof.proof.clone(),
-        };
-        let key = settled_key(&here_id, 9);
-        assert!(!state::holds(
-            &root,
-            &proof,
-            &key,
-            &abi::encode(&unsent.settled)
-        ));
-        let asked = AcksAsk {
-            from: here_id,
-            seqs: vec![1, 2],
-            held: None,
-        };
-        let direct = b.crosspond_acks(&asked).await.unwrap();
-        assert_eq!(direct.acks.len(), 2);
-
+        acks(a, &there_id, 2).await;
         here.applied(a, PROGRAM, fixture_crosspond::low(&there_id, 3))
             .await;
         here.applied(a, PROGRAM, abi::encode(&send(&there_id, PROGRAM, b"three")))
             .await;
-        acked(relay(&here, a, &there_id).await);
         let (epoch, low): (u64, abi::role::crosspond::ProvenLow) =
             held(b, PROGRAM, &lowered_key(&here_id, 3)).await;
         for seq in [1, 2] {
@@ -948,23 +719,6 @@ async fn link_there(client: &Client) -> Link {
     abi::decode(&link.unwrap()).unwrap()
 }
 
-fn acked(answer: egress::Answer) -> Vec<u64> {
-    let egress::Answer::Output(bytes) = answer else {
-        panic!("the relay failed: {answer:?}");
-    };
-    let acked: Acked = abi::decode(&bytes).unwrap();
-    acked
-        .acks
-        .into_iter()
-        .map(|ProvenAck { settled, .. }| {
-            settled
-                .result
-                .expect("the fixture's port answers every packet");
-            settled.seq
-        })
-        .collect()
-}
-
 fn stopped(seat: &Seat, live: Live, runtime: &::tokio::runtime::Runtime) {
     runtime.block_on(seat.stop(&live.client));
     live.thread.join().unwrap();
@@ -987,20 +741,20 @@ fn packets_cross_once_in_order_while_the_validators_turn_over_and_the_relay_rest
     found(here_dir.path(), &[a, b, c], TURNING);
     there.found(there_dir.path());
     let (here_id, there_id) = (id_of(HERE), id_of(THERE));
-    c.egress(&linked(THERE, &there_id, there.http));
+    c.egress(&linked(THERE, &there_id, there.halo));
+    there.egress(&linked(HERE, &here_id, c.halo));
     let (live_a, live_b, live_c, far) = (a.start(), b.start(), c.start(), there.start());
     let runtime = client_runtime();
     let t = far.client.clone();
 
     let first = runtime.block_on(async {
         let r = &live_c.client;
-        serves(r, &c.key(), egress::CROSSPOND).await;
         c.applied(r, PROGRAM, abi::encode(&open(&there))).await;
         let opened = opening(&[a, b, c], TURNING);
         there.applied(&t, PROGRAM, abi::encode(&opened)).await;
         c.applied(r, PROGRAM, abi::encode(&send(&there_id, PROGRAM, b"one")))
             .await;
-        assert_eq!(acked(relay(c, r, &there_id).await), [1]);
+        acks(r, &there_id, 1).await;
         link_there(&t)
             .await
             .header
@@ -1027,27 +781,26 @@ fn packets_cross_once_in_order_while_the_validators_turn_over_and_the_relay_rest
         let r = &live_c.client;
         c.applied(r, PROGRAM, abi::encode(&send(&there_id, PROGRAM, b"two")))
             .await;
-        assert_eq!(acked(relay(c, r, &there_id).await), [1, 2]);
+        acks(r, &there_id, 2).await;
         link_there(&t)
             .await
             .header
             .expect("the relay landed a header")
     });
 
-    let (asked, halted) = runtime.block_on(async {
+    let halted = runtime.block_on(async {
         let r = &live_c.client;
         let opens = epoch_of(r.status().await.unwrap().height) + 1;
         reach(r, first_of(opens)).await;
         let payload = abi::encode(&send(&there_id, PROGRAM, b"three"));
         let (sent, _) = c.landed(r, PROGRAM, payload).await;
-        let asked = requested(c, r, &there_id).await;
         b.stop(&live_b.client).await;
         let key = b.key();
         let voted = vote(c, r, validators::Motion::Promote { key }).await;
         assert_eq!(epoch_of(sent), epoch_of(voted));
         let close = first_of(epoch_of(voted) + 1) - 1;
         assert_eq!(reach(r, close).await, close);
-        (asked, close)
+        close
     });
     live_b.thread.join().unwrap();
     stopped(c, live_c, &runtime);
@@ -1058,8 +811,7 @@ fn packets_cross_once_in_order_while_the_validators_turn_over_and_the_relay_rest
 
     let crossed = runtime.block_on(async {
         let r = &live_c.client;
-        let answer = held(r, "egress", &fixture_egress::answer_key(asked)).await;
-        assert_eq!(acked(answer), [1, 2, 3]);
+        acks(r, &there_id, 3).await;
         let link = link_there(&t).await;
         assert_eq!(link.header, Some(epoch_of(halted) + 1));
         assert_eq!(link.next_in, 4);

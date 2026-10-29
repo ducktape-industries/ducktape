@@ -126,7 +126,7 @@ impl Admit {
         let Some(expected) = &self.expected else {
             return Ok(());
         };
-        let reached = *expected == key && self.members.seated(&key);
+        let reached = *expected == key && self.members.dialable(&key);
         if !reached {
             return Err(rustls::Error::General(
                 "the node key is not the seated member dialed".into(),

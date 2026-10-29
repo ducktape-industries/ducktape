@@ -1,6 +1,6 @@
 //! The real medium: QUIC on UDP at a member's halo address or where it told a link it is reached,
 //! else QUIC in a WebSocket on its HTTPS address. A dial stays in flight to each member with no
-//! direct link; a direct link is preferred, and a relayed one closes as soon as one is adopted.
+//! direct link; a peer is dialed when a lane opens to it, and told and tells lane ids.
 
 use std::collections::HashMap;
 use std::io;
@@ -25,6 +25,7 @@ use futures::{FutureExt as _, StreamExt as _};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, ReadBuf};
 use tokio::sync::{Notify, mpsc, watch};
 
+use crate::LaneId;
 use crate::control::{self, Said};
 use crate::members::Members;
 use crate::quic::{self, Quic, Udp};
@@ -166,6 +167,7 @@ struct Peer {
     told: watch::Sender<Vec<SocketAddr>>,
     outbox: Mutex<Outbox>,
     posted: watch::Sender<()>,
+    theirs: watch::Sender<Option<HashMap<String, LaneId>>>,
 }
 
 impl Default for Peer {
@@ -178,6 +180,7 @@ impl Default for Peer {
             told: watch::channel(Vec::new()).0,
             outbox: Mutex::default(),
             posted: watch::channel(()).0,
+            theirs: watch::channel(None).0,
         }
     }
 }
@@ -304,6 +307,7 @@ pub struct Links {
     reach: Arc<dyn Reach>,
     peers: Mutex<HashMap<PublicKey, Arc<Peer>>>,
     mine: watch::Sender<Vec<SocketAddr>>,
+    lanes: watch::Sender<Vec<(String, LaneId)>>,
     relearn: Arc<Notify>,
     inbound: mpsc::Sender<(PublicKey, Carried)>,
     accepted: tokio::sync::Mutex<mpsc::Receiver<(PublicKey, Carried)>>,
@@ -336,6 +340,7 @@ impl Links {
             reach,
             peers: Mutex::default(),
             mine: watch::channel(Vec::new()).0,
+            lanes: watch::channel(Vec::new()).0,
             relearn: Arc::new(Notify::new()),
             inbound,
             accepted: tokio::sync::Mutex::new(accepted),
@@ -398,6 +403,14 @@ impl Links {
         }
         if moved {
             self.relearn.notify_one();
+        }
+    }
+
+    pub fn peered(&self, changed: Vec<PublicKey>) {
+        for key in changed {
+            if let Some(peer) = self.known(&key) {
+                peer.posted.send_replace(());
+            }
         }
     }
 
@@ -690,6 +703,11 @@ impl Links {
                     });
                 }
             }
+            Said::Lanes { lanes } => {
+                if let Some(peer) = self.known(from) {
+                    peer.theirs.send_replace(Some(lanes.into_iter().collect()));
+                }
+            }
         }
     }
 
@@ -968,6 +986,7 @@ async fn telling(links: Weak<Links>, key: PublicKey, connection: quinn::Connecti
         return;
     };
     let mut mine = strong.mine.subscribe();
+    let mut ours = strong.lanes.subscribe();
     let Some(peer) = strong.known(&key) else {
         return;
     };
@@ -981,8 +1000,20 @@ async fn telling(links: Weak<Links>, key: PublicKey, connection: quinn::Connecti
         return;
     }
     let mut said_mine: Vec<SocketAddr> = Vec::new();
+    let mut said_lanes: Vec<(String, LaneId)> = Vec::new();
     let mut said: Vec<Said> = Vec::new();
     loop {
+        let lanes = ours.borrow_and_update().clone();
+        let tells_lanes = members.peered(&key) && !lanes.is_empty() && lanes != said_lanes;
+        if tells_lanes {
+            let said = Said::Lanes {
+                lanes: lanes.clone(),
+            };
+            if control::write(&mut send, &said).await.is_err() {
+                return;
+            }
+            said_lanes = lanes;
+        }
         let current = mine.borrow_and_update().clone();
         let tells = tells_mine(members.seated(&key), &current, &said_mine);
         if tells {
@@ -1002,13 +1033,15 @@ async fn telling(links: Weak<Links>, key: PublicKey, connection: quinn::Connecti
             }
         }
         said = held;
-        let moved = mine.changed();
-        let post = posted.changed();
+        let woken = futures::future::select_all([
+            mine.changed().boxed(),
+            posted.changed().boxed(),
+            ours.changed().boxed(),
+        ]);
         let closed = connection.closed();
-        futures::pin_mut!(moved, post, closed);
-        let woken = futures::future::select(moved, post);
+        futures::pin_mut!(closed);
         match futures::future::select(woken, closed).await {
-            Either::Left((Either::Left((Ok(()), _)) | Either::Right((Ok(()), _)), _)) => {}
+            Either::Left(((Ok(()), _, _), _)) => {}
             Either::Left(_) | Either::Right(_) => return,
         }
     }
@@ -1046,6 +1079,36 @@ impl Transport for Arc<Links> {
     async fn recv_datagram(&self) -> Option<(PublicKey, Bytes)> {
         self.datagrams.lock().await.recv().await
     }
+
+    fn served(&self, lanes: Vec<(String, LaneId)>) {
+        self.lanes.send_replace(lanes);
+    }
+
+    async fn lane_of(&self, to: &PublicKey, name: &str) -> Result<LaneId, Error> {
+        let connection = self.connection(to).await?;
+        let mut theirs = self.peer(to).theirs.subscribe();
+        let closed = connection.closed();
+        futures::pin_mut!(closed);
+        loop {
+            let told = theirs
+                .borrow_and_update()
+                .as_ref()
+                .map(|lanes| lanes.get(name).copied());
+            match told {
+                Some(Some(id)) => return Ok(id),
+                Some(None) => return Err(Error::NoLane(name.to_owned())),
+                None => {}
+            }
+            let heard = theirs.changed();
+            futures::pin_mut!(heard);
+            match futures::future::select(heard, closed.as_mut()).await {
+                Either::Left((Ok(()), _)) => {}
+                Either::Left((Err(_), _)) | Either::Right(_) => {
+                    return Err(Error::Unreachable(to.clone()));
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1078,6 +1141,44 @@ mod tests {
             crate::reach::Https::shared(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_peer_keeps_the_lane_ids_told_before_it_peered_the_teller_and_a_stranger_tells_none() {
+        runtime::Runner::default().start(|context| async move {
+            let near = PrivateKey::from_seed(1).public_key();
+            let far = PrivateKey::from_seed(2).public_key();
+            let stranger = PrivateKey::from_seed(3).public_key();
+            let here = started(&context, 1, vec![seat(near.clone(), 1)]);
+            let there = started(&context, 2, vec![seat(far.clone(), 1)]);
+            let here_at = here.udp().unwrap().port();
+            let there_at = there.udp().unwrap().port();
+            here.peered(here.members.peer([seat(far.clone(), there_at)]));
+            there.served(vec![("ducktape/crosspond".into(), 7)]);
+            let asked = here.lane_of(&far, "ducktape/crosspond");
+            let peering = async {
+                there.linked(&near).await;
+                there.heard(
+                    &near,
+                    Said::Lanes {
+                        lanes: vec![("ducktape/crosspond".into(), 5)],
+                    },
+                );
+                there.peered(there.members.peer([seat(near.clone(), here_at)]));
+            };
+            let (asked, ()) = futures::join!(asked, peering);
+            assert_eq!(asked.unwrap(), 7);
+            assert_eq!(there.lane_of(&near, "ducktape/crosspond").await.unwrap(), 5);
+            let unserved = here.lane_of(&far, "ducktape/blobs").await;
+            assert!(matches!(unserved, Err(Error::NoLane(_))));
+            here.heard(
+                &stranger,
+                Said::Lanes {
+                    lanes: vec![("ducktape/crosspond".into(), 9)],
+                },
+            );
+            assert!(!here.peers.lock().unwrap().contains_key(&stranger));
+        });
     }
 
     #[test]

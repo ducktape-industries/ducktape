@@ -5,14 +5,13 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use abi::NetworkId;
 use abi::role::egress::http::{Head, Response};
 use abi::role::egress::{Answer, Delivery, HTTP, Request, StreamEnd};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::redirect;
 use url::Url;
 
-use crate::egress::config::{Config, Peer, Reach, Refused, Upstream};
+use crate::egress::config::{Config, Reach, Refused, Upstream};
 use crate::egress::desk::Called;
 use crate::egress::station::Serving;
 use crate::egress::stream::Splitter;
@@ -59,16 +58,6 @@ pub(crate) async fn again(blocks: &mut impl Blocks) -> bool {
         return false;
     }
     blocks.changed().await
-}
-
-pub trait Crosspond {
-    fn relay(
-        &mut self,
-        name: &str,
-        peer: &Peer,
-        link: &NetworkId,
-        blocks: &mut (impl Blocks + Send),
-    ) -> impl Future<Output = Answer> + Send;
 }
 
 pub struct Clients {
@@ -286,7 +275,6 @@ pub async fn answer(
     delivery: &Delivery,
     body: Vec<u8>,
     blocks: &mut (impl Blocks + Send),
-    crosspond: &mut impl Crosspond,
     mut event: impl FnMut(Vec<u8>),
 ) -> Called {
     let Serving {
@@ -305,14 +293,9 @@ pub async fn answer(
     let body = bytes::Bytes::from(body);
     let sent = match request {
         Request::Relay { .. } => return Called::Whole(Answer::Output(Vec::new())),
-        Request::Crosspond { link } => {
-            let answered = match config.peer(link) {
-                Some((name, peer)) => crosspond.relay(name, peer, link, blocks).await,
-                None => {
-                    Answer::Failed(format!("this node relays to no network {}", abi::hex(link)))
-                }
-            };
-            return Called::Whole(answered);
+        Request::Crosspond { .. } => {
+            let reason = "crosspond relays over halo between linked networks, not through egress";
+            return Called::Whole(Answer::Declined(reason.into()));
         }
         Request::Http { service, head, .. } => match service.as_str() {
             HTTP => to_internet(clients, config, traffic, head, body.clone()).await,

@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 
 use bytes::Bytes;
+use commonware_codec::DecodeExt as _;
 use commonware_cryptography::ed25519::PublicKey;
 use commonware_runtime::telemetry::metrics::Counter;
 use halo::{Carried, Class, Halo, Inbound, Links, Paced};
@@ -135,6 +136,20 @@ impl Plane {
         let streams = Arc::new(plane.streams(LANE, config.lane_backlog.get())?);
         let datagrams = Arc::new(plane.datagrams(LANE, config.lane_per_sender.get())?);
         Ok(Plane { streams, datagrams })
+    }
+
+    /// A stream carrying a guest session to the first of `validators` that takes it.
+    pub async fn carry(&self, validators: &[Vec<u8>], meta: &LaneMeta) -> Option<Stream> {
+        let meta = abi::encode(meta);
+        for key in validators {
+            let Ok(key) = PublicKey::decode(key.as_slice()) else {
+                continue;
+            };
+            if let Ok(stream) = self.streams.open(&key, Class::Client, &meta).await {
+                return Some(stream);
+            }
+        }
+        None
     }
 }
 
@@ -677,6 +692,9 @@ async fn accepting<E: crate::Context>(relay: Weak<Relay<E>>, streams: Arc<Stream
         match meta {
             LaneMeta::Control => readers.spawn(control_reading(relay.clone(), inbound)),
             LaneMeta::Group => readers.spawn(group_reading(relay.clone(), inbound)),
+            LaneMeta::Guest { network, account } => {
+                readers.spawn(super::guest(relay.clone(), inbound, network, account))
+            }
         };
     }
 }

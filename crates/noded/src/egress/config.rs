@@ -1,9 +1,10 @@
-//! What this node serves through the egress role, read from `egress.toml` in its workspace.
+//! What this node serves through the egress role, read from `egress.toml` in its workspace, and
+//! where the crosspond relay reaches each linked network over halo (`[crosspond.<name>]`).
 //! Loaded by `station.rs` when the node starts and on each `ducktape egress reload`.
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use abi::role::egress::{CROSSPOND, HTTP, RELAY, RESERVED};
+use abi::role::egress::{HTTP, RELAY, RESERVED};
 use abi::{NetworkId, reason};
 use serde::Deserialize;
 use url::Url;
@@ -27,7 +28,10 @@ struct File {
 #[serde(deny_unknown_fields)]
 struct Linked {
     network: String,
-    base: String,
+    #[serde(default)]
+    halo: Option<String>,
+    #[serde(default)]
+    https: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -87,6 +91,8 @@ pub enum Refused {
     Network { name: String },
     #[error("crosspond.{first} and crosspond.{second} name the same network")]
     Twice { first: String, second: String },
+    #[error("crosspond.{name} names no halo or https address its validators are reached at")]
+    Unaddressed { name: String },
     #[error("the HTTP client does not build: {0}")]
     Client(#[source] reqwest::Error),
     #[error("egress.toml was not written: {0}")]
@@ -104,7 +110,8 @@ impl Refused {
             | Refused::Base { .. }
             | Refused::Unfit { .. }
             | Refused::Network { .. }
-            | Refused::Twice { .. } => reason::INVALID_INPUT,
+            | Refused::Twice { .. }
+            | Refused::Unaddressed { .. } => reason::INVALID_INPUT,
             Refused::Client(_) | Refused::Unwritten(_) => reason::UNSUPPORTED,
         }
     }
@@ -158,7 +165,8 @@ pub struct Upstream {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Peer {
     pub network: NetworkId,
-    pub base: Url,
+    pub halo: Option<String>,
+    pub https: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -209,16 +217,8 @@ impl Config {
         })
     }
 
-    pub fn peer(&self, network: &NetworkId) -> Option<(&str, &Peer)> {
-        self.crosspond
-            .iter()
-            .find(|(_, peer)| &peer.network == network)
-            .map(|(name, peer)| (name.as_str(), peer))
-    }
-
     pub fn served(&self) -> Vec<String> {
-        let linked = !self.crosspond.is_empty();
-        let own = [(self.relay, RELAY), (self.http, HTTP), (linked, CROSSPOND)];
+        let own = [(self.relay, RELAY), (self.http, HTTP)];
         let mut served: Vec<String> = own
             .into_iter()
             .filter(|(on, _)| *on)
@@ -261,7 +261,8 @@ fn peers(linked: BTreeMap<String, Linked>) -> Result<BTreeMap<String, Peer>, Ref
         name,
         Linked {
             network,
-            base: text,
+            halo,
+            https,
         },
     ) in linked
     {
@@ -275,8 +276,18 @@ fn peers(linked: BTreeMap<String, Linked>) -> Result<BTreeMap<String, Peer>, Ref
                 second: name,
             });
         }
-        let base = base(&format!("crosspond.{name}"), &text)?;
-        peers.insert(name, Peer { network, base });
+        let unaddressed = halo.is_none() && https.is_none();
+        if unaddressed {
+            return Err(Refused::Unaddressed { name });
+        }
+        peers.insert(
+            name,
+            Peer {
+                network,
+                halo,
+                https,
+            },
+        );
     }
     Ok(peers)
 }

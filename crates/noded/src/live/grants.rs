@@ -1,8 +1,7 @@
 //! Who may publish and subscribe in a room: the room's program wrote the answer as state under
-//! the `live` table, and the node reads it where it reads any state, on the confirmed layer the
-//! blocks it hears of are applied to. The row for the account decides; failing that the `*`
-//! row; no row means no. Nothing is cached: a control message is rare, and a row read once per
-//! message is never stale.
+//! the `live` table, and the node reads it on the confirmed layer. The account's row decides,
+//! failing that the `*` row for an account of this chain (a foreign alias has its own alone), and
+//! no row means no. Nothing is cached: a row read once per control message is never stale.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -12,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::Notify;
 
 use abi::live::{self, Grant};
-use abi::{Origin, role::identity};
+use abi::{Origin, role::crosspond, role::identity};
 use host::Layer;
 use live_wire::Account;
 
@@ -25,9 +24,19 @@ pub trait Chain: Send + Sync + 'static {
     /// The account the identity role answers for `key`; `None` when it holds none or does
     /// not act.
     fn account(&self, key: &[u8]) -> Answered<'_, Option<Account>>;
-    /// The grant of `program` for `account` in `room`: its own row, else the `*` row, read
-    /// together so no block falls between them. A row that does not decode is a deny.
+    /// The grant of `program` for `account` in `room`: its own row, else for an account of this
+    /// chain the `*` row, read together so no block falls between them. A row that does not
+    /// decode is a deny.
     fn grant(&self, program: &str, room: &str, account: Account) -> Answered<'_, Option<Grant>>;
+    /// The crosspond role's row for the link to `network`: `None` with no such link or no
+    /// program bound to the role.
+    fn link(&self, network: [u8; 32]) -> Answered<'_, Option<crosspond::Link>>;
+}
+
+/// Whether `account` is one of this chain's, which a room's `*` row covers, and not the alias a
+/// linked network's user acts as here.
+pub fn of_this_chain(account: Account) -> bool {
+    (account & abi::Foreign::ALIASES) == 0
 }
 
 /// A grant row as the relay reads it: absent, or decoded with a row that is not a grant read
@@ -68,7 +77,7 @@ impl<E: crate::Context> Chain for Views<E> {
 
     fn grant(&self, program: &str, room: &str, account: Account) -> Answered<'_, Option<Grant>> {
         let own = live::key(room, Some(account));
-        let everyone = live::key(room, None);
+        let everyone = of_this_chain(account).then(|| live::key(room, None));
         let program = program.to_owned();
         Box::pin(async move {
             let now = self.now()?;
@@ -77,7 +86,34 @@ impl<E: crate::Context> Chain for Views<E> {
             let own = decoded(view.get(&program, &own).ok().flatten());
             match own {
                 Some(grant) => Some(grant),
-                None => decoded(view.get(&program, &everyone).ok().flatten()),
+                None => decoded(view.get(&program, &everyone?).ok().flatten()),
+            }
+        })
+    }
+
+    fn link(&self, network: [u8; 32]) -> Answered<'_, Option<crosspond::Link>> {
+        Box::pin(async move {
+            let view = self.now()?;
+            let source = view.source();
+            let Ok(program) = source.role(abi::role::CROSSPOND) else {
+                return None;
+            };
+            let asked = abi::encode(&crosspond::Query::Link { network });
+            let answered = source
+                .query(
+                    Layer::Confirmed,
+                    self.time(),
+                    Origin::System,
+                    program,
+                    asked,
+                )
+                .await;
+            let Ok(Ok(bytes)) = answered else {
+                return None;
+            };
+            match abi::decode(&bytes) {
+                Ok(crosspond::Reply::Link(row)) => row,
+                Ok(_) | Err(_) => None,
             }
         })
     }
@@ -130,8 +166,9 @@ pub struct Grants {
     chain: Arc<dyn Chain>,
     generation: AtomicU64,
     identity: AtomicU64,
-    /// Woken on every move of the identity table, and when the node goes away: a handshake
-    /// held for a key with no account yet reads it again, or hears the node is going. Its own
+    /// Woken on every move of the identity table or the crosspond links, and when the node goes
+    /// away: a handshake held for a key with no account yet reads it again, a carried session
+    /// reads its account and link again, or each hears the node is going. Its own
     /// handle, so a held handshake waits on it holding nothing of the relay.
     held: Arc<Notify>,
 }
@@ -154,6 +191,10 @@ impl Grants {
         self.chain.grant(program, room, account).await
     }
 
+    pub async fn link(&self, network: [u8; 32]) -> Option<crosspond::Link> {
+        self.chain.link(network).await
+    }
+
     /// Moves when a block wrote grants: a decision read before and acted on after is re-read.
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
@@ -172,6 +213,21 @@ impl Grants {
     pub fn identity_moved(&self) {
         self.identity.fetch_add(1, Ordering::AcqRel);
         self.held.notify_waiters();
+    }
+
+    /// A block wrote the crosspond program's state: every carried session reads its link again.
+    pub fn links_moved(&self) {
+        self.held.notify_waiters();
+    }
+
+    /// Whether the link to `network` is open and trusts `carrier`, the key a session carried
+    /// from that network came from.
+    pub async fn trusts(&self, network: [u8; 32], carrier: &[u8]) -> bool {
+        let row = self.chain.link(network).await;
+        row.is_some_and(|row| {
+            let open = !row.closed;
+            open && row.validators.iter().any(|key| key == carrier)
+        })
     }
 
     /// What a held handshake waits on: a `notified` armed (`enable`) before a read sees a move

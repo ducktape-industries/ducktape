@@ -590,15 +590,23 @@ secrets = { authorization = { file = "pods.key" } }   # header = a file, under t
 
 [crosspond.duckpond]          # a network this node relays crosspond packets to, under the operator's name for it
 network = "725bcad1…"         # that network's genesis digest, all 64 hex
-base = "http://10.43.199.205:8844"   # a node of that network, its API
+halo = "203.0.113.7:9200"     # where that network's validators take halo, or
+https = "https://node.example"   # where they serve HTTPS; at least one of the two
 ```
 
 With a `[crosspond.<name>]` entry the node serves `crosspond`, and each entry
-names one network by its genesis digest; two entries naming one network are
-refused. When egress elects the node for a `Crosspond { link }` request, the
-node reads the packets its network's crosspond program owes that network. It
-checks that `base` answers `/v1/status` with the configured digest, and fails
-the request naming the network it found there otherwise. While its
+names one network by its genesis digest and the address its validators are
+dialed at; two entries naming one network are refused. The validators the node
+dials are the keys the crosspond program's `Link` row for that network trusts
+(`Query::Link`'s `validators`), and while the row is open halo seats them as
+peers at the entry's address. At each block the node reads the packets its
+network's crosspond program owes each linked network and the receipts it holds
+from it, and with anything to carry it opens a stream to one of those
+validators on halo's `ducktape/crosspond` lane, its meta this network's genesis
+digest. The node at the other end answers only a key its own `Link` row for
+that digest trusts, and lands on its own chain, signed with its node key, only
+that network's `Header`, `DeliverProven` and `Acked`; it answers each landing
+with the receipt's refusal or none. While its
 `egress.toml` has a `[crosspond.*]` entry, or its network binds the
 `crosspond` role, the node records, at each block that closes an epoch, the
 program roots, the commitments' log sizes and the next epoch's validators, and
@@ -618,25 +626,17 @@ the header of each recorded epoch in between, then that one again. Then it
 lands one `DeliverProven` with as many proven packets as one block there
 carries, and with its network's newest low-water row for that network proven
 at the same close when that row's write is in the close's log and fits beside
-the first packet. It then follows the other network's `/v1/heads` until that
-network has settled every packet it took and can prove each settled row on
-`/v1/crosspond/acks`, and answers with those rows and their proofs, as many
-as one answer carries. The node checks none of them: the crosspond program
-that reads the answer does. A frame the other network refuses ends the request
-`Failed` with that network's reason. A base that is not reached is tried again
-at each block while an answer still lands before the request's expiry. A
+the first packet. For each packet the other network settled that it still
+owes there, it lands one `Acked`: the settled rows with op proofs at its newest
+recorded close, with that close's header unless the other network holds its
+epoch, as many as one frame carries. The node checks none of what it lands:
+the crosspond program that reads it does. A landing the other network refuses
+ends that round with its reason, and a validator that is not reached is tried
+again at the next block. A
 relaying node drops a record once every linked network holds a header of its
 epoch or later; a node with no `[crosspond.*]` entry keeps only its newest
 close and opening. A node does not serve `crosspond` through
 `ducktape egress serve`: a halo node has no node of its own to prove from.
-
-`/v1/crosspond/acks` takes a borsh `AcksAsk { from, seqs, held }` and answers
-a borsh `Acked { epoch, header, acks }`: the crosspond program's settled row
-for each packet from `from` among `seqs` that it holds, each with an op proof
-at the newest epoch close whose opening block the node recorded, and that
-close's header unless `held` names its epoch. It reads only the node's own
-records and state. With no such close recorded yet it refuses `not_yet`; with
-no program bound to `crosspond`, `not_found`.
 
 A secret is the name of an environment variable or `{ file = "<path>" }`, a
 file read whole with its surrounding whitespace trimmed; a relative path is
@@ -932,7 +932,8 @@ vote pauses or closes a pinned lane. Pin `ducktape/blobs`: a node fetches the bl
 reads over it, so a vote that paused it would cut a node off from the very block that undoes
 the vote. A stream is served at the lower of the class it asks and its lane's cap. A stream
 already open when its lane is paused or closed runs on. Every node binds `ducktape/egress` at
-start, for egress halo nodes (above); it carries streams once a vote opens it.
+start, for egress halo nodes (above); it carries streams once a vote opens it. So does
+`ducktape/crosspond`, for the crosspond relay (above), opened at class `Member`.
 
 Every node also binds `ducktape/state` at start, and it carries streams once a vote opens it
 (`Open { name: "ducktape/state", cap: Member }`). When a node applies an epoch's first block at
@@ -981,7 +982,13 @@ client publish and subscribe to tracks of a room off consensus, in what the
 room's program granted its account under the `live` table, over QUIC on a UDP
 socket of its own (`run --live 0.0.0.0:9200`, ALPN `ducktape-live`, the node
 key's certificate) or the WebSocket `/v1/live`; nodes carry a track between
-their clients over halo's lane `ducktape/live`. `GET /v1/live/port` names the QUIC port, or
+their clients over halo's lane `ducktape/live`. A client of a network this one's crosspond link
+holds open proves its key here with the hello naming that network's chain, and this node carries
+its whole session over the lane to a validator the link trusts, which takes it only from a key
+its own link to this network trusts and runs it as the user's `abi::Foreign::alias`: a room lets
+that alias in by its own grant row, never by the `*` row. Both ends read again on every block that
+moves identities or crosspond links: the session ends once the link closes or stops trusting the
+carrier, or the client's key no longer acts as its account at home. `GET /v1/live/port` names the QUIC port, or
 none without `--live`, and then clients take the WebSocket. The clocks a client must honour are `live-wire`'s:
 `HANDSHAKE_WAIT` for each step of the handshake, `KEEP_ALIVE` and `IDLE` (a connection silent
 that long is closed, on either path), and `IDLE_SESSION` for a session holding nothing. The node

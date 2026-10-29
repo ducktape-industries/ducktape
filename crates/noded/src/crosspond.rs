@@ -1,6 +1,6 @@
 //! What the node records at each epoch close and opening for crosspond, and the headers, packet
 //! proofs, low-water proofs and proven acks it builds from those records. Written where `run.rs`
-//! applies blocks; read by the crosspond relay in `egress/crosspond.rs` and the acks route.
+//! applies blocks; read by the crosspond relay in `relay.rs`, which carries them over halo.
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -335,6 +335,8 @@ async fn prove<E: Context>(
             size,
         })
 }
+
+pub mod relay;
 
 #[cfg(test)]
 mod tests;

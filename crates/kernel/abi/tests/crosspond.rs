@@ -122,13 +122,15 @@ fn a_proven_delivery_with_no_low_water_and_no_packets_is_exactly_the_deliver_hea
 }
 
 #[test]
-fn tag_8_is_retired_and_no_op_decodes_from_it() {
-    let mut retired = vec![8u8];
-    retired.extend_from_slice(&[1; 32]);
-    retired.extend_from_slice(&1u64.to_le_bytes());
-    retired.extend_from_slice(&1u64.to_le_bytes());
-    retired.extend_from_slice(&0u32.to_le_bytes());
-    assert!(abi::decode::<Op>(&retired).is_err());
+fn tags_6_and_8_are_retired_and_no_op_decodes_from_them() {
+    for tag in [6u8, 8] {
+        let mut retired = vec![tag];
+        retired.extend_from_slice(&[1; 32]);
+        retired.extend_from_slice(&1u64.to_le_bytes());
+        retired.extend_from_slice(&1u64.to_le_bytes());
+        retired.extend_from_slice(&0u32.to_le_bytes());
+        assert!(abi::decode::<Op>(&retired).is_err(), "tag {tag}");
+    }
 }
 
 #[test]
@@ -215,7 +217,6 @@ fn the_crosspond_role_takes_its_ops_at_their_tags() {
                 account: 18,
             },
         ),
-        (6, Op::Pump { to: network }),
         (
             7,
             Op::Header {
@@ -242,6 +243,17 @@ fn the_crosspond_role_takes_its_ops_at_their_tags() {
             10,
             Op::Hold {
                 holder: Holder::Account(17),
+            },
+        ),
+        (
+            11,
+            Op::Acked {
+                from: network,
+                acked: Acked {
+                    epoch: 3,
+                    header: None,
+                    acks: Vec::new(),
+                },
             },
         ),
     ];
@@ -286,6 +298,7 @@ fn the_crosspond_role_asks_and_answers_at_its_tags() {
             name: "sealpond".into(),
         },
         Query::Holder,
+        Query::Alias(Foreign::ALIASES | 7),
     ];
     for (expected, query) in queries.into_iter().enumerate() {
         assert_eq!(usize::from(tag(&query)), expected, "{query:?}");
@@ -303,6 +316,10 @@ fn the_crosspond_role_asks_and_answers_at_its_tags() {
         Reply::Home(network),
         Reply::Linked(vec![network]),
         Reply::Holder(Holder::Accounts(vec![17, 21])),
+        Reply::Alias(Some(Foreign {
+            network,
+            account: 18,
+        })),
     ];
     let holders = [
         Holder::Vote,
@@ -359,4 +376,22 @@ fn a_relay_frame_makes_room_for_its_envelopes_target_deliver_fields_and_longest_
         RELAY_FRAME_ROOM,
     ];
     assert_eq!(terms, [115, 159, 58, 3924, 4320]);
+}
+
+#[test]
+fn a_foreign_alias_is_in_the_alias_range_and_names_one_network_and_account() {
+    let of = |network: u8, account: u64| {
+        Foreign {
+            network: [network; 32],
+            account,
+        }
+        .alias()
+    };
+    let aliases = [of(1, 18), of(1, 19), of(2, 18)];
+    for alias in aliases {
+        assert_ne!(alias & Foreign::ALIASES, 0, "{alias:x}");
+    }
+    assert_eq!(of(1, 18), of(1, 18));
+    assert_ne!(aliases[0], aliases[1]);
+    assert_ne!(aliases[0], aliases[2]);
 }

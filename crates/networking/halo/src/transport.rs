@@ -1,11 +1,14 @@
 //! What halo needs from the medium under it: authenticated byte streams to and from members,
-//! and datagrams. Links (QUIC) is the real medium; the sim medium serves tests.
+//! datagrams, and the lane ids a linked network's peer told. Links (QUIC) is the real medium;
+//! the sim medium serves tests, with no peers.
 
 use std::future::Future;
 
 use bytes::Bytes;
 use commonware_cryptography::ed25519::PublicKey;
 use tokio::io::{AsyncRead, AsyncWrite};
+
+use crate::LaneId;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -37,4 +40,15 @@ pub trait Transport: Send + Sync + 'static {
     ) -> impl Future<Output = Result<(), Error>> + Send;
 
     fn recv_datagram(&self) -> impl Future<Output = Option<(PublicKey, Bytes)>> + Send;
+
+    fn served(&self, _lanes: Vec<(String, LaneId)>) {}
+
+    fn lane_of(
+        &self,
+        to: &PublicKey,
+        _name: &str,
+    ) -> impl Future<Output = Result<LaneId, Error>> + Send {
+        let unreachable = Error::Unreachable(to.clone());
+        async move { Err(unreachable) }
+    }
 }

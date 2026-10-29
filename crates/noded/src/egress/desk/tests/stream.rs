@@ -12,23 +12,9 @@ use futures::channel::mpsc;
 use tokio::net::TcpListener;
 
 use super::*;
-use crate::egress::call::{self, Blocks, Caller, Clients, Crosspond, Unretried};
-use crate::egress::config::{Config, Peer, Reach, Upstream};
+use crate::egress::call::{self, Blocks, Caller, Clients, Unretried};
+use crate::egress::config::{Config, Reach, Upstream};
 use crate::egress::station::Serving;
-
-struct Unrelayed;
-
-impl Crosspond for Unrelayed {
-    async fn relay(
-        &mut self,
-        name: &str,
-        _peer: &Peer,
-        _link: &abi::NetworkId,
-        _blocks: &mut (impl Blocks + Send),
-    ) -> Answer {
-        panic!("a stream test relayed to {name}")
-    }
-}
 
 type Chunks = mpsc::UnboundedSender<std::io::Result<Bytes>>;
 
@@ -115,7 +101,6 @@ fn call(row: &RequestRow) -> mpsc::UnboundedReceiver<Called> {
             delivery,
             Vec::new(),
             &mut blocks,
-            &mut Unrelayed,
             event,
         )
         .await;
@@ -274,7 +259,6 @@ async fn rejoined(
         &row.delivery,
         Vec::new(),
         blocks,
-        &mut Unrelayed,
         told,
     )
     .await

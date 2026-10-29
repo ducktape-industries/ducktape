@@ -315,10 +315,17 @@ pub const LANE: &str = "ducktape/live";
 /// [`Forward`]) or one group ([`GroupHeader`] then objects, the alias as the node that asked
 /// `Subscribe` picked it, then [`GROUP_COMPLETE`] when the group completes; an end without it
 /// is a group abandoned, which a path that cannot reset says this way).
+///
+/// `Guest` is one client's whole session carried from a linked network: the client proved its
+/// key to a node of `network`, a validator this network's crosspond link trusts, whose identity
+/// role names it `account` there. The stream carries the session as a websocket does, each
+/// [`WsFrame`] after a `u32` little-endian length, past the handshake: the session acts here as
+/// that foreign account's alias.
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub enum LaneMeta {
     Control,
     Group,
+    Guest { network: [u8; 32], account: Account },
 }
 
 /// The length prefix that ends a complete lane group: no object is this long.

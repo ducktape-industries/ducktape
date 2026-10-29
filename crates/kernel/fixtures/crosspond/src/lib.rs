@@ -2,7 +2,8 @@
 //! header whose validators hold more than a third of the set it trusts, takes deliveries unproven,
 //! keeps each header and packet it took, runs each op as a foreign user's message to its port,
 //! writes each packet's settled row once its result is final, writes a low row when told, and keeps
-//! each low-water proof a delivery carried.
+//! each low-water proof a delivery carried, and keeps each ack it is given and drops the packet it
+//! acks.
 use abi::NetworkId;
 use borsh::{BorshDeserialize, BorshSerialize};
 
@@ -40,6 +41,10 @@ pub fn proven_key(from: &NetworkId, seq: u64) -> Vec<u8> {
     [b"proven/".as_slice(), from, &seq.to_be_bytes()].concat()
 }
 
+pub fn acked_key(from: &NetworkId, seq: u64) -> Vec<u8> {
+    [b"acked/".as_slice(), from, &seq.to_be_bytes()].concat()
+}
+
 pub fn lowered_key(from: &NetworkId, n: u64) -> Vec<u8> {
     [b"lowered/".as_slice(), from, &n.to_be_bytes()].concat()
 }
@@ -69,15 +74,15 @@ pub fn certified_epoch(certificate: &[u8]) -> Option<u64> {
 mod program {
     use abi::role::access::{Need, Resource};
     use abi::role::crosspond::{
-        Header, Link, Op, Packet, Proven, Query as Ask, Receipt, Reply, Settled, commitment_key,
-        low_key, settled_key,
+        Acked, Header, Link, Op, Packet, Proven, Query as Ask, Receipt, Reply, Settled,
+        commitment_key, low_key, settled_key,
     };
     use abi::{Cause, Env, Foreign, Message, NetworkId, Outcome, Refusal, Scan, reason};
     use program::{Execute, Program, Query, Reads};
 
     use crate::{
-        LOW, SETTLE, Settle, certified_epoch, header_key, link_key, lowered_key, proven_key,
-        receipt_key, receipts_of, trusted_key,
+        LOW, SETTLE, Settle, acked_key, certified_epoch, header_key, link_key, lowered_key,
+        proven_key, receipt_key, receipts_of, trusted_key,
     };
 
     const HOME: &[u8] = b"home";
@@ -153,6 +158,7 @@ mod program {
         }
         ctx.put(trusted_key(&from), &header.validators);
         ctx.put(header_key(&from, epoch), &header);
+        row.validators = header.validators;
         row.trusted = epoch;
         row.header = Some(epoch);
         ctx.put(link_key(&from), &row);
@@ -307,6 +313,7 @@ mod program {
                         next_out: 1,
                         refused: None,
                         closed: false,
+                        validators,
                     };
                     ctx.put(link_key(&network), &row);
                     Ok(())
@@ -328,9 +335,28 @@ mod program {
                     }
                     deliver(ctx, from, epoch, acked, packets)
                 }
+                Op::Acked {
+                    from,
+                    acked:
+                        Acked {
+                            epoch,
+                            header,
+                            acks,
+                        },
+                } => {
+                    if let Some(header) = header {
+                        ctx.put(header_key(&from, epoch), &header);
+                    }
+                    for ack in acks {
+                        let seq = ack.settled.seq;
+                        ctx.delete(commitment_key(&from, seq));
+                        ctx.put(acked_key(&from, seq), &(epoch, ack));
+                    }
+                    Ok(())
+                }
                 _ => Err(Refusal::new(
                     reason::UNSUPPORTED,
-                    "this fixture opens, sends, takes headers and delivers",
+                    "this fixture opens, sends, takes headers, delivers and takes acks",
                 )),
             }
         }

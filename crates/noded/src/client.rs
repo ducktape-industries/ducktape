@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 
 use abi::Receipt;
-use abi::role::crosspond::Acked;
 use abi::{BlobId, ProgramId, Refusal, reason};
 use borsh::{BorshDeserialize, BorshSerialize};
 use futures::{SinkExt as _, Stream, StreamExt as _, TryStreamExt as _};
@@ -14,9 +13,9 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::wire::{
-    AcksAsk, Ask, BlockAsk, BlockRef, Blocks, Change, FactsAsk, FactsPage, Finalized, Forwarded,
-    HaloSelf, Head, Located, Network, Page, PartPut, Play, Query, Status, Submit, Submitted, TxAsk,
-    TxPage, TxRange, activity, route,
+    Ask, BlockAsk, BlockRef, Blocks, Change, FactsAsk, FactsPage, Finalized, Forwarded, HaloSelf,
+    Head, Located, Network, Page, PartPut, Play, Query, Status, Submit, Submitted, TxAsk, TxPage,
+    TxRange, activity, route,
 };
 use crate::{Error, Result};
 
@@ -403,10 +402,6 @@ impl Client {
     pub async fn metrics(&self) -> Result<String> {
         let response = self.http.get(self.url(route::METRICS)).send().await?;
         Ok(response.error_for_status()?.text().await?)
-    }
-
-    pub async fn crosspond_acks(&self, ask: &AcksAsk) -> Result<Acked> {
-        self.post(route::CROSSPOND_ACKS, ask).await
     }
 
     pub async fn changes(

@@ -187,20 +187,20 @@ fn a_tally_counts_names_added_removed_and_services_whose_upstream_changed() {
 }
 
 #[test]
-fn a_reload_serves_crosspond_while_the_file_links_a_network_and_counts_a_moved_base() {
+fn a_reload_keeps_a_linked_network_off_egress_and_counts_a_moved_address() {
     let (_dir, workspace) = workspace();
     let station = Station::open(workspace.clone()).unwrap();
     let network = "11".repeat(32);
     let linked =
-        |base: &str| format!("[crosspond.peer]\nnetwork = \"{network}\"\nbase = \"{base}\"\n");
-    write(&workspace, &linked("http://127.0.0.1:1"));
+        |halo: &str| format!("[crosspond.peer]\nnetwork = \"{network}\"\nhalo = \"{halo}\"\n");
+    write(&workspace, &linked("127.0.0.1:1"));
     station.reload().unwrap();
-    assert_eq!(served(&station), ["crosspond"]);
-    let moved = station.plan(linked("http://127.0.0.1:2")).unwrap();
+    assert!(served(&station).is_empty());
+    let moved = station.plan(linked("127.0.0.1:2")).unwrap();
     assert_eq!(
         moved.tally,
         Tally {
-            served: 1,
+            served: 0,
             added: 0,
             removed: 0,
             changed: 1,

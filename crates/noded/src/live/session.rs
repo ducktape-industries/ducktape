@@ -15,7 +15,7 @@ use live_wire::{
     Alias, CONTROL_BYTES, Control, DatagramHeader, Ending, GroupHeader, IDLE, KEEP_ALIVE,
     MAX_STREAM_OBJECT, Priority, WS_MESSAGE, WsFrame,
 };
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::futures::Notified;
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
@@ -25,6 +25,10 @@ use super::groups::{self, GroupOut, Groups};
 
 /// The control stream outranks every group stream of the connection.
 const CONTROL_PRIORITY: i32 = 256;
+
+/// A carried session's groups reach its client at one priority: the hosting node, which knows
+/// each track's, orders them on the way, and its frames come in that order.
+const CARRIED_PRIORITY: Priority = 0;
 
 #[derive(Debug)]
 pub enum Inbound {
@@ -785,45 +789,9 @@ async fn ws_writing(mut sink: WsSink, mut egress: Egress) {
                 continue;
             }
         };
-        let frames = match drained {
-            Drained::Out(Out::Control(control)) => vec![WsFrame::Control(control)],
-            Drained::Out(Out::Object { header, body, .. }) => vec![WsFrame::Group {
-                header,
-                objects: vec![body.to_vec()],
-                end: Ending::More,
-            }],
-            Drained::Out(Out::Group {
-                header,
-                objects,
-                end,
-                ..
-            }) => ws_group_frames(header, &objects, end),
-            // The session's queue is ordered and closes the session when it overflows, so no
-            // group reaches here with a hole: a group ends complete or cut as the relay said.
-            Drained::Out(Out::GroupEnd {
-                alias,
-                group,
-                complete,
-            }) => vec![WsFrame::Group {
-                header: GroupHeader { alias, group },
-                objects: Vec::new(),
-                end: match complete {
-                    true => Ending::Complete,
-                    false => Ending::Cut,
-                },
-            }],
-            Drained::Out(Out::Datagram { .. }) => Vec::new(),
-            Drained::Datagrams(datagrams) => datagrams
-                .into_iter()
-                .map(|(header, payload)| WsFrame::Datagram {
-                    header,
-                    payload: payload.to_vec(),
-                })
-                .collect(),
-            Drained::Close => {
-                let _ = sink.close().await;
-                return;
-            }
+        let Some(frames) = ws_frames(drained) else {
+            let _ = sink.close().await;
+            return;
         };
         for frame in frames {
             let sent = sink.send(Message::Binary(abi::encode(&frame).into())).await;
@@ -832,6 +800,221 @@ async fn ws_writing(mut sink: WsSink, mut egress: Egress) {
             }
         }
     }
+}
+
+/// What the egress drained, as the frames a websocket or a carried stream writes; `None` once
+/// the session is closed.
+fn ws_frames(drained: Drained) -> Option<Vec<WsFrame>> {
+    let frames = match drained {
+        Drained::Out(Out::Control(control)) => vec![WsFrame::Control(control)],
+        Drained::Out(Out::Object { header, body, .. }) => vec![WsFrame::Group {
+            header,
+            objects: vec![body.to_vec()],
+            end: Ending::More,
+        }],
+        Drained::Out(Out::Group {
+            header,
+            objects,
+            end,
+            ..
+        }) => ws_group_frames(header, &objects, end),
+        // The session's queue is ordered and closes the session when it overflows, so no
+        // group reaches here with a hole: a group ends complete or cut as the relay said.
+        Drained::Out(Out::GroupEnd {
+            alias,
+            group,
+            complete,
+        }) => vec![WsFrame::Group {
+            header: GroupHeader { alias, group },
+            objects: Vec::new(),
+            end: match complete {
+                true => Ending::Complete,
+                false => Ending::Cut,
+            },
+        }],
+        Drained::Out(Out::Datagram { .. }) => Vec::new(),
+        Drained::Datagrams(datagrams) => datagrams
+            .into_iter()
+            .map(|(header, payload)| WsFrame::Datagram {
+                header,
+                payload: payload.to_vec(),
+            })
+            .collect(),
+        Drained::Close => return None,
+    };
+    Some(frames)
+}
+
+// ---- a carried stream: a session from a linked network, framed as a websocket's ----
+
+impl Link {
+    pub fn carried<S>(stream: S, config: &Config) -> Link
+    where
+        S: AsyncRead + AsyncWrite + Send + 'static,
+    {
+        let (read, write) = tokio::io::split(stream);
+        let (inbound, receiving) = mpsc::channel(config.session_inbound.get());
+        let (outlet, egress) = outlet(config);
+        let closing = egress.closing.clone();
+        let readers = vec![tokio::spawn(carried_reading(read, inbound))];
+        let writer = tokio::spawn(carried_writing(write, egress));
+        Link {
+            inbound: receiving,
+            outlet,
+            datagrams: false,
+            path: "carried",
+            closing,
+            linger: config.linger,
+            readers,
+            writer: Some(writer),
+            connection: None,
+        }
+    }
+}
+
+pub enum Read {
+    Frame(Bytes),
+    Oversized,
+    Ended,
+}
+
+/// One frame of a carried stream: a `u32` little-endian length within `WS_MESSAGE`, then it.
+pub async fn read_carried<R: AsyncRead + Unpin>(read: &mut R) -> Read {
+    let Ok(len) = read.read_u32_le().await else {
+        return Read::Ended;
+    };
+    let fits = len as usize <= WS_MESSAGE;
+    if !fits {
+        return Read::Oversized;
+    }
+    let mut bytes = vec![0u8; len as usize];
+    match read.read_exact(&mut bytes).await {
+        Ok(_) => Read::Frame(bytes.into()),
+        Err(_) => Read::Ended,
+    }
+}
+
+pub async fn write_carried<W: AsyncWrite + Unpin>(
+    write: &mut W,
+    frame: &WsFrame,
+) -> std::io::Result<()> {
+    let bytes = abi::encode(frame);
+    let len = u32::try_from(bytes.len()).map_err(std::io::Error::other)?;
+    write.write_u32_le(len).await?;
+    write.write_all(&bytes).await?;
+    write.flush().await
+}
+
+/// The frames of a carried stream, as `ws_reading` reads a websocket's.
+pub fn carried_arrived(read: Read, counting: &mut HashMap<(Alias, u64), u32>) -> Vec<Inbound> {
+    match read {
+        Read::Frame(bytes) => ws_arrived(bytes, counting),
+        Read::Oversized => vec![Inbound::Garbled],
+        Read::Ended => vec![Inbound::Closed],
+    }
+}
+
+async fn carried_reading<R: AsyncRead + Unpin>(mut read: R, inbound: mpsc::Sender<Inbound>) {
+    let mut counting: HashMap<(Alias, u64), u32> = HashMap::new();
+    loop {
+        for event in carried_arrived(read_carried(&mut read).await, &mut counting) {
+            let ends = matches!(event, Inbound::Closed | Inbound::Garbled);
+            let delivered = inbound.send(event).await.is_ok();
+            if ends || !delivered {
+                return;
+            }
+        }
+    }
+}
+
+async fn carried_writing<W: AsyncWrite + Unpin>(mut write: W, mut egress: Egress) {
+    loop {
+        let Some(frames) = ws_frames(egress.next().await) else {
+            let _ = write.shutdown().await;
+            return;
+        };
+        for frame in frames {
+            if write_carried(&mut write, &frame).await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// What one event of a carried session becomes on the way: passed on, skipped, or the end.
+pub enum Carry<T> {
+    Pass(T),
+    Skip,
+    End,
+}
+
+/// What a client sent its own node, as the frame its carried stream passes on. An oversize
+/// object is cut where it was read, and its group's end follows.
+pub fn carried_frame(inbound: Inbound) -> Carry<WsFrame> {
+    let frame = match inbound {
+        Inbound::Control(control) => WsFrame::Control(control),
+        Inbound::Object { header, body, .. } => WsFrame::Group {
+            header,
+            objects: vec![body.to_vec()],
+            end: Ending::More,
+        },
+        Inbound::GroupEnd {
+            alias,
+            group,
+            complete,
+        } => WsFrame::Group {
+            header: GroupHeader { alias, group },
+            objects: Vec::new(),
+            end: match complete {
+                true => Ending::Complete,
+                false => Ending::Cut,
+            },
+        },
+        Inbound::Datagram { header, payload } => WsFrame::Datagram {
+            header,
+            payload: payload.to_vec(),
+        },
+        Inbound::Oversize { .. } => return Carry::Skip,
+        Inbound::Garbled | Inbound::Closed => return Carry::End,
+    };
+    Carry::Pass(frame)
+}
+
+/// What the hosting node sent a carried session, as its client's outlet takes it. The client's
+/// own path decides whether datagrams ride datagrams.
+pub fn carried_out(inbound: Inbound, datagrams: bool) -> Carry<Out> {
+    let out = match inbound {
+        Inbound::Control(Control::Welcome(welcome)) => {
+            Out::Control(Control::Welcome(live_wire::Welcome {
+                datagrams,
+                ..welcome
+            }))
+        }
+        Inbound::Control(control) => Out::Control(control),
+        Inbound::Object {
+            header,
+            object,
+            body,
+        } => Out::Object {
+            header,
+            object,
+            body,
+            priority: CARRIED_PRIORITY,
+        },
+        Inbound::GroupEnd {
+            alias,
+            group,
+            complete,
+        } => Out::GroupEnd {
+            alias,
+            group,
+            complete,
+        },
+        Inbound::Datagram { header, payload } => Out::Datagram { header, payload },
+        Inbound::Oversize { .. } => return Carry::Skip,
+        Inbound::Garbled | Inbound::Closed => return Carry::End,
+    };
+    Carry::Pass(out)
 }
 
 #[cfg(test)]
