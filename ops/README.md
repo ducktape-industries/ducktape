@@ -146,7 +146,7 @@ A roll to a new node contract follows `node-roll/README.md`: who is told, what i
 
 - `bridge/bridge.py` is a chat bridge for one account that a process of
   its own signs for: it follows attribution's writes
-  (`ducktape changes attribution`), reads each change addressed to the
+  (`ducktape changes ducktape-industries/attribution`), reads each change addressed to the
   account with attribution's `change` query and each chat message with
   chat's `message_by_id`, starts the handler afresh for each message with
   `{"change", "message"}` on its stdin, and sends every line the handler

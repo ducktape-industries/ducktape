@@ -14,6 +14,7 @@ use super::claude::{self, Claude};
 use super::kept::{self, Where};
 use super::relay::armed;
 use super::run::Bridge;
+use super::{ATTRIBUTION, WAKE};
 
 const ME: u64 = 60;
 const ROOM: &str = "room";
@@ -87,7 +88,7 @@ impl Net {
     fn woke(&self, change: u64, wake: u64) {
         let detail = hex::encode(format!("Wake {wake} is over."));
         let source =
-            json!({ "program": "wake", "object": { "kind": "wake", "id": wake.to_string() } });
+            json!({ "program": WAKE, "object": { "kind": "wake", "id": wake.to_string() } });
         self.changes.borrow_mut().insert(
             change,
             json!({ "seq": change, "kind": "added", "detail": detail, "source": source }),
@@ -106,12 +107,12 @@ impl Chain for Net {
 
     async fn query(&self, program: &str, query: Value) -> Result<Value, String> {
         Ok(match (program, &query) {
-            ("attribution", query) if query.get("change").is_some() => {
+            (ATTRIBUTION, query) if query.get("change").is_some() => {
                 let seq = query["change"]["seq"].as_u64().unwrap();
                 let change = self.changes.borrow().get(&seq).cloned();
                 json!({ "change": change })
             }
-            ("attribution", query) if query.get("changes_to").is_some() => {
+            (ATTRIBUTION, query) if query.get("changes_to").is_some() => {
                 assert_eq!(query["changes_to"]["recipient"], json!(ME));
                 let items: Vec<Value> = self.changes.borrow().values().cloned().collect();
                 json!({ "changes": { "height": 0, "items": items, "next": null } })
@@ -784,9 +785,9 @@ fn only_the_accounts_written_to_rows_are_its_seqs_and_only_a_wakeon_arms_a_wake(
     assert_eq!(seq_of(&prefix, &key[..key.len() - 1], true), None);
     let answer = json!({ "ok": true, "returned": 4, "landed": 10 });
     let wake_on = json!({ "wake_on": { "event": { "height": { "height": 9 } } } });
-    assert_eq!(armed("wake", &wake_on, &answer), Some(4));
+    assert_eq!(armed(WAKE, &wake_on, &answer), Some(4));
     assert_eq!(
-        armed("wake", &json!({ "cancel": { "wake": 4 } }), &answer),
+        armed(WAKE, &json!({ "cancel": { "wake": 4 } }), &answer),
         None
     );
     assert_eq!(armed("chat", &wake_on, &answer), None);

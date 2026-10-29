@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 
 use super::chain::Chain;
 use super::kept::{Input, Where};
-use super::{ATTRIBUTION, CHAT, WAKE};
+use super::{ATTRIBUTION, CHAT, WAKE, WAKE_KIND};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Heard {
@@ -39,7 +39,7 @@ pub(crate) async fn classify<C: Chain>(chain: &C, change: Value) -> Result<Heard
         )));
     }
     match (program, kind) {
-        (WAKE, WAKE) => Ok(woke(chain.account(), seq, id, &change["detail"])),
+        (WAKE, WAKE_KIND) => Ok(woke(chain.account(), seq, id, &change["detail"])),
         (CHAT, "message") => message(chain, seq, id).await,
         _ => Ok(Heard::Ignored(format!(
             "{program}'s {kind} {id} names no chat thread to answer in"

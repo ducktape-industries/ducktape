@@ -59,7 +59,7 @@ epoch_length = 64             # blocks per validator epoch
 block_time_ms = 1000
 member_cap = 16               # optional, default 16: the most members (validators and residents) it ever holds, 1 to 128; fixed at founding
 queries = "signed"            # optional, default "signed": "open" answers unsigned queries too; the validators program holds it from here on (`ducktape vote queries`)
-hooks = ["activity"]          # optional: founding programs the kernel tells of every frame; the programs role holds the list from here on
+hooks = ["ducktape-industries/activity"]  # optional: founding programs the kernel tells of every frame; the programs role holds the list from here on
 
 [[validators]]
 key = "…"                     # hex ed25519 public key: `ducktape identity`

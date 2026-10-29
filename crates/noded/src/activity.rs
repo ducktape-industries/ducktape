@@ -19,7 +19,7 @@ use crate::wire::activity::{Frame, Indexed, PageRequest, PageResponse, Query, Re
 use crate::{Error, Result};
 
 pub(crate) const DIR: &str = "activity";
-pub(crate) const PROGRAM: &str = "activity";
+pub(crate) const PROGRAM: &str = "ducktape-industries/activity";
 
 const FRAMES: &[u8] = b"f/";
 const SIGNED: &[u8] = b"k/";

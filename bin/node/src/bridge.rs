@@ -21,9 +21,10 @@ pub(crate) use relay::relay;
 use crate::Sentence as _;
 use chain::Chain as _;
 
-const ATTRIBUTION: &str = "attribution";
+const ATTRIBUTION: &str = "ducktape-industries/attribution";
 const CHAT: &str = "chat";
-const WAKE: &str = "wake";
+const WAKE: &str = "ducktape-industries/wake";
+const WAKE_KIND: &str = "wake";
 
 pub(crate) struct Asked {
     pub(crate) state: PathBuf,

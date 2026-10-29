@@ -7,6 +7,7 @@ import re
 import subprocess
 import sys
 
+ATTRIBUTION = "ducktape-industries/attribution"
 TO = b"to/".hex()
 REJECTED = re.compile(r"^ducktape: landed \d+ rejected ")
 
@@ -83,7 +84,7 @@ class Bridge:
     def catch_up(self):
         page = {}
         while True:
-            answer = query("attribution", {"changes_to": {"recipient": self.account, "page": page}})["changes"]
+            answer = query(ATTRIBUTION, {"changes_to": {"recipient": self.account, "page": page}})["changes"]
             for change in answer["items"]:
                 if change["seq"] > self.last:
                     self.hand(change)
@@ -95,12 +96,12 @@ class Bridge:
         for line in lines:
             seq = seq_of(line, self.account)
             if seq is not None and seq > self.last:
-                self.hand(query("attribution", {"change": {"seq": seq}})["change"])
+                self.hand(query(ATTRIBUTION, {"change": {"seq": seq}})["change"])
 
 
 def main():
     bridge = Bridge(int(os.environ["ACCOUNT"]), os.environ["HANDLER"], os.environ["STATE"])
-    follower = subprocess.Popen(ducktape("changes", "attribution"), stdout=subprocess.PIPE, text=True)
+    follower = subprocess.Popen(ducktape("changes", ATTRIBUTION), stdout=subprocess.PIPE, text=True)
     try:
         bridge.catch_up()
         bridge.follow(follower.stdout)

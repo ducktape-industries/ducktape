@@ -1023,10 +1023,13 @@ fn loopback_only(listeners: &Listeners) -> Result<()> {
 }
 
 fn seed_of<E: Context>(view: &View<E>) -> Result<crate::activity::Seed> {
-    let rows = view
-        .source()
+    let source = view.source();
+    let place = source
+        .place_of(crate::activity::PROGRAM)
+        .unwrap_or_else(|| crate::activity::PROGRAM.to_owned());
+    let rows = source
         .view(Layer::Confirmed)
-        .scan(crate::activity::PROGRAM, &Scan::prefix(b""))
+        .scan(&place, &Scan::prefix(b""))
         .map_err(host::Error::from)?;
     Ok(crate::activity::Seed {
         height: view.tip().height,
