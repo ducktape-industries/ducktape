@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# watch: duckpond's alarms, off the chain and read-only. Each sample reads the node's and the public /v1/status, ccs, harness's model budget, the Kubernetes API, the Deployments duckpond runs on, the run container of the warm pod /shared/tools/warm-pod names, and judges each alert rule (a metric, its line and its channel: block rate, disks, tokens per agent or conversation) that WATCH_RULES and the files document WATCH_RULES_FILE declare; once a UTC day it reads what each app release channel WATCH_CHANGELOG names has published.
+# watch: duckpond's alarms, off the chain and read-only. Each sample reads the node's and the public /v1/status, ccs, harness's model budget, the Kubernetes API, the Deployments duckpond runs on, the run container of the warm pod /shared/tools/warm-pod names, and judges each alert rule (a metric, its line and its channel: block rate, disks, each conversation's cache hit rate) that WATCH_RULES and the files document WATCH_RULES_FILE declare; once a UTC day it reads what each app release channel WATCH_CHANGELOG names has published.
 # It posts to chat channel `alerts`, or a rule's own channel, when a check turns bad and when it is good again, never waiting on a block, and hands an alert that no block carries by the next sample to the pager command `WATCH_PAGER` names; a channel that published posts one entry of the release notes merged since its last one to the changelog's channel.
 # ops/k8s/watch/watch.yaml runs it on fabrics-1, watch-test.py tests it, and `watch.py once` prints one sample.
 import json
@@ -22,10 +22,9 @@ RATE_WINDOW_S = 40
 ATTEMPTS_PER_LINE = 10
 ALLOWED = "allowed"
 GB = 10**9
-METRICS = ("block_rate", "disk_free_bytes", "disk_free_percent", "disk_used_percent", "conversation_tokens", "agent_tokens")
+METRICS = ("block_rate", "disk_free_bytes", "disk_free_percent", "disk_used_percent", "conversation_hit_rate")
 DISK_METRICS = ("disk_free_bytes", "disk_free_percent", "disk_used_percent")
-TOKEN_METRICS = ("conversation_tokens", "agent_tokens")
-TOKENS = ("input", "output", "cache_read", "cache_write")
+HIT_RATE = "conversation_hit_rate"
 HOUR_MS = 3_600_000
 SERVICE_ACCOUNT = Path("/var/run/secrets/kubernetes.io/serviceaccount")
 LEVELS = {"alert_unposted": "warn", "check_unread": "warn", "page_failed": "warn"}
@@ -182,8 +181,7 @@ class Rule:
     clear: float | None = None
     after: int = TURN_AFTER
     path: str = ""
-    times_before: float | None = None
-    tokens: tuple = TOKENS
+    floor: float = 0
     channel: str = ""
 
     @staticmethod
@@ -197,28 +195,21 @@ class Rule:
         if len(sides) != 1:
             raise ValueError(f"rule {name} names one line, under or at, not {' and '.join(sides) or 'none'}")
         bad_at_or_over = sides[0] == "at"
-        counts_tokens = metric in TOKEN_METRICS
-        tokens_under_a_line = counts_tokens and not bad_at_or_over
-        if tokens_under_a_line:
-            raise ValueError(f"rule {name} judges tokens at a line, not under one")
+        hit_rate_at_a_line = metric == HIT_RATE and bad_at_or_over
+        if hit_rate_at_a_line:
+            raise ValueError(f"rule {name} judges a hit rate under a line, not at one")
         reads_a_disk_it_does_not_name = metric in DISK_METRICS and not row.get("path")
         if reads_a_disk_it_does_not_name:
             raise ValueError(f"rule {name}'s metric {metric} reads the disk at path, which it does not name")
-        times_before = row.get("times_before")
-        compares_without_tokens = times_before is not None and not counts_tokens
-        if compares_without_tokens:
-            raise ValueError(f"rule {name} compares with the hour before, which only token metrics have")
-        tokens = tuple(row.get("tokens", TOKENS))
-        unknown = [kind for kind in tokens if kind not in TOKENS]
-        counts_nothing = not tokens or bool(unknown)
-        if counts_nothing:
-            raise ValueError(f"rule {name}'s tokens are some of {', '.join(TOKENS)}, not {', '.join(unknown) or 'none'}")
+        floor = row.get("floor")
+        floor_without_hit_rate = floor is not None and metric != HIT_RATE
+        if floor_without_hit_rate:
+            raise ValueError(f"rule {name} sets a floor of uncached tokens, which only {HIT_RATE} has")
         after = int(row.get("after", TURN_AFTER))
         if after < 1:
             raise ValueError(f"rule {name} turns after one sample or more, not {after}")
         clear = None if row.get("clear") is None else float(row["clear"])
-        spike = None if times_before is None else float(times_before)
-        rule = Rule(name, row["label"], metric, float(row[sides[0]]), bad_at_or_over, clear, after, row.get("path", ""), spike, tokens, row.get("channel", ""))
+        rule = Rule(name, row["label"], metric, float(row[sides[0]]), bad_at_or_over, clear, after, row.get("path", ""), float(floor or 0), row.get("channel", ""))
         on_the_bad_side = clear is not None and not past_on_the_good_side(rule, clear)
         if on_the_bad_side:
             raise ValueError(f"rule {name}'s clear line {clear:g} is not past its line {rule.line:g} on the good side")
@@ -266,15 +257,15 @@ def amount(metric, line):
             return f"{line:g}% used"
         case "block_rate":
             return f"{line:g} blocks/s"
-        case _:
-            return f"{line:,.0f} tokens"
+        case "conversation_hit_rate":
+            return f"{line:g}% hit rate"
 
 
 def rule_text(rule):
     bad, good = ("bad at", "good again under") if rule.bad_at_or_over else ("bad under", "good again at")
     text = f"{bad} {amount(rule.metric, rule.line)}"
-    if rule.times_before is not None:
-        text = f"{text} and {rule.times_before:g}× the hour before"
+    if rule.floor:
+        text = f"{text} once {rule.floor:,.0f} tokens are uncached"
     return text if rule.clear is None else f"{text}, {good} {amount(rule.metric, rule.clear)}"
 
 
@@ -653,19 +644,11 @@ def meter_rows(cli, hour):
             return rows
 
 
-def token_key(rule, row):
-    return (row["agent"], row["conversation"]) if rule.metric == "conversation_tokens" else (row["agent"],)
+def conversation_usage(rows):
+    return {(row["agent"], row["conversation"]): (row["usage"]["cache_read"], row["usage"]["cache_write"] + row["usage"]["input"]) for row in rows}
 
 
-def token_totals(rule, rows):
-    totals = {}
-    for row in rows:
-        key = token_key(rule, row)
-        totals[key] = totals.get(key, 0) + sum(row["usage"][kind] for kind in rule.tokens)
-    return totals
-
-
-def token_check(rule, key):
+def entity_check(rule, key):
     return "/".join([rule_check(rule), *map(str, key)])
 
 
@@ -678,30 +661,32 @@ def followed_keys(rule, held):
     return {tuple(int(part) for part in check.split("/")[1:]) for check in held if check.startswith(prefix)}
 
 
-def token_bad(rule, spent, before, posted):
-    over_the_line = is_bad(rule, spent, posted)
-    spiked = rule.times_before is None or spent >= rule.times_before * before
-    return over_the_line and spiked
+def hit_rate_bad(rule, read, uncached, posted):
+    cached_at_all = read + uncached > 0
+    return cached_at_all and uncached >= rule.floor and is_bad(rule, 100 * read / (read + uncached), posted)
 
 
-def token_text(rule, spent, before):
-    return f"{spent:,} tokens this UTC hour, {before:,} the hour before ({', '.join(rule.tokens)}); {rule_text(rule)}"
+def hit_rate_text(rule, read, uncached):
+    if read + uncached == 0:
+        return f"nothing read or written to cache this UTC hour; {rule_text(rule)}"
+    rate = 100 * read / (read + uncached)
+    return f"{rate:.1f}% hit rate this UTC hour, {read:,} tokens read from cache and {uncached:,} not (cache_write and input); {rule_text(rule)}"
 
 
-def token_readings(rule, meter, held, names):
-    if meter is None:
+def hit_rate_readings(rule, rows, held, names):
+    if rows is None:
         return []
-    now, before = (token_totals(rule, rows) for rows in meter)
+    usage = conversation_usage(rows)
     followed = followed_keys(rule, held)
     readings = []
-    for key in sorted(set(now) | followed):
-        check = token_check(rule, key)
-        spent, earlier = now.get(key, 0), before.get(key, 0)
-        bad = token_bad(rule, spent, earlier, held.get(check))
+    for key in sorted(set(usage) | followed):
+        check = entity_check(rule, key)
+        read, uncached = usage.get(key, (0, 0))
+        bad = hit_rate_bad(rule, read, uncached, held.get(check))
         quiet = not bad and key not in followed
         if quiet:
             continue
-        readings.append(rule_reading(rule, check, names.label(rule, key), bad, token_text(rule, spent, earlier)))
+        readings.append(rule_reading(rule, check, names.label(rule, key), bad, hit_rate_text(rule, read, uncached)))
     return readings
 
 
@@ -731,11 +716,9 @@ class Names:
     def label(self, rule, key):
         try:
             agent = self.agent(key[0])
-            place = self.place(key[1]) if len(key) > 1 else ""
+            place = self.place(key[1])
         except Unread:
             agent, place = f"account {key[0]}", ""
-        if len(key) == 1:
-            return f"{rule.label}: {agent}"
         where = f" in {place}" if place else ""
         return f"{rule.label}: {agent}, conversation {key[1]}{where}"
 
@@ -949,7 +932,6 @@ class Watch:
         self.stat = stat
         self.samples = []
         self.state = store.load()
-        self.hours = {}
         self.names = Names(cli)
 
     def rules(self):
@@ -963,16 +945,14 @@ class Watch:
         hour = now_ms // HOUR_MS
         try:
             now = meter_rows(self.cli, hour)
-            if hour - 1 not in self.hours:
-                self.hours = {hour - 1: meter_rows(self.cli, hour - 1)}
         except Unread as error:
             return unread("meter", "harness meter", f"harness did not answer: {error}"), None
-        return Reading("meter", "harness meter", OK, f"{len(now)} conversations this UTC hour"), (now, self.hours[hour - 1])
+        return Reading("meter", "harness meter", OK, f"{len(now)} conversations this UTC hour"), now
 
     def rule_readings(self, rules, rate, now_ms):
         held = {**{check: None for check in self.state["streaks"]}, **{check: row["seen"] for check, row in self.state["checks"].items()}}
         readings, meter = [], None
-        if any(rule.metric in TOKEN_METRICS for rule in rules):
+        if any(rule.metric == HIT_RATE for rule in rules):
             meter_seen, meter = self.meter(now_ms)
             readings.append(meter_seen)
         for rule in rules:
@@ -981,8 +961,8 @@ class Watch:
                     readings.append(rate_judged(rule, rate, held.get(rule_check(rule))))
                 case metric if metric in DISK_METRICS:
                     readings.append(disk_read(rule, self.stat, held.get(rule_check(rule))))
-                case _:
-                    readings.extend(token_readings(rule, meter, held, self.names))
+                case "conversation_hit_rate":
+                    readings.extend(hit_rate_readings(rule, meter, held, self.names))
         return readings
 
     def sample(self, now_ms):

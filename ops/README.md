@@ -574,12 +574,12 @@ one up for another network.
       blocks/s;
     - `disk_free_bytes`, `disk_free_percent` and `disk_used_percent` of the
       disk mounted at the rule's `path` (the rows below);
-    - `conversation_tokens` and `agent_tokens`: the tokens (`tokens`, some
-      of input, output, cache_read and cache_write; all four by default)
-      each conversation or agent spent this UTC hour, from harness's `Meter`
-      for this hour and the one before. Judged `at` a line, and with
-      `times_before` only while also that many times the hour before. An
-      alert names the agent and the conversation's place;
+    - `conversation_hit_rate`: the percent of each conversation's prompt
+      read from cache this UTC hour, cache_read ÷ (cache_read + cache_write
+      + input), from harness's `Meter` for this hour. Judged `under` a line,
+      and only once the conversation's uncached tokens (cache_write + input)
+      this hour reach the rule's `floor` (0 by default). An alert names the
+      agent and the conversation's place;
   - the node's `/v1/status`, and the public one at
     `duckpond.ducktape.industries` while the node's answers;
   - harness's `BudgetFacts`: bad while any account or window has an Anthropic

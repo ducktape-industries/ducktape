@@ -56,7 +56,7 @@ HOVER = [
 NODE_LOW = {"name": "disk-node-low", "label": "node volume", "metric": "disk_free_bytes", "path": "/disks/node", "under": 10_000_000_000, "clear": 10_500_000_000}
 RATE = watch.Rule.of({"name": "rate", "label": "block rate", "metric": "block_rate", "under": 0.7})
 RULES_FILE = "/shared/ops/alerts/rules.json"
-SPIKE = {"name": "tokens", "label": "conversation tokens", "metric": "conversation_tokens", "at": 1000, "clear": 800, "times_before": 2, "tokens": ["input", "output"], "channel": "spend"}
+HITS = {"name": "hits", "label": "cache hits", "metric": "conversation_hit_rate", "under": 80, "clear": 85, "floor": 1000, "channel": "spend"}
 HOUR = watch.HOUR_MS // 1000
 
 
@@ -64,8 +64,8 @@ def rule(metric, **line):
     return watch.Rule.of({"name": "d", "label": "d", "metric": metric, "path": "/d", **line})
 
 
-def spent(agent, conversation, input, output=0):
-    return {"hour": 0, "agent": agent, "conversation": conversation, "usage": {"input": input, "output": output, "cache_read": 10**9, "cache_write": 0}}
+def spent(agent, conversation, read, written):
+    return {"hour": 0, "agent": agent, "conversation": conversation, "usage": {"input": written // 2, "output": 10**9, "cache_read": read, "cache_write": written - written // 2}}
 
 
 def hover_samples():
@@ -803,20 +803,18 @@ class Whole(unittest.TestCase):
 
 class Rules(unittest.TestCase):
     def test_a_rule_names_a_known_metric_one_line_and_what_its_metric_reads(self):
-        good = {"name": "r", "label": "r", "metric": "agent_tokens", "at": 1}
-        self.assertEqual(watch.Rule.of(good).after, watch.TURN_AFTER)
+        good = {"name": "r", "label": "r", "metric": "conversation_hit_rate", "under": 80}
+        self.assertEqual((watch.Rule.of(good).after, watch.Rule.of(good).floor), (watch.TURN_AFTER, 0))
         broken = [
-            {**good, "under": 2},
-            {"name": "r", "label": "r", "metric": "agent_tokens"},
-            {**good, "metric": "most"},
+            {**good, "at": 2},
+            {"name": "r", "label": "r", "metric": "conversation_hit_rate"},
+            {**good, "metric": "conversation_tokens"},
             {**good, "name": "r/1"},
-            {"name": "r", "label": "r", "metric": "agent_tokens", "under": 1},
+            {"name": "r", "label": "r", "metric": "conversation_hit_rate", "at": 80},
             {"name": "r", "label": "r", "metric": "disk_free_bytes", "under": 1},
-            {"name": "r", "label": "r", "metric": "block_rate", "under": 1, "times_before": 2},
-            {**good, "tokens": ["prompt"]},
-            {**good, "tokens": []},
+            {"name": "r", "label": "r", "metric": "block_rate", "under": 1, "floor": 2},
             {**good, "after": 0},
-            {**good, "clear": 2},
+            {**good, "clear": 70},
         ]
         for row in broken:
             with self.subTest(row=row), self.assertRaises(ValueError):
@@ -830,7 +828,7 @@ class Rules(unittest.TestCase):
         self.assertEqual(reading.check, "rule-node")
 
     def test_a_deploy_that_now_names_a_file_rule_drops_it_and_posts(self):
-        cli = FakeCli(files={RULES_FILE: json.dumps([{**SPIKE, "name": "rate"}]).encode()})
+        cli = FakeCli(files={RULES_FILE: json.dumps([{**HITS, "name": "rate"}]).encode()})
         held = {"file": None, "rows": [], "error": ""}
         held, reading = watch.rules_file_step(cli, RULES_FILE, (), held)
         self.assertEqual((reading.seen, len(held["rows"])), (watch.OK, 1))
@@ -839,24 +837,24 @@ class Rules(unittest.TestCase):
         self.assertIn("rules named twice: rate; holding the 0 rules", reading.value)
 
 
-class Tokens(unittest.TestCase):
+class HitRate(unittest.TestCase):
     def watcher(self, cli, clock, temp, rules, **more):
         config = watch.Config(NODE, PUBLIC, "", "alerts", rules, (), **more)
         http = FakeHttp({NODE + "/v1/status": (200, status(1)), PUBLIC + "/v1/status": (200, status(1))})
         store = watch.Store(pathlib.Path(temp) / "state.json")
         return watch.Watch(config, http, ready_kube(), cli, store, watch.Pager([]), clock), store
 
-    def test_a_conversation_past_its_line_and_twice_its_hour_before_posts_once_naming_agent_and_place_and_is_good_again_in_the_next_hour(self):
+    def test_a_conversation_under_its_line_past_its_floor_posts_once_naming_agent_and_place_and_is_good_again_in_the_next_hour(self):
         cli = FakeCli()
         clock = Clock()
         clock.now = 10 * HOUR
-        cli.meter = {9: [spent(21, 7, 400), spent(22, 9, 3000)], 10: [spent(21, 7, 500), spent(22, 9, 5000), spent(23, 11, 1)]}
+        cli.meter = {10: [spent(21, 7, 9000, 500), spent(22, 9, 100, 900), spent(23, 11, 0, 0)]}
         posted = []
         with tempfile.TemporaryDirectory() as temp:
-            watcher, store = self.watcher(cli, clock, temp, (watch.Rule.of(SPIKE),))
+            watcher, store = self.watcher(cli, clock, temp, (watch.Rule.of(HITS),))
             watcher.tick()
             posted.append(len(cli.ops))
-            cli.meter[10] = [spent(21, 7, 900, 300), spent(22, 9, 5000), spent(23, 11, 1)]
+            cli.meter[10] = [spent(21, 7, 9000, 3000), spent(22, 9, 100, 900), spent(23, 11, 0, 0)]
             for _ in range(2):
                 watcher.tick()
                 posted.append(len(cli.ops))
@@ -872,10 +870,11 @@ class Tokens(unittest.TestCase):
         self.assertEqual(posted, [0, 0, 1, 1, 1, 2])
         self.assertEqual({op["post_message"]["channel_id"] for op in cli.ops}, {"spend"})
         texts = [op["post_message"]["blocks"][0]["paragraph"][0]["text"] for op in cli.ops]
-        line = "(input, output); bad at 1,000 tokens and 2× the hour before, good again under 800 tokens"
-        named = "conversation tokens: tech (21), conversation 7 in chat/j-713"
-        self.assertEqual(texts, [f"🔴 {named}: 1,200 tokens this UTC hour, 400 the hour before {line}", f"🟢 {named} is good again: 0 tokens this UTC hour, 1,200 the hour before {line}"])
-        self.assertEqual(cli.meter_hours.count(9), 1)
+        line = "bad under 80% hit rate once 1,000 tokens are uncached, good again at 85% hit rate"
+        named = "cache hits: tech (21), conversation 7 in chat/j-713"
+        bad = f"🔴 {named}: 75.0% hit rate this UTC hour, 9,000 tokens read from cache and 3,000 not (cache_write and input); {line}"
+        self.assertEqual(texts, [bad, f"🟢 {named} is good again: nothing read or written to cache this UTC hour; {line}"])
+        self.assertEqual(set(cli.meter_hours), {10, 11})
         self.assertNotIn({"thread": {"thread": 9}}, cli.asked)
         self.assertEqual([check for check in checks if "/" in check], [])
 
@@ -889,23 +888,23 @@ class Tokens(unittest.TestCase):
         self.assertTrue(outbox[0]["paged"])
 
     def test_a_rules_file_adds_its_rules_and_a_broken_edit_posts_while_the_rules_read_before_hold(self):
-        cli = FakeCli(files={RULES_FILE: json.dumps([SPIKE]).encode()})
+        cli = FakeCli(files={RULES_FILE: json.dumps([HITS]).encode()})
         clock = Clock()
         clock.now = HOUR
-        cli.meter = {1: [spent(21, 7, 1200)]}
+        cli.meter = {1: [spent(21, 7, 1000, 9000)]}
         with tempfile.TemporaryDirectory() as temp:
             watcher, store = self.watcher(cli, clock, temp, (RATE,), rules_file=RULES_FILE)
             watcher.tick()
             watcher.tick()
-            cli.files[RULES_FILE] = json.dumps([{**SPIKE, "name": "rate"}]).encode()
+            cli.files[RULES_FILE] = json.dumps([{**HITS, "name": "rate"}]).encode()
             watcher.tick()
             watcher.tick()
             held = json.loads(store.path.read_text())["rules_file"]
         texts = [op["post_message"]["blocks"][0]["paragraph"][0]["text"] for op in cli.ops]
         self.assertEqual(len(texts), 2)
-        self.assertTrue(texts[0].startswith("🔴 conversation tokens: tech (21), conversation 7 in chat/j-713: 1,200 tokens"))
+        self.assertTrue(texts[0].startswith("🔴 cache hits: tech (21), conversation 7 in chat/j-713: 10.0% hit rate"))
         self.assertEqual(texts[1], f"🔴 alert rules {RULES_FILE}: ValueError: rules named twice: rate; holding the 1 rules it held before")
-        self.assertEqual(held["rows"], [SPIKE])
+        self.assertEqual(held["rows"], [HITS])
 
 
 def oid(n):
