@@ -1,5 +1,6 @@
 //! A programs vote's Set held to the source live under its name before the node signs it: the
-//! candidate's stamped commit descends from live Sources, or is its ancestor in a rollback vote.
+//! candidate's stamped commit descends from live Sources, or is its ancestor in a rollback vote;
+//! unstamped live code takes a stamped candidate, its first stamp.
 use abi::role;
 use abi::role::validators::Motion;
 use host::Layer;
@@ -53,9 +54,7 @@ pub async fn checked(
         return Ok(());
     }
     let refused = |why: &str| format!("Set {} refused: {why}", candidate.program);
-    let programs::Provenance::Commit(live_source) = live.source else {
-        return Err(refused("live Sources has no readable source commit"));
-    };
+    let live_source = live_source(&candidate.program, live.source)?;
     let framed = client
         .blob(candidate.code)
         .await
@@ -67,6 +66,9 @@ pub async fn checked(
         .sentence()?
         .ok_or_else(|| refused("candidate has no source commit"))?;
     let stamped: Source = abi::decode(stamp).map_err(|refusal| refused(&refusal.sentence))?;
+    let Some(live_source) = live_source else {
+        return Ok(());
+    };
     if stamped.repo != live_source.repo {
         return Err(refused(&format!(
             "candidate repository {} differs from live Sources {}",
@@ -95,6 +97,16 @@ pub async fn checked(
         text("base").as_deref(),
         rollback,
     )
+}
+
+fn live_source(program: &str, provenance: programs::Provenance) -> Result<Option<Source>, String> {
+    match provenance {
+        programs::Provenance::Commit(source) => Ok(Some(source)),
+        programs::Provenance::Unstamped => Ok(None),
+        programs::Provenance::Unread(why) => Err(format!(
+            "Set {program} refused: live Sources does not read its code: {why}"
+        )),
+    }
 }
 
 fn set(motion: &Motion) -> Result<Option<programs::Entry>, String> {
@@ -144,7 +156,9 @@ mod tests {
     use abi::role::validators::Motion;
     use clap::Parser as _;
 
-    use super::{set, verdict};
+    use programs_sdk::source::Source;
+
+    use super::{live_source, set, verdict};
     use crate::{Cli, Verb};
 
     fn entry() -> programs::Entry {
@@ -194,6 +208,23 @@ mod tests {
             op: vec![0xff],
         };
         assert!(set(&unreadable).is_err());
+    }
+
+    #[test]
+    fn unstamped_live_code_has_no_source_to_hold_a_candidate_to_and_unread_code_refuses() {
+        let stamped = Source {
+            repo: "programs".into(),
+            commit: "a1".into(),
+        };
+        let commit = programs::Provenance::Commit(stamped.clone());
+        assert_eq!(live_source("chat", commit), Ok(Some(stamped)));
+        assert_eq!(
+            live_source("arcade", programs::Provenance::Unstamped),
+            Ok(None)
+        );
+        let unread = programs::Provenance::Unread("its blob is not held here".into());
+        let refused = live_source("chat", unread).unwrap_err();
+        assert!(refused.contains("its blob is not held here"), "{refused}");
     }
 
     #[test]
