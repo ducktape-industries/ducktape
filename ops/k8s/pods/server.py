@@ -5929,7 +5929,7 @@ def main():
     service = Service(kube, signer, fetching, Stats(), Api(), runners)
     service.nodes = nodes
     vault_url = os.environ.get("PODS_SECRETS", "http://secrets-gateway.secrets.svc:8200")
-    service.vault = Vault(signer, vault_url, os.environ.get("PODS_SECRETS_PROGRAM", "secrets")) if vault_url else None
+    service.vault = Vault(signer, vault_url, os.environ.get("PODS_SECRETS_PROGRAM", "ducktape-industries/secrets")) if vault_url else None
     if compute is not None:
         try:
             service.offering(compute)
