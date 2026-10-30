@@ -830,7 +830,7 @@ bwrap = "/opt/bwrap/bin/bwrap"  # default: bwrap on the machine's PATH
 [[machine.machines]]
 name = "lat1"
 labels = ["2v1k"]
-capacity = 8                  # how many runs it holds at once; its beats report capacity less those as free
+capacity = 8                  # how many runs it holds at once; its beats report capacity less those as free, and the host's load as readings
 service = "compute-lat1"      # the egress service whose halo upstream is listen
 listen = "127.0.0.1:8850"     # where it serves the run API, on loopback
 read = ["/usr", "/etc"]       # required: the folders its runs may read; never the workspace or work
@@ -1089,7 +1089,12 @@ to resources (`Offer`: kind `compute`, its `labels` and `runner=landlock` and
 the egress service `service`, isolated by the Landlock ABI the kernel
 answers), beats every `DEFAULT_WAIT / 2` blocks (`abi::role::egress::DEFAULT_WAIT`),
 counted on the blocks it follows, with its capacity less the runs it holds as
-free, and withdraws when it stops. A machine that loses its node's block stream
+free and its host's load as readings: `node.<name>.cpu_used_m` (the busy share
+of `/proc/stat` since its last beat, in millicores) and `cpu_m`, `memory_used`
+and `memory` (`/proc/meminfo`, total less available), `disk_used` and `disk`
+(statvfs of its work root), and `network_received` and `network_sent` (bytes
+over the host's `en*`, `eth*` and `wl*` interfaces), each left out when it can't
+be read. It withdraws when it stops. A machine that loses its node's block stream
 keeps its runs and run API going and follows again a block time later, as often
 as it takes. On the first block it hears again it beats at once, which makes a
 lapsed offer ready again, and asks resources (`request`) after each run it holds:

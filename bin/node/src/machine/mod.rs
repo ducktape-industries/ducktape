@@ -5,6 +5,7 @@ mod api;
 mod backend;
 mod cache;
 mod decide;
+mod load;
 mod out;
 mod wrap;
 
@@ -391,6 +392,7 @@ pub struct Offered {
     runs: api::Runs,
     running: AtomicU64,
     cache: Option<Arc<cache::Cache>>,
+    cpu: std::sync::Mutex<Option<load::CpuTimes>>,
 }
 
 impl Offered {
@@ -433,7 +435,14 @@ impl Offered {
     async fn beat(&self) -> Result<(), String> {
         let running = self.running.load(Ordering::SeqCst);
         let free = self.machine.capacity.saturating_sub(running);
-        let beat = json!({ "beat": { "name": self.machine.name, "free": free, "readings": [] } });
+        let sample = load::sample(&self.shared.work);
+        let before = match self.cpu.lock() {
+            Ok(mut cpu) => std::mem::replace(&mut *cpu, sample.cpu),
+            Err(_) => None,
+        };
+        let readings = load::readings(&self.machine.name, before, &sample);
+        let beat =
+            json!({ "beat": { "name": self.machine.name, "free": free, "readings": readings } });
         self.shared
             .talk
             .resources(beat, Landing::Pool)
@@ -751,6 +760,7 @@ async fn serve(
             tag: decide::tag_of(account, &machine.name),
             running: AtomicU64::new(0),
             cache: caches.get(&machine.name).cloned(),
+            cpu: std::sync::Mutex::new(load::sample_cpu()),
             runs: api::Runs::default(),
             machine,
             shared: shared.clone(),
