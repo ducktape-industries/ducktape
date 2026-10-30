@@ -124,12 +124,18 @@ SPEC = {
     "notify": dict,
     "keep": dict,
     "hold": bool,
+    "secrets": list,
 }
 RESOURCES = {"limits": dict, "requests": dict}
 AMOUNTS = {"cpu": str, "memory": str}
 NOTIFY = {"channel": str, "thread": int}
 KEEP_SPEC = {"to": str, "paths": list}
 INPUT = {"path": str, "forge": dict, "files": dict, "blob": str, "scratch": dict}
+SECRET_ENTRY = {"owner": int, "name": str, "env": str, "file": str}
+SECRET_PLACES = ("env", "file")
+SECRETS_VOLUME = "secrets"
+SECRETS_NOTE = NOTE + "secrets"
+SECRETS_NAMESPACE = "ducktape:secrets"
 SOURCES = ("forge", "files", "blob", "scratch")
 SCRATCH = "scratch"
 SCRATCH_SHAPE = {"medium": str, "size": str}
@@ -162,7 +168,7 @@ ALIASES = {
     "rolebindings": "rolebinding",
 }
 REFUSED = {
-    "secret": "a Secret holds a credential, and nothing in agents holds one",
+    "secret": "a Secret holds a credential, and only the service makes one, for a run's secrets",
     "ingress": "an Ingress exposes a service outside the cluster",
     "networkpolicy": "an agent's NetworkPolicy would add allow rules that undo agents' isolation",
     "role": "a Role grants permissions, and agents' accounts hold none",
@@ -1364,6 +1370,37 @@ class Signer:
 
 
 
+class Vault:
+    def __init__(self, signer, url, program):
+        self.signer = signer
+        self.url = url.rstrip("/")
+        self.program = program
+
+    def inject(self, refs, request):
+        payload = json.dumps({"route": "inject", "refs": refs, "request": request}).encode()
+        signed = run([*self.signer.ducktape, "sign", SECRETS_NAMESPACE, self.program], stdin=payload, env=self.signer.env())
+        why = failed(signed)
+        if why is not None:
+            raise Refused(502, f"the run's secrets were not asked for: the request to the vault was not signed: {why}")
+        asked = urllib.request.Request(f"{self.url}/v1/inject", data=signed.out, method="POST", headers={"Content-Type": "application/octet-stream"})
+        try:
+            with urllib.request.urlopen(asked) as answered:
+                said = json.loads(answered.read())
+        except urllib.error.HTTPError as refused:
+            status = refused.code if refused.code in (400, 403, 404, 409) else 502
+            raise Refused(status, f"the vault refused the run's secrets: {vault_error(refused)}")
+        except (urllib.error.URLError, OSError, ValueError) as error:
+            raise Refused(502, f"the vault was not reached for the run's secrets: {error}")
+        return [base64.b64decode(item["value"]) for item in said["values"]]
+
+
+def vault_error(refused):
+    try:
+        return json.loads(refused.read())["error"]
+    except (ValueError, KeyError, TypeError, OSError):
+        return f"HTTP {refused.code}"
+
+
 def runner_view(name, said):
     running = {"state": "running", "reason": None, "message": None, "exit_code": None, "started": said.get("started"), "finished": None}
     container = {"name": RUN, "image": None, "command": [], "args": [], "workdir": None, "resources": {}, "status": running}
@@ -1805,11 +1842,13 @@ def pod_spec(asked, requester, spec, fetching, namespace):
         raise Refused(400, "env maps names to strings")
     inputs = [input_of(given, index) for index, given in enumerate(spec.get("inputs", []))]
     mounts = [{"name": OUT, "mountPath": OUT_PATH}] + [input_mount(index, given) for index, given in enumerate(inputs)]
+    run_secrets = secrets_of(spec)
+    secret_name = f"{asked['chain']}-{asked['request']}-secrets-{secrets.token_hex(16)}" if run_secrets else None
     run_container = {
         "name": RUN,
         "image": spec["image"],
-        "env": [{"name": name, "value": value} for name, value in env.items()],
-        "volumeMounts": mounts,
+        "env": [{"name": name, "value": value} for name, value in env.items()] + secret_env(run_secrets, secret_name),
+        "volumeMounts": mounts + secret_mounts(run_secrets),
         "securityContext": confined(),
     }
     if "command" in spec:
@@ -1840,6 +1879,8 @@ def pod_spec(asked, requester, spec, fetching, namespace):
     labels = {**dict([MANAGED]), **labels_for(asked, requester)}
     spread(body)
     body["volumes"] = [claimed(OUT, labels)] + [input_volume(index, given, labels) for index, given in enumerate(inputs)]
+    if run_secrets:
+        body["volumes"].append({"name": SECRETS_VOLUME, "secret": {"secretName": secret_name, "defaultMode": 0o444}})
     if inputs:
         body["initContainers"] = [fetch_container(inputs, fetching)]
     return {
@@ -1849,9 +1890,57 @@ def pod_spec(asked, requester, spec, fetching, namespace):
             "name": f"{asked['chain']}-{asked['request']}",
             "namespace": namespace,
             "labels": labels,
-            "annotations": {DEFAULT_CONTAINER: RUN, **notify_notes(spec), **keep_notes(spec), **hold_notes(spec)},
+            "annotations": {DEFAULT_CONTAINER: RUN, **notify_notes(spec), **keep_notes(spec), **hold_notes(spec), **({SECRETS_NOTE: secret_name} if run_secrets else {})},
         },
         "spec": body,
+    }
+
+
+def secrets_of(spec):
+    run_secrets = []
+    for given in spec.get("secrets", []):
+        entry = checked(given, SECRET_ENTRY, "each of secrets")
+        named(entry, ["name"], "each of secrets")
+        if "owner" not in entry:
+            raise Refused(400, "each of secrets names its owner, the account whose secret it is")
+        places = [place for place in SECRET_PLACES if place in entry]
+        if len(places) != 1:
+            raise Refused(400, "each of secrets names one of env or file: where the run finds its value")
+        if "file" in entry:
+            absolute(entry["file"], "a secret's file")
+        if "env" in entry:
+            named(entry, ["env"], "a secret put in the environment")
+        run_secrets.append(entry)
+    return run_secrets
+
+
+def secret_env(run_secrets, secret_name):
+    return [{"name": entry["env"], "valueFrom": {"secretKeyRef": {"name": secret_name, "key": f"s{index}"}}} for index, entry in enumerate(run_secrets) if "env" in entry]
+
+
+def secret_mounts(run_secrets):
+    return [{"name": SECRETS_VOLUME, "mountPath": entry["file"], "subPath": f"s{index}", "readOnly": True} for index, entry in enumerate(run_secrets) if "file" in entry]
+
+
+def made_for_this_run(made, meant):
+    stamped = [NOTE + name for name in ASKED] + [REQUESTER]
+    labels = made["metadata"].get("labels") or {}
+    meant_labels = meant["metadata"]["labels"]
+    is_stamped_alike = all(labels.get(name) == meant_labels.get(name) for name in stamped)
+    note = (made["metadata"].get("annotations") or {}).get(SECRETS_NOTE, "")
+    is_named_for_its_pod = note.startswith(made["metadata"]["name"] + "-secrets-")
+    return is_stamped_alike and is_named_for_its_pod
+
+
+def run_secret(pod, values):
+    metadata = pod["metadata"]
+    owner = {"apiVersion": "v1", "kind": "Pod", "name": metadata["name"], "uid": metadata["uid"]}
+    return {
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "type": "Opaque",
+        "metadata": {"name": metadata["annotations"][SECRETS_NOTE], "labels": dict([MANAGED]), "ownerReferences": [owner]},
+        "data": {f"s{index}": base64.b64encode(value).decode() for index, value in enumerate(values)},
     }
 
 
@@ -4271,6 +4360,7 @@ class Service:
         self.notifier.reclaimer.spawn = self.background.start
         self.compute = None
         self.nodes = None
+        self.vault = None
 
     def offering(self, compute):
         compute.spawn = self.background.start
@@ -4472,18 +4562,44 @@ class Service:
     def create(self, asked, body):
         spec = checked(unrequested(body, "a pod"), SPEC, "a pod")
         pod = pod_spec(asked, self.requester(asked), spec, self.fetching, self.kube.namespace)
+        values = self.secret_values(asked, spec)
         if self.nodes is not None:
             placed_on(pod, self.nodes)
         if self.compute is not None:
             self.compute.claimed(asked, pod)
         ran = self.kube.create(pod)
         if ran.code == 0:
-            return 201, warned({"pod": view(json.loads(ran.out))}, spec)
+            made = json.loads(ran.out)
+            if values is not None:
+                self.keep_secrets(made, values)
+            return 201, warned({"pod": view(made)}, spec)
         refusal = kube_refusal(ran, "the pod was not created")
         repeated = refusal.status == 409 and "AlreadyExists" in ran.err
         if not repeated:
             raise refusal
-        return 200, warned({"pod": view(self.pod(pod["metadata"]["name"]))}, spec)
+        made = self.pod(pod["metadata"]["name"])
+        if values is not None:
+            if not made_for_this_run(made, pod):
+                raise Refused(409, f"pod {made['metadata']['name']} was not made by this request, so no secret is kept for it")
+            self.keep_secrets(made, values)
+        return 200, warned({"pod": view(made)}, spec)
+
+    def secret_values(self, asked, spec):
+        run_secrets = secrets_of(spec)
+        if not run_secrets:
+            return None
+        if self.vault is None:
+            raise Refused(503, "this service reaches no vault (PODS_SECRETS), so it puts no secret in a run")
+        refs = [{"owner": entry["owner"], "name": entry["name"]} for entry in run_secrets]
+        return self.vault.inject(refs, int(asked["request"]))
+
+    def keep_secrets(self, made, values):
+        kept = self.kube.create(run_secret(made, values))
+        already_kept = kept.code != 0 and "AlreadyExists" in kept.err
+        if kept.code == 0 or already_kept:
+            return
+        self.kube.delete(made["metadata"]["name"])
+        raise kube_refusal(kept, "the run's secrets were not kept, so its pod was deleted")
 
     def list(self, query):
         limit = list_limit(query)
@@ -5812,6 +5928,8 @@ def main():
         sys.exit(str(error))
     service = Service(kube, signer, fetching, Stats(), Api(), runners)
     service.nodes = nodes
+    vault_url = os.environ.get("PODS_SECRETS", "http://secrets-gateway.secrets.svc:8200")
+    service.vault = Vault(signer, vault_url, os.environ.get("PODS_SECRETS_PROGRAM", "secrets")) if vault_url else None
     if compute is not None:
         try:
             service.offering(compute)

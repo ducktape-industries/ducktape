@@ -6494,5 +6494,108 @@ class Compute(unittest.TestCase):
         self.assertEqual(compute.reporting, set())
 
 
+class Vaulted:
+    def __init__(self, values=(b"token",), refusal=None):
+        self.values = list(values)
+        self.refusal = refusal
+        self.asked = []
+
+    def inject(self, refs, request):
+        self.asked.append((refs, request))
+        if self.refusal is not None:
+            raise self.refusal
+        return self.values
+
+
+NONCE = "ab" * 16
+RUN_SECRET = f"duckpond-41-secrets-{NONCE}"
+SECRETS = [{"owner": 18, "name": "deploy", "env": "DEPLOY_TOKEN"}, {"owner": 18, "name": "kubeconfig", "file": "/run/kube/config"}]
+
+
+class RunSecrets(Served):
+    def asked_with_secrets(self, vault, made=None):
+        self.service.vault = vault
+        self.signer.sender = sent_by(17)
+        self.kube.answer("create", ran(made or pod_json(notes={server.SECRETS_NOTE: RUN_SECRET})), ran({}))
+        with unittest.mock.patch.object(server.secrets, "token_hex", return_value=NONCE):
+            return self.call("POST", "/v1/pods", {"image": "toolchain", "secrets": SECRETS})
+
+    def test_a_runs_secrets_come_from_the_vault_for_its_egress_request_into_a_secret_the_pod_owns(self):
+        vault = Vaulted(values=[b"token", b"apiVersion: v1"])
+        status, _ = self.asked_with_secrets(vault)
+        self.assertEqual(status, 201)
+        self.assertEqual(vault.asked, [([{"owner": 18, "name": "deploy"}, {"owner": 18, "name": "kubeconfig"}], 41)])
+        pod, secret = [call[1] for call in self.kube.calls if call[0] == "create"]
+        run = pod["spec"]["containers"][0]
+        self.assertEqual(run["env"], [{"name": "DEPLOY_TOKEN", "valueFrom": {"secretKeyRef": {"name": RUN_SECRET, "key": "s0"}}}])
+        self.assertIn({"name": "secrets", "mountPath": "/run/kube/config", "subPath": "s1", "readOnly": True}, run["volumeMounts"])
+        self.assertNotIn("secrets", [mount["name"] for mount in pod["spec"]["containers"][1]["volumeMounts"]])
+        self.assertIn({"name": "secrets", "secret": {"secretName": RUN_SECRET, "defaultMode": 0o444}}, pod["spec"]["volumes"])
+        self.assertEqual(pod["metadata"]["annotations"][server.SECRETS_NOTE], RUN_SECRET)
+        self.assertNotIn("token", json.dumps(pod))
+        self.assertEqual(secret["kind"], "Secret")
+        self.assertEqual(secret["metadata"]["name"], RUN_SECRET)
+        self.assertEqual(secret["metadata"]["ownerReferences"], [{"apiVersion": "v1", "kind": "Pod", "name": "duckpond-41", "uid": "uid-duckpond-41"}])
+        self.assertEqual(secret["data"], {"s0": base64.b64encode(b"token").decode(), "s1": base64.b64encode(b"apiVersion: v1").decode()})
+
+    def test_a_vault_refusal_creates_no_pod(self):
+        vault = Vaulted(refusal=server.Refused(403, "account 17 may not inject secret/18/deploy"))
+        status, answer = self.asked_with_secrets(vault)
+        self.assertEqual((status, answer["error"]), (403, "account 17 may not inject secret/18/deploy"))
+        self.assertEqual(self.kube.verbs(), [])
+
+    def test_a_secret_that_could_not_be_kept_deletes_the_pod_it_was_for(self):
+        self.service.vault = Vaulted()
+        self.signer.sender = sent_by(17)
+        made = pod_json(notes={server.SECRETS_NOTE: RUN_SECRET})
+        self.kube.answer("create", ran(made), ran(code=1, err='Error from server (Forbidden): secrets is forbidden'))
+        with unittest.mock.patch.object(server.secrets, "token_hex", return_value=NONCE):
+            status, answer = self.call("POST", "/v1/pods", {"image": "toolchain", "secrets": SECRETS[:1]})
+        self.assertNotEqual(status, 201)
+        self.assertIn("its pod was deleted", answer["error"])
+        self.assertIn(("delete", "duckpond-41"), self.kube.calls)
+
+    def test_a_create_delivered_again_makes_the_secret_its_pod_names(self):
+        self.service.vault = Vaulted(values=[b"token"])
+        self.signer.sender = sent_by(17)
+        made = pod_json(notes={server.SECRETS_NOTE: RUN_SECRET})
+        self.kube.answer("create", ran(code=1, err='Error from server (AlreadyExists): pods "duckpond-41" already exists'), ran({}))
+        self.kube.answer("get", ran(made))
+        status, _ = self.call("POST", "/v1/pods", {"image": "toolchain", "secrets": SECRETS[:1]})
+        self.assertEqual(status, 200)
+        secret = [call[1] for call in self.kube.calls if call[0] == "create"][-1]
+        self.assertEqual((secret["kind"], secret["metadata"]["name"]), ("Secret", RUN_SECRET))
+        self.assertNotIn(("delete", "duckpond-41"), self.kube.calls)
+
+    def test_a_pod_planted_under_this_runs_name_by_another_request_gets_no_secret(self):
+        self.service.vault = Vaulted(values=[b"token"])
+        self.signer.sender = sent_by(17)
+        planted = pod_json(notes={server.SECRETS_NOTE: RUN_SECRET})
+        planted["metadata"]["labels"]["ducktape.industries/request"] = "40"
+        unnoted = pod_json()
+        for holder in (planted, unnoted):
+            self.kube.calls.clear()
+            self.kube.answer("create", ran(code=1, err='Error from server (AlreadyExists): pods "duckpond-41" already exists'))
+            self.kube.answer("get", ran(holder))
+            status, answer = self.call("POST", "/v1/pods", {"image": "toolchain", "secrets": SECRETS[:1]})
+            self.assertEqual(status, 409, answer)
+            self.assertEqual(len([call for call in self.kube.calls if call[0] == "create"]), 1)
+
+    def test_a_run_asking_for_secrets_with_no_vault_or_a_malformed_entry_is_refused(self):
+        self.signer.sender = sent_by(17)
+        self.refused("POST", "/v1/pods", {"image": "t", "secrets": SECRETS[:1]}, 503, ["no vault"])
+        self.service.vault = Vaulted()
+        malformed = (
+            ({"owner": 18, "name": "deploy"}, "one of env or file"),
+            ({"owner": 18, "name": "deploy", "env": "A", "file": "/a"}, "one of env or file"),
+            ({"name": "deploy", "env": "A"}, "owner"),
+            ({"owner": 18, "name": "deploy", "file": "a"}, "absolute"),
+            ({"owner": 18, "name": "deploy", "env": "A", "value": "x"}, "no field value"),
+        )
+        for entry, words in malformed:
+            self.refused("POST", "/v1/pods", {"image": "t", "secrets": [entry]}, 400, [words])
+        self.assertEqual(self.service.vault.asked, [])
+
+
 if __name__ == "__main__":
     unittest.main()

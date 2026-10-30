@@ -69,6 +69,9 @@ rules:
     resources: [pods, configmaps, services, persistentvolumeclaims, serviceaccounts, replicationcontrollers, podtemplates, limitranges, events]
     verbs: [get, list, watch, create, update, patch, delete, deletecollection]
   - apiGroups: [""]
+    resources: [secrets]
+    verbs: [create, delete]
+  - apiGroups: [""]
     resources: [resourcequotas]
     verbs: [get, list, watch, create, update, patch, delete]
   - apiGroups: [""]
@@ -240,6 +243,9 @@ spec:
     - expression: "!has(object.spec.volumes) || object.spec.volumes.all(volume, !has(volume.projected) || !has(volume.projected.sources) || volume.projected.sources.all(source, !has(source.serviceAccountToken)))"
       reason: Forbidden
       message: a pod in namespace agents projects no service account token
+    - expression: "(!has(object.spec.volumes) || object.spec.volumes.all(volume, (!has(volume.secret) || volume.secret.secretName.startsWith(object.metadata.name + '-secrets-')) && (!has(volume.projected) || !has(volume.projected.sources) || volume.projected.sources.all(source, !has(source.secret))))) && (object.spec.containers + (has(object.spec.initContainers) ? object.spec.initContainers : [])).all(container, (!has(container.envFrom) || container.envFrom.all(source, !has(source.secretRef))) && (!has(container.env) || container.env.all(variable, !has(variable.valueFrom) || !has(variable.valueFrom.secretKeyRef) || variable.valueFrom.secretKeyRef.name.startsWith(object.metadata.name + '-secrets-'))))"
+      reason: Forbidden
+      message: a pod in namespace agents reads no Secret but its own run's, named after the pod (<pod>-secrets-<nonce>), which the pods service makes from the vault
     - expression: "([dyn(object.spec)] + object.spec.containers.map(container, dyn(container)) + (has(object.spec.initContainers) ? object.spec.initContainers.map(container, dyn(container)) : [])).all(holder, !has(holder.resources) || !has(holder.resources.limits) || !('cpu' in holder.resources.limits) || !quantity(holder.resources.limits.cpu).isGreaterThan(quantity('50')))"
       reason: Forbidden
       message: a pod in namespace agents uses at most 50 CPUs, so neither its pod-level cpu limit nor any container's may exceed 50; a pod that states no pod-level cpu limit gets 50

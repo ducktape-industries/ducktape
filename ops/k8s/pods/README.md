@@ -159,6 +159,20 @@ or through a member node's halo forward.
   The service does not infer or submit checks from slot/run log receipts.
 - Builds run only when explicitly requested.
   The service does not follow forge queues, choose Previews or start, bump, stop or retry checks on their behalf.
+- **A run's secrets.** A `/v1/pods` create may name `secrets: [{owner, name, env} | {owner, name, file}]`,
+  each a vault secret `secret/<owner>/<name>` and where the run finds its value: an environment
+  variable, or a file at an absolute path. Before it makes the pod, the service asks the secrets
+  gateway (`PODS_SECRETS`, the gateway's signed listener; services `secrets/`) for them with
+  `/v1/inject`, a request `ducktape sign ducktape:secrets <program>` signs with the service's key
+  and that names the run's egress request: the gateway gives the values only when the secret's
+  `inject` policy admits both this service and that request's sender. A refusal makes no pod. The
+  pod's spec names only a Secret, `<pod>-secrets-<nonce>`, which the service then makes with the
+  values, owned by the pod so it goes with it; a Secret that could not be made deletes the pod.
+  A create egress delivers again, after the pod was made, makes the Secret that pod names, once
+  the pod there carries this request's own labels and a Secret name of its own; any other pod
+  under that name is refused 409 and gets nothing.
+  Only the run container sees it, and namespace agents' admission lets a pod read no Secret but
+  one named after itself. No value is logged or answered.
 
 ## What it needs
 

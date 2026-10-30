@@ -223,6 +223,17 @@ enum Verb {
         service: String,
     },
     #[command(
+        about = "sign a request for a service off the chain: the payload (a file or stdin) in a \
+                 frame body for target, anchored at the tip with a fresh salt and signed by the \
+                 active wallet key under namespace, which may not be one the node reads frames in, so \
+                 the node never reads it as an op or a query; the frame's borsh bytes go to stdout"
+    )]
+    Sign {
+        namespace: String,
+        target: String,
+        payload: Option<PathBuf>,
+    },
+    #[command(
         subcommand,
         about = "offer the machines [machine] names to resources as kind compute and run what \
                  egress brings them, signed by machine.key"
@@ -1588,6 +1599,27 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
             };
             json::print(&json::consent(client, &signer, asked).await?);
             Ok(())
+        }
+        Verb::Sign {
+            namespace,
+            target,
+            payload,
+        } => {
+            let status = client.status().await.sentence()?;
+            let key = signer(workspace)?;
+            let frame = Frame::sign_in(
+                namespace.as_bytes(),
+                &key,
+                status.network.as_bytes(),
+                status.anchor(),
+                Some(salt()),
+                &target,
+                bytes(payload)?,
+            )
+            .ok_or_else(|| {
+                format!("{namespace} is a namespace the node reads frames in: sign under another")
+            })?;
+            emit(&frame.encode())
         }
         Verb::Forward { member, service } => {
             let status = client.status().await.sentence()?;

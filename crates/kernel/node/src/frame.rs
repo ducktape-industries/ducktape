@@ -10,6 +10,12 @@ pub const NAMESPACE: &[u8] = b"ducktape:frame";
 pub const QUERY_NAMESPACE: &[u8] = b"ducktape:query";
 pub const FORWARD_NAMESPACE: &[u8] = b"ducktape:forward";
 pub const HOLD_NAMESPACE: &[u8] = b"ducktape:blobs-hold";
+pub const NODE_NAMESPACES: [&[u8]; 4] = [
+    NAMESPACE,
+    QUERY_NAMESPACE,
+    FORWARD_NAMESPACE,
+    HOLD_NAMESPACE,
+];
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct Body {
@@ -130,6 +136,24 @@ impl Frame {
             target,
             payload,
         )
+    }
+
+    pub fn sign_in(
+        namespace: &[u8],
+        key: &ed25519::PrivateKey,
+        network: &[u8],
+        anchor: Tip,
+        salt: Option<u64>,
+        target: &str,
+        payload: Vec<u8>,
+    ) -> Option<Frame> {
+        let read_by_the_node = NODE_NAMESPACES.contains(&namespace);
+        if read_by_the_node {
+            return None;
+        }
+        Some(Frame::signed(
+            namespace, None, key, network, anchor, salt, target, payload,
+        ))
     }
 
     pub fn sign_hold(
