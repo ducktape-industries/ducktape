@@ -1,0 +1,20 @@
+# Tests found their own local network and never run on duckpond: a test file that names the live
+# node fails this check.
+name = "gates"
+
+[on]
+push = ["dev", "main"]
+change = ["opened", "updated"]
+
+[notify]
+channel = "ci"
+
+[[jobs]]
+id = "live"
+runs-on = ["pods"]
+timeout-minutes = 5
+image = "rust-1.96.1"
+steps = ["""
+hits=$(git grep -nI -e 'duckpond[.]ducktape[.]industries' -- '*tests/*' '*tests.rs' '*_test.rs' '*/e2e/*' '*test*.sh' '*test*.py' '*.test.*' '*.spec.*' || true)
+if [ -n "$hits" ]; then printf '%s\\n' "$hits"; echo 'a test names the live node: tests found a local network and never run on duckpond'; exit 1; fi
+"""]
