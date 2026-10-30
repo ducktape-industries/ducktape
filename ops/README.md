@@ -556,15 +556,19 @@ one up for another network.
   kubectl -n pods create secret generic blob-key --from-file=key=KEY --from-file=password=PASSWORD
   ```
 
-- `k8s/toolchain/deploy` builds `k8s/toolchain/Containerfile`, the image
-  agents build ducktape, programs and the app with (and run the app in,
-  under Xvfb and xdotool), pushes it to the
-  cluster node's registry and prints its reference. The image includes
-  cargo-mutants 27.1.0 as `/usr/local/bin/cargo-mutants` (`cargo mutants`),
-  installed from the x86_64 Linux release archive after its pinned SHA-256
-  is checked. The image build verifies the installed command's version.
+- `toolchain/install DEST`, run as root on a build host, installs the
+  toolchain folder a compute machine names in `[machine] toolchains` (core
+  README "Run compute work"): Rust 1.96.1 with rustfmt, clippy and every
+  target core's, programs' and app's `rust-toolchain.toml` name (a run
+  can't add one, since the folder is read-only to it), binaryen 132 and
+  wasm-tools 1.262.0 (which `make wasm-program` needs), cargo-deny 0.20.2,
+  and the folder's `env`: `RUSTUP_HOME` in the folder, `CARGO_HOME` and
+  `CARGO_TARGET_DIR` in the run's `$CACHE`. It builds `DEST.new` and swaps
+  it in, keeping the folder it replaced as `DEST.old`, so a run already
+  started keeps its own. lat1 and zk2 hold it at
+  `/opt/toolchains/rust-1.96.1`.
 - `k8s/git-remote-duck DEST` is the one pin of git-remote-duck that every
-  image takes (toolchain, pods, mac, and the build stage of
+  image takes (pods, mac, and the build stage of
   every image that builds ducktape, which fetches fluent31 from forge): a
   release name, the network blob that holds its x86_64 Linux binary and
   that binary's sha256.
