@@ -1427,6 +1427,7 @@ struct Phases {
     applying: Duration,
     executing: Duration,
     committing: Duration,
+    execute: host::Executing,
     commit: host::Committing,
     publishing: Duration,
     recording: Duration,
@@ -1452,6 +1453,7 @@ impl Phases {
     fn took(&mut self, spent: &host::Spent, receipts: &[abi::Receipt], carried: &[node::Carried]) {
         self.executing = spent.executing;
         self.committing = spent.committing;
+        self.execute = spent.execute.clone();
         self.commit = spent.commit.clone();
         self.slowest = slowest_of(spent.slowest, receipts, carried);
     }
@@ -1474,12 +1476,29 @@ fn commit_parts(commit: &host::Committing) -> String {
     parts.join(" ")
 }
 
+fn execute_parts(execute: &host::Executing) -> String {
+    let mut parts: Vec<String> = execute
+        .parts()
+        .map(|part| format!("{}_ms={}", part.step, ms(part.spent)))
+        .collect();
+    if let Some(scheduled) = &execute.scheduled {
+        parts.push(format!(
+            "scheduled_entry={} scheduled_program={} scheduled_entry_ms={}",
+            scheduled.entry,
+            scheduled.target,
+            ms(scheduled.spent)
+        ));
+    }
+    parts.join(" ")
+}
+
 fn reported(phases: &Phases, tally: &Tally, height: u64, block_time_ms: u64) {
     tally.applying.observe(phases.total.as_secs_f64());
     if !phases.slow(block_time_ms) {
         return;
     }
     let step = phases.commit.slowest();
+    let executed = phases.execute.slowest();
     tracing::warn!(
         target: "ducktape::node",
         event = "apply_slow",
@@ -1491,6 +1510,8 @@ fn reported(phases: &Phases, tally: &Tally, height: u64, block_time_ms: u64) {
         commands = tally.commands,
         commands_ms = ms(tally.commanding),
         executing_ms = ms(phases.executing),
+        execute_step = executed.map(|part| part.step),
+        execute_parts = %execute_parts(&phases.execute),
         committing_ms = ms(phases.committing),
         commit_step = step.map(|part| part.step),
         commit_program = step.and_then(|part| part.program),
@@ -1532,13 +1553,24 @@ fn slow_of(
             position: slowest.position,
             tx: slowest.tx.clone(),
         });
-    let commit_step = phases
-        .commit
-        .slowest()
-        .map(|part| crate::health::CommitStep {
-            step: part.step.to_owned(),
-            program: part.program.map(str::to_owned),
-            ms: ms(part.spent),
+    let commit_step = phases.commit.slowest().map(|part| crate::health::Step {
+        step: part.step.to_owned(),
+        program: part.program.map(str::to_owned),
+        ms: ms(part.spent),
+    });
+    let execute_step = phases.execute.slowest().map(|part| crate::health::Step {
+        step: part.step.to_owned(),
+        program: part.program.map(str::to_owned),
+        ms: ms(part.spent),
+    });
+    let scheduled = phases
+        .execute
+        .scheduled
+        .as_ref()
+        .map(|scheduled| crate::health::Scheduled {
+            entry: scheduled.entry,
+            program: scheduled.target.clone(),
+            ms: ms(scheduled.spent),
         });
     Some(crate::health::Slow {
         height,
@@ -1558,6 +1590,8 @@ fn slow_of(
         snapshot_ms: ms(phases.snapshotting),
         slowest,
         commit_step,
+        execute_step,
+        scheduled,
     })
 }
 
@@ -2313,8 +2347,8 @@ mod tests {
     use commonware_cryptography::ed25519::PrivateKey;
 
     use super::{
-        Event, Phases, Slowest, commit_parts, halo_cleared, listing, ms, next, relay_address,
-        rewrites, seats, slow_of, slowest_of,
+        Event, Phases, Slowest, commit_parts, execute_parts, halo_cleared, listing, ms, next,
+        relay_address, rewrites, seats, slow_of, slowest_of,
     };
 
     #[test]
@@ -2515,7 +2549,7 @@ mod tests {
         let kept = slow_of(&phases, 9, 1000, 0, Duration::ZERO).unwrap();
         assert_eq!(
             kept.commit_step,
-            Some(crate::health::CommitStep {
+            Some(crate::health::Step {
                 step: "commitment_prune".into(),
                 program: Some("chat".into()),
                 ms: 880,
@@ -2550,7 +2584,7 @@ mod tests {
             let kept = slow_of(&phases, 1, 1000, 0, Duration::ZERO).unwrap();
             assert_eq!(
                 kept.commit_step,
-                Some(crate::health::CommitStep {
+                Some(crate::health::Step {
                     step: step.step.to_owned(),
                     program: step.program.map(str::to_owned),
                     ms: ms(step.spent),
@@ -2559,6 +2593,45 @@ mod tests {
             let keys = format!("keys={}", commit.wrote.keys);
             assert!(commit_parts(&phases.commit).contains(&keys), "{phases:?}");
         });
+    }
+
+    #[test]
+    fn a_slow_block_names_the_slowest_step_outside_its_frames_and_its_slowest_scheduled_entry() {
+        let mut phases = Phases {
+            total: Duration::from_millis(13500),
+            executing: Duration::from_millis(13400),
+            ..Phases::default()
+        };
+        phases.execute = host::Executing {
+            framing: Duration::from_millis(4),
+            scheduling: Duration::from_millis(13300),
+            scheduled: Some(host::Scheduled {
+                entry: 7,
+                target: "egress".into(),
+                spent: Duration::from_millis(13200),
+            }),
+            ..host::Executing::default()
+        };
+        let kept = slow_of(&phases, 1, 1000, 0, Duration::ZERO).unwrap();
+        assert_eq!(
+            kept.execute_step,
+            Some(crate::health::Step {
+                step: "scheduled".to_owned(),
+                program: None,
+                ms: 13300,
+            })
+        );
+        assert_eq!(
+            kept.scheduled,
+            Some(crate::health::Scheduled {
+                entry: 7,
+                program: "egress".to_owned(),
+                ms: 13200,
+            })
+        );
+        let parts = execute_parts(&phases.execute);
+        assert!(parts.contains("frames_ms=4"), "{parts}");
+        assert!(parts.contains("scheduled_entry=7"), "{parts}");
     }
 
     #[test]

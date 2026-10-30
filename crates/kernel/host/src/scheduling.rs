@@ -15,6 +15,12 @@ struct Page {
     next: Option<EntryId>,
 }
 
+#[derive(Default)]
+pub(crate) struct Ran {
+    pub(crate) refusals: Vec<Refusal>,
+    pub(crate) slowest: Option<crate::Scheduled>,
+}
+
 impl<E> Host<E>
 where
     E: Context + Spawner,
@@ -25,11 +31,11 @@ where
         time: u64,
         overlay: &mut Overlay,
         stage: &mut Stage,
-    ) -> Result<Vec<Refusal>> {
+    ) -> Result<Ran> {
+        let mut ran = Ran::default();
         let Some(scheduler) = self.roles.get(role::SCHEDULER).cloned() else {
-            return Ok(Vec::new());
+            return Ok(ran);
         };
-        let mut refusals = Vec::new();
         let mut after = None;
         loop {
             let page = match self
@@ -38,18 +44,18 @@ where
             {
                 Ok(page) => page,
                 Err(refusal) => {
-                    refusals.push(refusal);
-                    return Ok(refusals);
+                    ran.refusals.push(refusal);
+                    return Ok(ran);
                 }
             };
             for listed in page.entries {
-                let refused = self
-                    .run_listed(&scheduler, listed.id, height, time, overlay, stage)
-                    .await?;
-                refusals.extend(refused);
+                self.run_listed(
+                    &scheduler, listed.id, height, time, overlay, stage, &mut ran,
+                )
+                .await?;
             }
             let Some(next) = page.next else {
-                return Ok(refusals);
+                return Ok(ran);
             };
             after = Some(next);
         }
@@ -75,6 +81,7 @@ where
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_listed(
         &self,
         scheduler: &str,
@@ -83,21 +90,26 @@ where
         time: u64,
         overlay: &mut Overlay,
         stage: &mut Stage,
-    ) -> Result<Option<Refusal>> {
+        ran: &mut Ran,
+    ) -> Result<()> {
         let entry = match self
             .entry(scheduler, id, height, time, overlay, stage)
             .await?
         {
             Ok(entry) => entry,
-            Err(refusal) => return Ok(Some(refusal)),
+            Err(refusal) => {
+                ran.refusals.push(refusal);
+                return Ok(());
+            }
         };
         let Some(entry) = entry else {
-            return Ok(None);
+            return Ok(());
         };
         let ran_already = entry.receipt.is_some();
         if ran_already {
-            return Ok(None);
+            return Ok(());
         }
+        let began = self.store.clock().current();
         let receipt = self.run_entry(&entry, height, time, overlay, stage).await?;
         tracing::debug!(
             target: "ducktape::scheduler",
@@ -112,8 +124,28 @@ where
             entry: entry.id,
             receipt,
         };
-        self.tell_scheduler(scheduler, op, height, time, overlay, stage)
-            .await
+        let refused = self
+            .tell_scheduler(scheduler, op, height, time, overlay, stage)
+            .await?;
+        ran.refusals.extend(refused);
+        let spent = self
+            .store
+            .clock()
+            .current()
+            .duration_since(began)
+            .unwrap_or_default();
+        if ran
+            .slowest
+            .as_ref()
+            .is_none_or(|slowest| spent > slowest.spent)
+        {
+            ran.slowest = Some(crate::Scheduled {
+                entry: entry.id,
+                target: entry.target.clone(),
+                spent,
+            });
+        }
+        Ok(())
     }
 
     async fn run_entry(

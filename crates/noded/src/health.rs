@@ -28,7 +28,7 @@ pub(crate) struct Slowest {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub(crate) struct CommitStep {
+pub(crate) struct Step {
     pub(crate) step: String,
     #[serde(serialize_with = "shown_if_named")]
     pub(crate) program: Option<String>,
@@ -53,7 +53,17 @@ pub(crate) struct Slow {
     pub(crate) seating_ms: u64,
     pub(crate) snapshot_ms: u64,
     pub(crate) slowest: Option<Slowest>,
-    pub(crate) commit_step: Option<CommitStep>,
+    pub(crate) commit_step: Option<Step>,
+    pub(crate) execute_step: Option<Step>,
+    pub(crate) scheduled: Option<Scheduled>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct Scheduled {
+    pub(crate) entry: u64,
+    #[serde(serialize_with = "shown")]
+    pub(crate) program: String,
+    pub(crate) ms: u64,
 }
 
 pub(crate) struct Slowed {
@@ -372,6 +382,8 @@ mod tests {
                 tx: String::new(),
             }),
             commit_step: None,
+            execute_step: None,
+            scheduled: None,
         }
     }
 
@@ -479,7 +491,7 @@ mod tests {
     #[test]
     fn a_kernel_namespace_answers_by_its_kernel_name_and_tallies_by_its_own_id() {
         let mut kernel = slow(3, Some(("$reads", 50)));
-        kernel.commit_step = Some(CommitStep {
+        kernel.commit_step = Some(Step {
             step: "merkleize".into(),
             program: Some("$blobs".into()),
             ms: 1,

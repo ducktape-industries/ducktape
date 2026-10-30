@@ -195,9 +195,55 @@ pub struct Applied {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Spent {
     pub executing: Duration,
+    pub execute: Executing,
     pub committing: Duration,
     pub commit: Committing,
     pub slowest: Option<Slowest>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Executing {
+    pub refreshing: Duration,
+    pub hooking: Duration,
+    pub framing: Duration,
+    pub batching: Duration,
+    pub scheduling: Duration,
+    pub scheduled: Option<Scheduled>,
+    pub expiring: Duration,
+    pub recording: Duration,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Scheduled {
+    pub entry: u64,
+    pub target: String,
+    pub spent: Duration,
+}
+
+impl Executing {
+    pub fn parts(&self) -> impl Iterator<Item = Part<'_>> {
+        [
+            ("programs", None, self.refreshing),
+            ("hooks", None, self.hooking),
+            ("frames", None, self.framing),
+            ("hooks_batched", None, self.batching),
+            ("scheduled", None, self.scheduling),
+            ("reads_expired", None, self.expiring),
+            ("epoch", None, self.recording),
+        ]
+        .into_iter()
+        .map(|(step, program, spent)| Part {
+            step,
+            program,
+            spent,
+        })
+    }
+
+    pub fn slowest(&self) -> Option<Part<'_>> {
+        self.parts()
+            .filter(|part| !part.spent.is_zero())
+            .max_by_key(|part| part.spent)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1079,10 +1125,12 @@ where
         let admissions = self
             .refresh_programs(block.height, block.time, &mut overlay, &mut stage)
             .await?;
+        let refreshed = self.store.clock().current();
         let mut hooks = self
             .source()
             .hooks(block.height, block.time, &overlay, &stage)
             .await?;
+        let hooked = self.store.clock().current();
         let mut submissions = Vec::new();
         let mut records = Vec::new();
         let mut slowest: Option<Slowest> = None;
@@ -1134,6 +1182,7 @@ where
                 });
             }
         }
+        let framed = self.store.clock().current();
         self.source()
             .tell_batched(
                 &mut hooks,
@@ -1144,14 +1193,17 @@ where
                 &mut stage,
             )
             .await?;
+        let batched = self.store.clock().current();
         self.log_hooks(block.height, hooks);
-        let refusals = self
+        let ran = self
             .run_scheduled(block.height, block.time, &mut overlay, &mut stage)
             .await?;
-        self.log_scheduler(block.height, refusals);
+        let ran_at = self.store.clock().current();
+        self.log_scheduler(block.height, ran.refusals);
         self.source()
             .expire_reads(block.height, block.time, &mut overlay, &mut stage)
             .await?;
+        let expired = self.store.clock().current();
         let epoch_length = self.epoch_length()?;
         let ends_an_epoch = (block.height + 1).is_multiple_of(epoch_length);
         if ends_an_epoch {
@@ -1180,6 +1232,16 @@ where
         };
         self.spent = Spent {
             executing: executed.duration_since(started).unwrap_or_default(),
+            execute: Executing {
+                refreshing: refreshed.duration_since(started).unwrap_or_default(),
+                hooking: hooked.duration_since(refreshed).unwrap_or_default(),
+                framing: framed.duration_since(hooked).unwrap_or_default(),
+                batching: batched.duration_since(framed).unwrap_or_default(),
+                scheduling: ran_at.duration_since(batched).unwrap_or_default(),
+                scheduled: ran.slowest,
+                expiring: expired.duration_since(ran_at).unwrap_or_default(),
+                recording: executed.duration_since(expired).unwrap_or_default(),
+            },
             committing: committed.duration_since(executed).unwrap_or_default(),
             commit,
             slowest,

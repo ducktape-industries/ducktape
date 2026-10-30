@@ -1556,7 +1556,10 @@ time to apply, with its `apply_slow` phases and slowest frame, and for a
 slow commit its slowest step (`commit_step`: the blob store's lookups, record
 encoding, large-blob file, record write, segment roll, lock wait or fsync, the state store's
 write, or one program commitment's merkleize, apply, commit, prune or reader,
-with that program). A kernel namespace is named as people read it
+with that program), and for time spent outside its frames the slowest step of
+executing (`execute_step`: the program roster refresh, hooks, frames, batched
+hooks, scheduled runs, expired reads or the epoch record) with the slowest
+scheduled entry that ran (`scheduled`: entry id, target program, time). A kernel namespace is named as people read it
 (`abi::KERNEL_NAMES`: `$reads` as `kernel/reads`, `$parked` as `kernel/async`, and so on) on the
 way out; its state key keeps the `$` name, the tally counts by it, and the programs role takes no
 id under the kernel's owner `kernel/`. It tallies
