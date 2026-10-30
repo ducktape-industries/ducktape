@@ -32,8 +32,9 @@ names it in `DUCKTAPE_WEB_URL` and `DUCKTAPE_WEB_SHA256`. `ops/release-ducktape.
 | `linux-x86_64` | a compute machine | `ducktape-linux-x86_64` and its `.sha256` |
 | `linux-aarch64` | a compute machine, cross-linked with the host's Debian `gcc-aarch64-linux-gnu` | `ducktape-linux-aarch64` and its `.sha256` |
 | `macos-aarch64` | the mac relay (44), once it lists the step | `ducktape-macos-aarch64` and its `.sha256` |
-
 | `mirror` | the signer (63), app `ops/signer/ducktape-mirror.sh` | uploads to R2 under `ducktape/`: both packs, each binary and its `.sha256`, then `release.json` |
+
+The four compute-machine checks run on `trusted` besides `pods`: actions-pods starts a run on that label through egress `compute-trusted`, whose route takes only offers of the providers duckpond trusts (resources `Selector::Provider`). Any member may offer compute, so what validators and every downloader run is built only where the release names.
 
 `mirror` publishes only over an older release (`release.json`'s time), so a
 rerun of an older commit changes nothing. `ducktape.industries/start` links

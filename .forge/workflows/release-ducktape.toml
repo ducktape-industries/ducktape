@@ -11,7 +11,7 @@ channel = "ci"
 
 [[jobs]]
 id = "programs"
-runs-on = ["pods"]
+runs-on = ["pods", "trusted"]
 timeout-minutes = 180
 runners = [38]
 image = "rust-1.96.1"
@@ -24,7 +24,7 @@ PROGRAMS_COMMIT = "b7c35952109a2a6e9b128bf45cd3fbab155f7af7"
 
 [[jobs]]
 id = "web"
-runs-on = ["pods"]
+runs-on = ["pods", "trusted"]
 timeout-minutes = 75
 runners = [38]
 image = "rust-1.96.1"
@@ -37,7 +37,7 @@ APP_COMMIT = "3a3dd4f4d100dd28644da787c0e9a2bd0948b23f"
 
 [[jobs]]
 id = "linux-x86_64"
-runs-on = ["pods"]
+runs-on = ["pods", "trusted"]
 timeout-minutes = 45
 runners = [38]
 needs = ["programs", "web"]
@@ -49,7 +49,7 @@ DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape"
 
 [[jobs]]
 id = "linux-aarch64"
-runs-on = ["pods"]
+runs-on = ["pods", "trusted"]
 timeout-minutes = 45
 runners = [38]
 needs = ["programs", "web"]
