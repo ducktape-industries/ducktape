@@ -119,6 +119,11 @@ pub fn attempt_live(reply: &Value, attempt: u32) -> bool {
     placed && same
 }
 
+pub fn offer_gone(reply: &Value) -> bool {
+    let view = &reply["offer"];
+    view.is_null() || view["offer"]["state"] == "gone"
+}
+
 pub fn declared(kind: &Value, readings: Vec<(String, u64)>) -> Vec<(String, u64)> {
     let meters = kind["kind"]["spec"]["meters"].as_array();
     let reported = |name: &str| {
@@ -183,6 +188,16 @@ mod tests {
         assert!(!attempt_live(&view("lost", 2), 2));
         assert!(!attempt_live(&view("cancelled", 2), 2));
         assert!(!attempt_live(&json!({ "request": null }), 2));
+    }
+
+    #[test]
+    fn a_drained_offer_reads_gone_or_absent_and_a_draining_one_not() {
+        let view = |state: &str| json!({ "offer": { "admitted": true, "beat": null, "offer": { "busy": 0, "state": state } } });
+        assert!(offer_gone(&view("gone")));
+        assert!(offer_gone(&json!({ "offer": null })));
+        assert!(!offer_gone(&view("draining")), "it still holds work");
+        assert!(!offer_gone(&view("ready")));
+        assert!(!offer_gone(&view("lapsed")));
     }
 
     #[test]

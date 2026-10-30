@@ -503,6 +503,17 @@ impl Offered {
             .map(|_| ())
     }
 
+    async fn idle(&self, provider: u64) -> bool {
+        let told = self.runs.lock().is_ok_and(|runs| runs.is_empty());
+        if !told {
+            return false;
+        }
+        let asked =
+            json!({ "offer": { "offer": { "provider": provider, "name": self.machine.name } } });
+        let reply = self.shared.talk.resources_ask(asked).await;
+        reply.is_ok_and(|reply| decide::offer_gone(&reply))
+    }
+
     async fn stop_all(&self) {
         let held: Vec<Arc<api::Held>> = match self.runs.lock() {
             Ok(runs) => runs.values().cloned().collect(),
@@ -886,7 +897,14 @@ async fn serve(
         servers.spawn(async move { axum::serve(listener, app).await });
         offers.push(offered);
     }
-    let served = beaten(&client, &offers, &mut servers, status.block_time_ms).await;
+    let served = beaten(
+        &client,
+        &offers,
+        &mut servers,
+        account,
+        status.block_time_ms,
+    )
+    .await;
     for offered in &offers {
         offered.stop_all().await;
         if let Err(error) = offered.withdraw().await {
@@ -906,13 +924,75 @@ async fn beaten(
     client: &Client,
     offers: &[Arc<Offered>],
     servers: &mut JoinSet<std::io::Result<()>>,
+    provider: u64,
     block_time_ms: u64,
 ) -> Result<(), String> {
     tokio::select! {
         never = beating(client, offers, block_time_ms) => match never {},
         ended = servers.join_next() => Err(format!("a machine's run API stopped: {ended:?}")),
         () = stopped() => Ok(()),
+        () = drained(client, offers, provider, block_time_ms) => Ok(()),
     }
+}
+
+async fn drained(client: &Client, offers: &[Arc<Offered>], provider: u64, block_time_ms: u64) {
+    drain_asked().await;
+    for offered in offers {
+        if let Err(error) = offered.withdraw().await {
+            tracing::warn!(
+                target: TARGET,
+                event = "machine_withdraw_refused",
+                machine = %offered.machine.name,
+                %error,
+                "resources took no withdrawal; the machine drains only once its offer holds nothing"
+            );
+        }
+    }
+    tracing::info!(
+        target: TARGET,
+        event = "machine_draining",
+        "the machine takes no new work and stops once every run it holds has ended and been told"
+    );
+    loop {
+        if let Ok(mut blocks) = client.changes(RECENT).await {
+            while let Some(Ok(_)) = blocks.next().await {
+                if all_idle(offers, provider).await {
+                    tracing::info!(
+                        target: TARGET,
+                        event = "machine_drained",
+                        "the machine holds no work: it is idle and stops"
+                    );
+                    return;
+                }
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(block_time_ms)).await;
+    }
+}
+
+async fn all_idle(offers: &[Arc<Offered>], provider: u64) -> bool {
+    for offered in offers {
+        if !offered.idle(provider).await {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(unix)]
+async fn drain_asked() {
+    use tokio::signal::unix::{SignalKind, signal};
+    match signal(SignalKind::user_defined1()) {
+        Ok(mut asked) => {
+            asked.recv().await;
+        }
+        Err(_) => std::future::pending().await,
+    }
+}
+
+#[cfg(not(unix))]
+async fn drain_asked() {
+    std::future::pending().await
 }
 
 async fn beating(
