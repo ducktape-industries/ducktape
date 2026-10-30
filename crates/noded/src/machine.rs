@@ -370,19 +370,25 @@ pub fn keep(
     supported(&limits)?;
     let exe = std::env::current_exe()?;
     let node = format!("http://{}", crate::transport::loopback(http));
-    let args: Vec<OsString> = vec![
+    let args = child_args(workspace, node);
+    let capped = cap(&limits);
+    Ok(tokio::spawn(kept(
+        exe, args, limits, capped, tips, shutdown,
+    )))
+}
+
+pub fn child_args(workspace: &Workspace, node: String) -> Vec<OsString> {
+    vec![
         "--workspace".into(),
         workspace.dir().as_os_str().to_owned(),
+        "--node-keys".into(),
+        workspace.keys_dir().as_os_str().to_owned(),
         "--node".into(),
         node.into(),
         "machine".into(),
         "run".into(),
         "--child".into(),
-    ];
-    let capped = cap(&limits);
-    Ok(tokio::spawn(kept(
-        exe, args, limits, capped, tips, shutdown,
-    )))
+    ]
 }
 
 async fn kept(

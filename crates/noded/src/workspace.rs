@@ -77,15 +77,39 @@ impl Descriptor {
 #[derive(Clone, Debug)]
 pub struct Workspace {
     dir: PathBuf,
+    keys: PathBuf,
 }
 
 impl Workspace {
     pub fn at(dir: impl Into<PathBuf>) -> Workspace {
-        Workspace { dir: dir.into() }
+        let dir = dir.into();
+        Workspace {
+            keys: dir.clone(),
+            dir,
+        }
+    }
+
+    pub fn node_keys_in(self, keys: impl Into<PathBuf>) -> Workspace {
+        Workspace {
+            keys: keys.into(),
+            ..self
+        }
+    }
+
+    pub(crate) fn own_keys_only(&self) -> Result<()> {
+        let keys_elsewhere = self.keys != self.dir;
+        if keys_elsewhere {
+            return Err(Error::ForeignForkKeys(self.keys.clone()));
+        }
+        Ok(())
     }
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    pub fn keys_dir(&self) -> &Path {
+        &self.keys
     }
 
     pub fn runtime_dir(&self) -> PathBuf {
@@ -118,7 +142,7 @@ impl Workspace {
 
     pub fn machine_key(&self) -> Result<ed25519::PrivateKey> {
         let key = self.key(MACHINE)?;
-        let has_identity = self.dir.join(IDENTITY).exists();
+        let has_identity = self.keys.join(IDENTITY).exists();
         if !has_identity {
             return Ok(key);
         }
@@ -135,21 +159,28 @@ impl Workspace {
     }
 
     fn key(&self, name: &str) -> Result<ed25519::PrivateKey> {
-        let text = std::fs::read_to_string(self.dir.join(name))?;
+        let path = self.keys.join(name);
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Error::NoKey(path));
+            }
+            Err(error) => return Err(error.into()),
+        };
         let seed = hex::decode(text.trim()).map_err(|error| Error::Corrupt(error.to_string()))?;
         ed25519::PrivateKey::decode(seed.as_slice())
             .map_err(|error| Error::Corrupt(error.to_string()))
     }
 
     fn minted(&self, name: &str, mut rng: impl CryptoRng) -> Result<()> {
-        let exists = self.dir.join(name).exists();
+        let exists = self.keys.join(name).exists();
         if exists {
             return Ok(());
         }
-        std::fs::create_dir_all(&self.dir)?;
+        std::fs::create_dir_all(&self.keys)?;
         let mut seed = [0u8; 32];
         rng.fill_bytes(&mut seed);
-        write_private(&self.dir.join(name), hex::encode(seed).as_bytes())
+        write_private(&self.keys.join(name), hex::encode(seed).as_bytes())
     }
 
     pub(crate) fn prepend_settings(&self, lines: &str) -> Result<()> {
@@ -727,5 +758,55 @@ mod tests {
         }
         assert!(aside.join("state").exists());
         assert!(!dir.path().join("state").exists());
+    }
+
+    #[test]
+    fn node_keys_named_elsewhere_sign_and_a_copy_of_the_home_holds_none() {
+        let home = tempfile::tempdir().unwrap();
+        let keys = tempfile::tempdir().unwrap();
+        let workspace = Workspace::at(home.path()).node_keys_in(keys.path());
+        commonware_runtime::deterministic::Runner::default().start(|mut context| async move {
+            let identity = workspace.identity_or_create(&mut context).unwrap();
+            let machine = workspace.machine_key_or_create(&mut context).unwrap();
+            assert_eq!(
+                workspace.identity().unwrap().public_key(),
+                identity.public_key()
+            );
+            assert_eq!(
+                workspace.machine_key().unwrap().public_key(),
+                machine.public_key()
+            );
+            assert!(keys.path().join("identity.key").exists());
+            assert!(keys.path().join("machine.key").exists());
+            let in_the_home = std::fs::read_dir(home.path()).unwrap().count();
+            assert_eq!(
+                in_the_home, 0,
+                "a key named elsewhere is written into the home"
+            );
+            let copy = Workspace::at(home.path());
+            let Err(refused) = copy.identity() else {
+                panic!("a copy of a home whose keys live elsewhere signed");
+            };
+            let names_the_copy =
+                matches!(&refused, Error::NoKey(path) if *path == home.path().join("identity.key"));
+            assert!(names_the_copy, "{refused}");
+            assert!(
+                refused.to_string().contains("ducktape fork new"),
+                "{refused}"
+            );
+        });
+    }
+
+    #[test]
+    fn only_a_workspace_holding_its_own_keys_passes_as_a_fork() {
+        let home = tempfile::tempdir().unwrap();
+        let keys = tempfile::tempdir().unwrap();
+        assert!(Workspace::at(home.path()).own_keys_only().is_ok());
+        let refused = Workspace::at(home.path())
+            .node_keys_in(keys.path())
+            .own_keys_only();
+        let names_the_keys =
+            matches!(&refused, Err(Error::ForeignForkKeys(path)) if path == keys.path());
+        assert!(names_the_keys, "{refused:?}");
     }
 }

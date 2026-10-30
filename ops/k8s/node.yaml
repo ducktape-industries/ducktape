@@ -1,4 +1,4 @@
-# The network's node: ducktape on its home, and the Service node-http that carries its HTTP port inside the cluster.
+# The network's node: ducktape on its home with its keys from the Secret node-keys, and the Service node-http that carries its HTTP port inside the cluster.
 # Applied by ops/k8s/deploy, which substitutes NETWORK and IMAGE, and with HOST set binds both ports on that host address.
 apiVersion: v1
 kind: Service
@@ -38,6 +38,7 @@ spec:
       containers:
         - name: node
           image: IMAGE
+          args: [--node-keys, /secrets/node, run, --listen, 127.0.0.1:9000, --http, 0.0.0.0:8844, --halo, 0.0.0.0:9100]
           ports:
             - {name: http, containerPort: 8844}
             - {name: halo, containerPort: 9100, protocol: UDP}
@@ -48,6 +49,7 @@ spec:
           volumeMounts:
             - {name: home, mountPath: /data}
             - {name: egress, mountPath: /secrets/egress, readOnly: true}
+            - {name: node-keys, mountPath: /secrets/node, readOnly: true}
           securityContext:
             allowPrivilegeEscalation: false
             capabilities: {drop: [ALL]}
@@ -58,3 +60,5 @@ spec:
             claimName: home
         - name: egress
           secret: {secretName: egress, optional: true}
+        - name: node-keys
+          secret: {secretName: node-keys}

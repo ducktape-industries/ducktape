@@ -476,7 +476,9 @@ the current validators vote for it. `ducktape leave` takes the node out; the las
 leave. Each prints the block that carried it.
 
 The workspace (`--workspace`, default `$DUCKTAPE_HOME` else `~/.ducktape`)
-holds `identity.key`, the network descriptor, the anchor the node started
+holds `identity.key` (unless `--node-keys <dir>` names the directory holding it
+and `machine.key`, as a deployment does so that a copy of the workspace holds no
+key that signs), the network descriptor, the anchor the node started
 from, the node a joined node read its state from (`source`), the address its
 HTTP surface bound, the runtime's storage and, when the
 operator writes them, `node.toml`, `egress.toml`, `egress-grants` and `machine.key`. Under `schemas/` the
@@ -1313,7 +1315,9 @@ there it serves `POST /v1/fork/as`, a frame body taken with no proof as any
 signer (`ducktape fork as <key> <program> <op>`; a validators vote is one per
 validator key), and `POST /v1/fork/advance`, blocks made back to back up to a
 height (`ducktape fork advance <height>`). A frame signed for the parent names
-another network and is refused, and a consensus node serves neither route.
+another network and is refused, and a consensus node serves neither route. A
+fork signs only with the `identity.key` it mints in its own workspace: `fork new`
+and `run` refuse a fork given `--node-keys`.
 Since it takes any signer's ops, a fork listens on loopback only: `ducktape run`
 refuses one whose p2p, http, tls, halo or live socket is bound anywhere else.
 Forking opens the source's blob store, so the store of a source that crashed is

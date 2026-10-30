@@ -189,7 +189,14 @@ struct Seat {
 
 impl Seat {
     fn new(root: &Path, name: &str) -> Seat {
-        let workspace = Workspace::at(root.join(name));
+        Seat::at(Workspace::at(root.join(name)))
+    }
+
+    fn keyed(root: &Path, name: &str, keys: &Path) -> Seat {
+        Seat::at(Workspace::at(root.join(name)).node_keys_in(keys))
+    }
+
+    fn at(workspace: Workspace) -> Seat {
         let identity = runner(&workspace.runtime_dir()).start({
             let workspace = workspace.clone();
             |mut context| async move { workspace.identity_or_create(&mut context).unwrap() }

@@ -180,6 +180,19 @@ pub enum Error {
     Silent(u64),
     #[error("machine.key is this workspace's identity key: a machine signs with a key of its own")]
     MachineIsIdentity,
+    #[error(
+        "{} holds no key: a node signs with a key its deployment names with --node-keys or one \
+         minted in its own workspace, and a copy of another node's home holds none; open a copy \
+         as `ducktape fork new`",
+        .0.display()
+    )]
+    NoKey(std::path::PathBuf),
+    #[error(
+        "a fork signs only with a key minted in its own workspace, never with one --node-keys \
+         names at {}",
+        .0.display()
+    )]
+    ForeignForkKeys(std::path::PathBuf),
     #[error("{0}")]
     Unrolled(String),
     #[error("the forward ended before the far side's bytes did")]

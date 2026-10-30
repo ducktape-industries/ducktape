@@ -1,4 +1,5 @@
 # A pod holding the network's home and nothing running, to found the network into it.
+# Its /keys is memory: the node's keys minted there leave with the pod, into the Secret node-keys.
 # Applied by ops/k8s/deploy --found, which substitutes NETWORK and IMAGE.
 apiVersion: v1
 kind: Pod
@@ -14,6 +15,7 @@ spec:
       command: [sleep, infinity]
       volumeMounts:
         - {name: home, mountPath: /data}
+        - {name: keys, mountPath: /keys}
       securityContext:
         allowPrivilegeEscalation: false
         capabilities: {drop: [ALL]}
@@ -22,3 +24,5 @@ spec:
     - name: home
       persistentVolumeClaim:
         claimName: home
+    - name: keys
+      emptyDir: {medium: Memory}

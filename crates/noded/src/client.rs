@@ -981,6 +981,8 @@ impl Fault for Error {
             | Error::Unrelayed(_)
             | Error::Silent(_)
             | Error::MachineIsIdentity
+            | Error::NoKey(_)
+            | Error::ForeignForkKeys(_)
             | Error::Unrolled(_)
             | Error::Cut
             | Error::Unforked

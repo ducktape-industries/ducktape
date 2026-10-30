@@ -161,16 +161,22 @@ If this network will run harness agents in private chat, explicitly select the b
 ```sh
 CONTEXT=fabrics-1 EGRESS=egress.toml ops/k8s/deploy sealpond <core commit> --found   # namespace, claim `home`, pod `found`, /data/egress.toml
 K="kubectl -n sealpond"
-$K exec found -- ducktape identity                   # the validator's key
+$K exec found -- ducktape --node-keys /keys identity # the validator's key, minted outside the home
 tar xzf founding.tar.gz
 $EDITOR founding/founding.toml                       # network, time ($(date +%s000)), key, address, halo
 $K cp founding sealpond/found:/data/founding
-$K exec found -- ducktape init /data/founding/founding.toml --halo-address 100.65.253.102:9101
+$K exec found -- ducktape --node-keys /keys init /data/founding/founding.toml --halo-address 100.65.253.102:9101
+$K create secret generic node-keys --from-file=identity.key=<($K exec found -- cat /keys/identity.key)
 $K delete pod found
 ```
 
-The claim keeps the node's `identity.key`, its state and `egress.toml`, and
-its volume stays when the claim is deleted (`ops/k8s/network.yaml`).
+The claim keeps the node's state and `egress.toml`, and its volume stays when
+the claim is deleted (`ops/k8s/network.yaml`). The node's `identity.key` is in
+the Secret `node-keys`, never on the claim: `/keys` is a memory volume of the
+`found` pod, so the key leaves with the pod and a copy of the claim holds no key
+that signs. `deploy` refuses a namespace with no `node-keys`. A `machine.key`
+for the node is minted the same way (`ducktape --node-keys /keys machine init`)
+and added to the Secret.
 
 ## 7. Start the node
 
@@ -365,8 +371,9 @@ The desktop app's harness view builds the same sequence for an agent
 
 ## 11. Keep the keys
 
-- The node's key is `identity.key` on the claim `home`. The claim's volume
-  outlives the claim.
+- The node's keys are `identity.key` (and `machine.key`) in the Secret
+  `node-keys`, which the node mounts at `/secrets/node` and names with
+  `--node-keys`. The claim holds no copy, so back the Secret up.
 - Keep `founder`'s and `chief`'s wallet files (key, password, mnemonic) as
   Secrets in the network's namespace, never in an agent's pod, as step 9
   makes them.

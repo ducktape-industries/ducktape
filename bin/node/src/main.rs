@@ -43,6 +43,12 @@ struct Cli {
     #[arg(
         long,
         global = true,
+        help = "the directory holding the node's identity.key and machine.key [default: the workspace]"
+    )]
+    node_keys: Option<PathBuf>,
+    #[arg(
+        long,
+        global = true,
         help = "the node to talk to [default: the workspace's node]"
     )]
     node: Option<String>,
@@ -953,6 +959,17 @@ fn main() {
     }
 }
 
+fn workspace_of(dir: Option<PathBuf>, node_keys: Option<PathBuf>) -> Result<Workspace, String> {
+    let workspace = match dir {
+        Some(dir) => Workspace::at(dir),
+        None => Workspace::at(ducktape_home::root()?),
+    };
+    Ok(match node_keys {
+        Some(keys) => workspace.node_keys_in(keys),
+        None => workspace,
+    })
+}
+
 fn execute(cli: Cli) -> Result<(), String> {
     if let Verb::Version = cli.verb {
         println!(
@@ -972,10 +989,7 @@ fn execute(cli: Cli) -> Result<(), String> {
     {
         return machine::confine(read, write, connect, env, command);
     }
-    let workspace = match cli.workspace {
-        Some(dir) => Workspace::at(dir),
-        None => Workspace::at(ducktape_home::root()?),
-    };
+    let workspace = workspace_of(cli.workspace, cli.node_keys)?;
     match cli.verb {
         Verb::Identity => {
             let key = workspace
@@ -2151,6 +2165,29 @@ mod tests {
         Cli, ConsensusSettings, CpuList, LoadSettings, Motion, Scheme, Settings, Verb, WalletVerb,
         halo_bound, motion,
     };
+
+    #[test]
+    fn a_machine_child_the_node_launches_signs_with_the_parents_node_keys() {
+        use commonware_cryptography::Signer as _;
+        let home = tempfile::tempdir().unwrap();
+        let keys = tempfile::tempdir().unwrap();
+        let parent = noded::Workspace::at(home.path()).node_keys_in(keys.path());
+        let minted = parent
+            .machine_key_or_create(rand_core::UnwrapErr(rand::rngs::SysRng))
+            .unwrap();
+        let launched = noded::machine::child_args(&parent, "http://127.0.0.1:1".to_owned());
+        let child = Cli::try_parse_from(
+            std::iter::once(std::ffi::OsString::from("ducktape")).chain(launched),
+        )
+        .unwrap();
+        let workspace = super::workspace_of(child.workspace, child.node_keys).unwrap();
+        assert_eq!(workspace.dir(), home.path());
+        assert_eq!(
+            workspace.machine_key().unwrap().public_key(),
+            minted.public_key()
+        );
+        assert!(!home.path().join("machine.key").exists());
+    }
 
     #[test]
     fn a_registered_halo_address_refuses_a_bind_only_host_and_run_binds_one() {

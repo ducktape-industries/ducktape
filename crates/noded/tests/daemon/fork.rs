@@ -1,5 +1,6 @@
 //! A fork of a stopped network runs alone: it makes blocks by itself and by hand, takes an op as
-//! any signer with no proof and serves no join, and a consensus node does none of it.
+//! any signer with no proof and serves no join, and a consensus node does none of it. A copy of a
+//! validator's home whose keys its deployment holds carries no key and refuses to start.
 use super::*;
 
 use keyscheme::KeyScheme;
@@ -45,6 +46,44 @@ fn loopback() -> Listeners {
         tls: Some(tcp()),
         halo: udp(),
         live: Some(udp()),
+    }
+}
+
+fn start_refusal(fork: &Workspace, listeners: Listeners) -> String {
+    runner(&fork.runtime_dir()).start(|context| async move {
+        let cadence = fork
+            .descriptor()
+            .unwrap()
+            .cadence(consensus::Timeouts::default())
+            .unwrap();
+        let started = noded::run_on(
+            context,
+            fork,
+            logs(),
+            listeners,
+            HaloConfig::default(),
+            LoadConfig::default(),
+            cadence,
+        )
+        .await;
+        match started {
+            Ok(_) => panic!("a fork started where it must refuse"),
+            Err(error) => error.to_string(),
+        }
+    })
+}
+
+fn copied(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let kind = entry.file_type().unwrap();
+        let target = to.join(entry.file_name());
+        if kind.is_dir() {
+            copied(&entry.path(), &target);
+        } else if kind.is_file() {
+            std::fs::copy(entry.path(), &target).unwrap();
+        }
     }
 }
 
@@ -96,6 +135,12 @@ fn a_fork_runs_alone_takes_an_op_as_any_signer_and_serves_no_join() {
 
     let fork = Seat::new(root.path(), "fork");
     let (from, to) = (&parent.workspace, &fork.workspace);
+    let keyed_by_the_parent = to.clone().node_keys_in(from.dir());
+    let refused = runner(&to.runtime_dir()).start(|context| async move {
+        let forked = noded::fork(context, from, &keyed_by_the_parent).await;
+        forked.unwrap_err().to_string()
+    });
+    assert!(refused.contains("minted in its own workspace"), "{refused}");
     let forked = runner(&to.runtime_dir())
         .start(|context| async move { noded::fork(context, from, to).await.unwrap() });
     assert!(forked.height >= 3, "{forked:?}");
@@ -104,30 +149,12 @@ fn a_fork_runs_alone_takes_an_op_as_any_signer_and_serves_no_join() {
     assert!(!fork.workspace.dir().join("anchor").exists());
     assert!(!fork.workspace.dir().join("egress.toml").exists());
 
-    let refused = runner(&to.runtime_dir()).start(|context| async move {
-        let logs = logs();
-        let cadence = to
-            .descriptor()
-            .unwrap()
-            .cadence(consensus::Timeouts::default())
-            .unwrap();
-        let started = noded::run_on(
-            context,
-            to,
-            logs,
-            listeners(),
-            HaloConfig::default(),
-            LoadConfig::default(),
-            cadence,
-        )
-        .await;
-        match started {
-            Ok(_) => panic!("a fork started with its halo and live sockets off loopback"),
-            Err(error) => error.to_string(),
-        }
-    });
+    let refused = start_refusal(to, listeners());
     assert!(refused.contains("listens on loopback only"), "{refused}");
     assert!(refused.contains("halo "), "{refused}");
+    let keyed_by_the_parent = to.clone().node_keys_in(from.dir());
+    let refused = start_refusal(&keyed_by_the_parent, loopback());
+    assert!(refused.contains("minted in its own workspace"), "{refused}");
 
     *fork.held.lock().unwrap() = Some(loopback());
     let live = fork.start();
@@ -177,4 +204,27 @@ fn a_fork_runs_alone_takes_an_op_as_any_signer_and_serves_no_join() {
         client.admin(shutdown.encode()).await.unwrap();
     });
     live.thread.join().unwrap();
+}
+
+#[test]
+fn a_copy_of_a_validators_home_holds_no_key_and_refuses_to_start() {
+    apart!();
+    let root = tempfile::tempdir().unwrap();
+    let validator = Seat::keyed(root.path(), "validator", &root.path().join("node-keys"));
+    validator.init(&founding(root.path(), &[&validator], EPOCH_LENGTH));
+    let live = validator.start();
+    let runtime = client_runtime();
+    runtime.block_on(reach(&live.client, 3));
+    shut_down(&runtime, &[&validator], vec![live]);
+
+    let copy = Workspace::at(root.path().join("copy"));
+    copied(validator.workspace.dir(), copy.dir());
+    assert_eq!(
+        copy.descriptor().unwrap(),
+        validator.workspace.descriptor().unwrap()
+    );
+    assert!(!copy.dir().join("identity.key").exists());
+    let refused = start_refusal(&copy, listeners());
+    assert!(refused.contains("holds none"), "{refused}");
+    assert!(refused.contains("ducktape fork new"), "{refused}");
 }

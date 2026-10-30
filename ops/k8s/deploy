@@ -60,6 +60,11 @@ case $mode in
     if [ -n "$egress" ]; then k -n "$network" exec -i found -- sh -c 'cat > /data/egress.toml' < "$egress"; fi
     ;;
   "")
+    keys=$(k -n "$network" get secret node-keys --ignore-not-found -o name)
+    if [ -z "$keys" ]; then
+      echo "deploy: $network holds no Secret node-keys, the node's identity.key kept outside its home (docs/found-a-network.md, step 6)" >&2
+      exit 1
+    fi
     tunnel=$(k -n "$network" get secret tunnel --ignore-not-found -o name)
     if [ -n "$tunnel" ]; then render tunnel.yaml | k apply -f -; fi
     render node.yaml | bind | k apply -f -

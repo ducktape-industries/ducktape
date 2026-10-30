@@ -22,6 +22,7 @@ pub struct Forked {
 }
 
 pub async fn fork<E: Context>(mut context: E, from: &Workspace, to: &Workspace) -> Result<Forked> {
+    to.own_keys_only()?;
     let descriptor = from.descriptor()?;
     let storage =
         state::Storage::open(&from.dir().join(host::STATE_DIR)).map_err(host::Error::from)?;

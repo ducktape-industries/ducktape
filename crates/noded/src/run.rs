@@ -595,6 +595,7 @@ async fn start<E: Context>(
     let solo = node.host().parent().is_some();
     if solo {
         loopback_only(&listeners)?;
+        workspace.own_keys_only()?;
     }
     let network = Network {
         epoch_length: node.epoch_length()?,
