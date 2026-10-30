@@ -75,8 +75,9 @@ or through a member node's halo forward.
   own: its `labelSelector` gains `ducktape.industries/requester=<caller>`. A `/v1/k8s/` POST
   stamps the sender as requester too, as `/v1/pods` and `/v1/manifests` do.
 - Offering compute (J-566): with `PODS_OFFER` (the offer's name and the start of every pod's
-  name), `PODS_KIND` (a resources kind), `PODS_SERVICE` (this service's own egress name) and
-  `PODS_CAPACITY` (its slots) all set, the service offers itself on start through
+  name), `PODS_KIND` (a resources kind) and `PODS_CAPACITY` (its slots) set, and
+  `PODS_SERVICE` (this service's own egress name, which reconcile's roll proof reaches and which
+  alone offers nothing) set with them, the service offers itself on start through
   `ducktape-industries/resources`, as the account its key acts as, reached by egress at
   `PODS_SERVICE` with container isolation. It beats every third of the kind's lapse (the egress
   wait, 64 blocks, where the kind names none), each beat sent on its own so a slow or unlanded one

@@ -112,7 +112,7 @@ PACK_KEPT = "import os, sys, tarfile\nwith tarfile.open(fileobj=sys.stdout.buffe
 STOP_RUN = 'me=$(cat /proc/self/cgroup); for p in /proc/[0-9]*; do n=${p#/proc/}; [ "$n" = "$$" ] && continue; [ "$(cat "$p/cgroup" 2>/dev/null)" = "$me" ] && kill -"$1" "$n" 2>/dev/null; done; true'
 CROCKFORD = "0123456789abcdefghjkmnpqrstvwxyz"
 OFFER_NAME = re.compile(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?")
-COMPUTE = ("PODS_OFFER", "PODS_KIND", "PODS_SERVICE", "PODS_CAPACITY")
+COMPUTE = ("PODS_OFFER", "PODS_KIND", "PODS_CAPACITY")
 SPEC = {
     "image": str,
     "command": list,
@@ -4319,9 +4319,10 @@ def compute_of(environ, signer, kube, block_ms):
     given = {name: environ.get(name, "") for name in COMPUTE}
     if not any(given.values()):
         return None
+    given["PODS_SERVICE"] = environ.get("PODS_SERVICE", "")
     unset = [name for name, value in given.items() if not value]
     if unset:
-        raise ValueError(f"an offer of compute names all of {', '.join(COMPUTE)}, and {', '.join(unset)} is unset")
+        raise ValueError(f"an offer of compute names all of {', '.join(given)}, and {', '.join(unset)} is unset")
     if not OFFER_NAME.fullmatch(given["PODS_OFFER"]):
         raise ValueError(f"PODS_OFFER {given['PODS_OFFER']!r} starts every pod's name, so it is lowercase letters, digits and inner dashes")
     if not given["PODS_CAPACITY"].isdigit() or int(given["PODS_CAPACITY"]) == 0:

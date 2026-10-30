@@ -5963,8 +5963,9 @@ class Compute(unittest.TestCase):
 
     def test_an_offer_names_all_four_settings_a_dns_name_and_a_slot(self):
         self.assertIsNone(server.compute_of({}, None, None, 1000))
+        self.assertIsNone(server.compute_of({"PODS_SERVICE": "pods-lat1"}, None, None, 1000))
         cases = (
-            ({"PODS_OFFER": "lat1"}, "PODS_KIND, PODS_SERVICE, PODS_CAPACITY is unset"),
+            ({"PODS_OFFER": "lat1"}, "PODS_KIND, PODS_CAPACITY, PODS_SERVICE is unset"),
             ({**OFFERED, "PODS_CAPACITY": "0"}, "a number from 1"),
             ({**OFFERED, "PODS_OFFER": "Lat_1"}, "inner dashes"),
             ({**OFFERED, "PODS_OFFER_LABELS": "builds"}, "key=value"),
