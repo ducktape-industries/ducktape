@@ -665,7 +665,7 @@ class Mac(unittest.TestCase):
 
 
 class LaunchAgent(unittest.TestCase):
-    def test_rust_comes_first_and_only_the_phone_checks_and_the_two_release_builds_run(self):
+    def test_rust_comes_first_and_only_the_phone_checks_and_the_release_builds_run(self):
         agent = plistlib.loads((HERE / "com.ducktape.mac.plist").read_bytes())
         env = agent["EnvironmentVariables"]
         self.assertTrue(env["PATH"].startswith("@RUST@:"))
@@ -673,6 +673,7 @@ class LaunchAgent(unittest.TestCase):
             "make -C phone ios-check",
             "make -C phone ios-driver",
             'ops/release-macos.sh "$OUT"',
+            'ops/release-ducktape.sh aarch64-apple-darwin "$OUT"',
             'ops/testflight-archive.sh "$OUT"',
         ])
 

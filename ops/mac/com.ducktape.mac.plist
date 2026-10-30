@@ -27,6 +27,7 @@
     <string>make -C phone ios-check
 make -C phone ios-driver
 ops/release-macos.sh "$OUT"
+ops/release-ducktape.sh aarch64-apple-darwin "$OUT"
 ops/testflight-archive.sh "$OUT"</string>
   </dict>
   <key>RunAtLoad</key>

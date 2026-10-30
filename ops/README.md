@@ -954,7 +954,9 @@ one up for another network.
   the Mac, on the LaunchAgent's `PATH`. `MAC_ONLY` names the only commands
   the Mac runs: the phone's `ios-check` and `ios-driver`, the desktop
   release's `ops/release-macos.sh` and TestFlight's
-  `ops/testflight-archive.sh` (app `.forge/workflows/`). Its work
+  `ops/testflight-archive.sh` (app `.forge/workflows/`), and the `ducktape`
+  release's `ops/release-ducktape.sh aarch64-apple-darwin` (core
+  `.forge/workflows/release-ducktape.toml`). Its work
   directory (`MAC_HOME`) holds the relay's token (`token`), a bare
   repository per repo filled from the relay's bundles, one cargo target dir
   per repo, and each run's worktree, outputs and `state.json`.
