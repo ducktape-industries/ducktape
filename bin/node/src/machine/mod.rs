@@ -7,6 +7,7 @@ mod cache;
 mod decide;
 mod load;
 mod out;
+mod vouch;
 mod wrap;
 
 use std::io::Write as _;
@@ -383,6 +384,7 @@ struct Shared {
     work: PathBuf,
     secret: Vec<u8>,
     alive_ms: u64,
+    vouching: Option<vouch::Vouching>,
 }
 
 pub struct Offered {
@@ -521,15 +523,27 @@ impl Offered {
         self: Arc<Self>,
         name: String,
         workload: Workload,
-        requester: u64,
-        (request, attempt): (u64, u32),
+        claim: vouch::Claim,
         phase: watch::Sender<Phase>,
-        stop: oneshot::Receiver<Ending>,
+        mut stop: oneshot::Receiver<Ending>,
     ) {
         self.running.fetch_add(1, Ordering::SeqCst);
+        let vouched = match &self.shared.vouching {
+            None => Ok(()),
+            Some(vouching) => tokio::select! {
+                vouched = vouching.vouch(&self.shared.talk.client, &claim) => {
+                    vouched.map_err(|why| (why, Ending::Running))
+                }
+                ending = &mut stop => Err((
+                    "the run was stopped while its request was vouched for".to_owned(),
+                    ending.unwrap_or(Ending::Dropped),
+                )),
+            },
+        };
         let ended = self
-            .through(&name, requester, &workload, &phase, stop)
+            .through(&name, claim.requester, &workload, &phase, stop, vouched)
             .await;
+        let (request, attempt) = claim.placement;
         self.running.fetch_sub(1, Ordering::SeqCst);
         let report = json!({ "report": {
             "request": request,
@@ -595,10 +609,14 @@ impl Offered {
         workload: &Workload,
         phase: &watch::Sender<Phase>,
         stop: oneshot::Receiver<Ending>,
+        vouched: Result<(), (String, Ending)>,
     ) -> Ended {
         let shared = &self.shared;
         let dir = shared.work.join(&self.machine.name).join(name);
-        let leased = self.leased(name, requester, &dir).await;
+        let (leased, unstarted) = match vouched {
+            Ok(()) => (self.leased(name, requester, &dir).await, Ending::Running),
+            Err((why, ending)) => (Err(why), ending),
+        };
         let started = match &leased {
             Ok(lease) => {
                 let wrapping = self.wrapping(lease.as_ref());
@@ -618,7 +636,7 @@ impl Offered {
                     .append(true)
                     .open(dir.join("log"));
                 let _ = log.and_then(|mut log| writeln!(log, "{why}"));
-                (End::Unwaited(why), Ending::Running)
+                (End::Unwaited(why), unstarted)
             }
         };
         let _ = phase.send(Phase::Keeping);
@@ -736,6 +754,7 @@ async fn serve(
     let opened: Vec<Arc<cache::Cache>> = caches.values().cloned().collect();
     namespaced(&bwrap, &opened)?;
     let isolation = isolation()?;
+    let kept = work.join("light.trust");
     let shared = Arc::new(Shared {
         talk,
         forge,
@@ -744,6 +763,11 @@ async fn serve(
         work,
         secret: secret_of(&settings)?,
         alive_ms: (DEFAULT_WAIT / 4).saturating_mul(status.block_time_ms),
+        vouching: settings
+            .light
+            .as_ref()
+            .map(|light| vouch::Vouching::of(light, kept))
+            .transpose()?,
     });
     let mut servers = JoinSet::new();
     let mut offers = Vec::new();

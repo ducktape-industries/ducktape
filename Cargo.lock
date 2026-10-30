@@ -3128,6 +3128,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "light"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "borsh",
+ "commonware-codec",
+ "commonware-consensus",
+ "commonware-cryptography",
+ "commonware-runtime",
+ "commonware-storage",
+ "commonware-utils",
+ "consensus",
+ "keyscheme",
+ "node",
+ "state",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3329,6 +3348,7 @@ dependencies = [
  "identity",
  "keyscheme",
  "keystore",
+ "light",
  "live-wire",
  "local-tools",
  "node",
@@ -3397,6 +3417,7 @@ dependencies = [
  "http-body",
  "http-body-util",
  "keyscheme",
+ "light",
  "live-wire",
  "local-tools",
  "model-gateway",

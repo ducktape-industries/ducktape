@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::{NonZeroU16, NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use abi::{Entry, Root};
@@ -53,6 +54,20 @@ pub struct OpProof {
     pub proof: Vec<u8>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RowAt {
+    Written { value: Vec<u8>, proof: OpProof },
+    Absent,
+    Before(u64),
+    Unheld,
+}
+
+enum Scanned {
+    Found(u64, Option<Vec<u8>>),
+    Exhausted,
+    Before(u64),
+}
+
 impl<E: Context> Serving<E> {
     pub fn size(&self) -> u64 {
         *self.reader.size()
@@ -94,16 +109,56 @@ impl<E: Context> Serving<E> {
     }
 
     pub async fn op_proof(&self, size: u64, key: &[u8], value: &[u8]) -> Result<Option<OpProof>> {
+        match self.row_at(size, key, Some(value), None, None).await? {
+            RowAt::Written { proof, .. } => Ok(Some(proof)),
+            RowAt::Absent | RowAt::Before(_) | RowAt::Unheld => Ok(None),
+        }
+    }
+
+    pub async fn row_at(
+        &self,
+        size: u64,
+        key: &[u8],
+        value: Option<&[u8]>,
+        before: Option<u64>,
+        pages: Option<NonZeroU64>,
+    ) -> Result<RowAt> {
         let bounds = self.reader.bounds();
         let held = bounds.start < size && size <= bounds.end;
         if !held {
-            return Ok(None);
+            return Ok(RowAt::Unheld);
         }
-        let wanted = update_of(key, value);
+        let wanted = digest(key);
+        let end = before.map_or(size, |before| before.min(size));
+        let scanned = self
+            .scan(bounds.start, end, pages, |op| {
+                touched(op, &wanted, key, value)
+            })
+            .await?;
+        match scanned {
+            Scanned::Found(location, Some(value)) => Ok(RowAt::Written {
+                value,
+                proof: self.proven(size, location).await?,
+            }),
+            Scanned::Found(_, None) | Scanned::Exhausted => Ok(RowAt::Absent),
+            Scanned::Before(end) => Ok(RowAt::Before(end)),
+        }
+    }
+
+    async fn scan(
+        &self,
+        from: u64,
+        mut end: u64,
+        pages: Option<NonZeroU64>,
+        touched: impl Fn(&Op) -> Option<Option<Vec<u8>>>,
+    ) -> Result<Scanned> {
         let page = Tuning::default().sync_apply_batch.get();
-        let mut end = size;
-        while end > bounds.start {
-            let start = end.saturating_sub(page).max(bounds.start);
+        let mut left = pages.map(NonZeroU64::get);
+        while end > from {
+            if left == Some(0) {
+                return Ok(Scanned::Before(end));
+            }
+            let start = end.saturating_sub(page).max(from);
             let positions: Vec<u64> = (start..end).collect();
             let ops = self
                 .reader
@@ -114,13 +169,14 @@ impl<E: Context> Serving<E> {
                 .iter()
                 .zip(&ops)
                 .rev()
-                .find(|(_, op)| **op == wanted);
-            if let Some((location, _)) = found {
-                return self.proven(size, *location).await.map(Some);
+                .find_map(|(location, op)| Some((*location, touched(op)?)));
+            if let Some((location, row)) = found {
+                return Ok(Scanned::Found(location, row));
             }
             end = start;
+            left = left.map(|left| left - 1);
         }
-        Ok(None)
+        Ok(Scanned::Exhausted)
     }
 
     async fn proven(&self, size: u64, location: u64) -> Result<OpProof> {
@@ -156,6 +212,19 @@ pub fn holds(root: &Root, proven: &OpProof, key: &[u8], value: &[u8]) -> bool {
         Location::new(proven.location),
         &Digest(root.0),
     )
+}
+
+fn touched(op: &Op, wanted: &Digest, key: &[u8], value: Option<&[u8]>) -> Option<Option<Vec<u8>>> {
+    let leaf = match op {
+        Op::Update(Update(digest, leaf)) if digest == wanted => leaf,
+        Op::Delete(digest) if digest == wanted => return value.is_none().then_some(None),
+        _ => return None,
+    };
+    let entry: Entry = abi::decode(leaf)
+        .ok()
+        .filter(|entry: &Entry| entry.key == key)?;
+    let asked = value.is_none_or(|value| value == entry.value);
+    asked.then_some(Some(entry.value))
 }
 
 fn update_of(key: &[u8], value: &[u8]) -> Op {
@@ -269,6 +338,8 @@ where
     name: String,
     db: Option<Db<E>>,
     serving: Arc<Serving<E>>,
+    closing: AtomicU64,
+    held: AtomicU64,
 }
 
 impl<E> Commitment<E>
@@ -280,11 +351,24 @@ where
         let config = config(&context, name, live_keys);
         let db = Db::<E>::init(context, config).await?;
         let (db, serving) = served(db).await?;
-        Ok(Commitment {
-            name: name.to_owned(),
+        Ok(Self::made(name.to_owned(), db, serving))
+    }
+
+    fn made(name: String, db: Db<E>, serving: Arc<Serving<E>>) -> Self {
+        Commitment {
+            name,
             db: Some(db),
             serving,
-        })
+            closing: AtomicU64::new(u64::MAX),
+            held: AtomicU64::new(u64::MAX),
+        }
+    }
+
+    pub fn hold(&self) -> Result<()> {
+        let floor = *self.db()?.sync_boundary();
+        let before = self.closing.swap(floor, Ordering::AcqRel);
+        self.held.store(before.min(floor), Ordering::Release);
+        Ok(())
     }
 
     /// Destroys what the commitment `name` holds, whatever it was left
@@ -346,11 +430,7 @@ where
         };
         let db = outcome.map_err(failure)?;
         let (db, serving) = served(db).await?;
-        Ok(Commitment {
-            name: name.to_owned(),
-            db: Some(db),
-            serving,
-        })
+        Ok(Self::made(name.to_owned(), db, serving))
     }
 
     pub async fn receive(
@@ -363,11 +443,7 @@ where
 
     pub(crate) async fn received(name: String, db: Db<E>) -> Result<Self> {
         let (db, serving) = served(db).await?;
-        Ok(Self {
-            name,
-            db: Some(db),
-            serving,
-        })
+        Ok(Self::made(name, db, serving))
     }
 
     pub fn db(&self) -> Result<&Db<E>> {
@@ -453,7 +529,8 @@ where
     }
 
     async fn pruned(&self, db: Db<E>) -> Result<Db<E>> {
-        let floor = db.sync_boundary();
+        let held = self.held.load(Ordering::Acquire);
+        let floor = Location::new((*db.sync_boundary()).min(held));
         let from = db.bounds().start;
         let section = Tuning::default().items_per_section.get();
         let drops_a_section = *floor / section > *from / section;

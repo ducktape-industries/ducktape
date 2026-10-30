@@ -362,6 +362,10 @@ impl Client {
         self.post(route::TXS, &range).await
     }
 
+    pub async fn prove(&self, asked: &light::Prove) -> Result<light::Proved> {
+        self.post(route::PROVE, asked).await
+    }
+
     pub async fn activity(&self, query: &activity::Query) -> Result<activity::Reply> {
         self.post(route::ACTIVITY, query).await
     }

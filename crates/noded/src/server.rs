@@ -205,6 +205,7 @@ fn router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
         .route(route::ACTIVITY, post(activity::<E>))
         .route(route::LOGS, get(logs::<E>))
         .route(route::HEALTH, get(health::<E>))
+        .route(route::PROVE, post(prove::<E>))
         .route(route::TRAFFIC, post(traffic::<E>))
         .route(route::STORAGE, post(storage::<E>))
         .route(route::ADMIN, post(admin::<E>))
@@ -1228,6 +1229,29 @@ async fn activity<E: Context>(
         Ok(Ok(reply)) => Reply::Answered(reply),
         Ok(Err(refusal)) => Reply::Refused(refusal),
         Err(error) => failed(error),
+    }
+}
+
+async fn prove<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<light::Proved> {
+    let asked: light::Prove = match abi::decode(&body) {
+        Ok(asked) => asked,
+        Err(refusal) => return Reply::Refused(refusal),
+    };
+    if asked.rows.len() > crate::wire::MOST_LISTED as usize {
+        let most = crate::wire::MOST_LISTED;
+        let refusal = Refusal::new(
+            reason::CAPACITY,
+            format!("a proof holds at most {most} rows"),
+        );
+        return Reply::Refused(refusal);
+    }
+    match ctx.prove(asked).await {
+        Ok(proved) => Reply::Answered(proved),
+        Err(crate::crosspond::Unbuilt::State(error)) => failed(error),
+        Err(unbuilt @ crate::crosspond::Unbuilt::Unopened) => {
+            Reply::Refused(Refusal::new(reason::NOT_YET, unbuilt.to_string()))
+        }
+        Err(unbuilt) => Reply::Refused(Refusal::new(reason::NOT_FOUND, unbuilt.to_string())),
     }
 }
 

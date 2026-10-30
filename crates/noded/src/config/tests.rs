@@ -426,7 +426,9 @@ fn a_machine_table_parses_and_refuses_a_key_or_a_quantity_it_does_not_know() {
                 [[machine.machines]]\nname = \"lat\"\nlabels = [\"builds=yes\"]\n\
                 capacity = 2\nservice = \"compute-lat\"\nlisten = \"127.0.0.1:8850\"\n\
                 read = [\"/usr\", \"/etc\"]\nconnect = [443]\ncache = \"/var/cache/ducktape\"\n\
-                [machine.machines.toolchains]\nrust = \"/opt/toolchains/rust\"\n";
+                [machine.machines.toolchains]\nrust = \"/opt/toolchains/rust\"\n\
+                [machine.light]\nnetwork = \"duckpond\"\nepoch_length = 64\nepoch = 7\n\
+                validators = [\"75bf\"]\n";
     let machine = Settings::parse(text).unwrap().machine.unwrap();
     assert_eq!(
         machine,
@@ -449,6 +451,12 @@ fn a_machine_table_parses_and_refuses_a_key_or_a_quantity_it_does_not_know() {
                 cache: Some("/var/cache/ducktape".into()),
                 toolchains: [("rust".to_owned(), "/opt/toolchains/rust".into())].into(),
             }],
+            light: Some(LightSettings {
+                network: "duckpond".into(),
+                epoch_length: 64,
+                epoch: 7,
+                validators: vec!["75bf".into()],
+            }),
         }
     );
     let unknown = Settings::parse("[machine]\nram = 1\n").unwrap_err();

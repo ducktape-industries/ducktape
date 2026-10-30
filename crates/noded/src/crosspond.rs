@@ -2,6 +2,7 @@
 //! proofs, low-water proofs and proven acks it builds from those records. Written where `run.rs`
 //! applies blocks; read by the crosspond relay in `relay.rs`, which carries them over halo.
 use std::collections::BTreeMap;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use abi::role::crosspond::{
@@ -15,7 +16,7 @@ use commonware_codec::Encode as _;
 use commonware_consensus::types::Height;
 use consensus::{MarshalMailbox, Network};
 use node::Node;
-use state::{OpProof, Serving};
+use state::{OpProof, RowAt, Serving};
 
 use crate::history::History;
 use crate::{Context, Error, Result};
@@ -86,6 +87,9 @@ impl Closes {
             .commitments()
             .map(|(program, commitment)| (program.clone(), commitment.serving().size()))
             .collect();
+        for (_, commitment) in store.commitments() {
+            commitment.hold().map_err(host::Error::from)?;
+        }
         let validators = node
             .epoch_validators(epoch)?
             .ok_or_else(|| Error::Corrupt(format!("the close of epoch {epoch} seats no one")))?;
@@ -313,6 +317,51 @@ pub async fn acked<E: Context>(
         header,
         acks,
     })
+}
+
+pub async fn rows<E: Context>(
+    closes: &Closes,
+    serving: &impl Fn(&str) -> Option<Arc<Serving<E>>>,
+    asked: light::Prove,
+) -> std::result::Result<light::Proved, Unbuilt> {
+    let (closed, opened) = closes.newest_opened().ok_or(Unbuilt::Unopened)?;
+    let header = header_of(serving, &closed, &opened).await?;
+    let light::Prove { program, rows } = asked;
+    let size = *closed
+        .sizes
+        .get(&program)
+        .ok_or_else(|| Unbuilt::Unsized(closed.epoch, program.clone()))?;
+    let log = serving(&program).ok_or_else(|| Unbuilt::Unserved(program.clone()))?;
+    let pages = Some(NonZeroU64::MIN);
+    let mut proven = Vec::with_capacity(rows.len());
+    for light::Asked { key, value, before } in rows {
+        let read = log
+            .row_at(size, &key, value.as_deref(), before, pages)
+            .await?;
+        proven.push(light::Proven {
+            key,
+            found: found(read),
+        });
+    }
+    Ok(light::Proved {
+        header,
+        rows: proven,
+    })
+}
+
+fn found(read: RowAt) -> light::Found {
+    match read {
+        RowAt::Written {
+            value,
+            proof: OpProof { location, proof },
+        } => light::Found::Written {
+            value,
+            proof: StateProof { location, proof },
+        },
+        RowAt::Absent => light::Found::Absent,
+        RowAt::Before(end) => light::Found::Before(end),
+        RowAt::Unheld => light::Found::Unheld,
+    }
 }
 
 async fn prove<E: Context>(

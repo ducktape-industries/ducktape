@@ -26,6 +26,7 @@ keyscheme = { workspace = true }
 keystore = { workspace = true }
 node = { workspace = true }
 noded = { workspace = true }
+light = { workspace = true }
 local-tools = { workspace = true }
 node-seal = { path = "../../crates/networking/node-seal" }
 programs = { workspace = true }

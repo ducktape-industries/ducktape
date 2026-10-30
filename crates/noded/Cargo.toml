@@ -23,6 +23,7 @@ governor = { workspace = true }
 halo = { workspace = true }
 hex = "0.4"
 keyscheme = { workspace = true }
+light = { workspace = true }
 live-wire = { workspace = true }
 http-body = "1"
 http-body-util = "0.1"

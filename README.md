@@ -1125,6 +1125,17 @@ resources placement it is (egress `Placed`).
   deleted it, so a wait cut short still reads its end; any other run is let go
   once a wait has sent its end whole.
 
+A machine in light mode (`[machine.light]`: the network's `network` name, its
+`epoch_length`, an `epoch` and that epoch's `validators` as hex keys) believes
+no node about who asked a run. Before it places a run's inputs it reads the
+node's status height, waits for an epoch close at or after it, and checks the
+request's egress `sender` and `picked` rows as the node named them, through
+`/v1/prove` and the `light` crate: the close's opening block finalized by more
+than a third of the set it trusts, its roots, and each row's op proof under
+egress's root. A close after the call that holds neither ends the run
+`errored`, refused as forged, and nothing of it runs. The trust moves to each
+epoch it takes.
+
 When a run ends, its log goes into files under `keep.to` as one commit, with
 every file it wrote to `$OUT` unless `keep.outputs` is `blobs`, which puts
 each as a blob of kind `output` and names it in the end (`{path, blob,
@@ -1637,6 +1648,17 @@ removal of a blob some delta still names as its base waits, recorded in
 377 MB of records to 105 MB (Git's aggressive pack: 97 MB). A build without
 packing cannot read a packed record, so run `ducktape blob unpack` before
 rolling a packing node back to one.
+
+`POST /v1/prove` answers a light client (`crates/kernel/light`): a borsh
+`Prove { program, rows }` names one program and, for each row, its key,
+the value it should hold (else its latest write) and where to go on (`before`).
+The answer is the header of the newest epoch close the node recorded and, for
+each row, the write the program's log held at that close with its op proof, or
+`Absent`, `Unheld` (the node's log starts past it) or `Before(n)`: a page of
+the log held no write of it, ask again with `before: n`. A node refuses more
+rows than one listing holds `capacity`, and one that has recorded no close
+since it started `not_yet`. A store keeps its log from the inactivity floor of
+the close before the newest, so a row deleted after a close still proves there.
 
 `/v1/heads` is a WebSocket of the chain's finalized heads, for a client that
 needs the chain's height and time without its blocks: one borsh `Head { height,

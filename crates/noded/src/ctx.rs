@@ -203,6 +203,14 @@ impl<E: Context> Ctx<E> {
         self.daemon.admit_hold(frame).await
     }
 
+    pub(crate) async fn prove(
+        &self,
+        asked: light::Prove,
+    ) -> std::result::Result<light::Proved, crate::crosspond::Unbuilt> {
+        let serving = |program: &str| self.view.sync().serving(program).cloned();
+        crate::crosspond::rows(&self.daemon.crosspond, &serving, asked).await
+    }
+
     pub(crate) fn logs(&self) -> Vec<String> {
         self.daemon.logs.lines()
     }

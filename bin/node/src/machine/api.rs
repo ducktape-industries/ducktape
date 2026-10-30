@@ -182,14 +182,16 @@ async fn started(
             format!("run {name} is already there"),
         ));
     }
-    tokio::spawn(offered.clone().ran(
-        name.clone(),
-        workload,
+    let claim = super::vouch::Claim {
+        egress: request,
         requester,
-        (placement, attempt),
-        phase,
-        stopping,
-    ));
+        placement: (placement, attempt),
+    };
+    tokio::spawn(
+        offered
+            .clone()
+            .ran(name.clone(), workload, claim, phase, stopping),
+    );
     let made = json!({ "run": { "name": name, "requester": requester, "placement": [placement, attempt] } });
     Ok((StatusCode::CREATED, axum::Json(made)).into_response())
 }

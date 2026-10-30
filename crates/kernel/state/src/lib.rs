@@ -13,8 +13,8 @@ use commonware_runtime::{Clock, Spawner};
 use commonware_storage::Context;
 
 pub use commitment::{
-    Commitment, Db, Family, Op, OpProof, Reader, Serving, Steps, SyncTarget, Tuning, codec_config,
-    digest, holds, partition_prefix,
+    Commitment, Db, Family, Op, OpProof, Reader, RowAt, Serving, Steps, SyncTarget, Tuning,
+    codec_config, digest, holds, partition_prefix,
 };
 pub use overlay::{Checkpoint, Overlay, Slot};
 pub use receiving::Receiving;

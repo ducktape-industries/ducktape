@@ -45,6 +45,7 @@ pub mod route {
     pub const ACTIVITY: &str = "/v1/activity";
     pub const LOGS: &str = "/v1/logs";
     pub const HEALTH: &str = "/v1/health";
+    pub const PROVE: &str = light::ROUTE;
     pub const ADMIN: &str = "/v1/admin";
     pub const EGRESS_SET: &str = "/v1/egress/set";
     pub const MODEL_ACCOUNTS: &str = "/v1/model/accounts";

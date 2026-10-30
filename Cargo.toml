@@ -35,6 +35,7 @@ members = [
     "crates/kernel/consensus",
     "crates/kernel/statesync",
     "crates/kernel/keyscheme",
+    "crates/kernel/light",
     "crates/kernel/fixture-wasm",
     "crates/blob",
     "crates/networking/halo",
@@ -135,6 +136,8 @@ crc32fast = "1.5"
 # share.
 keyscheme = { path = "crates/kernel/keyscheme" }
 abi = { path = "crates/kernel/abi" }
+# the light client: a reader's header, finality and row-proof checks.
+light = { path = "crates/kernel/light" }
 program = { path = "crates/kernel/program" }
 runtime = { path = "crates/kernel/runtime" }
 state = { path = "crates/kernel/state" }

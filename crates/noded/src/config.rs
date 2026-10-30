@@ -93,6 +93,16 @@ pub struct MachineSettings {
     pub bwrap: Option<std::path::PathBuf>,
     #[serde(default)]
     pub machines: Vec<MachineEntry>,
+    pub light: Option<LightSettings>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LightSettings {
+    pub network: String,
+    pub epoch_length: u64,
+    pub epoch: u64,
+    pub validators: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
