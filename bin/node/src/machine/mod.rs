@@ -572,17 +572,12 @@ impl Offered {
         }
     }
 
-    async fn leased(
-        &self,
-        name: &str,
-        requester: u64,
-        dir: &Path,
-    ) -> Result<Option<cache::Lease>, String> {
+    async fn leased(&self, name: &str, requester: u64) -> Result<Option<cache::Lease>, String> {
         let Some(cache) = self.cache.clone() else {
             return Ok(None);
         };
-        let (run, at) = (name.to_owned(), dir.join("cache"));
-        backend::blocking(move || cache.lease(&run, requester, at))
+        let run = name.to_owned();
+        backend::blocking(move || cache.lease(&run, requester))
             .await
             .map(Some)
     }
@@ -614,7 +609,7 @@ impl Offered {
         let shared = &self.shared;
         let dir = shared.work.join(&self.machine.name).join(name);
         let (leased, unstarted) = match vouched {
-            Ok(()) => (self.leased(name, requester, &dir).await, Ending::Running),
+            Ok(()) => (self.leased(name, requester).await, Ending::Running),
             Err((why, ending)) => (Err(why), ending),
         };
         let started = match &leased {

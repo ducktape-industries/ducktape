@@ -1,6 +1,6 @@
 //! Each run starts inside bubblewrap, in user, mount, pid, ipc and uts namespaces of its own that
-//! see only the machine's read paths, the run's work, out, tmp and cache, and nothing else of the
-//! host; `ducktape machine confine` then sets Landlock and seccomp inside and execs the command.
+//! see only the machine's read paths and the run's work, out, tmp and cache, at one path whatever
+//! the run; `ducktape machine confine` then sets Landlock and seccomp inside and execs the command.
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -9,8 +9,15 @@ pub struct Overlay {
     pub lower: PathBuf,
     pub upper: PathBuf,
     pub work: PathBuf,
-    pub at: PathBuf,
 }
+
+pub struct Mounts<'a> {
+    pub dir: &'a Path,
+    pub at: &'a Path,
+    pub cache: Option<&'a Overlay>,
+}
+
+const BOUND: [&str; 3] = ["work", "out", "tmp"];
 
 const UNSHARED: [&str; 10] = [
     "--unshare-user",
@@ -76,7 +83,7 @@ fn env_read(at: &Path) -> Result<Vec<(OsString, OsString)>, String> {
 pub fn wrapped(
     bwrap: &Path,
     rules: &sandbox::Rules,
-    overlay: Option<&Overlay>,
+    mounts: &Mounts<'_>,
     cwd: &Path,
     env: &Path,
     program: &Path,
@@ -92,19 +99,29 @@ pub fn wrapped(
     }
     command.arg("--ro-bind").arg(&exe).arg(&exe);
     command.arg("--ro-bind").arg(env).arg(env);
-    let mounted = overlay.map(|overlay| overlay.at.as_path());
-    let bound = rules.write.iter().filter(|path| !device(path));
-    for path in bound.filter(|path| Some(path.as_path()) != mounted) {
-        command.arg("--bind").arg(path).arg(path);
-    }
-    if let Some(overlay) = overlay {
+    for part in BOUND {
         command
-            .arg("--overlay-src")
-            .arg(&overlay.lower)
-            .arg("--overlay")
-            .arg(&overlay.upper)
-            .arg(&overlay.work)
-            .arg(&overlay.at);
+            .arg("--bind")
+            .arg(mounts.dir.join(part))
+            .arg(mounts.at.join(part));
+    }
+    let cache = mounts.at.join("cache");
+    match mounts.cache {
+        Some(overlay) => {
+            command
+                .arg("--overlay-src")
+                .arg(&overlay.lower)
+                .arg("--overlay")
+                .arg(&overlay.upper)
+                .arg(&overlay.work)
+                .arg(&cache);
+        }
+        None => {
+            command
+                .arg("--bind")
+                .arg(mounts.dir.join("cache"))
+                .arg(&cache);
+        }
     }
     command.arg("--chdir").arg(cwd).arg("--").arg(&exe);
     command.args(["machine", "confine"]);
@@ -214,26 +231,41 @@ mod tests {
             .collect()
     }
 
+    fn bound(args: &[String]) -> Vec<[&str; 2]> {
+        args.windows(3)
+            .filter(|three| three[0] == "--bind")
+            .map(|three| [three[1].as_str(), three[2].as_str()])
+            .collect()
+    }
+
     #[test]
     fn a_run_is_wrapped_in_namespaces_that_bind_only_its_paths_and_confined_inside() {
         let rules = sandbox::Rules {
             read: vec!["/usr".into(), "/dev/urandom".into()],
-            write: vec!["/w/r/work".into(), "/w/r/cache".into(), "/dev/null".into()],
+            write: vec![
+                "/w/run/work".into(),
+                "/w/run/cache".into(),
+                "/dev/null".into(),
+            ],
             connect: vec![443],
         };
         let overlay = Overlay {
             lower: "/c/3".into(),
             upper: "/c/runs/r/upper".into(),
             work: "/c/runs/r/work".into(),
-            at: "/w/r/cache".into(),
+        };
+        let mounts = Mounts {
+            dir: Path::new("/w/r-1"),
+            at: Path::new("/w/run"),
+            cache: Some(&overlay),
         };
         let args = ["-c".to_owned(), "make".to_owned()];
         let command = wrapped(
             Path::new("/opt/bwrap"),
             &rules,
-            Some(&overlay),
-            Path::new("/w/r/work"),
-            Path::new("/w/r/env"),
+            &mounts,
+            Path::new("/w/run/work"),
+            Path::new("/w/r-1/env"),
             Path::new("/usr/bin/sh"),
             &args,
         )
@@ -246,22 +278,74 @@ mod tests {
             assert!(args.iter().any(|arg| arg == unshared), "{args:?}");
         }
         assert_eq!(after(&args, "--ro-bind-try"), ["/usr"]);
-        assert_eq!(after(&args, "--bind"), ["/w/r/work"]);
+        assert_eq!(
+            bound(&args),
+            [
+                ["/w/r-1/work", "/w/run/work"],
+                ["/w/r-1/out", "/w/run/out"],
+                ["/w/r-1/tmp", "/w/run/tmp"],
+            ]
+        );
         assert_eq!(after(&args, "--overlay-src"), ["/c/3"]);
-        assert_eq!(after(&args, "--overlay"), ["/c/runs/r/upper"]);
-        assert_eq!(after(&args, "--chdir"), ["/w/r/work"]);
+        let overlaid: Vec<&str> = args
+            .windows(4)
+            .find(|four| four[0] == "--overlay")
+            .unwrap()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            overlaid,
+            [
+                "--overlay",
+                "/c/runs/r/upper",
+                "/c/runs/r/work",
+                "/w/run/cache"
+            ]
+        );
+        assert_eq!(after(&args, "--chdir"), ["/w/run/work"]);
         assert_eq!(after(&args, "--read"), ["/usr", "/dev/urandom"]);
         assert_eq!(
             after(&args, "--write"),
-            ["/w/r/work", "/w/r/cache", "/dev/null"]
+            ["/w/run/work", "/w/run/cache", "/dev/null"]
         );
         assert_eq!(after(&args, "--connect"), ["443"]);
-        assert!(after(&args, "--ro-bind").contains(&"/w/r/env"));
-        assert_eq!(after(&args, "--env"), ["/w/r/env"]);
+        assert!(after(&args, "--ro-bind").contains(&"/w/r-1/env"));
+        assert_eq!(after(&args, "--env"), ["/w/r-1/env"]);
         let tail = &args[args.len() - 3..];
         assert_eq!(tail, ["/usr/bin/sh", "-c", "make"]);
         let confine = args.iter().position(|arg| arg == "confine").unwrap();
         assert_eq!(args[confine - 1], "machine");
+    }
+
+    #[test]
+    fn a_run_with_no_cache_line_sees_its_own_cache_folder_where_a_cached_run_sees_its_overlay() {
+        let rules = sandbox::Rules {
+            read: Vec::new(),
+            write: Vec::new(),
+            connect: Vec::new(),
+        };
+        let mounts = Mounts {
+            dir: Path::new("/w/r-1"),
+            at: Path::new("/w/run"),
+            cache: None,
+        };
+        let command = wrapped(
+            Path::new("/opt/bwrap"),
+            &rules,
+            &mounts,
+            Path::new("/w/run/work"),
+            Path::new("/w/r-1/env"),
+            Path::new("/usr/bin/true"),
+            &[],
+        )
+        .unwrap();
+        let args = texts(&command);
+        assert!(
+            bound(&args).contains(&["/w/r-1/cache", "/w/run/cache"]),
+            "{args:?}"
+        );
+        assert!(after(&args, "--overlay-src").is_empty(), "{args:?}");
     }
 
     #[test]

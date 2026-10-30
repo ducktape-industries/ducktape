@@ -121,7 +121,7 @@ impl Cache {
         self.root.join(ACCOUNTS).join(requester.to_string())
     }
 
-    pub fn lease(&self, run: &str, requester: u64, at: PathBuf) -> Result<Lease, String> {
+    pub fn lease(&self, run: &str, requester: u64) -> Result<Lease, String> {
         let mut users = self.users.lock().map_err(poisoned)?;
         let line = self.line(requester);
         fs::create_dir_all(&line).map_err(said(&line))?;
@@ -142,7 +142,6 @@ impl Cache {
             lower: line.join(version.to_string()),
             upper: dir.join("upper"),
             work: dir.join("work"),
-            at,
         };
         Ok(Lease {
             requester,
@@ -333,10 +332,10 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let line = root.path().join(ACCOUNTS).join("7");
         let cache = Cache::open(root.path()).unwrap();
-        let first = cache.lease("r-1", 7, "/w/r-1/cache".into()).unwrap();
+        let first = cache.lease("r-1", 7).unwrap();
         assert_eq!(first.overlay.lower, line.join("0"));
         put(&first.overlay.upper.join("registry/crate"), "bytes");
-        let held = cache.lease("r-2", 7, "/w/r-2/cache".into()).unwrap();
+        let held = cache.lease("r-2", 7).unwrap();
         cache.release(first, true).unwrap();
         assert_eq!(
             versions(&line).unwrap(),
@@ -349,7 +348,7 @@ mod tests {
         cache.release(held, false).unwrap();
         assert_eq!(versions(&line).unwrap(), [1]);
         assert!(!line.join("1/broken").exists());
-        let next = cache.lease("r-3", 7, "/w/r-3/cache".into()).unwrap();
+        let next = cache.lease("r-3", 7).unwrap();
         assert_eq!(next.overlay.lower, line.join("1"));
         assert!(next.overlay.upper.starts_with(root.path().join(RUNS)));
         drop(cache);
@@ -365,14 +364,14 @@ mod tests {
     fn a_run_sees_only_its_own_requesters_cache() {
         let root = tempfile::tempdir().unwrap();
         let cache = Cache::open(root.path()).unwrap();
-        let one = cache.lease("r-1", 7, "/w/r-1/cache".into()).unwrap();
+        let one = cache.lease("r-1", 7).unwrap();
         put(&one.overlay.upper.join("target/lib.rlib"), "seven's");
         cache.release(one, true).unwrap();
-        let other = cache.lease("r-2", 8, "/w/r-2/cache".into()).unwrap();
+        let other = cache.lease("r-2", 8).unwrap();
         let lower = &other.overlay.lower;
         assert_eq!(*lower, root.path().join(ACCOUNTS).join("8").join("0"));
         assert!(!lower.join("target/lib.rlib").exists());
-        let again = cache.lease("r-3", 7, "/w/r-3/cache".into()).unwrap();
+        let again = cache.lease("r-3", 7).unwrap();
         let built = again.overlay.lower.join("target/lib.rlib");
         assert_eq!(text(&built).as_deref(), Some("seven's"));
     }

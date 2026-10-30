@@ -24,6 +24,8 @@ const READ_DEVICES: [&str; 2] = ["/dev/random", "/dev/urandom"];
 
 const WRITE_DEVICES: [&str; 3] = ["/dev/full", "/dev/null", "/dev/zero"];
 
+const SEEN: &str = "run";
+
 const GIT_REMOTE: &str = "git-remote-duck";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -622,6 +624,15 @@ pub enum Wrapping<'a> {
     Bare,
 }
 
+impl Wrapping<'_> {
+    fn seen_at(&self, dir: &Path) -> PathBuf {
+        match self {
+            Wrapping::Bubblewrap { .. } => dir.with_file_name(SEEN),
+            Wrapping::Bare => dir.to_path_buf(),
+        }
+    }
+}
+
 pub fn log_end(log: &Path) -> std::io::Result<(u64, Vec<u8>)> {
     use std::io::{Read as _, Seek as _, SeekFrom};
     let mut file = File::open(log)?;
@@ -648,7 +659,8 @@ pub fn launch(
     log: &File,
     wrapping: Wrapping<'_>,
 ) -> Result<(Child, Kill), String> {
-    let prepared = prepared(machine, dir, workload)?;
+    let at = wrapping.seen_at(dir);
+    let prepared = prepared(machine, dir, &at, workload)?;
     let Prepared {
         rules,
         program,
@@ -660,7 +672,12 @@ pub fn launch(
         Wrapping::Bubblewrap { bwrap, overlay } => {
             let env_file = dir.join("env");
             wrap::env_file(&env_file, &env)?;
-            wrap::wrapped(bwrap, &rules, overlay, &cwd, &env_file, &program, &args)?
+            let mounts = wrap::Mounts {
+                dir,
+                at: &at,
+                cache: overlay,
+            };
+            wrap::wrapped(bwrap, &rules, &mounts, &cwd, &env_file, &program, &args)?
         }
         Wrapping::Bare => {
             let mut command = wrap::inner(&rules, &program, &args)?;
@@ -683,15 +700,20 @@ pub fn launch(
     Ok((child, kill))
 }
 
-fn prepared(machine: &MachineEntry, dir: &Path, workload: &Workload) -> Result<Prepared, String> {
-    let work = dir.join("work");
-    let cwd = match &workload.workdir {
-        Some(path) => inside(&work, path)?,
-        None => work.clone(),
+fn prepared(
+    machine: &MachineEntry,
+    dir: &Path,
+    at: &Path,
+    workload: &Workload,
+) -> Result<Prepared, String> {
+    let worked = |root: &Path| match &workload.workdir {
+        Some(path) => inside(&root.join("work"), path),
+        None => Ok(root.join("work")),
     };
-    std::fs::create_dir_all(&cwd).sentence()?;
-    let tmp = dir.join("tmp");
-    std::fs::create_dir_all(&tmp).sentence()?;
+    std::fs::create_dir_all(worked(dir)?).sentence()?;
+    std::fs::create_dir_all(dir.join("tmp")).sentence()?;
+    let cwd = worked(at)?;
+    let tmp = at.join("tmp");
     let toolchain = match &workload.toolchain {
         Some(named) => Some(
             machine
@@ -702,7 +724,7 @@ fn prepared(machine: &MachineEntry, dir: &Path, workload: &Workload) -> Result<P
         ),
         None => None,
     };
-    let mut env = toolchained(toolchain.as_deref(), dir)?;
+    let mut env = toolchained(toolchain.as_deref(), at)?;
     let (program, args) = workload
         .command
         .split_first()
@@ -712,11 +734,11 @@ fn prepared(machine: &MachineEntry, dir: &Path, workload: &Workload) -> Result<P
     env.push(("RES_OPTIONS".into(), "use-vc".into()));
     let asked = workload.env.iter();
     env.extend(asked.map(|(name, value)| (name.clone(), value.into())));
-    env.push(("OUT".into(), dir.join("out").into_os_string()));
-    env.push(("WORK".into(), work.into_os_string()));
-    env.push(("CACHE".into(), dir.join("cache").into_os_string()));
+    env.push(("OUT".into(), at.join("out").into_os_string()));
+    env.push(("WORK".into(), at.join("work").into_os_string()));
+    env.push(("CACHE".into(), at.join("cache").into_os_string()));
     Ok(Prepared {
-        rules: rules(dir, machine, toolchain.as_deref()),
+        rules: rules(at, machine, toolchain.as_deref()),
         program: resolved(program, toolchain.as_deref()),
         args: args.to_vec(),
         env,
@@ -833,6 +855,33 @@ mod tests {
             }
             (Ok(_), Err(below)) => panic!("a shell run started unconfined where {below}"),
         }
+    }
+
+    #[test]
+    fn a_wrapped_run_sees_one_path_whatever_its_name_and_its_folders_are_made_on_the_host() {
+        let root = tempfile::tempdir().unwrap();
+        let wrapping = Wrapping::Bubblewrap {
+            bwrap: Path::new("/usr/bin/bwrap"),
+            overlay: None,
+        };
+        let mut shell = workload(&["true"]);
+        shell.workdir = Some("app".into());
+        let seen: Vec<_> = ["r-1", "r-2"]
+            .iter()
+            .map(|name| {
+                let dir = root.path().join("m").join(name);
+                let at = wrapping.seen_at(&dir);
+                let made = prepared(&shell_machine(), &dir, &at, &shell).unwrap();
+                assert!(dir.join("work/app").is_dir() && dir.join("tmp").is_dir());
+                (made.cwd, made.env, made.rules.write)
+            })
+            .collect();
+        assert_eq!(seen[0], seen[1]);
+        let at = root.path().join("m/run");
+        assert_eq!(seen[0].0, at.join("work/app"));
+        let cache = ("CACHE".to_owned(), at.join("cache").into_os_string());
+        assert!(seen[0].1.contains(&cache), "{:?}", seen[0].1);
+        assert!(!at.exists(), "the seen path is the namespace's alone");
     }
 
     #[tokio::test]
