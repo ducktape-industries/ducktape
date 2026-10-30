@@ -891,7 +891,13 @@ one up for another network.
   `/shared/actions/<repo>/<commit>/<workflow>/<job>-<attempt>/log`, every
   other output is put as a blob of kind `output` in one bundle and recorded
   with actions `Outputs`, and the check is reported: passed, failed when a
-  step exited non-zero, errored otherwise. A check reported passed,
+  step exited non-zero, errored otherwise. A check that runs past its job's
+  `timeout-minutes` (actions `Query::TimeLimit`, read when it is claimed, its
+  deadline counted from then and set again when the relay restarts) is sent a
+  `stop`: the Mac kills its steps, ends it failed and delivers its `out` as at
+  any end, so the check is reported failed with its log. A Mac away at the
+  deadline gets the `stop` when it connects again, and the check is reported
+  failed at once, without the log. A check reported passed,
   its log, outputs and report all taken, is retired: the relay drops its run,
   tells the Mac to forget it (the Mac deletes its folder) and deletes its own
   copy. A failed or errored check is kept on both, as evidence. A check that
@@ -996,7 +1002,13 @@ one up for another network.
   claims the oldest queued check its labels cover, passing over one whose
   job's `runners` does not name it: that refusal is final for the check,
   so it asks once, logs it once, and forgets the id when actions no longer
-  queues it.
+  queues it. A tool that runs past the check's `timeout-minutes` (actions
+  `Query::TimeLimit`) is killed with its process group and the check
+  reported failed. A node that answers 5xx or cannot be reached while the
+  signer reads, puts blobs, commits files or pushes the tag is waited out,
+  asked again after `FOLLOW_PAUSE` and logged once (`signer_unsteady`), as
+  the follow is; a push that went through before the failure is found by
+  reading the tag back. Any other refusal still errs the check.
 - A signing check's `steps` is one operation's name from the config's
   `tools`: `developer-id`, `testflight` or `release-manifest`. Before any
   tool runs it checks, from the network alone, that the check's commit is

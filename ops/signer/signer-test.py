@@ -28,6 +28,9 @@ CAPACITY = "query or operation exceeds its configured work/byte bound"
 TOOL = """
 import json, os, pathlib, sys
 inputs, out = map(pathlib.Path, sys.argv[1:])
+if os.environ.get("SIGNER_ENV_HANG"):
+    import time
+    time.sleep(60)
 if os.environ.get("SIGNER_ENV_FAIL"):
     print("security unlock-keychain -p hunter2", file=sys.stderr)
     sys.exit(3)
@@ -76,6 +79,7 @@ class Fake:
         self.rows = {}
         self.needs = {}
         self.outputs = {}
+        self.limits = {}
         self.blobs = {}
         self.on = {"main": {COMMIT}}
         self.submits = []
@@ -90,6 +94,9 @@ class Fake:
         self.packs = {}
         self.commits = []
         self.files_answers = []
+        self.put_answers = []
+        self.query_answers = {}
+        self.blob_answers = []
         self.ref_refused = False
         self.pushed = None
         self.uncountable = set()
@@ -102,6 +109,8 @@ class Fake:
     def query(self, program, request):
         if self.down:
             return ran(code=1, err="ducktape: IO error: the node is not reachable")
+        if self.query_answers.get((program, request[0])):
+            return self.query_answers[(program, request[0])].pop(0)
         if program == signer.FORGE:
             self.forge_asked.append(request[0])
         if program == signer.IDENTITY:
@@ -155,6 +164,8 @@ class Fake:
                 by, files = row
                 listed = [text(path) + signer.blob_id(blob) + signer.u64(size) for path, blob, size in files]
                 return ran(signer.u8(7) + b"\x01" + signer.u64(by) + signer.borsh_vec(listed))
+            case 9:
+                return ran(signer.u8(9) + signer.borsh_option(self.limits.get(check), signer.u64))
         raise AssertionError(f"a query this fake does not answer: {request.hex()}")
 
     def submit(self, program, payload):
@@ -188,12 +199,16 @@ class Fake:
         return ran(b"preconfirmed applied 0a")
 
     def put(self, paths, kind):
+        if self.put_answers:
+            return self.put_answers.pop(0)
         files = [(pathlib.Path(path).name, pathlib.Path(path).read_bytes()) for path in paths]
         self.puts.append((kind, files))
         self.packs.update({blob_of(data): data for _, data in files})
         return ran("".join(f"{blob_of(data)}\n" for _, data in files).encode())
 
     def blob(self, blob):
+        if self.blob_answers:
+            return self.blob_answers.pop(0)
         return ran(self.blobs[blob])
 
 
@@ -388,6 +403,34 @@ class Signing(unittest.TestCase):
         self.signer.pull()
         self.assertEqual((self.ended(5)[0], len(self.fake.commits)), ("passed", 2))
 
+    def test_a_node_that_fails_while_a_release_is_put_is_waited_out_and_the_release_published(self):
+        down = ran(code=1, err="ducktape: the node failed (502): error code: 502")
+        self.fake.put_answers = [down, ran(code=1, err="ducktape: IO error: the node is not reachable")]
+        pauses = []
+        self.signer.pause = pauses.append
+        self.asks(5, steps=("release-manifest",), env=(("CHANNEL", "stable"), ("PUBLISH", "release/stable/1792000000")))
+        self.signer.pull()
+        self.assertEqual(self.ended(5)[0], "passed")
+        self.assertEqual(pauses, [signer.FOLLOW_PAUSE] * 2)
+        self.assertIn("refs/tags/release/stable/1792000000", self.fake.refs)
+
+    def test_a_node_that_fails_while_a_needed_checks_outputs_are_read_and_fetched_is_waited_out(self):
+        down = ran(code=1, err="ducktape: the node failed (502): error code: 502")
+        self.fake.query_answers[(signer.ACTIONS, 7)] = [down]
+        self.fake.blob_answers = [down]
+        pauses = []
+        self.signer.pause = pauses.append
+        self.asks(5)
+        self.signer.pull()
+        self.assertEqual(self.ended(5), ("passed", f"developer-id for app at {COMMIT} (main)"))
+        self.assertEqual(pauses, [signer.FOLLOW_PAUSE] * 2)
+
+    def test_a_put_the_node_refuses_for_any_other_reason_still_errs_the_check(self):
+        self.fake.put_answers = [ran(code=1, err="ducktape: the node refused the bundle (413)")]
+        self.asks(5, steps=("release-manifest",), env=(("CHANNEL", "stable"), ("PUBLISH", "release/stable/1792000000")))
+        self.signer.pull()
+        self.assertEqual(self.ended(5), ("errored", "the files' chunks were not put: ducktape: the node refused the bundle (413)"))
+
     def test_a_tool_that_asks_to_publish_a_file_from_outside_its_work_errs_the_check(self):
         self.asks(5, steps=("release-manifest",), env=(("CHANNEL", "stable"), ("PUBLISH", "release/stable/1"), ("FROM", "../../pending.json")))
         self.signer.pull()
@@ -433,6 +476,15 @@ class Signing(unittest.TestCase):
         self.assertNotIn(b"hunter2", b"".join(payload for _, payload in self.fake.submits))
         log = pathlib.Path(self.temp.name) / "home" / "logs" / "5.log"
         self.assertIn("hunter2", log.read_text())
+
+    def test_a_tool_that_runs_past_its_time_limit_is_stopped_and_fails_the_check(self):
+        self.fake.limits[5] = 1
+        self.signer.minute = 0.2
+        self.asks(5, env=(("HANG", "1"),))
+        self.signer.pull()
+        why = "developer-id ran past the job's time limit (timeout-minutes = 1); what it said is in the signer's own log"
+        self.assertEqual(self.ended(5), ("failed", why))
+        self.assertEqual(self.fake.puts, [])
 
     def test_a_signer_that_breaks_or_stops_holding_a_check_errs_it_and_clears_its_work(self):
         home = pathlib.Path(self.temp.name) / "home"

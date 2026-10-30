@@ -8,6 +8,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -34,6 +35,7 @@ BROKE = "the signer failed while it held this check; its own log says why, and n
 CHECK_STATES = ("queued", "running", "passed", "failed", "errored", "superseded", "waiting", "skipped")
 HASHES = {"sha256": (0, 32), "sha1": (1, 20)}
 ENV_NAME = re.compile(r"[A-Z][A-Z0-9_]*")
+NODE_DOWN = re.compile(r"the node failed \(5\d\d\)|the node is not reachable")
 
 
 class Refused(Exception):
@@ -113,6 +115,10 @@ def actions_needs(check):
 
 def actions_outputs_of(check):
     return u8(7) + u64(check)
+
+
+def actions_time_limit(check):
+    return u8(9) + u64(check)
 
 
 def identity_of_key(key):
@@ -277,13 +283,26 @@ class Ran:
         self.code, self.out, self.err = code, out, err
 
 
-def run(argv, stdin=None, env=None):
-    done = subprocess.run(argv, input=stdin, capture_output=True, env=env)
-    return Ran(done.returncode, done.stdout, done.stderr.decode(errors="replace").strip())
+def run(argv, stdin=None, env=None, limit=None):
+    if limit is None:
+        done = subprocess.run(argv, input=stdin, capture_output=True, env=env)
+        return Ran(done.returncode, done.stdout, done.stderr.decode(errors="replace").strip())
+    process = subprocess.Popen(argv, stdin=None if stdin is None else subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, start_new_session=True)
+    try:
+        out, err = process.communicate(stdin, timeout=limit)
+    except subprocess.TimeoutExpired:
+        os.killpg(process.pid, signal.SIGKILL)
+        out, err = process.communicate()
+        return Ran(None, out, err.decode(errors="replace").strip())
+    return Ran(process.returncode, out, err.decode(errors="replace").strip())
 
 
 def failed(ran):
     return ran.err or ran.out.decode(errors="replace").strip() or f"exited {ran.code}"
+
+
+def node_down(ran):
+    return ran.code not in (0, None) and NODE_DOWN.search(ran.err) is not None
 
 
 def receipt(ran):
@@ -364,12 +383,27 @@ class Signer:
         self.logs = home / "logs"
         self.wake = threading.Event()
         self.pause = time.sleep
+        self.minute = 60
         self.unsent = 0
         self.unpulled = 0
         self.unnamed = set()
 
-    def asked(self, program, request, what, tag):
-        ran = self.network.query(program, request)
+    def steadily(self, doing, call):
+        unsteady = 0
+        while True:
+            ran = call()
+            if not node_down(ran):
+                if unsteady:
+                    say("signer_steadied", doing=doing, attempts=unsteady + 1)
+                return ran
+            unsteady += 1
+            if unsteady == 1:
+                say("signer_unsteady", doing=doing, detail=json.dumps(failed(ran)))
+            self.pause(FOLLOW_PAUSE)
+
+    def asked(self, program, request, what, tag, steady=True):
+        ask = lambda: self.network.query(program, request)
+        ran = self.steadily(f"{program} {what}", ask) if steady else ask()
         if ran.code != 0:
             raise Refused(f"{program} did not answer {what}: {failed(ran)}")
         reader = Reader(ran.out)
@@ -430,7 +464,7 @@ class Signer:
             check = json.loads(self.claimed.read_text())
         except FileNotFoundError:
             return
-        reader = self.asked(ACTIONS, actions_check(check), "Check", 0)
+        reader = self.asked(ACTIONS, actions_check(check), "Check", 0, steady=False)
         row = reader.option(reader.check)
         shutil.rmtree(self.home / "work" / str(check), ignore_errors=True)
         held = row is not None and row["state"] == "running" and row["claimant"] == self.account
@@ -474,7 +508,7 @@ class Signer:
         unasked = 0
         while True:
             try:
-                reader = self.asked(IDENTITY, identity_of_key(key), "OfKey", 0)
+                reader = self.asked(IDENTITY, identity_of_key(key), "OfKey", 0, steady=False)
                 break
             except Refused as refusal:
                 unasked += 1
@@ -502,7 +536,7 @@ class Signer:
     def queued(self):
         checks, after = [], None
         while True:
-            reader = self.asked(ACTIONS, actions_queued(after), "Queued", 2)
+            reader = self.asked(ACTIONS, actions_queued(after), "Queued", 2, steady=False)
             items, after = reader.page(reader.check)
             checks.extend(items)
             if after is None:
@@ -613,7 +647,7 @@ class Signer:
                 parts = path.split("/")
                 if any(part in ("", ".", "..") for part in parts) or "/" in job:
                     raise Refused(f"`{job}`'s output {path!r} would land outside its folder")
-                got = self.network.blob(blob)
+                got = self.steadily(f"fetch blob {blob}", lambda: self.network.blob(blob))
                 if got.code != 0:
                     raise Refused(f"blob {blob} was not fetched: {failed(got)}")
                 if f"sha256:{hashlib.sha256(got.out).hexdigest()}" != blob:
@@ -627,6 +661,10 @@ class Signer:
                 taken.append({"job": job, "check": met, "path": path, "blob": blob, "sha256": hashlib.sha256(data).hexdigest()})
         return taken
 
+    def time_limit(self, check):
+        reader = self.asked(ACTIONS, actions_time_limit(check), "TimeLimit", 9)
+        return reader.option(reader.u64)
+
     def sign(self, check):
         work = self.home / "work" / str(check["id"])
         shutil.rmtree(work, ignore_errors=True)
@@ -634,6 +672,7 @@ class Signer:
             operation, branches = self.operation(check)
             branch = self.reachable(check, branches)
             inputs = self.inputs(check, work / "inputs")
+            limit = self.time_limit(check["id"])
         except Refused as refusal:
             say("signer_refused_check", check=check["id"], detail=json.dumps(refusal.sentence))
             self.report(check["id"], "errored", refusal.sentence)
@@ -646,9 +685,13 @@ class Signer:
         (work / "inputs.json").write_text(json.dumps(inputs, indent=2) + "\n")
         env.update(SIGNER_REPO=check["repo"], SIGNER_COMMIT=check["commit"], SIGNER_BRANCH=branch, SIGNER_CHECK=str(check["id"]))
         env.update(SIGNER_INPUTS=str(work / "inputs.json"))
-        tool = run([*self.tools[operation], str(work / "inputs"), str(out)], env=env)
+        tool = run([*self.tools[operation], str(work / "inputs"), str(out)], env=env, limit=None if limit is None else limit * self.minute)
         self.logs.mkdir(parents=True, exist_ok=True)
         (self.logs / f"{check['id']}.log").write_bytes(tool.out + tool.err.encode())
+        if tool.code is None:
+            self.report(check["id"], "failed", f"{operation} ran past the job's time limit (timeout-minutes = {limit}); what it said is in the signer's own log")
+            shutil.rmtree(work, ignore_errors=True)
+            return
         if tool.code != 0:
             self.report(check["id"], "failed", f"{operation} exited {tool.code}; what it said is in the signer's own log")
             shutil.rmtree(work, ignore_errors=True)
@@ -676,7 +719,7 @@ class Signer:
         }
         (out / "signed.json").write_text(json.dumps(record, indent=2) + "\n")
         made.append(out / "signed.json")
-        put = self.network.put(made, OUTPUT)
+        put = self.steadily("put the signed outputs", lambda: self.network.put(made, OUTPUT))
         ids = [line.strip() for line in put.out.decode(errors="replace").splitlines()[: len(made)]] if put.code == 0 else []
         if len(ids) != len(made) or not all(blob.startswith("sha256:") for blob in ids):
             self.report(check["id"], "errored", f"the signed outputs were not put: {failed(put)}")
@@ -758,7 +801,7 @@ class Signer:
             names = [Path(temp) / f"chunk-{index}" for index in range(len(pieces))]
             for name, (_, piece) in zip(names, pieces):
                 name.write_bytes(piece)
-            put = self.network.put(names, CHUNK) if names else Ran(0, b"", "")
+            put = self.steadily("put the files' chunks", lambda: self.network.put(names, CHUNK)) if names else Ran(0, b"", "")
         ids = [line.strip() for line in put.out.decode(errors="replace").splitlines()[: len(pieces)]] if put.code == 0 else []
         if len(ids) != len(pieces):
             raise Refused(f"the files' chunks were not put: {failed(put)}")
@@ -768,7 +811,12 @@ class Signer:
         while True:
             head = self.asked(FILES, files_head(), "its head", 0)
             base = head.option(head.blob)
-            outcome, reason, sentence = receipt(self.network.submit(FILES, files_commit(base, message, [(path, len(data), chunks[path]) for path, data in placed])))
+            submitted = self.network.submit(FILES, files_commit(base, message, [(path, len(data), chunks[path]) for path, data in placed]))
+            if node_down(submitted):
+                say("signer_unsteady", doing="commit the files", detail=json.dumps(failed(submitted)))
+                self.pause(FOLLOW_PAUSE)
+                continue
+            outcome, reason, sentence = receipt(submitted)
             if outcome == "applied":
                 return [{"path": path, "sha256": hashlib.sha256(data).hexdigest()} for path, data in placed]
             moved = reason == "stale" or (reason == "not_found" and "minted no snapshot" in sentence)
@@ -783,13 +831,21 @@ class Signer:
         with tempfile.TemporaryDirectory() as temp:
             pack = Path(temp) / "tag.pack"
             pack.write_bytes(one_object_pack(commit, body))
-            put = self.network.put([pack], PACK)
+            put = self.steadily("put the tag's pack", lambda: self.network.put([pack], PACK))
         blob = put.out.decode(errors="replace").strip().splitlines()[:1] if put.code == 0 else []
         if not blob:
             raise Refused(f"the tag's pack was not put: {failed(put)}")
         zero = "0" * len(commit)
         request = pkt_line(f"{zero} {oid} {ref}\0report-status") + b"0000"
-        outcome, reason, sentence = receipt(self.network.submit(FORGE, forge_push(repo, request, blob[0])))
+        while True:
+            pushed = self.network.submit(FORGE, forge_push(repo, request, blob[0]))
+            if not node_down(pushed):
+                break
+            say("signer_unsteady", doing="push the tag", detail=json.dumps(failed(pushed)))
+            self.pause(FOLLOW_PAUSE)
+            if self.tag_target(repo, ref) == oid:
+                return {"name": name, "oid": oid}
+        outcome, reason, sentence = receipt(pushed)
         if outcome != "applied":
             raise Refused(f"forge did not take the tag: {reason or outcome}: {sentence}")
         if self.tag_target(repo, ref) != oid:

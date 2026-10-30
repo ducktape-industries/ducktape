@@ -231,6 +231,8 @@ class Signer:
             return relay.Ran(0, relay.u8(7) + relay.u8(1) + relay.u64(21), "")
         if request[0] == 0:
             return relay.Ran(0, relay.u8(0) + relay.u8(1) + relay.u8(0) + b"\xab" * 32, "")
+        if program == relay.ACTIONS and request[0] == 9:
+            return relay.Ran(0, relay.u8(9) + relay.u8(0), "")
         reader = relay.Reader(request)
         reader.u8()
         data = self.files[reader.bytes().decode()]
@@ -662,6 +664,31 @@ class Mac(unittest.TestCase):
         self.mac.hear_power(["sh", "-c", "echo did-wake"])
         self.assertTrue(self.mac.awake.is_set())
         self.until(lambda: self.service.mac["connected"])
+
+
+class Halting(unittest.TestCase):
+    def test_a_job_the_relay_stops_past_its_time_limit_ends_failed_and_delivers_its_out(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        folder = pathlib.Path(temp.name) / "check-3"
+        folder.mkdir()
+        delivered, removed = [], []
+        host = mac.Mac.__new__(mac.Mac)
+        host.lock, host.kept, host.jobs = threading.Lock(), threading.Condition(), {}
+        host.deliver, host.remove = delivered.append, removed.append
+        job = mac.Job(host, folder, {"run": {"id": "check-3"}, "job": {"steps": ["make app"]}})
+        host.jobs["check-3"] = job
+        reason = "it ran past the job's time limit (timeout-minutes = 45)"
+
+        def steps():
+            host.halt("check-3", reason)
+            job.check()
+
+        job.steps = steps
+        job.work()
+        self.assertEqual((delivered, removed), ([folder], []))
+        record = json.loads((folder / "state.json").read_text())
+        self.assertEqual((record["state"], record["reason"], record.get("exit")), ("failed", reason, None))
 
 
 class LaunchAgent(unittest.TestCase):
