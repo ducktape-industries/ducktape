@@ -1252,6 +1252,12 @@ elsewhere on its host. A forge input whose commit forge lacks is filled from
 its pack: the machine lays the pack into the clone and checks the commit out
 again.
 
+When the machine starts it reports as errored every claim resources holds on its
+offer from before the block it started at (`machine_ghost_ended`): it has no run
+of them, so a run of before the start, or one whose start never reached it,
+would otherwise hold a slot and keep a drain from ever ending. A claim picked
+since may be a run on its way, and is left to run.
+
 SIGUSR1 drains the machine: it withdraws its offers, so resources places
 nothing new on them, and goes on beating, running and reporting what it holds.
 At each block it checks whether it is idle: it holds no run, each having ended

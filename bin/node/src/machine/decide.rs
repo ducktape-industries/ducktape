@@ -138,6 +138,24 @@ pub fn attempt_live(reply: &Value, attempt: u32) -> bool {
     placed && same
 }
 
+pub fn claims(reply: &Value, started: u64) -> (Vec<(u64, u32)>, Option<String>) {
+    let page = &reply["assignments"];
+    let running = |held: &&Value| {
+        let claimed = held["state"] == "claimed" || held["state"] == "stopping";
+        claimed
+            && held["height"]
+                .as_u64()
+                .is_some_and(|height| height < started)
+    };
+    let placement = |held: &Value| {
+        let attempt = u32::try_from(held["attempt"].as_u64()?).ok()?;
+        Some((held["request"].as_u64()?, attempt))
+    };
+    let items = page["items"].as_array().into_iter().flatten();
+    let claims = items.filter(running).filter_map(placement).collect();
+    (claims, page["next"].as_str().map(str::to_owned))
+}
+
 pub fn offer_gone(reply: &Value) -> bool {
     let view = &reply["offer"];
     view.is_null() || view["offer"]["state"] == "gone"
@@ -207,6 +225,22 @@ mod tests {
         assert!(!attempt_live(&view("lost", 2), 2));
         assert!(!attempt_live(&view("cancelled", 2), 2));
         assert!(!attempt_live(&json!({ "request": null }), 2));
+    }
+
+    #[test]
+    fn the_claims_an_offer_holds_are_its_claimed_and_stopping_assignments_and_the_next_page() {
+        let held = |request: u64, state: &str, height: u64| json!({ "attempt": 1, "request": request, "state": state, "height": height });
+        let page = json!({ "assignments": { "height": 9, "items": [
+            held(1, "claimed", 4), held(2, "assigned", 4), held(3, "stopping", 4),
+            held(4, "claimed", 7), held(5, "claimed", 8),
+        ], "next": "ab" } });
+        assert_eq!(
+            claims(&page, 7),
+            (vec![(1, 1), (3, 1)], Some("ab".to_owned())),
+            "a claim picked at or after the start may be a run on its way"
+        );
+        let last = json!({ "assignments": { "height": 9, "items": [], "next": null } });
+        assert_eq!(claims(&last, 7), (Vec::new(), None));
     }
 
     #[test]

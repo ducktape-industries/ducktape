@@ -514,6 +514,64 @@ impl Offered {
         reply.is_ok_and(|reply| decide::offer_gone(&reply))
     }
 
+    async fn end_ghosts(&self, provider: u64, started: u64) {
+        let mut after = Value::Null;
+        let mut held = Vec::new();
+        loop {
+            let asked = json!({ "holds": {
+                "offer": { "provider": provider, "name": self.machine.name },
+                "page": { "after": after, "limit": null },
+            }});
+            let reply = match self.shared.talk.resources_ask(asked).await {
+                Ok(reply) => reply,
+                Err(error) => {
+                    tracing::warn!(
+                        target: TARGET,
+                        event = "machine_holds_unread",
+                        machine = %self.machine.name,
+                        %error,
+                        "resources was not asked what the offer holds, so no claim of before the start is ended"
+                    );
+                    return;
+                }
+            };
+            let (claims, next) = decide::claims(&reply, started);
+            held.extend(claims);
+            match next {
+                Some(next) => after = Value::String(next),
+                None => break,
+            }
+        }
+        for (request, attempt) in held {
+            let report = json!({ "report": {
+                "request": request,
+                "attempt": attempt,
+                "outcome": Outcome::Errored.word(),
+                "readings": [],
+                "evidence": null,
+            }});
+            match self.shared.talk.resources(report, Landing::Land).await {
+                Ok(_) => tracing::info!(
+                    target: TARGET,
+                    event = "machine_ghost_ended",
+                    machine = %self.machine.name,
+                    request,
+                    attempt,
+                    "a claim resources held with no run behind it is reported errored"
+                ),
+                Err(error) => tracing::warn!(
+                    target: TARGET,
+                    event = "machine_ghost_kept",
+                    machine = %self.machine.name,
+                    request,
+                    attempt,
+                    %error,
+                    "resources took no report of a claim with no run behind it"
+                ),
+            }
+        }
+    }
+
     async fn stop_all(&self) {
         let held: Vec<Arc<api::Held>> = match self.runs.lock() {
             Ok(runs) => runs.values().cloned().collect(),
@@ -885,6 +943,7 @@ async fn serve(
             shared: shared.clone(),
         });
         offered.offer(&isolation).await?;
+        offered.end_ghosts(account, status.height).await;
         tracing::info!(
             target: TARGET,
             event = "machine_offered",
