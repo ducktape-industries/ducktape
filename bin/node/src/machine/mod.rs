@@ -731,7 +731,7 @@ impl Offered {
         };
         let readings = meter.ended(meter::hz(), compiled);
         let _ = phase.send(Phase::Keeping);
-        let (outcome, exit_code, line) = decide::ended(&end, ending);
+        let (mut outcome, exit_code, line) = decide::ended(&end, ending);
         if let (Ok(Some(lease)), Some(cache)) = (leased, self.cache.clone()) {
             let passed = outcome == Outcome::Passed;
             let run = name.to_owned();
@@ -757,6 +757,7 @@ impl Offered {
                 Ok(named) => Some(named),
                 Err(error) => {
                     unpacked.push(format!("the outputs were not put: {error}"));
+                    outcome = decide::unkept(outcome);
                     None
                 }
             },
@@ -788,7 +789,7 @@ impl Offered {
                 }
             }
             Err(error) => Ended {
-                outcome,
+                outcome: decide::unkept(outcome),
                 exit_code,
                 line: format!(
                     "{line}; its log and out were not kept and stay in {} on machine {}: {error}",

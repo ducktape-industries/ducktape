@@ -7,13 +7,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use abi::{Outcome, role};
+use futures::StreamExt as _;
+use host::{Layer, RECENT};
 use node::Frame;
 use noded::Upload;
 use serde_json::{Value, json};
 
 use super::backend::{blob_json, blocking};
-use super::{Landing, Talk};
-use crate::Sentence as _;
+use super::{Landing, Talk, decide};
+use crate::{Sentence as _, json as said};
 
 const CHUNK: &str = "chunk";
 const OUTPUT: &str = "output";
@@ -307,13 +309,55 @@ pub async fn put(
         program,
         abi::encode(&put),
     );
-    let (_, receipt) = talk.client.land_blobs(&frame, uploads).await.sentence()?;
-    match receipt.outcome {
-        Outcome::Applied { .. } => Ok(()),
-        Outcome::Rejected(refusal) => Err(format!(
-            "the chunks were refused: {}: {}",
-            refusal.reason, refusal.sentence
-        )),
+    let mut blocks = talk.client.changes(RECENT).await.sentence()?;
+    let (put_at, receipt) = talk.client.land_blobs(&frame, uploads).await.sentence()?;
+    let bundle: u64 = match receipt.outcome {
+        Outcome::Applied { output } => abi::decode(&output).map_err(|refusal| refusal.sentence)?,
+        Outcome::Rejected(refusal) => {
+            return Err(format!(
+                "the chunks were refused: {}: {}",
+                refusal.reason, refusal.sentence
+            ));
+        }
+    };
+    let mut height = put_at;
+    loop {
+        let held = held(talk, bundle).await?;
+        if let Some(kept) = decide::custody(bundle, held, height, put_at) {
+            return kept;
+        }
+        height = match blocks.next().await {
+            Some(Ok(change)) => change.height,
+            Some(Err(error)) => return Err(error.to_string()),
+            None => {
+                return Err(format!(
+                    "the node closed its block stream before bundle {bundle} was held"
+                ));
+            }
+        };
+    }
+}
+
+async fn held(talk: &Talk, bundle: u64) -> Result<bool, String> {
+    let status = talk.client.status().await.sentence()?;
+    let program = status
+        .roles
+        .bound(role::BLOBS)
+        .map_err(|refusal| refusal.sentence)?
+        .to_owned();
+    let asked = blob::contract::Query::Bundle { n: bundle };
+    let answer = said::ask(
+        &talk.client,
+        &talk.key,
+        &status,
+        &program,
+        abi::encode(&asked),
+        Layer::Confirmed,
+    )
+    .await?;
+    match abi::decode::<blob::contract::Reply>(&answer).map_err(|refusal| refusal.sentence)? {
+        blob::contract::Reply::Bundle(found) => Ok(found.is_some_and(|found| found.held())),
+        blob::contract::Reply::Held(_) => Err("blobs answered Bundle with a Held reply".into()),
     }
 }
 

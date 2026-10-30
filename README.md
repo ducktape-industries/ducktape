@@ -1136,7 +1136,9 @@ resources placement it is (egress `Placed`).
 - `GET /v1/runs/NAME/wait?every=S` streams a `note` as the run places its
   inputs, runs and keeps its log, an `alive` every `S` seconds (else a quarter
   egress wait) naming the log's size and last line, and `ended`: `{line,
-  outcome, exit_code, kept, outputs, tail}`.
+  outcome, exit_code, kept, outputs, tail}`. The machine commits a run's log
+  and out once the blobs bundle of their chunks is held, and a run that
+  exited 0 whose log, out or outputs were not kept ends `errored`.
 - `GET /v1/runs/NAME` answers where the run stands, as the event a wait would
   send now.
 - `DELETE /v1/runs/NAME`, from the run's requester alone, stops a live run and

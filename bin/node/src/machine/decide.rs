@@ -91,6 +91,25 @@ pub fn ended(end: &End, ending: Ending) -> (Outcome, Option<i32>, String) {
     }
 }
 
+pub fn unkept(outcome: Outcome) -> Outcome {
+    match outcome {
+        Outcome::Passed => Outcome::Errored,
+        other => other,
+    }
+}
+
+pub fn custody(bundle: u64, held: bool, height: u64, put_at: u64) -> Option<Result<(), String>> {
+    if held {
+        return Some(Ok(()));
+    }
+    let last = put_at + host::ANCHOR_WINDOW;
+    (height >= last).then(|| {
+        Err(format!(
+            "bundle {bundle} of the run's chunks was not held by block {last}"
+        ))
+    })
+}
+
 pub fn note(name: &str, phase: &Phase) -> Option<(&'static str, Value)> {
     let said = |line: String| json!({ "line": line });
     match phase {
@@ -216,6 +235,30 @@ mod tests {
         assert_eq!(
             ended(&End::Exited(0), Ending::Stopped).0,
             Outcome::Cancelled
+        );
+    }
+
+    #[test]
+    fn a_run_whose_log_or_out_was_not_kept_never_reads_as_passed() {
+        assert_eq!(unkept(Outcome::Passed), Outcome::Errored);
+        assert_eq!(unkept(Outcome::Failed), Outcome::Failed);
+        assert_eq!(unkept(Outcome::Errored), Outcome::Errored);
+        assert_eq!(unkept(Outcome::Cancelled), Outcome::Cancelled);
+    }
+
+    #[test]
+    fn chunks_are_committed_once_their_bundle_is_held_and_fail_when_the_window_passes_unheld() {
+        let put_at = 10;
+        let last = put_at + host::ANCHOR_WINDOW;
+        assert_eq!(custody(7, true, put_at, put_at), Some(Ok(())));
+        assert_eq!(custody(7, true, last + 5, put_at), Some(Ok(())));
+        assert_eq!(custody(7, false, put_at, put_at), None);
+        assert_eq!(custody(7, false, last - 1, put_at), None);
+        assert_eq!(
+            custody(7, false, last, put_at),
+            Some(Err(format!(
+                "bundle 7 of the run's chunks was not held by block {last}"
+            )))
         );
     }
 
