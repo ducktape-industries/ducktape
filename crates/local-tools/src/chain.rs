@@ -1,6 +1,6 @@
 //! The check every call passes before anything runs: egress's own row for the request, read from
 //! the node that serves it, is open, came from harness, matches what arrived byte for byte, and was
-//! sent by an active agent the founder named for this computer and still manages.
+//! sent by an active agent the operator named for this computer and still manages.
 use std::collections::BTreeSet;
 
 use abi::BlobId;

@@ -3,7 +3,7 @@
 An agent's tools on the computer its node runs on. The agent's loop, transcript and memory stay on
 chain in harness; its tool files (`tools/*.toml`, which the app writes to `/shared/tools/`) call
 the egress service `local-harness`, and the node that serves it runs each call here, in a child of
-its own (`ducktape tool`), from the folder its founder named, with the full access of the user the
+its own (`ducktape tool`), from the folder its operator named, with the full access of the user the
 node runs as.
 
 It is the routes of the standalone `local-harness` service (services repo), embedded: the node
@@ -12,8 +12,8 @@ beside it and the computer opens no port.
 
 ## Turning it on
 
-The founder's app sends the node's accounts endpoint `LocalTools { dir, manager, agents }`,
-signed by the founder's key (or the node's own; no other `egress-grants` key): the node
+The operator's app sends the node's accounts endpoint `LocalTools { dir, manager, agents }`,
+signed by the operator's key (the workspace's `operator`; or the node's own; no other `egress-grants` key): the node
 keeps `local-tools.toml` (`dir`, `manager`, `agents`) in its workspace, serves the routes and adds the
 `local-harness` service to what it serves; the app then registers that service on egress and
 assigns it to the node's key. `LocalTools { dir: None }` turns it off. A node that restarts
@@ -26,8 +26,8 @@ again (`409`).
 Every call passes the chain check before anything runs: egress's own row for the request, read
 from the node, is open, was made by harness, is for `local-harness`, and matches the method,
 target, headers and body that arrived; and the account it was sent as is one of `agents`, still an
-active agent that `manager` (the founder's account) manages. Being managed is not enough, since
-anyone may move an agent of theirs to the founder. Anything else is refused `403`, and a read
+active agent that `manager` (the operator's account) manages. Being managed is not enough, since
+anyone may move an agent of theirs to the operator. Anything else is refused `403`, and a read
 that could not be made `503`.
 
 ## Routes

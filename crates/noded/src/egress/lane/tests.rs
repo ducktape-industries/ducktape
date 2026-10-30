@@ -59,7 +59,7 @@ fn server_of(text: &str) -> (tempfile::TempDir, Server) {
     let workspace = Workspace::at(dir.path());
     std::fs::write(workspace.dir().join("egress.toml"), text).unwrap();
     let station = Station::open(workspace).unwrap();
-    (dir, Server::new(key(), station))
+    (dir, Server::new(key(), Arc::new(station)))
 }
 
 fn tip(height: u64) -> Tip {

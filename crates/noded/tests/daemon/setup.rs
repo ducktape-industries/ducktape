@@ -96,7 +96,7 @@ fn an_unfounded_node_founds_what_its_setup_code_asks_and_takes_model_accounts_fr
     let set_up = setting_up.join().unwrap();
     assert_eq!(
         set_up,
-        noded::SetUp {
+        noded::SetUp::Founded {
             network: NETWORK.to_owned(),
             halo: seat.halo.to_string(),
         }

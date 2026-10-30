@@ -176,10 +176,17 @@ pub struct Found {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct Join {
+    pub node: String,
+    pub operator: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub enum SetupAsk {
     Facts,
     Found(Found),
     Accounts(AccountsAsk),
+    Join(Join),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -195,6 +202,10 @@ pub enum SetupAnswer {
     },
     Refused(String),
     Accounts(AccountsAnswer),
+    Joined {
+        node: Vec<u8>,
+        seal: [u8; 32],
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]

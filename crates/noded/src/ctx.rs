@@ -36,7 +36,7 @@ pub(crate) struct Stopped(Error);
 
 pub(crate) enum EgressSigner {
     Node,
-    Founder,
+    Operator,
     Granted,
     Stranger,
 }
@@ -243,8 +243,8 @@ impl<E: Context> Ctx<E> {
         if !grants.iter().any(|key| key.as_slice() == signer) {
             return Ok(EgressSigner::Stranger);
         }
-        match self.daemon.egress.founder()?.as_deref() == Some(signer) {
-            true => Ok(EgressSigner::Founder),
+        match self.daemon.egress.operator()?.as_deref() == Some(signer) {
+            true => Ok(EgressSigner::Operator),
             false => Ok(EgressSigner::Granted),
         }
     }

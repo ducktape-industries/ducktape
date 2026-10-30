@@ -287,7 +287,7 @@ pub async fn answer(
         traffic,
         ..
     } = serving;
-    let unserved = !config
+    let unserved = !serving
         .served()
         .iter()
         .any(|served| served == request.service());
@@ -486,7 +486,7 @@ async fn to_service(
         ..
     } = serving;
     let Some(Upstream { base, secrets }) = config.services.get(name) else {
-        if config.gateway.contains(name) {
+        if serving.serves_gateway(name) {
             let to_gateway = crate::egress::gateway::to_gateway;
             return to_gateway(serving, caller, name, head, body, resumed, blocks).await;
         }

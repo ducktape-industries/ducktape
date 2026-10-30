@@ -1,6 +1,6 @@
 //! A workspace that has neither founded nor joined a network: the node prints a setup code and
-//! answers only setup asks, each sealed under that code, until an app founds the network with its
-//! own key as the founder.
+//! answers only setup asks, each sealed under that code, until an app founds a network with its
+//! key as the founder, or joins one with this node as a halo node and its key as the operator.
 use std::net::{Ipv4Addr, SocketAddr, TcpListener as Bound, UdpSocket};
 use std::path::{Path, PathBuf};
 
@@ -10,14 +10,15 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::post;
 use commonware_cryptography::Signer as _;
+use commonware_cryptography::ed25519::PrivateKey;
 use node_seal::SetupCode;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::config::Settings;
 use crate::egress::accounts::{Accounts, Reach, answer_with};
-use crate::wire::{Found, SetupAnswer, SetupAsk, route};
-use crate::workspace::{Founding, Validator, Workspace};
-use crate::{Context, Error, Result};
+use crate::wire::{Found, Join, SetupAnswer, SetupAsk, route};
+use crate::workspace::{Founding, HaloNode, Validator, Workspace};
+use crate::{Client, Context, Error, Result};
 
 const MANIFESTS: [&str; 2] = ["agent-ready.toml", "founding.toml"];
 const UNROUTED: &str = "192.0.2.1:9";
@@ -42,9 +43,9 @@ pub enum Programs {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SetUp {
-    pub network: String,
-    pub halo: String,
+pub enum SetUp {
+    Founded { network: String, halo: String },
+    Joined(HaloNode),
 }
 
 type Asked = (SetupAsk, oneshot::Sender<SetupAnswer>);
@@ -127,11 +128,7 @@ pub async fn set_up<E: Context>(
                 let accounts = accounts.clone();
                 let client = client.clone();
                 tokio::spawn(async move {
-                    let serves = |_: &str| true;
-                    let reach = Reach {
-                        client: &client,
-                        serves: &serves,
-                    };
+                    let reach = Reach { client: &client };
                     let answer = match answer_with(&accounts, reach, asked).await {
                         Ok(answered) => SetupAnswer::Accounts(answered),
                         Err(refusal) => SetupAnswer::Refused(refusal.sentence),
@@ -141,7 +138,7 @@ pub async fn set_up<E: Context>(
                 continue;
             }
             SetupAsk::Found(asked) => {
-                let named = SetUp {
+                let named = SetUp::Founded {
                     network: asked.network.clone(),
                     halo: asked.halo.clone(),
                 };
@@ -156,8 +153,21 @@ pub async fn set_up<E: Context>(
                     Err(error) => SetupAnswer::Refused(error.to_string()),
                 }
             }
+            SetupAsk::Join(asked) => match joined(workspace, &identity, asked).await {
+                Ok(halo_node) => {
+                    set_up = Some(SetUp::Joined(halo_node));
+                    SetupAnswer::Joined {
+                        node: node.clone(),
+                        seal,
+                    }
+                }
+                Err(error) => SetupAnswer::Refused(error.to_string()),
+            },
         };
-        let done = matches!(answer, SetupAnswer::Founded { .. });
+        let done = matches!(
+            answer,
+            SetupAnswer::Founded { .. } | SetupAnswer::Joined { .. }
+        );
         reply.send(answer).ok();
         if done {
             break;
@@ -169,7 +179,9 @@ pub async fn set_up<E: Context>(
         .await
         .map_err(|error| Error::Setup(error.to_string()))?;
     served?;
-    set_up.ok_or_else(|| Error::Setup("setup ended before a network was founded".to_owned()))
+    set_up.ok_or_else(|| {
+        Error::Setup("setup ended before a network was founded or joined".to_owned())
+    })
 }
 
 async fn answer(State(channel): State<Channel>, body: Bytes) -> (StatusCode, Vec<u8>) {
@@ -278,6 +290,36 @@ async fn founded<E: Context>(
     let founding_context = context.child("found");
     crate::run::founded(founding_context, workspace, founding, &base, &asked.halo).await?;
     workspace.set_up_egress(&egress, &asked.founder)
+}
+
+async fn joined(workspace: &Workspace, key: &PrivateKey, asked: Join) -> Result<HaloNode> {
+    let operator_key = asked.operator.len() == 32;
+    if !operator_key {
+        return Err(Error::Setup(
+            "the operator is an ed25519 public key, 32 bytes".to_owned(),
+        ));
+    }
+    let client = Client::new(asked.node.clone());
+    let status = client.status().await?;
+    let seating = crate::egress::lane::seating(&client, key, &status).await?;
+    let relay = seating.seats.iter().find_map(|seat| {
+        let halo = seat.halo.clone().filter(|_| seat.validator)?;
+        Some((hex::encode(seat.key.as_ref()), halo))
+    });
+    let Some((relay_key, relay_halo)) = relay else {
+        return Err(Error::Setup(format!(
+            "no validator of {} names a halo address to relay through",
+            status.network
+        )));
+    };
+    let halo_node = HaloNode {
+        source: asked.node,
+        network: status.network,
+        relay_key,
+        relay_halo,
+    };
+    workspace.join_as_halo_node(&halo_node, &asked.operator)?;
+    Ok(halo_node)
 }
 
 async fn fetched(workspace: &Workspace, programs: &Programs) -> Result<PathBuf> {

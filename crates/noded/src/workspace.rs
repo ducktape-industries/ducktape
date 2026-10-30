@@ -28,7 +28,8 @@ const EGRESS: &str = "egress.toml";
 const EGRESS_FRESH: &str = "egress.toml.fresh";
 const EGRESS_BEFORE_JOIN: &str = "egress.toml.before-join";
 const EGRESS_GRANTS: &str = "egress-grants";
-const FOUNDER: &str = "founder";
+const OPERATOR: &str = "operator";
+const HALO_NODE: &str = "halo-node.toml";
 const FORWARD: &str = "forward.toml";
 const NODE: &str = "node.toml";
 const MACHINE: &str = "machine.key";
@@ -71,6 +72,29 @@ impl Descriptor {
 
     pub fn cadence(&self, timeouts: Timeouts) -> std::result::Result<Cadence, CadenceError> {
         Cadence::new(Duration::from_millis(self.block_time_ms), timeouts)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct HaloNode {
+    pub source: String,
+    pub network: String,
+    pub relay_key: String,
+    pub relay_halo: String,
+}
+
+impl HaloNode {
+    fn text(&self) -> String {
+        let fields = [
+            ("source", &self.source),
+            ("network", &self.network),
+            ("relay_key", &self.relay_key),
+            ("relay_halo", &self.relay_halo),
+        ];
+        fields
+            .into_iter()
+            .map(|(name, value)| format!("{name} = {}\n", toml::Value::String(value.clone())))
+            .collect()
     }
 }
 
@@ -202,12 +226,36 @@ impl Workspace {
         std::fs::write(self.dir.join(EGRESS), text)?;
         let granted = format!("{}\n", hex::encode(founder));
         std::fs::write(self.dir.join(EGRESS_GRANTS), &granted)?;
-        std::fs::write(self.dir.join(FOUNDER), granted)?;
+        std::fs::write(self.dir.join(OPERATOR), granted)?;
         Ok(())
     }
 
     pub fn joined(&self) -> bool {
         self.dir.join(DESCRIPTOR).exists()
+    }
+
+    pub fn halo_node(&self) -> Result<Option<HaloNode>> {
+        let text = match std::fs::read_to_string(self.dir.join(HALO_NODE)) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let read = toml::from_str(&text);
+        read.map(Some)
+            .map_err(|error| Error::Setup(format!("{HALO_NODE}: {error}")))
+    }
+
+    pub(crate) fn join_as_halo_node(&self, halo_node: &HaloNode, operator: &[u8]) -> Result<()> {
+        std::fs::create_dir_all(&self.dir)?;
+        let egress_unset = !self.dir.join(EGRESS).exists();
+        if egress_unset {
+            std::fs::write(self.dir.join(EGRESS), "")?;
+        }
+        let granted = format!("{}\n", hex::encode(operator));
+        std::fs::write(self.dir.join(EGRESS_GRANTS), &granted)?;
+        std::fs::write(self.dir.join(OPERATOR), granted)?;
+        std::fs::write(self.dir.join(HALO_NODE), halo_node.text())?;
+        Ok(())
     }
 
     pub fn descriptor(&self) -> Result<Descriptor> {
@@ -347,8 +395,8 @@ impl Workspace {
             .collect()
     }
 
-    pub(crate) fn founder(&self) -> std::io::Result<Option<Vec<u8>>> {
-        let text = match std::fs::read_to_string(self.dir.join(FOUNDER)) {
+    pub(crate) fn operator(&self) -> std::io::Result<Option<Vec<u8>>> {
+        let text = match std::fs::read_to_string(self.dir.join(OPERATOR)) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),

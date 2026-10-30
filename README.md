@@ -383,10 +383,22 @@ zstd-compressed tar), downloaded, checked against its sha256 and unpacked into
 the workspace's `programs`, where a retry finds it under the network's name and the
 time the ask names (a device binds a network's keys to both), and this node as its one validator at `halo`; then it writes
 `egress.toml` relaying and serving each of `services` as a gateway and
-`egress-grants` and `founder` naming the founder's key, answers `Founded`, and the process
+`egress-grants` and `operator` naming the founder's key, answers `Founded`, and the process
 runs the node on the same http socket, so an app that connects as soon as it
 hears `Founded` waits in the socket's backlog rather than being refused. A `Found` that fails answers why and the node waits for the
 next.
+
+`Join { node, operator }` sets the node up as a halo node of a network that runs
+already, so a member serves models from their own computer: it reads the network's
+status from `node` (a running node's URL), keeps `halo-node.toml` naming that source,
+the network and the first validator with a halo address, which it relays through,
+writes `egress-grants` and `operator` naming `operator` (the key of the account that
+keeps model accounts here) and an empty `egress.toml` when there is none, answers
+`Joined`, and from then on the process serves the network's egress as a halo node:
+it holds no membership and opens no port, dialing the validators' egress lane and
+answering the services it serves. Its http socket answers `/v1/model/accounts`
+(below; a frame there must also be anchored on one of the network's recent blocks,
+and each is taken once), its web app, and `410` to `/v1/setup`.
 
 Any node joins through a running one: `ducktape run --join <source>` on a
 workspace that joined no network signs an enrollment with the node's key and
@@ -722,11 +734,14 @@ headers it was sent, adds the account's headers (joined to the caller's of the
 same name) and its credential, and names the account that answered in
 `x-gateway-account` and every account it holds for the service in
 `x-gateway-pool`. The node knows no provider: every provider fact arrives as
-data.
+data. Every service a model account the node holds names is served as a gateway
+too, with no line in `egress.toml`, from the account's adding until the last
+account for it is removed. A gateway answers only requests harness sent (the
+request's requester is the harness program); any other is refused.
 
 `/v1/model/accounts` takes a frame addressed to `$model-accounts` carrying a
-borsh `AccountsAsk`, signed by the node's own key or the founder's (the key the
-workspace's `founder` names; any other key `egress-grants` lists is refused
+borsh `AccountsAsk`, signed by the node's own key or the operator's (the key the
+workspace's `operator` names: the founder's on a node that founded its network; any other key `egress-grants` lists is refused
 `unauthorized`): `List { after, limit }` answers the accounts by
 name, 20 a page unless `limit` says otherwise, each with its service, base and
 kind and never a secret, and the node's seal key; `AddKey` adds an account
@@ -736,8 +751,7 @@ URLs, client id, scopes, redirect URI, extra authorize parameters and the ID
 token claims an account header takes) answers a login id and the URL to sign
 in at, the node keeping the PKCE verifier and state; `FinishLogin { login,
 pasted }` trades the pasted code, `code#state` or redirect URL, sealed, for
-the grant and adds the account; `Remove { name }` removes one. An account's
-service must be one `egress.toml` serves as a gateway. A secret is sealed to
+the grant and adds the account; `Remove { name }` removes one. A secret is sealed to
 the node's seal key (X25519, `seal.key` in the workspace, made when the node
 first opens it): the sender's one-time X25519 key agrees a secret with it, and
 SHA-256 of a domain tag, that secret and both public keys keys

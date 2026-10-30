@@ -1348,7 +1348,7 @@ async fn model_accounts<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<Ac
     if let EgressSigner::Granted = signer {
         return Reply::Refused(Refusal::new(
             reason::UNAUTHORIZED,
-            "the node's model accounts take asks signed by the node's own key or its founder's"
+            "the node's model accounts take asks signed by the node's own key or its operator's"
                 .to_owned(),
         ));
     }
@@ -1456,7 +1456,7 @@ fn withheld_from(signer: &EgressSigner, text: &str) -> Option<Refusal> {
 fn refused_for(signer: &EgressSigner, withheld: &crate::egress::Withheld) -> bool {
     match (withheld, signer) {
         (crate::egress::Withheld::Secrets { .. }, _) => true,
-        (crate::egress::Withheld::Private, EgressSigner::Granted | EgressSigner::Founder) => true,
+        (crate::egress::Withheld::Private, EgressSigner::Granted | EgressSigner::Operator) => true,
         (crate::egress::Withheld::Private, EgressSigner::Node | EgressSigner::Stranger) => false,
     }
 }

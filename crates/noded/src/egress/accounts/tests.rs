@@ -69,13 +69,11 @@ async fn an_operator_adds_sealed_keys_lists_them_a_page_at_a_time_and_removes_on
 }
 
 #[tokio::test]
-async fn a_key_sealed_to_another_node_a_service_not_served_or_a_name_held_is_refused() {
+async fn a_key_sealed_to_another_node_or_a_name_held_is_refused() {
     let (_dir, station) = opened_station(GATEWAY);
     let (_elsewhere, other) = opened_station(GATEWAY);
     let foreign = answer(&station, add("a", "model", sealed(&other, "sk"))).await;
     assert_eq!(foreign.unwrap_err().reason, reason::INVALID_INPUT);
-    let unserved = answer(&station, add("a", "other", sealed(&station, "sk"))).await;
-    assert_eq!(unserved.unwrap_err().reason, reason::NOT_FOUND);
     answer(&station, add("a", "model", sealed(&station, "sk")))
         .await
         .unwrap();
@@ -147,4 +145,23 @@ async fn a_login_to_a_loopback_address_is_caught_there_and_caught_answers_its_en
     )
     .await;
     assert_eq!(unknown.unwrap_err().reason, reason::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn an_account_turns_its_service_on_with_no_egress_toml_naming_it_and_off_once_removed() {
+    let (_dir, station) = opened_station("");
+    let mut told = station.subscribe();
+    let service = "anthropic.18".to_owned();
+    assert!(!station.current().served().contains(&service));
+    answer(&station, add("a", &service, sealed(&station, "sk")))
+        .await
+        .unwrap();
+    assert!(told.has_changed().unwrap(), "the desk hears the change");
+    told.borrow_and_update();
+    assert!(station.current().served().contains(&service));
+    answer(&station, AccountsAsk::Remove { name: "a".into() })
+        .await
+        .unwrap();
+    assert!(told.has_changed().unwrap(), "the desk hears the change");
+    assert!(!station.current().served().contains(&service));
 }

@@ -47,7 +47,7 @@ pub fn spawn<E: Context>(daemon: Arc<Daemon<E>>) -> Handle<()> {
 async fn work<E: Context>(daemon: Arc<Daemon<E>>) {
     let (answers, mut answered) = mpsc::unbounded();
     let mut reloads = daemon.egress.subscribe();
-    let mut desk = Desk::new(reloads.borrow_and_update().config.served());
+    let mut desk = Desk::new(reloads.borrow_and_update().served());
     let worker = Worker {
         daemon: daemon.clone(),
         answers,
@@ -85,13 +85,13 @@ async fn work<E: Context>(daemon: Arc<Daemon<E>>) {
                     None => {
                         let serving = daemon.egress.current();
                         if bound.unbound(&serving.config) {
-                            calls.renew(&mut desk, serving.config.served());
+                            calls.renew(&mut desk, serving.served());
                         }
                         continue;
                     }
                 };
                 if bound.bound(&role) {
-                    calls.renew(&mut desk, daemon.egress.current().config.served());
+                    calls.renew(&mut desk, daemon.egress.current().served());
                 }
                 for step in desk.read(reading) {
                     execute(&worker, &mut desk, &mut calls, step, &role).await;
@@ -113,7 +113,7 @@ async fn work<E: Context>(daemon: Arc<Daemon<E>>) {
                 if reloaded.is_err() {
                     return;
                 }
-                desk.want(reloads.borrow_and_update().config.served());
+                desk.want(reloads.borrow_and_update().served());
             }
         }
     }

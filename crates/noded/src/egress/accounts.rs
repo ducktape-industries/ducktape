@@ -31,6 +31,7 @@ pub(crate) struct Accounts {
     gateway: Arc<Gateway>,
     seal: Arc<SealKey>,
     logins: Arc<Mutex<Logins>>,
+    changed: Arc<dyn Fn() + Send + Sync>,
 }
 
 #[derive(Default)]
@@ -47,15 +48,19 @@ struct Catching {
 
 pub(crate) struct Reach<'a> {
     pub client: &'a reqwest::Client,
-    pub serves: &'a (dyn Fn(&str) -> bool + Sync),
 }
 
 impl Accounts {
-    pub(crate) fn new(gateway: Arc<Gateway>, seal: Arc<SealKey>) -> Accounts {
+    pub(crate) fn new(
+        gateway: Arc<Gateway>,
+        seal: Arc<SealKey>,
+        changed: Arc<dyn Fn() + Send + Sync>,
+    ) -> Accounts {
         Accounts {
             gateway,
             seal,
             logins: Arc::default(),
+            changed,
         }
     }
 
@@ -63,7 +68,7 @@ impl Accounts {
         let gateway =
             crate::egress::gateway::opened(workspace).map_err(|refused| refused.to_string())?;
         let seal = workspace.seal_key().map_err(|error| error.to_string())?;
-        Ok(Accounts::new(gateway, Arc::new(seal)))
+        Ok(Accounts::new(gateway, Arc::new(seal), Arc::new(|| ())))
     }
 
     pub(crate) async fn stop(&self) {
@@ -167,6 +172,10 @@ impl Accounts {
         let tokens = Tokens(client);
         let finishing = self.gateway.finish_login(login, pasted, &tokens, now_ms());
         let finished = finishing.await.map_err(refused);
+        let signed_in = finished.is_ok();
+        if signed_in {
+            (self.changed)();
+        }
         self.ended(login, finished.clone());
         finished
     }
@@ -245,10 +254,8 @@ pub(crate) async fn answer(
     asked: AccountsAsk,
 ) -> Result<AccountsAnswer, Refusal> {
     let serving = station.current();
-    let serves = |service: &str| serving.config.gateway.contains(service);
     let reach = Reach {
         client: serving.clients.services(),
-        serves: &serves,
     };
     answer_with(&station.accounts(), reach, asked).await
 }
@@ -269,7 +276,6 @@ pub(crate) async fn answer_with(
             key,
             headers,
         } => {
-            served(&reach, &service)?;
             based(&base)?;
             let value = text(opened(accounts, &key)?, "the key")?;
             let account = Account {
@@ -280,12 +286,12 @@ pub(crate) async fn answer_with(
                 headers,
             };
             gateway.add(account).map_err(refused)?;
+            (accounts.changed)();
             Ok(AccountsAnswer::Added { name })
         }
         AccountsAsk::BeginLogin { facts } => {
             let facts: LoginFacts = serde_json::from_str(&facts)
                 .map_err(|error| invalid(format!("the login facts do not read: {error}")))?;
-            served(&reach, &facts.service)?;
             based(&facts.base)?;
             accounts.begin(facts, reach.client).await
         }
@@ -303,6 +309,7 @@ pub(crate) async fn answer_with(
         )),
         AccountsAsk::Remove { name } => {
             gateway.remove(&name).map_err(refused)?;
+            (accounts.changed)();
             Ok(AccountsAnswer::Removed { name })
         }
     }
@@ -334,16 +341,6 @@ fn listed(accounts: &Accounts, after: Option<String>, limit: Option<u32>) -> Acc
         accounts: page,
         next,
         seal: accounts.seal.public(),
-    }
-}
-
-fn served(reach: &Reach<'_>, service: &str) -> Result<(), Refusal> {
-    match (reach.serves)(service) {
-        true => Ok(()),
-        false => Err(Refusal::new(
-            reason::NOT_FOUND,
-            format!("egress.toml serves no gateway service {service}"),
-        )),
     }
 }
 

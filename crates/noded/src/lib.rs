@@ -23,6 +23,7 @@ mod logs;
 pub mod machine;
 mod mesh;
 mod network;
+mod operated;
 mod page;
 mod pool;
 mod query;
@@ -71,6 +72,7 @@ pub use fork::{Forked, fork};
 pub use forward::LANE as FORWARD_LANE;
 pub use logs::Logs;
 pub use mesh::Mesh;
+pub use operated::run_halo_node;
 pub use page::{Page, place as place_page, served as page_served};
 pub use roll::{Rolled, roll};
 pub use run::{
@@ -80,7 +82,7 @@ pub use server::HttpTraffic;
 pub use setup::{Programs, SetUp, set_up, settle_sockets};
 pub use view::{View, Views};
 pub use wire::{NODE_CONTRACT, Status};
-pub use workspace::{Descriptor, Founding, Stamp, Workspace};
+pub use workspace::{Descriptor, Founding, HaloNode, Stamp, Workspace};
 pub use writer::Held;
 
 use crate::changes::{Changes, Follows, Subscription, Wrote};

@@ -1050,6 +1050,10 @@ fn execute(cli: Cli) -> Result<(), String> {
             let programs = args.programs.take();
             let page = page_of(args.web.take())?;
             let flags = args.settings();
+            let halo_node = workspace.halo_node().sentence()?.is_some();
+            if halo_node {
+                return run_halo_node(&workspace, page.as_ref(), &flags, None);
+            }
             let joining = join.source.clone().filter(|_| !workspace.joined());
             if let Some(source) = joining {
                 let stopped = joined_first(&workspace, source, join, &flags)?;
@@ -1060,8 +1064,12 @@ fn execute(cli: Cli) -> Result<(), String> {
             let mut set_up_http = None;
             let unfounded = !workspace.joined();
             if unfounded {
-                let Some(http) = set_up_first(&workspace, programs, page.as_ref(), &flags)? else {
-                    return Ok(());
+                let http = match set_up_first(&workspace, programs, page.as_ref(), &flags)? {
+                    SetUpEnded::Stopped => return Ok(()),
+                    SetUpEnded::Joined(http) => {
+                        return run_halo_node(&workspace, page.as_ref(), &flags, Some(http));
+                    }
+                    SetUpEnded::Founded(http) => http,
                 };
                 set_up_http = Some(http);
             }
@@ -1854,12 +1862,18 @@ fn joined_first(
     })
 }
 
+enum SetUpEnded {
+    Stopped,
+    Founded(std::net::TcpListener),
+    Joined(std::net::TcpListener),
+}
+
 fn set_up_first(
     workspace: &Workspace,
     programs: Option<PathBuf>,
     page: Option<&noded::Page>,
     flags: &Settings,
-) -> Result<Option<std::net::TcpListener>, String> {
+) -> Result<SetUpEnded, String> {
     let programs = programs_of(programs)?;
     let (http, halo) = noded::settle_sockets(workspace, flags).sentence()?;
     let http = std::net::TcpListener::bind(http).sentence()?;
@@ -1870,7 +1884,7 @@ fn set_up_first(
     let settings = workspace.settings().sentence()?;
     let log = flags.log.clone().or(settings.log);
     let log = log.unwrap_or_else(|| noded::DEFAULT_LOG.to_string());
-    let founded = Runner::new(runtime_config(workspace)).start(|context| async move {
+    let ended = Runner::new(runtime_config(workspace)).start(|context| async move {
         Logs::install(&log)?;
         let mut signalled = Box::pin(signalled().sentence()?);
         let served = served_page(workspace, page).await;
@@ -1883,16 +1897,50 @@ fn set_up_first(
         tokio::select! {
             set_up = setting_up => {
                 let set_up = set_up.sentence()?;
-                print!("{}", founded_here(&ink, &set_up));
-                Ok::<bool, String>(true)
+                print!("{}", set_up_here(&ink, &set_up));
+                Ok::<Option<noded::SetUp>, String>(Some(set_up))
             }
             () = &mut signalled => {
                 stopped_starting();
-                Ok(false)
+                Ok(None)
             }
         }
     })?;
-    Ok(founded.then_some(kept))
+    Ok(match ended {
+        None => SetUpEnded::Stopped,
+        Some(noded::SetUp::Founded { .. }) => SetUpEnded::Founded(kept),
+        Some(noded::SetUp::Joined(_)) => SetUpEnded::Joined(kept),
+    })
+}
+
+fn run_halo_node(
+    workspace: &Workspace,
+    page: Option<&noded::Page>,
+    flags: &Settings,
+    http: Option<std::net::TcpListener>,
+) -> Result<(), String> {
+    let (at, halo) = noded::settle_sockets(workspace, flags).sentence()?;
+    let http = match http {
+        Some(http) => http,
+        None => std::net::TcpListener::bind(at).sentence()?,
+    };
+    let udp = std::net::UdpSocket::bind(halo).sentence()?;
+    let address = format!("http://{}", http.local_addr().sentence()?);
+    let settings = workspace.settings().sentence()?;
+    let log = flags.log.clone().or(settings.log);
+    let log = log.unwrap_or_else(|| noded::DEFAULT_LOG.to_string());
+    let workspace = workspace.clone();
+    Runner::new(runtime_config(&workspace)).start(|context| async move {
+        Logs::install(&log)?;
+        let mut signalled = Box::pin(signalled().sentence()?);
+        served_page(&workspace, page).await;
+        println!("http {address}");
+        let running = noded::run_halo_node(&context, workspace, http, udp);
+        tokio::select! {
+            ran = running => ran.sentence(),
+            () = &mut signalled => Ok(()),
+        }
+    })
 }
 
 struct Ink {
@@ -1989,15 +2037,25 @@ fn page_of(web: Option<PathBuf>) -> Result<Option<noded::Page>, String> {
     }))
 }
 
-fn founded_here(ink: &Ink, set_up: &noded::SetUp) -> String {
+fn set_up_here(ink: &Ink, set_up: &noded::SetUp) -> String {
+    let (said, reached) = match set_up {
+        noded::SetUp::Founded { network, halo } => (
+            format!("{network} is founded. This computer is its node."),
+            format!("Members reach it at {halo}"),
+        ),
+        noded::SetUp::Joined(halo_node) => (
+            format!("This computer serves {} as a halo node.", halo_node.network),
+            format!(
+                "It reads {} and relays through {}",
+                halo_node.source, halo_node.relay_halo
+            ),
+        ),
+    };
     format!(
         "  {} {}\n    {}\n\n",
         ink.done("✓"),
-        ink.bold(&format!(
-            "{} is founded. This computer is its node.",
-            set_up.network
-        )),
-        ink.dim(&format!("Members reach it at {}", set_up.halo)),
+        ink.bold(&said),
+        ink.dim(&reached),
     )
 }
 

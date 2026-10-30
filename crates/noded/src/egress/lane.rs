@@ -1,6 +1,7 @@
 //! The `ducktape/egress` lane: a key with no node of its own serves egress through relay
 //! nodes. The relay streams it the tip, its assigned requests and their bodies, and pools the
-//! frames it signs; `serve_halo_node` is the far end, run by `ducktape egress serve`.
+//! frames it signs; `serve_halo_node` is the far end, run by `ducktape egress serve` and by `run`
+//! on a workspace set up as a halo node.
 use std::collections::{BTreeSet, HashMap};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -436,9 +437,22 @@ pub async fn serve_halo_node<E: commonware_runtime::Metrics>(
     relay_key: &[u8],
     relay_halo: String,
 ) -> Result<()> {
+    let key = workspace.identity()?;
+    let station = Arc::new(Station::open(workspace)?);
+    serve_as_halo_node(context, key, station, client, udp, relay_key, relay_halo).await
+}
+
+pub async fn serve_as_halo_node<E: commonware_runtime::Metrics>(
+    context: &E,
+    key: PrivateKey,
+    station: Arc<Station>,
+    client: &Client,
+    udp: std::net::UdpSocket,
+    relay_key: &[u8],
+    relay_halo: String,
+) -> Result<()> {
     let relay = PublicKey::decode(relay_key)
         .map_err(|error| Error::Address(format!("--relay-key: {error}")))?;
-    let key = workspace.identity()?;
     let config = halo::Config {
         egress_bytes_per_sec: None,
         udp: udp.into(),
@@ -447,7 +461,6 @@ pub async fn serve_halo_node<E: commonware_runtime::Metrics>(
     };
     let halo = Halo::start(context, key.clone(), config)
         .map_err(|error| Error::Address(format!("--halo: {error}")))?;
-    let station = Station::open(workspace)?;
     let streams = halo.plane().streams(LANE, 0)?;
     let mut server = Server::new(key, station);
     let mut linked = halo.link_changes(&relay);
@@ -641,7 +654,8 @@ async fn serve_round(
 
 struct Server {
     key: PrivateKey,
-    station: Station,
+    station: Arc<Station>,
+    reloads: watch::Receiver<Arc<Serving>>,
     desk: Desk,
     role: Option<ProgramId>,
     tip: Option<Tip>,
@@ -657,12 +671,14 @@ struct Server {
 }
 
 impl Server {
-    fn new(key: PrivateKey, station: Station) -> Server {
+    fn new(key: PrivateKey, station: Arc<Station>) -> Server {
         let (answers, answered) = mpsc::unbounded();
-        let desk = Desk::new(station.current().config.served());
+        let reloads = station.subscribe();
+        let desk = Desk::new(station.current().served());
         Server {
             key,
             station,
+            reloads,
             desk,
             role: None,
             tip: None,
@@ -739,6 +755,13 @@ impl Server {
                         let steps = self.desk.launch();
                         self.steps(steps, &link).await;
                     }
+                    changed = self.reloads.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        let served = self.reloads.borrow_and_update().served();
+                        self.desk.want(served);
+                    }
                 }
             }
         };
@@ -771,7 +794,7 @@ impl Server {
                 member,
             } => {
                 if self.role.as_ref() != Some(&role) {
-                    let served = self.station.current().config.served();
+                    let served = self.station.current().served();
                     self.calls.renew(&mut self.desk, served);
                     self.role = Some(role);
                 }
@@ -790,7 +813,7 @@ impl Server {
             }
             ToBox::Unbound => {
                 if self.role.take().is_some() {
-                    let served = self.station.current().config.served();
+                    let served = self.station.current().served();
                     self.calls.renew(&mut self.desk, served);
                 }
             }

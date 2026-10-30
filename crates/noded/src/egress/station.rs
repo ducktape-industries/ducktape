@@ -23,6 +23,27 @@ pub struct Serving {
 }
 
 impl Serving {
+    pub fn served(&self) -> Vec<String> {
+        let mut served = self.config.served();
+        for account in self.gateway.list() {
+            let unlisted = !served.contains(&account.service);
+            if unlisted {
+                served.push(account.service);
+            }
+        }
+        served
+    }
+
+    pub(super) fn serves_gateway(&self, name: &str) -> bool {
+        let named = self.config.gateway.contains(name);
+        let held = self
+            .gateway
+            .list()
+            .iter()
+            .any(|account| account.service == name);
+        named || held
+    }
+
     fn load(
         workspace: &Workspace,
         traffic: Traffic,
@@ -65,7 +86,7 @@ pub struct Station {
     traffic: Traffic,
     gateway: Arc<Gateway>,
     accounts: Accounts,
-    serving: watch::Sender<Arc<Serving>>,
+    serving: Arc<watch::Sender<Arc<Serving>>>,
     writing: Mutex<()>,
     local: Mutex<Option<(String, local_tools::Serving)>>,
 }
@@ -78,7 +99,10 @@ impl Station {
         let seal = Arc::new(seal.map_err(|error| Refused::Seal(error.to_string()))?);
         let serving = Serving::load(&workspace, traffic.clone(), gateway.clone())?;
         let (serving, _) = watch::channel(Arc::new(serving));
-        let accounts = Accounts::new(gateway.clone(), seal.clone());
+        let serving = Arc::new(serving);
+        let told = serving.clone();
+        let changed = Arc::new(move || told.send_modify(|_| ()));
+        let accounts = Accounts::new(gateway.clone(), seal.clone(), changed);
         Ok(Station {
             workspace,
             traffic,
@@ -168,8 +192,8 @@ impl Station {
         self.workspace.egress_grants()
     }
 
-    pub fn founder(&self) -> std::io::Result<Option<Vec<u8>>> {
-        self.workspace.founder()
+    pub fn operator(&self) -> std::io::Result<Option<Vec<u8>>> {
+        self.workspace.operator()
     }
 
     pub fn plan(&self, text: String) -> Result<Planned, Refused> {

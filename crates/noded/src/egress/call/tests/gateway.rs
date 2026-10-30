@@ -106,3 +106,39 @@ async fn a_pinned_call_answers_its_accounts_own_limit_and_an_account_not_held_fa
         matches!(&failed, Answer::Failed(reason) if reason.contains("holds no account"));
     assert!(holds_none, "{failed:?}");
 }
+
+#[tokio::test]
+async fn an_account_held_serves_its_service_with_no_gateway_in_egress_toml() {
+    let mut serving = two_accounts("held").await;
+    serving.config.gateway.clear();
+    let request = post("model", "/v1/messages", vec![("x-gateway-account", "b")]);
+    let response = output(ask(&serving, &request, b"{}").await);
+    assert_eq!(response.status, 200);
+    assert!(serving.served().contains(&"model".to_owned()));
+}
+
+#[tokio::test]
+async fn a_gateway_answers_harness_alone() {
+    let serving = two_accounts("harness-alone").await;
+    let request = post("model", "/v1/messages", vec![("x-gateway-account", "b")]);
+    let other = Caller {
+        program: "elsewhere",
+        ..CALLER
+    };
+    let unstreamed = |data| panic!("a whole request streamed {data:?}");
+    let called = answer(
+        &serving,
+        &other,
+        &request,
+        &Delivery::Whole,
+        b"{}".to_vec(),
+        &mut Unretried,
+        unstreamed,
+    )
+    .await;
+    let refused = matches!(
+        &called,
+        Called::Whole(Answer::Failed(reason)) if reason.contains("harness's requests only")
+    );
+    assert!(refused, "{called:?}");
+}

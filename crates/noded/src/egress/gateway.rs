@@ -11,6 +11,7 @@ use crate::egress::call::{Blocks, Caller, DEADLINE, HEARD, end_to_end, join, mer
 use crate::egress::station::Serving;
 use crate::egress::traffic::Incoming;
 
+const HARNESS: &str = "harness";
 const UNAUTHORIZED: u16 = 401;
 const LIMITED: u16 = 429;
 
@@ -65,6 +66,13 @@ pub(super) async fn to_gateway(
     blocks: &mut impl Blocks,
 ) -> Result<Incoming, String> {
     head.check_path().map_err(|refusal| refusal.sentence)?;
+    let from_harness = caller.program == HARNESS;
+    if !from_harness {
+        return Err(format!(
+            "{name} answers harness's requests only, and this one is {}'s",
+            caller.program
+        ));
+    }
     let gateway = &serving.gateway;
     let candidates = gateway.candidates(name, &Pin::of(&head.headers));
     let Some(last) = candidates.len().checked_sub(1) else {
