@@ -14,6 +14,7 @@ use commonware_storage::Context;
 use sha2::{Digest as _, Sha256};
 use state::{Committed, Overlay, Pinned, View};
 
+use crate::clock::{Clock, Entered, Owner};
 use crate::reads::{ReadSet, Recorder};
 use crate::unit::{self, Loaded, Runs, World};
 use crate::{
@@ -26,6 +27,7 @@ where
     E: Context + Spawner,
 {
     pub(crate) committed: Committed<'a, E>,
+    pub(crate) clock: Option<&'a Clock>,
     pub(crate) blobs: &'a Blobs,
     pub(crate) loaded: &'a Loaded,
     pub(crate) network: &'a [u8],
@@ -212,6 +214,10 @@ where
             .ok_or(Error::BlobUnavailable(*id))
     }
 
+    pub(crate) fn entered(&self, owner: Owner) -> Option<Entered<'a>> {
+        self.clock.map(|clock| clock.enter(owner))
+    }
+
     pub(crate) fn world(&self, height: u64, time: u64) -> World<'a, E> {
         World {
             store: self.committed,
@@ -223,6 +229,7 @@ where
             time,
             recorder: None,
             runs: Runs::Chain,
+            clock: self.clock,
         }
     }
 
@@ -373,6 +380,7 @@ where
     pub fn source(&self) -> Source<'_, E> {
         Source {
             committed: Committed::Pinned(&self.pinned),
+            clock: None,
             blobs: &self.blobs,
             loaded: &self.loaded,
             network: &self.network,

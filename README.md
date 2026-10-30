@@ -1573,7 +1573,10 @@ write, or one program commitment's merkleize, apply, commit, prune or reader,
 with that program), and for time spent outside its frames the slowest step of
 executing (`execute_step`: the program roster refresh, hooks, frames, batched
 hooks, scheduled runs, expired reads or the epoch record) with the slowest
-scheduled entry that ran (`scheduled`: entry id, target program, time). A kernel namespace is named as people read it
+scheduled entry that ran (`scheduled`: entry id, target program, time), and where its runs spent
+their time inside them (`inside`: the program with the most time of its own, all programs' own
+time, and the time spent waiting on state, blobs, queries into other programs, loading code and
+freezing or thawing parked runs; what executing spent beyond these was charged to no run). A kernel namespace is named as people read it
 (`abi::KERNEL_NAMES`: `$reads` as `kernel/reads`, `$parked` as `kernel/async`, and so on) on the
 way out; its state key keeps the `$` name, the tally counts by it, and the programs role takes no
 id under the kernel's owner `kernel/`. It tallies

@@ -1489,6 +1489,22 @@ fn execute_parts(execute: &host::Executing) -> String {
             ms(scheduled.spent)
         ));
     }
+    let inside = &execute.inside;
+    if let Some((program, spent)) = &inside.program {
+        parts.push(format!(
+            "inside_program={program} inside_program_ms={}",
+            ms(*spent)
+        ));
+    }
+    parts.push(format!(
+        "inside_programs_ms={} inside_state_ms={} inside_blobs_ms={} inside_queries_ms={} inside_loading_ms={} inside_parking_ms={}",
+        ms(inside.programs),
+        ms(inside.state),
+        ms(inside.blobs),
+        ms(inside.queries),
+        ms(inside.loading),
+        ms(inside.parking)
+    ));
     parts.join(" ")
 }
 
@@ -1563,6 +1579,17 @@ fn slow_of(
         program: part.program.map(str::to_owned),
         ms: ms(part.spent),
     });
+    let inside = &phases.execute.inside;
+    let inside = crate::health::Inside {
+        program: inside.program.as_ref().map(|(program, _)| program.clone()),
+        program_ms: inside.program.as_ref().map_or(0, |(_, spent)| ms(*spent)),
+        programs_ms: ms(inside.programs),
+        state_ms: ms(inside.state),
+        blobs_ms: ms(inside.blobs),
+        queries_ms: ms(inside.queries),
+        loading_ms: ms(inside.loading),
+        parking_ms: ms(inside.parking),
+    };
     let scheduled = phases
         .execute
         .scheduled
@@ -1592,6 +1619,7 @@ fn slow_of(
         commit_step,
         execute_step,
         scheduled,
+        inside,
     })
 }
 
@@ -2593,6 +2621,46 @@ mod tests {
             let keys = format!("keys={}", commit.wrote.keys);
             assert!(commit_parts(&phases.commit).contains(&keys), "{phases:?}");
         });
+    }
+
+    #[test]
+    fn a_slow_block_names_where_its_runs_spent_their_time_inside_them() {
+        let mut phases = Phases {
+            total: Duration::from_millis(5700),
+            executing: Duration::from_millis(5695),
+            ..Phases::default()
+        };
+        phases.execute.inside = host::Inside {
+            program: Some(("harness".into(), Duration::from_millis(900))),
+            programs: Duration::from_millis(950),
+            state: Duration::from_millis(4200),
+            blobs: Duration::from_millis(300),
+            parking: Duration::from_millis(40),
+            ..host::Inside::default()
+        };
+        let kept = slow_of(&phases, 1, 1000, 0, Duration::ZERO).unwrap();
+        assert_eq!(
+            kept.inside,
+            crate::health::Inside {
+                program: Some("harness".to_owned()),
+                program_ms: 900,
+                programs_ms: 950,
+                state_ms: 4200,
+                blobs_ms: 300,
+                parking_ms: 40,
+                ..crate::health::Inside::default()
+            }
+        );
+        let parts = execute_parts(&phases.execute);
+        assert!(
+            parts.contains("inside_program=harness inside_program_ms=900"),
+            "{parts}"
+        );
+        assert!(
+            parts.contains("inside_programs_ms=950 inside_state_ms=4200"),
+            "{parts}"
+        );
+        assert!(parts.contains("inside_parking_ms=40"), "{parts}");
     }
 
     #[test]

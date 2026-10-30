@@ -1,4 +1,5 @@
 mod answering;
+mod clock;
 mod crypto;
 mod namespace;
 mod parked;
@@ -32,12 +33,14 @@ use state::{
     valid_program_id,
 };
 
+use crate::clock::Clock;
 use crate::parked::Waiter;
 use crate::parking::{Run, Segment, Start, Status};
 use crate::reads::Recorder;
 use crate::unit::{Emitted, Frame, Loaded, World, refusal_of};
 
 pub use blob::Promoted;
+pub use clock::Inside;
 pub use namespace::{
     BLOBS, INDEXED_AT, NETWORK, PARKED, PROGRAMS, RECENT, RESERVED, SPENT, epoch_validators,
 };
@@ -211,6 +214,7 @@ pub struct Executing {
     pub scheduled: Option<Scheduled>,
     pub expiring: Duration,
     pub recording: Duration,
+    pub inside: Inside,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -325,6 +329,7 @@ where
     roster_streak: u64,
     rename_streaks: BTreeMap<ProgramId, u64>,
     spent: Spent,
+    clock: Clock,
     layout_from: u64,
     reads_from: u64,
     preparation_responder: Option<Responder>,
@@ -606,6 +611,7 @@ where
             parent: None,
             roles: roles.clone(),
             loaded: Loaded::new(genesis.limits, None, counted_depth_from),
+            clock: Clock::default(),
             hook_streaks: BTreeMap::new(),
             scheduler_streak: 0,
             roster_streak: 0,
@@ -798,6 +804,7 @@ where
             parent,
             roles,
             loaded: Loaded::new(limits, None, counted_depth_from),
+            clock: Clock::default(),
             hook_streaks: BTreeMap::new(),
             scheduler_streak: 0,
             roster_streak: 0,
@@ -871,6 +878,7 @@ where
     pub fn source(&self) -> Source<'_, E> {
         Source {
             committed: Committed::Live(&self.store),
+            clock: Some(&self.clock),
             blobs: &self.blobs,
             loaded: &self.loaded,
             network: &self.network,
@@ -1111,6 +1119,7 @@ where
 
     pub async fn apply(&mut self, block: Block) -> Result<Applied> {
         let started = self.store.clock().current();
+        self.clock.take();
         let expected = self.next_height()?;
         let in_sequence = block.height == expected;
         if !in_sequence {
@@ -1241,6 +1250,7 @@ where
                 scheduled: ran.slowest,
                 expiring: expired.duration_since(ran_at).unwrap_or_default(),
                 recording: executed.duration_since(expired).unwrap_or_default(),
+                inside: self.clock.take(),
             },
             committing: committed.duration_since(executed).unwrap_or_default(),
             commit,
@@ -2291,6 +2301,7 @@ where
                 changed.push(program.clone());
             }
         }
+        self.prepare_scheduled(height, time, overlay, stage).await?;
         self.fill_roles(roles, overlay)?;
         for program in changed {
             let cancelled = self
@@ -2300,6 +2311,38 @@ where
             receipts.extend(cancelled);
         }
         Ok(receipts)
+    }
+
+    async fn prepare_scheduled(
+        &self,
+        height: u64,
+        time: u64,
+        overlay: &Overlay,
+        stage: &Stage,
+    ) -> Result<()> {
+        let reply = unit::query(
+            self.world(height, time),
+            vec![overlay],
+            stage,
+            &[],
+            Origin::System,
+            self.role(role::PROGRAMS)?.clone(),
+            abi::encode(&programs::Query::At(u64::MAX - 1)),
+            &mut self.loaded.limits().fuel,
+        )
+        .await?;
+        let Ok(Ok(programs::Reply::Programs(entries))) =
+            reply.map(|bytes| abi::decode::<programs::Reply>(&bytes))
+        else {
+            return Ok(());
+        };
+        let scheduled = entries
+            .into_iter()
+            .filter(|entry| self.loaded.code(&entry.program) != Some(entry.code))
+            .map(|entry| entry.code)
+            .collect();
+        self.loaded.prepare(&scheduled, &self.blobs);
+        Ok(())
     }
 
     async fn roster_roles(

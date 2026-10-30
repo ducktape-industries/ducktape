@@ -11,6 +11,7 @@ use runtime::{Image, OUT_OF_FUEL, Suspended};
 use state::{Checkpoint, Overlay};
 
 use crate::Source;
+use crate::clock::{Owner, Wait};
 use crate::parked::{self, Parked, Waiter};
 use crate::unit::{self, Called, Frame, Resumed, refusal_of};
 use crate::{Result, deepest_nesting, rejected};
@@ -248,7 +249,10 @@ where
         frame: &mut Frame,
         depth: u32,
     ) -> Result<Run> {
-        let image = match self.loaded.runtime(env.height).freeze(&suspended).await {
+        let parking = self.entered(Owner::Wait(Wait::Parking));
+        let frozen = self.loaded.runtime(env.height).freeze(&suspended).await;
+        drop(parking);
+        let image = match frozen {
             Ok(image) => image,
             Err(fault) => {
                 return self
@@ -572,10 +576,12 @@ where
         }
         let running = self.loaded.code(&program);
         let same_code = running == Some(record.code);
+        let loading = self.entered(Owner::Wait(Wait::Loading));
         let module = self
             .loaded
             .module_at(&program, height, self.blobs, &*stage)?
             .and_then(std::result::Result::ok);
+        drop(loading);
         let (true, Some(module)) = (same_code, module) else {
             let cancelled = awaits::cancelled(&program);
             let ran = self
@@ -593,12 +599,14 @@ where
                 .await?;
             return Ok(ran.receipt);
         }
-        let suspended = match self
+        let parking = self.entered(Owner::Wait(Wait::Parking));
+        let thawed = self
             .loaded
             .runtime(height)
             .thaw(&module, &image, &mut frame.fuel)
-            .await
-        {
+            .await;
+        drop(parking);
+        let suspended = match thawed {
             Ok(suspended) => suspended,
             Err(fault) => {
                 let refusal = refusal_of(fault);

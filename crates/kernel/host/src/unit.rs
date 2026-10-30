@@ -1,6 +1,6 @@
 use std::borrow::Cow;
-use std::collections::BTreeMap;
-use std::sync::{Arc, OnceLock};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use abi::role::awaits::{Answer, FrameId, Ticket};
 use abi::role::identity::AccountNumber;
@@ -15,6 +15,7 @@ use commonware_storage::Context;
 use runtime::{Code, Fault, Limits, Ran, Runtime, Suspended};
 use state::{Committed, Overlay, Reads, View};
 
+use crate::clock::{Clock, Entered, Owner, Wait};
 use crate::reads::{ReadSet, Recorder};
 use crate::{Error, Result, crypto, namespace, parked};
 
@@ -27,6 +28,30 @@ pub struct Loaded {
     query_fuel: Option<u64>,
     programs: BTreeMap<ProgramId, Slot>,
     places: Places,
+    prepared: Prepared,
+}
+
+#[derive(Clone, Default)]
+struct Prepared(Arc<Mutex<BTreeMap<BlobId, Cells>>>);
+
+#[derive(Clone, Default)]
+struct Cells {
+    native: Compiled,
+    counted: Compiled,
+}
+
+impl Prepared {
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<BlobId, Cells>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn cells(&self, code: &BlobId) -> Cells {
+        self.lock().get(code).cloned().unwrap_or_default()
+    }
+
+    fn take(&self, code: &BlobId) -> Option<Cells> {
+        self.lock().remove(code)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -85,6 +110,7 @@ impl Loaded {
             query_fuel,
             programs: BTreeMap::new(),
             places: Places::default(),
+            prepared: Prepared::default(),
         }
     }
 
@@ -101,6 +127,10 @@ impl Loaded {
 
     fn counts_depth_at(&self, height: u64) -> bool {
         height >= self.counted_depth_from
+    }
+
+    fn counts_depth(&self) -> bool {
+        self.counted_depth_from < u64::MAX
     }
 
     pub fn counted_depth_from(&self) -> u64 {
@@ -167,7 +197,38 @@ impl Loaded {
         blobs: &Layered<'_>,
         id: &BlobId,
     ) -> Result<Option<std::result::Result<Code, Fault>>> {
-        compile(&self.runtime, blobs, id)
+        compiled_once(&self.runtime, &self.prepared.cells(id).native, id, blobs)
+    }
+
+    pub fn prepare(&self, scheduled: &BTreeSet<BlobId>, blobs: &Blobs) {
+        let mut prepared = self.prepared.lock();
+        prepared.retain(|code, _| scheduled.contains(code));
+        for code in scheduled {
+            if prepared.contains_key(code) || !blobs.has(code) {
+                continue;
+            }
+            let cells = Cells::default();
+            prepared.insert(*code, cells.clone());
+            let (native, counted) = (self.runtime.clone(), self.counted.clone());
+            let counts = self.counts_depth();
+            let (code, blobs) = (*code, blobs.clone());
+            let compiling = std::thread::Builder::new()
+                .name("prepare-code".to_owned())
+                .spawn(move || {
+                    let stage = Stage::default();
+                    let layered = Layered {
+                        stage: &stage,
+                        blobs: &blobs,
+                    };
+                    let _ = compiled_once(&native, &cells.native, &code, &layered);
+                    if counts {
+                        let _ = compiled_once(&counted, &cells.counted, &code, &layered);
+                    }
+                });
+            if compiling.is_err() {
+                prepared.remove(&code);
+            }
+        }
     }
 
     pub fn metered(
@@ -179,7 +240,10 @@ impl Loaded {
         let Some(Slot::Running { code, metered, .. }) = self.programs.get(program) else {
             return Ok(None);
         };
-        compiled_once(&self.queries, metered, code, blobs, stage).map(Some)
+        let layered = Layered { stage, blobs };
+        compiled_once(&self.queries, metered, code, &layered)?
+            .ok_or(Error::BlobUnavailable(*code))
+            .map(Some)
     }
 
     pub fn module_at(
@@ -201,17 +265,24 @@ impl Loaded {
         if !self.counts_depth_at(height) {
             return Ok(Some(Ok(Cow::Borrowed(module))));
         }
-        let compiled = compiled_once(&self.counted, counted, code, blobs, stage)?;
+        let layered = Layered { stage, blobs };
+        let compiled = compiled_once(&self.counted, counted, code, &layered)?
+            .ok_or(Error::BlobUnavailable(*code))?;
         Ok(Some(compiled.map(Cow::Owned)))
     }
 
     pub fn admit(&mut self, program: ProgramId, code: BlobId, module: Code) {
+        let counted = self
+            .prepared
+            .take(&code)
+            .map(|cells| cells.counted)
+            .unwrap_or_default();
         self.programs.insert(
             program,
             Slot::Running {
                 code,
                 module,
-                counted: Compiled::default(),
+                counted,
                 metered: Compiled::default(),
             },
         );
@@ -257,65 +328,76 @@ impl Loaded {
     pub fn sync(&mut self, wanted: &BTreeMap<ProgramId, BlobId>, blobs: &Blobs) -> Result<()> {
         self.programs
             .retain(|program, _| wanted.contains_key(program));
+        let stale: Vec<(&ProgramId, &BlobId)> = wanted
+            .iter()
+            .filter(|(program, code)| self.running(program) != Some(*code))
+            .collect();
+        let loaded = &*self;
+        let slots: Vec<Result<Slot>> = std::thread::scope(|scope| {
+            let loading: Vec<_> = stale
+                .iter()
+                .map(|(program, code)| scope.spawn(move || loaded.slot(program, code, blobs)))
+                .collect();
+            loading
+                .into_iter()
+                .map(|slot| {
+                    slot.join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                })
+                .collect()
+        });
+        for ((program, _), slot) in stale.iter().zip(slots) {
+            self.programs.insert((*program).clone(), slot?);
+        }
+        Ok(())
+    }
+
+    fn slot(&self, program: &ProgramId, code: &BlobId, blobs: &Blobs) -> Result<Slot> {
         let stage = Stage::default();
         let layered = Layered {
             stage: &stage,
             blobs,
         };
-        for (program, code) in wanted {
-            let running_this_code = self.running(program) == Some(code);
-            if running_this_code {
-                continue;
-            }
-            let slot = match self.load(&layered, code)? {
-                None => Slot::Awaiting { code: *code },
-                Some(Err(fault)) => {
-                    return Err(Error::Load {
-                        program: program.clone(),
-                        code: *code,
-                        fault,
-                    });
-                }
-                Some(Ok(module)) => Slot::Running {
+        let module = match self.load(&layered, code)? {
+            None => return Ok(Slot::Awaiting { code: *code }),
+            Some(Err(fault)) => {
+                return Err(Error::Load {
+                    program: program.clone(),
                     code: *code,
-                    module,
-                    counted: Compiled::default(),
-                    metered: Compiled::default(),
-                },
-            };
-            self.programs.insert(program.clone(), slot);
+                    fault,
+                });
+            }
+            Some(Ok(module)) => module,
+        };
+        let counted = Compiled::default();
+        if self.counts_depth() {
+            compiled_once(&self.counted, &counted, code, &layered)?;
         }
-        Ok(())
+        Ok(Slot::Running {
+            code: *code,
+            module,
+            counted,
+            metered: Compiled::default(),
+        })
     }
 }
 
 fn compiled_once(
     runtime: &Runtime,
     cell: &Compiled,
-    code: &BlobId,
-    blobs: &Blobs,
-    stage: &Stage,
-) -> Result<std::result::Result<Code, Fault>> {
-    if let Some(compiled) = cell.get() {
-        return Ok(compiled.clone());
-    }
-    let layered = Layered { stage, blobs };
-    let compiled = compile(runtime, &layered, code)?.ok_or(Error::BlobUnavailable(*code))?;
-    Ok(cell.get_or_init(|| compiled).clone())
-}
-
-fn compile(
-    runtime: &Runtime,
-    blobs: &Layered<'_>,
     id: &BlobId,
+    blobs: &Layered<'_>,
 ) -> Result<Option<std::result::Result<Code, Fault>>> {
+    if let Some(compiled) = cell.get() {
+        return Ok(Some(compiled.clone()));
+    }
     let Some(framed) = blobs.framed(id)? else {
         return Ok(None);
     };
     let (_, body) = blob::parse(&framed).ok_or_else(|| {
         Error::Blobs(blob::Error::Corrupt(*id, "the frame does not parse".into()))
     })?;
-    Ok(Some(runtime.load(body)))
+    Ok(Some(cell.get_or_init(|| runtime.load(body)).clone()))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -337,6 +419,7 @@ where
     pub time: u64,
     pub recorder: Option<&'a Recorder>,
     pub runs: Runs,
+    pub clock: Option<&'a Clock>,
 }
 
 impl<E> Clone for World<'_, E>
@@ -350,7 +433,7 @@ where
 
 impl<E> Copy for World<'_, E> where E: Context + Spawner {}
 
-impl<E> World<'_, E>
+impl<'a, E> World<'a, E>
 where
     E: Context + Spawner,
 {
@@ -358,6 +441,14 @@ where
         if let Some(recorder) = self.recorder {
             recorder.note(note);
         }
+    }
+
+    fn entered(&self, owner: Owner) -> Option<Entered<'a>> {
+        self.clock.map(|clock| clock.enter(owner))
+    }
+
+    fn waiting(&self, op: &HostOp) -> Option<Entered<'a>> {
+        Wait::of(op).and_then(|wait| self.entered(Owner::Wait(wait)))
     }
 }
 
@@ -550,6 +641,7 @@ where
     E: Context + Spawner,
 {
     async fn call(&mut self, op: HostOp, fuel: &mut Option<u64>) -> HostReply {
+        let _waiting = self.world.waiting(&op);
         let result = match op {
             HostOp::Respond(bytes) => {
                 self.response.extend(bytes);
@@ -689,10 +781,12 @@ where
     E: Context + Spawner,
 {
     world.note(|reads| reads.point(namespace::PROGRAMS, env.me.as_bytes()));
+    let loading = world.entered(Owner::Wait(Wait::Loading));
     let (runtime, module) = match runner(world, stage, &env.me, env.height)? {
         Ok(runner) => runner,
         Err(refusal) => return Ok(Err(refusal)),
     };
+    drop(loading);
     let invocation = Invocation {
         env: env.clone(),
         call,
@@ -706,7 +800,9 @@ where
         response: Vec::new(),
         fault: None,
     };
+    let running = world.entered(Owner::Program(unit.env.me.clone()));
     let verdict = runtime.run(&module, invocation, &mut unit, fuel).await;
+    drop(running);
     if let Some(fault) = unit.fault {
         return Err(fault);
     }
@@ -1100,6 +1196,7 @@ where
     E: Context + Spawner,
 {
     async fn call(&mut self, op: HostOp, fuel: &mut Option<u64>) -> HostReply {
+        let _waiting = self.world.waiting(&op);
         let place = self.place();
         let result = match op {
             HostOp::Set { key, value } => self.note(&key, None).map(|()| {
@@ -1193,6 +1290,7 @@ where
     E: Context + Spawner,
 {
     let height = invocation.env.height;
+    let loading = world.entered(Owner::Wait(Wait::Loading));
     let module = match world
         .loaded
         .module_at(program, height, world.blobs, &*stage)?
@@ -1211,6 +1309,7 @@ where
         }
         Some(Ok(module)) => module,
     };
+    drop(loading);
     let checkpoint = overlay.checkpoint();
     let mut fuel = frame.fuel;
     let may_park = matches!(
@@ -1239,6 +1338,7 @@ where
             touched: BTreeMap::new(),
         };
         let runtime = world.loaded.runtime(height);
+        let _running = world.entered(Owner::Program(program.to_owned()));
         let verdict = match (suspended, may_park) {
             (Some(suspended), _) => {
                 runtime
@@ -1347,8 +1447,91 @@ pub(crate) fn discard_unrostered(
 
 #[cfg(test)]
 mod tests {
-    use super::Loaded;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+
+    use abi::HashKind;
+    use blob::{Blobs, Layered, Stage};
     use runtime::Limits;
+
+    use super::{Loaded, Slot};
+
+    const EMPTY_MODULE: &[u8] = b"\0asm\x01\0\0\0";
+
+    fn held(dir: &tempfile::TempDir) -> (Blobs, abi::BlobId) {
+        let blobs = Blobs::open(dir.path()).unwrap();
+        let mut stage = Stage::default();
+        let code = stage
+            .put(HashKind::Sha256, "program", EMPTY_MODULE)
+            .unwrap();
+        blobs.promote(stage).unwrap();
+        (blobs, code)
+    }
+
+    fn counted(loaded: &Loaded, program: &str) -> super::Compiled {
+        match loaded.programs.get(program) {
+            Some(Slot::Running { counted, .. }) => counted.clone(),
+            _ => panic!("{program} is not running"),
+        }
+    }
+
+    #[test]
+    fn a_scheduled_code_is_compiled_ahead_and_its_admission_runs_what_was_compiled() {
+        let dir = tempfile::tempdir().unwrap();
+        let (blobs, code) = held(&dir);
+        let mut loaded = Loaded::new(Limits::default(), None, 0);
+        loaded.prepare(&BTreeSet::from([code]), &blobs);
+        let prepared = loaded.prepared.cells(&code);
+        let unstaged = Stage::default();
+        let layered = Layered {
+            stage: &unstaged,
+            blobs: &blobs,
+        };
+        let module = loaded.load(&layered, &code).unwrap().unwrap().unwrap();
+        assert!(prepared.native.get().is_some());
+        loaded.admit("p".to_owned(), code, module);
+        assert!(Arc::ptr_eq(&counted(&loaded, "p"), &prepared.counted));
+        assert!(loaded.prepared.lock().is_empty());
+        let ran = loaded.module_at("p", 1, &blobs, &unstaged).unwrap();
+        assert!(matches!(ran, Some(Ok(_))));
+    }
+
+    #[test]
+    fn only_codes_still_scheduled_and_held_stay_prepared() {
+        let dir = tempfile::tempdir().unwrap();
+        let (blobs, code) = held(&dir);
+        let missing = abi::BlobId::Sha256([7; 32]);
+        let loaded = Loaded::new(Limits::default(), None, 0);
+        loaded.prepare(&BTreeSet::from([code, missing]), &blobs);
+        assert_eq!(
+            loaded.prepared.lock().keys().copied().collect::<Vec<_>>(),
+            vec![code]
+        );
+        loaded.prepare(&BTreeSet::new(), &blobs);
+        assert!(loaded.prepared.lock().is_empty());
+    }
+
+    #[test]
+    fn a_node_that_starts_compiles_every_running_programs_counted_module_before_its_first_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let (blobs, code) = held(&dir);
+        let mut loaded = Loaded::new(Limits::default(), None, 0);
+        let wanted = BTreeMap::from([("a".to_owned(), code), ("b".to_owned(), code)]);
+        loaded.sync(&wanted, &blobs).unwrap();
+        assert!(counted(&loaded, "a").get().is_some());
+        assert!(counted(&loaded, "b").get().is_some());
+    }
+
+    #[test]
+    fn a_network_that_never_counts_depth_compiles_no_counted_module() {
+        let dir = tempfile::tempdir().unwrap();
+        let (blobs, code) = held(&dir);
+        let mut loaded = Loaded::new(Limits::default(), None, u64::MAX);
+        loaded
+            .sync(&BTreeMap::from([("a".to_owned(), code)]), &blobs)
+            .unwrap();
+        assert!(counted(&loaded, "a").get().is_none());
+    }
 
     #[test]
     fn a_frame_below_the_activation_runs_on_the_native_runtime_and_one_at_it_on_the_counted() {

@@ -56,6 +56,20 @@ pub(crate) struct Slow {
     pub(crate) commit_step: Option<Step>,
     pub(crate) execute_step: Option<Step>,
     pub(crate) scheduled: Option<Scheduled>,
+    pub(crate) inside: Inside,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct Inside {
+    #[serde(serialize_with = "shown_if_named")]
+    pub(crate) program: Option<String>,
+    pub(crate) program_ms: u64,
+    pub(crate) programs_ms: u64,
+    pub(crate) state_ms: u64,
+    pub(crate) blobs_ms: u64,
+    pub(crate) queries_ms: u64,
+    pub(crate) loading_ms: u64,
+    pub(crate) parking_ms: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -384,6 +398,7 @@ mod tests {
             commit_step: None,
             execute_step: None,
             scheduled: None,
+            inside: Inside::default(),
         }
     }
 
