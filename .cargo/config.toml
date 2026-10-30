@@ -1,6 +1,5 @@
-# fetch git dependencies (fluent31) with the git CLI instead of
-# libgit2: a `url.insteadOf` rewrite to ssh breaks cargo's built-in fetcher,
-# while the real git binary picks up the usual ssh agent/keys.
+# fetch git dependencies (fluent31, from forge) with the git CLI instead of
+# libgit2: only the CLI runs git-remote-duck for their duck:// URLs.
 [net]
 git-fetch-with-cli = true
 

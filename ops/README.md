@@ -46,12 +46,12 @@ A roll to a new node contract follows `node-roll/README.md`: who is told, what i
 
 - `k8s/deploy NETWORK COMMIT [--found]` builds `k8s/Containerfile`: its
   first stage builds ducktape from `git archive COMMIT` with Rust 1.96.1 on
-  Debian trixie, and the image runs that binary on trixie. Cargo.toml pins
-  fluent31 by GitHub's URL, so any machine builds core as it is; the build
-  stage rewrites that URL to forge
-  (`url.duck://duckpond-725bcad1/forge/fluent31.insteadOf`) and fetches it
-  with the pinned git-remote-duck (`k8s/git-remote-duck`), so our images
-  take fluent31 from forge. It pushes the image to
+  Debian trixie, and the image runs that binary on trixie. Cargo.toml names
+  fluent31 on forge, and the build stage fetches it with the pinned
+  git-remote-duck (`k8s/git-remote-duck`). A commit from before change 569
+  names fluent31 by GitHub's URL; the build stage rewrites that URL to forge
+  (`url.duck://duckpond-725bcad1/forge/fluent31.insteadOf`), so those images
+  take fluent31 from forge too. It pushes the image to
   the registry on the cluster node (`DEPLOY_NODE`, default
   `fabrics@fabrics-1`, at its `127.0.0.1:5000`), and applies
   `k8s/network.yaml`: the namespace `NETWORK` and the claim `home`, whose
