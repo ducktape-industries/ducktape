@@ -119,6 +119,18 @@ pub fn attempt_live(reply: &Value, attempt: u32) -> bool {
     placed && same
 }
 
+pub fn declared(kind: &Value, readings: Vec<(String, u64)>) -> Vec<(String, u64)> {
+    let meters = kind["kind"]["spec"]["meters"].as_array();
+    let reported = |name: &str| {
+        let mut meters = meters.into_iter().flatten();
+        meters.any(|meter| meter["name"] == name && meter["reported_by"] == "provider")
+    };
+    readings
+        .into_iter()
+        .filter(|(name, _)| reported(name))
+        .collect()
+}
+
 pub fn beat_due(height: u64, last: u64) -> bool {
     height.saturating_sub(last) >= DEFAULT_WAIT / 2
 }
@@ -141,6 +153,24 @@ pub fn run_name(offer: &str, tag: &str, request: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_report_carries_only_the_readings_its_kind_says_a_provider_reports() {
+        let kind = serde_json::json!({ "kind": { "spec": { "meters": [
+            { "name": "cpu_ms", "reported_by": "provider" },
+            { "name": "calls", "reported_by": "chain" },
+        ] } } });
+        let readings = vec![
+            ("cpu_ms".to_owned(), 7),
+            ("calls".to_owned(), 1),
+            ("x".to_owned(), 2),
+        ];
+        assert_eq!(
+            declared(&kind, readings.clone()),
+            [("cpu_ms".to_owned(), 7)]
+        );
+        assert!(declared(&serde_json::json!({ "kind": null }), readings).is_empty());
+    }
 
     #[test]
     fn an_attempt_is_live_only_while_resources_holds_it_placed() {

@@ -38,6 +38,7 @@ pub struct Workload {
     pub keep: String,
     pub outputs: bool,
     pub hold: bool,
+    pub label: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -135,6 +136,7 @@ impl Workload {
             keep,
             outputs,
             hold: asked["hold"].as_bool().unwrap_or(false),
+            label: optional(&asked["label"]),
         })
     }
 }
@@ -801,11 +803,11 @@ async fn cleared(kill: &Kill) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::machine::decide::{Outcome, ended};
 
-    fn workload(command: &[&str]) -> Workload {
+    pub(in crate::machine) fn workload(command: &[&str]) -> Workload {
         Workload {
             toolchain: None,
             command: command.iter().map(|part| part.to_string()).collect(),
@@ -815,6 +817,7 @@ mod tests {
             keep: "/shared/x".into(),
             outputs: false,
             hold: false,
+            label: None,
         }
     }
 

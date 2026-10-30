@@ -1108,7 +1108,13 @@ of `/proc/stat` since its last beat, in millicores) and `cpu_m`, `memory_used`
 and `memory` (`/proc/meminfo`, total less available), `disk_used` and `disk`
 (statvfs of its work root), and `network_received` and `network_sent` (bytes
 over the host's `en*`, `eth*` and `wl*` interfaces), each left out when it can't
-be read. It withdraws when it stops. A machine that loses its node's block stream
+be read. Each running run adds `run.<request>.<attempt>.node.<name>` (1),
+`cpu_used_m` (its process tree's CPU time since the last beat, in millicores),
+`memory_used` (the tree's resident bytes) and `disk_used` (the blocks its folder
+and cache layer hold); the machine samples each running run's tree from `/proc`
+on every block it follows, the root's descendants by parent, each one's
+utime+stime plus cutime+cstime of the children it reaped, and its
+`write_bytes`. It withdraws when it stops. A machine that loses its node's block stream
 keeps its runs and run API going and follows again a block time later, as often
 as it takes. On the first block it hears again it beats at once, which makes a
 lapsed offer ready again, and asks resources (`request`) after each run it holds:
@@ -1122,7 +1128,7 @@ from which the machine reads who sent it (egress `Sender`) and which
 resources placement it is (egress `Placed`).
 
 - `POST /v1/runs` `{toolchain, command, env, inputs, workdir, keep: {to,
-  outputs}, hold}`, each input `{path, forge: {repo, commit}}`, `{path, files: {path,
+  outputs}, hold, label}`, each input `{path, forge: {repo, commit}}`, `{path, files: {path,
   snapshot}}` or `{path, blob}`, starts a run named `<machine>-<tag>-<request>`
   and answers 201 `{run: {name, requester, placement}}`; a toolchain the
   machine does not hold, or a forge input with no `git-remote-duck` on its
@@ -1155,7 +1161,18 @@ every file it wrote to `$OUT` unless `keep.outputs` is `blobs`, which puts
 each as a blob of kind `output` and names it in the end (`{path, blob,
 size}`). Exit 0 is `passed`, any other exit or a signal `failed`, a run it was
 told to stop `cancelled`, and one it could not start or wait for `errored`;
-the machine reports that outcome to resources.
+the machine reports that outcome to resources, with readings: `wall_ms` (from
+the call that started it), `cpu_ms` and `disk_written` (its tree's CPU time and
+`write_bytes` as of the last block it was sampled on, each process's own plus
+the children it reaped), `memory_peak` (the most its tree held on any block)
+and, when cargo locked a profile folder in its cache layer, `cache_compiled`
+(the `.fingerprint` units the run wrote there); one that can't be read is left
+out. It reads its kind first and sends only the readings the kind names as
+provider meters, so a kind without them still records the run's end. Once egress
+vouched for who asked, the machine describes the run to resources (`Describe`,
+a blob of kind `card`): `{pod, node, requester, label, inputs, containers:
+[{name: run, image: toolchain, command, workdir, env names}], kept}`, never an
+env value.
 
 Each run starts inside bubblewrap (`[machine] bwrap`, an absolute path, else
 `bwrap` found on the machine's `PATH` at start; 0.10 or later, for `--overlay`),

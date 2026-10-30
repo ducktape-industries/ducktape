@@ -34,6 +34,7 @@ pub struct Held {
     pub forget: AtomicBool,
     pub phase: watch::Receiver<Phase>,
     pub stop: Mutex<Option<oneshot::Sender<Ending>>>,
+    pub meter: Arc<super::meter::Meter>,
 }
 
 pub type Runs = Mutex<BTreeMap<String, Arc<Held>>>;
@@ -164,7 +165,9 @@ async fn started(
         forget: AtomicBool::new(false),
         phase: heard,
         stop: Mutex::new(Some(stop)),
+        meter: Arc::new(super::meter::Meter::new()),
     });
+    let kept = held.clone();
     let fresh = offered
         .runs
         .lock()
@@ -190,7 +193,7 @@ async fn started(
     tokio::spawn(
         offered
             .clone()
-            .ran(name.clone(), workload, claim, phase, stopping),
+            .ran(name.clone(), workload, claim, phase, stopping, kept),
     );
     let made = json!({ "run": { "name": name, "requester": requester, "placement": [placement, attempt] } });
     Ok((StatusCode::CREATED, axum::Json(made)).into_response())

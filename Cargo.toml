@@ -81,7 +81,7 @@ tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots", "
 tower-http = "0.6"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
 tikv-jemallocator = { version = "0.6.1", features = ["unprefixed_malloc_on_supported_platforms"] }
-rustix = { version = "1", features = ["fs", "process", "thread"] }
+rustix = { version = "1", features = ["fs", "param", "process", "thread"] }
 arc-swap = "1"
 
 # commonware — one ecosystem, version-aligned (see auto-memory reference_qmdb_commonware).

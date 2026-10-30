@@ -4,8 +4,10 @@
 mod api;
 mod backend;
 mod cache;
+mod card;
 mod decide;
 mod load;
+mod meter;
 mod out;
 mod vouch;
 mod wrap;
@@ -442,7 +444,8 @@ impl Offered {
             Ok(mut cpu) => std::mem::replace(&mut *cpu, sample.cpu),
             Err(_) => None,
         };
-        let readings = load::readings(&self.machine.name, before, &sample);
+        let mut readings = load::readings(&self.machine.name, before, &sample);
+        readings.extend(self.run_readings().await);
         let beat =
             json!({ "beat": { "name": self.machine.name, "free": free, "readings": readings } });
         self.shared
@@ -450,6 +453,45 @@ impl Offered {
             .resources(beat, Landing::Pool)
             .await
             .map(|_| ())
+    }
+
+    fn running(&self) -> Vec<Arc<api::Held>> {
+        let runs = self.runs.lock();
+        let held = runs.map(|runs| runs.values().cloned().collect::<Vec<_>>());
+        let running = |run: &Arc<api::Held>| matches!(*run.phase.borrow(), Phase::Running);
+        held.unwrap_or_default()
+            .into_iter()
+            .filter(running)
+            .collect()
+    }
+
+    async fn sample(&self) {
+        let running = self.running();
+        if running.is_empty() {
+            return;
+        }
+        let sampled = backend::blocking(move || {
+            let (procs, page) = (meter::procs(), meter::page());
+            for run in running {
+                run.meter.sample(&procs, page, meter::written_by);
+            }
+            Ok(())
+        });
+        let _ = sampled.await;
+    }
+
+    async fn run_readings(&self) -> Vec<(String, u64)> {
+        let hz = meter::hz();
+        let mut readings = Vec::new();
+        for run in self.running() {
+            let (request, attempt) = run.placement;
+            let key = format!("run.{request}.{attempt}");
+            readings.extend(run.meter.beat(&key, &self.machine.name, hz));
+            let folders = run.meter.folders();
+            let held = backend::blocking(move || Ok(meter::held(&folders))).await;
+            readings.push((format!("{key}.disk_used"), held.unwrap_or(0)));
+        }
+        readings
     }
 
     async fn withdraw(&self) -> Result<(), String> {
@@ -526,6 +568,7 @@ impl Offered {
         claim: vouch::Claim,
         phase: watch::Sender<Phase>,
         mut stop: oneshot::Receiver<Ending>,
+        held: Arc<api::Held>,
     ) {
         self.running.fetch_add(1, Ordering::SeqCst);
         let vouched = match &self.shared.vouching {
@@ -540,16 +583,42 @@ impl Offered {
                 )),
             },
         };
-        let ended = self
-            .through(&name, claim.requester, &workload, &phase, stop, vouched)
+        if vouched.is_ok() {
+            let card = card::card(&name, &self.machine.name, claim.requester, &workload);
+            let path = self
+                .shared
+                .work
+                .join(&self.machine.name)
+                .join(format!("{name}.card"));
+            let (described, run, placement) = (self.clone(), name.clone(), claim.placement);
+            tokio::spawn(async move {
+                let talk = &described.shared.talk;
+                if let Err(error) = card::describe(talk, path, placement, card).await {
+                    tracing::warn!(
+                        target: TARGET,
+                        event = "machine_run_undescribed",
+                        %run,
+                        %error,
+                        "resources took no card of the run"
+                    );
+                }
+            });
+        }
+        let (ended, readings) = self
+            .through(&name, &held, &workload, &phase, stop, vouched)
             .await;
         let (request, attempt) = claim.placement;
         self.running.fetch_sub(1, Ordering::SeqCst);
+        let kind = json!({ "kind": { "name": KIND } });
+        let readings = match self.shared.talk.resources_ask(kind).await {
+            Ok(kind) => decide::declared(&kind, readings),
+            Err(_) => Vec::new(),
+        };
         let report = json!({ "report": {
             "request": request,
             "attempt": attempt,
             "outcome": ended.outcome.word(),
-            "readings": [],
+            "readings": readings,
             "evidence": null,
         }});
         if let Err(error) = self.shared.talk.resources(report, Landing::Land).await {
@@ -600,12 +669,13 @@ impl Offered {
     async fn through(
         &self,
         name: &str,
-        requester: u64,
+        held: &api::Held,
         workload: &Workload,
         phase: &watch::Sender<Phase>,
         stop: oneshot::Receiver<Ending>,
         vouched: Result<(), (String, Ending)>,
-    ) -> Ended {
+    ) -> (Ended, Vec<(String, u64)>) {
+        let (requester, meter) = (held.requester, &*held.meter);
         let shared = &self.shared;
         let dir = shared.work.join(&self.machine.name).join(name);
         let (leased, unstarted) = match vouched {
@@ -622,6 +692,12 @@ impl Offered {
         };
         let (end, ending) = match started {
             Ok((child, kill)) => {
+                let lease = leased.as_ref().ok().and_then(Option::as_ref);
+                let upper = lease.map(|lease| lease.overlay.upper.clone());
+                meter.started(
+                    child.id(),
+                    [Some(dir.clone()), upper].into_iter().flatten().collect(),
+                );
                 let _ = phase.send(Phase::Running);
                 backend::wait(child, kill, stop).await
             }
@@ -634,6 +710,15 @@ impl Offered {
                 (End::Unwaited(why), unstarted)
             }
         };
+        let compiled = match &leased {
+            Ok(Some(lease)) => {
+                let upper = lease.overlay.upper.clone();
+                let counted = backend::blocking(move || Ok(meter::compiled(&upper))).await;
+                counted.ok().flatten()
+            }
+            _ => None,
+        };
+        let readings = meter.ended(meter::hz(), compiled);
         let _ = phase.send(Phase::Keeping);
         let (outcome, exit_code, line) = decide::ended(&end, ending);
         if let (Ok(Some(lease)), Some(cache)) = (leased, self.cache.clone()) {
@@ -675,7 +760,9 @@ impl Offered {
         .unwrap_or_else(|error| format!("the log's last lines were not read: {error}"));
         let message = format!("compute run {name}: {}", outcome.word());
         let with_out = !workload.outputs;
-        match out::written(&shared.talk, &dir, &workload.keep, message, packs, with_out).await {
+        let ended = match out::written(&shared.talk, &dir, &workload.keep, message, packs, with_out)
+            .await
+        {
             Ok((written, refused)) => {
                 unpacked.extend(refused);
                 let gone = dir.clone();
@@ -701,7 +788,8 @@ impl Offered {
                 outputs,
                 tail,
             },
-        }
+        };
+        (ended, readings)
     }
 }
 
@@ -844,6 +932,9 @@ async fn beating(
                 };
                 let found_again = std::mem::take(&mut lost);
                 let due = found_again || decide::beat_due(height, last);
+                for offered in offers {
+                    offered.sample().await;
+                }
                 if !due {
                     continue;
                 }
