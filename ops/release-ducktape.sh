@@ -7,6 +7,8 @@ out=${2:?the folder the check keeps}
 published=${DUCKTAPE_PUBLISHED:?the URL the release is published under}
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 mkdir -p "$out"
+PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+export PATH
 digest() {
   if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi
 }
@@ -59,14 +61,10 @@ web_sha=$(cat "$NEEDS/web/web.sha256")
 export DUCKTAPE_WEB_URL="$published/web-$web_sha.tar.zst"
 export DUCKTAPE_WEB_SHA256="$web_sha"
 if [[ "$what" == aarch64-unknown-linux-gnu && "$(uname -m)" != aarch64 ]]; then
-  command -v aarch64-linux-gnu-gcc >/dev/null || {
-    apt-get update -qq && apt-get install -y -qq gcc-aarch64-linux-gnu libc6-dev-arm64-cross
-  }
   export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
   export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
 fi
 cd "$repo"
-rustup target add "$what"
 cargo build --locked --release -p node-bin --target "$what"
 cp "${CARGO_TARGET_DIR:-$repo/target}/$what/release/ducktape" "$out/$name"
 (cd "$out" && digest "$name" > "$name.sha256")
