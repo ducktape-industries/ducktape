@@ -190,6 +190,25 @@ async fn started(
         requester,
         placement: (placement, attempt),
     };
+    let mut unanswered = Unanswered {
+        offered: &offered,
+        name: &name,
+        answered: false,
+    };
+    let mut stopping = stopping;
+    if let Some(vouching) = &offered.shared.vouching {
+        let vouched = tokio::select! {
+            vouched = vouching.vouch(&offered.shared.talk.client, &claim) => {
+                vouched.map_err(|why| Refused(StatusCode::FORBIDDEN, why))
+            }
+            _ = &mut stopping => Err(Refused(
+                StatusCode::CONFLICT,
+                "the run was stopped while its request was vouched for".into(),
+            )),
+        };
+        vouched?;
+    }
+    unanswered.answered = true;
     tokio::spawn(
         offered
             .clone()
@@ -197,6 +216,23 @@ async fn started(
     );
     let made = json!({ "run": { "name": name, "requester": requester, "placement": [placement, attempt] } });
     Ok((StatusCode::CREATED, axum::Json(made)).into_response())
+}
+
+struct Unanswered<'a> {
+    offered: &'a Offered,
+    name: &'a str,
+    answered: bool,
+}
+
+impl Drop for Unanswered<'_> {
+    fn drop(&mut self) {
+        if self.answered {
+            return;
+        }
+        if let Ok(mut runs) = self.offered.runs.lock() {
+            runs.remove(self.name);
+        }
+    }
 }
 
 fn held(offered: &Offered, name: &str) -> Result<Arc<Held>, Refused> {

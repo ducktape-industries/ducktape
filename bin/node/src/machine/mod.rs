@@ -677,23 +677,11 @@ impl Offered {
         workload: Workload,
         claim: vouch::Claim,
         phase: watch::Sender<Phase>,
-        mut stop: oneshot::Receiver<Ending>,
+        stop: oneshot::Receiver<Ending>,
         held: Arc<api::Held>,
     ) {
         self.running.fetch_add(1, Ordering::SeqCst);
-        let vouched = match &self.shared.vouching {
-            None => Ok(()),
-            Some(vouching) => tokio::select! {
-                vouched = vouching.vouch(&self.shared.talk.client, &claim) => {
-                    vouched.map_err(|why| (why, Ending::Running))
-                }
-                ending = &mut stop => Err((
-                    "the run was stopped while its request was vouched for".to_owned(),
-                    ending.unwrap_or(Ending::Dropped),
-                )),
-            },
-        };
-        if vouched.is_ok() {
+        {
             let card = card::card(&name, &self.machine.name, claim.requester, &workload);
             let path = self
                 .shared
@@ -714,9 +702,7 @@ impl Offered {
                 }
             });
         }
-        let (ended, readings) = self
-            .through(&name, &held, &workload, &phase, stop, vouched)
-            .await;
+        let (ended, readings) = self.through(&name, &held, &workload, &phase, stop).await;
         let (request, attempt) = claim.placement;
         self.running.fetch_sub(1, Ordering::SeqCst);
         let kind = json!({ "kind": { "name": KIND } });
@@ -805,15 +791,11 @@ impl Offered {
         workload: &Workload,
         phase: &watch::Sender<Phase>,
         stop: oneshot::Receiver<Ending>,
-        vouched: Result<(), (String, Ending)>,
     ) -> (Ended, Vec<(String, u64)>) {
         let (requester, meter) = (held.requester, &*held.meter);
         let shared = &self.shared;
         let dir = shared.work.join(&self.machine.name).join(name);
-        let (leased, unstarted) = match vouched {
-            Ok(()) => (self.leased(name, requester).await, Ending::Running),
-            Err((why, ending)) => (Err(why), ending),
-        };
+        let leased = self.leased(name, requester).await;
         let started = match &leased {
             Ok(lease) => {
                 let resolv = match shared.net {
@@ -843,7 +825,7 @@ impl Offered {
                     .append(true)
                     .open(dir.join("log"));
                 let _ = log.and_then(|mut log| writeln!(log, "{why}"));
-                (End::Unwaited(why), unstarted)
+                (End::Unwaited(why), Ending::Running)
             }
         };
         let compiled = match &leased {
