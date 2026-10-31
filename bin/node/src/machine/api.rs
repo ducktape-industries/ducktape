@@ -102,6 +102,34 @@ async fn sender(offered: &Offered, request: u64) -> Result<u64, Refused> {
     })
 }
 
+async fn proven(
+    offered: &Offered,
+    vouching: &super::vouch::Vouching,
+    claim: &super::vouch::Claim,
+) -> Result<(), Refused> {
+    let made = made(offered, claim.egress).await?;
+    vouching
+        .vouch(&offered.shared.talk.client, claim, made)
+        .await
+        .map_err(|why| Refused(StatusCode::FORBIDDEN, why))
+}
+
+async fn made(offered: &Offered, request: u64) -> Result<u64, Refused> {
+    let asked = json!({ "request": { "id": request } });
+    let reply = offered
+        .shared
+        .talk
+        .egress_ask(asked)
+        .await
+        .map_err(unasked)?;
+    reply["request"]["made"].as_u64().ok_or_else(|| {
+        Refused(
+            StatusCode::FORBIDDEN,
+            format!("egress holds no open request {request}"),
+        )
+    })
+}
+
 fn unasked(error: String) -> Refused {
     Refused(
         StatusCode::BAD_GATEWAY,
@@ -198,9 +226,7 @@ async fn started(
     let mut stopping = stopping;
     if let Some(vouching) = &offered.shared.vouching {
         let vouched = tokio::select! {
-            vouched = vouching.vouch(&offered.shared.talk.client, &claim) => {
-                vouched.map_err(|why| Refused(StatusCode::FORBIDDEN, why))
-            }
+            vouched = proven(&offered, vouching, &claim) => vouched,
             _ = &mut stopping => Err(Refused(
                 StatusCode::CONFLICT,
                 "the run was stopped while its request was vouched for".into(),

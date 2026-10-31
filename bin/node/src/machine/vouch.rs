@@ -59,6 +59,10 @@ fn goes_back(before: Option<u64>, end: u64) -> bool {
     before.is_none_or(|before| end < before)
 }
 
+fn holds_the_call(close: u64, made: u64) -> bool {
+    close >= made
+}
+
 fn kept_trust(configured: Trust, kept: Option<Trust>) -> Trust {
     let later = kept.filter(|kept| {
         let same_network = kept.network == configured.network;
@@ -120,20 +124,15 @@ impl Vouching {
         })
     }
 
-    pub async fn vouch(&self, client: &Client, claim: &Claim) -> Result<(), String> {
+    pub async fn vouch(&self, client: &Client, claim: &Claim, made: u64) -> Result<(), String> {
         let mut heads = client
             .heads()
             .await
             .map_err(|error| format!("the node's heads are not heard: {error}"))?;
-        let since = client
-            .status()
-            .await
-            .map_err(|error| format!("the node's status is not read: {error}"))?
-            .height;
         for row in claim.rows() {
             let mut before = None;
             loop {
-                match self.read(client, &row, before, since, claim.egress).await? {
+                match self.read(client, &row, before, made, claim.egress).await? {
                     Read::Held => break,
                     Read::Before(end) if goes_back(before, end) => before = Some(end),
                     Read::Before(end) => {
@@ -174,7 +173,7 @@ impl Vouching {
         client: &Client,
         row: &Row,
         before: Option<u64>,
-        since: u64,
+        made: u64,
         egress: u64,
     ) -> Result<Read, String> {
         let asked = Prove {
@@ -207,7 +206,7 @@ impl Vouching {
             .iter()
             .find(|proven| proven.key == row.key)
             .map(|proven| &proven.found);
-        let closed_after_the_call = accepted.height >= since;
+        let closed_after_the_call = holds_the_call(accepted.height, made);
         match judged(found, &row.value, closed_after_the_call) {
             Verdict::Held => Ok(Read::Held),
             Verdict::Before(end) => Ok(Read::Before(end)),
@@ -221,14 +220,14 @@ impl Vouching {
                     row = row.name,
                     expected = %hex::encode(&row.value),
                     %answered,
-                    since,
+                    made,
                     close = accepted.height,
                     epoch = accepted.epoch,
                     "the chain's close after the call holds no such row: the run is refused as forged"
                 );
                 Err(format!(
                     "the chain's close at height {} holds no {} of request {egress} as the node \
-                     named it (it answered {answered}, asked since {since}): the run is refused \
+                     named it (it answered {answered}, made at {made}): the run is refused \
                      as forged",
                     accepted.height, row.name
                 ))

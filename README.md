@@ -1181,7 +1181,8 @@ resources placement it is (egress `Placed`).
 A machine in light mode (`[machine.light]`: the network's `network` name, its
 `epoch_length`, an `epoch` and that epoch's `validators` as hex keys) believes
 no node about who asked a run. Before it answers `POST /v1/runs` it reads the
-node's status height, waits for an epoch close at or after it, and checks the
+block egress made the request in (the `made` of egress `request`), waits for
+an epoch close at or after it, and checks the
 request's egress `sender` and `picked` rows as the node named them, through
 `/v1/prove` and the `light` crate: the close's opening block finalized by more
 than a third of the set it trusts, its roots, and each row's op proof under

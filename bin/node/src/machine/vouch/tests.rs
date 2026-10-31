@@ -48,6 +48,13 @@ fn a_close_after_the_call_that_holds_no_such_write_is_forged() {
 }
 
 #[test]
+fn a_close_holds_the_call_from_the_block_egress_made_it_in() {
+    assert!(!holds_the_call(1165310, 1165311));
+    assert!(holds_the_call(1165311, 1165311));
+    assert!(holds_the_call(1165312, 1165311));
+}
+
+#[test]
 fn a_close_the_node_does_not_hold_waits_for_the_next_and_is_never_forged() {
     assert_eq!(judged(Some(&Found::Unheld), VALUE, true), Verdict::Early);
     assert_eq!(judged(Some(&Found::Unheld), VALUE, false), Verdict::Early);
