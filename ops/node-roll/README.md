@@ -12,11 +12,10 @@ The app people run never speaks a different contract from the node, in either di
 - Check that the app people have installed already shows "this node speaks contract X; update this app" (app #144 and later). A roll never ships that screen.
 - Stage every client's contract N+1 build and say where each one is. Staged means proven, not only built: each build has run once against an N+1 node (a local network, or a rehearsal on a copy) before R. On 10-21 chief-relay's first contract-10 image crash-looped, because it signed queries as writes. The clients, each with its owner after the colon, who acks R and swaps it at R (on 10-21 pushd sat on contract 9 for 2h40m because nobody owned its swap):
   - the node: the operator (22); every resident: its own operator (each runs `ducktape roll R` at R);
-  - pods, the mac runner, chief-relay: the operator (22);
+  - the mac runner, chief-relay: the operator (22);
   - pushd: eddy-zk-1 (39);
-  - the reconcile, watch and warm pod images: the operator (22);
-  - the build machines' shared `/out` binaries, the warm pod's and the desktop build runner's out image (the warm pod's pause check reads `/out/ducktape` and fails closed): tech (21);
-  - the desktop build runner's toolchain image: the operator (22);
+  - the reconcile and watch images: the operator (22);
+  - each compute machine's `ducktape` binary (lat1, zk2, orthorymain), which `ducktape machine run` is: grace (66);
   - every repo's CI toolchain pin under `.forge/workflows` (tools check.toml, app gates, release and testflight tomls, programs gates.toml): tech (21);
   - the operator's own CLI scripts (post, readback, alerts), in their N+1 form: the operator (22);
   - each agent's CLI, its git helper (git-remote-duck as a release, not only a blob under ops/) and change_op: tech (21);

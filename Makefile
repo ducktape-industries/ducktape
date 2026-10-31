@@ -90,7 +90,6 @@ test:
 # untracked litter the gate would leave in everyone's `git status`.
 	@if python3 -c 'import tomllib' >/dev/null 2>&1; then \
 	  PYTHONDONTWRITEBYTECODE=1 python3 ops/worktree-clean-test.py && \
-	  PYTHONDONTWRITEBYTECODE=1 python3 ops/k8s/pods/server-test.py && \
 	  PYTHONDONTWRITEBYTECODE=1 python3 ops/bridge/bridge-test.py && \
 	  PYTHONDONTWRITEBYTECODE=1 python3 ops/k8s/watch/watch-test.py && \
 	  PYTHONDONTWRITEBYTECODE=1 python3 ops/k8s/registry-gc/gc-test.py && \

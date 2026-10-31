@@ -427,7 +427,7 @@ fn a_machine_table_parses_and_refuses_a_key_or_a_quantity_it_does_not_know() {
     let text = "[machine]\non = true\ncpus = \"6-7\"\nnice = 10\nmemory = \"32Gi\"\nwork = \"/var/lib/ducktape-work\"\n\
                 secret = \"/etc/ducktape/machine.secret\"\nbwrap = \"/opt/bwrap/bin/bwrap\"\n\
                 [[machine.machines]]\nname = \"lat\"\nlabels = [\"builds=yes\"]\n\
-                capacity = 2\nservice = \"compute-lat\"\nlisten = \"127.0.0.1:8850\"\n\
+                capacity = 2\nserves = 7\nservice = \"compute-lat\"\nlisten = \"127.0.0.1:8850\"\n\
                 read = [\"/usr\", \"/etc\"]\nconnect = [443]\ncache = \"/var/cache/ducktape\"\n\
                 [machine.machines.toolchains]\nrust = \"/opt/toolchains/rust\"\n\
                 [machine.light]\nnetwork = \"duckpond\"\nepoch_length = 64\nepoch = 7\n\
@@ -448,6 +448,7 @@ fn a_machine_table_parses_and_refuses_a_key_or_a_quantity_it_does_not_know() {
                 name: "lat".into(),
                 labels: vec!["builds=yes".into()],
                 capacity: 2,
+                serves: Some(7),
                 service: "compute-lat".into(),
                 listen: "127.0.0.1:8850".parse().unwrap(),
                 read: vec!["/usr".into(), "/etc".into()],

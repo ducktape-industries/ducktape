@@ -939,6 +939,7 @@ pub(super) mod tests {
             name: "m".into(),
             labels: Vec::new(),
             capacity: 1,
+            serves: None,
             service: "compute-m".into(),
             listen: "127.0.0.1:0".parse().unwrap(),
             read,

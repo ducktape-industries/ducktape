@@ -852,6 +852,7 @@ read = ["/usr", "/etc"]       # required: the folders its runs may read; never t
 connect = [443]               # default none: its runs connect to no TCP port
 cache = "/var/lib/ducktape-machine/cache"  # default none: its runs share no build cache
 cache_bound = "200G"          # default none: a requester's cache grows unbounded
+serves = 152                  # default none: it takes any request; else only one whose requester (the egress route's picking account) that ownership policy admits
 toolchains = { "rust-1.96.1" = "/opt/toolchains/rust-1.96.1" }  # each a name and a folder the host holds
 ```
 

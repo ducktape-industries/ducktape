@@ -114,6 +114,7 @@ pub struct MachineEntry {
     #[serde(default)]
     pub labels: Vec<String>,
     pub capacity: u64,
+    pub serves: Option<u64>,
     pub service: String,
     pub listen: std::net::SocketAddr,
     pub read: Vec<std::path::PathBuf>,

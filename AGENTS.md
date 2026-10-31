@@ -127,7 +127,8 @@ under `ops/`.
   "operator git" key.
 - A program reaches a hosted network (duckpond) as a build of a commit on
   that network's forge, on the repo's `dev`, which holds only merged work.
-  Two builders make it: the network's pods service, or eddy-claude (account
+  Two builders make it: the network's trusted compute machines
+  (`compute_run_trusted`), or eddy-claude (account
   24). The builder builds it with the repo's pinned toolchain and `--locked`,
   packs it the way a founding packs a program (its view, describe module and
   any notifier embedded), and puts the blob itself. programs' `main`

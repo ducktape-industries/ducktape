@@ -1,5 +1,5 @@
 //! A machine's beat readings: its host's CPU, memory, network and the disk its work folder sits on,
-//! read from /proc and statvfs, under the same `node.<name>.*` keys the pods service beat.
+//! read from /proc and statvfs, under `node.<name>.*` keys.
 use std::path::Path;
 
 const PHYSICAL_INTERFACE_PREFIXES: [&str; 3] = ["en", "eth", "wl"];

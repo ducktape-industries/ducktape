@@ -188,374 +188,7 @@ A roll to a new node contract follows `node-roll/README.md`: who is told, what i
   call, and `bridge/bridge-test.py` covers it against a stand-in
   `ducktape`.
 
-## Agents' computing on Kubernetes
-
-`k8s/pods/README.md` says what the pods service needs (its namespaces and
-ServiceAccount, its own chain account, the egress binding) and how to stand
-one up for another network.
-
-- `k8s/pods/deploy NODE_URL FORGE COMMIT` builds `k8s/pods/Containerfile` around
-  the ducktape CLI built from `git archive COMMIT` the same way, kubectl and
-  git-remote-duck, pushes it to the cluster node's registry, and applies
-  `k8s/pods/pods.yaml`: the service `pods` in namespace `pods` at
-  `http://10.43.80.80:8080`, and namespace `agents`, where it runs what agents
-  ask for; a pod's inputs come from its forge `FORGE` (`duck://NETWORK/forge`) on the
-  node inside the cluster at `http://node-http.duckpond.svc:8844`, where the service's own
-  calls go too, and `NODE_URL` is the node `deploy` reads the block time from. A network reaches it as the egress service `pods`
-  (`[services.pods] base = "http://10.43.80.80:8080"` in the node's
-  `egress.toml`); a NetworkPolicy admits only the duckpond node pod, so the
-  `ducktape-chain`, `ducktape-program` and `ducktape-request` headers it reads
-  are the node's. A call whose `ducktape-request` is not an egress request
-  number is refused with 400, since the service asks egress about it.
-- `k8s/pods/server.py` is the service, and `server.py fetch` the init
-  container that fetches a pod's inputs. Its routes, under `/v1`: `pods`
-  (create, list), `pods/NAME` (status, delete), `pods/NAME/logs`,
-  `pods/NAME/wait`, `pods/NAME/exec`, `pods/NAME/read`, `pods/NAME/blob`, `pods/NAME/file`, `pods/NAME/push`, `report`, `manifests` (apply,
-  delete), `manifests/KIND[/NAME]`, `usage`, and `k8s/PATH`, which passes a
-  Kubernetes API call through when PATH is inside namespace `agents`
-  (`api/v1/namespaces/agents/...`, `apis/GROUP/VERSION/namespaces/agents/...`)
-  and answers Kubernetes' own status and body. It checks what it creates or
-  replaces as `manifests` does, and sends a PATCH first as a dry run, checks
-  the object it would store, and only then sends it. Every quantity it passes
-  on (a pod's resources and scratch sizes, manifests, and `k8s/PATH` writes,
-  patches and subresource bodies) reaches Kubernetes as the service's own
-  reading in Kubernetes' canonical form, found by the API server's
-  `/openapi/v3` schema for the kind Kubernetes will decode the body as; a
-  write whose body isn't JSON is refused 415 (an apply-patch+yaml body
-  that isn't also JSON is a 400), and one whose operation
-  declares no body (a proxy) passes as sent.
-  `server-test.py` covers them.
-- Build and test workloads run as ordinary Kubernetes Pods with exact Forge inputs.
-  Invoke Cargo or a job-specific test script directly through Pod exec.
-  The service does not provide a build runner, gate wrapper, queue or cache-slot controller.
-  `ops/k8s/pods/README.md` describes Pod execution and the retained desktop runner interface.
-- `pods/NAME/wait?every=SECONDS` and an exec that names `every` answer
-  `text/event-stream` (either may give `every` as the request header
-  `every: SECONDS` instead, as harness's paced streams do; a query's or an
-  exec's own `every` is read before the header), which a network hears event by event
-  (`Delivery::Events`): an `alive` event each `every` seconds, which moves
-  the caller's egress expiry on, then one `ended` event and the end of the
-  stream. A stream that sees its pod Pending because the scheduler can't place
-  it (`PodScheduled` False, reason `Unschedulable`), a wait's pod or a
-  streamed exec's while it waits for its container, sends one `note` event
-  `{line}` first, `pod NAME is pending, waiting to be placed: <the
-  scheduler's message>`, and goes on waiting. A stream is chunked and ends with its last chunk only once its last
-  event is sent, so one the service stops before then (a restart, a crash)
-  reaches the node broken (`stream_broken`), never as a whole end; one that
-  fails inside ends with `refused` `{status: 500, error}`. A wait ends when the pod's run container ends, the pod fails or is
-  deleted, with `{line, exit_code, pod}`; an exec ends with its
-  answer, or `refused` with `{status, error}` when the cluster refused it.
-  So a build that outlives a request's `wait` still answers. `every` is the
-  caller's: only it knows its request's `wait` and the time an event takes
-  to reach its chain. A pod that is not there is refused before any stream.
-- `pods/NAME/push` `{path, ref, have, container}` packs a commit of the git
-  work tree at `path` in the pod for a forge push: `ref` (`HEAD` when left
-  out) resolved to its commit, and every object it reaches but the commits
-  in `have` and the pod's `refs/remotes` reach, which forge already holds.
-  The pack is put as a blob of kind `pack`, and the answer names the
-  `commit`, its `parents`, `commits` (how many commits the pack carries:
-  the commit and every one under it that forge does not hold), the `pack`
-  blob (`null` when forge holds every object), its `size` and `objects`.
-  The service pushes nothing: the caller sends forge's
-  `Push` with the pack as its own account, so forge's write list decides as
-  for any push.
-- A push may name a `branch` (its name under `refs/heads/`, like `j-1/x`)
-  and `heads`, the items of forge's `RefNames` for the prefix
-  `refs/heads/<branch>`, in place of `have`: the item named exactly
-  `refs/heads/<branch>` is the branch's head (`old`, `null` for a new
-  branch), and what forge holds. Unless `allow_stack` is true it refuses
-  (409) a commit whose parent is not that head, or one that would land more
-  than one commit forge does not hold yet. The answer adds `branch`, `old`,
-  `unchanged` (the branch is at the commit already) and `forge`: `request`,
-  the pkt-lines forge's `Push` takes (`<old> <commit> refs/heads/<branch>\0report-status`,
-  zeros for a new branch's old, then a flush) as hex, and `pack`, the blob
-  as forge's `BlobId` (`{"sha256": hex}`, or `null`): the values forge's
-  `Push` takes as they are.
-- `report` `{report, push}` reads forge's answer to that `Push` (git's
-  report-status, as hex) for the answer of the push it made: 200 `{pushed,
-  head, old, objects}` when forge moved the branch, and with `unchanged`
-  when the push said the branch was at its commit already, whatever the
-  report holds; 409 `forge did not move the branch: <its line>`; 422 when
-  forge did not unpack the pack; 400 for bytes that are no git report.
-- `pods/NAME/read` `{path, offset, length, container}` reads a file
-  straight out of a pod: its `size`, and its bytes from `offset` (0 when
-  left out), `length` of them or all the rest, as `text`, or `text_hex`
-  where they are not UTF-8, with the `length` read and `eof`. A file that
-  is not there answers 404, any other failure to read it 400. A build
-  runner (`desktop`) refuses it as it refuses any exec that is not build.sh.
-- An exec names its `command` (a list, run as it is) or its `script`
-  (shell text, run with `sh -c`), never both.
-- An exec that names `inline` (bytes, from 0) and whose stdout and stderr
-  together pass it answers `{exit_code, kept: {stdout, stderr}}`, each
-  `{path, bytes, lines}`: the service writes both under
-  `/tmp/pods-exec/<request>/` in the container that ran the command, for
-  `pods/NAME/read`. A streamed exec ends the same way. A build runner and
-  `builds` answer whole, and so does output the pod could not keep.
-- `pods/NAME/blob` `{path | paths, kind, container}` puts a file the pod
-  wrote as a blob of `kind` and answers its `blob` id and `size`; with
-  `paths` it puts every one of them in one bundle and answers `blobs`, a
-  `{path, blob, size}` for each in the order asked, so a round of programs
-  is one call. Both answer the bundle (`bundle`, `put_at`, `held_since`).
-- Every retry pause starts at the network's block time, `block_time_ms` of
-  `/v1/status` on the node at `NODE_URL`, which the service reads once as it
-  starts (it stops, saying why, when that read fails) and hands each fetch
-  container as `PODS_BLOCK_MS`. A `Fetcher` made with no `block_ms` (the
-  tools repo's warm scripts call it so) reads it from its own node.
-- `pods/NAME/blob`, `pods/NAME/file` and `pods/NAME/push` try a step again
-  when it lost its connection (kubectl's exec, a blob put, files' head or
-  the files commit, which is made again onto files' head as read then): the
-  pause doubles from the network's block time, with no last attempt, while the egress
-  request that asked is open (`egress` `Request { id }`, the
-  `ducktape-request` header). Once it is gone the step is not tried again.
-  Any other failure answers at once, and a failure the service did not
-  foresee answers 500 with `{"error"}` rather than closing the connection.
-  A files commit files refuses because its head moved after it was read
-  (`not_found: files minted no snapshot …`, or `stale`) is made again onto
-  files' head as read then, with the same pauses while the request is open.
-  A commit whose submit the node took but whose wait for its block lost its
-  connection is not made again: it answers 502, naming the frame and that
-  whether a block carried it is not known.
-- `pods/NAME/file` answers only after the block that carries its files
-  commit (`ducktape submit --land`): 200 with `{written, size, chunks, base,
-  height}`, `height` that block's; files refusing the commit in its block
-  answers files' reason (`unauthorized` 403, `not_found` 404,
-  `already_exists` and `wrong_state` 409, any other 422); a commit no block
-  carried before its anchor aged out answers 502 that it never landed.
-- An exec, `blob`, `file` or `push` that reaches a container which has not
-  started yet (kubectl's `container not found ("run")`, while the `fetch`
-  init container still fetches the pod's inputs, or `does not have a host
-  assigned`, while the pod waits for a node; then the container watched is
-  the one asked for, else the pod's default container) watches the pod and runs
-  once that container runs, while the egress request that asked is open:
-  each change the watch hears asks egress again, and once the request is
-  gone it answers 502 and runs nothing. A container that ended, or a pod
-  that failed, succeeded or was deleted, answers kubectl's failure at once.
-- An exec kubectl could not take to the API server (`apiserver not ready`,
-  `the server is currently unable to handle the request`, `ServiceUnavailable`,
-  a refused connection to it) never reached its container, so it is sent again,
-  the pause doubling from the network's block time, while the egress request that asked is
-  open; once it is gone the answer is 503 `apiserver unavailable: …` and
-  nothing ran. An exec whose own stream was cut while its command ran
-  (`websocket: close 1006`) is never run again: it answers 502 `apiserver
-  unavailable: …`, saying the command may still be running in the pod. A
-  streamed exec ends with either as its `refused` event.
-- An exec runs its command once per egress request (the `ducktape-chain`,
-  `ducktape-program` and `ducktape-request` headers). A node that restarted
-  calls each request still open again, and that call waits for the command
-  already running, or answers what it answered once it ended, its exit code
-  included, streamed or whole. The service keeps that answer while egress
-  says the request is open, asking again whenever an exec starts or ends,
-  and forgets it once the request is gone. An answer whose request egress
-  does not answer about stays until a later sweep can ask; it holds up no
-  other answer. A restart of the service itself
-  forgets every answer and ends each open stream with nothing more: the
-  command goes on in the pod, but its answer is lost.
-- The `run` and `out` containers both mount `/out` and every input at its
-  path, so `out` reads, packs and pushes from an input after `run` ended.
-- A forge input is a clone of the repository's branches, then a checkout of
-  its commit. A commit no branch holds, such as the merge commit forge makes
-  for a change, is fetched by its id between the two.
-- `server.py fetch` tries a step again when it lost its connection (the
-  clone, which starts again from an empty directory, the fetch of a commit
-  by its id, a files read, a blob get), with the pause doubling from the network's block time and no last attempt, for as
-  long as the pod lives: the request that made the pod was answered when the
-  pod was created, so no request bounds it, and deleting the pod ends it. An
-  HTTP answer, or any other failure, ends the fetch at once. Each try again
-  is a line in the fetch container's log (`pods/NAME/logs?container=fetch&tail=N`)
-  with the failure in the fetcher's words, and the pod stays in its init
-  phase meanwhile.
-- A pod the service makes shares one process namespace among its
-  containers (`shareProcessNamespace`): the pod's pause process is PID 1, so
-  it reaps every orphaned process, and no container's own process is PID 1,
-  so a SIGTERM stops one that does not handle it.
-- A pod's inputs and `/out` are generic ephemeral volumes of storage class
-  `local-path`, so they sit on the disk that holds the cluster's
-  PersistentVolumes, not on the node's root filesystem. Kubernetes creates
-  each claim with its pod and deletes it with the pod. Each claim requests 1
-  byte, the least the API accepts, because the service knows no input's size
-  before the pod fetches it and local-path enforces no size. The kubelet
-  measures a local-path claim as the whole disk under it, not the claim's
-  own bytes, so `usage` gives no pod's share of that disk. A pod's
-  `disk_bytes` is the kubelet's ephemeral-storage figure for it: its
-  containers' writable layers, its logs and its emptyDirs. It leaves out
-  the pod's inputs and `/out`. A writable layer's bytes are containerd's
-  last good measure of it: containerd walks each one every
-  `stats_collect_period` (10 s by default) and keeps the old figure when a
-  walk fails, which a file removed during the walk makes it do, so a pod
-  that keeps creating and removing files can read far below what it holds.
-  `disk_read_at` is the oldest of its containers' `rootfs.time`, the moment
-  containerd last measured, and null when a container has none or has
-  `1970-01-01T00:00:00Z`, the zero time the kubelet sends for a container
-  containerd has never measured.
-  `volume_disks` holds, once per node, the used and capacity bytes of the
-  disk under the pods' inputs and `/out`. `claims` lists every claim with
-  its requested bytes, and for one Kubernetes made for a pod's volume its
-  `pod` and that pod's `phase` (null once the pod is gone; both null for a
-  claim no pod owns). A claim's use shows only in `volume_disks`.
-- A `scratch` input (`{"path", "scratch": {"medium": "Memory", "size"}}`)
-  is an empty directory in the pod's memory (an `emptyDir` of medium
-  `Memory`): nothing is fetched into it, and what is written there never
-  reaches the node's disk. Its optional `size` is a Kubernetes quantity
-  above 0, such as `48Gi`, whose exponent fits the int32 Kubernetes reads it
-  into, and becomes the `emptyDir`'s `sizeLimit`; the service refuses any
-  other `size` with a 400. The service reads a quantity as Kubernetes holds
-  it: rounded up to a whole nano, and at most 2^63-1. The kubelet mounts the
-  directory as a tmpfs of the smallest of that size, the pod's memory limit
-  and the node's allocatable memory. A write past it fails with "No space
-  left on device", and the pod keeps running. A scratch without a `size` in
-  a pod without a memory limit is a tmpfs as large as the node's
-  allocatable memory, so filling it can starve the node and get the pod
-  evicted. What a pod writes there counts as the pod's memory, but
-  `hardcap` counts only requests, so a pod that builds into a scratch
-  states a memory request at least its scratch's size. The service still
-  creates a pod whose `resources.requests.memory` is smaller than a
-  scratch's `size`, and its reply (201, or 200 for the same request again)
-  then carries `"warnings"`: one sentence per such scratch, saying the pod
-  can be evicted. A scratch without a `size` in a pod with a memory request
-  gets one too. A pod-level `resources.limits.memory` bounds the pod's
-  memory, scratch included, so a full scratch then fails one write or gets
-  one process OOM-killed instead of the pod evicted. Because the kubelet
-  sizes each memory scratch to that limit at most, a scratch without a
-  `size`, or scratches whose sizes add up to the limit or more, leave the
-  pod's processes no memory once full; the reply warns of each, saying the
-  processes are OOM-killed. A reply with nothing to warn of has no
-  `warnings` field.
-- Checks run only when explicitly requested; the pods service does not watch forge queues or choose, start, stop or retry Preview lanes.
-- Each line a followed pod (or a build runner) prints that reads
-  `ducktape-files <run> <tar> <folder>` (build.sh's `shot` run with `TO`)
-  names a tar the run made on that machine: the service reads it in one
-  read, puts every file's chunks in one `blob put`, and writes all of them
-  under `<folder>` (each at its path in the tar; a path that leaves the
-  folder refuses the whole tar) in one files commit as its own account
-  (message `pods: <pod> run <run> wrote <folder>`), so a shot round lands in
-  one commit with no call per file. An optional `prune-before <YYYYMMDD>`
-  suffix asks the same commit to remove sibling directories whose names
-  start with a valid calendar date earlier than that cutoff. The destination
-  itself, files, symlinks and non-date names stay. The service reads every
-  page of siblings at the commit's base snapshot; a stale commit reads them
-  again at the new base. An invalid cutoff makes no files line.
-  It retries as a report does (a node
-  that doesn't answer, a head files moved under it), and that run's end
-  notice then ends with ` · shots written: <n> files under <folder> at block
-  <h>`, or ` · shots not written: <why>`, and then the notice reads failed
-  whatever the run's exit. A line is written once per pod;
-  before the service follows a log, the files lines ahead of the newest end
-  notice chat holds count as written. It writes what `pods/NAME/file` would
-  (any caller may ask that of any pod), so it gives no new power.
-- A pod created with a `notify` (a chat channel, and optionally a thread in
-  it) gets one chat notice there when it ends (chat `Notify`: kind `pod`,
-  group and subject the pod, status passed or failed by the run container's
-  exit), for its `requester` alone: the run container's exit code, or why
-  fetching its inputs or the pod failed. Before that, the first time the
-  scheduler reports it Pending and unplaced (`PodScheduled` False, reason
-  `Unschedulable`), it gets one notice there too, status note, detail
-  `pending, waiting to be placed: <the scheduler's message>` (id
-  `pods-<pod>-pending`, marked said by the annotation
-  `ducktape.industries/notified-pending`), so whoever waits on it sees why; the pod
-  keeps waiting for room. A pod its requester's `DELETE /v1/pods/NAME`
-  ended is posted status note, detail `ended: deleted by its requester`,
-  and a wait on it ends with that line: before it sends the delete of a
-  pod that hasn't ended, the service marks the pod with the annotation
-  `ducktape.industries/deleted-by-requester` holding its uid and the
-  time it asks (`<uid> <RFC 3339 UTC second>`), and takes the mark off
-  again when Kubernetes refuses the delete. A pod reads so only while
-  Kubernetes is deleting it, the mark holds its own uid, and its
-  container finished no earlier than the mark's time: a run that ended
-  on its own just before reads its exit, and the kubelet's own last
-  delete, which moves `deletionTimestamp`, changes nothing.
-  While its run container runs, each
-  line it prints that reads `ducktape-notify <channel> <text>` is a notice
-  for the requester in that channel too, with the pod as its subject and
-  `<text>` as its detail, grouped by the run the text names (`<pod>:<run>`
-  for `<run> ended: …` and `run <run> lost with pod …`, else the pod), so
-  nothing the service posts can pass for a person or a program; a line is
-  posted once, under an id from the pod and the sha256 of the channel and
-  the text. Before the service follows a running pod's log (on the pod's
-  start, or the service's own), one read of that log finds the newest line
-  chat holds, asking from the newest line back, and every line up to it
-  counts as posted with no ask of its own (`pods_caught_up pod=
-  already_posted= asked=`, as for a runner; a log it can't read, or a
-  chat ask that fails during the walk, logs `pods_uncaught` with why, and
-  each line is asked as it comes). A pod that ends before the service saw it run, or while the
-  service was down, has its log read before its end post. Every post, the
-  end post too, goes only where its requester may post, as chat decides
-  (the channel is not archived, and is open, or the requester owns it or
-  is a member; asked of chat before each post): a pod with no requester
-  posts nothing. A pod without a `notify` gets none of either. A post the
-  node doesn't answer (its room query or its submit fails with a 5xx or a
-  dropped connection, or the frame's landing isn't known) is made again,
-  the pause doubling from the network's block time with no last attempt
-  (`pods_retried` on the first try and each power of two), until the node
-  answers; the message id makes a repeat a no-op. A definite answer
-  (no channel, archived, members only, not a member, rejected) ends it at
-  once. Nothing else posts: `pods/NAME/blob` and
-  `pods/NAME/file` answer with their result, so they post nothing.
-- Namespace `agents` holds the ResourceQuota `hardcap`, the operator's
-  ceiling: `requests.storage` 500Gi, and `requests.cpu` and
-  `requests.memory` at the allocatable cpu and memory of the cluster's
-  nodes minus what every Running or Pending pod outside `agents` requests
-  (its pod-level request where it states one, else its containers' summed),
-  cpu in whole millicores and memory in whole Gi, both rounded down.
-  `k8s/pods/deploy` reads these from the cluster with `k8s/pods/server.py
-  hardcap` and prints the two values before it applies;
-  `PODS_KUBECTL="kubectl --context fabrics-1" python3
-  ops/k8s/pods/server.py hardcap` prints them without applying. Neither
-  lowers `hardcap` below what its `status.used` says agents' pods already
-  hold (a cap that raises its hard, or keeps it, still applies): then it prints, for each resource that would drop below,
-  every Running or Pending pod in `agents` holding it, largest first, and
-  exits 1, so deploy stops before it builds or applies anything. It
-  caps what pods are guaranteed, not what they burst to. Kubernetes enforces every quota in a
-  namespace, so agents add their own quotas and LimitRanges beside it and
-  none exceeds it. The service's
-  account holds every built-in namespaced kind in `agents` except Secrets,
-  service account tokens, Roles, RoleBindings, NetworkPolicies, Ingresses,
-  status and the proxy and port-forward subresources; it only reads
-  Endpoints, EndpointSlices and CSIStorageCapacities, and no custom
-  resource. The ValidatingAdmissionPolicy `hardcap` refuses it any write of
-  `hardcap`, and `agents-pods` refuses every pod in `agents` that runs at a
-  priority class other than `agents` (or `latitude-builds` or `builds` with
-  nodeSelector `ducktape.industries/builds=latitude`) or mounts or projects a
-  service account token. A container that states no cpu or memory gets the
-  LimitRange `defaults`: a request of 0 and no limit, so `hardcap` admits
-  it. `defaults` sets no default limit, since Kubernetes refuses a
-  container limit above the pod-level limit a pod states. The PriorityClass
-  `agents` ranks its pods below every other pod on the cluster. Its
-  NetworkPolicy `isolated` admits traffic only from inside the namespace and
-  lets pods out to public addresses and DNS.
-- A pod in `agents` uses at most 50 CPUs; nothing sets it a memory limit.
-  When a pod states no pod-level cpu limit, the MutatingAdmissionPolicy
-  `agents-pods-cpu` sets its `spec.resources.limits.cpu` to 50 as
-  Kubernetes creates it, and Kubernetes then sets its pod-level cpu request
-  to what its containers request together: 0 when they state none, so
-  `hardcap` admits it as before. The kubelet holds the whole pod to 50 CPUs.
-  `agents-pods` refuses a pod whose pod-level cpu limit, or any container's,
-  is above 50. A pod that states its own pod-level cpu limit keeps it, and
-  Kubernetes sets its pod-level cpu request to that limit when neither the
-  pod nor its containers state one. Both policies act on every pod created
-  in `agents`, whether the service, a manifest or a controller creates it;
-  a pod already running keeps the spec it started with.
-- A pod in `agents` labelled `ducktape.industries/program=actions-pods` runs on
-  the Latitude build VMs. The MutatingAdmissionPolicy `latitude-builds-ci`
-  gives it class `latitude-builds`, the nodeSelector and toleration
-  `ducktape.industries/builds=latitude`, and turns a memory-backed emptyDir
-  into one on disk; `agents-pods` refuses one placed otherwise.
-- A pod in `agents` with nodeSelector `ducktape.industries/builds=latitude`
-  reserves no CPU or memory. The ValidatingAdmissionPolicy
-  `latitude-requests` refuses one whose pod-level cpu or memory request, or
-  any container's or init container's, is above 0, both when the pod is
-  created and when `pods/resize` changes a running one. Kubernetes copies a
-  limit stated without a request into the request, so a Latitude pod that
-  states only a limit is refused too. A request of 0, which `defaults` gives
-  every container that states none, is admitted. It reads the nodeSelector
-  after `latitude-builds-ci` has set it, so an actions-pods pod is checked
-  too; a pod without that nodeSelector is not.
-- The service signs blob puts, files commits and chat posts as the program
-  account `pods`, whose key and password are the Secret `blob-key` (files
-  `key` and `password`) in namespace `pods`:
-
-  ```sh
-  kubectl -n pods create secret generic blob-key --from-file=key=KEY --from-file=password=PASSWORD
-  ```
+## Build hosts' tools
 
 - `toolchain/install DEST`, run as root on a build host, installs the
   toolchain folder a compute machine names in `[machine] toolchains` (core
@@ -572,7 +205,7 @@ one up for another network.
   host holds what release-ducktape's jobs call outside the folder:
   `brotli`, `gcc-aarch64-linux-gnu` and `libc6-dev-arm64-cross`.
 - `k8s/git-remote-duck DEST` is the one pin of git-remote-duck that every
-  image takes (pods, mac, and the build stage of
+  image takes (mac, and the build stage of
   every image that builds ducktape, which fetches fluent31 from forge): a
   release name, the network blob that holds its x86_64 Linux binary and
   that binary's sha256.
@@ -580,7 +213,7 @@ one up for another network.
   `DUCK_NODE` names), checks the sha256 and writes the binary to `DEST`. The
   same bytes, with a `SHA256SUMS`, are in files at
   `/shared/releases/git-remote-duck/<commit>/`. A new release is built from
-  qa's `feat/duck-push` at that commit, put as a blob (pods `/blob`) and
+  qa's `feat/duck-push` at that commit, put as a blob (`blob_put`) and
   copied there, and this file names it.
 
 ## duckpond's alarms
@@ -633,16 +266,8 @@ one up for another network.
     or answers 500 or more;
   - the Kubernetes API's `/readyz` and, while it is ready, the `Available`
     condition of Deployments `duckpond/node`, `duckpond/ccs`,
-    `duckpond/tunnel` and `pods/pods` (not the
+    and `duckpond/tunnel` (not the
     registry: a registry that fails shows as a roll that cannot pull);
-  - while the API is ready, the warm pod `/shared/tools/warm-pod` names:
-    files' `Stat` gives the file's size and snapshot, `Read` reads that
-    many bytes there, and watch gets that pod in namespace `agents`. It
-    is bad when the file is empty or missing, when the API answers 404
-    for the pod, and when the pod's container `run` is terminated, with
-    its reason and exit code: the pod stays Running while `out` lives,
-    and `run`'s restart count and last state stay empty. A files read or
-    API answer that fails, or that is not a pod, is unread;
   - the node volume's free bytes as `df` counts them (`f_bavail`), in two
     rows: bad under 10 GB and under 6 GB, the node-volume plan's heads-up
     and fallback lines; fabrics-1's root disk, which holds the kubelet's
@@ -715,8 +340,8 @@ one up for another network.
   `k8s/watch/Containerfile` with the CLI from `git archive
   DUCKTAPE_COMMIT`, pushes it to the cluster node's registry and applies
   `k8s/watch/watch.yaml`: namespace `watch`, service account `watch`, a
-  Role in `duckpond` and `pods` that may get only
-  those Deployments, one in `agents` that may get pods, the claim, a
+  Role in `duckpond` that may get only
+  those Deployments, the claim, a
   policy closing every inbound port, and Deployment `watch`. Each DIR is an empty directory made beforehand on
   that filesystem. ccs's NetworkPolicy `duckpond/ccs-node-only` admits only
   the node, so `WATCH_CCS` is set once it also admits namespace `watch`.
@@ -772,9 +397,8 @@ one up for another network.
 - Forge repo `infra` holds what fabrics-1 should run, one file per duty; a
   merge into its `main` (protected, so only merges move it) is the
   decision. `k8s/reconcile/reconcile.py` is reconcile, a daemon off the
-  chain that applies it. Its duties are `egress/fabrics-1.toml`, the
-  node's own `egress.toml`, and `pods.toml`, the pods service's image and
-  settings.
+  chain that applies it. Its one duty is `egress/fabrics-1.toml`, the
+  node's own `egress.toml`.
 - On duckpond a new egress service goes into `infra` first, as a change to
   `egress/fabrics-1.toml`, and reconcile applies it once it merges. Nobody
   edits the node's `/data/egress.toml` or runs `ducktape egress reload` by
@@ -793,9 +417,8 @@ one up for another network.
   signed by its account's key, which the node's workspace file
   `egress-grants` lists. It plans it again at once: a base that no longer
   answers puts back the file it applied before. It posts each outcome to
-  chat channel `infra` as a chat notice (`Notify`, kind `infra`, group the
-  duty and its commit (`egress-<sha>`, `pods-<sha>`, so one roll's states
-  are one item), status Passed for proven, Running for applied, Note for a
+  chat channel `infra` as a chat notice (`Notify`, kind `infra`, group
+  `egress-<sha>`, so one main's states are one item), status Passed for proven, Running for applied, Note for a
   report mode's would, Failed otherwise), told only to the accounts
   `RECONCILE_CONCERNS` names (space-separated; the deploy sets `22 17`; an
   empty setting means nobody is told, the notice only lands in the room):
@@ -812,56 +435,14 @@ one up for another network.
   switch to `act` applies the `main` that report mode only reported. Its state
   is the claim `state`, saved before it posts; each post is read back by
   its id before it is sent. A post that cannot be posted logs
-  `report_unposted`, and a tick that cannot read forge, the node or
-  Kubernetes logs `unread`, each at its first attempt and every tenth; a
+  `report_unposted`, and a tick that cannot read forge or the node
+  logs `unread`, each at its first attempt and every tenth; a
   good read logs `read` once.
-- `pods.toml` holds `image = "localhost:5000/pods:<tag>@sha256:<digest>"`,
-  a digest already pushed (`k8s/pods/deploy` builds and pushes it), and an
-  optional non-negative integer `termination_grace_seconds`, and an optional
-  `[env]` table of the `pods` container's settings, each
-  `NAME = "string"` (`PODS_RUNNERS`, ...).
-  `PODS_OUT_IMAGE` is not one of them: reconcile sets it to the image. A
-  setting reconcile patches only the entries `[env]` names, merged by name,
-  so a name taken out of `[env]` keeps its live value, and a name the live
-  container sets from `valueFrom` is refused. An open
-  change to it gets status `reconcile/pods`: refused when the file is not
-  that shape, when infra's egress file serves no `pods` (the proof below
-  could not run), or when a server-side dry-run patch changes more than the
-  declared termination grace, the `pods` container's image, its `PODS_OUT_IMAGE`
-  and the `[env]` entries
-  (paths name env entries by name). A new `main` that
-  changes the image, termination grace or a setting is patched once (strategic merge, with the
-  Deployment's `resourceVersion`); reconcile then follows the rollout on
-  the Deployment's watch stream. It is proven when the rollout completes,
-  the node's dry `egress set` says `pods` answered from the node, and the
-  running pod's `imageID` is the declared digest; the notice in `infra`
-  also concerns `RECONCILE_PROBER` (17), who verifies the authorized workload
-  with the pod tools, since nothing off the chain reaches the pods service. A failed proof, or a rollout past
-  `progressDeadlineSeconds`, patches back the image it replaced and each
-  `[env]` entry's value read live before the roll (deleting one that was
-  not set), and the previous termination grace when declared. Omitted grace
-  leaves the live value unchanged. A declared grace is checked again during
-  proof; derive it from measured ordinary-Pod exec duration plus the preStop,
-  not from a claim that arbitrary-duration execs survive service replacement.
-  A digest
-  the registry lacks fails to pull while the old pod serves, so it costs
-  that deadline and rolls back by itself. A tick waits on the rollout, so
-  egress waits behind a roll. The proof's dry `egress set` is refused while
-  infra's egress file carries secrets, so a roll proves only once it
-  carries none.
-- reconcile writes no `PAUSED`: the infra merge is the only gate for when
-  to roll. It reads no node condition, which would need a ClusterRole. A
-  roll under MemoryPressure still keeps the service: `deploy/pods` is
-  RollingUpdate with one replica (25% / 25%: one surge pod, none
-  unavailable), so the surge pod waits Pending on the memory-pressure
-  NoSchedule taint while the old pod serves, and the Deployment's
-  `progressDeadlineSeconds` rolls it back.
 - `RECONCILE_MODE=report|act k8s/reconcile/deploy DUCKTAPE_COMMIT` checks
   that Secret `reconcile/key` exists, builds `k8s/reconcile/Containerfile`
   with the CLI from `git archive DUCKTAPE_COMMIT`, pushes it to the
   cluster node's registry and applies `k8s/reconcile/reconcile.yaml`:
-  namespace `reconcile`, service account `reconcile` with a Role in
-  `pods` (get, watch and patch deployment `pods`; list pods), the
+  namespace `reconcile`, service account `reconcile`, the
   claim, a policy closing every inbound port, and Deployment `reconcile`. Its account must be on `infra`'s write
   list to post statuses. `k8s/reconcile/reconcile-test.py` covers it.
   Switch the mode by running `deploy` again with the other `RECONCILE_MODE`.
@@ -876,7 +457,7 @@ one up for another network.
   runs: a phone build of a forge commit (`make -C phone <target>` of the
   app), then, if the run has one, a UI script in the iOS simulator. Its
   routes, under `/v1`: `runs` (create, list), `runs/ID` (status, delete),
-  `runs/ID/wait` (an event stream like pods' wait), and `mac` (whether the
+  `runs/ID/wait` (an event stream of `alive` until the run's `ended`), and `mac` (whether the
   Mac is connected, since when, and what it said of itself). Every answer
   says whether the Mac is connected, so a call made while the laptop sleeps
   is answered at once and its run waits in the queue. A run's script and

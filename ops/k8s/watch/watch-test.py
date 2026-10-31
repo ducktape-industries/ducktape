@@ -18,14 +18,8 @@ NODE = "http://node"
 PUBLIC = "https://public"
 CCS = "http://ccs"
 Stat = namedtuple("stat", "f_blocks f_bfree f_bavail f_frsize")
-WARM_FILE = "/shared/tools/warm-pod"
-WARM = "duckpond-warm-20261021"
-WARM_PATH = f"/api/v1/namespaces/agents/pods/{WARM}"
 SNAPSHOT = {"sha256": "a3cce76a042711ab8d3bad219c9d95a1e32ea3ce754c7d25fe17ff0a24a0c8e3"}
-RUNNING = {"running": {"startedAt": "2026-10-21T07:45:12Z"}}
-OOM = {"terminated": {"exitCode": 137, "reason": "OOMKilled", "startedAt": "2026-10-20T08:02:41Z", "finishedAt": "2026-10-21T07:30:06Z", "containerID": "containerd://5e1c"}}
 FORGE_PAGE = 2
-NOT_FOUND = json.dumps({"kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure", "message": f'pods "{WARM}" not found', "reason": "NotFound", "details": {"name": WARM, "kind": "pods"}, "code": 404}).encode()
 
 
 HOVER = [
@@ -104,15 +98,6 @@ def file_entry(path, held):
     if held is None:
         return None
     return {"meta": [], "node": {"file": {"exec": False, "file": {"sha256": hashlib.sha256(held).hexdigest()}, "size": len(held)}}, "path": path}
-
-
-def warm_pod(run):
-    containers = [
-        {"name": "out", "ready": True, "restartCount": 0, "state": RUNNING, "lastState": {}},
-        {"name": "run", "ready": "running" in run, "restartCount": 0, "state": run, "lastState": {}},
-    ]
-    pod = {"kind": "Pod", "apiVersion": "v1", "metadata": {"name": WARM, "namespace": "agents"}, "status": {"phase": "Running", "containerStatuses": containers}}
-    return json.dumps(pod).encode()
 
 
 class FakeHttp:
@@ -412,59 +397,17 @@ class Disks(unittest.TestCase):
 class Deployments(unittest.TestCase):
     def test_available_decides(self):
         api = watch.Reading("kube", "k", watch.OK, "")
-        path = "/apis/apps/v1/namespaces/pods/deployments/pods"
+        path = "/apis/apps/v1/namespaces/duckpond/deployments/tunnel"
         for answer, seen in (((200, json.dumps(deployment(True)).encode()), watch.OK), ((200, json.dumps(deployment(False, "MinimumReplicasUnavailable")).encode()), watch.BAD), ((404, b""), watch.BAD)):
-            reading = watch.deployment_reading(FakeKube({path: answer}), api, "pods/pods")
-            self.assertEqual((reading.check, reading.seen), ("deployment-pods-pods", seen))
+            reading = watch.deployment_reading(FakeKube({path: answer}), api, "duckpond/tunnel")
+            self.assertEqual((reading.check, reading.seen), ("deployment-duckpond-tunnel", seen))
 
     def test_an_api_not_ready_leaves_deployments_unread(self):
         api = watch.api_reading(FakeKube({"/readyz": watch.Unread("refused")}))
         self.assertEqual(api.seen, watch.BAD)
-        self.assertEqual(watch.deployment_reading(FakeKube({}), api, "pods/pods").seen, watch.UNREAD)
+        self.assertEqual(watch.deployment_reading(FakeKube({}), api, "duckpond/tunnel").seen, watch.UNREAD)
 
 
-API_UP = watch.Reading("kube", "Kubernetes API", watch.OK, "")
-
-
-def warm_read(files, answer, api=API_UP):
-    cli = FakeCli(files=files)
-    return watch.warm_pod_reading(cli, FakeKube({WARM_PATH: answer}), api, WARM_FILE, "agents"), cli
-
-
-class WarmPod(unittest.TestCase):
-    named = {WARM_FILE: f"{WARM}\n".encode()}
-
-    def test_a_running_run_container_is_ok_and_the_file_is_read_at_the_size_and_snapshot_stat_answered(self):
-        reading, cli = warm_read(self.named, (200, warm_pod(RUNNING)))
-        self.assertEqual((reading.check, reading.seen, reading.value), ("warm-pod", watch.OK, f"{WARM}'s run container is running"))
-        self.assertEqual(cli.reads, [{"stat": {"at": None, "path": WARM_FILE}}, {"read": {"at": SNAPSHOT, "len": 23, "offset": 0, "path": WARM_FILE}}])
-
-    def test_a_terminated_run_container_is_bad_with_its_reason_and_exit_code_while_out_runs_on(self):
-        reading, _ = warm_read(self.named, (200, warm_pod(OOM)))
-        self.assertEqual((reading.seen, reading.value), (watch.BAD, f"{WARM}'s run container ended: OOMKilled, exit 137"))
-
-    def test_a_named_pod_the_api_answers_404_for_is_bad(self):
-        reading, _ = warm_read(self.named, (404, NOT_FOUND))
-        self.assertEqual((reading.seen, reading.value), (watch.BAD, f"{WARM_FILE} names {WARM}, which namespace agents does not hold (404)"))
-
-    def test_an_empty_or_missing_file_is_bad(self):
-        for files in ({WARM_FILE: b""}, {WARM_FILE: b"\n"}, {}):
-            reading, _ = warm_read(files, watch.Unread("asked for no pod"))
-            self.assertEqual((reading.seen, reading.value), (watch.BAD, f"{WARM_FILE} names no pod"), files)
-
-    def test_a_failed_files_or_api_read_is_unread(self):
-        api_down = watch.Reading("kube", "Kubernetes API", watch.BAD, "")
-        cases = [
-            (watch.Unread("files did not answer"), (200, warm_pod(RUNNING)), API_UP),
-            (self.named, watch.Unread("connection refused"), API_UP),
-            (self.named, (503, b""), API_UP),
-            (self.named, (403, b""), API_UP),
-            (self.named, (200, b"<html>"), API_UP),
-            (self.named, (200, warm_pod(RUNNING)), api_down),
-        ]
-        for files, answer, api in cases:
-            reading, _ = warm_read(files, answer, api)
-            self.assertEqual(reading.seen, watch.UNREAD, (answer, reading.value))
 
 
 def reading(seen, check="rate"):
@@ -476,10 +419,9 @@ class Holds(unittest.TestCase):
         _, rate = watch.rate_reading([(0, 100)], 40_000, 140, RATE)
         disks = [watch.disk_reading(rule(metric, under=5), Stat(100, 20, 5, 4096)) for metric in watch.DISK_METRICS]
         public = watch.public_reading(FakeHttp({PUBLIC + "/v1/status": (200, status(1))}), PUBLIC, watch.Reading("node", "node", watch.OK, ""))
-        warm, _ = warm_read({WARM_FILE: f"{WARM}\n".encode()}, (200, warm_pod(RUNNING)))
         node, _ = watch.status_reading("node", "node", FakeHttp({NODE + "/v1/status": (200, status(1))}), NODE)
         ccs = watch.ccs_reading(FakeHttp({CCS + "/ccs/status": (200, b"{}")}), CCS)
-        self.assertEqual([held.after for held in (rate, *disks, public, warm)], [watch.TURN_AFTER] * 6)
+        self.assertEqual([held.after for held in (rate, *disks, public)], [watch.TURN_AFTER] * 5)
         self.assertEqual([at_once.after for at_once in (node, ccs, watch.budget_reading(BUDGET))], [1, 1, 1])
 
 
@@ -762,22 +704,6 @@ class Whole(unittest.TestCase):
             self.assertEqual(len(cli.ops), 1)
             self.assertEqual(json.loads(path.read_text())["outbox"], [])
 
-
-    def test_a_dead_run_container_posts_on_its_second_bad_sample_and_good_again_on_its_second_good_one(self):
-        config = watch.Config(NODE, PUBLIC, "", "alerts", (), (), warm_pod_file=WARM_FILE, warm_pod_namespace="agents")
-        http = FakeHttp({NODE + "/v1/status": (200, status(1)), PUBLIC + "/v1/status": (200, status(1))})
-        cli = FakeCli(files={WARM_FILE: f"{WARM}\n".encode()})
-        kube = ready_kube()
-        posted = []
-        with tempfile.TemporaryDirectory() as temp:
-            watcher = watch.Watch(config, http, kube, cli, watch.Store(pathlib.Path(temp) / "state.json"), watch.Pager([]), Clock())
-            for run in (RUNNING, OOM, OOM, OOM, RUNNING, RUNNING):
-                kube.answers[WARM_PATH] = (200, warm_pod(run))
-                watcher.tick()
-                posted.append(len(cli.ops))
-        texts = [op["post_message"]["blocks"][0]["paragraph"][0]["text"] for op in cli.ops]
-        self.assertEqual(posted, [0, 0, 1, 1, 1, 2])
-        self.assertEqual(texts, [f"🔴 warm pod: {WARM}'s run container ended: OOMKilled, exit 137", f"🟢 warm pod is good again: {WARM}'s run container is running"])
 
     def test_a_disk_hovering_on_its_line_posts_bad_once_and_good_again_only_after_as_many_good_samples_in_a_row(self):
         disk = watch.Rule.of({**NODE_LOW, "clear": None})

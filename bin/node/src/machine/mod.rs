@@ -146,6 +146,10 @@ fn label_of(label: &str) -> Result<(String, String), String> {
         .ok_or_else(|| format!("label {label:?} is no key=value"))
 }
 
+fn terms(machine: &MachineEntry) -> Value {
+    json!({ "notarizes": false, "serves": machine.serves })
+}
+
 fn secret_of(settings: &MachineSettings) -> Result<Vec<u8>, String> {
     let path = settings.secret.as_ref().ok_or(
         "[machine] names no secret: the file holding what the egress halo node sends in the \
@@ -465,7 +469,7 @@ impl Offered {
             "labels": self.labels(),
             "capacity": self.machine.capacity,
             "reach": { "egress": { "node": "", "service": self.machine.service } },
-            "terms": { "notarizes": false, "serves": null },
+            "terms": terms(&self.machine),
             "isolation": isolation,
         }}});
         let offered = self.shared.talk.resources(offer, Landing::Land).await;
@@ -1269,6 +1273,19 @@ mod tests {
     }
 
     #[test]
+    fn a_machine_serves_only_the_policy_it_names_and_any_requester_unless_told() {
+        let text = "[machine]\n[[machine.machines]]\nname = \"d\"\ncapacity = 1\nservice = \"compute-d\"\nlisten = \"127.0.0.1:1\"\nread = [\"/usr\"]\nserves = 152\n";
+        let named = super::settings_of(text);
+        let terms = serde_json::json!({ "notarizes": false, "serves": 152 });
+        assert_eq!(super::terms(&named.machines[0]), terms);
+        let open = super::settings_of(&text.replace("serves = 152\n", ""));
+        assert_eq!(
+            super::terms(&open.machines[0])["serves"],
+            serde_json::Value::Null
+        );
+    }
+
+    #[test]
     fn a_machine_consent_names_its_account_and_never_expires_unless_told() {
         let args = ["ducktape", "machine", "consent", "--account", "64"];
         let parsed = Cli::try_parse_from(args).unwrap();
@@ -1411,6 +1428,7 @@ mod tests {
             name: "m".into(),
             labels: Vec::new(),
             capacity: 1,
+            serves: None,
             service: "compute-m".into(),
             listen: "127.0.0.1:0".parse().unwrap(),
             read: vec![read.to_path_buf()],

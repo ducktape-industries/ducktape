@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# watch: duckpond's alarms, off the chain and read-only. Each sample reads the node's and the public /v1/status, ccs, harness's model budget, the Kubernetes API, the Deployments duckpond runs on, the run container of the warm pod /shared/tools/warm-pod names, and judges each alert rule (a metric, its line and its channel: block rate, disks, each conversation's cache hit rate, booked wakes overdue) that WATCH_RULES and the files document WATCH_RULES_FILE declare; once a UTC day it reads what each app release channel WATCH_CHANGELOG names has published.
+# watch: duckpond's alarms, off the chain and read-only. Each sample reads the node's and the public /v1/status, ccs, harness's model budget, the Kubernetes API, the Deployments duckpond runs on, and judges each alert rule (a metric, its line and its channel: block rate, disks, each conversation's cache hit rate, booked wakes overdue) that WATCH_RULES and the files document WATCH_RULES_FILE declare; once a UTC day it reads what each app release channel WATCH_CHANGELOG names has published.
 # It posts to chat channel `alerts`, or a rule's own channel, when a check turns bad and when it is good again, and a conversation's cache hit rate under its line once a UTC day and again each 10 points lower, never waiting on a block, and hands an alert that no block carries by the next sample to the pager command `WATCH_PAGER` names; a channel that published posts one entry of the release notes merged since its last one to the changelog's channel.
 # ops/k8s/watch/watch.yaml runs it on fabrics-1, watch-test.py tests it, and `watch.py once` prints one sample.
 import json
@@ -12,7 +12,6 @@ import sys
 import tempfile
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -36,7 +35,6 @@ OK, BAD, UNREAD = "ok", "bad", "unread"
 MARKS = {BAD: "🔴", OK: "🟢"}
 TURN_AFTER = 2
 SHAPE_ERRORS = (AttributeError, KeyError, TypeError, ValueError)
-WARM_POD_RUN = "run"
 NOTE = "Release note:"
 JOB_MARK = re.compile(r"\s*\([Jj]-\d+[^()]*\)")
 
@@ -367,57 +365,6 @@ def file_held(cli, path):
         return file["file"], ""
     read = {"read": {"at": stat["snapshot"], "len": file["size"], "offset": 0, "path": path}}
     return file["file"], bytes.fromhex(cli.query("files", read)["contents"]["bytes"]).decode(errors="replace")
-
-
-def warm_pod_named(cli, path):
-    return file_held(cli, path)[1].strip()
-
-
-def run_container_reading(check, label, name, pod):
-    statuses = pod.get("status", {}).get("containerStatuses") or []
-    runs = [status for status in statuses if status["name"] == WARM_POD_RUN]
-    if not runs:
-        return unread(check, label, f"{name} reports no state for its {WARM_POD_RUN} container")
-    state = runs[0].get("state") or {}
-    ended = state.get("terminated")
-    if ended is not None:
-        return judged(check, label, True, f"{name}'s {WARM_POD_RUN} container ended: {ended.get('reason', 'no reason given')}, exit {ended.get('exitCode')}")
-    return judged(check, label, False, f"{name}'s {WARM_POD_RUN} container is {next(iter(state), 'in no state')}")
-
-
-def warm_pod_answer_reading(check, label, path, namespace, name, code, body):
-    match code:
-        case 200:
-            return run_container_reading(check, label, name, json.loads(body))
-        case 404:
-            return judged(check, label, True, f"{path} names {name}, which namespace {namespace} does not hold (404)")
-        case _:
-            return unread(check, label, f"the API answered {code} for pod {namespace}/{name}")
-
-
-def warm_pod_reading(cli, kube, api, path, namespace):
-    return replace(warm_pod_seen(cli, kube, api, path, namespace), after=TURN_AFTER)
-
-
-def warm_pod_seen(cli, kube, api, path, namespace):
-    check, label = "warm-pod", "warm pod"
-    if api.seen != OK:
-        return unread(check, label, "the Kubernetes API is not ready")
-    try:
-        name = warm_pod_named(cli, path)
-    except Unread as error:
-        return unread(check, label, f"files did not answer: {error}")
-    except SHAPE_ERRORS as error:
-        return unread(check, label, f"files answered {path} in another shape: {error!r}")
-    if not name:
-        return judged(check, label, True, f"{path} names no pod")
-    try:
-        code, body = kube.get(f"/api/v1/namespaces/{namespace}/pods/{urllib.parse.quote(name, safe='')}")
-        return warm_pod_answer_reading(check, label, path, namespace, name, code, body)
-    except Unread as error:
-        return unread(check, label, f"no answer for pod {namespace}/{name}: {error}")
-    except SHAPE_ERRORS as error:
-        return unread(check, label, f"the API answered pod {namespace}/{name} in another shape: {error!r}")
 
 
 @dataclass(frozen=True)
@@ -795,8 +742,6 @@ class Config:
     channel: str
     rules: tuple
     deployments: tuple
-    warm_pod_file: str = ""
-    warm_pod_namespace: str = ""
     changelog: object = None
     rules_file: str = ""
 
@@ -809,8 +754,6 @@ class Config:
             channel=env["WATCH_CHANNEL"],
             rules=deployed_rules(json.loads(env.get("WATCH_RULES", "[]"))),
             deployments=tuple(env["WATCH_DEPLOYMENTS"].split()),
-            warm_pod_file=env["WATCH_WARM_POD_FILE"],
-            warm_pod_namespace=env["WATCH_WARM_POD_NAMESPACE"],
             changelog=Changelog.of(json.loads(env["WATCH_CHANGELOG"])) if env.get("WATCH_CHANGELOG") else None,
             rules_file=env.get("WATCH_RULES_FILE", ""),
         )
@@ -1013,8 +956,6 @@ class Watch:
         if self.config.ccs:
             readings.append(ccs_reading(self.http, self.config.ccs))
         readings.extend(deployment_reading(self.kube, api, name) for name in self.config.deployments)
-        if self.config.warm_pod_file:
-            readings.append(warm_pod_reading(self.cli, self.kube, api, self.config.warm_pod_file, self.config.warm_pod_namespace))
         rule_seen, judged = self.rule_readings(rules, rate, now_ms)
         readings.extend(rule_seen)
         return readings, judged
@@ -1032,7 +973,7 @@ class Watch:
         self.store.save(self.state)
 
     def run(self, pause=time.sleep):
-        say("watching", channel=self.config.channel, deployments=list(self.config.deployments), warm_pod=self.config.warm_pod_file, rules=[rule.name for rule in self.config.rules], rules_file=self.config.rules_file)
+        say("watching", channel=self.config.channel, deployments=list(self.config.deployments), rules=[rule.name for rule in self.config.rules], rules_file=self.config.rules_file)
         while True:
             began = self.clock()
             self.tick()
