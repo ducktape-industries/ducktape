@@ -39,6 +39,7 @@ impl Process {
             read: readable(&exe),
             write: vec![dir.to_path_buf()],
             connect: Vec::new(),
+            listen: false,
         };
         let confined = rules
             .confined()
