@@ -161,7 +161,7 @@ If this network will run harness agents in private chat, explicitly select the b
 ```sh
 CONTEXT=fabrics-1 EGRESS=egress.toml ops/k8s/deploy sealpond <core commit> --found   # namespace, claim `home`, pod `found`, /data/egress.toml
 K="kubectl -n sealpond"
-$K exec found -- ducktape --node-keys /keys identity # the validator's key, minted outside the home
+$K exec found -- ducktape --node-keys /keys identity --create # the validator's key, minted outside the home
 tar xzf founding.tar.gz
 $EDITOR founding/founding.toml                       # network, time ($(date +%s000)), key, address, halo
 $K cp founding sealpond/found:/data/founding

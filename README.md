@@ -349,7 +349,7 @@ anchor is not served. A node with no snapshot refuses `not_found`.
 ```sh
 make -C programs wasm-founding                      # a programs checkout; a hosted network's is at a forge dev commit
 tar xzf programs/target/wasm32-unknown-unknown/release/founding.tar.gz
-ducktape identity                                   # mint this workspace's node key
+ducktape identity --create                          # mint this workspace's node key
 $EDITOR founding/founding.toml                      # network, time (`date +%s000`), that key, this node's address
 ducktape init founding/founding.toml --halo-address a.example.org:9100   # found the network in $DUCKTAPE_HOME
 ducktape run --listen 127.0.0.1:9000 --http 127.0.0.1:8844 --halo 0.0.0.0:9100

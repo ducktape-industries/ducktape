@@ -986,6 +986,7 @@ impl Fault for Error {
             | Error::Silent(_)
             | Error::MachineIsIdentity
             | Error::NoKey(_)
+            | Error::KeyExists(_)
             | Error::ForeignForkKeys(_)
             | Error::Unrolled(_)
             | Error::Cut

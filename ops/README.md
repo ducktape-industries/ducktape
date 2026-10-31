@@ -66,7 +66,7 @@ A roll to a new node contract follows `node-roll/README.md`: who is told, what i
   into it as `/data/egress.toml`. Found the network into it, then delete it:
 
   ```sh
-  kubectl -n NETWORK exec found -- ducktape identity
+  kubectl -n NETWORK exec found -- ducktape identity --create
   kubectl cp founding NETWORK/found:/data/founding
   kubectl -n NETWORK exec found -- ducktape init /data/founding/founding.toml --halo-address node.example.org:9100
   kubectl -n NETWORK delete pod found

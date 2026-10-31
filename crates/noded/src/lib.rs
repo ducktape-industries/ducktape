@@ -189,6 +189,8 @@ pub enum Error {
         .0.display()
     )]
     NoKey(std::path::PathBuf),
+    #[error("{} already holds a key; `ducktape identity` prints it", .0.display())]
+    KeyExists(std::path::PathBuf),
     #[error(
         "a fork signs only with a key minted in its own workspace, never with one --node-keys \
          names at {}",

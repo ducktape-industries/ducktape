@@ -149,6 +149,15 @@ impl Workspace {
         self.identity()
     }
 
+    pub fn create_identity(&self, rng: impl CryptoRng) -> Result<ed25519::PrivateKey> {
+        let path = self.keys.join(IDENTITY);
+        if path.exists() {
+            return Err(Error::KeyExists(path));
+        }
+        self.minted(IDENTITY, rng)?;
+        self.identity()
+    }
+
     pub fn seal_key(&self) -> Result<node_seal::SealKey> {
         let path = self.dir.join(SEAL);
         let minted = path.exists();
@@ -731,6 +740,26 @@ mod tests {
                     .unwrap();
             refused_for_its_halo(unseated.seat_halo(&[0], unregistrable));
         }
+    }
+
+    #[test]
+    fn identity_only_reads_and_create_refuses_a_held_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::at(dir.path());
+        let path = dir.path().join("identity.key");
+        assert!(matches!(workspace.identity(), Err(Error::NoKey(missing)) if missing == path));
+        assert!(!path.exists());
+        commonware_runtime::deterministic::Runner::default().start(|mut context| async move {
+            let minted = workspace.create_identity(&mut context).unwrap();
+            let read = workspace.identity().unwrap();
+            assert_eq!(read.public_key(), minted.public_key());
+            assert!(matches!(
+                workspace.create_identity(&mut context),
+                Err(Error::KeyExists(held)) if held == path
+            ));
+            let kept = workspace.identity().unwrap();
+            assert_eq!(kept.public_key(), minted.public_key());
+        });
     }
 
     #[test]

@@ -91,7 +91,7 @@ fn founding(root: &Path, key: &str) -> PathBuf {
 
 fn founded(root: &Path) -> PathBuf {
     let workspace = root.join("node");
-    let key = said(ducktape(&workspace).arg("identity"));
+    let key = said(ducktape(&workspace).args(["identity", "--create"]));
     let founding = founding(root, &key);
     said(
         ducktape(&workspace)

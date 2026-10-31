@@ -97,7 +97,7 @@ Choose a new absolute `ROOT` for state. Example ports below are local choices, n
 ```sh
 mkdir -p "$ROOT/node" "$ROOT/account"
 MANIFEST="$ROOT/founding/agent-ready.toml"
-KEY=$(ducktape --workspace "$ROOT/node" identity)
+KEY=$(ducktape --workspace "$ROOT/node" identity --create)
 ```
 
 Edit `$MANIFEST`: replace NETWORK with your name, set `time` to current Unix milliseconds, and put `$KEY` in the validator's `key`. Use `address = "tcp://127.0.0.1:9000"` and replace the halo placeholder with the actual value of `$HALO`. Keep the bundled programs, roles and parameter files together. Do not reuse another network's state directory.

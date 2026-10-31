@@ -60,8 +60,14 @@ struct Cli {
 enum Verb {
     #[command(about = "print the binary's version and node contract")]
     Version,
-    #[command(about = "print this workspace's node key, minting one if absent")]
-    Identity,
+    #[command(about = "print this workspace's node key; --create mints it first")]
+    Identity {
+        #[arg(
+            long,
+            help = "mint the node key, refusing if the workspace already holds one"
+        )]
+        create: bool,
+    },
     #[command(about = "found a network in this workspace from a founding file")]
     Init {
         founding: PathBuf,
@@ -1002,10 +1008,18 @@ fn execute(cli: Cli) -> Result<(), String> {
     }
     let workspace = workspace_of(cli.workspace, cli.node_keys)?;
     match cli.verb {
-        Verb::Identity => {
-            let key = workspace
-                .identity_or_create(rand_core::UnwrapErr(rand::rngs::SysRng))
-                .sentence()?;
+        Verb::Identity { create } => {
+            let key = match create {
+                true => workspace.create_identity(rand_core::UnwrapErr(rand::rngs::SysRng)),
+                false => workspace.identity(),
+            };
+            let key = key.map_err(|error| match error {
+                noded::Error::NoKey(path) => format!(
+                    "no node key at {}: `ducktape identity --create` mints one",
+                    path.display()
+                ),
+                error => error.to_string(),
+            })?;
             println!("{}", hex::encode(key.public_key().as_ref()));
             Ok(())
         }
@@ -1646,7 +1660,7 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
                 .sentence()
         }
         Verb::Version
-        | Verb::Identity
+        | Verb::Identity { .. }
         | Verb::Init { .. }
         | Verb::Enroll { .. }
         | Verb::Egress(EgressVerb::Serve { .. })
