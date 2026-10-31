@@ -90,8 +90,7 @@ under `ops/`.
 
 - This repository lives on duckpond's forge as `core`, and forge's `dev` and
   `main` are its branches of record (`ops/README.md` § Forge); nothing is
-  mirrored to GitHub, and nobody opens or merges a pull request there.
-  Issues stay on GitHub.
+  mirrored to GitHub, and nobody opens a pull request or an issue there.
 - Nobody pushes to forge's `dev` or `main`. Every piece of work, from anyone,
   lands through a forge change: push the work as a branch, open a change from
   that branch into `dev`, and merge the change. The merge's result is ONE
@@ -170,8 +169,7 @@ under `ops/`.
   there changes the bytes fixture-wasm hands the suites, so it runs runtime's
   golden ledger: `cargo test -p runtime --test runtime`.
 - **One session, one task, end to end.** The session that implements a unit
-  also gates it, opens and merges its forge change, and closes the GitHub
-  issue by hand (a forge merge closes nothing on GitHub). No
+  also gates it and opens and merges its forge change. No
   implement → review → verify chains; a second pair of eyes is for a change
   the author says they do not understand.
 - **Reproduce before fixing, at current `dev`.** A report names a symptom; an
