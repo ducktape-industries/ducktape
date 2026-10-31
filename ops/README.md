@@ -588,7 +588,8 @@ one up for another network.
   samples every 10 s and posts to chat channel `alerts` (or a rule's own
   `channel`) once when a check turns bad and once when it is good again,
   never while a check stays as it was. The public `/v1/status`, the warm
-  pod and every rule (unless it names its own `after`) turn either way
+  pod and every rule but `conversation_hit_rate` (unless it names its own
+  `after`) turn either way
   only on their second sample in a row that
   differs from what was posted: a first logs `turn_held`, and an unread
   sample or one that agrees with what was posted ends the row, which its
@@ -613,7 +614,11 @@ one up for another network.
       + input), from harness's `Meter` for this hour. Judged `under` a line,
       and only once the conversation's uncached tokens (cache_write + input)
       this hour reach the rule's `floor` (0 by default). An alert names the
-      agent and the conversation's place;
+      agent and the conversation's place. It is never good again: it posts
+      once a UTC day for each conversation under its line, and again that
+      day only at 10 points or more under the rate it last posted; an hour
+      with nothing read or written is no reading. Such a rule names no
+      `clear` and no `after`;
     - `overdue_wakes`: how many open height wakes are more than the rule's
       `blocks` (0 by default) past their block, from wake's `Overdue`, which
       reads only the wakes still booked. Such a wake's scheduler entry ran,

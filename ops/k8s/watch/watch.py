@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # watch: duckpond's alarms, off the chain and read-only. Each sample reads the node's and the public /v1/status, ccs, harness's model budget, the Kubernetes API, the Deployments duckpond runs on, the run container of the warm pod /shared/tools/warm-pod names, and judges each alert rule (a metric, its line and its channel: block rate, disks, each conversation's cache hit rate, booked wakes overdue) that WATCH_RULES and the files document WATCH_RULES_FILE declare; once a UTC day it reads what each app release channel WATCH_CHANGELOG names has published.
-# It posts to chat channel `alerts`, or a rule's own channel, when a check turns bad and when it is good again, never waiting on a block, and hands an alert that no block carries by the next sample to the pager command `WATCH_PAGER` names; a channel that published posts one entry of the release notes merged since its last one to the changelog's channel.
+# It posts to chat channel `alerts`, or a rule's own channel, when a check turns bad and when it is good again, and a conversation's cache hit rate under its line once a UTC day and again each 10 points lower, never waiting on a block, and hands an alert that no block carries by the next sample to the pager command `WATCH_PAGER` names; a channel that published posts one entry of the release notes merged since its last one to the changelog's channel.
 # ops/k8s/watch/watch.yaml runs it on fabrics-1, watch-test.py tests it, and `watch.py once` prints one sample.
 import json
 import os
@@ -28,6 +28,8 @@ HIT_RATE = "conversation_hit_rate"
 OVERDUE = "overdue_wakes"
 WAKE = "ducktape-industries/wake"
 HOUR_MS = 3_600_000
+DAY_MS = 24 * HOUR_MS
+WORSE_BY = 10
 SERVICE_ACCOUNT = Path("/var/run/secrets/kubernetes.io/serviceaccount")
 LEVELS = {"alert_unposted": "warn", "check_unread": "warn", "page_failed": "warn"}
 OK, BAD, UNREAD = "ok", "bad", "unread"
@@ -208,6 +210,9 @@ class Rule:
         floor_without_hit_rate = floor is not None and metric != HIT_RATE
         if floor_without_hit_rate:
             raise ValueError(f"rule {name} sets a floor of uncached tokens, which only {HIT_RATE} has")
+        hit_rate_that_turns = metric == HIT_RATE and (row.get("clear") is not None or "after" in row)
+        if hit_rate_that_turns:
+            raise ValueError(f"rule {name} posts a conversation's hit rate once a UTC day and never good again, so it names no clear and no after")
         blocks = row.get("blocks")
         blocks_without_overdue = blocks is not None and metric != OVERDUE
         if blocks_without_overdue:
@@ -665,42 +670,34 @@ def entity_check(rule, key):
     return "/".join([rule_check(rule), *map(str, key)])
 
 
-def is_per_entity(check):
-    return "/" in check
-
-
-def followed_keys(rule, held):
-    prefix = f"{rule_check(rule)}/"
-    return {tuple(int(part) for part in check.split("/")[1:]) for check in held if check.startswith(prefix)}
-
-
-def hit_rate_bad(rule, read, uncached, posted):
-    cached_at_all = read + uncached > 0
-    return cached_at_all and uncached >= rule.floor and is_bad(rule, 100 * read / (read + uncached), posted)
+def bad_hit_rate(rule, read, uncached):
+    measured = read + uncached > 0 and uncached >= rule.floor
+    rate = 100 * read / (read + uncached) if measured else None
+    return rate if rate is not None and rate < rule.line else None
 
 
 def hit_rate_text(rule, read, uncached):
-    if read + uncached == 0:
-        return f"nothing read or written to cache this UTC hour; {rule_text(rule)}"
     rate = 100 * read / (read + uncached)
     return f"{rate:.1f}% hit rate this UTC hour, {read:,} tokens read from cache and {uncached:,} not (cache_write and input); {rule_text(rule)}"
 
 
-def hit_rate_readings(rule, rows, held, names):
-    if rows is None:
-        return []
-    usage = conversation_usage(rows)
-    followed = followed_keys(rule, held)
-    readings = []
-    for key in sorted(set(usage) | followed):
-        check = entity_check(rule, key)
-        read, uncached = usage.get(key, (0, 0))
-        bad = hit_rate_bad(rule, read, uncached, held.get(check))
-        quiet = not bad and key not in followed
-        if quiet:
-            continue
-        readings.append(rule_reading(rule, check, names.label(rule, key), bad, hit_rate_text(rule, read, uncached)))
-    return readings
+def hit_rate_step(state, judged, names, now_ms):
+    day = now_ms // DAY_MS
+    alerted = {check: row for check, row in state["alerted"].items() if row["day"] == day}
+    outbox = list(state["outbox"])
+    for rule, usage in judged:
+        for key, (read, uncached) in sorted(usage.items()):
+            rate = bad_hit_rate(rule, read, uncached)
+            check = entity_check(rule, key)
+            before = alerted.get(check)
+            quiet = rate is None or (before is not None and rate > before["rate"] - WORSE_BY)
+            if quiet:
+                continue
+            alerted[check] = {"day": day, "rate": rate}
+            reading = rule_reading(rule, check, names.label(rule, key), True, hit_rate_text(rule, read, uncached))
+            say("alerted", check=check, value=reading.value)
+            outbox.append(alert_item(reading, now_ms))
+    return {**state, "alerted": alerted, "outbox": outbox}
 
 
 def overdue_rows(cli, blocks):
@@ -729,11 +726,6 @@ def overdue_read(rule, cli, names, posted=None):
     except Unread as error:
         return unread(rule_check(rule), rule.label, f"wake did not answer: {error}")
     return rule_reading(rule, rule_check(rule), rule.label, is_bad(rule, len(rows), posted), text)
-
-
-def without_good_entities(state):
-    checks = {check: row for check, row in state["checks"].items() if row["seen"] == BAD or not is_per_entity(check)}
-    return {**state, "checks": checks}
 
 
 class Names:
@@ -825,7 +817,7 @@ class Config:
 
 
 def fresh_state():
-    return {"checks": {}, "unread": [], "streaks": {}, "outbox": [], "posts": [], "changelog": {}, "changelog_unread": [], "rules_file": {"file": None, "rows": [], "error": ""}}
+    return {"checks": {}, "alerted": {}, "unread": [], "streaks": {}, "outbox": [], "posts": [], "changelog": {}, "changelog_unread": [], "rules_file": {"file": None, "rows": [], "error": ""}}
 
 
 def message_text(reading):
@@ -834,6 +826,11 @@ def message_text(reading):
             return f"{MARKS[BAD]} {reading.label}: {reading.value}"
         case "ok":
             return f"{MARKS[OK]} {reading.label} is good again: {reading.value}"
+
+
+def alert_item(reading, now_ms):
+    posted_to = {"channel": reading.channel} if reading.channel else {}
+    return {"id": f"watch-{reading.check.replace('/', '-')}-{reading.seen}-{now_ms}", "text": message_text(reading), "tried": 0, **posted_to}
 
 
 def decide(state, readings, now_ms):
@@ -866,8 +863,7 @@ def decide(state, readings, now_ms):
         if quiet_start:
             continue
         say("turned", check=reading.check, seen=reading.seen, value=reading.value)
-        posted_to = {"channel": reading.channel} if reading.channel else {}
-        outbox.append({"id": f"watch-{reading.check.replace('/', '-')}-{reading.seen}-{now_ms}", "text": message_text(reading), "tried": 0, **posted_to})
+        outbox.append(alert_item(reading, now_ms))
     return {**state, "checks": checks, "unread": sorted(unread_now), "streaks": streaks, "outbox": outbox}
 
 
@@ -988,13 +984,13 @@ class Watch:
             now = meter_rows(self.cli, hour)
         except Unread as error:
             return unread("meter", "harness meter", f"harness did not answer: {error}"), None
-        return Reading("meter", "harness meter", OK, f"{len(now)} conversations this UTC hour"), now
+        return Reading("meter", "harness meter", OK, f"{len(now)} conversations this UTC hour"), conversation_usage(now)
 
     def rule_readings(self, rules, rate, now_ms):
         held = {**{check: None for check in self.state["streaks"]}, **{check: row["seen"] for check, row in self.state["checks"].items()}}
-        readings, meter = [], None
+        readings, judged, usage = [], [], None
         if any(rule.metric == HIT_RATE for rule in rules):
-            meter_seen, meter = self.meter(now_ms)
+            meter_seen, usage = self.meter(now_ms)
             readings.append(meter_seen)
         for rule in rules:
             match rule.metric:
@@ -1002,11 +998,11 @@ class Watch:
                     readings.append(rate_judged(rule, rate, held.get(rule_check(rule))))
                 case metric if metric in DISK_METRICS:
                     readings.append(disk_read(rule, self.stat, held.get(rule_check(rule))))
-                case "conversation_hit_rate":
-                    readings.extend(hit_rate_readings(rule, meter, held, self.names))
+                case "conversation_hit_rate" if usage is not None:
+                    judged.append((rule, usage))
                 case "overdue_wakes":
                     readings.append(overdue_read(rule, self.cli, self.names, held.get(rule_check(rule))))
-        return readings
+        return readings, judged
 
     def sample(self, now_ms):
         direct, height = status_reading("node", "node /v1/status", self.http, self.config.node)
@@ -1019,13 +1015,14 @@ class Watch:
         readings.extend(deployment_reading(self.kube, api, name) for name in self.config.deployments)
         if self.config.warm_pod_file:
             readings.append(warm_pod_reading(self.cli, self.kube, api, self.config.warm_pod_file, self.config.warm_pod_namespace))
-        readings.extend(self.rule_readings(rules, rate, now_ms))
-        return readings
+        rule_seen, judged = self.rule_readings(rules, rate, now_ms)
+        readings.extend(rule_seen)
+        return readings, judged
 
     def tick(self):
         now_ms = int(self.clock() * 1000)
-        readings = self.sample(now_ms)
-        self.state = without_good_entities(decide(self.state, readings, now_ms))
+        readings, judged = self.sample(now_ms)
+        self.state = hit_rate_step(decide(self.state, readings, now_ms), judged, self.names, now_ms)
         if self.config.changelog is not None:
             self.state = changelog_step(self.state, self.config.changelog, self.http, self.cli, now_ms)
         self.store.save(self.state)
@@ -1059,7 +1056,7 @@ def main():
         case []:
             Watch(config, http, kube, cli, store, pager).run()
         case ["once"]:
-            readings = Watch(config, http, kube, cli, store, pager).sample(int(time.time() * 1000))
+            readings, _ = Watch(config, http, kube, cli, store, pager).sample(int(time.time() * 1000))
             print(json.dumps([reading.__dict__ for reading in readings], indent=2))
         case other:
             sys.exit(f"usage: watch.py [once], not {' '.join(other)}")

@@ -56,7 +56,7 @@ HOVER = [
 NODE_LOW = {"name": "disk-node-low", "label": "node volume", "metric": "disk_free_bytes", "path": "/disks/node", "under": 10_000_000_000, "clear": 10_500_000_000}
 RATE = watch.Rule.of({"name": "rate", "label": "block rate", "metric": "block_rate", "under": 0.7})
 RULES_FILE = "/shared/ops/alerts/rules.json"
-HITS = {"name": "hits", "label": "cache hits", "metric": "conversation_hit_rate", "under": 80, "clear": 85, "floor": 1000, "channel": "spend"}
+HITS = {"name": "hits", "label": "cache hits", "metric": "conversation_hit_rate", "under": 80, "floor": 1000, "channel": "spend"}
 HOUR = watch.HOUR_MS // 1000
 LATE = {"name": "late", "label": "booked wakes overdue", "metric": "overdue_wakes", "at": 1, "blocks": 60}
 
@@ -838,6 +838,8 @@ class Rules(unittest.TestCase):
             {**LATE, "blocks": -1},
             {**good, "after": 0},
             {**good, "clear": 70},
+            {**good, "clear": 85},
+            {**good, "after": 2},
         ]
         for row in broken:
             with self.subTest(row=row), self.assertRaises(ValueError):
@@ -867,7 +869,7 @@ class HitRate(unittest.TestCase):
         store = watch.Store(pathlib.Path(temp) / "state.json")
         return watch.Watch(config, http, ready_kube(), cli, store, watch.Pager([]), clock), store
 
-    def test_a_conversation_under_its_line_past_its_floor_posts_once_naming_agent_and_place_and_is_good_again_in_the_next_hour(self):
+    def test_a_conversation_under_its_line_past_its_floor_posts_once_naming_agent_and_place_and_an_hour_it_reads_and_writes_nothing_posts_nothing(self):
         cli = FakeCli()
         clock = Clock()
         clock.now = 10 * HOUR
@@ -889,17 +891,33 @@ class HitRate(unittest.TestCase):
             for _ in range(2):
                 watcher.tick()
                 posted.append(len(cli.ops))
-            checks = json.loads(store.path.read_text())["checks"]
-        self.assertEqual(posted, [0, 0, 1, 1, 1, 2])
+            state = json.loads(store.path.read_text())
+        self.assertEqual(posted, [0, 1, 1, 1, 1, 1])
         self.assertEqual({op["post_message"]["channel_id"] for op in cli.ops}, {"spend"})
         texts = [op["post_message"]["blocks"][0]["paragraph"][0]["text"] for op in cli.ops]
-        line = "bad under 80% hit rate once 1,000 tokens are uncached, good again at 85% hit rate"
+        line = "bad under 80% hit rate once 1,000 tokens are uncached"
         named = "cache hits: tech (21), conversation 7 in chat/j-713"
         bad = f"🔴 {named}: 75.0% hit rate this UTC hour, 9,000 tokens read from cache and 3,000 not (cache_write and input); {line}"
-        self.assertEqual(texts, [bad, f"🟢 {named} is good again: nothing read or written to cache this UTC hour; {line}"])
+        self.assertEqual(texts, [bad])
         self.assertEqual(set(cli.meter_hours), {10, 11})
         self.assertNotIn({"thread": {"thread": 9}}, cli.asked)
-        self.assertEqual([check for check in checks if "/" in check], [])
+        self.assertEqual([check for check in state["checks"] if "/" in check], [])
+        self.assertEqual(state["alerted"], {"rule-hits/21/7": {"day": 0, "rate": 75.0}})
+
+    def test_a_conversation_posts_once_a_utc_day_and_again_that_day_only_ten_points_lower(self):
+        cli = FakeCli()
+        clock = Clock()
+        with tempfile.TemporaryDirectory() as temp:
+            watcher, store = self.watcher(cli, clock, temp, (watch.Rule.of(HITS),))
+            for hour, read in [(10, 7000), (11, 9000), (12, 7000), (13, 6100), (14, 6000), (14.5, 4000), (15, 3500), (24, 7000)]:
+                clock.now = hour * HOUR
+                cli.meter = {int(hour): [spent(21, 7, read, 10000 - read)]}
+                watcher.tick()
+            alerted = json.loads(store.path.read_text())["alerted"]
+        texts = [op["post_message"]["blocks"][0]["paragraph"][0]["text"] for op in cli.ops]
+        self.assertEqual([text.split("% hit rate this")[0].rsplit(" ", 1)[1] for text in texts], ["70.0", "60.0", "40.0", "70.0"])
+        self.assertTrue(all(text.startswith("🔴 ") for text in texts))
+        self.assertEqual(alerted, {"rule-hits/21/7": {"day": 1, "rate": 70.0}})
 
     def test_a_rule_channel_chat_refuses_never_holds_back_an_alert_to_alerts(self):
         cli = FakeCli()
