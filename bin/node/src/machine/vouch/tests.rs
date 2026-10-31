@@ -79,6 +79,13 @@ fn trust(network: &str, epoch_length: u64, epoch: u64) -> Trust {
 }
 
 #[test]
+fn a_page_goes_on_only_under_the_close_it_began_on() {
+    assert!(paged_on(None, 1173823));
+    assert!(paged_on(Some((1173759, 40)), 1173759));
+    assert!(!paged_on(Some((1173759, 40)), 1173823));
+}
+
+#[test]
 fn a_page_goes_on_only_when_it_goes_back() {
     assert!(goes_back(None, 40));
     assert!(goes_back(Some(40), 12));

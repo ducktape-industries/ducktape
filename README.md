@@ -1186,7 +1186,9 @@ an epoch close at or after it, and checks the
 request's egress `sender` and `picked` rows as the node named them, through
 `/v1/prove` and the `light` crate: the close's opening block finalized by more
 than a third of the set it trusts, its roots, and each row's op proof under
-egress's root. Egress drops those rows when the request ends, so the machine
+egress's root. A read the node pages (`before`) stays on the close it began
+on: when a newer close answers a later page, the read starts again from the
+newest op of that close. Egress drops those rows when the request ends, so the machine
 holds the request open until that close proves them: a light run's start
 waits up to one epoch. A close after the call that holds neither refuses the
 request 403 as forged, and nothing of it runs. The trust moves to each epoch it

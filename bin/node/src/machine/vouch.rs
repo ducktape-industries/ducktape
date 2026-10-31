@@ -23,7 +23,8 @@ pub struct Claim {
 
 enum Read {
     Held,
-    Before(u64),
+    Moved,
+    Before(u64, u64),
     Early(u64),
 }
 
@@ -57,6 +58,10 @@ fn answered(found: Option<&Found>) -> String {
 
 fn goes_back(before: Option<u64>, end: u64) -> bool {
     before.is_none_or(|before| end < before)
+}
+
+fn paged_on(paging: Option<(u64, u64)>, close: u64) -> bool {
+    paging.is_none_or(|(paged, _)| paged == close)
 }
 
 fn holds_the_call(close: u64, made: u64) -> bool {
@@ -130,12 +135,16 @@ impl Vouching {
             .await
             .map_err(|error| format!("the node's heads are not heard: {error}"))?;
         for row in claim.rows() {
-            let mut before = None;
+            let mut paging = None;
             loop {
-                match self.read(client, &row, before, made, claim.egress).await? {
+                let before = paging.map(|(_, end)| end);
+                match self.read(client, &row, paging, made, claim.egress).await? {
                     Read::Held => break,
-                    Read::Before(end) if goes_back(before, end) => before = Some(end),
-                    Read::Before(end) => {
+                    Read::Moved => paging = None,
+                    Read::Before(close, end) if goes_back(before, end) => {
+                        paging = Some((close, end));
+                    }
+                    Read::Before(_, end) => {
                         return Err(format!(
                             "the node sent the read of request {}'s {} back to {end}, no earlier \
                              than it was asked: the run is refused",
@@ -143,7 +152,7 @@ impl Vouching {
                         ));
                     }
                     Read::Early(opens) => {
-                        before = None;
+                        paging = None;
                         loop {
                             let head = match heads.next().await {
                                 Some(Ok(head)) => head,
@@ -172,7 +181,7 @@ impl Vouching {
         &self,
         client: &Client,
         row: &Row,
-        before: Option<u64>,
+        paging: Option<(u64, u64)>,
         made: u64,
         egress: u64,
     ) -> Result<Read, String> {
@@ -181,7 +190,7 @@ impl Vouching {
             rows: vec![Asked {
                 key: row.key.clone(),
                 value: Some(row.value.clone()),
-                before,
+                before: paging.map(|(_, end)| end),
             }],
         };
         let proved = client
@@ -201,6 +210,9 @@ impl Vouching {
             }
         };
         self.moved(moved)?;
+        if !paged_on(paging, accepted.height) {
+            return Ok(Read::Moved);
+        }
         let found = proved
             .rows
             .iter()
@@ -209,7 +221,7 @@ impl Vouching {
         let closed_after_the_call = holds_the_call(accepted.height, made);
         match judged(found, &row.value, closed_after_the_call) {
             Verdict::Held => Ok(Read::Held),
-            Verdict::Before(end) => Ok(Read::Before(end)),
+            Verdict::Before(end) => Ok(Read::Before(accepted.height, end)),
             Verdict::Early => Ok(Read::Early(opening(accepted.epoch))),
             Verdict::Forged => {
                 let answered = answered(found);
