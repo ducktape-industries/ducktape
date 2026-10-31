@@ -30,7 +30,7 @@ use tokio::task::JoinSet;
 
 use crate::{Sentence as _, json as said};
 use backend::{Forge, Workload, Wrapping};
-use decide::{End, Ended, Ending, Outcome, Phase};
+use decide::{End, Ended, Ending, Outcome, Phase, Unsaid};
 
 const RESOURCES: &str = "ducktape-industries/resources";
 const EGRESS: &str = "egress";
@@ -286,10 +286,6 @@ impl Talk {
         self.ask(EGRESS, &self.egress_schema, query).await
     }
 
-    async fn files(&self, op: Value, landing: Landing) -> Result<Value, String> {
-        self.send(FILES, &self.files_schema, op, landing).await
-    }
-
     async fn files_ask(&self, query: Value) -> Result<Value, String> {
         self.ask(FILES, &self.files_schema, query).await
     }
@@ -301,8 +297,22 @@ impl Talk {
         op: Value,
         landing: Landing,
     ) -> Result<Value, String> {
-        let payload = interface.encode_op(&op).sentence()?;
-        let status = self.client.status().await.sentence()?;
+        let sent = self.sending(program, interface, op, landing).await;
+        sent.map_err(Unsaid::why)
+    }
+
+    async fn sending(
+        &self,
+        program: &str,
+        interface: &Interface,
+        op: Value,
+        landing: Landing,
+    ) -> Result<Value, Unsaid> {
+        let payload = interface
+            .encode_op(&op)
+            .sentence()
+            .map_err(Unsaid::Refused)?;
+        let status = self.client.status().await.map_err(Unsaid::of)?;
         let frame = Frame::sign_as(
             crate::CLIENT,
             &self.key,
@@ -318,8 +328,16 @@ impl Talk {
             payload: &payload,
         };
         match landing {
-            Landing::Land => sent.land(&self.client, &frame).await,
-            Landing::Pool => sent.submit(&self.client, &frame, Preconfirm::Off).await,
+            Landing::Land => {
+                let landed = self.client.land(&frame).await.map_err(Unsaid::of)?;
+                sent.landed(&frame, Ok(landed)).map_err(Unsaid::Refused)
+            }
+            Landing::Pool => {
+                let pooled = self.client.submit(frame.encode(), Preconfirm::Off).await;
+                let submitted = pooled.map_err(Unsaid::of)?;
+                sent.submitted(&frame, Ok(submitted))
+                    .map_err(Unsaid::Refused)
+            }
         }
     }
 
@@ -329,9 +347,22 @@ impl Talk {
         interface: &Interface,
         query: Value,
     ) -> Result<Value, String> {
-        let request = interface.encode_query(&query).sentence()?;
-        let status = self.client.status().await.sentence()?;
-        let answer = said::ask(
+        let asked = self.asking(program, interface, query).await;
+        asked.map_err(Unsaid::why)
+    }
+
+    async fn asking(
+        &self,
+        program: &str,
+        interface: &Interface,
+        query: Value,
+    ) -> Result<Value, Unsaid> {
+        let request = interface
+            .encode_query(&query)
+            .sentence()
+            .map_err(Unsaid::Refused)?;
+        let status = self.client.status().await.map_err(Unsaid::of)?;
+        let answer = said::asked(
             &self.client,
             &self.key,
             &status,
@@ -339,8 +370,9 @@ impl Talk {
             request,
             Layer::Confirmed,
         )
-        .await?;
-        said::reply(interface, program, &answer)
+        .await
+        .map_err(Unsaid::of)?;
+        said::reply(interface, program, &answer).map_err(Unsaid::Refused)
     }
 
     async fn identity(&self, query: &identity::Query) -> Result<identity::Reply, String> {
@@ -386,6 +418,7 @@ struct Shared {
     work: PathBuf,
     secret: Vec<u8>,
     alive_ms: u64,
+    block_ms: u64,
     vouching: Option<vouch::Vouching>,
 }
 
@@ -690,7 +723,24 @@ impl Offered {
             "readings": readings,
             "evidence": null,
         }});
-        if let Err(error) = self.shared.talk.resources(report, Landing::Land).await {
+        let talk = &self.shared.talk;
+        let reporting = move || {
+            talk.sending(
+                RESOURCES,
+                &talk.resources_schema,
+                report.clone(),
+                Landing::Land,
+            )
+        };
+        let reported = again(
+            &talk.client,
+            self.shared.block_ms,
+            &name,
+            "report",
+            reporting,
+        )
+        .await;
+        if let Err(error) = reported {
             tracing::warn!(
                 target: TARGET,
                 event = "machine_report_refused",
@@ -809,9 +859,11 @@ impl Offered {
         let (packs, mut unpacked) = backend::blocking(move || Ok(backend::packs(&listed)))
             .await
             .unwrap_or_else(|error| (Vec::new(), vec![error]));
+        let (talk, at, block_ms) = (&shared.talk, &dir, shared.block_ms);
+        let putting = move || out::outputs(talk, at);
         let outputs = match workload.outputs {
             false => None,
-            true => match out::outputs(&shared.talk, &dir).await {
+            true => match again(&talk.client, block_ms, name, "outputs", putting).await {
                 Ok(named) => Some(named),
                 Err(error) => {
                     unpacked.push(format!("the outputs were not put: {error}"));
@@ -830,9 +882,10 @@ impl Offered {
         .unwrap_or_else(|error| format!("the log's last lines were not read: {error}"));
         let message = format!("compute run {name}: {}", outcome.word());
         let with_out = !workload.outputs;
-        let ended = match out::written(&shared.talk, &dir, &workload.keep, message, packs, with_out)
-            .await
-        {
+        let keep = &workload.keep;
+        let writing =
+            move || out::written(talk, at, keep, message.clone(), packs.clone(), with_out);
+        let ended = match again(&talk.client, block_ms, name, "keep", writing).await {
             Ok((written, refused)) => {
                 unpacked.extend(refused);
                 let gone = dir.clone();
@@ -916,6 +969,7 @@ async fn serve(
         work,
         secret: secret_of(&settings)?,
         alive_ms: (DEFAULT_WAIT / 4).saturating_mul(status.block_time_ms),
+        block_ms: status.block_time_ms,
         vouching: settings
             .light
             .as_ref()
@@ -1053,6 +1107,54 @@ async fn drain_asked() {
 #[cfg(not(unix))]
 async fn drain_asked() {
     std::future::pending().await
+}
+
+async fn again<T, Said>(
+    client: &Client,
+    block_ms: u64,
+    run: &str,
+    step: &'static str,
+    mut said: impl FnMut() -> Said,
+) -> Result<T, String>
+where
+    Said: Future<Output = Result<T, Unsaid>>,
+{
+    let mut waited: u64 = 0;
+    loop {
+        let why = match decide::retried(said().await, waited) {
+            decide::Retried::Done(done) => return done,
+            decide::Retried::Again(why) => why,
+        };
+        waited += 1;
+        if waited.is_power_of_two() {
+            tracing::warn!(
+                target: TARGET,
+                event = "machine_node_unanswered",
+                %run,
+                step,
+                waited,
+                %why,
+                "the node did not answer the run's step; the machine tries it again after a block"
+            );
+        }
+        after_a_block(client, block_ms).await;
+    }
+}
+
+async fn after_a_block(client: &Client, block_ms: u64) {
+    let pause = std::time::Duration::from_millis(block_ms);
+    let Ok(mut blocks) = client.changes(RECENT).await else {
+        return tokio::time::sleep(pause).await;
+    };
+    let mut first = None;
+    while let Some(Ok(change)) = blocks.next().await {
+        match first {
+            None => first = Some(change.height),
+            Some(seen) if change.height > seen => return,
+            Some(_) => {}
+        }
+    }
+    tokio::time::sleep(pause).await;
 }
 
 async fn beating(

@@ -110,6 +110,59 @@ pub fn custody(bundle: u64, held: bool, height: u64, put_at: u64) -> Option<Resu
     })
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unsaid {
+    Refused(String),
+    Unreached(String),
+}
+
+impl Unsaid {
+    pub fn of(error: noded::Error) -> Unsaid {
+        let why = error.to_string();
+        match unreached(&error) {
+            true => Unsaid::Unreached(why),
+            false => Unsaid::Refused(why),
+        }
+    }
+
+    pub fn why(self) -> String {
+        match self {
+            Unsaid::Refused(why) | Unsaid::Unreached(why) => why,
+        }
+    }
+}
+
+pub fn unreached(error: &noded::Error) -> bool {
+    match error {
+        noded::Error::Failed { status, .. } => *status >= 500 || *status == 429,
+        noded::Error::Http(_)
+        | noded::Error::Ws(_)
+        | noded::Error::Short
+        | noded::Error::Closed
+        | noded::Error::Unlanded
+        | noded::Error::Unheld { .. } => true,
+        _ => false,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Retried<T> {
+    Done(Result<T, String>),
+    Again(String),
+}
+
+pub fn retried<T>(said: Result<T, Unsaid>, waited: u64) -> Retried<T> {
+    match said {
+        Ok(value) => Retried::Done(Ok(value)),
+        Err(Unsaid::Refused(why)) => Retried::Done(Err(why)),
+        Err(Unsaid::Unreached(why)) if waited < host::ANCHOR_WINDOW => Retried::Again(why),
+        Err(Unsaid::Unreached(why)) => Retried::Done(Err(format!(
+            "{why}; the node answered none of {} tries",
+            host::ANCHOR_WINDOW
+        ))),
+    }
+}
+
 pub fn note(name: &str, phase: &Phase) -> Option<(&'static str, Value)> {
     let said = |line: String| json!({ "line": line });
     match phase {
@@ -294,6 +347,38 @@ mod tests {
                 "bundle 7 of the run's chunks was not held by block {last}"
             )))
         );
+    }
+
+    #[test]
+    fn a_node_that_answers_5xx_or_drops_is_unreached_and_a_refusal_is_not() {
+        let failed = |status| noded::Error::Failed {
+            status,
+            sentence: "error code: 502".into(),
+        };
+        assert!(unreached(&failed(502)));
+        assert!(unreached(&failed(503)));
+        assert!(unreached(&failed(429)));
+        assert!(!unreached(&failed(404)));
+        assert!(unreached(&noded::Error::Closed));
+        assert!(unreached(&noded::Error::Unlanded));
+        let refusal = abi::Refusal::new(abi::reason::WRONG_STATE, "already reported");
+        assert!(!unreached(&noded::Error::Refused(refusal)));
+        assert!(matches!(Unsaid::of(failed(502)), Unsaid::Unreached(_)));
+    }
+
+    #[test]
+    fn an_unreached_step_is_tried_again_until_the_window_passes_and_a_refused_one_ends_at_once() {
+        let cut = || Err::<u8, _>(Unsaid::Unreached("502".into()));
+        let last = host::ANCHOR_WINDOW - 1;
+        assert_eq!(retried(Ok(3), 0), Retried::Done(Ok(3)));
+        assert_eq!(retried(cut(), 0), Retried::Again("502".into()));
+        assert_eq!(retried(cut(), last), Retried::Again("502".into()));
+        assert!(matches!(
+            retried(cut(), host::ANCHOR_WINDOW),
+            Retried::Done(Err(_))
+        ));
+        let refused = Err::<u8, _>(Unsaid::Refused("no".into()));
+        assert_eq!(retried(refused, 0), Retried::Done(Err("no".into())));
     }
 
     #[test]

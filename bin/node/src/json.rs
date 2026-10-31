@@ -205,6 +205,19 @@ pub async fn ask(
     request: Vec<u8>,
     layer: Layer,
 ) -> Result<Vec<u8>, String> {
+    asked(client, key, status, program, request, layer)
+        .await
+        .sentence()
+}
+
+pub async fn asked(
+    client: &Client,
+    key: &ed25519::PrivateKey,
+    status: &Status,
+    program: &str,
+    request: Vec<u8>,
+    layer: Layer,
+) -> noded::Result<Vec<u8>> {
     let frame = Frame::sign_query_as(
         crate::CLIENT,
         key,
@@ -213,7 +226,7 @@ pub async fn ask(
         program,
         request,
     );
-    client.query(layer, frame.encode()).await.sentence()
+    client.query(layer, frame.encode()).await
 }
 
 pub fn reply(interface: &Interface, program: &str, answer: &[u8]) -> Result<Value, String> {
@@ -268,7 +281,7 @@ impl Sent<'_> {
         self.landed(&frame, client.land_played(body).await)
     }
 
-    fn landed(
+    pub fn landed(
         &self,
         frame: &Frame,
         landed: noded::Result<(u64, Receipt)>,
@@ -309,7 +322,7 @@ impl Sent<'_> {
         self.submitted(&frame, client.play(body.clone(), preconfirm).await)
     }
 
-    fn submitted(
+    pub fn submitted(
         &self,
         frame: &Frame,
         submitted: noded::Result<Submitted>,

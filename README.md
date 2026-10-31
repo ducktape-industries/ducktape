@@ -1138,7 +1138,10 @@ resources placement it is (egress `Placed`).
   egress wait) naming the log's size and last line, and `ended`: `{line,
   outcome, exit_code, kept, outputs, tail}`. The machine commits a run's log
   and out once the blobs bundle of their chunks is held, and a run that
-  exited 0 whose log, out or outputs were not kept ends `errored`.
+  exited 0 whose log, out or outputs were not kept ends `errored`. A keep step
+  or end report the node does not answer (a 5xx, a cut connection or stream)
+  is tried again after the node's next block, for up to `ANCHOR_WINDOW` tries;
+  a refusal ends it at once.
 - `GET /v1/runs/NAME` answers where the run stands, as the event a wait would
   send now.
 - `DELETE /v1/runs/NAME`, from the run's requester alone, stops a live run and

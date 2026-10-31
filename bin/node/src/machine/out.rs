@@ -14,7 +14,8 @@ use noded::Upload;
 use serde_json::{Value, json};
 
 use super::backend::{blob_json, blocking};
-use super::{Landing, Talk, decide};
+use super::decide::{self, Unsaid};
+use super::{FILES, Landing, Talk};
 use crate::{Sentence as _, json as said};
 
 const CHUNK: &str = "chunk";
@@ -51,10 +52,12 @@ pub async fn written(
     message: String,
     packs: Vec<Packed>,
     with_out: bool,
-) -> Result<(Value, Vec<String>), String> {
+) -> Result<(Value, Vec<String>), Unsaid> {
     let root = dir.to_path_buf();
     let into = folder.to_owned();
-    let (chunked, unpacked) = blocking(move || gathered(&root, &into, &packs, with_out)).await?;
+    let (chunked, unpacked) = blocking(move || gathered(&root, &into, &packs, with_out))
+        .await
+        .map_err(Unsaid::Refused)?;
     if !chunked.entries.is_empty() {
         put(talk, chunked.entries, chunked.uploads).await?;
     }
@@ -71,25 +74,29 @@ pub async fn committed(
     changes: Vec<Value>,
     folder: &str,
     message: String,
-) -> Result<Value, String> {
+) -> Result<Value, Unsaid> {
     let mut stale_attempts: u64 = 0;
     loop {
-        let head = talk.files_ask(json!("head")).await?;
+        let head = talk
+            .asking(FILES, &talk.files_schema, json!("head"))
+            .await?;
         let base = head["head"]["id"].clone();
         let commit = json!({ "commit": {
             "base": base,
             "message": message,
             "changes": changes,
         }});
-        match talk.files(commit, Landing::Land).await {
+        match talk
+            .sending(FILES, &talk.files_schema, commit, Landing::Land)
+            .await
+        {
             Ok(landed) => {
-                let snapshot = landed
-                    .get("returned")
-                    .cloned()
-                    .ok_or("files answered the commit with no snapshot")?;
+                let snapshot = landed.get("returned").cloned().ok_or_else(|| {
+                    Unsaid::Refused("files answered the commit with no snapshot".into())
+                })?;
                 return Ok(json!({ "path": folder, "snapshot": snapshot }));
             }
-            Err(error) if stale(&error) => {
+            Err(Unsaid::Refused(error)) if stale(&error) => {
                 stale_attempts += 1;
                 if stale_attempts.is_power_of_two() {
                     tracing::warn!(
@@ -222,7 +229,7 @@ fn chunked(files: &[(PathBuf, String)], pieces: &Path) -> Result<Chunked, String
     Ok(chunked)
 }
 
-pub async fn outputs(talk: &Talk, dir: &Path) -> Result<Vec<Value>, String> {
+pub async fn outputs(talk: &Talk, dir: &Path) -> Result<Vec<Value>, Unsaid> {
     let out = dir.join("out");
     let (entries, uploads, named) = blocking(move || {
         let mut files = Vec::new();
@@ -245,7 +252,8 @@ pub async fn outputs(talk: &Talk, dir: &Path) -> Result<Vec<Value>, String> {
         }
         Ok((entries, uploads, named))
     })
-    .await?;
+    .await
+    .map_err(Unsaid::Refused)?;
     if !entries.is_empty() {
         put(talk, entries, uploads).await?;
     }
@@ -293,12 +301,12 @@ pub async fn put(
     talk: &Talk,
     entries: Vec<blob::contract::Entry>,
     uploads: Vec<Upload>,
-) -> Result<(), String> {
-    let status = talk.client.status().await.sentence()?;
+) -> Result<(), Unsaid> {
+    let status = talk.client.status().await.map_err(Unsaid::of)?;
     let program = status
         .roles
         .bound(role::BLOBS)
-        .map_err(|refusal| refusal.sentence)?;
+        .map_err(|refusal| Unsaid::Refused(refusal.sentence))?;
     let put = blob::contract::Op::Put { blobs: entries };
     let frame = Frame::sign_as(
         crate::CLIENT,
@@ -309,44 +317,47 @@ pub async fn put(
         program,
         abi::encode(&put),
     );
-    let mut blocks = talk.client.changes(RECENT).await.sentence()?;
-    let (put_at, receipt) = talk.client.land_blobs(&frame, uploads).await.sentence()?;
+    let mut blocks = talk.client.changes(RECENT).await.map_err(Unsaid::of)?;
+    let landed = talk.client.land_blobs(&frame, uploads).await;
+    let (put_at, receipt) = landed.map_err(Unsaid::of)?;
     let bundle: u64 = match receipt.outcome {
-        Outcome::Applied { output } => abi::decode(&output).map_err(|refusal| refusal.sentence)?,
+        Outcome::Applied { output } => {
+            abi::decode(&output).map_err(|refusal| Unsaid::Refused(refusal.sentence))?
+        }
         Outcome::Rejected(refusal) => {
-            return Err(format!(
+            return Err(Unsaid::Refused(format!(
                 "the chunks were refused: {}: {}",
                 refusal.reason, refusal.sentence
-            ));
+            )));
         }
     };
     let mut height = put_at;
     loop {
         let held = held(talk, bundle).await?;
         if let Some(kept) = decide::custody(bundle, held, height, put_at) {
-            return kept;
+            return kept.map_err(Unsaid::Refused);
         }
         height = match blocks.next().await {
             Some(Ok(change)) => change.height,
-            Some(Err(error)) => return Err(error.to_string()),
+            Some(Err(error)) => return Err(Unsaid::of(error)),
             None => {
-                return Err(format!(
+                return Err(Unsaid::Unreached(format!(
                     "the node closed its block stream before bundle {bundle} was held"
-                ));
+                )));
             }
         };
     }
 }
 
-async fn held(talk: &Talk, bundle: u64) -> Result<bool, String> {
-    let status = talk.client.status().await.sentence()?;
+async fn held(talk: &Talk, bundle: u64) -> Result<bool, Unsaid> {
+    let status = talk.client.status().await.map_err(Unsaid::of)?;
     let program = status
         .roles
         .bound(role::BLOBS)
-        .map_err(|refusal| refusal.sentence)?
+        .map_err(|refusal| Unsaid::Refused(refusal.sentence))?
         .to_owned();
     let asked = blob::contract::Query::Bundle { n: bundle };
-    let answer = said::ask(
+    let answer = said::asked(
         &talk.client,
         &talk.key,
         &status,
@@ -354,10 +365,13 @@ async fn held(talk: &Talk, bundle: u64) -> Result<bool, String> {
         abi::encode(&asked),
         Layer::Confirmed,
     )
-    .await?;
-    match abi::decode::<blob::contract::Reply>(&answer).map_err(|refusal| refusal.sentence)? {
+    .await
+    .map_err(Unsaid::of)?;
+    let reply = abi::decode::<blob::contract::Reply>(&answer);
+    let why = "blobs answered Bundle with a Held reply";
+    match reply.map_err(|refusal| Unsaid::Refused(refusal.sentence))? {
         blob::contract::Reply::Bundle(found) => Ok(found.is_some_and(|found| found.held())),
-        blob::contract::Reply::Held(_) => Err("blobs answered Bundle with a Held reply".into()),
+        blob::contract::Reply::Held(_) => Err(Unsaid::Refused(why.into())),
     }
 }
 

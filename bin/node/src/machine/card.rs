@@ -5,6 +5,7 @@ use noded::Upload;
 use serde_json::{Value, json};
 
 use super::backend::{Input, Workload, blob_json, blocking};
+use super::decide::Unsaid;
 use super::{Landing, Talk, out};
 
 const CARD: &str = "card";
@@ -63,7 +64,7 @@ pub async fn describe(
     };
     let put = out::put(talk, vec![entry], vec![upload]).await;
     let _ = std::fs::remove_file(&path);
-    put?;
+    put.map_err(Unsaid::why)?;
     let (request, attempt) = placement;
     let describe = json!({ "describe": { "request": request, "attempt": attempt, "card": id } });
     talk.resources(describe, Landing::Land).await.map(|_| ())
