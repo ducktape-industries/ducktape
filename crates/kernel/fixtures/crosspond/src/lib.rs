@@ -74,7 +74,7 @@ pub fn certified_epoch(certificate: &[u8]) -> Option<u64> {
 mod program {
     use abi::role::access::{Need, Resource};
     use abi::role::crosspond::{
-        Acked, Body, Header, Link, Op, Packet, Proven, Query as Ask, Receipt, Reply, Settled,
+        Acked, Header, Link, Op, Packet, Proven, Query as Ask, Receipt, Reply, Settled,
         commitment_key, low_key, settled_key,
     };
     use abi::{Cause, Env, Foreign, Message, NetworkId, Outcome, Refusal, Scan, reason};
@@ -123,11 +123,9 @@ mod program {
             seq: row.next_out,
             from: 0,
             name: String::new(),
-            body: Body::Op {
-                via: None,
-                port,
-                op,
-            },
+            via: None,
+            port,
+            op,
             sent: env.time,
             deadline: None,
         };
@@ -209,12 +207,10 @@ mod program {
             ctx.put(receipt_key(&from, seq), &Kept::None);
             let Packet {
                 from: account,
-                body,
+                port,
+                op,
                 ..
             } = proven.packet;
-            let Body::Op { port, op, .. } = body else {
-                continue;
-            };
             let later = port == "later";
             if later {
                 continue;

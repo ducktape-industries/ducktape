@@ -10,7 +10,7 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 
 use abi::role::crosspond::{
-    Body, CertificateKind, Header, Link, Op, Packet, Proven, ProvenAck, Query, Receipt, Reply,
+    CertificateKind, Header, Link, Op, Packet, Proven, ProvenAck, Query, Receipt, Reply,
     commitment_key, low_key, settled_key,
 };
 use abi::role::{self, halo, validators};
@@ -387,10 +387,7 @@ fn a_packet_relayed_over_halo_lands_there_and_its_proven_ack_lands_here() {
         there.applied(b, PROGRAM, abi::encode(&open(&here))).await;
         let settled = async {
             let proven: Proven = held(b, PROGRAM, &proven_key(&here_id, 2)).await;
-            let Body::Op { op, .. } = &proven.packet.body else {
-                panic!("the waiting packet is an op");
-            };
-            assert_eq!(op, b"wait");
+            assert_eq!(proven.packet.op, b"wait");
             let settle = Settle {
                 from: here_id,
                 seq: 2,

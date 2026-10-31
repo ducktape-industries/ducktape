@@ -256,10 +256,7 @@ pub(crate) fn landable(op: &Op, link: &NetworkId) -> bool {
         | Op::Port { .. }
         | Op::Hold { .. }
         | Op::Send { .. }
-        | Op::SendFor { .. }
-        | Op::Bind { .. }
-        | Op::OpenChannel { .. }
-        | Op::Transmit { .. } => false,
+        | Op::SendFor { .. } => false,
     }
 }
 

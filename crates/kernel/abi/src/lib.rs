@@ -2007,112 +2007,11 @@ pub mod role {
             pub seq: u64,
             pub from: AccountNumber,
             pub name: String,
-            pub body: Body,
+            pub via: Option<String>,
+            pub port: String,
+            pub op: Vec<u8>,
             pub sent: u64,
             pub deadline: Option<u64>,
-        }
-
-        /// A channel, named the same on both networks: the network that opened it, its port there
-        /// and the number its opener gave it.
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub struct ChannelId {
-            pub opener: NetworkId,
-            pub port: String,
-            pub number: u64,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        #[borsh(use_discriminant = true)]
-        #[repr(u8)]
-        pub enum Body {
-            /// An op run on the program bound to the `port` role, as the packet's sender.
-            Op {
-                via: Option<String>,
-                port: String,
-                op: Vec<u8>,
-            } = 0,
-            /// Asks the program that holds `to_port` to take the channel.
-            Open { channel: ChannelId, to_port: String } = 1,
-            /// Bytes for the program that holds the channel's port on the receiving network.
-            Data { channel: ChannelId, data: Vec<u8> } = 2,
-        }
-
-        /// What a channel's Data packet came to on the network that took it.
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        #[borsh(use_discriminant = true)]
-        #[repr(u8)]
-        pub enum Received {
-            /// The port's program ran it: its output is the ack, or its refusal.
-            Ran(Result<Vec<u8>, Refusal>) = 0,
-            /// It arrived past its deadline and nothing ran.
-            Late = 1,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        #[borsh(use_discriminant = true)]
-        #[repr(u8)]
-        pub enum ChannelState {
-            /// Opened here, and the other network has not yet taken it.
-            Opening = 0,
-            /// Opened by the other network, and this port's program has not yet taken it.
-            Accepting = 1,
-            Open = 2,
-            /// The other network's port, or this one's, refused it.
-            Refused(Refusal) = 3,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub struct Channel {
-            pub port: String,
-            pub network: NetworkId,
-            pub counterparty_port: String,
-            pub state: ChannelState,
-        }
-
-        /// The program a port is bound to, and the bytes put before each callback's borsh so it
-        /// reads as one of that program's ops.
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub struct Bound {
-            pub owner: ProgramId,
-            pub callback: Vec<u8>,
-        }
-
-        /// What crosspond tells the program a channel's port is bound to.
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        #[borsh(use_discriminant = true)]
-        #[repr(u8)]
-        pub enum Callback {
-            /// Another network opens the channel to `port`, sent as the account that opened it; a
-            /// refusal refuses the channel.
-            Open {
-                channel: ChannelId,
-                port: String,
-                network: NetworkId,
-            } = 0,
-            /// The other network took or refused the channel this network opened.
-            Opened {
-                channel: ChannelId,
-                result: Result<(), Refusal>,
-            } = 1,
-            /// A packet on the channel, sent as its author; the output is the ack.
-            Recv {
-                channel: ChannelId,
-                seq: u64,
-                data: Vec<u8>,
-            } = 2,
-            /// The ack of a packet this network sent on the channel.
-            Ack {
-                channel: ChannelId,
-                seq: u64,
-                data: Vec<u8>,
-                result: Result<Vec<u8>, Refusal>,
-            } = 3,
-            /// A packet this network sent arrived past its deadline, and nothing ran.
-            Timeout {
-                channel: ChannelId,
-                seq: u64,
-                data: Vec<u8>,
-            } = 4,
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -2287,23 +2186,6 @@ pub mod role {
                 from: NetworkId,
                 acked: Acked,
             } = 11,
-            Bind {
-                port: String,
-                callback: Vec<u8>,
-            } = 12,
-            OpenChannel {
-                port: String,
-                number: u64,
-                to: NetworkId,
-                to_port: String,
-                account: Option<AccountNumber>,
-            } = 13,
-            Transmit {
-                channel: ChannelId,
-                data: Vec<u8>,
-                deadline: Option<u64>,
-                account: Option<AccountNumber>,
-            } = 14,
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -2321,8 +2203,6 @@ pub mod role {
             Linked { name: String } = 8,
             Holder = 9,
             Alias(AccountNumber) = 10,
-            Channel(ChannelId) = 11,
-            Bound { port: String } = 12,
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -2340,8 +2220,6 @@ pub mod role {
             Linked(Vec<NetworkId>) = 8,
             Holder(Holder) = 9,
             Alias(Option<Foreign>) = 10,
-            Channel(Option<Channel>) = 11,
-            Bound(Option<Bound>) = 12,
         }
     }
 }
