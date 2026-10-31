@@ -994,11 +994,14 @@ async fn start<E: Context>(
         );
     }
     let reading = crate::reads::spawn(daemon.clone());
+    let leading = crate::sessions::spawn(daemon.clone());
     let dialing = context.child("halo_self").spawn({
         let daemon = daemon.clone();
         move |_| crate::halo_self::dialing(daemon)
     });
-    let mut tasks = vec![pump, relayed, egressing, relaying, reading, dialing];
+    let mut tasks = vec![
+        pump, relayed, egressing, relaying, reading, leading, dialing,
+    ];
     if let Some(driving) = driving {
         let driven = context
             .child("solo")

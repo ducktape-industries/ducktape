@@ -247,6 +247,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "fixture-session"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "borsh",
+ "program",
+]
+
+[[package]]
 name = "fixture-valset"
 version = "0.1.0"
 dependencies = [

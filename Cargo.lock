@@ -2647,6 +2647,7 @@ dependencies = [
  "fixture-wasm",
  "keyscheme",
  "runtime",
+ "session",
  "sha2 0.10.9",
  "state",
  "tempfile",
@@ -3362,6 +3363,7 @@ dependencies = [
  "sandbox",
  "serde",
  "serde_json",
+ "session",
  "tempfile",
  "tikv-jemallocator",
  "tokio",
@@ -3429,10 +3431,13 @@ dependencies = [
  "rand_core 0.10.1",
  "rcgen",
  "reqwest 0.12.28",
+ "runtime",
  "rustix",
  "rustls",
+ "sandbox",
  "serde",
  "serde_json",
+ "session",
  "sha2 0.10.9",
  "state",
  "statesync",
@@ -4893,6 +4898,19 @@ checksum = "66cf8fedced2fcf12406bcb34223dffb92eaf34908ede12fed414c82b7f00b3e"
 dependencies = [
  "base16ct 1.0.0",
  "serde",
+]
+
+[[package]]
+name = "session"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "async-trait",
+ "borsh",
+ "fixture-wasm",
+ "runtime",
+ "sha2 0.10.9",
+ "tokio",
 ]
 
 [[package]]

@@ -41,6 +41,7 @@ use crate::unit::{Emitted, Frame, Loaded, World, refusal_of};
 
 pub use blob::Promoted;
 pub use clock::Inside;
+pub use crypto::serve as serve_crypto;
 pub use namespace::{
     BLOBS, INDEXED_AT, NETWORK, PARKED, PROGRAMS, RECENT, RESERVED, SPENT, epoch_validators,
 };

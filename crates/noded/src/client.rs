@@ -991,6 +991,7 @@ impl Fault for Error {
             | Error::Unrolled(_)
             | Error::Cut
             | Error::Unforked
+            | Error::Session(_)
             | Error::Setup(_) => Failure::Definite,
         }
     }

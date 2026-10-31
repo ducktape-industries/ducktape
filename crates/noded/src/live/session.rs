@@ -622,7 +622,49 @@ pub fn ws_upgrade(upgrade: WebSocketUpgrade) -> WebSocketUpgrade {
         .max_frame_size(WS_MESSAGE)
 }
 
+/// The node's own end of a session it opens on itself: what it sends the relay as a client
+/// would, and what the relay sends back.
+pub struct Local {
+    pub inbound: mpsc::Sender<Inbound>,
+    egress: Egress,
+}
+
+impl Local {
+    /// What the relay sent next, datagrams one by one; `None` once the session closed.
+    pub async fn next(&mut self) -> Option<Vec<Out>> {
+        match self.egress.next().await {
+            Drained::Out(out) => Some(vec![out]),
+            Drained::Datagrams(datagrams) => Some(
+                datagrams
+                    .into_iter()
+                    .map(|(header, payload)| Out::Datagram { header, payload })
+                    .collect(),
+            ),
+            Drained::Close => None,
+        }
+    }
+}
+
 impl Link {
+    /// A session with no connection under it: the node itself is the client, through [`Local`].
+    pub fn local(config: &Config) -> (Link, Local) {
+        let (inbound, receiving) = mpsc::channel(config.session_inbound.get());
+        let (outlet, egress) = outlet(config);
+        let closing = egress.closing.clone();
+        let link = Link {
+            inbound: receiving,
+            outlet,
+            datagrams: false,
+            path: "local",
+            closing,
+            linger: config.linger,
+            readers: Vec::new(),
+            writer: None,
+            connection: None,
+        };
+        (link, Local { inbound, egress })
+    }
+
     pub fn ws(socket: WebSocket, config: &Config) -> Link {
         let (sink, stream) = socket.split();
         let (inbound, receiving) = mpsc::channel(config.session_inbound.get());

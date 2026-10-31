@@ -121,6 +121,16 @@ mod context {
         fn access(ctx: &mut Query, env: &Env, payload: &[u8]) -> Result<Vec<Need>, Refusal>;
         fn resource(ctx: &mut Query, env: &Env, key: &str) -> Result<Resource, Refusal>;
         fn query(ctx: &mut Query, env: &Env, request: &[u8]) -> Result<(), Refusal>;
+        fn session(
+            _ctx: &mut Execute,
+            _env: &Env,
+            _call: abi::session::Call,
+        ) -> Result<(), Refusal> {
+            Err(Refusal::new(
+                reason::UNSUPPORTED,
+                "this program runs no session",
+            ))
+        }
         fn hook(_ctx: &mut Execute, _env: &Env, _record: abi::hook::Record) -> Result<(), Refusal> {
             Err(Refusal::new(reason::UNSUPPORTED, "this program is no hook"))
         }
@@ -145,6 +155,7 @@ mod context {
             ProgramCall::Resource(key) => resource::<P>(&env, &key),
             ProgramCall::Hook(record) => hook::<P>(&env, record),
             ProgramCall::Hooks(records) => hooks::<P>(&env, records),
+            ProgramCall::Session(call) => P::session(&mut Execute(()), &env, call),
             ProgramCall::Resume { .. } => Err(Refusal::new(
                 reason::UNSUPPORTED,
                 "this program awaits nothing",

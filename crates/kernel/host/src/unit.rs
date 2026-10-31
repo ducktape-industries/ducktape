@@ -551,6 +551,73 @@ where
         Ok(root)
     }
 
+    async fn replayed(
+        &self,
+        replay: abi::session::Replay,
+        fuel: &mut Option<u64>,
+    ) -> Result<HostReply> {
+        if self.env.roles.get(abi::role::SESSIONS) != Some(&self.env.me) {
+            return Ok(HostReply::Refused(Refusal::new(
+                reason::UNAUTHORIZED,
+                "only the program bound to the sessions role replays a session's tick",
+            )));
+        }
+        let runtime = self.world.loaded.runtime(self.env.height).clone();
+        if !self.readable(&replay.code, fuel).await? {
+            return Ok(HostReply::Refused(Refusal::new(
+                reason::NOT_FOUND,
+                "the session's code is no blob this network holds",
+            )));
+        }
+        let layered = Layered {
+            stage: self.stage,
+            blobs: self.world.blobs,
+        };
+        let code = match compiled_once(&runtime, &Compiled::default(), &replay.code, &layered)? {
+            None => return Err(Error::BlobUnavailable(replay.code)),
+            Some(Err(fault)) => {
+                return Ok(HostReply::Refused(Refusal::new(
+                    reason::INVALID_INPUT,
+                    fault.to_string(),
+                )));
+            }
+            Some(Ok(code)) => code,
+        };
+        let state: session::State = replay.state.into_iter().collect();
+        let starts_from_the_named_root = session::state_root(&state) == replay.prev_root;
+        if !starts_from_the_named_root {
+            return Ok(HostReply::Refused(Refusal::new(
+                reason::INVALID_INPUT,
+                "the state named does not have the root the tick starts from",
+            )));
+        }
+        let mut engine = session::Engine::new(
+            runtime,
+            code,
+            self.env.network.clone(),
+            replay.program,
+            crypto::serve,
+            state,
+        );
+        let Some(left) = fuel.as_mut() else {
+            let stepped = engine.step(replay.tick, &replay.inputs).await;
+            return Ok(HostReply::Root(Some(stepped.root)));
+        };
+        match engine.step_within(replay.tick, &replay.inputs, *left).await {
+            Some(stepped) => {
+                *left = left.saturating_sub(stepped.spent);
+                Ok(HostReply::Root(Some(stepped.root)))
+            }
+            None => {
+                *left = 0;
+                Ok(HostReply::Refused(Refusal::new(
+                    reason::CAPACITY,
+                    "the tick's inputs need more fuel than this call has left",
+                )))
+            }
+        }
+    }
+
     /// Serves a read. A query it makes runs on `fuel`, the caller's.
     async fn serve(&self, op: HostOp, fuel: &mut Option<u64>) -> Result<HostReply> {
         let reply = match op {
@@ -598,6 +665,7 @@ where
                 .await?,
             ),
             HostOp::Crypto(op) => crypto::serve(op),
+            HostOp::Replay(replay) => self.replayed(replay, fuel).await?,
             HostOp::Client => HostReply::Client(None),
             HostOp::Await { .. } | HostOp::Defer | HostOp::Resume { .. } => {
                 HostReply::Refused(Refusal::new(reason::UNSUPPORTED, "a query does not await"))

@@ -37,6 +37,7 @@ members = [
     "crates/kernel/keyscheme",
     "crates/kernel/light",
     "crates/kernel/fixture-wasm",
+    "crates/kernel/session",
     "crates/blob",
     "crates/networking/halo",
     "crates/networking/live-wire",
@@ -140,6 +141,7 @@ abi = { path = "crates/kernel/abi" }
 light = { path = "crates/kernel/light" }
 program = { path = "crates/kernel/program" }
 runtime = { path = "crates/kernel/runtime" }
+session = { path = "crates/kernel/session" }
 state = { path = "crates/kernel/state" }
 host = { path = "crates/kernel/host" }
 node = { path = "crates/kernel/node" }

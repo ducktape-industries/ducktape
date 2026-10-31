@@ -14,6 +14,7 @@ commonware-runtime = { workspace = true }
 commonware-storage = { workspace = true }
 keyscheme = { workspace = true }
 runtime = { workspace = true }
+session = { workspace = true }
 sha2 = { workspace = true }
 state = { workspace = true }
 thiserror = { workspace = true }

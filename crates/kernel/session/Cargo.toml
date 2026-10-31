@@ -1,0 +1,16 @@
+[package]
+name = "session"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+abi = { workspace = true }
+async-trait = { workspace = true }
+borsh = { workspace = true }
+runtime = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true, features = ["io-util"] }
+
+[dev-dependencies]
+fixture-wasm = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt"] }

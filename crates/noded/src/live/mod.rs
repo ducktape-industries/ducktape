@@ -34,8 +34,8 @@ use tokio::time::Instant;
 
 pub use grants::Chain;
 use grants::{Grants, place};
-pub use session::ws_upgrade;
-use session::{Carry, Inbound, Link, Out, Sent};
+use session::{Carry, Link, Sent};
+pub use session::{Inbound, Local, Out, ws_upgrade};
 use table::{Dirty, Event, Table};
 use tracks::{Ask, GoingAway, SessionId, State};
 
@@ -171,6 +171,22 @@ impl<E: crate::Context> Relay<E> {
         });
         let _ = begin.send(());
         Ok(relay)
+    }
+
+    /// A session the node opens on itself, acting as `account`, with no proof: the caller has
+    /// decided the node acts so. It asks and is re-checked against grants as any client is,
+    /// and the identity re-check leaves it alone, since no key of its own holds `account`.
+    pub fn open_local(self: &Arc<Self>, account: Account) -> Local {
+        let (link, local) = Link::local(&self.config);
+        let generation = self.grants.identity_generation();
+        tokio::spawn(session(
+            Arc::downgrade(self),
+            link,
+            account,
+            Vec::new(),
+            generation,
+        ));
+        local
     }
 
     fn send(&self, event: Event) {
@@ -1010,6 +1026,10 @@ async fn rechecking<E: crate::Context>(relay: Weak<Relay<E>>, rechecks: Arc<Noti
                 return;
             };
             for (id, key, account) in sessions {
+                let opened_by_the_node = key.is_empty();
+                if opened_by_the_node {
+                    continue;
+                }
                 if !grants::of_this_chain(account) {
                     continue;
                 }

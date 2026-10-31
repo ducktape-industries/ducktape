@@ -1081,6 +1081,27 @@ that long is closed, on either path), and `IDLE_SESSION` for a session holding n
 pings a websocket every `KEEP_ALIVE` too, so a browser, which cannot send a ping, keeps its
 socket open by the pongs it answers.
 
+Sessions: a room's program declares a room's session to the program bound to the `sessions`
+role (`abi::session`, `program::session::declare`), and a member node runs it off chain from
+that program's own code (`crates/noded/src/sessions/`). After each applied block the node reads
+the role's sessions; an open one is claimed by each member in its turn (members ranked by
+sha256 of program, room and key, one commit period a place), and the one the role names leads
+it. The leader runs the code in its own process, `ducktape session`, confined by the sandbox to
+its folder under the workspace with no socket, spoken to over its stdin and stdout
+(`session::wire`). It opens a session of its own on the relay as the room program's account
+(`Relay::open_local`), takes each player's `session/input/<account>` track (each input signed by
+a key of that account over its view's statement, or dropped), stamps it with the tick its clock
+reads, runs it and publishes the signed `Preconf` on `session/state`, opening a group with a
+signed `Keyframe` on start and when a subscriber comes. Every `commit_every` blocks it commits
+the ticks it ran with their log as a blob; the role checks each signing key against identity at
+the block that takes it. Anyone settles a forged tick (`Settle`, which the kernel replays) or an
+unsigned input (`Unsigned`): the node is barred, the commit and those after it are voided, and
+the next leader commits them again first. Every other member checks each standing commit it did
+not make: it replays the log blob in a confined process of its own (`session::wire`'s `Replay`)
+and settles the first tick whose root differs, with the state that tick ran from. When the
+room's code moves, the leader ends its lead and the next one rebuilds the committed state with
+the code that made it, then runs the new code from there; ticks not yet committed are dropped.
+
 ```sh
 ducktape run --listen 127.0.0.1:9000 --http 127.0.0.1:8844 --halo 0.0.0.0:9100   # the tunnel serves https://b.example.org from 127.0.0.1:8844
 ```

@@ -33,6 +33,7 @@ mod retain;
 mod roll;
 mod run;
 mod server;
+mod sessions;
 mod setup;
 mod snapshot;
 mod standing;
@@ -203,6 +204,8 @@ pub enum Error {
     Cut,
     #[error("this node runs consensus, and only a fork makes a block by hand")]
     Unforked,
+    #[error("session: {0}")]
+    Session(String),
     #[error("setup: {0}")]
     Setup(String),
 }

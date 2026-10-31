@@ -68,6 +68,12 @@ enum Verb {
         )]
         create: bool,
     },
+    #[command(
+        hide = true,
+        about = "serve one session this node leads over stdin and stdout; the node starts it \
+                 confined"
+    )]
+    Session,
     #[command(about = "found a network in this workspace from a founding file")]
     Init {
         founding: PathBuf,
@@ -996,6 +1002,9 @@ fn execute(cli: Cli) -> Result<(), String> {
         );
         return Ok(());
     }
+    if let Verb::Session = cli.verb {
+        return serve_session();
+    }
     if let Verb::Machine(MachineVerb::Confine {
         read,
         write,
@@ -1660,6 +1669,7 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
                 .sentence()
         }
         Verb::Version
+        | Verb::Session
         | Verb::Identity { .. }
         | Verb::Init { .. }
         | Verb::Enroll { .. }
@@ -1672,6 +1682,20 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
         | Verb::Wallet(_)
         | Verb::Machine(_) => unreachable!("handled before the client is built"),
     }
+}
+
+fn serve_session() -> Result<(), String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())?;
+    runtime
+        .block_on(async {
+            let mut stdin = tokio::io::stdin();
+            let mut stdout = tokio::io::stdout();
+            session::wire::serve(&mut stdin, &mut stdout, host::serve_crypto).await
+        })
+        .map_err(|error| error.to_string())
 }
 
 async fn put_blobs(

@@ -33,7 +33,10 @@ quinn = { workspace = true }
 rand_core = { workspace = true }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 reqwest = { workspace = true }
+runtime = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+sandbox = { workspace = true }
+session = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 # the programs archive setup downloads: its checksum, and the tar it unpacks

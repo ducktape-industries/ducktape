@@ -100,6 +100,14 @@ where
         self.roles
     }
 
+    pub fn network(&self) -> &'a [u8] {
+        self.network
+    }
+
+    pub fn limits(&self) -> runtime::Limits {
+        self.loaded.limits()
+    }
+
     pub fn role(&self, role: &str) -> Result<&'a ProgramId> {
         bound(self.roles, role)
     }

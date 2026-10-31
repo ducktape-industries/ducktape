@@ -2,6 +2,9 @@ use std::collections::BTreeMap;
 
 use borsh::{BorshDeserialize, BorshSchema, BorshSerialize};
 
+pub mod session;
+pub mod view_sign;
+
 pub type ProgramId = String;
 
 pub fn program_id_shaped(id: &str) -> bool {
@@ -535,6 +538,7 @@ pub enum HostOp {
         id: BlobId,
         line: Vec<u8>,
     },
+    Replay(session::Replay),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -602,7 +606,8 @@ impl HostOp {
             | HostOp::BlobReleaseLines { .. }
             | HostOp::Client
             | HostOp::EmitForeign { .. }
-            | HostOp::BlobHold { .. } => None,
+            | HostOp::BlobHold { .. }
+            | HostOp::Replay(_) => None,
         }
     }
 }
@@ -643,6 +648,7 @@ pub enum ProgramCall {
     Access(Vec<u8>),
     Resource(String),
     Hooks(Vec<hook::Record>),
+    Session(session::Call),
 }
 
 pub mod hook {
@@ -675,6 +681,7 @@ pub mod role {
     pub const ACCESS: &str = "access";
     pub const OWNERSHIP: &str = "ownership";
     pub const CROSSPOND: &str = "crosspond";
+    pub const SESSIONS: &str = "sessions";
     pub const REQUIRED: &[&str] = &[PROGRAMS, VALIDATORS, IDENTITY, BLOBS, AWAITS, HALO];
 
     /// Which code runs at a height.

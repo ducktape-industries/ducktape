@@ -222,6 +222,10 @@ fn run<P: AwaitingProgram>(invocation: Invocation) -> ProgramReply {
             reason::UNSUPPORTED,
             "an awaiting program is no hook",
         )),
+        ProgramCall::Session(_) => Err(Refusal::new(
+            reason::UNSUPPORTED,
+            "an awaiting program runs no session",
+        )),
     }
 }
 

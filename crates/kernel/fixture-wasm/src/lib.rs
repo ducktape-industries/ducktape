@@ -24,5 +24,6 @@ fixtures! {
     PROGRAMS => "fixture_programs",
     RELAY => "fixture_relay",
     SCHEDULER => "fixture_scheduler",
+    SESSION => "fixture_session",
     VALSET => "fixture_valset",
 }
