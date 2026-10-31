@@ -1312,7 +1312,7 @@ fn client(workspace: &Workspace, node: Option<String>) -> Result<Client, String>
         Some(url) => url,
         None => format!("http://{}", workspace.http().sentence()?),
     };
-    Ok(Client::new(base))
+    Ok(Client::new(base).patient())
 }
 
 async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), String> {

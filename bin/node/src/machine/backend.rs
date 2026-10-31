@@ -28,6 +28,25 @@ const SEEN: &str = "run";
 
 const GIT_REMOTE: &str = "git-remote-duck";
 
+const CUT_FIRST: std::time::Duration = std::time::Duration::from_secs(1);
+
+const CUT_LAST: std::time::Duration = std::time::Duration::from_secs(30);
+
+const CUT_SIGNS: [&str; 12] = [
+    "early EOF",
+    "unexpected EOF",
+    "error sending request",
+    "connection reset",
+    "Connection refused",
+    "connection closed",
+    "502 Bad Gateway",
+    "503 Service Unavailable",
+    "504 Gateway Timeout",
+    "the node failed (502)",
+    "the node failed (503)",
+    "the node failed (504)",
+];
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Workload {
     pub toolchain: Option<String>,
@@ -505,13 +524,14 @@ async fn clone(
 ) -> Result<(), String> {
     let url = format!("duck://{}/forge/{repo}", forge.chain);
     let node = format!("duck.{}.node={}", forge.chain, forge.node);
-    let mut cloning = Command::new("git");
-    cloning
-        .args(["-c", &node, "clone", "--quiet", &url])
-        .arg(at)
-        .stdin(Stdio::null());
-    git(cloning, log, repo).await?;
-    let Err(missing) = git(checkout(at, commit), log, repo).await else {
+    let mut init = Command::new("git");
+    init.args(["init", "--quiet"]).arg(at).stdin(Stdio::null());
+    git(init, log, repo).await?;
+    let fetched = match fetched(at, &node, &url, commit, log, repo).await {
+        Ok(()) => git(checkout(at, commit), log, repo).await,
+        Err(missing) => Err(missing),
+    };
+    let Err(missing) = fetched else {
         return Ok(());
     };
     let pack = out::pack_path(repo, commit);
@@ -525,6 +545,50 @@ async fn clone(
     let _ = std::fs::remove_file(&held);
     filled?;
     git(checkout(at, commit), log, repo).await
+}
+
+async fn fetched(
+    at: &Path,
+    node: &str,
+    url: &str,
+    commit: &str,
+    log: &File,
+    repo: &str,
+) -> Result<(), String> {
+    let mut pause = CUT_FIRST;
+    loop {
+        let mut fetch = Command::new("git");
+        fetch
+            .arg("-C")
+            .arg(at)
+            .args(["-c", node, "fetch", "--quiet", "--no-tags", url, commit])
+            .stdin(Stdio::null())
+            .stdout(log.try_clone().sentence()?)
+            .stderr(Stdio::piped());
+        let ran = fetch.output().await.sentence()?;
+        std::io::Write::write_all(&mut &*log, &ran.stderr).sentence()?;
+        if ran.status.success() {
+            return Ok(());
+        }
+        let failed = format!("git failed on forge input {repo}: {}", ran.status);
+        if !cut(&String::from_utf8_lossy(&ran.stderr)) {
+            return Err(failed);
+        }
+        tracing::warn!(
+            target: super::TARGET,
+            event = "machine_input_cut",
+            repo,
+            commit,
+            pause_ms = pause.as_millis() as u64,
+            "the node cut the fetch of a forge input; the machine fetches its commit again"
+        );
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(CUT_LAST);
+    }
+}
+
+fn cut(said: &str) -> bool {
+    CUT_SIGNS.iter().any(|sign| said.contains(sign))
 }
 
 fn checkout(at: &Path, commit: &str) -> Command {
@@ -1140,6 +1204,23 @@ pub(super) mod tests {
         std::fs::write(root.path().join("env"), "NOEQUALS\n").unwrap();
         let refused = toolchained(Some(root.path()), dir).unwrap_err();
         assert!(refused.contains("no NAME=VALUE"), "{refused}");
+    }
+
+    #[test]
+    fn a_fetch_the_node_cut_or_answered_502_is_fetched_again_and_a_missing_repository_is_not() {
+        let read_cut = "error: error decoding response body\n\ncaused by: unexpected EOF during chunk size line\nfatal: early EOF";
+        assert!(cut(read_cut));
+        assert!(cut(
+            "fatal: no node of duckpond answered: HTTP status server error (502 Bad Gateway)"
+        ));
+        assert!(!cut(
+            "fatal: repository 'duck://duckpond-725bcad1/forge/nope' not found"
+        ));
+        assert!(cut(
+            "duck: listing objects, page 30fatal: remote error: the node failed (502): error code: 502"
+        ));
+        let progress = "duck: read 502/993 objects (504 KiB)\rfatal: no commit 1f2e in duck://duckpond-725bcad1/forge/core";
+        assert!(!cut(progress));
     }
 
     #[cfg(unix)]

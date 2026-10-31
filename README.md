@@ -1162,8 +1162,11 @@ resources placement it is (egress `Placed`).
   and out once the blobs bundle of their chunks is held, and a run that
   exited 0 whose log, out or outputs were not kept ends `errored`. A keep step
   or end report the node does not answer (a 5xx, a cut connection or stream)
-  is tried again after the node's next block, for up to `ANCHOR_WINDOW` tries;
-  a refusal ends it at once.
+  is tried again after the node's next block, however long the node is away;
+  a refusal ends it at once. A forge input fetches only the commit it names
+  into an empty repository, and a fetch the node cuts (git names an early or
+  unexpected EOF, a reset or refused connection, or a 502/503/504) is fetched
+  again after 1 s, doubling to 30 s.
 - `GET /v1/runs/NAME` answers where the run stands, as the event a wait would
   send now.
 - `DELETE /v1/runs/NAME`, from the run's requester alone, stops a live run and
@@ -1291,8 +1294,15 @@ packed: …`). Such a repository and its objects lie inside the run's folder,
 with no link among the objects, no `commondir` and no
 `objects/info/alternates`, so a run never has the machine publish objects from
 elsewhere on its host. A forge input whose commit forge lacks is filled from
-its pack: the machine lays the pack into the clone and checks the commit out
-again.
+its pack: the machine lays the pack into the repository and checks the commit
+out again.
+
+The machine and every `ducktape` command ask the node through a patient client:
+a refused, reset or cut connection, a cut answer and a 429, 502, 503 or 504 are
+the node being away (a roll, a restart, its proxy's 502s), and the same request
+is asked again after 1 s, doubling to 30 s, until the node answers. Any other
+answer, a refusal or a 500 included, is returned at once (`node_away` logs
+each pause).
 
 When the machine starts it reports as errored every claim resources holds on its
 offer from before the block it started at (`machine_ghost_ended`): it has no run

@@ -146,11 +146,18 @@ impl Vouching {
                     Read::Early(opens) => {
                         before = None;
                         loop {
-                            let head = heads
-                                .next()
-                                .await
-                                .ok_or("the node closed its heads")?
-                                .map_err(|error| error.to_string())?;
+                            let head = match heads.next().await {
+                                Some(Ok(head)) => head,
+                                Some(Err(error)) if !super::decide::unreached(&error) => {
+                                    return Err(format!("the node's heads are not read: {error}"));
+                                }
+                                _ => {
+                                    heads = client.heads().await.map_err(|error| {
+                                        format!("the node's heads are not heard again: {error}")
+                                    })?;
+                                    continue;
+                                }
+                            };
                             if head.height > opens {
                                 break;
                             }

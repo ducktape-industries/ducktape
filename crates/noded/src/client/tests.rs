@@ -1,4 +1,86 @@
 use super::*;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::io::AsyncReadExt as _;
+
+async fn scripted(answers: Vec<(u16, Vec<u8>)>) -> (String, Arc<AtomicUsize>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counted = asked.clone();
+    tokio::spawn(async move {
+        for (status, body) in answers {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut read = Vec::new();
+            while !read.windows(4).any(|end| end == b"\r\n\r\n") {
+                let mut chunk = [0; 1024];
+                let n = stream.read(&mut chunk).await.unwrap();
+                read.extend_from_slice(&chunk[..n]);
+            }
+            counted.fetch_add(1, Ordering::SeqCst);
+            let head = format!(
+                "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(head.as_bytes()).await.unwrap();
+            stream.write_all(&body).await.unwrap();
+        }
+    });
+    (base, asked)
+}
+
+fn logs() -> Vec<u8> {
+    abi::encode(&vec!["up".to_owned()])
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_patient_client_asks_a_node_that_answers_502_or_503_again_until_it_answers() {
+    let (base, asked) = scripted(vec![
+        (502, b"bad gateway".to_vec()),
+        (503, Vec::new()),
+        (200, logs()),
+    ])
+    .await;
+    let read = Client::new(base).patient().logs().await.unwrap();
+    assert_eq!(read, vec!["up".to_owned()]);
+    assert_eq!(asked.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_that_is_not_patient_answers_the_first_502_and_a_patient_one_the_first_refusal() {
+    let (base, asked) = scripted(vec![(502, b"bad gateway".to_vec())]).await;
+    let failed = Client::new(base).logs().await.unwrap_err();
+    assert!(
+        matches!(failed, Error::Failed { status: 502, .. }),
+        "{failed}"
+    );
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    let refusal = abi::encode(&Refusal::new(reason::WRONG_STATE, "no"));
+    let (base, asked) = scripted(vec![(400, refusal), (200, logs())]).await;
+    let refused = Client::new(base).patient().logs().await.unwrap_err();
+    assert!(matches!(refused, Error::Refused(_)), "{refused}");
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_refused_connection_and_a_busy_answer_are_the_node_away_and_a_500_or_404_is_not() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    let refused = Client::new(base).logs().await.unwrap_err();
+    assert!(away(&refused), "{refused}");
+    let failed = |status| Error::Failed {
+        status,
+        sentence: String::new(),
+    };
+    for status in [429, 502, 503, 504] {
+        assert!(away(&failed(status)), "{status}");
+    }
+    for status in [404, 500] {
+        assert!(!away(&failed(status)), "{status}");
+    }
+    assert!(away(&Error::Short));
+}
 
 fn ranges(lengths: &[u64], bytes: Vec<u8>) -> impl Stream<Item = Result<Option<Vec<u8>>>> {
     let body: Body = Box::pin(futures::stream::iter(
@@ -43,4 +125,15 @@ async fn a_range_answer_refuses_a_different_count_or_an_unknown_tag() {
     let mut wire = 1u32.to_le_bytes().to_vec();
     wire.push(2);
     assert!(ranges(&[0], wire).try_collect::<Vec<_>>().await.is_err());
+}
+
+#[test]
+fn a_frame_the_node_already_holds_goes_on_to_land_and_any_other_refusal_does_not() {
+    let refused = |why: &str| Err::<(), _>(Error::Refused(Refusal::new(why, "seen")));
+    assert!(known(refused(reason::DUPLICATE)).is_ok());
+    assert!(matches!(
+        known(refused(reason::WRONG_STATE)),
+        Err(Error::Refused(_))
+    ));
+    assert!(known(Ok(3)).is_ok());
 }

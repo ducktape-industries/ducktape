@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use abi::Receipt;
 use abi::{BlobId, ProgramId, Refusal, reason};
@@ -19,10 +20,14 @@ use crate::wire::{
 };
 use crate::{Error, Result};
 
+const AWAY_FIRST: Duration = Duration::from_secs(1);
+const AWAY_LAST: Duration = Duration::from_secs(30);
+
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
     base: String,
+    patient: bool,
 }
 
 impl Client {
@@ -30,7 +35,42 @@ impl Client {
         Client {
             http: reqwest::Client::new(),
             base: base.into(),
+            patient: false,
         }
+    }
+
+    pub fn patient(self) -> Client {
+        Client {
+            patient: true,
+            ..self
+        }
+    }
+
+    async fn answering<T, Asked>(&self, mut ask: impl FnMut() -> Asked) -> Result<T>
+    where
+        Asked: Future<Output = Result<T>>,
+    {
+        let mut pause = AWAY_FIRST;
+        loop {
+            let error = match ask().await {
+                Err(error) if self.patient && away(&error) => error,
+                answered => return answered,
+            };
+            self.paused(&error, &mut pause).await;
+        }
+    }
+
+    async fn paused(&self, error: &Error, pause: &mut Duration) {
+        tracing::warn!(
+            target: "ducktape::client",
+            event = "node_away",
+            node = %self.base,
+            pause_ms = pause.as_millis() as u64,
+            %error,
+            "the node did not answer; the client asks it again"
+        );
+        tokio::time::sleep(*pause).await;
+        *pause = (*pause * 2).min(AWAY_LAST);
     }
 
     pub fn base(&self) -> &str {
@@ -42,8 +82,12 @@ impl Client {
     }
 
     pub async fn build(&self) -> Result<Option<String>> {
-        let response = self.http.get(self.url(route::HEALTH)).send().await?;
-        let body = response.error_for_status()?.bytes().await?;
+        let body = self
+            .answering(move || async move {
+                let response = self.http.get(self.url(route::HEALTH)).send().await?;
+                Ok(response.error_for_status()?.bytes().await?)
+            })
+            .await?;
         Ok(crate::health::built(&body))
     }
 
@@ -70,19 +114,19 @@ impl Client {
 
     pub async fn land(&self, frame: &Frame) -> Result<(u64, Receipt)> {
         let blocks = self.changes(RECENT).await?;
-        self.submit(frame.encode(), Preconfirm::Off).await?;
+        known(self.submit(frame.encode(), Preconfirm::Off).await)?;
         self.landed(frame, blocks).await
     }
 
     pub async fn land_blobs(&self, frame: &Frame, uploads: Vec<Upload>) -> Result<(u64, Receipt)> {
         let blocks = self.changes(RECENT).await?;
-        self.put_blobs(frame, uploads).await?;
+        known(self.put_blobs(frame, uploads).await)?;
         self.landed(frame, blocks).await
     }
 
     pub async fn land_framed(&self, frame: &Frame, framed: Vec<Vec<u8>>) -> Result<(u64, Receipt)> {
         let blocks = self.changes(RECENT).await?;
-        self.put_framed(frame, framed).await?;
+        known(self.put_framed(frame, framed).await)?;
         self.landed(frame, blocks).await
     }
 
@@ -92,7 +136,7 @@ impl Client {
 
     pub async fn land_played(&self, body: &node::Body) -> Result<(u64, Receipt)> {
         let blocks = self.changes(RECENT).await?;
-        self.play(body.clone(), Preconfirm::Off).await?;
+        known(self.play(body.clone(), Preconfirm::Off).await)?;
         let frame = Frame {
             body: body.clone(),
             proof: Vec::new(),
@@ -187,21 +231,39 @@ impl Client {
         let total: u64 = pieces.iter().map(Piece::size).sum();
         let fits_one_request = total <= PUT_SLICE_BYTES;
         if fits_one_request {
-            let body = std::iter::once(once(opening)).chain(spans(pieces, 0, total));
-            return self.put_body(route::BLOB_PUT, body.collect()).await;
+            return self
+                .answering(move || {
+                    let body =
+                        std::iter::once(once(opening.clone())).chain(spans(pieces, 0, total));
+                    self.put_body(route::BLOB_PUT, body.collect())
+                })
+                .await;
         }
         self.put_sliced(&opening, pieces, total).await
     }
 
     async fn put_sliced(&self, opening: &[u8], pieces: &[Piece], total: u64) -> Result<Submitted> {
         let mut held: u64 = 0;
+        let mut pause = AWAY_FIRST;
         loop {
             let end = held.saturating_add(PUT_SLICE_BYTES).min(total);
             let sent = self.put_part(opening, held, spans(pieces, held, end)).await;
             let answer = match sent {
                 Ok(answer) => answer,
+                Err(cut) if self.patient && away(&cut) => {
+                    self.paused(&cut, &mut pause).await;
+                    let asked = self.answering(move || self.put_part(opening, held, Vec::new()));
+                    match asked.await? {
+                        PartPut::Held(now) => {
+                            held = now;
+                            continue;
+                        }
+                        submitted => submitted,
+                    }
+                }
                 Err(cut) => self.resumed(opening, held, cut).await?,
             };
+            pause = AWAY_FIRST;
             let now = match answer {
                 PartPut::Submitted(submitted) => return Ok(submitted),
                 PartPut::Held(now) => now,
@@ -282,16 +344,17 @@ impl Client {
 
     pub async fn hold_blobs(&self, hold: &Frame) -> Result<Heights> {
         let response = self
-            .http
-            .post(self.url(route::BLOBS_HOLD))
-            .body(hold.encode())
-            .send()
+            .answering(move || async move {
+                let asked = self.http.post(self.url(route::BLOBS_HOLD));
+                let response = asked.body(hold.encode()).send().await?;
+                let status = response.status();
+                if status != StatusCode::OK {
+                    let body = response.bytes().await?;
+                    return Err(unanswered(status, &body));
+                }
+                Ok(response)
+            })
             .await?;
-        let status = response.status();
-        if status != StatusCode::OK {
-            let body = response.bytes().await?;
-            return Err(unanswered(status, &body));
-        }
         let body: Body = Box::pin(response.bytes_stream());
         let heights =
             futures::stream::unfold((body, Vec::new()), |(mut body, mut read)| async move {
@@ -449,13 +512,21 @@ impl Client {
         path: String,
     ) -> Result<impl Stream<Item = Result<T>> + Unpin + use<T>> {
         let url = format!("{}{path}", self.base.replacen("http", "ws", 1));
-        let unbounded = WebSocketConfig {
-            max_message_size: None,
-            max_frame_size: None,
-            ..WebSocketConfig::default()
-        };
-        let (socket, _) =
-            tokio_tungstenite::connect_async_with_config(url, Some(unbounded), false).await?;
+        let (socket, _) = self
+            .answering(|| {
+                let url = url.clone();
+                async move {
+                    let unbounded = WebSocketConfig {
+                        max_message_size: None,
+                        max_frame_size: None,
+                        ..WebSocketConfig::default()
+                    };
+                    let connected =
+                        tokio_tungstenite::connect_async_with_config(url, Some(unbounded), false);
+                    Ok(connected.await?)
+                }
+            })
+            .await?;
         let (heard, received) = tokio::sync::mpsc::unbounded_channel();
         let reading = tokio::spawn(read_changes(socket, heard));
         Ok(Changes {
@@ -516,8 +587,11 @@ impl Client {
     }
 
     async fn fetch<T: BorshDeserialize>(&self, route: &str) -> Result<T> {
-        let response = self.http.get(self.url(route)).send().await?;
-        answered(response).await
+        self.answering(move || async move {
+            let response = self.http.get(self.url(route)).send().await?;
+            answered(response).await
+        })
+        .await
     }
 
     async fn post<B: BorshSerialize, T: BorshDeserialize>(
@@ -529,8 +603,15 @@ impl Client {
     }
 
     async fn post_raw<T: BorshDeserialize>(&self, route: &str, body: Vec<u8>) -> Result<T> {
-        let response = self.http.post(self.url(route)).body(body).send().await?;
-        answered(response).await
+        let body = bytes::Bytes::from(body);
+        self.answering(move || {
+            let body = body.clone();
+            async move {
+                let response = self.http.post(self.url(route)).body(body).send().await?;
+                answered(response).await
+            }
+        })
+        .await
     }
 }
 
@@ -779,18 +860,27 @@ async fn answers(
     body: Vec<u8>,
     answer: Answer,
 ) -> Result<impl Stream<Item = Result<Option<Vec<u8>>>> + Send> {
-    let response = client
-        .http
-        .post(client.url(route))
-        .body(body)
-        .send()
+    let body = bytes::Bytes::from(body);
+    let asking = &client;
+    let response = asking
+        .answering(move || {
+            let body = body.clone();
+            async move {
+                let response = asking
+                    .http
+                    .post(asking.url(route))
+                    .body(body)
+                    .send()
+                    .await?;
+                let status = response.status();
+                if status != StatusCode::OK {
+                    let body = response.bytes().await?;
+                    return Err(unanswered(status, &body));
+                }
+                Ok(response)
+            }
+        })
         .await?;
-    let status = response.status();
-    let answered = status == StatusCode::OK;
-    if !answered {
-        let body = response.bytes().await?;
-        return Err(unanswered(status, &body));
-    }
     let reading = Reading {
         body: Box::pin(response.bytes_stream()),
         answer,
@@ -994,6 +1084,41 @@ impl Fault for Error {
             | Error::Session(_)
             | Error::Setup(_) => Failure::Definite,
         }
+    }
+}
+
+fn known<T>(sent: Result<T>) -> Result<()> {
+    match sent {
+        Ok(_) => Ok(()),
+        Err(Error::Refused(refusal)) if refusal.reason == reason::DUPLICATE => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn away(error: &Error) -> bool {
+    let busy = |status: u16| matches!(status, 429 | 502 | 503 | 504);
+    match error {
+        Error::Failed { status, .. } => busy(*status),
+        Error::Http(error) => {
+            let untrusted = causes(error).any(|cause| cause.is::<rustls::Error>());
+            let answered_busy = error.status().is_some_and(|status| busy(status.as_u16()));
+            let unanswered = error.is_connect()
+                || error.is_request()
+                || error.is_body()
+                || error.is_decode()
+                || error.is_timeout();
+            !untrusted && (answered_busy || unanswered)
+        }
+        Error::Ws(error) => {
+            use tokio_tungstenite::tungstenite::Error as Ws;
+            match error.as_ref() {
+                Ws::Io(_) | Ws::ConnectionClosed | Ws::AlreadyClosed => true,
+                Ws::Http(response) => busy(response.status().as_u16()),
+                _ => false,
+            }
+        }
+        Error::Short => true,
+        _ => false,
     }
 }
 
