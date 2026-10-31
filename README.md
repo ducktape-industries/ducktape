@@ -851,6 +851,7 @@ listen = "127.0.0.1:8850"     # where it serves the run API, on loopback
 read = ["/usr", "/etc"]       # required: the folders its runs may read; never the workspace or work
 connect = [443]               # default none: its runs connect to no TCP port
 cache = "/var/lib/ducktape-machine/cache"  # default none: its runs share no build cache
+cache_bound = "200G"          # default none: a requester's cache grows unbounded
 toolchains = { "rust-1.96.1" = "/opt/toolchains/rust-1.96.1" }  # each a name and a folder the host holds
 ```
 
@@ -1285,8 +1286,11 @@ through an overlay of its own whose upper layer only it writes; when the run
 passes, the machine makes the next version from hard links to the newest with
 that layer applied (its whiteouts removing, an opaque folder replacing), and
 a failed run's layer is dropped. A version neither newest nor seen by a run is
-removed, and a layer left by a stopped machine is cleared at its start. A
-toolchain's `env` points a tool's cache into it, as `CARGO_HOME=${CACHE}/cargo`.
+removed, and a layer left by a stopped machine is cleared at its start. With
+`cache_bound` set, a passed run's new version is sized (each file once) and,
+past the bound, followed by an empty version, so the next run builds cold and
+the full one is removed once no run sees it; a run that saw a version from
+before that merges nothing. A toolchain's `env` points a tool's cache into it, as `CARGO_HOME=${CACHE}/cargo`.
 
 A run that made commits lists each as a line `<repo> <commit> <path>` in
 `$OUT/commits`, `<path>` being the repository's work tree as the run's inputs

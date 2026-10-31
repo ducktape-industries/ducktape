@@ -564,7 +564,8 @@ one up for another network.
   can't add one, since the folder is read-only to it), binaryen 132 and
   wasm-tools 1.262.0 (which `make wasm-program` needs), cargo-deny 0.20.2,
   and the folder's `env`: `RUSTUP_HOME` in the folder, `CARGO_HOME` and
-  `CARGO_TARGET_DIR` in the run's `$CACHE`. It builds `DEST.new` and swaps
+  `CARGO_TARGET_DIR` in the run's `$CACHE`, and `CARGO_INCREMENTAL=0`,
+  since a cache line would only gather incremental sessions. It builds `DEST.new` and swaps
   it in, keeping the folder it replaced as `DEST.old`, so a run already
   started keeps its own. lat1 and zk2 hold it at
   `/opt/toolchains/rust-1.96.1`. A run can't install a package, so the

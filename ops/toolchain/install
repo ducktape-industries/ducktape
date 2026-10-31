@@ -26,7 +26,7 @@ tar -xzf "$tmp/binaryen.tar.gz" -C "$new" --strip-components=1
 CARGO_HOME="$tmp/cargo" cargo install --locked --root "$new" wasm-tools --version "$wasm_tools_version"
 CARGO_HOME="$tmp/cargo" cargo install --locked --root "$new" cargo-deny --version "$cargo_deny_version"
 rm -f "$new/env" "$new/env.fish" "$new/env.nu"
-printf '%s\n' 'RUSTUP_HOME=${TOOLCHAIN}/rustup' 'CARGO_HOME=${CACHE}/cargo' 'CARGO_TARGET_DIR=${CACHE}/target' > "$new/env"
+printf '%s\n' 'RUSTUP_HOME=${TOOLCHAIN}/rustup' 'CARGO_HOME=${CACHE}/cargo' 'CARGO_TARGET_DIR=${CACHE}/target' 'CARGO_INCREMENTAL=0' > "$new/env"
 "$new/bin/wasm-opt" --version
 "$new/bin/wasm-tools" --version
 "$new/bin/cargo" --version

@@ -1,7 +1,7 @@
 //! A machine's build cache, one line per requester: numbered versions, each read-only once made. A
 //! run sees its requester's newest through an overlay of its own; a passed run's upper layer is
-//! merged into that line's next version of hard links, and a version neither newest nor seen goes.
-use std::collections::BTreeMap;
+//! merged into the next version (empty again past the bound); one neither newest nor seen goes.
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
@@ -18,7 +18,8 @@ const MARKS: [&str; 2] = ["user.overlay.", "trusted.overlay."];
 pub struct Cache {
     root: PathBuf,
     users: Mutex<BTreeMap<(u64, u64), usize>>,
-    merging: Mutex<()>,
+    merging: Mutex<BTreeMap<u64, u64>>,
+    bound: Option<u64>,
 }
 
 pub struct Lease {
@@ -110,7 +111,12 @@ impl Cache {
             root: root.to_path_buf(),
             users: Mutex::default(),
             merging: Mutex::default(),
+            bound: None,
         })
+    }
+
+    pub fn bounded(self, bound: Option<u64>) -> Self {
+        Cache { bound, ..self }
     }
 
     pub fn scratch(&self) -> PathBuf {
@@ -154,7 +160,7 @@ impl Cache {
     pub fn release(&self, lease: Lease, passed: bool) -> Result<(), String> {
         let line = self.line(lease.requester);
         let merged = match passed {
-            true => self.merge(&line, &lease.overlay.upper),
+            true => self.merge(&line, &lease),
             false => Ok(()),
         };
         let mut users = self.users.lock().map_err(poisoned)?;
@@ -177,15 +183,32 @@ impl Cache {
         merged
     }
 
-    fn merge(&self, line: &Path, upper: &Path) -> Result<(), String> {
-        let _merging = self.merging.lock().map_err(poisoned)?;
+    fn merge(&self, line: &Path, lease: &Lease) -> Result<(), String> {
+        let mut fresh = self.merging.lock().map_err(poisoned)?;
+        if fresh
+            .get(&lease.requester)
+            .is_some_and(|start| lease.version < *start)
+        {
+            return Ok(());
+        }
+        let upper = &lease.overlay.upper;
         let newest = newest(line)?;
         let next = line.join(NEXT);
         removed(&next)?;
         linked(&line.join(newest.to_string()), &next).map_err(said(&next))?;
         applied(upper, &next, &mark).map_err(said(upper))?;
         let made = line.join((newest + 1).to_string());
-        fs::rename(&next, &made).map_err(said(&made))
+        fs::rename(&next, &made).map_err(said(&made))?;
+        let Some(bound) = self.bound else {
+            return Ok(());
+        };
+        if size(&made, &mut BTreeSet::new()).map_err(said(&made))? <= bound {
+            return Ok(());
+        }
+        let start = newest + 2;
+        fs::create_dir(line.join(start.to_string())).map_err(said(line))?;
+        fresh.insert(lease.requester, start);
+        Ok(())
     }
 }
 
@@ -204,6 +227,20 @@ fn linked(from: &Path, to: &Path) -> io::Result<()> {
         }
     }
     fs::set_permissions(to, fs::symlink_metadata(from)?.permissions())
+}
+
+fn size(dir: &Path, seen: &mut BTreeSet<(u64, u64)>) -> io::Result<u64> {
+    let mut bytes = 0;
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        let meta = fs::symlink_metadata(&path)?;
+        bytes += match meta.is_dir() {
+            true => size(&path, seen)?,
+            false if seen.insert((meta.dev(), meta.ino())) => meta.blocks() * 512,
+            false => 0,
+        };
+    }
+    Ok(bytes)
 }
 
 fn marked(path: &Path, what: &str) -> bool {
@@ -261,8 +298,6 @@ pub fn applied(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-
     use super::*;
 
     fn put(path: &Path, text: &str) {
@@ -313,6 +348,48 @@ mod tests {
         assert_eq!(text(&old.join("a/keep")).as_deref(), Some("old"));
         assert_eq!(text(&old.join("a/drop")).as_deref(), Some("x"));
         assert_eq!(text(&old.join("b/x")).as_deref(), Some("x"));
+    }
+
+    #[test]
+    fn a_line_past_its_bound_starts_again_empty_and_a_run_from_before_merges_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let line = root.path().join(ACCOUNTS).join("7");
+        let cache = Cache::open(root.path()).unwrap().bounded(Some(1));
+        let stale = cache.lease("r-1", 7).unwrap();
+        let first = cache.lease("r-2", 7).unwrap();
+        put(&first.overlay.upper.join("target/deps/a"), "bytes");
+        cache.release(first, true).unwrap();
+        assert_eq!(
+            versions(&line).unwrap(),
+            [0, 2],
+            "the full version goes, a leased one stays"
+        );
+        assert_eq!(fs::read_dir(line.join("2")).unwrap().count(), 0);
+        let fresh = cache.lease("r-3", 7).unwrap();
+        assert_eq!(fresh.overlay.lower, line.join("2"));
+        put(&stale.overlay.upper.join("target/deps/b"), "old");
+        cache.release(stale, true).unwrap();
+        assert_eq!(
+            versions(&line).unwrap(),
+            [2],
+            "a run from before the reset merges nothing"
+        );
+        cache.release(fresh, true).unwrap();
+        assert_eq!(
+            versions(&line).unwrap(),
+            [3],
+            "an empty layer stays within the bound"
+        );
+    }
+
+    #[test]
+    fn a_version_counts_each_hard_linked_file_once() {
+        let root = tempfile::tempdir().unwrap();
+        put(&root.path().join("deps/a"), &"x".repeat(8192));
+        fs::hard_link(root.path().join("deps/a"), root.path().join("a")).unwrap();
+        use std::os::unix::fs::MetadataExt as _;
+        let once = fs::metadata(root.path().join("a")).unwrap().blocks() * 512;
+        assert_eq!(size(root.path(), &mut BTreeSet::new()).unwrap(), once);
     }
 
     #[test]

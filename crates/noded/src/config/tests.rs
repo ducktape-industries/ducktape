@@ -453,6 +453,7 @@ fn a_machine_table_parses_and_refuses_a_key_or_a_quantity_it_does_not_know() {
                 read: vec!["/usr".into(), "/etc".into()],
                 connect: Some(vec![443]),
                 cache: Some("/var/cache/ducktape".into()),
+                cache_bound: None,
                 toolchains: [("rust".to_owned(), "/opt/toolchains/rust".into())].into(),
             }],
             light: Some(LightSettings {

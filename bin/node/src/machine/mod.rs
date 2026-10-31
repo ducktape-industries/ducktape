@@ -959,7 +959,10 @@ async fn serve(
         if let Some(root) = &machine.cache {
             let opened = cache::Cache::open(root)
                 .map_err(|error| format!("machine {}'s cache: {error}", machine.name))?;
-            caches.insert(machine.name.clone(), Arc::new(opened));
+            caches.insert(
+                machine.name.clone(),
+                Arc::new(opened.bounded(machine.cache_bound)),
+            );
         }
     }
     confinement(workspace, &work, &settings.machines)?;
@@ -1431,6 +1434,7 @@ mod tests {
             read: vec![read.to_path_buf()],
             connect: None,
             cache: Some(std::path::PathBuf::from("/var/cache/ducktape-test")),
+            cache_bound: None,
             toolchains: Default::default(),
         };
         for overlapping in [dir.path(), home.as_path(), inside.as_path(), work.as_path()] {

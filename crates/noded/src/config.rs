@@ -119,6 +119,8 @@ pub struct MachineEntry {
     pub read: Vec<std::path::PathBuf>,
     pub connect: Option<Vec<u16>>,
     pub cache: Option<std::path::PathBuf>,
+    #[serde(default, deserialize_with = "memory")]
+    pub cache_bound: Option<u64>,
     #[serde(default)]
     pub toolchains: std::collections::BTreeMap<String, std::path::PathBuf>,
 }

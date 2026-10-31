@@ -944,6 +944,7 @@ pub(super) mod tests {
             read,
             connect: None,
             cache: None,
+            cache_bound: None,
             toolchains: BTreeMap::new(),
         }
     }
