@@ -91,6 +91,7 @@ pub struct MachineSettings {
     pub work: Option<std::path::PathBuf>,
     pub secret: Option<std::path::PathBuf>,
     pub bwrap: Option<std::path::PathBuf>,
+    pub pasta: Option<std::path::PathBuf>,
     #[serde(default)]
     pub machines: Vec<MachineEntry>,
     pub light: Option<LightSettings>,

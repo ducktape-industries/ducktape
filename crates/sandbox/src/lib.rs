@@ -1,6 +1,6 @@
 //! Confinement for a run: its command takes on rules (the folders it may read and write, the TCP
-//! ports it may connect to, no other socket, no signal outside it) before its program runs, by
-//! Landlock and seccomp on Linux at Landlock `FLOOR`, or by a Seatbelt profile on macOS.
+//! ports it may connect to, binding and listening only where `listen` says its network is its own,
+//! no signal outside it) before it runs, by Landlock and seccomp at `FLOOR`, or Seatbelt on macOS.
 #[cfg(not(any(
     all(
         target_os = "linux",
@@ -45,6 +45,7 @@ pub struct Rules {
     pub read: Vec<PathBuf>,
     pub write: Vec<PathBuf>,
     pub connect: Vec<u16>,
+    pub listen: bool,
 }
 
 /// What confines a run on this system.

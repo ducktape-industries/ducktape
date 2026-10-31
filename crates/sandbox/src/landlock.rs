@@ -107,7 +107,10 @@ impl Rules {
         backend()?;
         let handled = RulesetAttr {
             handled_access_fs: EVERY_FS_RIGHT_THROUGH_ABI_6,
-            handled_access_net: BIND_TCP | CONNECT_TCP,
+            handled_access_net: match self.listen {
+                true => CONNECT_TCP,
+                false => BIND_TCP | CONNECT_TCP,
+            },
             scoped: SCOPE_ABSTRACT_UNIX_SOCKET | SCOPE_SIGNAL,
         };
         // SAFETY: the attribute is a live RulesetAttr and the size given is its own.
@@ -131,7 +134,7 @@ impl Rules {
         }
         Ok(Confined {
             ruleset: Arc::new(ruleset),
-            filter: Arc::new(stream_tcp_only()),
+            filter: Arc::new(stream_tcp_only(self.listen)),
         })
     }
 }
@@ -194,15 +197,25 @@ fn seccomp_offered() -> Result<(), Refused> {
     Ok(())
 }
 
-fn stream_tcp_only() -> Vec<libc::sock_filter> {
+fn stream_tcp_only(listen: bool) -> Vec<libc::sock_filter> {
     let step = |code, k, jt, jf| libc::sock_filter { code, jt, jf, k };
-    vec![
+    let refuses_listen = u8::from(!listen);
+    let mut filter = vec![
         step(LOAD_WORD, ARCH_AT, 0, 0),
-        step(JUMP_IF_EQUAL, NATIVE_ARCH, 0, 15),
+        step(JUMP_IF_EQUAL, NATIVE_ARCH, 0, 14 + refuses_listen),
         step(LOAD_WORD, SYSCALL_NUMBER_AT, 0, 0),
-        step(JUMP_IF_AT_LEAST, X32_SYSCALL_BIT, 13, 0),
-        step(JUMP_IF_EQUAL, libc::SYS_io_uring_setup as u32, 12, 0),
-        step(JUMP_IF_EQUAL, libc::SYS_listen as u32, 11, 0),
+        step(JUMP_IF_AT_LEAST, X32_SYSCALL_BIT, 12 + refuses_listen, 0),
+        step(
+            JUMP_IF_EQUAL,
+            libc::SYS_io_uring_setup as u32,
+            11 + refuses_listen,
+            0,
+        ),
+    ];
+    if !listen {
+        filter.push(step(JUMP_IF_EQUAL, libc::SYS_listen as u32, 11, 0));
+    }
+    filter.extend([
         step(JUMP_IF_EQUAL, libc::SYS_socket as u32, 0, 9),
         step(LOAD_WORD, FAMILY_AT, 0, 0),
         step(JUMP_IF_EQUAL, libc::AF_INET as u32, 1, 0),
@@ -215,7 +228,8 @@ fn stream_tcp_only() -> Vec<libc::sock_filter> {
         step(JUMP_IF_EQUAL, libc::IPPROTO_TCP as u32, 0, 1),
         step(RETURN, ALLOW, 0, 0),
         step(RETURN, REFUSE_WITH_EPERM, 0, 0),
-    ]
+    ]);
+    filter
 }
 
 fn owned(answered: libc::c_long) -> Result<OwnedFd, Refused> {
@@ -345,6 +359,7 @@ mod tests {
             read: vec![readable.clone()],
             write: vec![writable.clone()],
             connect: vec![to.port()],
+            listen: false,
         };
         let seen = within(&rules, move || {
             (
@@ -432,6 +447,7 @@ mod tests {
             read: vec![readable.clone()],
             write: Vec::new(),
             connect: Vec::new(),
+            listen: false,
         };
         let made = match (rules.confined(), super::abi()) {
             (Ok(confined), Ok(_)) => confined,
@@ -461,6 +477,37 @@ mod tests {
             .collect();
         let each = (Ok("words".to_owned()), Err(PermissionDenied));
         assert_eq!(seen, [each.clone(), each]);
+    }
+
+    #[test]
+    fn the_filter_refuses_listen_unless_the_run_listens_and_each_refusal_lands_on_eperm() {
+        for listen in [false, true] {
+            let filter = super::stream_tcp_only(listen);
+            let last = filter.len() - 1;
+            assert_eq!(filter[last].k, super::REFUSE_WITH_EPERM);
+            assert_eq!(filter[last - 1].k, super::ALLOW);
+            let lands = |at: usize, jump: u8| at + 1 + usize::from(jump);
+            for (at, step) in filter.iter().enumerate() {
+                let jumps = [super::JUMP_IF_EQUAL, super::JUMP_IF_AT_LEAST].contains(&step.code);
+                if jumps {
+                    assert!(lands(at, step.jt.max(step.jf)) <= last, "{listen} {at}");
+                }
+            }
+            assert_eq!(lands(1, filter[1].jf), last, "another arch, {listen}");
+            assert_eq!(lands(3, filter[3].jt), last, "x32, {listen}");
+            assert_eq!(lands(4, filter[4].jt), last, "io_uring, {listen}");
+            let refuses = filter.iter().enumerate().any(|(at, step)| {
+                step.code == super::JUMP_IF_EQUAL
+                    && step.k == libc::SYS_listen as u32
+                    && lands(at, step.jt) == last
+            });
+            assert_eq!(refuses, !listen);
+            let socket = filter
+                .iter()
+                .position(|step| step.k == libc::SYS_socket as u32)
+                .unwrap();
+            assert_eq!(lands(socket, filter[socket].jf), last - 1);
+        }
     }
 
     #[test]

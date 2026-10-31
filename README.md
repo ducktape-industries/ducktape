@@ -1212,6 +1212,23 @@ nothing a requester asks for reaches bubblewrap or `confine`, and an `env` name
 holding `=` or NUL, or a value holding NUL, is refused. The machine tries bubblewrap at
 start, with each machine's cache overlay, and refuses to run where it can't.
 
+Where pasta is found (`[machine] pasta`, an absolute path, else `pasta` on the
+machine's `PATH` at start), bubblewrap starts under `pasta --config-net --quiet
+--foreground --no-map-gw -t none -u none -T none -U none`, so each run has a
+network namespace of its own: its own loopback, a copy of the host's address
+with a route out through pasta, nothing forwarded in, and no gateway address
+mapped to the host's loopback. There a run may bind and listen on any address,
+which only the run reaches. So that it reaches its own listeners, it may also
+connect to the ephemeral ports (`ip_local_port_range`), and since Landlock
+holds a connect by port alone, that range is open on every address it routes to.
+It keeps the host's uid and gid, and its `/etc/resolv.conf` names the host's
+IPv4 nameservers outside loopback (from `/etc/resolv.conf`, else systemd's
+`/run/systemd/resolve/resolv.conf`, refused at start where neither names one)
+with `options use-vc no-aaaa`, since the namespace has no IPv6. Where AppArmor
+restricts unprivileged user namespaces, pasta needs a profile allowing
+`userns`, as bubblewrap's has. Without pasta a run shares the host's network
+and binds nothing.
+
 A run works in a work tree under
 `<work>/<machine>/<run>-<attempt>/` (`work` in `[machine]`, else `machine`
 inside the workspace: a workspace at `/data` runs in `/data/machine`, so a node
@@ -1236,7 +1253,7 @@ by Landlock before it execs: it may write only its own `work`, `out` and
 `/dev/null`, `/dev/zero` and `/dev/full`; read and execute only beneath the
 folders the machine's `read` lists and `/dev/random` and `/dev/urandom`;
 connect only to the TCP ports `connect` lists, on any host, and bind or
-listen on none;
+listen on none unless its network is its own (above);
 signal no process, and reach no abstract unix socket, outside its run; and
 make no socket but a stream TCP one or an unnamed `socketpair`, since a
 seccomp filter refuses unix, UDP, raw and every other socket, `listen` and

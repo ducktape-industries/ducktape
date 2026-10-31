@@ -873,6 +873,11 @@ enum MachineVerb {
         connect: Vec<u16>,
         #[arg(
             long,
+            help = "the run's network namespace is its own: it may bind and listen"
+        )]
+        listen: bool,
+        #[arg(
+            long,
             help = "the file of NUL-separated NAME=VALUE entries, the whole environment the \
                     command runs with"
         )]
@@ -1009,11 +1014,12 @@ fn execute(cli: Cli) -> Result<(), String> {
         read,
         write,
         connect,
+        listen,
         env,
         command,
     }) = cli.verb
     {
-        return machine::confine(read, write, connect, env, command);
+        return machine::confine(read, write, connect, listen, env, command);
     }
     let workspace = workspace_of(cli.workspace, cli.node_keys)?;
     match cli.verb {

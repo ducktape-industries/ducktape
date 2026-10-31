@@ -621,6 +621,7 @@ pub enum Wrapping<'a> {
     Bubblewrap {
         bwrap: &'a Path,
         overlay: Option<&'a Overlay>,
+        net: Option<(&'a Path, &'a str)>,
     },
     #[cfg_attr(all(target_os = "linux", not(test)), expect(dead_code))]
     Bare,
@@ -671,13 +672,32 @@ pub fn launch(
         cwd,
     } = prepared;
     let command = match wrapping {
-        Wrapping::Bubblewrap { bwrap, overlay } => {
+        Wrapping::Bubblewrap {
+            bwrap,
+            overlay,
+            net,
+        } => {
             let env_file = dir.join("env");
             wrap::env_file(&env_file, &env)?;
+            let resolv = dir.join("resolv.conf");
+            let net = match net {
+                Some((pasta, text)) => {
+                    std::fs::write(&resolv, text).sentence()?;
+                    let owner = std::fs::metadata(dir).sentence()?;
+                    Some(wrap::Net {
+                        pasta,
+                        resolv: &resolv,
+                        uid: std::os::unix::fs::MetadataExt::uid(&owner),
+                        gid: std::os::unix::fs::MetadataExt::gid(&owner),
+                    })
+                }
+                None => None,
+            };
             let mounts = wrap::Mounts {
                 dir,
                 at: &at,
                 cache: overlay,
+                net,
             };
             wrap::wrapped(bwrap, &rules, &mounts, &cwd, &env_file, &program, &args)?
         }
@@ -760,6 +780,7 @@ fn rules(dir: &Path, machine: &MachineEntry, toolchain: Option<&Path>) -> sandbo
         read,
         write,
         connect,
+        listen: false,
     }
 }
 
@@ -866,6 +887,7 @@ pub(super) mod tests {
         let wrapping = Wrapping::Bubblewrap {
             bwrap: Path::new("/usr/bin/bwrap"),
             overlay: None,
+            net: None,
         };
         let mut shell = workload(&["true"]);
         shell.workdir = Some("app".into());

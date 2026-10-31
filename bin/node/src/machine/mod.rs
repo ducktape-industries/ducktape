@@ -50,10 +50,11 @@ pub fn confine(
     read: Vec<PathBuf>,
     write: Vec<PathBuf>,
     connect: Vec<u16>,
+    listen: bool,
     env: PathBuf,
     command: Vec<std::ffi::OsString>,
 ) -> Result<(), String> {
-    wrap::confine(read, write, connect, env, command)
+    wrap::confine(read, write, connect, listen, env, command)
 }
 
 pub fn consent(
@@ -226,23 +227,29 @@ fn unshared(machine: &str, path: &Path, kept: &[PathBuf]) -> Result<(), String> 
 }
 
 #[cfg(target_os = "linux")]
-fn namespaced(bwrap: &Path, caches: &[Arc<cache::Cache>]) -> Result<(), String> {
-    wrap::probe(bwrap, None)?;
+fn namespaced(
+    bwrap: &Path,
+    pasta: Option<&Path>,
+    caches: &[Arc<cache::Cache>],
+) -> Result<(), String> {
+    wrap::probe(bwrap, pasta, None)?;
     for cache in caches {
-        wrap::probe(bwrap, Some(&cache.scratch()))?;
+        wrap::probe(bwrap, pasta, Some(&cache.scratch()))?;
     }
     tracing::info!(
         target: TARGET,
         event = "machine_wrapped",
         bwrap = %bwrap.display(),
+        pasta = ?pasta,
         caches = caches.len(),
-        "each run starts in bubblewrap's user, mount and pid namespaces, confined inside"
+        "each run starts in bubblewrap's user, mount and pid namespaces, confined inside, and \
+         under pasta in a network namespace of its own"
     );
     Ok(())
 }
 
 #[cfg(not(target_os = "linux"))]
-fn namespaced(_: &Path, caches: &[Arc<cache::Cache>]) -> Result<(), String> {
+fn namespaced(_: &Path, _: Option<&Path>, caches: &[Arc<cache::Cache>]) -> Result<(), String> {
     match caches.is_empty() {
         true => Ok(()),
         false => {
@@ -414,6 +421,7 @@ struct Shared {
     talk: Talk,
     forge: Forge,
     bwrap: PathBuf,
+    net: Option<(PathBuf, String)>,
     clones: bool,
     work: PathBuf,
     secret: Vec<u8>,
@@ -776,6 +784,11 @@ impl Offered {
             Wrapping::Bubblewrap {
                 bwrap: &self.shared.bwrap,
                 overlay: lease.map(|lease| &lease.overlay),
+                net: self
+                    .shared
+                    .net
+                    .as_ref()
+                    .map(|(pasta, resolv)| (pasta.as_path(), resolv.as_str())),
             }
         }
         #[cfg(not(target_os = "linux"))]
@@ -958,13 +971,28 @@ async fn serve(
             .ok_or("bwrap is on no folder of the machine's PATH: name it with [machine] bwrap")?,
     };
     let opened: Vec<Arc<cache::Cache>> = caches.values().cloned().collect();
-    namespaced(&bwrap, &opened)?;
+    let pasta = match settings.pasta.clone() {
+        Some(named) if named.is_absolute() => Some(named),
+        Some(named) => {
+            return Err(format!(
+                "[machine] pasta {} is no absolute path",
+                named.display()
+            ));
+        }
+        None => backend::on_path("pasta"),
+    };
+    let resolv = match &pasta {
+        Some(_) => Some(wrap::resolv()?),
+        None => None,
+    };
+    namespaced(&bwrap, pasta.as_deref(), &opened)?;
     let isolation = isolation()?;
     let kept = work.join("light.trust");
     let shared = Arc::new(Shared {
         talk,
         forge,
         bwrap,
+        net: pasta.zip(resolv),
         clones: backend::clones(),
         work,
         secret: secret_of(&settings)?,

@@ -74,6 +74,7 @@ mod tests {
             read,
             write: vec![writable.clone(), PathBuf::from("/dev/null")],
             connect: vec![allowed.local_addr().unwrap().port()],
+            listen: false,
         };
         let script = "cat \"$R/file\"; echo \" $?\"; echo x 2>/dev/null > \"$R/file\"; echo $?; \
                       echo made > \"$W/made\"; echo $?; cat \"$H/file\" 2>/dev/null; echo $?; \
@@ -126,6 +127,7 @@ mod tests {
             read: system(),
             write: vec![PathBuf::from("/dev/null")],
             connect: Vec::new(),
+            listen: false,
         };
         let ran = rules
             .confined()

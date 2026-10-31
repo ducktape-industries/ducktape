@@ -86,6 +86,7 @@ mod tests {
             read: vec![root.path().to_path_buf()],
             write: Vec::new(),
             connect: vec![443],
+            listen: false,
         };
         let made = profile(&rules).unwrap();
         let lines: Vec<&str> = made.lines().collect();
@@ -110,6 +111,7 @@ mod tests {
             read: Vec::new(),
             write: Vec::new(),
             connect: vec![53],
+            listen: false,
         };
         let made = profile(&rules).unwrap();
         let socket = "(allow network-outbound (literal \"/private/var/run/mDNSResponder\"))";
@@ -126,6 +128,7 @@ mod tests {
             read: vec![folder.clone(), file.clone()],
             write: vec![folder.clone()],
             connect: Vec::new(),
+            listen: false,
         };
         let made = profile(&rules).unwrap();
         let (folder, file) = (folder.display(), file.display());
@@ -149,6 +152,7 @@ mod tests {
             read: vec![sly],
             write: Vec::new(),
             connect: Vec::new(),
+            listen: false,
         };
         let made = profile(&rules).unwrap();
         let opened = made
@@ -169,6 +173,7 @@ mod tests {
             read: vec![root.path().join("nowhere")],
             write: Vec::new(),
             connect: Vec::new(),
+            listen: false,
         };
         let refused = profile(&rules).unwrap_err();
         assert!(matches!(refused, Refused::Unopened { .. }), "{refused}");

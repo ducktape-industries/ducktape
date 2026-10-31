@@ -15,6 +15,14 @@ pub struct Mounts<'a> {
     pub dir: &'a Path,
     pub at: &'a Path,
     pub cache: Option<&'a Overlay>,
+    pub net: Option<Net<'a>>,
+}
+
+pub struct Net<'a> {
+    pub pasta: &'a Path,
+    pub resolv: &'a Path,
+    pub uid: u32,
+    pub gid: u32,
 }
 
 const BOUND: [&str; 3] = ["work", "out", "tmp"];
@@ -31,6 +39,83 @@ const UNSHARED: [&str; 10] = [
     "--dev",
     "/dev",
 ];
+
+const PASTA: [&str; 12] = [
+    "--config-net",
+    "--quiet",
+    "--foreground",
+    "--no-map-gw",
+    "-t",
+    "none",
+    "-u",
+    "none",
+    "-T",
+    "none",
+    "-U",
+    "none",
+];
+
+const RESOLVERS: [&str; 2] = ["/etc/resolv.conf", "/run/systemd/resolve/resolv.conf"];
+
+fn bwrapped(bwrap: &Path, pasta: Option<&Path>) -> Command {
+    let Some(pasta) = pasta else {
+        return Command::new(bwrap);
+    };
+    let mut command = Command::new(pasta);
+    command.args(PASTA).arg("--").arg(bwrap);
+    command
+}
+
+pub fn resolv() -> Result<String, String> {
+    let servers = RESOLVERS.iter().find_map(|path| {
+        let servers = reachable(&std::fs::read_to_string(path).ok()?);
+        (!servers.is_empty()).then_some(servers)
+    });
+    servers.map(|servers| resolv_text(&servers)).ok_or_else(|| {
+        format!(
+            "neither {} names an IPv4 nameserver outside loopback, which a run's own network \
+             reaches",
+            RESOLVERS.join(" nor ")
+        )
+    })
+}
+
+fn reachable(resolv: &str) -> Vec<std::net::IpAddr> {
+    resolv
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("nameserver"))
+        .filter_map(|server| server.trim().parse::<std::net::IpAddr>().ok())
+        .filter(|server| server.is_ipv4() && !server.is_loopback())
+        .collect()
+}
+
+fn resolv_text(servers: &[std::net::IpAddr]) -> String {
+    let mut text: String = servers
+        .iter()
+        .map(|server| format!("nameserver {server}\n"))
+        .collect();
+    text.push_str("options use-vc no-aaaa\n");
+    text
+}
+
+fn listening(mut connect: Vec<u16>, ephemeral: std::ops::RangeInclusive<u16>) -> Vec<u16> {
+    connect.extend(ephemeral);
+    connect
+}
+
+fn ephemeral() -> Result<std::ops::RangeInclusive<u16>, String> {
+    let at = "/proc/sys/net/ipv4/ip_local_port_range";
+    let read = std::fs::read_to_string(at).map_err(|error| format!("{at} is not read: {error}"))?;
+    ports(&read).ok_or_else(|| format!("{at} holds no port range: {}", read.trim()))
+}
+
+fn ports(range: &str) -> Option<std::ops::RangeInclusive<u16>> {
+    let mut ends = range.split_whitespace().map(str::parse::<u16>);
+    let (Some(Ok(low)), Some(Ok(high))) = (ends.next(), ends.next()) else {
+        return None;
+    };
+    (low <= high).then_some(low..=high)
+}
 
 fn device(path: &Path) -> bool {
     path.starts_with("/dev")
@@ -91,11 +176,21 @@ pub fn wrapped(
 ) -> Result<Command, String> {
     let exe = std::env::current_exe()
         .map_err(|error| format!("the machine's own program is not found: {error}"))?;
-    let mut command = Command::new(bwrap);
+    let mut command = bwrapped(bwrap, mounts.net.as_ref().map(|net| net.pasta));
     command.env_clear().current_dir("/");
     command.args(UNSHARED);
+    if let Some(net) = &mounts.net {
+        command.arg("--uid").arg(net.uid.to_string());
+        command.arg("--gid").arg(net.gid.to_string());
+    }
     for path in rules.read.iter().filter(|path| !device(path)) {
         command.arg("--ro-bind-try").arg(path).arg(path);
+    }
+    if let Some(net) = &mounts.net {
+        command
+            .arg("--ro-bind")
+            .arg(net.resolv)
+            .arg("/etc/resolv.conf");
     }
     command.arg("--ro-bind").arg(&exe).arg(&exe);
     command.arg("--ro-bind").arg(env).arg(env);
@@ -125,6 +220,9 @@ pub fn wrapped(
     }
     command.arg("--chdir").arg(cwd).arg("--").arg(&exe);
     command.args(["machine", "confine"]);
+    if mounts.net.is_some() {
+        command.arg("--listen");
+    }
     for path in &rules.read {
         command.arg("--read").arg(path);
     }
@@ -156,16 +254,22 @@ pub fn confine(
     read: Vec<PathBuf>,
     write: Vec<PathBuf>,
     connect: Vec<u16>,
+    listen: bool,
     env: PathBuf,
     command: Vec<OsString>,
 ) -> Result<(), String> {
     use std::os::unix::process::CommandExt as _;
     let (program, args) = command.split_first().ok_or("confine names no command")?;
     let env = env_read(&env)?;
+    let connect = match listen {
+        true => listening(connect, ephemeral()?),
+        false => connect,
+    };
     let rules = sandbox::Rules {
         read,
         write,
         connect,
+        listen,
     };
     let mut confined = inner(&rules, Path::new(program), args)?;
     let error = confined.env_clear().envs(env).exec();
@@ -175,8 +279,8 @@ pub fn confine(
     ))
 }
 
-pub fn probe(bwrap: &Path, scratch: Option<&Path>) -> Result<(), String> {
-    let mut command = Command::new(bwrap);
+pub fn probe(bwrap: &Path, pasta: Option<&Path>, scratch: Option<&Path>) -> Result<(), String> {
+    let mut command = bwrapped(bwrap, pasta);
     command.args(UNSHARED);
     command.args(["--ro-bind", "/", "/", "--tmpfs", "/tmp"]);
     if let Some(scratch) = scratch {
@@ -248,6 +352,7 @@ mod tests {
                 "/dev/null".into(),
             ],
             connect: vec![443],
+            listen: false,
         };
         let overlay = Overlay {
             lower: "/c/3".into(),
@@ -258,6 +363,7 @@ mod tests {
             dir: Path::new("/w/r-1"),
             at: Path::new("/w/run"),
             cache: Some(&overlay),
+            net: None,
         };
         let args = ["-c".to_owned(), "make".to_owned()];
         let command = wrapped(
@@ -310,6 +416,8 @@ mod tests {
             ["/w/run/work", "/w/run/cache", "/dev/null"]
         );
         assert_eq!(after(&args, "--connect"), ["443"]);
+        assert!(!args.iter().any(|arg| arg == "--listen"), "{args:?}");
+        assert!(after(&args, "--uid").is_empty());
         assert!(after(&args, "--ro-bind").contains(&"/w/r-1/env"));
         assert_eq!(after(&args, "--env"), ["/w/r-1/env"]);
         let tail = &args[args.len() - 3..];
@@ -319,16 +427,80 @@ mod tests {
     }
 
     #[test]
+    fn a_run_with_its_own_network_starts_under_pasta_with_nothing_forwarded_and_may_listen() {
+        let mounts = Mounts {
+            dir: Path::new("/w/r-1"),
+            at: Path::new("/w/run"),
+            cache: None,
+            net: Some(Net {
+                pasta: Path::new("/usr/bin/pasta"),
+                resolv: Path::new("/w/r-1/resolv.conf"),
+                uid: 994,
+                gid: 985,
+            }),
+        };
+        let command = wrapped(
+            Path::new("/opt/bwrap"),
+            &sandbox::Rules::default(),
+            &mounts,
+            Path::new("/w/run/work"),
+            Path::new("/w/r-1/env"),
+            Path::new("/usr/bin/true"),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(command.get_program(), "/usr/bin/pasta");
+        assert_eq!(command.get_envs().count(), 0);
+        let args = texts(&command);
+        let bwrap = args.iter().position(|arg| arg == "/opt/bwrap").unwrap();
+        assert_eq!(args[..bwrap - 1], PASTA);
+        assert_eq!(args[bwrap - 1], "--");
+        assert!(args[..bwrap].iter().any(|arg| arg == "--no-map-gw"));
+        for closed in ["-t", "-u", "-T", "-U"] {
+            assert_eq!(after(&args[..bwrap], closed), ["none"]);
+        }
+        assert!(!args.iter().any(|arg| arg == "--unshare-net"));
+        assert_eq!(after(&args, "--uid"), ["994"]);
+        assert_eq!(after(&args, "--gid"), ["985"]);
+        let resolv = args
+            .windows(3)
+            .find(|three| three[0] == "--ro-bind" && three[2] == "/etc/resolv.conf")
+            .unwrap();
+        assert_eq!(resolv[1], "/w/r-1/resolv.conf");
+        assert!(args.iter().any(|arg| arg == "--listen"));
+    }
+
+    #[test]
+    fn a_runs_resolv_names_the_hosts_ipv4_servers_outside_loopback_and_asks_for_a_records() {
+        assert!(reachable("nameserver 127.0.0.53\noptions edns0 trust-ad\n").is_empty());
+        let upstream = "# by resolved\nnameserver 8.8.8.8\nnameserver 2001:4860:4860::8888\n\
+                        nameserver 8.8.4.4\nsearch .\n";
+        assert_eq!(
+            resolv_text(&reachable(upstream)),
+            "nameserver 8.8.8.8\nnameserver 8.8.4.4\noptions use-vc no-aaaa\n"
+        );
+        assert_eq!(ports("32768\t60999\n"), Some(32768..=60999));
+        assert_eq!(ports("9 3"), None);
+        assert_eq!(
+            listening(vec![443, 53], 40000..=40002),
+            [443, 53, 40000, 40001, 40002]
+        );
+        assert_eq!(ports(""), None);
+    }
+
+    #[test]
     fn a_run_with_no_cache_line_sees_its_own_cache_folder_where_a_cached_run_sees_its_overlay() {
         let rules = sandbox::Rules {
             read: Vec::new(),
             write: Vec::new(),
             connect: Vec::new(),
+            listen: false,
         };
         let mounts = Mounts {
             dir: Path::new("/w/r-1"),
             at: Path::new("/w/run"),
             cache: None,
+            net: None,
         };
         let command = wrapped(
             Path::new("/opt/bwrap"),

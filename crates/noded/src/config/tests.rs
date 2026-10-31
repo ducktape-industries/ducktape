@@ -440,6 +440,7 @@ fn a_machine_table_parses_and_refuses_a_key_or_a_quantity_it_does_not_know() {
             work: Some("/var/lib/ducktape-work".into()),
             secret: Some("/etc/ducktape/machine.secret".into()),
             bwrap: Some("/opt/bwrap/bin/bwrap".into()),
+            pasta: None,
             machines: vec![MachineEntry {
                 name: "lat".into(),
                 labels: vec!["builds=yes".into()],
