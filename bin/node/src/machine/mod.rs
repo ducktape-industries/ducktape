@@ -421,7 +421,7 @@ struct Shared {
     talk: Talk,
     forge: Forge,
     bwrap: PathBuf,
-    net: Option<(PathBuf, String)>,
+    net: Option<PathBuf>,
     clones: bool,
     work: PathBuf,
     secret: Vec<u8>,
@@ -778,22 +778,22 @@ impl Offered {
             .map(Some)
     }
 
-    fn wrapping<'a>(&'a self, lease: Option<&'a cache::Lease>) -> Wrapping<'a> {
+    fn wrapping<'a>(
+        &'a self,
+        lease: Option<&'a cache::Lease>,
+        resolv: Option<&'a str>,
+    ) -> Wrapping<'a> {
         #[cfg(target_os = "linux")]
         {
             Wrapping::Bubblewrap {
                 bwrap: &self.shared.bwrap,
                 overlay: lease.map(|lease| &lease.overlay),
-                net: self
-                    .shared
-                    .net
-                    .as_ref()
-                    .map(|(pasta, resolv)| (pasta.as_path(), resolv.as_str())),
+                net: self.shared.net.as_deref().zip(resolv),
             }
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = lease;
+            let _ = (lease, resolv);
             Wrapping::Bare
         }
     }
@@ -816,7 +816,11 @@ impl Offered {
         };
         let started = match &leased {
             Ok(lease) => {
-                let wrapping = self.wrapping(lease.as_ref());
+                let resolv = match shared.net {
+                    Some(_) => Some(wrap::resolv().await),
+                    None => None,
+                };
+                let wrapping = self.wrapping(lease.as_ref(), resolv.as_deref());
                 let (talk, forge) = (&shared.talk, &shared.forge);
                 backend::start(&self.machine, &dir, workload, talk, forge, wrapping).await
             }
@@ -981,10 +985,6 @@ async fn serve(
         }
         None => backend::on_path("pasta"),
     };
-    let resolv = match &pasta {
-        Some(_) => Some(wrap::resolv()?),
-        None => None,
-    };
     namespaced(&bwrap, pasta.as_deref(), &opened)?;
     let isolation = isolation()?;
     let kept = work.join("light.trust");
@@ -992,7 +992,7 @@ async fn serve(
         talk,
         forge,
         bwrap,
-        net: pasta.zip(resolv),
+        net: pasta,
         clones: backend::clones(),
         work,
         secret: secret_of(&settings)?,

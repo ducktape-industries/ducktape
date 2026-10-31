@@ -28,6 +28,8 @@ const SEEN: &str = "run";
 
 const GIT_REMOTE: &str = "git-remote-duck";
 
+const ORIGIN_HEADS: &str = "+refs/heads/*:refs/remotes/origin/*";
+
 const CUT_FIRST: std::time::Duration = std::time::Duration::from_secs(1);
 
 const CUT_LAST: std::time::Duration = std::time::Duration::from_secs(30);
@@ -527,7 +529,15 @@ async fn clone(
     let mut init = Command::new("git");
     init.args(["init", "--quiet"]).arg(at).stdin(Stdio::null());
     git(init, log, repo).await?;
-    let fetched = match fetched(at, &node, &url, commit, log, repo).await {
+    let mut origin = Command::new("git");
+    origin
+        .arg("-C")
+        .arg(at)
+        .args(["remote", "add", "origin", &url])
+        .stdin(Stdio::null());
+    git(origin, log, repo).await?;
+    fetched(at, &node, ORIGIN_HEADS, log, repo).await?;
+    let fetched = match fetched(at, &node, commit, log, repo).await {
         Ok(()) => git(checkout(at, commit), log, repo).await,
         Err(missing) => Err(missing),
     };
@@ -550,8 +560,7 @@ async fn clone(
 async fn fetched(
     at: &Path,
     node: &str,
-    url: &str,
-    commit: &str,
+    wanted: &str,
     log: &File,
     repo: &str,
 ) -> Result<(), String> {
@@ -561,7 +570,15 @@ async fn fetched(
         fetch
             .arg("-C")
             .arg(at)
-            .args(["-c", node, "fetch", "--quiet", "--no-tags", url, commit])
+            .args([
+                "-c",
+                node,
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "origin",
+                wanted,
+            ])
             .stdin(Stdio::null())
             .stdout(log.try_clone().sentence()?)
             .stderr(Stdio::piped());
@@ -578,9 +595,9 @@ async fn fetched(
             target: super::TARGET,
             event = "machine_input_cut",
             repo,
-            commit,
+            wanted,
             pause_ms = pause.as_millis() as u64,
-            "the node cut the fetch of a forge input; the machine fetches its commit again"
+            "the node cut the fetch of a forge input; the machine fetches it again"
         );
         tokio::time::sleep(pause).await;
         pause = (pause * 2).min(CUT_LAST);

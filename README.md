@@ -1163,10 +1163,11 @@ resources placement it is (egress `Placed`).
   exited 0 whose log, out or outputs were not kept ends `errored`. A keep step
   or end report the node does not answer (a 5xx, a cut connection or stream)
   is tried again after the node's next block, however long the node is away;
-  a refusal ends it at once. A forge input fetches only the commit it names
-  into an empty repository, and a fetch the node cuts (git names an early or
-  unexpected EOF, a reset or refused connection, or a 502/503/504) is fetched
-  again after 1 s, doubling to 30 s.
+  a refusal ends it at once. A forge input is a repository whose `origin` is
+  the forge repository, with every branch fetched into `refs/remotes/origin/*`
+  as a clone has them, and then the commit it names; a fetch the node cuts (git
+  names an early or unexpected EOF, a reset or refused connection, or a
+  502/503/504) is fetched again after 1 s, doubling to 30 s.
 - `GET /v1/runs/NAME` answers where the run stands, as the event a wait would
   send now.
 - `DELETE /v1/runs/NAME`, from the run's requester alone, stops a live run and
@@ -1225,10 +1226,12 @@ mapped to the host's loopback. There a run may bind and listen on any address,
 which only the run reaches. So that it reaches its own listeners, it may also
 connect to the ephemeral ports (`ip_local_port_range`), and since Landlock
 holds a connect by port alone, that range is open on every address it routes to.
-It keeps the host's uid and gid, and its `/etc/resolv.conf` names the host's
-IPv4 nameservers outside loopback (from `/etc/resolv.conf`, else systemd's
-`/run/systemd/resolve/resolv.conf`, refused at start where neither names one)
-with `options use-vc no-aaaa`, since the namespace has no IPv6. Where AppArmor
+It keeps the host's uid and gid, and its `/etc/resolv.conf` names the
+nameservers that answered as it started, with `options use-vc no-aaaa`, since
+the namespace has no IPv6: the IPv4 ones outside loopback that the host's
+`/etc/resolv.conf` and systemd's `/run/systemd/resolve/resolv.conf` name, then
+1.1.1.1, 8.8.8.8 and 9.9.9.9, each asked a root NS query over TCP within 2 s.
+When none answers the machine logs `machine_no_nameserver` and names them all. Where AppArmor
 restricts unprivileged user namespaces, pasta needs a profile allowing
 `userns`, as bubblewrap's has. Without pasta a run shares the host's network
 and binds nothing.
