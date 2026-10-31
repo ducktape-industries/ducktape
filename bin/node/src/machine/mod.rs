@@ -549,7 +549,10 @@ impl Offered {
     }
 
     async fn idle(&self, provider: u64) -> bool {
-        let told = self.runs.lock().is_ok_and(|runs| runs.is_empty());
+        let told = self.runs.lock().is_ok_and(|runs| {
+            runs.values()
+                .all(|held| matches!(*held.phase.borrow(), Phase::Ended(_)))
+        });
         if !told {
             return false;
         }

@@ -1322,12 +1322,13 @@ since may be a run on its way, and is left to run.
 
 SIGUSR1 drains the machine: it withdraws its offers, so resources places
 nothing new on them, and goes on beating, running and reporting what it holds.
-At each block it checks whether it is idle: it holds no run, each having ended
-and been told to whoever waits on it, or let go once held, and resources reads
+At each block it checks whether it is idle: every run it holds has ended, its
+log and out kept and its outcome reported to resources, and resources reads
 each offer as `Gone`. Then it logs `machine_drained` and stops, so its binary
-can be swapped and it restarted with no run lost. A run whose end nobody waits
-for, or a held run nobody lets go, keeps it draining. SIGTERM or SIGINT stops it at
-once, draining or not.
+can be swapped and it restarted with no run lost. A run whose end nobody has
+waited for yet, or a held run nobody let go, does not keep it draining: its end
+is in files and in resources. SIGTERM or SIGINT stops it at once, draining or
+not.
 
 When the machine stops it first stops every run it holds (their folders stay
 under `work`) and withdraws its offers. bubblewrap's `--die-with-parent` ends
