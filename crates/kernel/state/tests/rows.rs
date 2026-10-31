@@ -3,7 +3,7 @@
 //! or no write reads as absent, a size the log no longer holds as unheld, and a page budget that
 //! runs out names where to go on.
 use std::collections::BTreeMap;
-use std::num::NonZeroU64;
+use std::num::{NonZeroU64, NonZeroUsize};
 
 use abi::Root;
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
@@ -156,11 +156,11 @@ async fn deleted_and_churned(
     held: bool,
 ) -> (u64, Root) {
     if held {
-        commitment.hold().unwrap();
+        commitment.hold(NonZeroUsize::MIN).unwrap();
     }
     commitment.apply(1, &one(Some(FIRST))).await.unwrap();
     if held {
-        commitment.hold().unwrap();
+        commitment.hold(NonZeroUsize::MIN).unwrap();
     }
     let close = (commitment.serving().size(), commitment.root().unwrap());
     commitment.apply(2, &one(None)).await.unwrap();
@@ -188,6 +188,96 @@ fn a_held_close_still_proves_a_row_deleted_and_pruned_past_since() {
         let serving = unheld.serving();
         let read = serving.row_at(size, KEY, Some(FIRST), None, None);
         let read = read.await.unwrap();
+        assert!(!matches!(read, RowAt::Written { .. }), "{read:?}");
+    });
+}
+
+async fn churned_from(commitment: &mut Commitment<deterministic::Context>, first: u64) -> u64 {
+    for height in first..first + 200 {
+        commitment.apply(height, &churn(height)).await.unwrap();
+    }
+    first + 200
+}
+
+async fn deleted_then_closed_twice(
+    commitment: &mut Commitment<deterministic::Context>,
+    proven_closes: NonZeroUsize,
+) -> (u64, Root) {
+    commitment.apply(1, &one(Some(FIRST))).await.unwrap();
+    commitment.hold(proven_closes).unwrap();
+    commitment.apply(2, &one(None)).await.unwrap();
+    let next = churned_from(commitment, 3).await;
+    commitment.hold(proven_closes).unwrap();
+    let next = churned_from(commitment, next).await;
+    commitment.hold(proven_closes).unwrap();
+    let newest = (commitment.serving().size(), commitment.root().unwrap());
+    churned_from(commitment, next).await;
+    newest
+}
+
+#[test]
+fn a_row_deleted_before_a_close_still_proves_at_a_newer_close_within_the_proven_closes() {
+    deterministic::Runner::default().start(|context| async move {
+        let four = NonZeroUsize::new(4).unwrap();
+        let mut kept = Commitment::open(context.child("kept"), "kept", 8)
+            .await
+            .unwrap();
+        let (size, root) = deleted_then_closed_twice(&mut kept, four).await;
+        let serving = kept.serving();
+        let read = serving.row_at(size, KEY, Some(FIRST), None, None);
+        written(read.await.unwrap(), root, FIRST);
+
+        let mut one_close = Commitment::open(context.child("one"), "one", 8)
+            .await
+            .unwrap();
+        let (size, _) = deleted_then_closed_twice(&mut one_close, NonZeroUsize::MIN).await;
+        let serving = one_close.serving();
+        let read = serving.row_at(size, KEY, Some(FIRST), None, None);
+        let read = read.await.unwrap();
+        assert!(!matches!(read, RowAt::Written { .. }), "{read:?}");
+    });
+}
+
+async fn reopened_after_a_delete(
+    context: &deterministic::Context,
+    name: &'static str,
+    kept_until_held: bool,
+) -> (Commitment<deterministic::Context>, u64, Root) {
+    let four = NonZeroUsize::new(4).unwrap();
+    let mut commitment = Commitment::open(context.child(name), name, 8)
+        .await
+        .unwrap();
+    commitment.apply(1, &one(Some(FIRST))).await.unwrap();
+    commitment.hold(four).unwrap();
+    commitment.apply(2, &one(None)).await.unwrap();
+    let next = churned_from(&mut commitment, 3).await;
+    commitment.sync().await.unwrap();
+    drop(commitment);
+    let mut commitment = Commitment::open(context.child(name), name, 8)
+        .await
+        .unwrap();
+    if kept_until_held {
+        commitment.keep_until_held();
+    }
+    let next = churned_from(&mut commitment, next).await;
+    commitment.hold(four).unwrap();
+    let (size, root) = (commitment.serving().size(), commitment.root().unwrap());
+    churned_from(&mut commitment, next).await;
+    (commitment, size, root)
+}
+
+#[test]
+fn a_reopened_log_kept_until_held_still_proves_a_row_deleted_before_it_reopened() {
+    deterministic::Runner::default().start(|context| async move {
+        let (kept, size, root) = reopened_after_a_delete(&context, "kept", true).await;
+        let serving = kept.serving();
+        let read = serving.row_at(size, KEY, Some(FIRST), None, None).await;
+        written(read.unwrap(), root, FIRST);
+
+        let (bare, size, _) = reopened_after_a_delete(&context, "bare", false).await;
+        let serving = bare.serving();
+        let read = serving.row_at(size, KEY, Some(FIRST), None, None).await;
+        let read = read.unwrap();
         assert!(!matches!(read, RowAt::Written { .. }), "{read:?}");
     });
 }

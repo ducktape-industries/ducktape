@@ -1,7 +1,7 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::num::{NonZeroU16, NonZeroU64, NonZeroUsize};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use abi::{Entry, Root};
@@ -338,8 +338,9 @@ where
     name: String,
     db: Option<Db<E>>,
     serving: Arc<Serving<E>>,
-    closing: AtomicU64,
+    closes: Mutex<VecDeque<u64>>,
     held: AtomicU64,
+    kept_whole: AtomicBool,
 }
 
 impl<E> Commitment<E>
@@ -359,16 +360,33 @@ where
             name,
             db: Some(db),
             serving,
-            closing: AtomicU64::new(u64::MAX),
+            closes: Mutex::new(VecDeque::new()),
+            kept_whole: AtomicBool::new(false),
             held: AtomicU64::new(u64::MAX),
         }
     }
 
-    pub fn hold(&self) -> Result<()> {
+    pub fn hold(&self, proven_closes: NonZeroUsize) -> Result<()> {
         let floor = *self.db()?.sync_boundary();
-        let before = self.closing.swap(floor, Ordering::AcqRel);
-        self.held.store(before.min(floor), Ordering::Release);
+        let mut closes = self.closes.lock().unwrap_or_else(PoisonError::into_inner);
+        closes.push_back(floor);
+        let kept = proven_closes.get().saturating_add(1);
+        while closes.len() > kept {
+            closes.pop_front();
+        }
+        let short = closes.len() < kept;
+        if short && self.kept_whole.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.kept_whole.store(false, Ordering::Release);
+        let oldest = closes.iter().copied().min().unwrap_or(floor);
+        self.held.store(oldest, Ordering::Release);
         Ok(())
+    }
+
+    pub fn keep_until_held(&self) {
+        self.kept_whole.store(true, Ordering::Release);
+        self.held.store(0, Ordering::Release);
     }
 
     /// Destroys what the commitment `name` holds, whatever it was left

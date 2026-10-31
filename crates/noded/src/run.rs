@@ -150,7 +150,10 @@ pub struct LoadConfig {
     pub rpc_cpus: Option<Vec<usize>>,
     pub rpc_blocking_threads: Option<NonZeroUsize>,
     pub query_fuel: Option<NonZeroU64>,
+    pub proven_closes: NonZeroUsize,
 }
+
+pub const PROVEN_CLOSES: NonZeroUsize = NonZeroUsize::new(4).unwrap();
 
 impl Default for LoadConfig {
     fn default() -> LoadConfig {
@@ -173,6 +176,7 @@ impl Default for LoadConfig {
             rpc_cpus: None,
             rpc_blocking_threads: None,
             query_fuel: None,
+            proven_closes: PROVEN_CLOSES,
         }
     }
 }
@@ -820,7 +824,8 @@ async fn start<E: Context>(
         }
         false => (None, None),
     };
-    let crosspond = crate::crosspond::Closes::load(history.clone())?;
+    let crosspond = crate::crosspond::Closes::load(history.clone(), load.proven_closes)?;
+    crosspond.hold_reopened(&node);
     let daemon = Arc::new(Daemon {
         context: context.child("daemon"),
         current,

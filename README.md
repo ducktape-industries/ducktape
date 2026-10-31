@@ -826,6 +826,7 @@ egress_lane_backlog = 64      # --egress-lane-backlog
 forward_lane_backlog = 64     # --forward-lane-backlog
 state_lane_backlog = 64       # --state-lane-backlog
 query_fuel = 1000000000       # --query-fuel; default no cap: every query is metered and counted
+proven_closes = 4             # --proven-closes; default 4: how many closes back a deleted row still proves at the newest close
 
 [consensus]
 leader_timeout_ms = 1000          # --leader-timeout-ms; default one block time
@@ -1753,7 +1754,11 @@ each row, the write the program's log held at that close with its op proof, or
 the log held no write of it, ask again with `before: n`. A node refuses more
 rows than one listing holds `capacity`, and one that has recorded no close
 since it started `not_yet`. A store keeps its log from the inactivity floor of
-the close before the newest, so a row deleted after a close still proves there.
+the close `load.proven_closes` closes before the newest (4 unless set), so a row a
+program deleted that many closes before the newest still proves there: a light
+client that reads a few closes late still finds a row its claim names. A node that
+opens with closes recorded keeps each log whole until it has held that many
+closes again, so a restart or a roll shortens no window.
 
 `/v1/heads` is a WebSocket of the chain's finalized heads, for a client that
 needs the chain's height and time without its blocks: one borsh `Head { height,

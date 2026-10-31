@@ -42,14 +42,24 @@ fn a_close_before_the_call_that_holds_no_such_write_waits_for_the_next() {
 
 #[test]
 fn a_close_after_the_call_that_holds_no_such_write_is_forged() {
-    for found in [
-        None,
-        Some(Found::Absent),
-        Some(Found::Unheld),
-        Some(written(b"other")),
-    ] {
+    for found in [None, Some(Found::Absent), Some(written(b"other"))] {
         assert_eq!(judged(found.as_ref(), VALUE, true), Verdict::Forged);
     }
+}
+
+#[test]
+fn a_close_the_node_does_not_hold_waits_for_the_next_and_is_never_forged() {
+    assert_eq!(judged(Some(&Found::Unheld), VALUE, true), Verdict::Early);
+    assert_eq!(judged(Some(&Found::Unheld), VALUE, false), Verdict::Early);
+}
+
+#[test]
+fn a_refusal_names_what_the_node_answered() {
+    assert_eq!(answered(None), "no row");
+    assert_eq!(answered(Some(&Found::Absent)), "absent");
+    assert_eq!(answered(Some(&Found::Unheld)), "unheld");
+    assert_eq!(answered(Some(&Found::Before(9))), "before 9");
+    assert_eq!(answered(Some(&written(&[0x26, 0]))), "the value 2600");
 }
 
 fn trust(network: &str, epoch_length: u64, epoch: u64) -> Trust {

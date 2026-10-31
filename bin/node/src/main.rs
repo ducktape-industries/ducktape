@@ -548,6 +548,17 @@ struct RunArgs {
     #[arg(
         long,
         help = defaulted(
+            "how many epoch closes back a row a program deleted still proves at the newest \
+             close (/v1/prove): each close keeps the state log from the floor that many closes \
+             back",
+            "load.proven_closes",
+            LoadConfig::default().proven_closes
+        )
+    )]
+    proven_closes: Option<NonZeroUsize>,
+    #[arg(
+        long,
+        help = defaulted(
             "how long a view waits for its leader's proposal",
             "consensus.leader_timeout_ms",
             "one block time"
@@ -602,6 +613,7 @@ impl RunArgs {
                 forward_lane_backlog: self.forward_lane_backlog,
                 state_lane_backlog: self.state_lane_backlog,
                 query_fuel: self.query_fuel,
+                proven_closes: self.proven_closes,
             },
             consensus: ConsensusSettings {
                 leader_timeout_ms: self.leader_timeout_ms,
@@ -2638,6 +2650,7 @@ mod tests {
                     forward_lane_backlog: None,
                     state_lane_backlog: None,
                     query_fuel: NonZeroU64::new(5_000_000),
+                    proven_closes: None,
                 },
                 consensus: ConsensusSettings {
                     leader_timeout_ms: Some(4000),

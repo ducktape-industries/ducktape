@@ -52,6 +52,7 @@ const EVERY_KEY: &str = "listen = \"127.0.0.1:9000\"\n\
                          forward_lane_backlog = 3\n\
                          state_lane_backlog = 6\n\
                          query_fuel = 5000000\n\
+                         proven_closes = 5\n\
                          [consensus]\n\
                          leader_timeout_ms = 4000\n\
                          certification_timeout_ms = 6000\n\
@@ -84,6 +85,7 @@ fn every_key() -> Settings {
             forward_lane_backlog: Some(count(3)),
             state_lane_backlog: Some(count(6)),
             query_fuel: NonZeroU64::new(5_000_000),
+            proven_closes: Some(count(5)),
         },
         consensus: ConsensusSettings {
             leader_timeout_ms: Some(4000),
@@ -205,6 +207,7 @@ fn file_only_settings_reach_the_config() {
             rpc_cpus: None,
             rpc_blocking_threads: None,
             query_fuel: NonZeroU64::new(5_000_000),
+            proven_closes: count(5),
         }
     );
     assert_eq!(config.block_cpus.unwrap().cpus(), &[0, 1, 2, 3, 4, 5]);

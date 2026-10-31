@@ -39,8 +39,19 @@ fn judged(found: Option<&Found>, value: &[u8], closed_after_the_call: bool) -> V
     match found {
         Some(Found::Written { value: held, .. }) if held == value => Verdict::Held,
         Some(Found::Before(end)) => Verdict::Before(*end),
+        Some(Found::Unheld) => Verdict::Early,
         _ if closed_after_the_call => Verdict::Forged,
         _ => Verdict::Early,
+    }
+}
+
+fn answered(found: Option<&Found>) -> String {
+    match found {
+        None => "no row".to_owned(),
+        Some(Found::Written { value, .. }) => format!("the value {}", hex::encode(value)),
+        Some(Found::Absent) => "absent".to_owned(),
+        Some(Found::Before(end)) => format!("before {end}"),
+        Some(Found::Unheld) => "unheld".to_owned(),
     }
 }
 
@@ -194,11 +205,27 @@ impl Vouching {
             Verdict::Held => Ok(Read::Held),
             Verdict::Before(end) => Ok(Read::Before(end)),
             Verdict::Early => Ok(Read::Early(opening(accepted.epoch))),
-            Verdict::Forged => Err(format!(
-                "the chain's close at height {} holds no {} of request {egress} as the node \
-                 named it: the run is refused as forged",
-                accepted.height, row.name
-            )),
+            Verdict::Forged => {
+                let answered = answered(found);
+                tracing::warn!(
+                    target: "ducktape::machine",
+                    event = "machine_vouch_refused",
+                    request = egress,
+                    row = row.name,
+                    expected = %hex::encode(&row.value),
+                    %answered,
+                    since,
+                    close = accepted.height,
+                    epoch = accepted.epoch,
+                    "the chain's close after the call holds no such row: the run is refused as forged"
+                );
+                Err(format!(
+                    "the chain's close at height {} holds no {} of request {egress} as the node \
+                     named it (it answered {answered}, asked since {since}): the run is refused \
+                     as forged",
+                    accepted.height, row.name
+                ))
+            }
         }
     }
 

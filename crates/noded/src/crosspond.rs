@@ -42,10 +42,11 @@ pub struct Closes {
     opened: ArcSwap<BTreeMap<u64, Arc<Opened>>>,
     held: ArcSwap<BTreeMap<NetworkId, u64>>,
     kept: History,
+    proven_closes: std::num::NonZeroUsize,
 }
 
 impl Closes {
-    pub(crate) fn load(kept: History) -> Result<Closes> {
+    pub(crate) fn load(kept: History, proven_closes: std::num::NonZeroUsize) -> Result<Closes> {
         let mut closed = BTreeMap::new();
         for record in kept.closes()? {
             let record: Closed = abi::decode(&record).map_err(|refusal| {
@@ -71,6 +72,7 @@ impl Closes {
             opened: ArcSwap::from_pointee(opened),
             held: ArcSwap::default(),
             kept,
+            proven_closes,
         })
     }
 
@@ -88,7 +90,9 @@ impl Closes {
             .map(|(program, commitment)| (program.clone(), commitment.serving().size()))
             .collect();
         for (_, commitment) in store.commitments() {
-            commitment.hold().map_err(host::Error::from)?;
+            commitment
+                .hold(self.proven_closes)
+                .map_err(host::Error::from)?;
         }
         let validators = node
             .epoch_validators(epoch)?
@@ -100,6 +104,15 @@ impl Closes {
             sizes,
             validators,
         })
+    }
+
+    pub(crate) fn hold_reopened<E: Context>(&self, node: &Node<E>) {
+        if self.closed.load().is_empty() {
+            return;
+        }
+        for (_, commitment) in node.host().store().commitments() {
+            commitment.keep_until_held();
+        }
     }
 
     pub(crate) fn keep(&self, closed: Closed) -> Result<()> {

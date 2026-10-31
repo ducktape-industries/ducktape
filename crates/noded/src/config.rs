@@ -68,6 +68,7 @@ pub struct LoadSettings {
     #[serde(default, deserialize_with = "held_permits")]
     pub state_lane_backlog: Option<NonZeroUsize>,
     pub query_fuel: Option<NonZeroU64>,
+    pub proven_closes: Option<NonZeroUsize>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -276,6 +277,7 @@ impl LoadSettings {
             forward_lane_backlog: self.forward_lane_backlog.or(under.forward_lane_backlog),
             state_lane_backlog: self.state_lane_backlog.or(under.state_lane_backlog),
             query_fuel: self.query_fuel.or(under.query_fuel),
+            proven_closes: self.proven_closes.or(under.proven_closes),
         }
     }
 
@@ -323,6 +325,7 @@ impl LoadSettings {
             rpc_cpus: None,
             rpc_blocking_threads: None,
             query_fuel: self.query_fuel,
+            proven_closes: self.proven_closes.unwrap_or(default.proven_closes),
         }
     }
 }

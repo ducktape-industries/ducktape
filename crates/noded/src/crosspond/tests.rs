@@ -14,7 +14,11 @@ fn closed(epoch: u64) -> Closed {
 }
 
 fn opened(dir: &Path) -> Closes {
-    Closes::load(History::open(dir, Durability::EachBlock).unwrap()).unwrap()
+    Closes::load(
+        History::open(dir, Durability::EachBlock).unwrap(),
+        std::num::NonZeroUsize::MIN,
+    )
+    .unwrap()
 }
 
 fn closes(dir: &Path, epochs: &[u64]) -> Closes {
