@@ -39,6 +39,7 @@ fn a_query_anchored_at_the_newest_tip_is_answered_over_a_layer_a_block_behind() 
         current.speculative.store(Some(Arc::new(Speculative::over(
             founded.first.clone(),
             founded.first.snapshot(),
+            1,
         ))));
         let (_tips, tipped) = watch::channel(anchor.height);
         let (_finalized, known) = watch::channel(anchor.height);

@@ -35,6 +35,7 @@ mod run;
 mod server;
 mod sessions;
 mod setup;
+mod showing;
 mod snapshot;
 mod standing;
 pub mod state_lane;

@@ -67,7 +67,7 @@ impl TestNode {
     fn view(&self, layer: Layer) -> state::View<'_> {
         match layer {
             Layer::Confirmed => self.node.view(layer),
-            Layer::Preconfirmed => self.mempool.speculative().source().view(layer),
+            Layer::Preconfirmed | Layer::Flushed => self.mempool.speculative().source().view(layer),
         }
     }
 

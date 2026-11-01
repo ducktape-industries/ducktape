@@ -49,7 +49,7 @@ pub(crate) async fn answer<E: Context>(
     };
     let reading = match layer {
         Layer::Confirmed => Reading::Confirmed(newest.clone()),
-        Layer::Preconfirmed => current.reading(layer)?,
+        Layer::Preconfirmed | Layer::Flushed => current.reading(layer)?,
     };
     let time = now();
     offload(move || {

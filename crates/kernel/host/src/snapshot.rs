@@ -7,7 +7,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use abi::role::validators;
-use abi::{BlobId, Origin, ProgramId, Receipt, Refusal, Roles, Root, Scan, reason};
+use abi::{BlobId, Origin, ProgramId, Refusal, Roles, Root, Scan, reason};
 use blob::{Blobs, Stage};
 use commonware_runtime::Spawner;
 use commonware_storage::Context;
@@ -18,8 +18,9 @@ use crate::clock::{Clock, Entered, Owner};
 use crate::reads::{ReadSet, Recorder};
 use crate::unit::{self, Loaded, Runs, World};
 use crate::{
-    Accounts, BLOBS, Error, Layer, NETWORK, Preconfirmed, RECENT, Result, Submission, Tip, bound,
-    corrupt, fresh, member_cap_of, namespace, programs_of, runnable, sync_code,
+    Accounts, BLOBS, Error, Flush, Layer, NETWORK, Preconfirmed, Predicted, RECENT, Result,
+    Submission, Tip, bound, corrupt, fresh, member_cap_of, namespace, programs_of, runnable,
+    sync_code,
 };
 
 pub struct Source<'a, E>
@@ -138,14 +139,39 @@ where
                 .map(|preconfirmed| &preconfirmed.overlay)
                 .into_iter()
                 .collect(),
+            Layer::Flushed => self
+                .preconfirmed
+                .map(|preconfirmed| &preconfirmed.flushed)
+                .into_iter()
+                .collect(),
         }
     }
 
     fn height_of(&self, layer: Layer) -> Result<u64> {
         match layer {
             Layer::Confirmed => self.height(),
-            Layer::Preconfirmed => self.next_height(),
+            Layer::Preconfirmed | Layer::Flushed => self.next_height(),
         }
+    }
+
+    fn staged(&self, layer: Layer) -> Option<&'a Stage> {
+        match layer {
+            Layer::Confirmed => None,
+            Layer::Preconfirmed | Layer::Flushed => {
+                self.preconfirmed.map(|preconfirmed| &preconfirmed.stage)
+            }
+        }
+    }
+
+    pub fn code(&self, program: &str) -> Option<BlobId> {
+        self.loaded.code(program)
+    }
+
+    pub fn code_module(&self, code: &BlobId) -> Result<Option<Vec<u8>>> {
+        let Some(framed) = self.blobs.framed(code)? else {
+            return Ok(None);
+        };
+        Ok(blob::parse(&framed).map(|(_, module)| module.to_vec()))
     }
 
     pub fn programs(&self) -> Result<BTreeMap<ProgramId, BlobId>> {
@@ -243,6 +269,7 @@ where
 
     pub async fn watch(
         &self,
+        layer: Layer,
         time: u64,
         origin: Origin,
         program: &str,
@@ -263,13 +290,13 @@ where
         let world = World {
             recorder: Some(&recorder),
             runs: Runs::Query,
-            ..self.world(self.height()?, time)
+            ..self.world(self.height_of(layer)?, time)
         };
         let unstaged = Stage::default();
         let answer = unit::query(
             world,
-            Vec::new(),
-            &unstaged,
+            self.layers(layer),
+            self.staged(layer).unwrap_or(&unstaged),
             &[],
             origin,
             program.to_owned(),
@@ -311,10 +338,7 @@ where
         }
         let height = self.height_of(layer)?;
         let unstaged = Stage::default();
-        let stage = match (layer, self.preconfirmed) {
-            (Layer::Preconfirmed, Some(preconfirmed)) => &preconfirmed.stage,
-            (Layer::Preconfirmed, None) | (Layer::Confirmed, _) => &unstaged,
-        };
+        let stage = self.staged(layer).unwrap_or(&unstaged);
         let budget = self.loaded.query_budget();
         let mut fuel = Some(budget);
         let world = World {
@@ -405,22 +429,26 @@ where
     pub async fn preconfirm(
         &mut self,
         time: u64,
-        submissions: Vec<Submission>,
-    ) -> Result<Vec<Receipt>> {
+        submissions: Vec<(Submission, Flush)>,
+    ) -> Result<Vec<Predicted>> {
         self.ready()?;
         let height = self.source().next_height()?;
+        let before = self.preconfirmed.clone();
         let mut preconfirmed = std::mem::take(&mut self.preconfirmed);
         let working = Arc::make_mut(&mut preconfirmed);
-        let mark = working.mark();
         let predicted = self
             .source()
             .predict(submissions, height, time, working)
             .await;
-        if predicted.is_err() {
-            working.rewind(mark);
-        }
-        self.preconfirmed = preconfirmed;
+        self.preconfirmed = match predicted {
+            Ok(_) => preconfirmed,
+            Err(_) => before,
+        };
         predicted
+    }
+
+    pub fn flushed(&self) -> Overlay {
+        self.preconfirmed.flushed.clone()
     }
 
     fn ready(&mut self) -> Result<()> {
@@ -436,14 +464,15 @@ where
 {
     async fn predict(
         &self,
-        submissions: Vec<Submission>,
+        submissions: Vec<(Submission, Flush)>,
         height: u64,
         time: u64,
         preconfirmed: &mut Preconfirmed,
-    ) -> Result<Vec<Receipt>> {
-        let mut receipts = Vec::new();
+    ) -> Result<Vec<Predicted>> {
+        let mut predicted = Vec::new();
         let mut accounts = Accounts::default();
-        for submission in submissions {
+        for (submission, flush) in submissions {
+            let checkpoint = preconfirmed.overlay.checkpoint();
             let submitted = self
                 .submit(
                     submission,
@@ -454,8 +483,12 @@ where
                     &mut accounts,
                 )
                 .await?;
-            receipts.push(submitted.receipt());
+            let flushed = preconfirmed.flush(flush, checkpoint);
+            predicted.push(Predicted {
+                receipt: submitted.receipt(),
+                flushed,
+            });
         }
-        Ok(receipts)
+        Ok(predicted)
     }
 }

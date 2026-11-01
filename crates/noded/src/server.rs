@@ -26,7 +26,7 @@ use node::{BLOCK_BYTES, Preconfirm, Taken};
 use statesync::Request as SyncRequest;
 use tower_http::cors::{Any, CorsLayer};
 
-use crate::changes::{self, Fanout, Published, Subscription};
+use crate::changes::{self, Fanout, Published, Subscription, Watched};
 use crate::ctx::{Ctx, EgressSigner};
 use crate::wire::{
     AccountsAnswer, AccountsAsk, Admin, BlockAsk, Blocks, EgressPlan, EgressSet, FactsAsk,
@@ -1066,19 +1066,31 @@ async fn changes<E: Context>(
     upgrade.on_upgrade(move |socket| stream(socket, subscription))
 }
 
+/// `/v1/watch/<program>`: the program's changes and the socket's standing queries, at each block;
+/// `?flushed` watches the flushed layer instead, the confirmed state and the predicted frames
+/// whose ops flush: each such frame as `Pushed::Flushed` once predicted, each block once the layer
+/// is rebuilt over it, and of either only the keys that moved from what the socket was told.
 async fn watching<E: Context>(
     ctx: Ctx<E>,
     Path(program): Path<ProgramId>,
     RawQuery(query): RawQuery,
     upgrade: WebSocketUpgrade,
 ) -> Response {
-    let keys = keys_asked(query.as_deref());
-    let watching = ctx.watch(program, keys);
+    let keys = asked(query.as_deref(), "keys");
+    let watched = match asked(query.as_deref(), "flushed") {
+        true => Watched::Flushed,
+        false => Watched::Confirmed,
+    };
+    let watching = ctx.watch(program, keys, watched);
     upgrade.on_upgrade(move |socket| crate::standing::serve(socket, watching))
 }
 
 fn keys_asked(query: Option<&str>) -> bool {
-    query.is_some_and(|query| query.split('&').any(|asked| asked == "keys"))
+    asked(query, "keys")
+}
+
+fn asked(query: Option<&str>, word: &str) -> bool {
+    query.is_some_and(|query| query.split('&').any(|asked| asked == word))
 }
 
 async fn heads<E: Context>(ctx: Ctx<E>, upgrade: WebSocketUpgrade) -> Response {

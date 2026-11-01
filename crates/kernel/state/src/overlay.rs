@@ -1,34 +1,45 @@
 use std::collections::BTreeMap;
 use std::ops::Bound;
+use std::sync::Arc;
 
 use abi::ProgramId;
+use imbl::{OrdMap, Vector};
 
 use crate::{LOCAL, Writes};
 
 pub type Slot = Option<Vec<u8>>;
 pub type Slotted<'a> = (&'a [u8], Option<&'a [u8]>);
 
+type Bytes = Arc<[u8]>;
+type Kept = Option<Bytes>;
+
 #[derive(Clone, Default)]
 pub struct Overlay {
-    programs: BTreeMap<ProgramId, BTreeMap<Vec<u8>, Slot>>,
-    undo: Vec<Undo>,
+    programs: OrdMap<ProgramId, OrdMap<Bytes, Kept>>,
+    undo: Vector<Undo>,
     writes: u64,
-    written: BTreeMap<ProgramId, u64>,
+    written: OrdMap<ProgramId, u64>,
 }
 
 #[derive(Clone)]
 struct Undo {
     program: ProgramId,
-    key: Vec<u8>,
-    before: Option<Slot>,
+    key: Bytes,
+    before: Option<Kept>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Checkpoint(usize);
 
+pub struct Entry<'a> {
+    pub program: &'a str,
+    pub key: &'a [u8],
+    pub slot: Option<&'a [u8]>,
+}
+
 impl Overlay {
     pub fn is_empty(&self) -> bool {
-        self.programs.values().all(BTreeMap::is_empty)
+        self.programs.values().all(OrdMap::is_empty)
     }
 
     pub fn get(&self, program: &str, key: &[u8]) -> Option<Option<&[u8]>> {
@@ -39,17 +50,27 @@ impl Overlay {
     }
 
     pub fn set(&mut self, program: &str, key: Vec<u8>, value: Vec<u8>) {
-        self.write(program, key, Some(value));
+        self.write(program, key.into(), Some(value.into()));
     }
 
     pub fn delete(&mut self, program: &str, key: Vec<u8>) {
-        self.write(program, key, None);
+        self.write(program, key.into(), None);
     }
 
-    fn write(&mut self, program: &str, key: Vec<u8>, slot: Slot) {
-        let writes = self.programs.entry(program.to_owned()).or_default();
+    pub fn put(&mut self, program: &str, key: &[u8], slot: Option<&[u8]>) {
+        self.write(program, key.into(), slot.map(Bytes::from));
+    }
+
+    fn write(&mut self, program: &str, key: Bytes, slot: Kept) {
+        let unseen = !self.programs.contains_key(program);
+        if unseen {
+            self.programs.insert(program.to_owned(), OrdMap::new());
+        }
+        let Some(writes) = self.programs.get_mut(program) else {
+            return;
+        };
         let before = writes.insert(key.clone(), slot);
-        self.undo.push(Undo {
+        self.undo.push_back(Undo {
             program: program.to_owned(),
             key,
             before,
@@ -72,7 +93,9 @@ impl Overlay {
 
     pub fn restore(&mut self, checkpoint: Checkpoint) {
         while self.undo.len() > checkpoint.0 {
-            let Some(undo) = self.undo.pop() else { return };
+            let Some(undo) = self.undo.pop_back() else {
+                return;
+            };
             let Some(writes) = self.programs.get_mut(&undo.program) else {
                 continue;
             };
@@ -81,6 +104,29 @@ impl Overlay {
                 None => writes.remove(&undo.key),
             };
         }
+    }
+
+    pub fn written_after(&self, checkpoint: Checkpoint) -> Vec<Entry<'_>> {
+        let mut keys: BTreeMap<(&str, &[u8]), ()> = BTreeMap::new();
+        for undo in self.undo.iter().skip(checkpoint.0) {
+            keys.insert((undo.program.as_str(), &undo.key[..]), ());
+        }
+        keys.into_keys()
+            .filter_map(|(program, key)| {
+                let slot = self.get(program, key)?;
+                Some(Entry { program, key, slot })
+            })
+            .collect()
+    }
+
+    pub fn entries(&self) -> impl Iterator<Item = Entry<'_>> {
+        self.programs.iter().flat_map(|(program, writes)| {
+            writes.iter().map(move |(key, slot)| Entry {
+                program,
+                key,
+                slot: slot.as_deref(),
+            })
+        })
     }
 
     pub fn range<'a>(
@@ -93,28 +139,35 @@ impl Overlay {
         let Some(writes) = self.programs.get(program) else {
             return Box::new(std::iter::empty());
         };
-        let hi = match hi {
-            Some(hi) => Bound::Excluded(hi.to_vec()),
+        let hi: Bound<&[u8]> = match hi {
+            Some(hi) => Bound::Excluded(hi),
             None => Bound::Unbounded,
         };
+        let bounds: (Bound<&[u8]>, Bound<&[u8]>) = (Bound::Included(lo), hi);
         let entries = writes
-            .range::<[u8], _>((Bound::Included(lo), hi.as_ref().map(Vec::as_slice)))
-            .map(|(key, slot)| (key.as_slice(), slot.as_deref()));
+            .range::<_, [u8]>(bounds)
+            .map(|(key, slot)| (&key[..], slot.as_deref()));
         if reverse {
             return Box::new(entries.rev());
         }
         Box::new(entries)
     }
 
-    pub fn into_writes(mut self) -> Writes {
-        let local = self.programs.remove(LOCAL).unwrap_or_default();
-        Writes {
-            programs: self
-                .programs
-                .into_iter()
-                .filter(|(_, writes)| !writes.is_empty())
-                .collect(),
-            local,
-        }
+    pub fn into_writes(self) -> Writes {
+        let mut programs: BTreeMap<ProgramId, BTreeMap<Vec<u8>, Slot>> = self
+            .programs
+            .into_iter()
+            .filter(|(_, writes)| !writes.is_empty())
+            .map(|(program, writes)| (program, slots_of(writes)))
+            .collect();
+        let local = programs.remove(LOCAL).unwrap_or_default();
+        Writes { programs, local }
     }
+}
+
+fn slots_of(writes: OrdMap<Bytes, Kept>) -> BTreeMap<Vec<u8>, Slot> {
+    writes
+        .into_iter()
+        .map(|(key, slot)| (key.to_vec(), slot.map(|value| value.to_vec())))
+        .collect()
 }

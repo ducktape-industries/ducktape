@@ -10,7 +10,7 @@ use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 use node::{Preconfirm, Source, Taken};
 
-use crate::changes::Subscription;
+use crate::changes::{Subscription, Watched};
 use crate::view::View;
 use crate::wire::{
     BlockAsk, Blocks, FactsAsk, FactsPage, Finalized, Located, Network, Page, TxAsk, TxPage,
@@ -309,9 +309,14 @@ impl<E: Context> Ctx<E> {
         self.daemon.subscribe(program, keys)
     }
 
-    pub(crate) fn watch(self, program: ProgramId, keys: bool) -> crate::standing::Watching<E> {
+    pub(crate) fn watch(
+        self,
+        program: ProgramId,
+        keys: bool,
+        watched: Watched,
+    ) -> crate::standing::Watching<E> {
         crate::standing::Watching {
-            pull: self.daemon.changes.pull(program, keys),
+            pull: self.daemon.changes.pull(program, keys, watched),
             daemon: self.daemon,
         }
     }

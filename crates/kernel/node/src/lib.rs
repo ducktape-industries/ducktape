@@ -1,4 +1,5 @@
 mod block;
+mod flushes;
 mod frame;
 mod mempool;
 pub mod pool;

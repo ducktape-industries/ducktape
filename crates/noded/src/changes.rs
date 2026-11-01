@@ -1,6 +1,7 @@
 // The `/v1/changes`, `/v1/heads` and `/v1/watch` fan-out: one task owns every socket's subscriber.
-// A changes or heads socket gets each block's word in its own queue; a watch socket pulls what the
-// blocks since its last pull wrote, merged into one, so no socket and no block waits on another.
+// A changes or heads socket gets each block's word in its own queue; a watch socket pulls what moved
+// since its last pull, merged into one: each block, or on the flushed layer each predicted frame
+// that flushes and each block once the pool has rebuilt the layer over it.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -13,7 +14,8 @@ use state::Writes;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::Context;
-use crate::view::View;
+use crate::showing::{Heard, Rebuilt, Reconciled, Showing};
+use crate::view::{Reading, Speculative, View};
 use crate::wire::{Change, Head};
 
 pub(crate) enum Follows {
@@ -53,9 +55,17 @@ enum Delivery<E: Context> {
     Pulled(Pulled<E>),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Watched {
+    Confirmed,
+    /// The flushed layer: the confirmed state and the predicted frames that flush.
+    Flushed,
+}
+
 struct Pulled<E: Context> {
     program: ProgramId,
     keys: bool,
+    watched: Watched,
     merged: Option<Box<Merged<E>>>,
     asked: Option<oneshot::Sender<Merged<E>>>,
 }
@@ -69,6 +79,7 @@ pub(crate) struct Subscription {
 pub(crate) struct Pull<E: Context> {
     socket: u64,
     changes: Changes<E>,
+    pub(crate) watched: Watched,
     pub(crate) writing: Arc<Writing>,
     pub(crate) cut: cut::Receiver<()>,
 }
@@ -95,11 +106,31 @@ pub(crate) struct Wrote<E: Context> {
 
 pub(crate) struct Merged<E: Context> {
     pub(crate) height: u64,
-    pub(crate) root: abi::Root,
-    pub(crate) view: Option<Arc<View<E>>>,
+    pub(crate) told: Told,
+    pub(crate) step: u64,
+    pub(crate) reading: Option<Reading<E>>,
     pub(crate) writes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     pub(crate) written: host::Written,
     pub(crate) closes: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Told {
+    Block { root: abi::Root },
+    Flushed,
+}
+
+pub(crate) enum Shown<E: Context> {
+    Frame {
+        base: u64,
+        writes: host::Flushed,
+        view: Arc<Speculative<E>>,
+    },
+    Rebased {
+        base: u64,
+        flushed: state::Overlay,
+        view: Arc<Speculative<E>>,
+    },
 }
 
 pub(crate) struct Take<E: Context> {
@@ -115,6 +146,7 @@ pub(crate) enum Event<E: Context> {
     Unasked,
     Opened(Head),
     Cut(Option<Head>, oneshot::Sender<()>),
+    Shown(Shown<E>),
 }
 
 enum Flow {
@@ -142,6 +174,8 @@ pub(crate) struct Fanout<E: Context> {
     network: Network,
     head: Option<Head>,
     subscribers: BTreeMap<u64, Subscriber<E>>,
+    showing: Showing<Arc<Speculative<E>>>,
+    places: Arc<host::Places>,
 }
 
 impl<E: Context> Changes<E> {
@@ -152,6 +186,8 @@ impl<E: Context> Changes<E> {
             network,
             head: None,
             subscribers: BTreeMap::new(),
+            showing: Showing::default(),
+            places: Arc::default(),
         };
         let changes = Changes {
             inbox,
@@ -174,10 +210,11 @@ impl<E: Context> Changes<E> {
         }
     }
 
-    pub(crate) fn pull(&self, program: ProgramId, keys: bool) -> Pull<E> {
+    pub(crate) fn pull(&self, program: ProgramId, keys: bool, watched: Watched) -> Pull<E> {
         let pulled = Pulled {
             program,
             keys,
+            watched,
             merged: None,
             asked: None,
         };
@@ -185,8 +222,22 @@ impl<E: Context> Changes<E> {
         Pull {
             socket: seated.socket,
             changes: self.clone(),
+            watched,
             writing: seated.writing,
             cut: seated.cut,
+        }
+    }
+
+    pub(crate) fn shown(&self, shown: Shown<E>) {
+        let _ = self.inbox.send(Event::Shown(shown));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unheard() -> Changes<E> {
+        let (inbox, _) = mpsc::unbounded_channel();
+        Changes {
+            inbox,
+            sockets: Arc::default(),
         }
     }
 
@@ -259,6 +310,7 @@ pub(crate) async fn fan<E: Context>(mut fanout: Fanout<E>) {
             Event::Unasked => Flow::Closed,
             Event::Opened(head) => opened(&mut fanout, head),
             Event::Cut(head, reply) => cut_every(&mut fanout, head, reply),
+            Event::Shown(shown) => showed(&mut fanout, shown),
         };
         match flow {
             Flow::Fanning => {}
@@ -319,7 +371,50 @@ fn written<E: Context>(fanout: &mut Fanout<E>, wrote: Wrote<E>) -> Flow {
             Delivery::Pulled(pulled) => pulled.add(&wrote, closes),
         }
     });
+    fanout.places = wrote.places.clone();
+    let heard = Heard {
+        height,
+        root: wrote.root,
+        closes,
+        writes: wrote.writes,
+    };
+    if let Some(reconciled) = fanout.showing.block(heard) {
+        tell(fanout, &reconciled);
+    }
     Flow::Fanning
+}
+
+fn showed<E: Context>(fanout: &mut Fanout<E>, shown: Shown<E>) -> Flow {
+    let reconciled = match shown {
+        Shown::Frame { base, writes, view } => Some(fanout.showing.frame(base, &writes, view)),
+        Shown::Rebased {
+            base,
+            flushed,
+            view,
+        } => fanout.showing.rebuilt(Rebuilt {
+            base,
+            flushed,
+            view,
+        }),
+    };
+    if let Some(reconciled) = reconciled {
+        tell(fanout, &reconciled);
+    }
+    Flow::Fanning
+}
+
+fn tell<E: Context>(fanout: &mut Fanout<E>, reconciled: &Reconciled<Arc<Speculative<E>>>) {
+    let places = fanout.places.clone();
+    fanout.subscribers.retain(|_, subscriber| {
+        let gone = subscriber.cut.is_canceled();
+        if gone {
+            return false;
+        }
+        match &mut subscriber.delivery {
+            Delivery::Queued { .. } => true,
+            Delivery::Pulled(pulled) => pulled.tell(reconciled, &places),
+        }
+    });
 }
 
 fn queued<E: Context>(
@@ -366,11 +461,36 @@ fn shown(keys: bool, value: &Option<Vec<u8>>) -> Option<Vec<u8>> {
 
 impl<E: Context> Pulled<E> {
     fn add(&mut self, wrote: &Wrote<E>, closes: bool) -> bool {
+        let flushed = self.watched == Watched::Flushed;
+        if flushed {
+            return true;
+        }
         let mut merged = self
             .merged
             .take()
             .unwrap_or_else(|| Box::new(Merged::at(wrote)));
         merged.add(&self.program, self.keys, wrote, closes);
+        self.hold(merged)
+    }
+
+    fn tell(
+        &mut self,
+        reconciled: &Reconciled<Arc<Speculative<E>>>,
+        places: &host::Places,
+    ) -> bool {
+        let confirmed = self.watched == Watched::Confirmed;
+        if confirmed {
+            return true;
+        }
+        let mut merged = self
+            .merged
+            .take()
+            .unwrap_or_else(|| Box::new(Merged::over(reconciled)));
+        merged.tell(&self.program, reconciled, places);
+        self.hold(merged)
+    }
+
+    fn hold(&mut self, merged: Box<Merged<E>>) -> bool {
         let Some(asked) = self.asked.take() else {
             self.merged = Some(merged);
             return true;
@@ -391,18 +511,60 @@ impl<E: Context> Merged<E> {
     fn at(wrote: &Wrote<E>) -> Merged<E> {
         Merged {
             height: wrote.head.height,
-            root: wrote.root,
-            view: None,
+            told: Told::Block { root: wrote.root },
+            step: wrote.head.height,
+            reading: None,
             writes: BTreeMap::new(),
             written: host::Written::new(),
             closes: false,
         }
     }
 
+    fn over(reconciled: &Reconciled<Arc<Speculative<E>>>) -> Merged<E> {
+        Merged {
+            height: reconciled.base,
+            told: Told::Flushed,
+            step: reconciled.view.step(),
+            reading: None,
+            writes: BTreeMap::new(),
+            written: host::Written::new(),
+            closes: false,
+        }
+    }
+
+    fn tell(
+        &mut self,
+        program: &str,
+        reconciled: &Reconciled<Arc<Speculative<E>>>,
+        places: &host::Places,
+    ) {
+        self.step = reconciled.view.step();
+        self.reading = Some(Reading::Preconfirmed(reconciled.view.clone()));
+        if let Some(block) = reconciled.block {
+            self.height = block.height;
+            self.told = Told::Block { root: block.root };
+            self.closes |= block.closes;
+        }
+        for (moved, keys) in &reconciled.moved {
+            self.written
+                .entry(moved.clone())
+                .or_default()
+                .extend(keys.iter().cloned());
+        }
+        let place = places.of(program);
+        let Some(keys) = place.and_then(|place| reconciled.moved.get(place)) else {
+            return;
+        };
+        for key in keys {
+            self.writes.insert(key.clone(), None);
+        }
+    }
+
     fn add(&mut self, program: &str, keys: bool, wrote: &Wrote<E>, closes: bool) {
         self.height = wrote.head.height;
-        self.root = wrote.root;
-        self.view = wrote.view.clone();
+        self.told = Told::Block { root: wrote.root };
+        self.step = wrote.head.height;
+        self.reading = wrote.view.clone().map(Reading::Confirmed);
         self.closes |= closes;
         for (written, slots) in &wrote.writes.programs {
             let keys_written = slots.keys().cloned();

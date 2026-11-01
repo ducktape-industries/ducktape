@@ -730,6 +730,7 @@ async fn start<E: Context>(
         roster.seat(*epoch, validators);
     }
 
+    let (changes, fanout) = Changes::new(network.clone());
     let (tips, _) = watch::channel(tip.height);
     let relay = Arc::new(Relay::new(
         identity.public_key(),
@@ -740,7 +741,10 @@ async fn start<E: Context>(
         context.child("pool"),
         node.verified(),
         base,
-        current.clone(),
+        pool::Publishing {
+            published: current.clone(),
+            changes: changes.clone(),
+        },
         relay.clone(),
         blobs.posts(),
         tips.subscribe(),
@@ -806,7 +810,6 @@ async fn start<E: Context>(
     let writing = context.child("writer");
     let tally = Tally::registered(&writing);
     let (writer, commands) = Writer::new(tally.queued.clone());
-    let (changes, fanout) = Changes::new(network.clone());
     let (answered, answers) = tokio::sync::mpsc::unbounded_channel();
     let (queried, queries) = tokio::sync::mpsc::unbounded_channel();
     let halo_self = watch::Sender::new(crate::halo_self::first(&halo));

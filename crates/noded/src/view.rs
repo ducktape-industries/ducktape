@@ -101,18 +101,32 @@ impl<E: Context> View<E> {
 pub struct Speculative<E: Context> {
     _view: Arc<View<E>>,
     snapshot: Snapshot<E>,
+    step: u64,
 }
 
 impl<E: Context> Speculative<E> {
-    pub(crate) fn over(view: Arc<View<E>>, snapshot: Snapshot<E>) -> Speculative<E> {
+    pub(crate) fn over(view: Arc<View<E>>, snapshot: Snapshot<E>, step: u64) -> Speculative<E> {
         Speculative {
             _view: view,
             snapshot,
+            step,
         }
     }
 
     pub fn source(&self) -> Source<'_, E> {
         self.snapshot.source()
+    }
+
+    pub(crate) fn step(&self) -> u64 {
+        self.step
+    }
+
+    pub(crate) fn base(&self) -> u64 {
+        self._view.tip().height
+    }
+
+    pub(crate) fn flushed(&self) -> state::Overlay {
+        self.snapshot.flushed()
     }
 }
 
@@ -121,11 +135,34 @@ pub enum Reading<E: Context> {
     Preconfirmed(Arc<Speculative<E>>),
 }
 
+impl<E: Context> Clone for Reading<E> {
+    fn clone(&self) -> Reading<E> {
+        match self {
+            Reading::Confirmed(view) => Reading::Confirmed(view.clone()),
+            Reading::Preconfirmed(speculative) => Reading::Preconfirmed(speculative.clone()),
+        }
+    }
+}
+
 impl<E: Context> Reading<E> {
     pub fn source(&self) -> Source<'_, E> {
         match self {
             Reading::Confirmed(view) => view.source(),
             Reading::Preconfirmed(speculative) => speculative.source(),
+        }
+    }
+
+    pub(crate) fn step(&self) -> u64 {
+        match self {
+            Reading::Confirmed(view) => view.tip().height,
+            Reading::Preconfirmed(speculative) => speculative.step(),
+        }
+    }
+
+    pub(crate) fn height(&self) -> u64 {
+        match self {
+            Reading::Confirmed(view) => view.tip().height,
+            Reading::Preconfirmed(speculative) => speculative.base(),
         }
     }
 }
@@ -154,7 +191,7 @@ impl<E: Context> Current<E> {
     pub(crate) fn reading(&self, layer: Layer) -> Result<Reading<E>> {
         match layer {
             Layer::Confirmed => Ok(Reading::Confirmed(self.view()?)),
-            Layer::Preconfirmed => self
+            Layer::Preconfirmed | Layer::Flushed => self
                 .speculative
                 .load_full()
                 .map(Reading::Preconfirmed)

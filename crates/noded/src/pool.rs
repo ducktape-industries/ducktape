@@ -10,6 +10,7 @@ use host::Tip;
 use node::{Block, Checked, Mempool, Preconfirm, Source, Taken, Verified};
 use tokio::sync::{mpsc, oneshot, watch};
 
+use crate::changes::{Changes, Shown};
 use crate::relay::Relay;
 use crate::view::{Current, Speculative, View};
 use crate::{Context, Error, Result};
@@ -177,6 +178,8 @@ struct Based<E: Context> {
     base: Arc<View<E>>,
     published: Arc<Current<E>>,
     applied: Arc<AtomicU64>,
+    steps: u64,
+    changes: Changes<E>,
 }
 
 struct Wakes<E: Context> {
@@ -188,21 +191,27 @@ struct Wakes<E: Context> {
 
 pub(crate) const THREAD: &str = "pool";
 
+pub(crate) struct Publishing<E: Context> {
+    pub(crate) published: Arc<Current<E>>,
+    pub(crate) changes: Changes<E>,
+}
+
 pub(crate) fn start<E: Context>(
     context: E,
     verified: Verified,
     base: Arc<View<E>>,
-    published: Arc<Current<E>>,
+    publishing: Publishing<E>,
     relay: Arc<Relay<E>>,
     posts: blob::service::Posts,
     tips: watch::Receiver<u64>,
 ) -> Result<Pooling<E>> {
+    let Publishing { published, changes } = publishing;
     let network = verified.network().to_vec();
     let mempool = Mempool::new(context, verified, base.snapshot())?;
     let applied = Arc::new(AtomicU64::new(mempool.applied().height));
     published
         .speculative
-        .store(Some(Arc::new(speculative(&base, &mempool))));
+        .store(Some(Arc::new(speculative(&base, &mempool, 0))));
     let (inbox, asked) = mpsc::unbounded_channel();
     let (builds, building) = mpsc::unbounded_channel();
     let (receipts, receipting) = mpsc::unbounded_channel();
@@ -217,6 +226,8 @@ pub(crate) fn start<E: Context>(
         base,
         published,
         applied,
+        steps: 0,
+        changes,
     };
     let pool = Pool {
         based,
@@ -335,7 +346,7 @@ fn rebase_onto<E: Context>(based: &mut Based<E>, view: Arc<View<E>>) {
         .applied
         .store(based.mempool.applied().height, Ordering::Release);
     if !based.mempool.replaying() {
-        publish(based);
+        rebuilt(based);
     }
 }
 
@@ -369,7 +380,7 @@ async fn replay_one<E: Context>(based: &mut Based<E>) {
     }
     let replayed = !based.mempool.replaying();
     if replayed {
-        publish(based);
+        rebuilt(based);
     }
 }
 
@@ -399,7 +410,7 @@ async fn take<E: Context>(
         .map_err(Error::from);
     let predicted = matches!(taken, Ok(Ok(Taken::New(Some(_)))));
     if predicted {
-        publish(based);
+        foreseen(based);
     }
     taken
 }
@@ -473,13 +484,37 @@ fn close<E: Context>(pool: Pool<E>, closer: oneshot::Sender<()>) {
     let _ = closer.send(());
 }
 
-fn publish<E: Context>(based: &Based<E>) {
-    let published = speculative(&based.base, &based.mempool);
-    based.published.speculative.store(Some(Arc::new(published)));
+fn publish<E: Context>(based: &mut Based<E>) -> Arc<Speculative<E>> {
+    based.steps += 1;
+    let published = Arc::new(speculative(&based.base, &based.mempool, based.steps));
+    based.published.speculative.store(Some(published.clone()));
+    published
 }
 
-fn speculative<E: Context>(base: &Arc<View<E>>, mempool: &Mempool<E>) -> Speculative<E> {
-    Speculative::over(base.clone(), mempool.speculative().clone())
+fn rebuilt<E: Context>(based: &mut Based<E>) {
+    let view = publish(based);
+    based.changes.shown(Shown::Rebased {
+        base: based.base.tip().height,
+        flushed: view.flushed(),
+        view,
+    });
+}
+
+fn foreseen<E: Context>(based: &mut Based<E>) {
+    let view = publish(based);
+    let flushed = based.mempool.flushed();
+    if flushed.is_empty() {
+        return;
+    }
+    based.changes.shown(Shown::Frame {
+        base: based.base.tip().height,
+        writes: flushed.clone(),
+        view,
+    });
+}
+
+fn speculative<E: Context>(base: &Arc<View<E>>, mempool: &Mempool<E>, step: u64) -> Speculative<E> {
+    Speculative::over(base.clone(), mempool.speculative().clone(), step)
 }
 
 #[cfg(test)]
@@ -499,6 +534,7 @@ mod tests {
     use super::{
         Answer, Based, Event, Offer, Receipt, Reposted, Wakes, next, rebase_onto, replay_one, take,
     };
+    use crate::changes::Changes;
     use crate::view::Current;
     use crate::view::tests::{NETWORK, founded};
 
@@ -563,6 +599,8 @@ mod tests {
                 base: founded.first,
                 published,
                 applied: Arc::new(AtomicU64::new(0)),
+                steps: 0,
+                changes: Changes::unheard(),
             };
             let anchor = founded.next.tip();
             let frame = Frame::sign(&founded.key, NETWORK, anchor, None, "valset", Vec::new());
@@ -588,6 +626,8 @@ mod tests {
                 base: founded.first.clone(),
                 published: published.clone(),
                 applied: Arc::new(AtomicU64::new(0)),
+                steps: 0,
+                changes: Changes::unheard(),
             };
             let script = |op: HostOp| abi::encode(&vec![Step::Op(op)]);
             let set = HostOp::Set {
@@ -659,6 +699,8 @@ mod tests {
                 base: founded.first.clone(),
                 published: published.clone(),
                 applied: Arc::new(AtomicU64::new(0)),
+                steps: 0,
+                changes: Changes::unheard(),
             };
             let set = HostOp::Set {
                 key: b"k".to_vec(),
@@ -708,6 +750,8 @@ mod tests {
                 base: founded.first.clone(),
                 published: published.clone(),
                 applied: Arc::new(AtomicU64::new(0)),
+                steps: 0,
+                changes: Changes::unheard(),
             };
             rebase_onto(&mut based, founded.next.clone());
             assert!(

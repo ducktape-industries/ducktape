@@ -47,6 +47,7 @@ fn step(fanout: &mut Fanout<E>) {
             Event::HangUp(_) | Event::Unasked => Flow::Closed,
             Event::Opened(head) => opened(fanout, head),
             Event::Cut(head, reply) => cut_every(fanout, head, reply),
+            Event::Shown(shown) => showed(fanout, shown),
         };
     }
 }
@@ -234,7 +235,7 @@ fn a_watch_socket_that_pulls_late_gets_every_block_since_merged_into_one_then_wa
     let (changes, fanout) = Changes::<E>::new(network);
     runtime.spawn(fan(fanout));
     runtime.block_on(async {
-        let pull = changes.pull("probe".into(), false);
+        let pull = changes.pull("probe".into(), false, Watched::Confirmed);
         changes.wrote(wrote_keys(1, &[("probe", "a"), ("other", "x")]));
         changes.wrote(wrote_keys(2, &[("probe", "a"), ("probe", "b")]));
         let first = pull.next();

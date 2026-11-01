@@ -1,6 +1,6 @@
 // The `/v1/watch` socket: one program's changes and the client's standing queries. It pulls what
-// the blocks since its last message wrote, merged, only once it can send, and runs again at that
-// view each standing query whose read set those writes touched, sending what moved with the block.
+// moved since its last message, merged, only once it can send, and runs again at that view each
+// standing query whose read set those writes touched, sending what moved with the block or frame.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -12,10 +12,10 @@ use axum::extract::ws::{CloseFrame, Message, WebSocket, close_code};
 use commonware_cryptography::{Hasher as _, Sha256, sha256};
 use futures::stream::{SplitSink, SplitStream};
 use futures::{SinkExt as _, StreamExt as _, pin_mut};
-use host::{ReadSet, Submission, Written};
+use host::{Layer, ReadSet, Submission, Written};
 
-use crate::changes::{Merged, Pull};
-use crate::view::View;
+use crate::changes::{Merged, Pull, Told, Watched};
+use crate::view::Reading;
 use crate::wire::{Outcome, Pushed, Watch};
 use crate::{Context, Daemon, offload};
 
@@ -125,8 +125,9 @@ impl<E: Context> Socket<E> {
     async fn pulled(&mut self, merged: Merged<E>) -> Flow {
         let Merged {
             height,
-            root,
-            view,
+            told,
+            step,
+            reading,
             writes,
             written,
             closes,
@@ -134,25 +135,32 @@ impl<E: Context> Socket<E> {
         let due: Vec<(u32, Asked)> = self
             .standing
             .iter()
-            .filter(|(_, standing)| standing.moved_by(height, &written))
+            .filter(|(_, standing)| standing.moved_by(step, &written))
             .map(|(id, standing)| (*id, standing.asked.clone()))
             .collect();
         let time = self.daemon.now();
-        let ran = rerun(height, view, due, time).await;
+        let ran = rerun(step, reading, self.layer(), due, time).await;
         let answers: Vec<(u32, Outcome)> = ran
             .into_iter()
-            .filter_map(|(id, ran)| self.land(id, height, ran))
+            .filter_map(|(id, ran)| self.land(id, step, ran))
             .collect();
         let writes: Vec<(Vec<u8>, Option<Vec<u8>>)> = writes.into_iter().collect();
         let quiet = writes.is_empty() && answers.is_empty();
         if quiet {
             return pulled_on(self.send(height, ping(height)).await);
         }
-        let block = Pushed::Block {
-            height,
-            root,
-            writes,
-            answers,
+        let block = match told {
+            Told::Block { root } => Pushed::Block {
+                height,
+                root,
+                writes,
+                answers,
+            },
+            Told::Flushed => Pushed::Flushed {
+                height,
+                writes,
+                answers,
+            },
         };
         let sent = self.send(height, binary(&block)).await;
         let pings_too = closes && matches!(sent, Flow::Watching);
@@ -162,23 +170,32 @@ impl<E: Context> Socket<E> {
         pulled_on(self.send(height, ping(height)).await)
     }
 
-    fn land(&mut self, id: u32, height: u64, ran: Ran) -> Option<(u32, Outcome)> {
+    fn layer(&self) -> Layer {
+        match self.pull.watched {
+            Watched::Confirmed => Layer::Confirmed,
+            Watched::Flushed => Layer::Flushed,
+        }
+    }
+
+    fn land(&mut self, id: u32, step: u64, ran: Ran) -> Option<(u32, Outcome)> {
         let standing = self.standing.get_mut(&id)?;
-        let outcome = standing.landed(height, ran)?;
+        let outcome = standing.landed(step, ran)?;
         Some((id, outcome))
     }
 
     async fn ask(&mut self, id: u32, frame: Vec<u8>) -> Flow {
         self.standing.remove(&id);
-        let Ok(view) = self.daemon.view() else {
+        let layer = self.layer();
+        let Ok(reading) = self.daemon.current.reading(layer) else {
             return Flow::Stopped;
         };
-        let height = view.tip().height;
+        let height = reading.height();
+        let step = reading.step();
         let network = self.daemon.descriptor.id();
         let time = self.daemon.now();
-        let answered = offload(move || asked_first(&view, &network, time, &frame)).await;
+        let answered = offload(move || asked_first(&reading, layer, &network, time, &frame)).await;
         let outcome = match answered {
-            Ok(Ok((asked, ran))) => self.stand(id, height, asked, ran),
+            Ok(Ok((asked, ran))) => self.stand(id, step, asked, ran),
             Ok(Err(refusal)) => Outcome::Refused(refusal),
             Err(_) => Outcome::Refused(unserved()),
         };
@@ -190,17 +207,17 @@ impl<E: Context> Socket<E> {
         self.send(height, binary(&answer)).await
     }
 
-    fn stand(&mut self, id: u32, height: u64, asked: Asked, ran: Ran) -> Outcome {
+    fn stand(&mut self, id: u32, step: u64, asked: Asked, ran: Ran) -> Outcome {
         if let Ran::Refused(refusal, _) = ran {
             return Outcome::Refused(refusal);
         }
         let mut standing = Standing {
             asked,
             reads: ReadSet::default(),
-            at: height,
+            at: step,
             sent: None,
         };
-        let outcome = standing.landed(height, ran).unwrap_or(Outcome::Moved);
+        let outcome = standing.landed(step, ran).unwrap_or(Outcome::Moved);
         self.standing.insert(id, standing);
         outcome
     }
@@ -269,21 +286,22 @@ impl<E: Context> Socket<E> {
 }
 
 async fn rerun<E: Context>(
-    height: u64,
-    view: Option<Arc<View<E>>>,
+    step: u64,
+    reading: Option<Reading<E>>,
+    layer: Layer,
     due: Vec<(u32, Asked)>,
     time: u64,
 ) -> Vec<(u32, Ran)> {
     let ids: Vec<u32> = due.iter().map(|(id, _)| *id).collect();
-    let runnable = view.filter(|_| !due.is_empty());
-    let Some(view) = runnable else {
+    let runnable = reading.filter(|_| !due.is_empty());
+    let Some(reading) = runnable else {
         return moved(&ids);
     };
     let reran = offload(move || {
         let started = Instant::now();
         let ran: Vec<(u32, Ran)> = due
             .into_iter()
-            .map(|(id, asked)| (id, run(&view, time, &asked)))
+            .map(|(id, asked)| (id, run(&reading, layer, time, &asked)))
             .collect();
         (ran, started.elapsed())
     })
@@ -294,7 +312,8 @@ async fn rerun<E: Context>(
     tracing::debug!(
         target: "ducktape::http",
         event = "watch_reran",
-        height,
+        step,
+        ?layer,
         count = ids.len() as u64,
         held_ms = held.as_millis() as u64,
         "standing queries ran again at a block's view"
@@ -356,26 +375,27 @@ fn decoded<E: Context>(bytes: &[u8]) -> Next<E> {
 }
 
 fn asked_first<E: Context>(
-    view: &View<E>,
+    reading: &Reading<E>,
+    layer: Layer,
     network: &[u8],
     time: u64,
     frame: &[u8],
 ) -> Result<(Asked, Ran), Refusal> {
     let submission = node::verify_query(frame, network)?;
-    let fresh = view.source().fresh(&submission);
+    let fresh = reading.source().fresh(&submission);
     let asked = Asked::from(submission);
     let ran = match fresh {
-        Ok(Ok(())) => run(view, time, &asked),
+        Ok(Ok(())) => run(reading, layer, time, &asked),
         Ok(Err(refusal)) => return Err(refusal),
         Err(_) => Ran::Moved(None),
     };
     Ok((asked, ran))
 }
 
-fn run<E: Context>(view: &View<E>, time: u64, asked: &Asked) -> Ran {
-    let source = view.source();
+fn run<E: Context>(reading: &Reading<E>, layer: Layer, time: u64, asked: &Asked) -> Ran {
+    let source = reading.source();
     let origin = Origin::External(asked.signer.clone());
-    let answer = source.watch(time, origin, &asked.target, asked.payload.clone());
+    let answer = source.watch(layer, time, origin, &asked.target, asked.payload.clone());
     match tokio::runtime::Handle::current().block_on(answer) {
         Ok((Ok(bytes), reads)) => Ran::Answered(bytes, reads),
         Ok((Err(refusal), reads)) => ran_refused(refusal, reads),

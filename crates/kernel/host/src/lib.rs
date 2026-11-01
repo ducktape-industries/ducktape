@@ -312,6 +312,22 @@ pub struct Slowest {
 pub enum Layer {
     Confirmed,
     Preconfirmed,
+    /// The confirmed state and the writes of only the predicted frames that flush.
+    Flushed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flush {
+    Held,
+    Shown,
+}
+
+pub type Flushed = BTreeMap<ProgramId, BTreeMap<Vec<u8>, Option<Vec<u8>>>>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Predicted {
+    pub receipt: Receipt,
+    pub flushed: Flushed,
 }
 
 pub struct Host<E>
@@ -357,24 +373,35 @@ impl Parts {
 pub(crate) struct Preconfirmed {
     pub(crate) overlay: Overlay,
     pub(crate) stage: Stage,
-}
-
-struct Mark {
-    checkpoint: Checkpoint,
-    staged: BTreeSet<BlobId>,
+    pub(crate) flushed: Overlay,
 }
 
 impl Preconfirmed {
-    fn mark(&self) -> Mark {
-        Mark {
-            checkpoint: self.overlay.checkpoint(),
-            staged: self.stage.ids().copied().collect(),
+    pub(crate) fn flush(&mut self, flush: Flush, after: Checkpoint) -> Flushed {
+        match flush {
+            Flush::Held => Flushed::new(),
+            Flush::Shown => self.shown(after),
         }
     }
 
-    fn rewind(&mut self, mark: Mark) {
-        self.overlay.restore(mark.checkpoint);
-        self.stage.retain(|id| mark.staged.contains(id));
+    fn shown(&mut self, after: Checkpoint) -> Flushed {
+        let mut flushed = Flushed::new();
+        for entry in self.overlay.written_after(after) {
+            let local = entry.program == LOCAL;
+            if local {
+                continue;
+            }
+            flushed
+                .entry(entry.program.to_owned())
+                .or_default()
+                .insert(entry.key.to_vec(), entry.slot.map(<[u8]>::to_vec));
+        }
+        for (program, slots) in &flushed {
+            for (key, slot) in slots {
+                self.flushed.put(program, key, slot.as_deref());
+            }
+        }
+        flushed
     }
 }
 

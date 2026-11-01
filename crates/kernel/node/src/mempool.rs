@@ -7,9 +7,10 @@ use abi::{Receipt, Refusal};
 use commonware_cryptography::Digestible as _;
 use commonware_runtime::Spawner;
 use commonware_storage::Context;
-use host::{Snapshot, Submission, SubmissionId, Tip};
+use host::{Flushed, Snapshot, Submission, SubmissionId, Tip};
 
 use crate::block::{Block, Digest};
+use crate::flushes::Flushes;
 use crate::frame::{Checked, Frame};
 use crate::pool::Pool;
 use crate::verified::Verified;
@@ -26,6 +27,8 @@ where
     speculative: Snapshot<E>,
     unreplayed: VecDeque<SubmissionId>,
     carrying: Carrying,
+    flushes: Flushes,
+    flushed: Flushed,
 }
 
 impl<E> Mempool<E>
@@ -42,6 +45,8 @@ where
             speculative: applied,
             unreplayed: VecDeque::new(),
             carrying: Carrying::default(),
+            flushes: Flushes::default(),
+            flushed: Flushed::new(),
         })
     }
 
@@ -59,6 +64,10 @@ where
 
     pub fn speculative(&self) -> &Snapshot<E> {
         &self.speculative
+    }
+
+    pub fn flushed(&self) -> &Flushed {
+        &self.flushed
     }
 
     pub fn replaying(&self) -> bool {
@@ -84,6 +93,7 @@ where
         source: Source,
         preconfirm: Preconfirm,
     ) -> Result<std::result::Result<Taken, Refusal>> {
+        self.flushed = Flushed::new();
         let held = self
             .pool
             .get(&checked.submission().id())
@@ -170,9 +180,15 @@ where
     }
 
     async fn preconfirm(&mut self, submission: Submission) -> Result<Receipt> {
+        let flush = self.flushes.of(&self.speculative.source(), &submission);
         let time = self.now();
-        let mut predicted = self.speculative.preconfirm(time, vec![submission]).await?;
-        predicted.pop().ok_or(Error::Unpredicted)
+        let mut predicted = self
+            .speculative
+            .preconfirm(time, vec![(submission, flush)])
+            .await?;
+        let predicted = predicted.pop().ok_or(Error::Unpredicted)?;
+        self.flushed = predicted.flushed;
+        Ok(predicted.receipt)
     }
 
     fn now(&self) -> u64 {

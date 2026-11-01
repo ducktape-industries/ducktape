@@ -317,6 +317,12 @@ pub enum Pushed {
         writes: Vec<(Vec<u8>, Option<Vec<u8>>)>,
         answers: Vec<(u32, Outcome)>,
     },
+    /// A predicted frame over block `height` that moved the flushed layer: its keys, no values.
+    Flushed {
+        height: u64,
+        writes: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+        answers: Vec<(u32, Outcome)>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]

@@ -16,7 +16,7 @@ pub use commitment::{
     Commitment, Db, Family, Op, OpProof, Reader, RowAt, Serving, Steps, SyncTarget, Tuning,
     codec_config, digest, holds, partition_prefix,
 };
-pub use overlay::{Checkpoint, Overlay, Slot};
+pub use overlay::{Checkpoint, Entry, Overlay, Slot};
 pub use receiving::Receiving;
 pub use storage::{RESERVED_PREFIX, Reads, Storage, reserved, valid_program_id};
 pub use view::View;

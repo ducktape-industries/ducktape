@@ -17,8 +17,10 @@ host = { workspace = true }
 keyscheme = { workspace = true }
 state = { workspace = true }
 thiserror = { workspace = true }
+wasmparser = { workspace = true }
 
 [dev-dependencies]
+wasm-encoder = "0.262"
 commonware-utils = { workspace = true }
 fixture-programs = { path = "../fixtures/programs" }
 fixture-probe = { path = "../fixtures/probe" }

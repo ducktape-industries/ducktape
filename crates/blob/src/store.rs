@@ -78,7 +78,7 @@ pub struct Usage {
 
 #[derive(Clone, Default)]
 pub struct Stage {
-    framed: BTreeMap<BlobId, Vec<u8>>,
+    framed: imbl::OrdMap<BlobId, Arc<[u8]>>,
 }
 
 impl Stage {
@@ -90,16 +90,24 @@ impl Stage {
     ) -> std::result::Result<BlobId, Refusal> {
         let framed = frame(kind, body)?;
         let id = id_of(hash, &framed)?;
-        self.framed.entry(id).or_insert(framed);
+        let unstaged = !self.framed.contains_key(&id);
+        if unstaged {
+            self.framed.insert(id, framed.into());
+        }
         Ok(id)
     }
 
     pub fn get(&self, id: &BlobId) -> Option<&[u8]> {
-        self.framed.get(id).map(Vec::as_slice)
+        self.framed.get(id).map(|framed| &framed[..])
     }
 
     pub fn retain(&mut self, keep: impl Fn(&BlobId) -> bool) {
-        self.framed.retain(|id, _| keep(id));
+        self.framed = self
+            .framed
+            .iter()
+            .filter(|(id, _)| keep(id))
+            .map(|(id, framed)| (*id, framed.clone()))
+            .collect();
     }
 
     pub fn ids(&self) -> impl Iterator<Item = &BlobId> {

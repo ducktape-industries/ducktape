@@ -1642,6 +1642,9 @@ decides its outcome. The node runs a frame before its block only when the
 submit asks with `--preconfirm`: the frame's writes then show in the
 preconfirmed layer, the node runs it again after each block until a block
 carries it, and the receipt `submit` prints is that prediction, not a verdict.
+Its writes show in the flushed layer (`Layer::Flushed`) too when its program
+names its op in the `ducktape.flushes` section of its code: that layer is the
+confirmed state and only those frames' writes, as an app redraws from it.
 The prediction runs over the newest block the node has finished applying and
 the frames it already holds, so it can be answered while the next block is
 still being applied, and that block can change the outcome. After each block
@@ -1688,7 +1691,7 @@ height, every member with the newest height it signed, and the roles. Agents
 read it through the egress service that fronts the node's own HTTP. Every
 fact in it is public on other routes already.
 
-`/v1/watch/<program>[?keys]` is a WebSocket that carries what
+`/v1/watch/<program>[?keys][&flushed]` is a WebSocket that carries what
 `/v1/changes/<program>[?keys]` carries, plus standing queries. The client
 sends borsh `Watch` frames: `Ask { id, frame }`, with a query frame signed as
 `/v1/query` takes it (under `ducktape:query`: an op's signature is refused, so
@@ -1709,6 +1712,12 @@ writes joined, the newer value winning) and no query runs again.
 `Outcome::Moved` says the node could not run the query again (out of fuel,
 code it lacks, a host error) and the client asks it itself. A query's clock
 is not a read, so a query whose answer moves only with time is not run again.
+With `flushed` the socket watches the flushed layer instead, and only keys
+cross it: each frame the node predicts whose op flushes is sent at once as
+`Pushed::Flushed { height, writes, answers }`, `height` the block it was
+predicted over; each block is sent once the pool has rebuilt the layer over
+it, holding only the keys whose value differs from what the socket was told,
+the keys of a dropped frame among them; asks and reruns read that layer.
 Pings and the epoch cut are as on `/v1/changes`, and a frame that is not a
 `Watch` ends the socket.
 

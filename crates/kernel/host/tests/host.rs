@@ -24,8 +24,9 @@ use fixture_wasm::{
     VALSET,
 };
 use host::{
-    ANCHOR_WINDOW, BLOBS, Block, BlockId, Error, Founding, FoundingView, Genesis, Host, Layer,
-    Limits, MAX_DEPTH, NETWORK, Queried, RECENT, Roles, SPENT, Snapshot, Submission, Tip,
+    ANCHOR_WINDOW, BLOBS, Block, BlockId, Error, Flush, Founding, FoundingView, Genesis, Host,
+    Layer, Limits, MAX_DEPTH, NETWORK, Predicted, Queried, RECENT, Roles, SPENT, Snapshot,
+    Submission, Tip,
 };
 use keyscheme::testkit;
 use sha2::Digest as _;
@@ -294,6 +295,20 @@ fn rejected(receipt: &Receipt) -> &Refusal {
         Outcome::Applied { .. } => panic!("{} was applied", receipt.program),
         Outcome::Rejected(refusal) => refusal,
     }
+}
+
+fn held(submissions: Vec<Submission>) -> Vec<(Submission, Flush)> {
+    submissions
+        .into_iter()
+        .map(|submission| (submission, Flush::Held))
+        .collect()
+}
+
+fn receipts_of(predicted: Vec<Predicted>) -> Vec<Receipt> {
+    predicted
+        .into_iter()
+        .map(|predicted| predicted.receipt)
+        .collect()
 }
 
 fn replies(receipt: &Receipt) -> Vec<Reply> {
@@ -2325,16 +2340,18 @@ fn queries_read_layers_and_the_preconfirmed_layer_dies_at_commit() {
         .await
         .unwrap();
         let mut speculative = host.snapshot().unwrap();
-        let receipts = speculative
-            .preconfirm(
-                TIME,
-                vec![submit(
-                    "probe",
-                    script(vec![set(b"a", b"2"), set(b"b", b"3")]),
-                )],
-            )
-            .await
-            .unwrap();
+        let receipts = receipts_of(
+            speculative
+                .preconfirm(
+                    TIME,
+                    held(vec![submit(
+                        "probe",
+                        script(vec![set(b"a", b"2"), set(b"b", b"3")]),
+                    )]),
+                )
+                .await
+                .unwrap(),
+        );
         assert_eq!(
             receipts,
             vec![receipt(
@@ -2461,11 +2478,11 @@ fn a_preconfirmed_blob_reads_in_the_preconfirmed_layer_before_its_block_commits(
 
         let mut speculative = host.snapshot().unwrap();
         let predicted = speculative
-            .preconfirm(TIME, vec![put.clone()])
+            .preconfirm(TIME, held(vec![put.clone()]))
             .await
             .unwrap();
         assert_eq!(
-            replies(&predicted[0]),
+            replies(&predicted[0].receipt),
             vec![Reply::Host(HostReply::BlobId(id))]
         );
         assert_eq!(
@@ -2485,7 +2502,7 @@ fn a_preconfirmed_blob_reads_in_the_preconfirmed_layer_before_its_block_commits(
             no_blob_reply()
         );
         speculative
-            .preconfirm(TIME, vec![put.clone()])
+            .preconfirm(TIME, held(vec![put.clone()]))
             .await
             .unwrap();
         assert_eq!(
@@ -2545,7 +2562,10 @@ fn a_failed_preconfirm_keeps_what_was_preconfirmed_before_it_and_nothing_of_its_
             script(vec![set(b"k", b"v"), put_blob("page", b"body")]),
         );
         let mut speculative = host.snapshot().unwrap();
-        speculative.preconfirm(TIME, vec![earlier]).await.unwrap();
+        speculative
+            .preconfirm(TIME, held(vec![earlier]))
+            .await
+            .unwrap();
 
         let beside = submit("probe", script(vec![set(b"m", b"y")]));
         let failing = submit(
@@ -2557,7 +2577,7 @@ fn a_failed_preconfirm_keeps_what_was_preconfirmed_before_it_and_nothing_of_its_
             ]),
         );
         let failed = speculative
-            .preconfirm(TIME, vec![beside.clone(), failing.clone()])
+            .preconfirm(TIME, held(vec![beside.clone(), failing.clone()]))
             .await;
         assert!(
             matches!(failed, Err(Error::BlobUnavailable(missing)) if missing == lacked),
@@ -2593,13 +2613,54 @@ fn a_failed_preconfirm_keeps_what_was_preconfirmed_before_it_and_nothing_of_its_
             no_blob_reply()
         );
 
-        let again = speculative.preconfirm(TIME, vec![failing]).await;
+        let again = speculative.preconfirm(TIME, held(vec![failing])).await;
         assert!(
             matches!(again, Err(Error::BlobUnavailable(missing)) if missing == lacked),
             "{again:?}"
         );
-        let predicted = speculative.preconfirm(TIME, vec![beside]).await.unwrap();
-        assert_eq!(replies(&predicted[0]), vec![Reply::Host(HostReply::Done)]);
+        let predicted = speculative
+            .preconfirm(TIME, held(vec![beside]))
+            .await
+            .unwrap();
+        assert_eq!(
+            replies(&predicted[0].receipt),
+            vec![Reply::Host(HostReply::Done)]
+        );
+    });
+}
+
+#[test]
+fn the_flushed_layer_holds_the_writes_of_only_the_frames_that_flush() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let host = found(context, "net", dir.path(), standard()).await;
+        let mut speculative = host.snapshot().unwrap();
+        let hidden = submit("probe", script(vec![set(b"a", b"1")]));
+        let shown = submit("probe", script(vec![set(b"b", b"2")]));
+        let predicted = speculative
+            .preconfirm(TIME, vec![(hidden, Flush::Held), (shown, Flush::Shown)])
+            .await
+            .unwrap();
+        assert!(predicted[0].flushed.is_empty());
+        let flushed_b = predicted[1]
+            .flushed
+            .values()
+            .any(|slots| slots.get(b"b".as_slice()) == Some(&Some(b"2".to_vec())));
+        assert!(flushed_b, "{:?}", predicted[1].flushed);
+        let flushed_a = predicted[1]
+            .flushed
+            .values()
+            .any(|slots| slots.contains_key(b"a".as_slice()));
+        assert!(!flushed_a);
+        let source = speculative.source();
+        let flushed = source.view(Layer::Flushed);
+        assert_eq!(flushed.get("probe", b"b").unwrap(), Some(b"2".to_vec()));
+        assert_eq!(flushed.get("probe", b"a").unwrap(), None);
+        let preconfirmed = source.view(Layer::Preconfirmed);
+        assert_eq!(
+            preconfirmed.get("probe", b"a").unwrap(),
+            Some(b"1".to_vec())
+        );
     });
 }
 
@@ -3111,17 +3172,20 @@ fn a_block_runs_a_frame_once_and_a_rejected_run_spends_it() {
             .unwrap()
             .preconfirm(
                 TIME,
-                vec![
+                held(vec![
                     fresh(),
                     fresh(),
                     anchored(2, submit("probe", script(Vec::new()))),
-                ],
+                ]),
             )
             .await
             .unwrap();
-        assert_eq!(rejected(&receipts[0]).reason, "probe");
-        assert_eq!(rejected(&receipts[1]).reason, reason::DUPLICATE);
-        assert!(matches!(receipts[2].outcome, Outcome::Applied { .. }));
+        assert_eq!(rejected(&receipts[0].receipt).reason, "probe");
+        assert_eq!(rejected(&receipts[1].receipt).reason, reason::DUPLICATE);
+        assert!(matches!(
+            receipts[2].receipt.outcome,
+            Outcome::Applied { .. }
+        ));
         assert_eq!(host.fresh(&fresh()).unwrap(), Ok(()));
     });
 }
@@ -3514,7 +3578,7 @@ fn a_hook_is_told_of_every_carried_frame_after_it_runs_and_changes_none() {
         )
         .await;
         let mut speculative = host.snapshot().unwrap();
-        speculative.preconfirm(TIME, frames()).await.unwrap();
+        speculative.preconfirm(TIME, held(frames())).await.unwrap();
         let preconfirmed = speculative
             .source()
             .view(Layer::Preconfirmed)
@@ -4383,7 +4447,7 @@ async fn watched(host: &Host<Ctx>, steps: Vec<Step>) -> host::ReadSet {
     let source = snapshot.source();
     let origin = Origin::External(SIGNER.to_vec());
     let (answer, reads) = source
-        .watch(TIME, origin, "probe", script(steps))
+        .watch(Layer::Confirmed, TIME, origin, "probe", script(steps))
         .await
         .unwrap();
     answer.unwrap();
@@ -4466,7 +4530,13 @@ fn a_node_that_caps_no_query_fuel_refuses_to_watch_a_query() {
         let origin = Origin::External(SIGNER.to_vec());
         let (answer, reads) = snapshot
             .source()
-            .watch(TIME, origin, "probe", script(vec![get(b"a")]))
+            .watch(
+                Layer::Confirmed,
+                TIME,
+                origin,
+                "probe",
+                script(vec![get(b"a")]),
+            )
             .await
             .unwrap();
         let refusal = answer.unwrap_err();
