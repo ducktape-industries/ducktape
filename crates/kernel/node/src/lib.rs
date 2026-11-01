@@ -21,8 +21,8 @@ use state::{Commitment, View};
 
 pub use block::{BLOCK_BYTES, Block, Digest, MESSAGE_BYTES, Settled};
 pub use frame::{
-    Body, Checked, FORWARD_NAMESPACE, Frame, HOLD_NAMESPACE, NAMESPACE, QUERY_NAMESPACE, verify,
-    verify_forward, verify_hold, verify_query,
+    Body, Checked, EGRESS_READ_NAMESPACE, FORWARD_NAMESPACE, Frame, HOLD_NAMESPACE, NAMESPACE,
+    QUERY_NAMESPACE, verify, verify_egress_read, verify_forward, verify_hold, verify_query,
 };
 pub use mempool::Mempool;
 pub use verified::Verified;

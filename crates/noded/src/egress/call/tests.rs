@@ -77,6 +77,7 @@ fn config(base: &str, reach: Reach) -> Config {
     let upstream = Upstream {
         base: Url::parse(base).unwrap(),
         secrets: vec![("x-api-key".to_owned(), "gateway-key".to_owned())],
+        shared: false,
     };
     Config {
         relay: true,

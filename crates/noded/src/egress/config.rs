@@ -43,6 +43,8 @@ struct Service {
     gateway: bool,
     #[serde(default)]
     secrets: BTreeMap<String, Secret>,
+    #[serde(default)]
+    shared: bool,
 }
 
 #[derive(Deserialize)]
@@ -173,6 +175,7 @@ pub enum Reach {
 pub struct Upstream {
     pub base: Url,
     pub secrets: Vec<(String, String)>,
+    pub shared: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -225,6 +228,7 @@ impl Config {
             let upstream = Upstream {
                 base: base(&name, &based)?,
                 secrets,
+                shared: service.shared,
             };
             services.insert(name, upstream);
         }

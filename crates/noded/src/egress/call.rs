@@ -485,7 +485,7 @@ async fn to_service(
         traffic,
         ..
     } = serving;
-    let Some(Upstream { base, secrets }) = config.services.get(name) else {
+    let Some(Upstream { base, secrets, .. }) = config.services.get(name) else {
         if serving.serves_gateway(name) {
             let to_gateway = crate::egress::gateway::to_gateway;
             return to_gateway(serving, caller, name, head, body, resumed, blocks).await;

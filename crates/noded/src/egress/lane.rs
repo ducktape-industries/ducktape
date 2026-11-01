@@ -149,19 +149,25 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-pub(crate) fn spawn<E: Context>(
-    daemon: Arc<Daemon<E>>,
-    rpc: tokio::runtime::Handle,
+pub(crate) fn bind(
+    halo: &Halo,
     backlog: NonZeroUsize,
-) -> Result<()> {
-    let streams = daemon.halo.plane().streams(LANE, backlog.get())?;
+) -> Result<Arc<halo::Streams<Arc<halo::Links>>>> {
+    Ok(Arc::new(halo.plane().streams(LANE, backlog.get())?))
+}
+
+pub(crate) fn spawn<E: Context>(daemon: Arc<Daemon<E>>, rpc: tokio::runtime::Handle) {
+    let streams = daemon.egress_lane.clone();
     let sessions = rpc.clone();
     rpc.spawn(async move {
         while let Some(inbound) = streams.accept().await {
-            sessions.spawn(relay(daemon.clone(), inbound.from, inbound.stream));
+            let opens_a_session = inbound.meta.is_empty();
+            match opens_a_session {
+                true => sessions.spawn(relay(daemon.clone(), inbound.from, inbound.stream)),
+                false => sessions.spawn(crate::egress::read::hopped(daemon.clone(), inbound)),
+            };
         }
     });
-    Ok(())
 }
 
 enum Gone {
@@ -461,7 +467,12 @@ pub async fn serve_as_halo_node<E: commonware_runtime::Metrics>(
     };
     let halo = Halo::start(context, key.clone(), config)
         .map_err(|error| Error::Address(format!("--halo: {error}")))?;
-    let streams = halo.plane().streams(LANE, 0)?;
+    let streams = Arc::new(halo.plane().streams(LANE, 0)?);
+    tokio::spawn(crate::egress::read::relayed(
+        streams.clone(),
+        halo.members().clone(),
+        station.clone(),
+    ));
     let mut server = Server::new(key, station);
     let mut linked = halo.link_changes(&relay);
     halo.seat([Seat {

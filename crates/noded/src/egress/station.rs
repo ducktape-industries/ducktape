@@ -144,6 +144,7 @@ impl Station {
         let upstream = Upstream {
             base,
             secrets: Vec::new(),
+            shared: false,
         };
         config.services.insert(name.clone(), upstream);
     }

@@ -222,6 +222,7 @@ fn pods_serving(base: &str) -> Serving {
     let upstream = Upstream {
         base: url::Url::parse(base).unwrap(),
         secrets: Vec::new(),
+        shared: false,
     };
     let config = Config {
         relay: true,

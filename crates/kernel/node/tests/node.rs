@@ -1014,6 +1014,22 @@ fn a_hold_frame_verifies_only_as_a_hold() {
 }
 
 #[test]
+fn an_egress_read_frame_verifies_only_as_an_egress_read() {
+    let signer = key(7);
+    let read = Frame::sign_egress_read(&signer, NETWORK, origin(), "photos", vec![1]).encode();
+    assert!(node::verify_egress_read(&read, NETWORK).is_ok());
+    let as_forward = node::verify_forward(&read, NETWORK).unwrap_err();
+    assert_eq!(as_forward.reason, reason::INVALID_INPUT);
+    let as_query = node::verify_query(&read, NETWORK).unwrap_err();
+    assert_eq!(as_query.reason, reason::INVALID_INPUT);
+    let as_op = node::verify(&read, NETWORK).unwrap_err();
+    assert_eq!(as_op.reason, reason::INVALID_INPUT);
+    let forward = Frame::sign_forward(&signer, NETWORK, origin(), "photos", vec![1]).encode();
+    let as_read = node::verify_egress_read(&forward, NETWORK).unwrap_err();
+    assert_eq!(as_read.reason, reason::INVALID_INPUT);
+}
+
+#[test]
 fn a_block_applies_only_the_frames_that_verify() {
     deterministic::Runner::default().start(|context| async move {
         let dir = tempfile::tempdir().unwrap();

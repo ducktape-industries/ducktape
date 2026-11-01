@@ -248,6 +248,7 @@ pub struct Daemon<E: Context> {
     halo: Arc<halo::Halo>,
     pub live: Arc<live::Relay<E>>,
     egress: egress::Station,
+    egress_lane: Arc<halo::Streams<Arc<halo::Links>>>,
     crosspond: crosspond::Closes,
     http: server::HttpLog,
     answered: tokio::sync::mpsc::UnboundedSender<server::Answered>,

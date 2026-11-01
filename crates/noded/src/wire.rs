@@ -56,10 +56,29 @@ pub mod route {
     pub const NETWORK: &str = "/v1/network";
     pub const HALO_SELF: &str = "/v1/halo/self";
     pub const FORWARD: &str = "/v1/forward";
+    pub const EGRESS_READ: &str = "/v1/egress/read";
     pub const FORK_AS: &str = "/v1/fork/as";
     pub const FORK_ADVANCE: &str = "/v1/fork/advance";
     pub const P2P: &str = "/v1/p2p";
     pub const METRICS: &str = "/metrics";
+}
+
+/// What an off-chain egress read asks of a shared service: the GET's path and a byte range.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct ReadAsk {
+    pub path: String,
+    pub offset: u64,
+    pub limit: u64,
+}
+
+/// A shared service's answer to a read: the bytes from the asked offset and where the next read starts.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct Fetched {
+    pub status: u16,
+    pub content_type: Option<String>,
+    pub total: Option<u64>,
+    pub body: Vec<u8>,
+    pub next: Option<u64>,
 }
 
 /// How a forward's far end answered its call, before any byte of the service flows.

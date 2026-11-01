@@ -635,11 +635,33 @@ secrets = { x-api-key = "CCS_KEY" }   # header = the environment variable holdin
 base = "http://10.0.0.5:8080"
 secrets = { authorization = { file = "pods.key" } }   # header = a file, under the workspace
 
+[services.photos]
+base = "http://127.0.0.1:8090"
+shared = true                 # optional: answer off-chain reads of it (`/v1/egress/read`)
+
 [crosspond.duckpond]          # a network this node relays crosspond packets to, under the operator's name for it
 network = "725bcad1…"         # that network's genesis digest, all 64 hex
 halo = "203.0.113.7:9200"     # where that network's validators take halo, or
 https = "https://node.example"   # where they serve HTTPS; at least one of the two
 ```
+
+A service marked `shared` is also read off chain, with nothing written: `POST
+/v1/egress/read` takes a frame signed under `ducktape:egress-read` (`Frame::sign_egress_read`)
+whose target is the service and whose payload is a `ReadAsk { path, offset, limit }`. The node
+checks the frame against its tip as a forward is checked, then reads the keys serving the
+service from the egress program (`Serving`). It answers a service it shares itself; else it
+hands the frame on halo's `ducktape/egress` lane, as a stream whose meta is not empty, to each
+key serving it, then to each other member, which hands it only to the halo nodes serving it, so
+a read never goes from member to member twice. Each hand waits at most the node's wait for one
+request (`DEFAULT_WAIT` blocks), then the next key is tried. A node answers a handed stream
+only from a validator, out of its own `egress.toml`, so a resident full node answers its readers
+only the services it shares itself. The answering node
+sends the service `GET <path>` with `Range: bytes=<offset>-<offset+limit-1>`, its secrets and
+`ducktape-reader: <the signer's key in hex>`, and answers a `Fetched { status, content_type,
+total, body, next }`: at most `limit` bytes, and no more than a block carries, from `offset`
+(cut from a whole answer when the service ignores the range), the total its `Content-Range` or
+`Content-Length` says, and the offset the next read starts at while bytes remain. A service
+without `shared` is refused, so a service that spends or runs work is never called this way.
 
 With a `[crosspond.<name>]` entry the node serves `crosspond`, and each entry
 names one network by its genesis digest and the address its validators are

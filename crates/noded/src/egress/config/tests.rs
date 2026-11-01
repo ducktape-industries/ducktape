@@ -33,8 +33,17 @@ fn a_config_names_what_it_serves_and_reads_each_services_secrets_from_the_enviro
         Upstream {
             base: Url::parse("http://127.0.0.1:4141").unwrap(),
             secrets: vec![("x-api-key".into(), "gateway-key".into())],
+            shared: false,
         }
     );
+}
+
+#[test]
+fn a_service_is_shared_for_reading_only_where_it_says_so() {
+    let text = "[services.photos]\nbase = \"http://127.0.0.1:8080\"\nshared = true\n\n[services.ccs]\nbase = \"http://127.0.0.1:4141\"\n";
+    let config = Config::parse(text, env, unread).unwrap();
+    assert!(config.services["photos"].shared);
+    assert!(!config.services["ccs"].shared);
 }
 
 #[test]

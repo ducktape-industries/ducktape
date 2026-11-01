@@ -819,6 +819,7 @@ async fn start<E: Context>(
         workspace.forward_offers(),
     )?;
     let state_lane = crate::state_lane::Lane::bind(&halo, load.state_lane_backlog)?;
+    let egress_lane = crate::egress::lane::bind(&halo, load.egress_lane_backlog)?;
     let block_time = Duration::from_millis(descriptor.block_time_ms);
     let (solo_handle, driving) = match solo {
         true => {
@@ -874,6 +875,7 @@ async fn start<E: Context>(
         mesh: transport::loopback(p2p),
         halo_self,
         forward,
+        egress_lane,
         state_lane,
         solo: solo_handle,
         #[cfg(feature = "testkit")]
@@ -988,7 +990,7 @@ async fn start<E: Context>(
         crate::state_lane::spawn(daemon.clone(), handle);
     }
     if let Some(handle) = rpc.handle() {
-        crate::egress::lane::spawn(daemon.clone(), handle, load.egress_lane_backlog)?;
+        crate::egress::lane::spawn(daemon.clone(), handle);
     }
     let anchors = marshal.as_ref().map(|marshal| marshal.mailbox().clone());
     let egressing = crate::egress::spawn(daemon.clone());

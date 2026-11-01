@@ -231,6 +231,7 @@ fn router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
         .route(halo::RELAY_ROUTE, get(halo_relay::<E>))
         .route(halo::SEEN_ROUTE, get(seen))
         .route(route::FORWARD, get(forward::<E>))
+        .route(route::EGRESS_READ, post(egress_read::<E>))
         .fallback_service(crate::page::service(&daemon.dir));
     let routes = match daemon.forked() {
         true => routes
@@ -1641,6 +1642,13 @@ async fn live_socket<E: Context>(ctx: Ctx<E>, upgrade: WebSocketUpgrade) -> Resp
 async fn halo_relay<E: Context>(ctx: Ctx<E>, upgrade: WebSocketUpgrade) -> Response {
     let halo = ctx.halo();
     upgrade.on_upgrade(move |socket| relayed(socket, halo))
+}
+
+async fn egress_read<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<crate::wire::Fetched> {
+    match crate::egress::read::called(ctx.forwarding(), body.to_vec()).await {
+        Ok(fetched) => Reply::Answered(fetched),
+        Err(refusal) => Reply::Refused(refusal),
+    }
 }
 
 async fn forward<E: Context>(ctx: Ctx<E>, upgrade: WebSocketUpgrade) -> Response {
