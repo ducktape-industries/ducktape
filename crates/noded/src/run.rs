@@ -2196,7 +2196,16 @@ async fn applied<E: Context>(
     let opens_an_epoch = !replayed && closes;
     let relays = !daemon.egress.current().config.crosspond.is_empty();
     let linked = relays || node.host().role(role::CROSSPOND).is_ok();
-    let kept = closes && linked;
+    let crosspond_written = match &sequenced {
+        Sequenced::Applied { applied, .. } => node
+            .host()
+            .role(role::CROSSPOND)
+            .ok()
+            .and_then(|crosspond| applied.writes.programs.get(crosspond))
+            .is_some_and(|writes| !writes.is_empty()),
+        Sequenced::Replayed => false,
+    };
+    let kept = (closes || crosspond_written) && linked;
     if kept {
         record_close(daemon, node, block.height)?;
     }
@@ -2204,7 +2213,11 @@ async fn applied<E: Context>(
         .height
         .checked_sub(1)
         .is_some_and(|last| daemon.network.closes_an_epoch(last));
-    if opening && linked {
+    let follows_a_close = block
+        .height
+        .checked_sub(1)
+        .is_some_and(|last| daemon.crosspond.at(last).is_some());
+    if follows_a_close && linked {
         record_opening(daemon, node, block, finalization.as_ref(), relays)?;
     }
     if opening {
@@ -2326,16 +2339,16 @@ fn record_opening<E: Context>(
     let Some(certificate) = finalization.filter(|_| at_the_tip) else {
         return Ok(());
     };
-    let epoch = daemon.network.epoch_after(block.height - 1);
+    let height = block.height - 1;
     daemon.crosspond.open(crate::crosspond::Opened {
-        epoch,
+        height,
         block: block.encode().to_vec(),
         certificate: certificate.encode().to_vec(),
     })?;
     if relays {
         return Ok(());
     }
-    daemon.crosspond.forget_before(epoch)
+    daemon.crosspond.forget_before(height)
 }
 
 fn closed_state<E: Context>(

@@ -30,7 +30,8 @@ fn deliver_frame(name: &str, packet: Packet) -> Vec<u8> {
     let key = PrivateKey::from_seed(1);
     let deliver = Op::DeliverProven {
         from: [1; 32],
-        epoch: u64::MAX,
+        height: u64::MAX,
+        header: None,
         low: None,
         packets: vec![Proven {
             packet,
@@ -93,14 +94,15 @@ fn a_relay_lands_only_headers_deliveries_and_acks_from_its_own_network() {
     let link = [7; 32];
     let deliver = |from| Op::DeliverProven {
         from,
-        epoch: 1,
+        height: 1,
+        header: None,
         low: None,
         packets: Vec::new(),
     };
     let acked = |from| Op::Acked {
         from,
         acked: abi::role::crosspond::Acked {
-            epoch: 1,
+            height: 1,
             header: None,
             acks: Vec::new(),
         },

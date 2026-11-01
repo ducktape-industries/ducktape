@@ -1962,7 +1962,8 @@ pub mod role {
             + FRAME_CLIENT
             + FRAME_PROOF;
 
-        pub const DELIVER_HEAD: usize = BORSH_TAG + DIGEST + BORSH_U64 + BORSH_TAG + BORSH_LENGTH;
+        pub const DELIVER_HEAD: usize =
+            BORSH_TAG + DIGEST + BORSH_U64 + BORSH_TAG + BORSH_TAG + BORSH_LENGTH;
         pub const PROVEN_FIELDS: usize = BORSH_U64 + BORSH_LENGTH;
         pub const DELIVER_FIELDS: usize = DELIVER_HEAD + PROVEN_FIELDS;
 
@@ -2075,7 +2076,7 @@ pub mod role {
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
         pub struct Acked {
-            pub epoch: u64,
+            pub height: u64,
             pub header: Option<Header>,
             pub acks: Vec<ProvenAck>,
         }
@@ -2175,7 +2176,8 @@ pub mod role {
             } = 7,
             DeliverProven {
                 from: NetworkId,
-                epoch: u64,
+                height: u64,
+                header: Option<Header>,
                 low: Option<ProvenLow>,
                 packets: Vec<Proven>,
             } = 9,

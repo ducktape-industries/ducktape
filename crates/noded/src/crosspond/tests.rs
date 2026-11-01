@@ -13,6 +13,13 @@ fn closed(epoch: u64) -> Closed {
     }
 }
 
+fn inside(epoch: u64, height: u64) -> Closed {
+    Closed {
+        height,
+        ..closed(epoch)
+    }
+}
+
 fn opened(dir: &Path) -> Closes {
     Closes::load(
         History::open(dir, Durability::EachBlock).unwrap(),
@@ -39,18 +46,28 @@ fn epochs(closes: &Closes) -> Vec<u64> {
     epochs
 }
 
+fn heights(closes: &Closes) -> Vec<u64> {
+    let mut heights: Vec<u64> = closes
+        .newest_first()
+        .iter()
+        .map(|closed| closed.height)
+        .collect();
+    heights.reverse();
+    heights
+}
+
 const ONE: NetworkId = [1; 32];
 const TWO: NetworkId = [2; 32];
 
 #[test]
-fn a_record_goes_once_every_linked_network_holds_a_header_of_its_epoch_or_later() {
+fn a_record_goes_once_every_linked_network_holds_a_header_of_its_height_or_later() {
     let dir = tempfile::tempdir().unwrap();
     let closes = closes(dir.path(), &[1, 2, 3, 4]);
-    closes.held(ONE, 3, [ONE, TWO]).unwrap();
+    closes.held(ONE, closed(3).height, [ONE, TWO]).unwrap();
     assert_eq!(epochs(&closes), [1, 2, 3, 4]);
-    closes.held(TWO, 2, [ONE, TWO]).unwrap();
+    closes.held(TWO, closed(2).height, [ONE, TWO]).unwrap();
     assert_eq!(epochs(&closes), [2, 3, 4]);
-    closes.held(TWO, 4, [ONE, TWO]).unwrap();
+    closes.held(TWO, closed(4).height, [ONE, TWO]).unwrap();
     assert_eq!(epochs(&closes), [3, 4]);
     assert_eq!(closes.of(3).map(|closed| closed.height), Some(23));
     assert_eq!(closes.of(2), None);
@@ -60,7 +77,7 @@ fn a_record_goes_once_every_linked_network_holds_a_header_of_its_epoch_or_later(
 fn no_record_goes_while_no_network_is_linked() {
     let dir = tempfile::tempdir().unwrap();
     let closes = closes(dir.path(), &[1, 2]);
-    closes.held(ONE, 2, []).unwrap();
+    closes.held(ONE, closed(2).height, []).unwrap();
     assert_eq!(epochs(&closes), [1, 2]);
 }
 
@@ -76,10 +93,10 @@ fn every_kept_record_is_read_back_whole_when_the_node_opens_its_history_again() 
 }
 
 #[test]
-fn a_record_dropped_once_every_link_holds_its_epoch_stays_dropped_when_the_node_opens_again() {
+fn a_record_dropped_once_every_link_holds_its_height_stays_dropped_when_the_node_opens_again() {
     let dir = tempfile::tempdir().unwrap();
     let closes = closes(dir.path(), &[1, 2, 3, 4]);
-    closes.held(ONE, 3, [ONE]).unwrap();
+    closes.held(ONE, closed(3).height, [ONE]).unwrap();
     drop(closes);
     let reopened = opened(dir.path());
     assert_eq!(epochs(&reopened), [3, 4]);
@@ -89,15 +106,40 @@ fn a_record_dropped_once_every_link_holds_its_epoch_stays_dropped_when_the_node_
 }
 
 #[test]
-fn a_record_kept_again_for_its_epoch_replaces_the_one_before() {
+fn an_epoch_keeps_its_first_close_and_its_newest() {
     let dir = tempfile::tempdir().unwrap();
     let closes = closes(dir.path(), &[1]);
-    let again = Closed {
-        height: 99,
-        ..closed(1)
-    };
-    closes.keep(again.clone()).unwrap();
-    assert_eq!(closes.of(1).as_deref(), Some(&again));
+    for height in [8, 9, 11] {
+        closes.keep(inside(1, height)).unwrap();
+    }
+    assert_eq!(heights(&closes), [7, 11]);
+    assert_eq!(closes.of(1).map(|closed| closed.height), Some(7));
+    assert_eq!(closes.at(11).as_deref(), Some(&inside(1, 11)));
+    assert_eq!(closes.at(9), None);
     drop(closes);
-    assert_eq!(opened(dir.path()).of(1).as_deref(), Some(&again));
+    assert_eq!(heights(&opened(dir.path())), [7, 11]);
+}
+
+#[test]
+fn the_block_after_a_close_is_its_opening_and_goes_with_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let closes = closes(dir.path(), &[1]);
+    closes.keep(inside(1, 9)).unwrap();
+    let after = |height| Opened {
+        height,
+        block: vec![height as u8],
+        certificate: Vec::new(),
+    };
+    closes.open(after(9)).unwrap();
+    closes.open(after(10)).unwrap();
+    assert_eq!(closes.opening(10), None);
+    assert_eq!(
+        closes.newest_opened().map(|(closed, _)| closed.height),
+        Some(9)
+    );
+    closes.keep(inside(1, 12)).unwrap();
+    assert_eq!(closes.opening(9), None);
+    assert_eq!(closes.newest_opened(), None);
+    drop(closes);
+    assert_eq!(heights(&opened(dir.path())), [7, 12]);
 }

@@ -99,7 +99,7 @@ fn a_settled_row_binds_its_packet_and_reads_back_in_an_answer() {
     .concat();
     assert_eq!(abi::encode(&settled), fields);
     let answer = Acked {
-        epoch: 5,
+        height: 5,
         header: None,
         acks: vec![ProvenAck {
             settled,
@@ -110,11 +110,12 @@ fn a_settled_row_binds_its_packet_and_reads_back_in_an_answer() {
 }
 
 #[test]
-fn a_proven_delivery_with_no_low_water_and_no_packets_is_exactly_the_deliver_head() {
+fn a_proven_delivery_with_no_header_no_low_water_and_no_packets_is_exactly_the_deliver_head() {
     use abi::role::crosspond::DELIVER_HEAD;
     let bare = Op::DeliverProven {
         from: [1; 32],
-        epoch: u64::MAX,
+        height: u64::MAX,
+        header: None,
         low: None,
         packets: Vec::new(),
     };
@@ -228,7 +229,8 @@ fn the_crosspond_role_takes_its_ops_at_their_tags() {
             9,
             Op::DeliverProven {
                 from: network,
-                epoch: 1,
+                height: 1,
+                header: None,
                 low: Some(ProvenLow {
                     n: 2,
                     proof: proof(),
@@ -250,7 +252,7 @@ fn the_crosspond_role_takes_its_ops_at_their_tags() {
             Op::Acked {
                 from: network,
                 acked: Acked {
-                    epoch: 3,
+                    height: 3,
                     header: None,
                     acks: Vec::new(),
                 },
@@ -375,7 +377,7 @@ fn a_relay_frame_makes_room_for_its_envelopes_target_deliver_fields_and_longest_
         LONGEST_OP_PROOF,
         RELAY_FRAME_ROOM,
     ];
-    assert_eq!(terms, [115, 159, 58, 3924, 4320]);
+    assert_eq!(terms, [115, 159, 59, 3924, 4321]);
 }
 
 #[test]

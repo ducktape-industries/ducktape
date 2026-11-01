@@ -1,12 +1,12 @@
 //! The crosspond relay over halo's `ducktape/crosspond` lane. To each linked network this node
-//! carries what its own network owes it (an epoch's header, proven packets with the low-water
-//! mark, proven acks), and it lands on its own chain what that network's relay carries here.
+//! carries what its own network owes it (proven packets with the low-water mark and the header
+//! they are proven under, proven acks), and it lands on its own chain what that network's relay carries here.
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use abi::role;
 use abi::role::crosspond::{
-    Link, Op, Packet, Proven, ProvenLow, Query, Receipt, Reply, low_key, settled_key,
+    Header, Link, Op, Packet, Proven, ProvenLow, Query, Receipt, Reply, low_key, settled_key,
 };
 use abi::{NetworkId, Origin, ProgramId, Refusal, Scan, reason};
 use borsh::{BorshDeserialize, BorshSerialize};
@@ -425,9 +425,17 @@ impl<E: Context> Pusher<'_, E> {
         let serving = |program: &str| view.sync().serving(program).cloned();
         if !unsent.is_empty() {
             let (closed, first) = self.covering(&serving, &program, &unsent, held).await?;
-            self.header(&mut there, &here, row.as_ref(), &closed)
-                .await?;
-            held = Some(closed.epoch);
+            let stepping = row.as_ref().is_none_or(|row| row.trusted < closed.epoch);
+            if stepping {
+                self.header(&mut there, &here, row.as_ref(), &closed)
+                    .await?;
+            }
+            let header = self.riding(&here, &closed, &first).await?;
+            if header.is_none() && !stepping {
+                self.header(&mut there, &here, row.as_ref(), &closed)
+                    .await?;
+            }
+            held = Some(closed.height);
             let low = self.low(&view, &serving, &closed, &program).await?;
             let prover = Prover {
                 serving: &serving,
@@ -435,7 +443,7 @@ impl<E: Context> Pusher<'_, E> {
                 program: &program,
             };
             let rest = unsent.into_iter().skip(1);
-            let op = packed(self.daemon, &here, low, first, rest, &prover).await?;
+            let op = packed(self.daemon, &here, header, low, first, rest, &prover).await?;
             if let Landed::Refused(refusal) = there.land(op).await? {
                 return Err(Stop::Failed(sentence(&refusal)));
             }
@@ -449,12 +457,10 @@ impl<E: Context> Pusher<'_, E> {
                 .filter(|seq| still.contains(seq))
                 .collect();
             if !seqs.is_empty() {
-                let held_there = there.link().await?.and_then(|row| row.header);
                 let rows =
                     settled_rows(&view, &program, &self.link, &seqs).map_err(Stop::Failed)?;
                 let asked = Asked {
                     program: &program,
-                    held: held_there,
                     rows,
                 };
                 let acked = records::acked(&self.daemon.crosspond, &serving, asked)
@@ -466,10 +472,10 @@ impl<E: Context> Pusher<'_, E> {
                 }
             }
         }
-        if let Some(epoch) = held {
+        if let Some(height) = held {
             let links = self.links.iter().copied();
-            if let Err(error) = self.daemon.crosspond.held(self.link, epoch, links) {
-                tracing::warn!(target: TARGET, event = "closes_kept", epoch, %error, "this node keeps the epoch-close records below epoch {epoch}: dropping them failed");
+            if let Err(error) = self.daemon.crosspond.held(self.link, height, links) {
+                tracing::warn!(target: TARGET, event = "closes_kept", height, %error, "this node keeps the close records below height {height}: dropping them failed");
             }
         }
         Ok(())
@@ -580,16 +586,15 @@ impl<E: Context> Pusher<'_, E> {
         F: Fn(&str) -> Option<Arc<Serving<E>>>,
     {
         let tip = *self.daemon.tips.borrow();
-        let network = &self.daemon.network;
         let Some(first) = unsent.first() else {
             return Err(Stop::Unclosed(tip));
         };
         for closed in self.daemon.crosspond.newest_first() {
-            let older = held.is_some_and(|held| closed.epoch < held);
+            let older = held.is_some_and(|held| closed.height < held);
             if older {
                 break;
             }
-            let unfinal = tip < network.first(closed.epoch);
+            let unfinal = tip <= closed.height;
             if unfinal {
                 continue;
             }
@@ -602,8 +607,7 @@ impl<E: Context> Pusher<'_, E> {
                 return Ok((closed, proven));
             }
         }
-        let next_open = (tip / network.epoch_length + 1) * network.epoch_length;
-        Err(Stop::Unclosed(next_open))
+        Err(Stop::Unclosed(tip + 1))
     }
 
     async fn header(
@@ -614,7 +618,7 @@ impl<E: Context> Pusher<'_, E> {
         closed: &Closed,
     ) -> Result<(), Stop> {
         let held = row.and_then(|row| row.header);
-        if held >= Some(closed.epoch) {
+        if held == Some(closed.height) {
             return Ok(());
         }
         let refusal = match self.land_header(there, here, closed).await? {
@@ -639,17 +643,38 @@ impl<E: Context> Pusher<'_, E> {
         }
     }
 
+    async fn riding(
+        &self,
+        here: &NetworkId,
+        closed: &Closed,
+        first: &Proven,
+    ) -> Result<Option<Header>, Stop> {
+        let header = self.built(closed).await?;
+        let alone = Op::DeliverProven {
+            from: *here,
+            height: closed.height,
+            header: Some(header.clone()),
+            low: None,
+            packets: vec![first.clone()],
+        };
+        Ok(carried(self.daemon, &alone).then_some(header))
+    }
+
+    async fn built(&self, closed: &Closed) -> Result<Header, Stop> {
+        let view = self.daemon.view().map_err(stopped)?;
+        let serving = |program: &str| view.sync().serving(program).cloned();
+        records::header(self.anchors, serving, closed)
+            .await
+            .map_err(|unbuilt| Stop::Failed(unbuilt.to_string()))
+    }
+
     async fn land_header(
         &self,
         there: &mut There<'_, Stream>,
         here: &NetworkId,
         closed: &Closed,
     ) -> Result<Landed, Stop> {
-        let view = self.daemon.view().map_err(stopped)?;
-        let serving = |program: &str| view.sync().serving(program).cloned();
-        let header = records::header(self.anchors, &self.daemon.network, serving, closed)
-            .await
-            .map_err(|unbuilt| Stop::Failed(unbuilt.to_string()))?;
+        let header = self.built(closed).await?;
         there
             .land(Op::Header {
                 from: *here,
@@ -814,6 +839,7 @@ impl<F> Prover<'_, F> {
 async fn packed<E: Context, F>(
     daemon: &Daemon<E>,
     here: &NetworkId,
+    header: Option<Header>,
     low: Option<ProvenLow>,
     first: Proven,
     mut rest: impl Iterator<Item = Packet>,
@@ -824,7 +850,8 @@ where
 {
     let deliver = |low: Option<ProvenLow>, packets: Vec<Proven>| Op::DeliverProven {
         from: *here,
-        epoch: prover.closed.epoch,
+        height: prover.closed.height,
+        header: header.clone(),
         low,
         packets,
     };

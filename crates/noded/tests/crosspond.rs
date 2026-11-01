@@ -418,11 +418,11 @@ fn a_packet_relayed_over_halo_lands_there_and_its_proven_ack_lands_here() {
         let link: Link = abi::decode(&link.unwrap()).unwrap();
         let last = link.header.expect("the relay landed a header");
         let mut headers = Vec::new();
-        for epoch in 0..=last {
-            let kept = b.state_value(PROGRAM, &header_key(&here_id, epoch)).await;
+        for height in 0..=last {
+            let kept = b.state_value(PROGRAM, &header_key(&here_id, height)).await;
             let landed = kept
                 .unwrap()
-                .map(|header| (epoch, abi::decode(&header).unwrap()));
+                .map(|header| (height, abi::decode(&header).unwrap()));
             headers.extend(landed);
         }
         let mut proven = Vec::new();
@@ -504,7 +504,8 @@ fn light_client(here: &Seat, headers: Vec<(u64, Header)>, mut proven: Vec<Proven
         proven.retain(|each| {
             let deliver = Op::DeliverProven {
                 from: here_id,
-                epoch,
+                height: epoch,
+                header: None,
                 low: None,
                 packets: vec![each.clone()],
             };
@@ -609,7 +610,8 @@ fn low_client(
         &chain,
         Op::DeliverProven {
             from: here_id,
-            epoch,
+            height: epoch,
+            header: None,
             low: Some(low),
             packets: Vec::new(),
         },
@@ -726,7 +728,7 @@ fn stopped(seat: &Seat, live: Live, runtime: &::tokio::runtime::Runtime) {
 
 struct Crossed {
     headers: Vec<(u64, Header)>,
-    delivered: Vec<(u64, Proven)>,
+    delivered: Vec<Proven>,
 }
 
 #[test]
@@ -813,22 +815,30 @@ fn packets_cross_once_in_order_while_the_validators_turn_over_and_the_relay_rest
         let r = &live_c.client;
         acks(r, &there_id, 3).await;
         let link = link_there(&t).await;
-        assert_eq!(link.header, Some(epoch_of(halted) + 1));
+        let last = link.header.expect("the relay landed a header");
+        assert!(last > second, "the third packet proves past the second");
         assert_eq!(link.next_in, 4);
         let mut headers = Vec::new();
-        for epoch in first..=epoch_of(halted) + 1 {
-            let key = header_key(&here_id, epoch);
+        for height in first..=last {
+            let key = header_key(&here_id, height);
             let kept = t.state_value(PROGRAM, &key).await.unwrap();
-            let landed = kept.map(|header| (epoch, abi::decode(&header).unwrap()));
+            let landed = kept.map(|header| (height, abi::decode(&header).unwrap()));
             headers.extend(landed);
         }
-        let landed: Vec<u64> = headers.iter().map(|(epoch, _)| *epoch).collect();
-        let between: Vec<u64> = (first..=second).collect();
-        assert_eq!(landed, [between, vec![epoch_of(halted) + 1]].concat());
+        let stepped: std::collections::BTreeSet<u64> = headers
+            .iter()
+            .map(|(height, _)| epoch_of(height + 1))
+            .collect();
+        let turned: std::collections::BTreeSet<u64> =
+            (epoch_of(first + 1)..=epoch_of(second + 1)).collect();
+        assert!(
+            stepped.is_superset(&turned),
+            "the relay landed a header in each epoch the set turned over in: {stepped:?}"
+        );
         let mut delivered = Vec::new();
-        for (seq, epoch) in [(1, first), (2, second), (3, epoch_of(halted) + 1)] {
+        for seq in [1, 2, 3] {
             let proven: Proven = held(&t, PROGRAM, &proven_key(&here_id, seq)).await;
-            delivered.push((epoch, proven));
+            delivered.push(proven);
         }
         c.stop(r).await;
         b.stop(&live_b.client).await;
@@ -841,8 +851,8 @@ fn packets_cross_once_in_order_while_the_validators_turn_over_and_the_relay_rest
 
     let opened = opening(&[a, b, c], TURNING);
     let chain = light_chain(&opened);
-    let mut delivered = crossed.delivered.iter().peekable();
-    for (epoch, header) in &crossed.headers {
+    let mut delivered = crossed.delivered.clone();
+    for (height, header) in &crossed.headers {
         let header = header.clone();
         relayed(
             &chain,
@@ -852,16 +862,21 @@ fn packets_cross_once_in_order_while_the_validators_turn_over_and_the_relay_rest
             },
         )
         .unwrap();
-        while let Some((_, proven)) = delivered.next_if(|(at, _)| at == epoch) {
+        delivered.retain(|proven| {
             let deliver = Op::DeliverProven {
                 from: here_id,
-                epoch: *epoch,
+                height: *height,
+                header: None,
                 low: None,
                 packets: vec![proven.clone()],
             };
-            relayed(&chain, deliver).unwrap();
-        }
+            relayed(&chain, deliver).is_err()
+        });
     }
+    assert!(
+        delivered.is_empty(),
+        "each proven packet binds under a header the far chain took"
+    );
     let unported: Vec<(u64, String)> = receipts(&chain)
         .into_iter()
         .map(|Receipt { seq, result }| {
@@ -881,7 +896,7 @@ fn packets_cross_once_in_order_while_the_validators_turn_over_and_the_relay_rest
 
     let leaping = light_chain(&opened);
     let header_of = |wanted: u64| {
-        let found = crossed.headers.iter().find(|(epoch, _)| *epoch == wanted);
+        let found = crossed.headers.iter().find(|(height, _)| *height == wanted);
         found.map(|(_, header)| header.clone()).unwrap()
     };
     relayed(

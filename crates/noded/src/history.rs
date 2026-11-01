@@ -179,8 +179,15 @@ impl History {
         self.span.load().as_deref().copied()
     }
 
-    pub(crate) fn keep_close(&self, epoch: u64, record: Vec<u8>) -> Result<()> {
-        Ok(self.db.put(close_key(epoch), record)?)
+    pub(crate) fn keep_close(&self, height: u64, record: Vec<u8>) -> Result<()> {
+        Ok(self.db.put(close_key(height), record)?)
+    }
+
+    pub(crate) fn forget_close(&self, height: u64) -> Result<()> {
+        let mut batch = WriteBatch::new();
+        batch.delete(close_key(height));
+        batch.delete(opening_key(height));
+        Ok(self.db.write(batch)?)
     }
 
     pub(crate) fn closes(&self) -> Result<Vec<Vec<u8>>> {
@@ -193,8 +200,8 @@ impl History {
         Ok(closes)
     }
 
-    pub(crate) fn keep_opening(&self, epoch: u64, record: Vec<u8>) -> Result<()> {
-        Ok(self.db.put(opening_key(epoch), record)?)
+    pub(crate) fn keep_opening(&self, height: u64, record: Vec<u8>) -> Result<()> {
+        Ok(self.db.put(opening_key(height), record)?)
     }
 
     pub(crate) fn openings(&self) -> Result<Vec<Vec<u8>>> {
@@ -207,15 +214,15 @@ impl History {
         Ok(openings)
     }
 
-    pub(crate) fn forget_closes_before(&self, epoch: u64) -> Result<()> {
+    pub(crate) fn forget_closes_before(&self, height: u64) -> Result<()> {
         let mut batch = WriteBatch::new();
-        for entry in self.db.iter(Some(CLOSE), Some(&close_key(epoch)), false)? {
+        for entry in self.db.iter(Some(CLOSE), Some(&close_key(height)), false)? {
             let (key, _) = entry?;
             batch.delete(key);
         }
         for entry in self
             .db
-            .iter(Some(OPENING), Some(&opening_key(epoch)), false)?
+            .iter(Some(OPENING), Some(&opening_key(height)), false)?
         {
             let (key, _) = entry?;
             batch.delete(key);
@@ -227,12 +234,12 @@ impl History {
     }
 }
 
-fn close_key(epoch: u64) -> Vec<u8> {
-    [CLOSE, &epoch.to_be_bytes()].concat()
+fn close_key(height: u64) -> Vec<u8> {
+    [CLOSE, &height.to_be_bytes()].concat()
 }
 
-fn opening_key(epoch: u64) -> Vec<u8> {
-    [OPENING, &epoch.to_be_bytes()].concat()
+fn opening_key(height: u64) -> Vec<u8> {
+    [OPENING, &height.to_be_bytes()].concat()
 }
 
 fn summary_key(height: u64) -> Vec<u8> {

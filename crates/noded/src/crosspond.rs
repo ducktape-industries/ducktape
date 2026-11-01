@@ -1,5 +1,5 @@
-//! What the node records at each epoch close and opening for crosspond, and the headers, packet
-//! proofs, low-water proofs and proven acks it builds from those records. Written where `run.rs`
+//! What the node records for crosspond at each epoch close and each block that writes crosspond's
+//! state, with the block after it, and the headers, packet, low-water and ack proofs it builds. Written where `run.rs`
 //! applies blocks; read by the crosspond relay in `relay.rs`, which carries them over halo.
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
@@ -32,7 +32,7 @@ pub struct Closed {
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct Opened {
-    pub epoch: u64,
+    pub height: u64,
     pub block: Vec<u8>,
     pub certificate: Vec<u8>,
 }
@@ -55,7 +55,7 @@ impl Closes {
                     refusal.sentence
                 ))
             })?;
-            closed.insert(record.epoch, Arc::new(record));
+            closed.insert(record.height, Arc::new(record));
         }
         let mut opened = BTreeMap::new();
         for record in kept.openings()? {
@@ -65,7 +65,7 @@ impl Closes {
                     refusal.sentence
                 ))
             })?;
-            opened.insert(record.epoch, Arc::new(record));
+            opened.insert(record.height, Arc::new(record));
         }
         Ok(Closes {
             closed: ArcSwap::from_pointee(closed),
@@ -89,10 +89,12 @@ impl Closes {
             .commitments()
             .map(|(program, commitment)| (program.clone(), commitment.serving().size()))
             .collect();
-        for (_, commitment) in store.commitments() {
-            commitment
-                .hold(self.proven_closes)
-                .map_err(host::Error::from)?;
+        if network.closes_an_epoch(height) {
+            for (_, commitment) in store.commitments() {
+                commitment
+                    .hold(self.proven_closes)
+                    .map_err(host::Error::from)?;
+            }
         }
         let validators = node
             .epoch_validators(epoch)?
@@ -116,38 +118,53 @@ impl Closes {
     }
 
     pub(crate) fn keep(&self, closed: Closed) -> Result<()> {
-        self.kept.keep_close(closed.epoch, abi::encode(&closed))?;
+        self.kept.keep_close(closed.height, abi::encode(&closed))?;
+        let between = between(&self.closed.load(), &closed);
         let closed = Arc::new(closed);
         self.closed.rcu(|closes| {
             let mut closes = BTreeMap::clone(closes);
-            closes.insert(closed.epoch, closed.clone());
+            closes.insert(closed.height, closed.clone());
+            for height in &between {
+                closes.remove(height);
+            }
             closes
         });
+        self.opened.rcu(|openings| {
+            let mut openings = BTreeMap::clone(openings);
+            for height in &between {
+                openings.remove(height);
+            }
+            openings
+        });
+        for height in between {
+            self.kept.forget_close(height)?;
+        }
         Ok(())
     }
 
     pub(crate) fn open(&self, opened: Opened) -> Result<()> {
-        let closed = self.of(opened.epoch).is_some();
+        let closed = self.at(opened.height).is_some();
         if !closed {
             return Ok(());
         }
-        self.kept.keep_opening(opened.epoch, abi::encode(&opened))?;
+        self.kept
+            .keep_opening(opened.height, abi::encode(&opened))?;
         let opened = Arc::new(opened);
         self.opened.rcu(|openings| {
             let mut openings = BTreeMap::clone(openings);
-            openings.insert(opened.epoch, opened.clone());
+            openings.insert(opened.height, opened.clone());
             openings
         });
         Ok(())
     }
 
-    pub(crate) fn opening(&self, epoch: u64) -> Option<Arc<Opened>> {
-        self.opened.load().get(&epoch).cloned()
+    pub(crate) fn opening(&self, height: u64) -> Option<Arc<Opened>> {
+        self.opened.load().get(&height).cloned()
     }
 
     pub(crate) fn newest_opened(&self) -> Option<(Arc<Closed>, Arc<Opened>)> {
         self.newest_first().into_iter().find_map(|closed| {
-            let opened = self.opening(closed.epoch)?;
+            let opened = self.opening(closed.height)?;
             Some((closed, opened))
         })
     }
@@ -157,18 +174,26 @@ impl Closes {
     }
 
     pub fn of(&self, epoch: u64) -> Option<Arc<Closed>> {
-        self.closed.load().get(&epoch).cloned()
+        let closes = self.closed.load();
+        closes
+            .values()
+            .find(|closed| closed.epoch == epoch)
+            .cloned()
+    }
+
+    pub fn at(&self, height: u64) -> Option<Arc<Closed>> {
+        self.closed.load().get(&height).cloned()
     }
 
     pub(crate) fn held(
         &self,
         link: NetworkId,
-        epoch: u64,
+        height: u64,
         links: impl IntoIterator<Item = NetworkId>,
     ) -> Result<()> {
         self.held.rcu(|held| {
             let mut held = BTreeMap::clone(held);
-            held.insert(link, epoch);
+            held.insert(link, height);
             held
         });
         let Some(floor) = floor(&self.held.load(), links) else {
@@ -184,6 +209,15 @@ impl Closes {
             .rcu(|openings| BTreeMap::clone(openings).split_off(&floor));
         self.kept.forget_closes_before(floor)
     }
+}
+
+fn between(closes: &BTreeMap<u64, Arc<Closed>>, newest: &Closed) -> Vec<u64> {
+    let mut earlier = closes
+        .values()
+        .filter(|closed| closed.epoch == newest.epoch && closed.height < newest.height)
+        .map(|closed| closed.height);
+    earlier.next();
+    earlier.collect()
 }
 
 fn floor(
@@ -203,11 +237,11 @@ pub enum Unbuilt {
     Block(u64),
     #[error("this node holds no certificate for height {0}")]
     Certificate(u64),
-    #[error("the close of epoch {0} recorded no log size for {1}")]
+    #[error("the close at height {0} recorded no log size for {1}")]
     Unsized(u64, ProgramId),
     #[error("this node serves no commitment of {0}")]
     Unserved(ProgramId),
-    #[error("this node holds no epoch close whose opening block it recorded")]
+    #[error("this node holds no close whose next block it recorded")]
     Unopened,
     #[error("the {program} log no longer proves {key} at size {size}")]
     Unproven {
@@ -221,21 +255,20 @@ pub enum Unbuilt {
 
 pub async fn header<E: Context>(
     marshal: &MarshalMailbox,
-    network: &Network,
     serving: impl Fn(&str) -> Option<Arc<Serving<E>>>,
     closed: &Closed,
 ) -> std::result::Result<Header, Unbuilt> {
-    let first = network.first(closed.epoch);
+    let next = closed.height + 1;
     let block = marshal
-        .get_block(Height::new(first))
+        .get_block(Height::new(next))
         .await
-        .ok_or(Unbuilt::Block(first))?;
+        .ok_or(Unbuilt::Block(next))?;
     let certificate = marshal
-        .get_finalization(Height::new(first))
+        .get_finalization(Height::new(next))
         .await
-        .ok_or(Unbuilt::Certificate(first))?;
+        .ok_or(Unbuilt::Certificate(next))?;
     let opened = Opened {
-        epoch: closed.epoch,
+        height: closed.height,
         block: block.encode().to_vec(),
         certificate: certificate.encode().to_vec(),
     };
@@ -294,7 +327,6 @@ pub async fn low<E: Context>(
 
 pub struct Asked<'a> {
     pub program: &'a str,
-    pub held: Option<u64>,
     pub rows: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
@@ -303,16 +335,9 @@ pub async fn acked<E: Context>(
     serving: &impl Fn(&str) -> Option<Arc<Serving<E>>>,
     asked: Asked<'_>,
 ) -> std::result::Result<Acked, Unbuilt> {
-    let Asked {
-        program,
-        held,
-        rows,
-    } = asked;
+    let Asked { program, rows } = asked;
     let (closed, opened) = closes.newest_opened().ok_or(Unbuilt::Unopened)?;
-    let header = match held == Some(closed.epoch) {
-        true => None,
-        false => Some(header_of(serving, &closed, &opened).await?),
-    };
+    let header = Some(header_of(serving, &closed, &opened).await?);
     let mut acks = Vec::new();
     for (key, value) in rows {
         let Ok(settled) = abi::decode::<Settled>(&value) else {
@@ -326,7 +351,7 @@ pub async fn acked<E: Context>(
         acks.push(ProvenAck { settled, proof });
     }
     Ok(Acked {
-        epoch: closed.epoch,
+        height: closed.height,
         header,
         acks,
     })
@@ -343,7 +368,7 @@ pub async fn rows<E: Context>(
     let size = *closed
         .sizes
         .get(&program)
-        .ok_or_else(|| Unbuilt::Unsized(closed.epoch, program.clone()))?;
+        .ok_or_else(|| Unbuilt::Unsized(closed.height, program.clone()))?;
     let log = serving(&program).ok_or_else(|| Unbuilt::Unserved(program.clone()))?;
     let pages = Some(NonZeroU64::MIN);
     let mut proven = Vec::with_capacity(rows.len());
@@ -387,7 +412,7 @@ async fn prove<E: Context>(
     let size = *closed
         .sizes
         .get(program)
-        .ok_or_else(|| Unbuilt::Unsized(closed.epoch, program.to_owned()))?;
+        .ok_or_else(|| Unbuilt::Unsized(closed.height, program.to_owned()))?;
     let log = serving(program).ok_or_else(|| Unbuilt::Unserved(program.to_owned()))?;
     log.op_proof(size, key, value)
         .await?

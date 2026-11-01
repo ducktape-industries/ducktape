@@ -677,28 +677,32 @@ that digest trusts, and lands on its own chain, signed with its node key, only
 that network's `Header`, `DeliverProven` and `Acked`; it answers each landing
 with the receipt's refusal or none. While its
 `egress.toml` has a `[crosspond.*]` entry, or its network binds the
-`crosspond` role, the node records, at each block that closes an epoch, the
-program roots, the commitments' log sizes and the next epoch's validators, and
-at the next block, the epoch's first, that block and its certificate. It keeps
+`crosspond` role, the node records a close at each block that closes an epoch
+and at each block that writes crosspond's state: the program roots, the
+commitments' log sizes and the validators of the epoch after it, and at the next
+block, its opening, that block and its certificate. An epoch keeps its first
+close and its newest. It keeps
 the records in its block history (`history/` in the workspace), so they
 survive a restart, and records the close block again when a restart replays it.
 A node that starts recording records from the next close on; it holds no record
 of an earlier close. It proves the owed packets against
-the newest such record whose first block is final, waiting for the next close
-when the packets are newer. If the other network holds an older header of this
-one, the node lands a `Header` there first. Each header the node builds names
+the newest close whose opening is final, waiting one block
+when the packets are newer. If the other network trusts an earlier epoch than
+that close's, the node lands that close's `Header` there first. Each header the node builds names
 the certificate kind its validators sign with, `Ed25519SimplexFinalize`: ed25519
 signatures over `<network>_FINALIZE` in a simplex finalization certificate,
 the one kind the crosspond abi names. When that network refuses a header
 `not_yet`, because too few of the validators it trusts signed, the node lands
 the header of each recorded epoch in between, then that one again. Then it
 lands one `DeliverProven` with as many proven packets as one block there
-carries, and with its network's newest low-water row for that network proven
+carries, with the close's header when it fits beside the first packet (else it
+lands that `Header` alone first), and with its network's newest low-water row for that network proven
 at the same close when that row's write is in the close's log and fits beside
 the first packet. For each packet the other network settled that it still
 owes there, it lands one `Acked`: the settled rows with op proofs at its newest
-recorded close, with that close's header unless the other network holds its
-epoch, as many as one frame carries. The node checks none of what it lands:
+recorded close, with that close's header, as many as one frame carries. A
+frame that carries its header proves under it whatever header the other network
+holds by then. The node checks none of what it lands:
 the crosspond program that reads it does. A landing the other network refuses
 ends that round with its reason, and a validator that is not reached is tried
 again at the next block. A

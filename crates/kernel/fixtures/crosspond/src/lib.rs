@@ -1,5 +1,6 @@
 //! A crosspond program for the node's tests: it links networks, commits what it sends, takes a
-//! header whose validators hold more than a third of the set it trusts, takes deliveries unproven,
+//! header whose validators hold more than a third of the set it trusts, keyed by the height its
+//! block settles, takes deliveries unproven at a height it took a header of,
 //! keeps each header and packet it took, runs each op as a foreign user's message to its port,
 //! writes each packet's settled row once its result is final, writes a low row when told, and keeps
 //! each low-water proof a delivery carried, and keeps each ack it is given and drops the packet it
@@ -58,8 +59,16 @@ pub fn receipt_key(from: &NetworkId, seq: u64) -> Vec<u8> {
 }
 
 pub fn certified_epoch(certificate: &[u8]) -> Option<u64> {
+    varint(certificate)
+}
+
+pub fn proven_height(block: &[u8]) -> Option<u64> {
+    varint(block)?.checked_sub(1)
+}
+
+fn varint(bytes: &[u8]) -> Option<u64> {
     let mut value = 0u64;
-    for (index, byte) in certificate.iter().enumerate().take(10) {
+    for (index, byte) in bytes.iter().enumerate().take(10) {
         let bits = u64::from(byte & 0x7f);
         value |= bits.checked_shl(7 * index as u32)?;
         let last = byte & 0x80 == 0;
@@ -82,7 +91,7 @@ mod program {
 
     use crate::{
         LOW, SETTLE, Settle, acked_key, certified_epoch, header_key, link_key, lowered_key,
-        proven_key, receipt_key, receipts_of, trusted_key,
+        proven_height, proven_key, receipt_key, receipts_of, trusted_key,
     };
 
     const HOME: &[u8] = b"home";
@@ -140,6 +149,8 @@ mod program {
         let mut row = link(ctx, &from)?;
         let epoch = certified_epoch(&header.certificate)
             .ok_or_else(|| Refusal::new(reason::INVALID_INPUT, "the certificate names no epoch"))?;
+        let height = proven_height(&header.block)
+            .ok_or_else(|| Refusal::new(reason::INVALID_INPUT, "the block names no height"))?;
         let trusted: Vec<Vec<u8>> = ctx.record(trusted_key(&from))?.unwrap_or_default();
         let overlap = header
             .validators
@@ -156,11 +167,13 @@ mod program {
                 ),
             ));
         }
-        ctx.put(trusted_key(&from), &header.validators);
-        ctx.put(header_key(&from, epoch), &header);
-        row.validators = header.validators;
-        row.trusted = epoch;
-        row.header = Some(epoch);
+        ctx.put(header_key(&from, height), &header);
+        if row.header.is_none_or(|held| height > held) {
+            ctx.put(trusted_key(&from), &header.validators);
+            row.validators = header.validators;
+            row.trusted = epoch;
+            row.header = Some(height);
+        }
         ctx.put(link_key(&from), &row);
         Ok(())
     }
@@ -168,18 +181,16 @@ mod program {
     fn deliver(
         ctx: &mut Execute,
         from: NetworkId,
-        epoch: u64,
+        height: u64,
         acked: u64,
         packets: Vec<Proven>,
     ) -> Result<()> {
         let mut row = link(ctx, &from)?;
-        if row.header != Some(epoch) {
+        let taken: Option<Header> = ctx.record(header_key(&from, height))?;
+        if taken.is_none() {
             return Err(Refusal::new(
                 reason::STALE,
-                format!(
-                    "the link holds the header of epoch {:?}, not {epoch}",
-                    row.header
-                ),
+                format!("the link took no header proving height {height}"),
             ));
         }
         let prefix = receipts_of(&from);
@@ -325,32 +336,36 @@ mod program {
                 } => header(ctx, from, given),
                 Op::DeliverProven {
                     from,
-                    epoch,
+                    height,
+                    header: carried,
                     low,
                     packets,
                 } => {
+                    if let Some(carried) = carried {
+                        header(ctx, from, carried)?;
+                    }
                     let acked = low.as_ref().map_or(0, |low| low.n);
                     if let Some(low) = low {
-                        ctx.put(lowered_key(&from, low.n), &(epoch, low));
+                        ctx.put(lowered_key(&from, low.n), &(height, low));
                     }
-                    deliver(ctx, from, epoch, acked, packets)
+                    deliver(ctx, from, height, acked, packets)
                 }
                 Op::Acked {
                     from,
                     acked:
                         Acked {
-                            epoch,
+                            height,
                             header,
                             acks,
                         },
                 } => {
                     if let Some(header) = header {
-                        ctx.put(header_key(&from, epoch), &header);
+                        ctx.put(header_key(&from, height), &header);
                     }
                     for ack in acks {
                         let seq = ack.settled.seq;
                         ctx.delete(commitment_key(&from, seq));
-                        ctx.put(acked_key(&from, seq), &(epoch, ack));
+                        ctx.put(acked_key(&from, seq), &(height, ack));
                     }
                     Ok(())
                 }
