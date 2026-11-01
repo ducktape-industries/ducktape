@@ -1,0 +1,10 @@
+//! What a node serves beyond its contract, answered at `/v1/capabilities` as names:
+//! a client uses a capability only when its node names it, and passes over a name it does not know.
+
+pub const FLUSHED: &str = "flushed";
+
+pub const SERVED: &[&str] = &[FLUSHED];
+
+pub fn served() -> Vec<String> {
+    SERVED.iter().map(|name| name.to_string()).collect()
+}

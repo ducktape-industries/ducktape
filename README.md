@@ -1743,6 +1743,14 @@ the keys of a dropped frame among them; asks and reruns read that layer.
 Pings and the epoch cut are as on `/v1/changes`, and a frame that is not a
 `Watch` ends the socket.
 
+`/v1/capabilities` answers, as borsh `Vec<String>`, the names of what the node
+serves beyond its contract, all kept in `crates/noded/src/wire/capabilities.rs`.
+A client uses a capability only when its node names it and passes over a name
+it does not know, so a newer client never sends an older node a value it
+cannot decode. `flushed` is the flushed layer: `Layer::Flushed` in a query and
+`&flushed` on `/v1/watch`. A node from before the route answers 404, which a
+client reads as no capabilities.
+
 `POST /v1/blocks/facts` takes a borsh `noded::wire::FactsAsk` (`before`,
 `limit`) and answers a `FactsPage`: each block's facts, newest first, with the
 count of its transactions in place of them, and `listed_from` as `/v1/blocks`

@@ -1,3 +1,4 @@
+pub mod capabilities;
 pub mod storage;
 pub mod traffic;
 
@@ -16,6 +17,7 @@ pub const MOST_LISTED: u32 = crate::history::WINDOW as u32 + 1;
 
 pub mod route {
     pub const STATUS: &str = "/v1/status";
+    pub const CAPABILITIES: &str = "/v1/capabilities";
     pub const TRAFFIC: &str = "/v1/traffic";
     pub const STORAGE: &str = "/v1/storage";
     pub const SUBMIT: &str = "/v1/submit";

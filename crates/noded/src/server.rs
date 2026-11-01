@@ -187,6 +187,7 @@ fn router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
     let http = daemon.http.clone();
     let routes = Router::new()
         .route(route::STATUS, get(status::<E>))
+        .route(route::CAPABILITIES, get(capabilities))
         .route(route::NETWORK, get(network::<E>))
         .route(route::HALO_SELF, get(halo_self::<E>))
         .route(route::BLOB_GET, post(blob_get::<E>))
@@ -456,6 +457,10 @@ impl IntoResponse for Encoded {
 
 async fn status<E: Context>(ctx: Ctx<E>) -> Encoded {
     Encoded(ctx.view().status())
+}
+
+async fn capabilities() -> Reply<Vec<String>> {
+    Reply::Answered(crate::wire::capabilities::served())
 }
 
 async fn network<E: Context>(ctx: Ctx<E>) -> Reply<Network> {
@@ -1744,6 +1749,18 @@ mod tests {
         tips.send_replace(6);
         assert!(heights.next().await.is_none(), "past it the hold ends");
         assert!(!blobs.retention().keeps(5), "and what it kept is let go");
+    }
+
+    #[tokio::test]
+    async fn capabilities_answers_every_name_the_node_serves() {
+        let response = capabilities().await.into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let names: Vec<String> = abi::decode(&body).unwrap();
+        assert_eq!(names, vec![crate::wire::capabilities::FLUSHED.to_string()]);
     }
 
     #[tokio::test]
