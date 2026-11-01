@@ -22,6 +22,7 @@
 #   crates/sandbox/    — a run's command confined to its folders and ports, by
 #                        Landlock and seccomp on Linux or Seatbelt on macOS
 #   bin/node           — the `ducktape` binary: the node and its CLI
+#   bin/init           — `ducktape-init`, PID 1 of a Ducktape OS image (ops/os/)
 
 [workspace]
 resolver = "2"
@@ -49,6 +50,7 @@ members = [
     "crates/sandbox",
     "crates/local-tools",
     "bin/node",
+    "bin/init",
 ]
 exclude = ["crates/kernel/fixtures"]
 

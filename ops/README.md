@@ -216,6 +216,49 @@ A roll to a new node contract follows `node-roll/README.md`: who is told, what i
   qa's `feat/duck-push` at that commit, put as a blob (`blob_put`) and
   copied there, and this file names it.
 
+## A Ducktape OS image
+
+`os/build.sh <out> <state size>` builds a Ducktape OS image without root, from this
+tree: `<out>/ducktape-os.raw`, a UEFI x86_64 GPT disk of three partitions.
+- The ESP holds one UKI at `EFI/BOOT/BOOTX64.EFI`: systemd-boot's stub carrying Ubuntu
+  noble's kernel, the cmdline `console=tty0 console=ttyS0 panic=-1` and an initramfs of
+  `ducktape-init` (`bin/init`, static) alone. It is twice the UKI, room for a second one.
+- `ducktape-system` is a read-only squashfs root: udev, cage, Mesa's DRI drivers, the
+  DMZ cursor theme and DejaVu fonts with all they depend on, the kernel's modules,
+  `ducktape` (`bin/node`), the ducktape app's published Linux archive at `/opt/ducktape`
+  (the stable channel's at `APP_PUBLISHED`, default `https://dl.ducktape.industries/app`;
+  `APP_SHA` picks another), and the packages of every library those binaries need.
+- `ducktape-state` is ext4 of `<state size>`, the machine's only writable disk.
+
+`os/packages.sh` resolves Ubuntu packages, their dependencies and the package of each
+soname from noble's indexes on `UBUNTU_MIRROR` (default
+`https://archive.ubuntu.com/ubuntu`) and checks each sha256; `<out>/manifest` and
+`<out>/packages` name what went in.
+
+`ducktape-init` mounts the kernel's filesystems and `/dev/shm`, finds both partitions by
+GPT name, mounts `ducktape-system` as `/` and `ducktape-state` at `/state`, starts udevd and
+settles devices, then keeps the first ethernet link configured over DHCP (renewing at T1,
+rebinding at T2, dropping the address when the lease ends, starting again 10 s after any
+error). It reads the node key from `/state/ducktape` with `ducktape identity`, minting it
+with `--create` on the first boot, and prints `node key <hex> minted` (or `kept`).
+`/state/mode` holds `server`, the default when it is absent, or `desktop`, which adds a
+session: cage, a kiosk Wayland compositor, showing the app on the whole display, with
+`/state/home` as its home and its log on the console. Until the workspace holds
+`node.toml` the machine stands by (`standby: waiting for /state/ducktape/node.toml`);
+once it does, it runs `ducktape run` on that workspace. Every service that exits starts
+again after 100 ms, doubling for each failure in a row up to 64 s. SIGTERM, SIGINT
+(Ctrl-Alt-Del) or SIGPWR stop every service and then every other process, killing what
+remains after 90 s, close `/state` and power off.
+
+`os/qemu-check.sh <image> <out>` boots the image three times in QEMU (TCG, OVMF, user
+networking) from Ubuntu's packages, without root or KVM: in server mode to standby with a
+new key, then Ctrl-Alt-Del to power-off; in desktop mode to standby with the same key and
+the app drawing, kept as `<out>/desktop.png`; and with `node.toml` written, running the
+node and stopping it. Between boots it edits the state partition with debugfs, and refuses
+one left unclean. Each boot's console is `<out>/boot-N.log` and `<out>/result` sums them
+up; `BOOT_BOUND` (seconds) bounds a boot that hangs. On a compute machine:
+`ops/os/build.sh $WORK/image 1G && ops/os/qemu-check.sh $WORK/image/ducktape-os.raw $OUT`.
+
 ## duckpond's alarms
 
 - `k8s/watch/watch.py` is watch, a read-only daemon off the chain. It

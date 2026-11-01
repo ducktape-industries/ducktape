@@ -1852,6 +1852,7 @@ once.
 | Blobs | `crates/blob/` | `blob`: the framing a blob's id hashes and the blobs program's contract (wasm32, no features); the content-addressed store (feature `store`); and the service a node gathers, serves and receipts blobs with over halo (feature `node`) |
 | Network | `crates/networking/halo/`, `crates/networking/live-wire/` | `halo`, the network between members off consensus: QUIC on UDP at each member's registered halo address, admission of current members by node key, lanes bound by name over the halo role's table, the egress pacer and its priority classes; `live-wire`, the messages a desktop client and a node speak to publish and subscribe to live tracks, which a client links on its own |
 | Daemon | `crates/noded/`, `bin/node/` | The `/v1` HTTP and WebSocket surface, the lookup mesh, the workspace on disk, the client, and the `ducktape` binary |
+| OS image | `bin/init/`, `ops/os/` | `ducktape-init`, PID 1 of a Ducktape OS image: the switch to the system partition, the state partition, udev, DHCP, and the supervision of the node and, in desktop mode, the app's session; the scripts that build the image without root and boot it in QEMU (`ops/README.md` § A Ducktape OS image) |
 
 
 ### Halo lane traffic
