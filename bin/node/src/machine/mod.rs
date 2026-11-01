@@ -29,7 +29,7 @@ use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
 
 use crate::{Sentence as _, json as said};
-use backend::{Forge, Workload, Wrapping};
+use backend::{Forge, Outputs, Workload, Wrapping};
 use decide::{End, Ended, Ending, Outcome, Phase, Unsaid};
 
 const RESOURCES: &str = "ducktape-industries/resources";
@@ -866,17 +866,19 @@ impl Offered {
             .await
             .unwrap_or_else(|error| (Vec::new(), vec![error]));
         let (talk, at, block_ms) = (&shared.talk, &dir, shared.block_ms);
-        let putting = move || out::outputs(talk, at);
-        let outputs = match workload.outputs {
-            false => None,
-            true => match again(&talk.client, block_ms, name, "outputs", putting).await {
-                Ok(named) => Some(named),
-                Err(error) => {
-                    unpacked.push(format!("the outputs were not put: {error}"));
-                    outcome = decide::unkept(outcome);
-                    None
+        let outputs = match &workload.outputs {
+            Outputs::Files => None,
+            Outputs::Blobs { kind } => {
+                let putting = move || out::outputs(talk, at, kind);
+                match again(&talk.client, block_ms, name, "outputs", putting).await {
+                    Ok(named) => Some(named),
+                    Err(error) => {
+                        unpacked.push(format!("the outputs were not put: {error}"));
+                        outcome = decide::unkept(outcome);
+                        None
+                    }
                 }
-            },
+            }
         };
         let log = dir.join("log");
         let tail = backend::blocking(move || {
@@ -887,7 +889,7 @@ impl Offered {
         .await
         .unwrap_or_else(|error| format!("the log's last lines were not read: {error}"));
         let message = format!("compute run {name}: {}", outcome.word());
-        let with_out = !workload.outputs;
+        let with_out = workload.outputs == Outputs::Files;
         let keep = &workload.keep;
         let writing =
             move || out::written(talk, at, keep, message.clone(), packs.clone(), with_out);

@@ -1178,7 +1178,7 @@ from which the machine reads who sent it (egress `Sender`) and which
 resources placement it is (egress `Placed`).
 
 - `POST /v1/runs` `{toolchain, command, env, inputs, workdir, keep: {to,
-  outputs}, hold, label}`, each input `{path, forge: {repo, commit}}`, `{path, files: {path,
+  outputs, kind}, hold, label}`, each input `{path, forge: {repo, commit}}`, `{path, files: {path,
   snapshot}}` or `{path, blob}`, starts a run named `<machine>-<tag>-<request>`
   and answers 201 `{run: {name, requester, placement}}`; a toolchain the
   machine does not hold, or a forge input with no `git-remote-duck` on its
@@ -1221,9 +1221,12 @@ request 403 as forged, and nothing of it runs. The trust moves to each epoch it
 takes.
 
 When a run ends, its log goes into files under `keep.to` as one commit, with
-every file it wrote to `$OUT` unless `keep.outputs` is `blobs`, which puts
-each as a blob of kind `output` and names it in the end (`{path, blob,
-size}`). Exit 0 is `passed`, any other exit or a signal `failed`, a run it was
+every file it wrote to `$OUT` unless `keep.outputs` is `blobs` or `keep.kind`
+names a blob kind: then it puts each as a held blob of that kind (`output`
+when `outputs: blobs` names none) and names it in the end (`{path, blob,
+size}`), so code a run builds is held as kind `program` under its code id
+with no put of its bytes through a block. `keep.kind` with `outputs: files` is
+refused. Exit 0 is `passed`, any other exit or a signal `failed`, a run it was
 told to stop `cancelled`, and one it could not start or wait for `errored`;
 the machine reports that outcome to resources, with readings: `wall_ms` (from
 the call that started it), `cpu_ms` and `disk_written` (its tree's CPU time and

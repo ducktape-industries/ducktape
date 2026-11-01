@@ -19,7 +19,6 @@ use super::{FILES, Landing, Talk};
 use crate::{Sentence as _, json as said};
 
 const CHUNK: &str = "chunk";
-const OUTPUT: &str = "output";
 pub const CHUNK_SIZE: u64 = 1 << 20;
 const PACKS: &str = "/shared/compute/packs";
 
@@ -229,35 +228,40 @@ fn chunked(files: &[(PathBuf, String)], pieces: &Path) -> Result<Chunked, String
     Ok(chunked)
 }
 
-pub async fn outputs(talk: &Talk, dir: &Path) -> Result<Vec<Value>, Unsaid> {
+pub async fn outputs(talk: &Talk, dir: &Path, kind: &str) -> Result<Vec<Value>, Unsaid> {
     let out = dir.join("out");
-    let (entries, uploads, named) = blocking(move || {
-        let mut files = Vec::new();
-        listed(&out, "", &mut files)?;
-        let mut entries: Vec<blob::contract::Entry> = Vec::new();
-        let mut uploads = Vec::new();
-        let mut named = Vec::new();
-        for (path, name) in files {
-            let entry = blob::file_entry(OUTPUT, &path).map_err(|refusal| refusal.sentence)?;
-            let under = name.strip_prefix("out/").unwrap_or(&name).to_owned();
-            let size = std::fs::metadata(&path).sentence()?.len();
-            named.push(json!({ "path": under, "blob": blob_json(&entry.id), "size": size }));
-            if !entries.iter().any(|held| held.id == entry.id) {
-                entries.push(entry);
-                uploads.push(Upload {
-                    kind: OUTPUT.to_owned(),
-                    path,
-                });
-            }
-        }
-        Ok((entries, uploads, named))
-    })
-    .await
-    .map_err(Unsaid::Refused)?;
+    let kind = kind.to_owned();
+    let (entries, uploads, named) = blocking(move || put_as(&out, &kind))
+        .await
+        .map_err(Unsaid::Refused)?;
     if !entries.is_empty() {
         put(talk, entries, uploads).await?;
     }
     Ok(named)
+}
+
+type PutAs = (Vec<blob::contract::Entry>, Vec<Upload>, Vec<Value>);
+
+fn put_as(out: &Path, kind: &str) -> Result<PutAs, String> {
+    let mut files = Vec::new();
+    listed(out, "", &mut files)?;
+    let mut entries: Vec<blob::contract::Entry> = Vec::new();
+    let mut uploads = Vec::new();
+    let mut named = Vec::new();
+    for (path, name) in files {
+        let entry = blob::file_entry(kind, &path).map_err(|refusal| refusal.sentence)?;
+        let under = name.strip_prefix("out/").unwrap_or(&name).to_owned();
+        let size = std::fs::metadata(&path).sentence()?.len();
+        named.push(json!({ "path": under, "blob": blob_json(&entry.id), "size": size }));
+        if !entries.iter().any(|held| held.id == entry.id) {
+            entries.push(entry);
+            uploads.push(Upload {
+                kind: kind.to_owned(),
+                path,
+            });
+        }
+    }
+    Ok((entries, uploads, named))
 }
 
 fn split(path: &Path, size: u64, pieces: &Path, first: usize) -> Result<Vec<PathBuf>, String> {
@@ -441,6 +445,24 @@ pub(super) mod tests {
         std::os::unix::fs::symlink(root.path(), run.join("out")).unwrap();
         let refused = gathered(&run, "/shared/c/1/", &[], true).err().unwrap();
         assert!(refused.contains("symlink"), "{refused}");
+    }
+
+    #[test]
+    fn an_output_put_as_a_kind_is_named_by_the_id_of_its_bytes_framed_as_that_kind() {
+        let root = tempfile::tempdir().unwrap();
+        let out = root.path().join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("harness.wasm"), "\0asm").unwrap();
+        let (entries, uploads, named) = put_as(&out, "program").unwrap();
+        let framed = blob::frame("program", b"\0asm").unwrap();
+        let id = blob::id_of(abi::HashKind::Sha256, &framed).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, id);
+        assert_eq!(entries[0].len, framed.len() as u64);
+        assert_eq!(entries[0].kind, "program");
+        assert_eq!(uploads[0].kind, "program");
+        let said = json!({"path": "harness.wasm", "blob": blob_json(&id), "size": 4});
+        assert_eq!(named, [said]);
     }
 
     #[test]

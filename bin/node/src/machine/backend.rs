@@ -20,6 +20,8 @@ use crate::Sentence as _;
 
 pub const COMMITS: &str = "commits";
 
+pub const OUTPUT: &str = "output";
+
 const READ_DEVICES: [&str; 2] = ["/dev/random", "/dev/urandom"];
 
 const WRITE_DEVICES: [&str; 3] = ["/dev/full", "/dev/null", "/dev/zero"];
@@ -57,9 +59,15 @@ pub struct Workload {
     pub workdir: Option<String>,
     pub inputs: Vec<Input>,
     pub keep: String,
-    pub outputs: bool,
+    pub outputs: Outputs,
     pub hold: bool,
     pub label: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outputs {
+    Files,
+    Blobs { kind: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -142,12 +150,7 @@ impl Workload {
         let keep = optional(&asked["keep"]["to"]).ok_or(
             "the run names no keep.to, the files folder its log and out are written under",
         )?;
-        let outputs = match &asked["keep"]["outputs"] {
-            Value::Null => false,
-            Value::String(how) if how == "files" => false,
-            Value::String(how) if how == "blobs" => true,
-            other => return Err(format!("keep.outputs {other} is neither files nor blobs")),
-        };
+        let outputs = outputs(&asked["keep"])?;
         Ok(Workload {
             toolchain: optional(&asked["toolchain"]),
             command,
@@ -159,6 +162,32 @@ impl Workload {
             hold: asked["hold"].as_bool().unwrap_or(false),
             label: optional(&asked["label"]),
         })
+    }
+}
+
+fn outputs(keep: &Value) -> Result<Outputs, String> {
+    let how = match &keep["outputs"] {
+        Value::Null => None,
+        Value::String(how) => Some(how.as_str()),
+        other => return Err(format!("keep.outputs {other} is neither files nor blobs")),
+    };
+    let kind = optional(&keep["kind"]);
+    let worded = kind.as_deref().is_none_or(blob::is_kind);
+    if !worded {
+        return Err("keep.kind is a blob kind: one non-empty word without spaces or NUL".into());
+    }
+    match (how, kind) {
+        (None | Some("files"), None) => Ok(Outputs::Files),
+        (None | Some("blobs"), Some(kind)) => Ok(Outputs::Blobs { kind }),
+        (Some("blobs"), None) => Ok(Outputs::Blobs {
+            kind: OUTPUT.to_owned(),
+        }),
+        (Some("files"), Some(_)) => Err(
+            "keep.kind is the kind each file in out is put as a blob, so it does not go with \
+             outputs files"
+                .into(),
+        ),
+        (Some(other), _) => Err(format!("keep.outputs {other:?} is neither files nor blobs")),
     }
 }
 
@@ -909,6 +938,29 @@ pub(super) mod tests {
     use super::*;
     use crate::machine::decide::{Outcome, ended};
 
+    #[test]
+    fn a_kept_kind_puts_out_as_blobs_of_that_kind_and_blobs_alone_puts_them_as_output() {
+        let kept = |keep: Value| {
+            Workload::read(&json!({"command": ["x"], "keep": keep})).map(|read| read.outputs)
+        };
+        let blobs = |kind: &str| {
+            Ok(Outputs::Blobs {
+                kind: kind.to_owned(),
+            })
+        };
+        let program = json!({"to": "/a", "kind": "program"});
+        let both = json!({"to": "/a", "outputs": "blobs", "kind": "program"});
+        let files = json!({"to": "/a", "outputs": "files"});
+        assert_eq!(kept(json!({"to": "/a", "outputs": "blobs"})), blobs(OUTPUT));
+        assert_eq!(kept(program), blobs("program"));
+        assert_eq!(kept(both), blobs("program"));
+        assert_eq!(kept(files), Ok(Outputs::Files));
+        let clash = json!({"to": "/a", "outputs": "files", "kind": "program"});
+        assert!(kept(clash).unwrap_err().contains("outputs files"));
+        let spaced = json!({"to": "/a", "kind": "two words"});
+        assert!(kept(spaced).unwrap_err().contains("one non-empty word"));
+    }
+
     pub(in crate::machine) fn workload(command: &[&str]) -> Workload {
         Workload {
             toolchain: None,
@@ -917,7 +969,7 @@ pub(super) mod tests {
             workdir: None,
             inputs: Vec::new(),
             keep: "/shared/x".into(),
-            outputs: false,
+            outputs: Outputs::Files,
             hold: false,
             label: None,
         }
@@ -1152,11 +1204,9 @@ pub(super) mod tests {
             [("CARGO_TERM_COLOR".to_owned(), "never".to_owned())]
         );
         assert_eq!(
-            (read.keep.as_str(), read.outputs),
-            ("/shared/jobs/J-1/runs/r1", false)
+            (read.keep.as_str(), &read.outputs),
+            ("/shared/jobs/J-1/runs/r1", &Outputs::Files)
         );
-        let blobs = json!({"command": ["x"], "keep": {"to": "/a", "outputs": "blobs"}});
-        assert!(Workload::read(&blobs).unwrap().outputs);
         let neither = json!({"command": ["x"], "keep": {"to": "/a", "outputs": "both"}});
         assert!(Workload::read(&neither).unwrap_err().contains("neither"));
         assert!(matches!(read.inputs[0], Input::Forge { .. }));
