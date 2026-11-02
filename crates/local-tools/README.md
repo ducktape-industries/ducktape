@@ -26,8 +26,9 @@ again (`409`).
 Every call passes the chain check before anything runs: egress's own row for the request, read
 from the node, is open, was made by harness, is for `local-harness`, and matches the method,
 target, headers and body that arrived; and the account it was sent as is one of `agents`, still an
-active agent that `manager` (the operator's account) manages. Being managed is not enough, since
-anyone may move an agent of theirs to the operator. Anything else is refused `403`, and a read
+active agent that `manager` manages: the account the operator's app names, the chief the app's
+Start team is rooted in. Being managed is not enough, since anyone may move an agent of theirs to
+that manager. Anything else is refused `403`, and a read
 that could not be made `503`.
 
 ## Routes
