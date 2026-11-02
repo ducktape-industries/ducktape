@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 pub use abi::Roles;
 use abi::{
     BlobId, Cause, Env, Foreign, HashKind, Invocation, ItemRef, Origin, Outcome, Principal,
-    ProgramCall, ProgramId, Receipt, Refusal, Root, Scan, hook, reason,
+    ProgramCall, ProgramId, Receipt, Refusal, Root, Scan, hook, reason, rename,
     role::{self, access, identity, ownership, programs, validators},
 };
 use blob::{Blobs, Layered, Stage, Tidier};
@@ -62,6 +62,13 @@ pub use abi::BLOCK_BYTES;
 const _: () = assert!(blob::SEGMENT_BYTES == BLOCK_BYTES as u64);
 pub const HOOK_FUEL: u64 = 2_000_000;
 const STREAK_LOG_EVERY: u64 = 64;
+
+fn refused_with(receipt: &Receipt) -> Option<Refusal> {
+    match &receipt.outcome {
+        Outcome::Rejected(refusal) => Some(refusal.clone()),
+        Outcome::Applied { .. } => None,
+    }
+}
 
 pub(crate) fn deepest_nesting(measured_depth_from: u64, height: u64) -> u32 {
     let measured = height >= measured_depth_from;
@@ -352,6 +359,7 @@ where
     preparation_responder: Option<Responder>,
     read_responder: Option<Responder>,
     measured_depth_from: u64,
+    renamed_from: u64,
 }
 
 #[derive(Clone)]
@@ -630,6 +638,7 @@ where
             read_responder,
             measured_depth_from,
             counted_depth_from,
+            renamed_from,
         } = namespace::Activations::of(&genesis.network, None);
         let mut host = Host {
             store,
@@ -650,6 +659,7 @@ where
             preparation_responder,
             read_responder,
             measured_depth_from,
+            renamed_from,
         };
         let mut receipts = Vec::new();
         for entry in role_entries {
@@ -732,12 +742,14 @@ where
             read_responder,
             measured_depth_from,
             counted_depth_from,
+            renamed_from,
         } = namespace::Activations::of(network.as_bytes(), Some(parent.as_slice()));
         host.layout_from = layout_from;
         host.reads_from = reads_from;
         host.preparation_responder = preparation_responder;
         host.read_responder = read_responder;
         host.measured_depth_from = measured_depth_from;
+        host.renamed_from = renamed_from;
         host.loaded.count_depth_from(counted_depth_from);
         host.network = network.as_bytes().to_vec();
         host.parent = Some(parent);
@@ -822,6 +834,7 @@ where
             read_responder,
             measured_depth_from,
             counted_depth_from,
+            renamed_from,
         } = namespace::Activations::of(&network, parent.as_deref());
         let tidier = tidier_of(&store, &blobs)?;
         let mut host = Host {
@@ -843,6 +856,7 @@ where
             preparation_responder,
             read_responder,
             measured_depth_from,
+            renamed_from,
         };
         host.sync_code()?;
         host.index()?;
@@ -2253,21 +2267,32 @@ where
         let mut held = BTreeSet::new();
         let mut accepted = Vec::new();
         for (from, to) in renaming(asked, &running, &entries) {
-            let receipt = self
+            let mark = overlay.checkpoint();
+            let account = self
                 .rename_account(&from, &to, height, time, overlay, stage)
                 .await?;
-            match &receipt.outcome {
-                Outcome::Applied { .. } => {
+            let mut refusal = refused_with(&account);
+            let mut told = vec![account];
+            if refusal.is_none() && height >= self.renamed_from {
+                let followers = self
+                    .tell_renamed((&from, &to), &running, height, time, overlay, stage)
+                    .await?;
+                refusal = followers.iter().find_map(refused_with);
+                told.extend(followers);
+            }
+            match refusal {
+                None => {
                     self.rename_streaks.remove(&from);
                     accepted.push((from, to));
                 }
-                Outcome::Rejected(refusal) => {
-                    self.log_rename(height, &from, &to, refusal);
+                Some(refusal) => {
+                    overlay.restore(mark);
+                    self.log_rename(height, &from, &to, &refusal);
                     held.insert(from);
                     held.insert(to);
                 }
             }
-            receipts.push(receipt);
+            receipts.extend(told);
         }
         for (from, to) in accepted {
             self.rename(&from, &to, &mut running, overlay);
@@ -2608,6 +2633,51 @@ where
             to: to.to_owned(),
         };
         self.tell_identity(op, height, time, overlay, stage).await
+    }
+
+    async fn tell_renamed(
+        &self,
+        (from, to): (&str, &str),
+        running: &BTreeMap<ProgramId, BlobId>,
+        height: u64,
+        time: u64,
+        overlay: &mut Overlay,
+        stage: &mut Stage,
+    ) -> Result<Vec<Receipt>> {
+        let mut receipts = Vec::new();
+        for program in running.keys() {
+            let follows = self
+                .loaded
+                .module(program)
+                .is_some_and(|code| code.exports(rename::EXPORT));
+            if !follows {
+                continue;
+            }
+            let env = Env {
+                network: self.network.clone(),
+                height,
+                time,
+                me: program.clone(),
+                origin: Origin::System,
+                sender: Some(Principal::System),
+                roles: self.roles.clone(),
+                cause: Cause::Direct,
+            };
+            let call = ProgramCall::Renamed {
+                from: from.to_owned(),
+                to: to.to_owned(),
+            };
+            let receipt = self
+                .source()
+                .run(program, call, env, overlay, stage)
+                .await?;
+            let refused = refused_with(&receipt).is_some();
+            receipts.push(receipt);
+            if refused {
+                break;
+            }
+        }
+        Ok(receipts)
     }
 
     async fn tell_identity(

@@ -649,6 +649,10 @@ pub enum ProgramCall {
     Resource(String),
     Hooks(Vec<hook::Record>),
     Session(session::Call),
+    Renamed {
+        from: ProgramId,
+        to: ProgramId,
+    },
 }
 
 pub mod hook {
@@ -665,6 +669,10 @@ pub mod hook {
         pub target: ProgramId,
         pub applied: bool,
     }
+}
+
+pub mod rename {
+    pub const EXPORT: &str = "renamed";
 }
 
 pub type ProgramReply = Result<(), Refusal>;

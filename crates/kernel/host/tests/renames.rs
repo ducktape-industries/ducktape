@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use abi::role::{self, halo, identity, validators};
 use abi::{HostOp, HostReply, Origin, Outcome, Receipt, reason};
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
-use fixture_probe::{Reply, Step};
+use fixture_probe::{RENAMED_AS, RENAMES, Reply, Step};
 use fixture_programs::Change;
 use fixture_wasm::{
     ACCESS, AWAITS, BLOBS as BLOBS_PROGRAM, HALO, IDENTITY, PROBE, PROGRAMS, VALSET,
@@ -124,6 +124,13 @@ fn rename() -> (&'static str, Vec<u8>) {
         to: RENAMED.into(),
     };
     ("programs", abi::encode(&change))
+}
+
+fn follow(steps: Vec<Step>) -> (&'static str, Vec<u8>) {
+    (
+        "probe",
+        abi::encode(&vec![set(RENAMES, &abi::encode(&steps))]),
+    )
 }
 
 fn closed(number: u64) -> (&'static str, Vec<u8>) {
@@ -318,4 +325,58 @@ fn an_old_id_another_program_now_holds_as_its_place_answers_nothing() {
     assert_eq!(places.of(RENAMED), Some("probe"));
     assert_eq!(places.of("probe"), None);
     assert_eq!(places.of("chat"), Some("chat"));
+}
+
+#[test]
+fn a_program_that_follows_renames_is_told_in_the_rename_block() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context.child("found"), dir.path()).await;
+
+        host.apply(block(1, vec![follow(Vec::new()), rename()]))
+            .await
+            .unwrap();
+        let applied = host.apply(block(2, Vec::new())).await.unwrap();
+
+        let told: Vec<_> = applied
+            .admissions
+            .iter()
+            .filter(|receipt| receipt.program == "probe")
+            .collect();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(matches!(told[0].outcome, Outcome::Applied { .. }));
+        assert!(host.programs().unwrap().contains_key(RENAMED));
+        assert_eq!(
+            value(&ask(&host, RENAMED, vec![get(RENAMED_AS)]).await.unwrap()),
+            Some(abi::encode(&("probe".to_owned(), RENAMED.to_owned())))
+        );
+    });
+}
+
+#[test]
+fn a_follower_refusing_holds_the_rename_with_identity_unchanged_until_it_follows() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context.child("found"), dir.path()).await;
+        let number = account(&host, "probe").await;
+
+        let refuse = follow(vec![Step::Fail("not yet".into())]);
+        host.apply(block(1, vec![refuse, rename()])).await.unwrap();
+        host.apply(block(2, Vec::new())).await.unwrap();
+
+        let programs = host.programs().unwrap();
+        assert!(programs.contains_key("probe"));
+        assert!(!programs.contains_key(RENAMED));
+        assert_eq!(account(&host, "probe").await, number);
+        assert_eq!(account(&host, RENAMED).await, None);
+
+        host.apply(block(3, vec![follow(Vec::new())]))
+            .await
+            .unwrap();
+        host.apply(block(4, Vec::new())).await.unwrap();
+
+        assert!(host.programs().unwrap().contains_key(RENAMED));
+        assert_eq!(account(&host, RENAMED).await, number);
+        assert_eq!(account(&host, "probe").await, None);
+    });
 }

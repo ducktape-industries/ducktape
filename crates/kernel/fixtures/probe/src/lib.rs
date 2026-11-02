@@ -22,6 +22,10 @@ pub const UNTOLD: &[u8] = b"untold";
 
 pub const NEEDS: &[u8] = b"#needs";
 
+pub const RENAMES: &[u8] = b"#renames";
+
+pub const RENAMED_AS: &[u8] = b"#renamed";
+
 pub fn resource_key(key: &str) -> Vec<u8> {
     format!("#resource/{key}").into_bytes()
 }
@@ -41,7 +45,7 @@ mod program {
     use abi::{Env, Refusal, hook};
     use program::{Execute, Program, Query, Reads};
 
-    use crate::{HOOK, NEEDS, Reply, Step, UNTOLD, resource_key, seen};
+    use crate::{HOOK, NEEDS, RENAMED_AS, RENAMES, Reply, Step, UNTOLD, resource_key, seen};
 
     struct Probe;
 
@@ -80,6 +84,15 @@ mod program {
             ctx.set(seen(record.height, record.position), abi::encode(&record));
             Ok(())
         }
+
+        fn renamed(ctx: &mut Execute, env: &Env, from: &str, to: &str) -> Result<(), Refusal> {
+            let Some(script) = ctx.get(RENAMES) else {
+                return Ok(());
+            };
+            run(ctx, env, &script)?;
+            ctx.set(RENAMED_AS, abi::encode(&(from.to_owned(), to.to_owned())));
+            Ok(())
+        }
     }
 
     fn run(ctx: &impl Reads, env: &Env, script: &[u8]) -> Result<Vec<Reply>, Refusal> {
@@ -103,6 +116,8 @@ mod program {
     }
 
     program::program!(Probe);
+
+    program::renamed!();
 
     #[cfg(feature = "batch")]
     program::hooks!();

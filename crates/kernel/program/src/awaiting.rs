@@ -226,6 +226,7 @@ fn run<P: AwaitingProgram>(invocation: Invocation) -> ProgramReply {
             reason::UNSUPPORTED,
             "an awaiting program runs no session",
         )),
+        ProgramCall::Renamed { .. } => Ok(()),
     }
 }
 

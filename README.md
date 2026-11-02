@@ -261,6 +261,16 @@ origin, and the scheduler keeps the receipt on the entry; the block does not
 carry the receipts of scheduled runs. A scheduled run may schedule entries
 for later heights. On a network that binds no scheduler role nothing runs.
 
+A rename (the programs role's `Renames(height)`) lands at the start of its
+block, before any frame. The host tells identity `RenameProgram`, then calls
+`ProgramCall::Renamed { from, to }` from the `System` origin on every running
+program whose code exports `abi::rename::EXPORT` (an empty function named
+`renamed`; the core fixture SDK's `renamed!()` writes it), so each program
+that stores program ids follows the rename in the same step. A refusal by
+identity or by any of them undoes the whole step, and the rename is tried
+again at the next block. The calls start at the network's `renamed_from`
+activation height.
+
 A hook is a program the kernel tells of every frame a block carries, after
 the frame has run: at each block it asks the programs role `Hooks(height)` and
 tells every hook it named of each frame with an `abi::hook::Record` (the
