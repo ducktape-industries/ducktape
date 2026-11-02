@@ -1082,7 +1082,8 @@ impl Fault for Error {
             | Error::Cut
             | Error::Unforked
             | Error::Session(_)
-            | Error::Setup(_) => Failure::Definite,
+            | Error::Setup(_)
+            | Error::NetworkName(_) => Failure::Definite,
         }
     }
 }

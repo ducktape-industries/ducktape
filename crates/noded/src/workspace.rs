@@ -70,6 +70,11 @@ impl Descriptor {
         Block::genesis(self.network.as_bytes(), self.time)
     }
 
+    pub fn named(&self) -> Result<()> {
+        ducklink::network_label(&self.network)
+            .map_err(|refused| Error::NetworkName(refused.sentence))
+    }
+
     pub fn cadence(&self, timeouts: Timeouts) -> std::result::Result<Cadence, CadenceError> {
         Cadence::new(Duration::from_millis(self.block_time_ms), timeouts)
     }
@@ -674,6 +679,23 @@ mod tests {
          HOOKS\
          [[validators]]\nkey = \"00\"\nhalo = \"n0.example.org:1\"\n\
          [[programs]]\nid = \"activity\"\ncode = \"code.wasm\"\nROLES";
+
+    #[test]
+    fn a_network_is_founded_and_started_only_under_a_label_name() {
+        let named = |network: &str| {
+            Descriptor {
+                network: network.into(),
+                time: 0,
+                block_time_ms: 1000,
+            }
+            .named()
+        };
+        assert!(named("duckpond").is_ok());
+        for network in ["Dachshund", "duck pond", "duck.pond", ""] {
+            let refused = named(network);
+            assert!(matches!(refused, Err(Error::NetworkName(_))), "{network}");
+        }
+    }
 
     #[test]
     fn a_founding_program_declares_the_roles_it_fills_or_none() {

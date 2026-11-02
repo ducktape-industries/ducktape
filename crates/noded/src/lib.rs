@@ -132,6 +132,8 @@ pub enum Error {
     Tls(String),
     #[error("the workspace is corrupt: {0}")]
     Corrupt(String),
+    #[error("{0}")]
+    NetworkName(String),
     #[error("the state's root {held} is not the root {carried} block {height} carries for it")]
     Diverged {
         height: u64,

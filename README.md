@@ -369,6 +369,10 @@ ducktape init founding/founding.toml --halo-address a.example.org:9100   # found
 ducktape run --listen 127.0.0.1:9000 --http 127.0.0.1:8844 --halo 0.0.0.0:9100
 ```
 
+A network's name is its `duck://` label: one or more of `a-z`, `0-9` and `-`
+(ducklink `network_label`). Founding refuses any other name, and a node refuses
+to start a workspace whose network has one.
+
 Or found it from the app: `ducktape run` on a workspace that founded and
 joined no network, with no `--join`, sets the node up first. It keeps in
 `node.toml` a socket for each of `listen`, `http` and `halo` that neither a flag

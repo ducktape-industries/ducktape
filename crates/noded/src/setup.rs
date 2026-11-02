@@ -232,10 +232,6 @@ async fn founded<E: Context>(
     node: &[u8],
     asked: Found,
 ) -> Result<()> {
-    let named = !asked.network.trim().is_empty();
-    if !named {
-        return Err(Error::Setup("a network is founded under a name".to_owned()));
-    }
     let founder_key = asked.founder.len() == 32;
     if !founder_key {
         return Err(Error::Setup(

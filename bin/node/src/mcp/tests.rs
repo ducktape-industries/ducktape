@@ -55,6 +55,7 @@ fn code() -> Code {
         description: COUNT.into(),
         example: Some(json!({ "count": { "by": 1 } })),
         returns: None,
+        deprecated: None,
     };
     let described = Described {
         about: COUNTER.into(),

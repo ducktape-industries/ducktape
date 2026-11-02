@@ -369,6 +369,7 @@ pub(crate) async fn founded<E: Context>(
     let identity = workspace.identity_or_create(&mut context)?;
     founding.seat_halo(identity.public_key().as_ref(), halo)?;
     let descriptor = founding.descriptor();
+    descriptor.named()?;
     let genesis = founding.genesis(base)?;
     let (_, block, _) = Node::found(
         context.child("node"),
@@ -590,6 +591,7 @@ async fn start<E: Context>(
     let p2p = listeners.p2p.local_addr()?;
     let udp = listeners.halo.local_addr()?;
     let descriptor = workspace.descriptor()?;
+    descriptor.named()?;
     let identity = workspace.identity()?;
     let egress = crate::egress::Station::open(workspace.clone())?;
     crate::roll::resynced(&context, workspace, &descriptor).await?;
