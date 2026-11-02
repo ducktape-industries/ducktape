@@ -5,6 +5,7 @@ import json
 import pathlib
 import tempfile
 import unittest
+import unittest.mock
 from collections import namedtuple
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -1158,6 +1159,45 @@ class ChangelogPosts(unittest.TestCase):
         self.assertIn(alerts[0], cli.posted)
         self.assertEqual(runner.pages, [])
         self.assertEqual([item["id"] for item in watcher.state["posts"]], [f"release-nightly-{oid(4)[:12]}", f"release-nightly-{oid(4)[:12]}-details"])
+
+
+class Hosts(unittest.TestCase):
+    def test_kube_is_the_named_api_else_none(self):
+        named = watch.Kube.of(FakeHttp({}), {"WATCH_KUBE": "https://127.0.0.1:6443/", "WATCH_KUBE_DIR": "/etc/watch/kube"})
+        self.assertEqual((named.api, named.mount), ("https://127.0.0.1:6443", pathlib.Path("/etc/watch/kube")))
+        self.assertIsNone(watch.Kube.of(FakeHttp({}), {"KUBERNETES_SERVICE_HOST": "10.43.0.1"}))
+
+    def test_a_named_api_is_asked_with_the_token_and_ca_in_its_folder(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = pathlib.Path(temp)
+            (folder / "token").write_text("t0ken\n")
+            (folder / "ca.crt").write_text("")
+            http = FakeHttp({"https://api:6443/readyz": (200, b"ok")})
+            kube = watch.Kube(http, folder, "https://api:6443")
+            seen = []
+            http.get = lambda url, headers=None, context=None: seen.append((url, headers)) or (200, b"ok")
+            with unittest.mock.patch.object(watch.ssl, "create_default_context") as tls:
+                self.assertEqual(kube.get("/readyz"), (200, b"ok"))
+            tls.assert_called_once_with(cafile=str(folder / "ca.crt"))
+        self.assertEqual(seen, [("https://api:6443/readyz", {"Authorization": "Bearer t0ken", "Accept": "application/json"})])
+
+    def test_with_no_kube_a_sample_reads_no_api_and_judges_the_rest(self):
+        config = watch.Config(NODE, PUBLIC, "", "alerts", (RATE,), ())
+        http = FakeHttp({NODE + "/v1/status": (200, status(1)), PUBLIC + "/v1/status": (200, status(1))})
+        with tempfile.TemporaryDirectory() as temp:
+            watcher = watch.Watch(config, http, None, FakeCli(), watch.Store(pathlib.Path(temp) / "state.json"), watch.Pager([]), Clock())
+            checks = [reading.check for reading in watcher.sample(0)[0]]
+        self.assertNotIn("kube", checks)
+        self.assertEqual(checks[:2], ["node", "public"])
+
+    def test_deployments_with_no_kube_are_refused(self):
+        self.assertEqual(watch.Config(NODE, PUBLIC, "", "alerts", (), ()).problems(None), [])
+        self.assertEqual(len(watch.Config(NODE, PUBLIC, "", "alerts", (), ("duckpond/node",)).problems(None)), 1)
+        self.assertEqual(watch.Config(NODE, PUBLIC, "", "alerts", (), ("duckpond/node",)).problems(ready_kube()), [])
+
+    def test_from_env_leaves_the_kubernetes_settings_optional(self):
+        config = watch.Config.from_env({"WATCH_NODE": "http://node:8844/", "WATCH_PUBLIC": "https://public/", "WATCH_CHANNEL": "alerts"})
+        self.assertEqual((config.node, config.public, config.deployments), ("http://node:8844", "https://public", ()))
 
 
 if __name__ == "__main__":

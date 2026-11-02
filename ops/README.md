@@ -259,13 +259,26 @@ one left unclean. Each boot's console is `<out>/boot-N.log` and `<out>/result` s
 up; `BOOT_BOUND` (seconds) bounds a boot that hangs. On a compute machine:
 `ops/os/build.sh $WORK/image 1G && ops/os/qemu-check.sh $WORK/image/ducktape-os.raw $OUT`.
 
+## Host daemons
+
+- `host/install KIND NAME DUCKTAPE ENV`, as root, installs one daemon of
+  `host/` (`watch` or `reconcile`) as the systemd unit NAME: system user
+  NAME, `KIND.py` and the ducktape CLI DUCKTAPE under `/usr/local/lib/NAME`,
+  ENV (a copy of one of KIND's `*.env` with every `@…@` filled in) at
+  `/etc/NAME/env`, the account's key and password in
+  `/etc/NAME/keys/{key,password}`, a Kubernetes API's `token` and `ca.crt`
+  in `/etc/NAME/kube` when ENV names one, and its state in `/var/lib/NAME`.
+  `host/unit.service` is the unit. Run it again with a new `KIND.py`, CLI or
+  ENV to restart the unit on them. Neither daemon runs on Kubernetes or
+  needs an image.
+
 ## duckpond's alarms
 
-- `k8s/watch/watch.py` is watch, a read-only daemon off the chain. It
+- `host/watch/watch.py` is watch, a read-only daemon off the chain. It
   samples every 10 s and posts to chat channel `alerts` (or a rule's own
   `channel`) once when a check turns bad and once when it is good again,
-  never while a check stays as it was. The public `/v1/status`, the warm
-  pod and every rule but `conversation_hit_rate` (unless it names its own
+  never while a check stays as it was. The public `/v1/status` and every
+  rule but `conversation_hit_rate` (unless it names its own
   `after`) turn either way
   only on their second sample in a row that
   differs from what was posted: a first logs `turn_held`, and an unread
@@ -275,13 +288,13 @@ up; `BOOT_BOUND` (seconds) bounds a boot that hangs. On a compute machine:
   - every alert rule: a metric, one line (`under` or `at`), an optional
     `clear` line past it on the good side (once bad, good again only past
     `clear`), `after` and `channel`. Rules come from the deploy
-    (`WATCH_RULES` in watch.yaml) and from the files document
+    (`WATCH_RULES` in its env file) and from the files document
     `WATCH_RULES_FILE` names (`/shared/ops/alerts/rules.json`), a JSON list
     anyone may edit; watch reads it again when its file changes, and an edit
     that does not parse, or names a rule twice, posts as `alert rules` while
     the rules read before stay. The metrics:
     - `block_rate`, over the last 40 s, from the height in the node's
-      `/v1/status` at `node-http.duckpond.svc:8844`; a sample the node does
+      `/v1/status` at `WATCH_NODE`; a sample the node does
       not answer starts the window again. The deploy's rule: bad under 0.7
       blocks/s;
     - `disk_free_bytes`, `disk_free_percent` and `disk_used_percent` of the
@@ -307,10 +320,10 @@ up; `BOOT_BOUND` (seconds) bounds a boot that hangs. On a compute machine:
     status other than `allowed`;
   - ccs, when `WATCH_CCS` names it: bad when `/ccs/status` gets no answer
     or answers 500 or more;
-  - the Kubernetes API's `/readyz` and, while it is ready, the `Available`
-    condition of Deployments `duckpond/node`, `duckpond/ccs`,
-    and `duckpond/tunnel` (not the
-    registry: a registry that fails shows as a roll that cannot pull);
+  - when `WATCH_KUBE` names a Kubernetes API, its `/readyz` and, while it
+    is ready, the `Available` condition of each Deployment
+    `WATCH_DEPLOYMENTS` names (`duckpond/node`, `duckpond/ccs` and
+    `duckpond/tunnel` on fabrics-1);
   - the node volume's free bytes as `df` counts them (`f_bavail`), in two
     rows: bad under 10 GB and under 6 GB, the node-volume plan's heads-up
     and fallback lines; fabrics-1's root disk, which holds the kubelet's
@@ -318,7 +331,7 @@ up; `BOOT_BOUND` (seconds) bounds a boot that hangs. On a compute machine:
     `evictionHard` `nodefs.available`; and `rlm-home`, the kubelet's image
     filesystem, bad at its `imageGCHighThresholdPercent` as the kubelet
     counts usage. Each is read with `statvfs` on an empty host directory
-    on that filesystem, mounted read-only, so the pod sees no file there.
+    on that filesystem, so watch reads no file there.
     A disk rule's `clear` line keeps a disk sitting on its line to one post. The 10 GB node-volume row
     clears at 10.5 GB, twice the 0.2–0.3 GB it swings while it sits on
     the line; the other rows have none.
@@ -368,29 +381,23 @@ up; `BOOT_BOUND` (seconds) bounds a boot that hangs. On a compute machine:
   `page_failed` logged at the first failed page and every tenth); with
   none named it logs `page_unsent`. An alert that cannot be posted logs
   `alert_unposted` at its first attempt and every tenth. The account's key
-  and password are the Secret `key` in namespace `watch`:
-
-  ```sh
-  kubectl -n watch create secret generic key --from-file=key=KEY --from-file=password=PASSWORD
-  ```
-
-- `WATCH_ROOT_DISK=DIR WATCH_NODE_DISK=DIR WATCH_HOME_DISK=DIR
-  [WATCH_CCS=URL] [WATCH_PAGER=COMMAND] k8s/watch/deploy DUCKTAPE_COMMIT`
-  checks that every
-  Deployment `k8s/watch/watch.yaml` names runs, reads
-  `imageGCHighThresholdPercent` and `evictionHard` `nodefs.available` (a
-  whole percent) from the kubelet's `configz`, builds
-  `k8s/watch/Containerfile` with the CLI from `git archive
-  DUCKTAPE_COMMIT`, pushes it to the cluster node's registry and applies
-  `k8s/watch/watch.yaml`: namespace `watch`, service account `watch`, a
-  Role in `duckpond` that may get only
-  those Deployments, the claim, a
-  policy closing every inbound port, and Deployment `watch`. Each DIR is an empty directory made beforehand on
-  that filesystem. ccs's NetworkPolicy `duckpond/ccs-node-only` admits only
-  the node, so `WATCH_CCS` is set once it also admits namespace `watch`.
-- `watch.py once`, run in its pod, prints one sample's readings and posts
-  nothing. `k8s/watch/watch-test.py` covers it. Stop it with
-  `kubectl -n watch scale deployment/watch --replicas=0`.
+  and password are in `/etc/NAME/keys`.
+- It runs as the unit `watch` of `host/install` on fabrics-1, the node's
+  own box, with `host/watch/watch.env`: it reads and posts through the
+  node's own address (`WATCH_NODE`, never the public URL, so an outage of
+  the tunnel or the edge reads as `public` bad and still posts), reads
+  that box's disks, and reads the Deployments it runs through the API at
+  `127.0.0.1:6443`. Each DIR in `watch.env` is an empty directory made
+  beforehand on that filesystem, and its two percents are the kubelet's
+  `imageGCHighThresholdPercent` and `evictionHard` `nodefs.available` from
+  its `configz`. `host/watch/rbac.yaml` is its read access: service
+  account `watch`, a Role in `duckpond` that may get only those
+  Deployments, and the Secret `token` whose `token` and `ca.crt` go to
+  `/etc/watch/kube`. Deployments named with no API are refused at start.
+  ccs's NetworkPolicy `duckpond/ccs-node-only` admits only the node, so
+  `WATCH_CCS` stays unset.
+- `watch.py once` prints one sample's readings and posts nothing.
+  `host/watch/watch-test.py` covers it. Stop it with `systemctl stop watch`.
 
 ## The registry's garbage collection
 
@@ -439,7 +446,7 @@ up; `BOOT_BOUND` (seconds) bounds a boot that hangs. On a compute machine:
 
 - Forge repo `infra` holds what fabrics-1 should run, one file per duty; a
   merge into its `main` (protected, so only merges move it) is the
-  decision. `k8s/reconcile/reconcile.py` is reconcile, a daemon off the
+  decision. `host/reconcile/reconcile.py` is reconcile, a daemon off the
   chain that applies it. Its one duty is `egress/fabrics-1.toml`, the
   node's own `egress.toml`.
 - On duckpond a new egress service goes into `infra` first, as a change to
@@ -481,16 +488,12 @@ up; `BOOT_BOUND` (seconds) bounds a boot that hangs. On a compute machine:
   `report_unposted`, and a tick that cannot read forge or the node
   logs `unread`, each at its first attempt and every tenth; a
   good read logs `read` once.
-- `RECONCILE_MODE=report|act k8s/reconcile/deploy DUCKTAPE_COMMIT` checks
-  that Secret `reconcile/key` exists, builds `k8s/reconcile/Containerfile`
-  with the CLI from `git archive DUCKTAPE_COMMIT`, pushes it to the
-  cluster node's registry and applies `k8s/reconcile/reconcile.yaml`:
-  namespace `reconcile`, service account `reconcile`, the
-  claim, a policy closing every inbound port, and Deployment `reconcile`. Its account must be on `infra`'s write
-  list to post statuses. `k8s/reconcile/reconcile-test.py` covers it.
-  Switch the mode by running `deploy` again with the other `RECONCILE_MODE`.
-  Stop it with `kubectl -n reconcile scale deployment/reconcile
-  --replicas=0`.
+- It runs as the unit `reconcile` of `host/install` on zk2, with
+  `host/reconcile/reconcile.env`, and reaches fabrics-1's node through its
+  public URL; it reads no Kubernetes. Its account must be on `infra`'s
+  write list to post statuses. `host/reconcile/reconcile-test.py` covers
+  it. Switch the mode by editing `RECONCILE_MODE` in its env file and
+  running `install` again. Stop it with `systemctl stop reconcile`.
 
 ## Phone builds and simulator runs on a Mac
 

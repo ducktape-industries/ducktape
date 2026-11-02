@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # watch: duckpond's alarms, off the chain and read-only. Each sample reads the node's and the public /v1/status, ccs, harness's model budget, the Kubernetes API, the Deployments duckpond runs on, and judges each alert rule (a metric, its line and its channel: block rate, disks, each conversation's cache hit rate, booked wakes overdue) that WATCH_RULES and the files document WATCH_RULES_FILE declare; once a UTC day it reads what each app release channel WATCH_CHANGELOG names has published.
 # It posts to chat channel `alerts`, or a rule's own channel, when a check turns bad and when it is good again, and a conversation's cache hit rate under its line once a UTC day and again each 10 points lower, never waiting on a block, and hands an alert that no block carries by the next sample to the pager command `WATCH_PAGER` names; a channel that published posts one entry of the release notes merged since its last one to the changelog's channel.
-# ops/k8s/watch/watch.yaml runs it on fabrics-1, watch-test.py tests it, and `watch.py once` prints one sample.
+# ops/host/install runs it as a systemd unit on the node's own box, fabrics-1; watch-test.py tests it, and `watch.py once` prints one sample.
 import json
 import os
 import re
@@ -29,7 +29,6 @@ WAKE = "ducktape-industries/wake"
 HOUR_MS = 3_600_000
 DAY_MS = 24 * HOUR_MS
 WORSE_BY = 10
-SERVICE_ACCOUNT = Path("/var/run/secrets/kubernetes.io/serviceaccount")
 LEVELS = {"alert_unposted": "warn", "check_unread": "warn", "page_failed": "warn"}
 OK, BAD, UNREAD = "ok", "bad", "unread"
 MARKS = {BAD: "🔴", OK: "🟢"}
@@ -310,17 +309,21 @@ def disk_read(rule, stat=os.statvfs, posted=None):
 
 
 class Kube:
-    def __init__(self, http, mount=SERVICE_ACCOUNT, environ=os.environ):
+    def __init__(self, http, mount, api):
         self.http = http
         self.mount = mount
-        self.environ = environ
+        self.api = api
+
+    @staticmethod
+    def of(http, env):
+        if env.get("WATCH_KUBE"):
+            return Kube(http, Path(env["WATCH_KUBE_DIR"]), env["WATCH_KUBE"].rstrip("/"))
+        return None
 
     def get(self, path):
         token = (self.mount / "token").read_text().strip()
         context = ssl.create_default_context(cafile=str(self.mount / "ca.crt"))
-        host = self.environ["KUBERNETES_SERVICE_HOST"]
-        bracketed = f"[{host}]" if ":" in host else host
-        url = f"https://{bracketed}:{self.environ['KUBERNETES_SERVICE_PORT']}{path}"
+        url = f"{self.api}{path}"
         return self.http.get(url, {"Authorization": f"Bearer {token}", "Accept": "application/json"}, context)
 
 
@@ -753,10 +756,16 @@ class Config:
             ccs=env.get("WATCH_CCS", "").rstrip("/"),
             channel=env["WATCH_CHANNEL"],
             rules=deployed_rules(json.loads(env.get("WATCH_RULES", "[]"))),
-            deployments=tuple(env["WATCH_DEPLOYMENTS"].split()),
+            deployments=tuple(env.get("WATCH_DEPLOYMENTS", "").split()),
             changelog=Changelog.of(json.loads(env["WATCH_CHANGELOG"])) if env.get("WATCH_CHANGELOG") else None,
             rules_file=env.get("WATCH_RULES_FILE", ""),
         )
+
+    def problems(self, kube):
+        found = []
+        if kube is None and self.deployments:
+            found.append("WATCH_DEPLOYMENTS needs a Kubernetes API: WATCH_KUBE")
+        return found
 
 
 def fresh_state():
@@ -949,13 +958,15 @@ class Watch:
 
     def sample(self, now_ms):
         direct, height = status_reading("node", "node /v1/status", self.http, self.config.node)
+        readings = [direct, public_reading(self.http, self.config.public, direct), budget_read(self.cli)]
         self.samples, rate = block_rate(self.samples, now_ms, height)
-        api = api_reading(self.kube)
+        api = None if self.kube is None else api_reading(self.kube)
         rules, rules_seen = self.rules()
-        readings = [direct, public_reading(self.http, self.config.public, direct), budget_read(self.cli), api, *rules_seen]
+        readings.extend([*([] if api is None else [api]), *rules_seen])
         if self.config.ccs:
             readings.append(ccs_reading(self.http, self.config.ccs))
-        readings.extend(deployment_reading(self.kube, api, name) for name in self.config.deployments)
+        if api is not None:
+            readings.extend(deployment_reading(self.kube, api, name) for name in self.config.deployments)
         rule_seen, judged = self.rule_readings(rules, rate, now_ms)
         readings.extend(rule_seen)
         return readings, judged
@@ -986,7 +997,11 @@ def parts(env):
     workspace = Path(env.get("WATCH_WORKSPACE") or tempfile.mkdtemp())
     workspace.mkdir(parents=True, exist_ok=True)
     cli = Cli(shlex.split(env.get("WATCH_DUCKTAPE", "ducktape")), config.node, workspace, Path(env.get("WATCH_KEYS", "/keys")))
-    return config, http, Kube(http), cli, Pager(shlex.split(env.get("WATCH_PAGER", "")))
+    kube = Kube.of(http, env)
+    problems = config.problems(kube)
+    if problems:
+        sys.exit("watch: " + "; ".join(problems))
+    return config, http, kube, cli, Pager(shlex.split(env.get("WATCH_PAGER", "")))
 
 
 def main():

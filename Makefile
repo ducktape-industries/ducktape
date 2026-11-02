@@ -91,9 +91,9 @@ test:
 	@if python3 -c 'import tomllib' >/dev/null 2>&1; then \
 	  PYTHONDONTWRITEBYTECODE=1 python3 ops/worktree-clean-test.py && \
 	  PYTHONDONTWRITEBYTECODE=1 python3 ops/bridge/bridge-test.py && \
-	  PYTHONDONTWRITEBYTECODE=1 python3 ops/k8s/watch/watch-test.py && \
+	  PYTHONDONTWRITEBYTECODE=1 python3 ops/host/watch/watch-test.py && \
 	  PYTHONDONTWRITEBYTECODE=1 python3 ops/k8s/registry-gc/gc-test.py && \
-	  PYTHONDONTWRITEBYTECODE=1 python3 ops/k8s/reconcile/reconcile-test.py && \
+	  PYTHONDONTWRITEBYTECODE=1 python3 ops/host/reconcile/reconcile-test.py && \
 	  PYTHONDONTWRITEBYTECODE=1 python3 ops/k8s/mac/relay-test.py && \
 	  PYTHONDONTWRITEBYTECODE=1 python3 ops/mac/mac-test.py && \
 	  PYTHONDONTWRITEBYTECODE=1 python3 ops/signer/signer-test.py; \

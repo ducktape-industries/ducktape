@@ -1,0 +1,38 @@
+# What watch on fabrics-1 may read there: namespace watch, its service account, a Role in duckpond to get the Deployments it reads, and the Secret `token` whose token and ca.crt go to /etc/watch/kube. watch runs on no Kubernetes; this is only its read access.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: watch
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: watch
+  namespace: watch
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: token
+  namespace: watch
+  annotations: {kubernetes.io/service-account.name: watch}
+type: kubernetes.io/service-account-token
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: watch
+  namespace: duckpond
+rules:
+  - apiGroups: [apps]
+    resources: [deployments]
+    resourceNames: [node, ccs, tunnel]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: watch
+  namespace: duckpond
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: watch}
+subjects: [{kind: ServiceAccount, name: watch, namespace: watch}]
