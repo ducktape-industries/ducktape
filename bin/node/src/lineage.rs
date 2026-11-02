@@ -1,6 +1,6 @@
-//! A programs vote's Set held to the source live under its name before the node signs it: the
-//! candidate's stamped commit descends from live Sources, or is its ancestor in a rollback vote;
-//! unstamped live code takes a stamped candidate, its first stamp.
+//! A programs vote's Set held, before the node signs it, to the source live under its name: the
+//! candidate's stamp descends from live Sources (an ancestor only in a rollback vote); unstamped
+//! live code takes any stamp, and a repository this network's forge doesn't hold is the vote's.
 use abi::role;
 use abi::role::validators::Motion;
 use host::Layer;
@@ -76,6 +76,25 @@ pub async fn checked(
         )));
     }
     let forge = spoken::interface(workspace, client, FORGE).await?;
+    let repository = forge
+        .encode_query(&json!({"repo": {"repo": live_source.repo}}))
+        .sentence()?;
+    let asked_repository = spoken::asked(
+        client,
+        &key,
+        &status,
+        FORGE,
+        repository,
+        Layer::Preconfirmed,
+    )
+    .await;
+    if !forge_holds(&candidate.program, asked_repository)? {
+        eprintln!(
+            "Set {}: this network's forge holds no repository {}, so its source lineage is left to the vote",
+            candidate.program, live_source.repo
+        );
+        return Ok(());
+    }
     let request = forge
         .encode_query(&json!({"compare": {
             "repo": live_source.repo,
@@ -97,6 +116,18 @@ pub async fn checked(
         text("base").as_deref(),
         rollback,
     )
+}
+
+fn forge_holds(program: &str, asked: noded::Result<Vec<u8>>) -> Result<bool, String> {
+    match asked {
+        Ok(_) => Ok(true),
+        Err(noded::Error::Refused(refusal)) if refusal.reason == abi::reason::NOT_FOUND => {
+            Ok(false)
+        }
+        Err(failed) => Err(format!(
+            "Set {program} refused: forge does not say whether it holds the source: {failed}"
+        )),
+    }
 }
 
 fn live_source(program: &str, provenance: programs::Provenance) -> Result<Option<Source>, String> {
@@ -158,7 +189,7 @@ mod tests {
 
     use programs_sdk::source::Source;
 
-    use super::{live_source, set, verdict};
+    use super::{forge_holds, live_source, set, verdict};
     use crate::{Cli, Verb};
 
     fn entry() -> programs::Entry {
@@ -225,6 +256,19 @@ mod tests {
         let unread = programs::Provenance::Unread("its blob is not held here".into());
         let refused = live_source("chat", unread).unwrap_err();
         assert!(refused.contains("its blob is not held here"), "{refused}");
+    }
+
+    #[test]
+    fn source_in_a_repository_this_forge_does_not_hold_is_left_to_the_vote() {
+        assert_eq!(forge_holds("chat", Ok(Vec::new())), Ok(true));
+        let unheld = abi::Refusal::new(abi::reason::NOT_FOUND, "no repository named programs");
+        assert_eq!(
+            forge_holds("chat", Err(noded::Error::Refused(unheld))),
+            Ok(false)
+        );
+        let other = abi::Refusal::new(abi::reason::STALE, "behind");
+        let refused = forge_holds("chat", Err(noded::Error::Refused(other))).unwrap_err();
+        assert!(refused.contains("behind"), "{refused}");
     }
 
     #[test]
