@@ -1,0 +1,22 @@
+#!/bin/sh
+# Installs a compute machine's Node.js toolchain folder DEST (a [machine] toolchains entry): Node.js v26.13.0 (node, npm, npx) from nodejs.org's linux-x64 tarball, and the env the machine sets.
+# Usage: ops/toolchain/install-node DEST, as the host's root, e.g. ops/toolchain/install-node /opt/toolchains/node-26; it builds DEST.new, then swaps it in and keeps the folder it replaces as DEST.old.
+set -eu
+dest=${1:?usage: ops/toolchain/install-node DEST}
+node_version=26.13.0
+node_sha256=d28a96af6c38596f6d9d97c0ee531c13d238d757742387d1928de822d959e997
+new="$dest.new"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+rm -rf "$new"
+mkdir -p "$new"
+curl -fsSL -o "$tmp/node.tar.xz" "https://nodejs.org/dist/v$node_version/node-v$node_version-linux-x64.tar.xz"
+echo "$node_sha256  $tmp/node.tar.xz" | sha256sum --check
+tar --no-same-owner -xJf "$tmp/node.tar.xz" -C "$new" --strip-components=1
+[ "$(stat -c %u "$new/bin/node")" = "$(id -u)" ] || { echo "$new/bin/node is not owned by the installer" >&2; exit 1; }
+printf '%s\n' 'npm_config_cache=${CACHE}/npm' 'npm_config_update_notifier=false' > "$new/env"
+"$new/bin/node" --version
+PATH="$new/bin:$PATH" "$new/bin/npm" --version
+rm -rf "$dest.old"
+if [ -e "$dest" ]; then mv "$dest" "$dest.old"; fi
+mv "$new" "$dest"

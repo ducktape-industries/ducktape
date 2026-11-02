@@ -204,6 +204,12 @@ A roll to a new node contract follows `node-roll/README.md`: who is told, what i
   `/opt/toolchains/rust-1.96.1`. A run can't install a package, so the
   host holds what release-ducktape's jobs call outside the folder:
   `brotli`, `gcc-aarch64-linux-gnu` and `libc6-dev-arm64-cross`.
+- `toolchain/install-node DEST`, run as root on a build host, installs a
+  Node.js toolchain folder the same way: Node.js v26.13.0 (node, npm, npx)
+  from nodejs.org's linux-x64 tarball, checked against its pinned sha256,
+  and an `env` that keeps npm's cache in the run's `$CACHE`. lat1 and zk2
+  hold it at `/opt/toolchains/node-26` (toolchain `node-26`), for
+  landing's `check*.mjs` and other node scripts.
 - `k8s/git-remote-duck DEST` is the one pin of git-remote-duck that every
   image takes (mac, and the build stage of
   every image that builds ducktape, which fetches fluent31 from forge): a
