@@ -459,7 +459,7 @@ fn a_machine_table_parses_and_refuses_a_key_or_a_quantity_it_does_not_know() {
         }
     );
     let light = "[light]\nnetwork = \"duckpond\"\nepoch_length = 64\nepoch = 7\n\
-                 validators = [\"75bf\"]\nsources = [\"https://duckpond.ducktape.industries\"]\n";
+                 validators = [\"75bf\"]\nsources = [\"http://127.0.0.1:8845\"]\n";
     assert_eq!(
         Settings::parse(light).unwrap().light,
         Some(LightSettings {
@@ -467,7 +467,7 @@ fn a_machine_table_parses_and_refuses_a_key_or_a_quantity_it_does_not_know() {
             epoch_length: 64,
             epoch: 7,
             validators: vec!["75bf".into()],
-            sources: vec!["https://duckpond.ducktape.industries".into()],
+            sources: vec!["http://127.0.0.1:8845".into()],
         })
     );
     assert!(Settings::parse("[machine.light]\nnetwork = \"duckpond\"\n").is_err());
