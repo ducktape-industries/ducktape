@@ -17,6 +17,7 @@ mod forward;
 mod halo_self;
 mod health;
 mod history;
+mod light_node;
 mod link;
 pub mod live;
 mod logs;
@@ -72,6 +73,7 @@ pub use egress::{
 pub use endpoint::{Endpoint, Scheme};
 pub use fork::{Forked, fork};
 pub use forward::LANE as FORWARD_LANE;
+pub use light_node::{LightNode, Seek, Sought};
 pub use logs::Logs;
 pub use mesh::Mesh;
 pub use operated::run_halo_node;

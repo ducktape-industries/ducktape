@@ -29,7 +29,9 @@ use crate::egress::desk::{Called, Desk, Reading, Sent, Step};
 use crate::egress::station::Serving;
 use crate::egress::{Station, TARGET, Window, execute};
 use crate::wire::Status;
-use crate::{Client, Context, Daemon, Error, Result, Workspace};
+use crate::{Client, Context, Daemon, Error, LightNode, Result, Workspace};
+
+mod vouched;
 
 pub const LANE: &str = "ducktape/egress";
 
@@ -444,15 +446,46 @@ pub async fn serve_halo_node<E: commonware_runtime::Metrics>(
     relay_halo: String,
 ) -> Result<()> {
     let key = workspace.identity()?;
+    let upstream = Upstream::of(&workspace, client)?;
     let station = Arc::new(Station::open(workspace)?);
-    serve_as_halo_node(context, key, station, client, udp, relay_key, relay_halo).await
+    serve_as_halo_node(context, key, station, upstream, udp, relay_key, relay_halo).await
+}
+
+pub struct Upstream {
+    client: Client,
+    light: Option<Arc<LightNode>>,
+}
+
+impl Upstream {
+    pub fn of(workspace: &Workspace, client: &Client) -> Result<Upstream> {
+        let opened = workspace
+            .settings()?
+            .light
+            .map(|settings| LightNode::open(workspace, &settings, client))
+            .transpose()
+            .map_err(|reason| Error::Settings {
+                path: workspace.settings_file(),
+                reason,
+            })?;
+        Ok(Upstream {
+            client: client.clone(),
+            light: opened.map(Arc::new),
+        })
+    }
+
+    fn sources(&self) -> Vec<Client> {
+        match &self.light {
+            Some(light) => light.sources().to_vec(),
+            None => vec![self.client.clone()],
+        }
+    }
 }
 
 pub async fn serve_as_halo_node<E: commonware_runtime::Metrics>(
     context: &E,
     key: PrivateKey,
     station: Arc<Station>,
-    client: &Client,
+    upstream: Upstream,
     udp: std::net::UdpSocket,
     relay_key: &[u8],
     relay_halo: String,
@@ -474,6 +507,23 @@ pub async fn serve_as_halo_node<E: commonware_runtime::Metrics>(
         station.clone(),
     ));
     let mut server = Server::new(key, station);
+    server.light = upstream.light.clone();
+    if let Some(light) = upstream.light.clone() {
+        let (vouchers, calls) = mpsc::unbounded();
+        server.vouchers = Some(vouchers);
+        tokio::spawn(vouched::vouch(light.clone(), calls, server.forged.clone()));
+        tokio::spawn(async move {
+            if let Err(why) = light.follow().await {
+                tracing::warn!(
+                    target: TARGET,
+                    event = "egress_light_stopped",
+                    %why,
+                    "the halo node's light node stopped following epoch closes"
+                );
+            }
+        });
+    }
+    let sources = upstream.sources();
     let mut linked = halo.link_changes(&relay);
     halo.seat([Seat {
         key: relay,
@@ -485,6 +535,7 @@ pub async fn serve_as_halo_node<E: commonware_runtime::Metrics>(
     let mut lost: u64 = 0;
     let mut attempts: u64 = 0;
     loop {
+        let client = &sources[attempts as usize % sources.len()];
         let heard = server.heard.clone();
         let round = serve_round(
             &halo,
@@ -600,10 +651,12 @@ async fn serve_round(
         .map_err(Error::Refused)?;
     let mut relisted = client.changes(&listing).await?;
     let seating = seating(client, &server.key, &status).await?;
+    let proven = server.proven_validators()?;
     let relays: Vec<PublicKey> = seating
         .seats
         .iter()
         .filter(|seat| seat.validator)
+        .filter(|seat| vouched::relayable(proven.as_deref(), &server.distrusted, &seat.key))
         .map(|seat| seat.key.clone())
         .collect();
     halo.seat(seating.seats);
@@ -638,6 +691,7 @@ async fn serve_round(
                 continue;
             }
         };
+        server.relay = Some(relay.clone());
         let heard = server.session(stream).await;
         *lost = if server.took { 1 } else { *lost + 1 };
         if lost.is_power_of_two() {
@@ -679,11 +733,18 @@ struct Server {
     answered: mpsc::UnboundedReceiver<(u64, Called)>,
     calls: Calls<AbortHandle>,
     bodies: Mutex<HashMap<u64, std::result::Result<Vec<u8>, String>>>,
+    light: Option<Arc<LightNode>>,
+    relay: Option<PublicKey>,
+    distrusted: Vec<PublicKey>,
+    forged: mpsc::UnboundedSender<PublicKey>,
+    forgeries: mpsc::UnboundedReceiver<PublicKey>,
+    vouchers: Option<mpsc::UnboundedSender<vouched::Called>>,
 }
 
 impl Server {
     fn new(key: PrivateKey, station: Arc<Station>) -> Server {
         let (answers, answered) = mpsc::unbounded();
+        let (forged, forgeries) = mpsc::unbounded();
         let reloads = station.subscribe();
         let desk = Desk::new(station.current().served());
         Server {
@@ -702,7 +763,19 @@ impl Server {
             answered,
             calls: Calls::default(),
             bodies: Mutex::new(HashMap::new()),
+            light: None,
+            relay: None,
+            distrusted: Vec::new(),
+            forged,
+            forgeries,
+            vouchers: None,
         }
+    }
+
+    fn proven_validators(&self) -> Result<Option<Vec<Vec<u8>>>> {
+        let trusted = self.light.as_ref().map(|light| light.trusted());
+        let trusted = trusted.transpose().map_err(Error::Setup)?;
+        Ok(trusted.map(|trust| trust.validators))
     }
 
     async fn session<S: AsyncRead + AsyncWrite + Send>(&mut self, stream: S) -> bool {
@@ -772,6 +845,15 @@ impl Server {
                         }
                         let served = self.reloads.borrow_and_update().served();
                         self.desk.want(served);
+                    }
+                    Some(relay) = self.forgeries.next() => {
+                        let current = self.relay.as_ref() == Some(&relay);
+                        if !self.distrusted.contains(&relay) {
+                            self.distrusted.push(relay);
+                        }
+                        if current {
+                            return;
+                        }
                     }
                 }
             }
@@ -848,6 +930,10 @@ impl Server {
             answers: &self.answers,
             bodies: &self.bodies,
             link,
+            light: self.light.as_ref(),
+            relay: self.relay.as_ref(),
+            vouchers: self.vouchers.as_ref(),
+            role,
         };
         let (sends, starts): (Vec<Step>, Vec<Step>) = steps
             .into_iter()
@@ -905,13 +991,20 @@ struct Remote<'a, W> {
     answers: &'a mpsc::UnboundedSender<(u64, Called)>,
     bodies: &'a Mutex<HashMap<u64, std::result::Result<Vec<u8>, String>>>,
     link: &'a Link<W>,
+    light: Option<&'a Arc<LightNode>>,
+    relay: Option<&'a PublicKey>,
+    vouchers: Option<&'a mpsc::UnboundedSender<vouched::Called>>,
+    role: &'a ProgramId,
 }
 
 impl<W: AsyncWrite + Unpin + Send> Window for Remote<'_, W> {
     type Call = AbortHandle;
 
     fn call(&self, row: RequestRow) -> AbortHandle {
-        let body = locked(self.bodies).remove(&row.id);
+        let relayed = locked(self.bodies).remove(&row.id);
+        let light = self.light.cloned();
+        let vouching = self.vouchers.zip(self.relay);
+        let vouching = vouching.map(|(vouchers, relay)| (vouchers, relay.clone(), row.clone()));
         let serving = self.serving.clone();
         let answers = self.answers.clone();
         let network = self.network.to_owned();
@@ -927,6 +1020,10 @@ impl<W: AsyncWrite + Unpin + Send> Window for Remote<'_, W> {
             let event = |data: Vec<u8>| {
                 first_ms.get_or_insert_with(|| started.elapsed().as_millis() as u64);
                 let _ = answers.unbounded_send((id, Called::Event(data)));
+            };
+            let body = match &light {
+                Some(light) => Some(vouched::verified_body(light, row.request.parts()).await),
+                None => relayed,
             };
             let called = match body {
                 Some(Ok(body)) => {
@@ -964,7 +1061,17 @@ impl<W: AsyncWrite + Unpin + Send> Window for Remote<'_, W> {
             );
             let _ = answers.unbounded_send((id, called));
         });
-        call.abort_handle()
+        let handle = call.abort_handle();
+        if let Some((vouchers, relay, row)) = vouching {
+            let _ = vouchers.unbounded_send(vouched::Called {
+                relay,
+                role: self.role.clone(),
+                row,
+                heard: self.light.map_or(0, |light| light.tip()),
+                call: handle.clone(),
+            });
+        }
+        handle
     }
 
     fn sign(&self, op: &Op, role: &ProgramId) -> Result<Vec<u8>> {

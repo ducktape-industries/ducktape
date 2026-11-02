@@ -1,7 +1,7 @@
 //! A row as one program's log held it at a recorded size: the latest write of its key there, or a
-//! given write of it however later the key moved on, each proven under that size's root; a delete
-//! or no write reads as absent, a size the log no longer holds as unheld, and a page budget that
-//! runs out names where to go on.
+//! given write (or one starting with given bytes) however later the key moved on, each proven
+//! under that size's root; a delete or no write reads as absent, a size the log no longer holds as
+//! unheld, and a page budget that runs out names where to go on.
 use std::collections::BTreeMap;
 use std::num::{NonZeroU64, NonZeroUsize};
 
@@ -69,6 +69,21 @@ fn the_latest_write_at_each_recorded_size_is_proven_under_that_sizes_root() {
             .await
             .unwrap();
         assert_eq!(elsewhere, RowAt::Absent);
+        let started = serving
+            .row_starting(third, KEY, b"fir", None, None)
+            .await
+            .unwrap();
+        written(started, third_root, FIRST);
+        let whole = serving
+            .row_starting(third, KEY, SECOND, None, None)
+            .await
+            .unwrap();
+        written(whole, third_root, SECOND);
+        let unstarted = serving
+            .row_starting(third, KEY, b"firsts", None, None)
+            .await
+            .unwrap();
+        assert_eq!(unstarted, RowAt::Absent);
     });
 }
 

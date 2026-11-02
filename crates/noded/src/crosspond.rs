@@ -373,9 +373,10 @@ pub async fn rows<E: Context>(
     let pages = Some(NonZeroU64::MIN);
     let mut proven = Vec::with_capacity(rows.len());
     for light::Asked { key, value, before } in rows {
-        let read = log
-            .row_at(size, &key, value.as_deref(), before, pages)
-            .await?;
+        let read = match &value {
+            Some(prefix) => log.row_starting(size, &key, prefix, before, pages).await?,
+            None => log.row_at(size, &key, None, before, pages).await?,
+        };
         proven.push(light::Proven {
             key,
             found: found(read),

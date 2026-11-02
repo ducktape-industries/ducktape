@@ -33,6 +33,7 @@ pub struct Settings {
     #[serde(default)]
     pub consensus: ConsensusSettings,
     pub machine: Option<MachineSettings>,
+    pub light: Option<LightSettings>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -95,7 +96,6 @@ pub struct MachineSettings {
     pub pasta: Option<std::path::PathBuf>,
     #[serde(default)]
     pub machines: Vec<MachineEntry>,
-    pub light: Option<LightSettings>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -105,6 +105,8 @@ pub struct LightSettings {
     pub epoch_length: u64,
     pub epoch: u64,
     pub validators: Vec<String>,
+    #[serde(default)]
+    pub sources: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -235,6 +237,7 @@ impl Settings {
             load: self.load.over(under.load),
             consensus: self.consensus.over(under.consensus),
             machine: self.machine.or(under.machine),
+            light: self.light.or(under.light),
         }
     }
 

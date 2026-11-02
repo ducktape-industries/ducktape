@@ -621,6 +621,7 @@ impl RunArgs {
                 timeout_retry_ms: self.timeout_retry_ms,
             },
             machine: None,
+            light: None,
         }
     }
 }
@@ -2658,6 +2659,7 @@ mod tests {
                     timeout_retry_ms: Some(2000),
                 },
                 machine: None,
+                light: None,
             }
         );
     }

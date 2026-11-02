@@ -23,7 +23,7 @@ use commonware_cryptography::{Signer as _, ed25519};
 use futures::StreamExt as _;
 use host::{Layer, RECENT};
 use node::{Frame, Preconfirm};
-use noded::{Client, MachineEntry, MachineSettings, Settings, Workspace};
+use noded::{Client, LightNode, LightSettings, MachineEntry, MachineSettings, Settings, Workspace};
 use serde_json::{Value, json};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
@@ -83,14 +83,14 @@ pub fn run(
     config: Option<PathBuf>,
     child: bool,
 ) -> Result<(), String> {
-    let settings = settings(workspace, config)?;
+    let (settings, light) = settings(workspace, config)?;
     if !child {
         let limits = noded::machine::Limits::of(&settings, None);
         noded::machine::limit_self(&limits).sentence()?;
     }
     let key = workspace.machine_key().sentence()?;
     let _logs = noded::Logs::install(noded::DEFAULT_LOG)?;
-    crate::client_runtime()?.block_on(serve(workspace, client, key, settings))
+    crate::client_runtime()?.block_on(serve(workspace, client, key, settings, light))
 }
 
 fn work_root(workspace: &Workspace, settings: &MachineSettings) -> Result<PathBuf, String> {
@@ -117,7 +117,10 @@ fn settings_of(text: &str) -> MachineSettings {
     Settings::parse(text).unwrap().machine.unwrap()
 }
 
-fn settings(workspace: &Workspace, config: Option<PathBuf>) -> Result<MachineSettings, String> {
+fn settings(
+    workspace: &Workspace,
+    config: Option<PathBuf>,
+) -> Result<(MachineSettings, Option<LightSettings>), String> {
     let read = match config {
         Some(path) => {
             let text = std::fs::read_to_string(&path).sentence()?;
@@ -135,7 +138,7 @@ fn settings(workspace: &Workspace, config: Option<PathBuf>) -> Result<MachineSet
             label_of(label).map_err(|why| format!("machine {}'s {why}", entry.name))?;
         }
     }
-    Ok(machine)
+    Ok((machine, read.light))
 }
 
 fn label_of(label: &str) -> Result<(String, String), String> {
@@ -431,7 +434,7 @@ struct Shared {
     secret: Vec<u8>,
     alive_ms: u64,
     block_ms: u64,
-    vouching: Option<vouch::Vouching>,
+    light: Option<Arc<LightNode>>,
 }
 
 pub struct Offered {
@@ -929,7 +932,18 @@ async fn serve(
     client: Client,
     key: ed25519::PrivateKey,
     settings: MachineSettings,
+    light: Option<LightSettings>,
 ) -> Result<(), String> {
+    let light = light
+        .map(|light| LightNode::open(workspace, &light, &client).map(Arc::new))
+        .transpose()?;
+    if let Some(light) = light.clone() {
+        tokio::spawn(async move {
+            if let Err(why) = light.follow().await {
+                tracing::warn!(target: TARGET, event = "machine_light_stopped", %why, "the machine's light node stopped following closes");
+            }
+        });
+    }
     let talk = Talk {
         resources_schema: said::interface(workspace, &client, RESOURCES).await?,
         egress_schema: said::interface(workspace, &client, EGRESS).await?,
@@ -981,7 +995,6 @@ async fn serve(
     };
     namespaced(&bwrap, pasta.as_deref(), &opened)?;
     let isolation = isolation()?;
-    let kept = work.join("light.trust");
     let shared = Arc::new(Shared {
         talk,
         forge,
@@ -992,11 +1005,7 @@ async fn serve(
         secret: secret_of(&settings)?,
         alive_ms: (DEFAULT_WAIT / 4).saturating_mul(status.block_time_ms),
         block_ms: status.block_time_ms,
-        vouching: settings
-            .light
-            .as_ref()
-            .map(|light| vouch::Vouching::of(light, kept))
-            .transpose()?,
+        light,
     });
     let mut servers = JoinSet::new();
     let mut offers = Vec::new();
@@ -1314,7 +1323,8 @@ mod tests {
         let file = dir.path().join("m.toml");
         let text = "[machine]\n[[machine.machines]]\nname = \"desk\"\ncapacity = 2\nservice = \"compute-desk\"\nlisten = \"127.0.0.1:8850\"\nread = [\"/usr\"]\n";
         std::fs::write(&file, text).unwrap();
-        let read = super::settings(&workspace, Some(file)).unwrap();
+        let (read, light) = super::settings(&workspace, Some(file)).unwrap();
+        assert_eq!(light, None);
         assert_eq!(read.machines[0].name, "desk");
         assert_eq!(read.machines[0].service, "compute-desk");
         let empty = super::settings(&workspace, None).unwrap_err();

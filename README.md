@@ -602,7 +602,8 @@ gives fails only its own request, and the halo node hears of a request only once
 its body is sent. A request that leaves the assigned list ends its call, and
 a role change, `Unbound` or the halo node's end ends every call, as on a node. The
 halo node trusts every validator with its upstream: it calls what a relay lists,
-unchecked against the chain. When the relay goes, the halo node keeps what
+unchecked against the chain, unless it is a light node (`[light]`, under `POST /v1/prove`
+below), which checks each relay, body and call itself. When the relay goes, the halo node keeps what
 it holds and opens the lane to the next validator: a frame not yet taken is
 signed again at the new relay's tip, and one a block already carried counts
 as done. A frame no block carries is refused on the halo node itself with the
@@ -1218,8 +1219,7 @@ resources placement it is (egress `Placed`).
   deleted it, so a wait cut short still reads its end; any other run is let go
   once a wait has sent its end whole.
 
-A machine in light mode (`[machine.light]`: the network's `network` name, its
-`epoch_length`, an `epoch` and that epoch's `validators` as hex keys) believes
+A machine of a light node (`[light]`, under `POST /v1/prove` below) believes
 no node about who asked a run. Before it answers `POST /v1/runs` it reads the
 block egress made the request in (the `made` of egress `request`), waits for
 an epoch close at or after it, and checks the
@@ -1831,7 +1831,8 @@ rolling a packing node back to one.
 
 `POST /v1/prove` answers a light client (`crates/kernel/light`): a borsh
 `Prove { program, rows }` names one program and, for each row, its key,
-the value it should hold (else its latest write) and where to go on (`before`).
+the bytes its value starts with (else its latest write, which a delete ends) and
+where to go on (`before`).
 The answer is the header of the newest epoch close the node recorded and, for
 each row, the write the program's log held at that close with its op proof, or
 `Absent`, `Unheld` (the node's log starts past it) or `Before(n)`: a page of
@@ -1843,6 +1844,28 @@ program deleted that many closes before the newest still proves there: a light
 client that reads a few closes late still finds a row its claim names. A node that
 opens with closes recorded keeps each log whole until it has held that many
 closes again, so a restart or a roll shortens no window.
+
+A light node is a workspace whose `node.toml` holds `[light]`: its trust anchor
+(the network's `network` name, its `epoch_length`, an `epoch` and that epoch's
+`validators` as hex keys) and `sources`, more nodes to ask beside the one it was
+given (`--node`, or a halo node's `source`). It believes none of them. It keeps
+its trust in the workspace's `light.trust`, moves it at each epoch close a source
+proves (the opening block finalized by more than a third of the set it trusts),
+checks every row it reads under that close's roots, and asks the next source when
+one fails or answers what does not check. A machine and a halo node of the
+workspace share it. A light halo node opens the egress lane only to relays in the
+validator set it proved, whatever `--node` lists; calls each request with the body
+its sources give for the request's blob ids, each part checked against its id,
+never the relay's; and calls at once, then, at the first close at or after the tip
+its own sources' heads had reached when it called, finds the write of
+`request/<id>` by the id's bytes, which start the row, under the program the
+proven `roles` row of `$network` binds to egress, all its calls of one close in one
+proof. A relay naming another role program, or a proven write naming another
+request, stops the call (`egress_request_forged`), and the halo node never uses
+that relay again; no
+write found is logged `egress_request_unproven` and cuts no one, since a proof
+shows a write, never an absence. When `--node` stops answering, it reads the next
+source.
 
 `/v1/heads` is a WebSocket of the chain's finalized heads, for a client that
 needs the chain's height and time without its blocks: one borsh `Head { height,

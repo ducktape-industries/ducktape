@@ -41,6 +41,8 @@ pub async fn run_halo_node<E: commonware_runtime::Metrics>(
     let key = workspace.identity()?;
     let node = key.public_key().as_ref().to_vec();
     let page = crate::page::service(workspace.dir());
+    let source = Client::new(halo_node.source.clone());
+    let upstream = crate::egress::lane::Upstream::of(&workspace, &source)?;
     let station = Arc::new(Station::open(workspace)?);
     let operated = Arc::new(Operated {
         station: station.clone(),
@@ -57,12 +59,11 @@ pub async fn run_halo_node<E: commonware_runtime::Metrics>(
         .with_state(operated)
         .layer(crate::server::cors());
     let serving = axum::serve(listener, app).into_future();
-    let client = Client::new(halo_node.source);
     let relaying = crate::egress::lane::serve_as_halo_node(
         context,
         key,
         station,
-        &client,
+        upstream,
         udp,
         &relay_key,
         halo_node.relay_halo,

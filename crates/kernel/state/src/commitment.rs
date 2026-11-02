@@ -62,6 +62,13 @@ pub enum RowAt {
     Unheld,
 }
 
+#[derive(Clone, Copy)]
+enum Wanted<'a> {
+    Latest,
+    Exactly(&'a [u8]),
+    StartingWith(&'a [u8]),
+}
+
 enum Scanned {
     Found(u64, Option<Vec<u8>>),
     Exhausted,
@@ -123,16 +130,40 @@ impl<E: Context> Serving<E> {
         before: Option<u64>,
         pages: Option<NonZeroU64>,
     ) -> Result<RowAt> {
+        let wanted = value.map_or(Wanted::Latest, Wanted::Exactly);
+        self.row_where(size, key, wanted, before, pages).await
+    }
+
+    pub async fn row_starting(
+        &self,
+        size: u64,
+        key: &[u8],
+        prefix: &[u8],
+        before: Option<u64>,
+        pages: Option<NonZeroU64>,
+    ) -> Result<RowAt> {
+        let wanted = Wanted::StartingWith(prefix);
+        self.row_where(size, key, wanted, before, pages).await
+    }
+
+    async fn row_where(
+        &self,
+        size: u64,
+        key: &[u8],
+        wanted: Wanted<'_>,
+        before: Option<u64>,
+        pages: Option<NonZeroU64>,
+    ) -> Result<RowAt> {
         let bounds = self.reader.bounds();
         let held = bounds.start < size && size <= bounds.end;
         if !held {
             return Ok(RowAt::Unheld);
         }
-        let wanted = digest(key);
+        let hashed = digest(key);
         let end = before.map_or(size, |before| before.min(size));
         let scanned = self
             .scan(bounds.start, end, pages, |op| {
-                touched(op, &wanted, key, value)
+                touched(op, &hashed, key, wanted)
             })
             .await?;
         match scanned {
@@ -214,16 +245,22 @@ pub fn holds(root: &Root, proven: &OpProof, key: &[u8], value: &[u8]) -> bool {
     )
 }
 
-fn touched(op: &Op, wanted: &Digest, key: &[u8], value: Option<&[u8]>) -> Option<Option<Vec<u8>>> {
+fn touched(op: &Op, hashed: &Digest, key: &[u8], wanted: Wanted<'_>) -> Option<Option<Vec<u8>>> {
     let leaf = match op {
-        Op::Update(Update(digest, leaf)) if digest == wanted => leaf,
-        Op::Delete(digest) if digest == wanted => return value.is_none().then_some(None),
+        Op::Update(Update(digest, leaf)) if digest == hashed => leaf,
+        Op::Delete(digest) if digest == hashed => {
+            return matches!(wanted, Wanted::Latest).then_some(None);
+        }
         _ => return None,
     };
     let entry: Entry = abi::decode(leaf)
         .ok()
         .filter(|entry: &Entry| entry.key == key)?;
-    let asked = value.is_none_or(|value| value == entry.value);
+    let asked = match wanted {
+        Wanted::Latest => true,
+        Wanted::Exactly(value) => value == entry.value,
+        Wanted::StartingWith(prefix) => entry.value.starts_with(prefix),
+    };
     asked.then_some(Some(entry.value))
 }
 

@@ -104,12 +104,11 @@ async fn sender(offered: &Offered, request: u64) -> Result<u64, Refused> {
 
 async fn proven(
     offered: &Offered,
-    vouching: &super::vouch::Vouching,
+    light: &noded::LightNode,
     claim: &super::vouch::Claim,
 ) -> Result<(), Refused> {
     let made = made(offered, claim.egress).await?;
-    vouching
-        .vouch(&offered.shared.talk.client, claim, made)
+    super::vouch::vouch(light, claim, made)
         .await
         .map_err(|why| Refused(StatusCode::FORBIDDEN, why))
 }
@@ -224,9 +223,9 @@ async fn started(
         answered: false,
     };
     let mut stopping = stopping;
-    if let Some(vouching) = &offered.shared.vouching {
+    if let Some(light) = &offered.shared.light {
         let vouched = tokio::select! {
-            vouched = proven(&offered, vouching, &claim) => vouched,
+            vouched = proven(&offered, light, &claim) => vouched,
             _ = &mut stopping => Err(Refused(
                 StatusCode::CONFLICT,
                 "the run was stopped while its request was vouched for".into(),
