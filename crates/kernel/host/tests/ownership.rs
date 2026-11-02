@@ -301,6 +301,64 @@ fn a_claimed_create_asks_once_and_its_record_guards_every_later_write() {
 }
 
 #[test]
+fn a_record_kept_under_an_id_the_program_follows_from_guards_its_writes() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context, dir.path(), Vec::new()).await;
+        let record = Op::Record {
+            program: "older".into(),
+            key: b"o/a".to_vec(),
+        };
+        let setup = vec![probe(1, vec![set(b"o/a")]), ownership(2, &record)];
+        for receipt in apply(&mut host, 1, setup).await {
+            applied(&receipt);
+        }
+        applied(&apply(&mut host, 2, vec![probe(3, vec![set(b"o/a")])]).await[0]);
+        assert_eq!(calls(&host), None, "no chain reaches older's record yet");
+
+        let follows = |salt, program: &str, from: &str| {
+            let op = Op::Follows {
+                program: program.into(),
+                from: from.into(),
+            };
+            ownership(salt, &op)
+        };
+        let chain = vec![follows(4, "probe", "old"), follows(5, "old", "older")];
+        for receipt in apply(&mut host, 3, chain).await {
+            applied(&receipt);
+        }
+        applied(&apply(&mut host, 4, vec![probe(6, vec![set(b"o/a")])]).await[0]);
+        assert_eq!(calls(&host), Some(1));
+        assert_eq!(last(&host).writes, vec![write(b"o/a", None, true, true)]);
+    });
+}
+
+#[test]
+fn a_follows_chain_that_comes_back_on_itself_ends_with_no_record() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context, dir.path(), Vec::new()).await;
+        let follows = |salt, program: &str, from: &str| {
+            let op = Op::Follows {
+                program: program.into(),
+                from: from.into(),
+            };
+            ownership(salt, &op)
+        };
+        let cycle = vec![
+            probe(1, vec![set(b"o/a")]),
+            follows(2, "probe", "old"),
+            follows(3, "old", "probe"),
+        ];
+        for receipt in apply(&mut host, 1, cycle).await {
+            applied(&receipt);
+        }
+        applied(&apply(&mut host, 2, vec![probe(4, vec![set(b"o/a")])]).await[0]);
+        assert_eq!(calls(&host), None);
+    });
+}
+
+#[test]
 fn a_claim_on_a_key_that_holds_a_value_is_an_ordinary_write() {
     deterministic::Runner::default().start(|context| async move {
         let dir = tempfile::tempdir().unwrap();

@@ -1541,6 +1541,12 @@ pub mod role {
             bytes
         }
 
+        pub fn follows_key(program: &str) -> Vec<u8> {
+            let mut bytes = b"follows/".to_vec();
+            escaped(&mut bytes, program.as_bytes());
+            bytes
+        }
+
         fn escaped(out: &mut Vec<u8>, bytes: &[u8]) {
             for &byte in bytes {
                 out.push(byte);

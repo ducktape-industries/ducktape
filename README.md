@@ -153,7 +153,11 @@ While an op runs, or a parked op resumes, on a network that binds a program
 to the ownership role, the host notes the first time the run touches each key:
 whether it held a value before the run, and whether the ownership program
 holds a record for it, read in that program's state at
-`role::ownership::record_key(program, key)`. Once the run returns, and before
+`role::ownership::record_key(program, key)`, or at the same key under each
+id the program was renamed from, followed through the rows at
+`role::ownership::follows_key(id)` (each a borsh `ProgramId`, the id `id` was
+renamed from) that the ownership program keeps for records it has not moved
+yet. Once the run returns, and before
 anything it emitted is delivered, the host makes one call to the ownership
 program, `role::ownership::Op::Guard`, from the `System` origin: the program
 written, the frame's origin and sender, and each key the run created with a

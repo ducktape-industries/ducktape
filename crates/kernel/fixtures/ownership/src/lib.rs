@@ -11,6 +11,7 @@ pub enum Op {
     Deny { program: ProgramId, key: Vec<u8> },
     Chatty,
     Record { program: ProgramId, key: Vec<u8> },
+    Follows { program: ProgramId, from: ProgramId },
 }
 
 pub const LAST: &[u8] = b"last";
@@ -24,7 +25,7 @@ pub fn denied(program: &str, key: &[u8]) -> Vec<u8> {
 #[cfg(target_arch = "wasm32")]
 mod program {
     use abi::role::access::{Need, Resource};
-    use abi::role::ownership::{Guard, Write, record_key};
+    use abi::role::ownership::{Guard, Write, follows_key, record_key};
     use abi::{Env, Origin, Refusal, reason};
     use program::{Execute, Program, Query, Reads};
 
@@ -83,6 +84,10 @@ mod program {
                 }
                 Op::Record { program, key } => {
                     ctx.set(record_key(&program, &key), Vec::new());
+                    Ok(())
+                }
+                Op::Follows { program, from } => {
+                    ctx.set(follows_key(&program), abi::encode(&from));
                     Ok(())
                 }
             }

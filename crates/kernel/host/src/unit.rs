@@ -1057,10 +1057,23 @@ where
         let existed = view
             .get(self.world.loaded.place(&self.env.me), key)?
             .is_some();
-        let record = ownership::record_key(&self.env.me, key);
-        let recorded = view
-            .get(self.world.loaded.place(guardian), &record)?
-            .is_some();
+        let records = self.world.loaded.place(guardian);
+        let mut program = self.env.me.clone();
+        let mut seen = std::collections::BTreeSet::new();
+        let recorded = loop {
+            if !seen.insert(program.clone()) {
+                break false;
+            }
+            let record = ownership::record_key(&program, key);
+            if view.get(records, &record)?.is_some() {
+                break true;
+            }
+            let follows = view.get(records, &ownership::follows_key(&program))?;
+            match follows.and_then(|from| abi::decode::<ProgramId>(&from).ok()) {
+                Some(from) => program = from,
+                None => break false,
+            }
+        };
         let touch = Touch {
             existed,
             recorded,
