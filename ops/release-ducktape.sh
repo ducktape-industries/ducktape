@@ -16,7 +16,8 @@ digest() {
 if [[ "$what" == programs ]]; then
   work=$(mktemp -d)
   git clone --quiet "${PROGRAMS_REPO:?the programs repository}" "$work/programs"
-  git -C "$work/programs" checkout --quiet --detach "${PROGRAMS_COMMIT:?the programs commit the release founds with}"
+  git -C "$work/programs" checkout --quiet --detach "${PROGRAMS_REV:?the programs commit or branch the release founds with}"
+  programs_commit=$(git -C "$work/programs" rev-parse HEAD)
   make -C "$work/programs" wasm-founding
   founding="${CARGO_TARGET_DIR:-$work/programs/target}/wasm32-unknown-unknown/release/founding"
   dated=$(git -C "$work/programs" show -s --format=%ct HEAD)
@@ -28,15 +29,15 @@ if [[ "$what" == programs ]]; then
   core=$(git -C "$repo" rev-parse HEAD)
   core_time=$(git -C "$repo" show -s --format=%ct HEAD)
   printf '{"commit": "%s", "time": %s, "programs": "%s", "pack": "programs-%s.tar.zst"}\n' \
-    "$core" "$core_time" "$PROGRAMS_COMMIT" "$sha" > "$out/release.json"
-  echo "programs-$sha.tar.zst from programs $PROGRAMS_COMMIT"
+    "$core" "$core_time" "$programs_commit" "$sha" > "$out/release.json"
+  echo "programs-$sha.tar.zst from programs $programs_commit"
   exit 0
 fi
 
 if [[ "$what" == web ]]; then
   work=$(mktemp -d)
   git clone --quiet "${APP_REPO:?the app repository}" "$work/app"
-  git -C "$work/app" checkout --quiet --detach "${APP_COMMIT:?the app commit the web app is built from}"
+  git -C "$work/app" checkout --quiet --detach "${APP_REV:?the app commit or branch the web app is built from}"
   "$work/app/ops/web/build.sh" "$work/page"
   dated=$(git -C "$work/app" show -s --format=%ct HEAD)
   tar --sort=name --format=gnu --owner=0 --group=0 --numeric-owner --mtime="@$dated" \
@@ -44,7 +45,7 @@ if [[ "$what" == web ]]; then
   sha=$(digest "$out/web.tar.zst" | cut -d' ' -f1)
   mv "$out/web.tar.zst" "$out/web-$sha.tar.zst"
   printf '%s\n' "$sha" > "$out/web.sha256"
-  echo "web-$sha.tar.zst from app $APP_COMMIT"
+  echo "web-$sha.tar.zst from app $(git -C "$work/app" rev-parse HEAD)"
   exit 0
 fi
 

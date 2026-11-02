@@ -16,7 +16,7 @@ scripts back a `make` target; see the repository `Makefile`.
 
 `.forge/workflows/release-ducktape.toml` runs on an actions `Trigger` at a
 core commit. Its `programs` check clones programs at the workflow's
-`PROGRAMS_COMMIT`, builds the founding (`make wasm-founding`) and packs
+`PROGRAMS_REV` (a commit, or a branch such as `origin/dev`), builds the founding (`make wasm-founding`) and packs
 that folder's contents as a zstd tar named by its sha256,
 `programs-<sha256>.tar.zst`. Each platform's check then builds `ducktape`
 with `DUCKTAPE_PROGRAMS_URL` set to that name under `DUCKTAPE_PUBLISHED`
@@ -27,8 +27,8 @@ names it in `DUCKTAPE_WEB_URL` and `DUCKTAPE_WEB_SHA256`. `ops/release-ducktape.
 
 | check | runs on | output |
 |---|---|---|
-| `programs` | a compute machine (actions-pods, toolchain `rust-1.96.1`) | `programs-<sha256>.tar.zst`, `programs.sha256`, `release.json` (this core commit and its time, the programs commit, the pack's name) |
-| `web` | a compute machine, with the host's `brotli` | `web-<sha256>.tar.zst` (app `ops/web/build.sh` at the workflow's `APP_COMMIT`), `web.sha256` |
+| `programs` | a compute machine (actions-pods, toolchain `rust-1.96.1`) | `programs-<sha256>.tar.zst`, `programs.sha256`, `release.json` (this core commit and its time, the programs commit `PROGRAMS_REV` resolved to, the pack's name) |
+| `web` | a compute machine, with the host's `brotli` | `web-<sha256>.tar.zst` (app `ops/web/build.sh` at the workflow's `APP_REV`), `web.sha256` |
 | `linux-x86_64` | a compute machine | `ducktape-linux-x86_64` and its `.sha256` |
 | `linux-aarch64` | a compute machine, cross-linked with the host's Debian `gcc-aarch64-linux-gnu` | `ducktape-linux-aarch64` and its `.sha256` |
 | `macos-aarch64` | the mac relay (44), once it lists the step | `ducktape-macos-aarch64` and its `.sha256` |
@@ -39,6 +39,17 @@ The four compute-machine checks run on `trusted` besides `pods`: actions-pods st
 `mirror` publishes only over an older release (`release.json`'s time), so a
 rerun of an older commit changes nothing. `ducktape.industries/start` links
 each binary at `DUCKTAPE_PUBLISHED` by those names.
+
+The nightly is `.forge/workflows/release-ducktape-nightly.toml`: the same
+checks on chief's daily forge `Dispatch` of `nightly` at `dev`, with
+`PROGRAMS_REV` and `APP_REV` at `origin/dev` and `DUCKTAPE_PUBLISHED` at
+`https://dl.ducktape.industries/ducktape/nightly`, so each nightly binary
+fetches the packs published beside it. Its `mirror` runs with `CHANNEL`
+`nightly` and uploads under `ducktape/nightly/`, leaving the hand release
+under `ducktape/` as it is. Each mirror writes the binaries' urls, sha256s and
+sizes into the `release.json` it publishes, and the download page
+(`https://dl.ducktape.industries/app/index.html`) lists both releases beside
+the app's channels.
 
 ## A network's node on Kubernetes
 

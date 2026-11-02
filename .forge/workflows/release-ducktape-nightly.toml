@@ -1,0 +1,82 @@
+# The node's nightly: chief's daily Dispatch of "nightly" at core's dev builds the release-ducktape checks with the programs and web packs of programs' and app's dev, all under DUCKTAPE_PUBLISHED's ducktape/nightly.
+# mirror is the signer's ducktape-mirror with CHANNEL nightly, which leaves ducktape/ (the hand release) as it is (ops/README.md § A ducktape release).
+name = "release-ducktape-nightly"
+
+[on]
+dispatch = ["nightly"]
+trigger = false
+supersede = "unstarted"
+
+[notify]
+channel = "ci"
+
+[[jobs]]
+id = "programs"
+runs-on = ["pods", "trusted"]
+timeout-minutes = 180
+runners = [38]
+image = "rust-1.96.1"
+steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.sh programs \"$OUT\""]
+
+[jobs.env]
+DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape/nightly"
+PROGRAMS_REPO = "duck://duckpond-725bcad1/forge/programs"
+PROGRAMS_REV = "origin/dev"
+
+[[jobs]]
+id = "web"
+runs-on = ["pods", "trusted"]
+timeout-minutes = 75
+runners = [38]
+image = "rust-1.96.1"
+steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.sh web \"$OUT\""]
+
+[jobs.env]
+DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape/nightly"
+APP_REPO = "duck://duckpond-725bcad1/forge/app"
+APP_REV = "origin/dev"
+
+[[jobs]]
+id = "linux-x86_64"
+runs-on = ["pods", "trusted"]
+timeout-minutes = 45
+runners = [38]
+needs = ["programs", "web"]
+image = "rust-1.96.1"
+steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.sh x86_64-unknown-linux-gnu \"$OUT\""]
+
+[jobs.env]
+DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape/nightly"
+
+[[jobs]]
+id = "linux-aarch64"
+runs-on = ["pods", "trusted"]
+timeout-minutes = 45
+runners = [38]
+needs = ["programs", "web"]
+image = "rust-1.96.1"
+steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.sh aarch64-unknown-linux-gnu \"$OUT\""]
+
+[jobs.env]
+DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape/nightly"
+
+[[jobs]]
+id = "macos-aarch64"
+runs-on = ["mac"]
+timeout-minutes = 45
+runners = [44]
+needs = ["programs", "web"]
+steps = ["ops/release-ducktape.sh aarch64-apple-darwin \"$OUT\""]
+
+[jobs.env]
+DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape/nightly"
+
+[[jobs]]
+id = "mirror"
+runs-on = ["sign:dev.ducktape.app"]
+runners = [63]
+needs = ["programs", "web", "linux-x86_64", "linux-aarch64", "macos-aarch64"]
+steps = ["ducktape-mirror"]
+
+[jobs.env]
+CHANNEL = "nightly"
