@@ -985,7 +985,30 @@ impl From<Queries> for QueryPolicy {
     }
 }
 
+const DARWIN_OPEN_MAX: u64 = 10240;
+
+fn raise_open_file_limit() {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    let held = getrlimit(Resource::Nofile);
+    let Some(current) = held.current else {
+        return;
+    };
+    for ceiling in [held.maximum, Some(DARWIN_OPEN_MAX)].into_iter().flatten() {
+        if current >= ceiling {
+            return;
+        }
+        let raised = Rlimit {
+            current: Some(ceiling),
+            maximum: held.maximum,
+        };
+        if setrlimit(Resource::Nofile, raised).is_ok() {
+            return;
+        }
+    }
+}
+
 fn main() {
+    raise_open_file_limit();
     if std::env::args().nth(1).as_deref() == Some(local_tools::VERB) {
         if let Err(error) = local_tools::tool() {
             eprintln!("ducktape: {error:#}");
