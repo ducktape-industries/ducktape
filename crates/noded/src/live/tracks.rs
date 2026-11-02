@@ -350,7 +350,9 @@ fn admissible_track(chain: &str, track: &Track) -> bool {
 }
 
 fn admissible_namespace(chain: &str, namespace: &str) -> bool {
-    let on_this_chain = super::grants::place(namespace).is_some_and(|place| place.chain == chain);
+    let on_this_chain = super::grants::places(namespace)
+        .first()
+        .is_some_and(|place| place.chain == chain);
     on_this_chain && namespace.len() <= MAX_NAMESPACE
 }
 
@@ -2151,7 +2153,7 @@ impl State {
                 .chain(session.watching.values().map(String::as_str))
                 .chain(session.waiting.values().map(Ask::namespace));
             for namespace in namespaces {
-                if let Some(place) = super::grants::place(namespace) {
+                for place in super::grants::places(namespace) {
                     programs.insert(place.program.to_owned());
                 }
             }
@@ -2434,7 +2436,9 @@ fn skipped(held: &Published, subscriber: &Subscriber, group: u64) -> bool {
 
 /// Whether `namespace` is one of `program`'s rooms.
 fn of_program(namespace: &str, program: &str) -> bool {
-    super::grants::place(namespace).is_some_and(|place| place.program == program)
+    super::grants::places(namespace)
+        .iter()
+        .any(|place| place.program == program)
 }
 
 /// What one stream object is to the cached group.

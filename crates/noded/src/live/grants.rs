@@ -28,6 +28,7 @@ pub trait Chain: Send + Sync + 'static {
     /// chain the `*` row, read together so no block falls between them. A row that does not
     /// decode is a deny.
     fn grant(&self, program: &str, room: &str, account: Account) -> Answered<'_, Option<Grant>>;
+    fn runs(&self, program: &str) -> Answered<'_, bool>;
     /// The crosspond role's row for the link to `network`: `None` with no such link or no
     /// program bound to the role.
     fn link(&self, network: [u8; 32]) -> Answered<'_, Option<crosspond::Link>>;
@@ -72,6 +73,18 @@ impl<E: crate::Context> Chain for Views<E> {
                 Ok(identity::Reply::Account(account)) => account,
                 Ok(_) | Err(_) => None,
             }
+        })
+    }
+
+    fn runs(&self, program: &str) -> Answered<'_, bool> {
+        let program = program.to_owned();
+        Box::pin(async move {
+            let Some(view) = self.now() else {
+                return false;
+            };
+            view.source()
+                .programs()
+                .is_ok_and(|programs| programs.contains_key(&program))
         })
     }
 
@@ -129,7 +142,7 @@ pub enum Act {
 }
 
 /// Where a track lives, as its namespace spells it: `<chain>/<program>/<room>`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Place<'a> {
     pub chain: &'a str,
     pub program: &'a str,
@@ -143,15 +156,22 @@ pub fn is_grant_row(key: &[u8]) -> bool {
     key.starts_with(table) && key.get(table.len()) == Some(&b'/')
 }
 
-pub fn place(namespace: &str) -> Option<Place<'_>> {
-    let (chain, rest) = namespace.split_once('/')?;
-    let (program, room) = rest.split_once('/')?;
-    let whole = !chain.is_empty() && !program.is_empty() && !room.is_empty();
-    whole.then_some(Place {
-        chain,
-        program,
-        room,
-    })
+pub fn places(namespace: &str) -> Vec<Place<'_>> {
+    let Some((chain, rest)) = namespace.split_once('/') else {
+        return Vec::new();
+    };
+    rest.match_indices('/')
+        .take(2)
+        .map(|(at, _)| Place {
+            chain,
+            program: &rest[..at],
+            room: &rest[at + 1..],
+        })
+        .filter(|place| {
+            let named = place.program.split('/').all(|part| !part.is_empty());
+            !place.chain.is_empty() && named && !place.room.is_empty()
+        })
+        .collect()
 }
 
 /// The subscribe patterns `account` hears a room's announces through, as they read for it,
@@ -189,6 +209,16 @@ impl Grants {
 
     pub async fn grant(&self, program: &str, room: &str, account: Account) -> Option<Grant> {
         self.chain.grant(program, room, account).await
+    }
+
+    pub async fn place<'a>(&self, namespace: &'a str) -> Option<Place<'a>> {
+        let candidates = places(namespace);
+        for candidate in &candidates {
+            if self.chain.runs(candidate.program).await {
+                return Some(*candidate);
+            }
+        }
+        candidates.first().copied()
     }
 
     pub async fn link(&self, network: [u8; 32]) -> Option<crosspond::Link> {
@@ -249,16 +279,77 @@ mod tests {
     #[test]
     fn a_namespace_is_a_chain_a_program_and_a_room() {
         assert_eq!(
-            place("net#0a1b2c3d/chat/general/sub"),
-            Some(Place {
-                chain: "net#0a1b2c3d",
-                program: "chat",
-                room: "general/sub",
-            })
+            places("net#0a1b2c3d/chat/general/sub"),
+            [
+                Place {
+                    chain: "net#0a1b2c3d",
+                    program: "chat",
+                    room: "general/sub",
+                },
+                Place {
+                    chain: "net#0a1b2c3d",
+                    program: "chat/general",
+                    room: "sub",
+                },
+            ]
         );
-        assert_eq!(place("net#0a1b2c3d/chat"), None);
-        assert_eq!(place("net#0a1b2c3d//room"), None);
-        assert_eq!(place("/chat/room"), None);
+        assert_eq!(
+            places("net#0a1b2c3d/ducktape-industries/town/field")[1],
+            Place {
+                chain: "net#0a1b2c3d",
+                program: "ducktape-industries/town",
+                room: "field",
+            }
+        );
+        assert_eq!(places("net#0a1b2c3d/chat/room").len(), 1);
+        assert_eq!(places("net#0a1b2c3d/chat"), []);
+        assert_eq!(places("net#0a1b2c3d//room"), []);
+        assert_eq!(places("net#0a1b2c3d//x/room"), []);
+        assert_eq!(places("/chat/room"), []);
+    }
+
+    struct Running(&'static [&'static str]);
+
+    impl Chain for Running {
+        fn account(&self, _: &[u8]) -> Answered<'_, Option<Account>> {
+            Box::pin(async { None })
+        }
+
+        fn grant(&self, _: &str, _: &str, _: Account) -> Answered<'_, Option<Grant>> {
+            Box::pin(async { None })
+        }
+
+        fn runs(&self, program: &str) -> Answered<'_, bool> {
+            let runs = self.0.contains(&program);
+            Box::pin(async move { runs })
+        }
+
+        fn link(&self, _: [u8; 32]) -> Answered<'_, Option<crosspond::Link>> {
+            Box::pin(async { None })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_namespace_names_the_reading_whose_program_runs() {
+        let grants = Grants::new(Arc::new(Running(&["chat", "ducktape-industries/town"])));
+        let town = grants
+            .place("net#0a1b2c3d/ducktape-industries/town/field")
+            .await;
+        assert_eq!(
+            town.map(|place| (place.program, place.room)),
+            Some(("ducktape-industries/town", "field"))
+        );
+        let chat = grants.place("net#0a1b2c3d/chat/general/sub").await;
+        assert_eq!(
+            chat.map(|place| (place.program, place.room)),
+            Some(("chat", "general/sub"))
+        );
+        let gone = grants.place("net#0a1b2c3d/gone/away/room").await;
+        assert_eq!(
+            gone.map(|place| (place.program, place.room)),
+            Some(("gone", "away/room"))
+        );
+        assert_eq!(grants.place("net#0a1b2c3d/chat").await, None);
     }
 
     #[test]

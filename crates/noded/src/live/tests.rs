@@ -156,6 +156,17 @@ impl Chain for Ledger {
         })
     }
 
+    fn runs(&self, program: &str) -> Answered<'_, bool> {
+        let runs = program == PROGRAM
+            || self
+                .grants
+                .lock()
+                .unwrap()
+                .keys()
+                .any(|(granting, _, _)| granting == program);
+        Box::pin(async move { runs })
+    }
+
     fn grant(&self, program: &str, room: &str, account: Account) -> Answered<'_, Option<Grant>> {
         self.grant_reads
             .lock()

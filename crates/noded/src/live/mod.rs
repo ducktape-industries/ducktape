@@ -33,7 +33,7 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 pub use grants::Chain;
-use grants::{Grants, place};
+use grants::Grants;
 use session::{Carry, Link, Sent};
 pub use session::{Inbound, Local, Out, ws_upgrade};
 use table::{Dirty, Event, Table};
@@ -265,7 +265,7 @@ impl<E: crate::Context> Relay<E> {
     /// moved grants while the request was decided re-reads it.
     async fn decided(&self, account: Account, namespace: &str) -> Decided {
         let generation = self.grants.generation();
-        let Some(place) = place(namespace) else {
+        let Some(place) = self.grants.place(namespace).await else {
             return Decided {
                 grant: None,
                 program: None,
