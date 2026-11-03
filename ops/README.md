@@ -16,8 +16,9 @@ scripts back a `make` target; see the repository `Makefile`.
 
 `.forge/workflows/release-ducktape.toml` runs on an actions `Trigger` at a
 core commit. Its `programs` check clones programs at the workflow's
-`PROGRAMS_REV` (a commit, or a branch such as `origin/dev`), builds the founding (`make wasm-founding`) and packs
-that folder's contents as a zstd tar named by its sha256,
+`PROGRAMS_REV` (a commit, or a branch such as `origin/dev`), packs programs-lab at `LAB_COMMIT` and
+chief-main's board at `BOARD_COMMIT` beside it (the catalog's `packed` programs), builds the founding
+(`make wasm-founding PACKED=`) and packs that folder's contents as a zstd tar named by its sha256,
 `programs-<sha256>.tar.zst`. Each platform's check then builds `ducktape`
 with `DUCKTAPE_PROGRAMS_URL` set to that name under `DUCKTAPE_PUBLISHED`
 (`https://dl.ducktape.industries/ducktape`) and `DUCKTAPE_PROGRAMS_SHA256` to
@@ -27,7 +28,7 @@ names it in `DUCKTAPE_WEB_URL` and `DUCKTAPE_WEB_SHA256`. `ops/release-ducktape.
 
 | check | runs on | output |
 |---|---|---|
-| `programs` | a compute machine (actions-pods, toolchain `rust-1.96.1`) | `programs-<sha256>.tar.zst`, `programs.sha256`, `release.json` (this core commit and its time, the programs commit `PROGRAMS_REV` resolved to, the pack's name) |
+| `programs` | a compute machine (actions-pods, toolchain `rust-1.96.1`) | `programs-<sha256>.tar.zst`, `programs.sha256`, `release.json` (this core commit and its time, the programs commit `PROGRAMS_REV` resolved to, `LAB_COMMIT`, `BOARD_COMMIT`, the pack's name) |
 | `web` | a compute machine, with the host's `brotli` | `web-<sha256>.tar.zst` (app `ops/web/build.sh` at the workflow's `APP_REV`), `web.sha256` |
 | `linux-x86_64` | a compute machine | `ducktape-linux-x86_64` and its `.sha256` |
 | `linux-aarch64` | a compute machine, cross-linked with the host's Debian `gcc-aarch64-linux-gnu` | `ducktape-linux-aarch64` and its `.sha256` |
