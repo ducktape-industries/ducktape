@@ -37,7 +37,7 @@ steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.s
 [jobs.env]
 DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape"
 APP_REPO = "duck://duckpond-725bcad1/forge/app"
-APP_REV = "448ae84110580b32c4a62ecd09bb93998863d631"
+APP_REV = "d501decc8ac30edf6a596006963577b0d3b113a6"
 
 [[jobs]]
 id = "linux-x86_64"
