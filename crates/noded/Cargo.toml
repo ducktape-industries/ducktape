@@ -59,6 +59,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
 # the model accounts a service with `gateway = true` is served from
 model-gateway = { path = "../model-gateway" }
+# the harness wire a gateway service answers in, and each provider's adapter steps
+model-wire = { workspace = true }
 local-tools = { workspace = true }
 # the seal key a secret for a model account and the setup channel arrive under
 node-seal = { path = "../networking/node-seal" }

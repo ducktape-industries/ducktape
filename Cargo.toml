@@ -176,6 +176,7 @@ programs = { git = "duck://duckpond-725bcad1/forge/programs", rev = "2a9bc004b36
 programs-sdk = { package = "program", git = "duck://duckpond-725bcad1/forge/programs", rev = "2a9bc004b36669a79a05748baf527373c51b4f29" }
 ducklink = { git = "duck://duckpond-725bcad1/forge/programs", rev = "2a9bc004b36669a79a05748baf527373c51b4f29" }
 store = { git = "duck://duckpond-725bcad1/forge/programs", rev = "2a9bc004b36669a79a05748baf527373c51b4f29" }
+model-wire = { git = "duck://duckpond-725bcad1/forge/programs", rev = "c12256b5a4f71bafb070e1f9c953588053472333" }
 
 # the rng bounds commonware-runtime 2026.9.0 depends on (a different
 # semver-major would be a different trait).

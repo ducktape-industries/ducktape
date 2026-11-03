@@ -78,16 +78,19 @@ impl Incoming {
         }
     }
 
+    pub(in crate::egress) fn relayed(response: reqwest::Response) -> Incoming {
+        Incoming {
+            response,
+            active: None,
+        }
+    }
+
     pub(in crate::egress) fn status(&self) -> reqwest::StatusCode {
         self.response.status()
     }
 
     pub(in crate::egress) fn headers(&self) -> &reqwest::header::HeaderMap {
         self.response.headers()
-    }
-
-    pub(in crate::egress) fn headers_mut(&mut self) -> &mut reqwest::header::HeaderMap {
-        self.response.headers_mut()
     }
 
     pub(in crate::egress) async fn chunk(&mut self) -> Result<Option<Bytes>, reqwest::Error> {

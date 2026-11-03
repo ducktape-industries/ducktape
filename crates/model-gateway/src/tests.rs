@@ -137,8 +137,6 @@ fn a_pin_names_one_account_and_a_preference_puts_its_account_first() {
             .candidates("model", &Pin::Only("c".into()))
             .is_empty()
     );
-    let headers = vec![("X-Gateway-Prefer".to_owned(), "b".to_owned())];
-    assert_eq!(Pin::of(&headers), Pin::Prefer("b".into()));
 }
 
 #[test]

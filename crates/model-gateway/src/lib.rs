@@ -16,10 +16,6 @@ use serde::{Deserialize, Serialize};
 pub use grant::{Exchange, Exchanged};
 pub use login::{Begun, LoginFacts};
 
-pub const ACCOUNT: &str = "x-gateway-account";
-pub const PREFER: &str = "x-gateway-prefer";
-pub const POOL: &str = "x-gateway-pool";
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Account {
     pub name: String,
@@ -66,22 +62,6 @@ pub enum Pin {
     Any,
     Prefer(String),
     Only(String),
-}
-
-impl Pin {
-    pub fn of(headers: &[(String, String)]) -> Pin {
-        let named = |wanted: &str| {
-            let found = headers
-                .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case(wanted));
-            found.map(|(_, value)| value.trim().to_owned())
-        };
-        match (named(ACCOUNT), named(PREFER)) {
-            (Some(account), _) => Pin::Only(account),
-            (None, Some(account)) => Pin::Prefer(account),
-            (None, None) => Pin::Any,
-        }
-    }
 }
 
 #[derive(Debug, thiserror::Error)]

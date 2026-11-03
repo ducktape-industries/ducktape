@@ -813,15 +813,17 @@ node's own model accounts (`model-accounts.json` in the workspace, readable by
 its owner alone) and takes no `secrets`. Each account names the service it
 serves, its base, any headers it adds and its credential: none, a key header,
 or an OAuth2 grant the node refreshes itself a minute before it expires and
-once more when the provider answers 401. A call goes to the account
-`x-gateway-account` pins it to, else first to the one `x-gateway-prefer`
-names, then the rest in the order they were added; a 429 falls over to the next
-unless the call is pinned or none is left. The node drops the `x-gateway-*`
-headers it was sent, adds the account's headers (joined to the caller's of the
-same name) and its credential, and names the account that answered in
-`x-gateway-account` and every account it holds for the service in
-`x-gateway-pool`. The node knows no provider: every provider fact arrives as
-data. Every service a model account the node holds names is served as a gateway
+once more when the provider answers 401. A gateway speaks the harness wire
+(programs `docs/harness-wire.md`): the service's name says its provider (`anthropic` or
+`openai`, or the word before its first dot, as in `anthropic.21`), and each ask (`POST /turn`,
+`POST /summary`, `GET /models/{name}`, `GET /models`) is spelled in the provider's wire with
+model-wire's `adapt` steps and its answer read back, a streamed turn folded into harness-wire
+events as they arrive. A call goes to the account the request's `target` pins, else first to
+the one it prefers, then the rest in the order they were added; a 429 falls over to the next
+unless the call is pinned or none is left. The node adds the account's headers and its
+credential, and names the account that answered in `x-harness-account` and every account it
+holds for the service in `x-harness-pool`, beside the provider's usage windows in harness's
+words (`x-harness-window-*`). Every service a model account the node holds names is served as a gateway
 too, with no line in `egress.toml`, from the account's adding until the last
 account for it is removed. A gateway answers only requests harness sent (the
 request's requester is the harness program); any other is refused.

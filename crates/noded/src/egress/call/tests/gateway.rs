@@ -3,25 +3,43 @@ use std::sync::Arc;
 
 use axum::http::StatusCode;
 use model_gateway::{Account, Auth, Gateway};
+use model_wire::{Request, TURN, Target};
+use serde_json::json;
 
 use super::*;
 
+const SERVICE: &str = "anthropic";
+
 async fn limited_or_seen(uri: Uri, headers: HeaderMap) -> (StatusCode, String) {
     let limited = uri.path().starts_with("/limited");
-    let status = if limited {
-        StatusCode::TOO_MANY_REQUESTS
-    } else {
-        StatusCode::OK
+    if limited {
+        let refusal =
+            json!({"type": "error", "error": {"type": "rate_limit_error", "message": "limited"}});
+        return (StatusCode::TOO_MANY_REQUESTS, refusal.to_string());
+    }
+    let seen = ["x-api-key", "anthropic-beta"]
+        .map(|name| header(&headers, name))
+        .join(" ");
+    (
+        StatusCode::OK,
+        answered_with(&format!("{} {seen}", uri.path())),
+    )
+}
+
+fn answered_with(text: &str) -> String {
+    let events = [
+        json!({"type": "message_start", "message": {"model": "claude-test", "usage": {"input_tokens": 1, "output_tokens": 0}}}),
+        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}),
+        json!({"type": "content_block_stop", "index": 0}),
+        json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 1}}),
+        json!({"type": "message_stop"}),
+    ];
+    let event = |event: &serde_json::Value| {
+        let kind = event["type"].as_str().unwrap_or_default();
+        format!("event: {kind}\ndata: {event}\n\n")
     };
-    let seen = [
-        "x-api-key",
-        "anthropic-beta",
-        "x-gateway-prefer",
-        "x-gateway-account",
-    ]
-    .map(|name| header(&headers, name))
-    .join(" ");
-    (status, format!("{} {seen}", uri.path()))
+    events.iter().map(event).collect()
 }
 
 async fn accounts_base() -> String {
@@ -35,7 +53,7 @@ async fn accounts_base() -> String {
 fn keyed(name: &str, base: String) -> Account {
     Account {
         name: name.into(),
-        service: "model".into(),
+        service: SERVICE.into(),
         base,
         auth: Auth::Key {
             header: "x-api-key".into(),
@@ -54,7 +72,7 @@ fn holding(test: &str, accounts: Vec<Account>) -> Serving {
         gateway.add(account).unwrap();
     }
     let mut config = config("http://127.0.0.1:1", Reach::Public);
-    config.gateway = BTreeSet::from(["model".to_owned()]);
+    config.gateway = BTreeSet::from([SERVICE.to_owned()]);
     let mut serving = served(config);
     serving.gateway = Arc::new(gateway);
     serving
@@ -67,41 +85,52 @@ async fn two_accounts(test: &str) -> Serving {
     holding(test, vec![limited, open])
 }
 
+fn asked(target: Target) -> Vec<u8> {
+    let request = Request {
+        model: "claude-test".into(),
+        max_tokens: 64,
+        target,
+        ..Request::default()
+    };
+    serde_json::to_vec(&request).unwrap()
+}
+
+fn pinned(account: &str) -> Target {
+    Target::Pinned {
+        service: SERVICE.into(),
+        account: account.into(),
+    }
+}
+
 #[tokio::test]
 async fn a_limited_account_falls_over_to_the_next_with_its_own_credential_and_the_answer_names_it()
 {
     let serving = two_accounts("falls-over").await;
-    let headers = vec![("x-gateway-prefer", "a"), ("anthropic-beta", "compact")];
-    let request = post("model", "/v1/messages", headers);
-    let response = output(ask(&serving, &request, b"{}").await);
+    let preferred = Target::Preferred {
+        service: SERVICE.into(),
+        account: "a".into(),
+    };
+    let request = post(SERVICE, TURN, Vec::new());
+    let response = output(ask(&serving, &request, &asked(preferred)).await);
     assert_eq!(response.status, 200);
-    assert!(
-        response
-            .headers
-            .contains(&("x-gateway-account".into(), "b".into()))
-    );
-    assert!(
-        response
-            .headers
-            .contains(&("x-gateway-pool".into(), "a, b".into()))
-    );
-    assert_eq!(text(response), "/api/v1/messages key-b compact, oauth - -");
+    let named = |name: &str, value: &str| response.headers.contains(&(name.into(), value.into()));
+    assert!(named("x-harness-account", "b"), "{:?}", response.headers);
+    assert!(named("x-harness-pool", "a, b"), "{:?}", response.headers);
+    let said = text(response);
+    assert!(said.contains("/api/v1/messages key-b oauth"), "{said}");
 }
 
 #[tokio::test]
 async fn a_pinned_call_answers_its_accounts_own_limit_and_an_account_not_held_fails() {
     let serving = two_accounts("pinned").await;
-    let pinned = post("model", "/v1/messages", vec![("x-gateway-account", "a")]);
-    let response = output(ask(&serving, &pinned, b"{}").await);
+    let request = post(SERVICE, TURN, Vec::new());
+    let response = output(ask(&serving, &request, &asked(pinned("a"))).await);
     assert_eq!(response.status, 429);
-    assert!(
-        response
-            .headers
-            .contains(&("x-gateway-account".into(), "a".into()))
-    );
-    assert_eq!(text(response), "/limited/v1/messages key-a oauth - -");
-    let unheld = post("model", "/v1/messages", vec![("x-gateway-account", "c")]);
-    let failed = ask(&serving, &unheld, b"{}").await;
+    let names_a = response
+        .headers
+        .contains(&("x-harness-account".into(), "a".into()));
+    assert!(names_a, "{:?}", response.headers);
+    let failed = ask(&serving, &request, &asked(pinned("c"))).await;
     let holds_none =
         matches!(&failed, Answer::Failed(reason) if reason.contains("holds no account"));
     assert!(holds_none, "{failed:?}");
@@ -111,16 +140,24 @@ async fn a_pinned_call_answers_its_accounts_own_limit_and_an_account_not_held_fa
 async fn an_account_held_serves_its_service_with_no_gateway_in_egress_toml() {
     let mut serving = two_accounts("held").await;
     serving.config.gateway.clear();
-    let request = post("model", "/v1/messages", vec![("x-gateway-account", "b")]);
-    let response = output(ask(&serving, &request, b"{}").await);
+    let request = post(SERVICE, TURN, Vec::new());
+    let response = output(ask(&serving, &request, &asked(pinned("b"))).await);
     assert_eq!(response.status, 200);
-    assert!(serving.served().contains(&"model".to_owned()));
+    assert!(serving.served().contains(&SERVICE.to_owned()));
+}
+
+#[tokio::test]
+async fn a_request_that_is_not_the_harness_wire_is_refused_before_any_account_is_asked() {
+    let serving = two_accounts("not-the-wire").await;
+    let request = post(SERVICE, "/v1/messages", Vec::new());
+    let response = output(ask(&serving, &request, b"{}").await);
+    assert_eq!(response.status, 400);
 }
 
 #[tokio::test]
 async fn a_gateway_answers_harness_alone() {
     let serving = two_accounts("harness-alone").await;
-    let request = post("model", "/v1/messages", vec![("x-gateway-account", "b")]);
+    let request = post(SERVICE, TURN, Vec::new());
     let other = Caller {
         program: "elsewhere",
         ..CALLER
@@ -131,7 +168,7 @@ async fn a_gateway_answers_harness_alone() {
         &other,
         &request,
         &Delivery::Whole,
-        b"{}".to_vec(),
+        asked(pinned("b")),
         &mut Unretried,
         unstreamed,
     )

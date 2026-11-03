@@ -4,12 +4,16 @@
 use std::sync::Arc;
 
 use abi::role::egress::http::Head;
-use model_gateway::{ACCOUNT, Exchange, Exchanged, Gateway, POOL, PREFER, Pin};
+use model_gateway::{Exchange, Exchanged, Gateway};
 use url::Url;
 
 use crate::egress::call::{Blocks, Caller, DEADLINE, HEARD, end_to_end, join, merged_into, send};
 use crate::egress::station::Serving;
 use crate::egress::traffic::Incoming;
+
+mod harness_wire;
+
+use harness_wire::Asking;
 
 const HARNESS: &str = "harness";
 const UNAUTHORIZED: u16 = 401;
@@ -50,12 +54,6 @@ pub(super) fn now_ms() -> u64 {
     since.map_or(0, |since| since.as_millis() as u64)
 }
 
-fn gateway_header(name: &str) -> bool {
-    [ACCOUNT, PREFER, POOL]
-        .iter()
-        .any(|header| name.eq_ignore_ascii_case(header))
-}
-
 pub(super) async fn to_gateway(
     serving: &Serving,
     caller: &Caller<'_>,
@@ -73,19 +71,34 @@ pub(super) async fn to_gateway(
             caller.program
         ));
     }
+    let asking = match Asking::of(name, head, &body) {
+        Ok(asking) => asking,
+        Err(failure) => return Ok(harness_wire::refused(400, &failure)),
+    };
+    if let Some(known) = asking.known() {
+        return Ok(known);
+    }
+    let spelled = match asking.spelled() {
+        Ok(spelled) => spelled,
+        Err(failure) => return Ok(harness_wire::refused(400, &failure)),
+    };
     let gateway = &serving.gateway;
-    let candidates = gateway.candidates(name, &Pin::of(&head.headers));
+    let candidates = gateway.candidates(name, &asking.pin());
     let Some(last) = candidates.len().checked_sub(1) else {
         return Err(format!("this node holds no account that serves {name}"));
     };
-    let pool = gateway.pool(name).join(", ");
+    let pool: Vec<String> = gateway
+        .pool(name)
+        .iter()
+        .map(|label| label.to_string())
+        .collect();
     for (at, account) in candidates.iter().enumerate() {
         let asked = Asked {
             serving,
             caller,
             name,
-            head,
-            body: &body,
+            head: &spelled.head,
+            body: &spelled.body,
             resumed,
             account,
         };
@@ -100,8 +113,7 @@ pub(super) async fn to_gateway(
         if falls_over {
             continue;
         }
-        name_the_answer(&mut incoming, account, &pool);
-        return Ok(incoming);
+        return Ok(asking.answered(incoming, &spelled, account, pool).await);
     }
     Err(format!("no account that serves {name} answered"))
 }
@@ -130,13 +142,7 @@ impl Asked<'_> {
         let base =
             Url::parse(&base).map_err(|error| format!("{}'s base: {error}", self.account))?;
         let url = join(&base, &self.head.target)?;
-        let asked = self
-            .head
-            .headers
-            .iter()
-            .filter(|(name, _)| !gateway_header(name))
-            .cloned()
-            .collect();
+        let asked = self.head.headers.to_vec();
         let headers = merged_into(asked, credential)
             .into_iter()
             .chain(self.caller.headers())
@@ -159,16 +165,6 @@ impl Asked<'_> {
             traffic.service(self.name),
         )
         .await
-    }
-}
-
-fn name_the_answer(incoming: &mut Incoming, account: &str, pool: &str) {
-    let headers = incoming.headers_mut();
-    let named = [(ACCOUNT, account), (POOL, pool)];
-    for (name, value) in named {
-        if let Ok(value) = reqwest::header::HeaderValue::from_str(value) {
-            headers.insert(name, value);
-        }
     }
 }
 
