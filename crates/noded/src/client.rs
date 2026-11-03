@@ -23,6 +23,11 @@ use crate::{Error, Result};
 const AWAY_FIRST: Duration = Duration::from_secs(1);
 const AWAY_LAST: Duration = Duration::from_secs(30);
 
+pub struct Pooled<S> {
+    pub prediction: Option<Receipt>,
+    pub blocks: S,
+}
+
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
@@ -113,9 +118,21 @@ impl Client {
     }
 
     pub async fn land(&self, frame: &Frame) -> Result<(u64, Receipt)> {
+        let pooled = self.pool(frame, Preconfirm::Off).await?;
+        self.landed(frame, pooled.blocks).await
+    }
+
+    pub async fn pool(
+        &self,
+        frame: &Frame,
+        preconfirm: Preconfirm,
+    ) -> Result<Pooled<impl Stream<Item = Result<Change>> + Unpin>> {
         let blocks = self.changes(RECENT).await?;
-        known(self.submit(frame.encode(), Preconfirm::Off).await)?;
-        self.landed(frame, blocks).await
+        let prediction = match self.submit(frame.encode(), preconfirm).await {
+            Ok(Submitted::Preconfirmed(receipt)) => Some(receipt),
+            sent => known(sent).map(|()| None)?,
+        };
+        Ok(Pooled { prediction, blocks })
     }
 
     pub async fn land_blobs(&self, frame: &Frame, uploads: Vec<Upload>) -> Result<(u64, Receipt)> {

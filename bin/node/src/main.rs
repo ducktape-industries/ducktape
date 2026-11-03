@@ -17,7 +17,7 @@ use commonware_cryptography::{Signer as _, ed25519};
 use commonware_runtime::Runner as _;
 use commonware_runtime::tokio::{Config, Runner};
 use futures::StreamExt as _;
-use host::{Layer, RECENT};
+use host::Layer;
 use node::{Frame, Preconfirm};
 use noded::wire::{Admin, EgressSet, Submitted};
 use noded::{
@@ -129,12 +129,13 @@ enum Verb {
                  --preconfirm the node also runs it now and prints its predicted receipt; with \
                  --land it waits for the block that carries the frame and prints that block's \
                  height and receipt, or `unlanded` when no block carried it before its anchor \
-                 aged out"
+                 aged out; with both, it pools the one frame, prints its prediction and then \
+                 waits for its block"
     )]
     Submit {
         program: String,
         payload: Option<PathBuf>,
-        #[arg(long, conflicts_with = "land")]
+        #[arg(long)]
         preconfirm: bool,
         #[arg(long)]
         land: bool,
@@ -143,12 +144,14 @@ enum Verb {
         about = "send a program an op written as the JSON its schema reads (harness's network_schema \
                  shape), signed by the active wallet key. Prints JSON: the pooled frame; with \
                  --preconfirm the predicted outcome and what the op returned; with --land the block \
-                 that carried it and what the op returned. A rejected or unlanded op fails"
+                 that carried it and what the op returned; with both, that landed answer from \
+                 the one frame pooled, its prediction under `preconfirmed`. A rejected or \
+                 unlanded op fails"
     )]
     Op {
         program: String,
         op: String,
-        #[arg(long, conflicts_with = "land")]
+        #[arg(long)]
         preconfirm: bool,
         #[arg(long)]
         land: bool,
@@ -1382,35 +1385,17 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
                 &program,
                 bytes(payload)?,
             );
-            if land {
-                return submit_landed(client, &frame).await;
-            }
             let preconfirm = match preconfirm {
                 true => Preconfirm::On,
                 false => Preconfirm::Off,
             };
-            let id = frame.body.submission().id();
-            let submitted = client.submit(frame.encode(), preconfirm).await.sentence()?;
-            let receipt = match submitted {
-                Submitted::Pooled => {
-                    println!("pooled {}", hex::encode(id));
-                    return Ok(());
-                }
-                Submitted::Preconfirmed(receipt) => receipt,
-            };
-            match receipt.outcome {
-                Outcome::Applied { output } => {
-                    println!("preconfirmed applied {}", hex::encode(output))
-                }
-                Outcome::Rejected(refusal) => {
-                    println!(
-                        "preconfirmed rejected {}: {}",
-                        refusal.reason, refusal.sentence
-                    )
-                }
+            if land {
+                return submit_landed(client, &frame, preconfirm).await;
             }
-            for event in receipt.events {
-                println!("event {}", hex::encode(event));
+            let id = frame.body.submission().id();
+            match client.submit(frame.encode(), preconfirm).await.sentence()? {
+                Submitted::Pooled => println!("pooled {}", hex::encode(id)),
+                Submitted::Preconfirmed(receipt) => print_receipt("preconfirmed", receipt),
             }
             Ok(())
         }
@@ -1439,7 +1424,8 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
                 payload: &payload,
             };
             let told = match (land, preconfirm) {
-                (true, _) => sent.land(client, &frame).await?,
+                (true, true) => sent.preconfirm_land(client, &frame).await?,
+                (true, false) => sent.land(client, &frame).await?,
                 (false, true) => sent.submit(client, &frame, Preconfirm::On).await?,
                 (false, false) => sent.submit(client, &frame, Preconfirm::Off).await?,
             };
@@ -1801,14 +1787,17 @@ async fn put_blobs(
     Ok(())
 }
 
-async fn submit_landed(client: &Client, frame: &Frame) -> Result<(), String> {
-    let blocks = client.changes(RECENT).await.sentence()?;
-    client
-        .submit(frame.encode(), Preconfirm::Off)
-        .await
-        .sentence()?;
+async fn submit_landed(
+    client: &Client,
+    frame: &Frame,
+    preconfirm: Preconfirm,
+) -> Result<(), String> {
+    let pooled = client.pool(frame, preconfirm).await.sentence()?;
     println!("pooled {}", hex::encode(frame.body.submission().id()));
-    let (height, receipt) = match client.landed(frame, blocks).await {
+    if let Some(receipt) = pooled.prediction {
+        print_receipt("preconfirmed", receipt);
+    }
+    let (height, receipt) = match client.landed(frame, pooled.blocks).await {
         Ok(landed) => landed,
         Err(noded::Error::Unlanded) => {
             println!("unlanded");
@@ -1816,17 +1805,20 @@ async fn submit_landed(client: &Client, frame: &Frame) -> Result<(), String> {
         }
         Err(error) => return Err(error.to_string()),
     };
+    print_receipt(&format!("landed {height}"), receipt);
+    Ok(())
+}
+
+fn print_receipt(at: &str, receipt: Receipt) {
     match receipt.outcome {
-        Outcome::Applied { output } => println!("landed {height} applied {}", hex::encode(output)),
-        Outcome::Rejected(refusal) => println!(
-            "landed {height} rejected {}: {}",
-            refusal.reason, refusal.sentence
-        ),
+        Outcome::Applied { output } => println!("{at} applied {}", hex::encode(output)),
+        Outcome::Rejected(refusal) => {
+            println!("{at} rejected {}: {}", refusal.reason, refusal.sentence)
+        }
     }
     for event in receipt.events {
         println!("event {}", hex::encode(event));
     }
-    Ok(())
 }
 
 async fn membership(

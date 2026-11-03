@@ -1464,7 +1464,7 @@ program's Bundle query with the uploader's signer and re-asks on change events.
 ducktape status                         # height, tip, root, epoch, identity, role bindings
 ducktape wallet new alice               # a user key; DUCKTAPE_PASSWORD or a prompt
 ducktape op identity '{"create_agent": {"name": "chief"}}' --land  # an op as the JSON its program's schema reads; prints the block and what it returned
-ducktape submit ping request.bin        # sign a frame with the active wallet and pool it; --preconfirm prints its predicted receipt; --land waits for its block's receipt
+ducktape submit ping request.bin        # sign a frame with the active wallet and pool it; --preconfirm prints its predicted receipt; --land waits for its block's receipt; both do each for the one frame
 ducktape changes ping                   # follow a program's confirmed writes
 ducktape query files '"head"'           # a signed read-only call, written and answered as JSON
 ducktape query ping --raw request.bin   # the same with borsh bytes, from a file or stdin
@@ -1739,6 +1739,11 @@ carries the frame. It then prints `landed <height> applied <output>` or
 `landed <height> rejected <reason>: <sentence>` and the receipt's events, or
 `unlanded` once the chain passes the frame's anchor window with no block
 carrying it, which is how a frame dropped at the check ends.
+With `--preconfirm` too, `submit --land` asks for the prediction in that
+one submit and prints it after `pooled <id>`, then waits for the same frame's
+block, so the frame is pooled once; a second `submit` would sign and pool a
+second frame. `op --land --preconfirm` answers the landed JSON with the
+prediction under `preconfirmed`.
 A frame predicted to fail is still relayed and waits for a block. `blob put`,
 votes, `ducktape halo` and `ducktape clear-halo` never preconfirm. `ducktape logs`,
 `ducktape log-filter`, `ducktape egress reload`, `ducktape metrics` and

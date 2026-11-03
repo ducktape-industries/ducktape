@@ -273,6 +273,25 @@ impl Sent<'_> {
         self.landed(frame, client.land(frame).await)
     }
 
+    pub async fn preconfirm_land(&self, client: &Client, frame: &Frame) -> Result<Value, String> {
+        let pooled = client.pool(frame, Preconfirm::On).await.sentence()?;
+        let predicted = self.predicted(pooled.prediction)?;
+        let mut landed = self.landed(frame, client.landed(frame, pooled.blocks).await)?;
+        landed["preconfirmed"] = predicted;
+        Ok(landed)
+    }
+
+    fn predicted(&self, prediction: Option<Receipt>) -> Result<Value, String> {
+        let Some(receipt) = prediction else {
+            return Ok(Value::Null);
+        };
+        if let Outcome::Rejected(refusal) = &receipt.outcome {
+            let why = format!("{}: {}", refusal.reason, refusal.sentence);
+            return Ok(json!({ "rejected": why }));
+        }
+        self.told(receipt, "applied", json!(true))
+    }
+
     pub async fn land_played(&self, client: &Client, body: &node::Body) -> Result<Value, String> {
         let frame = Frame {
             body: body.clone(),
@@ -431,7 +450,7 @@ mod tests {
     use abi::{Outcome, Receipt, Scheme};
     use borsh_json::Interface;
     use commonware_cryptography::{Signer as _, ed25519};
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use super::{Sent, keep, kept, schemas, section, signed};
 
@@ -537,6 +556,40 @@ mod tests {
         };
         let refused = sent.told(rejected, "landed", json!(9)).unwrap_err();
         assert_eq!(refused, "rejected unauthorized: not yours");
+    }
+
+    #[test]
+    fn a_prediction_reads_as_what_it_would_return_or_why_it_would_be_refused() {
+        let interface = ops();
+        let payload = abi::encode(&Op::Count { by: 2 });
+        let sent = Sent {
+            interface: &interface,
+            program: "counter",
+            payload: &payload,
+        };
+        let applied = Receipt {
+            program: "counter".into(),
+            outcome: Outcome::Applied {
+                output: abi::encode(&5u64),
+            },
+            events: Vec::new(),
+            nested: Vec::new(),
+        };
+        assert_eq!(
+            sent.predicted(Some(applied)).unwrap(),
+            json!({ "applied": true, "ok": true, "returned": 5 })
+        );
+        let rejected = Receipt {
+            program: "counter".into(),
+            outcome: Outcome::Rejected(abi::Refusal::new("unauthorized", "not yours")),
+            events: Vec::new(),
+            nested: Vec::new(),
+        };
+        assert_eq!(
+            sent.predicted(Some(rejected)).unwrap(),
+            json!({ "rejected": "unauthorized: not yours" })
+        );
+        assert_eq!(sent.predicted(None).unwrap(), Value::Null);
     }
 
     #[test]

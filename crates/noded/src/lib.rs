@@ -60,7 +60,7 @@ use node::{Checked, Preconfirm, Source, Taken};
 use tokio::sync::watch;
 
 pub use carry::{Carry, carry_history, restore_archives, restore_history};
-pub use client::{Client, Upload};
+pub use client::{Client, Pooled, Upload};
 pub use config::{
     ConsensusSettings, DEFAULT_HTTP, DEFAULT_LOG, LightSettings, LoadSettings, MachineEntry,
     MachineSettings, NodeConfig, Settings, memory_quantity, permits,

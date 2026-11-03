@@ -337,9 +337,6 @@ fn submit_land_answers_with_the_block_that_carried_the_frame() {
         command
     };
 
-    let refused = submit(&["--land", "--preconfirm"]).output().unwrap();
-    assert_eq!(refused.status.code(), Some(2), "{refused:?}");
-
     let answered = said(&mut submit(&["--land"]));
     let lines: Vec<&str> = answered.lines().collect();
     let [pooled, landed, ..] = lines.as_slice() else {
@@ -355,6 +352,18 @@ fn submit_land_answers_with_the_block_that_carried_the_frame() {
     let (height, receipt) = verdict.split_once(' ').unwrap();
     assert!(height.parse::<u64>().unwrap() > 0, "{answered}");
     assert!(receipt.starts_with("rejected "), "{answered}");
+
+    let both = said(&mut submit(&["--land", "--preconfirm"]));
+    let at = |prefix: &str| -> Vec<usize> {
+        let lines = both.lines().enumerate();
+        let told = lines.filter(|(_, line)| line.starts_with(prefix));
+        told.map(|(at, _)| at).collect()
+    };
+    let (pooled, predicted, landed) = (at("pooled "), at("preconfirmed "), at("landed "));
+    let ([pooled], [predicted], [landed]) = (&pooled[..], &predicted[..], &landed[..]) else {
+        panic!("one frame pools, predicts and lands once: {both}");
+    };
+    assert!(pooled < predicted && predicted < landed, "{both}");
 
     let (status, log) = terminated(node);
     assert_eq!(status.code(), Some(0), "{log}");
