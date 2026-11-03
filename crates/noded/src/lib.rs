@@ -2,6 +2,7 @@ mod activity;
 mod archive;
 mod blocks;
 mod carry;
+mod catalog;
 mod census;
 mod changes;
 mod client;
@@ -258,6 +259,8 @@ pub struct Daemon<E: Context> {
     answered: tokio::sync::mpsc::UnboundedSender<server::Answered>,
     queried: tokio::sync::mpsc::UnboundedSender<census::Queried>,
     key: commonware_cryptography::ed25519::PrivateKey,
+    machine: Option<commonware_cryptography::ed25519::PrivateKey>,
+    catalog: std::result::Result<Arc<catalog::Shelf>, abi::Refusal>,
     mesh: std::net::SocketAddr,
     /// Each validator's newest finalize vote, as a height (`network.rs`).
     votes: Votes,

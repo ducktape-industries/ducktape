@@ -45,8 +45,10 @@ allocator. No preload library or allocator tuning is required.
 A founding file names the network, its cadence, its validators and the
 programs it starts with. Every path is relative to the file.
 programs' `make wasm-founding` packs a founding: `founding.tar.gz` holds
-every program it builds, packed with its view, and a `founding.toml` with
-only its network, time, key, address and halo address left to fill. A local
+every program it builds, packed with its view, a `founding.toml` with
+only its network, time, key, address and halo address left to fill, and a
+`catalog.toml` naming each program and view a founder may pick (setup's
+`Catalog` below). A local
 network and a hosted one both found from it. A hosted network runs it at a
 commit on forge `programs` `dev` (`AGENTS.md` § Branching and Delivery), and
 [`docs/found-a-network.md`](docs/found-a-network.md) walks it through every
@@ -60,6 +62,8 @@ block_time_ms = 1000
 member_cap = 16               # optional, default 16: the most members (validators and residents) it ever holds, 1 to 128; fixed at founding
 queries = "signed"            # optional, default "signed": "open" answers unsigned queries too; the validators program holds it from here on (`ducktape vote queries`)
 hooks = ["ducktape-industries/activity"]  # optional: founding programs the kernel tells of every frame; the programs role holds the list from here on
+namespaces = ["ducktape-industries"]  # optional: owners (the owner/ of an owner/name id) the programs role holds from genesis, by `founder` where it is given, else by the validators' vote
+founder = "…"                 # optional: hex ed25519 key that holds `namespaces`; setup's Found writes the founder's
 
 [[validators]]
 key = "…"                     # hex ed25519 public key: `ducktape identity`
@@ -393,15 +397,29 @@ preflight from any origin, a private network's included, as the running node's
 API does, so a hosted web app sets a node on the same computer up. `Facts` answers the node's
 key, its seal key and the halo addresses members could dial it at (its halo
 socket's address, or, on every address, this host's outbound address at its
-port). `Found { network, time, founder, halo, services }` founds the network from
-a programs folder (its `agent-ready.toml`, else its `founding.toml`): `--programs`,
+port). `Catalog` answers what the programs folder's `catalog.toml` offers: each
+program or view by id, with its title, line, the roles it fills, whether the
+founding file founds it, whether it is required (it fills a role the kernel
+needs), what it needs and what needs it, its code's blob id and framed length and
+its params; a folder without `catalog.toml` offers nothing.
+`Found { network, time, founder, halo, services, picked }` founds the network from
+a programs folder (its `agent-ready.toml`, else its `founding.toml`), keeping of
+what the catalog offers only `picked`, every required program and all they need
+(no catalog: the founding file whole), and holding each of the founding file's
+`namespaces` by the founder's key: `--programs`,
 else `programs` beside the binary, else the programs archive the build names
 (`DUCKTAPE_PROGRAMS_URL` and `DUCKTAPE_PROGRAMS_SHA256` at build time, a
 zstd-compressed tar), downloaded, checked against its sha256 and unpacked into
 the workspace's `programs`, where a retry finds it under the network's name and the
 time the ask names (a device binds a network's keys to both), and this node as its one validator at `halo`; then it writes
 `egress.toml` relaying and serving each of `services` as a gateway and
-`egress-grants` and `operator` naming the founder's key, answers `Founded`, and the process
+`egress-grants` and `operator` naming the founder's key; where it keeps
+`ducktape-industries/resources` it offers this computer as compute: it mints `machine.key`
+and `machine.secret` and, unless `node.toml` names a `[machine]`, appends one that is `on`
+with one machine named `compute-<the node key's first 4 bytes in hex>` (capacity 1, reading
+the host's system folders that exist and hold no workspace, connecting to 443, its run API on
+a free loopback port), which `egress.toml` serves as the service of that name with the
+secret, and names `machine.key`'s public half in `Founded`'s `machine`; then it answers `Founded`, and the process
 runs the node on the same http socket, so an app that connects as soon as it
 hears `Founded` waits in the socket's backlog rather than being refused. A `Found` that fails answers why and the node waits for the
 next.
@@ -803,6 +821,21 @@ the node's seal key (X25519, `seal.key` in the workspace, made when the node
 first opens it): the sender's one-time X25519 key agrees a secret with it, and
 SHA-256 of a domain tag, that secret and both public keys keys
 ChaCha20-Poly1305 over the plain text; `node_seal::seal` seals one.
+
+`/v1/catalog` takes a borsh `CatalogAsk { after, limit }` and answers a
+`CatalogPage { offered, next }` of the catalog the node founded from (as setup's
+`Catalog`, in the catalog's order, read once as the node starts from the folder
+setup recorded), so an app adds an app later. `/v1/catalog/put` takes a
+signed blobs `Put` as `/v1/blob/put` does, without the bytes: the node stages
+each named blob from its own folder's code, refusing a blob the catalog does not
+hold, and pools the frame. `/v1/consent` takes a frame addressed to `$consent`
+carrying a borsh `ConsentAsk { account, generation, expires_at, key }`, signed by the
+node's own key or the operator's (any other key refused `unauthorized`), and
+answers `Consented { key, proof }`: the consent (identity's `Admission` under its
+consent namespace) of the key `key` names, `Node` the node's or `Machine` the
+workspace's `machine.key` (none refused `not_found`), to joining `account`, which
+that account's manager sends as identity `AddKey`: so the founder's account comes
+to hold the first validator's vote, and the founder's machine its account.
 
 A service request goes to `base` joined with its path; a path that would leave
 `base` fails. The node adds the service's secrets, and it adds

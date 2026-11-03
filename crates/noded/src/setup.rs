@@ -16,24 +16,15 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::config::Settings;
 use crate::egress::accounts::{Accounts, Reach, answer_with};
-use crate::wire::{Found, Join, SetupAnswer, SetupAsk, route};
+use crate::wire::{Found, Join, SetupAnswer, SetupAsk, compute_service, route};
 use crate::workspace::{Founding, HaloNode, Validator, Workspace};
 use crate::{Client, Context, Error, Result};
 
-const MANIFESTS: [&str; 2] = ["agent-ready.toml", "founding.toml"];
 const UNROUTED: &str = "192.0.2.1:9";
 const UNPACKED: &str = "programs";
-const SYSTEM: [&str; 10] = [
-    "programs",
-    "validators",
-    "identity",
-    "blobs",
-    "awaits",
-    "halo",
-    "scheduler",
-    "access",
-    "ownership",
-    "egress",
+const COMPUTE: &str = "ducktape-industries/resources";
+const HOST_FOLDERS: [&str; 9] = [
+    "/usr", "/bin", "/sbin", "/etc", "/lib", "/lib64", "/opt", "/System", "/Library",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -143,11 +134,12 @@ pub async fn set_up<E: Context>(
                     halo: asked.halo.clone(),
                 };
                 match founded(&context, workspace, programs, &node, asked).await {
-                    Ok(()) => {
+                    Ok(machine) => {
                         set_up = Some(named);
                         SetupAnswer::Founded {
                             node: node.clone(),
                             seal,
+                            machine,
                         }
                     }
                     Err(error) => SetupAnswer::Refused(error.to_string()),
@@ -161,6 +153,13 @@ pub async fn set_up<E: Context>(
                         seal,
                     }
                 }
+                Err(error) => SetupAnswer::Refused(error.to_string()),
+            },
+            SetupAsk::Catalog => match fetched(workspace, programs).await {
+                Ok(folder) => match crate::catalog::offered_in(&folder) {
+                    Ok(offered) => SetupAnswer::Catalog(offered),
+                    Err(error) => SetupAnswer::Refused(error.to_string()),
+                },
                 Err(error) => SetupAnswer::Refused(error.to_string()),
             },
         };
@@ -231,51 +230,28 @@ async fn founded<E: Context>(
     programs: &Programs,
     node: &[u8],
     asked: Found,
-) -> Result<()> {
+) -> Result<Option<Vec<u8>>> {
     let founder_key = asked.founder.len() == 32;
     if !founder_key {
         return Err(Error::Setup(
             "the founder is an ed25519 public key, 32 bytes".to_owned(),
         ));
     }
-    let egress = egress_text(&asked.services);
+    let mut egress = egress_text(&asked.services);
     let unread = |path: &Path| {
         let missing = path.display().to_string();
         Err(std::io::Error::new(std::io::ErrorKind::NotFound, missing))
     };
     crate::egress::Config::parse(&egress, |_| None, unread)?;
-    let folder = fetched(workspace, programs).await?;
-    let manifest = MANIFESTS
+    let folder = std::fs::canonicalize(fetched(workspace, programs).await?)?;
+    workspace.keep_catalog(&folder)?;
+    let (mut founding, base) = Founding::read(&crate::catalog::manifest(&folder)?)?;
+    crate::catalog::Catalog::read(&folder)?.pick(&mut founding, &asked.picked)?;
+    let computes = founding
+        .programs
         .iter()
-        .map(|name| folder.join(name))
-        .find(|path| path.exists());
-    let Some(manifest) = manifest else {
-        return Err(Error::Setup(format!(
-            "{} holds no agent-ready.toml or founding.toml to found from",
-            folder.display()
-        )));
-    };
-    let (mut founding, base) = Founding::read(&manifest)?;
-    for left in &asked.left_out {
-        let program = founding.programs.iter().find(|program| program.id == *left);
-        let Some(program) = program else {
-            return Err(Error::Setup(format!(
-                "the founding holds no program {left} to leave out"
-            )));
-        };
-        let system = program
-            .roles
-            .iter()
-            .find(|role| SYSTEM.contains(&role.as_str()));
-        if let Some(role) = system {
-            return Err(Error::Setup(format!(
-                "{left} fills the {role} role, which a network does not run without"
-            )));
-        }
-    }
-    let kept = |id: &String| !asked.left_out.contains(id);
-    founding.programs.retain(|program| kept(&program.id));
-    founding.hooks.retain(kept);
+        .any(|program| program.id == COMPUTE);
+    founding.founder = Some(hex::encode(&asked.founder));
     founding.network = asked.network;
     founding.time = asked.time;
     founding.validators = vec![Validator {
@@ -285,7 +261,54 @@ async fn founded<E: Context>(
     }];
     let founding_context = context.child("found");
     crate::run::founded(founding_context, workspace, founding, &base, &asked.halo).await?;
-    workspace.set_up_egress(&egress, &asked.founder)
+    let mut machine = None;
+    if computes && let Some(served) = founder_machine(context, workspace, node)? {
+        egress.push_str(&served);
+        machine = Some(workspace.machine_key()?.public_key().as_ref().to_vec());
+    }
+    workspace.set_up_egress(&egress, &asked.founder)?;
+    Ok(machine)
+}
+
+fn founder_machine<E: Context>(
+    context: &E,
+    workspace: &Workspace,
+    node: &[u8],
+) -> Result<Option<String>> {
+    let service = compute_service(node);
+    let listen = Bound::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?;
+    let held = std::fs::canonicalize(workspace.dir())?;
+    let read: Vec<&str> = HOST_FOLDERS
+        .into_iter()
+        .filter(|folder| {
+            std::fs::canonicalize(folder).is_ok_and(|folder| !held.starts_with(folder))
+        })
+        .collect();
+    let secret = held.join(crate::workspace::MACHINE_SECRET);
+    let settings = machine_settings(&secret, &service, listen, &read);
+    let written = workspace.set_up_machine(context.child("machine"), &settings)?;
+    Ok(written.then(|| machine_service(&service, listen)))
+}
+
+fn machine_settings(secret: &Path, service: &str, listen: SocketAddr, read: &[&str]) -> String {
+    let quoted = |text: &str| toml::Value::String(text.to_owned()).to_string();
+    let read: Vec<String> = read.iter().map(|folder| quoted(folder)).collect();
+    format!(
+        "\n[machine]\non = true\nsecret = {}\n\n[[machine.machines]]\nname = {name}\ncapacity = 1\n\
+         service = {name}\nlisten = \"{listen}\"\nread = [{}]\nconnect = [443]\n",
+        quoted(&secret.display().to_string()),
+        read.join(", "),
+        name = quoted(service),
+    )
+}
+
+fn machine_service(service: &str, listen: SocketAddr) -> String {
+    let named = toml::Value::String(service.to_owned());
+    let secret = crate::workspace::MACHINE_SECRET;
+    format!(
+        "\n[services.{named}]\nbase = \"http://{listen}\"\n\
+         secrets = {{ ducktape-machine = {{ file = \"{secret}\" }} }}\n"
+    )
 }
 
 async fn joined(workspace: &Workspace, key: &PrivateKey, asked: Join) -> Result<HaloNode> {
@@ -334,4 +357,38 @@ fn egress_text(services: &[String]) -> String {
     std::iter::once("relay = true\n".to_owned())
         .chain(tables)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+    use std::path::Path;
+
+    #[test]
+    fn the_founders_machine_is_one_compute_offer_behind_an_egress_service_of_its_name() {
+        let listen: SocketAddr = "127.0.0.1:8850".parse().unwrap();
+        let secret = Path::new("/w/machine.secret");
+        let service = crate::wire::compute_service(&[10, 11, 12, 13, 14]);
+        assert_eq!(service, "compute-0a0b0c0d");
+        let text = super::machine_settings(secret, &service, listen, &["/usr", "/etc"]);
+        let machine = crate::config::Settings::parse(&text)
+            .unwrap()
+            .machine
+            .unwrap();
+        assert!(machine.on);
+        assert_eq!(machine.secret.as_deref(), Some(secret));
+        let [entry] = machine.machines.as_slice() else {
+            panic!("the founder's node offers one machine");
+        };
+        assert_eq!((entry.name.as_str(), entry.capacity), (service.as_str(), 1));
+        assert_eq!(
+            (entry.service.as_str(), entry.listen),
+            (service.as_str(), listen)
+        );
+        assert_eq!(entry.read.len(), 2);
+        assert_eq!(entry.connect.as_deref(), Some(&[443][..]));
+        let egress = super::machine_service(&service, listen);
+        assert!(egress.contains("[services.\"compute-0a0b0c0d\"]"));
+        assert!(egress.contains("base = \"http://127.0.0.1:8850\""));
+    }
 }

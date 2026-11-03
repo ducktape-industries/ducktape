@@ -80,6 +80,7 @@ fn genesis(bound: bool) -> Genesis {
         epoch_length: 1_000,
         time: TIME,
         member_cap: 16,
+        namespaces: Vec::new(),
         queries: abi::role::validators::QueryPolicy::Signed,
     }
 }

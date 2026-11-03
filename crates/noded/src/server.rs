@@ -29,9 +29,9 @@ use tower_http::cors::{Any, CorsLayer};
 use crate::changes::{self, Fanout, Published, Subscription, Watched};
 use crate::ctx::{Ctx, EgressSigner};
 use crate::wire::{
-    AccountsAnswer, AccountsAsk, Admin, BlockAsk, Blocks, EgressPlan, EgressSet, FactsAsk,
-    FactsPage, Finalized, Located, Network, Page, PartPut, Play, Query, Submit, Submitted, TxAsk,
-    TxPage, TxRange, route,
+    AccountsAnswer, AccountsAsk, Admin, BlockAsk, Blocks, CatalogAsk, CatalogPage, ConsentAsk,
+    Consented, EgressPlan, EgressSet, FactsAsk, FactsPage, Finalized, Located, Network, Page,
+    PartPut, Play, Query, Submit, Submitted, TxAsk, TxPage, TxRange, route,
 };
 use crate::{Context, Daemon, cores, offload};
 
@@ -198,6 +198,9 @@ fn router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
         .route(route::BLOBS_HELD, post(blobs_held::<E>))
         .route(route::BLOB_MISSING, get(blob_missing::<E>))
         .route(route::PROGRAMS, get(programs::<E>))
+        .route(route::CATALOG, post(catalog::<E>))
+        .route(route::CATALOG_PUT, post(catalog_put::<E>))
+        .route(route::CONSENT, post(consent::<E>))
         .route(route::BLOCKS, post(blocks::<E>))
         .route(route::BLOCK, post(block::<E>))
         .route(route::TX, post(tx::<E>))
@@ -859,6 +862,45 @@ async fn blob_put<E: Context>(ctx: Ctx<E>, request: Request) -> Reply<Submitted>
     submit_staged(&ctx, put.frame, staged).await
 }
 
+async fn catalog<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<CatalogPage> {
+    let asked: CatalogAsk = match abi::decode(&body) {
+        Ok(asked) => asked,
+        Err(refusal) => return Reply::Refused(refusal),
+    };
+    match ctx.catalog() {
+        Ok(shelf) => Reply::Answered(shelf.page(&asked)),
+        Err(refusal) => Reply::Refused(refusal),
+    }
+}
+
+async fn catalog_put<E: Context>(ctx: Ctx<E>, request: Request) -> Reply<Submitted> {
+    let mut body = upload_body(request);
+    let put = match verified_put(&ctx, &mut body).await {
+        Ok(put) => put,
+        Err(unput) => return unput.reply(),
+    };
+    let shelf = match ctx.catalog() {
+        Ok(shelf) => shelf,
+        Err(refusal) => return Reply::Refused(refusal),
+    };
+    let entries = put.entries.clone();
+    let framed = offload(move || shelf.framed_for(&entries)).await;
+    let framed = match framed {
+        Ok(Ok(framed)) => framed,
+        Ok(Err(refusal)) => return Reply::Refused(refusal),
+        Err(error) => return failed(error),
+    };
+    let staged = match ctx
+        .blobs()
+        .stage(&put.entries, &mut framed.as_slice(), put.last_landing)
+        .await
+    {
+        Ok(staged) => staged,
+        Err(refusal) => return Reply::Refused(refusal),
+    };
+    submit_staged(&ctx, put.frame, staged).await
+}
+
 async fn blob_put_part<E: Context>(ctx: Ctx<E>, request: Request) -> Reply<PartPut> {
     use tokio::io::AsyncReadExt as _;
     let mut body = upload_body(request);
@@ -1380,6 +1422,49 @@ async fn model_accounts<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<Ac
     }
 }
 
+async fn consent<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<Consented> {
+    let signed = operator_signed(&ctx, &body, crate::wire::CONSENT, "a consent ask");
+    let (signer, payload) = match signed {
+        Ok(signed) => signed,
+        Err(reply) => return reply,
+    };
+    if let EgressSigner::Granted = signer {
+        return Reply::Refused(Refusal::new(
+            reason::UNAUTHORIZED,
+            "the node's key consents for asks signed by the node's own key or its operator's"
+                .to_owned(),
+        ));
+    }
+    match abi::decode::<ConsentAsk>(&payload) {
+        Ok(asked) => ctx
+            .consent(&asked)
+            .map_or_else(Reply::Refused, Reply::Answered),
+        Err(refusal) => Reply::Refused(refusal),
+    }
+}
+
+pub(crate) fn consented(
+    key: &commonware_cryptography::ed25519::PrivateKey,
+    network: &str,
+    asked: &ConsentAsk,
+) -> Consented {
+    use commonware_cryptography::Signer as _;
+    let public = key.public_key().as_ref().to_vec();
+    let admission = identity::Admission {
+        network: network.as_bytes().to_vec(),
+        scheme: abi::Scheme::Ed25519,
+        key: public.clone(),
+        generation: asked.generation,
+        account: asked.account,
+        expires_at: asked.expires_at,
+    };
+    let proof = key.sign(identity::CONSENT_NAMESPACE, &admission.preimage());
+    Consented {
+        key: public,
+        proof: proof.as_ref().to_vec(),
+    }
+}
+
 fn operator_signed<E: Context, T>(
     ctx: &Ctx<E>,
     body: &[u8],
@@ -1749,6 +1834,36 @@ mod tests {
         tips.send_replace(6);
         assert!(heights.next().await.is_none(), "past it the hold ends");
         assert!(!blobs.retention().keeps(5), "and what it kept is let go");
+    }
+
+    #[test]
+    fn a_consent_is_the_node_keys_signature_over_the_admission_it_names() {
+        use commonware_codec::DecodeExt as _;
+        use commonware_cryptography::{Signer as _, Verifier as _};
+        let key = commonware_cryptography::ed25519::PrivateKey::from_seed(7);
+        let asked = crate::wire::ConsentAsk {
+            account: 21,
+            generation: 3,
+            expires_at: u64::MAX,
+            key: crate::wire::ConsentKey::Node,
+        };
+        let consented = super::consented(&key, "net", &asked);
+        assert_eq!(consented.key, key.public_key().as_ref());
+        let admission = identity::Admission {
+            network: b"net".to_vec(),
+            scheme: abi::Scheme::Ed25519,
+            key: consented.key.clone(),
+            generation: 3,
+            account: 21,
+            expires_at: u64::MAX,
+        };
+        let proof =
+            commonware_cryptography::ed25519::Signature::decode(&consented.proof[..]).unwrap();
+        assert!(key.public_key().verify(
+            identity::CONSENT_NAMESPACE,
+            &admission.preimage(),
+            &proof
+        ));
     }
 
     #[tokio::test]

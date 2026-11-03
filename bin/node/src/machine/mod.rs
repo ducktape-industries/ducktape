@@ -979,8 +979,9 @@ async fn serve(
                 named.display()
             ));
         }
-        None => backend::on_path("bwrap")
+        None if cfg!(target_os = "linux") => backend::on_path("bwrap")
             .ok_or("bwrap is on no folder of the machine's PATH: name it with [machine] bwrap")?,
+        None => PathBuf::new(),
     };
     let opened: Vec<Arc<cache::Cache>> = caches.values().cloned().collect();
     let pasta = match settings.pasta.clone() {

@@ -71,6 +71,27 @@ impl<E: Context> Ctx<E> {
         &self.view
     }
 
+    pub(crate) fn consent(
+        &self,
+        asked: &crate::wire::ConsentAsk,
+    ) -> std::result::Result<crate::wire::Consented, abi::Refusal> {
+        let key = match asked.key {
+            crate::wire::ConsentKey::Node => &self.daemon.key,
+            crate::wire::ConsentKey::Machine => self.daemon.machine.as_ref().ok_or_else(|| {
+                abi::Refusal::new(
+                    abi::reason::NOT_FOUND,
+                    "this node holds no machine.key: it offers no compute".to_owned(),
+                )
+            })?,
+        };
+        let network = &self.daemon.descriptor.network;
+        Ok(crate::server::consented(key, network, asked))
+    }
+
+    pub(crate) fn catalog(&self) -> std::result::Result<Arc<crate::catalog::Shelf>, abi::Refusal> {
+        self.daemon.catalog.clone()
+    }
+
     pub(crate) fn network_id(&self) -> Vec<u8> {
         self.daemon.descriptor.id()
     }

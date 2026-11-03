@@ -165,6 +165,7 @@ fn genesis(validators: Vec<validators::Member>) -> Genesis {
         epoch_length: EPOCH_LENGTH,
         time: TIME,
         member_cap: 16,
+        namespaces: Vec::new(),
         queries: abi::role::validators::QueryPolicy::Signed,
     }
 }

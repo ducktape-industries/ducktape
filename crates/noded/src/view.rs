@@ -331,6 +331,7 @@ pub(crate) mod tests {
             time: TIME,
             member_cap: 1,
             queries: validators::QueryPolicy::Signed,
+            namespaces: Vec::new(),
         }
     }
 

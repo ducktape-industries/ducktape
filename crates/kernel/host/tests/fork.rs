@@ -73,6 +73,7 @@ fn genesis(network: &[u8]) -> Genesis {
         epoch_length: 1_000,
         time: TIME,
         member_cap: 16,
+        namespaces: Vec::new(),
     }
 }
 

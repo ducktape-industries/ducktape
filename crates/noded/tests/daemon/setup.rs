@@ -85,7 +85,7 @@ fn an_unfounded_node_founds_what_its_setup_code_asks_and_takes_model_accounts_fr
             founder: founder.public_key().as_ref().to_vec(),
             halo: seat.halo.to_string(),
             services: vec!["model".to_owned()],
-            left_out: Vec::new(),
+            picked: Vec::new(),
         });
         let founded = setup.set_up(&code, &found).await.unwrap();
         assert!(

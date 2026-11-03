@@ -711,6 +711,12 @@ pub mod role {
             pub view: BlobId,
         }
 
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+        pub struct Namespace {
+            pub name: String,
+            pub holder: Option<Vec<u8>>,
+        }
+
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
         #[borsh(use_discriminant = true)]
         #[repr(u8)]
@@ -737,6 +743,7 @@ pub mod role {
             pub views: Vec<View>,
             pub hooks: Vec<ProgramId>,
             pub roles: Roles,
+            pub namespaces: Vec<Namespace>,
         }
     }
 

@@ -23,6 +23,8 @@ futures = { workspace = true }
 governor = { workspace = true }
 halo = { workspace = true }
 hex = "0.4"
+# the identity Admission the node's key signs to consent to an account
+identity = { workspace = true }
 keyscheme = { workspace = true }
 light = { workspace = true }
 live-wire = { workspace = true }

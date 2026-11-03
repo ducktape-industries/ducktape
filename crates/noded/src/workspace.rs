@@ -33,6 +33,7 @@ const HALO_NODE: &str = "halo-node.toml";
 const FORWARD: &str = "forward.toml";
 const NODE: &str = "node.toml";
 const MACHINE: &str = "machine.key";
+pub(crate) const MACHINE_SECRET: &str = "machine.secret";
 const STAMP: &str = "contract";
 pub(crate) const STORE_DIRS: [&str; 6] = [
     crate::activity::DIR,
@@ -194,6 +195,26 @@ impl Workspace {
     pub fn machine_key_or_create(&self, rng: impl CryptoRng) -> Result<ed25519::PrivateKey> {
         self.minted(MACHINE, rng)?;
         self.machine_key()
+    }
+
+    pub(crate) fn machine_secret(&self) -> PathBuf {
+        self.dir.join(MACHINE_SECRET)
+    }
+
+    pub(crate) fn set_up_machine(&self, mut rng: impl CryptoRng, settings: &str) -> Result<bool> {
+        if self.settings()?.machine.is_some() {
+            return Ok(false);
+        }
+        self.minted(MACHINE, &mut rng)?;
+        let mut secret = [0u8; 32];
+        rng.fill_bytes(&mut secret);
+        write_private(&self.machine_secret(), hex::encode(secret).as_bytes())?;
+        let mut node = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.dir.join(NODE))?;
+        std::io::Write::write_all(&mut node, settings.as_bytes())?;
+        Ok(true)
     }
 
     fn key(&self, name: &str) -> Result<ed25519::PrivateKey> {
@@ -441,6 +462,20 @@ impl Workspace {
         Settings::parse(&text).map_err(|reason| Error::Settings { path, reason })
     }
 
+    pub(crate) fn keep_catalog(&self, folder: &Path) -> Result<()> {
+        let folder = folder
+            .to_str()
+            .ok_or_else(|| Error::Setup(format!("{} is not a UTF-8 path", folder.display())))?;
+        self.write_record(CATALOG, &folder.to_owned())
+    }
+
+    pub(crate) fn catalog(&self) -> Result<Option<PathBuf>> {
+        if !self.dir.join(CATALOG).exists() {
+            return Ok(None);
+        }
+        Ok(Some(PathBuf::from(self.read_record::<String>(CATALOG)?)))
+    }
+
     fn read_record<T: BorshDeserialize>(&self, name: &str) -> Result<T> {
         let bytes = std::fs::read(self.dir.join(name))?;
         abi::decode(&bytes).map_err(|refusal| Error::Corrupt(refusal.sentence))
@@ -451,6 +486,8 @@ impl Workspace {
         Ok(std::fs::write(self.dir.join(name), abi::encode(record))?)
     }
 }
+
+const CATALOG: &str = "catalog";
 
 #[cfg(unix)]
 fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -489,6 +526,10 @@ pub struct Founding {
     pub limits: Metering,
     #[serde(default)]
     pub queries: Queries,
+    #[serde(default)]
+    pub namespaces: Vec<String>,
+    #[serde(default)]
+    pub founder: Option<String>,
 }
 
 fn default_member_cap() -> u32 {
@@ -624,6 +665,15 @@ impl Founding {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        let holder = self.founder.as_deref().map(hex::decode).transpose()?;
+        let namespaces = self
+            .namespaces
+            .iter()
+            .map(|name| abi::role::programs::Namespace {
+                name: name.clone(),
+                holder: holder.clone(),
+            })
+            .collect();
         Ok(Genesis {
             network: self.network.as_bytes().to_vec(),
             validators,
@@ -638,6 +688,7 @@ impl Founding {
             time: self.time,
             member_cap: self.member_cap,
             queries: self.queries.policy(),
+            namespaces,
         })
     }
 }
@@ -814,6 +865,23 @@ mod tests {
             ));
             let refused = workspace.machine_key_or_create(&mut context);
             assert!(matches!(refused, Err(Error::MachineIsIdentity)));
+        });
+    }
+
+    #[test]
+    fn a_machine_set_up_mints_its_key_and_secret_and_names_it_in_the_settings_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::at(dir.path());
+        commonware_runtime::deterministic::Runner::default().start(|mut context| async move {
+            let settings = "[machine]\non = true\n";
+            assert!(workspace.set_up_machine(&mut context, settings).unwrap());
+            assert!(workspace.machine_key().is_ok());
+            let secret = std::fs::read_to_string(workspace.machine_secret()).unwrap();
+            assert_eq!(secret.len(), 64);
+            assert!(workspace.settings().unwrap().machine.unwrap().on);
+            assert!(!workspace.set_up_machine(&mut context, settings).unwrap());
+            let kept = std::fs::read_to_string(dir.path().join("node.toml")).unwrap();
+            assert_eq!(kept.matches("[machine]").count(), 1);
         });
     }
 

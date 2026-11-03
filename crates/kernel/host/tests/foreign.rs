@@ -107,6 +107,7 @@ fn genesis() -> Genesis {
         epoch_length: 64,
         time: TIME,
         member_cap: 16,
+        namespaces: Vec::new(),
         queries: abi::role::validators::QueryPolicy::Signed,
     }
 }

@@ -18,7 +18,14 @@ if [[ "$what" == programs ]]; then
   git clone --quiet "${PROGRAMS_REPO:?the programs repository}" "$work/programs"
   git -C "$work/programs" checkout --quiet --detach "${PROGRAMS_REV:?the programs commit or branch the release founds with}"
   programs_commit=$(git -C "$work/programs" rev-parse HEAD)
-  make -C "$work/programs" wasm-founding
+  git clone --quiet "${LAB_REPO:?the programs-lab repository}" "$work/lab"
+  git -C "$work/lab" checkout --quiet --detach "${LAB_COMMIT:?the programs-lab commit the release offers}"
+  CARGO_TARGET_DIR="$work/lab-target" make -C "$work/lab" wasm-packed
+  packed="$work/lab-target/wasm32-unknown-unknown/release/packed"
+  git clone --quiet "${BOARD_REPO:?the chief-main repository}" "$work/board"
+  git -C "$work/board" checkout --quiet --detach "${BOARD_COMMIT:?the chief-main commit whose board the release offers}"
+  CARGO_TARGET_DIR="$work/board-target" make -C "$work/board" pack OUT="$packed/board.wasm"
+  make -C "$work/programs" wasm-founding PACKED="$packed"
   founding="${CARGO_TARGET_DIR:-$work/programs/target}/wasm32-unknown-unknown/release/founding"
   dated=$(git -C "$work/programs" show -s --format=%ct HEAD)
   tar --sort=name --format=gnu --owner=0 --group=0 --numeric-owner --mtime="@$dated" \
@@ -28,8 +35,8 @@ if [[ "$what" == programs ]]; then
   printf '%s\n' "$sha" > "$out/programs.sha256"
   core=$(git -C "$repo" rev-parse HEAD)
   core_time=$(git -C "$repo" show -s --format=%ct HEAD)
-  printf '{"commit": "%s", "time": %s, "programs": "%s", "pack": "programs-%s.tar.zst"}\n' \
-    "$core" "$core_time" "$programs_commit" "$sha" > "$out/release.json"
+  printf '{"commit": "%s", "time": %s, "programs": "%s", "lab": "%s", "board": "%s", "pack": "programs-%s.tar.zst"}\n' \
+    "$core" "$core_time" "$programs_commit" "$LAB_COMMIT" "$BOARD_COMMIT" "$sha" > "$out/release.json"
   echo "programs-$sha.tar.zst from programs $programs_commit"
   exit 0
 fi

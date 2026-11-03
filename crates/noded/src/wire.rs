@@ -8,10 +8,11 @@ use borsh::{BorshDeserialize, BorshSerialize};
 use host::{Layer, Tip};
 use node::Preconfirm;
 
-pub const NODE_CONTRACT: u32 = 10;
+pub const NODE_CONTRACT: u32 = 11;
 pub const ADMIN: &str = "$admin";
 pub const EGRESS: &str = "$egress";
 pub const MODEL_ACCOUNTS: &str = "$model-accounts";
+pub const CONSENT: &str = "$consent";
 pub const HOLD_HEADER: &str = "ducktape-hold";
 pub const MOST_LISTED: u32 = crate::history::WINDOW as u32 + 1;
 
@@ -32,6 +33,9 @@ pub mod route {
     pub const BLOBS_ZSTD: &str = "/v1/blobs/zstd";
     pub const BLOBS_HELD: &str = "/v1/blobs/held";
     pub const PROGRAMS: &str = "/v1/programs";
+    pub const CATALOG: &str = "/v1/catalog";
+    pub const CATALOG_PUT: &str = "/v1/catalog/put";
+    pub const CONSENT: &str = "/v1/consent";
     /// `/v1/changes/<program>[?keys]`: a websocket of each block's writes
     /// to the program (`?keys`: the keys alone), a ping carrying the block's
     /// height for a block that wrote nothing there and for each epoch's last
@@ -193,7 +197,59 @@ pub struct Found {
     pub founder: Vec<u8>,
     pub halo: String,
     pub services: Vec<String>,
-    pub left_out: Vec<String>,
+    pub picked: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct ConsentAsk {
+    pub account: u64,
+    pub generation: u64,
+    pub expires_at: u64,
+    pub key: ConsentKey,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub enum ConsentKey {
+    Node,
+    Machine,
+}
+
+pub fn compute_service(node: &[u8]) -> String {
+    format!("compute-{}", hex::encode(node.get(..4).unwrap_or(node)))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct Consented {
+    pub key: Vec<u8>,
+    pub proof: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct CatalogAsk {
+    pub after: Option<String>,
+    pub limit: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct CatalogPage {
+    pub offered: Vec<Offered>,
+    pub next: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct Offered {
+    pub id: String,
+    pub title: String,
+    pub summary: String,
+    pub roles: Vec<String>,
+    pub view: bool,
+    pub founded: bool,
+    pub required: bool,
+    pub needs: Vec<String>,
+    pub needed_by: Vec<String>,
+    pub code: abi::BlobId,
+    pub code_len: u64,
+    pub params: Vec<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -208,6 +264,7 @@ pub enum SetupAsk {
     Found(Found),
     Accounts(AccountsAsk),
     Join(Join),
+    Catalog,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -220,6 +277,7 @@ pub enum SetupAnswer {
     Founded {
         node: Vec<u8>,
         seal: [u8; 32],
+        machine: Option<Vec<u8>>,
     },
     Refused(String),
     Accounts(AccountsAnswer),
@@ -227,6 +285,7 @@ pub enum SetupAnswer {
         node: Vec<u8>,
         seal: [u8; 32],
     },
+    Catalog(Vec<Offered>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]

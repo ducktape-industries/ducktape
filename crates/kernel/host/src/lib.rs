@@ -54,7 +54,7 @@ pub use unit::Places;
 
 pub const STATE_DIR: &str = "state";
 pub const BLOBS_DIR: &str = "blobs";
-const CODE_KIND: &str = "program";
+pub const CODE_KIND: &str = "program";
 pub const MAX_DEPTH: u32 = 11;
 pub const UNMEASURED_DEPTH: u32 = 8;
 pub const ANCHOR_WINDOW: u64 = 256;
@@ -143,6 +143,7 @@ pub struct Genesis {
     /// fixed here and never rewritten.
     pub member_cap: u32,
     pub queries: validators::QueryPolicy,
+    pub namespaces: Vec<programs::Namespace>,
 }
 
 pub struct Founding {
@@ -613,6 +614,7 @@ where
             views,
             hooks: genesis.hooks,
             roles: roles.clone(),
+            namespaces: genesis.namespaces,
         });
         // the roles init before identity can give an account; every other
         // program has its account before its init runs, so what it emits
