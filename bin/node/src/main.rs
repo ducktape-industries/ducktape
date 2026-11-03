@@ -114,9 +114,19 @@ enum Verb {
     #[command(
         about = "carry this stopped workspace across a contract bump that changes how blocks \
                  decode: at the announced roll height it is stamped for this binary's contract; \
-                 behind it, it state-syncs from its source first; past it, it is refused"
+                 behind it, it state-syncs from its source first; past it, it is refused. It \
+                 stamps only once every client channel has published a build for this contract"
     )]
-    Roll { height: u64 },
+    Roll {
+        height: u64,
+        #[arg(
+            long,
+            default_value = noded::PUBLISHER,
+            help = "where each client channel publishes contract/<contract>/<client>.json, the \
+                    record of its build for a contract"
+        )]
+        clients: String,
+    },
     #[command(
         subcommand,
         about = "a throwaway fork of a stopped network's state, run alone with no consensus: it takes any signer's ops with no proof, and makes blocks on its parent's block time or by hand"
@@ -1226,12 +1236,14 @@ fn execute(cli: Cli) -> Result<(), String> {
         Verb::Bridge(BridgeVerb::Relay { socket, place }) => {
             client_runtime()?.block_on(bridge::relay(socket, place))
         }
-        Verb::Roll { height } => {
+        Verb::Roll { height, clients } => {
             let log = workspace.settings().sentence()?.log;
             let log = log.unwrap_or_else(|| noded::DEFAULT_LOG.to_string());
             Runner::new(runtime_config(&workspace)).start(|context| async move {
                 Logs::install(&log)?;
-                let rolled = noded::roll(context, &workspace, height).await.sentence()?;
+                let rolled = noded::roll(context, &workspace, height, &clients)
+                    .await
+                    .sentence()?;
                 match rolled {
                     noded::Rolled::Already(stamp) => println!(
                         "already on contract {} from height {}",

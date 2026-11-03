@@ -28,6 +28,7 @@ mod network;
 mod operated;
 mod page;
 mod pool;
+mod published;
 mod query;
 mod reads;
 mod relay;
@@ -79,6 +80,7 @@ pub use logs::Logs;
 pub use mesh::Mesh;
 pub use operated::run_halo_node;
 pub use page::{Page, place as place_page, served as page_served};
+pub use published::{CLIENTS, PUBLISHER, client_record};
 pub use roll::{Rolled, roll};
 pub use run::{
     HaloConfig, Listen, Listeners, LoadConfig, Running, enroll, init, invite, join, run, run_on,

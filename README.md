@@ -1513,6 +1513,16 @@ in the workspace, all but the vote journals `runtime/<network>-simplex-*`, which
 stay, so a validator replays its own votes), then stamps from the head after it;
 one past R is refused, and joins again, set aside by the same rule. So a binary
 never applies a block another contract produced.
+A roll never cuts people off from the network: `ducktape roll R` stamps a new
+contract at R only once every client channel has published a build that speaks
+it. Before it stamps, it reads `contract/<contract>/<client>.json` at
+`--clients` (the ducktape publisher, `https://dl.ducktape.industries`, unless
+named) for each of `noded::CLIENTS`: `desktop-stable`, `desktop-nightly`,
+`phone`, `web` and `local-harness`. Each is a JSON object whose `client` and
+`contract` name that channel and that contract. While any of them is missing or
+names something else, the roll is refused, naming each one. A node behind R
+that syncs from a source already on the contract follows a network that rolled,
+and reads none.
 
 A fork is a throwaway copy of a stopped network's state that runs alone. With
 the parent's node stopped, `ducktape --workspace <new> fork new --from

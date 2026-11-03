@@ -401,13 +401,60 @@ fn refused_start(seat: &Seat) -> String {
     })
 }
 
-fn rolled(seat: &Seat, height: u64) -> Result<noded::Rolled, String> {
+fn rolled(seat: &Seat, height: u64, published: &Published) -> Result<noded::Rolled, String> {
     let workspace = seat.workspace.clone();
+    let publisher = published.url.clone();
     runner(&workspace.runtime_dir()).start(|context| async move {
-        noded::roll(context, &workspace, height)
+        noded::roll(context, &workspace, height, &publisher)
             .await
             .map_err(|error| error.to_string())
     })
+}
+
+/// A stand-in for the publisher a roll reads: every client channel's record for this contract,
+/// served from a folder, so a test can withdraw one.
+struct Published {
+    dir: tempfile::TempDir,
+    url: String,
+    _serving: ::tokio::runtime::Runtime,
+}
+
+impl Published {
+    fn every_client() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        for client in noded::CLIENTS {
+            publish(dir.path(), client);
+        }
+        let serving = client_runtime();
+        let listener = serving
+            .block_on(::tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let files =
+            axum::Router::new().fallback_service(tower_http::services::ServeDir::new(dir.path()));
+        serving.spawn(async move { axum::serve(listener, files).await.unwrap() });
+        Published {
+            dir,
+            url,
+            _serving: serving,
+        }
+    }
+
+    fn withdraw(&self, client: &str) {
+        let record = noded::client_record(noded::NODE_CONTRACT, client);
+        std::fs::remove_file(self.dir.path().join(record)).unwrap();
+    }
+
+    fn publish(&self, client: &str) {
+        publish(self.dir.path(), client);
+    }
+}
+
+fn publish(dir: &Path, client: &str) {
+    let path = dir.join(noded::client_record(noded::NODE_CONTRACT, client));
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let record = serde_json::json!({"client": client, "contract": noded::NODE_CONTRACT});
+    std::fs::write(path, record.to_string()).unwrap();
 }
 
 #[test]
@@ -449,14 +496,18 @@ fn a_node_stopped_before_the_roll_runs_again_only_once_roll_syncs_it_to_a_head_p
     let roll = runtime.block_on(client.status()).unwrap().height;
     assert!(roll >= written.height);
 
-    let synced = rolled(&resident, roll).unwrap();
+    let published = Published::every_client();
+    let synced = rolled(&resident, roll, &published).unwrap();
     let noded::Rolled::Synced { stamp, aside } = synced else {
         panic!("a node behind the roll syncs: {synced:?}");
     };
     assert_eq!(stamp.contract, noded::NODE_CONTRACT);
     assert!(stamp.from > roll, "{stamp:?}");
     assert!(aside.join("state").exists());
-    assert_eq!(rolled(&resident, roll), Ok(noded::Rolled::Already(stamp)));
+    assert_eq!(
+        rolled(&resident, roll, &published),
+        Ok(noded::Rolled::Already(stamp))
+    );
 
     let follower = resident.start();
     runtime.block_on(async {
@@ -490,12 +541,12 @@ fn a_node_stopped_before_the_roll_runs_again_only_once_roll_syncs_it_to_a_head_p
         .unwrap();
     assert!(refused_start(&validator).contains("applied under contract 9"));
     assert!(
-        rolled(&validator, tip - 1)
+        rolled(&validator, tip - 1, &published)
             .unwrap_err()
             .contains("past the roll height")
     );
     assert!(
-        rolled(&validator, tip + 1)
+        rolled(&validator, tip + 1, &published)
             .unwrap_err()
             .contains("names no source")
     );
@@ -503,7 +554,18 @@ fn a_node_stopped_before_the_roll_runs_again_only_once_roll_syncs_it_to_a_head_p
         contract: noded::NODE_CONTRACT,
         from: tip + 1,
     };
-    assert_eq!(rolled(&validator, tip), Ok(noded::Rolled::Stamped(stamp)));
+    published.withdraw("phone");
+    let unpublished = rolled(&validator, tip, &published).unwrap_err();
+    assert!(
+        unpublished.contains("cut off every client with no build for it: phone ("),
+        "{unpublished}"
+    );
+    assert!(refused_start(&validator).contains("applied under contract 9"));
+    published.publish("phone");
+    assert_eq!(
+        rolled(&validator, tip, &published),
+        Ok(noded::Rolled::Stamped(stamp))
+    );
     let live = validator.start();
     runtime.block_on(async {
         let mut blocks = live.client.changes(host::RECENT).await.unwrap();

@@ -22,7 +22,9 @@ under `ops/`.
   invitation/join flow in particular is v1 — a "v2" hint anywhere in it is a
   bug — except the app↔node contract number (`noded::NODE_CONTRACT`): an
   equality check the desktop app alone performs against `/v1/status`; it is
-  never a tolerance window and nothing on the node or between peers reads it.
+  never a tolerance window and nothing between peers reads it. `ducktape roll`
+  stamps a new one only once every client channel has published a build for it
+  (eddy, duckpond #engineering 8475; README § the contract stamp).
 - This holds until a real network is live. Re-introducing versioning, upgrade
   gating, or migration machinery is an explicit, user-requested decision —
   never a side effect of a task.

@@ -39,7 +39,12 @@ pub(crate) fn admits(stamp: Stamp, tip: u64) -> Result<()> {
     Ok(())
 }
 
-pub async fn roll<E: Context>(context: E, workspace: &Workspace, height: u64) -> Result<Rolled> {
+pub async fn roll<E: Context>(
+    context: E,
+    workspace: &Workspace,
+    height: u64,
+    publisher: &str,
+) -> Result<Rolled> {
     let stamp = workspace.stamp()?;
     let descriptor = workspace.descriptor()?;
     let tip = Node::open(context.child("node"), &descriptor.network, workspace.dir())
@@ -52,6 +57,7 @@ pub async fn roll<E: Context>(context: E, workspace: &Workspace, height: u64) ->
     }
     match tip.cmp(&height) {
         Ordering::Equal => {
+            crate::published::require(publisher, NODE_CONTRACT).await?;
             let stamp = Stamp {
                 contract: NODE_CONTRACT,
                 from: height + 1,
