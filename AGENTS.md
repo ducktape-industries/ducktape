@@ -20,14 +20,18 @@ under `ops/`.
 - Version numbering is reset to v1 and stays there: no protocol-version bumps,
   no v2/v3 names, no admission gates keyed on a version number. The
   invitation/join flow in particular is v1 — a "v2" hint anywhere in it is a
-  bug — except the app↔node contract number (`noded::NODE_CONTRACT`): an
-  equality check the desktop app alone performs against `/v1/status`; it is
-  never a tolerance window and nothing between peers reads it. `ducktape roll`
-  stamps a new one only once every client channel has published a build for it
-  (eddy, duckpond #engineering 8475; README § the contract stamp).
+  bug. The app↔node contract number (`noded::NODE_CONTRACT`) gates nothing on
+  a client: a client reads a node on any contract (orthory and eddy, duckpond
+  #engineering 8525, 8530). That holds only because the messages every client
+  reads (`/v1/status`, the frame it signs, the receipt) keep their layout
+  across contracts: a new shape goes on a new route, which an older node
+  answers 404, or behind a capability the node advertises, never into one of
+  those. `ducktape roll` stamps a new contract only once every client channel
+  has published a build for it (eddy, duckpond #engineering 8475).
 - This holds until a real network is live. Re-introducing versioning, upgrade
   gating, or migration machinery is an explicit, user-requested decision —
-  never a side effect of a task.
+  never a side effect of a task. The fixed client messages above are one such
+  decision (#engineering 8530).
 
 ## No Embedded Wasm (the binary is not the program set)
 

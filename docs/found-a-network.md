@@ -41,8 +41,8 @@ Write these down before you build anything. Two of them are fixed for good.
   git -C $CORE diff --stat $pin <core commit> -- crates/kernel/abi   # empty: the node runs these programs
   ```
 
-- The desktop app connects only to a node whose contract equals its own
-  (`noded::NODE_CONTRACT`, which `ducktape version` prints).
+- The desktop app reads a node on any contract (`noded::NODE_CONTRACT`, which
+  `ducktape version` prints, gates no client; AGENTS.md).
 
 ## 2. Build the founding
 

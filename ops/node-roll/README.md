@@ -4,12 +4,11 @@ How duckpond moves from node contract N to N+1. Agreed in #engineering 1651 (10-
 
 ## The goal
 
-The app people run never speaks a different contract from the node, in either direction, not even for minutes. There are no compat versions, so the order has to do the work. The only gap left is a phone installing the new build, and the app it already has tells it to update. If an order can't avoid a mismatch, the roll waits.
+The app people run never speaks a different contract from the node, in either direction, not even for minutes. There are no compat versions, so the order has to do the work. The app reads a node on any contract whose status it can read (J-873), so the order matters for what a contract changes, not for the number. If an order can't avoid a mismatch, the roll waits.
 
 ## 1. One hour before
 
 - Pick the roll height R. Post R and the expected time in #engineering, in a thread of its own (the roll thread). Mention eddy (18), orthory (15), the operator (22) and every resident operator.
-- Check that the app people have installed already shows "this node speaks contract X; update this app" (app #144 and later). A roll never ships that screen.
 - Stage every client's contract N+1 build and say where each one is. Staged means proven, not only built: each build has run once against an N+1 node (a local network, or a rehearsal on a copy) before R. On 10-21 chief-relay's first contract-10 image crash-looped, because it signed queries as writes. The clients, each with its owner after the colon, who acks R and swaps it at R (on 10-21 pushd sat on contract 9 for 2h40m because nobody owned its swap):
   - the node: the operator (22); every resident: its own operator (each runs `ducktape roll R` at R);
   - the mac runner, chief-relay: the operator (22);
