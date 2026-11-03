@@ -4,6 +4,8 @@ mod json;
 mod lineage;
 mod machine;
 mod mcp;
+#[cfg(unix)]
+mod service;
 
 use std::io::{Read as _, Write as _};
 use std::net::SocketAddr;
@@ -196,6 +198,13 @@ enum Verb {
                  and post each answer, signed by the active wallet key"
     )]
     Bridge(BridgeVerb),
+    #[cfg(unix)]
+    #[command(
+        subcommand,
+        about = "this workspace's node kept running by the OS's service manager (launchd on \
+                 macOS, systemd --user elsewhere), across terminals, app restarts and logins"
+    )]
+    Service(service::ServiceVerb),
     #[command(subcommand, about = "the content-addressed blobs the node holds")]
     Blob(BlobVerb),
     #[command(about = "follow a program's confirmed writes, one line per key")]
@@ -1128,9 +1137,10 @@ fn execute(cli: Cli) -> Result<(), String> {
             let programs = args.programs.take();
             let page = page_of(args.web.take())?;
             let flags = args.settings();
+            let activated = activated_http()?;
             let halo_node = workspace.halo_node().sentence()?.is_some();
             if halo_node {
-                return run_halo_node(&workspace, page.as_ref(), &flags, None);
+                return run_halo_node(&workspace, page.as_ref(), &flags, activated);
             }
             let joining = join.source.clone().filter(|_| !workspace.joined());
             if let Some(source) = joining {
@@ -1139,10 +1149,11 @@ fn execute(cli: Cli) -> Result<(), String> {
                     return Ok(());
                 }
             }
-            let mut set_up_http = None;
+            let mut set_up_http = activated;
             let unfounded = !workspace.joined();
             if unfounded {
-                let http = match set_up_first(&workspace, programs, page.as_ref(), &flags)? {
+                let set_up = set_up_first(&workspace, programs, page.as_ref(), &flags, set_up_http);
+                let http = match set_up? {
                     SetUpEnded::Stopped => return Ok(()),
                     SetUpEnded::Joined(http) => {
                         return run_halo_node(&workspace, page.as_ref(), &flags, Some(http));
@@ -1232,6 +1243,8 @@ fn execute(cli: Cli) -> Result<(), String> {
             let client = client(&workspace, cli.node)?;
             machine::consent(&workspace, client, account, network, expires)
         }
+        #[cfg(unix)]
+        Verb::Service(verb) => service::execute(&workspace, verb),
         #[cfg(unix)]
         Verb::Bridge(BridgeVerb::Relay { socket, place }) => {
             client_runtime()?.block_on(bridge::relay(socket, place))
@@ -1534,6 +1547,8 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
         Verb::Bridge(BridgeVerb::Relay { .. }) => {
             unreachable!("handled before the client is built")
         }
+        #[cfg(unix)]
+        Verb::Service(_) => unreachable!("handled before the client is built"),
         Verb::Blob(BlobVerb::Get { id }) => match client.blob(blob_id(&id)?).await.sentence()? {
             Some(framed) => emit(&framed),
             None => Err("absent".into()),
@@ -1952,17 +1967,31 @@ enum SetUpEnded {
     Joined(std::net::TcpListener),
 }
 
+#[cfg(unix)]
+fn activated_http() -> Result<Option<std::net::TcpListener>, String> {
+    service::activated_http()
+}
+
+#[cfg(not(unix))]
+fn activated_http() -> Result<Option<std::net::TcpListener>, String> {
+    Ok(None)
+}
+
 fn set_up_first(
     workspace: &Workspace,
     programs: Option<PathBuf>,
     page: Option<&noded::Page>,
     flags: &Settings,
+    activated: Option<std::net::TcpListener>,
 ) -> Result<SetUpEnded, String> {
     let programs = programs_of(programs)?;
     let (http, halo) = noded::settle_sockets(workspace, flags).sentence()?;
-    let http = std::net::TcpListener::bind(http).sentence()?;
+    let http = match activated {
+        Some(http) => http,
+        None => std::net::TcpListener::bind(http).sentence()?,
+    };
     let kept = http.try_clone().sentence()?;
-    let code = node_seal::SetupCode::mint();
+    let code = workspace.setup_code().sentence()?;
     let ink = Ink::of_stdout();
     let address = format!("http://{}", http.local_addr().sentence()?);
     let settings = workspace.settings().sentence()?;
@@ -1981,6 +2010,7 @@ fn set_up_first(
         tokio::select! {
             set_up = setting_up => {
                 let set_up = set_up.sentence()?;
+                workspace.forget_setup_code().sentence()?;
                 print!("{}", set_up_here(&ink, &set_up));
                 Ok::<Option<noded::SetUp>, String>(Some(set_up))
             }

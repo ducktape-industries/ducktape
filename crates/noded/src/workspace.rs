@@ -19,6 +19,7 @@ use crate::{Error, Result};
 
 const IDENTITY: &str = "identity.key";
 const SEAL: &str = "seal.key";
+const SETUP_CODE: &str = "setup-code";
 const DESCRIPTOR: &str = "network";
 const ANCHOR: &str = "anchor";
 const HTTP: &str = "http";
@@ -177,6 +178,27 @@ impl Workspace {
             .and_then(|seed| seed.try_into().ok());
         let seed = seed.ok_or_else(|| Error::Corrupt(format!("{SEAL} is not 32 bytes in hex")))?;
         Ok(node_seal::SealKey::from_seed(seed))
+    }
+
+    pub fn setup_code(&self) -> Result<node_seal::SetupCode> {
+        let path = self.dir.join(SETUP_CODE);
+        let held = path.exists();
+        if !held {
+            std::fs::create_dir_all(&self.dir)?;
+            let minted = node_seal::SetupCode::mint().to_string();
+            write_private(&path, minted.as_bytes())?;
+        }
+        let text = std::fs::read_to_string(&path)?;
+        node_seal::SetupCode::parse(text.trim())
+            .map_err(|_| Error::Corrupt(format!("{SETUP_CODE} holds no setup code")))
+    }
+
+    pub fn forget_setup_code(&self) -> Result<()> {
+        let removed = std::fs::remove_file(self.dir.join(SETUP_CODE));
+        match removed {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+            Err(_) | Ok(()) => Ok(()),
+        }
     }
 
     pub fn machine_key(&self) -> Result<ed25519::PrivateKey> {
@@ -866,6 +888,27 @@ mod tests {
             let refused = workspace.machine_key_or_create(&mut context);
             assert!(matches!(refused, Err(Error::MachineIsIdentity)));
         });
+    }
+
+    #[test]
+    fn a_setup_code_is_kept_private_and_the_same_until_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::at(dir.path());
+        let code = workspace.setup_code().unwrap();
+        assert!(workspace.setup_code().unwrap() == code);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(dir.path().join("setup-code"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        workspace.forget_setup_code().unwrap();
+        workspace.forget_setup_code().unwrap();
+        assert!(!dir.path().join("setup-code").exists());
+        assert!(workspace.setup_code().unwrap() != code);
     }
 
     #[test]

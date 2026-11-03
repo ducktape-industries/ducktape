@@ -377,6 +377,26 @@ A network's name is its `duck://` label: one or more of `a-z`, `0-9` and `-`
 (ducklink `network_label`). Founding refuses any other name, and a node refuses
 to start a workspace whose network has one.
 
+To keep a node running after its terminal and the app close, `ducktape service
+install` registers the workspace's node with the OS's service manager: a
+LaunchAgent `industries.ducktape.node.<id>` on macOS, `ducktape-<id>.socket` and
+`ducktape-<id>.service` under systemd --user elsewhere, where `<id>` is the first
+four bytes in hex of the SHA-256 of the workspace's absolute path, so each
+workspace is a service of its own and every verb acts on the workspace it is
+given. A service already running as install would define it is left running. Each runs
+`ducktape --workspace <workspace> run` with the binary install ran as, starts it
+again after a crash and at each login, and appends its output to the
+workspace's `service.log`. The service manager holds the node's `http` socket (the
+one `node.toml` keeps, settled first as setup does) and hands it to the node,
+so the node answers from the moment install returns. Install prints one line of
+JSON: `address`, the URL the node answers at, and `setup_code`, the code a
+workspace that founded and joined no network waits under (`null` once it has);
+the app reads it to found a network on this computer with no terminal.
+`ducktape service status` says whether the service manager runs the node,
+`ducktape service stop` stops it until the next login or install, and
+`ducktape service uninstall` stops it and removes the definition, keeping the
+workspace.
+
 Or found it from the app: `ducktape run` on a workspace that founded and
 joined no network, with no `--join`, sets the node up first. It keeps in
 `node.toml` a socket for each of `listen`, `http` and `halo` that neither a flag
@@ -389,7 +409,9 @@ its brotli and gzip copies (a path no route takes reads `index.html`), and
 filled at each start from `--web DIR`, else `web` beside the binary, else the
 web app archive the build names (`DUCKTAPE_WEB_URL` and `DUCKTAPE_WEB_SHA256`,
 a zstd tar fetched as the programs are); while it serves one, the node prints
-`<URL>/#setup=<code>`, which opens setup in the browser. Each ask and answer there is
+`<URL>/#setup=<code>`, which opens setup in the browser. The code is kept in the
+workspace's `setup-code` (readable by its owner alone) until the node is founded or
+joined, so a restart waits under the same code. Each ask and answer there is
 sealed under the code (`node_seal::SetupCode`: ChaCha20-Poly1305 under
 SHA-256 of a domain tag and the code, a fresh nonce before each), so only who
 holds the code asks; any other ask is refused 403. It answers a browser's
