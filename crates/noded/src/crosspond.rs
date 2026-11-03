@@ -1,5 +1,5 @@
-//! What the node records for crosspond at each epoch close and each block that writes crosspond's
-//! state, with the block after it, and the headers, packet, low-water and ack proofs it builds. Written where `run.rs`
+//! What the node records for crosspond at each epoch close and each height a block stamps after a
+//! write to crosspond's state, with that block, and the headers, packet, low-water and ack proofs it builds. Written where `run.rs`
 //! applies blocks; read by the crosspond relay in `relay.rs`, which carries them over halo.
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
@@ -37,7 +37,13 @@ pub struct Opened {
     pub certificate: Vec<u8>,
 }
 
+struct Remembered {
+    closed: Closed,
+    wrote: bool,
+}
+
 pub struct Closes {
+    recent: std::sync::Mutex<BTreeMap<u64, Remembered>>,
     closed: ArcSwap<BTreeMap<u64, Arc<Closed>>>,
     opened: ArcSwap<BTreeMap<u64, Arc<Opened>>>,
     held: ArcSwap<BTreeMap<NetworkId, u64>>,
@@ -68,11 +74,32 @@ impl Closes {
             opened.insert(record.height, Arc::new(record));
         }
         Ok(Closes {
+            recent: std::sync::Mutex::default(),
             closed: ArcSwap::from_pointee(closed),
             opened: ArcSwap::from_pointee(opened),
             held: ArcSwap::default(),
             kept,
             proven_closes,
+        })
+    }
+
+    fn snapshot<E: Context>(node: &Node<E>, network: &Network, height: u64) -> Result<Closed> {
+        let epoch = network.epoch_after(height);
+        let store = node.host().store();
+        let roots = store.roots().map_err(host::Error::from)?;
+        let sizes = store
+            .commitments()
+            .map(|(program, commitment)| (program.clone(), commitment.serving().size()))
+            .collect();
+        let validators = node
+            .epoch_validators(epoch)?
+            .ok_or_else(|| Error::Corrupt(format!("the close of epoch {epoch} seats no one")))?;
+        Ok(Closed {
+            epoch,
+            height,
+            roots,
+            sizes,
+            validators,
         })
     }
 
@@ -82,30 +109,58 @@ impl Closes {
         network: &Network,
         height: u64,
     ) -> Result<()> {
-        let epoch = network.epoch_after(height);
-        let store = node.host().store();
-        let roots = store.roots().map_err(host::Error::from)?;
-        let sizes = store
-            .commitments()
-            .map(|(program, commitment)| (program.clone(), commitment.serving().size()))
-            .collect();
+        let closed = Closes::snapshot(node, network, height)?;
         if network.closes_an_epoch(height) {
-            for (_, commitment) in store.commitments() {
+            for (_, commitment) in node.host().store().commitments() {
                 commitment
                     .hold(self.proven_closes)
                     .map_err(host::Error::from)?;
             }
+            self.recalled().clear();
         }
-        let validators = node
-            .epoch_validators(epoch)?
-            .ok_or_else(|| Error::Corrupt(format!("the close of epoch {epoch} seats no one")))?;
-        self.keep(Closed {
-            epoch,
-            height,
-            roots,
-            sizes,
-            validators,
-        })
+        self.keep(closed)
+    }
+
+    fn recalled(&self) -> std::sync::MutexGuard<'_, BTreeMap<u64, Remembered>> {
+        self.recent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn owed(&self) -> bool {
+        !self.recalled().is_empty()
+    }
+
+    pub(crate) fn remember<E: Context>(
+        &self,
+        node: &Node<E>,
+        network: &Network,
+        height: u64,
+        wrote: bool,
+    ) -> Result<()> {
+        let closed = Closes::snapshot(node, network, height)?;
+        self.hold_back(closed, wrote);
+        Ok(())
+    }
+
+    fn hold_back(&self, closed: Closed, wrote: bool) {
+        self.recalled()
+            .insert(closed.height, Remembered { closed, wrote });
+    }
+
+    fn recall(&self, height: u64) -> Option<Closed> {
+        let mut recent = self.recalled();
+        let recalled = recent.remove(&height)?;
+        let after = recent.split_off(&height);
+        let owed = after
+            .iter()
+            .find(|(_, remembered)| remembered.wrote)
+            .map(|(written, _)| *written);
+        *recent = match owed {
+            Some(written) => after.into_iter().filter(|(at, _)| *at >= written).collect(),
+            None => BTreeMap::new(),
+        };
+        Some(recalled.closed)
     }
 
     pub(crate) fn hold_reopened<E: Context>(&self, node: &Node<E>) {
@@ -142,10 +197,11 @@ impl Closes {
         Ok(())
     }
 
-    pub(crate) fn open(&self, opened: Opened) -> Result<()> {
-        let closed = self.at(opened.height).is_some();
+    pub(crate) fn open(&self, opened: Opened) -> Result<bool> {
+        let recalled = self.recall(opened.height);
+        let closed = recalled.is_some() || self.at(opened.height).is_some();
         if !closed {
-            return Ok(());
+            return Ok(false);
         }
         self.kept
             .keep_opening(opened.height, abi::encode(&opened))?;
@@ -155,7 +211,10 @@ impl Closes {
             openings.insert(opened.height, opened.clone());
             openings
         });
-        Ok(())
+        if let Some(recalled) = recalled {
+            self.keep(recalled)?;
+        }
+        Ok(true)
     }
 
     pub(crate) fn opening(&self, height: u64) -> Option<Arc<Opened>> {

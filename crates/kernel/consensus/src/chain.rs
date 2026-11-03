@@ -30,6 +30,12 @@ pub trait Chain: Clone + Send + Sync + 'static {
     fn applied_id(&self, _height: u64) -> Option<[u8; 32]> {
         None
     }
+    fn settled_tip(&self) -> Option<Settled> {
+        None
+    }
+    fn settled_at(&self, _height: u64) -> impl Future<Output = Option<[u8; 32]>> + Send {
+        std::future::ready(None)
+    }
     fn seal(&mut self, block: &mut Block, settled: Settled) {
         block.settle(settled);
     }
@@ -88,16 +94,48 @@ impl Opening {
         opens.then_some(self.settled).flatten()
     }
 
-    pub fn admits(&self, block: &Block) -> Result<(), Unopened> {
+    pub fn stamps(&self, height: u64, applied: Settled) -> Option<Settled> {
+        let held = self.settled.is_some();
+        let past_the_opening = height > self.first;
+        let within = applied.height >= self.floor() && applied.height < height;
+        (held && past_the_opening && within).then_some(applied)
+    }
+
+    pub fn admits(&self, block: &Block) -> Result<Option<Settled>, Unopened> {
         let records: Vec<(usize, Settled)> = block.records().collect();
         let opens = block.height == self.first;
         if !opens {
-            return unsettled(&records);
+            return self.stamped(block, &records);
         }
         match records.as_slice() {
-            [] => self.unrequired(),
-            [(index, carried)] => self.carries(block, *index, carried),
+            [] => self.unrequired().map(|()| None),
+            [(index, carried)] => self.carries(block, *index, carried).map(|()| None),
             _ => Err(Unopened::Doubled),
+        }
+    }
+
+    fn floor(&self) -> u64 {
+        self.first.saturating_sub(1)
+    }
+
+    fn stamped(
+        &self,
+        block: &Block,
+        records: &[(usize, Settled)],
+    ) -> Result<Option<Settled>, Unopened> {
+        let (index, carried) = match records {
+            [] => return Ok(None),
+            [(index, carried)] => (*index, *carried),
+            _ => return Err(Unopened::Doubled),
+        };
+        let last = index + 1 == block.frames.len();
+        if !last {
+            return Err(Unopened::Misplaced);
+        }
+        let within = carried.height >= self.floor() && carried.height < block.height;
+        match within {
+            true => Ok(Some(carried)),
+            false => Err(Unopened::Stray),
         }
     }
 
@@ -128,13 +166,6 @@ pub(crate) fn required_after(previous: Option<&Block>) -> bool {
     previous.is_some_and(|block| block.records().next().is_some())
 }
 
-fn unsettled(records: &[(usize, Settled)]) -> Result<(), Unopened> {
-    match records.is_empty() {
-        true => Ok(()),
-        false => Err(Unopened::Stray),
-    }
-}
-
 pub struct App<E, C> {
     chain: C,
     cadence: Cadence,
@@ -153,7 +184,7 @@ impl<E, C: Clone> Clone for App<E, C> {
     }
 }
 
-impl<E, C> App<E, C> {
+impl<E, C: Chain> App<E, C> {
     pub fn new(chain: C, cadence: Cadence, opening: Option<Opening>) -> App<E, C> {
         App {
             chain,
@@ -163,14 +194,22 @@ impl<E, C> App<E, C> {
         }
     }
 
-    fn opened(&self, block: &Block) -> bool {
+    async fn opened(&self, block: &Block) -> bool {
         let Some(opening) = self.opening else {
             return true;
         };
-        let Err(unopened) = opening.admits(block) else {
-            return true;
+        let (unopened, held) = match opening.admits(block) {
+            Ok(None) => return true,
+            Ok(Some(stamped)) => {
+                let applied = self.chain.settled_at(stamped.height).await;
+                if applied == Some(stamped.root) {
+                    return true;
+                }
+                (Unopened::Wrong, applied)
+            }
+            Err(unopened) => (unopened, opening.settled.map(|settled| settled.root)),
         };
-        let held = opening.settled.map(|settled| abi::hex(&settled.root));
+        let held = held.map(|root| abi::hex(&root));
         let carried = block
             .records()
             .last()
@@ -220,9 +259,10 @@ where
         }
         let time = now(&context).max(parent.time);
         let mut block = self.chain.propose(parent, ancestry, time).await?;
-        let sealing = self
-            .opening
-            .and_then(|opening| opening.sealing(block.height));
+        let sealing = self.opening.and_then(|opening| {
+            let opens = opening.sealing(block.height);
+            opens.or_else(|| opening.stamps(block.height, self.chain.settled_tip()?))
+        });
         if let Some(settled) = sealing {
             self.chain.seal(&mut block, settled);
         }
@@ -237,7 +277,7 @@ where
             return false;
         };
         let follows = block.follows(&parent);
-        let opened = self.opened(&block);
+        let opened = self.opened(&block).await;
         follows && opened
     }
 }

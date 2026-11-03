@@ -143,3 +143,46 @@ fn the_block_after_a_close_is_its_opening_and_goes_with_it() {
     drop(closes);
     assert_eq!(heights(&opened(dir.path())), [7, 12]);
 }
+
+#[test]
+fn a_stamped_close_is_kept_only_with_the_block_that_stamped_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let closes = closes(dir.path(), &[1]);
+    let stamping = |height: u64| Opened {
+        height,
+        block: vec![height as u8 + 2],
+        certificate: Vec::new(),
+    };
+    closes.hold_back(inside(1, 9), true);
+    closes.hold_back(inside(1, 10), false);
+    assert!(!closes.open(stamping(8)).unwrap());
+    assert_eq!(heights(&closes), [7]);
+    assert!(closes.owed());
+    assert!(closes.open(stamping(10)).unwrap());
+    assert_eq!(heights(&closes), [7, 10]);
+    assert_eq!(
+        closes.opening(10).map(|opened| opened.block.clone()),
+        Some(vec![12])
+    );
+    assert!(!closes.owed());
+}
+
+#[test]
+fn a_later_write_stays_owed_past_an_earlier_stamp() {
+    let dir = tempfile::tempdir().unwrap();
+    let closes = closes(dir.path(), &[1]);
+    let stamping = |height: u64| Opened {
+        height,
+        block: vec![height as u8],
+        certificate: Vec::new(),
+    };
+    closes.hold_back(inside(1, 9), true);
+    closes.hold_back(inside(1, 10), false);
+    closes.hold_back(inside(1, 11), true);
+    closes.hold_back(inside(1, 12), false);
+    assert!(closes.open(stamping(9)).unwrap());
+    assert!(closes.owed());
+    assert!(closes.open(stamping(12)).unwrap());
+    assert_eq!(heights(&closes), [7, 12]);
+    assert!(!closes.owed());
+}

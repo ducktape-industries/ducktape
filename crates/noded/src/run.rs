@@ -753,11 +753,16 @@ async fn start<E: Context>(
     )?;
     let (inbox, deliveries) = mpsc::unbounded();
     let (finalized, known) = watch::channel(tip.height);
+    let settling = Arc::new(crate::settling::Settling::new(node::Settled {
+        height: tip.height,
+        root: root.0,
+    }));
     let chain = Participant {
         pool: pooling.clone(),
         inbox: inbox.clone(),
         finalized: Arc::new(finalized),
         history: history.clone(),
+        settling: settling.clone(),
     };
     let steered = match solo {
         true => None,
@@ -871,6 +876,7 @@ async fn start<E: Context>(
         live,
         egress,
         crosspond,
+        settling,
         answered,
         queried,
         key: identity.clone(),
@@ -1316,6 +1322,7 @@ pub struct Participant<E: Context> {
     inbox: mpsc::UnboundedSender<Delivery>,
     finalized: Arc<watch::Sender<u64>>,
     history: History,
+    settling: Arc<crate::settling::Settling>,
 }
 
 impl<E: Context> Clone for Participant<E> {
@@ -1325,6 +1332,7 @@ impl<E: Context> Clone for Participant<E> {
             inbox: self.inbox.clone(),
             finalized: self.finalized.clone(),
             history: self.history.clone(),
+            settling: self.settling.clone(),
         }
     }
 }
@@ -1354,6 +1362,18 @@ impl<E: Context> Chain for Participant<E> {
         crate::blocks::places_of(&summary)
             .ok()
             .map(|landed| landed.id)
+    }
+
+    fn settled_tip(&self) -> Option<node::Settled> {
+        self.settling.tip()
+    }
+
+    fn settled_at(
+        &self,
+        height: u64,
+    ) -> impl std::future::Future<Output = Option<[u8; 32]>> + Send {
+        let settling = self.settling.clone();
+        async move { settling.at(height).await }
     }
 }
 
@@ -2062,6 +2082,10 @@ async fn readopted<E: Context>(
         reseat_halo(&daemon, node, tip.height).await;
     }
     published(node, &daemon, Some(anchor.clone()));
+    daemon.settling.adopted(node::Settled {
+        height: tip.height,
+        root: node.host().root()?.0,
+    });
     daemon.tips.send_replace(tip.height);
     daemon.readopted(head).await;
     let blobs_role = node.host().role(role::BLOBS)?;
@@ -2222,20 +2246,20 @@ async fn applied<E: Context>(
             .is_some_and(|writes| !writes.is_empty()),
         Sequenced::Replayed => false,
     };
-    let kept = (closes || crosspond_written) && linked;
-    if kept {
+    if closes && linked {
         record_close(daemon, node, block.height)?;
+    }
+    let owed = crosspond_written || daemon.crosspond.owed();
+    if !closes && linked && owed {
+        remember_close(daemon, node, block.height, crosspond_written)?;
     }
     let opening = block
         .height
         .checked_sub(1)
         .is_some_and(|last| daemon.network.closes_an_epoch(last));
-    let follows_a_close = block
-        .height
-        .checked_sub(1)
-        .is_some_and(|last| daemon.crosspond.at(last).is_some());
-    if follows_a_close && linked {
-        record_opening(daemon, node, block, finalization.as_ref(), relays)?;
+    let carried = block.records().last().map(|(_, settled)| settled.height);
+    if let Some(carried) = carried.filter(|_| linked) {
+        record_opening(daemon, node, block, carried, finalization.as_ref(), relays)?;
     }
     if opening {
         serve_close(daemon, node, closed.take(), block, finalization.as_ref());
@@ -2245,6 +2269,17 @@ async fn applied<E: Context>(
     }
     let id = block.digest();
     daemon.votes.applied(id, block.height);
+    let floor = daemon
+        .network
+        .first(daemon.network.epoch_after(block.height))
+        .saturating_sub(1);
+    daemon.settling.applied(
+        node::Settled {
+            height: block.height,
+            root: node.host().root()?.0,
+        },
+        floor,
+    );
     daemon.tips.send_replace(block.height);
     phases.publishing = lap.lap();
     match sequenced {
@@ -2345,10 +2380,26 @@ fn record_close<E: Context>(daemon: &Daemon<E>, node: &Node<E>, height: u64) -> 
     daemon.crosspond.close(node, &daemon.network, height)
 }
 
+fn remember_close<E: Context>(
+    daemon: &Daemon<E>,
+    node: &Node<E>,
+    height: u64,
+    wrote: bool,
+) -> Result<()> {
+    let at_the_tip = node.tip()?.height == height;
+    if !at_the_tip {
+        return Ok(());
+    }
+    daemon
+        .crosspond
+        .remember(node, &daemon.network, height, wrote)
+}
+
 fn record_opening<E: Context>(
     daemon: &Daemon<E>,
     node: &Node<E>,
     block: &Block,
+    height: u64,
     finalization: Option<&consensus::Certificate>,
     relays: bool,
 ) -> Result<()> {
@@ -2356,13 +2407,12 @@ fn record_opening<E: Context>(
     let Some(certificate) = finalization.filter(|_| at_the_tip) else {
         return Ok(());
     };
-    let height = block.height - 1;
-    daemon.crosspond.open(crate::crosspond::Opened {
+    let opened = daemon.crosspond.open(crate::crosspond::Opened {
         height,
         block: block.encode().to_vec(),
         certificate: certificate.encode().to_vec(),
     })?;
-    if relays {
+    if relays || !opened {
         return Ok(());
     }
     daemon.crosspond.forget_before(height)

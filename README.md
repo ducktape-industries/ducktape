@@ -514,8 +514,12 @@ network's state after the previous epoch's last block (`node::Settled`): the
 hash over every program's commitment root that `ducktape status` prints. A
 node seats an epoch's validators only once it has applied the block that
 closes the epoch before, so each holds that root, and each refuses a first
-block whose record names another root, and a record on any other block.
-The record is no frame: nothing runs it.
+block whose record names another root. Any other block may carry one record,
+as its last frame, of a height from the block before the epoch's first up to
+its parent: its proposer stamps the newest height it has applied, without
+waiting for execution, and each validator admits it once its own root at that
+height agrees. Votes never wait on execution; a slow apply only makes the
+stamped height older. The record is no frame: nothing runs it.
 
 Each epoch owns its consensus engine and inline proposal tasks in one runtime
 scope. Retiring the epoch cancels both. While an epoch runs, marshal routes
@@ -738,11 +742,12 @@ that digest trusts, and lands on its own chain, signed with its node key, only
 that network's `Header`, `DeliverProven` and `Acked`; it answers each landing
 with the receipt's refusal or none. While its
 `egress.toml` has a `[crosspond.*]` entry, or its network binds the
-`crosspond` role, the node records a close at each block that closes an epoch
-and at each block that writes crosspond's state: the program roots, the
-commitments' log sizes and the validators of the epoch after it, and at the next
-block, its opening, that block and its certificate. An epoch keeps its first
-close and its newest. It keeps
+`crosspond` role, the node records a close at each block that closes an epoch,
+and from a block that writes crosspond's state on, it remembers each block's
+close until a later block stamps one of those heights: the program roots, the
+commitments' log sizes and the validators of the epoch after it. It keeps that
+close, and the block whose record names it, its opening, with that block's
+certificate. An epoch keeps its first close and its newest. It keeps
 the records in its block history (`history/` in the workspace), so they
 survive a restart, and records the close block again when a restart replays it.
 A node that starts recording records from the next close on; it holds no record

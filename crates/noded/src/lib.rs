@@ -37,6 +37,7 @@ mod roll;
 mod run;
 mod server;
 mod sessions;
+mod settling;
 mod setup;
 mod showing;
 mod snapshot;
@@ -257,6 +258,7 @@ pub struct Daemon<E: Context> {
     egress: egress::Station,
     egress_lane: Arc<halo::Streams<Arc<halo::Links>>>,
     crosspond: crosspond::Closes,
+    settling: Arc<settling::Settling>,
     http: server::HttpLog,
     answered: tokio::sync::mpsc::UnboundedSender<server::Answered>,
     queried: tokio::sync::mpsc::UnboundedSender<census::Queried>,
