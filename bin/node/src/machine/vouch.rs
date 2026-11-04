@@ -1,7 +1,7 @@
 //! Light mode: a machine that trusts a validator set rather than its node checks egress's sender
 //! and placement rows of each request it is asked to run, under a finalized epoch close after the
 //! call, and refuses the run when the chain does not hold what the node said.
-use noded::{LightNode, Seek, Sought};
+use halo_node::{LightNode, Seek, Sought};
 
 use super::EGRESS;
 

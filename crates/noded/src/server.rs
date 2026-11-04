@@ -29,14 +29,14 @@ use tower_http::cors::{Any, CorsLayer};
 use crate::changes::{self, Fanout, Published, Subscription, Watched};
 use crate::ctx::{Ctx, EgressSigner};
 use crate::wire::{
-    AccountsAnswer, AccountsAsk, Admin, BlockAsk, Blocks, CatalogAsk, CatalogPage, ConsentAsk,
-    Consented, EgressPlan, EgressSet, FactsAsk, FactsPage, Finalized, Located, Network, Page,
-    PartPut, Play, Query, Submit, Submitted, TxAsk, TxPage, TxRange, route,
+    Admin, BlockAsk, Blocks, CatalogAsk, CatalogPage, ConsentAsk, Consented, FactsAsk, FactsPage,
+    Finalized, Located, Network, Page, PartPut, Play, Query, Submit, Submitted, TxAsk, TxPage,
+    TxRange, route,
 };
 use crate::{Context, Daemon, cores, offload};
 
 const SUBMIT_BYTES: usize = BLOCK_BYTES;
-const SUBMIT_BODY_BYTES: usize = SUBMIT_BYTES + size_of::<u32>() + size_of::<bool>();
+pub(crate) const SUBMIT_BODY_BYTES: usize = SUBMIT_BYTES + size_of::<u32>() + size_of::<bool>();
 
 pub(crate) struct Rpc(Option<tokio::runtime::Runtime>);
 
@@ -213,8 +213,6 @@ fn router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
         .route(route::TRAFFIC, post(traffic::<E>))
         .route(route::STORAGE, post(storage::<E>))
         .route(route::ADMIN, post(admin::<E>))
-        .route(route::EGRESS_SET, post(egress_set::<E>))
-        .route(route::MODEL_ACCOUNTS, post(model_accounts::<E>))
         .route(route::METRICS, get(metrics::<E>))
         .route(live_wire::PORT_ROUTE, get(live_port::<E>))
         .route(route::QUERY, post(query::<E>))
@@ -236,6 +234,8 @@ fn router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
         .route(halo::SEEN_ROUTE, get(seen))
         .route(route::FORWARD, get(forward::<E>))
         .route(route::EGRESS_READ, post(egress_read::<E>))
+        .route(route::EGRESS_SET, post(beside::<E>))
+        .route(route::MODEL_ACCOUNTS, post(beside::<E>))
         .fallback_service(crate::page::service(&daemon.dir));
     let routes = match daemon.forked() {
         true => routes
@@ -265,7 +265,7 @@ async fn unrouted(method: axum::http::Method, uri: axum::http::Uri) -> Response 
     (StatusCode::NOT_FOUND, sentence).into_response()
 }
 
-pub(crate) fn cors() -> CorsLayer {
+pub fn cors() -> CorsLayer {
     CorsLayer::new()
         .allow_origin(Any)
         .allow_methods(Any)
@@ -424,17 +424,26 @@ pub enum Reply<T> {
     Failed(String),
 }
 
+impl<T: BorshSerialize> Reply<T> {
+    pub(crate) fn replied(self) -> egress_lane::member::Replied {
+        let (status, body) = match self {
+            Reply::Answered(value) => (StatusCode::OK, abi::encode(&value)),
+            Reply::Refused(refusal) => (StatusCode::BAD_REQUEST, abi::encode(&refusal)),
+            Reply::Failed(sentence) => (StatusCode::INTERNAL_SERVER_ERROR, sentence.into_bytes()),
+        };
+        egress_lane::member::Replied {
+            status: status.as_u16(),
+            body,
+        }
+    }
+}
+
 impl<T: BorshSerialize> IntoResponse for Reply<T> {
     fn into_response(self) -> Response {
-        match self {
-            Reply::Answered(value) => (StatusCode::OK, abi::encode(&value)).into_response(),
-            Reply::Refused(refusal) => {
-                (StatusCode::BAD_REQUEST, abi::encode(&refusal)).into_response()
-            }
-            Reply::Failed(sentence) => {
-                (StatusCode::INTERNAL_SERVER_ERROR, sentence).into_response()
-            }
-        }
+        let replied = self.replied();
+        let status =
+            StatusCode::from_u16(replied.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        (status, replied.body).into_response()
     }
 }
 
@@ -477,7 +486,11 @@ async fn submit<E: Context>(
     ctx: Ctx<E>,
     Capped(body): Capped<SUBMIT_BODY_BYTES>,
 ) -> Reply<Submitted> {
-    let Submit { frame, preconfirm } = match abi::decode(&body) {
+    submit_body(&ctx, &body).await
+}
+
+pub(crate) async fn submit_body<E: Context>(ctx: &Ctx<E>, body: &[u8]) -> Reply<Submitted> {
+    let Submit { frame, preconfirm } = match abi::decode(body) {
         Ok(submit) => submit,
         Err(refusal) => return Reply::Refused(refusal),
     };
@@ -846,8 +859,15 @@ fn encoded(read: crate::Result<Option<Vec<u8>>>) -> Vec<crate::Result<Bytes>> {
 }
 
 async fn blob_put<E: Context>(ctx: Ctx<E>, request: Request) -> Reply<Submitted> {
-    let mut body = upload_body(request);
-    let put = match verified_put(&ctx, &mut body).await {
+    put(&ctx, &mut upload_body(request)).await
+}
+
+pub(crate) async fn put<E: Context>(
+    ctx: &Ctx<E>,
+    body: &mut (impl tokio::io::AsyncRead + Unpin),
+) -> Reply<Submitted> {
+    let mut body = body;
+    let put = match verified_put(ctx, &mut body).await {
         Ok(put) => put,
         Err(unput) => return unput.reply(),
     };
@@ -859,7 +879,7 @@ async fn blob_put<E: Context>(ctx: Ctx<E>, request: Request) -> Reply<Submitted>
         Ok(staged) => staged,
         Err(refusal) => return Reply::Refused(refusal),
     };
-    submit_staged(&ctx, put.frame, staged).await
+    submit_staged(ctx, put.frame, staged).await
 }
 
 async fn catalog<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<CatalogPage> {
@@ -902,9 +922,16 @@ async fn catalog_put<E: Context>(ctx: Ctx<E>, request: Request) -> Reply<Submitt
 }
 
 async fn blob_put_part<E: Context>(ctx: Ctx<E>, request: Request) -> Reply<PartPut> {
+    put_part(&ctx, &mut upload_body(request)).await
+}
+
+pub(crate) async fn put_part<E: Context>(
+    ctx: &Ctx<E>,
+    body: &mut (impl tokio::io::AsyncRead + Unpin),
+) -> Reply<PartPut> {
     use tokio::io::AsyncReadExt as _;
-    let mut body = upload_body(request);
-    let put = match verified_put(&ctx, &mut body).await {
+    let mut body = body;
+    let put = match verified_put(ctx, &mut body).await {
         Ok(put) => put,
         Err(unput) => return unput.reply(),
     };
@@ -927,7 +954,7 @@ async fn blob_put_part<E: Context>(ctx: Ctx<E>, request: Request) -> Reply<PartP
         Ok(blob::service::Parted::Taken(settled)) => return taken_before(settled),
         Err(refusal) => return Reply::Refused(refusal),
     };
-    let submitted = submit_staged(&ctx, put.frame, staged).await;
+    let submitted = submit_staged(ctx, put.frame, staged).await;
     settling.settle(submit_outcome(&submitted));
     match submitted {
         Reply::Answered(submitted) => Reply::Answered(PartPut::Submitted(submitted)),
@@ -1394,34 +1421,6 @@ async fn admin<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<()> {
     }
 }
 
-async fn model_accounts<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<AccountsAnswer> {
-    let signed = operator_signed(
-        &ctx,
-        &body,
-        crate::wire::MODEL_ACCOUNTS,
-        "a model accounts ask",
-    );
-    let (signer, payload) = match signed {
-        Ok(signed) => signed,
-        Err(reply) => return reply,
-    };
-    if let EgressSigner::Granted = signer {
-        return Reply::Refused(Refusal::new(
-            reason::UNAUTHORIZED,
-            "the node's model accounts take asks signed by the node's own key or its operator's"
-                .to_owned(),
-        ));
-    }
-    let asked: AccountsAsk = match abi::decode(&payload) {
-        Ok(asked) => asked,
-        Err(refusal) => return Reply::Refused(refusal),
-    };
-    match ctx.model_accounts(asked).await {
-        Ok(answer) => Reply::Answered(answer),
-        Err(refusal) => Reply::Refused(refusal),
-    }
-}
-
 async fn consent<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<Consented> {
     let signed = operator_signed(&ctx, &body, crate::wire::CONSENT, "a consent ask");
     let (signer, payload) = match signed {
@@ -1507,61 +1506,6 @@ fn operator_signed<E: Context, T>(
         return Err(Reply::Refused(refusal));
     }
     Ok((signer, submission.payload))
-}
-
-async fn egress_set<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<EgressPlan> {
-    let (signer, payload) = match operator_signed(&ctx, &body, crate::wire::EGRESS, "an egress set")
-    {
-        Ok(signed) => signed,
-        Err(reply) => return reply,
-    };
-    let asked: EgressSet = match abi::decode(&payload) {
-        Ok(asked) => asked,
-        Err(refusal) => return Reply::Refused(refusal),
-    };
-    if let Some(refusal) = withheld_from(&signer, &asked.text) {
-        return Reply::Refused(refusal);
-    }
-    let planned = match ctx.plan_egress(asked.text) {
-        Ok(planned) => planned,
-        Err(refused) => return Reply::Refused(Refusal::new(refused.reason(), refused.to_string())),
-    };
-    let reach = planned.reach(ctx.egress_wait()).await;
-    let tally = match asked.dry {
-        true => planned.tally,
-        false => match ctx.put_egress(planned) {
-            Ok(tally) => tally,
-            Err(refused) => {
-                return Reply::Refused(Refusal::new(refused.reason(), refused.to_string()));
-            }
-        },
-    };
-    Reply::Answered(EgressPlan {
-        served: tally.served as u64,
-        added: tally.added as u64,
-        removed: tally.removed as u64,
-        changed: tally.changed as u64,
-        reach,
-    })
-}
-
-fn withheld_from(signer: &EgressSigner, text: &str) -> Option<Refusal> {
-    let found = match crate::egress::withheld(text) {
-        Ok(found) => found,
-        Err(refused) => return Some(Refusal::new(refused.reason(), refused.to_string())),
-    };
-    found
-        .into_iter()
-        .find(|withheld| refused_for(signer, withheld))
-        .map(|withheld| Refusal::new(withheld.reason(), withheld.to_string()))
-}
-
-fn refused_for(signer: &EgressSigner, withheld: &crate::egress::Withheld) -> bool {
-    match (withheld, signer) {
-        (crate::egress::Withheld::Secrets { .. }, _) => true,
-        (crate::egress::Withheld::Private, EgressSigner::Granted | EgressSigner::Operator) => true,
-        (crate::egress::Withheld::Private, EgressSigner::Node | EgressSigner::Stranger) => false,
-    }
 }
 
 async fn sync<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<statesync::Response> {
@@ -1738,6 +1682,32 @@ async fn egress_read<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<crate
     match crate::egress::read::called(ctx.forwarding(), body.to_vec()).await {
         Ok(fetched) => Reply::Answered(fetched),
         Err(refusal) => Reply::Refused(refusal),
+    }
+}
+
+async fn beside<E: Context>(ctx: Ctx<E>, uri: axum::http::Uri, Whole(body): Whole) -> Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse as _;
+    let Some(halo) = ctx.halo_beside() else {
+        let said = "this node runs no halo node beside it: egress set and model accounts go to a halo node";
+        return (StatusCode::NOT_FOUND, said).into_response();
+    };
+    let route = uri.path();
+    match halo.relayed(route, body.to_vec()).await {
+        Ok((status, answer)) => {
+            let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+            let set = status == StatusCode::OK && route == route::EGRESS_SET;
+            if set && let Err(refused) = ctx.refresh_crosspond() {
+                tracing::warn!(
+                    target: "ducktape::egress",
+                    event = "egress_crosspond_unread",
+                    %refused,
+                    "the halo node beside this node took an egress set whose crosspond peers this node does not read"
+                );
+            }
+            (status, answer).into_response()
+        }
+        Err(error) => (StatusCode::BAD_GATEWAY, error.to_string()).into_response(),
     }
 }
 

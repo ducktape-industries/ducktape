@@ -386,7 +386,7 @@ fn boxed(
         let counted = tracing_subscriber::registry().with(Unreached(unreached));
         runner(&boxed.runtime_dir()).start(|context| async move {
             let serving =
-                noded::serve_halo_node(&context, boxed, &client, udp, &relay_key, relay_halo)
+                halo_node::serve_halo_node(&context, boxed, &client, udp, &relay_key, relay_halo)
                     .with_subscriber(counted);
             ::tokio::select! {
                 served = serving => panic!("the halo node stopped serving: {served:?}"),

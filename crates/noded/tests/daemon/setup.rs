@@ -44,7 +44,9 @@ fn an_unfounded_node_founds_what_its_setup_code_asks_and_takes_model_accounts_fr
         );
         std::thread::spawn(move || {
             runner(&workspace.runtime_dir()).start(|context| async move {
-                noded::set_up(context, &workspace, http, halo, &folder, code)
+                let accounts = halo_node::SetupAccounts::of(&workspace).unwrap();
+                let answer = |asked| accounts.answer(asked);
+                noded::set_up(context, &workspace, http, halo, &folder, code, &answer)
                     .await
                     .unwrap()
             })

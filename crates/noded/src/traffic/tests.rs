@@ -74,21 +74,6 @@ fn blob_http_and_egress_counter_wire_order_and_translation_are_explicit() {
         }),
         &[1, 2, 3, 4, 5, 6, 7, 8],
     );
-    encoded_counts(
-        &EgressCounts::from(crate::EgressTraffic {
-            requests: 1,
-            in_flight: 2,
-            response_heads: 3,
-            completed: 4,
-            failed: 5,
-            cancelled: 6,
-            client_errors: 7,
-            server_errors: 8,
-            bytes_sent: 9,
-            bytes_received: 10,
-        }),
-        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
-    );
 }
 
 #[test]

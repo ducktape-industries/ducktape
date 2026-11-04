@@ -1865,6 +1865,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "egress-lane"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "borsh",
+ "bytes",
+ "futures",
+ "host",
+ "node",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "either"
 version = "1.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2575,6 +2589,56 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "x509-parser",
+]
+
+[[package]]
+name = "halo-bin"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "ducktape-home",
+ "halo-node",
+ "noded",
+]
+
+[[package]]
+name = "halo-node"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "async-trait",
+ "axum",
+ "blob",
+ "borsh",
+ "bytes",
+ "commonware-codec",
+ "commonware-cryptography",
+ "commonware-runtime",
+ "egress-lane",
+ "futures",
+ "halo",
+ "hex",
+ "host",
+ "http-body",
+ "http-body-util",
+ "light",
+ "local-tools",
+ "model-gateway",
+ "model-wire",
+ "node",
+ "node-seal",
+ "noded",
+ "reqwest 0.12.28",
+ "runtime",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-tungstenite 0.24.0",
+ "toml 0.8.23",
+ "tracing",
+ "url",
 ]
 
 [[package]]
@@ -3407,6 +3471,7 @@ dependencies = [
  "files",
  "fixture-wasm",
  "futures",
+ "halo-node",
  "hex",
  "host",
  "identity",
@@ -3465,6 +3530,7 @@ dependencies = [
  "consensus",
  "crosspond",
  "ducklink",
+ "egress-lane",
  "fixture-awaiter",
  "fixture-crosspond",
  "fixture-egress",
@@ -3478,6 +3544,7 @@ dependencies = [
  "futures",
  "governor",
  "halo",
+ "halo-node",
  "hex",
  "host",
  "http-body",

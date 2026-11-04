@@ -251,8 +251,18 @@ impl<E: Context> Ctx<E> {
         self.daemon.shutdown.send_replace(true);
     }
 
-    pub(crate) fn reload_egress(&self) -> std::result::Result<(), crate::egress::Refused> {
+    pub(crate) fn reload_egress(&self) -> std::result::Result<(), crate::egress::config::Refused> {
         self.daemon.egress.reload()
+    }
+
+    pub(crate) fn halo_beside(&self) -> Option<crate::Client> {
+        self.daemon.egress.beside()
+    }
+
+    pub(crate) fn refresh_crosspond(
+        &self,
+    ) -> std::result::Result<(), crate::egress::config::Refused> {
+        self.daemon.egress.refresh()
     }
 
     pub(crate) fn egress_signer(&self, signer: &[u8]) -> std::io::Result<EgressSigner> {
@@ -270,55 +280,8 @@ impl<E: Context> Ctx<E> {
         }
     }
 
-    pub(crate) async fn model_accounts(
-        &self,
-        asked: crate::wire::AccountsAsk,
-    ) -> std::result::Result<crate::wire::AccountsAnswer, abi::Refusal> {
-        let crate::wire::AccountsAsk::LocalTools {
-            dir,
-            manager,
-            agents,
-        } = asked
-        else {
-            return crate::egress::accounts::answer(&self.daemon.egress, asked).await;
-        };
-        let local = crate::egress::local::SERVICE.to_owned();
-        let service = dir.is_some().then_some(local);
-        let settings = dir.map(|dir| crate::egress::local::Settings {
-            dir: dir.into(),
-            manager,
-            agents: agents.into_iter().collect(),
-        });
-        let daemon = self.daemon.clone();
-        let set =
-            tokio::task::spawn_blocking(move || crate::egress::local::set(&daemon, settings)).await;
-        match set.map_err(|error| error.to_string()).and_then(|set| set) {
-            Ok(()) => Ok(crate::wire::AccountsAnswer::LocalTools { service }),
-            Err(error) => Err(abi::Refusal::new(abi::reason::INVALID_INPUT, error)),
-        }
-    }
-
     pub(crate) fn block_time(&self) -> std::time::Duration {
         std::time::Duration::from_millis(self.daemon.network.cadence.block_time_ms())
-    }
-
-    pub(crate) fn egress_wait(&self) -> std::time::Duration {
-        let block = self.daemon.network.cadence.block_time_ms();
-        std::time::Duration::from_millis(abi::role::egress::DEFAULT_WAIT * block)
-    }
-
-    pub(crate) fn plan_egress(
-        &self,
-        text: String,
-    ) -> std::result::Result<crate::egress::Planned, crate::egress::Refused> {
-        self.daemon.egress.plan(text)
-    }
-
-    pub(crate) fn put_egress(
-        &self,
-        planned: crate::egress::Planned,
-    ) -> std::result::Result<crate::egress::Tally, crate::egress::Refused> {
-        self.daemon.egress.put(planned)
     }
 
     pub(crate) async fn metrics(self) -> Result<String> {

@@ -569,14 +569,17 @@ again.
 
 A program reaches something outside the chain through the program bound to the
 egress role (`abi::role::egress`): it calls that program with a `Request`, the
-chain elects a member node serving the request's service, and that node answers
-in a later block. A `Request::Http` names a service and an `http::Head`: for the
+chain elects a key serving the request's service, and the halo node holding that
+key answers in a later block. A `Request::Http` names a service and an `http::Head`: for the
 reserved `http` service the target is a full URL on the public internet, for any
-other service a path under the base the node's operator gives it. `relay` is the
-other reserved service: it is answered with nothing, a later block's call back.
-Any other service is registered on chain by an account, which then assigns the
-node keys that may serve it; the chain elects among the assigned members that
-serve it.
+other service a path under the base the halo node's operator gives it. `relay` is
+the other reserved service: it is answered with nothing, a later block's call
+back. Any other service is registered on chain by an account. Any key serves any
+service by sending `Serve` naming it, the reserved ones too, and the chain elects
+among the keys serving it. A service's owner may `Assign` keys, and then the
+chain elects only among those. A service whose row names an endpoint (below) is
+elected only among keys whose `Offer` covers the capabilities it needs. A member
+node answers nothing itself: it relays for halo nodes.
 
 A request waits `wait` blocks for its answer, `DEFAULT_WAIT` (64) when the
 caller names none. The egress program schedules its own expiry through the
@@ -605,9 +608,9 @@ reason `stream_broken`. An event unended when the body ends is dropped. Any
 other response to an events request, and every response to a whole request,
 comes back whole.
 
-The node answers requests itself. After each block it applies, it asks the
-egress program which open requests the chain elected it for. It calls each new
-one and signs the answer with its own key. It also sends `Serve` while the chain's
+A halo node answers the requests the chain elected its key for. After each
+block, its relay tells it which open requests those are. It calls each new one
+and signs the answer with its own key. It also sends `Serve` while the chain's
 record of the services it serves differs from its `egress.toml`. It submits each
 of these frames again every block until a block carries it, and signs one again
 at once when its anchor grows old. A stream's first frame goes out when its
@@ -617,44 +620,44 @@ does not release the next batch. Other requests and `Serve` frames proceed
 independently. Events together larger than a block carries go out in halves,
 in order, each half waiting until the previous frame is carried. An answer larger than a block carries goes out as a
 failure; one event or an end larger than a block carries ends the stream `Cut`
-(`event_too_large`, `end_too_large`) and the node drops the rest. On a network that binds no egress
-role the node does none of this.
+(`event_too_large`, `end_too_large`) and the halo node drops the rest. On a network that binds no
+egress role the halo node does none of this.
 
-Both a node and a halo node log `egress_called` at debug under `ducktape::egress`
+A halo node logs `egress_called` at debug under `ducktape::egress`
 when a call ends. Its `call_ms` measures local time from scheduling the call
 through reading its answer, and `first_ms` is the time to its first complete
 stream event (`None` for a whole answer or a stream with no complete event).
-`served_by` is `node` or `halo node`. These times include local scheduling and body
+`served_by` is `halo node`. These times include local scheduling and body
 preparation, not the time to elect the serving key or commit the answer. Turn
-on the plane with `ducktape log-filter 'info,ducktape::egress=debug'` before
-measuring on a node; for a halo node, set `log = 'info,ducktape::egress=debug'` in
-its `node.toml` before starting it. An aborted call has no ending event.
+on the plane by setting `log = 'info,ducktape::egress=debug'` in the halo node's
+`node.toml` before starting it. An aborted call has no ending event.
 
-A key with no node of its own, a halo node, serves egress the same way over halo's
-lane `ducktape/egress`, which the validators' vote opens. It needs no valset
-row: halo takes any key's connection, and egress lets the keys a registered
-service's owner `Assign`s serve it, so nothing about where the halo node runs goes
-on chain. A halo node that is no member sends `Serve` only when every service it
-offers is a registered one (none of `http`, `relay`, `crosspond`). It runs
-`ducktape egress serve --halo <bind> --relay-key <hex> --relay-halo
-<host:port>`, naming the validator behind `--node` by its node key and its
-registered halo address, both public in valset. It seats and dials that
-validator at start, then reads the members and halo's lane table from
-`--node` over HTTP, seats the validators and opens the lane to one of them.
+A halo node is a key with no node of its own: the `halo` binary, holding no
+consensus and no state, which serves egress over halo's lane `ducktape/egress`,
+which the validators' vote opens. It needs no valset row: halo takes any key's
+connection and egress takes any key's `Serve`, so nothing about where the halo
+node runs goes on chain. `halo serve --node <url> --halo <bind> --relay-key <hex>
+--relay-halo <host:port>` names the member behind `--node` by its node key and
+its registered halo address, both public in valset. It seats and dials that
+member at start, then reads the members and halo's lane table from `--node` over
+HTTP, seats every member and opens the lane to one of them: any member relays.
+`halo run` runs the halo node a workspace joined as (setup's Join) with its web
+app and the node API below, and `ducktape run` of such a workspace runs the same.
 That node, its relay, sends it
 after each block the tip, the requests egress assigned to the halo node's key with
-their bodies, and the halo node's service row. The halo node decides and calls as a node
-does, from its own `egress.toml`, signs each frame with its own key at the
+their bodies, and the halo node's service row. The halo node decides and calls from its own
+`egress.toml`, signs each frame with its own key at the
 relay's tip, and sends it over the lane; the relay pools and relays it as its
 own and answers whether it took it. The relay gathers each body apart from
 its push, asking every member once for a part it lacks; a part no member
 gives fails only its own request, and the halo node hears of a request only once
 its body is sent. A request that leaves the assigned list ends its call, and
-a role change, `Unbound` or the halo node's end ends every call, as on a node. The
-halo node trusts every validator with its upstream: it calls what a relay lists,
-unchecked against the chain, unless it is a light node (`[light]`, under `POST /v1/prove`
-below), which checks each relay, body and call itself. When the relay goes, the halo node keeps what
-it holds and opens the lane to the next validator: a frame not yet taken is
+a role change, `Unbound` or the halo node's end ends every call. A halo node
+that is a light node (`[light]`, under `POST /v1/prove` below) checks each relay,
+body and call itself; setup's Join writes `[light]` with the validators its source
+names at join, so a joined halo node is one. Without `[light]` it trusts every
+member with its upstream: it calls what a relay lists, unchecked against the chain. When the relay goes, the halo node keeps what
+it holds and opens the lane to the next member: a frame not yet taken is
 signed again at the new relay's tip, and one a block already carried counts
 as done. A frame no block carries is refused on the halo node itself with the
 refusal a node's pool gives, so an answer larger than a block carries goes
@@ -665,10 +668,10 @@ it), the halo node waits for the next change to the halo program and reads again
 A connection attempt with no live link tries the relay's UDP addresses and
 its HTTPS address, when listed. A failed HTTPS attempt does not suppress
 later demands while the relay's membership and addresses stay the same.
-With no validator reachable it waits until one links; after a round in which
+With no member reachable it waits until one links; after a round in which
 every relay it reached dropped it, it waits for the next block. When a read
 of its node fails (status, seating, the halo program's changes or the next
-block), or it reaches every validator and none serves the lane, the round
+block), or it reaches every member and none serves the lane, the round
 ends and the halo node tries again a block time later, for as long as it runs,
 logging `egress_node_lost` at the first failure and at each power of two
 after. A round in which the relays tell the halo node nothing (no session message
@@ -703,6 +706,12 @@ secrets = { authorization = { file = "pods.key" } }   # header = a file, under t
 [services.photos]
 base = "http://127.0.0.1:8090"
 shared = true                 # optional: answer off-chain reads of it (`/v1/egress/read`)
+
+[wasm]                        # optional: services answered by the endpoint wasm their row names
+offer = ["http", "chain"]     # capabilities this halo node grants, kept on chain as its Offer
+fuel = 1000000000             # each run's fuel
+memory_bytes = 67108864       # each run's linear memory
+services = ["photos"]
 
 [crosspond.duckpond]          # a network this node relays crosspond packets to, under the operator's name for it
 network = "725bcad1…"         # that network's genesis digest, all 64 hex
@@ -774,8 +783,8 @@ ends that round with its reason, and a validator that is not reached is tried
 again at the next block. A
 relaying node drops a record once every linked network holds a header of its
 epoch or later; a node with no `[crosspond.*]` entry keeps only its newest
-close and opening. A node does not serve `crosspond` through
-`ducktape egress serve`: a halo node has no node of its own to prove from.
+close and opening. A halo node does not serve `crosspond`: it has
+no node of its own to prove from.
 
 A secret is the name of an environment variable or `{ file = "<path>" }`, a
 file read whole with its surrounding whitespace trimmed; a relative path is
@@ -897,6 +906,35 @@ stream (an event cut off part way is not counted), and the service answers
 with the events after those N. The new stream's events carry on with the next
 event number, so the program that asked sees one stream. A stream without that header, an `http` request, or a
 request whose expiry comes first ends cut (`stream_broken`), as before.
+
+### Endpoint wasm
+
+A service's owner may name an endpoint on its row (egress `Endpoint { service,
+endpoint }`): a blob of kind program holding a wasm module, and the capabilities
+it needs, from `http`, `stream`, `files`, `chain`, `submit` and `process`. A halo
+node whose `[wasm] services` lists the service answers its requests by running
+that module on the kernel's program ABI with `[wasm]`'s fuel and memory: it
+executes the encoded request row and body; `Output` is a whole answer and
+`Event` a stream event, `Query` reads the chain (`chain`), `BlobGet` a blob
+(`files`), and an `Await` on `http` with the borsh `(service, http::Head, body)`
+calls the request's own `[services]` base or the public internet through this
+halo node (`http`) and resumes with the response. A host call whose capability
+the halo node does not grant is refused; `submit` and `process` are not served
+yet. The halo node keeps its chain `Offer` equal to `[wasm] offer`.
+
+### The node API on a halo node's computer
+
+`halo run` answers on its HTTP the node API that programs on the same computer
+call, such as a machine or git over `duck://`. Reads (status, queries, blocks,
+blobs, `/v1/changes`, `/v1/watch`, `/v1/heads`) go to its source. `POST
+/v1/submit`, `/v1/blob/put` and `/v1/blob/put/part` go to its relay as calls on
+the egress lane, each answered with the status and body the member's own HTTP
+gives; a blob put travels at halo's client class, below egress. A halo node that
+is no member uploads its blobs this way.
+On a founder computer, the node hands what `ducktape egress set` and the app's
+model-account asks post to it on to the halo node beside it, answering with that
+halo node's status and body, and `ducktape egress reload` reloads both readers of
+`egress.toml`: the node's crosspond peers and the halo node's services.
 
 ## Configure a node
 
@@ -1459,29 +1497,27 @@ tokio's blocking pool, so neither the network nor that disk work holds back
 the loop that beats. A task that panics is settled: what it started is
 stopped as on the machine's own stop.
 
-With `on = true`, `ducktape run` starts `ducktape machine run --child` against
-its own HTTP surface once it is up, on `cpus` (else the CPUs `block_cpus`
-leaves to the rpc runtime) at `nice`, and under `memory`: in a cgroup v2 child
-`machine` of the node's own cgroup (`memory.max`, and `cpuset.cpus` where the
-cpuset controller is there) when the node's cgroup delegates the memory
-controller to its children or lets the node turn it on, otherwise as each
-process's address-space limit, which bounds each process's virtual size, not
-their sum. A node running as a systemd service holds processes in its own
-cgroup, so the kernel refuses to turn the controller on there and the cap is
-the address-space limit. The `machine_limits` event says which (`memory`:
+A machine attaches to a halo node, never to a member node: `ducktape machine
+run --node <halo node http>` reads the chain and sends its ops through that halo
+node (the node API on a halo node's computer, under Answer calls outside the
+chain). It runs on `cpus` (else the CPUs `block_cpus` leaves to the rpc runtime)
+at `nice`, and under `memory`: in a cgroup v2 child `machine` of its own cgroup
+(`memory.max`, and `cpuset.cpus` where the cpuset controller is there) when that
+cgroup delegates the memory controller to its children or lets the machine turn
+it on, otherwise as each process's address-space limit, which bounds each
+process's virtual size, not their sum. A machine running as a systemd service
+holds processes in its own cgroup, so the kernel refuses to turn the controller
+on there and the cap is the address-space limit. The `machine_limits` event says which (`memory`:
 `cgroup`, `rlimit` or `none`) and why (`reason`: `memory_unset`,
 `cgroup_made`, `cgroup_root`, `cgroup_v1`, `cgroup_unread`,
 `memory_undelegated`, `cgroup_unmade` or `cgroup_unset`). `cpus`, `nice` and
-`memory` are applied only on Linux; elsewhere a node with any of them set
+`memory` are applied only on Linux; elsewhere a machine with any of them set
 refuses to start. The machine itself sits in the leaf `machine/agent`, and a
-run inherits all of these limits. When the
-child exits, the node starts it again at the next block it applies, logging
-the first exit and then each one whose count is a power of two
-(`machine_exited`, with `attempts` and a `reason`); a child that exits
-cleanly (status 0) starts that count again, and a crashing one never does. The node's stop stops it. The
-machine logs to the node's stderr, not to the node's `/v1/logs` ring. Run
-standalone, `ducktape machine run` sets the same CPU set, nice and
-address-space limit on itself.
+run inherits all of these limits. On a founder computer that offers compute,
+`ducktape run` runs the machines `[machine]` names in its own process, attached
+to its own halo node (`keys/halo`); there `cpus`, `nice` and `memory` are
+refused, since they would bound the node as well. The `on` key is gone: a
+`node.toml` that still sets it is refused by name.
 
 ## Use a network
 

@@ -1,0 +1,14 @@
+[package]
+name = "halo-bin"
+edition.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "halo"
+path = "src/main.rs"
+
+[dependencies]
+clap = { workspace = true }
+ducktape-home = { workspace = true }
+halo-node = { workspace = true }
+noded = { workspace = true }

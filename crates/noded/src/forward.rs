@@ -20,10 +20,10 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::watch;
 use tokio_util::io::ReaderStream;
 
-use crate::egress::lane::{read, write};
 use crate::view::Current;
 use crate::wire::Forwarded;
 use crate::{Context, Daemon, Result};
+use egress_lane::{read, write};
 
 pub const LANE: &str = "ducktape/forward";
 const TARGET: &str = "ducktape::forward";

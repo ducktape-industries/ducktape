@@ -142,7 +142,7 @@ async fn relaying<E: Context>(
                     return;
                 }
                 let tip = *tips.borrow_and_update();
-                let peers = daemon.egress.current().config.crosspond.clone();
+                let peers = daemon.egress.crosspond();
                 let rows = linked(daemon, &peers).await;
                 daemon.halo.peer(seats(&peers, &rows));
                 let Some(anchors) = anchors else {

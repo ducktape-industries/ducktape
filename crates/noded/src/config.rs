@@ -83,8 +83,6 @@ pub struct ConsensusSettings {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MachineSettings {
-    #[serde(default)]
-    pub on: bool,
     #[serde(default, deserialize_with = "cpu_list")]
     pub cpus: Option<CpuList>,
     pub nice: Option<i32>,
@@ -136,7 +134,6 @@ pub struct NodeConfig {
     pub load: LoadConfig,
     pub cadence: Cadence,
     pub block_cpus: Option<CpuList>,
-    pub machine: Option<MachineSettings>,
 }
 
 pub fn permits(count: NonZeroUsize) -> Result<NonZeroUsize> {
@@ -258,7 +255,6 @@ impl Settings {
             load: self.load.load(),
             cadence,
             block_cpus: self.block_cpus,
-            machine: self.machine,
         })
     }
 }

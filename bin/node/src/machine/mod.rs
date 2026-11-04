@@ -23,7 +23,8 @@ use commonware_cryptography::{Signer as _, ed25519};
 use futures::StreamExt as _;
 use host::{Layer, RECENT};
 use node::{Frame, Preconfirm};
-use noded::{Client, LightNode, LightSettings, MachineEntry, MachineSettings, Settings, Workspace};
+use halo_node::LightNode;
+use noded::{Client, LightSettings, MachineEntry, MachineSettings, Settings, Workspace};
 use serde_json::{Value, json};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
@@ -77,17 +78,22 @@ pub fn consent(
     Ok(())
 }
 
-pub fn run(
-    workspace: &Workspace,
-    client: Client,
-    config: Option<PathBuf>,
-    child: bool,
-) -> Result<(), String> {
-    let (settings, light) = settings(workspace, config)?;
-    if !child {
-        let limits = noded::machine::Limits::of(&settings, None);
-        noded::machine::limit_self(&limits).sentence()?;
+pub fn attached(workspace: &Workspace, client: Client) -> Result<(), String> {
+    let (settings, light) = settings(workspace, None)?;
+    let limited = noded::machine::Limits::of(&settings) != noded::machine::Limits::default();
+    if limited {
+        return Err("[machine]'s cpus, nice and memory hold a machine that runs as its own \
+                    process (`ducktape machine run`); the one a node runs beside its halo node \
+                    takes none"
+            .to_owned());
     }
+    let key = workspace.machine_key().sentence()?;
+    crate::client_runtime()?.block_on(serve(workspace, client, key, settings, light))
+}
+
+pub fn run(workspace: &Workspace, client: Client, config: Option<PathBuf>) -> Result<(), String> {
+    let (settings, light) = settings(workspace, config)?;
+    noded::machine::limit_self(&noded::machine::Limits::of(&settings)).sentence()?;
     let key = workspace.machine_key().sentence()?;
     let _logs = noded::Logs::install(noded::DEFAULT_LOG)?;
     crate::client_runtime()?.block_on(serve(workspace, client, key, settings, light))
@@ -1273,18 +1279,16 @@ mod tests {
         let init = Cli::try_parse_from(["ducktape", "machine", "init"]).unwrap();
         assert!(matches!(init.verb, Verb::Machine(MachineVerb::Init)));
         let run = Cli::try_parse_from(["ducktape", "machine", "run"]).unwrap();
-        let Verb::Machine(MachineVerb::Run { config, child }) = run.verb else {
+        let Verb::Machine(MachineVerb::Run { config }) = run.verb else {
             panic!("not a machine run");
         };
-        assert_eq!((config, child), (None, false));
-        let args = [
-            "ducktape", "machine", "run", "--config", "m.toml", "--child",
-        ];
+        assert_eq!(config, None);
+        let args = ["ducktape", "machine", "run", "--config", "m.toml"];
         let given = Cli::try_parse_from(args).unwrap();
-        let Verb::Machine(MachineVerb::Run { config, child }) = given.verb else {
+        let Verb::Machine(MachineVerb::Run { config }) = given.verb else {
             panic!("not a machine run");
         };
-        assert_eq!((config, child), (Some("m.toml".into()), true));
+        assert_eq!(config, Some("m.toml".into()));
     }
 
     #[test]

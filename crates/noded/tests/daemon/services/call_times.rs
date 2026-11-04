@@ -131,7 +131,7 @@ fn node_and_halo_node_log_call_and_first_event_times() {
         let _alive = alive;
         runner(&workspace.runtime_dir()).start(|context| async move {
             ::tokio::select! {
-                result = noded::serve_halo_node(&context, workspace, &halo_node_client, udp, &relay_key, relay_halo) => panic!("halo node stopped: {result:?}"),
+                result = halo_node::serve_halo_node(&context, workspace, &halo_node_client, udp, &relay_key, relay_halo) => panic!("halo node stopped: {result:?}"),
                 _ = dying => {}
             }
         });

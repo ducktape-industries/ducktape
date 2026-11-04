@@ -97,6 +97,20 @@ fn the_egress_role_takes_unregister_after_expire_at_tag_8() {
 }
 
 #[test]
+fn the_egress_role_takes_offer_at_tag_11_after_its_programs_migrate_and_route() {
+    let offer = egress::Op::Offer {
+        capabilities: vec![egress::Capability::Http, egress::Capability::Process],
+    };
+    assert_eq!(abi::encode(&offer), [11, 2, 0, 0, 0, 0, 5]);
+    let endpoint = egress::Query::Endpoint {
+        service: "s".into(),
+    };
+    assert_eq!(abi::encode(&endpoint), [10, 1, 0, 0, 0, b's']);
+    let capabilities = egress::Reply::Capabilities(vec![egress::Capability::Chain]);
+    assert_eq!(abi::encode(&capabilities), [11, 1, 0, 0, 0, 3]);
+}
+
+#[test]
 fn renames_ask_at_tag_12_answer_at_tag_9_and_rename_program_takes_identity_tag_12() {
     assert_eq!(
         abi::encode(&programs::Query::Renames(1)),

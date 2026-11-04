@@ -425,7 +425,7 @@ fn load_reads_the_file_under_the_flags() {
 
 #[test]
 fn a_machine_table_parses_and_refuses_a_key_or_a_quantity_it_does_not_know() {
-    let text = "[machine]\non = true\ncpus = \"6-7\"\nnice = 10\nmemory = \"32Gi\"\nwork = \"/var/lib/ducktape-work\"\n\
+    let text = "[machine]\ncpus = \"6-7\"\nnice = 10\nmemory = \"32Gi\"\nwork = \"/var/lib/ducktape-work\"\n\
                 secret = \"/etc/ducktape/machine.secret\"\nbwrap = \"/opt/bwrap/bin/bwrap\"\n\
                 [[machine.machines]]\nname = \"lat\"\nlabels = [\"builds=yes\"]\n\
                 capacity = 2\nserves = 7\nservice = \"compute-lat\"\nlisten = \"127.0.0.1:8850\"\n\
@@ -435,7 +435,6 @@ fn a_machine_table_parses_and_refuses_a_key_or_a_quantity_it_does_not_know() {
     assert_eq!(
         machine,
         MachineSettings {
-            on: true,
             cpus: Some(CpuList::parse("6-7").unwrap()),
             nice: Some(10),
             memory: Some(32 << 30),

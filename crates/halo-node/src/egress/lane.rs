@@ -1,0 +1,848 @@
+//! The halo node's end of the `ducktape/egress` lane: a key with no node of its own serves egress
+//! through a member relaying it. The relay streams it the tip, its assigned requests and their
+//! bodies, and pools the frames it signs; `serve_as_halo_node` runs it.
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use abi::ProgramId;
+use abi::role;
+use abi::role::egress::{Answer, Capability, DEFAULT_WAIT, Op, RequestRow};
+use commonware_codec::DecodeExt as _;
+use commonware_cryptography::Signer as _;
+use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
+use futures::channel::{mpsc, oneshot};
+use futures::{Stream, StreamExt as _};
+use halo::{Class, Halo, Seat};
+use host::{RECENT, Tip};
+use node::Frame;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::watch;
+use tokio::task::AbortHandle;
+
+use crate::egress::call::{self, Blocks, Caller};
+use crate::egress::calls::Calls;
+use crate::egress::desk::{Called, Desk, Reading, Sent, Step};
+use crate::egress::station::Serving;
+use crate::egress::{Station, TARGET, Window, execute};
+use egress_lane::{LANE, ToBox, ToNode, Verdict, locked, read, with_causes, write};
+use noded::{Client, Error, Result, Workspace, seating};
+
+use crate::LightNode;
+
+pub(crate) mod vouched;
+
+use crate::egress::wasm::Runner;
+
+async fn next_block(client: &Client) -> Result<()> {
+    let mut blocks = client.changes(RECENT).await?;
+    blocks.next().await.ok_or(Error::Closed)??;
+    Ok(())
+}
+
+pub async fn serve_halo_node<E: commonware_runtime::Metrics>(
+    context: &E,
+    workspace: Workspace,
+    client: &Client,
+    udp: std::net::UdpSocket,
+    relay_key: &[u8],
+    relay_halo: String,
+) -> Result<()> {
+    let key = workspace.identity()?;
+    let upstream = Upstream::of(&workspace, client)?;
+    let station =
+        Arc::new(Station::open(workspace).map_err(|refused| Error::Setup(refused.to_string()))?);
+    let relaying = watch::channel(None).0;
+    serve_as_halo_node(
+        context, key, station, upstream, udp, relay_key, relay_halo, relaying,
+    )
+    .await
+}
+
+#[derive(Clone)]
+pub struct Relayed {
+    pub(crate) streams: Arc<halo::Streams<Arc<halo::Links>>>,
+    pub(crate) relay: PublicKey,
+}
+
+pub struct Upstream {
+    client: Client,
+    light: Option<Arc<LightNode>>,
+}
+
+impl Upstream {
+    pub fn of(workspace: &Workspace, client: &Client) -> Result<Upstream> {
+        let opened = workspace
+            .settings()?
+            .light
+            .map(|settings| LightNode::open(workspace, &settings, client))
+            .transpose()
+            .map_err(|reason| Error::Settings {
+                path: workspace.settings_file(),
+                reason,
+            })?;
+        Ok(Upstream {
+            client: client.clone(),
+            light: opened.map(Arc::new),
+        })
+    }
+
+    fn sources(&self) -> Vec<Client> {
+        match &self.light {
+            Some(light) => light.sources().to_vec(),
+            None => vec![self.client.clone()],
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_as_halo_node<E: commonware_runtime::Metrics>(
+    context: &E,
+    key: PrivateKey,
+    station: Arc<Station>,
+    upstream: Upstream,
+    udp: std::net::UdpSocket,
+    relay_key: &[u8],
+    relay_halo: String,
+    relaying: watch::Sender<Option<Relayed>>,
+) -> Result<()> {
+    let relay = PublicKey::decode(relay_key)
+        .map_err(|error| Error::Address(format!("--relay-key: {error}")))?;
+    let config = halo::Config {
+        egress_bytes_per_sec: None,
+        udp: udp.into(),
+        queues: halo::Queues::default(),
+        reach: halo::Https::shared(),
+    };
+    let halo = Halo::start(context, key.clone(), config)
+        .map_err(|error| Error::Address(format!("--halo: {error}")))?;
+    let streams = Arc::new(halo.plane().streams(LANE, 0)?);
+    tokio::spawn(crate::egress::read::relayed(
+        streams.clone(),
+        halo.members().clone(),
+        station.clone(),
+    ));
+    let mut server = Server::new(key, station);
+    server.light = upstream.light.clone();
+    if let Some(light) = upstream.light.clone() {
+        let (vouchers, calls) = mpsc::unbounded();
+        server.vouchers = Some(vouchers);
+        tokio::spawn(vouched::vouch(light.clone(), calls, server.forged.clone()));
+        tokio::spawn(async move {
+            if let Err(why) = light.follow().await {
+                tracing::warn!(
+                    target: TARGET,
+                    event = "egress_light_stopped",
+                    %why,
+                    "the halo node's light node stopped following epoch closes"
+                );
+            }
+        });
+    }
+    let sources = upstream.sources();
+    server.wasm = Arc::new(Runner::new(sources.clone(), upstream.light.clone()));
+    let mut linked = halo.link_changes(&relay);
+    halo.seat([Seat {
+        key: relay,
+        halo: Some(relay_halo),
+        https: None,
+        validator: true,
+    }]);
+    let mut block_time = None;
+    let mut lost: u64 = 0;
+    let mut attempts: u64 = 0;
+    loop {
+        let client = &sources[attempts as usize % sources.len()];
+        let heard = server.heard.clone();
+        let round = serve_round(
+            &halo,
+            &streams,
+            &relaying,
+            &mut server,
+            client,
+            &mut block_time,
+            &mut lost,
+        );
+        let round = tokio::select! {
+            round = round => round,
+            silent = silence(client, &heard) => Err(silent),
+        };
+        let Err(error) = round else {
+            attempts = 0;
+            continue;
+        };
+        let relays_told_nothing = matches!(error, Error::Silent(_));
+        if relays_told_nothing {
+            for member in halo.members().candidates(halo.me(), None, false) {
+                halo.unlink(&member);
+            }
+        }
+        attempts += 1;
+        if attempts.is_power_of_two() {
+            tracing::info!(
+                target: TARGET,
+                event = "egress_node_lost",
+                %error,
+                attempts,
+                "the halo node could not read its node or reach a relay; it tries again"
+            );
+        }
+        if let Err(error) = moved_to_a_fresh_port(&halo) {
+            tracing::info!(
+                target: TARGET,
+                event = "egress_halo_node_unmoved",
+                was = "egress_box_unmoved",
+                %error,
+                "the halo node could not move halo to a fresh UDP port; it tries again from the one it has"
+            );
+        }
+        match block_time {
+            Some(block_time) => {
+                let backoff = block_time.saturating_mul(blocks_before_the_next_round(attempts));
+                tokio::select! {
+                    () = tokio::time::sleep(backoff) => {}
+                    _ = linked.changed() => {}
+                }
+            }
+            None => {
+                let _ = linked.changed().await;
+            }
+        }
+    }
+}
+
+fn blocks_before_the_next_round(failed_rounds: u64) -> u32 {
+    let doublings = u32::try_from(failed_rounds.saturating_sub(1)).unwrap_or(u32::MAX);
+    let doubled = 2u64.saturating_pow(doublings).min(DEFAULT_WAIT);
+    u32::try_from(doubled).unwrap_or(u32::MAX)
+}
+
+fn moved_to_a_fresh_port(halo: &Halo) -> std::io::Result<std::net::SocketAddr> {
+    let bound = halo.udp()?;
+    let fresh = std::net::UdpSocket::bind(std::net::SocketAddr::new(bound.ip(), 0))?;
+    halo.rebind(fresh)?;
+    halo.udp()
+}
+
+async fn silence(client: &Client, heard: &AtomicU64) -> Error {
+    match client.changes(RECENT).await {
+        Ok(blocks) => silent(blocks, heard, DEFAULT_WAIT).await,
+        Err(error) => error,
+    }
+}
+
+async fn silent<T, S: Stream<Item = Result<T>> + Unpin>(
+    mut blocks: S,
+    heard: &AtomicU64,
+    wait: u64,
+) -> Error {
+    let mut last = heard.load(Ordering::Relaxed);
+    let mut quiet = 0;
+    while let Some(block) = blocks.next().await {
+        if let Err(error) = block {
+            return error;
+        }
+        let now = heard.load(Ordering::Relaxed);
+        quiet = if now == last { quiet + 1 } else { 0 };
+        last = now;
+        if quiet >= wait {
+            return Error::Silent(quiet);
+        }
+    }
+    Error::Closed
+}
+
+async fn serve_round(
+    halo: &Halo,
+    streams: &Arc<halo::Streams<Arc<halo::Links>>>,
+    relaying: &watch::Sender<Option<Relayed>>,
+    server: &mut Server,
+    client: &Client,
+    block_time: &mut Option<Duration>,
+    lost: &mut u64,
+) -> Result<()> {
+    let status = client.status().await?;
+    *block_time = Some(Duration::from_millis(status.block_time_ms));
+    let listing = status
+        .roles
+        .bound(role::HALO)
+        .cloned()
+        .map_err(Error::Refused)?;
+    let mut relisted = client.changes(&listing).await?;
+    let seating = seating(client, &server.key, &status).await?;
+    let seated: Vec<PublicKey> = seating.seats.iter().map(|seat| seat.key.clone()).collect();
+    let proven = server.proven_members(&seated).await?;
+    let relays: Vec<PublicKey> = seated
+        .into_iter()
+        .filter(|key| vouched::relayable(proven.as_deref(), &server.distrusted, key))
+        .collect();
+    halo.seat(seating.seats);
+    halo.plane().lanes(seating.lanes);
+    let order: Vec<PublicKey> = halo
+        .members()
+        .candidates(halo.me(), None, false)
+        .into_iter()
+        .filter(|key| relays.contains(key))
+        .collect();
+    let mut served = false;
+    let mut unlisted = false;
+    let mut unreached = Vec::new();
+    for relay in order {
+        let stream = match streams.open(&relay, Class::Member, &[]).await {
+            Ok(stream) => stream,
+            Err(error) => {
+                unlisted = matches!(error, halo::Error::NoLane(_));
+                let reason = if unlisted { "no_lane" } else { "unreachable" };
+                tracing::debug!(
+                    target: TARGET,
+                    event = "egress_relay_unreached",
+                    %relay,
+                    %error,
+                    reason,
+                    "the halo node could not open the egress lane to a relay node"
+                );
+                if unlisted {
+                    break;
+                }
+                unreached.push(format!("{relay}: {error}"));
+                continue;
+            }
+        };
+        server.relay = Some(relay.clone());
+        relaying.send_replace(Some(Relayed {
+            streams: streams.clone(),
+            relay: relay.clone(),
+        }));
+        let heard = server.session(stream).await;
+        relaying.send_replace(None);
+        *lost = if server.took { 1 } else { *lost + 1 };
+        if lost.is_power_of_two() {
+            tracing::info!(
+                target: TARGET,
+                event = "egress_relay_lost",
+                %relay,
+                heard,
+                attempts = *lost,
+                "the halo node lost its relay node; it tries the next"
+            );
+        }
+        served |= heard;
+    }
+    if unlisted {
+        let _ = relisted.next().await;
+        return Ok(());
+    }
+    drop(relisted);
+    if !served {
+        return Err(Error::Unrelayed(unreached.join("; ")));
+    }
+    next_block(client).await
+}
+
+struct Server {
+    key: PrivateKey,
+    station: Arc<Station>,
+    reloads: watch::Receiver<Arc<Serving>>,
+    desk: Desk,
+    role: Option<ProgramId>,
+    tip: Option<Tip>,
+    network: Option<String>,
+    block_time_ms: Option<u64>,
+    clock: watch::Sender<Clock>,
+    took: bool,
+    heard: Arc<AtomicU64>,
+    answers: mpsc::UnboundedSender<(u64, Called)>,
+    answered: mpsc::UnboundedReceiver<(u64, Called)>,
+    calls: Calls<AbortHandle>,
+    bodies: Mutex<HashMap<u64, std::result::Result<Vec<u8>, String>>>,
+    light: Option<Arc<LightNode>>,
+    relay: Option<PublicKey>,
+    distrusted: Vec<PublicKey>,
+    forged: mpsc::UnboundedSender<PublicKey>,
+    forgeries: mpsc::UnboundedReceiver<PublicKey>,
+    vouchers: Option<mpsc::UnboundedSender<vouched::Called>>,
+    wasm: Arc<Runner>,
+    offers: mpsc::UnboundedSender<std::result::Result<Vec<Capability>, String>>,
+    offered: mpsc::UnboundedReceiver<std::result::Result<Vec<Capability>, String>>,
+}
+
+fn offering(serving: &Serving) -> Vec<Capability> {
+    serving
+        .config
+        .wasm
+        .as_ref()
+        .map(|wasm| wasm.offer.clone())
+        .unwrap_or_default()
+}
+
+impl Server {
+    fn renew(&mut self) {
+        let current = self.station.current();
+        self.calls.renew(&mut self.desk, current.served());
+        self.desk.offer(offering(&current));
+    }
+
+    fn ask_offered(&mut self) {
+        let Some(role) = self.role.clone() else {
+            return;
+        };
+        if !self.desk.ask_offered() {
+            return;
+        }
+        let (wasm, offers) = (self.wasm.clone(), self.offers.clone());
+        let key = self.key.public_key().as_ref().to_vec();
+        tokio::spawn(async move {
+            let _ = offers.unbounded_send(wasm.capabilities(&role, key).await);
+        });
+    }
+
+    fn new(key: PrivateKey, station: Arc<Station>) -> Server {
+        let (answers, answered) = mpsc::unbounded();
+        let (forged, forgeries) = mpsc::unbounded();
+        let (offers, offered) = mpsc::unbounded();
+        let reloads = station.subscribe();
+        let mut desk = Desk::new(station.current().served());
+        desk.offer(offering(&station.current()));
+        Server {
+            key,
+            station,
+            reloads,
+            desk,
+            role: None,
+            tip: None,
+            network: None,
+            block_time_ms: None,
+            clock: watch::channel(Clock::default()).0,
+            took: false,
+            heard: Arc::new(AtomicU64::new(0)),
+            answers,
+            answered,
+            calls: Calls::default(),
+            bodies: Mutex::new(HashMap::new()),
+            light: None,
+            relay: None,
+            distrusted: Vec::new(),
+            forged,
+            forgeries,
+            vouchers: None,
+            wasm: Arc::new(Runner::new(Vec::new(), None)),
+            offers,
+            offered,
+        }
+    }
+
+    async fn proven_members(&self, seated: &[PublicKey]) -> Result<Option<Vec<Vec<u8>>>> {
+        let Some(light) = &self.light else {
+            return Ok(None);
+        };
+        let mut proven = light.trusted().map_err(Error::Setup)?.validators;
+        let unproven: Vec<PublicKey> = seated
+            .iter()
+            .filter(|key| !proven.iter().any(|known| known.as_slice() == key.as_ref()))
+            .cloned()
+            .collect();
+        match vouched::members(light, &unproven).await {
+            Ok(members) => proven.extend(members),
+            Err(why) => tracing::info!(
+                target: TARGET,
+                event = "egress_members_unproven",
+                %why,
+                "the halo node relays through the validators it proved alone"
+            ),
+        }
+        Ok(Some(proven))
+    }
+
+    async fn session<S: AsyncRead + AsyncWrite + Send>(&mut self, stream: S) -> bool {
+        self.desk.reconnected();
+        let (mut reader, writer) = tokio::io::split(stream);
+        let link = Link {
+            writer: tokio::sync::Mutex::new(writer),
+            waiting: Mutex::new(Some(HashMap::new())),
+            tags: AtomicU64::new(0),
+            took: AtomicBool::new(false),
+        };
+        let (heard, mut hearing) = mpsc::unbounded();
+        let count = self.heard.clone();
+        let reading = async {
+            loop {
+                let message = match read::<_, ToBox>(&mut reader, u32::MAX as usize).await {
+                    Ok(message) => message,
+                    Err(error) => {
+                        tracing::info!(
+                            target: TARGET,
+                            event = "egress_relay_unread",
+                            error = %with_causes(&error),
+                            "the halo node's stream from its relay node ended"
+                        );
+                        break;
+                    }
+                };
+                count.fetch_add(1, Ordering::Relaxed);
+                if let ToBox::Taken { tag, verdict } = message {
+                    link.took.store(true, Ordering::Relaxed);
+                    let waiter = locked(&link.waiting)
+                        .as_mut()
+                        .and_then(|waiting| waiting.remove(&tag));
+                    if let Some(waiter) = waiter {
+                        let _ = waiter.send(verdict);
+                    }
+                    continue;
+                }
+                if heard.unbounded_send(message).is_err() {
+                    break;
+                }
+            }
+            locked(&link.waiting).take();
+        };
+        let mut served = false;
+        let serving = async {
+            loop {
+                tokio::select! {
+                    message = hearing.next() => {
+                        let Some(message) = message else {
+                            return;
+                        };
+                        served = true;
+                        self.heard(message, &link).await;
+                    }
+                    Some((id, called)) = self.answered.next() => {
+                        self.desk.called(id, called);
+                        while let Ok((id, called)) = self.answered.try_recv() {
+                            self.desk.called(id, called);
+                        }
+                        let steps = self.desk.launch();
+                        self.steps(steps, &link).await;
+                    }
+                    changed = self.reloads.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        let current = self.reloads.borrow_and_update().clone();
+                        self.desk.want(current.served());
+                        self.desk.offer(offering(&current));
+                    }
+                    Some(read) = self.offered.next() => {
+                        if let Err(why) = &read {
+                            tracing::warn!(
+                                target: TARGET,
+                                event = "egress_offer_unread",
+                                %why,
+                                "the halo node could not read the capabilities the chain holds for it"
+                            );
+                        }
+                        let steps = self.desk.offered(read);
+                        self.steps(steps, &link).await;
+                    }
+                    Some(relay) = self.forgeries.next() => {
+                        let current = self.relay.as_ref() == Some(&relay);
+                        if !self.distrusted.contains(&relay) {
+                            self.distrusted.push(relay);
+                        }
+                        if current {
+                            return;
+                        }
+                    }
+                }
+            }
+        };
+        tokio::select! {
+            _ = reading => {}
+            _ = serving => {}
+        }
+        self.took = link.took.load(Ordering::Relaxed);
+        served
+    }
+
+    async fn heard<W: AsyncWrite + Unpin + Send>(&mut self, message: ToBox, link: &Link<W>) {
+        match message {
+            ToBox::Hello {
+                network,
+                block_time_ms,
+            } => {
+                self.network = Some(network);
+                self.block_time_ms = Some(block_time_ms);
+            }
+            ToBox::Body { id, body } => {
+                locked(&self.bodies).insert(id, body);
+            }
+            ToBox::Read {
+                tip,
+                role,
+                assigned,
+                expiries,
+                serving,
+                member: _,
+            } => {
+                if self.role.as_ref() != Some(&role) {
+                    self.renew();
+                    self.role = Some(role);
+                }
+                self.clock.send_replace(Clock {
+                    tip: tip.height,
+                    expiries: expiries.into_iter().collect(),
+                });
+                self.tip = Some(tip);
+                let steps = self.desk.read(Reading { assigned, serving });
+                self.steps(steps, link).await;
+                locked(&self.bodies).clear();
+                self.ask_offered();
+            }
+            ToBox::Unbound => {
+                if self.role.take().is_some() {
+                    self.renew();
+                }
+            }
+            ToBox::Taken { .. } => {}
+        }
+    }
+
+    async fn steps<W: AsyncWrite + Unpin + Send>(&mut self, steps: Vec<Step>, link: &Link<W>) {
+        let (Some(role), Some(tip), Some(network), Some(block_time_ms)) =
+            (&self.role, self.tip, &self.network, self.block_time_ms)
+        else {
+            return;
+        };
+        let remote = Remote {
+            key: &self.key,
+            network,
+            tip,
+            block_time_ms,
+            clock: &self.clock,
+            serving: self.station.current(),
+            answers: &self.answers,
+            bodies: &self.bodies,
+            link,
+            light: self.light.as_ref(),
+            relay: self.relay.as_ref(),
+            vouchers: self.vouchers.as_ref(),
+            role,
+            wasm: &self.wasm,
+        };
+        let (sends, starts): (Vec<Step>, Vec<Step>) = steps
+            .into_iter()
+            .partition(|step| matches!(step, Step::Send(_)));
+        for step in starts.into_iter().chain(sends) {
+            execute(&remote, &mut self.desk, &mut self.calls, step, role).await;
+        }
+    }
+}
+
+struct Link<W> {
+    writer: tokio::sync::Mutex<W>,
+    waiting: Mutex<Option<HashMap<u64, oneshot::Sender<Verdict>>>>,
+    tags: AtomicU64,
+    took: AtomicBool,
+}
+
+#[derive(Clone, Default)]
+struct Clock {
+    tip: u64,
+    expiries: HashMap<u64, u64>,
+}
+
+struct RemoteBlocks {
+    clock: watch::Receiver<Clock>,
+    id: u64,
+    block_time_ms: u64,
+}
+
+impl Blocks for RemoteBlocks {
+    fn block_time_ms(&self) -> Option<u64> {
+        Some(self.block_time_ms)
+    }
+
+    fn tip(&mut self) -> u64 {
+        self.clock.borrow_and_update().tip
+    }
+
+    async fn expiry(&mut self) -> Option<u64> {
+        self.clock.borrow().expiries.get(&self.id).copied()
+    }
+
+    async fn changed(&mut self) -> bool {
+        self.clock.changed().await.is_ok()
+    }
+}
+
+struct Remote<'a, W> {
+    key: &'a PrivateKey,
+    network: &'a str,
+    tip: Tip,
+    block_time_ms: u64,
+    clock: &'a watch::Sender<Clock>,
+    serving: Arc<Serving>,
+    answers: &'a mpsc::UnboundedSender<(u64, Called)>,
+    bodies: &'a Mutex<HashMap<u64, std::result::Result<Vec<u8>, String>>>,
+    link: &'a Link<W>,
+    light: Option<&'a Arc<LightNode>>,
+    relay: Option<&'a PublicKey>,
+    vouchers: Option<&'a mpsc::UnboundedSender<vouched::Called>>,
+    role: &'a ProgramId,
+    wasm: &'a Arc<Runner>,
+}
+
+impl<W: AsyncWrite + Unpin + Send> Window for Remote<'_, W> {
+    type Call = AbortHandle;
+
+    fn call(&self, row: RequestRow) -> AbortHandle {
+        let relayed = locked(self.bodies).remove(&row.id);
+        let light = self.light.cloned();
+        let vouching = self.vouchers.zip(self.relay);
+        let vouching = vouching.map(|(vouchers, relay)| (vouchers, relay.clone(), row.clone()));
+        let serving = self.serving.clone();
+        let answers = self.answers.clone();
+        let network = self.network.to_owned();
+        let wasm = self.wasm.clone();
+        let role = self.role.clone();
+        let mut blocks = RemoteBlocks {
+            clock: self.clock.subscribe(),
+            id: row.id,
+            block_time_ms: self.block_time_ms,
+        };
+        let started = std::time::Instant::now();
+        let call = tokio::spawn(async move {
+            let id = row.id;
+            let mut first_ms = None;
+            let event = |data: Vec<u8>| {
+                first_ms.get_or_insert_with(|| started.elapsed().as_millis() as u64);
+                let _ = answers.unbounded_send((id, Called::Event(data)));
+            };
+            let body = match &light {
+                Some(light) => Some(vouched::verified_body(light, row.request.parts()).await),
+                None => relayed,
+            };
+            let called = match body {
+                Some(Ok(body)) => {
+                    let caller = Caller {
+                        chain: &network,
+                        program: &row.requester,
+                        id,
+                    };
+                    let service = row.request.service();
+                    let runs_wasm = serving
+                        .config
+                        .wasm
+                        .as_ref()
+                        .is_some_and(|wasm| wasm.services.contains(service));
+                    let endpoint = match runs_wasm {
+                        true => wasm.endpoint(&role, service).await,
+                        false => Ok(None),
+                    };
+                    let upstream = serving.config.services.contains_key(service);
+                    match endpoint {
+                        Ok(Some(endpoint)) => {
+                            let serving = serving.as_ref();
+                            wasm.run(
+                                serving,
+                                &caller,
+                                &row,
+                                body,
+                                endpoint,
+                                &mut blocks,
+                                &answers,
+                            )
+                            .await
+                        }
+                        Ok(None) if runs_wasm && !upstream => Called::Whole(Answer::Declined(
+                            format!("{service} names no endpoint wasm"),
+                        )),
+                        Ok(None) => {
+                            let request = &row.request;
+                            let delivery = &row.delivery;
+                            call::answer(
+                                serving.as_ref(),
+                                &caller,
+                                request,
+                                delivery,
+                                body,
+                                &mut blocks,
+                                event,
+                            )
+                            .await
+                        }
+                        Err(why) => Called::Whole(Answer::Failed(why)),
+                    }
+                }
+                Some(Err(reason)) => Called::Whole(Answer::Failed(reason)),
+                None => Called::Whole(Answer::Failed(
+                    "the relay node sent no body for this request".into(),
+                )),
+            };
+            tracing::debug!(
+                target: TARGET,
+                event = "egress_called",
+                id,
+                ending = called.ending(),
+                call_ms = started.elapsed().as_millis() as u64,
+                ?first_ms,
+                served_by = "halo node",
+            );
+            let _ = answers.unbounded_send((id, called));
+        });
+        let handle = call.abort_handle();
+        if let Some((vouchers, relay, row)) = vouching {
+            let _ = vouchers.unbounded_send(vouched::Called {
+                relay,
+                role: self.role.clone(),
+                row,
+                heard: self.light.map_or(0, |light| light.tip()),
+                call: handle.clone(),
+            });
+        }
+        handle
+    }
+
+    fn sign(&self, op: &Op, role: &ProgramId) -> Result<Vec<u8>> {
+        let frame = Frame::sign(
+            self.key,
+            self.network.as_bytes(),
+            self.tip,
+            None,
+            role,
+            abi::encode(op),
+        );
+        Ok(frame.encode())
+    }
+
+    async fn submit(&self, frame: Vec<u8>) -> Sent {
+        if let Err(refusal) = node::admissible(frame.clone(), self.network.as_bytes()) {
+            return Sent::Refused(refusal);
+        }
+        let tag = self.link.tags.fetch_add(1, Ordering::Relaxed);
+        let (waiter, verdict) = oneshot::channel();
+        {
+            let mut waiting = locked(&self.link.waiting);
+            let Some(waiting) = waiting.as_mut() else {
+                return Sent::Untaken;
+            };
+            waiting.insert(tag, waiter);
+        }
+        let message = ToNode::Frame {
+            tag,
+            frame: frame.clone(),
+        };
+        let written = write(&mut *self.link.writer.lock().await, &message).await;
+        if written.is_err() {
+            return Sent::Untaken;
+        }
+        match verdict.await {
+            Ok(verdict) => sent(verdict, frame),
+            Err(_) => Sent::Untaken,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
+
+fn sent(verdict: Verdict, frame: Vec<u8>) -> Sent {
+    match verdict {
+        Verdict::Pending => Sent::Pending(frame),
+        Verdict::Stale => Sent::Stale,
+        Verdict::Carried => Sent::Carried,
+        Verdict::Untaken => Sent::Untaken,
+        Verdict::Refused(refusal) => Sent::Refused(refusal),
+    }
+}

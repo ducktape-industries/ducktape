@@ -233,6 +233,25 @@ impl<E: Context> Running<E> {
         self.rpc.handle()
     }
 
+    pub fn child(&self, label: &'static str) -> E {
+        self.daemon.context.child(label)
+    }
+
+    pub fn attached_halo_node(&self) -> Result<crate::HaloNode> {
+        let halo = self.daemon.halo.udp()?;
+        let key = commonware_cryptography::Signer::public_key(&self.daemon.key);
+        Ok(crate::HaloNode {
+            source: format!("http://{}", crate::transport::loopback(self.http)),
+            network: self.daemon.descriptor.network.clone(),
+            relay_key: hex::encode(key.as_ref()),
+            relay_halo: crate::transport::loopback(halo).to_string(),
+        })
+    }
+
+    pub fn halo_node_beside(&self, http: SocketAddr) -> tokio::sync::watch::Receiver<u64> {
+        self.daemon.egress.run_beside(format!("http://{http}"))
+    }
+
     pub async fn stopped(self, signalled: impl Future<Output = ()>) -> Result<()> {
         let mut down = self.daemon.shutdown.subscribe();
         let stop = tokio::select! {
@@ -593,7 +612,7 @@ async fn start<E: Context>(
     let descriptor = workspace.descriptor()?;
     descriptor.named()?;
     let identity = workspace.identity()?;
-    let egress = crate::egress::Station::open(workspace.clone())?;
+    let egress = crate::egress::Egress::open(workspace.clone())?;
     crate::roll::resynced(&context, workspace, &descriptor).await?;
     let mut node = opened(&context, workspace, &descriptor).await?;
     node.meter_queries(load.query_fuel.map(NonZeroU64::get));
@@ -1003,25 +1022,14 @@ async fn start<E: Context>(
         crate::egress::lane::spawn(daemon.clone(), handle);
     }
     let anchors = marshal.as_ref().map(|marshal| marshal.mailbox().clone());
-    let egressing = crate::egress::spawn(daemon.clone());
     let relaying = crate::crosspond::relay::spawn(daemon.clone(), anchors);
-    if let Err(error) = crate::egress::local::serve(&daemon) {
-        tracing::warn!(
-            target: "ducktape::egress",
-            event = "local_tools_unserved",
-            %error,
-            "the node serves no local tools"
-        );
-    }
     let reading = crate::reads::spawn(daemon.clone());
     let leading = crate::sessions::spawn(daemon.clone());
     let dialing = context.child("halo_self").spawn({
         let daemon = daemon.clone();
         move |_| crate::halo_self::dialing(daemon)
     });
-    let mut tasks = vec![
-        pump, relayed, egressing, relaying, reading, leading, dialing,
-    ];
+    let mut tasks = vec![pump, relayed, relaying, reading, leading, dialing];
     if let Some(driving) = driving {
         let driven = context
             .child("solo")
@@ -2235,7 +2243,7 @@ async fn applied<E: Context>(
     published(node, daemon, anchor.clone());
     let replayed = matches!(sequenced, Sequenced::Replayed);
     let opens_an_epoch = !replayed && closes;
-    let relays = !daemon.egress.current().config.crosspond.is_empty();
+    let relays = !daemon.egress.crosspond().is_empty();
     let linked = relays || node.host().role(role::CROSSPOND).is_ok();
     let crosspond_written = match &sequenced {
         Sequenced::Applied { applied, .. } => node

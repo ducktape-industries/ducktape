@@ -30,7 +30,7 @@ pub fn served(workspace: &Workspace) -> bool {
     workspace.dir().join(FOLDER).join(PAGE).is_file()
 }
 
-pub(crate) fn service(dir: &Path) -> ServeDir<ServeFile> {
+pub fn service(dir: &Path) -> ServeDir<ServeFile> {
     let folder = dir.join(FOLDER);
     let page = ServeFile::new(folder.join(PAGE))
         .precompressed_br()

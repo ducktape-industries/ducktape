@@ -5,8 +5,8 @@ use commonware_cryptography::ed25519::PublicKey;
 use abi::{Refusal, reason};
 
 use crate::wire::traffic::{
-    Ask, BlobTransfers, EgressCounts, EgressPage, EgressRow, HaloCounts, HaloKey, HaloPage,
-    HaloRow, HttpCounts, Page, Peer, PeerPage, PeerPath, TransferCounts,
+    Ask, BlobTransfers, EgressCounts, EgressPage, HaloCounts, HaloKey, HaloPage, HaloRow,
+    HttpCounts, Page, Peer, PeerPage, PeerPath, TransferCounts,
 };
 use crate::{Context, Daemon, Result};
 
@@ -53,23 +53,6 @@ impl From<crate::HttpTraffic> for HttpCounts {
             completed: value.completed,
             body_errors: value.body_errors,
             cancelled: value.cancelled,
-        }
-    }
-}
-
-impl From<crate::EgressTraffic> for EgressCounts {
-    fn from(value: crate::EgressTraffic) -> Self {
-        Self {
-            requests: value.requests,
-            in_flight: value.in_flight,
-            response_heads: value.response_heads,
-            completed: value.completed,
-            failed: value.failed,
-            cancelled: value.cancelled,
-            client_errors: value.client_errors,
-            server_errors: value.server_errors,
-            bytes_sent: value.bytes_sent,
-            bytes_received: value.bytes_received,
         }
     }
 }
@@ -149,10 +132,10 @@ impl<E: Context> Daemon<E> {
         let Ask {
             halo_after,
             peer_after,
-            egress_after,
+            egress_after: _,
             halo_limit,
             peer_limit,
-            egress_limit,
+            egress_limit: _,
         } = ask;
         let after = match cursor(halo_after) {
             Ok(after) => after,
@@ -186,18 +169,10 @@ impl<E: Context> Daemon<E> {
             fetching: transfers.fetching.into(),
             serving: transfers.serving.into(),
         };
-        let observed = self.egress_traffic(egress_after.as_deref(), egress_limit as usize);
         let egress = EgressPage {
-            total: observed.total.into(),
-            rows: observed
-                .rows
-                .into_iter()
-                .map(|row| EgressRow {
-                    service: row.service,
-                    counts: row.counts.into(),
-                })
-                .collect(),
-            next: observed.next,
+            total: EgressCounts::default(),
+            rows: Vec::new(),
+            next: None,
         };
         let http = self.http_traffic().into();
         Ok(Ok(Page {

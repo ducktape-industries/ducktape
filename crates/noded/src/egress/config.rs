@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use abi::role::egress::{HTTP, RELAY, RESERVED};
+use abi::role::egress::{Capability, HTTP, RELAY, RESERVED};
 use abi::{NetworkId, reason};
 use serde::Deserialize;
 use url::Url;
@@ -22,6 +22,19 @@ struct File {
     services: BTreeMap<String, Service>,
     #[serde(default)]
     crosspond: BTreeMap<String, Linked>,
+    #[serde(default)]
+    wasm: Option<WasmFile>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WasmFile {
+    #[serde(default)]
+    offer: Vec<String>,
+    fuel: u64,
+    memory_bytes: u64,
+    #[serde(default)]
+    services: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -110,6 +123,8 @@ pub enum Refused {
     Accounts(#[from] model_gateway::Refused),
     #[error("the node's seal key: {0}")]
     Seal(String),
+    #[error("wasm offers {name}, which is none of http, stream, files, chain, submit or process")]
+    Capability { name: String },
 }
 
 impl Refused {
@@ -125,7 +140,8 @@ impl Refused {
             | Refused::Network { .. }
             | Refused::Twice { .. }
             | Refused::Unaddressed { .. }
-            | Refused::Gateway { .. } => reason::INVALID_INPUT,
+            | Refused::Gateway { .. }
+            | Refused::Capability { .. } => reason::INVALID_INPUT,
             Refused::Client(_) | Refused::Unwritten(_) => reason::UNSUPPORTED,
             Refused::Accounts(_) | Refused::Seal(_) => reason::CORRUPT,
         }
@@ -185,6 +201,14 @@ pub struct Peer {
     pub https: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Wasm {
+    pub offer: Vec<Capability>,
+    pub fuel: u64,
+    pub memory_bytes: u64,
+    pub services: std::collections::BTreeSet<String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Config {
     pub relay: bool,
@@ -193,6 +217,27 @@ pub struct Config {
     pub services: BTreeMap<String, Upstream>,
     pub crosspond: BTreeMap<String, Peer>,
     pub gateway: std::collections::BTreeSet<String>,
+    pub wasm: Option<Wasm>,
+}
+
+fn wasm(file: WasmFile) -> Result<Wasm, Refused> {
+    let mut offer = Vec::new();
+    for name in file.offer {
+        let named = Capability::ALL
+            .into_iter()
+            .find(|capability| capability.as_str() == name);
+        let capability = named.ok_or(Refused::Capability { name })?;
+        if !offer.contains(&capability) {
+            offer.push(capability);
+        }
+    }
+    offer.sort();
+    Ok(Wasm {
+        offer,
+        fuel: file.fuel,
+        memory_bytes: file.memory_bytes,
+        services: file.services.into_iter().collect(),
+    })
 }
 
 impl Config {
@@ -243,6 +288,7 @@ impl Config {
             services,
             crosspond: peers(file.crosspond)?,
             gateway,
+            wasm: file.wasm.map(wasm).transpose()?,
         })
     }
 
@@ -254,8 +300,14 @@ impl Config {
             .map(|(_, name)| name.to_owned())
             .chain(self.services.keys().cloned())
             .chain(self.gateway.iter().cloned())
+            .chain(
+                self.wasm
+                    .iter()
+                    .flat_map(|wasm| wasm.services.iter().cloned()),
+            )
             .collect();
         served.sort();
+        served.dedup();
         served
     }
 }

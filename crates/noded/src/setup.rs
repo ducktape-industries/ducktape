@@ -15,8 +15,11 @@ use node_seal::SetupCode;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::config::Settings;
-use crate::egress::accounts::{Accounts, Reach, answer_with};
-use crate::wire::{Found, Join, SetupAnswer, SetupAsk, compute_service, route};
+use futures::future::BoxFuture;
+
+use crate::wire::{
+    AccountsAnswer, AccountsAsk, Found, Join, SetupAnswer, SetupAsk, compute_service, route,
+};
 use crate::workspace::{Founding, HaloNode, Validator, Workspace};
 use crate::{Client, Context, Error, Result};
 
@@ -40,6 +43,12 @@ pub enum SetUp {
 }
 
 type Asked = (SetupAsk, oneshot::Sender<SetupAnswer>);
+
+pub type Accounts<'a> = &'a (
+        dyn Fn(AccountsAsk) -> BoxFuture<'static, std::result::Result<AccountsAnswer, abi::Refusal>>
+            + Send
+            + Sync
+    );
 
 #[derive(Clone)]
 struct Channel {
@@ -82,6 +91,7 @@ pub async fn set_up<E: Context>(
     halo: SocketAddr,
     programs: &Programs,
     code: SetupCode,
+    accounts: Accounts<'_>,
 ) -> Result<SetUp> {
     let identity = workspace.identity_or_create(&mut context)?;
     let seal = workspace.seal_key()?.public();
@@ -109,18 +119,14 @@ pub async fn set_up<E: Context>(
         seal,
         halo: candidates(halo),
     };
-    let accounts = Accounts::of(workspace).map_err(Error::Setup)?;
-    let client = reqwest::Client::new();
     let mut set_up = None;
     while let Some((ask, reply)) = asked.recv().await {
         let answer = match ask {
             SetupAsk::Facts => facts.clone(),
             SetupAsk::Accounts(asked) => {
-                let accounts = accounts.clone();
-                let client = client.clone();
+                let answering = accounts(asked);
                 tokio::spawn(async move {
-                    let reach = Reach { client: &client };
-                    let answer = match answer_with(&accounts, reach, asked).await {
+                    let answer = match answering.await {
                         Ok(answered) => SetupAnswer::Accounts(answered),
                         Err(refusal) => SetupAnswer::Refused(refusal.sentence),
                     };
@@ -172,7 +178,6 @@ pub async fn set_up<E: Context>(
             break;
         }
     }
-    accounts.stop().await;
     stop.send(()).ok();
     let served = serving
         .await
@@ -242,7 +247,7 @@ async fn founded<E: Context>(
         let missing = path.display().to_string();
         Err(std::io::Error::new(std::io::ErrorKind::NotFound, missing))
     };
-    crate::egress::Config::parse(&egress, |_| None, unread)?;
+    crate::egress::config::Config::parse(&egress, |_| None, unread)?;
     let folder = std::fs::canonicalize(fetched(workspace, programs).await?)?;
     workspace.keep_catalog(&folder)?;
     let (mut founding, base) = Founding::read(&crate::catalog::manifest(&folder)?)?;
@@ -267,6 +272,9 @@ async fn founded<E: Context>(
         machine = Some(workspace.machine_key()?.public_key().as_ref().to_vec());
     }
     workspace.set_up_egress(&egress, &asked.founder)?;
+    workspace
+        .founder_halo()
+        .identity_or_create(context.child("halo"))?;
     Ok(machine)
 }
 
@@ -294,7 +302,7 @@ fn machine_settings(secret: &Path, service: &str, listen: SocketAddr, read: &[&s
     let quoted = |text: &str| toml::Value::String(text.to_owned()).to_string();
     let read: Vec<String> = read.iter().map(|folder| quoted(folder)).collect();
     format!(
-        "\n[machine]\non = true\nsecret = {}\n\n[[machine.machines]]\nname = {name}\ncapacity = 1\n\
+        "\n[machine]\nsecret = {}\n\n[[machine.machines]]\nname = {name}\ncapacity = 1\n\
          service = {name}\nlisten = \"{listen}\"\nread = [{}]\nconnect = [443]\n",
         quoted(&secret.display().to_string()),
         read.join(", "),
@@ -331,6 +339,18 @@ async fn joined(workspace: &Workspace, key: &PrivateKey, asked: Join) -> Result<
             status.network
         )));
     };
+    let validators: Vec<String> = seating
+        .seats
+        .iter()
+        .filter(|seat| seat.validator)
+        .map(|seat| hex::encode(seat.key.as_ref()))
+        .collect();
+    let light = light_settings(
+        &status.network,
+        status.epoch_length,
+        status.epoch,
+        &validators,
+    );
     let halo_node = HaloNode {
         source: asked.node,
         network: status.network,
@@ -338,6 +358,7 @@ async fn joined(workspace: &Workspace, key: &PrivateKey, asked: Join) -> Result<
         relay_halo,
     };
     workspace.join_as_halo_node(&halo_node, &asked.operator)?;
+    workspace.set_up_light(&light)?;
     Ok(halo_node)
 }
 
@@ -347,6 +368,16 @@ async fn fetched(workspace: &Workspace, programs: &Programs) -> Result<PathBuf> 
         Programs::Archive { url, sha256 } => (url, sha256),
     };
     crate::archive::placed(workspace.dir(), UNPACKED, url, sha256).await
+}
+
+fn light_settings(network: &str, epoch_length: u64, epoch: u64, validators: &[String]) -> String {
+    let quoted = |text: &str| toml::Value::String(text.to_owned()).to_string();
+    let listed: Vec<String> = validators.iter().map(|key| quoted(key)).collect();
+    format!(
+        "\n[light]\nnetwork = {}\nepoch_length = {epoch_length}\nepoch = {epoch}\nvalidators = [{}]\n",
+        quoted(network),
+        listed.join(", "),
+    )
 }
 
 fn egress_text(services: &[String]) -> String {
@@ -365,6 +396,20 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    fn a_joined_halo_node_trusts_the_validators_its_source_named_at_join() {
+        let keys = ["aa".repeat(32), "bb".repeat(32)];
+        let text = super::light_settings("duckpond-1", 600, 7, &keys);
+        let light = crate::config::Settings::parse(&text)
+            .unwrap()
+            .light
+            .unwrap();
+        let trust = (light.network.as_str(), light.epoch_length, light.epoch);
+        assert_eq!(trust, ("duckpond-1", 600, 7));
+        assert_eq!(light.validators, keys);
+        assert!(light.sources.is_empty());
+    }
+
+    #[test]
     fn the_founders_machine_is_one_compute_offer_behind_an_egress_service_of_its_name() {
         let listen: SocketAddr = "127.0.0.1:8850".parse().unwrap();
         let secret = Path::new("/w/machine.secret");
@@ -375,7 +420,6 @@ mod tests {
             .unwrap()
             .machine
             .unwrap();
-        assert!(machine.on);
         assert_eq!(machine.secret.as_deref(), Some(secret));
         let [entry] = machine.machines.as_slice() else {
             panic!("the founder's node offers one machine");

@@ -1209,38 +1209,43 @@ pub mod role {
         pub const RESERVED: [&str; 3] = [HTTP, RELAY, CROSSPOND];
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+        #[borsh(use_discriminant = true)]
+        #[repr(u8)]
         pub enum Op {
             Register {
                 service: String,
-            },
+            } = 0,
             Assign {
                 service: String,
                 nodes: Vec<Vec<u8>>,
-            },
+            } = 1,
             Serve {
                 services: Vec<String>,
-            },
+            } = 2,
             Request {
                 request: Request,
                 delivery: Delivery,
                 wait: Option<u64>,
-            },
+            } = 3,
             Answer {
                 id: u64,
                 answer: Answer,
-            },
-            Events(Vec<Event>),
+            } = 4,
+            Events(Vec<Event>) = 5,
             EndStream {
                 id: u64,
                 events: u64,
                 end: StreamEnd,
-            },
+            } = 6,
             Expire {
                 id: u64,
-            },
+            } = 7,
             Unregister {
                 service: String,
-            },
+            } = 8,
+            Offer {
+                capabilities: Vec<Capability>,
+            } = 11,
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -1341,15 +1346,86 @@ pub mod role {
             pub since: u64,
         }
 
+        #[derive(
+            Clone,
+            Copy,
+            Debug,
+            PartialEq,
+            Eq,
+            PartialOrd,
+            Ord,
+            Hash,
+            BorshSerialize,
+            BorshDeserialize,
+            BorshSchema,
+        )]
+        pub enum Capability {
+            Http,
+            Stream,
+            Files,
+            Chain,
+            Submit,
+            Process,
+        }
+
+        impl Capability {
+            pub const ALL: [Capability; 6] = [
+                Capability::Http,
+                Capability::Stream,
+                Capability::Files,
+                Capability::Chain,
+                Capability::Submit,
+                Capability::Process,
+            ];
+
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    Capability::Http => "http",
+                    Capability::Stream => "stream",
+                    Capability::Files => "files",
+                    Capability::Chain => "chain",
+                    Capability::Submit => "submit",
+                    Capability::Process => "process",
+                }
+            }
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+        pub struct Endpoint {
+            pub code: BlobId,
+            pub needs: Vec<Capability>,
+        }
+
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
         #[borsh(use_discriminant = true)]
         #[repr(u8)]
         pub enum Query {
-            Assigned { key: Vec<u8> } = 0,
-            Node { key: Vec<u8> } = 1,
-            Serving { service: String } = 2,
-            Request { id: u64 } = 3,
-            Sender { id: u64 } = 7,
+            Assigned {
+                key: Vec<u8>,
+            } = 0,
+            Node {
+                key: Vec<u8>,
+            } = 1,
+            Serving {
+                service: String,
+            } = 2,
+            Request {
+                id: u64,
+            } = 3,
+            Sender {
+                id: u64,
+            } = 7,
+            Endpoint {
+                service: String,
+            } = 10,
+            Capabilities {
+                key: Vec<u8>,
+            } = 11,
+            ServingPage {
+                service: String,
+                after: Option<Vec<u8>>,
+                limit: Option<u64>,
+            } = 12,
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -1361,6 +1437,13 @@ pub mod role {
             Serving(Vec<Vec<u8>>) = 2,
             Request(Option<RequestRow>) = 3,
             Sender(Option<u64>) = 7,
+            Endpoint(Option<Endpoint>) = 10,
+            Capabilities(Vec<Capability>) = 11,
+            ServingPage {
+                height: u64,
+                keys: Vec<Vec<u8>>,
+                next: Option<Vec<u8>>,
+            } = 12,
         }
 
         pub mod http {
@@ -2559,6 +2642,18 @@ mod tests {
         assert_eq!(encode(&Reply::Requests(Vec::new())), [0, 0, 0, 0, 0]);
         assert_eq!(encode(&Reply::Node(None)), [1, 0]);
         assert_eq!(encode(&Reply::Serving(Vec::new())), [2, 0, 0, 0, 0]);
+        let paged = Query::ServingPage {
+            service: "s".into(),
+            after: None,
+            limit: None,
+        };
+        assert_eq!(encode(&paged)[0], 12);
+        let none = Reply::ServingPage {
+            height: 0,
+            keys: Vec::new(),
+            next: None,
+        };
+        assert_eq!(encode(&none)[0], 12);
     }
 
     #[test]

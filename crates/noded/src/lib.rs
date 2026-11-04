@@ -10,7 +10,7 @@ mod config;
 mod cores;
 mod crosspond;
 mod ctx;
-mod egress;
+pub mod egress;
 mod endpoint;
 mod fill;
 mod fork;
@@ -18,14 +18,12 @@ mod forward;
 mod halo_self;
 mod health;
 mod history;
-mod light_node;
 mod link;
 pub mod live;
 mod logs;
 pub mod machine;
 mod mesh;
 mod network;
-mod operated;
 mod page;
 mod pool;
 mod published;
@@ -40,6 +38,7 @@ mod sessions;
 mod settling;
 mod setup;
 mod showing;
+mod signal;
 mod snapshot;
 mod standing;
 pub mod state_lane;
@@ -68,26 +67,22 @@ pub use config::{
     MachineSettings, NodeConfig, Settings, memory_quantity, permits,
 };
 pub use cores::{CpuList, pin_block_threads};
-pub use egress::lane::{LANE as EGRESS_LANE, Seating, seating, serve_halo_node};
-pub use egress::{
-    TrafficCounts as EgressTraffic, TrafficPage as EgressTrafficPage,
-    TrafficRow as EgressTrafficRow,
-};
+pub use egress::lane::{Seating, seating};
+pub use egress_lane::LANE as EGRESS_LANE;
 pub use endpoint::{Endpoint, Scheme};
 pub use fork::{Forked, fork};
 pub use forward::LANE as FORWARD_LANE;
-pub use light_node::{LightNode, Seek, Sought};
 pub use logs::Logs;
 pub use mesh::Mesh;
-pub use operated::run_halo_node;
-pub use page::{Page, place as place_page, served as page_served};
+pub use page::{Page, place as place_page, served as page_served, service as page_service};
 pub use published::{CLIENTS, PUBLISHER, client_record};
 pub use roll::{Rolled, roll};
 pub use run::{
     HaloConfig, Listen, Listeners, LoadConfig, Running, enroll, init, invite, join, run, run_on,
 };
-pub use server::HttpTraffic;
+pub use server::{HttpTraffic, cors};
 pub use setup::{Programs, SetUp, set_up, settle_sockets};
+pub use signal::signalled;
 pub use view::{View, Views};
 pub use wire::{NODE_CONTRACT, Status};
 pub use workspace::{Descriptor, Founding, HaloNode, Stamp, Workspace};
@@ -185,7 +180,7 @@ pub enum Error {
     #[error("the node's reader stopped: {0}")]
     Offloaded(String),
     #[error("egress: {0}")]
-    Egress(#[from] egress::Refused),
+    Egress(#[from] egress::config::Refused),
     #[error("no relay node serves the egress lane: {0}")]
     Unrelayed(String),
     #[error("the egress relays told this halo node nothing for {0} blocks")]
@@ -255,7 +250,7 @@ pub struct Daemon<E: Context> {
     pub blobs: blob::service::Service,
     halo: Arc<halo::Halo>,
     pub live: Arc<live::Relay<E>>,
-    egress: egress::Station,
+    egress: egress::Egress,
     egress_lane: Arc<halo::Streams<Arc<halo::Links>>>,
     crosspond: crosspond::Closes,
     settling: Arc<settling::Settling>,
@@ -285,10 +280,6 @@ pub struct HeldHead {
 }
 
 impl<E: Context> Daemon<E> {
-    pub fn egress_traffic(&self, after: Option<&str>, limit: usize) -> EgressTrafficPage {
-        self.egress.traffic(after, limit)
-    }
-
     pub fn http_traffic(&self) -> HttpTraffic {
         self.http.read()
     }

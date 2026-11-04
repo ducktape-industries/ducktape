@@ -487,6 +487,12 @@ impl Client {
         self.post_raw(route::MODEL_ACCOUNTS, frame).await
     }
 
+    pub async fn relayed(&self, route: &str, body: Vec<u8>) -> Result<(u16, Vec<u8>)> {
+        let response = self.http.post(self.url(route)).body(body).send().await?;
+        let status = response.status().as_u16();
+        Ok((status, response.bytes().await?.to_vec()))
+    }
+
     pub async fn set_up(
         &self,
         code: &node_seal::SetupCode,

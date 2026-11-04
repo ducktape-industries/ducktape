@@ -22,6 +22,7 @@ use futures::StreamExt as _;
 use host::Layer;
 use node::{Frame, Preconfirm};
 use noded::wire::{Admin, EgressSet, Submitted};
+use noded::signalled;
 use noded::{
     Client, ConsensusSettings, CpuList, Endpoint, HaloConfig, LoadConfig, LoadSettings, Logs,
     NodeConfig, Settings, Upload, Workspace,
@@ -700,30 +701,6 @@ enum EgressVerb {
         #[arg(long)]
         node_key: bool,
     },
-    #[command(
-        about = "serve what this workspace's egress.toml names with its key, no node and no valset row: \
-                 hear assigned requests from the validators' nodes over the ducktape/egress halo \
-                 lane and answer through them; --node names the node whose HTTP gives the \
-                 members and the lane table, and --relay-key and --relay-halo the validator it \
-                 links first"
-    )]
-    Serve {
-        #[arg(
-            long,
-            help = "the local UDP address halo binds; the halo node only dials out from it"
-        )]
-        halo: std::net::SocketAddr,
-        #[arg(
-            long,
-            help = "the node key, in hex, of the validator --node names, as the validators program lists it: the halo node seats and dials it at start"
-        )]
-        relay_key: String,
-        #[arg(
-            long,
-            help = "that validator's registered halo address, host:port, as the validators program lists it"
-        )]
-        relay_halo: String,
-    },
 }
 
 #[derive(Subcommand)]
@@ -888,11 +865,6 @@ enum MachineVerb {
             help = "a file holding [machine] [default: the workspace's node.toml]"
         )]
         config: Option<PathBuf>,
-        #[arg(
-            long,
-            help = "run as the node's child, whose CPU set, nice and memory cap the node set already"
-        )]
-        child: bool,
     },
     #[command(
         hide = true,
@@ -1115,23 +1087,6 @@ fn execute(cli: Cli) -> Result<(), String> {
                     .sentence()
             })
         }
-        Verb::Egress(EgressVerb::Serve {
-            halo,
-            relay_key,
-            relay_halo,
-        }) => {
-            let relay_key = hex::decode(relay_key).sentence()?;
-            let client = client(&workspace, cli.node)?;
-            let udp = std::net::UdpSocket::bind(halo).sentence()?;
-            let log = workspace.settings().sentence()?.log;
-            let log = log.unwrap_or_else(|| noded::DEFAULT_LOG.to_string());
-            Runner::new(runtime_config(&workspace)).start(|context| async move {
-                Logs::install(&log)?;
-                noded::serve_halo_node(&context, workspace, &client, udp, &relay_key, relay_halo)
-                    .await
-                    .sentence()
-            })
-        }
         Verb::Run(mut args) => {
             let join = std::mem::take(&mut args.join);
             let programs = args.programs.take();
@@ -1166,16 +1121,6 @@ fn execute(cli: Cli) -> Result<(), String> {
             if let Some(block) = &config.block_cpus {
                 config.load.rpc_cpus = Some(noded::pin_block_threads(block).sentence()?);
             }
-            let machine = config
-                .machine
-                .take()
-                .filter(|machine| machine.on)
-                .map(|machine| {
-                    noded::machine::Limits::of(&machine, config.load.rpc_cpus.as_deref())
-                });
-            if let Some(limits) = &machine {
-                noded::machine::supported(limits).sentence()?;
-            }
             let runtime = runtime_config(&workspace).with_read_write_timeout(config.link_timeout());
             Runner::new(runtime).start(|context| async move {
                 let logs = Logs::install(&config.log)?;
@@ -1198,25 +1143,25 @@ fn execute(cli: Cli) -> Result<(), String> {
                         return Ok(());
                     }
                 };
-                let keeping = match machine {
-                    Some(limits) => Some(
-                        noded::machine::keep(
-                            &workspace,
-                            running.http,
-                            limits,
-                            running.daemon.tips.subscribe(),
-                            running.daemon.shutdown.subscribe(),
-                        )
-                        .sentence()?,
-                    ),
-                    None => None,
-                };
+                let attached = attached_halo_node(&workspace, &running)?;
                 println!("http {}", running.http);
-                let stopped = running.stopped(signalled).await;
-                if let Some(keeping) = keeping {
-                    let _ = keeping.await;
+                let halo = async move {
+                    if let Some(halo) = attached
+                        && let Err(error) = halo.await
+                    {
+                        tracing::warn!(
+                            target: "ducktape::egress",
+                            event = "halo_node_stopped",
+                            %error,
+                            "the node's own halo node stopped; the node goes on without it"
+                        );
+                    }
+                    futures::future::pending::<()>().await
+                };
+                tokio::select! {
+                    stopped = running.stopped(signalled) => stopped.sentence(),
+                    () = halo => Ok(()),
                 }
-                stopped.sentence()
             })
         }
         Verb::RestoreArchives => {
@@ -1231,9 +1176,9 @@ fn execute(cli: Cli) -> Result<(), String> {
         Verb::Machine(MachineVerb::Confine { .. }) => {
             Err("confine runs before any workspace".into())
         }
-        Verb::Machine(MachineVerb::Run { config, child }) => {
+        Verb::Machine(MachineVerb::Run { config }) => {
             let client = client(&workspace, cli.node)?;
-            machine::run(&workspace, client, config, child)
+            machine::run(&workspace, client, config)
         }
         Verb::Machine(MachineVerb::Consent {
             account,
@@ -1317,26 +1262,6 @@ fn execute(cli: Cli) -> Result<(), String> {
             client_runtime()?.block_on(talk(&workspace, &client, verb))
         }
     }
-}
-
-#[cfg(unix)]
-fn signalled() -> std::io::Result<impl Future<Output = ()>> {
-    use tokio::signal::unix::{SignalKind, signal};
-    let mut terminate = signal(SignalKind::terminate())?;
-    let mut interrupt = signal(SignalKind::interrupt())?;
-    Ok(async move {
-        tokio::select! {
-            _ = terminate.recv() => {}
-            _ = interrupt.recv() => {}
-        }
-    })
-}
-
-#[cfg(not(unix))]
-fn signalled() -> std::io::Result<impl Future<Output = ()>> {
-    Ok(async {
-        let _ = tokio::signal::ctrl_c().await;
-    })
 }
 
 fn stopped_starting() {
@@ -1728,7 +1653,6 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
         | Verb::Identity { .. }
         | Verb::Init { .. }
         | Verb::Enroll { .. }
-        | Verb::Egress(EgressVerb::Serve { .. })
         | Verb::Run(_)
         | Verb::RestoreArchives
         | Verb::Blob(BlobVerb::Unpack)
@@ -1967,6 +1891,40 @@ enum SetUpEnded {
     Joined(std::net::TcpListener),
 }
 
+fn attached_halo_node(
+    workspace: &Workspace,
+    running: &noded::Running<commonware_runtime::tokio::Context>,
+) -> Result<Option<impl Future<Output = noded::Result<()>> + use<>>, String> {
+    let halo = workspace.founder_halo();
+    if halo.identity().is_err() {
+        return Ok(None);
+    }
+    let attached = running.attached_halo_node().sentence()?;
+    let http = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).sentence()?;
+    let udp = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).sentence()?;
+    let offers = workspace.settings().sentence()?.machine;
+    let computes = offers.is_some_and(|machine| !machine.machines.is_empty());
+    if computes {
+        let node = noded::Client::new(format!("http://{}", http.local_addr().sentence()?));
+        let machine_workspace = workspace.clone();
+        std::thread::spawn(move || {
+            if let Err(why) = machine::attached(&machine_workspace, node) {
+                tracing::warn!(
+                    target: "ducktape::machine",
+                    event = "machine_stopped",
+                    %why,
+                    "the node's own machine stopped"
+                );
+            }
+        });
+    }
+    let reloads = running.halo_node_beside(http.local_addr().sentence()?);
+    let context = running.child("halo");
+    Ok(Some(async move {
+        halo_node::run_halo_node(&context, halo, attached, http, udp, Some(reloads)).await
+    }))
+}
+
 #[cfg(unix)]
 fn activated_http() -> Result<Option<std::net::TcpListener>, String> {
     service::activated_http()
@@ -2006,15 +1964,22 @@ fn set_up_first(
             "{}",
             waiting_to_be_set_up(&ink, &address, &code_shown, served)
         );
-        let setting_up = noded::set_up(context, workspace, http, halo, &programs, code);
-        tokio::select! {
-            set_up = setting_up => {
+        let accounts = halo_node::SetupAccounts::of(workspace)?;
+        let answer = |asked| accounts.answer(asked);
+        let setting_up = noded::set_up(context, workspace, http, halo, &programs, code, &answer);
+        let ended = tokio::select! {
+            set_up = setting_up => Some(set_up),
+            () = &mut signalled => None,
+        };
+        accounts.stop().await;
+        match ended {
+            Some(set_up) => {
                 let set_up = set_up.sentence()?;
                 workspace.forget_setup_code().sentence()?;
                 print!("{}", set_up_here(&ink, &set_up));
                 Ok::<Option<noded::SetUp>, String>(Some(set_up))
             }
-            () = &mut signalled => {
+            None => {
                 stopped_starting();
                 Ok(None)
             }
@@ -2033,28 +1998,7 @@ fn run_halo_node(
     flags: &Settings,
     http: Option<std::net::TcpListener>,
 ) -> Result<(), String> {
-    let (at, halo) = noded::settle_sockets(workspace, flags).sentence()?;
-    let http = match http {
-        Some(http) => http,
-        None => std::net::TcpListener::bind(at).sentence()?,
-    };
-    let udp = std::net::UdpSocket::bind(halo).sentence()?;
-    let address = format!("http://{}", http.local_addr().sentence()?);
-    let settings = workspace.settings().sentence()?;
-    let log = flags.log.clone().or(settings.log);
-    let log = log.unwrap_or_else(|| noded::DEFAULT_LOG.to_string());
-    let workspace = workspace.clone();
-    Runner::new(runtime_config(&workspace)).start(|context| async move {
-        Logs::install(&log)?;
-        let mut signalled = Box::pin(signalled().sentence()?);
-        served_page(&workspace, page).await;
-        println!("http {address}");
-        let running = noded::run_halo_node(&context, workspace, http, udp);
-        tokio::select! {
-            ran = running => ran.sentence(),
-            () = &mut signalled => Ok(()),
-        }
-    })
+    halo_node::process::run(workspace, page, flags, http)
 }
 
 struct Ink {
@@ -2369,29 +2313,6 @@ mod tests {
         Cli, ConsensusSettings, CpuList, LoadSettings, Motion, Scheme, Settings, Verb, WalletVerb,
         halo_bound, motion,
     };
-
-    #[test]
-    fn a_machine_child_the_node_launches_signs_with_the_parents_node_keys() {
-        use commonware_cryptography::Signer as _;
-        let home = tempfile::tempdir().unwrap();
-        let keys = tempfile::tempdir().unwrap();
-        let parent = noded::Workspace::at(home.path()).node_keys_in(keys.path());
-        let minted = parent
-            .machine_key_or_create(rand_core::UnwrapErr(rand::rngs::SysRng))
-            .unwrap();
-        let launched = noded::machine::child_args(&parent, "http://127.0.0.1:1".to_owned());
-        let child = Cli::try_parse_from(
-            std::iter::once(std::ffi::OsString::from("ducktape")).chain(launched),
-        )
-        .unwrap();
-        let workspace = super::workspace_of(child.workspace, child.node_keys).unwrap();
-        assert_eq!(workspace.dir(), home.path());
-        assert_eq!(
-            workspace.machine_key().unwrap().public_key(),
-            minted.public_key()
-        );
-        assert!(!home.path().join("machine.key").exists());
-    }
 
     #[test]
     fn a_registered_halo_address_refuses_a_bind_only_host_and_run_binds_one() {

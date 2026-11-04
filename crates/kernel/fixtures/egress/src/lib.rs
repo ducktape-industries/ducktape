@@ -1,4 +1,4 @@
-//! An egress program for the node's tests: a key's `Serve` records what it serves, a request goes to
+//! An egress program for the node's tests: a key's `Serve` records what it serves and `Offer` what it can do, a request goes to
 //! the first node serving its service, which answers it whole or streams it, and from its expiry
 //! scheduled expiry drops it and keeps a failed answer.
 pub const NODE: &[u8] = b"node/";
@@ -7,6 +7,11 @@ pub const ANSWER: &[u8] = b"answer/";
 pub const NEXT: &[u8] = b"next";
 pub const EVENT: &[u8] = b"event/";
 pub const END: &[u8] = b"end/";
+pub const CAPABILITIES: &[u8] = b"capabilities/";
+
+pub fn capabilities_key(key: &[u8]) -> Vec<u8> {
+    [CAPABILITIES, key].concat()
+}
 
 pub fn node_key(key: &[u8]) -> Vec<u8> {
     [NODE, key].concat()
@@ -32,15 +37,18 @@ pub fn end_key(id: u64) -> Vec<u8> {
 mod program {
     use abi::role::access::{Need, Resource};
     use abi::role::egress::{
-        Answer, DEFAULT_WAIT, Delivery, Event, NodeRow, Op, Query as Ask, Reply, Request,
-        RequestRow, StreamEnd,
+        Answer, Capability, DEFAULT_WAIT, Delivery, Event, NodeRow, Op, Query as Ask, Reply,
+        Request, RequestRow, StreamEnd,
     };
     use abi::role::scheduler;
     use abi::{Env, Origin, Refusal, Scan, reason};
     use program::awaiting::{AwaitingProgram, Ctx};
     use program::{Query, Reads};
 
-    use crate::{NEXT, NODE, REQUEST, answer_key, end_key, event_key, node_key, request_key};
+    use crate::{
+        NEXT, NODE, REQUEST, answer_key, capabilities_key, end_key, event_key, node_key,
+        request_key,
+    };
 
     struct Egress;
 
@@ -61,6 +69,12 @@ mod program {
             since: env.height,
         };
         ctx.put(node_key(&key), &row);
+        Ok(())
+    }
+
+    fn offer(ctx: &mut Ctx, env: &Env, capabilities: Vec<Capability>) -> Result<(), Refusal> {
+        let key = signer(env)?.to_vec();
+        ctx.put(capabilities_key(&key), &capabilities);
         Ok(())
     }
 
@@ -188,6 +202,7 @@ mod program {
             let ctx = &mut ctx;
             match abi::decode(&payload)? {
                 Op::Serve { services } => serve(ctx, env, services),
+                Op::Offer { capabilities } => offer(ctx, env, capabilities),
                 Op::Request {
                     request: asked,
                     delivery,
@@ -215,6 +230,15 @@ mod program {
         }
 
         fn query(ctx: &mut Query, _env: &Env, request: &[u8]) -> Result<(), Refusal> {
+            let serving = |ctx: &mut Query, service: &str| -> Result<Vec<Vec<u8>>, Refusal> {
+                let nodes: Vec<(Vec<u8>, NodeRow)> = ctx.records(Scan::prefix(NODE))?;
+                Ok(nodes
+                    .into_iter()
+                    .map(|(_, row)| row)
+                    .filter(|row| row.services.iter().any(|served| served == service))
+                    .map(|row| row.key)
+                    .collect())
+            };
             let reply = match abi::decode(request)? {
                 Ask::Assigned { key } => {
                     let rows: Vec<(Vec<u8>, RequestRow)> = ctx.records(Scan::prefix(REQUEST))?;
@@ -226,16 +250,12 @@ mod program {
                     Reply::Requests(assigned)
                 }
                 Ask::Node { key } => Reply::Node(ctx.record(node_key(&key))?),
-                Ask::Serving { service } => {
-                    let nodes: Vec<(Vec<u8>, NodeRow)> = ctx.records(Scan::prefix(NODE))?;
-                    let serving = nodes
-                        .into_iter()
-                        .map(|(_, row)| row)
-                        .filter(|row| row.services.contains(&service))
-                        .map(|row| row.key)
-                        .collect();
-                    Reply::Serving(serving)
-                }
+                Ask::Serving { service } => Reply::Serving(serving(ctx, &service)?),
+                Ask::ServingPage { service, .. } => Reply::ServingPage {
+                    height: 0,
+                    keys: serving(ctx, &service)?,
+                    next: None,
+                },
                 Ask::Request { id } => {
                     let rows: Vec<(Vec<u8>, RequestRow)> = ctx.records(Scan::prefix(REQUEST))?;
                     let row = rows
@@ -245,6 +265,10 @@ mod program {
                     Reply::Request(row)
                 }
                 Ask::Sender { .. } => Reply::Sender(None),
+                Ask::Endpoint { .. } => Reply::Endpoint(None),
+                Ask::Capabilities { key } => {
+                    Reply::Capabilities(ctx.record(capabilities_key(&key))?.unwrap_or_default())
+                }
             };
             ctx.reply(&reply);
             Ok(())

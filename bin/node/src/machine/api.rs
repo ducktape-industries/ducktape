@@ -104,7 +104,7 @@ async fn sender(offered: &Offered, request: u64) -> Result<u64, Refused> {
 
 async fn proven(
     offered: &Offered,
-    light: &noded::LightNode,
+    light: &halo_node::LightNode,
     claim: &super::vouch::Claim,
 ) -> Result<(), Refused> {
     let made = made(offered, claim.egress).await?;

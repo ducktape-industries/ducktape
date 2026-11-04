@@ -13,7 +13,7 @@ use rand_core::CryptoRng;
 use serde::Deserialize;
 
 use crate::config::Settings;
-use crate::egress::{Config as EgressConfig, Refused as EgressRefused};
+use crate::egress::config::{Config as EgressConfig, Refused as EgressRefused};
 use crate::endpoint::Endpoint;
 use crate::{Error, Result};
 
@@ -82,6 +82,8 @@ impl Descriptor {
     }
 }
 
+const FOUNDER_HALO: &str = "halo";
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct HaloNode {
     pub source: String,
@@ -149,6 +151,10 @@ impl Workspace {
 
     pub fn identity(&self) -> Result<ed25519::PrivateKey> {
         self.key(IDENTITY)
+    }
+
+    pub fn founder_halo(&self) -> Workspace {
+        self.clone().node_keys_in(self.keys.join(FOUNDER_HALO))
     }
 
     pub fn identity_or_create(&self, rng: impl CryptoRng) -> Result<ed25519::PrivateKey> {
@@ -231,12 +237,26 @@ impl Workspace {
         let mut secret = [0u8; 32];
         rng.fill_bytes(&mut secret);
         write_private(&self.machine_secret(), hex::encode(secret).as_bytes())?;
+        self.append_settings(settings)?;
+        Ok(true)
+    }
+
+    pub(crate) fn set_up_light(&self, settings: &str) -> Result<bool> {
+        if self.settings()?.light.is_some() {
+            return Ok(false);
+        }
+        self.append_settings(settings)?;
+        Ok(true)
+    }
+
+    fn append_settings(&self, settings: &str) -> Result<()> {
+        std::fs::create_dir_all(&self.dir)?;
         let mut node = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(self.dir.join(NODE))?;
         std::io::Write::write_all(&mut node, settings.as_bytes())?;
-        Ok(true)
+        Ok(())
     }
 
     fn key(&self, name: &str) -> Result<ed25519::PrivateKey> {
@@ -358,7 +378,7 @@ impl Workspace {
         Ok(aside)
     }
 
-    pub(crate) fn egress_aside(&self) -> Result<Option<PathBuf>> {
+    pub fn egress_aside(&self) -> Result<Option<PathBuf>> {
         let aside = self.dir.join(EGRESS_BEFORE_JOIN);
         match std::fs::rename(self.dir.join(EGRESS), &aside) {
             Ok(()) => Ok(Some(aside)),
@@ -407,7 +427,7 @@ impl Workspace {
         Ok(std::fs::write(self.dir.join(SOURCE), base)?)
     }
 
-    pub(crate) fn egress(&self) -> std::result::Result<EgressConfig, EgressRefused> {
+    pub fn egress(&self) -> std::result::Result<EgressConfig, EgressRefused> {
         let text = match std::fs::read_to_string(self.dir.join(EGRESS)) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -418,10 +438,7 @@ impl Workspace {
         self.egress_from(&text)
     }
 
-    pub(crate) fn egress_from(
-        &self,
-        text: &str,
-    ) -> std::result::Result<EgressConfig, EgressRefused> {
+    pub fn egress_from(&self, text: &str) -> std::result::Result<EgressConfig, EgressRefused> {
         EgressConfig::parse(
             text,
             |variable| std::env::var(variable).ok(),
@@ -429,13 +446,13 @@ impl Workspace {
         )
     }
 
-    pub(crate) fn write_egress(&self, text: &str) -> std::io::Result<()> {
+    pub fn write_egress(&self, text: &str) -> std::io::Result<()> {
         let fresh = self.dir.join(EGRESS_FRESH);
         std::fs::write(&fresh, text)?;
         std::fs::rename(fresh, self.dir.join(EGRESS))
     }
 
-    pub(crate) fn egress_grants(&self) -> std::io::Result<Vec<Vec<u8>>> {
+    pub fn egress_grants(&self) -> std::io::Result<Vec<Vec<u8>>> {
         let text = match std::fs::read_to_string(self.dir.join(EGRESS_GRANTS)) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -452,7 +469,7 @@ impl Workspace {
             .collect()
     }
 
-    pub(crate) fn operator(&self) -> std::io::Result<Option<Vec<u8>>> {
+    pub fn operator(&self) -> std::io::Result<Option<Vec<u8>>> {
         let text = match std::fs::read_to_string(self.dir.join(OPERATOR)) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -916,12 +933,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let workspace = Workspace::at(dir.path());
         commonware_runtime::deterministic::Runner::default().start(|mut context| async move {
-            let settings = "[machine]\non = true\n";
+            let settings = "[machine]\nnice = 10\n";
             assert!(workspace.set_up_machine(&mut context, settings).unwrap());
             assert!(workspace.machine_key().is_ok());
             let secret = std::fs::read_to_string(workspace.machine_secret()).unwrap();
             assert_eq!(secret.len(), 64);
-            assert!(workspace.settings().unwrap().machine.unwrap().on);
+            assert_eq!(
+                workspace.settings().unwrap().machine.unwrap().nice,
+                Some(10)
+            );
             assert!(!workspace.set_up_machine(&mut context, settings).unwrap());
             let kept = std::fs::read_to_string(dir.path().join("node.toml")).unwrap();
             assert_eq!(kept.matches("[machine]").count(), 1);
