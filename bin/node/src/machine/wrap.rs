@@ -55,7 +55,9 @@ const PASTA: [&str; 12] = [
     "none",
 ];
 
-const RESOLVERS: [&str; 2] = ["/etc/resolv.conf", "/run/systemd/resolve/resolv.conf"];
+const RESOLV: &str = "/etc/resolv.conf";
+
+const RESOLVERS: [&str; 2] = [RESOLV, "/run/systemd/resolve/resolv.conf"];
 
 const PUBLIC_RESOLVERS: [std::net::Ipv4Addr; 3] = [
     std::net::Ipv4Addr::new(1, 1, 1, 1),
@@ -243,11 +245,11 @@ pub fn wrapped(
     for path in rules.read.iter().filter(|path| !device(path)) {
         command.arg("--ro-bind-try").arg(path).arg(path);
     }
+    let mut resolv_read = None;
     if let Some(net) = &mounts.net {
-        command
-            .arg("--ro-bind")
-            .arg(net.resolv)
-            .arg("/etc/resolv.conf");
+        let at = resolv_at(&rules.read, linked(Path::new(RESOLV)));
+        command.arg("--ro-bind").arg(net.resolv).arg(&at);
+        resolv_read = (at != Path::new(RESOLV)).then_some(at);
     }
     command.arg("--ro-bind").arg(&exe).arg(&exe);
     command.arg("--ro-bind").arg(env).arg(env);
@@ -280,7 +282,7 @@ pub fn wrapped(
     if mounts.net.is_some() {
         command.arg("--listen");
     }
-    for path in &rules.read {
+    for path in rules.read.iter().chain(resolv_read.iter()) {
         command.arg("--read").arg(path);
     }
     for path in &rules.write {
@@ -292,6 +294,24 @@ pub fn wrapped(
     command.arg("--env").arg(env);
     command.arg("--").arg(program).args(args);
     Ok(command)
+}
+
+fn linked(path: &Path) -> Option<PathBuf> {
+    let link = std::fs::symlink_metadata(path)
+        .ok()?
+        .file_type()
+        .is_symlink();
+    link.then(|| std::fs::canonicalize(path).ok()).flatten()
+}
+
+fn resolv_at(read: &[PathBuf], linked: Option<PathBuf>) -> PathBuf {
+    let shown = read
+        .iter()
+        .any(|path| path != Path::new(RESOLV) && Path::new(RESOLV).starts_with(path));
+    match linked {
+        Some(target) if shown => target,
+        _ => PathBuf::from(RESOLV),
+    }
 }
 
 pub fn inner<A: AsRef<OsStr>>(
@@ -525,6 +545,18 @@ mod tests {
             .unwrap();
         assert_eq!(resolv[1], "/w/r-1/resolv.conf");
         assert!(args.iter().any(|arg| arg == "--listen"));
+    }
+
+    #[test]
+    fn a_runs_resolv_lands_where_a_bound_etcs_resolv_conf_link_leads_and_else_on_it() {
+        let stub = PathBuf::from("/run/systemd/resolve/stub-resolv.conf");
+        let etc = [PathBuf::from("/usr"), PathBuf::from("/etc")];
+        assert_eq!(resolv_at(&etc, Some(stub.clone())), stub);
+        assert_eq!(resolv_at(&etc, None), Path::new(RESOLV));
+        let usr = [PathBuf::from("/usr")];
+        assert_eq!(resolv_at(&usr, Some(stub.clone())), Path::new(RESOLV));
+        let file = [PathBuf::from(RESOLV)];
+        assert_eq!(resolv_at(&file, Some(stub)), Path::new(RESOLV));
     }
 
     #[test]
