@@ -1,4 +1,4 @@
-# What watch on fabrics-1 may read there: namespace watch, its service account, a Role in duckpond to get the Deployments it reads, and the Secret `token` whose token and ca.crt go to /etc/watch/kube. watch runs on no Kubernetes; this is only its read access.
+# What watch on fabrics-1 may read there: namespace watch, its service account, a Role in duckpond to get the Deployments it reads, and the Secret `token` whose token and ca.crt go to watch's CONFIG/kube (~/.config/watch/kube for fabrics's user unit). watch runs on no Kubernetes; this is only its read access.
 apiVersion: v1
 kind: Namespace
 metadata:

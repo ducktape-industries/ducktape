@@ -1,4 +1,4 @@
-# One host daemon of ops/host as system user @NAME@: ops/host/install renders @NAME@ and @KIND@ (watch or reconcile) and installs it as /etc/systemd/system/@NAME@.service.
+# One host daemon of ops/host: ops/host/install fills in its NAME, KIND (watch or reconcile), LIB, CONFIG and STATE placeholders and installs it as root's system unit, or as its user's own with only the lines a user unit can hold.
 [Unit]
 Description=duckpond @KIND@ (@NAME@)
 Wants=network-online.target
@@ -7,9 +7,9 @@ After=network-online.target
 [Service]
 User=@NAME@
 Group=@NAME@
-EnvironmentFile=/etc/@NAME@/env
-Environment=HOME=/var/lib/@NAME@ NO_COLOR=1 PYTHONDONTWRITEBYTECODE=1 DUCKTAPE_DEVICE_KEY_STORE=file
-ExecStart=/usr/bin/python3 /usr/local/lib/@NAME@/@KIND@.py
+EnvironmentFile=@CONFIG@/env
+Environment=HOME=@STATE@ NO_COLOR=1 PYTHONDONTWRITEBYTECODE=1 DUCKTAPE_DEVICE_KEY_STORE=file
+ExecStart=/usr/bin/python3 @LIB@/@KIND@.py
 Restart=always
 RestartSec=10
 StateDirectory=@NAME@

@@ -279,14 +279,20 @@ up; `BOOT_BOUND` (seconds) bounds a boot that hangs. On a compute machine:
 
 ## Host daemons
 
-- `host/install KIND NAME DUCKTAPE ENV`, as root, installs one daemon of
-  `host/` (`watch` or `reconcile`) as the systemd unit NAME: system user
-  NAME, `KIND.py` and the ducktape CLI DUCKTAPE under `/usr/local/lib/NAME`,
-  ENV (a copy of one of KIND's `*.env` with every `@…@` filled in) at
-  `/etc/NAME/env`, the account's key and password in
-  `/etc/NAME/keys/{key,password}`, a Kubernetes API's `token` and `ca.crt`
-  in `/etc/NAME/kube` when ENV names one, and its state in `/var/lib/NAME`.
-  `host/unit.service` is the unit. Run it again with a new `KIND.py`, CLI or
+- `host/install KIND NAME DUCKTAPE ENV` installs one daemon of `host/`
+  (`watch` or `reconcile`) as the systemd unit NAME: `KIND.py` and the
+  ducktape CLI DUCKTAPE in LIB, ENV (a copy of one of KIND's `*.env` with
+  every `@…@` but `@NAME@`, `@LIB@`, `@CONFIG@` and `@STATE@` filled in) at
+  `CONFIG/env`, the account's key and password in
+  `CONFIG/keys/{key,password}`, a Kubernetes API's `token` and `ca.crt` in
+  `CONFIG/kube` when ENV names one, and its state in STATE. Run as root, it
+  is a system unit of system user NAME, with LIB `/usr/local/lib/NAME`,
+  CONFIG `/etc/NAME` and STATE `/var/lib/NAME`. Run as any other user, it
+  is that user's own unit (`systemctl --user`), with LIB
+  `~/.local/lib/NAME`, CONFIG `~/.config/NAME` and STATE
+  `~/.local/state/NAME`; it needs no root, and refuses a user without
+  linger, whose unit would stop at logout. `host/unit.service` is the unit;
+  a user unit drops its user, group and namespace hardening. Run it again with a new `KIND.py`, CLI or
   ENV to restart the unit on them. Neither daemon runs on Kubernetes or
   needs an image.
 
@@ -399,9 +405,9 @@ up; `BOOT_BOUND` (seconds) bounds a boot that hangs. On a compute machine:
   `page_failed` logged at the first failed page and every tenth); with
   none named it logs `page_unsent`. An alert that cannot be posted logs
   `alert_unposted` at its first attempt and every tenth. The account's key
-  and password are in `/etc/NAME/keys`.
+  and password are in `CONFIG/keys`.
 - It runs as the unit `watch` of `host/install` on fabrics-1, the node's
-  own box, with `host/watch/watch.env`: it reads and posts through the
+  own box, as user `fabrics`'s own unit (CONFIG `~/.config/watch`), with `host/watch/watch.env`: it reads and posts through the
   node's own address (`WATCH_NODE`, never the public URL, so an outage of
   the tunnel or the edge reads as `public` bad and still posts), reads
   that box's disks, and reads the Deployments it runs through the API at
@@ -411,11 +417,13 @@ up; `BOOT_BOUND` (seconds) bounds a boot that hangs. On a compute machine:
   its `configz`. `host/watch/rbac.yaml` is its read access: service
   account `watch`, a Role in `duckpond` that may get only those
   Deployments, and the Secret `token` whose `token` and `ca.crt` go to
-  `/etc/watch/kube`. Deployments named with no API are refused at start.
+  `CONFIG/kube`. Deployments named with no API are refused at start.
   ccs's NetworkPolicy `duckpond/ccs-node-only` admits only the node, so
   `WATCH_CCS` stays unset.
 - `watch.py once` prints one sample's readings and posts nothing.
-  `host/watch/watch-test.py` covers it. Stop it with `systemctl stop watch`.
+  `host/watch/watch-test.py` covers it. Stop it with `systemctl --user stop watch`, run
+  as `fabrics` in a login of its own (`sudo -u` and `su` reach no user
+  manager).
 
 ## The registry's garbage collection
 
@@ -511,7 +519,8 @@ up; `BOOT_BOUND` (seconds) bounds a boot that hangs. On a compute machine:
   public URL; it reads no Kubernetes. Its account must be on `infra`'s
   write list to post statuses. `host/reconcile/reconcile-test.py` covers
   it. Switch the mode by editing `RECONCILE_MODE` in its env file and
-  running `install` again. Stop it with `systemctl stop reconcile`.
+  running `install` again. Stop it with `systemctl stop reconcile`, or
+  `systemctl --user stop reconcile` where a user installed it.
 
 ## Phone builds and simulator runs on a Mac
 

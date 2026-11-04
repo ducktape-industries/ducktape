@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Installs one host daemon of ops/host as a systemd unit: KIND (watch or reconcile) as system user NAME, with KIND.py and the ducktape CLI under /usr/local/lib/NAME, ENV (a filled-in copy of one of KIND's *.env) at /etc/NAME/env, its state in /var/lib/NAME, and NAME.service enabled and (re)started.
-# Usage, as root: ops/host/install KIND NAME DUCKTAPE ENV. The account's key and password are in /etc/NAME/keys/{key,password} beforehand, and a Kubernetes API's token and ca.crt in /etc/NAME/kube when ENV names one. Run it again with a new KIND.py, CLI or ENV to restart the unit on them.
+# Installs one host daemon of ops/host as the systemd unit NAME: KIND (watch or reconcile), KIND.py and the ducktape CLI in LIB, ENV (a filled-in copy of one of KIND's *.env) at CONFIG/env, the account's key and password in CONFIG/keys/{key,password} beforehand, a Kubernetes API's token and ca.crt in CONFIG/kube when ENV names one, and its state in STATE.
+# As root it is a system unit of system user NAME: LIB /usr/local/lib/NAME, CONFIG /etc/NAME, STATE /var/lib/NAME. As any other user it is that user's own unit, kept after logout by the user's linger: LIB ~/.local/lib/NAME, CONFIG ~/.config/NAME, STATE ~/.local/state/NAME.
+# Usage: ops/host/install KIND NAME DUCKTAPE ENV. Run it again with a new KIND.py, CLI or ENV to restart the unit on them.
 set -euo pipefail
 here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 usage="usage: ops/host/install watch|reconcile NAME DUCKTAPE ENV"
@@ -12,38 +13,64 @@ env=${4:?$usage}
 fail() { echo "install: $*" >&2; exit 1; }
 case $kind in watch | reconcile) ;; *) fail "KIND is watch or reconcile, not $kind" ;; esac
 [[ $name =~ ^[a-z][a-z0-9-]{0,30}$ ]] || fail "NAME $name is not a lowercase user name"
-[ "$(id -u)" = 0 ] || fail "run it as root"
+if [ "$(id -u)" = 0 ]; then
+  system=1
+  lib=/usr/local/lib/$name config=/etc/$name state=/var/lib/$name units=/etc/systemd/system
+  systemctl=(systemctl)
+else
+  system=
+  user=$(id -un)
+  lib=$HOME/.local/lib/$name config=$HOME/.config/$name state=$HOME/.local/state/$name units=$HOME/.config/systemd/user
+  systemctl=(systemctl --user)
+  [ "$(loginctl show-user "$user" -p Linger --value 2>/dev/null)" = yes ] || fail "$user has no linger, so the unit would stop at logout: loginctl enable-linger $user"
+fi
 [ -x "$ducktape" ] || fail "DUCKTAPE $ducktape is not an executable"
 "$ducktape" --version >/dev/null || fail "DUCKTAPE $ducktape does not run"
 [ -r "$env" ] || fail "ENV $env does not read"
-rendered=$(sed "s/@NAME@/$name/g" "$env")
+fill() { sed -e "s|@NAME@|$name|g" -e "s|@KIND@|$kind|g" -e "s|@LIB@|$lib|g" -e "s|@CONFIG@|$config|g" -e "s|@STATE@|$state|g" "$1"; }
+rendered=$(fill "$env")
 left=$(grep -o '@[A-Z_]*@' <<<"$rendered" | sort -u | tr '\n' ' ' || true)
 [ -z "$left" ] || fail "ENV $env still holds $left: fill them in"
 for part in key password; do
-  [ -s "/etc/$name/keys/$part" ] || fail "/etc/$name/keys/$part is missing"
+  [ -s "$config/keys/$part" ] || fail "$config/keys/$part is missing"
 done
 if grep -q '^[A-Z]*_KUBE=.' <<<"$rendered"; then
   for part in token ca.crt; do
-    [ -s "/etc/$name/kube/$part" ] || fail "ENV names a Kubernetes API, and /etc/$name/kube/$part is missing"
+    [ -s "$config/kube/$part" ] || fail "ENV names a Kubernetes API, and $config/kube/$part is missing"
   done
 fi
 
-id -u "$name" >/dev/null 2>&1 || useradd --system --user-group --no-create-home --home-dir "/var/lib/$name" --shell /usr/sbin/nologin "$name"
-install -d -m 0755 "/usr/local/lib/$name"
-install -m 0755 "$ducktape" "/usr/local/lib/$name/ducktape.new"
-mv "/usr/local/lib/$name/ducktape.new" "/usr/local/lib/$name/ducktape"
-install -m 0644 "$here/$kind/$kind.py" "/usr/local/lib/$name/$kind.py"
-install -d -m 0750 -o root -g "$name" "/etc/$name"
-for folder in keys kube; do
-  if [ -d "/etc/$name/$folder" ]; then
-    chown -R "root:$name" "/etc/$name/$folder"
-    chmod 0750 "/etc/$name/$folder"
-    find "/etc/$name/$folder" -type f -exec chmod 0640 {} +
-  fi
-done
-install -m 0640 -o root -g "$name" /dev/stdin "/etc/$name/env" <<<"$rendered"
-sed -e "s/@NAME@/$name/g" -e "s/@KIND@/$kind/g" "$here/unit.service" >"/etc/systemd/system/$name.service"
-systemctl daemon-reload
-systemctl enable "$name.service"
-systemctl restart "$name.service"
-echo "install: $name.service runs $kind.py ($(sha256sum "/usr/local/lib/$name/$kind.py" | cut -c1-12)) with $("/usr/local/lib/$name/ducktape" --version)"
+unit=$(fill "$here/unit.service")
+if [ "$system" ]; then
+  id -u "$name" >/dev/null 2>&1 || useradd --system --user-group --no-create-home --home-dir "$state" --shell /usr/sbin/nologin "$name"
+fi
+install -d -m 0755 "$lib"
+install -m 0755 "$ducktape" "$lib/ducktape.new"
+mv "$lib/ducktape.new" "$lib/ducktape"
+install -m 0644 "$here/$kind/$kind.py" "$lib/$kind.py"
+if [ "$system" ]; then
+  install -d -m 0750 -o root -g "$name" "$config"
+  for folder in keys kube; do
+    if [ -d "$config/$folder" ]; then
+      chown -R "root:$name" "$config/$folder"
+      chmod 0750 "$config/$folder"
+      find "$config/$folder" -type f -exec chmod 0640 {} +
+    fi
+  done
+  install -m 0640 -o root -g "$name" /dev/stdin "$config/env" <<<"$rendered"
+else
+  install -d -m 0700 "$config" "$units"
+  for folder in keys kube; do
+    if [ -d "$config/$folder" ]; then
+      chmod 0700 "$config/$folder"
+      find "$config/$folder" -type f -exec chmod 0600 {} +
+    fi
+  done
+  install -m 0600 /dev/stdin "$config/env" <<<"$rendered"
+  unit=$(grep -Ev '^(User|Group|PrivateTmp|PrivateDevices|ProtectSystem|ProtectHome|ProtectKernelTunables|ProtectKernelModules|ProtectControlGroups|CapabilityBoundingSet)=' <<<"$unit" | sed 's/^WantedBy=multi-user\.target$/WantedBy=default.target/')
+fi
+printf '%s\n' "$unit" >"$units/$name.service"
+"${systemctl[@]}" daemon-reload
+"${systemctl[@]}" enable "$name.service"
+"${systemctl[@]}" restart "$name.service"
+echo "install: $name.service runs $kind.py ($(sha256sum "$lib/$kind.py" | cut -c1-12)) with $("$lib/ducktape" --version)"
