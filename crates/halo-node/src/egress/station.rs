@@ -96,14 +96,13 @@ impl Station {
     pub fn open(workspace: Workspace) -> Result<Station, Refused> {
         let traffic = Traffic::default();
         let gateway = crate::egress::gateway::opened(&workspace)?;
-        let seal = workspace.seal_key();
-        let seal = Arc::new(seal.map_err(|error| Refused::Seal(error.to_string()))?);
+        workspace.forget_seal_key().map_err(Refused::SealKeyKept)?;
         let serving = Serving::load(&workspace, traffic.clone(), gateway.clone())?;
         let (serving, _) = watch::channel(Arc::new(serving));
         let serving = Arc::new(serving);
         let told = serving.clone();
         let changed = Arc::new(move || told.send_modify(|_| ()));
-        let accounts = Accounts::new(gateway.clone(), seal.clone(), changed);
+        let accounts = Accounts::new(gateway.clone(), changed);
         Ok(Station {
             workspace,
             traffic,

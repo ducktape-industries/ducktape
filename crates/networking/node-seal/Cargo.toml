@@ -3,12 +3,10 @@ name = "node-seal"
 edition.workspace = true
 version.workspace = true
 
-# What a client keeps secret on its way to a node: a secret sealed to the node's X25519 seal key,
-# and the setup channel keyed by the code a node prints before it is founded. A leaf crate, so an
-# app links it without the node.
+# The setup channel a client speaks to a node before it is founded, keyed by the code the node
+# prints. A leaf crate, so an app links it without the node.
 [dependencies]
 chacha20poly1305 = { workspace = true }
 rand = "0.8"
 sha2 = { workspace = true }
 thiserror = { workspace = true }
-x25519-dalek = { version = "3", features = ["static_secrets"] }

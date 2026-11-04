@@ -24,10 +24,11 @@ local-tools = { workspace = true }
 model-gateway = { path = "../model-gateway" }
 model-wire = { workspace = true }
 async-trait = { workspace = true }
+delivery = { path = "../networking/delivery" }
 runtime = { workspace = true }
 node = { workspace = true }
-node-seal = { path = "../networking/node-seal" }
 noded = { workspace = true }
+rand = "0.8"
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

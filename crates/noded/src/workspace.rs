@@ -18,7 +18,7 @@ use crate::endpoint::Endpoint;
 use crate::{Error, Result};
 
 const IDENTITY: &str = "identity.key";
-const SEAL: &str = "seal.key";
+const RETIRED_SEAL_KEY: &str = "seal.key";
 const SETUP_CODE: &str = "setup-code";
 const DESCRIPTOR: &str = "network";
 const ANCHOR: &str = "anchor";
@@ -171,21 +171,6 @@ impl Workspace {
         self.identity()
     }
 
-    pub fn seal_key(&self) -> Result<node_seal::SealKey> {
-        let path = self.dir.join(SEAL);
-        let minted = path.exists();
-        if !minted {
-            std::fs::create_dir_all(&self.dir)?;
-            write_private(&path, hex::encode(node_seal::seed()).as_bytes())?;
-        }
-        let text = std::fs::read_to_string(&path)?;
-        let seed = hex::decode(text.trim())
-            .ok()
-            .and_then(|seed| seed.try_into().ok());
-        let seed = seed.ok_or_else(|| Error::Corrupt(format!("{SEAL} is not 32 bytes in hex")))?;
-        Ok(node_seal::SealKey::from_seed(seed))
-    }
-
     pub fn setup_code(&self) -> Result<node_seal::SetupCode> {
         let path = self.dir.join(SETUP_CODE);
         let held = path.exists();
@@ -223,6 +208,13 @@ impl Workspace {
     pub fn machine_key_or_create(&self, rng: impl CryptoRng) -> Result<ed25519::PrivateKey> {
         self.minted(MACHINE, rng)?;
         self.machine_key()
+    }
+
+    pub fn forget_seal_key(&self) -> std::io::Result<()> {
+        match std::fs::remove_file(self.dir.join(RETIRED_SEAL_KEY)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
     }
 
     pub(crate) fn machine_secret(&self) -> PathBuf {

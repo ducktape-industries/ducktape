@@ -11,10 +11,29 @@ fn opened_station(text: &str) -> (tempfile::TempDir, Station) {
     (dir, station)
 }
 
-fn sealed(station: &Station, secret: &str) -> Sealed {
-    let (from, text) =
-        node_seal::seal(station.accounts().seal.public(), secret.as_bytes()).unwrap();
-    Sealed { from, text }
+async fn recipient(station: &Station) -> [u8; 32] {
+    let asked = answer(station, AccountsAsk::Recipient).await;
+    let Ok(AccountsAnswer::Recipient { recipient }) = asked else {
+        panic!("{asked:?}");
+    };
+    recipient
+}
+
+async fn sealed(station: &Station, secret: &str) -> Sealed {
+    sealed_to(recipient(station).await, secret)
+}
+
+fn sealed_to(recipient: [u8; 32], secret: &str) -> Sealed {
+    let seeds = delivery::Seeds {
+        ephemeral: [4; 32],
+        file_key: [5; 16],
+        nonce: [6; 16],
+    };
+    let file = delivery::seal(recipient, &seeds, secret.as_bytes()).unwrap();
+    Sealed {
+        to: recipient,
+        file,
+    }
 }
 
 fn add(name: &str, service: &str, key: Sealed) -> AccountsAsk {
@@ -37,15 +56,9 @@ async fn page(station: &Station, after: Option<String>) -> (Vec<String>, Option<
         },
     )
     .await;
-    let Ok(AccountsAnswer::Accounts {
-        accounts,
-        next,
-        seal,
-    }) = listed
-    else {
+    let Ok(AccountsAnswer::Accounts { accounts, next }) = listed else {
         panic!("{listed:?}");
     };
-    assert_eq!(seal, station.accounts().seal.public());
     let names = accounts.into_iter().map(|account| account.name).collect();
     (names, next)
 }
@@ -54,7 +67,11 @@ async fn page(station: &Station, after: Option<String>) -> (Vec<String>, Option<
 async fn an_operator_adds_sealed_keys_lists_them_a_page_at_a_time_and_removes_one() {
     let (dir, station) = opened_station(GATEWAY);
     for name in ["b", "a", "c"] {
-        let added = answer(&station, add(name, "model", sealed(&station, "sk-secret"))).await;
+        let added = answer(
+            &station,
+            add(name, "model", sealed(&station, "sk-secret").await),
+        )
+        .await;
         assert_eq!(added, Ok(AccountsAnswer::Added { name: name.into() }));
     }
     let kept = std::fs::read_to_string(dir.path().join("model-accounts.json")).unwrap();
@@ -72,13 +89,64 @@ async fn an_operator_adds_sealed_keys_lists_them_a_page_at_a_time_and_removes_on
 async fn a_key_sealed_to_another_node_or_a_name_held_is_refused() {
     let (_dir, station) = opened_station(GATEWAY);
     let (_elsewhere, other) = opened_station(GATEWAY);
-    let foreign = answer(&station, add("a", "model", sealed(&other, "sk"))).await;
+    let foreign = answer(&station, add("a", "model", sealed(&other, "sk").await)).await;
     assert_eq!(foreign.unwrap_err().reason, reason::INVALID_INPUT);
-    answer(&station, add("a", "model", sealed(&station, "sk")))
+    answer(&station, add("a", "model", sealed(&station, "sk").await))
         .await
         .unwrap();
-    let held = answer(&station, add("a", "model", sealed(&station, "sk"))).await;
+    let held = answer(&station, add("a", "model", sealed(&station, "sk").await)).await;
     assert_eq!(held.unwrap_err().reason, reason::ALREADY_EXISTS);
+}
+
+#[tokio::test]
+async fn a_recipient_takes_one_secret_and_is_gone() {
+    let (_dir, station) = opened_station(GATEWAY);
+    let key = sealed(&station, "sk").await;
+    answer(&station, add("a", "model", key.clone()))
+        .await
+        .unwrap();
+    let again = answer(&station, add("b", "model", key)).await;
+    assert_eq!(again.unwrap_err().reason, reason::INVALID_INPUT);
+}
+
+#[tokio::test]
+async fn a_node_waits_on_one_recipient_and_asking_again_replaces_it() {
+    let (_dir, station) = opened_station(GATEWAY);
+    let first = recipient(&station).await;
+    let second = recipient(&station).await;
+    let replaced = answer(&station, add("a", "model", sealed_to(first, "sk"))).await;
+    assert_eq!(replaced.unwrap_err().reason, reason::INVALID_INPUT);
+    let added = answer(&station, add("a", "model", sealed_to(second, "sk"))).await;
+    assert_eq!(added, Ok(AccountsAnswer::Added { name: "a".into() }));
+}
+
+#[tokio::test]
+async fn a_key_refused_for_its_base_still_spends_its_recipient() {
+    let (_dir, station) = opened_station(GATEWAY);
+    let key = sealed(&station, "sk").await;
+    let unbased = AccountsAsk::AddKey {
+        name: "a".into(),
+        service: "model".into(),
+        base: "not a url".into(),
+        header: "x-api-key".into(),
+        key: key.clone(),
+        headers: Vec::new(),
+    };
+    let refused = answer(&station, unbased).await;
+    assert_eq!(refused.unwrap_err().reason, reason::INVALID_INPUT);
+    let spent = answer(&station, add("a", "model", key)).await;
+    assert_eq!(spent.unwrap_err().reason, reason::INVALID_INPUT);
+}
+
+#[test]
+fn a_station_opened_on_a_workspace_with_the_retired_seal_key_removes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = Workspace::at(dir.path());
+    std::fs::write(workspace.dir().join("egress.toml"), GATEWAY).unwrap();
+    let seal_key = workspace.dir().join("seal.key");
+    std::fs::write(&seal_key, "00".repeat(32)).unwrap();
+    Station::open(workspace).unwrap();
+    assert!(!seal_key.exists());
 }
 
 #[tokio::test]
@@ -153,7 +221,7 @@ async fn an_account_turns_its_service_on_with_no_egress_toml_naming_it_and_off_o
     let mut told = station.subscribe();
     let service = "anthropic.18".to_owned();
     assert!(!station.current().served().contains(&service));
-    answer(&station, add("a", &service, sealed(&station, "sk")))
+    answer(&station, add("a", &service, sealed(&station, "sk").await))
         .await
         .unwrap();
     assert!(told.has_changed().unwrap(), "the desk hears the change");

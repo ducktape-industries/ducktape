@@ -422,7 +422,7 @@ SHA-256 of a domain tag and the code, a fresh nonce before each), so only who
 holds the code asks; any other ask is refused 403. It answers a browser's
 preflight from any origin, a private network's included, as the running node's
 API does, so a hosted web app sets a node on the same computer up. `Facts` answers the node's
-key, its seal key and the halo addresses members could dial it at (its halo
+key and the halo addresses members could dial it at (its halo
 socket's address, or, on every address, this host's outbound address at its
 port). `Catalog` answers what the programs folder's `catalog.toml` offers: each
 program or view by id, with its title, line, the roles it fills, whether the
@@ -852,18 +852,20 @@ borsh `AccountsAsk`, signed by the node's own key or the operator's (the key the
 workspace's `operator` names: the founder's on a node that founded its network; any other key `egress-grants` lists is refused
 `unauthorized`): `List { after, limit }` answers the accounts by
 name, 20 a page unless `limit` says otherwise, each with its service, base and
-kind and never a secret, and the node's seal key; `AddKey` adds an account
+kind and never a secret; `Recipient` answers a one-time X25519 recipient, the
+one the node waits on until a sealed secret names it (asking again replaces
+it); `AddKey` adds an account
 whose key arrives sealed; `BeginLogin { facts }` (JSON: the account's name,
 service, base and credential header, and the provider's authorize and token
 URLs, client id, scopes, redirect URI, extra authorize parameters and the ID
 token claims an account header takes) answers a login id and the URL to sign
 in at, the node keeping the PKCE verifier and state; `FinishLogin { login,
 pasted }` trades the pasted code, `code#state` or redirect URL, sealed, for
-the grant and adds the account; `Remove { name }` removes one. A secret is sealed to
-the node's seal key (X25519, `seal.key` in the workspace, made when the node
-first opens it): the sender's one-time X25519 key agrees a secret with it, and
-SHA-256 of a domain tag, that secret and both public keys keys
-ChaCha20-Poly1305 over the plain text; `node_seal::seal` seals one.
+the grant and adds the account; `Remove { name }` removes one. A sealed secret is
+`Sealed { to, file }`: an age v1 file to the one-time recipient `to`
+(`delivery::seal` seals one), which the node opens once with the key it kept
+and then forgets; a restarted node keeps none, so the sender asks again.
+programs `docs/key-delivery.md` is the manual.
 
 `/v1/catalog` takes a borsh `CatalogAsk { after, limit }` and answers a
 `CatalogPage { offered, next }` of the catalog the node founded from (as setup's

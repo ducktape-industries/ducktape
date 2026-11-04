@@ -1,14 +1,11 @@
-//! What a client keeps secret on its way to a node: a secret sealed to the node's X25519 seal key
-//! with a one-time key of the sender's, and the setup channel keyed by the code a node prints
-//! before it is founded.
+//! The setup channel a client speaks to a node before it is founded: each ask and answer closed
+//! under a key derived from the code the node prints.
 use std::fmt;
 
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use sha2::{Digest, Sha256};
-use x25519_dalek::{PublicKey, StaticSecret};
 
-const SEALED: &[u8] = b"ducktape seal";
 const SETUP: &[u8] = b"ducktape setup";
 const LETTERS: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 const CODE_BYTES: usize = 20;
@@ -17,50 +14,10 @@ const NONCE: usize = 12;
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Unsealed {
-    #[error("its one-time key is not a key")]
-    NotAKey,
-    #[error("it was not sealed with this key, or it changed on the way")]
+    #[error("it was not closed under this code, or it changed on the way")]
     Mismatched,
     #[error("a setup code is 32 of the letters A to Z and digits 2 to 7")]
     Code,
-}
-
-pub struct SealKey(StaticSecret);
-
-impl SealKey {
-    pub fn from_seed(seed: [u8; 32]) -> SealKey {
-        SealKey(StaticSecret::from(seed))
-    }
-
-    pub fn public(&self) -> [u8; 32] {
-        PublicKey::from(&self.0).to_bytes()
-    }
-
-    pub fn open(&self, from: [u8; 32], text: &[u8]) -> Result<Vec<u8>, Unsealed> {
-        let shared = self.0.diffie_hellman(&PublicKey::from(from));
-        if !shared.was_contributory() {
-            return Err(Unsealed::NotAKey);
-        }
-        let key = derived(&[SEALED, shared.as_bytes(), &from, &self.public()]);
-        let opened = cipher(key).decrypt(&Nonce::default(), text);
-        opened.map_err(|_| Unsealed::Mismatched)
-    }
-}
-
-pub fn seed() -> [u8; 32] {
-    rand::random()
-}
-
-pub fn seal(to: [u8; 32], plain: &[u8]) -> Result<([u8; 32], Vec<u8>), Unsealed> {
-    let one_time = StaticSecret::from(rand::random::<[u8; 32]>());
-    let from = PublicKey::from(&one_time).to_bytes();
-    let shared = one_time.diffie_hellman(&PublicKey::from(to));
-    if !shared.was_contributory() {
-        return Err(Unsealed::NotAKey);
-    }
-    let key = derived(&[SEALED, shared.as_bytes(), &from, &to]);
-    let text = cipher(key).encrypt(&Nonce::default(), plain);
-    Ok((from, text.map_err(|_| Unsealed::Mismatched)?))
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -111,7 +68,8 @@ impl SetupCode {
     }
 
     fn key(&self) -> [u8; 32] {
-        derived(&[SETUP, &self.0])
+        let hashed = Sha256::new().chain_update(SETUP).chain_update(self.0);
+        hashed.finalize().into()
     }
 }
 
@@ -135,13 +93,6 @@ impl fmt::Display for SetupCode {
             .collect();
         formatter.write_str(&groups.join("-"))
     }
-}
-
-fn derived(parts: &[&[u8]]) -> [u8; 32] {
-    let hashed = parts
-        .iter()
-        .fold(Sha256::new(), |hash, part| hash.chain_update(part));
-    hashed.finalize().into()
 }
 
 fn cipher(key: [u8; 32]) -> ChaCha20Poly1305 {

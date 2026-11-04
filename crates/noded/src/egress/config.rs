@@ -121,8 +121,8 @@ pub enum Refused {
     Gateway { service: String },
     #[error("{0}")]
     Accounts(#[from] model_gateway::Refused),
-    #[error("the node's seal key: {0}")]
-    Seal(String),
+    #[error("the retired seal.key was not removed: {0}")]
+    SealKeyKept(#[source] std::io::Error),
     #[error("wasm offers {name}, which is none of http, stream, files, chain, submit or process")]
     Capability { name: String },
 }
@@ -142,8 +142,10 @@ impl Refused {
             | Refused::Unaddressed { .. }
             | Refused::Gateway { .. }
             | Refused::Capability { .. } => reason::INVALID_INPUT,
-            Refused::Client(_) | Refused::Unwritten(_) => reason::UNSUPPORTED,
-            Refused::Accounts(_) | Refused::Seal(_) => reason::CORRUPT,
+            Refused::Client(_) | Refused::Unwritten(_) | Refused::SealKeyKept(_) => {
+                reason::UNSUPPORTED
+            }
+            Refused::Accounts(_) => reason::CORRUPT,
         }
     }
 }

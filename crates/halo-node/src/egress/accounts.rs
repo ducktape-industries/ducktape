@@ -1,6 +1,7 @@
 //! The model accounts this node serves, as its operator asks: listed without their secrets, a key
 //! added, a browser login begun and finished by a pasted code or by the browser coming back to the
-//! loopback address the node listens on for it, an account removed. Secrets arrive sealed.
+//! loopback address the node listens on for it, an account removed. Each secret arrives as an age
+//! file sealed to a one-time recipient the node handed out for it (`delivery`).
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -10,8 +11,8 @@ use axum::Router;
 use axum::extract::{Query, State};
 use axum::response::Html;
 use axum::routing::get;
+use delivery::Pending;
 use model_gateway::{Account, Auth, Gateway, Listed, LoginFacts, Refused};
-use node_seal::SealKey;
 use tokio::net::TcpListener;
 use tokio::sync::{oneshot, watch};
 use url::Url;
@@ -29,7 +30,7 @@ type Outcome = Option<Result<String, Refusal>>;
 #[derive(Clone)]
 pub(crate) struct Accounts {
     gateway: Arc<Gateway>,
-    seal: Arc<SealKey>,
+    waiting: Arc<Mutex<Option<Pending>>>,
     logins: Arc<Mutex<Logins>>,
     changed: Arc<dyn Fn() + Send + Sync>,
 }
@@ -51,14 +52,10 @@ pub(crate) struct Reach<'a> {
 }
 
 impl Accounts {
-    pub(crate) fn new(
-        gateway: Arc<Gateway>,
-        seal: Arc<SealKey>,
-        changed: Arc<dyn Fn() + Send + Sync>,
-    ) -> Accounts {
+    pub(crate) fn new(gateway: Arc<Gateway>, changed: Arc<dyn Fn() + Send + Sync>) -> Accounts {
         Accounts {
             gateway,
-            seal,
+            waiting: Arc::default(),
             logins: Arc::default(),
             changed,
         }
@@ -67,8 +64,7 @@ impl Accounts {
     pub(crate) fn of(workspace: &noded::Workspace) -> Result<Accounts, String> {
         let gateway =
             crate::egress::gateway::opened(workspace).map_err(|refused| refused.to_string())?;
-        let seal = workspace.seal_key().map_err(|error| error.to_string())?;
-        Ok(Accounts::new(gateway, Arc::new(seal), Arc::new(|| ())))
+        Ok(Accounts::new(gateway, Arc::new(|| ())))
     }
 
     pub(crate) async fn stop(&self) {
@@ -86,6 +82,10 @@ impl Accounts {
 
     fn lock(&self) -> MutexGuard<'_, Logins> {
         self.logins.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn waiting(&self) -> MutexGuard<'_, Option<Pending>> {
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     async fn begin(
@@ -268,6 +268,7 @@ pub(crate) async fn answer_with(
     let gateway = &accounts.gateway;
     match asked {
         AccountsAsk::List { after, limit } => Ok(listed(accounts, after, limit)),
+        AccountsAsk::Recipient => Ok(recipient(accounts)),
         AccountsAsk::AddKey {
             name,
             service,
@@ -276,8 +277,8 @@ pub(crate) async fn answer_with(
             key,
             headers,
         } => {
-            based(&base)?;
             let value = text(opened(accounts, &key)?, "the key")?;
+            based(&base)?;
             let account = Account {
                 name: name.clone(),
                 service,
@@ -340,8 +341,14 @@ fn listed(accounts: &Accounts, after: Option<String>, limit: Option<u32>) -> Acc
     AccountsAnswer::Accounts {
         accounts: page,
         next,
-        seal: accounts.seal.public(),
     }
+}
+
+fn recipient(accounts: &Accounts) -> AccountsAnswer {
+    let pending = Pending::from_seed(rand::random());
+    let recipient = pending.recipient();
+    *accounts.waiting() = Some(pending);
+    AccountsAnswer::Recipient { recipient }
 }
 
 fn based(base: &str) -> Result<(), Refusal> {
@@ -352,8 +359,15 @@ fn based(base: &str) -> Result<(), Refusal> {
 }
 
 fn opened(accounts: &Accounts, sealed: &Sealed) -> Result<Vec<u8>, Refusal> {
-    let opened = accounts.seal.open(sealed.from, &sealed.text);
-    opened.map_err(|unsealed| invalid(format!("the sealed secret does not open: {unsealed}")))
+    let pending = accounts
+        .waiting()
+        .take_if(|pending| pending.recipient() == sealed.to);
+    let Some(pending) = pending else {
+        let unknown = "the secret is sealed to no recipient this node is waiting on";
+        return Err(invalid(unknown.to_owned()));
+    };
+    let opened = pending.accept(&sealed.file);
+    opened.map_err(|refused| invalid(format!("the sealed secret does not open: {refused}")))
 }
 
 fn text(bytes: Vec<u8>, what: &str) -> Result<String, Refusal> {

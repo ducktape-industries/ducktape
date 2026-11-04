@@ -15,8 +15,10 @@
 #   crates/networking/ — halo: the network between members, off consensus
 #                        (QUIC links, the egress pacer and its classes);
 #                        live-wire: the types a client and a node speak
-#                        live tracks in; node-seal: what a client seals to
-#                        a node and the setup channel before it is founded
+#                        live tracks in; delivery: age ephemeral request,
+#                        seal and accept, the one way a secret reaches a
+#                        node or an app; node-seal: the setup channel a
+#                        client speaks to a node before it is founded
 #   crates/noded/      — the daemon library: the /v1 http+ws surface, the
 #                        lookup mesh, the workspace on disk, the client
 #   crates/sandbox/    — a run's command confined to its folders and ports, by
@@ -43,6 +45,7 @@ members = [
     "crates/blob",
     "crates/networking/halo",
     "crates/networking/live-wire",
+    "crates/networking/delivery",
     "crates/networking/node-seal",
     "crates/noded",
     "crates/keystore",

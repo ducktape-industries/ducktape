@@ -94,7 +94,6 @@ pub async fn set_up<E: Context>(
     accounts: Accounts<'_>,
 ) -> Result<SetUp> {
     let identity = workspace.identity_or_create(&mut context)?;
-    let seal = workspace.seal_key()?.public();
     let node = identity.public_key().as_ref().to_vec();
     http.set_nonblocking(true)?;
     let listener = tokio::net::TcpListener::from_std(http)?;
@@ -116,7 +115,6 @@ pub async fn set_up<E: Context>(
     });
     let facts = SetupAnswer::Facts {
         node: node.clone(),
-        seal,
         halo: candidates(halo),
     };
     let mut set_up = None;
@@ -144,7 +142,6 @@ pub async fn set_up<E: Context>(
                         set_up = Some(named);
                         SetupAnswer::Founded {
                             node: node.clone(),
-                            seal,
                             machine,
                         }
                     }
@@ -154,10 +151,7 @@ pub async fn set_up<E: Context>(
             SetupAsk::Join(asked) => match joined(workspace, &identity, asked).await {
                 Ok(halo_node) => {
                     set_up = Some(SetUp::Joined(halo_node));
-                    SetupAnswer::Joined {
-                        node: node.clone(),
-                        seal,
-                    }
+                    SetupAnswer::Joined { node: node.clone() }
                 }
                 Err(error) => SetupAnswer::Refused(error.to_string()),
             },

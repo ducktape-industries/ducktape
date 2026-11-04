@@ -62,18 +62,31 @@ fn an_unfounded_node_founds_what_its_setup_code_asks_and_takes_model_accounts_fr
             "{unkeyed:?}"
         );
         let facts = setup.set_up(&code, &SetupAsk::Facts).await.unwrap();
-        let SetupAnswer::Facts { node, halo, seal } = facts else {
+        let SetupAnswer::Facts { node, halo } = facts else {
             panic!("{facts:?}");
         };
         assert_eq!(node, seat.key());
         assert_eq!(halo, [seat.halo.to_string()]);
-        let (from, text) = node_seal::seal(seal, b"sk-before-founding").unwrap();
+        let asked = SetupAsk::Accounts(AccountsAsk::Recipient);
+        let asked = setup.set_up(&code, &asked).await.unwrap();
+        let SetupAnswer::Accounts(AccountsAnswer::Recipient { recipient }) = asked else {
+            panic!("{asked:?}");
+        };
+        let seeds = delivery::Seeds {
+            ephemeral: [4; 32],
+            file_key: [5; 16],
+            nonce: [6; 16],
+        };
+        let file = delivery::seal(recipient, &seeds, b"sk-before-founding").unwrap();
         let key = SetupAsk::Accounts(AccountsAsk::AddKey {
             name: "signed-in".to_owned(),
             service: "model".to_owned(),
             base: "https://api.example".to_owned(),
             header: "x-api-key".to_owned(),
-            key: Sealed { from, text },
+            key: Sealed {
+                to: recipient,
+                file,
+            },
             headers: Vec::new(),
         });
         let added = setup.set_up(&code, &key).await.unwrap();

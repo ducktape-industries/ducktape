@@ -1,0 +1,14 @@
+[package]
+name = "delivery"
+edition.workspace = true
+version.workspace = true
+
+# Age ephemeral delivery: a receiver's one-time X25519 recipient, a value sealed to it as an age v1
+# file, and the one accept that opens it and drops the key. A leaf crate that draws no randomness,
+# so a node, an app, a wasm view and an agent's computer all link it.
+[dependencies]
+base64 = { workspace = true }
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }
+hkdf = "0.12"
+sha2 = { workspace = true }
+x25519-dalek = { version = "3", features = ["static_secrets"] }

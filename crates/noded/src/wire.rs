@@ -8,7 +8,7 @@ use borsh::{BorshDeserialize, BorshSerialize};
 use host::{Layer, Tip};
 use node::Preconfirm;
 
-pub const NODE_CONTRACT: u32 = 11;
+pub const NODE_CONTRACT: u32 = 12;
 pub const ADMIN: &str = "$admin";
 pub const EGRESS: &str = "$egress";
 pub const MODEL_ACCOUNTS: &str = "$model-accounts";
@@ -255,27 +255,24 @@ pub enum SetupAsk {
 pub enum SetupAnswer {
     Facts {
         node: Vec<u8>,
-        seal: [u8; 32],
         halo: Vec<String>,
     },
     Founded {
         node: Vec<u8>,
-        seal: [u8; 32],
         machine: Option<Vec<u8>>,
     },
     Refused(String),
     Accounts(AccountsAnswer),
     Joined {
         node: Vec<u8>,
-        seal: [u8; 32],
     },
     Catalog(Vec<Offered>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct Sealed {
-    pub from: [u8; 32],
-    pub text: Vec<u8>,
+    pub to: [u8; 32],
+    pub file: Vec<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -310,6 +307,7 @@ pub enum AccountsAsk {
         manager: u64,
         agents: Vec<u64>,
     },
+    Recipient,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -325,7 +323,6 @@ pub enum AccountsAnswer {
     Accounts {
         accounts: Vec<ListedAccount>,
         next: Option<String>,
-        seal: [u8; 32],
     },
     Begun {
         login: String,
@@ -339,6 +336,9 @@ pub enum AccountsAnswer {
     },
     LocalTools {
         service: Option<String>,
+    },
+    Recipient {
+        recipient: [u8; 32],
     },
 }
 
