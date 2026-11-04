@@ -3,7 +3,7 @@
 //! that trust, so it believes no node it asks.
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use futures::StreamExt as _;
 use light::{Accepted, Asked, Found, Prove, Proved, Refused, Trust};
@@ -19,6 +19,7 @@ pub struct LightNode {
     kept: PathBuf,
     sources: Vec<Client>,
     tip: AtomicU64,
+    stamps: AtomicBool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -60,12 +61,23 @@ fn goes_back(before: Option<u64>, end: u64) -> bool {
     before.is_none_or(|before| end < before)
 }
 
-fn paged_on(paged: Option<u64>, close: u64) -> bool {
-    paged.is_none_or(|paged| paged == close)
+fn paged_on(paged: Option<u64>, close: u64, after: u64) -> bool {
+    paged.is_none_or(|paged| paged == close || paged >= after)
 }
 
 fn opening(epoch: u64, epoch_length: u64) -> u64 {
     epoch.saturating_add(1).saturating_mul(epoch_length)
+}
+
+fn stamped(accepted: &Accepted, epoch_length: u64) -> bool {
+    accepted.block > accepted.epoch.saturating_mul(epoch_length)
+}
+
+fn next_close(accepted: &Accepted, epoch_length: u64, heard: u64) -> u64 {
+    match stamped(accepted, epoch_length) {
+        true => accepted.block.max(heard),
+        false => opening(accepted.epoch, epoch_length),
+    }
 }
 
 fn kept_trust(configured: Trust, kept: Option<Trust>) -> Trust {
@@ -107,11 +119,16 @@ impl LightNode {
             kept,
             sources: bases.map(Client::new).collect(),
             tip: AtomicU64::new(0),
+            stamps: AtomicBool::new(false),
         })
     }
 
     pub fn tip(&self) -> u64 {
         self.tip.load(Ordering::Relaxed)
+    }
+
+    pub fn stamps(&self) -> bool {
+        self.stamps.load(Ordering::Relaxed)
     }
 
     pub fn trusted(&self) -> Result<Trust, String> {

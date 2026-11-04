@@ -1,6 +1,6 @@
-//! A light client of a ducktape network: it trusts one epoch's validators, takes a later epoch's
-//! opening block with its finalization and validator set, and checks the rows a node proves under
-//! the roots that block settles, so a reader need not believe the node it asks.
+//! A light client of a ducktape network: it trusts one epoch's validators, takes a later block that
+//! settles an earlier height, with its finalization and validator set, and checks the rows a node
+//! proves under the roots that block settles, so a reader need not believe the node it asks.
 pub use abi::role::crosspond::{CertificateKind, Header, StateProof};
 use abi::{Entry, ProgramId, Root};
 use borsh::{BorshDeserialize, BorshSerialize};
@@ -30,6 +30,7 @@ pub struct Trust {
 pub struct Accepted {
     pub epoch: u64,
     pub height: u64,
+    pub block: u64,
     pub roots: Vec<(ProgramId, Root)>,
 }
 
@@ -113,16 +114,22 @@ impl Trust {
         let first = epoch
             .checked_mul(self.epoch_length)
             .ok_or_else(|| forged(format!("epoch {epoch} opens past the last height")))?;
-        if block.height != first {
+        let next = first.saturating_add(self.epoch_length);
+        let inside = block.height >= first && block.height < next;
+        if !inside {
             return Err(forged(format!(
-                "the block is at height {}, and epoch {epoch} opens at height {first}",
+                "the block is at height {}, outside epoch {epoch}, which runs from height {first} \
+                 below {next}",
                 block.height
             )));
         }
         let settled = block.settled()?;
-        if settled.height.checked_add(1) != Some(first) {
+        let floor = first.saturating_sub(1);
+        let stamps = settled.height >= floor && settled.height < block.height;
+        if !stamps {
             return Err(forged(format!(
-                "the block settles height {}, not the close of the epoch before {epoch}",
+                "the block settles height {}, not one from the close before epoch {epoch} up to \
+                 the block",
                 settled.height
             )));
         }
@@ -185,6 +192,7 @@ impl Trust {
         let accepted = Accepted {
             epoch,
             height: settled.height,
+            block: block.height,
             roots: header.roots.clone(),
         };
         Ok((trust, accepted))

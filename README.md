@@ -1333,15 +1333,16 @@ resources placement it is (egress `Placed`).
 A machine of a light node (`[light]`, under `POST /v1/prove` below) believes
 no node about who asked a run. Before it answers `POST /v1/runs` it reads the
 block egress made the request in (the `made` of egress `request`), waits for
-an epoch close at or after it, and checks the
+a close at or after it (a block's stamp, else an epoch's opening), and checks the
 request's egress `sender` and `picked` rows as the node named them, through
-`/v1/prove` and the `light` crate: the close's opening block finalized by more
+`/v1/prove` and the `light` crate: the block that settles the close, finalized by more
 than a third of the set it trusts, its roots, and each row's op proof under
-egress's root. A read the node pages (`before`) stays on the close it began
-on: when a newer close answers a later page, the read starts again from the
-newest op of that close. Egress drops those rows when the request ends, so the machine
+egress's root. A read the node pages (`before`) goes on under a newer close,
+since a log only grows and a page below `before` reads the same there, once the
+close it paged under was at or after the height it reads from; one that paged
+below that height starts again from the newest op of the newer close. Egress drops those rows when the request ends, so the machine
 holds the request open until that close proves them: a light run's start
-waits up to one epoch. A close after the call that holds neither refuses the
+waits a few blocks where blocks stamp, else up to one epoch. A close after the call that holds neither refuses the
 request 403 as forged, and nothing of it runs. The trust moves to each epoch it
 takes.
 
@@ -1957,7 +1958,9 @@ rolling a packing node back to one.
 `Prove { program, rows }` names one program and, for each row, its key,
 the bytes its value starts with (else its latest write, which a delete ends) and
 where to go on (`before`).
-The answer is the header of the newest epoch close the node recorded and, for
+The answer is the header of the newest close the node holds with the block that
+settled it (an epoch's close with its opening block, or a later height a block
+stamps) and, for
 each row, the write the program's log held at that close with its op proof, or
 `Absent`, `Unheld` (the node's log starts past it) or `Before(n)`: a page of
 the log held no write of it, ask again with `before: n`. A node refuses more
@@ -1974,21 +1977,23 @@ A light node is a workspace whose `node.toml` holds `[light]`: its trust anchor
 `validators` as hex keys) and `sources`, more nodes to ask beside the one it was
 given (`--node`, or a halo node's `source`). It believes none of them. It keeps
 its trust in the workspace's `light.trust`, moves it at each epoch close a source
-proves (the opening block finalized by more than a third of the set it trusts),
+proves (the block that settles it, finalized by more than a third of the set it trusts),
 checks every row it reads under that close's roots, and asks the next source when
 one fails or answers what does not check. A machine and a halo node of the
 workspace share it. A light halo node opens the egress lane only to relays in the
 validator set it proved, whatever `--node` lists; calls each request with the body
 its sources give for the request's blob ids, each part checked against its id,
-never the relay's; and calls at once, then, at the first close at or after the tip
-its own sources' heads had reached when it called, finds the write of
-`request/<id>` by the id's bytes, which start the row, under the program the
-proven `roles` row of `$network` binds to egress, all its calls of one close in one
-proof. A relay naming another role program, or a proven write naming another
-request, stops the call (`egress_request_forged`), and the halo node never uses
-that relay again; no
-write found is logged `egress_request_unproven` and cuts no one, since a proof
-shows a write, never an absence. When `--node` stops answering, it reads the next
+never the relay's. At the first close at or after the tip its own sources' heads
+had reached, it finds the write of `request/<id>` by the id's bytes, which start
+the row, under the program the proven `roles` row of `$network` binds to egress.
+Once a proof it took came with a block that stamps a height inside its epoch (a
+network whose blocks each settle an earlier one), it proves each request so
+before calling it, a few blocks on; until then it calls at once and proves the
+calls after, all its calls of one close in one proof. A relay naming another role
+program, or a proven write naming another request, refuses the call or stops it
+(`egress_request_forged`), and the halo node never uses that relay again; no
+write found is logged `egress_request_unproven`: before the call it refuses the
+request, after it it cuts no one, since a proof shows a write, never an absence. When `--node` stops answering, it reads the next
 source.
 
 `/v1/heads` is a WebSocket of the chain's finalized heads, for a client that

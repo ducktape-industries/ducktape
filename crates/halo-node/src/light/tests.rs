@@ -50,10 +50,11 @@ fn a_close_the_source_does_not_hold_waits_for_the_next_and_never_misses() {
 }
 
 #[test]
-fn a_page_goes_on_only_under_the_close_it_began_on() {
-    assert!(paged_on(None, 1173823));
-    assert!(paged_on(Some(1173759), 1173759));
-    assert!(!paged_on(Some(1173759), 1173823));
+fn a_page_goes_on_under_a_newer_close_once_its_own_reached_the_height() {
+    assert!(paged_on(None, 1173823, 0));
+    assert!(paged_on(Some(1173759), 1173759, 1173800));
+    assert!(paged_on(Some(1173759), 1173823, 1173759));
+    assert!(!paged_on(Some(1173759), 1173823, 1173800));
 }
 
 #[test]
@@ -134,4 +135,19 @@ fn the_node_asked_first_is_the_first_of_the_sources() {
         ..settings(Vec::new())
     };
     assert!(LightNode::open(&workspace, &unhexed, &first).is_err());
+}
+
+#[test]
+fn a_stamped_close_waits_for_the_next_block_and_an_opening_for_the_next_epoch() {
+    let at = |block: u64| Accepted {
+        epoch: 2,
+        height: block - 1,
+        block,
+        roots: Vec::new(),
+    };
+    assert!(!stamped(&at(8), 4));
+    assert_eq!(next_close(&at(8), 4, 9), 12);
+    assert!(stamped(&at(10), 4));
+    assert_eq!(next_close(&at(10), 4, 9), 10);
+    assert_eq!(next_close(&at(10), 4, 11), 11);
 }

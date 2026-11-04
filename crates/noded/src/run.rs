@@ -2245,21 +2245,11 @@ async fn applied<E: Context>(
     let opens_an_epoch = !replayed && closes;
     let relays = !daemon.egress.crosspond().is_empty();
     let linked = relays || node.host().role(role::CROSSPOND).is_ok();
-    let crosspond_written = match &sequenced {
-        Sequenced::Applied { applied, .. } => node
-            .host()
-            .role(role::CROSSPOND)
-            .ok()
-            .and_then(|crosspond| applied.writes.programs.get(crosspond))
-            .is_some_and(|writes| !writes.is_empty()),
-        Sequenced::Replayed => false,
-    };
     if closes && linked {
         record_close(daemon, node, block.height)?;
     }
-    let owed = crosspond_written || daemon.crosspond.owed();
-    if !closes && linked && owed {
-        remember_close(daemon, node, block.height, crosspond_written)?;
+    if !closes && linked {
+        remember_close(daemon, node, block.height)?;
     }
     let opening = block
         .height
@@ -2388,19 +2378,12 @@ fn record_close<E: Context>(daemon: &Daemon<E>, node: &Node<E>, height: u64) -> 
     daemon.crosspond.close(node, &daemon.network, height)
 }
 
-fn remember_close<E: Context>(
-    daemon: &Daemon<E>,
-    node: &Node<E>,
-    height: u64,
-    wrote: bool,
-) -> Result<()> {
+fn remember_close<E: Context>(daemon: &Daemon<E>, node: &Node<E>, height: u64) -> Result<()> {
     let at_the_tip = node.tip()?.height == height;
     if !at_the_tip {
         return Ok(());
     }
-    daemon
-        .crosspond
-        .remember(node, &daemon.network, height, wrote)
+    daemon.crosspond.remember(node, &daemon.network, height)
 }
 
 fn record_opening<E: Context>(

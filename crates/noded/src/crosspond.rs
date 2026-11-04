@@ -1,6 +1,6 @@
-//! What the node records for crosspond at each epoch close and each height a block stamps after a
-//! write to crosspond's state, with that block, and the headers, packet, low-water and ack proofs it builds. Written where `run.rs`
-//! applies blocks; read by the crosspond relay in `relay.rs`, which carries them over halo.
+//! What the node records at each epoch close and each height a later block stamps, with that block,
+//! and the headers, packet, low-water, ack and row proofs it builds. Written where `run.rs` applies
+//! blocks; read by `/v1/prove` and by the crosspond relay in `relay.rs`, which carries them over halo.
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use std::sync::Arc;
@@ -37,13 +37,8 @@ pub struct Opened {
     pub certificate: Vec<u8>,
 }
 
-struct Remembered {
-    closed: Closed,
-    wrote: bool,
-}
-
 pub struct Closes {
-    recent: std::sync::Mutex<BTreeMap<u64, Remembered>>,
+    recent: std::sync::Mutex<BTreeMap<u64, Closed>>,
     closed: ArcSwap<BTreeMap<u64, Arc<Closed>>>,
     opened: ArcSwap<BTreeMap<u64, Arc<Opened>>>,
     held: ArcSwap<BTreeMap<NetworkId, u64>>,
@@ -121,14 +116,10 @@ impl Closes {
         self.keep(closed)
     }
 
-    fn recalled(&self) -> std::sync::MutexGuard<'_, BTreeMap<u64, Remembered>> {
+    fn recalled(&self) -> std::sync::MutexGuard<'_, BTreeMap<u64, Closed>> {
         self.recent
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    pub(crate) fn owed(&self) -> bool {
-        !self.recalled().is_empty()
     }
 
     pub(crate) fn remember<E: Context>(
@@ -136,31 +127,21 @@ impl Closes {
         node: &Node<E>,
         network: &Network,
         height: u64,
-        wrote: bool,
     ) -> Result<()> {
         let closed = Closes::snapshot(node, network, height)?;
-        self.hold_back(closed, wrote);
+        self.hold_back(closed);
         Ok(())
     }
 
-    fn hold_back(&self, closed: Closed, wrote: bool) {
-        self.recalled()
-            .insert(closed.height, Remembered { closed, wrote });
+    fn hold_back(&self, closed: Closed) {
+        self.recalled().insert(closed.height, closed);
     }
 
     fn recall(&self, height: u64) -> Option<Closed> {
         let mut recent = self.recalled();
         let recalled = recent.remove(&height)?;
-        let after = recent.split_off(&height);
-        let owed = after
-            .iter()
-            .find(|(_, remembered)| remembered.wrote)
-            .map(|(written, _)| *written);
-        *recent = match owed {
-            Some(written) => after.into_iter().filter(|(at, _)| *at >= written).collect(),
-            None => BTreeMap::new(),
-        };
-        Some(recalled.closed)
+        *recent = recent.split_off(&height);
+        Some(recalled)
     }
 
     pub(crate) fn hold_reopened<E: Context>(&self, node: &Node<E>) {

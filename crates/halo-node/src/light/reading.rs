@@ -1,5 +1,6 @@
 //! How a light node reads: it follows each epoch close, proves a row at the first close at or after
-//! a height, paging back through that one close's log, and asks its sources in turn.
+//! a height (a block's stamp, else an epoch's opening), paging back through the log under that or a
+//! newer close, and asks its sources in turn.
 use super::*;
 
 impl LightNode {
@@ -63,7 +64,7 @@ impl LightNode {
                     continue;
                 }
             };
-            if !paged_on(paged, accepted.height) {
+            if !paged_on(paged, accepted.height, after) {
                 before.fill(None);
                 paged = None;
                 continue;
@@ -93,7 +94,7 @@ impl LightNode {
                 before.fill(None);
                 paged = None;
                 let length = self.trusted()?.epoch_length;
-                self.past(opening(accepted.epoch, length)).await?;
+                self.past(next_close(&accepted, length, self.tip())).await?;
             }
         }
     }
@@ -113,6 +114,9 @@ impl LightNode {
             match trust.read(&asked.program, &proved) {
                 Ok((moved, accepted)) => {
                     self.moved(moved)?;
+                    if stamped(&accepted, trust.epoch_length) {
+                        self.stamps.store(true, Ordering::Relaxed);
+                    }
                     return Ok(Proof::At(accepted, proved));
                 }
                 Err(Refused::Earlier { .. }) => early = true,

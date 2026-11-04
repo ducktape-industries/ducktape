@@ -115,6 +115,11 @@ fn written(read: RowAt) -> Found {
 }
 
 fn proved(signed: Signed<'static>) -> Proved {
+    let first = signed.epoch * EPOCH_LENGTH;
+    stamped(signed, first, first - 1)
+}
+
+fn stamped(signed: Signed<'static>, height: u64, settles: u64) -> Proved {
     let seated = abi::encode(&seat_keys(signed.validators));
     deterministic::Runner::default().start(|context| async move {
         let mut network = Commitment::open(context.child("network"), "network", 8)
@@ -123,25 +128,24 @@ fn proved(signed: Signed<'static>) -> Proved {
         let mut egress = Commitment::open(context.child("egress"), "egress", 8)
             .await
             .unwrap();
-        let first = signed.epoch * EPOCH_LENGTH;
         let validators_key = format!("validators/{}", signed.epoch).into_bytes();
         let seats: BTreeMap<Vec<u8>, Slot> =
             [(validators_key.clone(), Some(seated.clone()))].into();
-        network.apply(first - 1, &seats).await.unwrap();
+        network.apply(settles, &seats).await.unwrap();
         let rows: BTreeMap<Vec<u8>, Slot> = [(KEY.to_vec(), Some(VALUE.to_vec()))].into();
-        egress.apply(first - 1, &rows).await.unwrap();
+        egress.apply(settles, &rows).await.unwrap();
         let roots: Vec<(String, Root)> = vec![
             (NETWORK.into(), network.root().unwrap()),
             (PROGRAM.into(), egress.root().unwrap()),
         ];
         let mut block = Block {
-            height: first,
+            height,
             parent: Sha256::hash(&[b"the block before".as_slice()]),
-            time: 1_000 + first,
+            time: 1_000 + height,
             frames: vec![b"a frame".to_vec()],
         };
         block.settle(Sealed {
-            height: first - 1,
+            height: settles,
             root: super::sha256(&abi::encode(&roots)),
         });
         let seated_log = network.serving();
@@ -282,4 +286,44 @@ fn a_header_before_the_trusted_epoch_is_refused() {
             header: 1
         })
     );
+}
+
+#[test]
+fn a_block_inside_the_epoch_that_stamps_an_earlier_height_is_accepted() {
+    let trust = trusting(0, &[1, 2, 3, 4]);
+    let first = EPOCH_LENGTH;
+    let signed = Signed::by(1, &[1, 2, 3, 4]);
+    let (moved, accepted) = trust
+        .read(PROGRAM, &stamped(signed, first + 2, first))
+        .unwrap();
+    assert_eq!(moved.epoch, 1);
+    assert_eq!(accepted.height, first);
+    assert_eq!(accepted.block, first + 2);
+}
+
+#[test]
+fn a_block_that_stamps_its_own_height_is_refused() {
+    let trust = trusting(0, &[1, 2, 3, 4]);
+    let first = EPOCH_LENGTH;
+    let signed = Signed::by(1, &[1, 2, 3, 4]);
+    let refused = trust.read(PROGRAM, &stamped(signed, first + 2, first + 2));
+    forged_with(refused, "settles height");
+}
+
+#[test]
+fn a_stamp_before_the_close_of_the_epoch_before_is_refused() {
+    let trust = trusting(0, &[1, 2, 3, 4]);
+    let first = EPOCH_LENGTH;
+    let signed = Signed::by(1, &[1, 2, 3, 4]);
+    let refused = trust.read(PROGRAM, &stamped(signed, first + 2, first - 2));
+    forged_with(refused, "settles height");
+}
+
+#[test]
+fn a_block_past_its_epoch_is_refused() {
+    let trust = trusting(0, &[1, 2, 3, 4]);
+    let next = 2 * EPOCH_LENGTH;
+    let signed = Signed::by(1, &[1, 2, 3, 4]);
+    let refused = trust.read(PROGRAM, &stamped(signed, next, next - 1));
+    forged_with(refused, "outside epoch 1");
 }

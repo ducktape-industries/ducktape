@@ -1,6 +1,6 @@
-//! A light halo node's checks: relays only from the members it proved, each request's body
-//! from its sources by blob id, and each call it made proven at the next close, a relay that named
-//! another request than the chain holds is stopped and not used again.
+//! A light halo node's checks: relays only from the members it proved, each request's body from
+//! its sources by blob id, and each request proven before its call where blocks stamp, else after it
+//! at the next close; a relay that named another request than the chain holds is not used again.
 use std::sync::Arc;
 
 use abi::role::egress::RequestRow;
@@ -137,6 +137,67 @@ pub(super) async fn vouch(
     }
 }
 
+pub(super) async fn before_call(
+    light: &LightNode,
+    role: &ProgramId,
+    row: &RequestRow,
+    heard: u64,
+    relay: Option<&PublicKey>,
+    forged: &mpsc::UnboundedSender<PublicKey>,
+) -> std::result::Result<(), String> {
+    let proven = match proven_egress(light).await {
+        Ok(egress) if egress == *role => {
+            let sought = light.seek(role, &[request_seek(row)], heard).await;
+            let first = sought.and_then(|sought| {
+                sought
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| "the read answered no row".to_owned())
+            });
+            proven(first, row)
+        }
+        Ok(_) => Proven::Forged,
+        Err(why) => Proven::Unproven(why),
+    };
+    let id = row.id;
+    match proven {
+        Proven::Held => Ok(()),
+        Proven::Unproven(why) => {
+            tracing::info!(
+                target: TARGET,
+                event = "egress_request_unproven",
+                id,
+                %why,
+                "no close proved the request before its call, so it is not called"
+            );
+            Err(format!(
+                "no close proved the request before its call: {why}"
+            ))
+        }
+        Proven::Forged => {
+            tracing::warn!(
+                target: TARGET,
+                event = "egress_request_forged",
+                id,
+                "the chain holds another request under the id the relay named, or binds \
+                 egress to another program: the request is not called and the relay is not used \
+                 again"
+            );
+            if let Some(relay) = relay {
+                let _ = forged.unbounded_send(relay.clone());
+            }
+            Err("the chain holds another request under this id".to_owned())
+        }
+    }
+}
+
+fn request_seek(row: &RequestRow) -> Seek {
+    Seek {
+        key: [b"request/".as_slice(), &row.id.to_be_bytes()].concat(),
+        value: Some(abi::encode(&row.id)),
+    }
+}
+
 async fn proven_egress(light: &LightNode) -> std::result::Result<ProgramId, String> {
     proven_role(light, abi::role::EGRESS).await
 }
@@ -213,10 +274,7 @@ async fn proven_at_one_close(
     let after = calls.iter().map(|called| called.heard).max().unwrap_or(0);
     let rows: Vec<Seek> = calls
         .iter()
-        .map(|called| Seek {
-            key: [b"request/".as_slice(), &called.row.id.to_be_bytes()].concat(),
-            value: Some(abi::encode(&called.row.id)),
-        })
+        .map(|called| request_seek(&called.row))
         .collect();
     let sought: Vec<std::result::Result<Sought, String>> =
         match light.seek(role, &rows, after).await {

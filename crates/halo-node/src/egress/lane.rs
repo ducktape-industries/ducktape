@@ -624,6 +624,7 @@ impl Server {
             light: self.light.as_ref(),
             relay: self.relay.as_ref(),
             vouchers: self.vouchers.as_ref(),
+            forged: &self.forged,
             role,
             wasm: &self.wasm,
         };
@@ -686,6 +687,7 @@ struct Remote<'a, W> {
     light: Option<&'a Arc<LightNode>>,
     relay: Option<&'a PublicKey>,
     vouchers: Option<&'a mpsc::UnboundedSender<vouched::Called>>,
+    forged: &'a mpsc::UnboundedSender<PublicKey>,
     role: &'a ProgramId,
     wasm: &'a Arc<Runner>,
 }
@@ -696,7 +698,11 @@ impl<W: AsyncWrite + Unpin + Send> Window for Remote<'_, W> {
     fn call(&self, row: RequestRow) -> AbortHandle {
         let relayed = locked(self.bodies).remove(&row.id);
         let light = self.light.cloned();
-        let vouching = self.vouchers.zip(self.relay);
+        let before = light.as_ref().is_some_and(|light| light.stamps());
+        let heard = light.as_ref().map_or(0, |light| light.tip()).max(row.made);
+        let relay = self.relay.cloned();
+        let forged = self.forged.clone();
+        let vouching = self.vouchers.zip(self.relay).filter(|_| !before);
         let vouching = vouching.map(|(vouchers, relay)| (vouchers, relay.clone(), row.clone()));
         let serving = self.serving.clone();
         let answers = self.answers.clone();
@@ -716,6 +722,14 @@ impl<W: AsyncWrite + Unpin + Send> Window for Remote<'_, W> {
                 first_ms.get_or_insert_with(|| started.elapsed().as_millis() as u64);
                 let _ = answers.unbounded_send((id, Called::Event(data)));
             };
+            if let Some(light) = light.as_ref().filter(|_| before) {
+                let checked =
+                    vouched::before_call(light, &role, &row, heard, relay.as_ref(), &forged).await;
+                if let Err(why) = checked {
+                    let _ = answers.unbounded_send((id, Called::Whole(Answer::Failed(why))));
+                    return;
+                }
+            }
             let body = match &light {
                 Some(light) => Some(vouched::verified_body(light, row.request.parts()).await),
                 None => relayed,
@@ -794,7 +808,7 @@ impl<W: AsyncWrite + Unpin + Send> Window for Remote<'_, W> {
                 relay,
                 role: self.role.clone(),
                 row,
-                heard: self.light.map_or(0, |light| light.tip()),
+                heard,
                 call: handle.clone(),
             });
         }
