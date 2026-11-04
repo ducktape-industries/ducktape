@@ -667,7 +667,7 @@ where
             HostOp::Crypto(op) => crypto::serve(op),
             HostOp::Replay(replay) => self.replayed(replay, fuel).await?,
             HostOp::Client => HostReply::Client(None),
-            HostOp::Await { .. } | HostOp::Defer | HostOp::Resume { .. } => {
+            HostOp::Await { .. } | HostOp::Carry { .. } | HostOp::Defer | HostOp::Resume { .. } => {
                 HostReply::Refused(Refusal::new(reason::UNSUPPORTED, "a query does not await"))
             }
             HostOp::Set { .. }
@@ -959,6 +959,7 @@ pub struct Called {
     pub target: ProgramId,
     pub payload: Vec<u8>,
     pub acting: Option<AccountNumber>,
+    pub carried: bool,
 }
 
 pub struct Resumed {
@@ -1219,6 +1220,7 @@ where
         target: ProgramId,
         payload: Vec<u8>,
         acting: Option<AccountNumber>,
+        carried: bool,
     ) -> Result<HostReply> {
         let ticket = parked::take_ticket(self.world.store.reads(), self.overlay)?;
         self.effects.calls.push(Called {
@@ -1226,6 +1228,7 @@ where
             target,
             payload,
             acting,
+            carried,
         });
         Ok(HostReply::Ticket(ticket))
     }
@@ -1316,7 +1319,15 @@ where
                 acting,
             } => {
                 *fuel = fuel.map(|left| left.saturating_sub(EMIT_FUEL));
-                self.call(target, payload, acting)
+                self.call(target, payload, acting, false)
+            }
+            HostOp::Carry {
+                target,
+                payload,
+                account,
+            } => {
+                *fuel = fuel.map(|left| left.saturating_sub(EMIT_FUEL));
+                self.call(target, payload, Some(account), true)
             }
             HostOp::Defer => Ok(self.defer()),
             HostOp::Client => Ok(HostReply::Client(self.frame.client.clone())),

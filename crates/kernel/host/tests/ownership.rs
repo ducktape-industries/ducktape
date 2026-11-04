@@ -486,6 +486,7 @@ fn a_frame_that_awaits_is_guarded_after_it_resumes() {
         let plan = Plan {
             target: "probe".into(),
             acting: None,
+            carried: false,
             asks: vec![script(Vec::new())],
             together: false,
             kept: 0,

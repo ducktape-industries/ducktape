@@ -71,11 +71,11 @@ impl Ctx {
     }
 
     pub fn call_raw(&self, target: impl Into<ProgramId>, payload: Vec<u8>) -> Call {
-        Call::Unsent {
+        Call::Unsent(HostOp::Await {
             target: target.into(),
             payload,
             acting: None,
-        }
+        })
     }
 
     pub fn call_raw_as(
@@ -84,11 +84,24 @@ impl Ctx {
         target: impl Into<ProgramId>,
         payload: Vec<u8>,
     ) -> Call {
-        Call::Unsent {
+        Call::Unsent(HostOp::Await {
             target: target.into(),
             payload,
             acting: Some(account),
-        }
+        })
+    }
+
+    pub fn carry_raw_as(
+        &self,
+        account: AccountNumber,
+        target: impl Into<ProgramId>,
+        payload: Vec<u8>,
+    ) -> Call {
+        Call::Unsent(HostOp::Carry {
+            target: target.into(),
+            payload,
+            account,
+        })
     }
 
     pub async fn call<O: BorshSerialize, R: BorshDeserialize>(
@@ -122,24 +135,12 @@ impl Ctx {
 }
 
 pub enum Call {
-    Unsent {
-        target: ProgramId,
-        payload: Vec<u8>,
-        acting: Option<AccountNumber>,
-    },
+    Unsent(HostOp),
     Waiting(Ticket),
 }
 
-fn issue(
-    target: ProgramId,
-    payload: Vec<u8>,
-    acting: Option<AccountNumber>,
-) -> Result<Ticket, Refusal> {
-    match host(&HostOp::Await {
-        target,
-        payload,
-        acting,
-    }) {
+fn issue(op: &HostOp) -> Result<Ticket, Refusal> {
+    match host(op) {
         HostReply::Ticket(ticket) => Ok(ticket),
         HostReply::Refused(refusal) => Err(refusal),
         other => panic!("host answered {other:?} where a ticket was expected"),
@@ -153,20 +154,13 @@ impl Future for Call {
         let this = self.get_mut();
         let ticket = match this {
             Call::Waiting(ticket) => *ticket,
-            Call::Unsent {
-                target,
-                payload,
-                acting,
-            } => {
-                let issued = issue(core::mem::take(target), core::mem::take(payload), *acting);
-                match issued {
-                    Ok(ticket) => {
-                        *this = Call::Waiting(ticket);
-                        ticket
-                    }
-                    Err(refusal) => return Poll::Ready(Err(refusal)),
+            Call::Unsent(op) => match issue(op) {
+                Ok(ticket) => {
+                    *this = Call::Waiting(ticket);
+                    ticket
                 }
-            }
+                Err(refusal) => return Poll::Ready(Err(refusal)),
+            },
         };
         match ANSWERS.with(|answers| answers.borrow_mut().remove(&ticket)) {
             Some(answer) => Poll::Ready(answer),

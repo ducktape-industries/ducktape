@@ -76,6 +76,7 @@ fn plan(kept: u32, together: bool) -> ProgramCall {
     let plan = Plan {
         target: "oracle".into(),
         acting: None,
+        carried: false,
         asks: vec![b"first".to_vec(), b"second".to_vec()],
         together,
         kept,

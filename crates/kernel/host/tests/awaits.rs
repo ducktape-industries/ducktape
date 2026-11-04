@@ -144,6 +144,7 @@ fn plan(target: &str, asks: Vec<Vec<u8>>, together: bool, fail: bool) -> Vec<u8>
     abi::encode(&Plan {
         target: target.into(),
         acting: None,
+        carried: false,
         asks,
         together,
         kept: 0,
@@ -257,6 +258,7 @@ fn a_call_acts_as_an_account_only_when_identity_says_its_program_runs_it() {
             let plan = Plan {
                 target: "oracle".into(),
                 acting,
+                carried: false,
                 asks: vec![abi::encode(&Ask::Sender)],
                 together: false,
                 kept: 0,
@@ -281,6 +283,47 @@ fn a_call_acts_as_an_account_only_when_identity_says_its_program_runs_it() {
         );
         assert_eq!(
             answered(2),
+            vec![Err(Refusal::new(reason::UNAUTHORIZED, "awaiter"))]
+        );
+    });
+}
+
+#[test]
+fn a_carried_call_acts_as_the_account_and_shows_its_target_no_program() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context.child("found"), dir.path()).await;
+        let asking = |account, carried, ask: &Ask| {
+            let plan = Plan {
+                target: "oracle".into(),
+                acting: Some(account),
+                carried,
+                asks: vec![abi::encode(ask)],
+                together: false,
+                kept: 0,
+                fail: false,
+            };
+            submit("awaiter", abi::encode(&plan))
+        };
+        let submissions = vec![
+            asking(AGENT, true, &Ask::Sender),
+            asking(AGENT, true, &Ask::Origin),
+            asking(AGENT, false, &Ask::Origin),
+            asking(AGENT + 1, true, &Ask::Sender),
+        ];
+        let applied = apply(&mut host, 1, submissions).await;
+        let answered = |index: usize| finished_in(&applied.submissions[index], "awaiter").answers;
+        assert_eq!(
+            answered(0),
+            vec![Ok(abi::encode(&Some(Principal::Account(AGENT))))]
+        );
+        assert_eq!(answered(1), vec![Ok(abi::encode(&abi::Origin::unsigned()))]);
+        assert_eq!(
+            answered(2),
+            vec![Ok(abi::encode(&abi::Origin::Program("awaiter".into())))]
+        );
+        assert_eq!(
+            answered(3),
             vec![Err(Refusal::new(reason::UNAUTHORIZED, "awaiter"))]
         );
     });

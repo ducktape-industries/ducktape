@@ -215,4 +215,15 @@ fn each_appended_variant_encodes_at_the_tag_after_the_last_existing_one() {
     );
     assert_eq!(abi::decode::<HostOp>(&abi::encode(&emit)).unwrap(), emit);
     assert_eq!(emit.as_put(), None);
+    let carry = HostOp::Carry {
+        target: "p".into(),
+        payload: vec![7],
+        account: 3,
+    };
+    assert_eq!(
+        abi::encode(&carry),
+        tagged(29, &[&framed(b"p"), &framed(&[7]), &number(3)])
+    );
+    assert_eq!(abi::decode::<HostOp>(&abi::encode(&carry)).unwrap(), carry);
+    assert_eq!(carry.as_put(), None);
 }

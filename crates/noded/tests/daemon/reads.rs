@@ -38,6 +38,7 @@ fn a_node_answers_a_read_with_the_blob_of_the_bytes_its_query_answers_and_resume
         let plan = Plan {
             target: reads::PROGRAM.into(),
             acting: None,
+            carried: false,
             asks: vec![abi::encode(&read)],
             together: false,
             kept: 0,

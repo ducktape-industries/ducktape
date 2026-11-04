@@ -539,6 +539,12 @@ pub enum HostOp {
         line: Vec<u8>,
     },
     Replay(session::Replay),
+    /// An op of `account`, carried by the program that runs it: its target sees no program.
+    Carry {
+        target: ProgramId,
+        payload: Vec<u8>,
+        account: role::identity::AccountNumber,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -607,7 +613,8 @@ impl HostOp {
             | HostOp::Client
             | HostOp::EmitForeign { .. }
             | HostOp::BlobHold { .. }
-            | HostOp::Replay(_) => None,
+            | HostOp::Replay(_)
+            | HostOp::Carry { .. } => None,
         }
     }
 }

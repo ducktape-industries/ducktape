@@ -308,7 +308,8 @@ impl Host for Overlay<'_> {
             | HostOp::Client
             | HostOp::EmitForeign { .. }
             | HostOp::BlobHold { .. }
-            | HostOp::Replay(_) => {
+            | HostOp::Replay(_)
+            | HostOp::Carry { .. } => {
                 HostReply::Refused(Refusal::new(reason::UNSUPPORTED, OUTSIDE_THE_SESSION))
             }
         }

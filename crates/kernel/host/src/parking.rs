@@ -195,6 +195,7 @@ where
             target,
             payload,
             acting,
+            carried,
         } in calls
         {
             let ran = if self.reads_at(&target, env.height) {
@@ -208,7 +209,11 @@ where
                     Err(refusal) => Run::finished(rejected(&target, refusal)),
                     Ok(sender) => {
                         let cause = Cause::Call { ticket };
-                        let env = self.env(&target, program, sender, cause, env.height, env.time);
+                        let mut env =
+                            self.env(&target, program, sender, cause, env.height, env.time);
+                        if carried {
+                            env.origin = Origin::unsigned();
+                        }
                         let call = ProgramCall::Execute(payload);
                         let waiter = Waiter::Call { ticket };
                         Box::pin(self.run_frame(

@@ -139,6 +139,7 @@ fn read_by(program: &str, query: &[u8]) -> Submission {
     let plan = Plan {
         target: reads::PROGRAM.into(),
         acting: None,
+        carried: false,
         asks: vec![abi::encode(&asked)],
         together: false,
         kept: 0,
@@ -545,6 +546,7 @@ fn a_program_cannot_answer_or_ready_a_read_and_a_frame_cannot_ask_one() {
         let answering = Plan {
             target: reads::PROGRAM.into(),
             acting: None,
+            carried: false,
             asks: vec![abi::encode(&Op::Ready { id: 0 })],
             together: false,
             kept: 0,

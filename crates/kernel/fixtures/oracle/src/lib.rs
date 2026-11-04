@@ -1,5 +1,6 @@
-//! A program others call: it answers a call at once or with who called it, refuses it, or defers
-//! it and answers in a later submission that resolves the ticket through the awaits role.
+//! A program others call: it answers a call at once, with who called it or the origin it saw,
+//! refuses it, or defers it and answers in a later submission that resolves the ticket through the
+//! awaits role.
 use abi::role::awaits::{Answer, Ticket};
 use borsh::{BorshDeserialize, BorshSerialize};
 
@@ -9,6 +10,7 @@ pub enum Ask {
     Sender,
     Later,
     Refuse(String),
+    Origin,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -46,6 +48,10 @@ mod program {
                 Ok(())
             }
             Ask::Refuse(sentence) => Err(Refusal::new(reason::INVALID_INPUT, sentence)),
+            Ask::Origin => {
+                ctx.output(abi::encode(&env.origin));
+                Ok(())
+            }
         }
     }
 

@@ -1,6 +1,6 @@
-//! A program whose execute awaits: it calls `target` with each ask, as itself or as an account it
-//! runs, one after another or all together, keeps each answer, and outputs them with the height it
-//! finished at, the client it read then and the heap it kept.
+//! A program whose execute awaits: it calls `target` with each ask, as itself, as an account it
+//! runs or carrying that account's op, one after another or all together, keeps each answer, and
+//! outputs them with the height it finished at, the client it read then and the heap it kept.
 use abi::role::awaits::Answer;
 use abi::role::identity::AccountNumber;
 use borsh::{BorshDeserialize, BorshSerialize};
@@ -11,6 +11,7 @@ pub const ANSWERS: &[u8] = b"answers";
 pub struct Plan {
     pub target: String,
     pub acting: Option<AccountNumber>,
+    pub carried: bool,
     pub asks: Vec<Vec<u8>>,
     pub together: bool,
     pub kept: u32,
@@ -45,9 +46,10 @@ mod program {
 
     fn ask(ctx: &Ctx, plan: &Plan, payload: Vec<u8>) -> Call {
         let target = plan.target.clone();
-        match plan.acting {
-            Some(account) => ctx.call_raw_as(account, target, payload),
-            None => ctx.call_raw(target, payload),
+        match (plan.acting, plan.carried) {
+            (Some(account), true) => ctx.carry_raw_as(account, target, payload),
+            (Some(account), false) => ctx.call_raw_as(account, target, payload),
+            (None, _) => ctx.call_raw(target, payload),
         }
     }
 

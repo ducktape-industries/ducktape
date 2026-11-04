@@ -11,6 +11,7 @@ pub(super) fn prepare(body: &[u8], chunk_bytes: u64) -> Submission {
     let plan = Plan {
         target: reads::PROGRAM.into(),
         acting: None,
+        carried: false,
         asks: vec![abi::encode(&asked)],
         together: false,
         kept: 0,

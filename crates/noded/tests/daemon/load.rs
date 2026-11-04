@@ -58,6 +58,7 @@ fn wait_plan() -> Vec<u8> {
     abi::encode(&fixture_awaiter::Plan {
         target: "oracle".to_owned(),
         acting: None,
+        carried: false,
         asks: vec![abi::encode(&fixture_oracle::Ask::Later)],
         together: false,
         kept: KEPT,

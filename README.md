@@ -197,7 +197,12 @@ A program can wait for another program's answer. Its `execute` is an async
 Rust function (the program SDK's `awaiting_program!`), and each
 `ctx.call(target, op).await` takes a ticket from the host. A call may act as
 an account the program runs, as a message may (`call_raw_as`), and the host
-asks the identity role `Runs` the same way. When the run ends still waiting,
+asks the identity role `Runs` the same way. A program may instead carry an op
+of an account it runs (`HostOp::Carry`, the SDK's `carry_raw_as`): the host asks
+`Runs` the same way, and the called program sees that account as its sender and
+no program as its origin (`Origin::External` with no key), as if the account
+had sent the op itself, so a program that relays its accounts' ops lends them
+none of its own program's powers. When the run ends still waiting,
 the host runs each called program with `Cause::Call { ticket }`.
 A called program that answers in that run, with its output or its refusal,
 resumes the waiting program in the same submission. One that cannot answer

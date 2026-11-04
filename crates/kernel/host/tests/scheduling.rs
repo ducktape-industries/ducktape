@@ -140,6 +140,7 @@ fn asks(caller: &str, asks: Vec<Vec<u8>>) -> Submission {
     let plan = Plan {
         target: "scheduler".into(),
         acting: None,
+        carried: false,
         asks,
         together: false,
         kept: 0,
@@ -472,6 +473,7 @@ fn a_scheduled_run_parks_on_a_call_and_resumes_when_it_is_answered() {
         let waits = Plan {
             target: "oracle".into(),
             acting: None,
+            carried: false,
             asks: vec![abi::encode(&Ask::Later)],
             together: false,
             kept: 0,

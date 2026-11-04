@@ -342,6 +342,7 @@ fn a_parked_foreign_run_resumes_as_the_same_foreign_user() {
         let plan = Plan {
             target: "oracle".into(),
             acting: None,
+            carried: false,
             asks: vec![abi::encode(&Ask::Later)],
             together: false,
             kept: 0,
