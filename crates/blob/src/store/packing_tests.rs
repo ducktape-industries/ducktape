@@ -655,3 +655,109 @@ fn an_idle_refill_visits_only_each_streams_newest_segment() {
         );
     }
 }
+
+#[test]
+fn a_call_past_its_time_packs_one_record_and_the_next_call_goes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let blobs = sized(dir.path());
+    let versions = put_versions(&blobs, 8);
+    let mut packer = Packer::new();
+    packer.time = Some(Duration::ZERO);
+    let first = blobs.pack(&mut packer).unwrap();
+    let one = versions[0].1.len() as u64;
+    assert!(
+        first.read > 0 && first.read < 2 * one,
+        "a call past its time reads one record"
+    );
+    assert!(first.more, "the records it left wait for the next call");
+    let mut calls = 1;
+    let mut packed = first.packed;
+    loop {
+        let round = blobs.pack(&mut packer).unwrap();
+        calls += 1;
+        packed += round.packed;
+        if !round.more {
+            break;
+        }
+    }
+    assert!(calls >= 8, "each call took one record");
+    assert!(packed > 0, "versions still pack, one record a call");
+    reads(&blobs, &versions);
+}
+
+fn large(v: u64) -> Vec<u8> {
+    let mut body = Vec::new();
+    while body.len() <= pack::MAX_LEN {
+        body.extend_from_slice(&version(v));
+    }
+    body
+}
+
+fn roomy(dir: &Path) -> Blobs {
+    Blobs::sized(
+        dir,
+        Sizes {
+            segment: 4 << 20,
+            frame: 16 << 10,
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_large_blob_stays_whole_and_a_large_delta_goes_back_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let blobs = roomy(dir.path());
+    let versions: Vec<(BlobId, Vec<u8>)> = (0..3)
+        .map(|v| {
+            let body = large(v);
+            let mut stage = Stage::default();
+            let id = stage.put(HashKind::Sha256, "chunk", &body).unwrap();
+            blobs.promote(stage).unwrap();
+            (id, body)
+        })
+        .collect();
+    assert_eq!(
+        packed_all(&blobs).packed,
+        0,
+        "a blob over MAX_LEN stays whole"
+    );
+
+    let mut older = Packer::new();
+    older.max_len = Some(usize::MAX);
+    while blobs.pack(&mut older).unwrap().more {}
+    let packed = deltas(&blobs, &versions);
+    assert!(packed > 0, "a build without the bound packed them");
+    reads(&blobs, &versions);
+    let delta = versions
+        .iter()
+        .map(|(id, _)| *id)
+        .find(|id| matches!(blobs.log().hit(id), Some(Hit::Logged { logged, .. }) if logged.base().is_some()))
+        .unwrap();
+    assert!(
+        blobs.bases().get(&delta).is_some(),
+        "a read keeps the delta it rebuilt, so the next range does not rebuild it"
+    );
+
+    let mut unpacked = 0;
+    loop {
+        let rewrote = blobs.unpack_large().unwrap();
+        if rewrote == 0 {
+            break;
+        }
+        unpacked += rewrote;
+    }
+    assert_eq!(unpacked as usize, packed);
+    assert_eq!(deltas(&blobs, &versions), 0);
+    reads(&blobs, &versions);
+    drop(blobs);
+    let blobs = roomy(dir.path());
+    assert_eq!(
+        deltas(&blobs, &versions),
+        0,
+        "the whole copies replay as whole"
+    );
+    reads(&blobs, &versions);
+    blobs.tidy().unwrap();
+    reads(&blobs, &versions);
+}

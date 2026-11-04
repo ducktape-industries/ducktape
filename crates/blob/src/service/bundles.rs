@@ -1,0 +1,153 @@
+// Which open bundles each blob this node lacks holds open, so a block looks in the store only
+// for the blobs that landed since the block before, not for every blob of every open bundle.
+
+use std::collections::BTreeSet;
+
+use abi::BlobId;
+
+use super::{Due, Open, State};
+use crate::contract::{Bundle, Entry};
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Tally {
+    /// Open bundles.
+    pub(super) open: usize,
+    /// Open bundles lacking a blob here.
+    pub(super) lacking: usize,
+    /// Those of them the network does not hold either.
+    pub(super) unheld: usize,
+    /// Blobs some open bundle lacks here.
+    pub(super) blobs: usize,
+}
+
+impl State {
+    /// The blobs bundle n still lacks, if it is open naming these same blobs.
+    pub(super) fn lacking(&self, n: u64, bundle: &Bundle) -> Option<BTreeSet<BlobId>> {
+        let open = self.open.get(&n)?;
+        let same = open.bundle.blobs == bundle.blobs;
+        same.then(|| open.missing.clone())
+    }
+
+    /// Opens bundle n lacking `missing`, or takes its new record; a receipt posted for it
+    /// already is kept.
+    pub(super) fn track(&mut self, n: u64, bundle: Bundle, missing: BTreeSet<BlobId>) {
+        let posted = self.close(n).and_then(|open| open.posted);
+        for id in &missing {
+            self.awaiting.entry(*id).or_default().insert(n);
+        }
+        let open = Open {
+            bundle,
+            posted,
+            missing,
+        };
+        self.open.insert(n, open);
+    }
+
+    fn close(&mut self, n: u64) -> Option<Open> {
+        let open = self.open.remove(&n)?;
+        for id in &open.missing {
+            self.unawait(id, n);
+        }
+        Some(open)
+    }
+
+    fn unawait(&mut self, id: &BlobId, n: u64) {
+        let Some(bundles) = self.awaiting.get_mut(id) else {
+            return;
+        };
+        bundles.remove(&n);
+        if bundles.is_empty() {
+            self.awaiting.remove(id);
+        }
+    }
+
+    /// Notes that blob id landed, for the next block to look at.
+    pub(super) fn arrived(&mut self, id: BlobId) {
+        self.arrived.insert(id);
+    }
+
+    /// Takes the blobs noted as landed: each open bundle that lacks one, with its entry for it.
+    pub(super) fn landed(&mut self) -> Vec<(u64, Entry)> {
+        let arrived = std::mem::take(&mut self.arrived);
+        let mut landed = Vec::new();
+        for id in arrived {
+            let Some(bundles) = self.awaiting.get(&id) else {
+                continue;
+            };
+            for n in bundles {
+                let entry = self
+                    .open
+                    .get(n)
+                    .and_then(|open| open.bundle.blobs.iter().find(|entry| entry.id == id));
+                landed.extend(entry.map(|entry| (*n, entry.clone())));
+            }
+        }
+        landed
+    }
+
+    /// Bundle n lacks blob id no more.
+    pub(super) fn holds(&mut self, n: u64, id: &BlobId) {
+        let Some(open) = self.open.get_mut(&n) else {
+            return;
+        };
+        open.missing.remove(id);
+        self.unawait(id, n);
+    }
+
+    /// Bundle n lacks blob id again: it left the store after it landed.
+    pub(super) fn lacks(&mut self, n: u64, id: BlobId) {
+        let Some(open) = self.open.get_mut(&n) else {
+            return;
+        };
+        open.missing.insert(id);
+        self.awaiting.entry(id).or_default().insert(n);
+    }
+
+    /// Closes each bundle this node holds whole that the network holds or `me` receipted,
+    /// and, on a validator, answers each other whole one `me` owes a receipt: with the receipt
+    /// posted for it, or, none posted yet, its blobs to look at once more before it is owed.
+    pub(super) fn settle(&mut self, me: &[u8], validator: bool) -> Vec<(Due, Vec<Entry>)> {
+        let mut settled = Vec::new();
+        let mut owed = Vec::new();
+        for (n, open) in &self.open {
+            let whole = open.missing.is_empty();
+            if !whole {
+                continue;
+            }
+            let done = open.bundle.held() || open.bundle.receipted_by(me);
+            if done {
+                settled.push(*n);
+                continue;
+            }
+            if !validator {
+                continue;
+            }
+            let blobs = match open.posted {
+                Some(_) => Vec::new(),
+                None => open.bundle.blobs.clone(),
+            };
+            let due = Due {
+                bundle: *n,
+                posted: open.posted.clone(),
+            };
+            owed.push((due, blobs));
+        }
+        for n in settled {
+            self.open.remove(&n);
+        }
+        owed
+    }
+
+    pub(super) fn tally(&self) -> Tally {
+        let lacking = || self.open.values().filter(|open| !open.missing.is_empty());
+        Tally {
+            open: self.open.len(),
+            lacking: lacking().count(),
+            unheld: lacking().filter(|open| !open.bundle.held()).count(),
+            blobs: self.awaiting.len(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

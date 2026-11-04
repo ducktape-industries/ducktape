@@ -293,7 +293,9 @@ fn a_put_that_lands_in_its_last_possible_block_adopts_the_staged_blob_before_rea
             .await
             .unwrap();
         let put = bundle(vec![entry.clone()], Custody::Receipted(Vec::new()));
+        let mut landed = taker.service.landed();
         taker.service.applied(last_landing, &writes(0, &put));
+        landed.wait_for(|landed| *landed == 1).await.unwrap();
         assert!(taker.service.store().has(&entry.id));
         assert!(staged(&taker).is_empty());
     });

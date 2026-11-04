@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::time::Duration;
 
 use abi::BlobId;
 
@@ -14,8 +15,15 @@ pub(super) const READ_DEPTH: u32 = 16;
 pub(super) const LEVEL: i32 = 9;
 /// Frame bytes one pack call reads.
 pub(super) const BUDGET: u64 = 2 << 20;
+/// Wall time one pack call spends past its first record at most, so the call the host's wake
+/// starts after a commit ends well inside the gap before the next block.
+pub(super) const TIME: Duration = Duration::from_millis(200);
 /// Records smaller than this stay whole.
 pub(super) const MIN_LEN: usize = 256;
+/// Records longer than this stay whole, and a delta longer than this goes back whole: a large blob
+/// is read by ranges, which a whole record answers from one frame and a delta only by rebuilding
+/// all of it through its chain.
+pub(super) const MAX_LEN: usize = 1 << 20;
 const PRINTS: usize = 16;
 const PER_PRINT: usize = 8;
 pub(super) const TRIES: usize = 4;
@@ -32,6 +40,10 @@ pub struct Packer {
     /// Whether the last refill reached the log's end.
     pub(super) exhausted: bool,
     pub(super) seen: HashSet<BlobId>,
+    /// The wall time a call spends past its first record; `TIME` when none.
+    pub(super) time: Option<Duration>,
+    /// The longest frame a call packs; `MAX_LEN` when none.
+    pub(super) max_len: Option<usize>,
     slots: Vec<BlobId>,
     index: HashMap<u64, Vec<u32>>,
 }

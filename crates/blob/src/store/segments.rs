@@ -692,6 +692,30 @@ impl Round {
         Ok(bytes.len() as u64)
     }
 
+    /// Writes `id`'s frame whole beside `from`, the delta it replaces once the round lands.
+    pub(super) fn whole(
+        &mut self,
+        copier: &mut Copier,
+        id: BlobId,
+        from: Logged,
+        framed: &[u8],
+    ) -> Result<u64> {
+        let record = encoded(id, framed, Some(from.origin), copier.frame)?;
+        let (segment, at) = copier.append(&record.bytes)?;
+        let copy = Logged {
+            segment,
+            at,
+            head: record.head,
+            encoded: record.encoded,
+            crc: record.crc,
+            frame: record.frame,
+            base: None,
+            ..from
+        };
+        self.records.push((id, from, copy));
+        Ok(record.bytes.len() as u64)
+    }
+
     pub(super) fn moved(
         &mut self,
         copier: &mut Copier,
@@ -1799,6 +1823,23 @@ impl Log {
             usage.records += segment.records;
         }
         usage
+    }
+
+    /// Every held delta of a blob longer than `over` bytes.
+    pub(super) fn large_deltas(&self, over: u64) -> Vec<BlobId> {
+        self.index
+            .iter()
+            .filter_map(|(id, held)| match held {
+                Held::Logged(logged) if logged.base.is_some() && logged.len > over => Some(*id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The segment blocks append to and its file, which a tidy round syncs outside the lock before
+    /// a plan of it rolls it under the lock, so that roll finds next to nothing left to sync.
+    pub(super) fn appending(&self) -> (u64, Arc<fs::File>) {
+        (self.active, self.segment(self.active).file.clone())
     }
 
     pub(super) fn worn(&self) -> Vec<u64> {

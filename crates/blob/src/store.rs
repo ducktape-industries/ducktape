@@ -138,6 +138,8 @@ struct Shared {
     copier: Mutex<Copier>,
     moving: Mutex<Moving>,
     bases: Mutex<pack::Bases>,
+    /// Large deltas still to rewrite whole, listed by one walk of the log the first time.
+    large: Mutex<Option<Vec<BlobId>>>,
     partials: AtomicU64,
     held: fs::File,
     #[cfg(any(test, feature = "testkit"))]
@@ -257,6 +259,7 @@ impl Blobs {
             copier: Mutex::new(copier),
             moving: Mutex::default(),
             bases: Mutex::default(),
+            large: Mutex::default(),
             partials: AtomicU64::new(0),
             held,
             #[cfg(any(test, feature = "testkit"))]
@@ -531,7 +534,13 @@ impl Blobs {
             .copier
             .lock()
             .expect("the copy stream is never poisoned");
-        let worn = self.log().worn();
+        let (worn, (active, appending)) = {
+            let log = self.log();
+            (log.worn(), log.appending())
+        };
+        if worn.contains(&active) {
+            appending.sync_data()?;
+        }
         let into_worn = copier.active().is_some_and(|n| worn.contains(&n));
         if into_worn {
             copier.roll()?;
@@ -779,6 +788,13 @@ impl Blobs {
     }
 
     pub fn framed(&self, id: &BlobId) -> Result<Option<Vec<u8>>> {
+        let began = Instant::now();
+        let framed = self.framed_found(id);
+        slow_read(id, "framed", began);
+        framed
+    }
+
+    fn framed_found(&self, id: &BlobId) -> Result<Option<Vec<u8>>> {
         match self.found(id) {
             None => Ok(None),
             Some(Found::Held(hit)) => self.whole(id, hit, false),
@@ -815,9 +831,9 @@ impl Blobs {
                 logged,
                 kind,
                 chain,
-            } if logged.base().is_some() => {
-                self.rebuild(id, &file, &logged, &kind, &chain).map(Some)
-            }
+            } if logged.base().is_some() => self
+                .rebuilt(id, &file, &logged, &kind, &chain)
+                .map(|framed| Some(framed.to_vec())),
             Hit::Logged {
                 file, logged, kind, ..
             } => segments::framed(&file, id, &logged, &kind, once).map(Some),
@@ -877,6 +893,13 @@ impl Blobs {
     }
 
     pub fn read(&self, id: &BlobId, offset: u64, len: u64) -> Result<Option<Vec<u8>>> {
+        let began = Instant::now();
+        let read = self.read_found(id, offset, len);
+        slow_read(id, "read", began);
+        read
+    }
+
+    fn read_found(&self, id: &BlobId, offset: u64, len: u64) -> Result<Option<Vec<u8>>> {
         match self.found(id) {
             None => Ok(None),
             Some(Found::Held(hit)) => self.read_held(id, hit, offset, len),
@@ -901,7 +924,7 @@ impl Blobs {
                 kind,
                 chain,
             } if logged.base().is_some() => {
-                let framed = self.rebuild(id, &file, &logged, &kind, &chain)?;
+                let framed = self.rebuilt(id, &file, &logged, &kind, &chain)?;
                 let (header, body) = parse(&framed)
                     .ok_or_else(|| Error::Corrupt(*id, "the frame does not parse".into()))?;
                 let (start, end) = window(header.len, offset, want);
@@ -959,8 +982,8 @@ impl Blobs {
                 kind,
                 chain,
             } if logged.base().is_some() => {
-                let framed = self.rebuild(id, &file, &logged, &kind, &chain)?;
-                Ok(Some(Pieces::Whole(framed)))
+                let framed = self.rebuilt(id, &file, &logged, &kind, &chain)?;
+                Ok(Some(Pieces::Whole(framed.to_vec())))
             }
             Hit::Logged {
                 file, logged, kind, ..
@@ -1049,6 +1072,112 @@ impl Blobs {
         Ok(Some(framed))
     }
 
+    /// A delta's frame for a read: from the cache once a read rebuilt it, so reading one blob by
+    /// many ranges, as a section scan of a program's code does, rebuilds it through its chain once.
+    fn rebuilt(
+        &self,
+        id: &BlobId,
+        file: &fs::File,
+        logged: &segments::Logged,
+        kind: &str,
+        chain: &[segments::Link],
+    ) -> Result<Arc<Vec<u8>>> {
+        let cached = self.bases().get(id);
+        if let Some(framed) = cached {
+            return Ok(framed);
+        }
+        let began = Instant::now();
+        let framed = Arc::new(self.rebuild(id, file, logged, kind, chain)?);
+        let spent = began.elapsed();
+        if spent >= SLOW_READ {
+            tracing::info!(
+                target: "ducktape::blobs",
+                event = "blob_rebuilt_slow",
+                id = %name_of(id),
+                kind = kind,
+                len = framed.len() as u64,
+                depth = chain.len() as u64 + 1,
+                spent_ms = spent.as_millis() as u64,
+                "a read rebuilt a delta through its chain"
+            );
+        }
+        self.bases().keep(*id, framed.clone());
+        Ok(framed)
+    }
+
+    /// Rewrites deltas of blobs longer than `pack::MAX_LEN` back whole, as many as `pack::TIME`
+    /// allows past the first, so a range read of a large blob takes one frame again instead of
+    /// rebuilding all of it. Answers how many it rewrote; 0 once none are left.
+    pub fn unpack_large(&self) -> Result<u64> {
+        let mut large = self
+            .shared
+            .large
+            .lock()
+            .expect("the large deltas are never poisoned");
+        let queue = large.get_or_insert_with(|| self.log().large_deltas(pack::MAX_LEN as u64));
+        if queue.is_empty() {
+            return Ok(0);
+        }
+        let mut copier = self
+            .shared
+            .copier
+            .lock()
+            .expect("the copy stream is never poisoned");
+        let mut round = Round::default();
+        let mut unpacked = 0;
+        let batch = self.unpack_batch(queue, &mut copier, &mut round, &mut unpacked);
+        if let Err(error) = batch.and_then(|()| copier.sync()) {
+            self.log().strays(round, &mut copier);
+            return Err(error);
+        }
+        self.copied();
+        let landed = self.log().land(round, &mut copier);
+        drop(copier);
+        for path in landed.drained.into_iter().chain(landed.unlink) {
+            gone(fs::remove_file(path))?;
+        }
+        Ok(unpacked)
+    }
+
+    fn unpack_batch(
+        &self,
+        queue: &mut Vec<BlobId>,
+        copier: &mut Copier,
+        round: &mut Round,
+        unpacked: &mut u64,
+    ) -> Result<()> {
+        let began = Instant::now();
+        while *unpacked == 0 || began.elapsed() < pack::TIME {
+            let Some(id) = queue.pop() else {
+                break;
+            };
+            let hit = self.log().hit(&id);
+            let Some(Hit::Logged {
+                file,
+                logged,
+                kind,
+                chain,
+            }) = hit
+            else {
+                continue;
+            };
+            if logged.base().is_none() {
+                continue;
+            }
+            let framed = match self.rebuild(&id, &file, &logged, &kind, &chain) {
+                Ok(framed) => framed,
+                Err(Error::Corrupt(..) | Error::Collision(_)) => continue,
+                Err(error) => {
+                    queue.push(id);
+                    return Err(error);
+                }
+            };
+            round.whole(copier, id, logged, &framed)?;
+            *unpacked += 1;
+        }
+        Ok(())
+    }
+
     /// One bounded pass of packing: see `pack.rs`. Records it rewrites land as a tidy round's
     /// copies do, each only if its whole record and its base are both still held then.
     pub fn pack(&self, packer: &mut Packer) -> Result<Packed> {
@@ -1108,7 +1237,9 @@ impl Blobs {
     ) -> Result<()> {
         let mut bases: BTreeMap<BlobId, Arc<Vec<u8>>> = BTreeMap::new();
         let mut pending: BTreeMap<BlobId, BlobId> = BTreeMap::new();
-        while packed.read < pack::BUDGET {
+        let began = Instant::now();
+        let time = packer.time.unwrap_or(pack::TIME);
+        while packed.read < pack::BUDGET && (packed.read == 0 || began.elapsed() < time) {
             let Some(id) = packer.queue.pop_front() else {
                 break;
             };
@@ -1131,7 +1262,9 @@ impl Blobs {
             packed.read += framed.len() as u64;
             let prints = pack::prints(&kind, &framed);
             let whole = logged.base().is_none();
-            let wanted = whole && framed.len() >= pack::MIN_LEN && self.log().dependents(&id) == 0;
+            let small = framed.len() <= packer.max_len.unwrap_or(pack::MAX_LEN);
+            let wanted =
+                whole && small && framed.len() >= pack::MIN_LEN && self.log().dependents(&id) == 0;
             if wanted {
                 let mut best: Option<(BlobId, Vec<u8>)> = None;
                 for base in packer.candidates(&prints) {
@@ -1567,6 +1700,23 @@ fn inflated(bytes: usize) {
 
 #[cfg(not(test))]
 fn inflated(_: usize) {}
+
+/// A read at least this long is logged with its blob, so a slow block names what it read.
+const SLOW_READ: Duration = Duration::from_millis(100);
+
+fn slow_read(id: &BlobId, op: &str, began: Instant) {
+    let spent = began.elapsed();
+    if spent >= SLOW_READ {
+        tracing::info!(
+            target: "ducktape::blobs",
+            event = "blob_read_slow",
+            id = %name_of(id),
+            op = op,
+            spent_ms = spent.as_millis() as u64,
+            "a blob read took longer than a tenth of a block"
+        );
+    }
+}
 
 #[cfg(test)]
 mod tests {

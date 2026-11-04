@@ -53,13 +53,22 @@ impl Bell {
 impl Tidier {
     pub fn spawn(
         blobs: Blobs,
+        said: impl FnMut(&Tidied, Duration) + Send + 'static,
+    ) -> Result<Tidier> {
+        Tidier::spawn_packing(blobs, packing().then(Packer::new), said)
+    }
+
+    /// With a packer, each round packs once after it tidies.
+    fn spawn_packing(
+        blobs: Blobs,
+        packer: Option<Packer>,
         mut said: impl FnMut(&Tidied, Duration) + Send + 'static,
     ) -> Result<Tidier> {
         let bell = Arc::new(Bell::default());
         let heard = bell.clone();
         let thread = std::thread::Builder::new()
             .name("blob-tidy".to_owned())
-            .spawn(move || tidying(&blobs, &heard, &mut said))?;
+            .spawn(move || tidying(&blobs, &heard, packer, &mut said))?;
         Ok(Tidier {
             bell,
             thread: Some(thread),
@@ -105,6 +114,9 @@ impl Drop for Tidier {
     }
 }
 
+/// A tidy round at least this long is logged, so a slow block can be lined up with it.
+const SLOW_ROUND: Duration = Duration::from_millis(200);
+
 /// Whether this node packs its blob store into deltas between tidy rounds: off unless
 /// `DUCKTAPE_BLOB_PACK=1`, so a build that carries packing still rolls back to one that cannot
 /// read a delta until an operator turns it on.
@@ -112,9 +124,12 @@ fn packing() -> bool {
     std::env::var_os("DUCKTAPE_BLOB_PACK").is_some_and(|value| value == "1")
 }
 
-fn tidying(blobs: &Blobs, bell: &Bell, said: &mut impl FnMut(&Tidied, Duration)) {
-    let packs = packing();
-    let mut packer = Packer::new();
+fn tidying(
+    blobs: &Blobs,
+    bell: &Bell,
+    mut packer: Option<Packer>,
+    said: &mut impl FnMut(&Tidied, Duration),
+) {
     loop {
         let mut state = bell.state();
         while !state.due && !state.stop && state.placing.is_none() {
@@ -141,7 +156,20 @@ fn tidying(blobs: &Blobs, bell: &Bell, said: &mut impl FnMut(&Tidied, Duration))
         let round = blobs.tidy();
         let spent = began.elapsed();
         match &round {
-            Ok(tidied) => said(tidied, spent),
+            Ok(tidied) => {
+                if spent >= SLOW_ROUND {
+                    tracing::info!(
+                        target: "ducktape::blobs",
+                        event = "blob_tidied",
+                        copied = tidied.copied,
+                        moved = tidied.moved,
+                        retired = tidied.retired,
+                        spent_ms = spent.as_millis() as u64,
+                        "a blob store tidy round took longer than a fifth of a block"
+                    );
+                }
+                said(tidied, spent)
+            }
             Err(error) => tracing::warn!(
                 target: "ducktape::blobs",
                 event = "blob_tidy_failed",
@@ -149,9 +177,27 @@ fn tidying(blobs: &Blobs, bell: &Bell, said: &mut impl FnMut(&Tidied, Duration))
                 "the blob store kept a worn segment or an old file this round; the next wake tries again"
             ),
         }
-        if packs {
+        // Large deltas go back whole whether or not this node packs, a bounded batch per wake.
+        match blobs.unpack_large() {
+            Ok(0) => {}
+            Ok(unpacked) => tracing::info!(
+                target: "ducktape::blobs",
+                event = "blob_unpacked",
+                unpacked,
+                "the blob store rewrote large deltas whole, so a range read takes one frame"
+            ),
+            Err(error) => tracing::warn!(
+                target: "ducktape::blobs",
+                event = "blob_unpack_failed",
+                %error,
+                "the blob store kept its large deltas this round; the next wake tries again"
+            ),
+        }
+        // One pack call per wake and no more: the host rings the bell once a block commits, so
+        // packing runs in the gap between blocks and never re-arms itself while records remain.
+        if let Some(packer) = packer.as_mut() {
             let began = Instant::now();
-            match blobs.pack(&mut packer) {
+            match blobs.pack(packer) {
                 Ok(packed) => {
                     if packed.packed > 0 {
                         tracing::info!(
@@ -164,9 +210,6 @@ fn tidying(blobs: &Blobs, bell: &Bell, said: &mut impl FnMut(&Tidied, Duration))
                             spent_ms = began.elapsed().as_millis() as u64,
                             "the blob store rewrote records as deltas against similar ones"
                         );
-                    }
-                    if packed.more {
-                        bell.state().due = true;
                     }
                 }
                 Err(error) => tracing::warn!(
@@ -194,6 +237,31 @@ mod tests {
     use super::*;
     use crate::store::Sizes;
     use crate::{frame, id_of, name_of};
+
+    #[test]
+    fn a_wake_packs_once_and_the_next_pack_waits_for_the_next_wake() {
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = Blobs::open(dir.path()).unwrap();
+        for i in 0..6u64 {
+            let body: Vec<u8> = (0..4000u64).map(|j| (i + j * 7) as u8).collect();
+            let framed = frame("part", &body).unwrap();
+            let id = id_of(HashKind::Sha256, &framed).unwrap();
+            blobs.write(&id, &framed).unwrap();
+        }
+        let mut packer = Packer::new();
+        packer.time = Some(Duration::ZERO);
+        let tidier = Tidier::spawn_packing(blobs, Some(packer), |_, _| {}).unwrap();
+        tidier.wake();
+        assert_eq!(
+            tidier.settled(),
+            1,
+            "a wake runs one round though records are left"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(tidier.settled(), 1, "no round starts without a wake");
+        tidier.wake();
+        assert_eq!(tidier.settled(), 2, "the next wake runs the next round");
+    }
 
     #[test]
     fn wakes_heard_while_a_round_runs_fold_into_one_more_round() {
