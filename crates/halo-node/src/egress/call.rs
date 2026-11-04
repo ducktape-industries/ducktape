@@ -281,12 +281,6 @@ pub async fn answer(
     blocks: &mut (impl Blocks + Send),
     mut event: impl FnMut(Vec<u8>),
 ) -> Called {
-    let Serving {
-        config,
-        clients,
-        traffic,
-        ..
-    } = serving;
     let unserved = !serving
         .served()
         .iter()
@@ -302,10 +296,9 @@ pub async fn answer(
             let reason = "crosspond relays over halo between linked networks, not through egress";
             return Called::Whole(Answer::Declined(reason.into()));
         }
-        Request::Http { service, head, .. } => match service.as_str() {
-            HTTP => to_internet(clients, config, traffic, head, body.clone()).await,
-            named => to_service(serving, caller, named, head, body.clone(), None, blocks).await,
-        },
+        Request::Http { service, head, .. } => {
+            sent(serving, caller, service, head, body.clone(), blocks).await
+        }
     };
     let mut response = match sent {
         Ok(response) => response,
@@ -346,6 +339,26 @@ pub async fn answer(
             };
             Called::Whole(whole)
         }
+    }
+}
+
+pub(super) async fn sent(
+    serving: &Serving,
+    caller: &Caller<'_>,
+    service: &str,
+    head: &Head,
+    body: bytes::Bytes,
+    blocks: &mut (impl Blocks + Send),
+) -> Result<Incoming, String> {
+    let Serving {
+        config,
+        clients,
+        traffic,
+        ..
+    } = serving;
+    match service {
+        HTTP => to_internet(clients, config, traffic, head, body).await,
+        named => to_service(serving, caller, named, head, body, None, blocks).await,
     }
 }
 
@@ -411,7 +424,7 @@ async fn stream(response: &mut Incoming, event: &mut impl FnMut(Vec<u8>), heard:
     }
 }
 
-fn received(response: &Incoming) -> Vec<(String, String)> {
+pub(super) fn received(response: &Incoming) -> Vec<(String, String)> {
     response
         .headers()
         .iter()

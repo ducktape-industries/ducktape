@@ -15,6 +15,7 @@ use commonware_cryptography::Signer as _;
 use host::{ANCHOR_WINDOW, Submission, SubmissionId};
 
 use crate::egress::Station;
+use crate::egress::local::Settings;
 use noded::egress::config::{Refused, Withheld, withheld};
 use noded::wire::{
     AccountsAnswer, AccountsAsk, EGRESS, EgressPlan, EgressSet, MODEL_ACCOUNTS, route,
@@ -25,8 +26,6 @@ struct Operated {
     station: Arc<Station>,
     client: Client,
     node: Vec<u8>,
-    home: std::path::PathBuf,
-    network: String,
     taken: Mutex<HashMap<SubmissionId, u64>>,
 }
 
@@ -45,25 +44,14 @@ pub async fn run_halo_node<E: commonware_runtime::Metrics>(
     let page = noded::page_service(workspace.dir());
     let source = Client::new(halo_node.source.clone()).asking_as(key.clone());
     let upstream = crate::egress::lane::Upstream::of(&workspace, &source)?;
-    let home = workspace.dir().to_path_buf();
     let station =
         Arc::new(Station::open(workspace).map_err(|refused| Error::Setup(refused.to_string()))?);
-    if let Err(error) = crate::local::serve(&home, &station, &source, &halo_node.network) {
-        tracing::warn!(
-            target: "ducktape::egress",
-            event = "local_tools_unserved",
-            %error,
-            "the halo node serves no local tools"
-        );
-    }
     let (relayed, relaying) = tokio::sync::watch::channel(None);
     let attached = crate::attached::routes(source.base().to_owned(), relaying);
     let operated = Arc::new(Operated {
         station: station.clone(),
         client: source,
         node,
-        home,
-        network: halo_node.network.clone(),
         taken: Mutex::new(HashMap::new()),
     });
     http.set_nonblocking(true)?;
@@ -231,42 +219,45 @@ impl Operated {
         }
         let asked: AccountsAsk = abi::decode(&signed.payload)?;
         if let AccountsAsk::LocalTools {
+            service,
             dir,
             manager,
             agents,
         } = asked
         {
-            return self.local_tools(dir, manager, agents).await;
+            return self.local_tools(service, dir, manager, agents).await;
         }
         crate::egress::accounts::answer(&self.station, asked).await
     }
 
     async fn local_tools(
         &self,
+        service: String,
         dir: Option<String>,
         manager: u64,
         agents: Vec<u64>,
     ) -> std::result::Result<AccountsAnswer, Refusal> {
-        let service = dir.is_some().then(|| crate::local::SERVICE.to_owned());
-        let settings = dir.map(|dir| crate::local::Settings {
+        let settings = dir.map(|dir| Settings {
             dir: dir.into(),
             manager,
-            agents: agents.into_iter().collect(),
+            agents,
         });
-        let (home, station, client, network) = (
-            self.home.clone(),
-            self.station.clone(),
-            self.client.clone(),
-            self.network.clone(),
-        );
-        let set = tokio::task::spawn_blocking(move || {
-            crate::local::set(&home, &station, &client, &network, settings)
-        })
-        .await;
-        match set.map_err(|error| error.to_string()).and_then(|set| set) {
-            Ok(()) => Ok(AccountsAnswer::LocalTools { service }),
-            Err(error) => Err(Refusal::new(reason::INVALID_INPUT, error)),
+        let unfoldered = settings.as_ref().filter(|settings| !settings.dir.is_dir());
+        if let Some(settings) = unfoldered {
+            return Err(Refusal::new(
+                reason::INVALID_INPUT,
+                format!(
+                    "{} is not a folder on this computer",
+                    settings.dir.display()
+                ),
+            ));
         }
+        let served = settings.as_ref().map(|_| service.clone());
+        self.station
+            .set_local(&service, settings.as_ref())
+            .await
+            .map_err(|error| Refusal::new(reason::INVALID_INPUT, error))?;
+        Ok(AccountsAnswer::LocalTools { service: served })
     }
 
     fn take(&self, submission: &Submission, height: u64) -> std::result::Result<(), Refusal> {

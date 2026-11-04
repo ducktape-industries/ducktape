@@ -580,6 +580,7 @@ impl Server {
                 assigned,
                 expiries,
                 serving,
+                open,
                 member: _,
             } => {
                 if self.role.as_ref() != Some(&role) {
@@ -591,6 +592,10 @@ impl Server {
                     expiries: expiries.into_iter().collect(),
                 });
                 self.tip = Some(tip);
+                self.station
+                    .current()
+                    .local
+                    .assigned(open.into_iter().collect());
                 let steps = self.desk.read(Reading { assigned, serving });
                 self.steps(steps, link).await;
                 locked(&self.bodies).clear();

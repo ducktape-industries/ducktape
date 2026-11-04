@@ -1214,6 +1214,11 @@ pub mod role {
         pub const RELAY: &str = "relay";
         pub const CROSSPOND: &str = "crosspond";
         pub const RESERVED: [&str; 3] = [HTTP, RELAY, CROSSPOND];
+        pub const HTTP_OPEN: &str = "http.open";
+        pub const HTTP_NEXT: &str = "http.next";
+        pub const SECRETS: &str = "secrets";
+        pub const PROCESS: &str = "process";
+        pub const WORKDIR: &str = "workdir";
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
         #[borsh(use_discriminant = true)]
@@ -1373,16 +1378,20 @@ pub mod role {
             Chain,
             Submit,
             Process,
+            Secrets,
+            Workdir,
         }
 
         impl Capability {
-            pub const ALL: [Capability; 6] = [
+            pub const ALL: [Capability; 8] = [
                 Capability::Http,
                 Capability::Stream,
                 Capability::Files,
                 Capability::Chain,
                 Capability::Submit,
                 Capability::Process,
+                Capability::Secrets,
+                Capability::Workdir,
             ];
 
             pub fn as_str(self) -> &'static str {
@@ -1393,6 +1402,8 @@ pub mod role {
                     Capability::Chain => "chain",
                     Capability::Submit => "submit",
                     Capability::Process => "process",
+                    Capability::Secrets => "secrets",
+                    Capability::Workdir => "workdir",
                 }
             }
         }
@@ -1401,6 +1412,91 @@ pub mod role {
         pub struct Endpoint {
             pub code: BlobId,
             pub needs: Vec<Capability>,
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        #[borsh(use_discriminant = true)]
+        #[repr(u8)]
+        pub enum SecretAsk {
+            Get { name: String } = 0,
+            Put { name: String, value: Vec<u8> } = 1,
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        #[borsh(use_discriminant = true)]
+        #[repr(u8)]
+        pub enum ProcessAsk {
+            Run { argv: Vec<String> } = 0,
+            Start { argv: Vec<String>, background: bool } = 1,
+            Next { id: u64, every_ms: Option<u64> } = 2,
+            Stop { id: u64 } = 3,
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        pub struct Ended {
+            pub exit_code: Option<i32>,
+            pub signal: Option<i32>,
+            pub stdout: Vec<u8>,
+            pub stderr: Vec<u8>,
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        pub struct Started {
+            pub id: u64,
+            pub pid: u32,
+            pub log: Option<String>,
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        #[borsh(use_discriminant = true)]
+        #[repr(u8)]
+        pub enum Waited {
+            Beat = 0,
+            Ended(Ended) = 1,
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        pub struct Stopped {
+            pub stopped: bool,
+            pub exit_code: Option<i32>,
+            pub signal: Option<i32>,
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        #[borsh(use_discriminant = true)]
+        #[repr(u8)]
+        pub enum WorkdirAsk {
+            Read {
+                path: String,
+            } = 0,
+            Write {
+                path: String,
+                bytes: Vec<u8>,
+            } = 1,
+            Walk {
+                path: Option<String>,
+                glob: Option<String>,
+                after: Option<u64>,
+                limit: u64,
+            } = 2,
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        pub struct Contents {
+            pub path: String,
+            pub bytes: Vec<u8>,
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        pub struct Found {
+            pub path: String,
+            pub modified_ms: u64,
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        pub struct Walked {
+            pub files: Vec<Found>,
+            pub next: Option<u64>,
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -1498,6 +1594,13 @@ pub mod role {
                 pub status: u16,
                 pub headers: Vec<(String, String)>,
                 pub body: Vec<u8>,
+            }
+
+            #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+            pub struct Opened {
+                pub status: u16,
+                pub headers: Vec<(String, String)>,
+                pub stream: u64,
             }
 
             fn printable(text: &str) -> bool {

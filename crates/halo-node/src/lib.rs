@@ -3,7 +3,6 @@
 mod attached;
 pub mod egress;
 mod light;
-mod local;
 mod operated;
 pub mod process;
 

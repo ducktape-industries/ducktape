@@ -52,7 +52,6 @@ members = [
     "crates/model-gateway",
     "crates/ducktape-home",
     "crates/sandbox",
-    "crates/local-tools",
     "crates/halo-node",
     "crates/networking/egress-lane",
     "bin/node",
@@ -167,7 +166,6 @@ ducktape-home = { path = "crates/ducktape-home" }
 # confinement (Landlock and seccomp, or Seatbelt), which a machine's shell runs take on.
 sandbox = { path = "crates/sandbox" }
 # an agent's tools on the node's own computer, which the node serves for a folder its owner names.
-local-tools = { path = "crates/local-tools" }
 # the daemon library the `ducktape` binary runs.
 noded = { path = "crates/noded" }
 halo-node = { path = "crates/halo-node" }

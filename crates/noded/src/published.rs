@@ -11,7 +11,7 @@ pub const CLIENTS: [&str; 5] = [
     "desktop-nightly",
     "phone",
     "web",
-    "local-harness",
+    "harness-extension-local",
 ];
 
 pub fn client_record(contract: u32, client: &str) -> String {
@@ -116,8 +116,8 @@ mod tests {
     #[test]
     fn each_client_has_one_record_path_per_contract() {
         assert_eq!(
-            client_record(11, "local-harness"),
-            "contract/11/local-harness.json"
+            client_record(11, "harness-extension-local"),
+            "contract/11/harness-extension-local.json"
         );
     }
 }

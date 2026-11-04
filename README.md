@@ -918,16 +918,44 @@ request whose expiry comes first ends cut (`stream_broken`), as before.
 
 A service's owner may name an endpoint on its row (egress `Endpoint { service,
 endpoint }`): a blob of kind program holding a wasm module, and the capabilities
-it needs, from `http`, `stream`, `files`, `chain`, `submit` and `process`. A halo
-node whose `[wasm] services` lists the service answers its requests by running
-that module on the kernel's program ABI with `[wasm]`'s fuel and memory: it
+it needs, from `http`, `stream`, `files`, `chain`, `submit`, `process`,
+`secrets` and `workdir`. A halo node whose `[wasm] services` lists the service
+answers its requests by running that module on the kernel's program ABI with
+`[wasm]`'s `fuel` and `memory_bytes`, each bounding nothing when left out: it
 executes the encoded request row and body; `Output` is a whole answer and
 `Event` a stream event, `Query` reads the chain (`chain`), `BlobGet` a blob
-(`files`), and an `Await` on `http` with the borsh `(service, http::Head, body)`
-calls the request's own `[services]` base or the public internet through this
-halo node (`http`) and resumes with the response. A host call whose capability
-the halo node does not grant is refused; `submit` and `process` are not served
-yet. The halo node keeps its chain `Offer` equal to `[wasm] offer`.
+(`files`). Its awaits:
+
+- `http` with the borsh `(service, http::Head, body)` calls the request's own
+  `[services]` base or the public internet through this halo node and resumes
+  with the whole response; `http.open` with the same resumes with its status,
+  headers and a stream id that `http.next` reads a chunk at a time (`http`).
+- `secrets` gets or puts one of the service's files under the halo node's
+  `service-secrets/<service>/` (`secrets`).
+- `process` runs a command whole, or starts one (in the background with its
+  log, if asked) that `Next` waits on, beating every `every_ms` if asked, and
+  `Stop` kills with its process group (`process`).
+- `workdir` reads, writes (landed whole through a file beside it) and walks a
+  page of files as ripgrep walks them (`workdir`).
+
+`process` and `workdir` work from the folder the service's settings name, and
+reach whatever the user the halo node runs as reaches: the folder is the
+working directory, not a sandbox. A host call whose capability the halo node
+does not grant is refused; `submit` is not served yet. A streamed request that
+sent events ends with the status and headers of the `http::Response` its output
+holds. The halo node keeps its chain `Offer` equal to `[wasm] offer`.
+
+A service's settings, `service-secrets/<service>/settings` (JSON `dir`,
+`manager`, `agents`), are its operator's: the endpoint reads them through
+`secrets` and may not write them. A halo node with settings for a service runs
+it: it adds the service to `[wasm] services` (making a `[wasm]` table if
+egress.toml has none) and `chain`, `stream`, `secrets`, `process` and `workdir`
+to its offer, and keeps the ids of the requests it ran for such a service in
+`wasm-taken` until egress no longer assigns them, so a request taken before a
+restart does not run again. The app's `LocalTools { service, dir, manager,
+agents }` ask, signed by the operator, writes a service's settings (`dir: None`
+removes them). The `harness-extension-local` program in programs is the
+endpoint that serves an agent's tools this way.
 
 ### The node API on a halo node's computer
 
@@ -1591,7 +1619,7 @@ contract at R only once every client channel has published a build that speaks
 it. Before it stamps, it reads `contract/<contract>/<client>.json` at
 `--clients` (the ducktape publisher, `https://dl.ducktape.industries`, unless
 named) for each of `noded::CLIENTS`: `desktop-stable`, `desktop-nightly`,
-`phone`, `web` and `local-harness`. Each is a JSON object whose `client` and
+`phone`, `web` and `harness-extension-local`. Each is a JSON object whose `client` and
 `contract` name that channel and that contract. While any of them is missing or
 names something else, the roll is refused, naming each one. A node behind R
 that syncs from a source already on the contract follows a network that rolled,

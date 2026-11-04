@@ -1,6 +1,8 @@
 use std::collections::VecDeque;
 
-use abi::role::egress::{Answer, Capability, Delivery, HTTP, StreamEnd};
+use abi::role::egress::{
+    Answer, Capability, Delivery, HTTP, HTTP_NEXT, HTTP_OPEN, SECRETS, StreamEnd,
+};
 use abi::{HostOp, HostReply, reason};
 use futures::channel::mpsc;
 use noded::Client;
@@ -22,6 +24,7 @@ fn hosted<'a>(
         streams,
         answers,
         output: None,
+        evented: false,
         awaited: VecDeque::new(),
         tickets: 0,
     }
@@ -59,7 +62,45 @@ async fn http_is_awaited_only_when_needed() {
         (HostReply::Ticket(0), HostReply::Ticket(1))
     );
     let queued: Vec<_> = fetching.awaited.into_iter().collect();
-    assert_eq!(queued, vec![(0, b"a".to_vec()), (1, b"b".to_vec())]);
+    assert_eq!(
+        queued,
+        vec![
+            (0, HTTP.to_owned(), b"a".to_vec()),
+            (1, HTTP.to_owned(), b"b".to_vec())
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_stream_is_http_and_a_secret_needs_secrets() {
+    let client = Client::new("http://127.0.0.1:9");
+    let (answers, _) = mpsc::unbounded();
+    let mut fuel = None;
+    let at = |target: &str| HostOp::Await {
+        target: target.to_owned(),
+        payload: Vec::new(),
+        acting: None,
+    };
+    let mut fetching = hosted(&[Capability::Http], &client, false, &answers);
+    for target in [HTTP_OPEN, HTTP_NEXT] {
+        assert!(matches!(
+            fetching.call(at(target), &mut fuel).await,
+            HostReply::Ticket(_)
+        ));
+    }
+    assert_eq!(
+        refusal(fetching.call(at(SECRETS), &mut fuel).await),
+        reason::UNAUTHORIZED
+    );
+    let mut keeping = hosted(&[Capability::Secrets], &client, false, &answers);
+    assert_eq!(
+        keeping.call(at(SECRETS), &mut fuel).await,
+        HostReply::Ticket(0)
+    );
+    assert_eq!(
+        refusal(keeping.call(at("elsewhere"), &mut fuel).await),
+        reason::UNSUPPORTED
+    );
 }
 
 #[tokio::test]
@@ -138,6 +179,22 @@ async fn events_stream_only_on_a_streamed_request() {
 }
 
 #[tokio::test]
+async fn a_streamed_output_that_is_no_response_cuts_the_stream() {
+    let client = Client::new("http://127.0.0.1:9");
+    let (answers, _) = mpsc::unbounded();
+    let deliver = Delivery::Events {
+        deliver: Vec::new(),
+    };
+    let mut unread = hosted(&[Capability::Stream], &client, true, &answers);
+    unread.evented = true;
+    unread.output = Some(vec![1]);
+    let cut = Called::End(StreamEnd::Cut {
+        reason: "output_unread".to_owned(),
+    });
+    assert_eq!(unread.finished(&deliver), cut);
+}
+
+#[tokio::test]
 async fn a_whole_answer_is_its_last_output() {
     let client = Client::new("http://127.0.0.1:9");
     let (answers, _) = mpsc::unbounded();
@@ -152,4 +209,33 @@ async fn a_whole_answer_is_its_last_output() {
     assert_eq!((first, last), (HostReply::Done, HostReply::Done));
     let answered = Called::Whole(Answer::Output(b"two".to_vec()));
     assert_eq!(hosted.finished(&Delivery::Whole), answered);
+}
+
+#[tokio::test]
+async fn a_stream_ends_with_its_outputs_head_and_one_that_sent_nothing_is_whole() {
+    let client = Client::new("http://127.0.0.1:9");
+    let (answers, _) = mpsc::unbounded();
+    let mut fuel = None;
+    let deliver = Delivery::Events {
+        deliver: Vec::new(),
+    };
+    let head = abi::encode(&abi::role::egress::http::Response {
+        status: 200,
+        headers: vec![("x-harness-account".to_owned(), "a".to_owned())],
+        body: Vec::new(),
+    });
+    let mut streamed = hosted(&[Capability::Stream], &client, true, &answers);
+    streamed.call(HostOp::Event(b"e".to_vec()), &mut fuel).await;
+    streamed.call(HostOp::Output(head.clone()), &mut fuel).await;
+    let ended = Called::End(StreamEnd::Complete {
+        status: 200,
+        headers: vec![("x-harness-account".to_owned(), "a".to_owned())],
+    });
+    assert_eq!(streamed.finished(&deliver), ended);
+    let mut silent = hosted(&[Capability::Stream], &client, true, &answers);
+    silent.call(HostOp::Output(head.clone()), &mut fuel).await;
+    assert_eq!(
+        silent.finished(&deliver),
+        Called::Whole(Answer::Output(head))
+    );
 }

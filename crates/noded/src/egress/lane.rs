@@ -135,6 +135,7 @@ async fn push<E: Context, W: AsyncWrite + Unpin>(
                     let fetch = fetches.spawn(async move { (id, sought(&daemon, &parts).await) });
                     fetching.insert(id, fetch);
                 }
+                let open: Vec<u64> = assigned.iter().copied().collect();
                 let assigned: Vec<RequestRow> = reading
                     .assigned
                     .into_iter()
@@ -151,6 +152,7 @@ async fn push<E: Context, W: AsyncWrite + Unpin>(
                     expiries,
                     role,
                     assigned,
+                    open,
                     serving: reading.serving,
                     member: reading.member,
                 })

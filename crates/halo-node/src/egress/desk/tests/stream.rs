@@ -87,6 +87,7 @@ fn call(row: &RequestRow) -> mpsc::UnboundedReceiver<Called> {
             clients,
             traffic: crate::egress::traffic::Traffic::default(),
             gateway: crate::egress::gateway::holding_none(),
+            local: crate::egress::local::Local::at(&std::env::temp_dir()),
         };
         let caller = Caller {
             chain: "dognet-b5b6ea90",
@@ -239,6 +240,7 @@ fn pods_serving(base: &str) -> Serving {
         clients,
         traffic: crate::egress::traffic::Traffic::default(),
         gateway: crate::egress::gateway::holding_none(),
+        local: crate::egress::local::Local::at(&std::env::temp_dir()),
     }
 }
 

@@ -97,6 +97,7 @@ fn served(config: Config) -> Serving {
         clients,
         traffic: crate::egress::traffic::Traffic::default(),
         gateway: crate::egress::gateway::holding_none(),
+        local: crate::egress::local::Local::at(&std::env::temp_dir()),
     }
 }
 

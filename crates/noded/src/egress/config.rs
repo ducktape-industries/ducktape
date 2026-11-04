@@ -31,8 +31,8 @@ struct File {
 struct WasmFile {
     #[serde(default)]
     offer: Vec<String>,
-    fuel: u64,
-    memory_bytes: u64,
+    fuel: Option<u64>,
+    memory_bytes: Option<u64>,
     #[serde(default)]
     services: Vec<String>,
 }
@@ -123,7 +123,9 @@ pub enum Refused {
     Accounts(#[from] model_gateway::Refused),
     #[error("the retired seal.key was not removed: {0}")]
     SealKeyKept(#[source] std::io::Error),
-    #[error("wasm offers {name}, which is none of http, stream, files, chain, submit or process")]
+    #[error(
+        "wasm offers {name}, which is none of http, stream, files, chain, submit, process, secrets or workdir"
+    )]
     Capability { name: String },
 }
 
@@ -206,8 +208,8 @@ pub struct Peer {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Wasm {
     pub offer: Vec<Capability>,
-    pub fuel: u64,
-    pub memory_bytes: u64,
+    pub fuel: Option<u64>,
+    pub memory_bytes: Option<u64>,
     pub services: std::collections::BTreeSet<String>,
 }
 

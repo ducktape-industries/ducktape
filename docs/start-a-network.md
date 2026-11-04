@@ -188,44 +188,35 @@ If chief does not answer, inspect `harness` query `{"final_errors":{"agent":CHIE
 
 To stop your node cleanly, use `ducktape --workspace "$ROOT/node" --node "$URL" shutdown`; the account workspace does not contain the node's local admin authority. Retain its workspace and your wallet/recovery material privately; starting again uses `run`, not another `init`.
 
-## 6. Connect a computer through local-harness
+## 6. Connect a computer through harness-extension-local
 
-Obtain a matching `ducktape-local-harness` binary and its `local-harness/tools/` files from your distributor's `services` source. Linux and macOS are supported; its node client and halo node wire must match your node. With a compatible services checkout, the source build is `cargo build --release --locked -p local-harness` at that checkout's root. Its README describes the source dependencies.
+A computer serves an agent's tools (`bash`, `bash_background`, `stop`, `read`, `write`, `edit`, `grep`, `glob`) from a halo node running on it: the node runs the `harness-extension-local` endpoint wasm for a service whose egress endpoint names that code, and gives it the computer's commands and files from the folder the service's settings name. Run that halo node under a dedicated OS user without wallets or secrets. Commands and file contents returned by tools become public chain data. The folder is the working directory, not a sandbox: commands and paths reach whatever that user reaches.
 
-Run this under a dedicated OS user without wallets or secrets. Commands and file contents returned by tools become public chain data. The working directory is not a sandbox: commands and paths are not confined to it. Keep the listener on its default loopback address; do not publish it through a tunnel, public hostname or `--listen-beyond-loopback`.
-
-On that computer, install the checksum-verified binary and make its own key:
-
-```sh
-mkdir -p "$HOME/.local/bin" "$HOME/agent-work"
-install -m 755 "$LOCAL_HARNESS_BINARY" "$HOME/.local/bin/ducktape-local-harness"
-export LOCAL_HARNESS_HOME="$HOME/.ducktape-local-harness"
-"$HOME/.local/bin/ducktape-local-harness" key
-```
-
-Only copy the printed public key to the bootstrap terminal, as `BOX_KEY`. Choose a distinct `SERVICE` for this computer; sharing one service across computers distributes calls between them. The service owner runs:
+Choose a distinct `SERVICE` for this computer; sharing one service across computers distributes calls between them, and one halo node may serve several such services, each with its own settings. Build the wasm from the programs `harness-extension-local` crate and put it as a blob of kind program; `CODE` is its sha256 and `BOX_KEY` the halo node's key. The service owner runs:
 
 ```sh
 ducktape --node "$URL" op egress "{\"register\":{\"service\":\"$SERVICE\"}}" --land
+ducktape --node "$URL" op egress "{\"endpoint\":{\"service\":\"$SERVICE\",\"endpoint\":{\"code\":{\"sha256\":\"$CODE\"},\"needs\":[\"chain\",\"stream\",\"secrets\",\"process\",\"workdir\"]}}}" --land
 ducktape --node "$URL" op egress "{\"assign\":{\"service\":\"$SERVICE\",\"nodes\":[\"$BOX_KEY\"]}}" --land
 ```
 
-No validator membership, machine address on chain or operator relay is needed. On the computer, set `URL` to its reachable private RPC, `NETWORK` to the founding network name, `AGENT` to the actual account allowed to execute here, and `KEY`/`HALO` to the validator's public relay key/address from step2. Retain the same `LOCAL_HARNESS_HOME` used for `key`, then run:
+On the computer, write the service's settings in the halo node's workspace `HALO_HOME`, with `AGENTS` the accounts allowed to execute here (comma-separated) and `MANAGER` the account that manages them, then reload:
 
 ```sh
-LOCAL_HARNESS_NODE="$URL" LOCAL_HARNESS_CHAIN="$NETWORK" \
-LOCAL_HARNESS_SERVICE="$SERVICE" LOCAL_HARNESS_AGENT="$AGENT" \
-LOCAL_HARNESS_DIR="$HOME/agent-work" LOCAL_HARNESS_RELAY_KEY="$KEY" \
-LOCAL_HARNESS_RELAY_HALO="$HALO" "$HOME/.local/bin/ducktape-local-harness" serve
+mkdir -p "$HOME/agent-work" "$HALO_HOME/service-secrets/$SERVICE"
+printf '{"dir":"%s","manager":%s,"agents":[%s]}\n' "$HOME/agent-work" "$MANAGER" "$AGENTS" \
+  > "$HALO_HOME/service-secrets/$SERVICE/settings"
+chmod 600 "$HALO_HOME/service-secrets/$SERVICE/settings"
+ducktape --workspace "$HALO_HOME" egress reload
 ```
 
-The computer must reach the private node RPC and relay halo. Keep the node's `relay = true`. Local-harness dials out to that relay; it does not require exposing its loopback tool port.
+A halo node with settings for a service runs it as wasm and offers `chain`, `stream`, `secrets`, `process` and `workdir`. The app's founding writes the same settings through the node's `LocalTools { service, dir, manager, agents }` ask. The computer dials out to its relay; it opens no port.
 
 Provide the supplied `bash.toml` text to the chosen agent. Ask it to write that tool to its own on-chain `/home/<agent>/tools/bash.toml`, changing only the step's `service` to this computer's service. Query harness `{"agent_tools":{"agent":AGENT}}`: confirm `bash` comes from that path and no load problem is reported. Other agents' requests are refused even if they know the service name.
 
-Query egress Serving for the service and confirm `BOX_KEY`, then ask that agent to call `bash` with `uname -sm; ls -A` in the empty working directory. Observe its actual tool result and record the request/call id, exit code and output from this computer. A Serving row, installed binary or an operator running the command instead is not this direct-call proof. If the model cannot answer, retain that blocker as in step5; do not claim execution succeeded.
+Query egress Serving for the service and confirm `BOX_KEY`, then ask that agent to call `bash` with `uname -sm; ls -A` in the empty working directory. Observe its actual tool result and record the request/call id, exit code and output from this computer. A Serving row or an operator running the command instead is not this direct-call proof. If the model cannot answer, retain that blocker as in step5; do not claim execution succeeded.
 
-Stop `serve` with SIGTERM. To disconnect the computer, its service owner assigns `nodes: []` to that service. Keep or remove its private local-harness workspace deliberately; do not overwrite another installation's key.
+To disconnect the computer, its service owner assigns `nodes: []` to that service; removing the settings file and reloading stops the halo node serving it.
 
 ## Boundaries
 

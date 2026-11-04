@@ -28,6 +28,7 @@ pub enum ToBox {
         tip: Tip,
         role: ProgramId,
         assigned: Vec<RequestRow>,
+        open: Vec<u64>,
         expiries: Vec<(u64, u64)>,
         serving: Vec<String>,
         member: bool,

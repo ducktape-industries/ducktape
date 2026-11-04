@@ -303,6 +303,7 @@ pub enum AccountsAsk {
         login: String,
     },
     LocalTools {
+        service: String,
         dir: Option<String>,
         manager: u64,
         agents: Vec<u64>,

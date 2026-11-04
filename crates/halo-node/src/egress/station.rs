@@ -4,16 +4,18 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use abi::role::egress::Capability;
 use model_gateway::Gateway;
 use tokio::sync::watch;
 
 use super::accounts::Accounts;
+use super::local::{Local, Settings};
 use super::traffic::{Traffic, TrafficPage};
 use noded::Workspace;
 
 use crate::egress::TARGET;
 use crate::egress::call::Clients;
-use crate::egress::config::{Config, Refused, Upstream};
+use crate::egress::config::{Config, Refused, Wasm};
 use noded::wire::Reached;
 
 pub struct Serving {
@@ -21,7 +23,16 @@ pub struct Serving {
     pub clients: Clients,
     pub(super) traffic: Traffic,
     pub(super) gateway: Arc<Gateway>,
+    pub(super) local: Local,
 }
+
+const LOCAL: [Capability; 5] = [
+    Capability::Chain,
+    Capability::Stream,
+    Capability::Secrets,
+    Capability::Process,
+    Capability::Workdir,
+];
 
 impl Serving {
     pub fn served(&self) -> Vec<String> {
@@ -49,15 +60,40 @@ impl Serving {
         workspace: &Workspace,
         traffic: Traffic,
         gateway: Arc<Gateway>,
+        local: Local,
     ) -> Result<Serving, Refused> {
         let config = workspace.egress()?;
         let clients = Clients::new(config.reach)?;
-        Ok(Serving {
+        let mut serving = Serving {
             config,
             clients,
             traffic,
             gateway,
-        })
+            local,
+        };
+        serving.with_local();
+        Ok(serving)
+    }
+
+    fn with_local(&mut self) {
+        let served = self.local.served();
+        if served.is_empty() {
+            return;
+        }
+        let wasm = self.config.wasm.get_or_insert_with(|| Wasm {
+            offer: Vec::new(),
+            fuel: None,
+            memory_bytes: None,
+            services: BTreeSet::new(),
+        });
+        wasm.services.extend(served);
+        for need in LOCAL {
+            let unoffered = !wasm.offer.contains(&need);
+            if unoffered {
+                wasm.offer.push(need);
+            }
+        }
+        wasm.offer.sort();
     }
 }
 
@@ -89,7 +125,7 @@ pub struct Station {
     accounts: Accounts,
     serving: Arc<watch::Sender<Arc<Serving>>>,
     writing: Mutex<()>,
-    local: Mutex<Option<(String, local_tools::Serving)>>,
+    local: Local,
 }
 
 impl Station {
@@ -97,7 +133,8 @@ impl Station {
         let traffic = Traffic::default();
         let gateway = crate::egress::gateway::opened(&workspace)?;
         workspace.forget_seal_key().map_err(Refused::SealKeyKept)?;
-        let serving = Serving::load(&workspace, traffic.clone(), gateway.clone())?;
+        let local = Local::at(workspace.dir());
+        let serving = Serving::load(&workspace, traffic.clone(), gateway.clone(), local.clone())?;
         let (serving, _) = watch::channel(Arc::new(serving));
         let serving = Arc::new(serving);
         let told = serving.clone();
@@ -110,43 +147,20 @@ impl Station {
             accounts,
             serving,
             writing: Mutex::new(()),
-            local: Mutex::new(None),
+            local,
         })
     }
 
-    pub(crate) fn serve_local(
+    pub(crate) async fn set_local(
         &self,
-        local: Option<(String, local_tools::Serving)>,
-    ) -> Result<(), Refused> {
-        let was = {
-            let mut held = self
-                .local
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            std::mem::replace(&mut *held, local)
-        };
-        drop(was);
-        self.reload()
-    }
-
-    fn with_local(&self, config: &mut Config) {
-        let held = self
-            .local
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some((name, serving)) = held.as_ref() else {
-            return;
-        };
-        let base = format!("http://{}/", serving.address);
-        let Ok(base) = url::Url::parse(&base) else {
-            return;
-        };
-        let upstream = Upstream {
-            base,
-            secrets: Vec::new(),
-            shared: false,
-        };
-        config.services.insert(name.clone(), upstream);
+        service: &str,
+        settings: Option<&Settings>,
+    ) -> Result<(), String> {
+        self.local
+            .set(service, settings)
+            .await
+            .map_err(|refusal| refusal.sentence)?;
+        self.reload().map_err(|refused| refused.to_string())
     }
 
     pub(crate) fn accounts(&self) -> Accounts {
@@ -158,12 +172,14 @@ impl Station {
             .writing
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let loaded = Serving::load(&self.workspace, self.traffic.clone(), self.gateway.clone());
+        let loaded = Serving::load(
+            &self.workspace,
+            self.traffic.clone(),
+            self.gateway.clone(),
+            self.local.clone(),
+        );
         let serving = match loaded {
-            Ok(mut serving) => {
-                self.with_local(&mut serving.config);
-                serving
-            }
+            Ok(serving) => serving,
             Err(refused) => {
                 tracing::warn!(
                     target: TARGET,
@@ -201,13 +217,16 @@ impl Station {
         let config = self.workspace.egress_from(&text)?;
         let clients = Clients::new(config.reach)?;
         let tally = Tally::between(&self.current().config, &config);
+        let mut serving = Serving {
+            config,
+            clients,
+            traffic: self.traffic.clone(),
+            gateway: self.gateway.clone(),
+            local: self.local.clone(),
+        };
+        serving.with_local();
         Ok(Planned {
-            serving: Serving {
-                config,
-                clients,
-                traffic: self.traffic.clone(),
-                gateway: self.gateway.clone(),
-            },
+            serving,
             text,
             tally,
         })
@@ -222,7 +241,6 @@ impl Station {
             .write_egress(&planned.text)
             .map_err(Refused::Unwritten)?;
         planned.serving.traffic = self.traffic.clone();
-        self.with_local(&mut planned.serving.config);
         self.serving.send_replace(Arc::new(planned.serving));
         let tally = planned.tally;
         tracing::info!(

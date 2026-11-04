@@ -21,8 +21,8 @@ use commonware_runtime::tokio::{Config, Runner};
 use futures::StreamExt as _;
 use host::Layer;
 use node::{Frame, Preconfirm};
-use noded::wire::{Admin, EgressSet, Submitted};
 use noded::signalled;
+use noded::wire::{Admin, EgressSet, Submitted};
 use noded::{
     Client, ConsensusSettings, CpuList, Endpoint, HaloConfig, LoadConfig, LoadSettings, Logs,
     NodeConfig, Settings, Upload, Workspace,
@@ -1003,13 +1003,6 @@ fn raise_open_file_limit() {
 
 fn main() {
     raise_open_file_limit();
-    if std::env::args().nth(1).as_deref() == Some(local_tools::VERB) {
-        if let Err(error) = local_tools::tool() {
-            eprintln!("ducktape: {error:#}");
-            std::process::exit(1);
-        }
-        return;
-    }
     let cli = Cli::parse();
     if let Err(error) = execute(cli) {
         eprintln!("ducktape: {error}");

@@ -21,9 +21,9 @@ use abi::role::egress::DEFAULT_WAIT;
 use borsh_json::Interface;
 use commonware_cryptography::{Signer as _, ed25519};
 use futures::StreamExt as _;
+use halo_node::LightNode;
 use host::{Layer, RECENT};
 use node::{Frame, Preconfirm};
-use halo_node::LightNode;
 use noded::{Client, LightSettings, MachineEntry, MachineSettings, Settings, Workspace};
 use serde_json::{Value, json};
 use tokio::sync::{oneshot, watch};
@@ -82,10 +82,12 @@ pub fn attached(workspace: &Workspace, client: Client) -> Result<(), String> {
     let (settings, light) = settings(workspace, None)?;
     let limited = noded::machine::Limits::of(&settings) != noded::machine::Limits::default();
     if limited {
-        return Err("[machine]'s cpus, nice and memory hold a machine that runs as its own \
+        return Err(
+            "[machine]'s cpus, nice and memory hold a machine that runs as its own \
                     process (`ducktape machine run`); the one a node runs beside its halo node \
                     takes none"
-            .to_owned());
+                .to_owned(),
+        );
     }
     let key = workspace.machine_key().sentence()?;
     crate::client_runtime()?.block_on(serve(workspace, client, key, settings, light))

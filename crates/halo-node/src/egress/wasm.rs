@@ -1,13 +1,13 @@
-//! A service's endpoint wasm, run by the halo node a request is assigned to: the request and its
-//! body go in as the call it executes, and each host call is served only for a capability its
-//! endpoint needs and this node offers. An `http` await is a call through this node's own serving.
+//! A service's endpoint wasm, run by the halo node a request is assigned to: each host call is
+//! served only for a capability its endpoint needs and this node offers, its `http`, `secrets`,
+//! `process` and `workdir` calls as awaits; a streamed request ends with its output's head.
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use abi::role::awaits::Ticket;
 use abi::role::egress::{
-    Answer, Capability, Delivery, Endpoint, HTTP, Query, Reply, Request, RequestRow, StreamEnd,
-    http,
+    Answer, Capability, Delivery, Endpoint, HTTP, HTTP_NEXT, HTTP_OPEN, PROCESS, Query, Reply,
+    Request, RequestRow, SECRETS, SecretAsk, StreamEnd, WORKDIR, http,
 };
 use abi::{
     Blob, BlobId, Cause, Env, HostOp, HostReply, Invocation, Origin, ProgramCall, ProgramId,
@@ -23,6 +23,7 @@ use super::call::{self, Blocks, Caller};
 use super::desk::Called;
 use super::lane::vouched::{self, keyed};
 use super::station::Serving;
+use super::traffic::Incoming;
 use crate::{LightNode, Seek, Sought};
 
 pub(crate) struct Runner {
@@ -32,7 +33,7 @@ pub(crate) struct Runner {
 }
 
 struct Loaded {
-    limits: (u64, u64),
+    limits: (Option<u64>, Option<u64>),
     runtime: Runtime,
     codes: HashMap<BlobId, Code>,
 }
@@ -44,8 +45,25 @@ struct Hosted<'a> {
     streams: bool,
     answers: &'a mpsc::UnboundedSender<(u64, Called)>,
     output: Option<Vec<u8>>,
-    awaited: VecDeque<(Ticket, Vec<u8>)>,
+    evented: bool,
+    awaited: VecDeque<(Ticket, String, Vec<u8>)>,
     tickets: Ticket,
+}
+
+#[derive(Default)]
+struct Streams {
+    opened: u64,
+    held: HashMap<u64, Incoming>,
+}
+
+fn needed(target: &str) -> Option<Capability> {
+    match target {
+        HTTP | HTTP_OPEN | HTTP_NEXT => Some(Capability::Http),
+        SECRETS => Some(Capability::Secrets),
+        PROCESS => Some(Capability::Process),
+        WORKDIR => Some(Capability::Workdir),
+        _ => None,
+    }
 }
 
 fn refused(why: impl Into<String>) -> Called {
@@ -103,14 +121,24 @@ impl Hosted<'_> {
     }
 
     fn finished(self, delivery: &Delivery) -> Called {
-        match delivery {
-            Delivery::Whole => Called::Whole(Answer::Output(self.output.unwrap_or_default())),
-            Delivery::Events { .. } | Delivery::Batches { .. } => {
-                Called::End(StreamEnd::Complete {
-                    status: 200,
-                    headers: Vec::new(),
-                })
-            }
+        let streamed = !matches!(delivery, Delivery::Whole) && self.evented;
+        if !streamed {
+            return Called::Whole(Answer::Output(self.output.unwrap_or_default()));
+        }
+        let Some(output) = self.output else {
+            return Called::End(StreamEnd::Complete {
+                status: 200,
+                headers: Vec::new(),
+            });
+        };
+        match abi::decode::<http::Response>(&output) {
+            Ok(head) => Called::End(StreamEnd::Complete {
+                status: head.status,
+                headers: head.headers,
+            }),
+            Err(_) => Called::End(StreamEnd::Cut {
+                reason: "output_unread".to_owned(),
+            }),
         }
     }
 }
@@ -125,6 +153,7 @@ impl Host for Hosted<'_> {
             }
             HostOp::Event(data) if self.streams => match self.granted(Capability::Stream) {
                 Ok(()) => {
+                    self.evented = true;
                     let _ = self.answers.unbounded_send((self.id, Called::Event(data)));
                     HostReply::Done
                 }
@@ -142,15 +171,24 @@ impl Host for Hosted<'_> {
                 Err(refusal) => HostReply::Refused(refusal),
             },
             HostOp::Await {
-                target, payload, ..
-            } if target == HTTP => match self.granted(Capability::Http) {
-                Ok(()) => {
-                    let ticket = self.tickets;
-                    self.tickets += 1;
-                    self.awaited.push_back((ticket, payload));
-                    HostReply::Ticket(ticket)
-                }
-                Err(refusal) => HostReply::Refused(refusal),
+                target,
+                payload,
+                acting,
+            } => match needed(&target) {
+                Some(capability) => match self.granted(capability) {
+                    Ok(()) => {
+                        let ticket = self.tickets;
+                        self.tickets += 1;
+                        self.awaited.push_back((ticket, target, payload));
+                        HostReply::Ticket(ticket)
+                    }
+                    Err(refusal) => HostReply::Refused(refusal),
+                },
+                None => HostReply::Refused(unserved(&HostOp::Await {
+                    target,
+                    payload,
+                    acting,
+                })),
             },
             other => HostReply::Refused(unserved(&other)),
         }
@@ -246,8 +284,8 @@ impl Runner {
         let held = loaded.get_or_insert_with(|| Loaded {
             limits,
             runtime: Runtime::new(Limits {
-                fuel: Some(wasm.fuel),
-                memory_bytes: Some(wasm.memory_bytes),
+                fuel: wasm.fuel,
+                memory_bytes: wasm.memory_bytes,
             }),
             codes: HashMap::new(),
         });
@@ -330,15 +368,28 @@ impl Runner {
             streams: !matches!(row.delivery, Delivery::Whole),
             answers,
             output: None,
+            evented: false,
             awaited: VecDeque::new(),
             tickets: 0,
         };
-        let mut fuel = Some(wasm.fuel);
+        let once = match serving.local.settings(&service).await {
+            Ok(settings) => settings.is_some(),
+            Err(refusal) => return refused(refusal.sentence),
+        };
+        let taken = match once {
+            true => serving.local.take(row.id).await,
+            false => Ok(()),
+        };
+        if let Err(why) = taken {
+            return Called::Whole(Answer::Declined(why));
+        }
+        let mut fuel = wasm.fuel;
         let asked = Invocation {
             env: env.clone(),
             call: ProgramCall::Execute(abi::encode(&(row, body))),
         };
         let mut ran = runtime.start(&code, asked, &mut hosted, &mut fuel).await;
+        let mut streams = Streams::default();
         loop {
             let suspended = match ran {
                 Ok(Ran::Done(Ok(()))) => return hosted.finished(&row.delivery),
@@ -348,10 +399,19 @@ impl Runner {
                 Ok(Ran::Parked(suspended)) => suspended,
                 Err(fault) => return refused(fault.to_string()),
             };
-            let Some((ticket, payload)) = hosted.awaited.pop_front() else {
+            let Some((ticket, target, payload)) = hosted.awaited.pop_front() else {
                 return refused("the service parked with nothing awaited");
             };
-            let answer = fetched(serving, caller, &service, &payload, blocks).await;
+            let answer = match target.as_str() {
+                HTTP => fetched(serving, caller, &service, &payload, blocks).await,
+                HTTP_OPEN => {
+                    opened(serving, caller, &service, &payload, blocks, &mut streams).await
+                }
+                HTTP_NEXT => next_chunk(&payload, &mut streams).await,
+                PROCESS => serving.local.process(&service, row.id, &payload).await,
+                WORKDIR => serving.local.workdir(&service, row.id, &payload).await,
+                _ => secret(serving, &service, &payload).await,
+            };
             let resumed = Invocation {
                 env: env.clone(),
                 call: ProgramCall::Resume { ticket, answer },
@@ -363,13 +423,7 @@ impl Runner {
     }
 }
 
-async fn fetched(
-    serving: &Serving,
-    caller: &Caller<'_>,
-    service: &str,
-    payload: &[u8],
-    blocks: &mut (impl Blocks + Send),
-) -> Result<Vec<u8>, Refusal> {
+fn reached(payload: &[u8], service: &str) -> Result<(String, http::Head, Vec<u8>), Refusal> {
     let (to, head, body): (String, http::Head, Vec<u8>) = abi::decode(payload)?;
     let reachable = to == service || to == HTTP;
     if !reachable {
@@ -378,6 +432,70 @@ async fn fetched(
             format!("a service's http reaches its own upstream or {HTTP}, not {to}"),
         ));
     }
+    Ok((to, head, body))
+}
+
+async fn opened(
+    serving: &Serving,
+    caller: &Caller<'_>,
+    service: &str,
+    payload: &[u8],
+    blocks: &mut (impl Blocks + Send),
+    streams: &mut Streams,
+) -> Result<Vec<u8>, Refusal> {
+    let (to, head, body) = reached(payload, service)?;
+    let incoming = call::sent(serving, caller, &to, &head, body.into(), blocks)
+        .await
+        .map_err(|why| Refusal::new(reason::WRONG_STATE, why))?;
+    let status = incoming.status().as_u16();
+    let headers = call::end_to_end(call::received(&incoming));
+    let stream = streams.opened;
+    streams.opened += 1;
+    streams.held.insert(stream, incoming);
+    Ok(abi::encode(&http::Opened {
+        status,
+        headers,
+        stream,
+    }))
+}
+
+async fn next_chunk(payload: &[u8], streams: &mut Streams) -> Result<Vec<u8>, Refusal> {
+    let stream: u64 = abi::decode(payload)?;
+    let Some(incoming) = streams.held.get_mut(&stream) else {
+        return Err(Refusal::new(
+            reason::NOT_FOUND,
+            format!("no stream {stream} is open: it ended, or was never opened"),
+        ));
+    };
+    match incoming.chunk().await {
+        Ok(Some(chunk)) => Ok(abi::encode(&Some(chunk.to_vec()))),
+        Ok(None) => {
+            streams.held.remove(&stream);
+            Ok(abi::encode(&None::<Vec<u8>>))
+        }
+        Err(error) => {
+            streams.held.remove(&stream);
+            Err(Refusal::new(
+                reason::WRONG_STATE,
+                format!("stream {stream} broke off: {error}"),
+            ))
+        }
+    }
+}
+
+async fn secret(serving: &Serving, service: &str, payload: &[u8]) -> Result<Vec<u8>, Refusal> {
+    let ask: SecretAsk = abi::decode(payload)?;
+    serving.local.secret(service, ask).await
+}
+
+async fn fetched(
+    serving: &Serving,
+    caller: &Caller<'_>,
+    service: &str,
+    payload: &[u8],
+    blocks: &mut (impl Blocks + Send),
+) -> Result<Vec<u8>, Refusal> {
+    let (to, head, body) = reached(payload, service)?;
     let request = Request::Http {
         service: to,
         head,
