@@ -33,6 +33,7 @@ pub struct Client {
     http: reqwest::Client,
     base: String,
     patient: bool,
+    asker: Option<commonware_cryptography::ed25519::PrivateKey>,
 }
 
 impl Client {
@@ -41,12 +42,20 @@ impl Client {
             http: reqwest::Client::new(),
             base: base.into(),
             patient: false,
+            asker: None,
         }
     }
 
     pub fn patient(self) -> Client {
         Client {
             patient: true,
+            ..self
+        }
+    }
+
+    pub fn asking_as(self, key: commonware_cryptography::ed25519::PrivateKey) -> Client {
+        Client {
+            asker: Some(key),
             ..self
         }
     }
@@ -214,6 +223,21 @@ impl Client {
             payload,
         };
         self.post(route::QUERY, &Query { layer, ask }).await
+    }
+
+    pub async fn ask(&self, layer: Layer, target: &str, payload: Vec<u8>) -> Result<Vec<u8>> {
+        let Some(key) = &self.asker else {
+            return self.query_unsigned(layer, target, payload).await;
+        };
+        let status = self.status().await?;
+        let frame = Frame::sign_query(
+            key,
+            status.network.as_bytes(),
+            status.anchor(),
+            target,
+            payload,
+        );
+        self.query(layer, frame.encode()).await
     }
 
     pub async fn blob(&self, id: BlobId) -> Result<Option<Vec<u8>>> {

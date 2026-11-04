@@ -69,6 +69,7 @@ pub struct Relayed {
 pub struct Upstream {
     client: Client,
     light: Option<Arc<LightNode>>,
+    key: PrivateKey,
 }
 
 impl Upstream {
@@ -82,17 +83,23 @@ impl Upstream {
                 path: workspace.settings_file(),
                 reason,
             })?;
+        let key = workspace.identity()?;
         Ok(Upstream {
             client: client.clone(),
             light: opened.map(Arc::new),
+            key,
         })
     }
 
     fn sources(&self) -> Vec<Client> {
-        match &self.light {
+        let sources = match &self.light {
             Some(light) => light.sources().to_vec(),
             None => vec![self.client.clone()],
-        }
+        };
+        sources
+            .into_iter()
+            .map(|source| source.asking_as(self.key.clone()))
+            .collect()
     }
 }
 

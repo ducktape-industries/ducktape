@@ -78,7 +78,7 @@ impl Hosted<'_> {
 
     async fn query(&self, program: &ProgramId, request: Vec<u8>) -> Result<Vec<u8>, Refusal> {
         self.client
-            .query_unsigned(Layer::Confirmed, program, request)
+            .ask(Layer::Confirmed, program, request)
             .await
             .map_err(|error| Refusal::new(reason::WRONG_STATE, error.to_string()))
     }
@@ -197,7 +197,7 @@ impl Runner {
         });
         let answer = self
             .source()?
-            .query_unsigned(Layer::Confirmed, role, asked)
+            .ask(Layer::Confirmed, role, asked)
             .await
             .map_err(|error| error.to_string())?;
         match abi::decode(&answer).map_err(|refusal| refusal.sentence)? {
@@ -227,7 +227,7 @@ impl Runner {
         let asked = abi::encode(&Query::Capabilities { key });
         let answer = self
             .source()?
-            .query_unsigned(Layer::Confirmed, role, asked)
+            .ask(Layer::Confirmed, role, asked)
             .await
             .map_err(|error| error.to_string())?;
         match abi::decode(&answer).map_err(|refusal| refusal.sentence)? {

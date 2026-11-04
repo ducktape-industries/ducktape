@@ -43,7 +43,7 @@ pub async fn run_halo_node<E: commonware_runtime::Metrics>(
     let key = workspace.identity()?;
     let node = key.public_key().as_ref().to_vec();
     let page = noded::page_service(workspace.dir());
-    let source = Client::new(halo_node.source.clone());
+    let source = Client::new(halo_node.source.clone()).asking_as(key.clone());
     let upstream = crate::egress::lane::Upstream::of(&workspace, &source)?;
     let home = workspace.dir().to_path_buf();
     let station =

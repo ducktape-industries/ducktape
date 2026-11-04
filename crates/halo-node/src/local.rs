@@ -41,7 +41,7 @@ async fn role(client: &Client, name: &str) -> Result<ProgramId, String> {
 async fn egress(client: &Client, query: Query) -> Result<Reply, String> {
     let program = role(client, abi::role::EGRESS).await?;
     let answer = client
-        .query_unsigned(Layer::Confirmed, &program, abi::encode(&query))
+        .ask(Layer::Confirmed, &program, abi::encode(&query))
         .await
         .map_err(|error| error.to_string())?;
     abi::decode(&answer).map_err(|refusal| refusal.sentence)
@@ -51,7 +51,7 @@ async fn kind(client: &Client, account: u64) -> Result<Option<identity::Kind>, S
     let program = role(client, abi::role::IDENTITY).await?;
     let asked = abi::encode(&identity::Query::Profile(account));
     let answer = client
-        .query_unsigned(Layer::Confirmed, &program, asked)
+        .ask(Layer::Confirmed, &program, asked)
         .await
         .map_err(|error| error.to_string())?;
     match abi::decode(&answer) {
