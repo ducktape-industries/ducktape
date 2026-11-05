@@ -1402,7 +1402,9 @@ Each run starts inside bubblewrap (`[machine] bwrap`, an absolute path, else
 started from `/` with no environment at all: in user, pid, ipc and uts
 namespaces of its own and a mount namespace that binds only the machine's
 `read` paths, the machine's own program and the run's `work`, `out`, `tmp`
-and `cache`, dying with the machine. Inside it `ducktape machine confine` sets
+and `cache`, dying with the machine. Its `/proc` (of its own pid namespace)
+and `/dev` are its own, so a `read` path beneath either is never bound over
+them. Inside it `ducktape machine confine` sets
 Landlock and seccomp and execs the command with exactly the environment below,
 which the machine writes to the run's `env` file (mode 0600, bound read-only);
 nothing a requester asks for reaches bubblewrap or `confine`, and an `env` name
@@ -1450,7 +1452,8 @@ sees none. It runs as the node's user, confined
 by Landlock before it execs: it may write only its own `work`, `out` and
 `tmp` (where `TMPDIR` points unless the workload's `env` names one) and
 `/dev/null`, `/dev/zero` and `/dev/full`; read and execute only beneath the
-folders the machine's `read` lists and `/dev/random` and `/dev/urandom`;
+folders the machine's `read` lists, its own `/proc`, and `/dev/random` and
+`/dev/urandom`;
 connect only to the TCP ports `connect` lists, on any host, and bind or
 listen on none unless its network is its own (above);
 signal no process, and reach no abstract unix socket, outside its run; and

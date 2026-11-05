@@ -55,6 +55,8 @@ const PASTA: [&str; 12] = [
     "none",
 ];
 
+const PROC: &str = "/proc";
+
 const RESOLV: &str = "/etc/resolv.conf";
 
 const RESOLVERS: [&str; 2] = [RESOLV, "/run/systemd/resolve/resolv.conf"];
@@ -176,8 +178,8 @@ fn ports(range: &str) -> Option<std::ops::RangeInclusive<u16>> {
     (low <= high).then_some(low..=high)
 }
 
-fn device(path: &Path) -> bool {
-    path.starts_with("/dev")
+fn own_mount(path: &Path) -> bool {
+    path.starts_with("/dev") || path.starts_with(PROC)
 }
 
 pub fn env_file(at: &Path, env: &[(String, OsString)]) -> Result<(), String> {
@@ -242,7 +244,7 @@ pub fn wrapped(
         command.arg("--uid").arg(net.uid.to_string());
         command.arg("--gid").arg(net.gid.to_string());
     }
-    for path in rules.read.iter().filter(|path| !device(path)) {
+    for path in rules.read.iter().filter(|path| !own_mount(path)) {
         command.arg("--ro-bind-try").arg(path).arg(path);
     }
     let mut resolv_read = None;
@@ -282,7 +284,15 @@ pub fn wrapped(
     if mounts.net.is_some() {
         command.arg("--listen");
     }
-    for path in rules.read.iter().chain(resolv_read.iter()) {
+    let read = rules
+        .read
+        .iter()
+        .map(PathBuf::as_path)
+        .filter(|path| !path.starts_with(PROC));
+    let read = std::iter::once(Path::new(PROC))
+        .chain(read)
+        .chain(resolv_read.as_deref());
+    for path in read {
         command.arg("--read").arg(path);
     }
     for path in &rules.write {
@@ -487,7 +497,7 @@ mod tests {
             ]
         );
         assert_eq!(after(&args, "--chdir"), ["/w/run/work"]);
-        assert_eq!(after(&args, "--read"), ["/usr", "/dev/urandom"]);
+        assert_eq!(after(&args, "--read"), ["/proc", "/usr", "/dev/urandom"]);
         assert_eq!(
             after(&args, "--write"),
             ["/w/run/work", "/w/run/cache", "/dev/null"]
@@ -501,6 +511,36 @@ mod tests {
         assert_eq!(tail, ["/usr/bin/sh", "-c", "make"]);
         let confine = args.iter().position(|arg| arg == "confine").unwrap();
         assert_eq!(args[confine - 1], "machine");
+    }
+
+    #[test]
+    fn a_run_reads_its_own_proc_and_a_proc_read_path_never_binds_the_hosts() {
+        let rules = sandbox::Rules {
+            read: vec!["/proc".into(), "/usr".into(), "/proc/self".into()],
+            write: vec!["/w/run/work".into()],
+            connect: vec![],
+            listen: false,
+        };
+        let mounts = Mounts {
+            dir: Path::new("/w/r-1"),
+            at: Path::new("/w/run"),
+            cache: None,
+            net: None,
+        };
+        let command = wrapped(
+            Path::new("/opt/bwrap"),
+            &rules,
+            &mounts,
+            Path::new("/w/run/work"),
+            Path::new("/w/r-1/env"),
+            Path::new("/usr/bin/true"),
+            &[],
+        )
+        .unwrap();
+        let args = texts(&command);
+        assert_eq!(after(&args, "--proc"), ["/proc"]);
+        assert_eq!(after(&args, "--ro-bind-try"), ["/usr"]);
+        assert_eq!(after(&args, "--read"), ["/proc", "/usr"]);
     }
 
     #[test]
