@@ -644,9 +644,16 @@ as `halo-<platform>` (ops/README.md § A ducktape release). It needs no valset r
 connection and egress takes any key's `Serve`, so nothing about where the halo
 node runs goes on chain. `halo serve --node <url> --halo <bind> --relay-key <hex>
 --relay-halo <host:port>` names the member behind `--node` by its node key and
-its registered halo address, both public in valset. It seats and dials that
-member at start, then reads the members and halo's lane table from `--node` over
-HTTP, seats every member and opens the lane to one of them: any member relays.
+its registered halo address, both public in valset. It keeps every relay it has
+known in `halo-peers.json` in its workspace, with each one's last registered halo
+address and when it last served, and the last lane table it read, and only ever
+adds to it:
+that member at start, then each round the members and halo's lane table it
+reads from `--node` over HTTP. A cleared halo address, a member's row gone, or a
+read that fails or does not decode takes nothing out: the round seats what the
+book holds and dials the relay that served last first; a moved address replaces
+the one before. Only what the chain or the Join seed says changes a seat, so a
+round that fails does not cut its own backoff short. Any member relays.
 `halo run` runs the halo node a workspace joined as (setup's Join) with its web
 app and the node API below, and `ducktape run` of such a workspace runs the same.
 That node, its relay, sends it
@@ -676,8 +683,8 @@ its HTTPS address, when listed. A failed HTTPS attempt does not suppress
 later demands while the relay's membership and addresses stay the same.
 With no member reachable it waits until one links; after a round in which
 every relay it reached dropped it, it waits for the next block. When a read
-of its node fails (status, seating, the halo program's changes or the next
-block), or it reaches every member and none serves the lane, the round
+of its node fails (status, the halo program's changes or the next block), or
+it reaches every member and none serves the lane, the round
 ends and the halo node tries again a block time later, for as long as it runs,
 logging `egress_node_lost` at the first failure and at each power of two
 after. A round in which the relays tell the halo node nothing (no session message

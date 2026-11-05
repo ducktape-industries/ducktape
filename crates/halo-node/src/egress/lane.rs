@@ -31,7 +31,10 @@ use noded::{Client, Error, Result, Workspace, seating};
 
 use crate::LightNode;
 
+pub(crate) mod book;
 pub(crate) mod vouched;
+
+use book::Book;
 
 use crate::egress::wasm::Runner;
 
@@ -150,12 +153,16 @@ pub async fn serve_as_halo_node<E: commonware_runtime::Metrics>(
     let sources = upstream.sources();
     server.wasm = Arc::new(Runner::new(sources.clone(), upstream.light.clone()));
     let mut linked = halo.link_changes(&relay);
-    halo.seat([Seat {
+    server.book.add([Seat {
         key: relay,
         halo: Some(relay_halo),
         https: None,
         validator: true,
     }]);
+    halo.seat(server.book.seats());
+    if let Some(lanes) = server.book.lanes() {
+        halo.plane().lanes(lanes);
+    }
     let mut block_time = None;
     let mut lost: u64 = 0;
     let mut attempts: u64 = 0;
@@ -277,19 +284,34 @@ async fn serve_round(
         .cloned()
         .map_err(Error::Refused)?;
     let mut relisted = client.changes(&listing).await?;
-    let seating = seating(client, &server.key, &status).await?;
-    let seated: Vec<PublicKey> = seating.seats.iter().map(|seat| seat.key.clone()).collect();
+    match seating(client, &server.key, &status).await {
+        Ok(seating) => {
+            server.book.add(seating.seats);
+            server.book.keep_lanes(&seating.lanes);
+        }
+        Err(error) => tracing::debug!(
+            target: TARGET,
+            event = "egress_seating_unread",
+            %error,
+            "the halo node could not read the chain's members or lanes; it dials the relays it knows"
+        ),
+    }
+    let seats = server.book.seats();
+    let seated: Vec<PublicKey> = seats.iter().map(|seat| seat.key.clone()).collect();
     let proven = server.proven_members(&seated).await?;
     let relays: Vec<PublicKey> = seated
         .into_iter()
         .filter(|key| vouched::relayable(proven.as_deref(), &server.distrusted, key))
         .collect();
-    halo.seat(seating.seats);
-    halo.plane().lanes(seating.lanes);
-    let order: Vec<PublicKey> = halo
-        .members()
-        .candidates(halo.me(), None, false)
+    halo.seat(seats);
+    if let Some(lanes) = server.book.lanes() {
+        halo.plane().lanes(lanes);
+    }
+    let order: Vec<PublicKey> = server
+        .book
+        .by_last_served()
         .into_iter()
+        .filter(|key| key != halo.me())
         .filter(|key| relays.contains(key))
         .collect();
     let mut served = false;
@@ -323,6 +345,9 @@ async fn serve_round(
         }));
         let heard = server.session(stream).await;
         relaying.send_replace(None);
+        if heard {
+            server.book.served(&relay);
+        }
         *lost = if server.took { 1 } else { *lost + 1 };
         if lost.is_power_of_two() {
             tracing::info!(
@@ -349,6 +374,7 @@ async fn serve_round(
 
 struct Server {
     key: PrivateKey,
+    book: Book,
     station: Arc<Station>,
     reloads: watch::Receiver<Arc<Serving>>,
     desk: Desk,
@@ -413,6 +439,7 @@ impl Server {
         desk.offer(offering(&station.current()));
         Server {
             key,
+            book: Book::open(&station.dir()),
             station,
             reloads,
             desk,

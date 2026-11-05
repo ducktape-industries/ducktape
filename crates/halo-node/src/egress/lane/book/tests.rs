@@ -1,0 +1,100 @@
+use abi::role::halo::Class;
+use commonware_cryptography::Signer as _;
+use commonware_cryptography::ed25519::PrivateKey;
+
+use super::*;
+
+fn key(seed: u64) -> PublicKey {
+    PrivateKey::from_seed(seed).public_key()
+}
+
+fn seat(seed: u64, halo: Option<&str>) -> Seat {
+    Seat {
+        key: key(seed),
+        halo: halo.map(str::to_owned),
+        https: None,
+        validator: true,
+    }
+}
+
+fn halo_of(book: &Book, seed: u64) -> Option<String> {
+    book.seats()
+        .into_iter()
+        .find(|seat| seat.key == key(seed))
+        .and_then(|seat| seat.halo)
+}
+
+#[test]
+fn a_cleared_or_missing_row_keeps_the_relay_and_its_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut book = Book::open(dir.path());
+    book.add([seat(75, Some("relay:4433"))]);
+    book.add([seat(75, None)]);
+    book.add([seat(4, Some("other:4433"))]);
+    assert_eq!(halo_of(&book, 75).as_deref(), Some("relay:4433"));
+    assert_eq!(book.seats().len(), 2);
+}
+
+#[test]
+fn the_book_survives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut book = Book::open(dir.path());
+    book.add([seat(75, Some("relay:4433"))]);
+    let lanes = vec![Lane {
+        name: "ducktape/egress".into(),
+        id: 9,
+        cap: Class::Member,
+        enabled: true,
+        pinned: false,
+        since: 1,
+    }];
+    book.keep_lanes(&lanes);
+    let reopened = Book::open(dir.path());
+    assert_eq!(halo_of(&reopened, 75).as_deref(), Some("relay:4433"));
+    assert_eq!(reopened.lanes(), Some(lanes));
+}
+
+#[test]
+fn a_moved_address_replaces_the_old_and_a_cleared_one_keeps_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut book = Book::open(dir.path());
+    book.add([seat(75, Some("old:4433"))]);
+    book.add([seat(75, Some("new:4433"))]);
+    assert_eq!(halo_of(&book, 75).as_deref(), Some("new:4433"));
+    book.add([seat(75, None)]);
+    assert_eq!(halo_of(&book, 75).as_deref(), Some("new:4433"));
+}
+
+#[test]
+fn the_same_rows_again_leave_the_seats_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut book = Book::open(dir.path());
+    book.add([seat(75, Some("relay:4433")), seat(4, None)]);
+    let seated = book.seats();
+    book.served(&key(75));
+    book.add([seat(75, None), seat(4, None)]);
+    assert_eq!(book.seats(), seated);
+}
+
+#[test]
+fn the_relay_that_served_last_is_dialed_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut book = Book::open(dir.path());
+    book.add([seat(1, Some("one:1")), seat(2, Some("two:2"))]);
+    assert_eq!(book.by_last_served(), vec![key(1), key(2)]);
+    book.served(&key(2));
+    assert_eq!(book.by_last_served(), vec![key(2), key(1)]);
+}
+
+#[test]
+fn an_undecodable_book_starts_empty_and_is_rewritten() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(FILE), b"not json").unwrap();
+    let mut book = Book::open(dir.path());
+    assert!(book.seats().is_empty());
+    book.add([seat(75, Some("relay:4433"))]);
+    assert_eq!(
+        halo_of(&Book::open(dir.path()), 75).as_deref(),
+        Some("relay:4433")
+    );
+}

@@ -163,6 +163,10 @@ impl Station {
         self.reload().map_err(|refused| refused.to_string())
     }
 
+    pub(crate) fn dir(&self) -> std::path::PathBuf {
+        self.workspace.dir().to_path_buf()
+    }
+
     pub(crate) fn accounts(&self) -> Accounts {
         self.accounts.clone()
     }
