@@ -920,14 +920,20 @@ enum WalletVerb {
     #[command(about = "make a key the one that signs")]
     Use { name: String },
     #[command(
-        about = "sign with the active key a consent to a key joining an account, and print it as the \
-                 JSON identity's add_key op takes as its consent"
+        about = "sign with the active key, or with --node-key the node's own, a consent to a key \
+                 joining an account, and print it as the JSON identity's add_key op takes as its \
+                 consent"
     )]
     Consent {
         #[arg(long, help = "the account the key joins")]
         account: u64,
-        #[arg(long, help = "the joining key in hex [default: the active key]")]
+        #[arg(long, help = "the joining key in hex [default: the signing key]")]
         key: Option<String>,
+        #[arg(
+            long,
+            help = "sign with the node's identity.key in place of the active wallet key"
+        )]
+        node_key: bool,
         #[arg(long, value_enum, default_value_t = KeyScheme::Ed25519, help = "the joining key's scheme")]
         scheme: KeyScheme,
         #[arg(
@@ -1589,9 +1595,13 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
             scheme,
             network,
             expires,
+            node_key,
         }) => {
             let key = key.map(hex::decode).transpose().sentence()?;
-            let signer = signer(workspace)?;
+            let signer = match node_key {
+                true => workspace.identity().sentence()?,
+                false => signer(workspace)?,
+            };
             let asked = json::Consenting {
                 account,
                 key,
@@ -2472,11 +2482,15 @@ mod tests {
             scheme,
             network,
             expires,
+            node_key,
         }) = parsed.unwrap().verb
         else {
             panic!("not a consent");
         };
-        assert_eq!((account, key, network, expires), (18, None, None, None));
+        assert_eq!(
+            (account, key, network, expires, node_key),
+            (18, None, None, None, false)
+        );
         assert_eq!(Scheme::from(scheme), Scheme::Ed25519);
         let passkey = [
             "ducktape",
@@ -2488,6 +2502,20 @@ mod tests {
             "secp256r1",
         ];
         assert!(Cli::try_parse_from(passkey).is_ok());
+        let by_node = [
+            "ducktape",
+            "wallet",
+            "consent",
+            "--account",
+            "75",
+            "--node-key",
+        ];
+        let Verb::Wallet(WalletVerb::Consent { node_key, .. }) =
+            Cli::try_parse_from(by_node).unwrap().verb
+        else {
+            panic!("not a consent");
+        };
+        assert!(node_key);
     }
 
     fn run(args: &[&str]) -> Result<Cli, clap::Error> {

@@ -556,6 +556,14 @@ which only the validators' vote schedules. A motion passes when more than two th
 the current validators vote for it. `ducktape leave` takes the node out; the last validator cannot
 leave. Each prints the block that carried it.
 
+A validator also votes through the account that manages a program account its
+node key sits on, from any of that manager's keys: the manager makes the
+account (identity `create_agent`), the node signs its key's consent with
+`ducktape wallet consent --node-key --account <n>`, and the manager sends
+identity `add_key` with it. From then on the manager's valset `vote` counts
+for that validator, and valset `voices` with a key names the validators it
+votes for.
+
 The workspace (`--workspace`, default `$DUCKTAPE_HOME` else `~/.ducktape`)
 holds `identity.key` (unless `--node-keys <dir>` names the directory holding it
 and `machine.key`, as a deployment does so that a copy of the workspace holds no
@@ -1591,6 +1599,7 @@ ducktape changes ping                   # follow a program's confirmed writes
 ducktape query files '"head"'           # a signed read-only call, written and answered as JSON
 ducktape query ping --raw request.bin   # the same with borsh bytes, from a file or stdin
 ducktape wallet consent --account 18    # the active key's consent to a key joining account 18, as AddKey's JSON
+ducktape wallet consent --node-key --account 75  # identity.key's consent to joining account 75, as AddKey's JSON
 ducktape mcp                            # the Model Context Protocol on stdio for any MCP client: network_schema, network_query, network_call, files_read, files_write, signed by the active key, which must act as an agent account
 ducktape programs                       # every program and its code blob
 ducktape blob get sha256:…              # a blob's framed bytes
