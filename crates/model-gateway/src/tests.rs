@@ -90,7 +90,6 @@ fn granted(expires_at: u64) -> Account {
             refresh: "old-refresh".into(),
             token_url: "https://auth.example.com/token".into(),
             client_id: "client".into(),
-            scopes: vec!["a".into(), "b".into()],
             form: false,
         }),
         headers: vec![("extra".into(), "yes".into())],
@@ -183,7 +182,7 @@ async fn a_grant_near_its_expiry_is_refreshed_and_its_rotated_token_kept() {
     assert!(headers.contains(&("extra".to_owned(), "yes".to_owned())));
     let asked = provider.asked();
     assert_eq!(field(&asked[0].1, "refresh_token"), "old-refresh");
-    assert_eq!(field(&asked[0].1, "scope"), "a b");
+    assert!(asked[0].1.iter().all(|(key, _)| key != "scope"));
     let reopened = Gateway::open(dir.path().join("model-accounts.json")).unwrap();
     let Auth::Grant(kept) = reopened.account("sub").unwrap().auth else {
         panic!()
@@ -192,6 +191,23 @@ async fn a_grant_near_its_expiry_is_refreshed_and_its_rotated_token_kept() {
         (kept.refresh.as_str(), kept.expires_at),
         ("new-refresh", 3_600_000)
     );
+}
+
+#[tokio::test]
+async fn a_kept_grant_that_names_its_login_scopes_refreshes_without_asking_for_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("model-accounts.json");
+    let mut kept = serde_json::to_value([granted(0)]).unwrap();
+    let scopes = ["org:create_api_key", "user:profile", "user:inference"];
+    kept[0]["auth"]["grant"]["scopes"] = serde_json::json!(scopes);
+    std::fs::write(&path, kept.to_string()).unwrap();
+    let gateway = Gateway::open(path).unwrap();
+    let fresh = serde_json::json!({ "access_token": "new-access", "expires_in": 3600 });
+    let provider = Provider::answering(vec![fresh]);
+    let (_, headers) = gateway.reach("sub", &provider, 0, false).await.unwrap();
+    assert!(headers.contains(&("authorization".to_owned(), "Bearer new-access".to_owned())));
+    let asked = provider.asked();
+    assert!(asked[0].1.iter().all(|(key, _)| key != "scope"));
 }
 
 #[tokio::test]

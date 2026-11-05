@@ -155,7 +155,6 @@ pub(crate) async fn finish(
         refresh,
         token_url: facts.token_url,
         client_id: facts.client_id,
-        scopes: facts.scopes,
         form: facts.form,
     };
     Ok(Account {

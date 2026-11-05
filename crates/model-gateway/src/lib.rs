@@ -44,8 +44,6 @@ pub struct Grant {
     pub token_url: String,
     pub client_id: String,
     #[serde(default)]
-    pub scopes: Vec<String>,
-    #[serde(default)]
     pub form: bool,
 }
 

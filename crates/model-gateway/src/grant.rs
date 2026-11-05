@@ -1,5 +1,6 @@
-//! An OAuth2 grant kept fresh: a refresh-token grant posted to the token URL, its rotated refresh
-//! token kept, a minute before the access token expires or when the provider refused it.
+//! An OAuth2 grant kept fresh: a refresh-token grant posted to the token URL with no scope, so the
+//! provider keeps the scope it granted, its rotated refresh token kept, a minute before the access
+//! token expires or when the provider refused it.
 use serde::Deserialize;
 
 use crate::{Grant, Refused};
@@ -66,15 +67,11 @@ pub(crate) async fn refreshed(
     exchange: &impl Exchange,
     now_ms: u64,
 ) -> Result<Grant, Refused> {
-    let mut fields = vec![
+    let fields = [
         ("grant_type".to_owned(), "refresh_token".to_owned()),
         ("refresh_token".to_owned(), grant.refresh.clone()),
         ("client_id".to_owned(), grant.client_id.clone()),
     ];
-    let scoped = !grant.scopes.is_empty();
-    if scoped {
-        fields.push(("scope".to_owned(), grant.scopes.join(" ")));
-    }
     let tokens = tokens(exchange, &grant.token_url, grant.form, &fields).await?;
     Ok(Grant {
         expires_at: expires_at(&tokens, now_ms),
