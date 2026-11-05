@@ -154,7 +154,7 @@ impl Workspace {
     }
 
     pub fn founder_halo(&self) -> Workspace {
-        self.clone().node_keys_in(self.keys.join(FOUNDER_HALO))
+        self.clone().node_keys_in(self.dir.join(FOUNDER_HALO))
     }
 
     pub fn identity_or_create(&self, rng: impl CryptoRng) -> Result<ed25519::PrivateKey> {
@@ -1016,6 +1016,25 @@ mod tests {
                 refused.to_string().contains("ducktape fork new"),
                 "{refused}"
             );
+        });
+    }
+
+    #[test]
+    fn the_node_halo_key_is_minted_in_the_home_wherever_the_node_keys_are() {
+        let home = tempfile::tempdir().unwrap();
+        let keys = tempfile::tempdir().unwrap();
+        let elsewhere = Workspace::at(home.path()).node_keys_in(keys.path());
+        let own = Workspace::at(home.path());
+        commonware_runtime::deterministic::Runner::default().start(|mut context| async move {
+            let minted = elsewhere
+                .founder_halo()
+                .identity_or_create(&mut context)
+                .unwrap();
+            assert!(home.path().join("halo").join("identity.key").exists());
+            let in_the_keys = std::fs::read_dir(keys.path()).unwrap().count();
+            assert_eq!(in_the_keys, 0, "the halo key went to the node keys");
+            let read = own.founder_halo().identity().unwrap();
+            assert_eq!(read.public_key(), minted.public_key());
         });
     }
 

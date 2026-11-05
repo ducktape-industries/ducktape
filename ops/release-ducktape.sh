@@ -57,9 +57,9 @@ if [[ "$what" == web ]]; then
 fi
 
 case "$what" in
-  x86_64-unknown-linux-gnu) name=ducktape-linux-x86_64 ;;
-  aarch64-unknown-linux-gnu) name=ducktape-linux-aarch64 ;;
-  aarch64-apple-darwin) name=ducktape-macos-aarch64 ;;
+  x86_64-unknown-linux-gnu) platform=linux-x86_64 ;;
+  aarch64-unknown-linux-gnu) platform=linux-aarch64 ;;
+  aarch64-apple-darwin) platform=macos-aarch64 ;;
   *) echo "no release is built for $what" >&2; exit 1 ;;
 esac
 sha=$(cat "${NEEDS:?the outputs of the programs job}/programs/programs.sha256")
@@ -73,7 +73,10 @@ if [[ "$what" == aarch64-unknown-linux-gnu && "$(uname -m)" != aarch64 ]]; then
   export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
 fi
 cd "$repo"
-cargo build --locked --release -p node-bin --target "$what"
-cp "${CARGO_TARGET_DIR:-$repo/target}/$what/release/ducktape" "$out/$name"
-(cd "$out" && digest "$name" > "$name.sha256")
-echo "$name, fetching $DUCKTAPE_PROGRAMS_URL and $DUCKTAPE_WEB_URL"
+cargo build --locked --release -p node-bin -p halo-bin --target "$what"
+for binary in ducktape halo; do
+  name=$binary-$platform
+  cp "${CARGO_TARGET_DIR:-$repo/target}/$what/release/$binary" "$out/$name"
+  (cd "$out" && digest "$name" > "$name.sha256")
+done
+echo "ducktape-$platform and halo-$platform, fetching $DUCKTAPE_PROGRAMS_URL and $DUCKTAPE_WEB_URL"

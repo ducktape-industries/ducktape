@@ -1139,9 +1139,7 @@ fn execute(cli: Cli) -> Result<(), String> {
                 let attached = attached_halo_node(&workspace, &running)?;
                 println!("http {}", running.http);
                 let halo = async move {
-                    if let Some(halo) = attached
-                        && let Err(error) = halo.await
-                    {
+                    if let Err(error) = attached.await {
                         tracing::warn!(
                             target: "ducktape::egress",
                             event = "halo_node_stopped",
@@ -1887,11 +1885,9 @@ enum SetUpEnded {
 fn attached_halo_node(
     workspace: &Workspace,
     running: &noded::Running<commonware_runtime::tokio::Context>,
-) -> Result<Option<impl Future<Output = noded::Result<()>> + use<>>, String> {
+) -> Result<impl Future<Output = noded::Result<()>> + use<>, String> {
     let halo = workspace.founder_halo();
-    if halo.identity().is_err() {
-        return Ok(None);
-    }
+    halo.identity_or_create(running.child("halo")).sentence()?;
     let attached = running.attached_halo_node().sentence()?;
     let http = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).sentence()?;
     let udp = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).sentence()?;
@@ -1913,9 +1909,10 @@ fn attached_halo_node(
     }
     let reloads = running.halo_node_beside(http.local_addr().sentence()?);
     let context = running.child("halo");
-    Ok(Some(async move {
+    let node = async move {
         halo_node::run_halo_node(&context, halo, attached, http, udp, Some(reloads)).await
-    }))
+    };
+    Ok(node)
 }
 
 #[cfg(unix)]

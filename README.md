@@ -639,7 +639,8 @@ on the plane by setting `log = 'info,ducktape::egress=debug'` in the halo node's
 
 A halo node is a key with no node of its own: the `halo` binary, holding no
 consensus and no state, which serves egress over halo's lane `ducktape/egress`,
-which the validators' vote opens. It needs no valset row: halo takes any key's
+which the validators' vote opens. Each release publishes it beside `ducktape`
+as `halo-<platform>` (ops/README.md § A ducktape release). It needs no valset row: halo takes any key's
 connection and egress takes any key's `Serve`, so nothing about where the halo
 node runs goes on chain. `halo serve --node <url> --halo <bind> --relay-key <hex>
 --relay-halo <host:port>` names the member behind `--node` by its node key and
@@ -1552,9 +1553,13 @@ on there and the cap is the address-space limit. The `machine_limits` event says
 `memory_undelegated`, `cgroup_unmade` or `cgroup_unset`). `cpus`, `nice` and
 `memory` are applied only on Linux; elsewhere a machine with any of them set
 refuses to start. The machine itself sits in the leaf `machine/agent`, and a
-run inherits all of these limits. On a founder computer that offers compute,
+run inherits all of these limits. `ducktape run` runs a full node's own halo
+node beside it, keyed by `halo/identity.key` in the workspace folder (there
+even when `--node-keys` names another folder, which may be read-only), which
+it mints at start where the workspace holds none (setup's Found mints it too),
+so a workspace made before halo nodes still serves its egress. On a founder computer that offers compute,
 `ducktape run` runs the machines `[machine]` names in its own process, attached
-to its own halo node (`keys/halo`); there `cpus`, `nice` and `memory` are
+to that halo node; there `cpus`, `nice` and `memory` are
 refused, since they would bound the node as well. The `on` key is gone: a
 `node.toml` that still sets it is refused by name.
 
