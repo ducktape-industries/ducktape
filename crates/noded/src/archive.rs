@@ -16,11 +16,17 @@ pub(crate) async fn placed(
 ) -> Result<PathBuf> {
     let folder = dir.join(name);
     let wanted = hex::encode(sha256);
-    let kept = std::fs::read_to_string(folder.join(UNPACKED_SUM)).ok();
-    let unpacked_before = kept.is_some_and(|kept| kept.trim() == wanted);
+    let unpacked_before = unpacked(dir, name).is_some_and(|kept| kept == wanted);
     if unpacked_before {
         return Ok(folder);
     }
+    let bytes = fetched(name, url, sha256).await?;
+    let part = dir.join(format!("{name}.part"));
+    unpacked_from(bytes, wanted, part, folder.clone()).await?;
+    Ok(folder)
+}
+
+pub(crate) async fn fetched(name: &str, url: &str, sha256: &[u8; 32]) -> Result<bytes::Bytes> {
     let failed = |what: &str, error: &dyn std::fmt::Display| {
         Error::Setup(format!("the {name} at {url}: {what}: {error}"))
     };
@@ -37,26 +43,69 @@ pub(crate) async fn placed(
     let got: [u8; 32] = Sha256::digest(&bytes).into();
     if got != *sha256 {
         return Err(Error::Setup(format!(
-            "the {name} at {url} are not the ones this build names: sha256 {} is not {wanted}",
-            hex::encode(got)
+            "the {name} at {url} are not the ones this build names: sha256 {} is not {}",
+            hex::encode(got),
+            hex::encode(sha256)
         )));
     }
-    let part = dir.join(format!("{name}.part"));
-    let unpacking = (part, folder.clone());
-    let unpacked = tokio::task::spawn_blocking(move || unpack(&bytes, &wanted, unpacking));
+    Ok(bytes)
+}
+
+async fn unpacked_from(
+    bytes: bytes::Bytes,
+    sum: String,
+    part: PathBuf,
+    folder: PathBuf,
+) -> Result<()> {
+    let unpacked = tokio::task::spawn_blocking(move || unpack(&bytes, &sum, (part, folder)));
     unpacked
         .await
-        .map_err(|error| Error::Setup(error.to_string()))??;
-    Ok(folder)
+        .map_err(|error| Error::Setup(error.to_string()))?
+}
+
+pub(crate) fn unpacked(dir: &Path, name: &str) -> Option<String> {
+    let kept = std::fs::read_to_string(dir.join(name).join(UNPACKED_SUM)).ok()?;
+    Some(kept.trim().to_owned())
+}
+
+pub(crate) async fn unpacked_once(
+    bytes: bytes::Bytes,
+    sum: String,
+    part: PathBuf,
+    folder: PathBuf,
+) -> Result<()> {
+    let unpacked = tokio::task::spawn_blocking(move || unpack_once(&bytes, &sum, &part, &folder));
+    unpacked
+        .await
+        .map_err(|error| Error::Setup(error.to_string()))?
 }
 
 fn unpack(archive: &[u8], sum: &str, (part, folder): (PathBuf, PathBuf)) -> Result<()> {
     std::fs::remove_dir_all(&part).ok();
-    let decoded = zstd::stream::read::Decoder::new(archive)?;
-    tar::Archive::new(decoded).unpack(&part)?;
-    std::fs::write(part.join(UNPACKED_SUM), sum)?;
+    unpack_into(archive, sum, &part)?;
     std::fs::remove_dir_all(&folder).ok();
     std::fs::rename(&part, &folder)?;
+    Ok(())
+}
+
+pub(crate) fn unpack_once(archive: &[u8], sum: &str, part: &Path, folder: &Path) -> Result<()> {
+    std::fs::remove_dir_all(part).ok();
+    let unpacked =
+        unpack_into(archive, sum, part).and_then(|()| Ok(std::fs::rename(part, folder)?));
+    std::fs::remove_dir_all(part).ok();
+    let whole =
+        std::fs::read_to_string(folder.join(UNPACKED_SUM)).is_ok_and(|kept| kept.trim() == sum);
+    let placed_by_another = unpacked.is_err() && whole;
+    if placed_by_another {
+        return Ok(());
+    }
+    unpacked
+}
+
+fn unpack_into(archive: &[u8], sum: &str, part: &Path) -> Result<()> {
+    let decoded = zstd::stream::read::Decoder::new(archive)?;
+    tar::Archive::new(decoded).unpack(part)?;
+    std::fs::write(part.join(UNPACKED_SUM), sum)?;
     Ok(())
 }
 

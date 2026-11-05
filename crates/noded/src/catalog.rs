@@ -11,6 +11,8 @@ use crate::wire::{CatalogAsk, CatalogPage, Offered};
 use crate::workspace::{Founding, Program, View};
 use crate::{Error, Result};
 
+pub mod online;
+
 const FILE: &str = "catalog.toml";
 const MANIFESTS: [&str; 2] = ["agent-ready.toml", "founding.toml"];
 const SYSTEM: [&str; 10] = [
@@ -86,11 +88,21 @@ impl Shelf {
         Ok(Shelf { offered, codes })
     }
 
-    pub fn page(&self, asked: &CatalogAsk) -> CatalogPage {
+    pub fn page(&self, asked: &CatalogAsk) -> std::result::Result<CatalogPage, Refusal> {
         let start = match &asked.after {
-            Some(after) => (self.offered.iter())
-                .position(|offered| offered.id == *after)
-                .map_or(self.offered.len(), |at| at + 1),
+            Some(after) => {
+                let at = (self.offered.iter())
+                    .position(|offered| offered.id == *after)
+                    .ok_or_else(|| {
+                        Refusal::new(
+                            abi::reason::STALE,
+                            format!(
+                                "the catalog this node offers now lists no {after}: list it again from its first page"
+                            ),
+                        )
+                    })?;
+                at + 1
+            }
             None => 0,
         };
         let offered: Vec<Offered> = (self.offered.iter().skip(start))
@@ -99,7 +111,7 @@ impl Shelf {
             .collect();
         let more = start + offered.len() < self.offered.len();
         let next = offered.last().filter(|_| more).map(|last| last.id.clone());
-        CatalogPage { offered, next }
+        Ok(CatalogPage { offered, next })
     }
 
     pub fn framed_for(

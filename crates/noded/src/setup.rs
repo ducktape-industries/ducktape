@@ -243,7 +243,6 @@ async fn founded<E: Context>(
     };
     crate::egress::config::Config::parse(&egress, |_| None, unread)?;
     let folder = std::fs::canonicalize(fetched(workspace, programs).await?)?;
-    workspace.keep_catalog(&folder)?;
     let (mut founding, base) = Founding::read(&crate::catalog::manifest(&folder)?)?;
     crate::catalog::Catalog::read(&folder)?.pick(&mut founding, &asked.picked)?;
     let computes = founding

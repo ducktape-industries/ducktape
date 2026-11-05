@@ -900,7 +900,10 @@ async fn start<E: Context>(
         queried,
         key: identity.clone(),
         machine: workspace.machine_key().ok(),
-        catalog: shelved(workspace),
+        catalog: crate::catalog::online::Online::new(
+            crate::catalog::online::published(),
+            workspace.dir(),
+        ),
         mesh: transport::loopback(p2p),
         halo_self,
         forward,
@@ -1109,19 +1112,6 @@ fn bundles<E: Context>(node: &Node<E>) -> Result<Vec<(u64, Bundle)>> {
             unreadable.bundle, unreadable.refusal.sentence
         ))
     })
-}
-
-fn shelved(workspace: &Workspace) -> std::result::Result<Arc<crate::catalog::Shelf>, abi::Refusal> {
-    let shelf = match workspace.catalog() {
-        Ok(Some(folder)) => crate::catalog::Shelf::read(&folder),
-        Ok(None) => Err(Error::Setup(
-            "this node was not founded from a catalog".to_owned(),
-        )),
-        Err(error) => Err(error),
-    };
-    shelf
-        .map(Arc::new)
-        .map_err(|error| abi::Refusal::new(abi::reason::NOT_FOUND, error.to_string()))
 }
 
 async fn halo_seats<E: Context>(node: &Node<E>, network: &Network) -> Result<Vec<Seat>> {

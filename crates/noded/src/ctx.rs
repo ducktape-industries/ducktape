@@ -88,8 +88,8 @@ impl<E: Context> Ctx<E> {
         Ok(crate::server::consented(key, network, asked))
     }
 
-    pub(crate) fn catalog(&self) -> std::result::Result<Arc<crate::catalog::Shelf>, abi::Refusal> {
-        self.daemon.catalog.clone()
+    pub(crate) fn catalog(&self) -> &crate::catalog::online::Online {
+        &self.daemon.catalog
     }
 
     pub(crate) fn network_id(&self) -> Vec<u8> {

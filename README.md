@@ -876,12 +876,18 @@ and then forgets; a restarted node keeps none, so the sender asks again.
 programs `docs/key-delivery.md` is the manual.
 
 `/v1/catalog` takes a borsh `CatalogAsk { after, limit }` and answers a
-`CatalogPage { offered, next }` of the catalog the node founded from (as setup's
-`Catalog`, in the catalog's order, read once as the node starts from the folder
-setup recorded), so an app adds an app later. `/v1/catalog/put` takes a
+`CatalogPage { offered, next }` of the app catalog of the release channel the
+node was built from (`DUCKTAPE_PUBLISHED`, else
+`https://dl.ducktape.industries/ducktape`), as setup's `Catalog` in the
+catalog's order. A first page (`after` none) reads the channel's `release.json`
+and, unless the workspace's `apps` folder already holds it, downloads the
+`programs-<sha256>.tar.zst` it names, refusing one whose bytes are not that
+sha256; later pages read the same pack. So every node, founded, joined or
+started from a genesis, offers the apps its channel publishes, and a halo node
+answers them from its source, as every `/v1` read. `/v1/catalog/put` takes a
 signed blobs `Put` as `/v1/blob/put` does, without the bytes: the node stages
-each named blob from its own folder's code, refusing a blob the catalog does not
-hold, and pools the frame. `/v1/consent` takes a frame addressed to `$consent`
+each named blob from the code of the pack it last listed, refusing a blob that
+pack does not hold, and pools the frame. `/v1/consent` takes a frame addressed to `$consent`
 carrying a borsh `ConsentAsk { account, generation, expires_at, key }`, signed by the
 node's own key or the operator's (any other key refused `unauthorized`), and
 answers `Consented { key, proof }`: the consent (identity's `Admission` under its

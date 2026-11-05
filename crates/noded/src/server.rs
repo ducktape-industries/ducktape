@@ -887,8 +887,12 @@ async fn catalog<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<CatalogPa
         Ok(asked) => asked,
         Err(refusal) => return Reply::Refused(refusal),
     };
-    match ctx.catalog() {
-        Ok(shelf) => Reply::Answered(shelf.page(&asked)),
+    let shelf = match &asked.after {
+        None => ctx.catalog().newest().await,
+        Some(_) => ctx.catalog().listed().await,
+    };
+    match shelf.and_then(|shelf| shelf.page(&asked)) {
+        Ok(page) => Reply::Answered(page),
         Err(refusal) => Reply::Refused(refusal),
     }
 }
@@ -899,7 +903,7 @@ async fn catalog_put<E: Context>(ctx: Ctx<E>, request: Request) -> Reply<Submitt
         Ok(put) => put,
         Err(unput) => return unput.reply(),
     };
-    let shelf = match ctx.catalog() {
+    let shelf = match ctx.catalog().listed().await {
         Ok(shelf) => shelf,
         Err(refusal) => return Reply::Refused(refusal),
     };

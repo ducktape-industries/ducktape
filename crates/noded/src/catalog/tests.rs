@@ -161,12 +161,14 @@ fn the_catalog_answers_a_page_at_a_time_in_its_own_order() {
     let shelf = super::Shelf::read(dir.path()).unwrap();
     let all = super::offered_in(dir.path()).unwrap();
     let ask = |after: Option<String>, limit| crate::wire::CatalogAsk { after, limit };
-    let first = shelf.page(&ask(None, 2));
+    let first = shelf.page(&ask(None, 2)).unwrap();
     assert_eq!(first.offered, all[..2]);
     assert_eq!(first.next.as_deref(), Some(all[1].id.as_str()));
-    let rest = shelf.page(&ask(first.next, 100));
+    let rest = shelf.page(&ask(first.next, 100)).unwrap();
     assert_eq!(rest.offered, all[2..]);
     assert_eq!(rest.next, None);
+    let unlisted = shelf.page(&ask(Some("gone".to_owned()), 100));
+    assert_eq!(unlisted.unwrap_err().reason, abi::reason::STALE);
 }
 
 #[test]

@@ -493,20 +493,6 @@ impl Workspace {
         Settings::parse(&text).map_err(|reason| Error::Settings { path, reason })
     }
 
-    pub(crate) fn keep_catalog(&self, folder: &Path) -> Result<()> {
-        let folder = folder
-            .to_str()
-            .ok_or_else(|| Error::Setup(format!("{} is not a UTF-8 path", folder.display())))?;
-        self.write_record(CATALOG, &folder.to_owned())
-    }
-
-    pub(crate) fn catalog(&self) -> Result<Option<PathBuf>> {
-        if !self.dir.join(CATALOG).exists() {
-            return Ok(None);
-        }
-        Ok(Some(PathBuf::from(self.read_record::<String>(CATALOG)?)))
-    }
-
     fn read_record<T: BorshDeserialize>(&self, name: &str) -> Result<T> {
         let bytes = std::fs::read(self.dir.join(name))?;
         abi::decode(&bytes).map_err(|refusal| Error::Corrupt(refusal.sentence))
@@ -517,8 +503,6 @@ impl Workspace {
         Ok(std::fs::write(self.dir.join(name), abi::encode(record))?)
     }
 }
-
-const CATALOG: &str = "catalog";
 
 #[cfg(unix)]
 fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
