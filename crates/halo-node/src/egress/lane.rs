@@ -156,6 +156,7 @@ pub async fn serve_as_halo_node<E: commonware_runtime::Metrics>(
     server.wasm = Arc::new(Runner::new(sources.clone(), upstream.light.clone()));
     let light = server.light.clone();
     let relay = first_peer(&halo, &mut server.book, &peers, light.as_deref()).await?;
+    dialing.send_replace(vec![relay.clone()]);
     let mut linked = halo.link_changes(&relay);
     halo.seat(server.book.seats());
     let lanes = match server.book.lanes() {

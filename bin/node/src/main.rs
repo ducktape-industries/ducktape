@@ -1947,7 +1947,7 @@ fn attached_halo_node(
     running: &noded::Running<commonware_runtime::tokio::Context>,
 ) -> Result<impl Future<Output = noded::Result<()>> + use<>, String> {
     let halo = workspace.founder_halo();
-    halo.identity_or_create(running.child("halo")).sentence()?;
+    workspace.halo_identity(running.child("halo")).sentence()?;
     let attached = running.attached_halo_node().sentence()?;
     let http = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).sentence()?;
     let udp = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).sentence()?;

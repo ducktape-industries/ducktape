@@ -1588,10 +1588,12 @@ on there and the cap is the address-space limit. The `machine_limits` event says
 `memory` are applied only on Linux; elsewhere a machine with any of them set
 refuses to start. The machine itself sits in the leaf `machine/agent`, and a
 run inherits all of these limits. `ducktape run` runs a full node's own halo
-node beside it, keyed by `halo/identity.key` in the workspace folder (there
-even when `--node-keys` names another folder, which may be read-only), which
-it mints at start where the workspace holds none (setup's Found mints it too),
-so a workspace made before halo nodes still serves its egress. On a founder computer that offers compute,
+node beside it, keyed by `halo/identity.key` in its node keys folder: the
+workspace, or the folder `--node-keys` names. It mints that key at start only
+where the keys are the workspace's own (setup's Found mints it too), so a
+workspace made before halo nodes still serves its egress; a node whose
+`--node-keys` folder holds no `halo/identity.key` refuses to start rather than
+serve under a key egress names for nothing. On a founder computer that offers compute,
 `ducktape run` runs the machines `[machine]` names in its own process, attached
 to that halo node; there `cpus`, `nice` and `memory` are
 refused, since they would bound the node as well. The `on` key is gone: a

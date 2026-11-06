@@ -159,7 +159,16 @@ impl Workspace {
     }
 
     pub fn founder_halo(&self) -> Workspace {
-        self.clone().node_keys_in(self.dir.join(FOUNDER_HALO))
+        self.clone().node_keys_in(self.keys.join(FOUNDER_HALO))
+    }
+
+    pub fn halo_identity(&self, rng: impl CryptoRng) -> Result<ed25519::PrivateKey> {
+        let halo = self.founder_halo();
+        let keys_elsewhere = self.keys != self.dir;
+        if keys_elsewhere {
+            return halo.identity();
+        }
+        halo.identity_or_create(rng)
     }
 
     pub fn identity_or_create(&self, rng: impl CryptoRng) -> Result<ed25519::PrivateKey> {
@@ -882,6 +891,33 @@ mod tests {
     }
 
     #[test]
+    fn the_halo_key_is_read_from_the_node_keys_and_minted_only_in_a_workspace_holding_its_own() {
+        let home = tempfile::tempdir().unwrap();
+        let keys = tempfile::tempdir().unwrap();
+        let own = tempfile::tempdir().unwrap();
+        let deployed = Workspace::at(home.path()).node_keys_in(keys.path());
+        let path = keys.path().join("halo").join("identity.key");
+        commonware_runtime::deterministic::Runner::default().start(|mut context| async move {
+            let refused = deployed.halo_identity(&mut context);
+            assert!(matches!(refused, Err(Error::NoKey(missing)) if missing == path));
+            assert!(!home.path().join("halo").exists());
+            assert!(!path.exists());
+            let held = Workspace::at(keys.path())
+                .founder_halo()
+                .create_identity(&mut context)
+                .unwrap();
+            let read = deployed.halo_identity(&mut context).unwrap();
+            assert_eq!(read.public_key(), held.public_key());
+            assert!(!home.path().join("halo").exists());
+            let founder = Workspace::at(own.path());
+            let minted = founder.halo_identity(&mut context).unwrap();
+            assert!(own.path().join("halo").join("identity.key").exists());
+            let kept = founder.halo_identity(&mut context).unwrap();
+            assert_eq!(kept.public_key(), minted.public_key());
+        });
+    }
+
+    #[test]
     fn a_machine_key_is_private_reads_back_and_is_never_the_identity_key() {
         let dir = tempfile::tempdir().unwrap();
         let workspace = Workspace::at(dir.path());
@@ -1031,25 +1067,6 @@ mod tests {
                 refused.to_string().contains("ducktape fork new"),
                 "{refused}"
             );
-        });
-    }
-
-    #[test]
-    fn the_node_halo_key_is_minted_in_the_home_wherever_the_node_keys_are() {
-        let home = tempfile::tempdir().unwrap();
-        let keys = tempfile::tempdir().unwrap();
-        let elsewhere = Workspace::at(home.path()).node_keys_in(keys.path());
-        let own = Workspace::at(home.path());
-        commonware_runtime::deterministic::Runner::default().start(|mut context| async move {
-            let minted = elsewhere
-                .founder_halo()
-                .identity_or_create(&mut context)
-                .unwrap();
-            assert!(home.path().join("halo").join("identity.key").exists());
-            let in_the_keys = std::fs::read_dir(keys.path()).unwrap().count();
-            assert_eq!(in_the_keys, 0, "the halo key went to the node keys");
-            let read = own.founder_halo().identity().unwrap();
-            assert_eq!(read.public_key(), minted.public_key());
         });
     }
 
