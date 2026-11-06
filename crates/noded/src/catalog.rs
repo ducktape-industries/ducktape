@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use abi::Refusal;
 use serde::Deserialize;
 
-use crate::wire::{CatalogAsk, CatalogPage, Offered};
+use crate::wire::{
+    CatalogAsk, CatalogPage, Offered, OnboardingAsk, OnboardingFile, OnboardingPage,
+};
 use crate::workspace::{Founding, Program, View};
 use crate::{Error, Result};
 
@@ -78,6 +80,7 @@ pub fn offered_in(folder: &Path) -> Result<Vec<Offered>> {
 pub struct Shelf {
     offered: Vec<Offered>,
     codes: Vec<(blob::contract::Entry, PathBuf)>,
+    onboarding: Vec<OnboardingFile>,
 }
 
 impl Shelf {
@@ -85,7 +88,12 @@ impl Shelf {
         let (founding, _) = Founding::read(&manifest(folder)?)?;
         let shelved = Catalog::read(folder)?.shelved(&founding)?;
         let (offered, codes) = shelved.into_iter().unzip();
-        Ok(Shelf { offered, codes })
+        let onboarding = crate::onboarding::read(folder)?;
+        Ok(Shelf {
+            offered,
+            codes,
+            onboarding,
+        })
     }
 
     pub fn page(&self, asked: &CatalogAsk) -> std::result::Result<CatalogPage, Refusal> {
@@ -112,6 +120,10 @@ impl Shelf {
         let more = start + offered.len() < self.offered.len();
         let next = offered.last().filter(|_| more).map(|last| last.id.clone());
         Ok(CatalogPage { offered, next })
+    }
+
+    pub fn onboarding(&self, asked: &OnboardingAsk) -> OnboardingPage {
+        crate::onboarding::page(&self.onboarding, asked)
     }
 
     pub fn framed_for(

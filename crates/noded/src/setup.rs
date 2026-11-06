@@ -3,6 +3,7 @@
 //! key as the founder, or joins one with this node as a halo node and its key as the operator.
 use std::net::{Ipv4Addr, SocketAddr, TcpListener as Bound, UdpSocket};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Bytes;
@@ -117,6 +118,10 @@ pub async fn set_up<E: Context>(
         node: node.clone(),
         halo: candidates(halo),
     };
+    let online = Arc::new(crate::catalog::online::Online::new(
+        crate::catalog::online::published(),
+        workspace.dir(),
+    ));
     let mut set_up = None;
     while let Some((ask, reply)) = asked.recv().await {
         let answer = match ask {
@@ -162,6 +167,17 @@ pub async fn set_up<E: Context>(
                 },
                 Err(error) => SetupAnswer::Refused(error.to_string()),
             },
+            SetupAsk::Onboarding(asked) => {
+                let online = online.clone();
+                tokio::spawn(async move {
+                    let answer = match online.listed().await {
+                        Ok(shelf) => SetupAnswer::Onboarding(shelf.onboarding(&asked)),
+                        Err(refusal) => SetupAnswer::Refused(refusal.sentence),
+                    };
+                    reply.send(answer).ok();
+                });
+                continue;
+            }
         };
         let done = matches!(
             answer,

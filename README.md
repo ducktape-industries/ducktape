@@ -429,6 +429,11 @@ program or view by id, with its title, line, the roles it fills, whether the
 founding file founds it, whether it is required (it fills a role the kernel
 needs), what it needs and what needs it, its code's blob id and framed length and
 its params; a folder without `catalog.toml` offers nothing.
+`Onboarding { after, limit }` answers a page of the files under `onboarding/` of
+the release channel's newest programs pack (the pack `/v1/catalog` offers, so
+an app seeds a new network with what the channel publishes now, not with what
+this binary was built with), in path order with their bytes, and `next` naming
+the last one when more follow; a pack without `onboarding/` answers none.
 `Found { network, time, founder, halo, services, picked }` founds the network from
 a programs folder (its `agent-ready.toml`, else its `founding.toml`), keeping of
 what the catalog offers only `picked`, every required program and all they need

@@ -24,6 +24,7 @@ mod logs;
 pub mod machine;
 mod mesh;
 mod network;
+mod onboarding;
 mod page;
 mod pool;
 mod published;

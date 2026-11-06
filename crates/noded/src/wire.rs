@@ -243,12 +243,31 @@ pub struct Join {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct OnboardingAsk {
+    pub after: Option<String>,
+    pub limit: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct OnboardingPage {
+    pub files: Vec<OnboardingFile>,
+    pub next: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct OnboardingFile {
+    pub path: String,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub enum SetupAsk {
     Facts,
     Found(Found),
     Accounts(AccountsAsk),
     Join(Join),
     Catalog,
+    Onboarding(OnboardingAsk),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -267,6 +286,7 @@ pub enum SetupAnswer {
         node: Vec<u8>,
     },
     Catalog(Vec<Offered>),
+    Onboarding(OnboardingPage),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
