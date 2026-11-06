@@ -30,6 +30,7 @@ mod page;
 mod pool;
 mod published;
 mod query;
+mod readers;
 mod reads;
 mod relay;
 mod retain;

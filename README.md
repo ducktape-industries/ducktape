@@ -1640,6 +1640,25 @@ verifies under it and no account holds it, so a read that needs a signer's key
 or an account refuses it as it refuses a stranger. No code may read the empty
 key as a real one.
 
+Who may read what a node answers is the access role's read lists
+(`access::Query::Readable`). A network with none answers every read as
+above. Once the validators' vote sets one, every read names its reader with a
+read pass: a frame signed under the namespace `ducktape:read`
+(`node::Frame::sign_read(key, network, anchor)`, anchored like a signed
+query and refused once its anchor leaves `host::ANCHOR_WINDOW`), in hex, as
+the header `ducktape-read` or, on a socket, the parameter `?read=`. A node
+that judges reads says `reads` in `/v1/status` capabilities. The node judges
+a query, a change stream (`/v1/changes`) or a watch (`/v1/watch`) of a
+program by whether its reader may read that program (a socket once, as it
+opens; each standing query at every run), and the program list by the same
+lists. Blocks, frames, activity and the sync routes are open to a reader every
+list admits and to a member, and so are the node's own records (logs, health,
+metrics, traffic, storage, proofs); blobs and the catalog, to a key that acts
+as an account and to a member. A read with no pass reads as the empty key. `/v1/status` stays open,
+so a client learns the network and tip to anchor its pass at. The CLI and
+`ducktape run` (join, rejoin, roll) sign their pass with the workspace's
+node key.
+
 A workspace records the contract its state was applied under (the file
 `contract`: the contract and the first height applied under it; a workspace
 without one reads as contract 9). `ducktape run` refuses a workspace stamped

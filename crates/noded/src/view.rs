@@ -7,7 +7,7 @@ use std::sync::{Arc, OnceLock};
 
 use arc_swap::ArcSwapOption;
 
-use abi::{BlobId, ProgramId};
+use abi::{BlobId, ProgramId, Refusal};
 use bytes::Bytes;
 use commonware_cryptography::Digestible as _;
 use consensus::Network;
@@ -24,6 +24,7 @@ pub struct View<E: Context> {
     tip: Tip,
     status: Bytes,
     programs: OnceLock<Bytes>,
+    read_lists: OnceLock<Arc<crate::readers::Lists>>,
     sync: Arc<statesync::Published<E>>,
     _reader: watch::Receiver<()>,
 }
@@ -63,6 +64,7 @@ impl<E: Context> View<E> {
             tip,
             status: Bytes::from(abi::encode(&status)),
             programs: OnceLock::new(),
+            read_lists: OnceLock::new(),
             sync: Arc::new(statesync::Published::of(node, anchor)?),
             _reader: facts.readers.subscribe(),
         })
@@ -95,6 +97,29 @@ impl<E: Context> View<E> {
         let programs: BTreeMap<ProgramId, BlobId> = self.source().programs()?;
         let encoded = Bytes::from(abi::encode(&programs));
         Ok(self.programs.get_or_init(|| encoded).clone())
+    }
+
+    pub(crate) fn programs_read(&self, unread: &[ProgramId]) -> Result<Bytes> {
+        if unread.is_empty() {
+            return self.programs();
+        }
+        let mut programs: BTreeMap<ProgramId, BlobId> = self.source().programs()?;
+        programs.retain(|program, _| !unread.contains(program));
+        Ok(Bytes::from(abi::encode(&programs)))
+    }
+
+    pub(crate) async fn read_lists(
+        &self,
+        time: u64,
+    ) -> host::Result<std::result::Result<Arc<crate::readers::Lists>, Refusal>> {
+        if let Some(lists) = self.read_lists.get() {
+            return Ok(Ok(lists.clone()));
+        }
+        let lists = match crate::readers::lists(&self.source(), time).await? {
+            Ok(lists) => Arc::new(lists),
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(self.read_lists.get_or_init(|| lists).clone()))
     }
 }
 

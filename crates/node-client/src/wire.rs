@@ -13,6 +13,8 @@ pub const EGRESS: &str = "$egress";
 pub const MODEL_ACCOUNTS: &str = "$model-accounts";
 pub const CONSENT: &str = "$consent";
 pub const HOLD_HEADER: &str = "ducktape-hold";
+pub const READ_HEADER: &str = "ducktape-read";
+pub const READ_PARAM: &str = "read";
 pub const HISTORY_WINDOW: u64 = 1024;
 pub const MOST_LISTED: u32 = HISTORY_WINDOW as u32 + 1;
 

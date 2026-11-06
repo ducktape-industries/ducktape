@@ -1989,6 +1989,7 @@ pub mod role {
             List { program: ProgramId, key: String } = 0,
             Resource { program: ProgramId, key: String } = 1,
             Writers { program: ProgramId, key: String } = 2,
+            Readable { reader: Reader } = 4,
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -1998,6 +1999,35 @@ pub mod role {
             List(Option<Ownership>) = 0,
             Resource(Resource) = 1,
             Writers(Writers) = 2,
+            Readable(Readable) = 4,
+        }
+
+        /// Who reads: a signing key (empty for an unsigned read), or an account a program reads for.
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+        pub enum Reader {
+            Key(Vec<u8>),
+            Account(AccountNumber),
+        }
+
+        /// What one reader may read: its account, and the listed names it does not read.
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+        pub struct Readable {
+            pub account: Option<AccountNumber>,
+            pub unread: Vec<ProgramId>,
+        }
+
+        #[test]
+        fn a_node_asks_readable_in_these_bytes() {
+            let asked = Query::Readable {
+                reader: Reader::Key(vec![9]),
+            };
+            assert_eq!(crate::encode(&asked), [4, 0, 1, 0, 0, 0, 9]);
+            let answered = Reply::Readable(Readable {
+                account: Some(5),
+                unread: vec!["x".to_owned()],
+            });
+            let bytes = [4, 1, 5, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, b'x'];
+            assert_eq!(crate::encode(&answered), bytes);
         }
     }
 

@@ -17,21 +17,31 @@ pub enum Op {
         key: String,
         list: Option<Ownership>,
     },
+    SetReaders {
+        program: ProgramId,
+        readers: Option<Vec<Vec<u8>>>,
+    },
 }
+
+pub const READERS: &[u8] = b"read/";
 
 pub fn list_key(program: &str, key: &str) -> Vec<u8> {
     format!("{program}/{key}").into_bytes()
 }
 
+pub fn readers_key(program: &str) -> Vec<u8> {
+    [READERS, program.as_bytes()].concat()
+}
+
 #[cfg(target_arch = "wasm32")]
 mod program {
     use abi::role::access::{
-        Action, Need, Ownership, Party, Query as Ask, Reply, Resource, writers,
+        Action, Need, Ownership, Party, Query as Ask, Readable, Reader, Reply, Resource, writers,
     };
     use abi::{Env, Origin, Principal, Refusal, Scan, reason};
     use program::{Execute, Program, Query, Reads};
 
-    use crate::{Op, list_key};
+    use crate::{Op, READERS, list_key, readers_key};
 
     struct Access;
 
@@ -95,6 +105,30 @@ mod program {
         Ok(())
     }
 
+    fn set_readers(ctx: &mut Execute, program: &str, readers: Option<Vec<Vec<u8>>>) {
+        match readers {
+            Some(readers) => ctx.put(readers_key(program), &readers),
+            None => ctx.delete(readers_key(program)),
+        }
+    }
+
+    fn readable(ctx: &mut Query, reader: Reader) -> Result<Readable, Refusal> {
+        let key = match reader {
+            Reader::Key(key) => key,
+            Reader::Account(_) => Vec::new(),
+        };
+        let unread = ctx
+            .records::<Vec<Vec<u8>>>(Scan::prefix(READERS))?
+            .into_iter()
+            .filter(|(_, readers)| !readers.contains(&key))
+            .map(|(at, _)| String::from_utf8_lossy(&at[READERS.len()..]).into_owned())
+            .collect();
+        Ok(Readable {
+            account: None,
+            unread,
+        })
+    }
+
     impl Program for Access {
         fn execute(ctx: &mut Execute, env: &Env, payload: &[u8]) -> Result<(), Refusal> {
             match abi::decode(payload)? {
@@ -112,6 +146,10 @@ mod program {
                     Ok(())
                 }
                 Op::SetList { program, key, list } => set_list(ctx, env, &program, &key, list),
+                Op::SetReaders { program, readers } => {
+                    set_readers(ctx, &program, readers);
+                    Ok(())
+                }
             }
         }
 
@@ -132,6 +170,7 @@ mod program {
                     |at| ctx.record::<Ownership>(list_key(&program, at)),
                     |at| ctx.resource(&program, at),
                 )?),
+                Ask::Readable { reader } => Reply::Readable(readable(ctx, reader)?),
             };
             ctx.reply(&reply);
             Ok(())

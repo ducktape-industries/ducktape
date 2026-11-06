@@ -1,11 +1,13 @@
-// Signed and unsigned queries, checked against the newest applied anchor before selecting a read layer.
+// Signed and unsigned queries, checked against the newest applied anchor before selecting a read
+// layer, and judged by what their signer may read before they run.
 
 use abi::role::validators::{self, QueryPolicy};
 use abi::{Origin, ProgramId, Refusal, reason, role};
 use host::{Layer, Source, Submission};
 use tokio::sync::watch;
 
-use crate::view::{Current, Reading};
+use crate::readers::Read;
+use crate::view::{Current, Reading, View};
 use crate::wire::{Ask, Query};
 use crate::{Context, offload};
 
@@ -15,7 +17,7 @@ enum VerifiedAsk {
 }
 
 struct Asking {
-    origin: Origin,
+    reader: Vec<u8>,
     target: ProgramId,
     payload: Vec<u8>,
 }
@@ -54,8 +56,7 @@ pub(crate) async fn answer<E: Context>(
     let time = now();
     offload(move || {
         let source = reading.source();
-        let anchors = newest.source();
-        tokio::runtime::Handle::current().block_on(asked(&source, &anchors, layer, asking, time))
+        tokio::runtime::Handle::current().block_on(asked(&source, &newest, layer, asking, time))
     })
     .await?
     .map_err(crate::Error::from)
@@ -63,30 +64,37 @@ pub(crate) async fn answer<E: Context>(
 
 async fn asked<E: Context>(
     source: &Source<'_, E>,
-    newest: &Source<'_, E>,
+    newest: &View<E>,
     layer: Layer,
     ask: VerifiedAsk,
     time: u64,
 ) -> host::Result<Result<(ProgramId, host::Queried), Refusal>> {
     let asking = match ask {
-        VerifiedAsk::Signed(submission) => signed_query(newest, submission)?,
+        VerifiedAsk::Signed(submission) => signed_query(&newest.source(), submission)?,
         VerifiedAsk::Unsigned { target, payload } => {
             unsigned_query(source, layer, time, target, payload).await?
         }
     };
-    match asking {
-        Ok(Asking {
-            origin,
-            target,
-            payload,
-        }) => {
-            let queried = source
-                .queried(layer, time, origin, &target, payload)
-                .await?;
-            Ok(Ok((target, queried)))
-        }
-        Err(refusal) => Ok(Err(refusal)),
+    let Asking {
+        reader,
+        target,
+        payload,
+    } = match asking {
+        Ok(asking) => asking,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let admitted = match crate::readers::judged(newest, &reader, time).await? {
+        Ok(judged) => judged.admitted(&Read::Program(&target)),
+        Err(refusal) => Err(refusal),
+    };
+    if let Err(refusal) = admitted {
+        return Ok(Err(refusal));
     }
+    let origin = Origin::External(reader);
+    let queried = source
+        .queried(layer, time, origin, &target, payload)
+        .await?;
+    Ok(Ok((target, queried)))
 }
 
 fn signed_query<E: Context>(
@@ -97,7 +105,7 @@ fn signed_query<E: Context>(
         return Ok(Err(refusal));
     }
     Ok(Ok(Asking {
-        origin: Origin::External(submission.signer),
+        reader: submission.signer,
         target: submission.target,
         payload: submission.payload,
     }))
@@ -116,7 +124,7 @@ async fn unsigned_query<E: Context>(
     };
     match policy {
         QueryPolicy::Open => Ok(Ok(Asking {
-            origin: Origin::unsigned(),
+            reader: Vec::new(),
             target,
             payload,
         })),

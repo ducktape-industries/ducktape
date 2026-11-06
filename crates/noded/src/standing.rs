@@ -15,7 +15,8 @@ use futures::{SinkExt as _, StreamExt as _, pin_mut};
 use host::{Layer, ReadSet, Submission, Written};
 
 use crate::changes::{Merged, Pull, Told, Watched};
-use crate::view::Reading;
+use crate::readers::Read;
+use crate::view::{Reading, View};
 use crate::wire::{Outcome, Pushed, Watch};
 use crate::{Context, Daemon, offload};
 
@@ -139,7 +140,10 @@ impl<E: Context> Socket<E> {
             .map(|(id, standing)| (*id, standing.asked.clone()))
             .collect();
         let time = self.daemon.now();
-        let ran = rerun(step, reading, self.layer(), due, time).await;
+        let Ok(newest) = self.daemon.view() else {
+            return Flow::Stopped;
+        };
+        let ran = rerun(step, newest, reading, self.layer(), due, time).await;
         let answers: Vec<(u32, Outcome)> = ran
             .into_iter()
             .filter_map(|(id, ran)| self.land(id, step, ran))
@@ -189,11 +193,15 @@ impl<E: Context> Socket<E> {
         let Ok(reading) = self.daemon.current.reading(layer) else {
             return Flow::Stopped;
         };
+        let Ok(newest) = self.daemon.view() else {
+            return Flow::Stopped;
+        };
         let height = reading.height();
         let step = reading.step();
         let network = self.daemon.descriptor.id();
         let time = self.daemon.now();
-        let answered = offload(move || asked_first(&reading, layer, &network, time, &frame)).await;
+        let answered =
+            offload(move || asked_first(&newest, &reading, layer, &network, time, &frame)).await;
         let outcome = match answered {
             Ok(Ok((asked, ran))) => self.stand(id, step, asked, ran),
             Ok(Err(refusal)) => Outcome::Refused(refusal),
@@ -287,6 +295,7 @@ impl<E: Context> Socket<E> {
 
 async fn rerun<E: Context>(
     step: u64,
+    newest: Arc<View<E>>,
     reading: Option<Reading<E>>,
     layer: Layer,
     due: Vec<(u32, Asked)>,
@@ -301,7 +310,7 @@ async fn rerun<E: Context>(
         let started = Instant::now();
         let ran: Vec<(u32, Ran)> = due
             .into_iter()
-            .map(|(id, asked)| (id, run(&reading, layer, time, &asked)))
+            .map(|(id, asked)| (id, run(&newest, &reading, layer, time, &asked)))
             .collect();
         (ran, started.elapsed())
     })
@@ -375,6 +384,7 @@ fn decoded<E: Context>(bytes: &[u8]) -> Next<E> {
 }
 
 fn asked_first<E: Context>(
+    newest: &View<E>,
     reading: &Reading<E>,
     layer: Layer,
     network: &[u8],
@@ -385,14 +395,29 @@ fn asked_first<E: Context>(
     let fresh = reading.source().fresh(&submission);
     let asked = Asked::from(submission);
     let ran = match fresh {
-        Ok(Ok(())) => run(reading, layer, time, &asked),
+        Ok(Ok(())) => run(newest, reading, layer, time, &asked),
         Ok(Err(refusal)) => return Err(refusal),
         Err(_) => Ran::Moved(None),
     };
     Ok((asked, ran))
 }
 
-fn run<E: Context>(reading: &Reading<E>, layer: Layer, time: u64, asked: &Asked) -> Ran {
+fn run<E: Context>(
+    newest: &View<E>,
+    reading: &Reading<E>,
+    layer: Layer,
+    time: u64,
+    asked: &Asked,
+) -> Ran {
+    let judging = crate::readers::judged(newest, &asked.signer, time);
+    let admitted = match tokio::runtime::Handle::current().block_on(judging) {
+        Ok(Ok(judged)) => judged.admitted(&Read::Program(&asked.target)),
+        Ok(Err(refusal)) => Err(refusal),
+        Err(error) => return unrun(&error),
+    };
+    if let Err(refusal) = admitted {
+        return Ran::Refused(refusal, ReadSet::default());
+    }
     let source = reading.source();
     let origin = Origin::External(asked.signer.clone());
     let answer = source.watch(layer, time, origin, &asked.target, asked.payload.clone());

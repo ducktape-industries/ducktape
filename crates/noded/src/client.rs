@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use abi::Receipt;
@@ -15,8 +16,8 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::wire::{
     Ask, BlockAsk, BlockRef, Blocks, Change, FactsAsk, FactsPage, Finalized, Forwarded, HaloSelf,
-    Head, Located, Network, Page, PartPut, Play, Query, Status, Submit, Submitted, TxAsk, TxPage,
-    TxRange, activity, route,
+    Head, Located, Network, Page, PartPut, Play, Query, READ_HEADER, READ_PARAM, Status, Submit,
+    Submitted, TxAsk, TxPage, TxRange, activity, route,
 };
 use crate::{Error, Result};
 
@@ -34,6 +35,7 @@ pub struct Client {
     base: String,
     patient: bool,
     asker: Option<commonware_cryptography::ed25519::PrivateKey>,
+    pass: Arc<Mutex<Option<String>>>,
 }
 
 impl Client {
@@ -43,6 +45,7 @@ impl Client {
             base: base.into(),
             patient: false,
             asker: None,
+            pass: Arc::default(),
         }
     }
 
@@ -61,6 +64,49 @@ impl Client {
     }
 
     async fn answering<T, Asked>(&self, mut ask: impl FnMut() -> Asked) -> Result<T>
+    where
+        Asked: Future<Output = Result<T>>,
+    {
+        match self.patiently(&mut ask).await {
+            Err(error) if self.stale_pass(&error) => self.patiently(&mut ask).await,
+            answered => answered,
+        }
+    }
+
+    fn stale_pass(&self, error: &Error) -> bool {
+        let anchor_refused =
+            matches!(error, Error::Refused(refusal) if refusal.reason == reason::ANCHOR);
+        anchor_refused && self.held_pass().take().is_some()
+    }
+
+    fn held_pass(&self) -> std::sync::MutexGuard<'_, Option<String>> {
+        self.pass
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    async fn pass(&self) -> Result<Option<String>> {
+        let Some(key) = &self.asker else {
+            return Ok(None);
+        };
+        if let Some(pass) = self.held_pass().clone() {
+            return Ok(Some(pass));
+        }
+        let status = self.status().await?;
+        let frame = Frame::sign_read(key, status.network.as_bytes(), status.anchor());
+        let pass = hex::encode(frame.encode());
+        *self.held_pass() = Some(pass.clone());
+        Ok(Some(pass))
+    }
+
+    async fn read(&self, request: reqwest::RequestBuilder) -> Result<reqwest::RequestBuilder> {
+        Ok(match self.pass().await? {
+            Some(pass) => request.header(READ_HEADER, pass),
+            None => request,
+        })
+    }
+
+    async fn patiently<T, Asked>(&self, ask: &mut impl FnMut() -> Asked) -> Result<T>
     where
         Asked: Future<Output = Result<T>>,
     {
@@ -92,13 +138,18 @@ impl Client {
     }
 
     pub async fn status(&self) -> Result<Status> {
-        self.fetch(route::STATUS).await
+        self.answering(move || async move {
+            let response = self.http.get(self.url(route::STATUS)).send().await?;
+            answered(response).await
+        })
+        .await
     }
 
     pub async fn build(&self) -> Result<Option<String>> {
         let body = self
             .answering(move || async move {
-                let response = self.http.get(self.url(route::HEALTH)).send().await?;
+                let asked = self.read(self.http.get(self.url(route::HEALTH))).await?;
+                let response = asked.send().await?;
                 Ok(response.error_for_status()?.bytes().await?)
             })
             .await?;
@@ -546,7 +597,8 @@ impl Client {
     }
 
     pub async fn metrics(&self) -> Result<String> {
-        let response = self.http.get(self.url(route::METRICS)).send().await?;
+        let asked = self.read(self.http.get(self.url(route::METRICS))).await?;
+        let response = asked.send().await?;
         Ok(response.error_for_status()?.text().await?)
     }
 
@@ -565,6 +617,10 @@ impl Client {
         &self,
         path: String,
     ) -> Result<impl Stream<Item = Result<T>> + Unpin + use<T>> {
+        let path = match self.pass().await? {
+            Some(pass) => format!("{path}?{READ_PARAM}={pass}"),
+            None => path,
+        };
         let url = format!("{}{path}", self.base.replacen("http", "ws", 1));
         let (socket, _) = self
             .answering(|| {
@@ -642,7 +698,8 @@ impl Client {
 
     async fn fetch<T: BorshDeserialize>(&self, route: &str) -> Result<T> {
         self.answering(move || async move {
-            let response = self.http.get(self.url(route)).send().await?;
+            let asked = self.read(self.http.get(self.url(route))).await?;
+            let response = asked.send().await?;
             answered(response).await
         })
         .await
@@ -661,7 +718,8 @@ impl Client {
         self.answering(move || {
             let body = body.clone();
             async move {
-                let response = self.http.post(self.url(route)).body(body).send().await?;
+                let asked = self.read(self.http.post(self.url(route))).await?;
+                let response = asked.body(body).send().await?;
                 answered(response).await
             }
         })
@@ -834,11 +892,8 @@ fn without_url(error: Error) -> Error {
 }
 
 async fn held(client: &Client) -> Result<Held> {
-    let response = client
-        .http
-        .post(client.url(route::SYNC_HOLD))
-        .send()
-        .await?;
+    let asked = client.http.post(client.url(route::SYNC_HOLD));
+    let response = client.read(asked).await?.send().await?;
     let status = response.status();
     let answered = status == StatusCode::OK;
     if !answered {
@@ -920,12 +975,8 @@ async fn answers(
         .answering(move || {
             let body = body.clone();
             async move {
-                let response = asking
-                    .http
-                    .post(asking.url(route))
-                    .body(body)
-                    .send()
-                    .await?;
+                let asked = asking.read(asking.http.post(asking.url(route))).await?;
+                let response = asked.body(body).send().await?;
                 let status = response.status();
                 if status != StatusCode::OK {
                     let body = response.bytes().await?;

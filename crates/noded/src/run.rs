@@ -419,6 +419,7 @@ async fn adopt<E: Context>(
         );
     }
     let status = enrolled(&mut context, workspace, &source, address, halo, invite).await?;
+    let source = source.asking_as(workspace.identity()?);
     let descriptor = Descriptor {
         network: status.network,
         time: status.time,
@@ -552,7 +553,7 @@ async fn opened<E: Context>(
         workspace.dir(),
         descriptor.id(),
         Duration::from_millis(descriptor.block_time_ms),
-        Client::new(source),
+        Client::new(source).asking_as(workspace.identity()?),
     ))
     .await?;
     workspace.write_anchor(&joined.anchor)?;

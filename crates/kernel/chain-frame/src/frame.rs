@@ -11,12 +11,14 @@ pub const QUERY_NAMESPACE: &[u8] = b"ducktape:query";
 pub const FORWARD_NAMESPACE: &[u8] = b"ducktape:forward";
 pub const HOLD_NAMESPACE: &[u8] = b"ducktape:blobs-hold";
 pub const EGRESS_READ_NAMESPACE: &[u8] = b"ducktape:egress-read";
-pub const NODE_NAMESPACES: [&[u8]; 5] = [
+pub const READ_NAMESPACE: &[u8] = b"ducktape:read";
+pub const NODE_NAMESPACES: [&[u8]; 6] = [
     NAMESPACE,
     QUERY_NAMESPACE,
     FORWARD_NAMESPACE,
     HOLD_NAMESPACE,
     EGRESS_READ_NAMESPACE,
+    READ_NAMESPACE,
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -159,6 +161,19 @@ impl Frame {
         )
     }
 
+    pub fn sign_read(key: &ed25519::PrivateKey, network: &[u8], anchor: Tip) -> Frame {
+        Frame::signed(
+            READ_NAMESPACE,
+            None,
+            key,
+            network,
+            anchor,
+            None,
+            "",
+            Vec::new(),
+        )
+    }
+
     pub fn sign_in(
         namespace: &[u8],
         key: &ed25519::PrivateKey,
@@ -248,6 +263,10 @@ impl Frame {
         self.verified(EGRESS_READ_NAMESPACE, network)
     }
 
+    pub fn verify_read(&self, network: &[u8]) -> Result<Submission, Refusal> {
+        self.verified(READ_NAMESPACE, network)
+    }
+
     fn verified(&self, namespace: &[u8], network: &[u8]) -> Result<Submission, Refusal> {
         let on_this_network = self.body.network == network;
         if !on_this_network {
@@ -274,6 +293,10 @@ impl Frame {
 
 pub fn verify(bytes: &[u8], network: &[u8]) -> Result<Submission, Refusal> {
     Frame::decode(bytes)?.verify(network)
+}
+
+pub fn verify_read(bytes: &[u8], network: &[u8]) -> Result<Submission, Refusal> {
+    Frame::decode(bytes)?.verify_read(network)
 }
 
 pub fn verify_query(bytes: &[u8], network: &[u8]) -> Result<Submission, Refusal> {

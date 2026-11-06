@@ -89,7 +89,7 @@ pub(crate) async fn resynced<E: Context>(
     let Some(base) = workspace.source()? else {
         return Ok(());
     };
-    let source = Client::new(base);
+    let source = Client::new(base).asking_as(workspace.identity()?);
     let name = (0..)
         .map(|n| format!("pre-contract-{NODE_CONTRACT}-{n}"))
         .find(|name| !workspace.dir().join(name).exists())
@@ -135,7 +135,7 @@ async fn synced<E: Context>(
              source to sync from"
         )));
     };
-    let source = Client::new(base.clone());
+    let source = Client::new(base.clone()).asking_as(workspace.identity()?);
     let status = source.status().await?;
     let serves = status.contract >= NODE_CONTRACT && status.height >= height;
     if !serves {

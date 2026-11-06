@@ -28,6 +28,7 @@ use tower_http::cors::{Any, CorsLayer};
 
 use crate::changes::{self, Fanout, Published, Subscription, Watched};
 use crate::ctx::{Ctx, EgressSigner};
+use crate::readers::{Pass, Read as Reading};
 use crate::wire::{
     Admin, BlockAsk, Blocks, CatalogAsk, CatalogPage, ConsentAsk, Consented, FactsAsk, FactsPage,
     Finalized, Located, Network, Page, PartPut, Play, Query, Submit, Submitted, TxAsk, TxPage,
@@ -185,22 +186,19 @@ enum Heard {
 
 fn router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
     let http = daemon.http.clone();
-    let routes = Router::new()
-        .route(route::STATUS, get(status::<E>))
-        .route(route::CAPABILITIES, get(capabilities))
-        .route(route::NETWORK, get(network::<E>))
-        .route(route::HALO_SELF, get(halo_self::<E>))
+    let blob_reads = Router::new()
         .route(route::BLOB_GET, post(blob_get::<E>))
         .route(route::BLOBS, post(blobs::<E>))
         .route(route::BLOBS_RANGES, post(blobs_ranges::<E>))
-        .route(route::BLOBS_HOLD, post(blobs_hold::<E>))
         .route(route::BLOBS_ZSTD, post(blobs_zstd::<E>))
         .route(route::BLOBS_HELD, post(blobs_held::<E>))
         .route(route::BLOB_MISSING, get(blob_missing::<E>))
-        .route(route::PROGRAMS, get(programs::<E>))
         .route(route::CATALOG, post(catalog::<E>))
-        .route(route::CATALOG_PUT, post(catalog_put::<E>))
-        .route(route::CONSENT, post(consent::<E>))
+        .route_layer(axum::middleware::from_fn_with_state(
+            daemon.clone(),
+            blob_read::<E>,
+        ));
+    let chain_reads = Router::new()
         .route(route::BLOCKS, post(blocks::<E>))
         .route(route::BLOCK, post(block::<E>))
         .route(route::TX, post(tx::<E>))
@@ -213,8 +211,21 @@ fn router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
         .route(route::TRAFFIC, post(traffic::<E>))
         .route(route::STORAGE, post(storage::<E>))
         .route(route::STORAGE_HOLDINGS, post(storage_holdings::<E>))
-        .route(route::ADMIN, post(admin::<E>))
         .route(route::METRICS, get(metrics::<E>))
+        .route_layer(axum::middleware::from_fn_with_state(
+            daemon.clone(),
+            chain_read::<E>,
+        ));
+    let routes = Router::new()
+        .route(route::STATUS, get(status::<E>))
+        .route(route::CAPABILITIES, get(capabilities))
+        .route(route::NETWORK, get(network::<E>))
+        .route(route::HALO_SELF, get(halo_self::<E>))
+        .route(route::BLOBS_HOLD, post(blobs_hold::<E>))
+        .route(route::PROGRAMS, get(programs::<E>))
+        .route(route::CATALOG_PUT, post(catalog_put::<E>))
+        .route(route::CONSENT, post(consent::<E>))
+        .route(route::ADMIN, post(admin::<E>))
         .route(live_wire::PORT_ROUTE, get(live_port::<E>))
         .route(route::QUERY, post(query::<E>))
         .route(route::SUBMIT, post(submit::<E>))
@@ -237,15 +248,23 @@ fn router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
         .route(route::EGRESS_READ, post(egress_read::<E>))
         .route(route::EGRESS_SET, post(beside::<E>))
         .route(route::MODEL_ACCOUNTS, post(beside::<E>))
+        .merge(blob_reads)
+        .merge(chain_reads)
         .fallback_service(crate::page::service(&daemon.dir));
     let routes = match daemon.forked() {
         true => routes
             .route(route::FORK_AS, post(fork_as::<E>))
             .route(route::FORK_ADVANCE, post(fork_advance::<E>)),
-        false => routes
-            .route(route::SYNC, post(sync::<E>))
-            .route(route::SYNC_HOLD, post(sync_hold::<E>))
-            .route(route::SNAPSHOT, post(snapshot::<E>)),
+        false => routes.merge(
+            Router::new()
+                .route(route::SYNC, post(sync::<E>))
+                .route(route::SYNC_HOLD, post(sync_hold::<E>))
+                .route(route::SNAPSHOT, post(snapshot::<E>))
+                .route_layer(axum::middleware::from_fn_with_state(
+                    daemon.clone(),
+                    chain_read::<E>,
+                )),
+        ),
     };
     routes
         .fallback(unrouted)
@@ -302,6 +321,59 @@ pub fn cors() -> CorsLayer {
         .allow_methods(Any)
         .allow_headers(Any)
         .allow_private_network(true)
+}
+
+async fn chain_read<E: Context>(
+    ctx: Ctx<E>,
+    pass: Pass,
+    request: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    read_judged(ctx, pass, Reading::Chain, request, next).await
+}
+
+async fn blob_read<E: Context>(
+    ctx: Ctx<E>,
+    pass: Pass,
+    request: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    read_judged(ctx, pass, Reading::Blob, request, next).await
+}
+
+async fn read_judged<E: Context>(
+    ctx: Ctx<E>,
+    Pass(reader): Pass,
+    read: Reading<'_>,
+    request: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    match admitted(&ctx, reader, &read).await {
+        Ok(()) => next.run(request).await,
+        Err(refused) => refused,
+    }
+}
+
+async fn judged<E: Context>(
+    ctx: &Ctx<E>,
+    reader: Vec<u8>,
+) -> Result<crate::readers::Judged, Response> {
+    match crate::readers::judge(ctx.view().clone(), reader, ctx.now()).await {
+        Ok(Ok(judged)) => Ok(judged),
+        Ok(Err(refusal)) => Err(Reply::<()>::Refused(refusal).into_response()),
+        Err(error) => Err(failed::<()>(error).into_response()),
+    }
+}
+
+async fn admitted<E: Context>(
+    ctx: &Ctx<E>,
+    reader: Vec<u8>,
+    read: &Reading<'_>,
+) -> Result<(), Response> {
+    let judged = judged(ctx, reader).await?;
+    judged
+        .admitted(read)
+        .map_err(|refusal| Reply::<()>::Refused(refusal).into_response())
 }
 
 async fn timed<E: Context>(
@@ -1150,9 +1222,13 @@ async fn blob_missing<E: Context>(ctx: Ctx<E>) -> Reply<Vec<BlobId>> {
     answered(offload(move || view.source().missing_blobs()).await)
 }
 
-async fn programs<E: Context>(ctx: Ctx<E>) -> Response {
+async fn programs<E: Context>(ctx: Ctx<E>, Pass(reader): Pass) -> Response {
+    let judged = match judged(&ctx, reader).await {
+        Ok(judged) => judged,
+        Err(refused) => return refused,
+    };
     let view = ctx.view().clone();
-    match offload(move || view.programs()).await {
+    match offload(move || view.programs_read(judged.unread())).await {
         Ok(Ok(encoded)) => Encoded(encoded).into_response(),
         Ok(Err(error)) => failed::<()>(error).into_response(),
         Err(error) => failed::<()>(error).into_response(),
@@ -1169,8 +1245,12 @@ async fn changes<E: Context>(
     ctx: Ctx<E>,
     Path(program): Path<ProgramId>,
     RawQuery(query): RawQuery,
+    Pass(reader): Pass,
     upgrade: WebSocketUpgrade,
 ) -> Response {
+    if let Err(refused) = admitted(&ctx, reader, &Reading::Program(&program)).await {
+        return refused;
+    }
     let keys = keys_asked(query.as_deref());
     let subscription = ctx.subscribe(program, keys);
     upgrade.on_upgrade(move |socket| stream(socket, subscription))
@@ -1184,8 +1264,12 @@ async fn watching<E: Context>(
     ctx: Ctx<E>,
     Path(program): Path<ProgramId>,
     RawQuery(query): RawQuery,
+    Pass(reader): Pass,
     upgrade: WebSocketUpgrade,
 ) -> Response {
+    if let Err(refused) = admitted(&ctx, reader, &Reading::Program(&program)).await {
+        return refused;
+    }
     let keys = asked(query.as_deref(), "keys");
     let watched = match asked(query.as_deref(), "flushed") {
         true => Watched::Flushed,
@@ -1895,7 +1979,11 @@ mod tests {
             .unwrap()
             .to_bytes();
         let names: Vec<String> = abi::decode(&body).unwrap();
-        assert_eq!(names, vec![crate::wire::capabilities::FLUSHED.to_string()]);
+        let served = [
+            crate::wire::capabilities::FLUSHED,
+            crate::wire::capabilities::READS,
+        ];
+        assert_eq!(names, served.map(str::to_owned));
     }
 
     #[tokio::test]
