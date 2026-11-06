@@ -1,6 +1,7 @@
 mod answering;
 mod clock;
 mod crypto;
+mod holdings;
 mod namespace;
 mod parked;
 mod parking;
@@ -40,6 +41,7 @@ use crate::unit::{Emitted, Frame, Loaded, World, refusal_of};
 pub use blob::Promoted;
 pub use clock::Inside;
 pub use crypto::serve as serve_crypto;
+pub use holdings::{Counted, HoldingKey, Holdings, holdings};
 pub use namespace::{
     BLOBS, INDEXED_AT, NETWORK, PARKED, PROGRAMS, RECENT, RESERVED, SPENT, epoch_validators,
 };

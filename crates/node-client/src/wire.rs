@@ -21,6 +21,7 @@ pub mod route {
     pub const CAPABILITIES: &str = "/v1/capabilities";
     pub const TRAFFIC: &str = "/v1/traffic";
     pub const STORAGE: &str = "/v1/storage";
+    pub const STORAGE_HOLDINGS: &str = "/v1/storage/holdings";
     pub const SUBMIT: &str = "/v1/submit";
     pub const QUERY: &str = "/v1/query";
     pub const BLOB_GET: &str = "/v1/blob/get";

@@ -2244,3 +2244,17 @@ a time and a second waits its turn. Framed files count only when they hold a
 blob the store holds, never a write in flight. The reply holds one observation with
 its time and tip height. The node keeps no storage history: growth needs two
 observations, and a reader that has none earlier has no growth to show.
+
+`POST /v1/storage/holdings` takes `wire::storage::HoldingsAsk` and returns its
+`HoldingsPage`, Borsh in and out (`ducktape blob holders` prints every page).
+It counts every blob roster of the confirmed `$blobs` that this node's store
+holds, grouped by the program holding it, the blob's kind and how the program
+holds it: alone (a put it has not released), on lines, both, or unknown for a
+roster an older build kept without holders. Each group carries its blobs and
+body bytes, and the blobs and bytes no other program holds, which are what that
+holder's letting go would free. A blob shared by several holders counts in each
+of their groups. The page also names the blobs counted, their bytes, the named
+blobs this store lacks and the number of groups; `limit` bounds the rows, at
+most `MOST_LISTED` and at least one (a zero limit is refused), and `after` is
+the exclusive cursor. Like namespace
+counting it reads every roster off the executor, one request at a time.

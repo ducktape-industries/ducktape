@@ -4,12 +4,15 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use abi::{ProgramId, Scan};
+use abi::{ProgramId, Refusal, Scan, reason};
 use host::Layer;
 
 use crate::view::View;
 use crate::wire::MOST_LISTED;
-use crate::wire::storage::{Ask, BlobLog, Disk, Namespace, NamespacePage, Page, WorkspaceEntry};
+use crate::wire::storage::{
+    Ask, BlobLog, Disk, Holding, HoldingKey, HoldingsAsk, HoldingsPage, Namespace, NamespacePage,
+    Page, WorkspaceEntry,
+};
 use crate::workspace::STORE_DIRS;
 use crate::{Context, Daemon, Result};
 
@@ -61,6 +64,65 @@ impl<E: Context> Daemon<E> {
             blobs: measured.blobs,
             namespaces: measured.namespaces,
         })
+    }
+}
+
+impl<E: Context> Daemon<E> {
+    pub async fn blob_holdings(
+        &self,
+        ask: HoldingsAsk,
+    ) -> Result<std::result::Result<HoldingsPage, Refusal>> {
+        if ask.limit == 0 {
+            return Ok(Err(Refusal::new(
+                reason::INVALID_INPUT,
+                "a holdings page lists at least one group: limit is 1 or more",
+            )));
+        }
+        let view = self.view()?;
+        let blobs = self.blobs.store().clone();
+        let node_key = self.halo.me().as_ref().to_vec();
+        let observed_at_ms = self.now();
+        let tip_height = view.tip().height;
+        let counting = self.counting.clone().acquire_owned().await.ok();
+        let holdings = crate::offload(move || {
+            let _counting = counting;
+            let source = view.source();
+            Ok::<_, crate::Error>(host::holdings(&source.view(Layer::Confirmed), &blobs)?)
+        })
+        .await??;
+        let mut page = HoldingsPage {
+            node_key,
+            observed_at_ms,
+            tip_height,
+            named_blobs: holdings.named_blobs,
+            named_bytes: holdings.named_bytes,
+            absent_blobs: holdings.absent_blobs,
+            groups: holdings.groups.len() as u64,
+            rows: Vec::new(),
+            next: None,
+        };
+        let mut rows = holdings
+            .groups
+            .into_iter()
+            .map(|(key, counted)| Holding {
+                key: HoldingKey {
+                    holder: key.holder,
+                    kind: key.kind,
+                    alone: key.alone,
+                    on_lines: key.on_lines,
+                },
+                blobs: counted.blobs,
+                bytes: counted.bytes,
+                sole_blobs: counted.sole_blobs,
+                sole_bytes: counted.sole_bytes,
+            })
+            .filter(|row| ask.after.as_ref().is_none_or(|after| row.key > *after));
+        let limit = ask.limit.min(MOST_LISTED) as usize;
+        page.rows.extend(rows.by_ref().take(limit));
+        if rows.next().is_some() {
+            page.next = page.rows.last().map(|row| row.key.clone());
+        }
+        Ok(Ok(page))
     }
 }
 

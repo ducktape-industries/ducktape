@@ -189,7 +189,7 @@ impl Held {
         }
     }
 
-    fn parts(self) -> (bool, u32) {
+    pub(crate) fn parts(self) -> (bool, u32) {
         match self {
             Held::Alone => (true, 0),
             Held::Lines { alone, lines } => (alone, lines.get()),
@@ -212,7 +212,7 @@ pub enum Roster {
 
 type Holders = BTreeMap<ProgramId, Held>;
 
-fn holders(value: &[u8]) -> Result<Option<Holders>> {
+pub(crate) fn holders(value: &[u8]) -> Result<Option<Holders>> {
     let unknown = value.is_empty();
     if unknown {
         return Ok(None);

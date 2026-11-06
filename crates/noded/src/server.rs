@@ -212,6 +212,7 @@ fn router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
         .route(route::PROVE, post(prove::<E>))
         .route(route::TRAFFIC, post(traffic::<E>))
         .route(route::STORAGE, post(storage::<E>))
+        .route(route::STORAGE_HOLDINGS, post(storage_holdings::<E>))
         .route(route::ADMIN, post(admin::<E>))
         .route(route::METRICS, get(metrics::<E>))
         .route(live_wire::PORT_ROUTE, get(live_port::<E>))
@@ -1399,6 +1400,21 @@ async fn storage<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<crate::wi
     };
     match ctx.storage(ask).await {
         Ok(page) => Reply::Answered(page),
+        Err(error) => failed(error),
+    }
+}
+
+async fn storage_holdings<E: Context>(
+    ctx: Ctx<E>,
+    Whole(body): Whole,
+) -> Reply<crate::wire::storage::HoldingsPage> {
+    let ask = match abi::decode(&body) {
+        Ok(ask) => ask,
+        Err(refusal) => return Reply::Refused(refusal),
+    };
+    match ctx.blob_holdings(ask).await {
+        Ok(Ok(page)) => Reply::Answered(page),
+        Ok(Err(refusal)) => Reply::Refused(refusal),
         Err(error) => failed(error),
     }
 }

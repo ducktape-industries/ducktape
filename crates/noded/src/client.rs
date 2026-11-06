@@ -442,6 +442,13 @@ impl Client {
         self.fetch(route::BLOB_MISSING).await
     }
 
+    pub async fn blob_holdings(
+        &self,
+        ask: &crate::wire::storage::HoldingsAsk,
+    ) -> Result<crate::wire::storage::HoldingsPage> {
+        self.post(route::STORAGE_HOLDINGS, ask).await
+    }
+
     pub async fn programs(&self) -> Result<BTreeMap<ProgramId, BlobId>> {
         self.fetch(route::PROGRAMS).await
     }

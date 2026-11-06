@@ -676,10 +676,55 @@ enum BlobVerb {
     #[command(about = "list the blob ids the state names and the node lacks")]
     Missing,
     #[command(
+        about = "the blobs the state names, by holder, kind and how it holds them (alone, on \
+                 lines): blobs and body bytes, then those no other holder shares"
+    )]
+    Holders,
+    #[command(
         about = "with the node stopped, write every blob in this workspace's store back as one \
                  framed file per blob, the layout builds before segments read"
     )]
     Unpack,
+}
+
+async fn print_holdings(client: &Client) -> Result<(), String> {
+    let mut ask = noded::wire::storage::HoldingsAsk {
+        after: None,
+        limit: noded::wire::MOST_LISTED,
+    };
+    let mut first_page = true;
+    loop {
+        let page = client.blob_holdings(&ask).await.sentence()?;
+        if first_page {
+            println!(
+                "tip {}\tnamed {} blobs, {} bytes\tabsent {}\tgroups {}",
+                page.tip_height, page.named_blobs, page.named_bytes, page.absent_blobs, page.groups
+            );
+            println!("holder\tkind\theld\tblobs\tbytes\tsole_blobs\tsole_bytes");
+            first_page = false;
+        }
+        for row in &page.rows {
+            let held = match (row.key.alone, row.key.on_lines) {
+                (true, true) => "alone+lines",
+                (true, false) => "alone",
+                (false, true) => "lines",
+                (false, false) => "unknown",
+            };
+            println!(
+                "{}\t{}\t{held}\t{}\t{}\t{}\t{}",
+                row.key.holder.as_deref().unwrap_or("-"),
+                row.key.kind,
+                row.blobs,
+                row.bytes,
+                row.sole_blobs,
+                row.sole_bytes
+            );
+        }
+        match page.next {
+            Some(next) => ask.after = Some(next),
+            None => return Ok(()),
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -1484,6 +1529,7 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
             }
             Ok(())
         }
+        Verb::Blob(BlobVerb::Holders) => print_holdings(client).await,
         Verb::Changes { program } => {
             let mut changes = client.changes(&program).await.sentence()?;
             while let Some(change) = changes.next().await {

@@ -185,6 +185,13 @@ impl<E: Context> Ctx<E> {
         self.daemon.storage(ask).await
     }
 
+    pub(crate) async fn blob_holdings(
+        &self,
+        ask: crate::wire::storage::HoldingsAsk,
+    ) -> Result<std::result::Result<crate::wire::storage::HoldingsPage, Refusal>> {
+        self.daemon.blob_holdings(ask).await
+    }
+
     pub(crate) async fn blocks(&self, page: Blocks) -> Result<Page> {
         self.daemon.blocks(page).await
     }
