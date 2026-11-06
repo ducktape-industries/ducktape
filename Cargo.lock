@@ -620,6 +620,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "chain-frame"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "borsh",
+ "bytes",
+ "commonware-codec",
+ "commonware-consensus",
+ "commonware-cryptography",
+ "keyscheme",
+]
+
+[[package]]
 name = "ciborium"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1882,8 +1895,6 @@ dependencies = [
  "borsh",
  "bytes",
  "futures",
- "host",
- "node",
  "tokio",
  "tokio-util",
 ]
@@ -2537,6 +2548,7 @@ dependencies = [
  "blob",
  "borsh",
  "bytes",
+ "chain-frame",
  "commonware-codec",
  "commonware-cryptography",
  "commonware-runtime",
@@ -2546,7 +2558,6 @@ dependencies = [
  "halo",
  "halo-lane",
  "hex",
- "host",
  "http-body",
  "http-body-util",
  "ignore",
@@ -2554,7 +2565,6 @@ dependencies = [
  "light",
  "model-gateway",
  "model-wire",
- "node",
  "noded",
  "rand 0.8.6",
  "reqwest 0.12.28",
@@ -3348,6 +3358,7 @@ dependencies = [
  "abi",
  "borsh",
  "bytes",
+ "chain-frame",
  "commonware-codec",
  "commonware-consensus",
  "commonware-cryptography",
@@ -3415,6 +3426,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "node-client"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "borsh",
+ "chain-frame",
+ "egress-lane",
+ "hex",
+ "light",
+]
+
+[[package]]
 name = "node-seal"
 version = "0.1.0"
 dependencies = [
@@ -3471,6 +3494,7 @@ dependencies = [
  "model-gateway",
  "model-wire",
  "node",
+ "node-client",
  "node-seal",
  "noded",
  "program 0.1.0 (git+duck://duckpond-725bcad1/forge/programs?rev=2a9bc004b36669a79a05748baf527373c51b4f29)",

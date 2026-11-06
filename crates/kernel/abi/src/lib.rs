@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use borsh::{BorshDeserialize, BorshSchema, BorshSerialize};
 
+pub mod chain;
 pub mod session;
 pub mod view_sign;
 

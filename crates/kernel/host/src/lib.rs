@@ -21,13 +21,11 @@ use abi::{
     role::{self, access, identity, ownership, programs, validators},
 };
 use blob::{Blobs, Layered, Stage, Tidier};
-use borsh::{BorshDeserialize, BorshSerialize};
 use commonware_runtime::Spawner;
 use commonware_runtime::telemetry::metrics::{MetricsExt as _, histogram::Buckets};
 use commonware_storage::Context;
 pub use namespace::Responder;
 use runtime::{Fault, Suspended};
-use sha2::{Digest as _, Sha256};
 use state::{
     Checkpoint, Commitment, Committed, Overlay, Reads, Storage, Store, View, Writes,
     valid_program_id,
@@ -57,8 +55,8 @@ pub const BLOBS_DIR: &str = "blobs";
 pub const CODE_KIND: &str = "program";
 pub const MAX_DEPTH: u32 = 11;
 pub const UNMEASURED_DEPTH: u32 = 8;
-pub const ANCHOR_WINDOW: u64 = 256;
 pub use abi::BLOCK_BYTES;
+pub use abi::chain::{ANCHOR_WINDOW, BlockId, Layer, Submission, SubmissionId, Tip};
 const _: () = assert!(blob::SEGMENT_BYTES == BLOCK_BYTES as u64);
 pub const HOOK_FUEL: u64 = 2_000_000;
 const STREAK_LOG_EVERY: u64 = 64;
@@ -120,9 +118,6 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-pub type BlockId = [u8; 32];
-pub type SubmissionId = [u8; 32];
-
 type Sender = std::result::Result<Option<Principal>, Refusal>;
 
 pub struct Genesis {
@@ -163,34 +158,6 @@ pub struct Block {
     pub id: BlockId,
     pub time: u64,
     pub submissions: Vec<Submission>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub struct Tip {
-    pub height: u64,
-    pub id: BlockId,
-}
-
-impl Tip {
-    pub fn anchors(&self, height: u64) -> bool {
-        self.height < height && height - self.height <= ANCHOR_WINDOW
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub struct Submission {
-    pub signer: Vec<u8>,
-    pub anchor: Tip,
-    pub salt: Option<u64>,
-    pub target: ProgramId,
-    pub payload: Vec<u8>,
-    pub client: Option<String>,
-}
-
-impl Submission {
-    pub fn id(&self) -> SubmissionId {
-        Sha256::digest(abi::encode(self)).into()
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -314,14 +281,6 @@ impl Committing {
 pub struct Slowest {
     pub position: u32,
     pub spent: Duration,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub enum Layer {
-    Confirmed,
-    Preconfirmed,
-    /// The confirmed state and the writes of only the predicted frames that flush.
-    Flushed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

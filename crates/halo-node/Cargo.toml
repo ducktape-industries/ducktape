@@ -9,6 +9,7 @@ axum = { version = "0.8", features = ["http2", "ws"] }
 blob = { workspace = true, features = ["node"] }
 borsh = { workspace = true }
 bytes = "1"
+chain-frame = { workspace = true }
 commonware-codec = { workspace = true }
 commonware-cryptography = { workspace = true }
 commonware-runtime = { workspace = true }
@@ -19,7 +20,6 @@ halo = { workspace = true }
 hex = "0.4"
 ignore = "0.4"
 libc = "0.2"
-host = { workspace = true }
 http-body = "1"
 http-body-util = "0.1"
 light = { workspace = true }
@@ -28,7 +28,6 @@ model-wire = { workspace = true }
 async-trait = { workspace = true }
 delivery = { path = "../networking/delivery" }
 runtime = { workspace = true }
-node = { workspace = true }
 noded = { workspace = true }
 rand = "0.8"
 reqwest = { workspace = true }

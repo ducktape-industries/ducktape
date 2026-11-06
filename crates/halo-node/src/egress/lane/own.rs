@@ -3,16 +3,16 @@
 //! as the one stream the session reads, so no member keeps egress state for it.
 use std::collections::{BTreeSet, HashMap};
 
+use abi::chain::{Layer, Preconfirm, RECENT, Tip};
 use abi::role::egress::{Query, Reply, RequestRow};
 use abi::role::{self, scheduler, validators};
 use abi::{BlobId, ProgramId, reason};
 use borsh::{BorshDeserialize, BorshSerialize};
+use chain_frame::frame::Frame;
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
 use egress_lane::{ToBox, ToNode, Verdict, frame_message_most, read, with_causes, write};
 use futures::StreamExt as _;
-use host::{Layer, RECENT, Tip};
-use node::{Frame, Preconfirm};
 use noded::wire::{Status, Submitted};
 use noded::{Client, Error, Result};
 use tokio::io::{AsyncRead, AsyncWrite};

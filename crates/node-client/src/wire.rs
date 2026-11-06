@@ -3,10 +3,9 @@ pub mod storage;
 pub mod traffic;
 
 use abi::Receipt;
+use abi::chain::{Layer, Preconfirm, Tip};
 use abi::{ProgramId, Refusal, Root};
 use borsh::{BorshDeserialize, BorshSerialize};
-use host::{Layer, Tip};
-use node::Preconfirm;
 
 pub const NODE_CONTRACT: u32 = 12;
 pub const ADMIN: &str = "$admin";
@@ -14,7 +13,8 @@ pub const EGRESS: &str = "$egress";
 pub const MODEL_ACCOUNTS: &str = "$model-accounts";
 pub const CONSENT: &str = "$consent";
 pub const HOLD_HEADER: &str = "ducktape-hold";
-pub const MOST_LISTED: u32 = crate::history::WINDOW as u32 + 1;
+pub const HISTORY_WINDOW: u64 = 1024;
+pub const MOST_LISTED: u32 = HISTORY_WINDOW as u32 + 1;
 
 pub mod route {
     pub const STATUS: &str = "/v1/status";
@@ -124,7 +124,7 @@ pub struct Submit {
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct Play {
-    pub body: node::Body,
+    pub body: chain_frame::frame::Body,
     pub preconfirm: Preconfirm,
 }
 

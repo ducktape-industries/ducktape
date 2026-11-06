@@ -13,6 +13,7 @@ commonware-cryptography = { workspace = true }
 commonware-runtime = { workspace = true }
 commonware-storage = { workspace = true }
 dashmap = "6"
+chain-frame = { workspace = true }
 host = { workspace = true }
 keyscheme = { workspace = true }
 state = { workspace = true }

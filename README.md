@@ -1963,7 +1963,7 @@ Pings and the epoch cut are as on `/v1/changes`, and a frame that is not a
 `Watch` ends the socket.
 
 `/v1/capabilities` answers, as borsh `Vec<String>`, the names of what the node
-serves beyond its contract, all kept in `crates/noded/src/wire/capabilities.rs`.
+serves beyond its contract, all kept in `crates/node-client/src/wire/capabilities.rs`.
 A client uses a capability only when its node names it and passes over a name
 it does not know, so a newer client never sends an older node a value it
 cannot decode. `flushed` is the flushed layer: `Layer::Flushed` in a query and

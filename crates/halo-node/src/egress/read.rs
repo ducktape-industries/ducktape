@@ -4,10 +4,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use abi::BLOCK_BYTES;
 use abi::{Refusal, reason};
 use commonware_cryptography::ed25519::PublicKey;
 use halo::{Inbound, Links, Members, Streams};
-use node::BLOCK_BYTES;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use super::TARGET;
@@ -51,7 +51,7 @@ async fn asked_by_relay(
         ));
     }
     let hop: Hop = abi::decode(meta)?;
-    let frame = node::Frame::decode(&hop.frame)?;
+    let frame = chain_frame::frame::Frame::decode(&hop.frame)?;
     let ask: ReadAsk = abi::decode(&frame.body.payload)?;
     let serving = station.current();
     let wait = Duration::from_millis(hop.wait_ms);

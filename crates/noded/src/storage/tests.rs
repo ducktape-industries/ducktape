@@ -67,5 +67,5 @@ fn blob_log_carries_every_usage_field_in_wire_order() {
         framed_bytes: 7,
     };
     let expected: Vec<u8> = (1u64..=7).flat_map(u64::to_le_bytes).collect();
-    assert_eq!(abi::encode(&BlobLog::from(usage)), expected);
+    assert_eq!(abi::encode(&super::blob_log(usage)), expected);
 }

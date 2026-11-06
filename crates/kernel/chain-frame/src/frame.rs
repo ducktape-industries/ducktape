@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
+use abi::chain::{Submission, Tip};
 use abi::{Refusal, reason};
 use borsh::{BorshDeserialize, BorshSerialize};
 use commonware_cryptography::{Signer as _, ed25519};
-use host::{Submission, Tip};
 use keyscheme::KeyScheme;
 
 pub const NAMESPACE: &[u8] = b"ducktape:frame";

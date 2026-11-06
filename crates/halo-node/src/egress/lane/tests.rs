@@ -9,8 +9,8 @@ use commonware_cryptography::Signer as _;
 use tokio::io::{AsyncWriteExt as _, DuplexStream, ReadHalf, WriteHalf, duplex};
 use tokio::net::TcpListener;
 
+use abi::BLOCK_BYTES;
 use abi::Refusal;
-use node::BLOCK_BYTES;
 
 use super::*;
 

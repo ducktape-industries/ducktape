@@ -13,7 +13,7 @@ use crate::{Error, Result, SubmissionId, corrupt};
 pub const BLOBS: &str = "$blobs";
 pub const PROGRAMS: &str = "$programs";
 pub const NETWORK: &str = "$network";
-pub const RECENT: &str = "$recent";
+pub use abi::chain::RECENT;
 pub const SPENT: &str = "$spent";
 pub const PARKED: &str = "$parked";
 pub const RESERVED: [&str; 6] = [BLOBS, PROGRAMS, NETWORK, RECENT, SPENT, PARKED];

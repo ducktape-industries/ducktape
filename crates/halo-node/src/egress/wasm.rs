@@ -4,6 +4,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use abi::chain::Layer;
 use abi::role::awaits::Ticket;
 use abi::role::egress::{
     Answer, Capability, Delivery, Endpoint, HTTP, HTTP_NEXT, HTTP_OPEN, PROCESS, Query, Reply,
@@ -14,7 +15,6 @@ use abi::{
     Refusal, reason,
 };
 use futures::channel::mpsc;
-use host::Layer;
 use noded::Client;
 use noded::egress::config::Wasm;
 use runtime::{Code, Host, Limits, Ran, Runtime};

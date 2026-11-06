@@ -20,7 +20,7 @@ const PAYLOAD: &[u8] = b"p/";
 const CLOSE: &[u8] = b"c/";
 const OPENING: &[u8] = b"o/";
 
-pub(crate) const WINDOW: u64 = 1024;
+pub(crate) const WINDOW: u64 = crate::wire::HISTORY_WINDOW;
 
 pub(crate) struct Row {
     pub(crate) height: u64,

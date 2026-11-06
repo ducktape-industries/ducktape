@@ -3,7 +3,8 @@
 #                        share), program (what a program compiles against),
 #                        runtime (the wasmtime embedding), state (the
 #                        authenticated store and its commitments), host (the sandbox: submit,
-#                        query, deliver), node (frames, blocks, the mempool),
+#                        query, deliver), chain-frame (frames and blocks, no
+#                        kernel), node (the mempool and applying blocks),
 #                        consensus (simplex BFT over marshal, per-epoch
 #                        engines, catch-up), statesync (a joiner adopts a
 #                        network's state); fixtures/ is its own workspace of
@@ -19,6 +20,7 @@
 #                        seal and accept, the one way a secret reaches a
 #                        node or an app; node-seal: the setup channel a
 #                        client speaks to a node before it is founded
+#   crates/node-client/ — the /v1 wire a node's clients speak, without the node
 #   crates/noded/      — the daemon library: the /v1 http+ws surface, the
 #                        lookup mesh, the workspace on disk, the client
 #   crates/sandbox/    — a run's command confined to its folders and ports, by
@@ -31,6 +33,8 @@
 resolver = "2"
 members = [
     "crates/kernel/abi",
+    "crates/kernel/chain-frame",
+    "crates/node-client",
     "crates/kernel/program",
     "crates/kernel/runtime",
     "crates/kernel/state",
@@ -148,6 +152,8 @@ imbl = "6"
 # share.
 keyscheme = { path = "crates/kernel/keyscheme" }
 abi = { path = "crates/kernel/abi" }
+chain-frame = { path = "crates/kernel/chain-frame" }
+node-client = { path = "crates/node-client" }
 # the light client: a reader's header, finality and row-proof checks.
 light = { path = "crates/kernel/light" }
 program = { path = "crates/kernel/program" }

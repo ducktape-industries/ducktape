@@ -8,8 +8,6 @@ abi = { workspace = true }
 borsh = { workspace = true }
 bytes = "1"
 futures = { workspace = true }
-host = { workspace = true }
-node = { workspace = true }
 tokio = { workspace = true, features = ["io-util"] }
 tokio-util = { version = "0.7", features = ["io"] }
 

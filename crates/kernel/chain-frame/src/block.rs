@@ -1,13 +1,13 @@
+use abi::chain::Tip;
 use bytes::{Buf, BufMut};
 use commonware_codec::{EncodeSize, Error, RangeCfg, Read, ReadExt as _, Write, varint::UInt};
 use commonware_consensus::Heightable;
 use commonware_consensus::types::Height;
 use commonware_cryptography::{Digestible, Hasher as _, Sha256, sha256};
-use host::Tip;
 
 pub type Digest = sha256::Digest;
 
-pub use host::BLOCK_BYTES;
+pub use abi::BLOCK_BYTES;
 const ENVELOPE_BYTES: usize = 1 << 17;
 pub const MESSAGE_BYTES: u32 = (BLOCK_BYTES + ENVELOPE_BYTES) as u32;
 const SETTLED: &[u8] = b"\xffducktape:settled";

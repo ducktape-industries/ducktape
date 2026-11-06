@@ -5,11 +5,11 @@ pub mod shared;
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use abi::BLOCK_BYTES;
+use abi::chain::Tip;
 use abi::role::egress::RequestRow;
 use abi::{ProgramId, Refusal};
 use borsh::{BorshDeserialize, BorshSerialize};
-use host::Tip;
-use node::BLOCK_BYTES;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 pub const LANE: &str = "ducktape/egress";

@@ -7,14 +7,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use abi::ProgramId;
+use abi::chain::{RECENT, Tip};
 use abi::role::egress::{Answer, Capability, DEFAULT_WAIT, Op, RequestRow};
+use chain_frame::frame::Frame;
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use futures::channel::{mpsc, oneshot};
 use futures::{Stream, StreamExt as _};
 use halo::{Class, Halo, Seat};
-use host::{RECENT, Tip};
-use node::Frame;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
@@ -909,7 +909,7 @@ impl<W: AsyncWrite + Unpin + Send> Window for Remote<'_, W> {
     }
 
     async fn submit(&self, frame: Vec<u8>) -> Sent {
-        if let Err(refusal) = node::admissible(frame.clone(), self.network.as_bytes()) {
+        if let Err(refusal) = chain_frame::admissible(frame.clone(), self.network.as_bytes()) {
             return Sent::Refused(refusal);
         }
         let tag = self.link.tags.fetch_add(1, Ordering::Relaxed);

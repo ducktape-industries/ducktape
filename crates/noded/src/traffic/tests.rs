@@ -31,7 +31,7 @@ fn cursor_validation_preserves_the_lane_and_key_and_refuses_invalid_key_bytes() 
 
 #[test]
 fn halo_counter_wire_order_and_translation_are_explicit() {
-    let counts = HaloCounts::from(halo::Traffic {
+    let counts = super::halo_counts(halo::Traffic {
         bytes_received: 1,
         bytes_sent: 2,
         streams_opened: 3,
@@ -50,7 +50,7 @@ fn halo_counter_wire_order_and_translation_are_explicit() {
 #[test]
 fn blob_http_and_egress_counter_wire_order_and_translation_are_explicit() {
     encoded_counts(
-        &TransferCounts::from(blob::service::TransferCounts {
+        &super::transfer_counts(blob::service::TransferCounts {
             started: 1,
             in_flight: 2,
             completed: 3,

@@ -1,6 +1,4 @@
-mod block;
 mod flushes;
-mod frame;
 mod mempool;
 pub mod pool;
 mod verified;
@@ -11,13 +9,14 @@ use std::path::Path;
 use std::time::UNIX_EPOCH;
 
 use abi::Receipt;
-use abi::{BlobId, Origin, ProgramId, Refusal, reason, role::validators};
-use borsh::{BorshDeserialize, BorshSerialize};
+use abi::{BlobId, Origin, ProgramId, Refusal, role::validators};
 use commonware_cryptography::Digestible as _;
 use commonware_runtime::Spawner;
 use commonware_storage::Context;
 use host::{Applied, Genesis, Host, Layer, Snapshot, Submission, SubmissionId, Tip};
 use state::{Commitment, View};
+
+pub use chain_frame::{admissible, block, frame, played};
 
 pub use block::{BLOCK_BYTES, Block, Digest, MESSAGE_BYTES, Settled};
 pub use frame::{
@@ -62,39 +61,13 @@ fn millis(clock: &impl commonware_runtime::Clock) -> u64 {
     since_epoch.as_millis() as u64
 }
 
-pub fn admissible(frame: Vec<u8>, network: &[u8]) -> std::result::Result<Checked, Refusal> {
-    carried_whole(&frame)?;
-    frame::check(frame, network)
-}
-
-pub fn played(body: Body, network: &[u8]) -> std::result::Result<Checked, Refusal> {
-    let checked = frame::unproven(body, network)?;
-    carried_whole(checked.frame())?;
-    Ok(checked)
-}
-
-fn carried_whole(frame: &[u8]) -> std::result::Result<(), Refusal> {
-    if Block::carries(frame) {
-        return Ok(());
-    }
-    let sentence = format!(
-        "the frame is {} bytes and a block carries at most {BLOCK_BYTES}",
-        frame.len()
-    );
-    Err(Refusal::new(reason::CAPACITY, sentence))
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     Client,
     Peer,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub enum Preconfirm {
-    Off,
-    On,
-}
+pub use abi::chain::Preconfirm;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Taken {

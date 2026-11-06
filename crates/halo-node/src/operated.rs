@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::future::IntoFuture as _;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use abi::chain::{ANCHOR_WINDOW, Submission, SubmissionId};
 use abi::{Refusal, reason};
 use axum::Router;
 use axum::body::Bytes;
@@ -12,7 +13,6 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use commonware_cryptography::Signer as _;
-use host::{ANCHOR_WINDOW, Submission, SubmissionId};
 
 use crate::egress::Station;
 use crate::egress::local::Settings;
@@ -143,7 +143,7 @@ impl Operated {
             let sentence = format!("this halo node's network did not answer: {error}");
             Refusal::new(reason::WRONG_STATE, sentence)
         })?;
-        let submission = node::verify(body, status.network.as_bytes())?;
+        let submission = chain_frame::frame::verify(body, status.network.as_bytes())?;
         let addressed = submission.target == target;
         if !addressed {
             return Err(Refusal::new(

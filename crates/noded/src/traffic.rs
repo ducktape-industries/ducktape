@@ -10,35 +10,31 @@ use crate::wire::traffic::{
 };
 use crate::{Context, Daemon, Result};
 
-impl From<halo::Traffic> for HaloCounts {
-    fn from(value: halo::Traffic) -> Self {
-        Self {
-            bytes_received: value.bytes_received,
-            bytes_sent: value.bytes_sent,
-            streams_opened: value.streams_opened,
-            streams_active: value.streams_active,
-            datagrams_received: value.datagrams_received,
-            datagrams_sent: value.datagrams_sent,
-            open_failures: value.open_failures,
-            read_failures: value.read_failures,
-            write_failures: value.write_failures,
-            datagram_failures: value.datagram_failures,
-            datagrams_dropped: value.datagrams_dropped,
-        }
+fn halo_counts(value: halo::Traffic) -> HaloCounts {
+    HaloCounts {
+        bytes_received: value.bytes_received,
+        bytes_sent: value.bytes_sent,
+        streams_opened: value.streams_opened,
+        streams_active: value.streams_active,
+        datagrams_received: value.datagrams_received,
+        datagrams_sent: value.datagrams_sent,
+        open_failures: value.open_failures,
+        read_failures: value.read_failures,
+        write_failures: value.write_failures,
+        datagram_failures: value.datagram_failures,
+        datagrams_dropped: value.datagrams_dropped,
     }
 }
 
-impl From<blob::service::TransferCounts> for TransferCounts {
-    fn from(value: blob::service::TransferCounts) -> Self {
-        Self {
-            started: value.started,
-            in_flight: value.in_flight,
-            completed: value.completed,
-            unserved: value.unserved,
-            failed: value.failed,
-            superseded: value.superseded,
-            cancelled: value.cancelled,
-        }
+fn transfer_counts(value: blob::service::TransferCounts) -> TransferCounts {
+    TransferCounts {
+        started: value.started,
+        in_flight: value.in_flight,
+        completed: value.completed,
+        unserved: value.unserved,
+        failed: value.failed,
+        superseded: value.superseded,
+        cancelled: value.cancelled,
     }
 }
 
@@ -57,12 +53,10 @@ impl From<crate::HttpTraffic> for HttpCounts {
     }
 }
 
-impl From<halo::TrafficKey> for HaloKey {
-    fn from(value: halo::TrafficKey) -> Self {
-        HaloKey {
-            lane: value.lane,
-            peer: value.peer.as_ref().to_vec(),
-        }
+fn halo_key(value: halo::TrafficKey) -> HaloKey {
+    HaloKey {
+        lane: value.lane,
+        peer: value.peer.as_ref().to_vec(),
     }
 }
 
@@ -147,16 +141,16 @@ impl<E: Context> Daemon<E> {
             .plane()
             .traffic(after.as_ref(), halo_limit as usize);
         let halo = HaloPage {
-            total: observed.total.into(),
+            total: halo_counts(observed.total),
             rows: observed
                 .rows
                 .into_iter()
                 .map(|row| HaloRow {
-                    key: row.key.into(),
-                    counts: row.traffic.into(),
+                    key: halo_key(row.key),
+                    counts: halo_counts(row.traffic),
                 })
                 .collect(),
-            next: observed.next.map(Into::into),
+            next: observed.next.map(halo_key),
         };
         let peers = peers(
             network.members,
@@ -166,8 +160,8 @@ impl<E: Context> Daemon<E> {
         );
         let transfers = self.blobs.transfers();
         let blobs = BlobTransfers {
-            fetching: transfers.fetching.into(),
-            serving: transfers.serving.into(),
+            fetching: transfer_counts(transfers.fetching),
+            serving: transfer_counts(transfers.serving),
         };
         let egress = EgressPage {
             total: EgressCounts::default(),

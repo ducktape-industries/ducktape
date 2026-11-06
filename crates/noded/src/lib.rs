@@ -50,7 +50,7 @@ pub mod testkit;
 mod traffic;
 mod transport;
 mod view;
-pub mod wire;
+pub use node_client::wire;
 mod workspace;
 mod writer;
 

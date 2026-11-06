@@ -1,0 +1,12 @@
+[package]
+name = "node-client"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+abi = { workspace = true }
+borsh = { workspace = true }
+chain-frame = { workspace = true }
+egress-lane = { workspace = true }
+hex = "0.4"
+light = { workspace = true }

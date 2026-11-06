@@ -22,17 +22,15 @@ struct Measured {
     namespaces: NamespacePage,
 }
 
-impl From<blob::Usage> for BlobLog {
-    fn from(usage: blob::Usage) -> BlobLog {
-        BlobLog {
-            segments: usage.segments,
-            segment_bytes: usage.segment_bytes,
-            live_bytes: usage.live_bytes,
-            dead_bytes: usage.dead_bytes,
-            records: usage.records,
-            framed_files: usage.framed_files,
-            framed_bytes: usage.framed_bytes,
-        }
+fn blob_log(usage: blob::Usage) -> BlobLog {
+    BlobLog {
+        segments: usage.segments,
+        segment_bytes: usage.segment_bytes,
+        live_bytes: usage.live_bytes,
+        dead_bytes: usage.dead_bytes,
+        records: usage.records,
+        framed_files: usage.framed_files,
+        framed_bytes: usage.framed_bytes,
     }
 }
 
@@ -75,7 +73,7 @@ fn measured<E: Context>(
     Ok(Measured {
         disk: disk(dir)?,
         workspace: workspace(dir)?,
-        blobs: blobs.usage()?.into(),
+        blobs: blob_log(blobs.usage()?),
         namespaces: namespaces(view, ask)?,
     })
 }
