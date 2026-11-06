@@ -15,6 +15,7 @@ struct Peer {
 fn peer(context: &runtime::Context, seed: u64) -> Peer {
     let key = PrivateKey::from_seed(seed);
     let config = Config {
+        chain: "test".to_owned(),
         egress_bytes_per_sec: None,
         udp: std::net::UdpSocket::bind("127.0.0.1:0").unwrap().into(),
         queues: Queues::default(),

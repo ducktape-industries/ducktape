@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use noded::{Client, Page, Settings, Workspace};
+use noded::{Page, Settings, Workspace};
 
 #[derive(Parser)]
 #[command(name = "halo", about = "a halo node of a ducktape network", version)]
@@ -24,29 +24,17 @@ struct Cli {
 #[derive(Subcommand)]
 enum Verb {
     #[command(
-        about = "serve what this workspace's egress.toml names with its key: hear assigned \
-                 requests from a member over the ducktape/egress lane and answer through it; \
-                 --node gives the members and the lane table, --relay-key and --relay-halo the \
-                 member it links first"
+        about = "serve what this workspace's egress.toml names with its key, reading and \
+                 answering over halo through a member on the ducktape/halo lane"
     )]
     Serve {
-        #[arg(
-            long,
-            help = "the HTTP address of the node whose members and lanes it reads"
-        )]
-        node: String,
         #[arg(
             long,
             help = "the local UDP address halo binds; the halo node only dials out from it"
         )]
         halo: SocketAddr,
-        #[arg(
-            long,
-            help = "the node key, in hex, of the member it seats and dials first"
-        )]
-        relay_key: String,
-        #[arg(long, help = "that member's halo address, host:port")]
-        relay_halo: String,
+        #[command(flatten)]
+        bootstrap: BootstrapFlags,
     },
     #[command(
         about = "run the halo node this workspace joined as: its egress, its web app, and the \
@@ -67,7 +55,34 @@ enum Verb {
         log: Option<String>,
         #[arg(long, help = "a folder holding the web app to serve")]
         web: Option<PathBuf>,
+        #[command(flatten)]
+        bootstrap: BootstrapFlags,
     },
+}
+
+#[derive(clap::Args)]
+struct BootstrapFlags {
+    #[arg(
+        long,
+        value_delimiter = ',',
+        help = "halo addresses, host:port, of peers to reach the network through, \
+                comma-delimited [default: the workspace's halo-node.toml, then its peer book]"
+    )]
+    peers: Option<Vec<String>>,
+    #[arg(
+        long,
+        help = "the chain id, like duckpond-725bcad1 [default: the workspace's halo-node.toml]"
+    )]
+    chain_id: Option<String>,
+}
+
+impl BootstrapFlags {
+    fn bootstrap(self) -> halo_node::process::Bootstrap {
+        halo_node::process::Bootstrap {
+            peers: self.peers,
+            chain_id: self.chain_id,
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -87,17 +102,15 @@ fn execute(cli: Cli) -> Result<(), String> {
     };
     let workspace = Workspace::at(dir);
     match cli.verb {
-        Verb::Serve {
-            node,
-            halo,
-            relay_key,
-            relay_halo,
-        } => halo_node::process::serve(workspace, Client::new(node), halo, &relay_key, relay_halo),
+        Verb::Serve { halo, bootstrap } => {
+            halo_node::process::serve(workspace, halo, &bootstrap.bootstrap())
+        }
         Verb::Run {
             http,
             halo,
             log,
             web,
+            bootstrap,
         } => {
             let flags = Settings {
                 http,
@@ -106,7 +119,13 @@ fn execute(cli: Cli) -> Result<(), String> {
                 ..Settings::default()
             };
             let page = web.map(Page::Folder);
-            halo_node::process::run(&workspace, page.as_ref(), &flags, None)
+            halo_node::process::run(
+                &workspace,
+                page.as_ref(),
+                &flags,
+                &bootstrap.bootstrap(),
+                None,
+            )
         }
     }
 }

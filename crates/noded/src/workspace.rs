@@ -86,24 +86,29 @@ const FOUNDER_HALO: &str = "halo";
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct HaloNode {
-    pub source: String,
-    pub network: String,
-    pub relay_key: String,
-    pub relay_halo: String,
+    pub chain_id: String,
+    pub peers: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct BeforePeers {
+    network: String,
+    relay_halo: String,
 }
 
 impl HaloNode {
     fn text(&self) -> String {
-        let fields = [
-            ("source", &self.source),
-            ("network", &self.network),
-            ("relay_key", &self.relay_key),
-            ("relay_halo", &self.relay_halo),
-        ];
-        fields
-            .into_iter()
-            .map(|(name, value)| format!("{name} = {}\n", toml::Value::String(value.clone())))
-            .collect()
+        let peers = self
+            .peers
+            .iter()
+            .cloned()
+            .map(toml::Value::String)
+            .collect();
+        format!(
+            "chain_id = {}\npeers = {}\n",
+            toml::Value::String(self.chain_id.clone()),
+            toml::Value::Array(peers),
+        )
     }
 }
 
@@ -309,9 +314,19 @@ impl Workspace {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        let read = toml::from_str(&text);
-        read.map(Some)
-            .map_err(|error| Error::Setup(format!("{HALO_NODE}: {error}")))
+        let error = match toml::from_str::<HaloNode>(&text) {
+            Ok(halo_node) => return Ok(Some(halo_node)),
+            Err(error) => error,
+        };
+        let Ok(before) = toml::from_str::<BeforePeers>(&text) else {
+            return Err(Error::Setup(format!("{HALO_NODE}: {error}")));
+        };
+        let halo_node = HaloNode {
+            chain_id: before.network,
+            peers: vec![before.relay_halo],
+        };
+        std::fs::write(self.dir.join(HALO_NODE), halo_node.text())?;
+        Ok(Some(halo_node))
     }
 
     pub(crate) fn join_as_halo_node(&self, halo_node: &HaloNode, operator: &[u8]) -> Result<()> {
@@ -719,8 +734,24 @@ mod tests {
     use commonware_cryptography::Signer as _;
     use commonware_runtime::Runner as _;
 
-    use super::{Descriptor, Founding, Workspace, halo_address};
+    use super::{Descriptor, Founding, HALO_NODE, HaloNode, Workspace, halo_address};
     use crate::Error;
+
+    #[test]
+    fn a_halo_node_file_from_before_peers_reads_as_its_relay_and_is_written_anew() {
+        let dir = tempfile::tempdir().unwrap();
+        let before = "source = \"https://n\"\nnetwork = \"duckpond-725bcad1\"\nrelay_key = \"ab\"\nrelay_halo = \"lat1:4433\"\n";
+        std::fs::write(dir.path().join(HALO_NODE), before).unwrap();
+        let workspace = Workspace::at(dir.path());
+        let read = workspace.halo_node().unwrap().unwrap();
+        let wanted = HaloNode {
+            chain_id: "duckpond-725bcad1".to_owned(),
+            peers: vec!["lat1:4433".to_owned()],
+        };
+        assert_eq!(read, wanted);
+        let written = std::fs::read_to_string(dir.path().join(HALO_NODE)).unwrap();
+        assert_eq!(toml::from_str::<HaloNode>(&written).unwrap(), wanted);
+    }
 
     fn genesis_of(text: &str) -> host::Genesis {
         let dir = tempfile::tempdir().unwrap();

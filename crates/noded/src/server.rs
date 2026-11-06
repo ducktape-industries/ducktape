@@ -257,6 +257,36 @@ fn router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
         .layer(axum::middleware::from_fn_with_state(http, traffic::counted))
 }
 
+pub(crate) fn halo_lane_router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
+    let http = daemon.http.clone();
+    Router::new()
+        .route(route::STATUS, get(status::<E>))
+        .route(route::QUERY, post(query::<E>))
+        .route(route::PROVE, post(prove::<E>))
+        .route(route::HEADS, get(heads::<E>))
+        .route(route::BLOB_GET, post(blob_get::<E>))
+        .route(route::BLOBS, post(blobs::<E>))
+        .route(route::BLOCK, post(block::<E>))
+        .route(
+            &format!("{}/{{*program}}", route::CHANGES),
+            get(changes::<E>),
+        )
+        .route(
+            &format!("{}/{{*program}}", route::WATCH),
+            get(watching::<E>),
+        )
+        .route(route::SUBMIT, post(submit::<E>))
+        .route(route::BLOB_PUT, post(blob_put::<E>))
+        .route(route::BLOB_PUT_PART, post(blob_put_part::<E>))
+        .fallback(unrouted)
+        .layer(axum::middleware::from_fn_with_state(
+            daemon.clone(),
+            timed::<E>,
+        ))
+        .with_state(daemon)
+        .layer(axum::middleware::from_fn_with_state(http, traffic::counted))
+}
+
 async fn unrouted(method: axum::http::Method, uri: axum::http::Uri) -> Response {
     let sentence = format!(
         "this node serves no {method} {}: a client built before the node dropped that route asked for it; use a ducktape CLI built from current core",

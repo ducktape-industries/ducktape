@@ -655,14 +655,22 @@ consensus and no state, which serves egress over halo's lane `ducktape/egress`,
 which the validators' vote opens. Each release publishes it beside `ducktape`
 as `halo-<platform>` (ops/README.md § A ducktape release). It needs no valset row: halo takes any key's
 connection and egress takes any key's `Serve`, so nothing about where the halo
-node runs goes on chain. `halo serve --node <url> --halo <bind> --relay-key <hex>
---relay-halo <host:port>` names the member behind `--node` by its node key and
-its registered halo address, both public in valset. It keeps every relay it has
-known in `halo-peers.json` in its workspace, with each one's last registered halo
-address and when it last served, and the last lane table it read, and only ever
-adds to it:
-that member at start, then each round the members and halo's lane table it
-reads from `--node` over HTTP. A cleared halo address, a member's row gone, or a
+node runs goes on chain. `halo serve --halo <bind>` and `halo run` read the
+chain id and the peers to reach the network through from the workspace's
+`halo-node.toml` (`chain_id`, `peers`, which Join writes), and `--chain-id <id>`
+and `--peers <host:port>,<host:port>` override them; with no chain id either way
+the halo node stops and says so. halo's ALPN names the chain
+(`ducktape-halo/<chain id>`). For one release the bare `ducktape-halo` is offered
+and served beside it, so two chains still agree on that one; once it goes,
+another chain's halo fails at the handshake. The
+halo node reaches a peer by its address alone and learns its key at the
+handshake; a light node seats it only when the key is a validator of its trust.
+It keeps every relay it has known in `halo-peers.json` in its workspace, with
+each one's last registered halo address and when it last served, and the last
+lane table it read, and only ever adds to it; once the book holds a relay, it
+starts from the one that served last and the configured peers are not dialed.
+Each round it reads the members and halo's lane table over the `ducktape/halo`
+lane through the relay. A cleared halo address, a member's row gone, or a
 read that fails or does not decode takes nothing out: the round seats what the
 book holds and dials the relay that served last first; a moved address replaces
 the one before. Only what the chain or the Join seed says changes a seat, so a
@@ -706,7 +714,7 @@ its node's own block changes, ends as `Silent`: a healthy relay tells the halo n
 something on every tip, and egress's default wait is the span a request that
 names no wait of its own lives, so a session, dial or link that never answers
 after a relay restarts holds the halo node no longer than that. Before its first status read answers it knows no block time, so it
-tries again each time its halo link to `--relay-key` changes: while halo
+tries again each time its halo link to its first relay changes: while halo
 stays linked and the node's HTTP keeps failing, it waits for the next link
 change. It stops only when its identity, its `egress.toml` or the halo socket
 fails at start. A service's owner takes a halo node down with egress

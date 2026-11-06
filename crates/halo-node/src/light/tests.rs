@@ -122,14 +122,14 @@ fn a_moved_trust_is_kept_in_the_workspace_for_the_next_start() {
 }
 
 #[test]
-fn the_node_asked_first_is_the_first_of_the_sources() {
+fn a_light_node_reads_only_through_the_node_it_was_opened_with() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = Workspace::at(dir.path());
     let first = Client::new("http://127.0.0.1:9");
     let more = vec!["http://127.0.0.1:10".to_owned()];
     let light = LightNode::open(&workspace, &settings(more), &first).unwrap();
     let bases: Vec<&str> = light.sources().iter().map(Client::base).collect();
-    assert_eq!(bases, ["http://127.0.0.1:9", "http://127.0.0.1:10"]);
+    assert_eq!(bases, ["http://127.0.0.1:9"]);
     let unhexed = LightSettings {
         validators: vec!["75bg".to_owned()],
         ..settings(Vec::new())

@@ -2524,6 +2524,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "halo-lane"
+version = "0.1.0"
+
+[[package]]
 name = "halo-node"
 version = "0.1.0"
 dependencies = [
@@ -2540,6 +2544,7 @@ dependencies = [
  "egress-lane",
  "futures",
  "halo",
+ "halo-lane",
  "hex",
  "host",
  "http-body",
@@ -3453,6 +3458,7 @@ dependencies = [
  "futures",
  "governor",
  "halo",
+ "halo-lane",
  "halo-node",
  "hex",
  "host",

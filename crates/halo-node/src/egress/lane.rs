@@ -7,9 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use abi::ProgramId;
-use abi::role;
 use abi::role::egress::{Answer, Capability, DEFAULT_WAIT, Op, RequestRow};
-use commonware_codec::DecodeExt as _;
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use futures::channel::{mpsc, oneshot};
@@ -26,12 +24,17 @@ use crate::egress::calls::Calls;
 use crate::egress::desk::{Called, Desk, Reading, Sent, Step};
 use crate::egress::station::Serving;
 use crate::egress::{Station, TARGET, Window, execute};
-use egress_lane::{LANE, ToBox, ToNode, Verdict, locked, read, with_causes, write};
+use egress_lane::{ToBox, ToNode, Verdict, locked, read, with_causes, write};
+use halo_lane::LANE as HALO_LANE;
 use noded::{Client, Error, Result, Workspace, seating};
 
 use crate::LightNode;
+use crate::tunnel::Tunnel;
+
+const OWN_WINDOW: usize = 1 << 20;
 
 pub(crate) mod book;
+pub(crate) mod own;
 pub(crate) mod vouched;
 
 use book::Book;
@@ -47,26 +50,20 @@ async fn next_block(client: &Client) -> Result<()> {
 pub async fn serve_halo_node<E: commonware_runtime::Metrics>(
     context: &E,
     workspace: Workspace,
-    client: &Client,
     udp: std::net::UdpSocket,
-    relay_key: &[u8],
-    relay_halo: String,
+    peers: Vec<String>,
+    chain_id: String,
 ) -> Result<()> {
     let key = workspace.identity()?;
-    let upstream = Upstream::of(&workspace, client)?;
+    let tunnel = Tunnel::bind(Class::Member)?;
+    let client = Client::new(tunnel.base().to_owned()).asking_as(key.clone());
+    let upstream = Upstream::of(&workspace, &client)?;
     let station =
         Arc::new(Station::open(workspace).map_err(|refused| Error::Setup(refused.to_string()))?);
-    let relaying = watch::channel(None).0;
     serve_as_halo_node(
-        context, key, station, upstream, udp, relay_key, relay_halo, relaying,
+        context, key, station, upstream, udp, peers, chain_id, tunnel, None,
     )
     .await
-}
-
-#[derive(Clone)]
-pub struct Relayed {
-    pub(crate) streams: Arc<halo::Streams<Arc<halo::Links>>>,
-    pub(crate) relay: PublicKey,
 }
 
 pub struct Upstream {
@@ -113,13 +110,13 @@ pub async fn serve_as_halo_node<E: commonware_runtime::Metrics>(
     station: Arc<Station>,
     upstream: Upstream,
     udp: std::net::UdpSocket,
-    relay_key: &[u8],
-    relay_halo: String,
-    relaying: watch::Sender<Option<Relayed>>,
+    peers: Vec<String>,
+    chain_id: String,
+    tunnel: Tunnel,
+    attached: Option<Tunnel>,
 ) -> Result<()> {
-    let relay = PublicKey::decode(relay_key)
-        .map_err(|error| Error::Address(format!("--relay-key: {error}")))?;
     let config = halo::Config {
+        chain: chain_id,
         egress_bytes_per_sec: None,
         udp: udp.into(),
         queues: halo::Queues::default(),
@@ -127,9 +124,14 @@ pub async fn serve_as_halo_node<E: commonware_runtime::Metrics>(
     };
     let halo = Halo::start(context, key.clone(), config)
         .map_err(|error| Error::Address(format!("--halo: {error}")))?;
-    let streams = Arc::new(halo.plane().streams(LANE, 0)?);
+    let streams = Arc::new(halo.plane().streams(HALO_LANE, 0)?);
+    let (dialing, dial_order) = watch::channel(Vec::new());
+    let through = tunnel.serve(streams.clone(), dial_order.clone())?;
+    if let Some(attached) = attached {
+        attached.serve(streams.clone(), dial_order)?;
+    }
     tokio::spawn(crate::egress::read::relayed(
-        streams.clone(),
+        Arc::new(halo.plane().streams(egress_lane::LANE, 0)?),
         halo.members().clone(),
         station.clone(),
     ));
@@ -152,17 +154,16 @@ pub async fn serve_as_halo_node<E: commonware_runtime::Metrics>(
     }
     let sources = upstream.sources();
     server.wasm = Arc::new(Runner::new(sources.clone(), upstream.light.clone()));
+    let light = server.light.clone();
+    let relay = first_peer(&halo, &mut server.book, &peers, light.as_deref()).await?;
     let mut linked = halo.link_changes(&relay);
-    server.book.add([Seat {
-        key: relay,
-        halo: Some(relay_halo),
-        https: None,
-        validator: true,
-    }]);
     halo.seat(server.book.seats());
-    if let Some(lanes) = server.book.lanes() {
-        halo.plane().lanes(lanes);
-    }
+    let lanes = match server.book.lanes() {
+        Some(lanes) => lanes,
+        None => told_lanes(&halo, &relay).await,
+    };
+    server.book.keep_lanes(&lanes);
+    halo.plane().lanes(lanes);
     let mut block_time = None;
     let mut lost: u64 = 0;
     let mut attempts: u64 = 0;
@@ -171,8 +172,8 @@ pub async fn serve_as_halo_node<E: commonware_runtime::Metrics>(
         let heard = server.heard.clone();
         let round = serve_round(
             &halo,
-            &streams,
-            &relaying,
+            &dialing,
+            &through,
             &mut server,
             client,
             &mut block_time,
@@ -226,6 +227,65 @@ pub async fn serve_as_halo_node<E: commonware_runtime::Metrics>(
     }
 }
 
+async fn first_peer(
+    halo: &Halo,
+    book: &mut Book,
+    peers: &[String],
+    light: Option<&LightNode>,
+) -> Result<PublicKey> {
+    if let Some(served_last) = book.by_last_served().into_iter().next() {
+        return Ok(served_last);
+    }
+    if peers.is_empty() {
+        return Err(Error::Setup(
+            "no peer to reach the network through: give --peers or write peers in halo-node.toml"
+                .to_owned(),
+        ));
+    }
+    let mut unreached = Vec::new();
+    for peer in peers {
+        match introduced(halo, peer, light).await {
+            Ok(key) => {
+                book.add([Seat {
+                    key: key.clone(),
+                    halo: Some(peer.clone()),
+                    https: None,
+                    validator: true,
+                }]);
+                return Ok(key);
+            }
+            Err(why) => unreached.push(format!("{peer}: {why}")),
+        }
+    }
+    Err(Error::Setup(format!(
+        "the halo node reached none of its peers [{}]",
+        unreached.join("; ")
+    )))
+}
+
+async fn introduced(
+    halo: &Halo,
+    peer: &str,
+    light: Option<&LightNode>,
+) -> std::result::Result<PublicKey, String> {
+    let key = halo.introduce(peer).await.map_err(str::to_owned)?;
+    let Some(light) = light else {
+        return Ok(key);
+    };
+    let trusted = light.trusted()?;
+    let validator = trusted
+        .validators
+        .iter()
+        .any(|validator| validator.as_slice() == key.as_ref());
+    match validator {
+        true => Ok(key),
+        false => Err(format!(
+            "its key {} is no validator its light node trusts",
+            hex::encode(key.as_ref())
+        )),
+    }
+}
+
 fn blocks_before_the_next_round(failed_rounds: u64) -> u32 {
     let doublings = u32::try_from(failed_rounds.saturating_sub(1)).unwrap_or(u32::MAX);
     let doubled = 2u64.saturating_pow(doublings).min(DEFAULT_WAIT);
@@ -269,8 +329,8 @@ async fn silent<T, S: Stream<Item = Result<T>> + Unpin>(
 
 async fn serve_round(
     halo: &Halo,
-    streams: &Arc<halo::Streams<Arc<halo::Links>>>,
-    relaying: &watch::Sender<Option<Relayed>>,
+    dialing: &watch::Sender<Vec<PublicKey>>,
+    through: &watch::Receiver<Option<PublicKey>>,
     server: &mut Server,
     client: &Client,
     block_time: &mut Option<Duration>,
@@ -278,12 +338,6 @@ async fn serve_round(
 ) -> Result<()> {
     let status = client.status().await?;
     *block_time = Some(Duration::from_millis(status.block_time_ms));
-    let listing = status
-        .roles
-        .bound(role::HALO)
-        .cloned()
-        .map_err(Error::Refused)?;
-    let mut relisted = client.changes(&listing).await?;
     match seating(client, &server.key, &status).await {
         Ok(seating) => {
             server.book.add(seating.seats);
@@ -314,62 +368,57 @@ async fn serve_round(
         .filter(|key| key != halo.me())
         .filter(|key| relays.contains(key))
         .collect();
-    let mut served = false;
-    let mut unlisted = false;
-    let mut unreached = Vec::new();
-    for relay in order {
-        let stream = match streams.open(&relay, Class::Member, &[]).await {
-            Ok(stream) => stream,
-            Err(error) => {
-                unlisted = matches!(error, halo::Error::NoLane(_));
-                let reason = if unlisted { "no_lane" } else { "unreachable" };
-                tracing::debug!(
-                    target: TARGET,
-                    event = "egress_relay_unreached",
-                    %relay,
-                    %error,
-                    reason,
-                    "the halo node could not open the egress lane to a relay node"
-                );
-                if unlisted {
-                    break;
-                }
-                unreached.push(format!("{relay}: {error}"));
-                continue;
-            }
-        };
-        server.relay = Some(relay.clone());
-        relaying.send_replace(Some(Relayed {
-            streams: streams.clone(),
-            relay: relay.clone(),
-        }));
-        let heard = server.session(stream).await;
-        relaying.send_replace(None);
-        if heard {
-            server.book.served(&relay);
-        }
-        *lost = if server.took { 1 } else { *lost + 1 };
-        if lost.is_power_of_two() {
-            tracing::info!(
-                target: TARGET,
-                event = "egress_relay_lost",
-                %relay,
-                heard,
-                attempts = *lost,
-                "the halo node lost its relay node; it tries the next"
-            );
-        }
-        served |= heard;
+    if order.is_empty() {
+        return Err(Error::Unrelayed(
+            "the halo node knows no relay it trusts".into(),
+        ));
     }
-    if unlisted {
-        let _ = relisted.next().await;
-        return Ok(());
+    dialing.send_replace(order);
+    server.relay = through.borrow().clone();
+    let (near, far) = tokio::io::duplex(OWN_WINDOW);
+    let own = tokio::spawn(own::serve(client.clone(), server.key.clone(), far));
+    let heard = server.session(near).await;
+    own.abort();
+    let passed = through.borrow().clone();
+    let served_through = heard.then_some(passed).flatten();
+    if let Some(relay) = &served_through {
+        server.book.served(relay);
     }
-    drop(relisted);
-    if !served {
-        return Err(Error::Unrelayed(unreached.join("; ")));
+    *lost = if server.took { 1 } else { *lost + 1 };
+    if lost.is_power_of_two() {
+        tracing::info!(
+            target: TARGET,
+            event = "egress_relay_lost",
+            heard,
+            attempts = *lost,
+            "the halo node lost its reading through its relay; it reads again"
+        );
+    }
+    if !heard {
+        return Err(Error::Unrelayed(
+            "no relay answered the halo node's reads".into(),
+        ));
     }
     next_block(client).await
+}
+
+async fn told_lanes(halo: &Halo, relay: &PublicKey) -> Vec<halo::Lane> {
+    let mut told = halo.told_lanes(relay);
+    let Ok(lanes) = told.wait_for(Option::is_some).await else {
+        return Vec::new();
+    };
+    lanes
+        .iter()
+        .flatten()
+        .map(|(name, id)| halo::Lane {
+            name: name.clone(),
+            id: *id,
+            cap: abi::role::halo::Class::Member,
+            enabled: true,
+            pinned: false,
+            since: 0,
+        })
+        .collect()
 }
 
 struct Server {

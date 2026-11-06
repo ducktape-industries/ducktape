@@ -1,8 +1,8 @@
 //! A shared egress service's off-chain read on the lane: the hop a member hands a read on with,
 //! and the head and bytes the node serving it tells back.
+use abi::BLOCK_BYTES;
 use abi::{Refusal, reason};
 use borsh::{BorshDeserialize, BorshSerialize};
-use node::BLOCK_BYTES;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 use crate::{read, write};

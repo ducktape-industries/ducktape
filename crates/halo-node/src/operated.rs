@@ -22,6 +22,9 @@ use noded::wire::{
 };
 use noded::{Client, Error, HaloNode, Result, Workspace};
 
+use crate::Tunnel;
+use halo::Class;
+
 struct Operated {
     station: Arc<Station>,
     client: Client,
@@ -37,17 +40,16 @@ pub async fn run_halo_node<E: commonware_runtime::Metrics>(
     udp: std::net::UdpSocket,
     reloads: Option<tokio::sync::watch::Receiver<u64>>,
 ) -> Result<()> {
-    let relay_key = hex::decode(&halo_node.relay_key)
-        .map_err(|error| Error::Setup(format!("halo-node.toml's relay_key: {error}")))?;
     let key = workspace.identity()?;
     let node = key.public_key().as_ref().to_vec();
     let page = noded::page_service(workspace.dir());
-    let source = Client::new(halo_node.source.clone()).asking_as(key.clone());
+    let tunnel = Tunnel::bind(Class::Member)?;
+    let attached_tunnel = Tunnel::bind(Class::Client)?;
+    let source = Client::new(tunnel.base().to_owned()).asking_as(key.clone());
     let upstream = crate::egress::lane::Upstream::of(&workspace, &source)?;
     let station =
         Arc::new(Station::open(workspace).map_err(|refused| Error::Setup(refused.to_string()))?);
-    let (relayed, relaying) = tokio::sync::watch::channel(None);
-    let attached = crate::attached::routes(source.base().to_owned(), relaying);
+    let attached = crate::attached::routes(attached_tunnel.base().to_owned());
     let operated = Arc::new(Operated {
         station: station.clone(),
         client: source,
@@ -72,9 +74,10 @@ pub async fn run_halo_node<E: commonware_runtime::Metrics>(
         station,
         upstream,
         udp,
-        &relay_key,
-        halo_node.relay_halo,
-        relayed,
+        halo_node.peers,
+        halo_node.chain_id,
+        tunnel,
+        Some(attached_tunnel),
     );
     tokio::select! {
         served = serving => served.map_err(Error::from),

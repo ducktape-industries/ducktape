@@ -239,12 +239,9 @@ impl<E: Context> Running<E> {
 
     pub fn attached_halo_node(&self) -> Result<crate::HaloNode> {
         let halo = self.daemon.halo.udp()?;
-        let key = commonware_cryptography::Signer::public_key(&self.daemon.key);
         Ok(crate::HaloNode {
-            source: format!("http://{}", crate::transport::loopback(self.http)),
-            network: self.daemon.descriptor.network.clone(),
-            relay_key: hex::encode(key.as_ref()),
-            relay_halo: crate::transport::loopback(halo).to_string(),
+            chain_id: self.daemon.descriptor.network.clone(),
+            peers: vec![crate::transport::loopback(halo).to_string()],
         })
     }
 
@@ -413,7 +410,6 @@ async fn adopt<E: Context>(
     halo: String,
     invite: Option<Invite>,
 ) -> Result<()> {
-    contracted(&source).await?;
     if let Some(aside) = workspace.egress_aside()? {
         tracing::warn!(
             target: "ducktape::node",
@@ -515,33 +511,6 @@ async fn enrolling<E: Context>(
     }
     seated(source, identity.public_key().as_ref()).await?;
     Ok(status)
-}
-
-async fn contracted(source: &Client) -> Result<()> {
-    let contract = source.status().await?.contract;
-    let build = source.build().await.ok().flatten();
-    let own = crate::health::commit();
-    tracing::info!(
-        target: "ducktape::node",
-        event = "join_source",
-        source = source.base(),
-        contract,
-        ?build,
-        own_contract = crate::wire::NODE_CONTRACT,
-        own_build = ?own,
-        "the join's source and this binary"
-    );
-    if contract == crate::wire::NODE_CONTRACT {
-        return Ok(());
-    }
-    Err(Error::Unrolled(format!(
-        "the source {} runs contract {contract}, build {}, and this binary speaks contract {}, \
-         build {}: join with a binary of the source's build",
-        source.base(),
-        build.as_deref().unwrap_or("unnamed"),
-        crate::wire::NODE_CONTRACT,
-        own.unwrap_or("unnamed"),
-    )))
 }
 
 async fn seated(source: &Client, key: &[u8]) -> Result<()> {
@@ -650,7 +619,8 @@ async fn start<E: Context>(
         Halo::start(
             &context.child("halo"),
             identity.clone(),
-            halo::Config {
+            ::halo::Config {
+                chain: descriptor.network.clone(),
                 egress_bytes_per_sec: halo.egress_bytes_per_sec,
                 udp: listeners.halo.into(),
                 reach: halo::Https::shared(),
@@ -846,6 +816,7 @@ async fn start<E: Context>(
     )?;
     let state_lane = crate::state_lane::Lane::bind(&halo, load.state_lane_backlog)?;
     let egress_lane = crate::egress::lane::bind(&halo, load.egress_lane_backlog)?;
+    let halo_lane = crate::halo::bind(&halo, load.egress_lane_backlog)?;
     let block_time = Duration::from_millis(descriptor.block_time_ms);
     let (solo_handle, driving) = match solo {
         true => {
@@ -908,6 +879,7 @@ async fn start<E: Context>(
         halo_self,
         forward,
         egress_lane,
+        halo_lane,
         state_lane,
         solo: solo_handle,
         #[cfg(feature = "testkit")]
@@ -1023,6 +995,9 @@ async fn start<E: Context>(
     }
     if let Some(handle) = rpc.handle() {
         crate::egress::lane::spawn(daemon.clone(), handle);
+    }
+    if let Some(handle) = rpc.handle() {
+        crate::halo::spawn(daemon.clone(), handle);
     }
     let anchors = marshal.as_ref().map(|marshal| marshal.mailbox().clone());
     let relaying = crate::crosspond::relay::spawn(daemon.clone(), anchors);

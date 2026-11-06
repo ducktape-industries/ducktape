@@ -40,6 +40,7 @@ pub use transport::{Error, Transport};
 const EGRESS_BURST: u64 = 256 << 10;
 
 pub struct Config {
+    pub chain: String,
     pub egress_bytes_per_sec: Option<u64>,
     pub udp: Udp,
     pub queues: Queues,
@@ -69,6 +70,7 @@ impl Halo {
             config.udp,
             config.queues,
             config.reach,
+            &config.chain,
         )?;
         let pacer = match config.egress_bytes_per_sec {
             Some(rate) => Pacer::new(rate, EGRESS_BURST),
@@ -128,6 +130,13 @@ impl Halo {
         self.links.link_changes(member)
     }
 
+    pub fn told_lanes(
+        &self,
+        key: &PublicKey,
+    ) -> tokio::sync::watch::Receiver<Option<std::collections::HashMap<String, LaneId>>> {
+        self.links.told_lanes(key)
+    }
+
     pub fn reached_at(&self) -> tokio::sync::watch::Receiver<Vec<SocketAddr>> {
         self.links.reached_at()
     }
@@ -158,6 +167,10 @@ impl Halo {
 
     pub fn udp(&self) -> std::io::Result<SocketAddr> {
         self.links.udp()
+    }
+
+    pub async fn introduce(&self, at: &str) -> Result<PublicKey, &'static str> {
+        self.links.key_at(at).await
     }
 
     pub async fn dial_self(&self, at: &str) -> Result<(), &'static str> {

@@ -1,6 +1,6 @@
-//! The node API a halo node answers the programs on its own computer, such as a machine or git: a
-//! read goes to its source as asked, and a frame or a blob put goes through its relay on the lane,
-//! a put at the client class so an upload yields to the egress the lane carries.
+//! The node API a halo node answers the programs on its own computer, such as a machine or git: each
+//! call goes as asked over halo to its relay, at the client class, so it yields to the egress the
+//! halo node serves.
 use std::sync::Arc;
 
 use axum::Router;
@@ -9,52 +9,28 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{OriginalUri, Request, State};
 use axum::http::{HeaderName, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get, post};
-use egress_lane::member::{self, Call, Replied};
-use egress_lane::{read, with_causes};
+use axum::routing::{any, get};
 use futures::{SinkExt as _, StreamExt as _};
-use halo::Class;
-use node::BLOCK_BYTES;
 use noded::wire::route;
-use tokio::sync::watch;
 use tokio_tungstenite::tungstenite;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
-
-use crate::egress::lane::Relayed;
 
 struct Attached {
     source: String,
     http: reqwest::Client,
-    relaying: watch::Receiver<Option<Relayed>>,
 }
 
-pub(crate) fn routes(source: String, relaying: watch::Receiver<Option<Relayed>>) -> Router {
+pub(crate) fn routes(source: String) -> Router {
     let attached = Arc::new(Attached {
         source,
         http: reqwest::Client::new(),
-        relaying,
     });
     Router::new()
-        .route(route::SUBMIT, post(submit))
-        .route(route::BLOB_PUT, post(put))
-        .route(route::BLOB_PUT_PART, post(put_part))
         .route(&format!("{}/{{*program}}", route::CHANGES), get(socket))
         .route(&format!("{}/{{*program}}", route::WATCH), get(socket))
         .route(route::HEADS, get(socket))
         .route("/v1/{*rest}", any(proxied))
         .with_state(attached)
-}
-
-async fn submit(State(attached): State<Arc<Attached>>, request: Request) -> Response {
-    attached.called(Call::Submit, request).await
-}
-
-async fn put(State(attached): State<Arc<Attached>>, request: Request) -> Response {
-    attached.called(Call::Put, request).await
-}
-
-async fn put_part(State(attached): State<Arc<Attached>>, request: Request) -> Response {
-    attached.called(Call::PutPart, request).await
 }
 
 async fn proxied(State(attached): State<Arc<Attached>>, request: Request) -> Response {
@@ -92,22 +68,6 @@ fn forwarded(name: &HeaderName) -> bool {
 }
 
 impl Attached {
-    async fn called(&self, call: Call, request: Request) -> Response {
-        let relayed = self.relaying.borrow().clone();
-        let Some(relayed) = relayed else {
-            let said = "this halo node holds no relay node yet";
-            return unreached(StatusCode::SERVICE_UNAVAILABLE, said);
-        };
-        match called(&relayed, call, request).await {
-            Ok(replied) => {
-                let status =
-                    StatusCode::from_u16(replied.status).unwrap_or(StatusCode::BAD_GATEWAY);
-                (status, replied.body).into_response()
-            }
-            Err(said) => unreached(StatusCode::BAD_GATEWAY, said),
-        }
-    }
-
     async fn proxied(&self, request: Request) -> Response {
         let (parts, body) = request.into_parts();
         let at = parts
@@ -135,36 +95,6 @@ impl Attached {
             .body(Body::from_stream(answer.bytes_stream()))
             .unwrap_or_else(|error| unreached(StatusCode::BAD_GATEWAY, error))
     }
-}
-
-async fn called(relayed: &Relayed, call: Call, request: Request) -> Result<Replied, String> {
-    let class = match call {
-        Call::Submit => Class::Member,
-        Call::Put | Call::PutPart => Class::Client,
-    };
-    let relay = &relayed.relay;
-    let stream = relayed
-        .streams
-        .open(relay, class, call.meta())
-        .await
-        .map_err(|error| format!("the relay node {relay} took no call: {error}"))?;
-    let cut = |error: std::io::Error| {
-        format!(
-            "the relay node {relay} cut the call: {}",
-            with_causes(&error)
-        )
-    };
-    let (mut reader, mut writer) = tokio::io::split(stream);
-    let mut body = request.into_body().into_data_stream();
-    while let Some(chunk) = body.next().await {
-        let chunk =
-            chunk.map_err(|error| format!("the call's body did not arrive whole: {error}"))?;
-        member::send(&mut writer, &chunk).await.map_err(cut)?;
-    }
-    member::end(&mut writer).await.map_err(cut)?;
-    read::<_, Replied>(&mut reader, BLOCK_BYTES)
-        .await
-        .map_err(cut)
 }
 
 async fn relayed_socket(mut socket: WebSocket, url: String) {

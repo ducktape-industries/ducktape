@@ -1,0 +1,4 @@
+[package]
+name = "halo-lane"
+edition.workspace = true
+version.workspace = true

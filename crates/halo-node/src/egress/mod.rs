@@ -28,7 +28,7 @@ pub use traffic::{TrafficCounts, TrafficPage, TrafficRow};
 use crate::egress::calls::{Call, Calls};
 use crate::egress::desk::{Desk, Purpose, Sent, Step};
 
-const TARGET: &str = "ducktape::egress";
+pub(crate) const TARGET: &str = "ducktape::egress";
 
 trait Window {
     type Call: Call;

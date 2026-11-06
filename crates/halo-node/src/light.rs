@@ -112,8 +112,7 @@ impl LightNode {
         let read = std::fs::read(&kept)
             .ok()
             .and_then(|bytes| abi::decode::<Trust>(&bytes).ok());
-        let bases =
-            std::iter::once(first.base()).chain(settings.sources.iter().map(String::as_str));
+        let bases = std::iter::once(first.base());
         Ok(LightNode {
             trust: Mutex::new(kept_trust(configured, read)),
             kept,

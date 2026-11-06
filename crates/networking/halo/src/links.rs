@@ -324,8 +324,9 @@ impl Links {
         udp: Udp,
         queues: Queues,
         reach: Arc<dyn Reach>,
+        chain: &str,
     ) -> Result<Arc<Links>, quic::Error> {
-        let quic = Quic::bind(udp, &identity, members.clone())?;
+        let quic = Quic::bind(udp, &identity, members.clone(), chain)?;
         let (inbound, accepted) = mpsc::channel(queues.inbound.get());
         let (received, datagrams) = mpsc::channel(queues.datagrams.get());
         let opened = context.register(
@@ -385,6 +386,13 @@ impl Links {
         let connection = connection.map_err(|_| "undialed")?;
         connection.close(0u32.into(), b"reached itself");
         Ok(())
+    }
+
+    pub async fn key_at(&self, halo: &str) -> Result<PublicKey, &'static str> {
+        let Some(at) = resolved(&self.quic, halo).await else {
+            return Err("unresolved");
+        };
+        self.quic.introduce(at).await.map_err(|_| "undialed")
     }
 
     pub fn seated(self: &Arc<Self>, changed: Vec<PublicKey>) {
@@ -457,6 +465,10 @@ impl Links {
 
     pub fn link_changes(&self, key: &PublicKey) -> watch::Receiver<()> {
         self.peer(key).changed.subscribe()
+    }
+
+    pub fn told_lanes(&self, key: &PublicKey) -> watch::Receiver<Option<HashMap<String, LaneId>>> {
+        self.peer(key).theirs.subscribe()
     }
 
     pub async fn relayed(self: &Arc<Self>, pipe: Pipe) -> Result<PublicKey, quic::Error> {
@@ -1004,7 +1016,7 @@ async fn telling(links: Weak<Links>, key: PublicKey, connection: quinn::Connecti
     let mut said: Vec<Said> = Vec::new();
     loop {
         let lanes = ours.borrow_and_update().clone();
-        let tells_lanes = members.peered(&key) && !lanes.is_empty() && lanes != said_lanes;
+        let tells_lanes = !lanes.is_empty() && lanes != said_lanes;
         if tells_lanes {
             let said = Said::Lanes {
                 lanes: lanes.clone(),
@@ -1139,6 +1151,7 @@ mod tests {
             udp.into(),
             Queues::default(),
             crate::reach::Https::shared(),
+            "test",
         )
         .unwrap()
     }

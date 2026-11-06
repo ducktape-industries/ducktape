@@ -50,6 +50,23 @@ pub(crate) async fn write<S: AsyncWrite + Unpin>(stream: &mut S, said: &Said) ->
 }
 
 pub(crate) async fn read<S: AsyncRead + Unpin>(stream: &mut S) -> io::Result<Option<Said>> {
+    loop {
+        let Some(body) = read_body(stream).await? else {
+            return Ok(None);
+        };
+        match borsh::from_slice(&body) {
+            Ok(said) => return Ok(Some(said)),
+            Err(error) => tracing::debug!(
+                target: "ducktape::halo",
+                event = "halo_said_unread",
+                %error,
+                "a linked key said something this node does not read; it skips it"
+            ),
+        }
+    }
+}
+
+async fn read_body<S: AsyncRead + Unpin>(stream: &mut S) -> io::Result<Option<Vec<u8>>> {
     let mut len = [0u8; 4];
     match stream.read_exact(&mut len).await {
         Ok(_) => {}
@@ -63,7 +80,7 @@ pub(crate) async fn read<S: AsyncRead + Unpin>(stream: &mut S) -> io::Result<Opt
     if !whole {
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
-    borsh::from_slice(&body).map(Some)
+    Ok(Some(body))
 }
 
 #[cfg(test)]
@@ -106,6 +123,20 @@ mod tests {
         }
         let refused = read(&mut reading).await.unwrap_err();
         assert_eq!(refused.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[tokio::test]
+    async fn a_message_this_node_does_not_read_is_skipped_and_the_next_read() {
+        let unknown = [u8::MAX, 1, 2, 3];
+        let mut wire = u32::try_from(unknown.len()).unwrap().to_le_bytes().to_vec();
+        wire.extend_from_slice(&unknown);
+        let next = Said::Lanes {
+            lanes: vec![("ducktape/egress".into(), 9)],
+        };
+        write(&mut wire, &next).await.unwrap();
+        let mut reading = wire.as_slice();
+        assert_eq!(read(&mut reading).await.unwrap(), Some(next));
+        assert_eq!(read(&mut reading).await.unwrap(), None);
     }
 
     #[test]

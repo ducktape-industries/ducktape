@@ -6,6 +6,7 @@ version.workspace = true
 [dependencies]
 abi = { workspace = true }
 egress-lane = { workspace = true }
+halo-lane = { workspace = true }
 arc-swap = { workspace = true }
 axum = { version = "0.8", features = ["http2", "ws"] }
 blob = { workspace = true, features = ["node"] }

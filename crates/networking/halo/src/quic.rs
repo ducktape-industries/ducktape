@@ -1,6 +1,6 @@
-//! halo over QUIC. Each node presents a self-signed certificate made from its ed25519 node
-//! key. A server takes any key's certificate; a dialer takes only the seated key it meant to
-//! reach.
+//! halo over QUIC. Each node presents a self-signed certificate made from its ed25519 node key and
+//! offers `ducktape-halo/<chain id>`, then the bare `ducktape-halo` for one release. A server takes
+//! any key's certificate; a dialer takes only the seated key it meant to reach.
 
 use std::fmt;
 use std::net::SocketAddr;
@@ -19,6 +19,14 @@ use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
 use crate::members::Members;
 
 pub const ALPN: &[u8] = b"ducktape-halo";
+
+pub fn alpn(chain: &str) -> Vec<u8> {
+    [ALPN, b"/", chain.as_bytes()].concat()
+}
+
+fn offered(chain: &str) -> Vec<Vec<u8>> {
+    vec![alpn(chain), ALPN.to_vec()]
+}
 const NAME: &str = "ducktape-halo";
 pub(crate) const IDLE: Duration = Duration::from_secs(30);
 const KEEP_ALIVE: Duration = Duration::from_secs(10);
@@ -40,6 +48,8 @@ pub enum Error {
     Connection(#[from] quinn::ConnectionError),
     #[error("halo bound no udp of the peer's family")]
     OtherFamily,
+    #[error("the peer named no node key")]
+    Unkeyed,
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -243,7 +253,11 @@ fn transport() -> Arc<quinn::TransportConfig> {
     Arc::new(transport)
 }
 
-fn server(certified: &Certified, members: &Arc<Members>) -> Result<quinn::ServerConfig, Error> {
+fn server(
+    certified: &Certified,
+    members: &Arc<Members>,
+    alpns: &[Vec<u8>],
+) -> Result<quinn::ServerConfig, Error> {
     let admit = Admit {
         members: members.clone(),
         expected: None,
@@ -256,7 +270,7 @@ fn server(certified: &Certified, members: &Arc<Members>) -> Result<quinn::Server
             vec![certified.cert.clone()],
             PrivateKeyDer::Pkcs8(certified.key.clone_key()),
         )?;
-    crypto.alpn_protocols = vec![ALPN.to_vec()];
+    crypto.alpn_protocols = alpns.to_vec();
     let crypto = QuicServerConfig::try_from(crypto)?;
     let mut server = quinn::ServerConfig::with_crypto(Arc::new(crypto));
     server.transport_config(transport());
@@ -267,6 +281,7 @@ pub struct Quic {
     endpoint: quinn::Endpoint,
     certified: Arc<Certified>,
     members: Arc<Members>,
+    alpns: Vec<Vec<u8>>,
 }
 
 impl Quic {
@@ -274,13 +289,19 @@ impl Quic {
         udp: impl Into<Udp>,
         identity: &PrivateKey,
         members: Arc<Members>,
+        chain: &str,
     ) -> Result<Quic, Error> {
         let certified = Arc::new(certified(identity)?);
-        Quic::on(udp.into(), certified, members)
+        Quic::on(udp.into(), certified, members, offered(chain))
     }
 
-    fn on(udp: Udp, certified: Arc<Certified>, members: Arc<Members>) -> Result<Quic, Error> {
-        let server = server(&certified, &members)?;
+    fn on(
+        udp: Udp,
+        certified: Arc<Certified>,
+        members: Arc<Members>,
+        alpns: Vec<Vec<u8>>,
+    ) -> Result<Quic, Error> {
+        let server = server(&certified, &members, &alpns)?;
         let runtime = quinn::default_runtime()
             .ok_or_else(|| std::io::Error::other("halo runs QUIC on no async runtime"))?;
         let socket = match udp {
@@ -297,6 +318,7 @@ impl Quic {
             endpoint,
             certified,
             members,
+            alpns,
         })
     }
 
@@ -305,6 +327,7 @@ impl Quic {
             Udp::Abstract(socket),
             self.certified.clone(),
             self.members.clone(),
+            self.alpns.clone(),
         )
     }
 
@@ -322,12 +345,27 @@ impl Quic {
     }
 
     pub async fn dial(&self, peer: &PublicKey, at: SocketAddr) -> Result<quinn::Connection, Error> {
+        self.connect(Some(peer.clone()), at).await
+    }
+
+    pub async fn introduce(&self, at: SocketAddr) -> Result<PublicKey, Error> {
+        let connection = self.connect(None, at).await?;
+        let key = peer_of(&connection);
+        connection.close(0u32.into(), b"introduced");
+        key.ok_or(Error::Unkeyed)
+    }
+
+    async fn connect(
+        &self,
+        expected: Option<PublicKey>,
+        at: SocketAddr,
+    ) -> Result<quinn::Connection, Error> {
         if !self.reaches(&at) {
             return Err(Error::OtherFamily);
         }
         let admit = Admit {
             members: self.members.clone(),
-            expected: Some(peer.clone()),
+            expected,
             algorithms: provider().signature_verification_algorithms,
         };
         let mut crypto = rustls::ClientConfig::builder_with_provider(provider())
@@ -338,7 +376,7 @@ impl Quic {
                 vec![self.certified.cert.clone()],
                 PrivateKeyDer::Pkcs8(self.certified.key.clone_key()),
             )?;
-        crypto.alpn_protocols = vec![ALPN.to_vec()];
+        crypto.alpn_protocols = self.alpns.clone();
         let crypto = QuicClientConfig::try_from(crypto)?;
         let mut client = quinn::ClientConfig::new(Arc::new(crypto));
         client.transport_config(transport());
@@ -358,5 +396,14 @@ mod tests {
         let identity = PrivateKey::from_seed(7);
         let certified = certified(&identity).unwrap();
         assert_eq!(key_of(&certified.cert), Some(identity.public_key()));
+    }
+
+    #[test]
+    fn a_node_offers_its_chain_first_and_the_bare_alpn_for_one_release() {
+        let offered = offered("duckpond-725bcad1");
+        assert_eq!(
+            offered,
+            vec![b"ducktape-halo/duckpond-725bcad1".to_vec(), ALPN.to_vec()]
+        );
     }
 }

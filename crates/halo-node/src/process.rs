@@ -4,7 +4,33 @@ use std::net::{SocketAddr, TcpListener, UdpSocket};
 
 use commonware_runtime::Runner as _;
 use commonware_runtime::tokio::{Config, Runner};
-use noded::{Client, Logs, Page, Settings, Workspace};
+use noded::{HaloNode, Logs, Page, Settings, Workspace};
+
+#[derive(Clone, Debug, Default)]
+pub struct Bootstrap {
+    pub peers: Option<Vec<String>>,
+    pub chain_id: Option<String>,
+}
+
+impl Bootstrap {
+    pub fn over(&self, kept: Option<HaloNode>) -> Result<HaloNode, String> {
+        let chain_id = self
+            .chain_id
+            .clone()
+            .or(kept.as_ref().map(|kept| kept.chain_id.clone()));
+        let Some(chain_id) = chain_id else {
+            return Err(
+                "no chain id: give --chain-id or write chain_id in halo-node.toml".to_owned(),
+            );
+        };
+        let peers = self
+            .peers
+            .clone()
+            .or(kept.map(|kept| kept.peers))
+            .unwrap_or_default();
+        Ok(HaloNode { chain_id, peers })
+    }
+}
 
 fn said(error: impl std::fmt::Display) -> String {
     error.to_string()
@@ -14,22 +40,21 @@ fn runtime(workspace: &Workspace) -> Config {
     Config::new().with_storage_directory(workspace.runtime_dir())
 }
 
-pub fn serve(
-    workspace: Workspace,
-    source: Client,
-    halo: SocketAddr,
-    relay_key: &str,
-    relay_halo: String,
-) -> Result<(), String> {
-    let relay_key = hex::decode(relay_key).map_err(said)?;
+pub fn serve(workspace: Workspace, halo: SocketAddr, bootstrap: &Bootstrap) -> Result<(), String> {
+    let halo_node = bootstrap.over(workspace.halo_node().map_err(said)?)?;
     let udp = UdpSocket::bind(halo).map_err(said)?;
     let log = workspace.settings().map_err(said)?.log;
     let log = log.unwrap_or_else(|| noded::DEFAULT_LOG.to_string());
     Runner::new(runtime(&workspace)).start(|context| async move {
         Logs::install(&log)?;
         let signalled = noded::signalled().map_err(said)?;
-        let serving =
-            crate::serve_halo_node(&context, workspace, &source, udp, &relay_key, relay_halo);
+        let serving = crate::serve_halo_node(
+            &context,
+            workspace,
+            udp,
+            halo_node.peers,
+            halo_node.chain_id,
+        );
         tokio::select! {
             served = serving => served.map_err(said),
             () = signalled => Ok(()),
@@ -41,11 +66,10 @@ pub fn run(
     workspace: &Workspace,
     page: Option<&Page>,
     flags: &Settings,
+    bootstrap: &Bootstrap,
     http: Option<TcpListener>,
 ) -> Result<(), String> {
-    let Some(halo_node) = workspace.halo_node().map_err(said)? else {
-        return Err("this workspace joined no network as a halo node".to_owned());
-    };
+    let halo_node = bootstrap.over(workspace.halo_node().map_err(said)?)?;
     let (at, halo) = noded::settle_sockets(workspace, flags).map_err(said)?;
     let http = match http {
         Some(http) => http,

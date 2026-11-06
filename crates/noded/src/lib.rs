@@ -15,6 +15,7 @@ mod endpoint;
 mod fill;
 mod fork;
 mod forward;
+mod halo;
 mod halo_self;
 mod health;
 mod history;
@@ -61,6 +62,7 @@ use host::Applied;
 use node::{Checked, Preconfirm, Source, Taken};
 use tokio::sync::watch;
 
+pub use ::halo_lane::LANE as HALO_LANE;
 pub use carry::{Carry, carry_history, restore_archives, restore_history};
 pub use client::{Client, Pooled, Upload};
 pub use config::{
@@ -155,7 +157,7 @@ pub enum Error {
     #[error(transparent)]
     Marshal(#[from] consensus::MarshalError),
     #[error(transparent)]
-    Lane(#[from] halo::Taken),
+    Lane(#[from] ::halo::Taken),
     #[error(transparent)]
     Membership(#[from] consensus::MembershipError),
     #[error(transparent)]
@@ -249,10 +251,11 @@ pub struct Daemon<E: Context> {
     finalized: watch::Receiver<u64>,
     pub relay: Arc<relay::Relay<E>>,
     pub blobs: blob::service::Service,
-    halo: Arc<halo::Halo>,
+    halo: Arc<::halo::Halo>,
     pub live: Arc<live::Relay<E>>,
     egress: egress::Egress,
-    egress_lane: Arc<halo::Streams<Arc<halo::Links>>>,
+    egress_lane: Arc<::halo::Streams<Arc<::halo::Links>>>,
+    halo_lane: Arc<::halo::Streams<Arc<::halo::Links>>>,
     crosspond: crosspond::Closes,
     settling: Arc<settling::Settling>,
     http: server::HttpLog,

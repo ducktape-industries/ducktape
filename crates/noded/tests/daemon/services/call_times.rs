@@ -123,15 +123,14 @@ fn node_and_halo_node_log_call_and_first_event_times() {
     )
     .unwrap();
     let udp = UdpSocket::bind((outbound_ip(), 0)).unwrap();
-    let (relay_key, relay_halo) = (seats[0].key(), seats[0].halo_address());
+    let peers = vec![seats[0].halo_address()];
     let (die, dying) = oneshot::channel::<()>();
     let (alive, mut gone) = oneshot::channel::<()>();
-    let halo_node_client = client.clone();
     let thread = std::thread::spawn(move || {
         let _alive = alive;
         runner(&workspace.runtime_dir()).start(|context| async move {
             ::tokio::select! {
-                result = halo_node::serve_halo_node(&context, workspace, &halo_node_client, udp, &relay_key, relay_halo) => panic!("halo node stopped: {result:?}"),
+                result = halo_node::serve_halo_node(&context, workspace, udp, peers, crate::NETWORK.to_owned()) => panic!("halo node stopped: {result:?}"),
                 _ = dying => {}
             }
         });

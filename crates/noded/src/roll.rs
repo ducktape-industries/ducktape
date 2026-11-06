@@ -90,10 +90,6 @@ pub(crate) async fn resynced<E: Context>(
         return Ok(());
     };
     let source = Client::new(base);
-    let speaks_this_contract = source.status().await?.contract == NODE_CONTRACT;
-    if !speaks_this_contract {
-        return Ok(());
-    }
     let name = (0..)
         .map(|n| format!("pre-contract-{NODE_CONTRACT}-{n}"))
         .find(|name| !workspace.dir().join(name).exists())

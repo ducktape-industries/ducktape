@@ -9,4 +9,7 @@ pub mod process;
 pub use egress::accounts::SetupAccounts;
 pub use egress::lane::{Upstream, serve_as_halo_node, serve_halo_node};
 pub use light::{LightNode, Seek, Sought};
+pub use tunnel::Tunnel;
+
+mod tunnel;
 pub use operated::run_halo_node;

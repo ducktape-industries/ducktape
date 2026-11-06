@@ -131,6 +131,7 @@ fn member(
     let port = router.free_port().unwrap();
     let host = router.behind(port).unwrap();
     let config = Config {
+        chain: "test".to_owned(),
         egress_bytes_per_sec: None,
         udp: Udp::Abstract(host),
         queues: Queues::default(),

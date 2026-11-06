@@ -57,6 +57,7 @@ fn a_joiner_adopts_the_epoch_close_a_node_serves_on_the_state_lane() {
         let status = client.status().await.unwrap();
         let seating = noded::seating(&client, &joiner, &status).await.unwrap();
         let config = ::halo::Config {
+            chain: crate::NETWORK.to_owned(),
             egress_bytes_per_sec: None,
             udp: UdpSocket::bind((outbound_ip(), 0)).unwrap().into(),
             queues: ::halo::Queues::default(),

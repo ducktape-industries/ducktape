@@ -11,6 +11,7 @@ fn a_node_reaches_itself_at_the_halo_address_it_registered() {
         let identity = PrivateKey::from_seed(1);
         let key = identity.public_key();
         let config = Config {
+            chain: "test".to_owned(),
             egress_bytes_per_sec: None,
             udp: std::net::UdpSocket::bind("127.0.0.1:0").unwrap().into(),
             reach: halo::Https::shared(),

@@ -184,6 +184,7 @@ fn a_member_node_checks_a_call_itself_and_refuses_one_sent_straight_down_the_lan
         let status = through.status().await.unwrap();
         reach(served, status.height).await;
         let config = ::halo::Config {
+            chain: crate::NETWORK.to_owned(),
             egress_bytes_per_sec: None,
             udp: udp.into(),
             queues: ::halo::Queues::default(),

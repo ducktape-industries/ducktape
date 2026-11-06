@@ -16,6 +16,7 @@ async fn a_dial_to_a_member_that_never_answers_ends_when_quic_times_it_out() {
         std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
         &identity,
         Arc::new(Members::default()),
+        "test",
     )
     .unwrap();
     let never_answers = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();

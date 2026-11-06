@@ -363,7 +363,6 @@ struct Boxed {
 
 fn boxed(
     root: &Path,
-    client: &Client,
     echo: SocketAddr,
     unreached: ::tokio::sync::watch::Sender<usize>,
     relay: &Seat,
@@ -375,18 +374,17 @@ fn boxed(
         |mut context| async move { boxed.identity_or_create(&mut context).unwrap() }
     });
     let key = identity.public_key().as_ref().to_vec();
-    let (relay_key, relay_halo) = (relay.key(), relay.halo_address());
+    let peers = vec![relay.halo_address()];
     let services = format!("[services.echo]\nbase = \"http://{echo}\"\n");
     std::fs::write(boxed.dir().join("egress.toml"), services).unwrap();
     let (die, dying) = oneshot::channel::<()>();
     let (alive, gone) = oneshot::channel::<()>();
-    let client = client.clone();
     let thread = std::thread::spawn(move || {
         let _alive = alive;
         let counted = tracing_subscriber::registry().with(Unreached(unreached));
         runner(&boxed.runtime_dir()).start(|context| async move {
             let serving =
-                halo_node::serve_halo_node(&context, boxed, &client, udp, &relay_key, relay_halo)
+                halo_node::serve_halo_node(&context, boxed, udp, peers, crate::NETWORK.to_owned())
                     .with_subscriber(counted);
             ::tokio::select! {
                 served = serving => panic!("the halo node stopped serving: {served:?}"),
@@ -423,7 +421,7 @@ fn a_halo_node_serves_egress_through_a_relay_and_its_stream_ends_unserved_when_i
         die,
         mut gone,
         thread,
-    } = boxed(root.path(), &client, echo, unreached, &seats[0]);
+    } = boxed(root.path(), echo, unreached, &seats[0]);
 
     let id = runtime.block_on(racing(&mut gone, async {
         let mut changes = client.changes("egress").await.unwrap();
@@ -508,7 +506,7 @@ fn a_halo_node_whose_lane_is_unlisted_reads_again_only_when_halo_changes_and_ser
         die,
         mut gone,
         thread,
-    } = boxed(root.path(), &client, echo, unreached, &seats[0]);
+    } = boxed(root.path(), echo, unreached, &seats[0]);
     runtime.block_on(racing(&mut gone, async {
         let first = *counted.wait_for(|count| *count > 0).await.unwrap();
         let from = client.status().await.unwrap().height;
@@ -550,7 +548,7 @@ fn a_halo_node_sends_an_answer_larger_than_a_block_carries_as_a_failure() {
         die,
         mut gone,
         thread,
-    } = boxed(root.path(), &client, echo, unreached, &seats[0]);
+    } = boxed(root.path(), echo, unreached, &seats[0]);
     runtime.block_on(racing(&mut gone, async {
         let mut changes = client.changes("egress").await.unwrap();
         recorded(&client, &mut changes, &key, &["echo"]).await;
@@ -612,7 +610,7 @@ fn a_halo_node_answers_a_request_whose_body_no_member_holds_failed_and_serves_th
         die,
         mut gone,
         thread,
-    } = boxed(root.path(), &client, echo, unreached, &seats[0]);
+    } = boxed(root.path(), echo, unreached, &seats[0]);
     runtime.block_on(racing(&mut gone, async {
         let mut changes = client.changes("egress").await.unwrap();
         recorded(&client, &mut changes, &key, &["echo"]).await;
@@ -677,14 +675,13 @@ fn a_halo_node_started_before_its_node_serves_once_the_node_answers_and_again_af
     seat.init(&founding);
     let runtime = client_runtime();
     let (echo, _chunks) = runtime.block_on(lane_upstream());
-    let client = Client::from(format!("http://{}", seat.http));
     let (unreached, _) = ::tokio::sync::watch::channel(0);
     let Boxed {
         key,
         die,
         mut gone,
         thread,
-    } = boxed(root.path(), &client, echo, unreached, &seat);
+    } = boxed(root.path(), echo, unreached, &seat);
     let live = seat.start();
     let client = live.client.clone();
     runtime.block_on(racing(&mut gone, async {

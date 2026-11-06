@@ -54,6 +54,7 @@ members = [
     "crates/sandbox",
     "crates/halo-node",
     "crates/networking/egress-lane",
+    "crates/networking/halo-lane",
     "bin/node",
     "bin/halo",
     "bin/init",
@@ -171,6 +172,7 @@ noded = { path = "crates/noded" }
 halo-node = { path = "crates/halo-node" }
 egress-lane = { path = "crates/networking/egress-lane" }
 halo = { path = "crates/networking/halo" }
+halo-lane = { path = "crates/networking/halo-lane" }
 # the live wire: what a client and a node say over QUIC or a websocket to
 # publish and subscribe to tracks; a client links this and nothing of the node.
 live-wire = { path = "crates/networking/live-wire" }

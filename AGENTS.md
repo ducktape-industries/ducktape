@@ -20,13 +20,16 @@ under `ops/`.
 - Version numbering is reset to v1 and stays there: no protocol-version bumps,
   no v2/v3 names, no admission gates keyed on a version number. The
   invitation/join flow in particular is v1 — a "v2" hint anywhere in it is a
-  bug. The app↔node contract number (`noded::NODE_CONTRACT`) gates nothing on
-  a client: a client reads a node on any contract (orthory and eddy, duckpond
-  #engineering 8525, 8530). That holds only because the messages every client
-  reads (`/v1/status`, the frame it signs, the receipt) keep their layout
-  across contracts: a new shape goes on a new route, which an older node
-  answers 404, or behind a capability the node advertises, never into one of
-  those. `ducktape roll` stamps a new contract only once every client channel
+  bug. The node contract number (`noded::NODE_CONTRACT`) gates nothing: no
+  client, join, sync source, halo link or lane refuses on it, and status
+  reports it as information only (orthory, duckpond #engineering 8525, 8530,
+  8928). That holds only because the messages every client reads
+  (`/v1/status`, the frame it signs, the receipt) keep their layout across
+  contracts: a new shape goes on a new route, which an older node answers 404,
+  or behind a capability the node advertises, never into one of those. halo's
+  control messages and the lanes' messages are append-only the same way: a new
+  message is a new variant at the end, an existing one keeps its layout, and a
+  reader skips a message it does not decode. `ducktape roll` stamps a new contract only once every client channel
   has published a build for it (eddy, duckpond #engineering 8475).
 - This holds until a real network is live. Re-introducing versioning, upgrade
   gating, or migration machinery is an explicit, user-requested decision —

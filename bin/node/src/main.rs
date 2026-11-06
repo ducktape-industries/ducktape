@@ -1998,7 +1998,8 @@ fn run_halo_node(
     flags: &Settings,
     http: Option<std::net::TcpListener>,
 ) -> Result<(), String> {
-    halo_node::process::run(workspace, page, flags, http)
+    let bootstrap = halo_node::process::Bootstrap::default();
+    halo_node::process::run(workspace, page, flags, &bootstrap, http)
 }
 
 struct Ink {
@@ -2102,10 +2103,13 @@ fn set_up_here(ink: &Ink, set_up: &noded::SetUp) -> String {
             format!("Members reach it at {halo}"),
         ),
         noded::SetUp::Joined(halo_node) => (
-            format!("This computer serves {} as a halo node.", halo_node.network),
             format!(
-                "It reads {} and relays through {}",
-                halo_node.source, halo_node.relay_halo
+                "This computer serves {} as a halo node.",
+                halo_node.chain_id
+            ),
+            format!(
+                "It reaches the network through {}",
+                halo_node.peers.join(", ")
             ),
         ),
     };

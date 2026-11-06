@@ -338,16 +338,18 @@ async fn joined(workspace: &Workspace, key: &PrivateKey, asked: Join) -> Result<
     let client = Client::new(asked.node.clone());
     let status = client.status().await?;
     let seating = crate::egress::lane::seating(&client, key, &status).await?;
-    let relay = seating.seats.iter().find_map(|seat| {
-        let halo = seat.halo.clone().filter(|_| seat.validator)?;
-        Some((hex::encode(seat.key.as_ref()), halo))
-    });
-    let Some((relay_key, relay_halo)) = relay else {
+    let peers: Vec<String> = seating
+        .seats
+        .iter()
+        .filter(|seat| seat.validator)
+        .filter_map(|seat| seat.halo.clone())
+        .collect();
+    if peers.is_empty() {
         return Err(Error::Setup(format!(
-            "no validator of {} names a halo address to relay through",
+            "no validator of {} names a halo address to reach it through",
             status.network
         )));
-    };
+    }
     let validators: Vec<String> = seating
         .seats
         .iter()
@@ -361,10 +363,8 @@ async fn joined(workspace: &Workspace, key: &PrivateKey, asked: Join) -> Result<
         &validators,
     );
     let halo_node = HaloNode {
-        source: asked.node,
-        network: status.network,
-        relay_key,
-        relay_halo,
+        chain_id: status.network,
+        peers,
     };
     workspace.join_as_halo_node(&halo_node, &asked.operator)?;
     workspace.set_up_light(&light)?;

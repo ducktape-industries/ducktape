@@ -1,0 +1,23 @@
+# halo
+
+The member's end of the `ducktape/halo` lane. A halo node reaches the network only over halo,
+through a member, and this module is what that member serves it.
+
+It accepts only three calls, each halo stream one HTTP connection to the same handlers the node's
+own routes run:
+
+- **submit**: a frame to land, and the watch that tells it landed;
+- **blob put**: a blob, whole or in parts;
+- **verified read**: status, query, prove, heads, blob get, blobs, block, and the changes and watch
+  sockets. Proof is per route: `prove` answers with a proof the halo node's light client checks,
+  and a caller that needs a read proven asks for it there. The other reads answer as the member
+  serves them over its own API.
+
+Every other path answers 404. The allowlist is `server::halo_lane_router`.
+
+## Why the crate is spelled `::halo` here
+
+The networking crate that carries the lane is also named `halo` (`crates/networking/halo`). Inside
+noded this module shadows it at the crate root, so noded names the crate `::halo` where the two
+would meet: in `lib.rs` and in this module. The lane's own constants and wire live in the crate
+`halo-lane` (`::halo_lane`).

@@ -34,8 +34,8 @@ async fn quic_reaches(
 ) -> bool {
     let server = PrivateKey::from_seed(1);
     let client = PrivateKey::from_seed(2);
-    let serving = Quic::bind(loopback(), &server, members(server_seats)).unwrap();
-    let dialing = Quic::bind(loopback(), &client, members(dialer_seats)).unwrap();
+    let serving = Quic::bind(loopback(), &server, members(server_seats), "test").unwrap();
+    let dialing = Quic::bind(loopback(), &client, members(dialer_seats), "test").unwrap();
     let at = serving.local().unwrap();
     let accepting = serving.endpoint().clone();
     tokio::spawn(async move {
@@ -89,4 +89,45 @@ async fn quic_refuses_a_server_that_is_not_the_key_its_dialer_meant() {
 async fn quic_refuses_a_server_it_meant_that_is_not_seated() {
     let both = [key(1), key(2)];
     assert!(!quic_reaches(&both, &[key(2)], &key(1)).await);
+}
+
+fn serving(chain: &str) -> (Quic, std::net::SocketAddr) {
+    let serving = Quic::bind(loopback(), &PrivateKey::from_seed(1), members(&[]), chain).unwrap();
+    let at = serving.local().unwrap();
+    let accepting = serving.endpoint().clone();
+    tokio::spawn(async move {
+        while let Some(incoming) = accepting.accept().await {
+            if let Ok(connection) = incoming.await {
+                tokio::spawn(async move { connection.closed().await });
+            }
+        }
+    });
+    (serving, at)
+}
+
+#[tokio::test]
+async fn introduce_answers_the_key_an_unseated_server_presented() {
+    let (_serving, at) = serving("test");
+    let dialing = Quic::bind(loopback(), &PrivateKey::from_seed(2), members(&[]), "test").unwrap();
+    assert_eq!(dialing.introduce(at).await.unwrap(), key(1));
+}
+
+#[tokio::test]
+async fn nodes_of_one_chain_agree_on_its_alpn() {
+    let (_serving, at) = serving("duckpond-725bcad1");
+    let dialing = Quic::bind(
+        loopback(),
+        &PrivateKey::from_seed(2),
+        members(&[key(1)]),
+        "duckpond-725bcad1",
+    )
+    .unwrap();
+    let connection = dialing.dial(&key(1), at).await.unwrap();
+    let agreed = connection
+        .handshake_data()
+        .unwrap()
+        .downcast::<quinn::crypto::rustls::HandshakeData>()
+        .unwrap()
+        .protocol;
+    assert_eq!(agreed, Some(halo::quic::alpn("duckpond-725bcad1")));
 }

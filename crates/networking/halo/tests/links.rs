@@ -43,6 +43,7 @@ fn node(context: &Context, seed: u64, egress: Option<u64>) -> Node {
     let identity = PrivateKey::from_seed(seed);
     let key = identity.public_key();
     let config = Config {
+        chain: "test".to_owned(),
         egress_bytes_per_sec: egress,
         udp: std::net::UdpSocket::bind("127.0.0.1:0").unwrap().into(),
         reach: halo::Https::shared(),
