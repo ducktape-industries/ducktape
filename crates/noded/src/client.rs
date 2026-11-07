@@ -617,15 +617,15 @@ impl Client {
         &self,
         path: String,
     ) -> Result<impl Stream<Item = Result<T>> + Unpin + use<T>> {
-        let path = match self.pass().await? {
-            Some(pass) => format!("{path}?{READ_PARAM}={pass}"),
-            None => path,
-        };
-        let url = format!("{}{path}", self.base.replacen("http", "ws", 1));
+        let base = format!("{}{path}", self.base.replacen("http", "ws", 1));
         let (socket, _) = self
             .answering(|| {
-                let url = url.clone();
+                let base = base.clone();
                 async move {
+                    let url = match self.pass().await? {
+                        Some(pass) => format!("{base}?{READ_PARAM}={pass}"),
+                        None => base,
+                    };
                     let unbounded = WebSocketConfig {
                         max_message_size: None,
                         max_frame_size: None,
@@ -633,7 +633,7 @@ impl Client {
                     };
                     let connected =
                         tokio_tungstenite::connect_async_with_config(url, Some(unbounded), false);
-                    Ok(connected.await?)
+                    connected.await.map_err(handshake_refused)
                 }
             })
             .await?;
@@ -844,6 +844,18 @@ async fn answered<T: BorshDeserialize>(response: reqwest::Response) -> Result<T>
         StatusCode::OK => abi::decode(&body).map_err(Error::Decode),
         status => Err(unanswered(status, &body)),
     }
+}
+
+fn handshake_refused(error: tokio_tungstenite::tungstenite::Error) -> Error {
+    use tokio_tungstenite::tungstenite::Error as Ws;
+    let Ws::Http(response) = &error else {
+        return Error::from(error);
+    };
+    let refused = response.status() == StatusCode::BAD_REQUEST;
+    let Some(body) = response.body().as_deref().filter(|_| refused) else {
+        return Error::from(error);
+    };
+    unanswered(StatusCode::BAD_REQUEST, body)
 }
 
 fn unanswered(status: StatusCode, body: &[u8]) -> Error {

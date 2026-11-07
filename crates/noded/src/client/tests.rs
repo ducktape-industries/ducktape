@@ -137,3 +137,34 @@ fn a_frame_the_node_already_holds_goes_on_to_land_and_any_other_refusal_does_not
     ));
     assert!(known(Ok(3)).is_ok());
 }
+
+fn handshake(status: u16, body: Option<Vec<u8>>) -> tokio_tungstenite::tungstenite::Error {
+    let response = tokio_tungstenite::tungstenite::http::Response::builder()
+        .status(status)
+        .body(body)
+        .unwrap();
+    tokio_tungstenite::tungstenite::Error::Http(response)
+}
+
+#[test]
+fn a_socket_refused_for_its_anchor_drops_the_held_read_pass_so_the_next_try_signs_a_fresh_one() {
+    use commonware_cryptography::{Signer as _, ed25519::PrivateKey};
+    let client = Client::new("http://127.0.0.1:1").asking_as(PrivateKey::from_seed(1));
+    *client.held_pass() = Some("stale".to_owned());
+    let anchor = abi::encode(&Refusal::new(reason::ANCHOR, "aged out"));
+    let refused = handshake_refused(handshake(400, Some(anchor)));
+    assert!(
+        matches!(&refused, Error::Refused(refusal) if refusal.reason == reason::ANCHOR),
+        "{refused}"
+    );
+    assert!(client.stale_pass(&refused));
+    assert!(client.held_pass().is_none());
+}
+
+#[test]
+fn a_socket_answered_busy_or_without_a_refusal_stays_a_socket_error() {
+    for (status, body) in [(503, None), (400, None), (502, Some(b"x".to_vec()))] {
+        let error = handshake_refused(handshake(status, body));
+        assert!(matches!(error, Error::Ws(_)), "{status}: {error}");
+    }
+}
