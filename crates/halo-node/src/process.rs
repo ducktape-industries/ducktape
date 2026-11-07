@@ -4,7 +4,7 @@ use std::net::{SocketAddr, TcpListener, UdpSocket};
 
 use commonware_runtime::Runner as _;
 use commonware_runtime::tokio::{Config, Runner};
-use noded::{HaloNode, Logs, Page, Settings, Workspace};
+use node_home::{HaloNode, Logs, Page, Settings, Workspace};
 
 #[derive(Clone, Debug, Default)]
 pub struct Bootstrap {
@@ -44,10 +44,10 @@ pub fn serve(workspace: Workspace, halo: SocketAddr, bootstrap: &Bootstrap) -> R
     let halo_node = bootstrap.over(workspace.halo_node().map_err(said)?)?;
     let udp = UdpSocket::bind(halo).map_err(said)?;
     let log = workspace.settings().map_err(said)?.log;
-    let log = log.unwrap_or_else(|| noded::DEFAULT_LOG.to_string());
+    let log = log.unwrap_or_else(|| node_home::DEFAULT_LOG.to_string());
     Runner::new(runtime(&workspace)).start(|context| async move {
         Logs::install(&log)?;
-        let signalled = noded::signalled().map_err(said)?;
+        let signalled = node_home::signalled().map_err(said)?;
         let serving = crate::serve_halo_node(
             &context,
             workspace,
@@ -70,7 +70,7 @@ pub fn run(
     http: Option<TcpListener>,
 ) -> Result<(), String> {
     let halo_node = bootstrap.over(workspace.halo_node().map_err(said)?)?;
-    let (at, halo) = noded::settle_sockets(workspace, flags).map_err(said)?;
+    let (at, halo) = node_home::settle_sockets(workspace, flags).map_err(said)?;
     let http = match http {
         Some(http) => http,
         None => TcpListener::bind(at).map_err(said)?,
@@ -81,13 +81,13 @@ pub fn run(
         .log
         .clone()
         .or(workspace.settings().map_err(said)?.log);
-    let log = log.unwrap_or_else(|| noded::DEFAULT_LOG.to_string());
+    let log = log.unwrap_or_else(|| node_home::DEFAULT_LOG.to_string());
     let workspace = workspace.clone();
     Runner::new(runtime(&workspace)).start(|context| async move {
         Logs::install(&log)?;
-        let signalled = noded::signalled().map_err(said)?;
+        let signalled = node_home::signalled().map_err(said)?;
         if let Some(page) = page
-            && let Err(error) = noded::place_page(&workspace, page).await
+            && let Err(error) = node_home::place_page(&workspace, page).await
         {
             tracing::warn!(%error, "the web app is not placed, so the halo node serves what it held");
         }

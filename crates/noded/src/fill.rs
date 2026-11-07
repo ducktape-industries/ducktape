@@ -12,8 +12,9 @@ use futures::stream::{FuturesUnordered, StreamExt as _};
 
 use abi::BlobId;
 use blob::service::{Kept, Service, Source};
-use statesync::{Exchange as _, Failure, Fault as _, Install as _};
+use statesync::{Exchange as _, Install as _};
 
+use crate::exchange::Synced;
 use crate::{Client, Context, Daemon, Error, Result, View, offload};
 
 pub(crate) async fn fill<E: Context>(
@@ -40,7 +41,8 @@ pub(crate) async fn fill<E: Context>(
         streams: None,
     };
     let context = daemon.context.child("fill");
-    let streamed = statesync::fill(context, pause, source, missing, &mut held).await;
+    let streamed =
+        statesync::fill(context, pause, Synced(source.clone()), missing, &mut held).await;
     let drained = held.drained().await;
     let filled = streamed.and_then(|unserved| drained.map(|()| unserved));
     held.follow();
@@ -215,7 +217,8 @@ async fn streamed<E: Context>(
         following: None,
         streams: Some(streams),
     };
-    let answers = source.stream_blobs(ids.clone());
+    let synced = Synced(source.clone());
+    let answers = synced.stream_blobs(ids.clone());
     futures::pin_mut!(answers);
     let mut failed: Option<String> = None;
     for id in ids.iter().copied() {
@@ -353,15 +356,13 @@ impl statesync::Install for Held<'_> {
     }
 }
 
-impl Source for Client {
+impl Source for Synced {
     async fn blob(&self, id: BlobId) -> std::result::Result<Option<Vec<u8>>, &'static str> {
         let mut answers = self
+            .0
             .blobs(&[id])
             .await
-            .map_err(|error| match error.failure() {
-                Failure::Transient(reason) => reason,
-                Failure::Definite => "source_refused",
-            })?;
+            .map_err(|error| error.transient().unwrap_or("source_refused"))?;
         match answers.as_mut_slice() {
             [answer] => Ok(answer.take()),
             _ => Err("source_misanswered"),

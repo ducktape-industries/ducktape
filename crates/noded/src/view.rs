@@ -2,6 +2,7 @@
 // status encoded once, its commitments' sync readers and anchor, and the pool's preconfirmed layer.
 // The writer and the pool publish fresh ones by swap; every reader loads the newest without waiting.
 
+use crate::DescriptorChain as _;
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
@@ -15,8 +16,8 @@ use host::{Layer, Snapshot, Source, Tip};
 use node::Node;
 use tokio::sync::watch;
 
+use crate::Descriptor;
 use crate::wire::{NODE_CONTRACT, Status};
-use crate::workspace::Descriptor;
 use crate::{Context, Result};
 
 pub struct View<E: Context> {
@@ -299,7 +300,8 @@ pub(crate) mod tests {
     use tokio::sync::watch;
 
     use super::{Facts, View};
-    use crate::workspace::Descriptor;
+    use crate::Descriptor;
+    use crate::DescriptorChain as _;
 
     pub(crate) const NETWORK: &[u8] = b"net";
     pub(crate) const TIME: u64 = 1_700_000_000;

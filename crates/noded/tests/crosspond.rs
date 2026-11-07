@@ -2,6 +2,7 @@
 //! land here with proofs that hold under there's crosspond root, the low-water mark crosses proven,
 //! and the headers and proofs pass the crosspond light client across validator changes and restarts.
 mod support;
+use noded::DescriptorChain as _;
 use support::Client;
 
 use std::net::{IpAddr, SocketAddr, TcpListener, UdpSocket};

@@ -54,7 +54,7 @@ fn a_bundle_put_on_one_validator_is_gathered_over_quic_held_by_a_quorum_and_read
             .put_blobs(&put(mislabelled, 1), uploads())
             .await
             .unwrap_err();
-        let noded::Error::Refused(refusal) = refused else {
+        let node_client::Error::Refused(refusal) = refused else {
             panic!("an upload whose bytes are not the blobs its put names is refused: {refused}");
         };
         assert_eq!(refusal.reason, reason::INVALID_INPUT);

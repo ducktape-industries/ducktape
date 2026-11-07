@@ -8,8 +8,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use futures::StreamExt as _;
 use light::{Accepted, Asked, Found, Prove, Proved, Refused, Trust};
 
-use noded::wire::MOST_LISTED;
-use noded::{Client, LightSettings, Workspace};
+use node_client::Client;
+use node_client::wire::MOST_LISTED;
+use node_home::{LightSettings, Workspace};
 
 const TARGET: &str = "ducktape::light";
 const KEPT: &str = "light.trust";

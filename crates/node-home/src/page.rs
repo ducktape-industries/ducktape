@@ -40,3 +40,12 @@ pub fn service(dir: &Path) -> ServeDir<ServeFile> {
         .precompressed_gzip()
         .fallback(page)
 }
+
+pub fn cors() -> tower_http::cors::CorsLayer {
+    use tower_http::cors::{Any, CorsLayer};
+    CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods(Any)
+        .allow_headers(Any)
+        .allow_private_network(true)
+}

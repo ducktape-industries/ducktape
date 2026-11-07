@@ -5,8 +5,29 @@ version.workspace = true
 
 [dependencies]
 abi = { workspace = true }
+blob = { workspace = true }
 borsh = { workspace = true }
+bytes = "1"
 chain-frame = { workspace = true }
+commonware-codec = { workspace = true }
+commonware-cryptography = { workspace = true }
 egress-lane = { workspace = true }
+futures = { workspace = true }
+halo = { workspace = true }
 hex = "0.4"
 light = { workspace = true }
+live-wire = { workspace = true }
+node-seal = { path = "../networking/node-seal" }
+reqwest = { workspace = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["fs", "net", "io-util"] }
+tokio-tungstenite = { workspace = true }
+tokio-util = { version = "0.7", features = ["io"] }
+tracing = { workspace = true }
+url = "2"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

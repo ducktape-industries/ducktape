@@ -7,13 +7,13 @@ use std::sync::Arc;
 use abi::{ProgramId, Refusal, Scan, reason};
 use host::Layer;
 
+use crate::home::STORE_DIRS;
 use crate::view::View;
 use crate::wire::MOST_LISTED;
 use crate::wire::storage::{
     Ask, BlobLog, Disk, Holding, HoldingKey, HoldingsAsk, HoldingsPage, Namespace, NamespacePage,
     Page, WorkspaceEntry,
 };
-use crate::workspace::STORE_DIRS;
 use crate::{Context, Daemon, Result};
 
 const STATE_ROWS_PER_READ: u64 = 4096;

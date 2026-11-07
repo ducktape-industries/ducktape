@@ -45,7 +45,7 @@ fn an_unsigned_query_reads_as_no_key_and_is_answered_only_while_the_network_open
             .query_unsigned(Layer::Confirmed, "probe", env.clone())
             .await
             .unwrap_err();
-        let noded::Error::Refused(refusal) = unsigned else {
+        let node_client::Error::Refused(refusal) = unsigned else {
             panic!("an unsigned query is refused once the vote closes them: {unsigned}");
         };
         assert_eq!(refusal.reason, reason::UNAUTHORIZED);
@@ -294,7 +294,7 @@ fn a_watch_ask_signed_as_a_query_runs_as_its_signer_and_the_same_frame_is_no_op(
         };
         let signer = alice.public_key().as_ref().to_vec();
         assert_eq!(seen.origin, abi::Origin::External(signer));
-        let Err(noded::Error::Refused(refusal)) = client.submit(asked, Preconfirm::Off).await
+        let Err(node_client::Error::Refused(refusal)) = client.submit(asked, Preconfirm::Off).await
         else {
             panic!("a standing ask's frame was taken as an op");
         };

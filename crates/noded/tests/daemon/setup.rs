@@ -58,7 +58,7 @@ fn an_unfounded_node_founds_what_its_setup_code_asks_and_takes_model_accounts_fr
             .set_up(&node_seal::SetupCode::mint(), &SetupAsk::Facts)
             .await;
         assert!(
-            matches!(unkeyed, Err(noded::Error::Failed { status: 403, .. })),
+            matches!(unkeyed, Err(node_client::Error::Failed { status: 403, .. })),
             "{unkeyed:?}"
         );
         let facts = setup.set_up(&code, &SetupAsk::Facts).await.unwrap();
@@ -141,7 +141,7 @@ fn an_unfounded_node_founds_what_its_setup_code_asks_and_takes_model_accounts_fr
         assert_eq!(next, None);
         let stranger = ed25519::PrivateKey::from_seed(STRANGER_SEED);
         let refused = client.model_accounts(listed(&stranger, anchor)).await;
-        let Err(noded::Error::Refused(refusal)) = refused else {
+        let Err(node_client::Error::Refused(refusal)) = refused else {
             panic!("a stranger lists no model accounts: {refused:?}");
         };
         assert_eq!(refusal.reason, reason::UNAUTHORIZED);

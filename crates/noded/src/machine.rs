@@ -144,7 +144,7 @@ mod tests {
         let settings = MachineSettings {
             nice: Some(10),
             memory: Some(1 << 30),
-            cpus: Some(crate::cores::CpuList::parse("2").unwrap()),
+            cpus: Some(node_home::CpuList::parse("2").unwrap()),
             ..MachineSettings::default()
         };
         let limits = Limits::of(&settings);

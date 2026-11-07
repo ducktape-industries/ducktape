@@ -8,12 +8,7 @@ use crate::{Error, Result};
 
 const UNPACKED_SUM: &str = ".sha256";
 
-pub(crate) async fn placed(
-    dir: &Path,
-    name: &str,
-    url: &str,
-    sha256: &[u8; 32],
-) -> Result<PathBuf> {
+pub async fn placed(dir: &Path, name: &str, url: &str, sha256: &[u8; 32]) -> Result<PathBuf> {
     let folder = dir.join(name);
     let wanted = hex::encode(sha256);
     let unpacked_before = unpacked(dir, name).is_some_and(|kept| kept == wanted);
@@ -26,7 +21,7 @@ pub(crate) async fn placed(
     Ok(folder)
 }
 
-pub(crate) async fn fetched(name: &str, url: &str, sha256: &[u8; 32]) -> Result<bytes::Bytes> {
+pub async fn fetched(name: &str, url: &str, sha256: &[u8; 32]) -> Result<bytes::Bytes> {
     let failed = |what: &str, error: &dyn std::fmt::Display| {
         Error::Setup(format!("the {name} at {url}: {what}: {error}"))
     };
@@ -63,12 +58,12 @@ async fn unpacked_from(
         .map_err(|error| Error::Setup(error.to_string()))?
 }
 
-pub(crate) fn unpacked(dir: &Path, name: &str) -> Option<String> {
+pub fn unpacked(dir: &Path, name: &str) -> Option<String> {
     let kept = std::fs::read_to_string(dir.join(name).join(UNPACKED_SUM)).ok()?;
     Some(kept.trim().to_owned())
 }
 
-pub(crate) async fn unpacked_once(
+pub async fn unpacked_once(
     bytes: bytes::Bytes,
     sum: String,
     part: PathBuf,
@@ -88,7 +83,7 @@ fn unpack(archive: &[u8], sum: &str, (part, folder): (PathBuf, PathBuf)) -> Resu
     Ok(())
 }
 
-pub(crate) fn unpack_once(archive: &[u8], sum: &str, part: &Path, folder: &Path) -> Result<()> {
+pub fn unpack_once(archive: &[u8], sum: &str, part: &Path, folder: &Path) -> Result<()> {
     std::fs::remove_dir_all(part).ok();
     let unpacked =
         unpack_into(archive, sum, part).and_then(|()| Ok(std::fs::rename(part, folder)?));
@@ -109,7 +104,7 @@ fn unpack_into(archive: &[u8], sum: &str, part: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn copied(from: &Path, dir: &Path, name: &str) -> Result<PathBuf> {
+pub fn copied(from: &Path, dir: &Path, name: &str) -> Result<PathBuf> {
     let folder = dir.join(name);
     let part = dir.join(format!("{name}.part"));
     std::fs::remove_dir_all(&part).ok();

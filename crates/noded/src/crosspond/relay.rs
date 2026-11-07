@@ -1,6 +1,7 @@
 //! The crosspond relay over halo's `ducktape/crosspond` lane. To each linked network this node
 //! carries what its own network owes it (proven packets with the low-water mark and the header
 //! they are proven under, proven acks), and it lands on its own chain what that network's relay carries here.
+use crate::DescriptorChain as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 

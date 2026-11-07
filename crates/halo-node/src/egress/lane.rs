@@ -24,9 +24,11 @@ use crate::egress::calls::Calls;
 use crate::egress::desk::{Called, Desk, Reading, Sent, Step};
 use crate::egress::station::Serving;
 use crate::egress::{Station, TARGET, Window, execute};
+use crate::{Error, Result};
 use egress_lane::{ToBox, ToNode, Verdict, locked, read, with_causes, write};
 use halo_lane::LANE as HALO_LANE;
-use noded::{Client, Error, Result, Workspace, seating};
+use node_client::{Client, seating};
+use node_home::Workspace;
 
 use crate::LightNode;
 use crate::tunnel::Tunnel;
@@ -43,7 +45,7 @@ use crate::egress::wasm::Runner;
 
 async fn next_block(client: &Client) -> Result<()> {
     let mut blocks = client.changes(RECENT).await?;
-    blocks.next().await.ok_or(Error::Closed)??;
+    blocks.next().await.ok_or(node_client::Error::Closed)??;
     Ok(())
 }
 
@@ -79,7 +81,7 @@ impl Upstream {
             .light
             .map(|settings| LightNode::open(workspace, &settings, client))
             .transpose()
-            .map_err(|reason| Error::Settings {
+            .map_err(|reason| node_home::Error::Settings {
                 path: workspace.settings_file(),
                 reason,
             })?;
@@ -123,7 +125,7 @@ pub async fn serve_as_halo_node<E: commonware_runtime::Metrics>(
         reach: halo::Https::shared(),
     };
     let halo = Halo::start(context, key.clone(), config)
-        .map_err(|error| Error::Address(format!("--halo: {error}")))?;
+        .map_err(|error| node_home::Error::Address(format!("--halo: {error}")))?;
     let streams = Arc::new(halo.plane().streams(HALO_LANE, 0)?);
     let (dialing, dial_order) = watch::channel(Vec::new());
     let through = tunnel.serve(streams.clone(), dial_order.clone())?;
@@ -311,11 +313,11 @@ fn moved_to_a_fresh_port(halo: &Halo) -> std::io::Result<std::net::SocketAddr> {
 async fn silence(client: &Client, heard: &AtomicU64) -> Error {
     match client.changes(RECENT).await {
         Ok(blocks) => silent(blocks, heard, DEFAULT_WAIT).await,
-        Err(error) => error,
+        Err(error) => error.into(),
     }
 }
 
-async fn silent<T, S: Stream<Item = Result<T>> + Unpin>(
+async fn silent<T, E: Into<Error>, S: Stream<Item = std::result::Result<T, E>> + Unpin>(
     mut blocks: S,
     heard: &AtomicU64,
     wait: u64,
@@ -324,7 +326,7 @@ async fn silent<T, S: Stream<Item = Result<T>> + Unpin>(
     let mut quiet = 0;
     while let Some(block) = blocks.next().await {
         if let Err(error) = block {
-            return error;
+            return error.into();
         }
         let now = heard.load(Ordering::Relaxed);
         quiet = if now == last { quiet + 1 } else { 0 };
@@ -333,7 +335,7 @@ async fn silent<T, S: Stream<Item = Result<T>> + Unpin>(
             return Error::Silent(quiet);
         }
     }
-    Error::Closed
+    Error::Client(node_client::Error::Closed)
 }
 
 async fn serve_round(

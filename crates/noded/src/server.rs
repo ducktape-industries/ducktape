@@ -24,7 +24,6 @@ use futures::{SinkExt as _, StreamExt as _};
 use http_body_util::{BodyExt as _, LengthLimitError, Limited};
 use node::{BLOCK_BYTES, Preconfirm, Taken};
 use statesync::Request as SyncRequest;
-use tower_http::cors::{Any, CorsLayer};
 
 use crate::changes::{self, Fanout, Published, Subscription, Watched};
 use crate::ctx::{Ctx, EgressSigner};
@@ -250,7 +249,7 @@ fn router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
         .route(route::MODEL_ACCOUNTS, post(beside::<E>))
         .merge(blob_reads)
         .merge(chain_reads)
-        .fallback_service(crate::page::service(&daemon.dir));
+        .fallback_service(node_home::page_service(&daemon.dir));
     let routes = match daemon.forked() {
         true => routes
             .route(route::FORK_AS, post(fork_as::<E>))
@@ -273,7 +272,7 @@ fn router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
             timed::<E>,
         ))
         .with_state(daemon)
-        .layer(cors())
+        .layer(node_home::cors())
         .layer(axum::middleware::from_fn_with_state(http, traffic::counted))
 }
 
@@ -313,14 +312,6 @@ async fn unrouted(method: axum::http::Method, uri: axum::http::Uri) -> Response 
         uri.path()
     );
     (StatusCode::NOT_FOUND, sentence).into_response()
-}
-
-pub fn cors() -> CorsLayer {
-    CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any)
-        .allow_private_network(true)
 }
 
 async fn chain_read<E: Context>(

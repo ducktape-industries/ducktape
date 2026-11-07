@@ -6,20 +6,17 @@ use std::collections::{BTreeSet, HashMap};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
+use abi::BlobId;
 use abi::role::egress::RequestRow;
-use abi::role::{self, validators};
-use abi::{BlobId, ProgramId};
-use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
+use commonware_cryptography::ed25519::PublicKey;
 use egress_lane::{LANE, ToBox, ToNode, frame_message_most, read, with_causes, write};
-use halo::{Halo, Lane, Seat};
-use host::Layer;
-use node::{Frame, Preconfirm, Source};
+use halo::Halo;
+use node::{Preconfirm, Source};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::task::{AbortHandle, JoinSet};
 
 use crate::egress::TARGET;
-use crate::wire::Status;
-use crate::{Client, Context, Daemon, Error, Result};
+use crate::{Context, Daemon, Result};
 
 pub(crate) fn bind(
     halo: &Halo,
@@ -237,76 +234,4 @@ async fn take<E: Context, R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             return Gone::Write(error);
         }
     }
-}
-
-pub struct Seating {
-    pub seats: Vec<Seat>,
-    pub lanes: Vec<Lane>,
-}
-
-pub async fn seating(client: &Client, key: &PrivateKey, status: &Status) -> Result<Seating> {
-    let ask = |program: &ProgramId, query: Vec<u8>| {
-        Frame::sign_query(
-            key,
-            status.network.as_bytes(),
-            status.anchor(),
-            program,
-            query,
-        )
-        .encode()
-    };
-    let named = |name: &str| status.roles.bound(name).cloned().map_err(Error::Refused);
-    let valset = named(role::VALIDATORS)?;
-    let members = client
-        .query(
-            Layer::Confirmed,
-            ask(&valset, abi::encode(&validators::Query::Members)),
-        )
-        .await?;
-    let validators::Reply::Members(members) = abi::decode(&members).map_err(Error::Decode)? else {
-        return Err(Error::Corrupt(
-            "the validators program answered Members with another reply".into(),
-        ));
-    };
-    let validators = client
-        .query(
-            Layer::Confirmed,
-            ask(&valset, abi::encode(&validators::Query::Validators)),
-        )
-        .await?;
-    let validators::Reply::Validators(validators) =
-        abi::decode(&validators).map_err(Error::Decode)?
-    else {
-        return Err(Error::Corrupt(
-            "the validators program answered Validators with another reply".into(),
-        ));
-    };
-    let cleared = client
-        .query(
-            Layer::Confirmed,
-            ask(&valset, abi::encode(&validators::Query::HaloCleared)),
-        )
-        .await;
-    let cleared = match cleared {
-        Ok(answer) => Ok(answer),
-        Err(Error::Refused(refusal)) => Err(refusal),
-        Err(error) => return Err(error),
-    };
-    let cleared = crate::run::halo_cleared(cleared)?;
-    let halo = named(role::HALO)?;
-    let lanes = client
-        .query(
-            Layer::Confirmed,
-            ask(&halo, abi::encode(&abi::role::halo::Query::Lanes)),
-        )
-        .await?;
-    let abi::role::halo::Reply::Lanes(lanes) = abi::decode(&lanes).map_err(Error::Decode)? else {
-        return Err(Error::Corrupt(
-            "the halo program answered Lanes with another reply".into(),
-        ));
-    };
-    Ok(Seating {
-        seats: crate::run::seats(&members, &validators, &cleared),
-        lanes,
-    })
 }

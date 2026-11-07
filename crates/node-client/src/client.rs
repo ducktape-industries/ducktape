@@ -3,13 +3,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use abi::Receipt;
+use abi::chain::{ANCHOR_WINDOW, Layer, Preconfirm, RECENT, SubmissionId};
 use abi::{BlobId, ProgramId, Refusal, reason};
 use borsh::{BorshDeserialize, BorshSerialize};
+use chain_frame::frame::Frame;
 use futures::{SinkExt as _, Stream, StreamExt as _, TryStreamExt as _};
-use host::{ANCHOR_WINDOW, Layer, RECENT, SubmissionId};
-use node::{Frame, Preconfirm};
 use reqwest::StatusCode;
-use statesync::{Ending, Exchange, Failure, Fault, Held, Request, Response};
 use tokio::io::AsyncWriteExt as _;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
@@ -153,7 +152,7 @@ impl Client {
                 Ok(response.error_for_status()?.bytes().await?)
             })
             .await?;
-        Ok(crate::health::built(&body))
+        Ok(built(&body))
     }
 
     /// The current epoch's members and, for each validator, the newest
@@ -207,11 +206,15 @@ impl Client {
         self.landed(frame, blocks).await
     }
 
-    pub async fn play(&self, body: node::Body, preconfirm: Preconfirm) -> Result<Submitted> {
+    pub async fn play(
+        &self,
+        body: chain_frame::frame::Body,
+        preconfirm: Preconfirm,
+    ) -> Result<Submitted> {
         self.post(route::FORK_AS, &Play { body, preconfirm }).await
     }
 
-    pub async fn land_played(&self, body: &node::Body) -> Result<(u64, Receipt)> {
+    pub async fn land_played(&self, body: &chain_frame::frame::Body) -> Result<(u64, Receipt)> {
         let blocks = self.changes(RECENT).await?;
         known(self.play(body.clone(), Preconfirm::Off).await)?;
         let frame = Frame {
@@ -396,7 +399,10 @@ impl Client {
 
     async fn put_body<T: BorshDeserialize>(&self, route: &str, parts: Vec<Part>) -> Result<T> {
         let body = reqwest::Body::wrap_stream(futures::stream::iter(parts).flatten());
-        let response = self.http.post(self.url(route)).body(body).send().await?;
+        let asked = self
+            .read(self.http.post(self.url(route)).body(body))
+            .await?;
+        let response = asked.send().await?;
         answered(response).await
     }
 
@@ -468,6 +474,19 @@ impl Client {
         self.post(route::BLOBS, &ids).await
     }
 
+    pub async fn blob_stream(
+        &self,
+        ids: Vec<BlobId>,
+    ) -> Result<impl Stream<Item = Result<Option<Vec<u8>>>> + Send + use<>> {
+        answers(
+            self.clone(),
+            route::BLOBS,
+            abi::encode(&ids),
+            Answer::default(),
+        )
+        .await
+    }
+
     pub async fn blob_ranges(
         &self,
         ranges: &[(BlobId, u64, u64)],
@@ -532,25 +551,18 @@ impl Client {
         self.post(route::ACTIVITY, query).await
     }
 
-    pub async fn snapshot(&self, into: &std::path::Path) -> Result<statesync::Head> {
-        let resume = crate::snapshot::resumed(into).await?;
-        let ask = crate::wire::snapshot::Ask { resume };
-        let response = self
-            .http
-            .post(self.url(route::SNAPSHOT))
-            .body(abi::encode(&ask))
-            .send()
+    pub async fn opened(&self, route: &str, body: Vec<u8>) -> Result<reqwest::Response> {
+        let asked = self
+            .read(self.http.post(self.url(route)).body(body))
             .await?;
+        let response = asked.send().await?;
         let status = response.status();
         let answered = status == StatusCode::OK;
         if !answered {
             let body = response.bytes().await?;
             return Err(unanswered(status, &body));
         }
-        let answer = response
-            .bytes_stream()
-            .map(|read| read.map_err(Error::from));
-        crate::snapshot::fetched(answer, into).await
+        Ok(response)
     }
 
     pub async fn logs(&self) -> Result<Vec<String>> {
@@ -570,7 +582,10 @@ impl Client {
     }
 
     pub async fn relayed(&self, route: &str, body: Vec<u8>) -> Result<(u16, Vec<u8>)> {
-        let response = self.http.post(self.url(route)).body(body).send().await?;
+        let asked = self
+            .read(self.http.post(self.url(route)).body(body))
+            .await?;
+        let response = asked.send().await?;
         let status = response.status().as_u16();
         Ok((status, response.bytes().await?.to_vec()))
     }
@@ -705,7 +720,7 @@ impl Client {
         .await
     }
 
-    async fn post<B: BorshSerialize, T: BorshDeserialize>(
+    pub async fn post<B: BorshSerialize, T: BorshDeserialize>(
         &self,
         route: &str,
         body: &B,
@@ -871,73 +886,6 @@ fn unanswered(status: StatusCode, body: &[u8]) -> Error {
     }
 }
 
-impl Exchange for Client {
-    type Error = Error;
-
-    async fn exchange(&self, request: Request) -> Result<Response> {
-        self.post(route::SYNC, &request).await.map_err(without_url)
-    }
-
-    async fn hold(&self) -> Result<Held> {
-        held(self).await.map_err(without_url)
-    }
-
-    fn stream_blobs(&self, ids: Vec<BlobId>) -> impl Stream<Item = Result<Option<Vec<u8>>>> + Send {
-        let answers =
-            futures::stream::once(blob_answers(self.clone(), ids)).flat_map(
-                |opened| match opened {
-                    Ok(answers) => answers.left_stream(),
-                    Err(error) => {
-                        futures::stream::once(futures::future::ready(Err(error))).right_stream()
-                    }
-                },
-            );
-        answers.map(|read| read.map_err(without_url))
-    }
-}
-
-fn without_url(error: Error) -> Error {
-    match error {
-        Error::Http(error) => Error::Http(error.without_url()),
-        error => error,
-    }
-}
-
-async fn held(client: &Client) -> Result<Held> {
-    let asked = client.http.post(client.url(route::SYNC_HOLD));
-    let response = client.read(asked).await?.send().await?;
-    let status = response.status();
-    let answered = status == StatusCode::OK;
-    if !answered {
-        let body = response.bytes().await?;
-        return Err(unanswered(status, &body));
-    }
-    let hold = response
-        .headers()
-        .get(crate::wire::HOLD_HEADER)
-        .and_then(|number| number.to_str().ok())
-        .and_then(|number| number.parse().ok());
-    let mut body: Body = Box::pin(response.bytes_stream());
-    let mut read = Vec::new();
-    loop {
-        if let Some(head) = framed_head(&read)? {
-            let ending: Ending =
-                Box::pin(async move { while let Some(Ok(_)) = body.next().await {} });
-            return Ok(Held { head, hold, ending });
-        }
-        match body.next().await {
-            Some(Ok(bytes)) => read.extend_from_slice(&bytes),
-            Some(Err(error)) => return Err(error.into()),
-            None => {
-                return Err(Error::Decode(Refusal::new(
-                    reason::PROTOCOL,
-                    "the hold's answer ended before its head was whole",
-                )));
-            }
-        }
-    }
-}
-
 pub type Heights = std::pin::Pin<Box<dyn Stream<Item = Result<u64>> + Send>>;
 
 fn framed_height(read: &mut Vec<u8>) -> Option<Result<u64>> {
@@ -955,25 +903,7 @@ fn framed_height(read: &mut Vec<u8>) -> Option<Result<u64>> {
     Some(parsed)
 }
 
-fn framed_head(read: &[u8]) -> Result<Option<Response>> {
-    let Some(len) = read.first_chunk::<4>() else {
-        return Ok(None);
-    };
-    let len = u32::from_le_bytes(*len) as usize;
-    let Some(head) = read[4..].get(..len) else {
-        return Ok(None);
-    };
-    abi::decode(head).map(Some).map_err(Error::Decode)
-}
-
 type Body = std::pin::Pin<Box<dyn Stream<Item = reqwest::Result<bytes::Bytes>> + Send>>;
-
-async fn blob_answers(
-    client: Client,
-    ids: Vec<BlobId>,
-) -> Result<impl Stream<Item = Result<Option<Vec<u8>>>> + Send> {
-    answers(client, route::BLOBS, abi::encode(&ids), Answer::default()).await
-}
 
 async fn answers(
     client: Client,
@@ -1153,54 +1083,28 @@ fn item(held: &[u8]) -> Result<Option<Item>> {
     }
 }
 
-impl Fault for Error {
-    fn failure(&self) -> Failure {
+impl Error {
+    pub fn without_url(self) -> Error {
         match self {
-            Error::Http(error) => http_failure(error),
-            Error::Failed { status, .. } => status_failure(*status),
-            Error::Short => Failure::Transient("source_dropped"),
+            Error::Http(error) => Error::Http(error.without_url()),
+            error => error,
+        }
+    }
+
+    pub fn transient(&self) -> Option<&'static str> {
+        match self {
+            Error::Http(error) => http_transient(error),
+            Error::Failed { status, .. } => status_transient(*status),
+            Error::Short => Some("source_dropped"),
             Error::Io(_)
-            | Error::Founding(_)
-            | Error::Settings { .. }
-            | Error::NoListen
-            | Error::NoHalo
-            | Error::Cadence(_)
-            | Error::PastPermits { .. }
-            | Error::Hex(_)
-            | Error::Address(_)
-            | Error::Tls(_)
-            | Error::Corrupt(_)
-            | Error::Diverged { .. }
-            | Error::Node(_)
-            | Error::Host(_)
-            | Error::Blob(_)
-            | Error::Sync(_)
-            | Error::Archives(_)
-            | Error::Store(_)
-            | Error::Marshal(_)
-            | Error::Lane(_)
-            | Error::Membership(_)
             | Error::Ws(_)
             | Error::Decode(_)
             | Error::Refused(_)
             | Error::Closed
             | Error::Unlanded
             | Error::Unheld { .. }
-            | Error::Stopped
-            | Error::Offloaded(_)
-            | Error::Egress(_)
-            | Error::Unrelayed(_)
-            | Error::Silent(_)
-            | Error::MachineIsIdentity
-            | Error::NoKey(_)
-            | Error::KeyExists(_)
-            | Error::ForeignForkKeys(_)
-            | Error::Unrolled(_)
             | Error::Cut
-            | Error::Unforked
-            | Error::Session(_)
-            | Error::Setup(_)
-            | Error::NetworkName(_) => Failure::Definite,
+            | Error::Setup(_) => None,
         }
     }
 }
@@ -1240,19 +1144,16 @@ fn away(error: &Error) -> bool {
     }
 }
 
-fn http_failure(error: &reqwest::Error) -> Failure {
+fn http_transient(error: &reqwest::Error) -> Option<&'static str> {
     let untrusted = causes(error).any(|cause| cause.is::<rustls::Error>());
     if untrusted {
-        return Failure::Definite;
+        return None;
     }
     if error.is_connect() {
-        return Failure::Transient("source_unreachable");
+        return Some("source_unreachable");
     }
     let dropped = error.is_request() || error.is_body() || error.is_decode();
-    if dropped {
-        return Failure::Transient("source_dropped");
-    }
-    Failure::Definite
+    dropped.then_some("source_dropped")
 }
 
 fn causes<'a>(
@@ -1269,17 +1170,26 @@ fn causes<'a>(
     })
 }
 
-fn status_failure(status: u16) -> Failure {
-    let Ok(status) = StatusCode::from_u16(status) else {
-        return Failure::Definite;
-    };
+fn status_transient(status: u16) -> Option<&'static str> {
+    let status = StatusCode::from_u16(status).ok()?;
     if status == StatusCode::TOO_MANY_REQUESTS {
-        return Failure::Transient("source_busy");
+        return Some("source_busy");
     }
-    if status.is_server_error() {
-        return Failure::Transient("source_failed");
-    }
-    Failure::Definite
+    status.is_server_error().then_some("source_failed")
+}
+
+#[derive(serde::Deserialize)]
+struct Built {
+    build: BuiltBy,
+}
+
+#[derive(serde::Deserialize)]
+struct BuiltBy {
+    commit: Option<String>,
+}
+
+fn built(body: &[u8]) -> Option<String> {
+    serde_json::from_slice::<Built>(body).ok()?.build.commit
 }
 
 #[cfg(test)]

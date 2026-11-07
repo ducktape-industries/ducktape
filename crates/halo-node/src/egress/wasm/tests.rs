@@ -5,7 +5,7 @@ use abi::role::egress::{
 };
 use abi::{HostOp, HostReply, reason};
 use futures::channel::mpsc;
-use noded::Client;
+use node_client::Client;
 use runtime::Host as _;
 
 use super::Hosted;

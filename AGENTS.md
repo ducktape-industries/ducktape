@@ -222,7 +222,7 @@ under `ops/`.
 ## Logging
 
 - Use `tracing`, never `println!`/`eprintln!`. An event reaches BOTH the node's
-  stderr and the in-memory ring `noded::Logs` serves at `/v1/logs`
+  stderr and the in-memory ring `node_home::Logs` serves at `/v1/logs`
   (`ducktape logs`). A `println!` reaches NEITHER: it is invisible to a reader
   of the ring and unfilterable by `RUST_LOG`. Program output is not logging — a
   CLI's stdout (`ducktape <verb>`) stays `println!`.

@@ -15,14 +15,14 @@ use commonware_cryptography::ed25519::PrivateKey;
 use node_seal::SetupCode;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::config::Settings;
 use futures::future::BoxFuture;
 
+use crate::founding::{Founding, Validator};
 use crate::wire::{
     AccountsAnswer, AccountsAsk, Found, Join, SetupAnswer, SetupAsk, compute_service, route,
 };
-use crate::workspace::{Founding, HaloNode, Validator, Workspace};
 use crate::{Client, Context, Error, Result};
+use crate::{HaloNode, Workspace};
 
 const UNROUTED: &str = "192.0.2.1:9";
 const UNPACKED: &str = "programs";
@@ -57,34 +57,6 @@ struct Channel {
     asks: mpsc::Sender<Asked>,
 }
 
-pub fn settle_sockets(workspace: &Workspace, flags: &Settings) -> Result<(SocketAddr, SocketAddr)> {
-    let kept = workspace.settings()?;
-    let mut unset = String::new();
-    let listen = flags.listen.or(kept.listen);
-    if listen.is_none() {
-        let port = Bound::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?.port();
-        unset.push_str(&format!("listen = \"127.0.0.1:{port}\"\n"));
-    }
-    let http = match flags.http.or(kept.http) {
-        Some(http) => http,
-        None => {
-            let http = Bound::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?;
-            unset.push_str(&format!("http = \"{http}\"\n"));
-            http
-        }
-    };
-    let halo = match flags.halo.or(kept.halo) {
-        Some(halo) => halo,
-        None => {
-            let halo = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?.local_addr()?;
-            unset.push_str(&format!("halo = \"{halo}\"\n"));
-            halo
-        }
-    };
-    workspace.prepend_settings(&unset)?;
-    Ok((http, halo))
-}
-
 pub async fn set_up<E: Context>(
     mut context: E,
     workspace: &Workspace,
@@ -102,9 +74,9 @@ pub async fn set_up<E: Context>(
     let channel = Channel { code, asks };
     let app = Router::new()
         .route(route::SETUP, post(answer))
-        .fallback_service(crate::page::service(workspace.dir()))
+        .fallback_service(node_home::page_service(workspace.dir()))
         .with_state(channel)
-        .layer(crate::server::cors());
+        .layer(node_home::cors());
     let (stop, stopping) = oneshot::channel::<()>();
     let serving = tokio::spawn(async move {
         let stopped = async {
@@ -257,7 +229,8 @@ async fn founded<E: Context>(
         let missing = path.display().to_string();
         Err(std::io::Error::new(std::io::ErrorKind::NotFound, missing))
     };
-    crate::egress::config::Config::parse(&egress, |_| None, unread)?;
+    crate::egress::config::Config::parse(&egress, |_| None, unread)
+        .map_err(node_home::Error::from)?;
     let folder = std::fs::canonicalize(fetched(workspace, programs).await?)?;
     let (mut founding, base) = Founding::read(&crate::catalog::manifest(&folder)?)?;
     crate::catalog::Catalog::read(&folder)?.pick(&mut founding, &asked.picked)?;
@@ -301,7 +274,7 @@ fn founder_machine<E: Context>(
             std::fs::canonicalize(folder).is_ok_and(|folder| !held.starts_with(folder))
         })
         .collect();
-    let secret = held.join(crate::workspace::MACHINE_SECRET);
+    let secret = held.join(node_home::MACHINE_SECRET);
     let settings = machine_settings(&secret, &service, listen, &read);
     let written = workspace.set_up_machine(context.child("machine"), &settings)?;
     Ok(written.then(|| machine_service(&service, listen)))
@@ -321,7 +294,7 @@ fn machine_settings(secret: &Path, service: &str, listen: SocketAddr, read: &[&s
 
 fn machine_service(service: &str, listen: SocketAddr) -> String {
     let named = toml::Value::String(service.to_owned());
-    let secret = crate::workspace::MACHINE_SECRET;
+    let secret = node_home::MACHINE_SECRET;
     format!(
         "\n[services.{named}]\nbase = \"http://{listen}\"\n\
          secrets = {{ ducktape-machine = {{ file = \"{secret}\" }} }}\n"
@@ -337,7 +310,7 @@ async fn joined(workspace: &Workspace, key: &PrivateKey, asked: Join) -> Result<
     }
     let client = Client::new(asked.node.clone());
     let status = client.status().await?;
-    let seating = crate::egress::lane::seating(&client, key, &status).await?;
+    let seating = node_client::seating(&client, key, &status).await?;
     let peers: Vec<String> = seating
         .seats
         .iter()
@@ -376,7 +349,7 @@ async fn fetched(workspace: &Workspace, programs: &Programs) -> Result<PathBuf> 
         Programs::Folder(folder) => return Ok(folder.clone()),
         Programs::Archive { url, sha256 } => (url, sha256),
     };
-    crate::archive::placed(workspace.dir(), UNPACKED, url, sha256).await
+    Ok(crate::archive::placed(workspace.dir(), UNPACKED, url, sha256).await?)
 }
 
 fn light_settings(network: &str, epoch_length: u64, epoch: u64, validators: &[String]) -> String {

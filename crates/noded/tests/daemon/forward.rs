@@ -48,7 +48,7 @@ async fn call(
     member: &[u8],
     service: &str,
     said: &[u8],
-) -> noded::Result<Vec<u8>> {
+) -> node_client::Result<Vec<u8>> {
     let anchor = client.status().await.unwrap().anchor();
     let frame = Frame::sign_forward(key, NETWORK.as_bytes(), anchor, service, member.to_vec());
     let mut heard = Vec::new();
@@ -56,9 +56,9 @@ async fn call(
     Ok(heard)
 }
 
-fn refusal_reason(called: noded::Result<Vec<u8>>) -> String {
+fn refusal_reason(called: node_client::Result<Vec<u8>>) -> String {
     match called {
-        Err(noded::Error::Refused(refusal)) => refusal.reason,
+        Err(node_client::Error::Refused(refusal)) => refusal.reason,
         other => panic!("the call is refused: {other:?}"),
     }
 }

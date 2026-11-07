@@ -7,10 +7,10 @@ use std::path::{Path, PathBuf};
 use abi::Refusal;
 use serde::Deserialize;
 
+use crate::founding::{Founding, Program, View};
 use crate::wire::{
     CatalogAsk, CatalogPage, Offered, OnboardingAsk, OnboardingFile, OnboardingPage,
 };
-use crate::workspace::{Founding, Program, View};
 use crate::{Error, Result};
 
 pub mod online;

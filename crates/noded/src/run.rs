@@ -1,3 +1,5 @@
+use crate::DescriptorChain as _;
+use node_client::{halo_cleared, seats};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -9,10 +11,10 @@ use std::time::{Duration, SystemTime};
 use abi::Outcome;
 use abi::Scan;
 use abi::role;
-use abi::role::validators::{self, Grant, INVITE_NAMESPACE, Invite, Member, Op};
+use abi::role::validators::{self, Grant, INVITE_NAMESPACE, Invite, Op};
 use blob::contract::{BUNDLES, Bundle};
 use blob::service::Fetched;
-use commonware_codec::{DecodeExt as _, Encode as _};
+use commonware_codec::Encode as _;
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use commonware_cryptography::{Digestible as _, Signer as _};
 use commonware_p2p::authenticated::lookup::{Oracle, Receiver};
@@ -36,7 +38,7 @@ use statesync::{Failure, Fault as _};
 use tokio::sync::watch;
 
 use crate::changes::Changes;
-use crate::endpoint::{Endpoint, Scheme};
+use crate::endpoint::Endpoint;
 use crate::history::{Durability, History};
 use crate::live;
 use crate::mesh::{Mesh, Outbound, Tracker};
@@ -44,9 +46,9 @@ use crate::pool::{self, Offer, Pooling};
 use crate::relay::{self, Relay};
 use crate::transport;
 use crate::view::{Current, Facts, View, Views};
-use crate::workspace::{Descriptor, Founding, Workspace};
 use crate::writer::{Command, Hold, Writer};
 use crate::{Client, Context, Daemon, Error, Logs, Result, millis};
+use crate::{Descriptor, Founding, Workspace};
 
 type Boxed<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub(crate) type Delivery = (Arc<Block>, Exact);
@@ -396,10 +398,10 @@ pub(crate) async fn founded<E: Context>(
     .await?;
     workspace.write_descriptor(&descriptor)?;
     workspace.write_anchor(&Anchor::Genesis(block))?;
-    workspace.write_stamp(&crate::workspace::Stamp {
+    Ok(workspace.write_stamp(&crate::Stamp {
         contract: crate::wire::NODE_CONTRACT,
         from: 1,
-    })
+    })?)
 }
 
 async fn adopt<E: Context>(
@@ -434,17 +436,17 @@ async fn adopt<E: Context>(
         workspace.dir(),
         descriptor.id(),
         Duration::from_millis(descriptor.block_time_ms),
-        source,
+        crate::exchange::Synced(source),
         placing,
     )
     .await?;
     workspace.write_source(&base)?;
     workspace.write_descriptor(&descriptor)?;
     workspace.write_anchor(&joined.anchor)?;
-    workspace.write_stamp(&crate::workspace::Stamp {
+    Ok(workspace.write_stamp(&crate::Stamp {
         contract: crate::wire::NODE_CONTRACT,
         from: joined.node.tip()?.height + 1,
-    })
+    })?)
 }
 
 async fn enrolled<E: Context>(
@@ -455,7 +457,7 @@ async fn enrolled<E: Context>(
     halo: String,
     invite: Option<Invite>,
 ) -> Result<crate::Status> {
-    let halo = crate::workspace::halo_address(&halo)?;
+    let halo = crate::founding::halo_address(&halo)?;
     let identity = workspace.identity_or_create(&mut *context)?;
     let enroll = abi::encode(&Op::Enroll {
         address: address.as_ref().map(Endpoint::to_string),
@@ -553,7 +555,7 @@ async fn opened<E: Context>(
         workspace.dir(),
         descriptor.id(),
         Duration::from_millis(descriptor.block_time_ms),
-        Client::new(source).asking_as(workspace.identity()?),
+        crate::exchange::Synced(Client::new(source).asking_as(workspace.identity()?)),
     ))
     .await?;
     workspace.write_anchor(&joined.anchor)?;
@@ -582,7 +584,7 @@ async fn start<E: Context>(
     let descriptor = workspace.descriptor()?;
     descriptor.named()?;
     let identity = workspace.identity()?;
-    let egress = crate::egress::Egress::open(workspace.clone())?;
+    let egress = crate::egress::Egress::open(workspace.clone()).map_err(node_home::Error::from)?;
     crate::roll::resynced(&context, workspace, &descriptor).await?;
     let mut node = opened(&context, workspace, &descriptor).await?;
     node.meter_queries(load.query_fuel.map(NonZeroU64::get));
@@ -1223,60 +1225,6 @@ async fn reseat_halo<E: Context>(daemon: &Daemon<E>, node: &Node<E>, height: u64
     daemon.reseating.pass(height).await;
 }
 
-pub fn seats(members: &[Member], validators: &[Vec<u8>], cleared: &[Vec<u8>]) -> Vec<Seat> {
-    members
-        .iter()
-        .filter_map(|member| {
-            let key = PublicKey::decode(member.key.as_slice()).ok()?;
-            let validator = validators.contains(&member.key);
-            let dialed_directly = !cleared.contains(&member.key);
-            Some(Seat {
-                key,
-                halo: dialed_directly.then(|| member.halo.clone()),
-                https: relay_address(member.address.as_deref()),
-                validator,
-            })
-        })
-        .collect()
-}
-
-fn relay_address(address: Option<&str>) -> Option<String> {
-    let endpoint: Endpoint = address?.parse().ok()?;
-    let web = matches!(endpoint.scheme, Scheme::Ws | Scheme::Wss);
-    web.then(|| endpoint.to_string())
-}
-
-/// The members the validators program says have no direct halo address, from its answer to
-/// `HaloCleared`.
-pub fn halo_cleared(answer: std::result::Result<Vec<u8>, abi::Refusal>) -> Result<Vec<Vec<u8>>> {
-    let answer = match answer {
-        Ok(answer) => answer,
-        Err(refusal) => return halo_cleared_refused(refusal),
-    };
-    let validators::Reply::HaloCleared(cleared) = abi::decode(&answer).map_err(|refusal| {
-        Error::Corrupt(format!(
-            "the HaloCleared answer does not decode: {}",
-            refusal.sentence
-        ))
-    })?
-    else {
-        return Err(Error::Corrupt(
-            "the validators program answered HaloCleared with another reply".into(),
-        ));
-    };
-    Ok(cleared)
-}
-
-fn halo_cleared_refused(refusal: abi::Refusal) -> Result<Vec<Vec<u8>>> {
-    let valset_predates_the_query = refusal.reason == abi::reason::INVALID_INPUT;
-    match valset_predates_the_query {
-        true => Ok(Vec::new()),
-        false => Err(Error::Corrupt(format!(
-            "the validators program refused HaloCleared: {refusal}"
-        ))),
-    }
-}
-
 /// Every recorded epoch's validator keys: the sets the roster verifies
 /// certificates against.
 fn recorded_epochs<E: Context>(
@@ -1899,12 +1847,12 @@ async fn holding<E: Context>(writing: &mut Writing<E>, block: &Block) -> Result<
             "the block reads a blob this node lacks; the node fetches it and applies again"
         );
         let daemon = writing.daemon.clone();
-        let source = writing.source.clone();
+        let source = writing.source.clone().map(crate::exchange::Synced);
         let streams = writing.streams.clone();
         let fetching = async {
             match &source {
                 Some(source) => {
-                    let bundle = crate::fill::batch(&daemon, source, id, &streams);
+                    let bundle = crate::fill::batch(&daemon, &source.0, id, &streams);
                     let fetched = daemon
                         .blobs
                         .fetch_or(id, halo::Class::Critical, source)
@@ -1939,7 +1887,7 @@ async fn holding<E: Context>(writing: &mut Writing<E>, block: &Block) -> Result<
         let waiting = Box::pin(statesync::ahead(
             daemon.context.child("readopt"),
             pause,
-            source.clone(),
+            crate::exchange::Synced(source.clone()),
             past,
         ));
         match racing(writing, waiting).await {
@@ -1955,7 +1903,7 @@ async fn holding<E: Context>(writing: &mut Writing<E>, block: &Block) -> Result<
             adoption,
             daemon.descriptor.id(),
             pause,
-            source.clone(),
+            crate::exchange::Synced(source.clone()),
             past,
         ));
         let joined = match racing(writing, adopting).await {
@@ -2420,13 +2368,9 @@ mod tests {
 
     use abi::Outcome;
 
-    use abi::role::validators::{self, Member};
-    use commonware_cryptography::Signer as _;
-    use commonware_cryptography::ed25519::PrivateKey;
-
     use super::{
-        Event, Phases, Slowest, commit_parts, execute_parts, halo_cleared, listing, ms, next,
-        relay_address, rewrites, seats, slow_of, slowest_of,
+        Event, Phases, Slowest, commit_parts, execute_parts, listing, ms, next, rewrites, slow_of,
+        slowest_of,
     };
 
     #[test]
@@ -2447,7 +2391,7 @@ mod tests {
     #[test]
     fn a_corrupt_state_is_removed_only_where_a_source_can_join_it_again() {
         let dir = tempfile::tempdir().unwrap();
-        let workspace = crate::workspace::Workspace::at(dir.path());
+        let workspace = crate::Workspace::at(dir.path());
         let state = dir.path().join(host::STATE_DIR);
         std::fs::create_dir(&state).unwrap();
         assert!(super::corrupted(&workspace).is_err());
@@ -2455,57 +2399,6 @@ mod tests {
         workspace.write_source("https://source.example").unwrap();
         assert!(super::corrupted(&workspace).is_err());
         assert!(!state.exists());
-    }
-
-    #[test]
-    fn a_member_that_cleared_its_halo_address_is_seated_with_none() {
-        let member = |seed: u64| Member {
-            key: PrivateKey::from_seed(seed).public_key().as_ref().to_vec(),
-            address: None,
-            halo: format!("member-{seed}.example:9100"),
-        };
-        let members = [member(1), member(2)];
-        let cleared = [members[1].key.clone()];
-        let seated = seats(&members, &[], &cleared);
-        assert_eq!(seated[0].halo.as_deref(), Some("member-1.example:9100"));
-        assert_eq!(seated[1].halo, None);
-        assert!(
-            seats(&members, &[], &[])
-                .iter()
-                .all(|seat| seat.halo.is_some())
-        );
-    }
-
-    #[test]
-    fn a_validators_program_that_predates_halo_cleared_clears_no_one() {
-        let answered = abi::encode(&validators::Reply::HaloCleared(vec![vec![7]]));
-        assert_eq!(halo_cleared(Ok(answered)).unwrap(), vec![vec![7]]);
-        let undecoded = abi::Refusal::new(
-            abi::reason::INVALID_INPUT,
-            "valset: Query did not decode: Unexpected variant tag: 7",
-        );
-        assert_eq!(halo_cleared(Err(undecoded)).unwrap(), Vec::<Vec<u8>>::new());
-        let other = abi::Refusal::new(abi::reason::NOT_FOUND, "no such program");
-        assert!(halo_cleared(Err(other)).is_err());
-        let wrong = abi::encode(&validators::Reply::Members(Vec::new()));
-        assert!(halo_cleared(Ok(wrong)).is_err());
-    }
-
-    #[test]
-    fn a_member_is_relayed_through_its_address_only_when_that_is_a_websocket() {
-        let relayed = |address: Option<&str>| relay_address(address);
-        assert_eq!(
-            relayed(Some("wss://node.example")).as_deref(),
-            Some("wss://node.example:443")
-        );
-        assert_eq!(
-            relayed(Some("ws://localhost:8844")).as_deref(),
-            Some("ws://localhost:8844")
-        );
-        assert_eq!(relayed(Some("tcp://node.example:9000")), None);
-        assert_eq!(relayed(Some("tls://node.example:9443")), None);
-        assert_eq!(relayed(Some("not an address")), None);
-        assert_eq!(relayed(None), None);
     }
 
     #[test]

@@ -118,10 +118,10 @@ pub async fn checked(
     )
 }
 
-fn forge_holds(program: &str, asked: noded::Result<Vec<u8>>) -> Result<bool, String> {
+fn forge_holds(program: &str, asked: node_client::Result<Vec<u8>>) -> Result<bool, String> {
     match asked {
         Ok(_) => Ok(true),
-        Err(noded::Error::Refused(refusal)) if refusal.reason == abi::reason::NOT_FOUND => {
+        Err(node_client::Error::Refused(refusal)) if refusal.reason == abi::reason::NOT_FOUND => {
             Ok(false)
         }
         Err(failed) => Err(format!(
@@ -263,11 +263,11 @@ mod tests {
         assert_eq!(forge_holds("chat", Ok(Vec::new())), Ok(true));
         let unheld = abi::Refusal::new(abi::reason::NOT_FOUND, "no repository named programs");
         assert_eq!(
-            forge_holds("chat", Err(noded::Error::Refused(unheld))),
+            forge_holds("chat", Err(node_client::Error::Refused(unheld))),
             Ok(false)
         );
         let other = abi::Refusal::new(abi::reason::STALE, "behind");
-        let refused = forge_holds("chat", Err(noded::Error::Refused(other))).unwrap_err();
+        let refused = forge_holds("chat", Err(node_client::Error::Refused(other))).unwrap_err();
         assert!(refused.contains("behind"), "{refused}");
     }
 

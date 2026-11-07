@@ -66,7 +66,7 @@ fn an_https_node_streams_its_changes_over_wss() {
     });
     let tls_missing = matches!(
         &error,
-        noded::Error::Ws(error) if matches!(
+        node_client::Error::Ws(error) if matches!(
             **error,
             tokio_tungstenite::tungstenite::Error::Url(
                 tokio_tungstenite::tungstenite::error::UrlError::TlsFeatureNotEnabled

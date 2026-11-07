@@ -23,16 +23,16 @@ fn played(
     }
 }
 
-fn refusal_of(answer: noded::Result<Submitted>) -> String {
+fn refusal_of(answer: node_client::Result<Submitted>) -> String {
     match answer {
-        Err(noded::Error::Refused(refusal)) => refusal.sentence,
+        Err(node_client::Error::Refused(refusal)) => refusal.sentence,
         other => panic!("{other:?}"),
     }
 }
 
-fn status_of<T: std::fmt::Debug>(answer: noded::Result<T>) -> u16 {
+fn status_of<T: std::fmt::Debug>(answer: node_client::Result<T>) -> u16 {
     match answer {
-        Err(noded::Error::Failed { status, .. }) => status,
+        Err(node_client::Error::Failed { status, .. }) => status,
         other => panic!("{other:?}"),
     }
 }

@@ -12,8 +12,8 @@ use futures::StreamExt as _;
 use host::ANCHOR_WINDOW;
 use statesync::{Failure, Fault as _};
 
-use crate::client::Heights;
 use crate::{Client, Context, Daemon};
+use node_client::Heights;
 
 pub(crate) struct Admitted {
     pub(crate) from: u64,

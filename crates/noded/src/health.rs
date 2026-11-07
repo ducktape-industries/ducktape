@@ -9,11 +9,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use arc_swap::ArcSwapOption;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
-use crate::logs::RING;
 use crate::wire::{Head, NODE_CONTRACT};
 use crate::{Context, Daemon, Error, Result};
+use node_home::RING;
 
 const RATE_FLOOR_SHARE: f64 = 0.7;
 const COMMIT: Option<&str> = option_env!("DUCKTAPE_COMMIT");
@@ -132,22 +132,8 @@ pub(crate) struct Health {
     roles: BTreeMap<String, String>,
 }
 
-#[derive(Deserialize)]
-struct Built {
-    build: BuiltBy,
-}
-
-#[derive(Deserialize)]
-struct BuiltBy {
-    commit: Option<String>,
-}
-
 pub(crate) fn commit() -> Option<&'static str> {
     COMMIT.filter(|commit| !commit.is_empty())
-}
-
-pub(crate) fn built(body: &[u8]) -> Option<String> {
-    serde_json::from_slice::<Built>(body).ok()?.build.commit
 }
 
 #[derive(Serialize)]
@@ -363,14 +349,6 @@ fn json(status: StatusCode, body: Vec<u8>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_health_answer_names_its_build_and_anything_else_names_none() {
-        let answer = br#"{"network":"n","contract":12,"build":{"commit":"141006b4","started_ms":1,"started_at":2},"now_ms":3}"#;
-        assert_eq!(built(answer), Some("141006b4".to_string()));
-        assert_eq!(built(br#"{"build":{"commit":null}}"#), None);
-        assert_eq!(built(b"not json"), None);
-    }
 
     fn slow(height: u64, slowest: Option<(&str, u64)>) -> Slow {
         Slow {

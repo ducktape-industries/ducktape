@@ -192,7 +192,9 @@ impl statesync::Exchange for Held {
             let release = self.gate.release.lock().unwrap().take().unwrap();
             release.await.unwrap();
         }
-        let response = self.client.exchange(request).await?;
+        let response = noded::Synced(noded::Client::clone(&self.client))
+            .exchange(request)
+            .await?;
         match &response {
             statesync::Response::Head(_) => {
                 self.gate.heads.fetch_add(1, Ordering::SeqCst);
@@ -211,7 +213,7 @@ impl statesync::Exchange for Held {
         &self,
         ids: Vec<abi::BlobId>,
     ) -> impl futures::Stream<Item = noded::Result<Option<Vec<u8>>>> + Send {
-        statesync::Exchange::stream_blobs(&*self.client, ids)
+        noded::streamed_blobs(noded::Client::clone(&self.client), ids)
     }
 }
 
@@ -445,11 +447,19 @@ fn sync_flood(
         let answered = answered.clone();
         floods.spawn(async move {
             while !*stopped.borrow() {
-                let asked = statesync::Exchange::exchange(&*client, statesync::Request::Head).await;
+                let asked = statesync::Exchange::exchange(
+                    &noded::Synced(noded::Client::clone(&client)),
+                    statesync::Request::Head,
+                )
+                .await;
                 let Some(request) = asked.ok().as_ref().and_then(first_target) else {
                     continue;
                 };
-                let synced = statesync::Exchange::exchange(&*client, request).await;
+                let synced = statesync::Exchange::exchange(
+                    &noded::Synced(noded::Client::clone(&client)),
+                    request,
+                )
+                .await;
                 if matches!(synced, Ok(statesync::Response::Sync(_))) {
                     answered.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }

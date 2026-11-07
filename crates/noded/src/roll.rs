@@ -7,8 +7,8 @@ use std::time::Duration;
 use node::Node;
 
 use crate::wire::NODE_CONTRACT;
-use crate::workspace::{Descriptor, Stamp, Workspace};
 use crate::{Client, Context, Error, Result};
+use crate::{Descriptor, Stamp, Workspace};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Rolled {
@@ -94,14 +94,14 @@ pub(crate) async fn resynced<E: Context>(
         .map(|n| format!("pre-contract-{NODE_CONTRACT}-{n}"))
         .find(|name| !workspace.dir().join(name).exists())
         .unwrap_or_default();
-    let aside = workspace.set_aside(&name)?;
+    let aside = crate::home::set_aside(workspace, &name)?;
     let joined = statesync::join(
         context.child("resync"),
         &descriptor.network,
         workspace.dir(),
         descriptor.id(),
         Duration::from_millis(descriptor.block_time_ms),
-        source,
+        crate::exchange::Synced(source),
     )
     .await?;
     let head = joined.node.tip()?.height;
@@ -141,14 +141,14 @@ async fn synced<E: Context>(
     if !serves {
         return Err(unserved(&base, status.contract, status.height, height));
     }
-    let aside = workspace.set_aside(&format!("pre-roll-{tip}"))?;
+    let aside = crate::home::set_aside(workspace, &format!("pre-roll-{tip}"))?;
     let joined = statesync::join(
         context.child("join"),
         &descriptor.network,
         workspace.dir(),
         descriptor.id(),
         Duration::from_millis(descriptor.block_time_ms),
-        source,
+        crate::exchange::Synced(source),
     )
     .await?;
     let head = joined.node.tip()?.height;

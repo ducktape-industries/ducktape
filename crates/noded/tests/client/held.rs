@@ -93,7 +93,7 @@ async fn changes(State(reading): State<Arc<Reading>>, upgrade: WebSocketUpgrade)
     })
 }
 
-async fn run(scenario: Scenario) -> (noded::Result<u64>, usize) {
+async fn run(scenario: Scenario) -> (node_client::Result<u64>, usize) {
     let reading = Arc::new(Reading {
         scenario,
         queries: AtomicUsize::new(0),
@@ -132,7 +132,7 @@ async fn a_change_event_reasks_the_bundle_without_reading_raw_writes() {
 #[tokio::test]
 async fn a_different_reply_is_not_treated_as_a_pending_bundle() {
     let (result, _) = run(Scenario::WrongReply).await;
-    assert!(matches!(result, Err(noded::Error::Decode(_))));
+    assert!(matches!(result, Err(node_client::Error::Decode(_))));
 }
 
 #[tokio::test]

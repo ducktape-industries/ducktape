@@ -117,7 +117,7 @@ pub enum Unsaid {
 }
 
 impl Unsaid {
-    pub fn of(error: noded::Error) -> Unsaid {
+    pub fn of(error: node_client::Error) -> Unsaid {
         let why = error.to_string();
         match unreached(&error) {
             true => Unsaid::Unreached(why),
@@ -132,15 +132,15 @@ impl Unsaid {
     }
 }
 
-pub fn unreached(error: &noded::Error) -> bool {
+pub fn unreached(error: &node_client::Error) -> bool {
     match error {
-        noded::Error::Failed { status, .. } => matches!(*status, 429 | 502 | 503 | 504),
-        noded::Error::Http(_)
-        | noded::Error::Ws(_)
-        | noded::Error::Short
-        | noded::Error::Closed
-        | noded::Error::Unlanded
-        | noded::Error::Unheld { .. } => true,
+        node_client::Error::Failed { status, .. } => matches!(*status, 429 | 502 | 503 | 504),
+        node_client::Error::Http(_)
+        | node_client::Error::Ws(_)
+        | node_client::Error::Short
+        | node_client::Error::Closed
+        | node_client::Error::Unlanded
+        | node_client::Error::Unheld { .. } => true,
         _ => false,
     }
 }
@@ -347,7 +347,7 @@ mod tests {
 
     #[test]
     fn a_node_that_answers_busy_or_drops_is_unreached_and_a_refusal_or_a_500_is_not() {
-        let failed = |status| noded::Error::Failed {
+        let failed = |status| node_client::Error::Failed {
             status,
             sentence: "error code: 502".into(),
         };
@@ -356,10 +356,10 @@ mod tests {
         assert!(unreached(&failed(429)));
         assert!(!unreached(&failed(404)));
         assert!(!unreached(&failed(500)));
-        assert!(unreached(&noded::Error::Closed));
-        assert!(unreached(&noded::Error::Unlanded));
+        assert!(unreached(&node_client::Error::Closed));
+        assert!(unreached(&node_client::Error::Unlanded));
         let refusal = abi::Refusal::new(abi::reason::WRONG_STATE, "already reported");
-        assert!(!unreached(&noded::Error::Refused(refusal)));
+        assert!(!unreached(&node_client::Error::Refused(refusal)));
         assert!(matches!(Unsaid::of(failed(502)), Unsaid::Unreached(_)));
     }
 

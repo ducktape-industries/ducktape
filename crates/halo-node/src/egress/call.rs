@@ -16,7 +16,7 @@ use crate::egress::desk::Called;
 use crate::egress::station::Serving;
 use crate::egress::stream::Splitter;
 use crate::egress::traffic::{Counters, Incoming, Traffic};
-use noded::wire::Reached;
+use node_client::wire::Reached;
 
 const EVENT_STREAM: &str = "text/event-stream";
 const REATTACH: &str = "ducktape-reattach";

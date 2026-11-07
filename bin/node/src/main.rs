@@ -1103,7 +1103,7 @@ fn execute(cli: Cli) -> Result<(), String> {
                 false => workspace.identity(),
             };
             let key = key.map_err(|error| match error {
-                noded::Error::NoKey(path) => format!(
+                node_home::Error::NoKey(path) => format!(
                     "no node key at {}: `ducktape identity --create` mints one",
                     path.display()
                 ),
@@ -1801,7 +1801,7 @@ async fn submit_landed(
     }
     let (height, receipt) = match client.landed(frame, pooled.blocks).await {
         Ok(landed) => landed,
-        Err(noded::Error::Unlanded) => {
+        Err(node_client::Error::Unlanded) => {
             println!("unlanded");
             return Ok(());
         }
@@ -1945,7 +1945,7 @@ enum SetUpEnded {
 fn attached_halo_node(
     workspace: &Workspace,
     running: &noded::Running<commonware_runtime::tokio::Context>,
-) -> Result<impl Future<Output = noded::Result<()>> + use<>, String> {
+) -> Result<impl Future<Output = halo_node::Result<()>> + use<>, String> {
     let halo = workspace.founder_halo();
     workspace.halo_identity(running.child("halo")).sentence()?;
     let attached = running.attached_halo_node().sentence()?;

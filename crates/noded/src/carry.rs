@@ -6,8 +6,8 @@ use std::time::Instant;
 
 use consensus::Archives;
 
+use crate::Workspace;
 use crate::history::{self, Durability, History};
-use crate::workspace::Workspace;
 use crate::{Error, Result};
 
 pub struct Carry {

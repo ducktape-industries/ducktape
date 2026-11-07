@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use noded::{Page, Settings, Workspace};
+use node_home::{Page, Settings, Workspace};
 
 #[derive(Parser)]
 #[command(name = "halo", about = "a halo node of a ducktape network", version)]

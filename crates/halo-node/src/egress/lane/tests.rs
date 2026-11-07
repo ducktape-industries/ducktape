@@ -452,7 +452,10 @@ async fn a_relay_heard_between_blocks_keeps_the_round_until_the_node_closes_its_
     let heard = AtomicU64::new(0);
     let plan = (0..12).map(|block| (block % 2 == 0, Ok(()))).collect();
     let said = silent(blocks(&heard, plan), &heard, 2).await;
-    assert!(matches!(said, Error::Closed), "{said}");
+    assert!(
+        matches!(said, Error::Client(node_client::Error::Closed)),
+        "{said}"
+    );
     assert_eq!(heard.load(Ordering::Relaxed), 6);
 }
 

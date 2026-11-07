@@ -11,7 +11,9 @@ fn runtime() -> tokio::runtime::Runtime {
 }
 
 async fn failure_of(base: String) -> Failure {
-    let asked = Client::new(base).exchange(Request::Head).await;
+    let asked = noded::Synced(Client::new(base))
+        .exchange(Request::Head)
+        .await;
     asked.expect_err("the source answered").failure()
 }
 
@@ -115,7 +117,7 @@ async fn streaming(chunks: Vec<Vec<u8>>) -> String {
 
 async fn streamed(base: String, asked: usize) -> Vec<Result<Option<Vec<u8>>, Failure>> {
     let ids = vec![abi::BlobId::Sha1([0; 20]); asked];
-    Client::new(base)
+    noded::Synced(Client::new(base))
         .stream_blobs(ids)
         .map(|read| read.map_err(|error| error.failure()))
         .collect()
@@ -153,7 +155,7 @@ fn a_blob_answer_cut_short_is_asked_again() {
 }
 
 async fn hold_failure_of(base: String) -> Failure {
-    match Client::new(base).hold().await {
+    match noded::Synced(Client::new(base)).hold().await {
         Ok(_) => panic!("the source held a head"),
         Err(error) => error.failure(),
     }
@@ -207,7 +209,7 @@ fn a_hold_whose_head_arrives_in_pieces_takes_it_whole() {
         framed.extend_from_slice(&encoded);
         let chunks = framed.chunks(3).map(<[u8]>::to_vec).collect();
         let base = streaming(chunks).await;
-        let held = Client::new(base).hold().await.unwrap();
+        let held = noded::Synced(Client::new(base)).hold().await.unwrap();
         assert_eq!(abi::encode(&held.head), encoded);
         assert_eq!(
             held.hold, None,
@@ -230,7 +232,7 @@ fn a_hold_reads_each_line_after_its_head_and_ends_when_its_answer_does() {
             chunks.push(line);
         }
         let base = streaming(chunks).await;
-        let held = Client::new(base).hold().await.unwrap();
+        let held = noded::Synced(Client::new(base)).hold().await.unwrap();
         held.ending.await;
     });
 }
@@ -249,7 +251,7 @@ fn a_hold_takes_its_number_from_the_answer_header() {
             async move { ([("ducktape-hold", "42")], framed) }
         });
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let held = Client::new(base).hold().await.unwrap();
+        let held = noded::Synced(Client::new(base)).hold().await.unwrap();
         assert_eq!(abi::encode(&held.head), encoded);
         assert_eq!(held.hold, Some(42));
     });

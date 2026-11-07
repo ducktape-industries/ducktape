@@ -1,5 +1,5 @@
 use super::Catalog;
-use crate::workspace::Founding;
+use crate::Founding;
 
 const FOUNDING: &str = "network = \"n\"\ntime = 0\nepoch_length = 4\nblock_time_ms = 1000\n\
      hooks = [\"activity\"]\n\

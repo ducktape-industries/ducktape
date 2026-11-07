@@ -20,9 +20,12 @@
 #                        seal and accept, the one way a secret reaches a
 #                        node or an app; node-seal: the setup channel a
 #                        client speaks to a node before it is founded
-#   crates/node-client/ — the /v1 wire a node's clients speak, without the node
+#   crates/node-client/ — the /v1 wire and the client a node's clients speak,
+#                        and the seats a halo node reads, without the node
+#   crates/node-home/  — a node's home folder without the node: keys,
+#                        node.toml, egress.toml, logs and page
 #   crates/noded/      — the daemon library: the /v1 http+ws surface, the
-#                        lookup mesh, the workspace on disk, the client
+#                        lookup mesh, the chain's stores in the home
 #   crates/sandbox/    — a run's command confined to its folders and ports, by
 #                        Landlock and seccomp on Linux or Seatbelt on macOS
 #   bin/node           — the `ducktape` binary: the node and its CLI
@@ -35,6 +38,7 @@ members = [
     "crates/kernel/abi",
     "crates/kernel/chain-frame",
     "crates/node-client",
+    "crates/node-home",
     "crates/kernel/program",
     "crates/kernel/runtime",
     "crates/kernel/state",
@@ -73,9 +77,9 @@ version = "0.1.0"
 # the ducktape CLI's argument grammar (derive). already in the graph
 # transitively, so this costs no new compilation unit.
 clap = { version = "4.6", features = ["derive"] }
-# the logging facade. events land in the ring `noded::Logs` serves at
+# the logging facade. events land in the ring `node_home::Logs` serves at
 # `/v1/logs` AND on stderr — both gated by ONE reloadable filter, see
-# crates/noded/src/logs.rs.
+# crates/node-home/src/logs.rs.
 tracing = "0.1"
 sha1-checked = { version = "0.10", default-features = false }
 sha2 = "0.10"
@@ -154,6 +158,7 @@ keyscheme = { path = "crates/kernel/keyscheme" }
 abi = { path = "crates/kernel/abi" }
 chain-frame = { path = "crates/kernel/chain-frame" }
 node-client = { path = "crates/node-client" }
+node-home = { path = "crates/node-home" }
 # the light client: a reader's header, finality and row-proof checks.
 light = { path = "crates/kernel/light" }
 program = { path = "crates/kernel/program" }

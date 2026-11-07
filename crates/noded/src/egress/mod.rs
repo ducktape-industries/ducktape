@@ -1,7 +1,7 @@
 //! The member's side of egress: it calls nothing itself. It reads, after each applied block, what
 //! the program bound to the egress role assigned each halo node it relays, and pools the frames
 //! they sign. `lane.rs` is the relay and `read.rs` hands shared reads on.
-pub mod config;
+pub use node_home::egress as config;
 pub mod lane;
 mod member;
 pub(crate) mod read;

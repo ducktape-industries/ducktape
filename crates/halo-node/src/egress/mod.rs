@@ -3,7 +3,7 @@
 pub(crate) mod accounts;
 mod call;
 mod calls;
-pub(crate) use noded::egress::config;
+pub(crate) use node_home::egress as config;
 mod desk;
 mod gateway;
 pub mod lane;
@@ -17,9 +17,9 @@ mod wasm;
 
 use std::future::Future;
 
+use crate::Result;
 use abi::ProgramId;
 use abi::role::egress::{Op, RequestRow};
-use noded::Result;
 
 pub use config::{Config, Refused, Withheld, withheld};
 pub use station::{Planned, Station, Tally};

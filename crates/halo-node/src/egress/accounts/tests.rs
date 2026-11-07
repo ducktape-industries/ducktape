@@ -1,5 +1,5 @@
 use super::*;
-use noded::Workspace;
+use node_home::Workspace;
 
 const GATEWAY: &str = "[services.model]\ngateway = true\n";
 

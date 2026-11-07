@@ -217,7 +217,7 @@ pub async fn asked(
     program: &str,
     request: Vec<u8>,
     layer: Layer,
-) -> noded::Result<Vec<u8>> {
+) -> node_client::Result<Vec<u8>> {
     let frame = Frame::sign_query_as(
         crate::CLIENT,
         key,
@@ -303,11 +303,11 @@ impl Sent<'_> {
     pub fn landed(
         &self,
         frame: &Frame,
-        landed: noded::Result<(u64, Receipt)>,
+        landed: node_client::Result<(u64, Receipt)>,
     ) -> Result<Value, String> {
         let (height, receipt) = match landed {
             Ok(landed) => landed,
-            Err(noded::Error::Unlanded) => {
+            Err(node_client::Error::Unlanded) => {
                 return Err(format!(
                     "unlanded: no block carried frame {} before its anchor aged out",
                     hex::encode(frame.body.submission().id())
@@ -344,7 +344,7 @@ impl Sent<'_> {
     pub fn submitted(
         &self,
         frame: &Frame,
-        submitted: noded::Result<Submitted>,
+        submitted: node_client::Result<Submitted>,
     ) -> Result<Value, String> {
         match submitted.sentence()? {
             Submitted::Pooled => {

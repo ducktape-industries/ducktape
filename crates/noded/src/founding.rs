@@ -1,0 +1,326 @@
+//! The founding file a network starts from: its validators, programs, views and limits.
+
+use std::path::{Path, PathBuf};
+
+use abi::role::validators::{Member, QueryPolicy};
+use host::{Founding as FoundingProgram, FoundingView, Genesis, Limits};
+use serde::Deserialize;
+
+use crate::endpoint::Endpoint;
+use crate::{Descriptor, Error, Result};
+
+#[derive(Debug, Deserialize)]
+pub struct Founding {
+    pub network: String,
+    pub time: u64,
+    pub epoch_length: u64,
+    pub block_time_ms: u64,
+    /// How many members the network ever holds at once, 1 to 128; 16 when
+    /// the file leaves it out.
+    #[serde(default = "default_member_cap")]
+    pub member_cap: u32,
+    pub validators: Vec<Validator>,
+    pub programs: Vec<Program>,
+    #[serde(default)]
+    pub views: Vec<View>,
+    #[serde(default)]
+    pub hooks: Vec<String>,
+    #[serde(default)]
+    pub limits: Metering,
+    #[serde(default)]
+    pub queries: Queries,
+    #[serde(default)]
+    pub namespaces: Vec<String>,
+    #[serde(default)]
+    pub founder: Option<String>,
+}
+
+fn default_member_cap() -> u32 {
+    16
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Queries {
+    #[default]
+    Signed,
+    Open,
+}
+
+impl Queries {
+    fn policy(&self) -> QueryPolicy {
+        match self {
+            Queries::Signed => QueryPolicy::Signed,
+            Queries::Open => QueryPolicy::Open,
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct Metering {
+    pub fuel: Option<u64>,
+    pub memory_bytes: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Validator {
+    pub key: String,
+    pub address: Option<String>,
+    pub halo: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Program {
+    pub id: String,
+    pub code: PathBuf,
+    pub params: Option<PathBuf>,
+    #[serde(default)]
+    pub roles: Vec<String>,
+}
+
+/// A view with no program behind it, listed by the programs role under `name`.
+#[derive(Debug, Deserialize)]
+pub struct View {
+    pub name: String,
+    pub code: PathBuf,
+}
+
+impl Founding {
+    pub fn read(path: &Path) -> Result<(Founding, PathBuf)> {
+        let text = std::fs::read_to_string(path)?;
+        let founding: Founding = toml::from_str(&text)?;
+        let base = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        Ok((founding, base))
+    }
+
+    pub fn seat_halo(&mut self, key: &[u8], halo: &str) -> Result<()> {
+        let halo = halo_address(halo)?;
+        for validator in &mut self.validators {
+            let mine = hex::decode(&validator.key).is_ok_and(|named| named == key);
+            if !mine {
+                continue;
+            }
+            let named = validator.halo.get_or_insert_with(|| halo.clone());
+            if *named != halo {
+                return Err(Error::Address(format!(
+                    "the founding file seats this node at halo {named}, not {halo}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn descriptor(&self) -> Descriptor {
+        Descriptor {
+            network: self.network.clone(),
+            time: self.time,
+            block_time_ms: self.block_time_ms,
+        }
+    }
+
+    pub fn genesis(&self, base: &Path) -> Result<Genesis> {
+        let validators = self
+            .validators
+            .iter()
+            .map(|validator| {
+                let address = validator
+                    .address
+                    .as_deref()
+                    .map(str::parse::<Endpoint>)
+                    .transpose()
+                    .map_err(Error::Address)?;
+                let Some(halo) = &validator.halo else {
+                    return Err(Error::Address(format!(
+                        "validator {} names no halo address",
+                        validator.key
+                    )));
+                };
+                Ok(Member {
+                    key: hex::decode(&validator.key).map_err(node_home::Error::from)?,
+                    address: address.as_ref().map(Endpoint::to_string),
+                    halo: halo_address(halo)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let programs = self
+            .programs
+            .iter()
+            .map(|program| {
+                let params = match &program.params {
+                    Some(path) => std::fs::read(base.join(path))?,
+                    None => Vec::new(),
+                };
+                Ok(FoundingProgram {
+                    program: program.id.clone(),
+                    code: std::fs::read(base.join(&program.code))?,
+                    params,
+                    roles: program.roles.clone(),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let views = self
+            .views
+            .iter()
+            .map(|view| {
+                Ok(FoundingView {
+                    name: view.name.clone(),
+                    view: std::fs::read(base.join(&view.code))?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let holder = self
+            .founder
+            .as_deref()
+            .map(hex::decode)
+            .transpose()
+            .map_err(node_home::Error::from)?;
+        let namespaces = self
+            .namespaces
+            .iter()
+            .map(|name| abi::role::programs::Namespace {
+                name: name.clone(),
+                holder: holder.clone(),
+            })
+            .collect();
+        Ok(Genesis {
+            network: self.network.as_bytes().to_vec(),
+            validators,
+            programs,
+            views,
+            hooks: self.hooks.clone(),
+            limits: Limits {
+                fuel: self.limits.fuel,
+                memory_bytes: self.limits.memory_bytes,
+            },
+            epoch_length: self.epoch_length,
+            time: self.time,
+            member_cap: self.member_cap,
+            queries: self.queries.policy(),
+            namespaces,
+        })
+    }
+}
+
+pub fn halo_address(text: &str) -> Result<String> {
+    abi::role::validators::registered_halo(text).map_err(Error::Refused)?;
+    Ok(text.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use abi::role::validators::QueryPolicy;
+
+    use super::{Descriptor, Founding, halo_address};
+    use crate::Error;
+
+    fn genesis_of(text: &str) -> host::Genesis {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("code.wasm"), b"code").unwrap();
+        let founding: Founding = toml::from_str(text).unwrap();
+        founding.genesis(dir.path()).unwrap()
+    }
+
+    fn refused_for_its_halo(outcome: crate::Result<impl std::fmt::Debug>) {
+        let Err(Error::Refused(refusal)) = outcome else {
+            panic!("not refused: {outcome:?}");
+        };
+        assert_eq!(refusal.reason, abi::reason::INVALID_INPUT);
+        assert!(
+            refusal.sentence.starts_with("halo: "),
+            "{}",
+            refusal.sentence
+        );
+    }
+
+    const FILE: &str = "network = \"n\"\ntime = 0\nepoch_length = 4\nblock_time_ms = 1000\n\
+         HOOKS\
+         [[validators]]\nkey = \"00\"\nhalo = \"n0.example.org:1\"\n\
+         [[programs]]\nid = \"activity\"\ncode = \"code.wasm\"\nROLES";
+
+    #[test]
+    fn a_network_is_founded_and_started_only_under_a_label_name() {
+        let named = |network: &str| {
+            Descriptor {
+                network: network.into(),
+                time: 0,
+                block_time_ms: 1000,
+            }
+            .named()
+        };
+        assert!(named("duckpond").is_ok());
+        for network in ["Dachshund", "duck pond", "duck.pond", ""] {
+            let refused = named(network);
+            assert!(
+                matches!(refused, Err(node_home::Error::NetworkName(_))),
+                "{network}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_founding_program_declares_the_roles_it_fills_or_none() {
+        let filling = genesis_of(
+            &FILE
+                .replace("HOOKS", "")
+                .replace("ROLES", "roles = [\"egress\", \"later\"]\n"),
+        );
+        assert_eq!(filling.programs[0].roles, ["egress", "later"]);
+        let plain = genesis_of(&FILE.replace("HOOKS", "").replace("ROLES", ""));
+        assert!(plain.programs[0].roles.is_empty());
+    }
+
+    #[test]
+    fn the_founding_file_names_its_hooks_or_none() {
+        let hooked = genesis_of(
+            &FILE
+                .replace("HOOKS", "hooks = [\"activity\"]\n")
+                .replace("ROLES", ""),
+        );
+        assert_eq!(hooked.hooks, ["activity"]);
+        let plain = genesis_of(&FILE.replace("HOOKS", "").replace("ROLES", ""));
+        assert!(plain.hooks.is_empty());
+    }
+
+    #[test]
+    fn a_founding_answers_only_signed_queries_unless_it_opens_them() {
+        let plain = genesis_of(&FILE.replace("HOOKS", "").replace("ROLES", ""));
+        assert_eq!(plain.queries, QueryPolicy::Signed);
+        let open = genesis_of(
+            &FILE
+                .replace("HOOKS", "queries = \"open\"\n")
+                .replace("ROLES", ""),
+        );
+        assert_eq!(open.queries, QueryPolicy::Open);
+    }
+
+    #[test]
+    fn a_library_caller_registers_only_a_halo_address_other_members_dial() {
+        assert_eq!(
+            halo_address("n0.example.org:9100").unwrap(),
+            "n0.example.org:9100"
+        );
+        for unregistrable in [
+            "127.0.0.1:9100",
+            "0.0.0.0:9100",
+            "[::1]:9100",
+            "localhost:9100",
+        ] {
+            refused_for_its_halo(halo_address(unregistrable));
+            let dir = tempfile::tempdir().unwrap();
+            let file = FILE
+                .replace("HOOKS", "")
+                .replace("ROLES", "")
+                .replace("n0.example.org:1", unregistrable);
+            let founding: Founding = toml::from_str(&file).unwrap();
+            refused_for_its_halo(
+                founding
+                    .genesis(dir.path())
+                    .map(|genesis| genesis.validators),
+            );
+            let mut unseated: Founding =
+                toml::from_str(&file.replace(&format!("halo = \"{unregistrable}\"\n"), ""))
+                    .unwrap();
+            refused_for_its_halo(unseated.seat_halo(&[0], unregistrable));
+        }
+    }
+}

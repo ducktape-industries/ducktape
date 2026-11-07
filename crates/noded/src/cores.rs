@@ -2,41 +2,7 @@
 //! `block_cpus` setting before the block runtime starts, so every thread that orders, applies and
 //! stores blocks runs there, and the RPC runtime takes every other CPU the process may use.
 
-use std::collections::BTreeSet;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CpuList(Vec<usize>);
-
-impl CpuList {
-    pub fn parse(text: &str) -> Result<CpuList, String> {
-        let mut cpus = BTreeSet::new();
-        for part in text.split(',') {
-            let part = part.trim();
-            let (first, last) = part.split_once('-').unwrap_or((part, part));
-            let cpu = |end: &str| {
-                end.trim()
-                    .parse::<usize>()
-                    .map_err(|_| format!("{part:?} is not a CPU or a range of CPUs such as 0-5"))
-            };
-            let (first, last) = (cpu(first)?, cpu(last)?);
-            if first > last {
-                return Err(format!("{part:?} runs from a higher CPU to a lower one"));
-            }
-            let past = past_every_cpu()?;
-            if last >= past {
-                return Err(format!(
-                    "{part:?} names CPU {last}, past the {past} CPUs a CPU set holds"
-                ));
-            }
-            cpus.extend(first..=last);
-        }
-        Ok(CpuList(cpus.into_iter().collect()))
-    }
-
-    pub fn cpus(&self) -> &[usize] {
-        &self.0
-    }
-}
+use node_home::CpuList;
 
 #[cfg(target_os = "linux")]
 pub fn pin_block_threads(block: &CpuList) -> std::io::Result<Vec<usize>> {
@@ -87,18 +53,6 @@ pub(crate) fn onto_the_rpc_cpus(rpc: Vec<usize>) -> impl FnOnce() + Send + 'stat
 }
 
 #[cfg(target_os = "linux")]
-fn past_every_cpu() -> Result<usize, String> {
-    Ok(rustix::thread::CpuSet::MAX_CPU)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn past_every_cpu() -> Result<usize, String> {
-    std::thread::available_parallelism()
-        .map(std::num::NonZeroUsize::get)
-        .map_err(|error| error.to_string())
-}
-
-#[cfg(target_os = "linux")]
 pub(crate) fn usable() -> std::io::Result<Vec<usize>> {
     use rustix::thread::{CpuSet, sched_getaffinity};
     let allowed = sched_getaffinity(None)?;
@@ -139,27 +93,6 @@ pub(crate) fn pin(_: &[usize]) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_cpu_list_reads_cpus_and_ranges_in_order_without_repeats() {
-        let list = CpuList::parse("8, 0-3,2").unwrap();
-        assert_eq!(list.cpus(), &[0, 1, 2, 3, 8]);
-        for refused in ["", "a", "3-1", "0-", "-2", "1,,2"] {
-            assert!(CpuList::parse(refused).is_err(), "{refused:?}");
-        }
-    }
-
-    #[test]
-    fn a_cpu_no_cpu_set_holds_is_refused_before_any_range_is_counted_out() {
-        let past = past_every_cpu().unwrap();
-        let refusal = CpuList::parse(&format!("0-{past}")).unwrap_err();
-        assert!(refusal.contains(&format!("CPU {past}")), "{refusal}");
-        assert!(CpuList::parse("0-4000000000").is_err());
-        assert_eq!(
-            CpuList::parse(&format!("{}", past - 1)).unwrap().cpus(),
-            &[past - 1]
-        );
-    }
-
     #[cfg(target_os = "linux")]
     #[test]
     fn threads_opened_beside_the_blocks_run_on_the_rpc_cpus_at_the_lowest_priority() {
@@ -168,7 +101,7 @@ mod tests {
             return;
         }
         let rest: Vec<usize> = all[1..].to_vec();
-        let block = CpuList(vec![all[0]]);
+        let block = CpuList::of(vec![all[0]]);
         let (cpus, priority) = std::thread::spawn(move || {
             pin_block_threads(&block).unwrap();
             beside_blocks(rest, || {
@@ -196,7 +129,7 @@ mod tests {
             return;
         }
         let rest: Vec<usize> = all[1..].to_vec();
-        let block = CpuList(vec![all[0]]);
+        let block = CpuList::of(vec![all[0]]);
         let dir = tempfile::tempdir().unwrap();
         let blobs = blob::Blobs::open(dir.path()).unwrap();
         let (said, heard) = std::sync::mpsc::channel();
@@ -232,7 +165,7 @@ mod tests {
     #[test]
     fn a_thread_started_after_pinning_runs_on_the_block_cpus_and_rpc_takes_the_rest() {
         let all = usable().unwrap();
-        let block = CpuList(vec![all[0]]);
+        let block = CpuList::of(vec![all[0]]);
         let (rpc, inherited) = std::thread::spawn(move || {
             let rpc = pin_block_threads(&block).unwrap();
             let inherited = std::thread::spawn(|| usable().unwrap()).join().unwrap();
@@ -250,7 +183,7 @@ mod tests {
     #[test]
     fn a_block_cpu_the_process_may_not_use_is_refused() {
         let past = usable().unwrap().last().unwrap() + 1;
-        let refused = std::thread::spawn(move || pin_block_threads(&CpuList(vec![past])))
+        let refused = std::thread::spawn(move || pin_block_threads(&CpuList::of(vec![past])))
             .join()
             .unwrap()
             .unwrap_err();

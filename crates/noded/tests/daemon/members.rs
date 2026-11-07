@@ -310,9 +310,11 @@ fn a_node_joining_through_a_resident_that_clones_adopts_its_snapshot_and_agrees_
 async fn fetched_snapshot(client: &Client, into: &Path) -> statesync::Head {
     let mut blocks = client.changes(host::RECENT).await.unwrap();
     loop {
-        match client.snapshot(into).await {
+        match noded::fetch_snapshot(client, into).await {
             Ok(manifest) => return manifest,
-            Err(noded::Error::Refused(refusal)) if refusal.reason == reason::NOT_FOUND => {
+            Err(noded::Error::Client(node_client::Error::Refused(refusal)))
+                if refusal.reason == reason::NOT_FOUND =>
+            {
                 blocks.next().await.unwrap().unwrap();
             }
             Err(error) => panic!("the resident's snapshot does not download: {error}"),
@@ -639,7 +641,7 @@ fn a_late_validator_joins_by_state_sync_and_follows() {
 }
 
 async fn spent_in(
-    changes: &mut (impl futures::Stream<Item = noded::Result<noded::wire::Change>> + Unpin),
+    changes: &mut (impl futures::Stream<Item = node_client::Result<noded::wire::Change>> + Unpin),
     id: &[u8],
 ) -> u64 {
     loop {
@@ -719,7 +721,7 @@ fn a_resident_hands_every_frame_a_client_gives_it_to_the_validators() {
             .client
             .submit(vec![0; node::BLOCK_BYTES + 1], Preconfirm::Off),
     );
-    let Err(noded::Error::Refused(refusal)) = refused else {
+    let Err(node_client::Error::Refused(refusal)) = refused else {
         panic!("a frame no block carries is refused: {refused:?}");
     };
     assert_eq!(refusal.reason, abi::reason::CAPACITY);

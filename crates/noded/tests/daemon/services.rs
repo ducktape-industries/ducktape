@@ -31,7 +31,7 @@ fn write_egress(seat: &Seat, text: &str) {
     std::fs::write(seat.workspace.dir().join("egress.toml"), text).unwrap();
 }
 
-async fn reload(seat: &Seat, client: &Client) -> noded::Result<()> {
+async fn reload(seat: &Seat, client: &Client) -> node_client::Result<()> {
     let anchor = client.status().await.unwrap().anchor();
     client
         .admin(seat.admin_frame(anchor, Admin::EgressReload))
@@ -40,7 +40,7 @@ async fn reload(seat: &Seat, client: &Client) -> noded::Result<()> {
 
 async fn pinged(
     client: &Client,
-    changes: &mut (impl futures::Stream<Item = noded::Result<Change>> + Unpin),
+    changes: &mut (impl futures::Stream<Item = node_client::Result<Change>> + Unpin),
     service: &str,
 ) {
     let Outcome::Applied { output } = request(client, service).await else {
@@ -83,7 +83,7 @@ fn a_running_node_serves_what_each_egress_reload_reads_and_keeps_its_services_on
         pinged(&client, &mut changes, "echo").await;
 
         write_egress(&seat, "relya = true\n");
-        let Err(noded::Error::Refused(refusal)) = reload(&seat, &client).await else {
+        let Err(node_client::Error::Refused(refusal)) = reload(&seat, &client).await else {
             panic!("a file that does not parse is refused");
         };
         assert_eq!(refusal.reason, reason::INVALID_INPUT);
@@ -109,7 +109,7 @@ async fn set_egress(
     key: &ed25519::PrivateKey,
     text: &str,
     dry: bool,
-) -> noded::Result<EgressPlan> {
+) -> node_client::Result<EgressPlan> {
     let anchor = client.status().await.unwrap().anchor();
     let asked = EgressSet {
         text: text.to_owned(),
@@ -152,7 +152,7 @@ fn an_egress_set_from_a_granted_key_serves_its_text_after_a_dry_run_that_says_wh
         let both = format!(
             "[services.echo]\nbase = \"http://{echo}\"\n[services.gone]\nbase = \"http://{closed}\"\n"
         );
-        let Err(noded::Error::Refused(refusal)) = set_egress(&client, &grantee, &both, true).await
+        let Err(node_client::Error::Refused(refusal)) = set_egress(&client, &grantee, &both, true).await
         else {
             panic!("a key egress-grants does not list is refused");
         };
@@ -179,7 +179,7 @@ fn an_egress_set_from_a_granted_key_serves_its_text_after_a_dry_run_that_says_wh
         );
 
         let stranger = ed25519::PrivateKey::from_seed(PUTTER_SEED);
-        let Err(noded::Error::Refused(refusal)) = set_egress(&client, &stranger, &both, false).await
+        let Err(node_client::Error::Refused(refusal)) = set_egress(&client, &stranger, &both, false).await
         else {
             panic!("a key egress-grants does not list is refused");
         };
@@ -200,7 +200,7 @@ fn an_egress_set_from_a_granted_key_serves_its_text_after_a_dry_run_that_says_wh
             (&grantee, private, reason::UNAUTHORIZED, "private"),
         ];
         for (key, text, refused, named) in refusals {
-            let Err(noded::Error::Refused(refusal)) = set_egress(&client, key, text, true).await
+            let Err(node_client::Error::Refused(refusal)) = set_egress(&client, key, text, true).await
             else {
                 panic!("a set naming {named} is refused");
             };
@@ -217,7 +217,7 @@ fn an_egress_set_from_a_granted_key_serves_its_text_after_a_dry_run_that_says_wh
         pinged(&client, &mut changes, "echo").await;
         assert_eq!(served_file(&seat), Some(echo_only.clone()));
 
-        let Err(noded::Error::Refused(refusal)) =
+        let Err(node_client::Error::Refused(refusal)) =
             set_egress(&client, &grantee, "relya = true\n", false).await
         else {
             panic!("a file that does not parse is refused");
@@ -227,7 +227,7 @@ fn an_egress_set_from_a_granted_key_serves_its_text_after_a_dry_run_that_says_wh
         assert_eq!(served_file(&seat), Some(echo_only.clone()));
 
         std::fs::write(seat.workspace.dir().join("egress-grants"), "zz\n").unwrap();
-        let Err(noded::Error::Refused(refusal)) =
+        let Err(node_client::Error::Refused(refusal)) =
             set_egress(&client, &grantee, &echo_only, true).await
         else {
             panic!("a grants file that does not read refuses a granted key");
@@ -288,7 +288,7 @@ async fn lane_put(client: &Client, op: egress::Op) -> Outcome {
 
 async fn lane_landed(
     client: &Client,
-    changes: &mut (impl futures::Stream<Item = noded::Result<Change>> + Unpin),
+    changes: &mut (impl futures::Stream<Item = node_client::Result<Change>> + Unpin),
     key: &[u8],
 ) -> Vec<u8> {
     loop {

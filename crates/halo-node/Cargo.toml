@@ -28,7 +28,8 @@ model-wire = { workspace = true }
 async-trait = { workspace = true }
 delivery = { path = "../networking/delivery" }
 runtime = { workspace = true }
-noded = { workspace = true }
+node-client = { workspace = true }
+node-home = { workspace = true }
 rand = "0.8"
 reqwest = { workspace = true }
 serde = { workspace = true }

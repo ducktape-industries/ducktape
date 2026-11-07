@@ -168,7 +168,9 @@ impl Asked<'_> {
     }
 }
 
-pub(crate) fn opened(workspace: &noded::Workspace) -> Result<Arc<Gateway>, model_gateway::Refused> {
+pub(crate) fn opened(
+    workspace: &node_home::Workspace,
+) -> Result<Arc<Gateway>, model_gateway::Refused> {
     let path = workspace.dir().join("model-accounts.json");
     Gateway::open(path).map(Arc::new)
 }

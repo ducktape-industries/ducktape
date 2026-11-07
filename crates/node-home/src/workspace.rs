@@ -1,20 +1,14 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
-use abi::role::validators::{Member, QueryPolicy};
 use borsh::{BorshDeserialize, BorshSerialize};
 use commonware_codec::DecodeExt as _;
 use commonware_cryptography::{Signer as _, ed25519};
-use consensus::{Anchor, Cadence, CadenceError, Timeouts};
-use host::{Founding as FoundingProgram, FoundingView, Genesis, Limits};
-use node::Block;
 use rand_core::CryptoRng;
 use serde::Deserialize;
 
 use crate::config::Settings;
-use crate::egress::config::{Config as EgressConfig, Refused as EgressRefused};
-use crate::endpoint::Endpoint;
+use crate::egress::{Config as EgressConfig, Refused as EgressRefused};
 use crate::{Error, Result};
 
 const IDENTITY: &str = "identity.key";
@@ -24,7 +18,7 @@ const DESCRIPTOR: &str = "network";
 const ANCHOR: &str = "anchor";
 const HTTP: &str = "http";
 const SOURCE: &str = "source";
-const RUNTIME: &str = "runtime";
+pub const RUNTIME: &str = "runtime";
 const EGRESS: &str = "egress.toml";
 const EGRESS_FRESH: &str = "egress.toml.fresh";
 const EGRESS_BEFORE_JOIN: &str = "egress.toml.before-join";
@@ -34,16 +28,8 @@ const HALO_NODE: &str = "halo-node.toml";
 const FORWARD: &str = "forward.toml";
 const NODE: &str = "node.toml";
 const MACHINE: &str = "machine.key";
-pub(crate) const MACHINE_SECRET: &str = "machine.secret";
+pub const MACHINE_SECRET: &str = "machine.secret";
 const STAMP: &str = "contract";
-pub(crate) const STORE_DIRS: [&str; 6] = [
-    crate::activity::DIR,
-    host::BLOBS_DIR,
-    crate::history::DIR,
-    RUNTIME,
-    crate::snapshot::DIR,
-    host::STATE_DIR,
-];
 const APPLIED_FILES: [&str; 3] = [ANCHOR, HTTP, STAMP];
 const UNSTAMPED: Stamp = Stamp {
     contract: 9,
@@ -68,17 +54,9 @@ impl Descriptor {
         self.network.as_bytes().to_vec()
     }
 
-    pub fn genesis_block(&self) -> Block {
-        Block::genesis(self.network.as_bytes(), self.time)
-    }
-
     pub fn named(&self) -> Result<()> {
         ducklink::network_label(&self.network)
             .map_err(|refused| Error::NetworkName(refused.sentence))
-    }
-
-    pub fn cadence(&self, timeouts: Timeouts) -> std::result::Result<Cadence, CadenceError> {
-        Cadence::new(Duration::from_millis(self.block_time_ms), timeouts)
     }
 }
 
@@ -144,7 +122,7 @@ impl Workspace {
         }
     }
 
-    pub(crate) fn own_keys_only(&self) -> Result<()> {
+    pub fn own_keys_only(&self) -> Result<()> {
         let keys_elsewhere = self.keys != self.dir;
         if keys_elsewhere {
             return Err(Error::ForeignForkKeys(self.keys.clone()));
@@ -241,11 +219,11 @@ impl Workspace {
         }
     }
 
-    pub(crate) fn machine_secret(&self) -> PathBuf {
+    pub fn machine_secret(&self) -> PathBuf {
         self.dir.join(MACHINE_SECRET)
     }
 
-    pub(crate) fn set_up_machine(&self, mut rng: impl CryptoRng, settings: &str) -> Result<bool> {
+    pub fn set_up_machine(&self, mut rng: impl CryptoRng, settings: &str) -> Result<bool> {
         if self.settings()?.machine.is_some() {
             return Ok(false);
         }
@@ -257,7 +235,7 @@ impl Workspace {
         Ok(true)
     }
 
-    pub(crate) fn set_up_light(&self, settings: &str) -> Result<bool> {
+    pub fn set_up_light(&self, settings: &str) -> Result<bool> {
         if self.settings()?.light.is_some() {
             return Ok(false);
         }
@@ -300,7 +278,7 @@ impl Workspace {
         write_private(&self.keys.join(name), hex::encode(seed).as_bytes())
     }
 
-    pub(crate) fn prepend_settings(&self, lines: &str) -> Result<()> {
+    pub fn prepend_settings(&self, lines: &str) -> Result<()> {
         if lines.is_empty() {
             return Ok(());
         }
@@ -315,7 +293,7 @@ impl Workspace {
         Ok(())
     }
 
-    pub(crate) fn set_up_egress(&self, text: &str, founder: &[u8]) -> Result<()> {
+    pub fn set_up_egress(&self, text: &str, founder: &[u8]) -> Result<()> {
         std::fs::write(self.dir.join(EGRESS), text)?;
         let granted = format!("{}\n", hex::encode(founder));
         std::fs::write(self.dir.join(EGRESS_GRANTS), &granted)?;
@@ -347,7 +325,7 @@ impl Workspace {
         }))
     }
 
-    pub(crate) fn join_as_halo_node(&self, halo_node: &HaloNode, operator: &[u8]) -> Result<()> {
+    pub fn join_as_halo_node(&self, halo_node: &HaloNode, operator: &[u8]) -> Result<()> {
         std::fs::create_dir_all(&self.dir)?;
         let egress_unset = !self.dir.join(EGRESS).exists();
         if egress_unset {
@@ -368,11 +346,11 @@ impl Workspace {
         self.write_record(DESCRIPTOR, descriptor)
     }
 
-    pub fn anchor(&self) -> Result<Anchor> {
+    pub fn anchor<T: BorshDeserialize>(&self) -> Result<T> {
         self.read_record(ANCHOR)
     }
 
-    pub fn write_anchor(&self, anchor: &Anchor) -> Result<()> {
+    pub fn write_anchor<T: BorshSerialize>(&self, anchor: &T) -> Result<()> {
         self.write_record(ANCHOR, anchor)
     }
 
@@ -388,18 +366,17 @@ impl Workspace {
         self.write_record(STAMP, stamp)
     }
 
-    pub(crate) fn set_aside(&self, name: &str) -> Result<PathBuf> {
-        let journals = consensus::journals(&self.descriptor()?.network);
+    pub fn set_aside(&self, name: &str, stores: &[&str], journals: &str) -> Result<PathBuf> {
         let aside = self.dir.join(name);
         std::fs::create_dir(&aside)?;
-        let applied = STORE_DIRS.into_iter().chain(APPLIED_FILES);
+        let applied = stores.iter().copied().chain(APPLIED_FILES);
         for applied in applied.filter(|applied| *applied != RUNTIME) {
             let path = self.dir.join(applied);
             if path.exists() {
                 std::fs::rename(path, aside.join(applied))?;
             }
         }
-        self.runtime_aside(&aside.join(RUNTIME), &journals)?;
+        self.runtime_aside(&aside.join(RUNTIME), journals)?;
         Ok(aside)
     }
 
@@ -506,7 +483,7 @@ impl Workspace {
         })
     }
 
-    pub(crate) fn forward_offers(&self) -> PathBuf {
+    pub fn forward_offers(&self) -> PathBuf {
         self.dir.join(FORWARD)
     }
 
@@ -554,205 +531,12 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(std::fs::write(path, bytes)?)
 }
 
-#[derive(Debug, Deserialize)]
-pub struct Founding {
-    pub network: String,
-    pub time: u64,
-    pub epoch_length: u64,
-    pub block_time_ms: u64,
-    /// How many members the network ever holds at once, 1 to 128; 16 when
-    /// the file leaves it out.
-    #[serde(default = "default_member_cap")]
-    pub member_cap: u32,
-    pub validators: Vec<Validator>,
-    pub programs: Vec<Program>,
-    #[serde(default)]
-    pub views: Vec<View>,
-    #[serde(default)]
-    pub hooks: Vec<String>,
-    #[serde(default)]
-    pub limits: Metering,
-    #[serde(default)]
-    pub queries: Queries,
-    #[serde(default)]
-    pub namespaces: Vec<String>,
-    #[serde(default)]
-    pub founder: Option<String>,
-}
-
-fn default_member_cap() -> u32 {
-    16
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Queries {
-    #[default]
-    Signed,
-    Open,
-}
-
-impl Queries {
-    fn policy(&self) -> QueryPolicy {
-        match self {
-            Queries::Signed => QueryPolicy::Signed,
-            Queries::Open => QueryPolicy::Open,
-        }
-    }
-}
-
-#[derive(Debug, Default, Deserialize)]
-pub struct Metering {
-    pub fuel: Option<u64>,
-    pub memory_bytes: Option<u64>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct Validator {
-    pub key: String,
-    pub address: Option<String>,
-    pub halo: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct Program {
-    pub id: String,
-    pub code: PathBuf,
-    pub params: Option<PathBuf>,
-    #[serde(default)]
-    pub roles: Vec<String>,
-}
-
-/// A view with no program behind it, listed by the programs role under `name`.
-#[derive(Debug, Deserialize)]
-pub struct View {
-    pub name: String,
-    pub code: PathBuf,
-}
-
-impl Founding {
-    pub fn read(path: &Path) -> Result<(Founding, PathBuf)> {
-        let text = std::fs::read_to_string(path)?;
-        let founding: Founding = toml::from_str(&text)?;
-        let base = path.parent().map(Path::to_path_buf).unwrap_or_default();
-        Ok((founding, base))
-    }
-
-    pub fn seat_halo(&mut self, key: &[u8], halo: &str) -> Result<()> {
-        let halo = halo_address(halo)?;
-        for validator in &mut self.validators {
-            let mine = hex::decode(&validator.key).is_ok_and(|named| named == key);
-            if !mine {
-                continue;
-            }
-            let named = validator.halo.get_or_insert_with(|| halo.clone());
-            if *named != halo {
-                return Err(Error::Address(format!(
-                    "the founding file seats this node at halo {named}, not {halo}"
-                )));
-            }
-        }
-        Ok(())
-    }
-
-    pub fn descriptor(&self) -> Descriptor {
-        Descriptor {
-            network: self.network.clone(),
-            time: self.time,
-            block_time_ms: self.block_time_ms,
-        }
-    }
-
-    pub fn genesis(&self, base: &Path) -> Result<Genesis> {
-        let validators = self
-            .validators
-            .iter()
-            .map(|validator| {
-                let address = validator
-                    .address
-                    .as_deref()
-                    .map(str::parse::<Endpoint>)
-                    .transpose()
-                    .map_err(Error::Address)?;
-                let Some(halo) = &validator.halo else {
-                    return Err(Error::Address(format!(
-                        "validator {} names no halo address",
-                        validator.key
-                    )));
-                };
-                Ok(Member {
-                    key: hex::decode(&validator.key)?,
-                    address: address.as_ref().map(Endpoint::to_string),
-                    halo: halo_address(halo)?,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let programs = self
-            .programs
-            .iter()
-            .map(|program| {
-                let params = match &program.params {
-                    Some(path) => std::fs::read(base.join(path))?,
-                    None => Vec::new(),
-                };
-                Ok(FoundingProgram {
-                    program: program.id.clone(),
-                    code: std::fs::read(base.join(&program.code))?,
-                    params,
-                    roles: program.roles.clone(),
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let views = self
-            .views
-            .iter()
-            .map(|view| {
-                Ok(FoundingView {
-                    name: view.name.clone(),
-                    view: std::fs::read(base.join(&view.code))?,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let holder = self.founder.as_deref().map(hex::decode).transpose()?;
-        let namespaces = self
-            .namespaces
-            .iter()
-            .map(|name| abi::role::programs::Namespace {
-                name: name.clone(),
-                holder: holder.clone(),
-            })
-            .collect();
-        Ok(Genesis {
-            network: self.network.as_bytes().to_vec(),
-            validators,
-            programs,
-            views,
-            hooks: self.hooks.clone(),
-            limits: Limits {
-                fuel: self.limits.fuel,
-                memory_bytes: self.limits.memory_bytes,
-            },
-            epoch_length: self.epoch_length,
-            time: self.time,
-            member_cap: self.member_cap,
-            queries: self.queries.policy(),
-            namespaces,
-        })
-    }
-}
-
-pub fn halo_address(text: &str) -> Result<String> {
-    abi::role::validators::registered_halo(text).map_err(Error::Refused)?;
-    Ok(text.to_owned())
-}
-
 #[cfg(test)]
 mod tests {
-    use abi::role::validators::QueryPolicy;
     use commonware_cryptography::Signer as _;
     use commonware_runtime::Runner as _;
 
-    use super::{Descriptor, Founding, HALO_NODE, HaloNode, Workspace, halo_address};
+    use super::{HALO_NODE, HaloNode, Workspace};
     use crate::Error;
 
     #[test]
@@ -772,114 +556,6 @@ mod tests {
         assert_eq!(read, wanted);
         let kept = std::fs::read_to_string(dir.path().join(HALO_NODE)).unwrap();
         assert_eq!(kept, before);
-    }
-
-    fn genesis_of(text: &str) -> host::Genesis {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("code.wasm"), b"code").unwrap();
-        let founding: Founding = toml::from_str(text).unwrap();
-        founding.genesis(dir.path()).unwrap()
-    }
-
-    fn refused_for_its_halo(outcome: crate::Result<impl std::fmt::Debug>) {
-        let Err(Error::Refused(refusal)) = outcome else {
-            panic!("not refused: {outcome:?}");
-        };
-        assert_eq!(refusal.reason, abi::reason::INVALID_INPUT);
-        assert!(
-            refusal.sentence.starts_with("halo: "),
-            "{}",
-            refusal.sentence
-        );
-    }
-
-    const FILE: &str = "network = \"n\"\ntime = 0\nepoch_length = 4\nblock_time_ms = 1000\n\
-         HOOKS\
-         [[validators]]\nkey = \"00\"\nhalo = \"n0.example.org:1\"\n\
-         [[programs]]\nid = \"activity\"\ncode = \"code.wasm\"\nROLES";
-
-    #[test]
-    fn a_network_is_founded_and_started_only_under_a_label_name() {
-        let named = |network: &str| {
-            Descriptor {
-                network: network.into(),
-                time: 0,
-                block_time_ms: 1000,
-            }
-            .named()
-        };
-        assert!(named("duckpond").is_ok());
-        for network in ["Dachshund", "duck pond", "duck.pond", ""] {
-            let refused = named(network);
-            assert!(matches!(refused, Err(Error::NetworkName(_))), "{network}");
-        }
-    }
-
-    #[test]
-    fn a_founding_program_declares_the_roles_it_fills_or_none() {
-        let filling = genesis_of(
-            &FILE
-                .replace("HOOKS", "")
-                .replace("ROLES", "roles = [\"egress\", \"later\"]\n"),
-        );
-        assert_eq!(filling.programs[0].roles, ["egress", "later"]);
-        let plain = genesis_of(&FILE.replace("HOOKS", "").replace("ROLES", ""));
-        assert!(plain.programs[0].roles.is_empty());
-    }
-
-    #[test]
-    fn the_founding_file_names_its_hooks_or_none() {
-        let hooked = genesis_of(
-            &FILE
-                .replace("HOOKS", "hooks = [\"activity\"]\n")
-                .replace("ROLES", ""),
-        );
-        assert_eq!(hooked.hooks, ["activity"]);
-        let plain = genesis_of(&FILE.replace("HOOKS", "").replace("ROLES", ""));
-        assert!(plain.hooks.is_empty());
-    }
-
-    #[test]
-    fn a_founding_answers_only_signed_queries_unless_it_opens_them() {
-        let plain = genesis_of(&FILE.replace("HOOKS", "").replace("ROLES", ""));
-        assert_eq!(plain.queries, QueryPolicy::Signed);
-        let open = genesis_of(
-            &FILE
-                .replace("HOOKS", "queries = \"open\"\n")
-                .replace("ROLES", ""),
-        );
-        assert_eq!(open.queries, QueryPolicy::Open);
-    }
-
-    #[test]
-    fn a_library_caller_registers_only_a_halo_address_other_members_dial() {
-        assert_eq!(
-            halo_address("n0.example.org:9100").unwrap(),
-            "n0.example.org:9100"
-        );
-        for unregistrable in [
-            "127.0.0.1:9100",
-            "0.0.0.0:9100",
-            "[::1]:9100",
-            "localhost:9100",
-        ] {
-            refused_for_its_halo(halo_address(unregistrable));
-            let dir = tempfile::tempdir().unwrap();
-            let file = FILE
-                .replace("HOOKS", "")
-                .replace("ROLES", "")
-                .replace("n0.example.org:1", unregistrable);
-            let founding: Founding = toml::from_str(&file).unwrap();
-            refused_for_its_halo(
-                founding
-                    .genesis(dir.path())
-                    .map(|genesis| genesis.validators),
-            );
-            let mut unseated: Founding =
-                toml::from_str(&file.replace(&format!("halo = \"{unregistrable}\"\n"), ""))
-                    .unwrap();
-            refused_for_its_halo(unseated.seat_halo(&[0], unregistrable));
-        }
     }
 
     #[test]
@@ -1001,48 +677,6 @@ mod tests {
             let kept = std::fs::read_to_string(dir.path().join("node.toml")).unwrap();
             assert_eq!(kept.matches("[machine]").count(), 1);
         });
-    }
-
-    #[test]
-    fn setting_a_workspace_aside_leaves_its_vote_journals_in_its_runtime() {
-        let dir = tempfile::tempdir().unwrap();
-        let workspace = Workspace::at(dir.path());
-        workspace
-            .write_descriptor(&Descriptor {
-                network: "n".into(),
-                time: 0,
-                block_time_ms: 1000,
-            })
-            .unwrap();
-        let journals = ["n-simplex-6", "n-simplex-7"];
-        let others = ["n-blocks-z", "commitment-harness-log", "m-simplex-7"];
-        for partition in journals.into_iter().chain(others) {
-            let at = workspace.runtime_dir().join(partition);
-            std::fs::create_dir_all(&at).unwrap();
-            std::fs::write(at.join("0000"), partition).unwrap();
-        }
-        std::fs::create_dir_all(dir.path().join("state")).unwrap();
-        let aside = workspace.set_aside("pre-roll-9").unwrap();
-        for journal in journals {
-            let kept = workspace.runtime_dir().join(journal).join("0000");
-            assert_eq!(
-                std::fs::read(&kept).ok(),
-                Some(journal.as_bytes().to_vec()),
-                "{journal}"
-            );
-            assert!(!aside.join("runtime").join(journal).exists(), "{journal}");
-        }
-        for other in others {
-            let moved = aside.join("runtime").join(other).join("0000");
-            assert_eq!(
-                std::fs::read(&moved).ok(),
-                Some(other.as_bytes().to_vec()),
-                "{other}"
-            );
-            assert!(!workspace.runtime_dir().join(other).exists(), "{other}");
-        }
-        assert!(aside.join("state").exists());
-        assert!(!dir.path().join("state").exists());
     }
 
     #[test]

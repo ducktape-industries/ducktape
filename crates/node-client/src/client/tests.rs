@@ -168,3 +168,11 @@ fn a_socket_answered_busy_or_without_a_refusal_stays_a_socket_error() {
         assert!(matches!(error, Error::Ws(_)), "{status}: {error}");
     }
 }
+
+#[test]
+fn a_health_answer_names_its_build_and_anything_else_names_none() {
+    let answer = br#"{"network":"n","contract":12,"build":{"commit":"141006b4","started_ms":1,"started_at":2},"now_ms":3}"#;
+    assert_eq!(built(answer), Some("141006b4".to_string()));
+    assert_eq!(built(br#"{"build":{"commit":null}}"#), None);
+    assert_eq!(built(b"not json"), None);
+}

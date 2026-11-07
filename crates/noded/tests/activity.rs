@@ -1,6 +1,7 @@
 //! A node indexes why each frame its blocks carry did not apply, serves the index at
 //! `/v1/activity`, and after a stop opens the index where it left it.
 mod support;
+use noded::DescriptorChain as _;
 use support::Client;
 
 use std::net::{IpAddr, TcpListener, UdpSocket};
@@ -291,7 +292,7 @@ fn a_node_indexes_why_its_blocks_frames_did_not_apply_and_reopens_its_index_wher
     ];
     for query in unkept {
         let refusal = match runtime.block_on(client.activity(&query)) {
-            Err(noded::Error::Refused(refusal)) => refusal,
+            Err(node_client::Error::Refused(refusal)) => refusal,
             other => panic!("{query:?} answered {other:?}"),
         };
         assert_eq!(refusal.reason, abi::reason::UNSUPPORTED, "{refusal:?}");

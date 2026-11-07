@@ -1,6 +1,7 @@
 //! One session this node leads: it rebuilds the state its commits end at, commits any voided
 //! range again, then serves the room on the relay, running each input as the next tick and
 //! committing each period, until the room's code moves and the next lead runs the new code.
+use crate::DescriptorChain as _;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Instant;

@@ -11,12 +11,12 @@ use tokio::sync::watch;
 use super::accounts::Accounts;
 use super::local::{Local, Settings};
 use super::traffic::{Traffic, TrafficPage};
-use noded::Workspace;
+use node_home::Workspace;
 
 use crate::egress::TARGET;
 use crate::egress::call::Clients;
 use crate::egress::config::{Config, Refused, Wasm};
-use noded::wire::Reached;
+use node_client::wire::Reached;
 
 pub struct Serving {
     pub config: Config,

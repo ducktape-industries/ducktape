@@ -12,8 +12,8 @@ use tokio::sync::{mpsc, oneshot};
 use crate::pool::Pooling;
 use crate::run::Delivery;
 use crate::wire::NODE_CONTRACT;
-use crate::workspace::{Descriptor, Stamp, Workspace};
 use crate::{Context, Error, Result, millis};
+use crate::{Descriptor, Stamp, Workspace};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Forked {

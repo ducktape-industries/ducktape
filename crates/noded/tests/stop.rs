@@ -1,6 +1,7 @@
 //! A node stopped while a state-sync request waits on it and its store compacts logs no error,
 //! and the next start opens that state with nothing to replay.
 mod support;
+use noded::DescriptorChain as _;
 use support::Client;
 
 use std::net::{IpAddr, TcpListener, UdpSocket};
@@ -234,8 +235,10 @@ fn a_node_stopped_while_it_serves_state_sync_and_compacts_logs_no_error_and_open
         while client.state_value("probe", &last).await.unwrap().is_none() {
             blocks.next().await.unwrap().unwrap();
         }
-        let statesync::Response::Head(head) =
-            client.exchange(statesync::Request::Head).await.unwrap()
+        let statesync::Response::Head(head) = noded::Synced(noded::Client::clone(&client))
+            .exchange(statesync::Request::Head)
+            .await
+            .unwrap()
         else {
             panic!("a head request answers a head");
         };

@@ -1,7 +1,8 @@
 use consensus::CadenceError;
 
 use super::*;
-use std::num::NonZeroU64;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::num::{NonZeroU64, NonZeroUsize};
 
 fn descriptor() -> Descriptor {
     Descriptor {
@@ -160,7 +161,7 @@ fn permits_refuses_a_count_past_a_tokio_semaphore() {
     assert_eq!(permits(count(most)).unwrap(), count(most));
     assert!(matches!(
         permits(count(most + 1)),
-        Err(Error::PastPermits { count: past, most: held }) if past == count(most + 1) && held == most
+        Err(node_home::Error::PastPermits { count: past, most: held }) if past == count(most + 1) && held == most
     ));
 }
 
@@ -390,7 +391,7 @@ fn a_missing_file_is_every_default_and_a_bad_one_names_its_path() {
     assert_eq!(workspace.settings().unwrap(), Settings::default());
     std::fs::write(workspace.settings_file(), "lisen = \"127.0.0.1:9000\"\n").unwrap();
     let refusal = workspace.settings().unwrap_err();
-    let Error::Settings { path, reason } = refusal else {
+    let node_home::Error::Settings { path, reason } = refusal else {
         panic!("{refusal}");
     };
     assert_eq!(path, workspace.settings_file());

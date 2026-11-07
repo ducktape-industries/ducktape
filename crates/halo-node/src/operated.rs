@@ -16,11 +16,13 @@ use commonware_cryptography::Signer as _;
 
 use crate::egress::Station;
 use crate::egress::local::Settings;
-use noded::egress::config::{Refused, Withheld, withheld};
-use noded::wire::{
+use crate::{Error, Result};
+use node_client::Client;
+use node_client::wire::{
     AccountsAnswer, AccountsAsk, EGRESS, EgressPlan, EgressSet, MODEL_ACCOUNTS, route,
 };
-use noded::{Client, Error, HaloNode, Result, Workspace};
+use node_home::egress::{Refused, Withheld, withheld};
+use node_home::{HaloNode, Workspace};
 
 use crate::Tunnel;
 use halo::Class;
@@ -42,7 +44,7 @@ pub async fn run_halo_node<E: commonware_runtime::Metrics>(
 ) -> Result<()> {
     let key = workspace.identity()?;
     let node = key.public_key().as_ref().to_vec();
-    let page = noded::page_service(workspace.dir());
+    let page = node_home::page_service(workspace.dir());
     let tunnel = Tunnel::bind(Class::Member)?;
     let attached_tunnel = Tunnel::bind(Class::Client)?;
     let source = Client::new(tunnel.base().to_owned()).asking_as(key.clone());
@@ -65,7 +67,7 @@ pub async fn run_halo_node<E: commonware_runtime::Metrics>(
         .fallback_service(page)
         .with_state(operated)
         .merge(attached)
-        .layer(noded::cors());
+        .layer(node_home::cors());
     let serving = axum::serve(listener, app).into_future();
     let reloading = reloaded(station.clone(), reloads);
     let relaying = crate::egress::lane::serve_as_halo_node(

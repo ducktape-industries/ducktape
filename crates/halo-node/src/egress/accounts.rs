@@ -19,7 +19,7 @@ use url::Url;
 
 use crate::egress::Station;
 use crate::egress::gateway::{Tokens, now_ms};
-use noded::wire::{AccountsAnswer, AccountsAsk, ListedAccount, Sealed};
+use node_client::wire::{AccountsAnswer, AccountsAsk, ListedAccount, Sealed};
 
 const PAGE: usize = 20;
 const CAME_BACK: &str = "<!doctype html><meta charset=utf-8><title>Signed in</title><p>Signed in. You can close this tab and go back to ducktape.</p>";
@@ -61,7 +61,7 @@ impl Accounts {
         }
     }
 
-    pub(crate) fn of(workspace: &noded::Workspace) -> Result<Accounts, String> {
+    pub(crate) fn of(workspace: &node_home::Workspace) -> Result<Accounts, String> {
         let gateway =
             crate::egress::gateway::opened(workspace).map_err(|refused| refused.to_string())?;
         Ok(Accounts::new(gateway, Arc::new(|| ())))
@@ -399,7 +399,7 @@ pub struct SetupAccounts {
 }
 
 impl SetupAccounts {
-    pub fn of(workspace: &noded::Workspace) -> Result<SetupAccounts, String> {
+    pub fn of(workspace: &node_home::Workspace) -> Result<SetupAccounts, String> {
         Ok(SetupAccounts {
             accounts: Accounts::of(workspace)?,
             client: reqwest::Client::new(),

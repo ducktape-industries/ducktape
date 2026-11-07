@@ -6,6 +6,7 @@
 
 #[path = "../support/mod.rs"]
 mod support;
+use noded::DescriptorChain as _;
 use support::Client;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -541,7 +542,7 @@ fn part(body: &[u8]) -> BlobId {
 }
 
 async fn landed(
-    changes: &mut (impl futures::Stream<Item = noded::Result<noded::wire::Change>> + Unpin),
+    changes: &mut (impl futures::Stream<Item = node_client::Result<noded::wire::Change>> + Unpin),
     keys: &[&[u8]],
 ) -> Vec<u64> {
     let mut heights = vec![None; keys.len()];
@@ -641,7 +642,7 @@ async fn recorded_services(client: &Client, key: &[u8]) -> Vec<String> {
 
 async fn recorded(
     client: &Client,
-    changes: &mut (impl futures::Stream<Item = noded::Result<Change>> + Unpin),
+    changes: &mut (impl futures::Stream<Item = node_client::Result<Change>> + Unpin),
     key: &[u8],
     wanted: &[&str],
 ) {
@@ -676,7 +677,7 @@ async fn request(client: &Client, service: &str) -> Outcome {
 
 async fn answered(
     client: &Client,
-    changes: &mut (impl futures::Stream<Item = noded::Result<Change>> + Unpin),
+    changes: &mut (impl futures::Stream<Item = node_client::Result<Change>> + Unpin),
     id: u64,
 ) -> egress::Answer {
     let key = fixture_egress::answer_key(id);

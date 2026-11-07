@@ -7,6 +7,7 @@ version.workspace = true
 abi = { workspace = true }
 egress-lane = { workspace = true }
 node-client = { workspace = true }
+node-home = { workspace = true }
 halo-lane = { workspace = true }
 arc-swap = { workspace = true }
 axum = { version = "0.8", features = ["http2", "ws"] }

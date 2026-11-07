@@ -3,6 +3,7 @@
 //! as the one stream the session reads, so no member keeps egress state for it.
 use std::collections::{BTreeSet, HashMap};
 
+use crate::{Error, Result};
 use abi::chain::{Layer, Preconfirm, RECENT, Tip};
 use abi::role::egress::{Query, Reply, RequestRow};
 use abi::role::{self, scheduler, validators};
@@ -13,8 +14,8 @@ use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
 use egress_lane::{ToBox, ToNode, Verdict, frame_message_most, read, with_causes, write};
 use futures::StreamExt as _;
-use noded::wire::{Status, Submitted};
-use noded::{Client, Error, Result};
+use node_client::Client;
+use node_client::wire::{Status, Submitted};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Mutex;
 use tokio::task::{AbortHandle, JoinSet};
@@ -50,7 +51,7 @@ impl Asking<'_> {
         )
         .encode();
         let answer = self.client.query(Layer::Confirmed, frame).await?;
-        abi::decode(&answer).map_err(Error::Decode)
+        abi::decode(&answer).map_err(|refusal| Error::Client(node_client::Error::Decode(refusal)))
     }
 
     async fn expiry_height(&self, id: scheduler::EntryId) -> Option<u64> {
@@ -67,7 +68,10 @@ impl Asking<'_> {
 }
 
 fn corrupt(what: &str) -> Error {
-    Error::Corrupt(format!("the {what} answered with another reply"))
+    Error::Client(node_client::Error::Decode(abi::Refusal::new(
+        reason::PROTOCOL,
+        format!("the {what} answered with another reply"),
+    )))
 }
 
 async fn read_for(asking: &Asking<'_>) -> Result<Option<Reading>> {
@@ -89,7 +93,7 @@ async fn read_for(asking: &Asking<'_>) -> Result<Option<Reading>> {
         .roles
         .bound(role::VALIDATORS)
         .cloned()
-        .map_err(Error::Refused)?;
+        .map_err(node_client::Error::Refused)?;
     let validators::Reply::Members(members) =
         asking.ask(&valset, &validators::Query::Members).await?
     else {
@@ -264,10 +268,10 @@ async fn push<W: AsyncWrite + Unpin>(
     }
 }
 
-fn verdict(submitted: Result<Submitted>) -> Verdict {
+fn verdict(submitted: node_client::Result<Submitted>) -> Verdict {
     match submitted {
         Ok(_) => Verdict::Pending,
-        Err(Error::Refused(refusal)) => match refusal.reason.as_str() {
+        Err(node_client::Error::Refused(refusal)) => match refusal.reason.as_str() {
             reason::ANCHOR => Verdict::Stale,
             reason::DUPLICATE => Verdict::Carried,
             _ => Verdict::Refused(refusal),

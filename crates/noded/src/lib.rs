@@ -1,32 +1,33 @@
 mod activity;
-mod archive;
 mod blocks;
 mod carry;
 mod catalog;
 mod census;
 mod changes;
-mod client;
 mod config;
 mod cores;
 mod crosspond;
 mod ctx;
 pub mod egress;
-mod endpoint;
+use node_client::endpoint;
+mod exchange;
+pub use exchange::{Synced, streamed_blobs};
+pub use snapshot::fetch as fetch_snapshot;
 mod fill;
 mod fork;
 mod forward;
+mod founding;
 mod halo;
 mod halo_self;
 mod health;
 mod history;
+mod home;
 mod link;
 pub mod live;
-mod logs;
 pub mod machine;
 mod mesh;
 mod network;
 mod onboarding;
-mod page;
 mod pool;
 mod published;
 mod query;
@@ -41,7 +42,6 @@ mod sessions;
 mod settling;
 mod setup;
 mod showing;
-mod signal;
 mod snapshot;
 mod standing;
 pub mod state_lane;
@@ -52,7 +52,6 @@ mod traffic;
 mod transport;
 mod view;
 pub use node_client::wire;
-mod workspace;
 mod writer;
 
 use std::sync::Arc;
@@ -65,31 +64,36 @@ use tokio::sync::watch;
 
 pub use ::halo_lane::LANE as HALO_LANE;
 pub use carry::{Carry, carry_history, restore_archives, restore_history};
-pub use client::{Client, Pooled, Upload};
 pub use config::{
-    ConsensusSettings, DEFAULT_HTTP, DEFAULT_LOG, LightSettings, LoadSettings, MachineEntry,
-    MachineSettings, NodeConfig, Settings, memory_quantity, permits,
+    ConsensusSettings, CpuList, DEFAULT_HTTP, DEFAULT_LOG, LightSettings, LoadSettings,
+    MachineEntry, MachineSettings, NodeConfig, Resolve, Settings, memory_quantity, permits,
 };
-pub use cores::{CpuList, pin_block_threads};
-pub use egress::lane::{Seating, seating};
+pub use cores::pin_block_threads;
 pub use egress_lane::LANE as EGRESS_LANE;
 pub use endpoint::{Endpoint, Scheme};
 pub use fork::{Forked, fork};
 pub use forward::LANE as FORWARD_LANE;
-pub use logs::Logs;
+pub use founding::Founding;
+pub use home::DescriptorChain;
 pub use mesh::Mesh;
-pub use page::{Page, place as place_page, served as page_served, service as page_service};
+pub use node_client::{Client, Pooled, Upload};
+pub use node_client::{Seating, seating};
+pub use node_home::Logs;
+use node_home::archive;
+pub use node_home::cors;
+pub use node_home::settle_sockets;
+pub use node_home::signalled;
+pub use node_home::{Descriptor, HaloNode, Stamp, Workspace};
+pub use node_home::{Page, page_served, page_service, place_page};
 pub use published::{CLIENTS, PUBLISHER, client_record};
 pub use roll::{Rolled, roll};
 pub use run::{
     HaloConfig, Listen, Listeners, LoadConfig, Running, enroll, init, invite, join, run, run_on,
 };
-pub use server::{HttpTraffic, cors};
-pub use setup::{Programs, SetUp, set_up, settle_sockets};
-pub use signal::signalled;
+pub use server::HttpTraffic;
+pub use setup::{Programs, SetUp, set_up};
 pub use view::{View, Views};
 pub use wire::{NODE_CONTRACT, Status};
-pub use workspace::{Descriptor, Founding, HaloNode, Stamp, Workspace};
 pub use writer::Held;
 
 use crate::changes::{Changes, Follows, Subscription, Wrote};
@@ -111,38 +115,28 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("the founding file does not parse: {0}")]
     Founding(#[from] toml::de::Error),
-    #[error("{} is refused: {reason}", .path.display())]
-    Settings {
-        path: std::path::PathBuf,
-        reason: String,
-    },
     #[error("the node has no p2p socket: pass --listen or set listen in node.toml")]
     NoListen,
     #[error("the node has no halo socket: pass --halo or set halo in node.toml")]
     NoHalo,
     #[error("the consensus timeouts are refused: {0}")]
     Cadence(#[from] consensus::CadenceError),
-    #[error("{count} is past the {most} a tokio semaphore holds")]
-    PastPermits {
-        count: std::num::NonZeroUsize,
-        most: usize,
-    },
-    #[error("not hex: {0}")]
-    Hex(#[from] hex::FromHexError),
     #[error("{0}")]
     Address(String),
     #[error("tls: {0}")]
     Tls(String),
     #[error("the workspace is corrupt: {0}")]
     Corrupt(String),
-    #[error("{0}")]
-    NetworkName(String),
     #[error("the state's root {held} is not the root {carried} block {height} carries for it")]
     Diverged {
         height: u64,
         held: String,
         carried: String,
     },
+    #[error(transparent)]
+    Client(#[from] node_client::Error),
+    #[error(transparent)]
+    Home(#[from] node_home::Error),
     #[error(transparent)]
     Node(#[from] node::Error),
     #[error(transparent)]
@@ -161,67 +155,24 @@ pub enum Error {
     Lane(#[from] ::halo::Taken),
     #[error(transparent)]
     Membership(#[from] consensus::MembershipError),
-    #[error(transparent)]
-    Http(#[from] reqwest::Error),
-    #[error(transparent)]
-    Ws(Box<tokio_tungstenite::tungstenite::Error>),
     #[error("the node's answer does not decode: {}", .0.sentence)]
     Decode(Refusal),
     #[error("refused: {}: {}", .0.reason, .0.sentence)]
     Refused(Refusal),
-    #[error("the node failed ({status}): {sentence}")]
-    Failed { status: u16, sentence: String },
     #[error("the node closed its change stream")]
     Closed,
-    #[error("the node's answer ended before every blob it counted")]
-    Short,
-    #[error("no block carried the frame before its anchor aged out")]
-    Unlanded,
-    #[error("the node took none of the put's bytes from {held} on")]
-    Unheld { held: u64 },
     #[error("the node stopped")]
     Stopped,
     #[error("the node's reader stopped: {0}")]
     Offloaded(String),
-    #[error("egress: {0}")]
-    Egress(#[from] egress::config::Refused),
-    #[error("no relay node serves the egress lane: {0}")]
-    Unrelayed(String),
-    #[error("the egress relays told this halo node nothing for {0} blocks")]
-    Silent(u64),
-    #[error("machine.key is this workspace's identity key: a machine signs with a key of its own")]
-    MachineIsIdentity,
-    #[error(
-        "{} holds no key: a node signs with a key its deployment names with --node-keys or one \
-         minted in its own workspace, and a copy of another node's home holds none; open a copy \
-         as `ducktape fork new`",
-        .0.display()
-    )]
-    NoKey(std::path::PathBuf),
-    #[error("{} already holds a key; `ducktape identity` prints it", .0.display())]
-    KeyExists(std::path::PathBuf),
-    #[error(
-        "a fork signs only with a key minted in its own workspace, never with one --node-keys \
-         names at {}",
-        .0.display()
-    )]
-    ForeignForkKeys(std::path::PathBuf),
     #[error("{0}")]
     Unrolled(String),
-    #[error("the forward ended before the far side's bytes did")]
-    Cut,
     #[error("this node runs consensus, and only a fork makes a block by hand")]
     Unforked,
     #[error("session: {0}")]
     Session(String),
     #[error("setup: {0}")]
     Setup(String),
-}
-
-impl From<tokio_tungstenite::tungstenite::Error> for Error {
-    fn from(error: tokio_tungstenite::tungstenite::Error) -> Error {
-        Error::Ws(Box::new(error))
-    }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

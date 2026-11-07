@@ -182,7 +182,7 @@ impl LightNode {
     }
 }
 
-async fn heard_past(source: &Client, height: u64, tip: &AtomicU64) -> noded::Result<Option<u64>> {
+async fn heard_past(source: &Client, height: u64, tip: &AtomicU64) -> crate::Result<Option<u64>> {
     let mut heads = source.heads().await?;
     let mut heard = false;
     while let Some(head) = heads.next().await {
@@ -194,12 +194,12 @@ async fn heard_past(source: &Client, height: u64, tip: &AtomicU64) -> noded::Res
                 }
                 heard = true;
             }
-            Err(error) if !heard => return Err(error),
+            Err(error) if !heard => return Err(error.into()),
             Err(_) => return Ok(None),
         }
     }
     match heard {
         true => Ok(None),
-        false => Err(noded::Error::Closed),
+        false => Err(crate::Error::Client(node_client::Error::Closed)),
     }
 }

@@ -476,13 +476,13 @@ fn a_validator_serves_its_network_over_http() {
             abi::encode(&vec![Reply::Host(HostReply::Value(Some(b"1".to_vec())))])
         );
         let as_op = client.submit(query, Preconfirm::Off).await.unwrap_err();
-        let noded::Error::Refused(op_refused) = as_op else {
+        let node_client::Error::Refused(op_refused) = as_op else {
             panic!("a query's frame is refused as an op: {as_op}");
         };
         assert_eq!(op_refused.reason, reason::INVALID_INPUT);
         let op = signed(&client, &alice, "probe", read.clone()).await;
         let as_query = client.query(Layer::Confirmed, op).await.unwrap_err();
-        let noded::Error::Refused(query_refused) = as_query else {
+        let node_client::Error::Refused(query_refused) = as_query else {
             panic!("an op's frame is refused as a query: {as_query}");
         };
         assert_eq!(query_refused.reason, reason::INVALID_INPUT);
@@ -495,7 +495,7 @@ fn a_validator_serves_its_network_over_http() {
             .query(Layer::Confirmed, stale.encode())
             .await
             .unwrap_err();
-        let noded::Error::Refused(stale_refused) = replayed else {
+        let node_client::Error::Refused(stale_refused) = replayed else {
             panic!("a query anchored to no recent block is refused: {replayed}");
         };
         assert_eq!(stale_refused.reason, reason::ANCHOR);
@@ -517,7 +517,10 @@ fn a_validator_serves_its_network_over_http() {
 
         let forged = frame(&client, &alice, Vec::new()).await;
         let refused = client.admin(forged).await.unwrap_err();
-        assert!(matches!(refused, noded::Error::Refused(_)), "{refused}");
+        assert!(
+            matches!(refused, node_client::Error::Refused(_)),
+            "{refused}"
+        );
         let unknown = Tip {
             height: 0,
             id: [7; 32],
@@ -526,7 +529,7 @@ fn a_validator_serves_its_network_over_http() {
             .admin(seat.admin_frame(unknown, Admin::Shutdown))
             .await
             .unwrap_err();
-        let noded::Error::Refused(refusal) = stale else {
+        let node_client::Error::Refused(refusal) = stale else {
             panic!("an admin verb anchored to no recent block is refused: {stale}");
         };
         assert_eq!(refusal.reason, reason::ANCHOR);

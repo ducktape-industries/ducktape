@@ -65,7 +65,7 @@ impl Live<'_> {
                 height,
                 outcome: receipt.outcome,
             }),
-            Err(noded::Error::Unlanded) => Err(format!(
+            Err(node_client::Error::Unlanded) => Err(format!(
                 "unlanded: no block carried frame {} before its anchor aged out",
                 hex::encode(frame.body.submission().id())
             )),

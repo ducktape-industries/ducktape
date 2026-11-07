@@ -106,7 +106,7 @@ fn stopped(at: StopAt) {
         landed(&mut changes, &[b"put"]).await;
     });
     resident.join(&client);
-    let old_anchor = resident.workspace.anchor().unwrap();
+    let old_anchor = resident.workspace.anchor::<consensus::Anchor>().unwrap();
     runtime.block_on(async {
         let mut changes = client.changes("probe").await.unwrap();
         let read = frame(
@@ -195,7 +195,11 @@ fn stopped(at: StopAt) {
     serving.abort();
     match at {
         StopAt::Head => assert!(
-            resident.workspace.anchor().unwrap().names(adopted),
+            resident
+                .workspace
+                .anchor::<consensus::Anchor>()
+                .unwrap()
+                .names(adopted),
             "a stop at the cancellable head lookup must leave the adopted state's anchor on disk"
         ),
         StopAt::Code => {

@@ -36,7 +36,7 @@ impl Place for Placing {
     type Error = Error;
 
     async fn place(&mut self, name: &str) -> Result<Option<Head>> {
-        let head = match self.source.snapshot(&self.staging).await {
+        let head = match crate::snapshot::fetch(&self.source, &self.staging).await {
             Ok(head) => head,
             Err(error) => return unserved(error),
         };
@@ -62,8 +62,7 @@ impl Place for Placing {
 }
 
 fn unserved(error: Error) -> Result<Option<Head>> {
-    let keeps_none =
-        matches!(&error, Error::Refused(refusal) if refusal.reason == reason::NOT_FOUND);
+    let keeps_none = matches!(&error, Error::Client(node_client::Error::Refused(refusal)) if refusal.reason == reason::NOT_FOUND);
     match keeps_none {
         true => Ok(None),
         false => Err(error),

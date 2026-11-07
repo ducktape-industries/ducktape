@@ -15,8 +15,8 @@ use abi::{
     Refusal, reason,
 };
 use futures::channel::mpsc;
-use noded::Client;
-use noded::egress::config::Wasm;
+use node_client::Client;
+use node_home::egress::Wasm;
 use runtime::{Code, Host, Limits, Ran, Runtime};
 
 use super::call::{self, Blocks, Caller};

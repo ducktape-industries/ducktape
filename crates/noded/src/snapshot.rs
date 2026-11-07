@@ -24,6 +24,18 @@ mod stream;
 pub(crate) use place::Placing;
 pub(crate) use stream::{fetched, resumed, served};
 
+pub async fn fetch(client: &crate::Client, into: &Path) -> crate::Result<Head> {
+    use futures::StreamExt as _;
+    let resume = resumed(into).await?;
+    let ask = crate::wire::snapshot::Ask { resume };
+    let route = crate::wire::route::SNAPSHOT;
+    let response = client.opened(route, abi::encode(&ask)).await?;
+    let answer = response
+        .bytes_stream()
+        .map(|read| read.map_err(|error| crate::Error::Client(node_client::Error::Http(error))));
+    fetched(answer, into).await
+}
+
 pub(crate) const DIR: &str = "snapshots";
 pub(crate) const MANIFEST: &str = "manifest";
 pub(crate) const ANCHOR: &str = "anchor";

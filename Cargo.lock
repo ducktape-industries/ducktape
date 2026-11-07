@@ -2532,7 +2532,7 @@ dependencies = [
  "clap",
  "ducktape-home",
  "halo-node",
- "noded",
+ "node-home",
 ]
 
 [[package]]
@@ -2566,7 +2566,8 @@ dependencies = [
  "light",
  "model-gateway",
  "model-wire",
- "noded",
+ "node-client",
+ "node-home",
  "rand 0.8.6",
  "reqwest 0.12.28",
  "runtime",
@@ -3408,6 +3409,8 @@ dependencies = [
  "light",
  "live-wire",
  "node",
+ "node-client",
+ "node-home",
  "node-seal",
  "noded",
  "program 0.1.0 (git+duck://duckpond-725bcad1/forge/programs?rev=939a19949b3526e1ed7302bc4de7a40c775ecac1)",
@@ -3432,11 +3435,61 @@ name = "node-client"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "blob",
  "borsh",
+ "bytes",
  "chain-frame",
+ "commonware-codec",
+ "commonware-cryptography",
  "egress-lane",
+ "futures",
+ "halo",
  "hex",
  "light",
+ "live-wire",
+ "node-seal",
+ "reqwest 0.12.28",
+ "rustls",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-tungstenite 0.24.0",
+ "tokio-util",
+ "tracing",
+ "url",
+]
+
+[[package]]
+name = "node-home"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "arc-swap",
+ "borsh",
+ "bytes",
+ "commonware-codec",
+ "commonware-cryptography",
+ "commonware-runtime",
+ "ducklink",
+ "hex",
+ "model-gateway",
+ "node-seal",
+ "rand_core 0.10.1",
+ "reqwest 0.12.28",
+ "rustix",
+ "serde",
+ "sha2 0.10.9",
+ "tar",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "toml 0.8.23",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "zstd",
 ]
 
 [[package]]
@@ -3497,6 +3550,7 @@ dependencies = [
  "model-wire",
  "node",
  "node-client",
+ "node-home",
  "node-seal",
  "noded",
  "program 0.1.0 (git+duck://duckpond-725bcad1/forge/programs?rev=939a19949b3526e1ed7302bc4de7a40c775ecac1)",

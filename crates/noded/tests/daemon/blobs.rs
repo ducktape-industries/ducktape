@@ -224,7 +224,7 @@ fn a_read_of_a_blob_no_member_gives_is_answered_and_a_stream_goes_on_past_it() {
         daemon.blobs.store().remove(&lost).unwrap();
         let read = client.blob(lost).await;
         assert!(
-            matches!(&read, Err(noded::Error::Refused(refusal)) if refusal.reason == reason::NOT_FOUND),
+            matches!(&read, Err(node_client::Error::Refused(refusal)) if refusal.reason == reason::NOT_FOUND),
             "{read:?}"
         );
         let streamed = client.blobs(&[lost, kept]).await.unwrap();
@@ -724,7 +724,7 @@ fn an_upload_leaves_nothing_staged_once_its_put_lands_names_a_held_blob_or_is_re
             abi::encode(&blob::contract::Op::Put { blobs: vec![entry] }),
         );
         let refused = client.put_framed(&put, vec![framed]).await;
-        let Err(noded::Error::Refused(_)) = refused else {
+        let Err(node_client::Error::Refused(_)) = refused else {
             panic!("a put anchored to no recent block is refused");
         };
         let left = staged(&staging);
@@ -749,7 +749,7 @@ fn an_upload_leaves_nothing_staged_once_its_put_lands_names_a_held_blob_or_is_re
             abi::encode(&blob::contract::Op::Put { blobs: vec![entry] }),
         );
         let unread = client.put_framed(&put, Vec::new()).await;
-        let Err(noded::Error::Refused(refusal)) = unread else {
+        let Err(node_client::Error::Refused(refusal)) = unread else {
             panic!("a put anchored above the tip is refused");
         };
         assert_eq!(
@@ -987,7 +987,9 @@ fn a_follower_its_source_holds_released_blobs_for_replays_reads_of_parts_put_bef
             let anchor = client.status().await.unwrap().anchor();
             match client.hold_blobs(&signed(&resident.identity, anchor)).await {
                 Ok(held) => break held,
-                Err(noded::Error::Refused(refusal)) if refusal.reason == reason::UNAUTHORIZED => {
+                Err(node_client::Error::Refused(refusal))
+                    if refusal.reason == reason::UNAUTHORIZED =>
+                {
                     blocks.next().await.unwrap().unwrap();
                 }
                 Err(error) => panic!("a member's hold is refused: {error}"),
@@ -995,7 +997,7 @@ fn a_follower_its_source_holds_released_blobs_for_replays_reads_of_parts_put_bef
         };
         let anchor = client.status().await.unwrap().anchor();
         let stranger = client.hold_blobs(&signed(&alice, anchor)).await;
-        let Err(noded::Error::Refused(refusal)) = stranger else {
+        let Err(node_client::Error::Refused(refusal)) = stranger else {
             panic!("a hold signed by a key that is no member is refused");
         };
         assert_eq!(refusal.reason, reason::UNAUTHORIZED);
@@ -1005,7 +1007,7 @@ fn a_follower_its_source_holds_released_blobs_for_replays_reads_of_parts_put_bef
         };
         let replayed = client.hold_blobs(&signed(&resident.identity, stale)).await;
         assert!(
-            matches!(replayed, Err(noded::Error::Refused(_))),
+            matches!(replayed, Err(node_client::Error::Refused(_))),
             "a member's hold anchored to no recent block is refused"
         );
         read_and_release_cycles(&client, &alice, &parts).await;
