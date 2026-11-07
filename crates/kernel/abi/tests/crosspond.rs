@@ -144,6 +144,7 @@ fn a_certificate_kind_the_abi_does_not_name_fails_at_its_own_byte() {
         block: vec![1],
         certificate: vec![2],
         roots: Vec::new(),
+        roots_proof: Vec::new(),
         validators: Vec::new(),
         validators_proof: proof(),
     };
@@ -165,7 +166,15 @@ fn the_crosspond_role_takes_its_ops_at_their_tags() {
         kind: CertificateKind::Ed25519SimplexFinalize,
         block: vec![1],
         certificate: vec![2],
-        roots: vec![("crosspond".into(), abi::Root([3; 32]))],
+        roots: vec![(
+            0,
+            abi::ProgramRoot {
+                program: "crosspond".into(),
+                root: abi::Root([3; 32]),
+                size: 5,
+            },
+        )],
+        roots_proof: vec![6],
         validators: vec![vec![4; 32]],
         validators_proof: proof(),
     };

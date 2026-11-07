@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
-use abi::Root;
 use abi::role::crosspond::{CertificateKind, Header, StateProof};
+use abi::{ProgramRoot, Root};
 use commonware_codec::Encode as _;
 use commonware_consensus::simplex::scheme::ed25519::Scheme as Simplex;
 use commonware_consensus::simplex::types::{Finalization, Finalize, Proposal};
@@ -21,6 +21,7 @@ const EPOCH_LENGTH: u64 = 4;
 const PROGRAM: &str = "egress";
 const KEY: &[u8] = b"sender/1";
 const VALUE: &[u8] = &[18, 0, 0, 0, 0, 0, 0, 0];
+const HIDDEN: &str = "files";
 
 fn key(seed: u64) -> ed25519::PrivateKey {
     ed25519::PrivateKey::from_seed(seed)
@@ -134,10 +135,24 @@ fn stamped(signed: Signed<'static>, height: u64, settles: u64) -> Proved {
         network.apply(settles, &seats).await.unwrap();
         let rows: BTreeMap<Vec<u8>, Slot> = [(KEY.to_vec(), Some(VALUE.to_vec()))].into();
         egress.apply(settles, &rows).await.unwrap();
-        let roots: Vec<(String, Root)> = vec![
-            (NETWORK.into(), network.root().unwrap()),
-            (PROGRAM.into(), egress.root().unwrap()),
+        let programs = vec![
+            ProgramRoot {
+                program: NETWORK.into(),
+                root: network.root().unwrap(),
+                size: network.size().unwrap(),
+            },
+            ProgramRoot {
+                program: PROGRAM.into(),
+                root: egress.root().unwrap(),
+                size: egress.size().unwrap(),
+            },
+            ProgramRoot {
+                program: HIDDEN.into(),
+                root: Root([9; 32]),
+                size: 3,
+            },
         ];
+        let (roots, roots_proof) = roots::open(&programs, &[NETWORK, PROGRAM]).unwrap();
         let mut block = Block {
             height,
             parent: Sha256::hash(&[b"the block before".as_slice()]),
@@ -146,7 +161,7 @@ fn stamped(signed: Signed<'static>, height: u64, settles: u64) -> Proved {
         };
         block.settle(Sealed {
             height: settles,
-            root: super::sha256(&abi::encode(&roots)),
+            root: roots::root(&programs).0,
         });
         let seated_log = network.serving();
         let validators_read =
@@ -169,6 +184,7 @@ fn stamped(signed: Signed<'static>, height: u64, settles: u64) -> Proved {
                 block: block.encode().to_vec(),
                 certificate: certificate(&signed, &block),
                 roots,
+                roots_proof,
                 validators: seat_keys(signed.validators),
                 validators_proof,
             },
@@ -215,11 +231,67 @@ fn a_forged_value_is_refused() {
 #[test]
 fn a_forged_root_is_refused() {
     let mut proved = proved(Signed::by(1, &[1, 2, 3, 4]));
-    proved.header.roots[1].1 = Root([7; 32]);
+    proved.header.roots[1].1.root = Root([7; 32]);
     forged_with(
         trusting(0, &[1, 2, 3, 4]).read(PROGRAM, &proved),
         "not the ones the block settles",
     );
+}
+
+#[test]
+fn a_forged_log_size_is_refused() {
+    let mut proved = proved(Signed::by(1, &[1, 2, 3, 4]));
+    proved.header.roots[1].1.size += 1;
+    forged_with(
+        trusting(0, &[1, 2, 3, 4]).read(PROGRAM, &proved),
+        "not the ones the block settles",
+    );
+}
+
+#[test]
+fn a_program_moved_to_another_position_is_refused() {
+    let mut proved = proved(Signed::by(1, &[1, 2, 3, 4]));
+    proved.header.roots[1].0 = 2;
+    forged_with(
+        trusting(0, &[1, 2, 3, 4]).read(PROGRAM, &proved),
+        "not the ones the block settles",
+    );
+}
+
+#[test]
+fn a_header_shows_only_the_programs_it_opens() {
+    let proved = proved(Signed::by(1, &[1, 2, 3, 4]));
+    let carried = abi::encode(&proved.header);
+    let named = |name: &str| {
+        carried
+            .windows(name.len())
+            .any(|bytes| bytes == name.as_bytes())
+    };
+    assert!(named(PROGRAM));
+    assert!(!named(HIDDEN));
+    let (_, accepted) = trusting(0, &[1, 2, 3, 4]).read(PROGRAM, &proved).unwrap();
+    let opened: Vec<&str> = accepted
+        .roots
+        .iter()
+        .map(|program| program.program.as_str())
+        .collect();
+    assert_eq!(opened, [NETWORK, PROGRAM]);
+    forged_with(
+        trusting(0, &[1, 2, 3, 4]).read(HIDDEN, &proved),
+        "the roots hold none for files",
+    );
+}
+
+#[test]
+fn opening_a_program_the_tree_lacks_answers_none() {
+    let programs = [ProgramRoot {
+        program: NETWORK.into(),
+        root: Root([1; 32]),
+        size: 1,
+    }];
+    assert!(roots::open(&programs, &[NETWORK, PROGRAM]).is_none());
+    let (opened, proof) = roots::open(&programs, &[NETWORK, NETWORK]).unwrap();
+    assert!(roots::holds(&roots::root(&programs).0, &opened, &proof));
 }
 
 #[test]

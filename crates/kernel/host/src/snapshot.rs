@@ -11,7 +11,6 @@ use abi::{BlobId, Origin, ProgramId, Refusal, Roles, Root, Scan, reason};
 use blob::{Blobs, Stage};
 use commonware_runtime::Spawner;
 use commonware_storage::Context;
-use sha2::{Digest as _, Sha256};
 use state::{Committed, Overlay, Pinned, View};
 
 use crate::clock::{Clock, Entered, Owner};
@@ -114,8 +113,7 @@ where
     }
 
     pub fn root(&self) -> Result<Root> {
-        let roots = self.committed.roots()?;
-        Ok(Root(Sha256::digest(abi::encode(&roots)).into()))
+        Ok(light::roots::root(&self.committed.roots()?))
     }
 
     pub fn view(&self, layer: Layer) -> View<'a> {

@@ -11,6 +11,15 @@ use commonware_runtime::{Runner as _, Supervisor as _, deterministic, tokio};
 use commonware_utils::probability;
 use state::{Commitment, Store, commitment_name};
 
+fn roots_of(store: &Store<tokio::Context>) -> BTreeMap<String, abi::Root> {
+    store
+        .roots()
+        .unwrap()
+        .into_iter()
+        .map(|program| (program.program, program.root))
+        .collect()
+}
+
 fn runner(dir: &Path) -> tokio::Runner {
     tokio::Runner::new(tokio::Config::new().with_storage_directory(dir.join("runtime")))
 }
@@ -27,7 +36,7 @@ fn every_commitment_a_store_opens_at_once_has_the_root_a_one_by_one_open_gives_i
             store.commit(height, block(height)).await.unwrap();
         }
         store.sync().await.unwrap();
-        BTreeMap::from_iter(store.roots().unwrap())
+        roots_of(&store)
     });
     let (empty, one_by_one) = runner(dir).start(|context| async move {
         let empty = Commitment::open(context.child("empty"), "empty", 0)
@@ -52,7 +61,7 @@ fn every_commitment_a_store_opens_at_once_has_the_root_a_one_by_one_open_gives_i
             .await
             .unwrap();
         assert_eq!(store.height().unwrap(), Some(BLOCKS - 1));
-        BTreeMap::from_iter(store.roots().unwrap())
+        roots_of(&store)
     });
     assert!(one_by_one.values().all(|root| *root != empty));
     assert_eq!(at_once, one_by_one);

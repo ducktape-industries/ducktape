@@ -7,7 +7,7 @@ mod view;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::{Duration, Instant};
 
-use abi::{ProgramId, Root};
+use abi::{ProgramId, ProgramRoot, Root};
 use borsh::{BorshDeserialize, BorshSerialize};
 use commonware_runtime::{Clock, Spawner};
 use commonware_storage::Context;
@@ -433,10 +433,16 @@ where
             .transpose()
     }
 
-    pub fn roots(&self) -> Result<Vec<(ProgramId, Root)>> {
+    pub fn roots(&self) -> Result<Vec<ProgramRoot>> {
         self.commitments
             .iter()
-            .map(|(program, commitment)| Ok((program.clone(), commitment.root()?)))
+            .map(|(program, commitment)| {
+                Ok(ProgramRoot {
+                    program: program.clone(),
+                    root: commitment.root()?,
+                    size: commitment.size()?,
+                })
+            })
             .collect()
     }
 
@@ -452,10 +458,10 @@ where
         Ok(Pinned {
             reads: self.storage.pinned(),
             roots: self
-                .commitments
-                .iter()
-                .map(|(program, commitment)| Ok((program.clone(), commitment.root()?)))
-                .collect::<Result<_>>()?,
+                .roots()?
+                .into_iter()
+                .map(|program| (program.program.clone(), program))
+                .collect(),
         })
     }
 
@@ -555,7 +561,7 @@ where
 #[derive(Clone)]
 pub struct Pinned {
     reads: Reads,
-    roots: BTreeMap<ProgramId, Root>,
+    roots: BTreeMap<ProgramId, ProgramRoot>,
 }
 
 impl Pinned {
@@ -572,14 +578,11 @@ impl Pinned {
     }
 
     pub fn root(&self, program: &str) -> Option<Root> {
-        self.roots.get(program).copied()
+        self.roots.get(program).map(|program| program.root)
     }
 
-    pub fn roots(&self) -> Vec<(ProgramId, Root)> {
-        self.roots
-            .iter()
-            .map(|(program, root)| (program.clone(), *root))
-            .collect()
+    pub fn roots(&self) -> Vec<ProgramRoot> {
+        self.roots.values().cloned().collect()
     }
 }
 
@@ -624,7 +627,7 @@ where
         }
     }
 
-    pub fn roots(self) -> Result<Vec<(ProgramId, Root)>> {
+    pub fn roots(self) -> Result<Vec<ProgramRoot>> {
         match self {
             Committed::Live(store) => store.roots(),
             Committed::Pinned(pinned) => Ok(pinned.roots()),

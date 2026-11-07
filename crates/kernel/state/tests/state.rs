@@ -157,7 +157,13 @@ fn a_committed_block_reaches_storage_and_commitment_and_survives_reopen() {
             store.commitment(APP).unwrap().height().await.unwrap(),
             Some(1)
         );
-        assert_eq!(store.roots().unwrap(), vec![(APP.to_owned(), root_at_1)]);
+        let roots: Vec<_> = store
+            .roots()
+            .unwrap()
+            .into_iter()
+            .map(|program| (program.program, program.root))
+            .collect();
+        assert_eq!(roots, vec![(APP.to_owned(), root_at_1)]);
         drop(store);
 
         let store = Store::open(

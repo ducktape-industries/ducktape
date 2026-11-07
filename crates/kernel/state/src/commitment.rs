@@ -515,6 +515,10 @@ where
         Ok(Root(self.db()?.root().0))
     }
 
+    pub fn size(&self) -> Result<u64> {
+        Ok(*self.db()?.bounds().end)
+    }
+
     pub async fn height(&self) -> Result<Option<u64>> {
         let Some(metadata) = self.db()?.get_metadata().await? else {
             return Ok(None);

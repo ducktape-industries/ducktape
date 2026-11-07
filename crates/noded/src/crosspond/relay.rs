@@ -662,12 +662,13 @@ impl<E: Context> Pusher<'_, E> {
 
     async fn built(&self, closed: &Closed) -> Result<Header, Stop> {
         let view = self.daemon.view().map_err(stopped)?;
+        let program = crosspond(&view).map_err(failed)?;
         let serving = |program: &str| view.sync().serving(program).cloned();
         let opened = self.daemon.crosspond.opening(closed.height);
         let epoch_close = self.daemon.network.closes_an_epoch(closed.height);
         let built = match opened {
-            Some(opened) => records::header_of(&serving, closed, &opened).await,
-            None if epoch_close => records::header(self.anchors, serving, closed).await,
+            Some(opened) => records::header_of(&serving, closed, &opened, &program).await,
+            None if epoch_close => records::header(self.anchors, serving, closed, &program).await,
             None => Err(records::Unbuilt::Unopened),
         };
         built.map_err(|unbuilt| Stop::Failed(unbuilt.to_string()))

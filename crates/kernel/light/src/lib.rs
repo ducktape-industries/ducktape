@@ -2,7 +2,7 @@
 //! settles an earlier height, with its finalization and validator set, and checks the rows a node
 //! proves under the roots that block settles, so a reader need not believe the node it asks.
 pub use abi::role::crosspond::{CertificateKind, Header, StateProof};
-use abi::{Entry, ProgramId, Root};
+use abi::{Entry, ProgramId, ProgramRoot};
 use borsh::{BorshDeserialize, BorshSerialize};
 use commonware_codec::{Decode as _, Encode as _, ReadExt as _, varint::UInt};
 use commonware_cryptography::sha256::Digest;
@@ -10,6 +10,8 @@ use commonware_cryptography::{Hasher as _, Sha256};
 use commonware_storage::merkle::hasher::Standard;
 use commonware_storage::merkle::{Bagging, Location, MAX_PROOF_DIGESTS_PER_ELEMENT, Proof, mmr};
 use keyscheme::KeyScheme;
+
+pub mod roots;
 
 pub const ROUTE: &str = "/v1/prove";
 pub const NETWORK: &str = "$network";
@@ -31,7 +33,7 @@ pub struct Accepted {
     pub epoch: u64,
     pub height: u64,
     pub block: u64,
-    pub roots: Vec<(ProgramId, Root)>,
+    pub roots: Vec<ProgramRoot>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -133,10 +135,15 @@ impl Trust {
                 settled.height
             )));
         }
-        if sha256(&abi::encode(&header.roots)) != settled.root {
+        if !roots::holds(&settled.root, &header.roots, &header.roots_proof) {
             return Err(forged("the roots are not the ones the block settles"));
         }
-        let network = root_of(&header.roots, NETWORK)?;
+        let opened: Vec<ProgramRoot> = header
+            .roots
+            .iter()
+            .map(|(_, program)| program.clone())
+            .collect();
+        let network = root_of(&opened, NETWORK)?;
         let key = format!("validators/{epoch}");
         let seated_here = holds(
             &network,
@@ -193,7 +200,7 @@ impl Trust {
             epoch,
             height: settled.height,
             block: block.height,
-            roots: header.roots.clone(),
+            roots: opened,
         };
         Ok((trust, accepted))
     }
@@ -285,11 +292,11 @@ fn seated(validators: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, Refused> {
     Ok(sorted)
 }
 
-fn root_of(roots: &[(ProgramId, Root)], program: &str) -> Result<[u8; 32], Refused> {
+fn root_of(roots: &[ProgramRoot], program: &str) -> Result<[u8; 32], Refused> {
     roots
         .iter()
-        .find(|(id, _)| id == program)
-        .map(|(_, root)| root.0)
+        .find(|opened| opened.program == program)
+        .map(|opened| opened.root.0)
         .ok_or_else(|| forged(format!("the roots hold none for {program}")))
 }
 

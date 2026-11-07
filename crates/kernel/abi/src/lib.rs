@@ -53,6 +53,13 @@ impl Root {
     pub const ZERO: Root = Root([0; 32]);
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+pub struct ProgramRoot {
+    pub program: ProgramId,
+    pub root: Root,
+    pub size: u64,
+}
+
 impl core::fmt::Debug for Root {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "Root({})", hex(&self.0))
@@ -2165,7 +2172,7 @@ pub mod role {
         use crate::role::identity::AccountNumber;
         use crate::{
             BLOCK_BYTES, BorshDeserialize, BorshSchema, BorshSerialize, Foreign, NetworkId,
-            ProgramId, Refusal, Root,
+            ProgramRoot, Refusal,
         };
 
         pub const BORSH_U64: usize = 8;
@@ -2287,7 +2294,8 @@ pub mod role {
             pub kind: CertificateKind,
             pub block: Vec<u8>,
             pub certificate: Vec<u8>,
-            pub roots: Vec<(ProgramId, Root)>,
+            pub roots: Vec<(u32, ProgramRoot)>,
+            pub roots_proof: Vec<u8>,
             pub validators: Vec<Vec<u8>>,
             pub validators_proof: StateProof,
         }

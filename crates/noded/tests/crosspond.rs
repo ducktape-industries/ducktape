@@ -548,11 +548,21 @@ fn trusted_root(there: &Seat, header: Header) -> Root {
         taken.is_ok(),
         "the light client took the acks' header: {taken:?}"
     );
+    let opened: Vec<&str> = header
+        .roots
+        .iter()
+        .map(|(_, opened)| opened.program.as_str())
+        .collect();
+    assert_eq!(
+        opened,
+        ["$network", PROGRAM],
+        "the header opens no other program"
+    );
     header
         .roots
         .iter()
-        .find(|(program, _)| program == PROGRAM)
-        .map(|(_, root)| *root)
+        .find(|(_, opened)| opened.program == PROGRAM)
+        .map(|(_, opened)| opened.root)
         .expect("the header carries there's crosspond root")
 }
 
@@ -672,8 +682,8 @@ fn the_low_water_mark_crosses_proven_and_drops_the_rows_below_it_there() {
         &header
             .roots
             .iter()
-            .find(|(program, _)| program == PROGRAM)
-            .map(|(_, root)| *root)
+            .find(|(_, opened)| opened.program == PROGRAM)
+            .map(|(_, opened)| opened.root)
             .unwrap(),
         &state::OpProof {
             location: low.proof.location,

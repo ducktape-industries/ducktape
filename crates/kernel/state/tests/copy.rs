@@ -9,6 +9,15 @@ use state::{Commitment, Storage, Store, Writes, commitment_name};
 const PROGRAMS: u64 = 4;
 const BLOCKS: u64 = 48;
 
+fn roots_of(store: &Store<tokio::Context>) -> BTreeMap<String, abi::Root> {
+    store
+        .roots()
+        .unwrap()
+        .into_iter()
+        .map(|program| (program.program, program.root))
+        .collect()
+}
+
 fn programs() -> Vec<String> {
     (0..PROGRAMS)
         .map(|index| format!("program{index}"))
@@ -66,13 +75,13 @@ fn a_commitment_copied_between_two_commits_opens_at_the_root_it_had_at_the_copy(
         for height in 0..BLOCKS {
             store.commit(height, block(height)).await.unwrap();
         }
-        let at_copy = BTreeMap::from_iter(store.roots().unwrap());
+        let at_copy = roots_of(&store);
         copy(&live_dir.join("runtime"), &copy_dir.join("runtime"));
         for height in BLOCKS..2 * BLOCKS {
             store.commit(height, block(height)).await.unwrap();
         }
         store.sync().await.unwrap();
-        (at_copy, BTreeMap::from_iter(store.roots().unwrap()))
+        (at_copy, roots_of(&store))
     });
     let copy_dir = copied.path().to_owned();
     let (opened, heights, adopted, value) = runner(&copy_dir).start(|context| async move {
@@ -101,10 +110,7 @@ fn a_commitment_copied_between_two_commits_opens_at_the_root_it_had_at_the_copy(
         .await
         .unwrap();
         let value = store.storage().get("program0", b"0/1").unwrap();
-        let adopted = (
-            store.height().unwrap(),
-            BTreeMap::from_iter(store.roots().unwrap()),
-        );
+        let adopted = (store.height().unwrap(), roots_of(&store));
         (opened, heights, adopted, value)
     });
     assert_ne!(at_copy, after);

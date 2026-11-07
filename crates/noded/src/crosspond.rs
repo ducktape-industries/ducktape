@@ -9,7 +9,7 @@ use abi::role::crosspond::{
     Acked, CertificateKind, Header, Packet, Proven, ProvenAck, ProvenLow, Settled, StateProof,
     commitment_key, low_key,
 };
-use abi::{NetworkId, ProgramId, Root};
+use abi::{NetworkId, ProgramId, ProgramRoot, Root};
 use arc_swap::ArcSwap;
 use borsh::{BorshDeserialize, BorshSerialize};
 use commonware_codec::Encode as _;
@@ -35,6 +35,25 @@ pub struct Opened {
     pub height: u64,
     pub block: Vec<u8>,
     pub certificate: Vec<u8>,
+}
+
+impl Closed {
+    fn programs(&self) -> std::result::Result<Vec<ProgramRoot>, Unbuilt> {
+        self.roots
+            .iter()
+            .map(|(program, root)| {
+                let size = *self
+                    .sizes
+                    .get(program)
+                    .ok_or_else(|| Unbuilt::Unsized(self.height, program.clone()))?;
+                Ok(ProgramRoot {
+                    program: program.clone(),
+                    root: *root,
+                    size,
+                })
+            })
+            .collect()
+    }
 }
 
 pub struct Closes {
@@ -81,10 +100,14 @@ impl Closes {
     fn snapshot<E: Context>(node: &Node<E>, network: &Network, height: u64) -> Result<Closed> {
         let epoch = network.epoch_after(height);
         let store = node.host().store();
-        let roots = store.roots().map_err(host::Error::from)?;
-        let sizes = store
-            .commitments()
-            .map(|(program, commitment)| (program.clone(), commitment.serving().size()))
+        let programs = store.roots().map_err(host::Error::from)?;
+        let roots = programs
+            .iter()
+            .map(|program| (program.program.clone(), program.root))
+            .collect();
+        let sizes = programs
+            .iter()
+            .map(|program| (program.program.clone(), program.size))
             .collect();
         let validators = node
             .epoch_validators(epoch)?
@@ -281,6 +304,8 @@ pub enum Unbuilt {
     Unsized(u64, ProgramId),
     #[error("this node serves no commitment of {0}")]
     Unserved(ProgramId),
+    #[error("the close at height {0} recorded no root for {1}")]
+    Unrooted(u64, ProgramId),
     #[error("this node holds no close whose next block it recorded")]
     Unopened,
     #[error("the {program} log no longer proves {key} at size {size}")]
@@ -297,6 +322,7 @@ pub async fn header<E: Context>(
     marshal: &MarshalMailbox,
     serving: impl Fn(&str) -> Option<Arc<Serving<E>>>,
     closed: &Closed,
+    program: &str,
 ) -> std::result::Result<Header, Unbuilt> {
     let next = closed.height + 1;
     let block = marshal
@@ -312,14 +338,18 @@ pub async fn header<E: Context>(
         block: block.encode().to_vec(),
         certificate: certificate.encode().to_vec(),
     };
-    header_of(&serving, closed, &opened).await
+    header_of(&serving, closed, &opened, program).await
 }
 
 pub async fn header_of<E: Context>(
     serving: &impl Fn(&str) -> Option<Arc<Serving<E>>>,
     closed: &Closed,
     opened: &Opened,
+    program: &str,
 ) -> std::result::Result<Header, Unbuilt> {
+    let (roots, roots_proof) =
+        light::roots::open(&closed.programs()?, &[host::NETWORK, program])
+            .ok_or_else(|| Unbuilt::Unrooted(closed.height, program.to_owned()))?;
     let key = host::epoch_validators(closed.epoch);
     let value = abi::encode(&closed.validators);
     let OpProof { location, proof } = prove(serving, closed, host::NETWORK, &key, &value).await?;
@@ -327,7 +357,8 @@ pub async fn header_of<E: Context>(
         kind: CertificateKind::Ed25519SimplexFinalize,
         block: opened.block.clone(),
         certificate: opened.certificate.clone(),
-        roots: closed.roots.clone(),
+        roots,
+        roots_proof,
         validators: closed.validators.clone(),
         validators_proof: StateProof { location, proof },
     })
@@ -377,7 +408,7 @@ pub async fn acked<E: Context>(
 ) -> std::result::Result<Acked, Unbuilt> {
     let Asked { program, rows } = asked;
     let (closed, opened) = closes.newest_opened().ok_or(Unbuilt::Unopened)?;
-    let header = Some(header_of(serving, &closed, &opened).await?);
+    let header = Some(header_of(serving, &closed, &opened, program).await?);
     let mut acks = Vec::new();
     for (key, value) in rows {
         let Ok(settled) = abi::decode::<Settled>(&value) else {
@@ -403,8 +434,8 @@ pub async fn rows<E: Context>(
     asked: light::Prove,
 ) -> std::result::Result<light::Proved, Unbuilt> {
     let (closed, opened) = closes.newest_opened().ok_or(Unbuilt::Unopened)?;
-    let header = header_of(serving, &closed, &opened).await?;
     let light::Prove { program, rows } = asked;
+    let header = header_of(serving, &closed, &opened, &program).await?;
     let size = *closed
         .sizes
         .get(&program)

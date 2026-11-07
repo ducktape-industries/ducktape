@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use abi::Root;
+use abi::ProgramRoot;
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
 use commonware_utils::probability;
 use state::{Pending, Slot, Storage, Store, SyncTarget, Writes};
@@ -20,7 +20,7 @@ const GONE: &str = "gone";
 const NEW: &str = "new";
 
 type Ctx = deterministic::Context;
-type Roots = Vec<(String, Root)>;
+type Roots = Vec<ProgramRoot>;
 type Targets = Vec<(String, Option<SyncTarget>)>;
 
 fn programs() -> Vec<String> {

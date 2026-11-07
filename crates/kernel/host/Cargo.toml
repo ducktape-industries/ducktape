@@ -13,6 +13,7 @@ commonware-cryptography = { workspace = true }
 commonware-runtime = { workspace = true }
 commonware-storage = { workspace = true }
 keyscheme = { workspace = true }
+light = { workspace = true }
 runtime = { workspace = true }
 session = { workspace = true }
 sha2 = { workspace = true }

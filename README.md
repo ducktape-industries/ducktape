@@ -2052,6 +2052,10 @@ rolling a packing node back to one.
 `Prove { program, rows }` names one program and, for each row, its key,
 the bytes its value starts with (else its latest write, which a delete ends) and
 where to go on (`before`).
+The settled root is a binary Merkle tree (`light::roots`, commonware `bmt`) over
+every program's id, root and log size in program order, and a header opens only
+`$network` and the asked program with a multi-proof: its reader learns no other
+program's name, root or size, only how many programs the tree holds.
 The answer is the header of the newest close the node holds with the block that
 settled it (an epoch's close with its opening block, or a later height a block
 stamps) and, for
