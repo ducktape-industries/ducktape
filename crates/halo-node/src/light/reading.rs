@@ -56,7 +56,7 @@ impl LightNode {
                     .collect(),
             };
             let (accepted, proved) = match self.proved(&asked).await? {
-                Proof::At(accepted, proved) => (accepted, proved),
+                Proof::At(at) => *at,
                 Proof::Early(opens) => {
                     before.fill(None);
                     paged = None;
@@ -117,7 +117,7 @@ impl LightNode {
                     if stamped(&accepted, trust.epoch_length) {
                         self.stamps.store(true, Ordering::Relaxed);
                     }
-                    return Ok(Proof::At(accepted, proved));
+                    return Ok(Proof::At(Box::new((accepted, proved))));
                 }
                 Err(Refused::Earlier { .. }) => early = true,
                 Err(refusal) => {

@@ -35,7 +35,7 @@ pub struct Seek {
 }
 
 enum Proof {
-    At(Accepted, Proved),
+    At(Box<(Accepted, Proved)>),
     Early(u64),
 }
 
