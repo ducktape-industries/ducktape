@@ -2055,7 +2055,8 @@ where to go on (`before`).
 The settled root is a binary Merkle tree (`light::roots`, commonware `bmt`) over
 every program's id, root and log size in program order, and a header opens only
 `$network` and the asked program with a multi-proof: its reader learns no other
-program's name, root or size, only how many programs the tree holds.
+program's name, root or size, only how many programs the tree holds and, from
+the opened leaves' positions, how many sort before each opened program.
 The answer is the header of the newest close the node holds with the block that
 settled it (an epoch's close with its opening block, or a later height a block
 stamps) and, for

@@ -7,7 +7,7 @@ use abi::chain::{Layer, Preconfirm, Tip};
 use abi::{ProgramId, Refusal, Root};
 use borsh::{BorshDeserialize, BorshSerialize};
 
-pub const NODE_CONTRACT: u32 = 12;
+pub const NODE_CONTRACT: u32 = 13;
 pub const ADMIN: &str = "$admin";
 pub const EGRESS: &str = "$egress";
 pub const MODEL_ACCOUNTS: &str = "$model-accounts";
