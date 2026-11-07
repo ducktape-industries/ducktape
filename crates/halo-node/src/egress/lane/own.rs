@@ -112,16 +112,17 @@ async fn sought(client: Client, parts: Vec<BlobId>) -> std::result::Result<Vec<u
         .blobs(&parts)
         .await
         .map_err(|error| format!("the halo node could not read the request's body: {error}"))?;
-    let mut body = Vec::new();
-    for (part, held) in parts.iter().zip(found) {
-        let Some(bytes) = held else {
-            return Err(format!(
-                "the network does not hold part {part:?} of the request's body yet"
-            ));
-        };
-        body.extend(bytes);
+    body_of(&parts, found)
+}
+
+fn body_of(parts: &[BlobId], found: Vec<Option<Vec<u8>>>) -> std::result::Result<Vec<u8>, String> {
+    let missing = parts.iter().zip(&found).find(|(_, held)| held.is_none());
+    if let Some((part, _)) = missing {
+        return Err(format!(
+            "the network does not hold part {part:?} of the request's body yet"
+        ));
     }
-    Ok(body)
+    super::vouched::joined(parts, found)
 }
 
 struct Bodies {
@@ -323,3 +324,6 @@ pub(crate) async fn serve<S: AsyncRead + AsyncWrite + Send>(
         "the halo node's reading of its own egress ended; the round starts it again"
     );
 }
+
+#[cfg(test)]
+mod tests;
