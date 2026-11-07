@@ -400,10 +400,10 @@ mod tests {
 
     #[test]
     fn a_node_offers_its_chain_first_and_the_bare_alpn_for_one_release() {
-        let offered = offered("duckpond-725bcad1");
+        let offered = offered("duckpond");
         assert_eq!(
             offered,
-            vec![b"ducktape-halo/duckpond-725bcad1".to_vec(), ALPN.to_vec()]
+            vec![b"ducktape-halo/duckpond".to_vec(), ALPN.to_vec()]
         );
     }
 }

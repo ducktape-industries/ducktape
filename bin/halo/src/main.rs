@@ -71,7 +71,8 @@ struct BootstrapFlags {
     peers: Option<Vec<String>>,
     #[arg(
         long,
-        help = "the chain id, like duckpond-725bcad1 [default: the workspace's halo-node.toml]"
+        help = "the chain id: the network's label as /v1/status names it, like duckpond \
+                [default: the workspace's halo-node.toml]"
     )]
     chain_id: Option<String>,
 }

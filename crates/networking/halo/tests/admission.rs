@@ -114,12 +114,12 @@ async fn introduce_answers_the_key_an_unseated_server_presented() {
 
 #[tokio::test]
 async fn nodes_of_one_chain_agree_on_its_alpn() {
-    let (_serving, at) = serving("duckpond-725bcad1");
+    let (_serving, at) = serving("duckpond");
     let dialing = Quic::bind(
         loopback(),
         &PrivateKey::from_seed(2),
         members(&[key(1)]),
-        "duckpond-725bcad1",
+        "duckpond",
     )
     .unwrap();
     let connection = dialing.dial(&key(1), at).await.unwrap();
@@ -129,5 +129,5 @@ async fn nodes_of_one_chain_agree_on_its_alpn() {
         .downcast::<quinn::crypto::rustls::HandshakeData>()
         .unwrap()
         .protocol;
-    assert_eq!(agreed, Some(halo::quic::alpn("duckpond-725bcad1")));
+    assert_eq!(agreed, Some(halo::quic::alpn("duckpond")));
 }
