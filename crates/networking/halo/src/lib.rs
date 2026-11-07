@@ -28,7 +28,7 @@ use commonware_runtime::Metrics;
 
 pub use abi::role::halo::{Lane, LaneId};
 pub use class::Class;
-pub use links::{Carried, Links, Path, Queues};
+pub use links::{Carried, Links, Path, Queues, Unintroduced};
 pub use members::{Members, Seat};
 pub use pacer::{Paced, Pacer};
 pub use plane::{Datagrams, Inbound, Plane, Streams, Taken};
@@ -169,7 +169,7 @@ impl Halo {
         self.links.udp()
     }
 
-    pub async fn introduce(&self, at: &str) -> Result<PublicKey, &'static str> {
+    pub async fn introduce(&self, at: &str) -> Result<PublicKey, Unintroduced> {
         self.links.key_at(at).await
     }
 

@@ -94,6 +94,16 @@ pub struct HaloNode {
 struct BeforePeers {
     network: String,
     relay_halo: String,
+    source: String,
+}
+
+fn relayed_through(source: &str) -> Option<String> {
+    if let Some(host) = source.strip_prefix("https://") {
+        return Some(format!("wss://{host}"));
+    }
+    source
+        .strip_prefix("http://")
+        .map(|host| format!("ws://{host}"))
 }
 
 impl HaloNode {
@@ -330,12 +340,11 @@ impl Workspace {
         let Ok(before) = toml::from_str::<BeforePeers>(&text) else {
             return Err(Error::Setup(format!("{HALO_NODE}: {error}")));
         };
-        let halo_node = HaloNode {
+        let relayed = relayed_through(&before.source);
+        Ok(Some(HaloNode {
             chain_id: before.network,
-            peers: vec![before.relay_halo],
-        };
-        std::fs::write(self.dir.join(HALO_NODE), halo_node.text())?;
-        Ok(Some(halo_node))
+            peers: std::iter::once(before.relay_halo).chain(relayed).collect(),
+        }))
     }
 
     pub(crate) fn join_as_halo_node(&self, halo_node: &HaloNode, operator: &[u8]) -> Result<()> {
@@ -747,19 +756,22 @@ mod tests {
     use crate::Error;
 
     #[test]
-    fn a_halo_node_file_from_before_peers_reads_as_its_relay_and_is_written_anew() {
+    fn a_halo_node_file_from_before_peers_reads_as_its_relay_and_source_and_is_left_as_it_was() {
         let dir = tempfile::tempdir().unwrap();
-        let before = "source = \"https://n\"\nnetwork = \"duckpond-725bcad1\"\nrelay_key = \"ab\"\nrelay_halo = \"lat1:4433\"\n";
+        let before = include_str!("workspace/compute-halo.halo-node.toml");
         std::fs::write(dir.path().join(HALO_NODE), before).unwrap();
         let workspace = Workspace::at(dir.path());
         let read = workspace.halo_node().unwrap().unwrap();
         let wanted = HaloNode {
-            chain_id: "duckpond-725bcad1".to_owned(),
-            peers: vec!["lat1:4433".to_owned()],
+            chain_id: "duckpond".to_owned(),
+            peers: vec![
+                "duckpond.ducktape.industries:9100".to_owned(),
+                "wss://duckpond.ducktape.industries".to_owned(),
+            ],
         };
         assert_eq!(read, wanted);
-        let written = std::fs::read_to_string(dir.path().join(HALO_NODE)).unwrap();
-        assert_eq!(toml::from_str::<HaloNode>(&written).unwrap(), wanted);
+        let kept = std::fs::read_to_string(dir.path().join(HALO_NODE)).unwrap();
+        assert_eq!(kept, before);
     }
 
     fn genesis_of(text: &str) -> host::Genesis {

@@ -342,11 +342,11 @@ async fn joined(workspace: &Workspace, key: &PrivateKey, asked: Join) -> Result<
         .seats
         .iter()
         .filter(|seat| seat.validator)
-        .filter_map(|seat| seat.halo.clone())
+        .flat_map(|seat| seat.halo.iter().chain(seat.https.iter()).cloned())
         .collect();
     if peers.is_empty() {
         return Err(Error::Setup(format!(
-            "no validator of {} names a halo address to reach it through",
+            "no validator of {} names a halo or wss address to reach it through",
             status.network
         )));
     }

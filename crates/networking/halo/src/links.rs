@@ -37,6 +37,14 @@ const YIELD: Duration = Duration::from_secs(1);
 const INBOUND: NonZeroUsize = NonZeroUsize::new(256).expect("nonzero");
 const DATAGRAMS: NonZeroUsize = NonZeroUsize::new(1024).expect("nonzero");
 
+#[derive(Debug, thiserror::Error)]
+pub enum Unintroduced {
+    #[error("unresolved")]
+    Unresolved,
+    #[error("undialed: {0}")]
+    Undialed(#[from] quic::Error),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Queues {
     pub inbound: NonZeroUsize,
@@ -388,11 +396,17 @@ impl Links {
         Ok(())
     }
 
-    pub async fn key_at(&self, halo: &str) -> Result<PublicKey, &'static str> {
-        let Some(at) = resolved(&self.quic, halo).await else {
-            return Err("unresolved");
+    pub async fn key_at(&self, peer: &str) -> Result<PublicKey, Unintroduced> {
+        let web = peer.starts_with("wss://") || peer.starts_with("ws://");
+        if web {
+            let pipe = self.reach.relay(peer).await.map_err(quic::Error::Io)?;
+            let quic = self.quic.beside(Session::over(pipe))?;
+            return Ok(quic.introduce(relay::THERE).await?);
+        }
+        let Some(at) = resolved(&self.quic, peer).await else {
+            return Err(Unintroduced::Unresolved);
         };
-        self.quic.introduce(at).await.map_err(|_| "undialed")
+        Ok(self.quic.introduce(at).await?)
     }
 
     pub fn seated(self: &Arc<Self>, changed: Vec<PublicKey>) {
@@ -1154,6 +1168,27 @@ mod tests {
             "test",
         )
         .unwrap()
+    }
+
+    #[test]
+    fn an_introduction_that_fails_says_why() {
+        runtime::Runner::default().start(|context| async move {
+            let links = started(&context, 1, vec![]);
+            let elsewhere = quic::open_server(&PrivateKey::from_seed(2), b"elsewhere").unwrap();
+            let serving =
+                quinn::Endpoint::server(elsewhere, "127.0.0.1:0".parse().unwrap()).unwrap();
+            let at = serving.local_addr().unwrap();
+            let accepting = serving.clone();
+            tokio::spawn(async move {
+                while let Some(incoming) = accepting.accept().await {
+                    let _ = incoming.await;
+                }
+            });
+            let refused = links.key_at(&at.to_string()).await.unwrap_err();
+            assert!(matches!(refused, Unintroduced::Undialed(_)), "{refused}");
+            let said = refused.to_string();
+            assert!(said.starts_with("undialed: quic: "), "{said}");
+        });
     }
 
     #[test]

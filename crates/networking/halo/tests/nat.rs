@@ -247,6 +247,27 @@ const BOX: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 3);
 const OTHER_BOX: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 4);
 
 #[test]
+fn a_halo_node_learns_a_nodes_key_over_its_wss_address_and_says_why_one_failed() {
+    runtime::Runner::default().start(|context| async move {
+        let web = Web::new();
+        let node = member(
+            &context.child("node"),
+            1,
+            Kind::Cone,
+            NODE,
+            Some("wss://node.test"),
+            &web,
+        );
+        let halo_node = member(&context.child("box"), 2, Kind::Cone, BOX, None, &web);
+        let key = halo_node.halo.introduce("wss://node.test").await.unwrap();
+        assert_eq!(key, node.key);
+        let unserved = halo_node.halo.introduce("wss://elsewhere.test").await;
+        let said = unserved.unwrap_err().to_string();
+        assert_eq!(said, "undialed: io: entity not found");
+    });
+}
+
+#[test]
 fn a_halo_node_with_no_https_punches_through_to_a_node_it_first_reaches_over_the_nodes_https() {
     runtime::Runner::default().start(|context| async move {
         let web = Web::new();

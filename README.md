@@ -458,9 +458,9 @@ next.
 
 `Join { node, operator }` sets the node up as a halo node of a network that runs
 already, so a member serves models from their own computer: it reads the network's
-status from `node` (a running node's URL), keeps `halo-node.toml` naming that source,
-the network and the first validator with a halo address, which it relays through,
-writes `egress-grants` and `operator` naming `operator` (the key of the account that
+status from `node` (a running node's URL), keeps `halo-node.toml` naming the
+network's chain id and the halo and `wss://` addresses of each validator, which it
+relays through, writes `egress-grants` and `operator` naming `operator` (the key of the account that
 keeps model accounts here) and an empty `egress.toml` when there is none, answers
 `Joined`, and from then on the process serves the network's egress as a halo node:
 it holds no membership and opens no port, dialing the validators' egress lane and
@@ -659,12 +659,18 @@ node runs goes on chain. `halo serve --halo <bind>` and `halo run` read the
 chain id and the peers to reach the network through from the workspace's
 `halo-node.toml` (`chain_id`, `peers`, which Join writes), and `--chain-id <id>`
 and `--peers <host:port>,<host:port>` override them; with no chain id either way
-the halo node stops and says so. halo's ALPN names the chain
+the halo node stops and says so. A peer is a halo `host:port`, reached over UDP,
+or a node's `wss://` (or `ws://`) address, reached as QUIC in a WebSocket, which is
+how a validator whose host name resolves only to a proxy that carries no UDP is
+reached; the halo node tries every peer at once and keeps the first to answer. A
+`halo-node.toml` from before `peers` reads as its `network` for the chain id and
+its `relay_halo` and its `source` (as `wss://`) as peers, and is left as it was,
+so the build before still reads it. halo's ALPN names the chain
 (`ducktape-halo/<chain id>`). For one release the bare `ducktape-halo` is offered
 and served beside it, so two chains still agree on that one; once it goes,
 another chain's halo fails at the handshake. The
 halo node reaches a peer by its address alone and learns its key at the
-handshake; a light node seats it only when the key is a validator of its trust.
+handshake, and a handshake that fails names its QUIC or TLS error; a light node seats it only when the key is a validator of its trust.
 It keeps every relay it has known in `halo-peers.json` in its workspace, with
 each one's last registered halo address and when it last served, and the last
 lane table it read, and only ever adds to it; once the book holds a relay, it

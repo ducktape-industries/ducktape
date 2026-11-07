@@ -243,14 +243,19 @@ async fn first_peer(
                 .to_owned(),
         ));
     }
+    let mut introductions: futures::stream::FuturesUnordered<_> = peers
+        .iter()
+        .map(|peer| async move { (peer, introduced(halo, peer, light).await) })
+        .collect();
     let mut unreached = Vec::new();
-    for peer in peers {
-        match introduced(halo, peer, light).await {
+    while let Some((peer, answered)) = introductions.next().await {
+        match answered {
             Ok(key) => {
+                let web = peer.starts_with("wss://") || peer.starts_with("ws://");
                 book.add([Seat {
                     key: key.clone(),
-                    halo: Some(peer.clone()),
-                    https: None,
+                    halo: (!web).then(|| peer.clone()),
+                    https: web.then(|| peer.clone()),
                     validator: true,
                 }]);
                 return Ok(key);
@@ -269,7 +274,10 @@ async fn introduced(
     peer: &str,
     light: Option<&LightNode>,
 ) -> std::result::Result<PublicKey, String> {
-    let key = halo.introduce(peer).await.map_err(str::to_owned)?;
+    let key = halo
+        .introduce(peer)
+        .await
+        .map_err(|unintroduced| unintroduced.to_string())?;
     let Some(light) = light else {
         return Ok(key);
     };
