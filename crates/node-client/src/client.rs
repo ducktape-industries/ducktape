@@ -356,7 +356,13 @@ impl Client {
                         submitted => submitted,
                     }
                 }
-                Err(cut) => self.resumed(opening, held, cut).await?,
+                Err(cut) => match self.resumed(opening, held, cut).await? {
+                    PartPut::Held(now) => {
+                        held = now;
+                        continue;
+                    }
+                    submitted => submitted,
+                },
             };
             pause = AWAY_FIRST;
             let now = match answer {
@@ -384,8 +390,8 @@ impl Client {
         let PartPut::Held(now) = answer else {
             return Ok(answer);
         };
-        let progressed = now > held;
-        if !progressed {
+        let stalled = now == held;
+        if stalled {
             return Err(cut);
         }
         Ok(answer)

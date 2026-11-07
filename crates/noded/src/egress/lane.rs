@@ -1,7 +1,6 @@
-//! The `ducktape/egress` lane: a key with no node of its own serves egress through relay
-//! nodes. The relay streams it the tip, its assigned requests and their bodies, and pools the
-//! frames it signs; halo-node's `serve_halo_node` is the far end, run by `halo serve`, `halo run`
-//! and the founder's `ducktape run`.
+//! The `ducktape/egress` lane's member end, for one release: it streams a halo node built before
+//! core #661 its tip, assigned requests and bodies, and pools its frames. A halo node at or after
+//! #661 reads its own egress over `ducktape/halo` (halo-node lane/own.rs); J-909 step 3 deletes this.
 use std::collections::{BTreeSet, HashMap};
 use std::num::NonZeroUsize;
 use std::sync::Arc;

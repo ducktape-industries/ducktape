@@ -11,9 +11,12 @@ own routes run:
 - **verified read**: status, query, prove, heads, blob get, blobs, block, and the changes and watch
   sockets. Proof is per route: `prove` answers with a proof the halo node's light client checks,
   and a caller that needs a read proven asks for it there. The other reads answer as the member
-  serves them over its own API.
+  serves them over its own API, and blob get, blobs, block and prove are judged by the same read
+  lists there (`server::judged_blobs`, `server::judged_chain`), so a halo node reads them with a
+  read pass as any other reader does.
 
-Every other path answers 404. The allowlist is `server::halo_lane_router`.
+Every other path answers 404, naming what the lane serves. The allowlist is
+`server::halo_lane_router`.
 
 ## Why the crate is spelled `::halo` here
 

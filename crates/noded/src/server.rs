@@ -186,35 +186,25 @@ enum Heard {
 fn router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
     let http = daemon.http.clone();
     let blob_reads = Router::new()
-        .route(route::BLOB_GET, post(blob_get::<E>))
-        .route(route::BLOBS, post(blobs::<E>))
         .route(route::BLOBS_RANGES, post(blobs_ranges::<E>))
         .route(route::BLOBS_ZSTD, post(blobs_zstd::<E>))
         .route(route::BLOBS_HELD, post(blobs_held::<E>))
         .route(route::BLOB_MISSING, get(blob_missing::<E>))
-        .route(route::CATALOG, post(catalog::<E>))
-        .route_layer(axum::middleware::from_fn_with_state(
-            daemon.clone(),
-            blob_read::<E>,
-        ));
+        .route(route::CATALOG, post(catalog::<E>));
+    let blob_reads = judged_blobs(&daemon, blob_reads);
     let chain_reads = Router::new()
         .route(route::BLOCKS, post(blocks::<E>))
-        .route(route::BLOCK, post(block::<E>))
         .route(route::TX, post(tx::<E>))
         .route(route::BLOCK_FACTS, post(block_facts::<E>))
         .route(route::TXS, post(txs::<E>))
         .route(route::ACTIVITY, post(activity::<E>))
         .route(route::LOGS, get(logs::<E>))
         .route(route::HEALTH, get(health::<E>))
-        .route(route::PROVE, post(prove::<E>))
         .route(route::TRAFFIC, post(traffic::<E>))
         .route(route::STORAGE, post(storage::<E>))
         .route(route::STORAGE_HOLDINGS, post(storage_holdings::<E>))
-        .route(route::METRICS, get(metrics::<E>))
-        .route_layer(axum::middleware::from_fn_with_state(
-            daemon.clone(),
-            chain_read::<E>,
-        ));
+        .route(route::METRICS, get(metrics::<E>));
+    let chain_reads = judged_chain(&daemon, chain_reads);
     let routes = Router::new()
         .route(route::STATUS, get(status::<E>))
         .route(route::CAPABILITIES, get(capabilities))
@@ -276,16 +266,42 @@ fn router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
         .layer(axum::middleware::from_fn_with_state(http, traffic::counted))
 }
 
+fn judged_blobs<E: Context>(
+    daemon: &Arc<Daemon<E>>,
+    more: Router<Arc<Daemon<E>>>,
+) -> Router<Arc<Daemon<E>>> {
+    Router::new()
+        .route(route::BLOB_GET, post(blob_get::<E>))
+        .route(route::BLOBS, post(blobs::<E>))
+        .merge(more)
+        .route_layer(axum::middleware::from_fn_with_state(
+            daemon.clone(),
+            blob_read::<E>,
+        ))
+}
+
+fn judged_chain<E: Context>(
+    daemon: &Arc<Daemon<E>>,
+    more: Router<Arc<Daemon<E>>>,
+) -> Router<Arc<Daemon<E>>> {
+    Router::new()
+        .route(route::BLOCK, post(block::<E>))
+        .route(route::PROVE, post(prove::<E>))
+        .merge(more)
+        .route_layer(axum::middleware::from_fn_with_state(
+            daemon.clone(),
+            chain_read::<E>,
+        ))
+}
+
 pub(crate) fn halo_lane_router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
     let http = daemon.http.clone();
     Router::new()
         .route(route::STATUS, get(status::<E>))
         .route(route::QUERY, post(query::<E>))
-        .route(route::PROVE, post(prove::<E>))
         .route(route::HEADS, get(heads::<E>))
-        .route(route::BLOB_GET, post(blob_get::<E>))
-        .route(route::BLOBS, post(blobs::<E>))
-        .route(route::BLOCK, post(block::<E>))
+        .merge(judged_blobs(&daemon, Router::new()))
+        .merge(judged_chain(&daemon, Router::new()))
         .route(
             &format!("{}/{{*program}}", route::CHANGES),
             get(changes::<E>),
@@ -297,13 +313,23 @@ pub(crate) fn halo_lane_router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
         .route(route::SUBMIT, post(submit::<E>))
         .route(route::BLOB_PUT, post(blob_put::<E>))
         .route(route::BLOB_PUT_PART, post(blob_put_part::<E>))
-        .fallback(unrouted)
+        .fallback(unrouted_on_the_lane)
         .layer(axum::middleware::from_fn_with_state(
             daemon.clone(),
             timed::<E>,
         ))
         .with_state(daemon)
         .layer(axum::middleware::from_fn_with_state(http, traffic::counted))
+}
+
+async fn unrouted_on_the_lane(method: axum::http::Method, uri: axum::http::Uri) -> Response {
+    let sentence = format!(
+        "the halo lane serves no {method} {}: it serves a halo node only status, query, heads, \
+         blob and block reads, proofs, changes, watches, submit and blob put; ask a member's own \
+         API for the rest",
+        uri.path()
+    );
+    (StatusCode::NOT_FOUND, sentence).into_response()
 }
 
 async fn unrouted(method: axum::http::Method, uri: axum::http::Uri) -> Response {

@@ -163,7 +163,7 @@ pub async fn serve_as_halo_node<E: commonware_runtime::Metrics>(
     halo.seat(server.book.seats());
     let lanes = match server.book.lanes() {
         Some(lanes) => lanes,
-        None => told_lanes(&halo, &relay).await,
+        None => told_lanes(&halo, &relay).await?,
     };
     server.book.keep_lanes(&lanes);
     halo.plane().lanes(lanes);
@@ -215,6 +215,18 @@ pub async fn serve_as_halo_node<E: commonware_runtime::Metrics>(
                 "the halo node could not move halo to a fresh UDP port; it tries again from the one it has"
             );
         }
+        match first_peer(&halo, &mut server.book, &peers, light.as_deref()).await {
+            Ok(relay) => {
+                dialing.send_replace(vec![relay.clone()]);
+                linked = halo.link_changes(&relay);
+            }
+            Err(error) => tracing::info!(
+                target: TARGET,
+                event = "egress_peers_unreached",
+                %error,
+                "the halo node reached none of the relays its book and its peers name; it tries again"
+            ),
+        }
         match block_time {
             Some(block_time) => {
                 let backoff = block_time.saturating_mul(blocks_before_the_next_round(attempts));
@@ -236,16 +248,24 @@ async fn first_peer(
     peers: &[String],
     light: Option<&LightNode>,
 ) -> Result<PublicKey> {
-    if let Some(served_last) = book.by_last_served().into_iter().next() {
-        return Ok(served_last);
+    let seats = book.seats();
+    let kept = book.by_last_served().into_iter().filter_map(|key| {
+        let seat = seats.iter().find(|seat| seat.key == key)?;
+        seat.halo.clone().or_else(|| seat.https.clone())
+    });
+    let mut asked: Vec<String> = Vec::new();
+    for at in kept.chain(peers.iter().cloned()) {
+        if !asked.contains(&at) {
+            asked.push(at);
+        }
     }
-    if peers.is_empty() {
+    if asked.is_empty() {
         return Err(Error::Setup(
             "no peer to reach the network through: give --peers or write peers in halo-node.toml"
                 .to_owned(),
         ));
     }
-    let mut introductions: futures::stream::FuturesUnordered<_> = peers
+    let mut introductions: futures::stream::FuturesUnordered<_> = asked
         .iter()
         .map(|peer| async move { (peer, introduced(halo, peer, light).await) })
         .collect();
@@ -413,12 +433,16 @@ async fn serve_round(
     next_block(client).await
 }
 
-async fn told_lanes(halo: &Halo, relay: &PublicKey) -> Vec<halo::Lane> {
+async fn told_lanes(halo: &Halo, relay: &PublicKey) -> Result<Vec<halo::Lane>> {
     let mut told = halo.told_lanes(relay);
-    let Ok(lanes) = told.wait_for(Option::is_some).await else {
-        return Vec::new();
+    let waited = tokio::time::timeout(halo::quic::IDLE, told.wait_for(Option::is_some)).await;
+    let Ok(Ok(lanes)) = waited else {
+        return Err(Error::Unrelayed(format!(
+            "{relay} told no lanes within a link's idle timeout: a member built before core #661 \
+             serves no halo node"
+        )));
     };
-    lanes
+    let lanes = lanes
         .iter()
         .flatten()
         .map(|(name, id)| halo::Lane {
@@ -429,7 +453,8 @@ async fn told_lanes(halo: &Halo, relay: &PublicKey) -> Vec<halo::Lane> {
             pinned: false,
             since: 0,
         })
-        .collect()
+        .collect();
+    Ok(lanes)
 }
 
 struct Server {
