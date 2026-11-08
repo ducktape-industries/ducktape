@@ -158,15 +158,18 @@ pub async fn serve_as_halo_node<E: commonware_runtime::Metrics>(
     server.wasm = Arc::new(Runner::new(sources.clone(), upstream.light.clone()));
     let light = server.light.clone();
     let relay = first_peer(&halo, &mut server.book, &peers, light.as_deref()).await?;
-    dialing.send_replace(vec![relay.clone()]);
     let mut linked = halo.link_changes(&relay);
     halo.seat(server.book.seats());
-    let lanes = match server.book.lanes() {
-        Some(lanes) => lanes,
-        None => told_lanes(&halo, &relay).await?,
+    let lanes = match (told_lanes(&halo, &relay).await, server.book.lanes()) {
+        (Ok(told), Some(kept)) => retold(&told, &kept).unwrap_or(kept),
+        (Ok(told), None) => lanes_of(&told),
+        (Err(_), Some(kept)) => kept,
+        (Err(error), None) => return Err(error),
     };
     server.book.keep_lanes(&lanes);
     halo.plane().lanes(lanes);
+    let mut told = halo.told_lanes(&relay);
+    dialing.send_replace(vec![relay.clone()]);
     let mut block_time = None;
     let mut lost: u64 = 0;
     let mut attempts: u64 = 0;
@@ -217,8 +220,10 @@ pub async fn serve_as_halo_node<E: commonware_runtime::Metrics>(
         }
         match first_peer(&halo, &mut server.book, &peers, light.as_deref()).await {
             Ok(relay) => {
-                dialing.send_replace(vec![relay.clone()]);
                 linked = halo.link_changes(&relay);
+                told = halo.told_lanes(&relay);
+                adopt_told(&halo, &mut server.book, &mut told);
+                dialing.send_replace(vec![relay.clone()]);
             }
             Err(error) => tracing::info!(
                 target: TARGET,
@@ -233,12 +238,17 @@ pub async fn serve_as_halo_node<E: commonware_runtime::Metrics>(
                 tokio::select! {
                     () = tokio::time::sleep(backoff) => {}
                     _ = linked.changed() => {}
+                    _ = told.changed() => {}
                 }
             }
             None => {
-                let _ = linked.changed().await;
+                tokio::select! {
+                    _ = linked.changed() => {}
+                    _ = told.changed() => {}
+                }
             }
         }
+        adopt_told(&halo, &mut server.book, &mut told);
     }
 }
 
@@ -433,7 +443,7 @@ async fn serve_round(
     next_block(client).await
 }
 
-async fn told_lanes(halo: &Halo, relay: &PublicKey) -> Result<Vec<halo::Lane>> {
+async fn told_lanes(halo: &Halo, relay: &PublicKey) -> Result<HashMap<String, halo::LaneId>> {
     let mut told = halo.told_lanes(relay);
     let waited = tokio::time::timeout(halo::quic::IDLE, told.wait_for(Option::is_some)).await;
     let Ok(Ok(lanes)) = waited else {
@@ -442,9 +452,17 @@ async fn told_lanes(halo: &Halo, relay: &PublicKey) -> Result<Vec<halo::Lane>> {
              serves no halo node"
         )));
     };
-    let lanes = lanes
+    let told = lanes
         .iter()
         .flatten()
+        .map(|(name, id)| (name.clone(), *id))
+        .collect();
+    Ok(told)
+}
+
+fn lanes_of(told: &HashMap<String, halo::LaneId>) -> Vec<halo::Lane> {
+    let mut lanes: Vec<halo::Lane> = told
+        .iter()
         .map(|(name, id)| halo::Lane {
             name: name.clone(),
             id: *id,
@@ -454,7 +472,35 @@ async fn told_lanes(halo: &Halo, relay: &PublicKey) -> Result<Vec<halo::Lane>> {
             since: 0,
         })
         .collect();
-    Ok(lanes)
+    lanes.sort_by(|one, other| one.name.cmp(&other.name));
+    lanes
+}
+
+fn retold(told: &HashMap<String, halo::LaneId>, kept: &[halo::Lane]) -> Option<Vec<halo::Lane>> {
+    let enabled: Vec<&halo::Lane> = kept.iter().filter(|lane| lane.enabled).collect();
+    let same = enabled.len() == told.len()
+        && enabled
+            .iter()
+            .all(|lane| told.get(&lane.name) == Some(&lane.id));
+    (!same).then(|| lanes_of(told))
+}
+
+fn adopt_told(
+    halo: &Halo,
+    book: &mut Book,
+    told: &mut watch::Receiver<Option<HashMap<String, halo::LaneId>>>,
+) {
+    let Some(theirs) = told.borrow_and_update().clone() else {
+        return;
+    };
+    let fresh = match book.lanes() {
+        Some(kept) => retold(&theirs, &kept),
+        None => Some(lanes_of(&theirs)),
+    };
+    if let Some(lanes) = fresh {
+        book.keep_lanes(&lanes);
+        halo.plane().lanes(lanes);
+    }
 }
 
 struct Server {

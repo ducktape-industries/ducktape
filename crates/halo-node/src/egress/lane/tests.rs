@@ -532,3 +532,56 @@ fn a_failing_box_waits_twice_as_long_each_round_up_to_one_egress_wait() {
     assert_eq!(waits, [1, 2, 4, 8, 16, 32, 64, 64, 64]);
     assert_eq!(blocks_before_the_next_round(u64::MAX), 64);
 }
+
+fn told_lane(name: &str, id: halo::LaneId) -> halo::Lane {
+    halo::Lane {
+        name: name.to_owned(),
+        id,
+        cap: abi::role::halo::Class::Member,
+        enabled: true,
+        pinned: false,
+        since: 7,
+    }
+}
+
+#[test]
+fn a_kept_lane_table_gives_way_to_the_one_the_relay_tells_once_they_differ() {
+    let mut closed = told_lane("ducktape/old", 9);
+    closed.enabled = false;
+    let kept = vec![
+        told_lane("ducktape/blobs", 1),
+        told_lane("ducktape/live", 2),
+        closed,
+    ];
+    let same: HashMap<String, halo::LaneId> = [
+        ("ducktape/live".to_owned(), 2),
+        ("ducktape/blobs".to_owned(), 1),
+    ]
+    .into();
+    assert!(retold(&same, &kept).is_none());
+    let opened: HashMap<String, halo::LaneId> = [
+        ("ducktape/blobs".to_owned(), 1),
+        ("ducktape/live".to_owned(), 2),
+        ("ducktape/halo".to_owned(), 3),
+    ]
+    .into();
+    let opened = retold(&opened, &kept).unwrap();
+    let names: Vec<(&str, halo::LaneId)> = opened
+        .iter()
+        .map(|lane| (lane.name.as_str(), lane.id))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("ducktape/blobs", 1),
+            ("ducktape/halo", 3),
+            ("ducktape/live", 2)
+        ]
+    );
+    let moved: HashMap<String, halo::LaneId> = [
+        ("ducktape/blobs".to_owned(), 1),
+        ("ducktape/live".to_owned(), 4),
+    ]
+    .into();
+    assert!(retold(&moved, &kept).is_some());
+}

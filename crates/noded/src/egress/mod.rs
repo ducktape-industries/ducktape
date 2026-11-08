@@ -1,20 +1,16 @@
-//! The member's side of egress: it calls nothing itself. It reads, after each applied block, what
-//! the program bound to the egress role assigned each halo node it relays, and pools the frames
-//! they sign. `lane.rs` is the relay and `read.rs` hands shared reads on.
+//! The member's side of egress: it calls nothing itself. It keeps the workspace's egress config
+//! (crosspond peers, grants, the halo node beside it), and `lane.rs` takes the read hops halo nodes
+//! hand it, which `read.rs` answers and hands on.
 pub use node_home::egress as config;
 pub mod lane;
-mod member;
 pub(crate) mod read;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, PoisonError, RwLock};
 
-use abi::role::egress::{Query, Reply, RequestRow};
-use abi::role::scheduler;
-use abi::{BlobId, Origin, ProgramId, Refusal, reason, role};
-use egress_lane::Verdict;
-use host::{Layer, Tip};
-use node::Taken;
+use abi::role::egress::{Query, Reply};
+use abi::{Origin, ProgramId, role};
+use host::Layer;
 
 use self::config::{Peer, Refused};
 use crate::{Context, Daemon, Error, Result, Workspace};
@@ -79,29 +75,6 @@ impl Egress {
     }
 }
 
-async fn expiry_height<E: Context>(daemon: &Arc<Daemon<E>>, id: scheduler::EntryId) -> Option<u64> {
-    let view = daemon.view().ok()?;
-    let source = view.source();
-    let scheduler = source.roles().get(role::SCHEDULER).cloned()?;
-    let query = abi::encode(&scheduler::Query::Entry { id });
-    let now = daemon.now();
-    let answer = source
-        .query(Layer::Confirmed, now, Origin::System, &scheduler, query)
-        .await
-        .ok()?
-        .ok()?;
-    match abi::decode(&answer).ok()? {
-        scheduler::Reply::Entry(entry) => entry.map(|entry| entry.height),
-        scheduler::Reply::Due { .. } => None,
-    }
-}
-
-pub(crate) struct Reading {
-    pub assigned: Vec<RequestRow>,
-    pub serving: Vec<String>,
-    pub member: bool,
-}
-
 fn role<E: Context>(source: &host::Source<'_, E>) -> Option<ProgramId> {
     source.roles().get(role::EGRESS).cloned()
 }
@@ -124,100 +97,4 @@ async fn ask<E: Context>(
         .await?
         .map_err(Error::Refused)?;
     abi::decode(&answer).map_err(Error::Decode)
-}
-
-async fn requests<E: Context>(
-    daemon: &Daemon<E>,
-    source: &host::Source<'_, E>,
-    role: &ProgramId,
-    query: &Query,
-) -> Result<Vec<RequestRow>> {
-    match ask(daemon, source, role, query).await? {
-        Reply::Requests(rows) => Ok(rows),
-        _ => Err(Error::Corrupt(
-            "the egress program answered a request listing with something else".into(),
-        )),
-    }
-}
-
-async fn read_for<E: Context>(
-    daemon: &Daemon<E>,
-    key: Vec<u8>,
-) -> Result<Option<(ProgramId, Tip, Reading)>> {
-    let view = daemon.view()?;
-    let source = view.source();
-    let Some(role) = role(&source) else {
-        return Ok(None);
-    };
-    let assigned = requests(
-        daemon,
-        &source,
-        &role,
-        &Query::Assigned { key: key.clone() },
-    )
-    .await?;
-    let Reply::Node(row) = ask(daemon, &source, &role, &Query::Node { key: key.clone() }).await?
-    else {
-        return Err(Error::Corrupt(
-            "the egress program answered a node with something else".into(),
-        ));
-    };
-    let epoch = daemon.network.epoch_after(view.tip().height);
-    let member = source
-        .epoch_members(epoch)?
-        .is_some_and(|members| members.iter().any(|member| member.key == key));
-    let mut serving = row.map(|row| row.services).unwrap_or_default();
-    serving.sort();
-    let reading = Reading {
-        assigned,
-        serving,
-        member,
-    };
-    Ok(Some((role, view.tip(), reading)))
-}
-
-fn taken<E: Context>(
-    daemon: &Daemon<E>,
-    taken: Result<std::result::Result<Taken, Refusal>>,
-    frame: Vec<u8>,
-) -> Verdict {
-    match taken {
-        Ok(Ok(Taken::New(_))) => {
-            daemon.relay.send([frame.as_slice()]);
-            Verdict::Pending
-        }
-        Ok(Ok(Taken::Held(_))) => Verdict::Pending,
-        Ok(Err(refusal)) => match refusal.reason.as_str() {
-            reason::ANCHOR => Verdict::Stale,
-            reason::DUPLICATE => Verdict::Carried,
-            _ => Verdict::Refused(refusal),
-        },
-        Err(error) => {
-            tracing::warn!(
-                target: TARGET,
-                event = "egress_unsubmitted",
-                reason = "node_failed",
-                %error,
-                "the node failed to take a halo node's egress frame; it is sent again next block"
-            );
-            Verdict::Untaken
-        }
-    }
-}
-
-fn stored<E: Context>(
-    daemon: &Daemon<E>,
-    parts: &[BlobId],
-) -> std::result::Result<Vec<u8>, String> {
-    let mut body = Vec::new();
-    for part in parts {
-        let blob = daemon
-            .blobs
-            .store()
-            .get(part)
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| format!("part {} is not on this node", abi::hex(part.digest())))?;
-        body.extend(blob.body);
-    }
-    Ok(body)
 }

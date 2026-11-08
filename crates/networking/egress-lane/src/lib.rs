@@ -1,6 +1,5 @@
-//! The `ducktape/egress` lane's wire: what a member relaying a halo node pushes it, what the halo
-//! node sends back, and the length-framed borsh messages both ends read and write.
-pub mod member;
+//! A halo node's egress wire: what its own reading (halo-node lane/own.rs) streams its server, what
+//! the server sends back, as length-framed borsh; `shared` is the read hops on `ducktape/egress`.
 pub mod shared;
 
 use std::sync::{Mutex, MutexGuard, PoisonError};

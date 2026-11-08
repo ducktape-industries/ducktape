@@ -544,26 +544,14 @@ pub enum Reply<T> {
     Failed(String),
 }
 
-impl<T: BorshSerialize> Reply<T> {
-    pub(crate) fn replied(self) -> egress_lane::member::Replied {
+impl<T: BorshSerialize> IntoResponse for Reply<T> {
+    fn into_response(self) -> Response {
         let (status, body) = match self {
             Reply::Answered(value) => (StatusCode::OK, abi::encode(&value)),
             Reply::Refused(refusal) => (StatusCode::BAD_REQUEST, abi::encode(&refusal)),
             Reply::Failed(sentence) => (StatusCode::INTERNAL_SERVER_ERROR, sentence.into_bytes()),
         };
-        egress_lane::member::Replied {
-            status: status.as_u16(),
-            body,
-        }
-    }
-}
-
-impl<T: BorshSerialize> IntoResponse for Reply<T> {
-    fn into_response(self) -> Response {
-        let replied = self.replied();
-        let status =
-            StatusCode::from_u16(replied.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-        (status, replied.body).into_response()
+        (status, body).into_response()
     }
 }
 

@@ -1,11 +1,12 @@
 //! A rehearsal's caller: real requests through the network's egress, each carried by the halo node
 //! serving it as duckpond's would be, and how each was answered. `awaiter <path>` writes the caller
 //! program a founding loads; `drive <node> <case>...` runs the cases and fails on any unanswered.
+use abi::chain::Layer;
 use abi::role::awaits::Answer;
 use abi::role::egress::http::{Head, Method, Response};
 use abi::role::egress::{DEFAULT_WAIT, Delivery, Op, Request};
 use abi::{BlobId, Outcome, role};
-use blob::contract::Entry;
+use blob::contract::{Entry, Query as BlobQuery, Reply as BlobReply};
 use commonware_cryptography::{Signer as _, ed25519};
 use fixture_awaiter::{ANSWERS, Plan};
 use futures::StreamExt as _;
@@ -122,6 +123,46 @@ async fn put(client: &Client, key: &ed25519::PrivateKey, body: &[u8]) -> Result<
     }
 }
 
+async fn held(client: &Client, parts: &[BlobId]) -> Result<(), String> {
+    let status = client.status().await.map_err(|error| error.to_string())?;
+    let blobs = status
+        .roles
+        .get(role::BLOBS)
+        .ok_or("no program fills blobs")?
+        .to_string();
+    let mut waiting = parts.to_vec();
+    let mut deadline = None;
+    let mut heads = client.heads().await.map_err(|error| error.to_string())?;
+    while let Some(head) = heads.next().await {
+        let head = head.map_err(|error| error.to_string())?;
+        let mut unheld = Vec::new();
+        for part in waiting {
+            let asked = abi::encode(&BlobQuery::Held { blob: part });
+            let answer = client
+                .query_unsigned(Layer::Confirmed, &blobs, asked)
+                .await
+                .map_err(|error| error.to_string())?;
+            match abi::decode(&answer).map_err(|refusal: abi::Refusal| refusal.sentence)? {
+                BlobReply::Held(Some(_)) => {}
+                BlobReply::Held(None) => unheld.push(part),
+                BlobReply::Bundle(_) => return Err("blobs answered Held with a bundle".into()),
+            }
+        }
+        if unheld.is_empty() {
+            return Ok(());
+        }
+        let deadline = *deadline.get_or_insert(head.height + DEFAULT_WAIT);
+        if head.height > deadline {
+            return Err(format!(
+                "{} body parts not held by block {deadline}",
+                unheld.len()
+            ));
+        }
+        waiting = unheld;
+    }
+    Err("the node's heads ended".into())
+}
+
 fn answered(answer: &Answer) -> Result<String, String> {
     let bytes = answer
         .as_ref()
@@ -146,11 +187,13 @@ async fn drive(node: &str, cases: Vec<Case>) -> Result<bool, String> {
     let client = Client::new(node.to_owned());
     let key = ed25519::PrivateKey::from_seed(909);
     let mut asks = Vec::new();
+    let mut parts = Vec::new();
     for case in &cases {
         let body = match &case.body {
             Some(body) => vec![put(&client, &key, body).await?],
             None => Vec::new(),
         };
+        let body_parts = body.clone();
         let request = Request::Http {
             service: case.service.clone(),
             head: case.head.clone(),
@@ -162,7 +205,9 @@ async fn drive(node: &str, cases: Vec<Case>) -> Result<bool, String> {
             wait: None,
         };
         asks.push(abi::encode(&op));
+        parts.extend(body_parts);
     }
+    held(&client, &parts).await?;
     let status = client.status().await.map_err(|error| error.to_string())?;
     let egress = status
         .roles
