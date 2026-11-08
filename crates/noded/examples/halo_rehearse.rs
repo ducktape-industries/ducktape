@@ -123,7 +123,8 @@ async fn put(client: &Client, key: &ed25519::PrivateKey, body: &[u8]) -> Result<
     }
 }
 
-async fn held(client: &Client, parts: &[BlobId]) -> Result<(), String> {
+async fn held(client: &Client, key: &ed25519::PrivateKey, parts: &[BlobId]) -> Result<(), String> {
+    let asker = client.clone().asking_as(key.clone());
     let status = client.status().await.map_err(|error| error.to_string())?;
     let blobs = status
         .roles
@@ -138,8 +139,8 @@ async fn held(client: &Client, parts: &[BlobId]) -> Result<(), String> {
         let mut unheld = Vec::new();
         for part in waiting {
             let asked = abi::encode(&BlobQuery::Held { blob: part });
-            let answer = client
-                .query_unsigned(Layer::Confirmed, &blobs, asked)
+            let answer = asker
+                .ask(Layer::Confirmed, &blobs, asked)
                 .await
                 .map_err(|error| error.to_string())?;
             match abi::decode(&answer).map_err(|refusal: abi::Refusal| refusal.sentence)? {
@@ -207,7 +208,7 @@ async fn drive(node: &str, cases: Vec<Case>) -> Result<bool, String> {
         asks.push(abi::encode(&op));
         parts.extend(body_parts);
     }
-    held(&client, &parts).await?;
+    held(&client, &key, &parts).await?;
     let status = client.status().await.map_err(|error| error.to_string())?;
     let egress = status
         .roles
