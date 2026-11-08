@@ -900,7 +900,6 @@ the grant and adds the account; `Remove { name }` removes one. A sealed secret i
 `Sealed { to, file }`: an age v1 file to the one-time recipient `to`
 (`delivery::seal` seals one), which the node opens once with the key it kept
 and then forgets; a restarted node keeps none, so the sender asks again.
-programs `docs/key-delivery.md` is the manual.
 
 `/v1/catalog` takes a borsh `CatalogAsk { after, limit }` and answers a
 `CatalogPage { offered, next }` of the app catalog of the release channel the

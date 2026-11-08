@@ -111,7 +111,6 @@ commonware-codec = "2026.9.0"
 # pinned here so every commonware crate stays on the one version.
 commonware-consensus = "2026.9.0"
 commonware-p2p = "2026.9.0"
-commonware-stream = "2026.9.0"
 commonware-parallel = "2026.9.0"
 commonware-utils = "2026.9.0"
 commonware-actor = "2026.9.0"

@@ -21,7 +21,6 @@ commonware-p2p = { workspace = true }
 commonware-runtime = { workspace = true }
 commonware-utils = { workspace = true }
 consensus = { workspace = true }
-ducklink = { workspace = true }
 fluent31 = { workspace = true }
 futures = { workspace = true }
 governor = { workspace = true }

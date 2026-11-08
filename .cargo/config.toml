@@ -2,12 +2,3 @@
 # libgit2: only the CLI runs git-remote-duck for their duck:// URLs.
 [net]
 git-fetch-with-cli = true
-
-# tokio's unstable taskdump API (`Handle::dump()`, the SIGUSR1 task dump in
-# bin/node/src/task_dump.rs) needs this cfg. Linux only, matching the target
-# table in bin/node/Cargo.toml that turns the `taskdump` feature on: tokio
-# refuses that feature on any other OS, and a macOS build must stay a plain
-# stable-tokio build. wasm32 programs are outside `target_os = "linux"` too, so
-# a program's bytes never see this flag.
-[target.'cfg(target_os = "linux")']
-rustflags = ["--cfg", "tokio_unstable"]
