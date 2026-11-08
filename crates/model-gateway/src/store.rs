@@ -1,9 +1,37 @@
-//! The accounts file: JSON, read whole when the node opens it, written whole to a new file with
-//! only its owner able to read it and renamed over the old one.
+//! The accounts file and, beside it, whether members may add accounts: JSON, read whole when the
+//! node opens them, written whole to a new file only its owner can read and renamed over the old.
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
 
 use crate::{Account, Refused};
+
+#[derive(Serialize, Deserialize)]
+struct Members {
+    add: bool,
+}
+
+fn members(path: &Path) -> PathBuf {
+    path.with_file_name("model-members.json")
+}
+
+pub(crate) fn members_add(path: &Path) -> Result<bool, Refused> {
+    let text = match std::fs::read(members(path)) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(Refused::Unread(error.to_string())),
+    };
+    let kept: Members =
+        serde_json::from_slice(&text).map_err(|error| Refused::Unread(error.to_string()))?;
+    Ok(kept.add)
+}
+
+pub(crate) fn set_members_add(path: &Path, add: bool) -> Result<(), Refused> {
+    let text = serde_json::to_vec(&Members { add })
+        .map_err(|error| Refused::Unwritten(error.to_string()))?;
+    write_private(&members(path), &text)
+}
 
 pub(crate) fn read(path: &Path) -> Result<Vec<Account>, Refused> {
     let text = match std::fs::read(path) {

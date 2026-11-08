@@ -896,7 +896,18 @@ URLs, client id, scopes, redirect URI, extra authorize parameters and the ID
 token claims an account header takes) answers a login id and the URL to sign
 in at, the node keeping the PKCE verifier and state; `FinishLogin { login,
 pasted }` trades the pasted code, `code#state` or redirect URL, sealed, for
-the grant and adds the account; `Remove { name }` removes one. A sealed secret is
+the grant and adds the account; `Remove { name }` removes one; `Held { after, limit }`
+answers the page as `List` does, each account with the account that added it (`owner`, none for
+the operator's) and whether it has to sign in again (`needs_login`), with who asked (`Operator` or
+`Member(account)`) and whether members may add accounts; `MembersAdd { add }`, the operator's
+alone, sets that, kept beside the accounts as `model-members.json`. Once it is on, an ask signed
+by any other key the network's identity program names (`OfKey`) is that account's as a member:
+it adds an account only to its own service (`anthropic.<account>`) or to a service the
+operator's own accounts already serve, at one of their bases, and it sees, signs in again and
+removes only the accounts it added. Each asker gets its own one-time recipient, and a login is
+finished only by whoever began it. A grant the provider's token URL refuses (400 or 401) is
+marked `needs_login` and leaves the service's pool, the call falling over to the next account; a
+login begun under its name by the account that added it replaces it. A sealed secret is
 `Sealed { to, file }`: an age v1 file to the one-time recipient `to`
 (`delivery::seal` seals one), which the node opens once with the key it kept
 and then forgets; a restarted node keeps none, so the sender asks again.

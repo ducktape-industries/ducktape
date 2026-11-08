@@ -163,6 +163,8 @@ pub(crate) async fn finish(
         base: facts.base,
         auth: Auth::Grant(grant),
         headers,
+        owner: None,
+        needs_login: false,
     })
 }
 

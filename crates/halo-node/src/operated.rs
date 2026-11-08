@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::future::IntoFuture as _;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use abi::chain::{ANCHOR_WINDOW, Submission, SubmissionId};
+use abi::chain::{ANCHOR_WINDOW, Layer, Submission, SubmissionId};
 use abi::{Refusal, reason};
 use axum::Router;
 use axum::body::Bytes;
@@ -19,7 +19,7 @@ use crate::egress::local::Settings;
 use crate::{Error, Result};
 use node_client::Client;
 use node_client::wire::{
-    AccountsAnswer, AccountsAsk, EGRESS, EgressPlan, EgressSet, MODEL_ACCOUNTS, route,
+    AccountsAnswer, AccountsAsk, Asker, EGRESS, EgressPlan, EgressSet, MODEL_ACCOUNTS, route,
 };
 use node_home::egress::{Refused, Withheld, withheld};
 use node_home::{HaloNode, Workspace};
@@ -124,7 +124,8 @@ async fn egress_set(State(operated): State<Arc<Operated>>, body: Bytes) -> Respo
 enum Signer {
     Node,
     Operator,
-    Granted,
+    Granted(Vec<u8>),
+    Other(Vec<u8>),
 }
 
 struct Signed {
@@ -180,16 +181,50 @@ impl Operated {
         }
         let grants = self.station.grants().map_err(unread)?;
         match grants.iter().any(|grant| grant.as_slice() == key) {
-            true => Ok(Signer::Granted),
-            false => Err(Refusal::new(
+            true => Ok(Signer::Granted(key.to_vec())),
+            false => Ok(Signer::Other(key.to_vec())),
+        }
+    }
+
+    async fn member(&self, key: Vec<u8>) -> std::result::Result<Asker, Refusal> {
+        if !self.station.accounts().members_add() {
+            return Err(Refusal::new(
                 reason::UNAUTHORIZED,
-                "an ask is signed by the node's own key, its operator's or a key egress-grants lists",
+                "the node's model accounts take asks signed by the node's own key or its operator's: its operator has not let members add accounts",
+            ));
+        }
+        let asked = abi::encode(&identity::Query::OfKey { key });
+        let unanswered = |error: node_client::Error| {
+            let sentence =
+                format!("this halo node's network did not say whose key signed the ask: {error}");
+            Refusal::new(reason::WRONG_STATE, sentence)
+        };
+        let answer = self
+            .client
+            .ask(Layer::Confirmed, "identity", asked)
+            .await
+            .map_err(unanswered)?;
+        match abi::decode(&answer)? {
+            identity::Reply::Number(Some(account)) => Ok(Asker::Member(account)),
+            identity::Reply::Number(None) => Err(Refusal::new(
+                reason::UNAUTHORIZED,
+                "the key that signed the ask acts as no account of this network",
+            )),
+            _ => Err(Refusal::new(
+                reason::CORRUPT,
+                "identity answered whose key it is with something else",
             )),
         }
     }
 
     async fn set(&self, body: &[u8]) -> std::result::Result<EgressPlan, Refusal> {
         let signed = self.signed(body, EGRESS, "an egress set").await?;
+        if let Signer::Other(_) = signed.signer {
+            return Err(Refusal::new(
+                reason::UNAUTHORIZED,
+                "an egress set is signed by the node's own key, its operator's or a key egress-grants lists",
+            ));
+        }
         let asked: EgressSet = abi::decode(&signed.payload)?;
         let found = withheld(&asked.text).map_err(refusal)?;
         let kept_back = found.into_iter().find(|kept| match kept {
@@ -219,13 +254,18 @@ impl Operated {
         let signed = self
             .signed(body, MODEL_ACCOUNTS, "a model accounts ask")
             .await?;
-        if let Signer::Granted = signed.signer {
+        let asker = match signed.signer {
+            Signer::Node | Signer::Operator => Asker::Operator,
+            Signer::Granted(key) | Signer::Other(key) => self.member(key).await?,
+        };
+        let asked: AccountsAsk = abi::decode(&signed.payload)?;
+        let local = matches!(asked, AccountsAsk::LocalTools { .. });
+        if local && asker != Asker::Operator {
             return Err(Refusal::new(
                 reason::UNAUTHORIZED,
-                "the node's model accounts take asks signed by the node's own key or its operator's",
+                "only the node's operator sets the tools it serves",
             ));
         }
-        let asked: AccountsAsk = abi::decode(&signed.payload)?;
         if let AccountsAsk::LocalTools {
             service,
             dir,
@@ -235,7 +275,7 @@ impl Operated {
         {
             return self.local_tools(service, dir, manager, agents).await;
         }
-        crate::egress::accounts::answer(&self.station, asked).await
+        crate::egress::accounts::answer(&self.station, asker, asked).await
     }
 
     async fn local_tools(

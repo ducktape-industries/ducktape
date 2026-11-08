@@ -1,7 +1,6 @@
-//! The model accounts this node serves, as its operator asks: listed without their secrets, a key
-//! added, a browser login begun and finished by a pasted code or by the browser coming back to the
-//! loopback address the node listens on for it, an account removed. Each secret arrives as an age
-//! file sealed to a one-time recipient the node handed out for it (`delivery`).
+//! The model accounts this node serves, as its operator or, once the operator lets them, a member
+//! asks: listed, a key added, a browser login begun and finished, an account removed, each secret
+//! sealed to a one-time recipient the node handed that asker (`delivery`).
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -18,8 +17,9 @@ use tokio::sync::{oneshot, watch};
 use url::Url;
 
 use crate::egress::Station;
+use crate::egress::call::private_literal;
 use crate::egress::gateway::{Tokens, now_ms};
-use node_client::wire::{AccountsAnswer, AccountsAsk, ListedAccount, Sealed};
+use node_client::wire::{AccountsAnswer, AccountsAsk, Asker, HeldAccount, ListedAccount, Sealed};
 
 const PAGE: usize = 20;
 const CAME_BACK: &str = "<!doctype html><meta charset=utf-8><title>Signed in</title><p>Signed in. You can close this tab and go back to ducktape.</p>";
@@ -30,14 +30,14 @@ type Outcome = Option<Result<String, Refusal>>;
 #[derive(Clone)]
 pub(crate) struct Accounts {
     gateway: Arc<Gateway>,
-    waiting: Arc<Mutex<Option<Pending>>>,
+    waiting: Arc<Mutex<HashMap<Asker, Pending>>>,
     logins: Arc<Mutex<Logins>>,
     changed: Arc<dyn Fn() + Send + Sync>,
 }
 
 #[derive(Default)]
 struct Logins {
-    ended: HashMap<String, watch::Sender<Outcome>>,
+    ended: HashMap<String, (Option<u64>, watch::Sender<Outcome>)>,
     catching: HashMap<u16, Catching>,
 }
 
@@ -84,19 +84,80 @@ impl Accounts {
         self.logins.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn waiting(&self) -> MutexGuard<'_, Option<Pending>> {
+    fn waiting(&self) -> MutexGuard<'_, HashMap<Asker, Pending>> {
         self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn members_add(&self) -> bool {
+        self.gateway.members_add()
+    }
+
+    fn may_serve(&self, asker: Asker, service: &str, base: &str) -> Result<(), Refusal> {
+        let Asker::Member(account) = asker else {
+            return Ok(());
+        };
+        let own = service
+            .split_once('.')
+            .is_some_and(|(_, whose)| whose == account.to_string());
+        if own {
+            return Ok(());
+        }
+        let operated = self.gateway.operated_bases(service);
+        if operated.iter().any(|kept| kept == base) {
+            return Ok(());
+        }
+        let sentence = match operated.is_empty() {
+            true => format!(
+                "a member adds an account to a service this node's operator serves, or to its own (like anthropic.{account}); not to {service}"
+            ),
+            false => format!(
+                "a member's account joins {service} only at the base this node's own {service} accounts use, not {base}"
+            ),
+        };
+        Err(Refusal::new(reason::UNAUTHORIZED, sentence))
+    }
+
+    fn may_reach(&self, asker: Asker, urls: &[&str]) -> Result<(), Refusal> {
+        let Asker::Member(_) = asker else {
+            return Ok(());
+        };
+        match urls.iter().find(|url| private_literal(url)) {
+            None => Ok(()),
+            Some(url) => Err(Refusal::new(
+                reason::UNAUTHORIZED,
+                format!("a member's account reaches only public addresses, not {url}"),
+            )),
+        }
+    }
+
+    fn may_remove(&self, asker: Asker, name: &str) -> Result<(), Refusal> {
+        let Asker::Member(account) = asker else {
+            return Ok(());
+        };
+        let owner = self.gateway.owner(name).map_err(refused)?;
+        match owner == Some(account) {
+            true => Ok(()),
+            false => Err(Refusal::new(
+                reason::UNAUTHORIZED,
+                format!(
+                    "account {name} is not yours: a member removes only the accounts they added"
+                ),
+            )),
+        }
     }
 
     async fn begin(
         &self,
         mut facts: LoginFacts,
+        owner: Option<u64>,
         client: &reqwest::Client,
     ) -> Result<AccountsAnswer, Refusal> {
+        self.replace(owner).await;
         let mut listening = None;
-        if let Some(mut redirect) = loopback(&facts.redirect_uri) {
+        let caught_here = owner.is_none();
+        let redirect = loopback(&facts.redirect_uri).filter(|_| caught_here);
+        if let Some(mut redirect) = redirect {
             let port = redirect.port().unwrap_or(80);
-            self.release(port).await;
             if let Ok(bound) = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await {
                 let at = bound.local_addr().map(|address| address.port());
                 if let Ok(at) = at {
@@ -106,11 +167,19 @@ impl Accounts {
                 }
             }
         }
-        let begun = self.gateway.begin_login(facts).map_err(refused)?;
+        let begun = self.gateway.begin_login(facts, owner).map_err(refused)?;
         let (ended, _) = watch::channel(None);
-        self.lock().ended.insert(begun.login.clone(), ended);
+        self.lock()
+            .ended
+            .insert(begun.login.clone(), (owner, ended));
         if let Some((bound, port, path)) = listening {
-            self.catch(bound, port, path, begun.login.clone(), client.clone());
+            let caught = Catcher {
+                accounts: self.clone(),
+                login: begun.login.clone(),
+                owner,
+                client: client.clone(),
+            };
+            self.catch(bound, port, path, caught);
         }
         Ok(AccountsAnswer::Begun {
             login: begun.login,
@@ -118,31 +187,48 @@ impl Accounts {
         })
     }
 
-    async fn release(&self, port: u16) {
-        let held = self.lock().catching.remove(&port);
-        let Some(held) = held else {
-            return;
-        };
+    async fn replace(&self, owner: Option<u64>) {
         let replaced = Refusal::new(reason::WRONG_STATE, "another sign-in took this one's place");
-        self.ended(&held.login, Err(replaced));
-        held.stop.send(()).ok();
-        held.served.await.ok();
+        let stopped: Vec<Catching> = {
+            let mut logins = self.lock();
+            let earlier: Vec<String> = logins
+                .ended
+                .iter()
+                .filter(|(_, (begun_by, _))| *begun_by == owner)
+                .map(|(login, _)| login.clone())
+                .collect();
+            for login in &earlier {
+                if let Some((_, ended)) = logins.ended.remove(login) {
+                    ended.send_if_modified(|outcome| {
+                        let open = outcome.is_none();
+                        if open {
+                            *outcome = Some(Err(replaced.clone()));
+                        }
+                        open
+                    });
+                }
+            }
+            let ports: Vec<u16> = logins
+                .catching
+                .iter()
+                .filter(|(_, catching)| earlier.contains(&catching.login))
+                .map(|(port, _)| *port)
+                .collect();
+            ports
+                .iter()
+                .filter_map(|port| logins.catching.remove(port))
+                .collect()
+        };
+        for catching in stopped {
+            catching.stop.send(()).ok();
+            catching.served.await.ok();
+        }
     }
 
-    fn catch(
-        &self,
-        bound: TcpListener,
-        port: u16,
-        path: String,
-        login: String,
-        client: reqwest::Client,
-    ) {
+    fn catch(&self, bound: TcpListener, port: u16, path: String, catcher: Catcher) {
         let (stop, stopping) = oneshot::channel::<()>();
-        let catcher = Arc::new(Catcher {
-            accounts: self.clone(),
-            login: login.clone(),
-            client,
-        });
+        let login = catcher.login.clone();
+        let catcher = Arc::new(catcher);
         let app = Router::new()
             .route(&path, get(came_back))
             .with_state(catcher);
@@ -167,10 +253,13 @@ impl Accounts {
         &self,
         login: &str,
         pasted: &str,
+        owner: Option<u64>,
         client: &reqwest::Client,
     ) -> Result<String, Refusal> {
         let tokens = Tokens(client);
-        let finishing = self.gateway.finish_login(login, pasted, &tokens, now_ms());
+        let finishing = self
+            .gateway
+            .finish_login(login, pasted, &tokens, now_ms(), owner);
         let finished = finishing.await.map_err(refused);
         let signed_in = finished.is_ok();
         if signed_in {
@@ -182,7 +271,7 @@ impl Accounts {
 
     fn ended(&self, login: &str, outcome: Result<String, Refusal>) {
         let mut logins = self.lock();
-        if let Some(ended) = logins.ended.get(login) {
+        if let Some((_, ended)) = logins.ended.get(login) {
             ended.send_replace(Some(outcome));
         }
         let caught: Vec<u16> = logins
@@ -198,8 +287,13 @@ impl Accounts {
         }
     }
 
-    async fn caught(&self, login: &str) -> Result<String, Refusal> {
-        let waiting = self.lock().ended.get(login).map(watch::Sender::subscribe);
+    async fn caught(&self, login: &str, owner: Option<u64>) -> Result<String, Refusal> {
+        let waiting = self
+            .lock()
+            .ended
+            .get(login)
+            .filter(|(begun_by, _)| *begun_by == owner)
+            .map(|(_, ended)| ended.subscribe());
         let mut waiting = waiting.ok_or_else(|| {
             Refusal::new(reason::NOT_FOUND, format!("no sign-in {login} is waiting"))
         })?;
@@ -213,6 +307,7 @@ impl Accounts {
 struct Catcher {
     accounts: Accounts,
     login: String,
+    owner: Option<u64>,
     client: reqwest::Client,
 }
 
@@ -235,7 +330,7 @@ async fn came_back(
     };
     let finished = catcher
         .accounts
-        .finish(&catcher.login, &pasted, &catcher.client)
+        .finish(&catcher.login, &pasted, catcher.owner, &catcher.client)
         .await;
     match finished {
         Ok(_) => Html(CAME_BACK),
@@ -251,24 +346,35 @@ fn loopback(redirect: &str) -> Option<Url> {
 
 pub(crate) async fn answer(
     station: &Station,
+    asker: Asker,
     asked: AccountsAsk,
 ) -> Result<AccountsAnswer, Refusal> {
     let serving = station.current();
-    let reach = Reach {
-        client: serving.clients.services(),
+    let owner = match asker {
+        Asker::Operator => None,
+        Asker::Member(account) => Some(account),
     };
-    answer_with(&station.accounts(), reach, asked).await
+    let reach = Reach {
+        client: serving.clients.for_owner(owner),
+    };
+    answer_with(&station.accounts(), reach, asker, asked).await
 }
 
 pub(crate) async fn answer_with(
     accounts: &Accounts,
     reach: Reach<'_>,
+    asker: Asker,
     asked: AccountsAsk,
 ) -> Result<AccountsAnswer, Refusal> {
     let gateway = &accounts.gateway;
+    let owner = match asker {
+        Asker::Operator => None,
+        Asker::Member(account) => Some(account),
+    };
     match asked {
-        AccountsAsk::List { after, limit } => Ok(listed(accounts, after, limit)),
-        AccountsAsk::Recipient => Ok(recipient(accounts)),
+        AccountsAsk::List { after, limit } => Ok(listed(accounts, owner, after, limit)),
+        AccountsAsk::Held { after, limit } => Ok(held(accounts, asker, after, limit)),
+        AccountsAsk::Recipient => Ok(recipient(accounts, asker)),
         AccountsAsk::AddKey {
             name,
             service,
@@ -277,14 +383,18 @@ pub(crate) async fn answer_with(
             key,
             headers,
         } => {
-            let value = text(opened(accounts, &key)?, "the key")?;
+            let value = text(opened(accounts, asker, &key)?, "the key")?;
             based(&base)?;
+            accounts.may_serve(asker, &service, &base)?;
+            accounts.may_reach(asker, &[&base])?;
             let account = Account {
                 name: name.clone(),
                 service,
                 base,
                 auth: Auth::Key { header, value },
                 headers,
+                owner,
+                needs_login: false,
             };
             gateway.add(account).map_err(refused)?;
             (accounts.changed)();
@@ -294,43 +404,57 @@ pub(crate) async fn answer_with(
             let facts: LoginFacts = serde_json::from_str(&facts)
                 .map_err(|error| invalid(format!("the login facts do not read: {error}")))?;
             based(&facts.base)?;
-            accounts.begin(facts, reach.client).await
+            accounts.may_serve(asker, &facts.service, &facts.base)?;
+            accounts.may_reach(asker, &[&facts.base, &facts.token_url])?;
+            accounts.begin(facts, owner, reach.client).await
         }
         AccountsAsk::FinishLogin { login, pasted } => {
-            let pasted = text(opened(accounts, &pasted)?, "the pasted code")?;
-            let name = accounts.finish(&login, &pasted, reach.client).await?;
+            let pasted = text(opened(accounts, asker, &pasted)?, "the pasted code")?;
+            let name = accounts
+                .finish(&login, &pasted, owner, reach.client)
+                .await?;
             Ok(AccountsAnswer::Added { name })
         }
         AccountsAsk::Caught { login } => {
-            let name = accounts.caught(&login).await?;
+            let name = accounts.caught(&login, owner).await?;
             Ok(AccountsAnswer::Added { name })
         }
         AccountsAsk::LocalTools { .. } => Err(invalid(
             "a node serves local tools once it is founded, and sets them itself".to_owned(),
         )),
         AccountsAsk::Remove { name } => {
+            accounts.may_remove(asker, &name)?;
             gateway.remove(&name).map_err(refused)?;
             (accounts.changed)();
             Ok(AccountsAnswer::Removed { name })
         }
+        AccountsAsk::MembersAdd { add } => {
+            if let Asker::Member(_) = asker {
+                let sentence = "only the node's operator lets members add model accounts";
+                return Err(Refusal::new(reason::UNAUTHORIZED, sentence));
+            }
+            gateway.set_members_add(add).map_err(refused)?;
+            Ok(AccountsAnswer::MembersAdd { add })
+        }
     }
 }
 
-fn listed(accounts: &Accounts, after: Option<String>, limit: Option<u32>) -> AccountsAnswer {
+fn page_of(
+    accounts: &Accounts,
+    owner: Option<u64>,
+    after: Option<String>,
+    limit: Option<u32>,
+) -> (Vec<Listed>, Option<String>) {
     let limit = limit.map_or(PAGE, |limit| limit as usize);
     let mut held = accounts.gateway.list();
     held.sort_by(|one, other| one.name.cmp(&other.name));
     let past = |account: &Listed| after.as_ref().is_none_or(|after| account.name > *after);
-    let mut page: Vec<ListedAccount> = held
+    let seen = |account: &Listed| owner.is_none() || account.owner == owner;
+    let mut page: Vec<Listed> = held
         .into_iter()
         .filter(past)
+        .filter(seen)
         .take(limit.saturating_add(1))
-        .map(|account| ListedAccount {
-            name: account.name,
-            service: account.service,
-            base: account.base,
-            kind: account.kind,
-        })
         .collect();
     let more = page.len() > limit;
     page.truncate(limit);
@@ -338,16 +462,59 @@ fn listed(accounts: &Accounts, after: Option<String>, limit: Option<u32>) -> Acc
         true => page.last().map(|account| account.name.clone()),
         false => None,
     };
+    (page, next)
+}
+
+fn listed(
+    accounts: &Accounts,
+    owner: Option<u64>,
+    after: Option<String>,
+    limit: Option<u32>,
+) -> AccountsAnswer {
+    let (page, next) = page_of(accounts, owner, after, limit);
+    let page = page.into_iter().map(|account| ListedAccount {
+        name: account.name,
+        service: account.service,
+        base: account.base,
+        kind: account.kind,
+    });
     AccountsAnswer::Accounts {
-        accounts: page,
+        accounts: page.collect(),
         next,
     }
 }
 
-fn recipient(accounts: &Accounts) -> AccountsAnswer {
+fn held(
+    accounts: &Accounts,
+    asker: Asker,
+    after: Option<String>,
+    limit: Option<u32>,
+) -> AccountsAnswer {
+    let owner = match asker {
+        Asker::Operator => None,
+        Asker::Member(account) => Some(account),
+    };
+    let (page, next) = page_of(accounts, owner, after, limit);
+    let page = page.into_iter().map(|account| HeldAccount {
+        name: account.name,
+        service: account.service,
+        base: account.base,
+        kind: account.kind,
+        owner: account.owner,
+        needs_login: account.needs_login,
+    });
+    AccountsAnswer::Held {
+        accounts: page.collect(),
+        next,
+        asker,
+        members_add: accounts.members_add(),
+    }
+}
+
+fn recipient(accounts: &Accounts, asker: Asker) -> AccountsAnswer {
     let pending = Pending::from_seed(rand::random());
     let recipient = pending.recipient();
-    *accounts.waiting() = Some(pending);
+    accounts.waiting().insert(asker, pending);
     AccountsAnswer::Recipient { recipient }
 }
 
@@ -358,10 +525,13 @@ fn based(base: &str) -> Result<(), Refusal> {
         .map_err(|error| invalid(format!("the base {base} is not a URL: {error}")))
 }
 
-fn opened(accounts: &Accounts, sealed: &Sealed) -> Result<Vec<u8>, Refusal> {
-    let pending = accounts
-        .waiting()
-        .take_if(|pending| pending.recipient() == sealed.to);
+fn opened(accounts: &Accounts, asker: Asker, sealed: &Sealed) -> Result<Vec<u8>, Refusal> {
+    let mut waiting = accounts.waiting();
+    let theirs = waiting
+        .get(&asker)
+        .is_some_and(|pending| pending.recipient() == sealed.to);
+    let pending = theirs.then(|| waiting.remove(&asker)).flatten();
+    drop(waiting);
     let Some(pending) = pending else {
         let unknown = "the secret is sealed to no recipient this node is waiting on";
         return Err(invalid(unknown.to_owned()));
@@ -385,7 +555,7 @@ fn refused(refused: Refused) -> Refusal {
         Refused::Unknown(_) | Refused::NoLogin(_) => reason::NOT_FOUND,
         Refused::Held(_) => reason::ALREADY_EXISTS,
         Refused::Mismatched(_) => reason::INVALID_INPUT,
-        Refused::Grant(_) => reason::UNAUTHORIZED,
+        Refused::Grant(_) | Refused::Lapsed(_) => reason::UNAUTHORIZED,
     };
     Refusal::new(reason, refused.to_string())
 }
@@ -412,7 +582,10 @@ impl SetupAccounts {
     ) -> futures::future::BoxFuture<'static, Result<AccountsAnswer, Refusal>> {
         let accounts = self.accounts.clone();
         let client = self.client.clone();
-        Box::pin(async move { answer_with(&accounts, Reach { client: &client }, asked).await })
+        Box::pin(async move {
+            let reach = Reach { client: &client };
+            answer_with(&accounts, reach, Asker::Operator, asked).await
+        })
     }
 
     pub async fn stop(&self) {

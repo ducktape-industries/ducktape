@@ -332,6 +332,29 @@ pub enum AccountsAsk {
         agents: Vec<u64>,
     },
     Recipient,
+    Held {
+        after: Option<String>,
+        limit: Option<u32>,
+    },
+    MembersAdd {
+        add: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, BorshSerialize, BorshDeserialize)]
+pub enum Asker {
+    Operator,
+    Member(u64),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct HeldAccount {
+    pub name: String,
+    pub service: String,
+    pub base: String,
+    pub kind: String,
+    pub owner: Option<u64>,
+    pub needs_login: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -363,6 +386,15 @@ pub enum AccountsAnswer {
     },
     Recipient {
         recipient: [u8; 32],
+    },
+    Held {
+        accounts: Vec<HeldAccount>,
+        next: Option<String>,
+        asker: Asker,
+        members_add: bool,
+    },
+    MembersAdd {
+        add: bool,
     },
 }
 

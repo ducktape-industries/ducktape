@@ -1,6 +1,54 @@
 use super::*;
 use node_home::Workspace;
 
+async fn answer(station: &Station, asked: AccountsAsk) -> Result<AccountsAnswer, Refusal> {
+    super::answer(station, Asker::Operator, asked).await
+}
+
+async fn member(station: &Station, asked: AccountsAsk) -> Result<AccountsAnswer, Refusal> {
+    super::answer(station, Asker::Member(31), asked).await
+}
+
+async fn member_sealed(station: &Station, secret: &str) -> Sealed {
+    let asked = member(station, AccountsAsk::Recipient).await;
+    let Ok(AccountsAnswer::Recipient { recipient }) = asked else {
+        panic!("{asked:?}");
+    };
+    sealed_to(recipient, secret)
+}
+
+fn add_at(name: &str, service: &str, base: &str, key: Sealed) -> AccountsAsk {
+    AccountsAsk::AddKey {
+        name: name.into(),
+        service: service.into(),
+        base: base.into(),
+        header: "x-api-key".into(),
+        key,
+        headers: Vec::new(),
+    }
+}
+
+async fn held_by(station: &Station, asker: Asker) -> (Vec<(String, Option<u64>)>, Asker, bool) {
+    let asked = AccountsAsk::Held {
+        after: None,
+        limit: None,
+    };
+    let listed = super::answer(station, asker, asked).await;
+    let Ok(AccountsAnswer::Held {
+        accounts,
+        asker,
+        members_add,
+        ..
+    }) = listed
+    else {
+        panic!("{listed:?}");
+    };
+    let named = accounts
+        .into_iter()
+        .map(|account| (account.name, account.owner));
+    (named.collect(), asker, members_add)
+}
+
 const GATEWAY: &str = "[services.model]\ngateway = true\n";
 
 fn opened_station(text: &str) -> (tempfile::TempDir, Station) {
@@ -198,7 +246,7 @@ async fn a_login_to_a_loopback_address_is_caught_there_and_caught_answers_its_en
     let waiting = {
         let station_accounts = station.accounts();
         let login = login.clone();
-        tokio::spawn(async move { station_accounts.caught(&login).await })
+        tokio::spawn(async move { station_accounts.caught(&login, None).await })
     };
     let back = format!("http://127.0.0.1:{port}/callback?error=access_denied");
     let page = reqwest::get(back).await.unwrap().text().await.unwrap();
@@ -232,4 +280,143 @@ async fn an_account_turns_its_service_on_with_no_egress_toml_naming_it_and_off_o
         .unwrap();
     assert!(told.has_changed().unwrap(), "the desk hears the change");
     assert!(!station.current().served().contains(&service));
+}
+
+#[tokio::test]
+async fn a_member_adds_to_its_own_service_or_to_the_operators_at_its_base_and_sees_only_its_own() {
+    let (_dir, station) = opened_station(GATEWAY);
+    answer(
+        &station,
+        add("company", "model", sealed(&station, "sk").await),
+    )
+    .await
+    .unwrap();
+    let key = member_sealed(&station, "m1").await;
+    let own = add_at("mine", "model.31", "https://elsewhere.example", key);
+    member(&station, own).await.unwrap();
+    let key = member_sealed(&station, "m2").await;
+    let joined = add_at("shared", "model", "https://api.example", key);
+    member(&station, joined).await.unwrap();
+    let key = member_sealed(&station, "m3").await;
+    let elsewhere = add_at("stolen", "model", "https://evil.example", key);
+    let refused = member(&station, elsewhere).await.unwrap_err();
+    assert_eq!(refused.reason, reason::UNAUTHORIZED);
+    let key = member_sealed(&station, "m4").await;
+    let anothers = add_at("theirs", "model.32", "https://api.example", key);
+    assert_eq!(
+        member(&station, anothers).await.unwrap_err().reason,
+        reason::UNAUTHORIZED
+    );
+    let (seen, asker, _) = held_by(&station, Asker::Member(31)).await;
+    let mine = [
+        ("mine".to_owned(), Some(31)),
+        ("shared".to_owned(), Some(31)),
+    ];
+    assert_eq!((seen, asker), (mine.to_vec(), Asker::Member(31)));
+    let (seen, asker, _) = held_by(&station, Asker::Operator).await;
+    assert_eq!((seen.len(), asker), (3, Asker::Operator));
+}
+
+#[tokio::test]
+async fn a_member_removes_only_its_own_and_only_the_operator_lets_members_add() {
+    let (_dir, station) = opened_station(GATEWAY);
+    answer(
+        &station,
+        add("company", "model", sealed(&station, "sk").await),
+    )
+    .await
+    .unwrap();
+    let key = member_sealed(&station, "m").await;
+    let own = add_at("mine", "model.31", "https://api.example", key);
+    member(&station, own).await.unwrap();
+    let taken = member(
+        &station,
+        AccountsAsk::Remove {
+            name: "company".into(),
+        },
+    )
+    .await;
+    assert_eq!(taken.unwrap_err().reason, reason::UNAUTHORIZED);
+    member(
+        &station,
+        AccountsAsk::Remove {
+            name: "mine".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let switched = member(&station, AccountsAsk::MembersAdd { add: true }).await;
+    assert_eq!(switched.unwrap_err().reason, reason::UNAUTHORIZED);
+    answer(&station, AccountsAsk::MembersAdd { add: true })
+        .await
+        .unwrap();
+    let (_, _, members_add) = held_by(&station, Asker::Operator).await;
+    assert!(members_add);
+}
+
+#[tokio::test]
+async fn a_secret_sealed_to_one_askers_recipient_does_not_open_for_another() {
+    let (_dir, station) = opened_station(GATEWAY);
+    let operators = sealed(&station, "sk").await;
+    let asked = add_at("mine", "model.31", "https://api.example", operators);
+    let refused = member(&station, asked).await.unwrap_err();
+    assert_eq!(refused.reason, reason::INVALID_INPUT);
+}
+
+fn member_facts(token_url: &str, redirect_uri: &str) -> String {
+    format!(
+        r#"{{"name": "plan", "service": "model.31", "base": "https://api.example",
+        "header": "authorization", "prefix": "Bearer ",
+        "authorize_url": "https://login.example/authorize",
+        "token_url": "{token_url}", "client_id": "client",
+        "redirect_uri": "{redirect_uri}"}}"#
+    )
+}
+
+fn redirect_of(url: &str) -> String {
+    let begun = Url::parse(url).unwrap();
+    begun
+        .query_pairs()
+        .find(|(name, _)| name == "redirect_uri")
+        .map(|(_, value)| value.into_owned())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_members_account_reaches_no_private_address_and_the_operators_may() {
+    let (_dir, station) = opened_station(GATEWAY);
+    let key = member_sealed(&station, "m").await;
+    let inside = add_at("mine", "model.31", "http://10.0.0.7:8080", key);
+    let refused = member(&station, inside).await.unwrap_err();
+    assert_eq!(refused.reason, reason::UNAUTHORIZED);
+    let facts = member_facts("http://[::1]:9/token", "https://login.example/callback");
+    let refused = member(&station, AccountsAsk::BeginLogin { facts })
+        .await
+        .unwrap_err();
+    assert_eq!(refused.reason, reason::UNAUTHORIZED);
+    let facts = member_facts("http://127.0.0.1:9/token", "https://login.example/callback");
+    answer(&station, AccountsAsk::BeginLogin { facts })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_member_signs_in_by_pasting_and_a_new_sign_in_ends_its_earlier_one() {
+    let (_dir, station) = opened_station(GATEWAY);
+    let asked = || AccountsAsk::BeginLogin {
+        facts: member_facts(
+            "https://login.example/token",
+            "http://localhost:1455/auth/callback",
+        ),
+    };
+    let Ok(AccountsAnswer::Begun { login: first, url }) = member(&station, asked()).await else {
+        panic!("a member's sign-in begins");
+    };
+    assert_eq!(redirect_of(&url), "http://localhost:1455/auth/callback");
+    let Ok(AccountsAnswer::Begun { login: second, .. }) = member(&station, asked()).await else {
+        panic!("a member's second sign-in begins");
+    };
+    assert_ne!(first, second);
+    let ended = member(&station, AccountsAsk::Caught { login: first }).await;
+    assert_eq!(ended.unwrap_err().reason, reason::NOT_FOUND);
 }

@@ -24,6 +24,10 @@ pub struct Account {
     pub auth: Auth,
     #[serde(default)]
     pub headers: Vec<(String, String)>,
+    #[serde(default)]
+    pub owner: Option<u64>,
+    #[serde(default)]
+    pub needs_login: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,6 +57,8 @@ pub struct Listed {
     pub service: String,
     pub base: String,
     pub kind: String,
+    pub owner: Option<u64>,
+    pub needs_login: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,21 +84,26 @@ pub enum Refused {
     Mismatched(String),
     #[error("the provider refused the grant: {0}")]
     Grant(String),
+    #[error("the provider refused the grant, so the account has to sign in again: {0}")]
+    Lapsed(String),
 }
 
 pub struct Gateway {
     path: PathBuf,
     accounts: Mutex<Vec<Account>>,
-    logins: Mutex<BTreeMap<String, login::Waiting>>,
+    logins: Mutex<BTreeMap<String, (Option<u64>, login::Waiting)>>,
+    members_add: Mutex<bool>,
 }
 
 impl Gateway {
     pub fn open(path: PathBuf) -> Result<Gateway, Refused> {
         let accounts = store::read(&path)?;
+        let members_add = store::members_add(&path)?;
         Ok(Gateway {
             path,
             accounts: Mutex::new(accounts),
             logins: Mutex::new(BTreeMap::new()),
+            members_add: Mutex::new(members_add),
         })
     }
 
@@ -115,7 +126,9 @@ impl Gateway {
 
     pub fn pool(&self, service: &str) -> Vec<String> {
         let held = self.held();
-        let serving = held.iter().filter(|account| account.service == service);
+        let serving = held
+            .iter()
+            .filter(|account| account.service == service && !account.needs_login);
         serving.map(|account| account.name.clone()).collect()
     }
 
@@ -144,12 +157,21 @@ impl Gateway {
                 Auth::Grant(_) => "grant",
             }
             .to_owned(),
+            owner: account.owner,
+            needs_login: account.needs_login,
         });
         listed.collect()
     }
 
     pub fn add(&self, account: Account) -> Result<(), Refused> {
         let mut held = self.held();
+        let renewed = held
+            .iter_mut()
+            .find(|kept| renews(kept, &account.name, account.owner));
+        if let Some(kept) = renewed {
+            *kept = account;
+            return store::write(&self.path, &held);
+        }
         let taken = held.iter().any(|kept| kept.name == account.name);
         if taken {
             return Err(Refused::Held(account.name));
@@ -166,6 +188,53 @@ impl Gateway {
             return Err(Refused::Unknown(name.to_owned()));
         }
         store::write(&self.path, &held)
+    }
+
+    pub fn owner(&self, name: &str) -> Result<Option<u64>, Refused> {
+        self.account(name).map(|account| account.owner)
+    }
+
+    pub fn needs_login(&self, name: &str) -> bool {
+        self.account(name).is_ok_and(|account| account.needs_login)
+    }
+
+    pub fn operated_bases(&self, service: &str) -> Vec<String> {
+        let held = self.held();
+        let operated = held
+            .iter()
+            .filter(|account| account.service == service && account.owner.is_none());
+        operated.map(|account| account.base.clone()).collect()
+    }
+
+    pub fn members_add(&self) -> bool {
+        *self
+            .members_add
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn set_members_add(&self, add: bool) -> Result<(), Refused> {
+        let mut kept = self
+            .members_add
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        store::set_members_add(&self.path, add)?;
+        *kept = add;
+        Ok(())
+    }
+
+    fn lapsed(&self, name: &str, refused: Refused) -> Refused {
+        if !matches!(refused, Refused::Lapsed(_)) {
+            return refused;
+        }
+        let mut held = self.held();
+        if let Some(account) = held.iter_mut().find(|account| account.name == name) {
+            account.needs_login = true;
+        }
+        match store::write(&self.path, &held) {
+            Ok(()) => refused,
+            Err(unwritten) => unwritten,
+        }
     }
 
     fn account(&self, name: &str) -> Result<Account, Refused> {
@@ -200,7 +269,8 @@ impl Gateway {
                 let expiring = grant::expiring(&grant, now_ms);
                 let grant = match stale || expiring {
                     true => {
-                        let renewed = grant::refreshed(&grant, exchange, now_ms).await?;
+                        let renewed = grant::refreshed(&grant, exchange, now_ms).await;
+                        let renewed = renewed.map_err(|refused| self.lapsed(name, refused))?;
                         self.replace_grant(name, renewed.clone())?;
                         renewed
                     }
@@ -215,8 +285,11 @@ impl Gateway {
         Ok((account.base, headers))
     }
 
-    pub fn begin_login(&self, facts: LoginFacts) -> Result<Begun, Refused> {
-        let taken = self.held().iter().any(|kept| kept.name == facts.name);
+    pub fn begin_login(&self, facts: LoginFacts, owner: Option<u64>) -> Result<Begun, Refused> {
+        let taken = self
+            .held()
+            .iter()
+            .any(|kept| kept.name == facts.name && !renews(kept, &facts.name, owner));
         if taken {
             return Err(Refused::Held(facts.name));
         }
@@ -225,7 +298,8 @@ impl Gateway {
             .logins
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        logins.insert(begun.login.clone(), waiting);
+        logins.retain(|_, (begun_by, _)| *begun_by != owner);
+        logins.insert(begun.login.clone(), (owner, waiting));
         Ok(begun)
     }
 
@@ -235,19 +309,28 @@ impl Gateway {
         pasted: &str,
         exchange: &impl Exchange,
         now_ms: u64,
+        owner: Option<u64>,
     ) -> Result<String, Refused> {
         let waiting = {
             let mut logins = self
                 .logins
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            logins
-                .remove(login)
-                .ok_or_else(|| Refused::NoLogin(login.to_owned()))?
+            let theirs = logins
+                .get(login)
+                .is_some_and(|(begun_by, _)| *begun_by == owner);
+            let waiting = theirs.then(|| logins.remove(login)).flatten();
+            let (_, waiting) = waiting.ok_or_else(|| Refused::NoLogin(login.to_owned()))?;
+            waiting
         };
-        let account = login::finish(waiting, pasted, exchange, now_ms).await?;
+        let mut account = login::finish(waiting, pasted, exchange, now_ms).await?;
+        account.owner = owner;
         let name = account.name.clone();
         self.add(account)?;
         Ok(name)
     }
+}
+
+fn renews(kept: &Account, name: &str, owner: Option<u64>) -> bool {
+    kept.name == name && kept.needs_login && kept.owner == owner
 }

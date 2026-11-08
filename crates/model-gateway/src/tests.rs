@@ -74,6 +74,8 @@ fn keyed(name: &str, service: &str) -> Account {
             value: format!("key-{name}"),
         },
         headers: Vec::new(),
+        owner: None,
+        needs_login: false,
     }
 }
 
@@ -93,6 +95,8 @@ fn granted(expires_at: u64) -> Account {
             form: false,
         }),
         headers: vec![("extra".into(), "yes".into())],
+        owner: None,
+        needs_login: false,
     }
 }
 
@@ -229,7 +233,7 @@ async fn a_fresh_grant_is_refreshed_only_when_the_provider_refused_it() {
 #[tokio::test]
 async fn a_login_trades_the_pasted_redirect_for_a_grant_with_its_claimed_headers() {
     let (_dir, gateway) = gateway();
-    let begun = gateway.begin_login(facts()).unwrap();
+    let begun = gateway.begin_login(facts(), None).unwrap();
     let url = url::Url::parse(&begun.url).unwrap();
     let query: Vec<(String, String)> = url.query_pairs().into_owned().collect();
     let state = field(&query, "state");
@@ -243,7 +247,7 @@ async fn a_login_trades_the_pasted_redirect_for_a_grant_with_its_claimed_headers
     let provider = Provider::answering(vec![tokens]);
     let pasted = format!("http://localhost:1455/callback?code=the-code&state={state}");
     let name = gateway
-        .finish_login(&begun.login, &pasted, &provider, 1_000)
+        .finish_login(&begun.login, &pasted, &provider, 1_000, None)
         .await
         .unwrap();
     assert_eq!(name, "me");
@@ -258,7 +262,7 @@ async fn a_login_trades_the_pasted_redirect_for_a_grant_with_its_claimed_headers
     );
     assert!(matches!(
         gateway
-            .finish_login(&begun.login, &pasted, &provider, 1_000)
+            .finish_login(&begun.login, &pasted, &provider, 1_000, None)
             .await,
         Err(Refused::NoLogin(_))
     ));
@@ -267,10 +271,10 @@ async fn a_login_trades_the_pasted_redirect_for_a_grant_with_its_claimed_headers
 #[tokio::test]
 async fn a_code_pasted_from_another_login_is_refused_before_the_provider_is_asked() {
     let (_dir, gateway) = gateway();
-    let begun = gateway.begin_login(facts()).unwrap();
+    let begun = gateway.begin_login(facts(), None).unwrap();
     let provider = Provider::answering(Vec::new());
     let refused = gateway
-        .finish_login(&begun.login, "code#not-this-state", &provider, 0)
+        .finish_login(&begun.login, "code#not-this-state", &provider, 0, None)
         .await;
     assert!(matches!(refused, Err(Refused::Mismatched(_))));
     assert!(provider.asked().is_empty());
@@ -284,4 +288,79 @@ fn a_pasted_code_reads_as_a_redirect_a_code_and_state_or_a_bare_code() {
     );
     assert_eq!(pasted_parts(" c#s "), ("c".into(), Some("s".into())));
     assert_eq!(pasted_parts("c"), ("c".into(), None));
+}
+
+#[tokio::test]
+async fn a_grant_the_provider_refuses_leaves_the_pool_until_its_owner_signs_in_again() {
+    let (_dir, gateway) = gateway();
+    gateway.add(keyed("key", "model")).unwrap();
+    gateway
+        .add(Account {
+            owner: Some(5),
+            ..granted(0)
+        })
+        .unwrap();
+    assert_eq!(gateway.pool("model"), ["key", "sub"]);
+    let provider = Provider {
+        asked: Mutex::new(Vec::new()),
+        answers: Mutex::new(vec![Exchanged {
+            status: 400,
+            body: b"{\"error\":\"invalid_grant\"}".to_vec(),
+        }]),
+    };
+    let reached = gateway.reach("sub", &provider, 0, false).await;
+    assert!(matches!(reached, Err(Refused::Lapsed(_))));
+    assert_eq!(gateway.pool("model"), ["key"]);
+    assert!(gateway.needs_login("sub"));
+    let others = LoginFacts {
+        name: "sub".into(),
+        ..facts()
+    };
+    assert!(matches!(
+        gateway.begin_login(others.clone(), Some(6)),
+        Err(Refused::Held(_))
+    ));
+    assert!(gateway.begin_login(others, Some(5)).is_ok());
+}
+
+#[tokio::test]
+async fn a_login_is_finished_only_by_whoever_began_it() {
+    let (_dir, gateway) = gateway();
+    let begun = gateway.begin_login(facts(), Some(5)).unwrap();
+    let provider = Provider::answering(Vec::new());
+    let refused = gateway
+        .finish_login(&begun.login, "code", &provider, 0, Some(6))
+        .await;
+    assert!(matches!(refused, Err(Refused::NoLogin(_))));
+    let refused = gateway
+        .finish_login(&begun.login, "code#not-this-state", &provider, 0, Some(5))
+        .await;
+    assert!(matches!(refused, Err(Refused::Mismatched(_))));
+}
+
+#[test]
+fn whether_members_may_add_accounts_outlives_the_gateway() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("model-accounts.json");
+    let gateway = Gateway::open(path.clone()).unwrap();
+    assert!(!gateway.members_add());
+    gateway.set_members_add(true).unwrap();
+    assert!(Gateway::open(path).unwrap().members_add());
+}
+
+#[tokio::test]
+async fn an_askers_new_login_ends_its_earlier_one_and_no_one_elses() {
+    let (_dir, gateway) = gateway();
+    let earlier = gateway.begin_login(facts(), Some(5)).unwrap();
+    let operators = gateway.begin_login(facts(), None).unwrap();
+    gateway.begin_login(facts(), Some(5)).unwrap();
+    let provider = Provider::answering(Vec::new());
+    let ended = gateway
+        .finish_login(&earlier.login, "code", &provider, 0, Some(5))
+        .await;
+    assert!(matches!(ended, Err(Refused::NoLogin(_))));
+    let kept = gateway
+        .finish_login(&operators.login, "code#not-this-state", &provider, 0, None)
+        .await;
+    assert!(matches!(kept, Err(Refused::Mismatched(_))));
 }

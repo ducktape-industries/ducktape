@@ -63,6 +63,7 @@ pub(crate) async fn again(blocks: &mut impl Blocks) -> bool {
 pub struct Clients {
     internet: reqwest::Client,
     services: reqwest::Client,
+    public: reqwest::Client,
 }
 
 impl Clients {
@@ -75,11 +76,19 @@ impl Clients {
         Ok(Clients {
             internet: built(internet)?,
             services: built(builder())?,
+            public: built(builder().dns_resolver(Arc::new(PublicOnly)))?,
         })
     }
 
     pub(super) fn services(&self) -> &reqwest::Client {
         &self.services
+    }
+
+    pub(super) fn for_owner(&self, owner: Option<u64>) -> &reqwest::Client {
+        match owner {
+            None => &self.services,
+            Some(_) => &self.public,
+        }
     }
 
     pub async fn reach(&self, base: &Url, wait: Duration) -> Reached {
@@ -432,6 +441,11 @@ pub(super) fn received(response: &Incoming) -> Vec<(String, String)> {
             Some((name.as_str().to_owned(), value.to_str().ok()?.to_owned()))
         })
         .collect()
+}
+
+pub(super) fn private_literal(url: &str) -> bool {
+    let url = Url::parse(url).ok();
+    url.as_ref().and_then(literal).is_some_and(|ip| !public(ip))
 }
 
 fn literal(url: &Url) -> Option<IpAddr> {

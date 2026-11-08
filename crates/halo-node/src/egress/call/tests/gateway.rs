@@ -60,6 +60,8 @@ fn keyed(name: &str, base: String) -> Account {
             value: format!("key-{name}"),
         },
         headers: vec![("anthropic-beta".into(), "oauth".into())],
+        owner: None,
+        needs_login: false,
     }
 }
 

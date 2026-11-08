@@ -102,13 +102,24 @@ pub(super) async fn to_gateway(
             resumed,
             account,
         };
-        let mut incoming = asked.send(blocks, false).await?;
+        let another_left = at < last;
+        let lapsed = |sent: &Result<Incoming, String>| {
+            sent.is_err() && another_left && gateway.needs_login(account)
+        };
+        let sent = asked.send(blocks, false).await;
+        if lapsed(&sent) {
+            continue;
+        }
+        let mut incoming = sent?;
         let refused_credential = incoming.status().as_u16() == UNAUTHORIZED;
         if refused_credential {
-            incoming = asked.send(blocks, true).await?;
+            let sent = asked.send(blocks, true).await;
+            if lapsed(&sent) {
+                continue;
+            }
+            incoming = sent?;
         }
         let limited = incoming.status().as_u16() == LIMITED;
-        let another_left = at < last;
         let falls_over = limited && another_left;
         if falls_over {
             continue;
@@ -136,7 +147,11 @@ impl Asked<'_> {
             gateway,
             ..
         } = self.serving;
-        let tokens = Tokens(clients.services());
+        let owner = gateway
+            .owner(self.account)
+            .map_err(|refused| refused.to_string())?;
+        let client = clients.for_owner(owner);
+        let tokens = Tokens(client);
         let reached = gateway.reach(self.account, &tokens, now_ms(), stale).await;
         let (base, credential) = reached.map_err(|refused| refused.to_string())?;
         let base =
@@ -156,7 +171,7 @@ impl Asked<'_> {
             .filter(|(name, _)| !name.eq_ignore_ascii_case(DEADLINE))
             .collect();
         send(
-            clients.services(),
+            client,
             self.head,
             url,
             headers,

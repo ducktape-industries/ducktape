@@ -49,10 +49,12 @@ pub(crate) async fn tokens(
     if answered.status != 200 {
         let words = String::from_utf8_lossy(&answered.body);
         let words: String = words.chars().take(300).collect();
-        return Err(Refused::Grant(format!(
-            "{} answered {}: {words}",
-            url, answered.status
-        )));
+        let said = format!("{} answered {}: {words}", url, answered.status);
+        let lapsed = matches!(answered.status, 400 | 401);
+        return Err(match lapsed {
+            true => Refused::Lapsed(said),
+            false => Refused::Grant(said),
+        });
     }
     serde_json::from_slice(&answered.body).map_err(|error| Refused::Grant(error.to_string()))
 }
