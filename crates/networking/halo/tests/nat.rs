@@ -500,3 +500,30 @@ fn an_https_connection_demand_retries_after_an_earlier_relay_refusal() {
         assert_eq!(boxed.halo.path(&node.key), Some(Path::Relayed));
     });
 }
+
+#[test]
+fn behind_a_firewall_refusing_every_udp_send_a_halo_node_reads_through_the_relayed_link() {
+    runtime::Runner::default().start(|context| async move {
+        let web = Web::new();
+        let node = member(
+            &context.child("node"),
+            1,
+            Kind::Cone,
+            NODE,
+            Some("wss://node.test"),
+            &web,
+        );
+        let boxed = member(&context.child("box"), 2, Kind::Firewalled, BOX, None, &web);
+        let key = boxed.halo.introduce("wss://node.test").await.unwrap();
+        assert_eq!(key, node.key);
+        let boxed_at = boxed.at.to_string();
+        seat_with(&[&node, &boxed], |member| {
+            (member.key == boxed.key).then(|| boxed_at.clone())
+        });
+        boxed.halo.linked(&node.key).await;
+        assert_eq!(boxed.halo.path(&node.key), Some(Path::Relayed));
+        assert_eq!(pulled(&boxed, &node.key).await, PULLED);
+        assert_eq!(pulled(&node, &boxed.key).await, PULLED);
+        assert_eq!(boxed.halo.path(&node.key), Some(Path::Relayed));
+    });
+}

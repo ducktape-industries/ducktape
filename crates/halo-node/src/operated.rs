@@ -45,13 +45,16 @@ pub async fn run_halo_node<E: commonware_runtime::Metrics>(
     let key = workspace.identity()?;
     let node = key.public_key().as_ref().to_vec();
     let page = node_home::page_service(workspace.dir());
-    let tunnel = Tunnel::bind(Class::Member)?;
-    let attached_tunnel = Tunnel::bind(Class::Client)?;
-    let source = Client::new(tunnel.base().to_owned()).asking_as(key.clone());
+    let tunnel = Tunnel::bind(&workspace.dir().join(crate::tunnel::MEMBER), Class::Member)?;
+    let attached_tunnel = Tunnel::bind(
+        &workspace.dir().join(crate::tunnel::ATTACHED),
+        Class::Client,
+    )?;
+    let source = tunnel.client()?.asking_as(key.clone());
     let upstream = crate::egress::lane::Upstream::of(&workspace, &source)?;
     let station =
         Arc::new(Station::open(workspace).map_err(|refused| Error::Setup(refused.to_string()))?);
-    let attached = crate::attached::routes(attached_tunnel.base().to_owned());
+    let attached = crate::attached::routes(attached_tunnel.client()?);
     let operated = Arc::new(Operated {
         station: station.clone(),
         client: source,

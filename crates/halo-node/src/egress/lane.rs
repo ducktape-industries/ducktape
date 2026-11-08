@@ -57,8 +57,8 @@ pub async fn serve_halo_node<E: commonware_runtime::Metrics>(
     chain_id: String,
 ) -> Result<()> {
     let key = workspace.identity()?;
-    let tunnel = Tunnel::bind(Class::Member)?;
-    let client = Client::new(tunnel.base().to_owned()).asking_as(key.clone());
+    let tunnel = Tunnel::bind(&workspace.dir().join(crate::tunnel::MEMBER), Class::Member)?;
+    let client = tunnel.client()?.asking_as(key.clone());
     let upstream = Upstream::of(&workspace, &client)?;
     let station =
         Arc::new(Station::open(workspace).map_err(|refused| Error::Setup(refused.to_string()))?);

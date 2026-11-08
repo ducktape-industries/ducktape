@@ -683,26 +683,26 @@ the one before. Only what the chain or the Join seed says changes a seat, so a
 round that fails does not cut its own backoff short. Any member relays.
 `halo run` runs the halo node a workspace joined as (setup's Join) with its web
 app and the node API below, and `ducktape run` of such a workspace runs the same.
-That node, its relay, sends it
-after each block the tip, the requests egress assigned to the halo node's key with
-their bodies, and the halo node's service row. The halo node decides and calls from its own
-`egress.toml`, signs each frame with its own key at the
-relay's tip, and sends it over the lane; the relay pools and relays it as its
-own and answers whether it took it. The relay gathers each body apart from
-its push, asking every member once for a part it lacks; a part no member
-gives fails only its own request, and the halo node hears of a request only once
-its body is sent. A request that leaves the assigned list ends its call, and
+That node is its relay: the halo node reads the relay's node API over halo's
+`ducktape/halo` lane, through a tunnel it listens for on a Unix socket in its
+workspace (`halo-member.sock`, mode 0600, so no host firewall stands between
+them and no other local user rides it), and takes after each block the tip, the
+requests egress assigned to the halo node's key with their bodies, and the halo
+node's service row. The halo node decides and calls from its own `egress.toml`,
+signs each frame with its own key at the relay's tip, and pools it through the
+relay's node API, which answers whether it took it. A body part the relay does
+not hold fails only its own request, and the halo node hears of a request only
+once its body is read. A request that leaves the assigned list ends its call, and
 a role change, `Unbound` or the halo node's end ends every call. A halo node
 that is a light node (`[light]`, under `POST /v1/prove` below) checks each relay,
 body and call itself; setup's Join writes `[light]` with the validators its source
 names at join, so a joined halo node is one. Without `[light]` it trusts every
 member with its upstream: it calls what a relay lists, unchecked against the chain. When the relay goes, the halo node keeps what
-it holds and opens the lane to the next member: a frame not yet taken is
+it holds and reads through the next member: a frame not yet taken is
 signed again at the new relay's tip, and one a block already carried counts
 as done. A frame no block carries is refused on the halo node itself with the
 refusal a node's pool gives, so an answer larger than a block carries goes
-out as a failure here too. The relay runs each halo node's session on its RPC
-runtime, beside the block threads. While the halo node's lane table does not list
+out as a failure here too. While the halo node's lane table does not list
 the lane enabled (before the vote opens it, or after a vote pauses or closes
 it), the halo node waits for the next change to the halo program and reads again.
 A connection attempt with no live link tries the relay's UDP addresses and

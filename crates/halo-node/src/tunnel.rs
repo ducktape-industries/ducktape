@@ -1,34 +1,45 @@
-//! A halo node's one way to its network: a loopback HTTP address whose every connection goes over
-//! halo to a member on the `ducktape/halo` lane, trying the members in the order its round set.
+//! A halo node's one way to its network: a Unix socket in its workspace whose every connection goes
+//! over halo to a member on the `ducktape/halo` lane, trying the members in the order its round set.
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use commonware_cryptography::ed25519::PublicKey;
 use halo::{Class, Links, Streams};
-use tokio::net::{TcpListener, TcpStream};
+use node_client::Client;
+use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
 
 use crate::egress::TARGET;
 
+pub const MEMBER: &str = "halo-member.sock";
+pub const ATTACHED: &str = "halo-attached.sock";
+
 pub struct Tunnel {
-    listener: std::net::TcpListener,
-    base: String,
+    listener: std::os::unix::net::UnixListener,
+    path: PathBuf,
     class: Class,
 }
 
 impl Tunnel {
-    pub fn bind(class: Class) -> std::io::Result<Tunnel> {
-        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    pub fn bind(path: &Path, class: Class) -> std::io::Result<Tunnel> {
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        let listener = std::os::unix::net::UnixListener::bind(path)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
         listener.set_nonblocking(true)?;
-        let base = format!("http://{}", listener.local_addr()?);
         Ok(Tunnel {
             listener,
-            base,
+            path: path.to_owned(),
             class,
         })
     }
 
-    pub fn base(&self) -> &str {
-        &self.base
+    pub fn client(&self) -> node_client::Result<Client> {
+        Client::over_unix(self.path.clone())
     }
 
     pub(crate) fn serve(
@@ -36,7 +47,7 @@ impl Tunnel {
         streams: Arc<Streams<Arc<Links>>>,
         dialing: watch::Receiver<Vec<PublicKey>>,
     ) -> std::io::Result<watch::Receiver<Option<PublicKey>>> {
-        let listener = TcpListener::from_std(self.listener)?;
+        let listener = UnixListener::from_std(self.listener)?;
         let (passing, through) = watch::channel(None);
         tokio::spawn(accepting(
             listener,
@@ -50,7 +61,7 @@ impl Tunnel {
 }
 
 async fn accepting(
-    listener: TcpListener,
+    listener: UnixListener,
     streams: Arc<Streams<Arc<Links>>>,
     class: Class,
     dialing: watch::Receiver<Vec<PublicKey>>,
@@ -58,8 +69,8 @@ async fn accepting(
 ) {
     let mut failed: u64 = 0;
     loop {
-        let tcp = match listener.accept().await {
-            Ok((tcp, _)) => tcp,
+        let local = match listener.accept().await {
+            Ok((local, _)) => local,
             Err(error) => {
                 failed += 1;
                 if failed.is_power_of_two() {
@@ -75,12 +86,12 @@ async fn accepting(
             }
         };
         let (streams, dialing, passing) = (streams.clone(), dialing.clone(), passing.clone());
-        tokio::spawn(piped(tcp, streams, class, dialing, passing));
+        tokio::spawn(piped(local, streams, class, dialing, passing));
     }
 }
 
 async fn piped(
-    mut tcp: TcpStream,
+    mut local: UnixStream,
     streams: Arc<Streams<Arc<Links>>>,
     class: Class,
     mut dialing: watch::Receiver<Vec<PublicKey>>,
@@ -104,16 +115,33 @@ async fn piped(
                 continue;
             }
         };
-        passing.send_replace(Some(member));
+        passing.send_replace(Some(member.clone()));
+        tracing::debug!(
+            target: TARGET,
+            event = "egress_tunnel_opened",
+            %member,
+            "a connection through the halo node's tunnel went to a member"
+        );
         let mut stream = Box::pin(stream);
-        if let Err(error) = tokio::io::copy_bidirectional(&mut tcp, &mut stream).await {
-            tracing::debug!(
+        match tokio::io::copy_bidirectional(&mut local, &mut stream).await {
+            Ok((asked, answered)) => tracing::debug!(
+                target: TARGET,
+                event = "egress_tunnel_ended",
+                %member,
+                asked,
+                answered,
+                "a connection through the halo node's tunnel ended"
+            ),
+            Err(error) => tracing::debug!(
                 target: TARGET,
                 event = "egress_tunnel_cut",
                 %error,
                 "a connection through the halo node's tunnel ended with an error"
-            );
+            ),
         }
         return;
     }
 }
+
+#[cfg(test)]
+mod tests;

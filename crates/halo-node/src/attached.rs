@@ -11,20 +11,17 @@ use axum::http::{HeaderName, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
 use futures::{SinkExt as _, StreamExt as _};
+use node_client::Client;
 use node_client::wire::route;
 use tokio_tungstenite::tungstenite;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 struct Attached {
-    source: String,
-    http: reqwest::Client,
+    source: Client,
 }
 
-pub(crate) fn routes(source: String) -> Router {
-    let attached = Arc::new(Attached {
-        source,
-        http: reqwest::Client::new(),
-    });
+pub(crate) fn routes(source: Client) -> Router {
+    let attached = Arc::new(Attached { source });
     Router::new()
         .route(&format!("{}/{{*program}}", route::CHANGES), get(socket))
         .route(&format!("{}/{{*program}}", route::WATCH), get(socket))
@@ -43,8 +40,9 @@ async fn socket(
     upgrade: WebSocketUpgrade,
 ) -> Response {
     let at = uri.path_and_query().map_or(uri.path(), |at| at.as_str());
-    let url = format!("{}{at}", attached.source.replacen("http", "ws", 1));
-    upgrade.on_upgrade(move |socket| relayed_socket(socket, url))
+    let url = format!("{}{at}", attached.source.base().replacen("http", "ws", 1));
+    let source = attached.source.clone();
+    upgrade.on_upgrade(move |socket| relayed_socket(socket, source, url))
 }
 
 fn unreached(status: StatusCode, said: impl std::fmt::Display) -> Response {
@@ -74,9 +72,9 @@ impl Attached {
             .uri
             .path_and_query()
             .map_or(parts.uri.path(), |at| at.as_str());
-        let url = format!("{}{at}", self.source);
+        let url = format!("{}{at}", self.source.base());
         let body = reqwest::Body::wrap_stream(body.into_data_stream());
-        let mut asked = self.http.request(parts.method, url).body(body);
+        let mut asked = self.source.http().request(parts.method, url).body(body);
         for (name, value) in parts.headers.iter().filter(|(name, _)| forwarded(name)) {
             asked = asked.header(name, value);
         }
@@ -97,14 +95,14 @@ impl Attached {
     }
 }
 
-async fn relayed_socket(mut socket: WebSocket, url: String) {
+async fn relayed_socket(mut socket: WebSocket, source: Client, url: String) {
     let unbounded = WebSocketConfig {
         max_message_size: None,
         max_frame_size: None,
         ..WebSocketConfig::default()
     };
-    let connected = tokio_tungstenite::connect_async_with_config(url, Some(unbounded), false).await;
-    let Ok((far, _)) = connected else {
+    let connected = source.websocket(url, Some(unbounded)).await;
+    let Ok(far) = connected else {
         let _ = socket.close().await;
         return;
     };

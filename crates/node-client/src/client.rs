@@ -32,6 +32,7 @@ pub struct Pooled<S> {
 pub struct Client {
     http: reqwest::Client,
     base: String,
+    unix: Option<Arc<std::path::PathBuf>>,
     patient: bool,
     asker: Option<commonware_cryptography::ed25519::PrivateKey>,
     pass: Arc<Mutex<Option<String>>>,
@@ -42,10 +43,26 @@ impl Client {
         Client {
             http: reqwest::Client::new(),
             base: base.into(),
+            unix: None,
             patient: false,
             asker: None,
             pass: Arc::default(),
         }
+    }
+
+    #[cfg(unix)]
+    pub fn over_unix(path: std::path::PathBuf) -> Result<Client> {
+        let http = reqwest::Client::builder()
+            .unix_socket(path.clone())
+            .build()?;
+        Ok(Client {
+            http,
+            base: LOCAL.to_owned(),
+            unix: Some(Arc::new(path)),
+            patient: false,
+            asker: None,
+            pass: Arc::default(),
+        })
     }
 
     pub fn patient(self) -> Client {
@@ -130,6 +147,10 @@ impl Client {
         );
         tokio::time::sleep(*pause).await;
         *pause = (*pause * 2).min(AWAY_LAST);
+    }
+
+    pub fn http(&self) -> &reqwest::Client {
+        &self.http
     }
 
     pub fn base(&self) -> &str {
@@ -639,7 +660,7 @@ impl Client {
         path: String,
     ) -> Result<impl Stream<Item = Result<T>> + Unpin + use<T>> {
         let base = format!("{}{path}", self.base.replacen("http", "ws", 1));
-        let (socket, _) = self
+        let socket = self
             .answering(|| {
                 let base = base.clone();
                 async move {
@@ -652,9 +673,9 @@ impl Client {
                         max_frame_size: None,
                         ..WebSocketConfig::default()
                     };
-                    let connected =
-                        tokio_tungstenite::connect_async_with_config(url, Some(unbounded), false);
-                    connected.await.map_err(handshake_refused)
+                    self.websocket(url, Some(unbounded))
+                        .await
+                        .map_err(handshake_refused)
                 }
             })
             .await?;
@@ -666,13 +687,29 @@ impl Client {
         })
     }
 
+    pub async fn websocket(
+        &self,
+        url: String,
+        config: Option<WebSocketConfig>,
+    ) -> std::result::Result<Socket, tokio_tungstenite::tungstenite::Error> {
+        #[cfg(unix)]
+        if let Some(path) = &self.unix {
+            let local = tokio::net::UnixStream::connect(path.as_path()).await?;
+            let (socket, _) =
+                tokio_tungstenite::client_async_with_config(url, local, config).await?;
+            return Ok(Box::new(socket));
+        }
+        let (socket, _) = tokio_tungstenite::connect_async_with_config(url, config, false).await?;
+        Ok(Box::new(socket))
+    }
+
     pub async fn forward<R, W>(&self, frame: &Frame, input: R, mut output: W) -> Result<()>
     where
         R: tokio::io::AsyncRead + Unpin,
         W: tokio::io::AsyncWrite + Unpin,
     {
         let url = format!("{}{}", self.base.replacen("http", "ws", 1), route::FORWARD);
-        let (socket, _) = tokio_tungstenite::connect_async(url).await?;
+        let socket = self.websocket(url, None).await?;
         let (mut sink, mut source) = socket.split();
         sink.send(Message::Binary(frame.encode())).await?;
         let Some(opening) = source.next().await else {
@@ -775,8 +812,25 @@ impl<T> Drop for Changes<T> {
     }
 }
 
-type Socket =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+const LOCAL: &str = "http://localhost";
+
+pub trait Wire:
+    Stream<Item = std::result::Result<Message, tokio_tungstenite::tungstenite::Error>>
+    + futures::Sink<Message, Error = tokio_tungstenite::tungstenite::Error>
+    + Send
+    + Unpin
+{
+}
+
+impl<T> Wire for T where
+    T: Stream<Item = std::result::Result<Message, tokio_tungstenite::tungstenite::Error>>
+        + futures::Sink<Message, Error = tokio_tungstenite::tungstenite::Error>
+        + Send
+        + Unpin
+{
+}
+
+pub type Socket = Box<dyn Wire>;
 
 async fn read_changes<T: BorshDeserialize>(
     mut socket: Socket,

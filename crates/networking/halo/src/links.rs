@@ -626,7 +626,10 @@ impl Links {
             match futures::future::select(attempts.next(), heard).await {
                 Either::Left((None, _)) => break,
                 Either::Left((Some(Ok(())), _)) => return Attempt::Linked,
-                Either::Left((Some(Err(error)), _)) => unanswered |= error.unanswered(),
+                Either::Left((Some(Err(error)), _)) => {
+                    tracing::debug!(target: "ducktape::halo", peer = %to, %error, reason = "undialed", "one of halo's dials to a member failed");
+                    unanswered |= error.unanswered();
+                }
                 Either::Right(_) => return Attempt::Told,
             }
         }
@@ -984,6 +987,8 @@ async fn carried(links: Weak<Links>, peer: PublicKey, connection: quinn::Connect
     let ended = futures::future::select(streams, datagrams);
     futures::future::select(ended, said).await;
     if let Some(links) = links.upgrade() {
+        let why = connection.close_reason();
+        tracing::debug!(target: "ducktape::halo", %peer, reason = ?why, "halo lost a link to a member");
         links.lost(&peer, &connection);
     }
 }

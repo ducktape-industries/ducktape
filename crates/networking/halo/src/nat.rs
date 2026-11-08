@@ -1,6 +1,7 @@
 //! Routers for tests on an internet held in memory. An open router lets in anything; a cone one
 //! keeps one public port per host (the host's own when free) and lets in only what comes from a
-//! remote the host sent to; a symmetric one maps each remote apart.
+//! remote the host sent to; a symmetric one maps each remote apart; a firewalled one refuses every
+//! send and lets nothing in, as a host whose outbound UDP a filter denies.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -22,6 +23,7 @@ pub enum Kind {
     Open,
     Cone,
     Symmetric,
+    Firewalled,
 }
 
 #[derive(Clone, Default)]
@@ -130,7 +132,7 @@ impl Router {
             Kind::Open | Kind::Cone => {
                 host.mapping(None)?;
             }
-            Kind::Symmetric => {
+            Kind::Symmetric | Kind::Firewalled => {
                 self.bind(port, Filter::Nothing, host.arrived.clone())?;
             }
         }
@@ -198,6 +200,7 @@ impl AsyncUdpSocket for Host {
     fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
         let to = transmit.destination;
         let remote = match self.router.kind {
+            Kind::Firewalled => return Err(io::ErrorKind::PermissionDenied.into()),
             Kind::Open | Kind::Cone => None,
             Kind::Symmetric => Some(to),
         };
