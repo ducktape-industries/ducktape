@@ -25,6 +25,9 @@ LAB_REPO = "duck://duckpond-725bcad1/forge/programs-lab"
 LAB_COMMIT = "c0c6ecbab6806ef4ca26a8559b419dca05f12d77"
 BOARD_REPO = "duck://duckpond-725bcad1/forge/chief-main"
 BOARD_COMMIT = "0be06c2cca7b31a9503d488a4e4833d3aba059ce"
+GIT_CONFIG_COUNT = "1"
+GIT_CONFIG_KEY_0 = "duck.duckpond-725bcad1.node"
+GIT_CONFIG_VALUE_0 = "https://duckpond.ducktape.industries"
 
 [[jobs]]
 id = "web"
@@ -38,6 +41,9 @@ steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.s
 DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape"
 APP_REPO = "duck://duckpond-725bcad1/forge/app"
 APP_REV = "d501decc8ac30edf6a596006963577b0d3b113a6"
+GIT_CONFIG_COUNT = "1"
+GIT_CONFIG_KEY_0 = "duck.duckpond-725bcad1.node"
+GIT_CONFIG_VALUE_0 = "https://duckpond.ducktape.industries"
 
 [[jobs]]
 id = "linux-x86_64"
@@ -50,6 +56,9 @@ steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.s
 
 [jobs.env]
 DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape"
+GIT_CONFIG_COUNT = "1"
+GIT_CONFIG_KEY_0 = "duck.duckpond-725bcad1.node"
+GIT_CONFIG_VALUE_0 = "https://duckpond.ducktape.industries"
 
 [[jobs]]
 id = "linux-aarch64"
@@ -62,6 +71,9 @@ steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.s
 
 [jobs.env]
 DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape"
+GIT_CONFIG_COUNT = "1"
+GIT_CONFIG_KEY_0 = "duck.duckpond-725bcad1.node"
+GIT_CONFIG_VALUE_0 = "https://duckpond.ducktape.industries"
 
 [[jobs]]
 id = "macos-aarch64"

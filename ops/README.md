@@ -37,6 +37,8 @@ names it in `DUCKTAPE_WEB_URL` and `DUCKTAPE_WEB_SHA256`. `ops/release-ducktape.
 
 The four compute-machine checks run on `trusted` besides `pods`: actions-pods starts a run on that label through egress `compute-trusted`, whose route takes only offers of the providers duckpond trusts (resources `Selector::Provider`). Any member may offer compute, so what validators and every downloader run is built only where the release names.
 
+A compute run reads none of its machine user's home, so a host's `git duck login` is invisible to it. Each of those four checks names duckpond's node in its own env instead (`GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_0` `duck.duckpond-725bcad1.node`, `GIT_CONFIG_VALUE_0` `https://duckpond.ducktape.industries`), which git-remote-duck reads for the script's clones and cargo's `duck://` dependencies alike, so any trusted machine builds a release with no git config of its own.
+
 `mirror` publishes only over an older release (`release.json`'s time), so a
 rerun of an older commit changes nothing. `ducktape.industries/start` links
 each binary at `DUCKTAPE_PUBLISHED` by those names.
