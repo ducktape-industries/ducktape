@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installs a compute machine's toolchain folder DEST (a [machine] toolchains entry): Rust 1.96.1 with rustfmt, clippy and every target core, programs and app's rust-toolchain.toml name, binaryen 132 (wasm-opt), wasm-tools, cargo-deny, and the env the machine sets.
+# Installs a compute machine's toolchain folder DEST (a [machine] toolchains entry): Rust 1.96.1 with rustfmt, clippy and every target core, programs and app's rust-toolchain.toml name, binaryen 132 (wasm-opt), wasm-tools, cargo-deny, zig with cargo-zigbuild (the aarch64 Linux cross linker), and the env the machine sets.
 # Usage: ops/toolchain/install DEST, as the host's root, e.g. ops/toolchain/install /opt/toolchains/rust-1.96.1; it builds DEST.new, then swaps it in and keeps the folder it replaces as DEST.old.
 set -eu
 dest=${1:?usage: ops/toolchain/install DEST}
@@ -9,6 +9,9 @@ binaryen_version=132
 binaryen_sha256=195ddc94f9bc89f45abdabb0b9eea86023d727ba90eac8b35b80f2544fc30572
 wasm_tools_version=1.262.0
 cargo_deny_version=0.20.2
+zig_version=0.17.1
+zig_sha256=3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+cargo_zigbuild_version=0.24.1
 targets=wasm32-unknown-unknown,x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu,aarch64-apple-darwin,aarch64-unknown-linux-musl,aarch64-linux-android,x86_64-linux-android,aarch64-apple-ios,aarch64-apple-ios-sim
 new="$dest.new"
 tmp=$(mktemp -d)
@@ -25,11 +28,19 @@ echo "$binaryen_sha256  $tmp/binaryen.tar.gz" | sha256sum --check
 tar -xzf "$tmp/binaryen.tar.gz" -C "$new" --strip-components=1
 CARGO_HOME="$tmp/cargo" cargo install --locked --root "$new" wasm-tools --version "$wasm_tools_version"
 CARGO_HOME="$tmp/cargo" cargo install --locked --root "$new" cargo-deny --version "$cargo_deny_version"
+curl -fsSL -o "$tmp/zig.tar.xz" "https://ziglang.org/download/$zig_version/zig-x86_64-linux-$zig_version.tar.xz"
+echo "$zig_sha256  $tmp/zig.tar.xz" | sha256sum --check
+mkdir -p "$new/zig"
+tar -xJf "$tmp/zig.tar.xz" -C "$new/zig" --strip-components=1
+ln -s ../zig/zig "$new/bin/zig"
+CARGO_HOME="$tmp/cargo" cargo install --locked --root "$new" cargo-zigbuild --version "$cargo_zigbuild_version"
 rm -f "$new/env" "$new/env.fish" "$new/env.nu"
-printf '%s\n' 'RUSTUP_HOME=${TOOLCHAIN}/rustup' 'CARGO_HOME=${CACHE}/cargo' 'CARGO_TARGET_DIR=${CACHE}/target' 'CARGO_INCREMENTAL=0' > "$new/env"
+printf '%s\n' 'RUSTUP_HOME=${TOOLCHAIN}/rustup' 'CARGO_HOME=${CACHE}/cargo' 'CARGO_TARGET_DIR=${CACHE}/target' 'CARGO_INCREMENTAL=0' 'ZIG_GLOBAL_CACHE_DIR=${CACHE}/zig' > "$new/env"
 "$new/bin/wasm-opt" --version
 "$new/bin/wasm-tools" --version
 "$new/bin/cargo" --version
+"$new/bin/zig" version
+"$new/bin/cargo-zigbuild" --version
 "$new/bin/rustup" target list --installed
 rm -rf "$dest.old"
 if [ -e "$dest" ]; then mv "$dest" "$dest.old"; fi

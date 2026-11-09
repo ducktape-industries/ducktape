@@ -68,12 +68,12 @@ export DUCKTAPE_PROGRAMS_SHA256="$sha"
 web_sha=$(cat "$NEEDS/web/web.sha256")
 export DUCKTAPE_WEB_URL="$published/web-$web_sha.tar.zst"
 export DUCKTAPE_WEB_SHA256="$web_sha"
+build=build
 if [[ "$what" == aarch64-unknown-linux-gnu && "$(uname -m)" != aarch64 ]]; then
-  export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
-  export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
+  build=zigbuild
 fi
 cd "$repo"
-cargo build --locked --release -p node-bin -p halo-bin --target "$what"
+cargo "$build" --locked --release -p node-bin -p halo-bin --target "$what"
 for binary in ducktape halo; do
   name=$binary-$platform
   cp "${CARGO_TARGET_DIR:-$repo/target}/$what/release/$binary" "$out/$name"

@@ -31,7 +31,7 @@ names it in `DUCKTAPE_WEB_URL` and `DUCKTAPE_WEB_SHA256`. `ops/release-ducktape.
 | `programs` | a compute machine (actions-pods, toolchain `rust-1.96.1`) | `programs-<sha256>.tar.zst`, `programs.sha256`, `release.json` (this core commit and its time, the programs commit `PROGRAMS_REV` resolved to, `LAB_COMMIT`, `BOARD_COMMIT`, the pack's name) |
 | `web` | a compute machine, with the host's `brotli` | `web-<sha256>.tar.zst` (app `ops/web/build.sh` at the workflow's `APP_REV`), `web.sha256` |
 | `linux-x86_64` | a compute machine | `ducktape-linux-x86_64` and `halo-linux-x86_64` (the halo binary, `halo-bin`), each with its `.sha256` |
-| `linux-aarch64` | a compute machine, cross-linked with the host's Debian `gcc-aarch64-linux-gnu` | `ducktape-linux-aarch64` and `halo-linux-aarch64`, each with its `.sha256` |
+| `linux-aarch64` | a compute machine, cross-built with `cargo zigbuild` (zig and cargo-zigbuild from the toolchain, `toolchain/install`) where the host isn't aarch64 | `ducktape-linux-aarch64` and `halo-linux-aarch64`, each with its `.sha256` |
 | `macos-aarch64` | the mac relay (44), once it lists the step | `ducktape-macos-aarch64` and `halo-macos-aarch64`, each with its `.sha256` |
 | `mirror` | the signer (63), app `ops/signer/ducktape-mirror.sh` | uploads to R2 under `ducktape/`: both packs, each binary and its `.sha256`, then `release.json` |
 
@@ -210,14 +210,16 @@ A roll to a new node contract follows `node-roll/README.md`: who is told, what i
   target core's, programs' and app's `rust-toolchain.toml` name (a run
   can't add one, since the folder is read-only to it), binaryen 132 and
   wasm-tools 1.262.0 (which `make wasm-program` needs), cargo-deny 0.20.2,
-  and the folder's `env`: `RUSTUP_HOME` in the folder, `CARGO_HOME` and
-  `CARGO_TARGET_DIR` in the run's `$CACHE`, and `CARGO_INCREMENTAL=0`,
+  zig 0.17.1 with cargo-zigbuild 0.24.1 (release-ducktape's aarch64 Linux
+  cross build, zig bringing its own glibc targets, so no host cross
+  compiler or sysroot), and the folder's `env`: `RUSTUP_HOME` in the folder, `CARGO_HOME` and
+  `CARGO_TARGET_DIR` and `ZIG_GLOBAL_CACHE_DIR` in the run's `$CACHE`, and `CARGO_INCREMENTAL=0`,
   since a cache line would only gather incremental sessions. It builds `DEST.new` and swaps
   it in, keeping the folder it replaced as `DEST.old`, so a run already
   started keeps its own. lat1 and zk2 hold it at
   `/opt/toolchains/rust-1.96.1`. A run can't install a package, so the
   host holds what release-ducktape's jobs call outside the folder:
-  `brotli`, `gcc-aarch64-linux-gnu` and `libc6-dev-arm64-cross`.
+  `brotli` and `clang` (wasm32 C builds of the web check).
 - `toolchain/install-node DEST`, run as root on a build host, installs a
   Node.js toolchain folder the same way: Node.js v26.13.0 (node, npm, npx)
   from nodejs.org's linux-x64 tarball, checked against its pinned sha256,
