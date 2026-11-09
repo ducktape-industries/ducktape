@@ -56,31 +56,6 @@ fn heights(closes: &Closes) -> Vec<u64> {
     heights
 }
 
-const ONE: NetworkId = [1; 32];
-const TWO: NetworkId = [2; 32];
-
-#[test]
-fn a_record_goes_once_every_linked_network_holds_a_header_of_its_height_or_later() {
-    let dir = tempfile::tempdir().unwrap();
-    let closes = closes(dir.path(), &[1, 2, 3, 4]);
-    closes.held(ONE, closed(3).height, [ONE, TWO]).unwrap();
-    assert_eq!(epochs(&closes), [1, 2, 3, 4]);
-    closes.held(TWO, closed(2).height, [ONE, TWO]).unwrap();
-    assert_eq!(epochs(&closes), [2, 3, 4]);
-    closes.held(TWO, closed(4).height, [ONE, TWO]).unwrap();
-    assert_eq!(epochs(&closes), [3, 4]);
-    assert_eq!(closes.of(3).map(|closed| closed.height), Some(23));
-    assert_eq!(closes.of(2), None);
-}
-
-#[test]
-fn no_record_goes_while_no_network_is_linked() {
-    let dir = tempfile::tempdir().unwrap();
-    let closes = closes(dir.path(), &[1, 2]);
-    closes.held(ONE, closed(2).height, []).unwrap();
-    assert_eq!(epochs(&closes), [1, 2]);
-}
-
 #[test]
 fn every_kept_record_is_read_back_whole_when_the_node_opens_its_history_again() {
     let dir = tempfile::tempdir().unwrap();
@@ -88,15 +63,16 @@ fn every_kept_record_is_read_back_whole_when_the_node_opens_its_history_again() 
     let reopened = opened(dir.path());
     assert_eq!(epochs(&reopened), [1, 2, 3]);
     for epoch in [1, 2, 3] {
-        assert_eq!(reopened.of(epoch).as_deref(), Some(&closed(epoch)));
+        let height = closed(epoch).height;
+        assert_eq!(reopened.at(height).as_deref(), Some(&closed(epoch)));
     }
 }
 
 #[test]
-fn a_record_dropped_once_every_link_holds_its_height_stays_dropped_when_the_node_opens_again() {
+fn a_record_forgotten_stays_forgotten_when_the_node_opens_again() {
     let dir = tempfile::tempdir().unwrap();
     let closes = closes(dir.path(), &[1, 2, 3, 4]);
-    closes.held(ONE, closed(3).height, [ONE]).unwrap();
+    closes.forget_before(closed(3).height).unwrap();
     drop(closes);
     let reopened = opened(dir.path());
     assert_eq!(epochs(&reopened), [3, 4]);
@@ -113,7 +89,7 @@ fn an_epoch_keeps_its_first_close_and_its_newest() {
         closes.keep(inside(1, height)).unwrap();
     }
     assert_eq!(heights(&closes), [7, 11]);
-    assert_eq!(closes.of(1).map(|closed| closed.height), Some(7));
+    assert_eq!(closes.at(7).as_deref(), Some(&closed(1)));
     assert_eq!(closes.at(11).as_deref(), Some(&inside(1, 11)));
     assert_eq!(closes.at(9), None);
     drop(closes);

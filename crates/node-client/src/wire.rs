@@ -9,8 +9,6 @@ use borsh::{BorshDeserialize, BorshSerialize};
 
 pub const NODE_CONTRACT: u32 = 13;
 pub const ADMIN: &str = "$admin";
-pub const EGRESS: &str = "$egress";
-pub const MODEL_ACCOUNTS: &str = "$model-accounts";
 pub const CONSENT: &str = "$consent";
 pub const HOLD_HEADER: &str = "ducktape-hold";
 pub const READ_HEADER: &str = "ducktape-read";
@@ -26,6 +24,7 @@ pub mod route {
     pub const STORAGE_HOLDINGS: &str = "/v1/storage/holdings";
     pub const SUBMIT: &str = "/v1/submit";
     pub const QUERY: &str = "/v1/query";
+    pub const SCAN: &str = "/v1/scan";
     pub const BLOB_GET: &str = "/v1/blob/get";
     pub const BLOB_PUT: &str = "/v1/blob/put";
     pub const BLOB_PUT_PART: &str = "/v1/blob/put/part";
@@ -56,40 +55,16 @@ pub mod route {
     pub const HEALTH: &str = "/v1/health";
     pub const PROVE: &str = light::ROUTE;
     pub const ADMIN: &str = "/v1/admin";
-    pub const EGRESS_SET: &str = "/v1/egress/set";
-    pub const MODEL_ACCOUNTS: &str = "/v1/model/accounts";
     pub const SETUP: &str = "/v1/setup";
     pub const SYNC: &str = "/v1/sync";
     pub const SYNC_HOLD: &str = "/v1/sync/hold";
     pub const SNAPSHOT: &str = "/v1/snapshot";
     pub const NETWORK: &str = "/v1/network";
     pub const HALO_SELF: &str = "/v1/halo/self";
-    pub const FORWARD: &str = "/v1/forward";
-    pub const EGRESS_READ: &str = "/v1/egress/read";
     pub const FORK_AS: &str = "/v1/fork/as";
     pub const FORK_ADVANCE: &str = "/v1/fork/advance";
     pub const P2P: &str = "/v1/p2p";
     pub const METRICS: &str = "/metrics";
-}
-
-pub use egress_lane::shared::{Fetched, ReadAsk};
-
-/// How a forward's far end answered its call, before any byte of the service flows.
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub enum Forwarded {
-    /// The service took the connection; its bytes follow.
-    Opened,
-    /// The call was refused, before any connection to the service.
-    Refused(Refusal),
-}
-
-impl Forwarded {
-    pub fn of<T>(outcome: &std::result::Result<T, Refusal>) -> Forwarded {
-        match outcome {
-            Ok(_) => Forwarded::Opened,
-            Err(refusal) => Forwarded::Refused(refusal.clone()),
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -159,22 +134,6 @@ pub enum Ask {
 pub enum Admin {
     Shutdown,
     LogFilter(String),
-    EgressReload,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub struct EgressSet {
-    pub text: String,
-    pub dry: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub struct EgressPlan {
-    pub served: u64,
-    pub added: u64,
-    pub removed: u64,
-    pub changed: u64,
-    pub reach: Vec<(String, Reached)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -183,7 +142,6 @@ pub struct Found {
     pub time: u64,
     pub founder: Vec<u8>,
     pub halo: String,
-    pub services: Vec<String>,
     pub picked: Vec<String>,
 }
 
@@ -192,17 +150,6 @@ pub struct ConsentAsk {
     pub account: u64,
     pub generation: u64,
     pub expires_at: u64,
-    pub key: ConsentKey,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub enum ConsentKey {
-    Node,
-    Machine,
-}
-
-pub fn compute_service(node: &[u8]) -> String {
-    format!("compute-{}", hex::encode(node.get(..4).unwrap_or(node)))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -242,7 +189,7 @@ pub struct Offered {
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct Join {
     pub node: String,
-    pub operator: Vec<u8>,
+    pub owner: abi::role::identity::AccountNumber,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -267,7 +214,6 @@ pub struct OnboardingFile {
 pub enum SetupAsk {
     Facts,
     Found(Found),
-    Accounts(AccountsAsk),
     Join(Join),
     Catalog,
     Onboarding(OnboardingAsk),
@@ -281,10 +227,10 @@ pub enum SetupAnswer {
     },
     Founded {
         node: Vec<u8>,
-        machine: Option<Vec<u8>>,
+        halo: Vec<u8>,
+        read: Vec<String>,
     },
     Refused(String),
-    Accounts(AccountsAnswer),
     Joined {
         node: Vec<u8>,
     },
@@ -296,112 +242,6 @@ pub enum SetupAnswer {
 pub struct Sealed {
     pub to: [u8; 32],
     pub file: Vec<u8>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub enum AccountsAsk {
-    List {
-        after: Option<String>,
-        limit: Option<u32>,
-    },
-    AddKey {
-        name: String,
-        service: String,
-        base: String,
-        header: String,
-        key: Sealed,
-        headers: Vec<(String, String)>,
-    },
-    BeginLogin {
-        facts: String,
-    },
-    FinishLogin {
-        login: String,
-        pasted: Sealed,
-    },
-    Remove {
-        name: String,
-    },
-    Caught {
-        login: String,
-    },
-    LocalTools {
-        service: String,
-        dir: Option<String>,
-        manager: u64,
-        agents: Vec<u64>,
-    },
-    Recipient,
-    Held {
-        after: Option<String>,
-        limit: Option<u32>,
-    },
-    MembersAdd {
-        add: bool,
-    },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, BorshSerialize, BorshDeserialize)]
-pub enum Asker {
-    Operator,
-    Member(u64),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub struct HeldAccount {
-    pub name: String,
-    pub service: String,
-    pub base: String,
-    pub kind: String,
-    pub owner: Option<u64>,
-    pub needs_login: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub struct ListedAccount {
-    pub name: String,
-    pub service: String,
-    pub base: String,
-    pub kind: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub enum AccountsAnswer {
-    Accounts {
-        accounts: Vec<ListedAccount>,
-        next: Option<String>,
-    },
-    Begun {
-        login: String,
-        url: String,
-    },
-    Added {
-        name: String,
-    },
-    Removed {
-        name: String,
-    },
-    LocalTools {
-        service: Option<String>,
-    },
-    Recipient {
-        recipient: [u8; 32],
-    },
-    Held {
-        accounts: Vec<HeldAccount>,
-        next: Option<String>,
-        asker: Asker,
-        members_add: bool,
-    },
-    MembersAdd {
-        add: bool,
-    },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub enum Reached {
-    Answered(u16),
-    Failed(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]

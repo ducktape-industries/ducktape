@@ -34,13 +34,6 @@ impl<E: Context> Clone for Ctx<E> {
 
 pub(crate) struct Stopped(Error);
 
-pub(crate) enum EgressSigner {
-    Node,
-    Operator,
-    Granted,
-    Stranger,
-}
-
 impl IntoResponse for Stopped {
     fn into_response(self) -> Response {
         (StatusCode::INTERNAL_SERVER_ERROR, self.0.to_string()).into_response()
@@ -75,17 +68,8 @@ impl<E: Context> Ctx<E> {
         &self,
         asked: &crate::wire::ConsentAsk,
     ) -> std::result::Result<crate::wire::Consented, abi::Refusal> {
-        let key = match asked.key {
-            crate::wire::ConsentKey::Node => &self.daemon.key,
-            crate::wire::ConsentKey::Machine => self.daemon.machine.as_ref().ok_or_else(|| {
-                abi::Refusal::new(
-                    abi::reason::NOT_FOUND,
-                    "this node holds no machine.key: it offers no compute".to_owned(),
-                )
-            })?,
-        };
         let network = &self.daemon.descriptor.network;
-        Ok(crate::server::consented(key, network, asked))
+        Ok(crate::server::consented(&self.daemon.key, network, asked))
     }
 
     pub(crate) fn catalog(&self) -> &crate::catalog::online::Online {
@@ -133,6 +117,21 @@ impl<E: Context> Ctx<E> {
         query: crate::wire::Query,
     ) -> Result<std::result::Result<(ProgramId, host::Queried), Refusal>> {
         crate::query::answer(
+            &self.daemon.current,
+            self.tips(),
+            &self.daemon.finalized,
+            query,
+            self.network_id(),
+            || self.now(),
+        )
+        .await
+    }
+
+    pub(crate) async fn scan(
+        &self,
+        query: crate::wire::Query,
+    ) -> Result<std::result::Result<Vec<abi::Entry>, Refusal>> {
+        crate::query::scan(
             &self.daemon.current,
             self.tips(),
             &self.daemon.finalized,
@@ -258,33 +257,13 @@ impl<E: Context> Ctx<E> {
         self.daemon.shutdown.send_replace(true);
     }
 
-    pub(crate) fn reload_egress(&self) -> std::result::Result<(), crate::egress::config::Refused> {
-        self.daemon.egress.reload()
-    }
-
-    pub(crate) fn halo_beside(&self) -> Option<crate::Client> {
-        self.daemon.egress.beside()
-    }
-
-    pub(crate) fn refresh_crosspond(
-        &self,
-    ) -> std::result::Result<(), crate::egress::config::Refused> {
-        self.daemon.egress.refresh()
-    }
-
-    pub(crate) fn egress_signer(&self, signer: &[u8]) -> std::io::Result<EgressSigner> {
+    pub(crate) fn operates(&self, signer: &[u8]) -> node_home::Result<bool> {
         let own = signer == self.daemon.identity.as_slice();
         if own {
-            return Ok(EgressSigner::Node);
+            return Ok(true);
         }
-        let grants = self.daemon.egress.grants()?;
-        if !grants.iter().any(|key| key.as_slice() == signer) {
-            return Ok(EgressSigner::Stranger);
-        }
-        match self.daemon.egress.operator()?.as_deref() == Some(signer) {
-            true => Ok(EgressSigner::Operator),
-            false => Ok(EgressSigner::Granted),
-        }
+        let operator = node_home::Workspace::at(self.daemon.dir.clone()).operator()?;
+        Ok(operator.as_deref() == Some(signer))
     }
 
     pub(crate) fn block_time(&self) -> std::time::Duration {
@@ -326,10 +305,6 @@ impl<E: Context> Ctx<E> {
 
     pub(crate) fn halo(self) -> Arc<halo::Halo> {
         self.daemon.halo.clone()
-    }
-
-    pub(crate) fn forwarding(self) -> Arc<Daemon<E>> {
-        self.daemon
     }
 
     pub(crate) fn answered(&self, answered: crate::server::Answered) {

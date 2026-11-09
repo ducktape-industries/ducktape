@@ -129,6 +129,7 @@ pub(crate) struct Health {
     slow: Vec<Slow>,
     remembered: Remembered,
     members: Vec<Member>,
+    halo: Vec<HaloLinked>,
     roles: BTreeMap<String, String>,
 }
 
@@ -180,6 +181,27 @@ struct ByProgram {
 struct Member {
     key: String,
     signed: Option<u64>,
+}
+
+/// A key this node holds an open halo link to: a member or a halo client, and since when.
+#[derive(Debug, PartialEq, Serialize)]
+struct HaloLinked {
+    key: String,
+    member: bool,
+    path: &'static str,
+    since_ms: u64,
+}
+
+fn halo_linked(linked: ::halo::Linked) -> HaloLinked {
+    HaloLinked {
+        key: hex::encode(linked.key.as_ref()),
+        member: linked.member,
+        path: match linked.path {
+            ::halo::Path::Direct => "direct",
+            ::halo::Path::Relayed => "relayed",
+        },
+        since_ms: linked.since_ms,
+    }
 }
 
 impl<E: Context> Daemon<E> {
@@ -247,6 +269,7 @@ impl<E: Context> Daemon<E> {
             slow,
             remembered: tally(&remembered),
             members,
+            halo: self.halo.connected().into_iter().map(halo_linked).collect(),
             roles,
         }))
     }

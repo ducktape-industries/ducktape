@@ -28,10 +28,10 @@ use commonware_runtime::Metrics;
 
 pub use abi::role::halo::{Lane, LaneId};
 pub use class::Class;
-pub use links::{Carried, Links, Path, Queues, Unintroduced};
+pub use links::{Carried, Linked, Links, Path, Queues, Unintroduced};
 pub use members::{Members, Seat};
 pub use pacer::{Paced, Pacer};
-pub use plane::{Datagrams, Inbound, Plane, Streams, Taken};
+pub use plane::{Datagrams, Inbound, Plane, Refusal, Streams, Taken};
 pub use quic::Udp;
 pub use reach::{Https, RELAY_ROUTE, Reach, Reached, SEEN_ROUTE};
 pub use relay::Pipe;
@@ -45,6 +45,20 @@ pub struct Config {
     pub udp: Udp,
     pub queues: Queues,
     pub reach: Arc<dyn Reach>,
+}
+
+/// Makes keys reachable as peers, for a binding that does not own the halo.
+#[derive(Clone)]
+pub struct Peering {
+    links: Arc<Links>,
+    members: Arc<Members>,
+}
+
+impl Peering {
+    pub fn peer(&self, peers: impl IntoIterator<Item = Seat>) {
+        let changed = self.members.peer(peers);
+        self.links.peered(changed);
+    }
 }
 
 pub struct Halo {
@@ -102,12 +116,23 @@ impl Halo {
     }
 
     pub fn peer(&self, peers: impl IntoIterator<Item = Seat>) {
-        let changed = self.members.peer(peers);
-        self.links.peered(changed);
+        self.peering().peer(peers);
+    }
+
+    pub fn peering(&self) -> Peering {
+        Peering {
+            links: self.links.clone(),
+            members: self.members.clone(),
+        }
     }
 
     pub async fn linked(&self, member: &PublicKey) {
         self.links.linked(member).await;
+    }
+
+    /// Every key this node holds an open link to now, members and halo clients alike.
+    pub fn connected(&self) -> Vec<Linked> {
+        self.links.connected()
     }
 
     pub async fn direct(&self, member: &PublicKey) {

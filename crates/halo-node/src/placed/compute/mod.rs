@@ -1,0 +1,58 @@
+//! A placed program's confined runs (`process` Confined): each in its own work tree under its
+//! placement's folder, wrapped in bubblewrap with Landlock and seccomp inside, its log and out kept.
+pub(crate) mod backend;
+pub(crate) mod cache;
+pub(crate) mod decide;
+pub(crate) mod group;
+pub(crate) mod out;
+pub(crate) mod run;
+pub(crate) mod wrap;
+
+pub(crate) const TARGET: &str = "halo::compute";
+
+pub(crate) struct Machine {
+    pub(crate) read: Vec<std::path::PathBuf>,
+    pub(crate) connect: Option<Vec<u16>>,
+    pub(crate) toolchains: std::collections::BTreeMap<String, std::path::PathBuf>,
+}
+
+pub(crate) fn blob_text(id: &abi::BlobId) -> String {
+    let kind = match id.kind() {
+        abi::HashKind::Sha256 => "sha256",
+        abi::HashKind::Sha1 => "sha1",
+    };
+    format!("{kind}:{}", hex::encode(id.digest()))
+}
+
+pub(crate) fn blob_id(text: &str) -> Result<abi::BlobId, String> {
+    let (kind, digest) = text
+        .split_once(':')
+        .ok_or("a blob id is sha256:<hex> or sha1:<hex>")?;
+    let digest = hex::decode(digest).sentence()?;
+    match kind {
+        "sha256" => Ok(abi::BlobId::Sha256(
+            digest
+                .try_into()
+                .map_err(|_| "a sha256 digest is 32 bytes")?,
+        )),
+        "sha1" => Ok(abi::BlobId::Sha1(
+            digest.try_into().map_err(|_| "a sha1 digest is 20 bytes")?,
+        )),
+        other => Err(format!("unknown hash kind {other}")),
+    }
+}
+
+pub(crate) struct Talk {
+    pub(crate) client: node_client::Client,
+    pub(crate) key: commonware_cryptography::ed25519::PrivateKey,
+}
+
+pub(crate) trait Sentence<T> {
+    fn sentence(self) -> Result<T, String>;
+}
+
+impl<T, E: std::fmt::Display> Sentence<T> for Result<T, E> {
+    fn sentence(self) -> Result<T, String> {
+        self.map_err(|error| error.to_string())
+    }
+}

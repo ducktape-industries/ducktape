@@ -49,8 +49,7 @@ const EVERY_KEY: &str = "listen = \"127.0.0.1:9000\"\n\
                          live_lane_backlog = 4\n\
                          live_lane_per_sender = 16\n\
                          live_linger_ms = 700\n\
-                         egress_lane_backlog = 2\n\
-                         forward_lane_backlog = 3\n\
+                         halo_lane_backlog = 2\n\
                          state_lane_backlog = 6\n\
                          query_fuel = 5000000\n\
                          proven_closes = 5\n\
@@ -82,8 +81,7 @@ fn every_key() -> Settings {
             live_lane_backlog: Some(count(4)),
             live_lane_per_sender: Some(count(16)),
             live_linger_ms: NonZeroU64::new(700),
-            egress_lane_backlog: Some(count(2)),
-            forward_lane_backlog: Some(count(3)),
+            halo_lane_backlog: Some(count(2)),
             state_lane_backlog: Some(count(6)),
             query_fuel: NonZeroU64::new(5_000_000),
             proven_closes: Some(count(5)),
@@ -93,7 +91,6 @@ fn every_key() -> Settings {
             certification_timeout_ms: Some(6000),
             timeout_retry_ms: Some(2000),
         },
-        machine: None,
         light: None,
     }
 }
@@ -139,8 +136,7 @@ fn a_count_the_file_names_must_be_nonzero_and_fit_a_tokio_semaphore() {
         "halo_datagrams",
         "blob_serves_in_flight",
         "blob_backlog",
-        "egress_lane_backlog",
-        "forward_lane_backlog",
+        "halo_lane_backlog",
         "state_lane_backlog",
     ] {
         assert!(
@@ -203,8 +199,7 @@ fn file_only_settings_reach_the_config() {
             live_lane_backlog: count(4),
             live_lane_per_sender: count(16),
             live_linger: Duration::from_millis(700),
-            egress_lane_backlog: count(2),
-            forward_lane_backlog: count(3),
+            halo_lane_backlog: count(2),
             state_lane_backlog: count(6),
             rpc_cpus: None,
             rpc_blocking_threads: None,
@@ -425,39 +420,7 @@ fn load_reads_the_file_under_the_flags() {
 }
 
 #[test]
-fn a_machine_table_parses_and_refuses_a_key_or_a_quantity_it_does_not_know() {
-    let text = "[machine]\ncpus = \"6-7\"\nnice = 10\nmemory = \"32Gi\"\nwork = \"/var/lib/ducktape-work\"\n\
-                secret = \"/etc/ducktape/machine.secret\"\nbwrap = \"/opt/bwrap/bin/bwrap\"\n\
-                [[machine.machines]]\nname = \"lat\"\nlabels = [\"builds=yes\"]\n\
-                capacity = 2\nserves = 7\nservice = \"compute-lat\"\nlisten = \"127.0.0.1:8850\"\n\
-                read = [\"/usr\", \"/etc\"]\nconnect = [443]\ncache = \"/var/cache/ducktape\"\n\
-                [machine.machines.toolchains]\nrust = \"/opt/toolchains/rust\"\n";
-    let machine = Settings::parse(text).unwrap().machine.unwrap();
-    assert_eq!(
-        machine,
-        MachineSettings {
-            cpus: Some(CpuList::parse("6-7").unwrap()),
-            nice: Some(10),
-            memory: Some(32 << 30),
-            work: Some("/var/lib/ducktape-work".into()),
-            secret: Some("/etc/ducktape/machine.secret".into()),
-            bwrap: Some("/opt/bwrap/bin/bwrap".into()),
-            pasta: None,
-            machines: vec![MachineEntry {
-                name: "lat".into(),
-                labels: vec!["builds=yes".into()],
-                capacity: 2,
-                serves: Some(7),
-                service: "compute-lat".into(),
-                listen: "127.0.0.1:8850".parse().unwrap(),
-                read: vec!["/usr".into(), "/etc".into()],
-                connect: Some(vec![443]),
-                cache: Some("/var/cache/ducktape".into()),
-                cache_bound: None,
-                toolchains: [("rust".to_owned(), "/opt/toolchains/rust".into())].into(),
-            }],
-        }
-    );
+fn a_light_table_parses_and_a_machine_table_is_refused() {
     let light = "[light]\nnetwork = \"duckpond\"\nepoch_length = 64\nepoch = 7\n\
                  validators = [\"75bf\"]\nsources = [\"http://127.0.0.1:8845\"]\n";
     assert_eq!(
@@ -470,32 +433,6 @@ fn a_machine_table_parses_and_refuses_a_key_or_a_quantity_it_does_not_know() {
             sources: vec!["http://127.0.0.1:8845".into()],
         })
     );
-    assert!(Settings::parse("[machine.light]\nnetwork = \"duckpond\"\n").is_err());
-    let unknown = Settings::parse("[machine]\nram = 1\n").unwrap_err();
-    assert!(
-        unknown.starts_with("line 2: unknown field `ram`"),
-        "{unknown}"
-    );
-    assert!(Settings::parse("[machine]\nmemory = \"lots\"\n").is_err());
-    let entry = "[[machine.machines]]\nname = \"a\"\ncapacity = 1\nservice = \"s\"\nlisten = \"127.0.0.1:1\"\nread = []\n";
-    assert!(Settings::parse(entry).is_ok());
-    assert!(Settings::parse(&format!("{entry}connect = [70000]\n")).is_err());
-    assert!(Settings::parse(&format!("{entry}backend = \"shell\"\n")).is_err());
-    assert!(Settings::parse(&entry.replace("capacity", "slots")).is_err());
-    let unread = "[[machine.machines]]\nname = \"a\"\ncapacity = 1\nservice = \"s\"\nlisten = \"127.0.0.1:1\"\n";
-    assert!(Settings::parse(unread).is_err());
-    assert_eq!(Settings::parse("").unwrap().machine, None);
-}
-
-#[test]
-fn a_memory_quantity_reads_as_kubernetes_writes_it() {
-    assert_eq!(memory_quantity("512Mi"), Some(512 << 20));
-    assert_eq!(memory_quantity("1.5G"), Some(1_500_000_000));
-    assert_eq!(memory_quantity("1000"), Some(1000));
-    assert_eq!(memory_quantity("lots"), None);
-    assert_eq!(memory_quantity("1E"), Some(1_000_000_000_000_000_000));
-    assert_eq!(memory_quantity("8Ei"), Some(8 << 60));
-    assert_eq!(memory_quantity("16Ei"), None);
-    let bytes = Settings::parse("[machine]\nmemory = 1073741824\n").unwrap();
-    assert_eq!(bytes.machine.unwrap().memory, Some(1 << 30));
+    let machine = Settings::parse("[machine]\nnice = 10\n").unwrap_err();
+    assert!(machine.contains("unknown field `machine`"), "{machine}");
 }

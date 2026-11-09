@@ -1,0 +1,141 @@
+//! A placed program's secrets: files under its folder's `secrets`, private to the halo's user,
+//! each read whole and written whole then renamed over the old, so no read sees half a value; and
+//! a value sealed to this node for this program alone, opened with the node's key; and a value
+//! sealed to a recipient the program names, with this halo's own randomness.
+use std::io::Write as _;
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+use std::path::{Path, PathBuf};
+
+use abi::role::halo::SecretAsk;
+use abi::{ProgramId, Refusal, reason};
+use commonware_codec::Encode as _;
+use commonware_cryptography::ed25519::PrivateKey;
+use rand::RngCore as _;
+use rand::rngs::OsRng;
+
+pub(super) const SECRETS: &str = "secrets";
+
+pub(crate) struct Opener {
+    seed: [u8; delivery::KEY],
+    program: ProgramId,
+}
+
+impl Opener {
+    pub(crate) fn new(key: &PrivateKey, program: &str) -> Opener {
+        let mut seed = [0; delivery::KEY];
+        seed.copy_from_slice(&key.encode());
+        Opener {
+            seed,
+            program: program.to_owned(),
+        }
+    }
+
+    fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, Refusal> {
+        let opened = delivery::open_as_node(&self.seed, sealed).map_err(|refused| {
+            Refusal::new(
+                reason::INVALID_INPUT,
+                format!("the sealed value does not open: {refused}"),
+            )
+        })?;
+        let (program, value): (ProgramId, Vec<u8>) = abi::decode(&opened)?;
+        match program == self.program {
+            true => Ok(abi::encode(&value)),
+            false => Err(Refusal::new(
+                reason::UNAUTHORIZED,
+                format!("the sealed value is for {program}, not {}", self.program),
+            )),
+        }
+    }
+}
+
+pub(crate) async fn asked(
+    folder: PathBuf,
+    opener: Opener,
+    payload: &[u8],
+) -> Result<Vec<u8>, Refusal> {
+    let ask: SecretAsk = abi::decode(payload)?;
+    tokio::task::spawn_blocking(move || answered(&folder.join(SECRETS), &opener, ask))
+        .await
+        .map_err(|error| Refusal::new(reason::WRONG_STATE, error.to_string()))?
+}
+
+fn answered(dir: &Path, opener: &Opener, ask: SecretAsk) -> Result<Vec<u8>, Refusal> {
+    match ask {
+        SecretAsk::Get { name } => match std::fs::read(dir.join(named(&name)?)) {
+            Ok(value) => Ok(abi::encode(&Some(value))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok(abi::encode(&None::<Vec<u8>>))
+            }
+            Err(error) => Err(failed(&name, &error)),
+        },
+        SecretAsk::Put { name, value } => {
+            let file = named(&name)?;
+            kept(dir, file, &value).map_err(|error| failed(&name, &error))?;
+            Ok(Vec::new())
+        }
+        SecretAsk::Open { sealed } => opener.open(&sealed),
+        SecretAsk::Seal { to, plain } => sealed(&to, &plain),
+    }
+}
+
+fn sealed(to: &[u8], plain: &[u8]) -> Result<Vec<u8>, Refusal> {
+    let invalid = |why: String| Refusal::new(reason::INVALID_INPUT, why);
+    let recipient: [u8; delivery::KEY] = to.try_into().map_err(|_| {
+        invalid(format!(
+            "a recipient is {} bytes, not {}",
+            to.len(),
+            delivery::KEY
+        ))
+    })?;
+    let mut seeds = delivery::Seeds {
+        ephemeral: [0; delivery::KEY],
+        file_key: [0; delivery::FILE_KEY],
+        nonce: [0; delivery::PAYLOAD_NONCE],
+    };
+    OsRng.fill_bytes(&mut seeds.ephemeral);
+    OsRng.fill_bytes(&mut seeds.file_key);
+    OsRng.fill_bytes(&mut seeds.nonce);
+    let file = delivery::seal(recipient, &seeds, plain)
+        .map_err(|refused| invalid(format!("the value does not seal: {refused}")))?;
+    Ok(abi::encode(&file))
+}
+
+fn named(name: &str) -> Result<&str, Refusal> {
+    let plain = (name.bytes()).all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte));
+    match plain && !name.is_empty() && !name.starts_with('.') {
+        true => Ok(name),
+        false => Err(Refusal::new(
+            reason::INVALID_INPUT,
+            format!(
+                "{name:?} is no secret name: letters, digits, '.', '_' and '-', not led by '.'"
+            ),
+        )),
+    }
+}
+
+fn kept(dir: &Path, name: &str, value: &[u8]) -> std::io::Result<()> {
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    let fresh = dir.join(format!(".{name}.new"));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&fresh)?;
+    file.write_all(value)?;
+    file.sync_all()?;
+    std::fs::rename(&fresh, dir.join(name))
+}
+
+fn failed(name: &str, error: &std::io::Error) -> Refusal {
+    Refusal::new(
+        reason::WRONG_STATE,
+        format!("the secret {name} is not kept: {error}"),
+    )
+}
+
+#[cfg(test)]
+mod tests;

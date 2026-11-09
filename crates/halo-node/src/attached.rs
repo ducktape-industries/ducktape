@@ -1,4 +1,4 @@
-//! The node API a halo node answers the programs on its own computer, such as a machine or git: each
+//! The node API a halo node answers the programs on its own computer, such as git: each
 //! call goes as asked over halo to its relay, at the client class, so it yields to the egress the
 //! halo node serves.
 use std::sync::Arc;

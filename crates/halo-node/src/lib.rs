@@ -1,18 +1,22 @@
-//! The halo node: a key with no node of its own that serves egress through any member's relay,
-//! checking what the relay tells it against the chain, from the egress.toml its operator keeps.
+//! The halo: a key with no node of its own that reaches the network through any member, checks
+//! what it is told against the chain, serves its computer's programs the node API, and runs the
+//! program code its owner placed on it.
 mod attached;
-pub mod egress;
 mod light;
-mod operated;
+mod mesh;
+mod placed;
 pub mod process;
-
-pub use egress::accounts::SetupAccounts;
-pub use egress::lane::{Upstream, serve_as_halo_node, serve_halo_node};
-pub use light::{LightNode, Seek, Sought};
-pub use tunnel::Tunnel;
-
 mod tunnel;
-pub use operated::run_halo_node;
+
+use std::future::IntoFuture as _;
+use std::sync::Arc;
+
+use axum::Router;
+use node_home::{HaloNode, Workspace};
+
+pub use light::{LightNode, Seek, Sought};
+pub use placed::confine;
+pub use tunnel::Tunnel;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -28,10 +32,80 @@ pub enum Error {
     Setup(String),
     #[error("the node stopped")]
     Stopped,
-    #[error("no relay node serves the egress lane: {0}")]
+    #[error("no relay serves this halo: {0}")]
     Unrelayed(String),
-    #[error("the egress relays told this halo node nothing for {0} blocks")]
-    Silent(u64),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+pub async fn serve<E: commonware_runtime::Metrics>(
+    context: &E,
+    workspace: Workspace,
+    halo_node: HaloNode,
+    http: std::net::TcpListener,
+    udp: std::net::UdpSocket,
+) -> Result<()> {
+    let key = workspace.identity()?;
+    let [member, attached] = mesh::tunnels(workspace.dir())?;
+    let client = member.client()?.asking_as(key.clone());
+    let light = workspace
+        .settings()?
+        .light
+        .map(|settings| LightNode::open(&workspace, &settings, &client))
+        .transpose()
+        .map_err(|reason| node_home::Error::Settings {
+            path: workspace.settings_file(),
+            reason,
+        })?
+        .map(Arc::new);
+    if let Some(light) = light.clone() {
+        tokio::spawn(async move {
+            if let Err(why) = light.follow().await {
+                tracing::warn!(
+                    target: mesh::TARGET,
+                    event = "halo_light_stopped",
+                    %why,
+                    "the halo's light node stopped following epoch closes"
+                );
+            }
+        });
+    }
+    let routes = attached::routes(attached.client()?);
+    let tunnels = [member, attached];
+    let book = mesh::book::Book::open(workspace.dir());
+    let network = halo_node.chain_id.clone();
+    let mesh = mesh::Mesh::join(
+        context,
+        key.clone(),
+        book,
+        udp,
+        halo_node.peers,
+        halo_node.chain_id,
+        light.clone(),
+        tunnels,
+    )
+    .await?;
+    http.set_nonblocking(true)?;
+    let listener = tokio::net::TcpListener::from_std(http)?;
+    let app = Router::new()
+        .merge(routes)
+        .fallback_service(node_home::page_service(workspace.dir()))
+        .layer(node_home::cors());
+    let serving = axum::serve(listener, app).into_future();
+    let host = light.map(|light| {
+        placed::Host::new(
+            client.clone(),
+            light,
+            key,
+            network,
+            halo_node.owner,
+            workspace.dir().to_path_buf(),
+            &mesh.halo,
+        )
+    });
+    tokio::select! {
+        served = serving => served.map_err(Error::from),
+        kept = mesh.keep(client) => kept,
+        hosted = placed::hosted(host) => hosted,
+    }
+}

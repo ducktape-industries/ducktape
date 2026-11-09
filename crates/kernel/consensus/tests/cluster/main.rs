@@ -156,7 +156,7 @@ fn genesis(members: &[validators::Member], epoch_length: u64) -> Genesis {
                 program: "halo".into(),
                 roles: roles_of("halo"),
                 code: HALO.to_vec(),
-                params: abi::encode(&halo::Genesis { lanes: Vec::new() }),
+                params: abi::encode(&halo::Genesis { lanes: Vec::new(), codes: Vec::new() }),
             },
             Founding {
                 program: "access".into(),

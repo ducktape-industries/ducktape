@@ -1,5 +1,5 @@
-//! halo's lanes over one medium: a stream opens with a hello naming its lane, class and meta,
-//! and a datagram carries its lane's id first. Any linked key uses a lane capped below `Critical`;
+//! halo's lanes over one medium: a stream opens with a hello naming its lane, class and meta, which
+//! the member answers with one byte, taken or why not, and a datagram carries its lane's id first. Any linked key uses a lane capped below `Critical`;
 //! this node opens and sends to seated members, and below `Critical` to peers at the ids they told.
 
 use std::collections::{HashMap, VecDeque};
@@ -36,6 +36,42 @@ struct Hello {
 }
 
 type Backlog<S> = mpsc::Sender<Inbound<S>>;
+
+const TAKEN: u8 = 0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum Refusal {
+    #[error("it serves no lane by that id")]
+    NoLane = 1,
+    #[error("the lane is capped critical and the key is not seated there")]
+    CriticalUnseated = 2,
+    #[error("nothing there binds the lane")]
+    Unbound = 3,
+    #[error("the lane has no room there for another stream")]
+    BacklogFull = 4,
+}
+
+impl Refusal {
+    fn told(byte: u8) -> Option<Refusal> {
+        [
+            Refusal::NoLane,
+            Refusal::CriticalUnseated,
+            Refusal::Unbound,
+            Refusal::BacklogFull,
+        ]
+        .into_iter()
+        .find(|refusal| *refusal as u8 == byte)
+    }
+
+    fn reason(self) -> &'static str {
+        match self {
+            Refusal::NoLane => "no_lane",
+            Refusal::CriticalUnseated => "critical_unseated",
+            Refusal::Unbound => "unbound",
+            Refusal::BacklogFull => "backlog_full",
+        }
+    }
+}
 
 struct Shared<T: Transport> {
     transport: Arc<T>,
@@ -95,13 +131,24 @@ impl<T: Transport> Shared<T> {
 
 pub struct Plane<T: Transport> {
     shared: Arc<Shared<T>>,
-    tasks: Vec<JoinHandle<()>>,
+    tasks: Arc<Tasks>,
 }
 
-impl<T: Transport> Drop for Plane<T> {
+struct Tasks(Vec<JoinHandle<()>>);
+
+impl Drop for Tasks {
     fn drop(&mut self) {
-        for task in &self.tasks {
+        for task in &self.0 {
             task.abort();
+        }
+    }
+}
+
+impl<T: Transport> Clone for Plane<T> {
+    fn clone(&self) -> Plane<T> {
+        Plane {
+            shared: self.shared.clone(),
+            tasks: self.tasks.clone(),
         }
     }
 }
@@ -122,7 +169,10 @@ impl<T: Transport> Plane<T> {
             tokio::spawn(accepting(shared.clone())),
             tokio::spawn(demuxing(shared.clone())),
         ];
-        Plane { shared, tasks }
+        Plane {
+            shared,
+            tasks: Arc::new(Tasks(tasks)),
+        }
     }
 
     pub fn traffic(&self, after: Option<&crate::TrafficKey>, limit: usize) -> crate::TrafficPage {
@@ -131,6 +181,19 @@ impl<T: Transport> Plane<T> {
 
     pub fn pacer(&self) -> &Pacer {
         &self.shared.pacer
+    }
+
+    /// The lanes the table lists enabled now.
+    pub fn enabled(&self) -> Vec<Lane> {
+        self.shared
+            .lanes
+            .read()
+            .expect("the lanes lock is never poisoned")
+            .iter()
+            .flatten()
+            .filter(|lane| lane.enabled)
+            .cloned()
+            .collect()
     }
 
     /// Serves `lanes` from now on, in place of the table before: what the halo role lists. A
@@ -248,30 +311,26 @@ async fn arrived<T: Transport>(shared: Arc<Shared<T>>, from: PublicKey, mut stre
         tracing::debug!(target: "ducktape::halo", %from, reason = "no_hello", "halo dropped a stream that named no lane");
         return;
     };
-    let Some(lane) = shared.numbered(hello.lane) else {
-        tracing::debug!(target: "ducktape::halo", %from, lane = hello.lane, reason = "no_lane", "halo dropped a stream for a lane it does not serve");
-        return;
+    let (lane, backlog) = match admitted(&shared, &from, hello.lane) {
+        Ok(admitted) => admitted,
+        Err(refusal) => return refuse(stream, &from, hello.lane, refusal).await,
     };
-    let open = lane.cap != Class::Critical || shared.members.seated(&from);
-    if !open {
-        tracing::debug!(target: "ducktape::halo", %from, lane = hello.lane, reason = "critical_unseated", "halo dropped a stream from a key that is not seated on a lane capped critical");
-        return;
-    }
-    let backlog = shared
-        .streams
-        .lock()
-        .expect("the streams lock is never poisoned")
-        .get(&lane.name)
-        .cloned();
-    let Some(backlog) = backlog else {
-        tracing::debug!(target: "ducktape::halo", %from, lane = hello.lane, reason = "unbound", "halo dropped a stream for a lane nothing on this node binds");
-        return;
+    let Ok(room) = backlog.try_reserve() else {
+        return refuse(stream, &from, hello.lane, Refusal::BacklogFull).await;
     };
     let class = capped(
         claimed(hello.class, shared.members.validator(&from)),
         lane.cap,
     );
-    let inbound = Inbound {
+    let taken = async {
+        stream.write_u8(TAKEN).await?;
+        stream.flush().await
+    };
+    if let Err(error) = taken.await {
+        tracing::debug!(target: "ducktape::halo", %from, lane = hello.lane, %error, "halo could not tell a stream's opener it was taken");
+        return;
+    }
+    room.send(Inbound {
         from: from.clone(),
         class,
         meta: hello.meta,
@@ -279,11 +338,41 @@ async fn arrived<T: Transport>(shared: Arc<Shared<T>>, from: PublicKey, mut stre
             .pacer
             .pace(stream, class)
             .measured(shared.traffic.at(&lane.name, &from)),
-    };
-    let queued = backlog.try_send(inbound);
-    if queued.is_err() {
-        tracing::debug!(target: "ducktape::halo", %from, lane = hello.lane, reason = "backlog_full", "halo refused a stream its lane had no room for");
+    });
+}
+
+fn admitted<T: Transport>(
+    shared: &Shared<T>,
+    from: &PublicKey,
+    id: LaneId,
+) -> Result<(Lane, Backlog<T::Stream>), Refusal> {
+    let lane = shared.numbered(id).ok_or(Refusal::NoLane)?;
+    let open = lane.cap != Class::Critical || shared.members.seated(from);
+    if !open {
+        return Err(Refusal::CriticalUnseated);
     }
+    let backlog = shared
+        .streams
+        .lock()
+        .expect("the streams lock is never poisoned")
+        .get(&lane.name)
+        .cloned()
+        .ok_or(Refusal::Unbound)?;
+    Ok((lane, backlog))
+}
+
+async fn refuse<S: AsyncWrite + Unpin>(
+    mut stream: S,
+    from: &PublicKey,
+    lane: LaneId,
+    refusal: Refusal,
+) {
+    let told = async {
+        stream.write_u8(refusal as u8).await?;
+        stream.flush().await
+    };
+    let told = told.await.is_ok();
+    tracing::debug!(target: "ducktape::halo", %from, lane, reason = refusal.reason(), %refusal, told, "halo refused a stream");
 }
 
 async fn read_hello<S: AsyncRead + Unpin>(stream: &mut S) -> std::io::Result<Hello> {
@@ -351,7 +440,19 @@ impl<T: Transport> Streams<T> {
         let id = self.shared.id_at(to, &lane).await?;
         let mut stream = self.shared.transport.connect(to).await?;
         write_hello(&mut stream, id, class, meta).await?;
-        Ok(self.shared.pacer.pace(stream, capped(class, lane.cap)))
+        stream.flush().await?;
+        match stream.read_u8().await? {
+            TAKEN => Ok(self.shared.pacer.pace(stream, capped(class, lane.cap))),
+            told => match Refusal::told(told) {
+                Some(reason) => Err(Error::Refused {
+                    member: to.clone(),
+                    reason,
+                }),
+                None => Err(Error::Io(std::io::Error::other(format!(
+                    "{told} answers no hello"
+                )))),
+            },
+        }
     }
 
     pub async fn accept(&self) -> Option<Inbound<T::Stream>> {
@@ -444,6 +545,15 @@ impl<T: Transport> Datagrams<T> {
 
     pub async fn recv(&self) -> (PublicKey, Vec<u8>) {
         self.queues.recv().await
+    }
+
+    /// Waits for one datagram, then takes every other one already queued, senders in turn.
+    pub async fn recv_batch(&self) -> Vec<(PublicKey, Vec<u8>)> {
+        let mut batch = vec![self.queues.recv().await];
+        while let Some(datagram) = self.queues.take() {
+            batch.push(datagram);
+        }
+        batch
     }
 
     pub fn dropped(&self) -> u64 {

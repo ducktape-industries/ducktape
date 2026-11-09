@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use borsh::{BorshDeserialize, BorshSchema, BorshSerialize};
 
 pub mod chain;
+pub mod prove;
 pub mod session;
 pub mod view_sign;
 
@@ -1098,7 +1099,8 @@ pub mod role {
     /// it is pinned. Only the validators' vote changes the table, and no vote
     /// pauses or closes a pinned lane.
     pub mod halo {
-        use crate::{BorshDeserialize, BorshSchema, BorshSerialize};
+        use crate::role::identity::AccountNumber;
+        use crate::{BlobId, BorshDeserialize, BorshSchema, BorshSerialize};
 
         /// The lane byte on the wire: a stream hello's first byte, a
         /// datagram's first byte.
@@ -1163,8 +1165,368 @@ pub mod role {
             pub since: u64,
         }
 
-        /// Every op is the validators' vote (`Motion::Role`); a signed frame
-        /// is refused.
+        /// What a placement lets its code do beyond verified chain reads.
+        #[derive(
+            Clone,
+            Copy,
+            Debug,
+            PartialEq,
+            Eq,
+            PartialOrd,
+            Ord,
+            Hash,
+            BorshSerialize,
+            BorshDeserialize,
+            BorshSchema,
+        )]
+        pub enum Capability {
+            Http,
+            Secrets,
+            /// Runs sandboxed in the placement's folder (`ProcessAsk::Confined`).
+            Process,
+            /// Reads and writes files inside the placement's folder, its secrets left out.
+            Workdir,
+            Submit,
+            Lane,
+            /// Runs commands unconfined on the computer (`ProcessAsk::Run`, `Start`), and lets
+            /// Workdir reach paths outside the placement's folder.
+            Shell,
+        }
+
+        impl Capability {
+            pub const ALL: [Capability; 7] = [
+                Capability::Http,
+                Capability::Secrets,
+                Capability::Process,
+                Capability::Workdir,
+                Capability::Submit,
+                Capability::Lane,
+                Capability::Shell,
+            ];
+
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    Capability::Http => "http",
+                    Capability::Secrets => "secrets",
+                    Capability::Process => "process",
+                    Capability::Workdir => "workdir",
+                    Capability::Submit => "submit",
+                    Capability::Lane => "lane",
+                    Capability::Shell => "shell",
+                }
+            }
+        }
+
+        /// A halo listed by its own key: a peer hint, never a seat.
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+        pub struct Node {
+            pub key: Vec<u8>,
+            /// The account that claimed the node; placements on it are this owner's.
+            pub owner: Option<AccountNumber>,
+            /// The account the node's own Register asks to claim it.
+            pub asks: Option<AccountNumber>,
+            pub since: u64,
+        }
+
+        pub type PlacementId = u64;
+
+        /// A program's halo code placed on a node, with what it may do there.
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+        pub struct Placement {
+            pub id: PlacementId,
+            pub node: Vec<u8>,
+            pub program: String,
+            pub code: BlobId,
+            pub grants: Vec<Capability>,
+            pub folder: Option<String>,
+            pub by: AccountNumber,
+            pub since: u64,
+        }
+
+        /// One row of a program's state, its key and value as the state holds them.
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+        pub struct Row {
+            pub key: Vec<u8>,
+            pub value: Vec<u8>,
+        }
+
+        /// What a placed program's `HostOp::Query` answers, its request a borsh `Scan` of the
+        /// queried program's rows: that range's rows a member holds, each proven by the halo before
+        /// the program reads it, and `next`, where the next page's scan starts (its `lo` going
+        /// forward, its `hi` in reverse), none once a page comes back short.
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+        pub struct Rows {
+            pub rows: Vec<Row>,
+            pub next: Option<Vec<u8>>,
+        }
+
+        pub const MAX_PAGE: u32 = 100;
+
+        pub const HTTP: &str = "http";
+        pub const HTTP_OPEN: &str = "http.open";
+        pub const HTTP_NEXT: &str = "http.next";
+        pub const SECRETS: &str = "secrets";
+        pub const PROCESS: &str = "process";
+        pub const WORKDIR: &str = "workdir";
+        pub const SUBMIT: &str = "submit";
+        pub const LANE: &str = "lane";
+        /// Answers the caller's own `Placement`, granted to every placement.
+        pub const PLACEMENT: &str = "placement";
+        /// Answers a borsh `prove::Prove` with `(u64, prove::Proved)`, the accepted height and
+        /// the proof, from a close the halo's light node accepted; granted to every placement.
+        pub const PROVE: &str = "prove";
+
+        /// The state prefix of a node's placements, proven row by row by the halo they run on.
+        pub const PLACED: &[u8] = b"p/";
+
+        /// What one run of a placed program is handed.
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+        pub enum Event {
+            /// The node loaded this placement.
+            Placed { id: PlacementId },
+            /// The node verified a new head; what landed after `since` is new to this placement.
+            Head { height: u64, since: u64 },
+            /// Something arrived on one of the lanes named under the program.
+            Lane { lane: String, arrived: Arrived },
+        }
+
+        /// A placed program's stream on one of its lanes, numbered by the halo it runs on.
+        pub type StreamId = u64;
+
+        /// What arrived on a placed program's lane.
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+        pub enum Arrived {
+            /// A peer opened a stream to the program, with its hello's meta; `LaneAsk::Read` reads it.
+            Opened {
+                stream: StreamId,
+                from: Vec<u8>,
+                meta: Vec<u8>,
+            },
+            /// Datagrams arrived; `from[i]` sent the batch's datagram `i`.
+            Datagrams { from: Vec<Vec<u8>>, batch: Batch },
+        }
+
+        /// Datagrams in one buffer: datagram `i` is `bytes[ends[i - 1]..ends[i]]`, the first from 0.
+        #[derive(
+            Clone, Debug, Default, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema,
+        )]
+        pub struct Batch {
+            pub bytes: Vec<u8>,
+            pub ends: Vec<u32>,
+        }
+
+        impl Batch {
+            pub fn push(&mut self, datagram: &[u8]) {
+                self.bytes.extend_from_slice(datagram);
+                let end = u32::try_from(self.bytes.len()).unwrap_or(u32::MAX);
+                self.ends.push(end);
+            }
+
+            pub fn len(&self) -> usize {
+                self.ends.len()
+            }
+
+            pub fn is_empty(&self) -> bool {
+                self.ends.is_empty()
+            }
+
+            /// Each datagram, or `None` where the ends do not rise within the bytes.
+            pub fn split(&self) -> Option<Vec<&[u8]>> {
+                let starts = std::iter::once(0).chain(self.ends.iter().copied());
+                starts
+                    .zip(self.ends.iter().copied())
+                    .map(|(start, end)| self.bytes.get(start as usize..end as usize))
+                    .collect()
+            }
+        }
+
+        /// What a placed program granted Lane asks of its lanes.
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        #[borsh(use_discriminant = true)]
+        #[repr(u8)]
+        pub enum LaneAsk {
+            /// Opens a stream to a peer's node key, reached at the halo address `at` when given;
+            /// answered with its `StreamId`.
+            Open {
+                lane: String,
+                to: Vec<u8>,
+                at: Option<String>,
+                meta: Vec<u8>,
+            } = 0,
+            /// Answers the next bytes the far end wrote on a stream; none once it finished.
+            Read { stream: StreamId } = 8,
+            /// Writes bytes on an open stream.
+            Write { stream: StreamId, bytes: Vec<u8> } = 1,
+            /// Finishes the program's side of a stream.
+            Finish { stream: StreamId } = 2,
+            /// Drops a stream at once.
+            Reset { stream: StreamId } = 3,
+            /// Sends every datagram of the batch to every peer named.
+            Send {
+                lane: String,
+                to: Vec<Vec<u8>>,
+                batch: Batch,
+            } = 4,
+            /// The halo forwards the lane's datagrams starting with `prefix` to `to`, the sender
+            /// left out, and hands them to no run.
+            Route {
+                lane: String,
+                prefix: Vec<u8>,
+                to: Vec<Vec<u8>>,
+            } = 5,
+            /// Ends the route of `prefix` on a lane.
+            Unroute { lane: String, prefix: Vec<u8> } = 6,
+            /// The halo copies what arrives on stream `from` to each of `to`, and finishes them
+            /// when it ends; `from` is read by no ask after.
+            Pipe { from: StreamId, to: Vec<StreamId> } = 7,
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        #[borsh(use_discriminant = true)]
+        #[repr(u8)]
+        pub enum SecretAsk {
+            Get { name: String } = 0,
+            Put { name: String, value: Vec<u8> } = 1,
+            Open { sealed: Vec<u8> } = 2,
+            /// Seals `plain` as an age file to the X25519 recipient `to` with the halo's own
+            /// randomness; answered with the file.
+            Seal { to: Vec<u8>, plain: Vec<u8> } = 3,
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        #[borsh(use_discriminant = true)]
+        #[repr(u8)]
+        pub enum ProcessAsk {
+            Run { argv: Vec<String> } = 0,
+            Start { argv: Vec<String>, background: bool } = 1,
+            Next { id: u64, every_ms: Option<u64> } = 2,
+            Stop { id: u64 } = 3,
+            Confined(Confined) = 4,
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        pub struct Confined {
+            pub name: String,
+            pub requester: u64,
+            pub workload: Vec<u8>,
+            pub read: Vec<String>,
+            pub toolchains: Vec<(String, String)>,
+            pub connect: Option<Vec<u16>>,
+            pub cache_bound: Option<u64>,
+            pub packs: String,
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        pub enum RunOutcome {
+            Passed,
+            Failed,
+            Errored,
+            Cancelled,
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        pub enum Phase {
+            Placing,
+            Running,
+            Keeping,
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        pub struct Chunks {
+            pub path: String,
+            pub size: u64,
+            pub chunks: Vec<BlobId>,
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        pub struct Output {
+            pub path: String,
+            pub blob: BlobId,
+            pub size: u64,
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        pub struct Kept {
+            pub outcome: RunOutcome,
+            pub exit_code: Option<i32>,
+            pub line: String,
+            pub tail: String,
+            pub changes: Vec<Chunks>,
+            pub outputs: Vec<Output>,
+            pub unpacked: Vec<String>,
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        pub struct Ended {
+            pub exit_code: Option<i32>,
+            pub signal: Option<i32>,
+            pub stdout: Vec<u8>,
+            pub stderr: Vec<u8>,
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        pub struct Started {
+            pub id: u64,
+            pub pid: u32,
+            pub log: Option<String>,
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        #[borsh(use_discriminant = true)]
+        #[repr(u8)]
+        pub enum Waited {
+            Beat = 0,
+            Ended(Ended) = 1,
+            Phase(Phase) = 2,
+            Kept(Kept) = 3,
+            Logged { bytes: u64, line: String } = 4,
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        pub struct Stopped {
+            pub stopped: bool,
+            pub exit_code: Option<i32>,
+            pub signal: Option<i32>,
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        #[borsh(use_discriminant = true)]
+        #[repr(u8)]
+        pub enum WorkdirAsk {
+            Read {
+                path: String,
+            } = 0,
+            Write {
+                path: String,
+                bytes: Vec<u8>,
+            } = 1,
+            Walk {
+                path: Option<String>,
+                glob: Option<String>,
+                after: Option<u64>,
+                limit: u64,
+            } = 2,
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        pub struct Contents {
+            pub path: String,
+            pub bytes: Vec<u8>,
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        pub struct Found {
+            pub path: String,
+            pub modified_ms: u64,
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        pub struct Walked {
+            pub files: Vec<Found>,
+            pub next: Option<u64>,
+        }
+
+        /// Lanes from the vote or their namespace's program; nodes by own key; placements by owner.
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
         pub enum Op {
             /// Lists `name` at the next free id, enabled and not pinned.
@@ -1179,14 +1541,67 @@ pub mod role {
             /// Unlists `name`; its id is never handed out again. A pinned lane
             /// refuses it (`invalid_input`).
             Close { name: String },
+            /// Lists the signing key as a node and asks `owner` to claim it; the owner stays
+            /// whoever claimed it until a Claim of the account asked.
+            Register { owner: AccountNumber },
+            /// Unlists the signing key and every placement on it.
+            Leave,
+            /// Places program code on a listed node with its grants: the node's owner or the vote.
+            Place {
+                node: Vec<u8>,
+                program: String,
+                code: BlobId,
+                grants: Vec<Capability>,
+                folder: Option<String>,
+            },
+            /// Removes a placement: its node's owner, the node itself or the vote.
+            Unplace { id: PlacementId },
+            Code {
+                program: String,
+                code: Option<Code>,
+            },
+            /// Signed by the account a node's Register asks: binds it as the node's owner.
+            Claim { node: Vec<u8> },
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+        pub struct Code {
+            pub code: BlobId,
+            pub len: u64,
+            pub grants: Vec<Capability>,
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
         pub enum Query {
-            /// Every listed lane, in id order.
+            /// Every listed lane, in id order (at most 256).
             Lanes,
             Lane {
                 name: String,
+            },
+            /// Nodes in key order after `after`, at most `limit` (MAX_PAGE).
+            Nodes {
+                after: Option<Vec<u8>>,
+                limit: Option<u32>,
+            },
+            Node {
+                key: Vec<u8>,
+            },
+            /// The placements on `node` in id order after `after`.
+            Placements {
+                node: Vec<u8>,
+                after: Option<PlacementId>,
+                limit: Option<u32>,
+            },
+            Placement {
+                id: PlacementId,
+            },
+            NodesOf {
+                owner: AccountNumber,
+                after: Option<Vec<u8>>,
+                limit: Option<u32>,
+            },
+            Code {
+                program: String,
             },
         }
 
@@ -1194,6 +1609,19 @@ pub mod role {
         pub enum Reply {
             Lanes(Vec<Lane>),
             Lane(Option<Lane>),
+            Nodes {
+                height: u64,
+                nodes: Vec<Node>,
+                next: Option<Vec<u8>>,
+            },
+            Node(Option<Node>),
+            Placements {
+                height: u64,
+                placements: Vec<Placement>,
+                next: Option<PlacementId>,
+            },
+            Placement(Option<Placement>),
+            Code(Option<Code>),
         }
 
         /// A lane the network is founded with.
@@ -1208,12 +1636,14 @@ pub mod role {
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
         pub struct Genesis {
             pub lanes: Vec<Founded>,
+            pub codes: Vec<(String, Code)>,
         }
     }
 
     pub mod egress {
         use crate::role::identity::AccountNumber;
         use crate::role::scheduler::EntryId;
+        use crate::role::halo::Capability;
         use crate::{BlobId, BorshDeserialize, BorshSchema, BorshSerialize, NetworkId, ProgramId};
 
         pub const DEFAULT_WAIT: u64 = 64;
@@ -1222,11 +1652,6 @@ pub mod role {
         pub const RELAY: &str = "relay";
         pub const CROSSPOND: &str = "crosspond";
         pub const RESERVED: [&str; 3] = [HTTP, RELAY, CROSSPOND];
-        pub const HTTP_OPEN: &str = "http.open";
-        pub const HTTP_NEXT: &str = "http.next";
-        pub const SECRETS: &str = "secrets";
-        pub const PROCESS: &str = "process";
-        pub const WORKDIR: &str = "workdir";
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
         #[borsh(use_discriminant = true)]
@@ -1263,9 +1688,6 @@ pub mod role {
             Unregister {
                 service: String,
             } = 8,
-            Offer {
-                capabilities: Vec<Capability>,
-            } = 11,
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -1366,145 +1788,11 @@ pub mod role {
             pub since: u64,
         }
 
-        #[derive(
-            Clone,
-            Copy,
-            Debug,
-            PartialEq,
-            Eq,
-            PartialOrd,
-            Ord,
-            Hash,
-            BorshSerialize,
-            BorshDeserialize,
-            BorshSchema,
-        )]
-        pub enum Capability {
-            Http,
-            Stream,
-            Files,
-            Chain,
-            Submit,
-            Process,
-            Secrets,
-            Workdir,
-        }
-
-        impl Capability {
-            pub const ALL: [Capability; 8] = [
-                Capability::Http,
-                Capability::Stream,
-                Capability::Files,
-                Capability::Chain,
-                Capability::Submit,
-                Capability::Process,
-                Capability::Secrets,
-                Capability::Workdir,
-            ];
-
-            pub fn as_str(self) -> &'static str {
-                match self {
-                    Capability::Http => "http",
-                    Capability::Stream => "stream",
-                    Capability::Files => "files",
-                    Capability::Chain => "chain",
-                    Capability::Submit => "submit",
-                    Capability::Process => "process",
-                    Capability::Secrets => "secrets",
-                    Capability::Workdir => "workdir",
-                }
-            }
-        }
-
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
         pub struct Endpoint {
             pub code: BlobId,
             pub needs: Vec<Capability>,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-        #[borsh(use_discriminant = true)]
-        #[repr(u8)]
-        pub enum SecretAsk {
-            Get { name: String } = 0,
-            Put { name: String, value: Vec<u8> } = 1,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-        #[borsh(use_discriminant = true)]
-        #[repr(u8)]
-        pub enum ProcessAsk {
-            Run { argv: Vec<String> } = 0,
-            Start { argv: Vec<String>, background: bool } = 1,
-            Next { id: u64, every_ms: Option<u64> } = 2,
-            Stop { id: u64 } = 3,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-        pub struct Ended {
-            pub exit_code: Option<i32>,
-            pub signal: Option<i32>,
-            pub stdout: Vec<u8>,
-            pub stderr: Vec<u8>,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-        pub struct Started {
-            pub id: u64,
-            pub pid: u32,
-            pub log: Option<String>,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-        #[borsh(use_discriminant = true)]
-        #[repr(u8)]
-        pub enum Waited {
-            Beat = 0,
-            Ended(Ended) = 1,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-        pub struct Stopped {
-            pub stopped: bool,
-            pub exit_code: Option<i32>,
-            pub signal: Option<i32>,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-        #[borsh(use_discriminant = true)]
-        #[repr(u8)]
-        pub enum WorkdirAsk {
-            Read {
-                path: String,
-            } = 0,
-            Write {
-                path: String,
-                bytes: Vec<u8>,
-            } = 1,
-            Walk {
-                path: Option<String>,
-                glob: Option<String>,
-                after: Option<u64>,
-                limit: u64,
-            } = 2,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-        pub struct Contents {
-            pub path: String,
-            pub bytes: Vec<u8>,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-        pub struct Found {
-            pub path: String,
-            pub modified_ms: u64,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-        pub struct Walked {
-            pub files: Vec<Found>,
-            pub next: Option<u64>,
+            pub base: Option<String>,
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -1513,48 +1801,46 @@ pub mod role {
         pub enum Query {
             Assigned {
                 key: Vec<u8>,
+                after: Option<Vec<u8>>,
+                limit: Option<u64>,
             } = 0,
             Node {
                 key: Vec<u8>,
             } = 1,
-            Serving {
-                service: String,
-            } = 2,
             Request {
                 id: u64,
-            } = 3,
+            } = 2,
             Sender {
                 id: u64,
-            } = 7,
+            } = 6,
             Endpoint {
                 service: String,
-            } = 10,
-            Capabilities {
-                key: Vec<u8>,
-            } = 11,
+            } = 7,
             ServingPage {
                 service: String,
                 after: Option<Vec<u8>>,
                 limit: Option<u64>,
-            } = 12,
+            } = 9,
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
         #[borsh(use_discriminant = true)]
         #[repr(u8)]
         pub enum Reply {
-            Requests(Vec<RequestRow>) = 0,
+            Assigned {
+                height: u64,
+                rows: Vec<RequestRow>,
+                next: Option<Vec<u8>>,
+            } = 0,
             Node(Option<NodeRow>) = 1,
-            Serving(Vec<Vec<u8>>) = 2,
-            Request(Option<RequestRow>) = 3,
-            Sender(Option<u64>) = 7,
-            Endpoint(Option<Endpoint>) = 10,
-            Capabilities(Vec<Capability>) = 11,
+            Request(Option<RequestRow>) = 2,
+            Sender(Option<u64>) = 6,
+            Endpoint(Option<Endpoint>) = 7,
             ServingPage {
                 height: u64,
                 keys: Vec<Vec<u8>>,
                 next: Option<Vec<u8>>,
-            } = 12,
+            } = 9,
         }
 
         pub mod http {
@@ -2362,6 +2648,15 @@ pub mod role {
             pub validators: Vec<Vec<u8>>,
         }
 
+        /// A halo running this network's crosspond placement for a link, reached at `at`.
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+        pub struct Relay {
+            pub key: Vec<u8>,
+            pub at: String,
+        }
+
+        pub const MAX_RELAYS_PAGE: u32 = 64;
+
         /// Who, beside the validators' vote, opens, repins and closes links and sets ports.
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
         #[borsh(use_discriminant = true)]
@@ -2441,6 +2736,10 @@ pub mod role {
                 from: NetworkId,
                 acked: Acked,
             } = 11,
+            Relays {
+                network: NetworkId,
+                relays: Vec<Relay>,
+            } = 12,
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -2458,6 +2757,13 @@ pub mod role {
             Linked { name: String } = 8,
             Holder = 9,
             Alias(AccountNumber) = 10,
+            Relays {
+                after: Option<NetworkId>,
+                limit: Option<u32>,
+            } = 11,
+            Low {
+                to: NetworkId,
+            } = 12,
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -2475,6 +2781,11 @@ pub mod role {
             Linked(Vec<NetworkId>) = 8,
             Holder(Holder) = 9,
             Alias(Option<Foreign>) = 10,
+            Relays {
+                relays: Vec<(NetworkId, Vec<Relay>)>,
+                next: Option<NetworkId>,
+            } = 11,
+            Low(Option<u64>) = 12,
         }
     }
 }
@@ -2782,27 +3093,32 @@ mod tests {
     #[test]
     fn the_egress_role_asks_on_fixed_tags_a_program_extends_after() {
         use role::egress::{Query, Reply};
-        assert_eq!(encode(&Query::Assigned { key: vec![7] })[0], 0);
-        assert_eq!(encode(&Query::Node { key: vec![7] })[0], 1);
-        let serving = Query::Serving {
-            service: "s".into(),
+        let assigned = Query::Assigned {
+            key: vec![7],
+            after: None,
+            limit: None,
         };
-        assert_eq!(encode(&serving)[0], 2);
-        assert_eq!(encode(&Reply::Requests(Vec::new())), [0, 0, 0, 0, 0]);
+        assert_eq!(encode(&assigned)[0], 0);
+        assert_eq!(encode(&Query::Node { key: vec![7] })[0], 1);
+        let none = Reply::Assigned {
+            height: 0,
+            rows: Vec::new(),
+            next: None,
+        };
+        assert_eq!(encode(&none)[0], 0);
         assert_eq!(encode(&Reply::Node(None)), [1, 0]);
-        assert_eq!(encode(&Reply::Serving(Vec::new())), [2, 0, 0, 0, 0]);
         let paged = Query::ServingPage {
             service: "s".into(),
             after: None,
             limit: None,
         };
-        assert_eq!(encode(&paged)[0], 12);
+        assert_eq!(encode(&paged)[0], 9);
         let none = Reply::ServingPage {
             height: 0,
             keys: Vec::new(),
             next: None,
         };
-        assert_eq!(encode(&none)[0], 12);
+        assert_eq!(encode(&none)[0], 9);
     }
 
     #[test]

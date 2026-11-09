@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installs a compute machine's Node.js toolchain folder DEST (a [machine] toolchains entry): Node.js v26.13.0 (node, npm, npx) from nodejs.org's linux-x64 tarball, and the env the machine sets.
+# Installs a compute host's Node.js toolchain folder DEST (a toolchain a node's compute offer names): Node.js v26.13.0 (node, npm, npx) from nodejs.org's linux-x64 tarball, and the env file a compute run takes from it.
 # Usage: ops/toolchain/install-node DEST, as the host's root, e.g. ops/toolchain/install-node /opt/toolchains/node-26; it builds DEST.new, then swaps it in and keeps the folder it replaces as DEST.old.
 set -eu
 dest=${1:?usage: ops/toolchain/install-node DEST}

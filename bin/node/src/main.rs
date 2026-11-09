@@ -2,7 +2,6 @@
 mod bridge;
 mod json;
 mod lineage;
-mod machine;
 mod mcp;
 #[cfg(unix)]
 mod service;
@@ -22,7 +21,7 @@ use futures::StreamExt as _;
 use host::Layer;
 use node::{Frame, Preconfirm};
 use noded::signalled;
-use noded::wire::{Admin, EgressSet, Submitted};
+use noded::wire::{Admin, Submitted};
 use noded::{
     Client, ConsensusSettings, CpuList, Endpoint, HaloConfig, LoadConfig, LoadSettings, Logs,
     NodeConfig, Settings, Upload, Workspace,
@@ -46,7 +45,7 @@ struct Cli {
     #[arg(
         long,
         global = true,
-        help = "the directory holding the node's identity.key and machine.key [default: the workspace]"
+        help = "the directory holding the node's identity.key [default: the workspace]"
     )]
     node_keys: Option<PathBuf>,
     #[arg(
@@ -218,11 +217,6 @@ enum Verb {
     LogFilter { directives: String },
     #[command(about = "stop the running node")]
     Shutdown,
-    #[command(
-        subcommand,
-        about = "what the running node serves through the egress role"
-    )]
-    Egress(EgressVerb),
     #[command(about = "print the node's metrics")]
     Metrics,
     #[command(about = "print an invite this node signs: one stranger enrolls with it, once")]
@@ -247,17 +241,6 @@ enum Verb {
     #[command(subcommand, about = "the user keys that sign frames")]
     Wallet(WalletVerb),
     #[command(
-        about = "pipe stdin and stdout to a service a member's node forwards over halo's \
-                 ducktape/forward lane, through the node --node names, in a call signed by the \
-                 active wallet key: what ssh's ProxyCommand runs"
-    )]
-    Forward {
-        #[arg(help = "the member node's key, in hex")]
-        member: String,
-        #[arg(help = "the service its forward.toml names")]
-        service: String,
-    },
-    #[command(
         about = "sign a request for a service off the chain: the payload (a file or stdin) in a \
                  frame body for target, anchored at the tip with a fresh salt and signed by the \
                  active wallet key under namespace, which may not be one the node reads frames in, so \
@@ -268,12 +251,6 @@ enum Verb {
         target: String,
         payload: Option<PathBuf>,
     },
-    #[command(
-        subcommand,
-        about = "offer the machines [machine] names to resources as kind compute and run what \
-                 egress brings them, signed by machine.key"
-    )]
-    Machine(MachineVerb),
 }
 
 #[derive(Subcommand)]
@@ -532,22 +509,12 @@ struct RunArgs {
         long,
         value_parser = permits,
         help = defaulted(
-            "the egress lane streams halo nodes opened that wait for this node to take them",
-            "load.egress_lane_backlog",
-            LoadConfig::default().egress_lane_backlog
+            "the halo lane streams halos opened that wait for this node to take them",
+            "load.halo_lane_backlog",
+            LoadConfig::default().halo_lane_backlog
         )
     )]
-    egress_lane_backlog: Option<NonZeroUsize>,
-    #[arg(
-        long,
-        value_parser = permits,
-        help = defaulted(
-            "the forward lane streams members opened that wait for this node to take them",
-            "load.forward_lane_backlog",
-            LoadConfig::default().forward_lane_backlog
-        )
-    )]
-    forward_lane_backlog: Option<NonZeroUsize>,
+    halo_lane_backlog: Option<NonZeroUsize>,
     #[arg(
         long,
         value_parser = permits,
@@ -632,8 +599,7 @@ impl RunArgs {
                 live_lane_backlog: self.live_lane_backlog,
                 live_lane_per_sender: self.live_lane_per_sender,
                 live_linger_ms: self.live_linger_ms,
-                egress_lane_backlog: self.egress_lane_backlog,
-                forward_lane_backlog: self.forward_lane_backlog,
+                halo_lane_backlog: self.halo_lane_backlog,
                 state_lane_backlog: self.state_lane_backlog,
                 query_fuel: self.query_fuel,
                 proven_closes: self.proven_closes,
@@ -643,7 +609,6 @@ impl RunArgs {
                 certification_timeout_ms: self.certification_timeout_ms,
                 timeout_retry_ms: self.timeout_retry_ms,
             },
-            machine: None,
             light: None,
         }
     }
@@ -725,27 +690,6 @@ async fn print_holdings(client: &Client) -> Result<(), String> {
             None => return Ok(()),
         }
     }
-}
-
-#[derive(Subcommand)]
-enum EgressVerb {
-    #[command(
-        about = "make the running node re-read egress.toml and serve what it now names; \
-                 an invalid file leaves what it serves unchanged"
-    )]
-    Reload,
-    #[command(
-        about = "send the running node a whole egress.toml to serve, signed by the active wallet \
-                 key or, with --node-key, the node's own; prints what it changes and whether each \
-                 service's base answers from the node. With --dry nothing changes"
-    )]
-    Set {
-        file: PathBuf,
-        #[arg(long)]
-        dry: bool,
-        #[arg(long)]
-        node_key: bool,
-    },
 }
 
 #[derive(Subcommand)]
@@ -893,68 +837,6 @@ enum BridgeVerb {
 }
 
 #[derive(Subcommand)]
-enum MachineVerb {
-    #[command(
-        about = "print the machine key's public half, minting machine.key if absent; it is never \
-                 the node's identity key"
-    )]
-    Init,
-    #[command(
-        about = "offer each machine to resources and beat, serve its run API to the egress halo \
-                 node beside it, start each run in bubblewrap, and report how each run ended once \
-                 its log and outputs are kept"
-    )]
-    Run {
-        #[arg(
-            long,
-            help = "a file holding [machine] [default: the workspace's node.toml]"
-        )]
-        config: Option<PathBuf>,
-    },
-    #[command(
-        hide = true,
-        about = "inside a run's bubblewrap namespaces: set Landlock and seccomp to these paths \
-                 and ports, then exec the run's command"
-    )]
-    Confine {
-        #[arg(long, help = "a path the run reads")]
-        read: Vec<PathBuf>,
-        #[arg(long, help = "a path the run writes")]
-        write: Vec<PathBuf>,
-        #[arg(long, help = "a TCP port the run connects to")]
-        connect: Vec<u16>,
-        #[arg(
-            long,
-            help = "the run's network namespace is its own: it may bind and listen"
-        )]
-        listen: bool,
-        #[arg(
-            long,
-            help = "the file of NUL-separated NAME=VALUE entries, the whole environment the \
-                    command runs with"
-        )]
-        env: PathBuf,
-        #[arg(last = true, required = true)]
-        command: Vec<std::ffi::OsString>,
-    },
-    #[command(
-        about = "sign with machine.key its consent to joining the machine's account, and print it as \
-                 the JSON identity's add_key op takes as its consent"
-    )]
-    Consent {
-        #[arg(long, help = "the machine's account, which machine.key joins")]
-        account: u64,
-        #[arg(
-            long,
-            help = "the network it is for; refused unless the node runs it [default: the node's]"
-        )]
-        network: Option<String>,
-        #[arg(long, help = EXPIRES)]
-        expires: Option<u64>,
-    },
-}
-
-#[derive(Subcommand)]
 enum WalletVerb {
     #[command(about = "mint a key; prints its public key and its mnemonic")]
     New { name: String },
@@ -1084,17 +966,6 @@ fn execute(cli: Cli) -> Result<(), String> {
     if let Verb::Session = cli.verb {
         return serve_session();
     }
-    if let Verb::Machine(MachineVerb::Confine {
-        read,
-        write,
-        connect,
-        listen,
-        env,
-        command,
-    }) = cli.verb
-    {
-        return machine::confine(read, write, connect, listen, env, command);
-    }
     let workspace = workspace_of(cli.workspace, cli.node_keys)?;
     match cli.verb {
         Verb::Identity { create } => {
@@ -1187,23 +1058,8 @@ fn execute(cli: Cli) -> Result<(), String> {
                         return Ok(());
                     }
                 };
-                let attached = attached_halo_node(&workspace, &running)?;
                 println!("http {}", running.http);
-                let halo = async move {
-                    if let Err(error) = attached.await {
-                        tracing::warn!(
-                            target: "ducktape::egress",
-                            event = "halo_node_stopped",
-                            %error,
-                            "the node's own halo node stopped; the node goes on without it"
-                        );
-                    }
-                    futures::future::pending::<()>().await
-                };
-                tokio::select! {
-                    stopped = running.stopped(signalled) => stopped.sentence(),
-                    () = halo => Ok(()),
-                }
+                running.stopped(signalled).await.sentence()
             })
         }
         Verb::RestoreArchives => {
@@ -1213,22 +1069,6 @@ fn execute(cli: Cli) -> Result<(), String> {
                 println!("wrote back {blocks} blocks and {summaries} summaries");
                 Ok(())
             })
-        }
-        Verb::Machine(MachineVerb::Init) => machine::init(&workspace),
-        Verb::Machine(MachineVerb::Confine { .. }) => {
-            Err("confine runs before any workspace".into())
-        }
-        Verb::Machine(MachineVerb::Run { config }) => {
-            let client = client(&workspace, cli.node)?;
-            machine::run(&workspace, client, config)
-        }
-        Verb::Machine(MachineVerb::Consent {
-            account,
-            network,
-            expires,
-        }) => {
-            let client = client(&workspace, cli.node)?;
-            machine::consent(&workspace, client, account, network, expires)
         }
         #[cfg(unix)]
         Verb::Service(verb) => service::execute(&workspace, verb),
@@ -1565,34 +1405,6 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
             let frame = admin(workspace, client, Admin::Shutdown).await?;
             client.admin(frame).await.sentence()
         }
-        Verb::Egress(EgressVerb::Reload) => {
-            let frame = admin(workspace, client, Admin::EgressReload).await?;
-            client.admin(frame).await.sentence()
-        }
-        Verb::Egress(EgressVerb::Set {
-            file,
-            dry,
-            node_key,
-        }) => {
-            let text = std::fs::read_to_string(&file).sentence()?;
-            let key = match node_key {
-                true => workspace.identity().sentence()?,
-                false => signer(workspace)?,
-            };
-            let status = client.status().await.sentence()?;
-            let frame = Frame::sign_as(
-                CLIENT,
-                &key,
-                status.network.as_bytes(),
-                status.anchor(),
-                None,
-                noded::wire::EGRESS,
-                abi::encode(&EgressSet { text, dry }),
-            );
-            let plan = client.egress_set(frame.encode()).await.sentence()?;
-            json::print(&json::egress(&plan));
-            Ok(())
-        }
         Verb::Metrics => {
             print!("{}", client.metrics().await.sentence()?);
             Ok(())
@@ -1683,22 +1495,6 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
             })?;
             emit(&frame.encode())
         }
-        Verb::Forward { member, service } => {
-            let status = client.status().await.sentence()?;
-            let key = signer(workspace)?;
-            let member = hex::decode(member).sentence()?;
-            let frame = Frame::sign_forward(
-                &key,
-                status.network.as_bytes(),
-                status.anchor(),
-                &service,
-                member,
-            );
-            client
-                .forward(&frame, tokio::io::stdin(), tokio::io::stdout())
-                .await
-                .sentence()
-        }
         Verb::Version
         | Verb::Session
         | Verb::Identity { .. }
@@ -1709,8 +1505,7 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
         | Verb::Blob(BlobVerb::Unpack)
         | Verb::Roll { .. }
         | Verb::Fork(ForkVerb::New { .. })
-        | Verb::Wallet(_)
-        | Verb::Machine(_) => unreachable!("handled before the client is built"),
+        | Verb::Wallet(_) => unreachable!("handled before the client is built"),
     }
 }
 
@@ -1942,39 +1737,6 @@ enum SetUpEnded {
     Joined(std::net::TcpListener),
 }
 
-fn attached_halo_node(
-    workspace: &Workspace,
-    running: &noded::Running<commonware_runtime::tokio::Context>,
-) -> Result<impl Future<Output = halo_node::Result<()>> + use<>, String> {
-    let halo = workspace.founder_halo();
-    workspace.halo_identity(running.child("halo")).sentence()?;
-    let attached = running.attached_halo_node().sentence()?;
-    let http = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).sentence()?;
-    let udp = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).sentence()?;
-    let offers = workspace.settings().sentence()?.machine;
-    let computes = offers.is_some_and(|machine| !machine.machines.is_empty());
-    if computes {
-        let node = noded::Client::new(format!("http://{}", http.local_addr().sentence()?));
-        let machine_workspace = workspace.clone();
-        std::thread::spawn(move || {
-            if let Err(why) = machine::attached(&machine_workspace, node) {
-                tracing::warn!(
-                    target: "ducktape::machine",
-                    event = "machine_stopped",
-                    %why,
-                    "the node's own machine stopped"
-                );
-            }
-        });
-    }
-    let reloads = running.halo_node_beside(http.local_addr().sentence()?);
-    let context = running.child("halo");
-    let node = async move {
-        halo_node::run_halo_node(&context, halo, attached, http, udp, Some(reloads)).await
-    };
-    Ok(node)
-}
-
 #[cfg(unix)]
 fn activated_http() -> Result<Option<std::net::TcpListener>, String> {
     service::activated_http()
@@ -2014,14 +1776,11 @@ fn set_up_first(
             "{}",
             waiting_to_be_set_up(&ink, &address, &code_shown, served)
         );
-        let accounts = halo_node::SetupAccounts::of(workspace)?;
-        let answer = |asked| accounts.answer(asked);
-        let setting_up = noded::set_up(context, workspace, http, halo, &programs, code, &answer);
+        let setting_up = noded::set_up(context, workspace, http, halo, &programs, code);
         let ended = tokio::select! {
             set_up = setting_up => Some(set_up),
             () = &mut signalled => None,
         };
-        accounts.stop().await;
         match ended {
             Some(set_up) => {
                 let set_up = set_up.sentence()?;
@@ -2601,7 +2360,7 @@ mod tests {
             "--live-peer-queue",
             "--live-lane-backlog",
             "--live-lane-per-sender",
-            "--egress-lane-backlog",
+            "--halo-lane-backlog",
         ] {
             assert!(run(&[flag, "0"]).is_err(), "{flag}");
             assert!(run(&[flag, &past_tokio]).is_err(), "{flag}");
@@ -2660,7 +2419,7 @@ mod tests {
             "16",
             "--live-linger-ms",
             "700",
-            "--egress-lane-backlog",
+            "--halo-lane-backlog",
             "2",
             "--query-fuel",
             "5000000",
@@ -2697,8 +2456,7 @@ mod tests {
                     live_lane_backlog: Some(count(4)),
                     live_lane_per_sender: Some(count(16)),
                     live_linger_ms: NonZeroU64::new(700),
-                    egress_lane_backlog: Some(count(2)),
-                    forward_lane_backlog: None,
+                    halo_lane_backlog: Some(count(2)),
                     state_lane_backlog: None,
                     query_fuel: NonZeroU64::new(5_000_000),
                     proven_closes: None,
@@ -2708,7 +2466,6 @@ mod tests {
                     certification_timeout_ms: Some(6000),
                     timeout_retry_ms: Some(2000),
                 },
-                machine: None,
                 light: None,
             }
         );

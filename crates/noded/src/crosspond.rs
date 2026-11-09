@@ -1,20 +1,15 @@
 //! What the node records at each epoch close and each height a later block stamps, with that block,
-//! and the headers, packet, low-water, ack and row proofs it builds. Written where `run.rs` applies
-//! blocks; read by `/v1/prove` and by the crosspond relay in `relay.rs`, which carries them over halo.
+//! and the header and row proofs it builds from them. Written where `run.rs` applies blocks; read by
+//! `/v1/prove`.
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
-use abi::role::crosspond::{
-    Acked, CertificateKind, Header, Packet, Proven, ProvenAck, ProvenLow, Settled, StateProof,
-    commitment_key, low_key,
-};
-use abi::{NetworkId, ProgramId, ProgramRoot, Root};
+use abi::role::crosspond::{CertificateKind, Header, StateProof};
+use abi::{ProgramId, ProgramRoot, Root};
 use arc_swap::ArcSwap;
 use borsh::{BorshDeserialize, BorshSerialize};
-use commonware_codec::Encode as _;
-use commonware_consensus::types::Height;
-use consensus::{MarshalMailbox, Network};
+use consensus::Network;
 use node::Node;
 use state::{OpProof, RowAt, Serving};
 
@@ -60,7 +55,6 @@ pub struct Closes {
     recent: std::sync::Mutex<BTreeMap<u64, Closed>>,
     closed: ArcSwap<BTreeMap<u64, Arc<Closed>>>,
     opened: ArcSwap<BTreeMap<u64, Arc<Opened>>>,
-    held: ArcSwap<BTreeMap<NetworkId, u64>>,
     kept: History,
     proven_closes: std::num::NonZeroUsize,
 }
@@ -91,7 +85,6 @@ impl Closes {
             recent: std::sync::Mutex::default(),
             closed: ArcSwap::from_pointee(closed),
             opened: ArcSwap::from_pointee(opened),
-            held: ArcSwap::default(),
             kept,
             proven_closes,
         })
@@ -236,33 +229,8 @@ impl Closes {
         self.closed.load().values().rev().cloned().collect()
     }
 
-    pub fn of(&self, epoch: u64) -> Option<Arc<Closed>> {
-        let closes = self.closed.load();
-        closes
-            .values()
-            .find(|closed| closed.epoch == epoch)
-            .cloned()
-    }
-
     pub fn at(&self, height: u64) -> Option<Arc<Closed>> {
         self.closed.load().get(&height).cloned()
-    }
-
-    pub(crate) fn held(
-        &self,
-        link: NetworkId,
-        height: u64,
-        links: impl IntoIterator<Item = NetworkId>,
-    ) -> Result<()> {
-        self.held.rcu(|held| {
-            let mut held = BTreeMap::clone(held);
-            held.insert(link, height);
-            held
-        });
-        let Some(floor) = floor(&self.held.load(), links) else {
-            return Ok(());
-        };
-        self.forget_before(floor)
     }
 
     pub(crate) fn forget_before(&self, floor: u64) -> Result<()> {
@@ -283,23 +251,8 @@ fn between(closes: &BTreeMap<u64, Arc<Closed>>, newest: &Closed) -> Vec<u64> {
     earlier.collect()
 }
 
-fn floor(
-    held: &BTreeMap<NetworkId, u64>,
-    links: impl IntoIterator<Item = NetworkId>,
-) -> Option<u64> {
-    let epochs: Option<Vec<u64>> = links
-        .into_iter()
-        .map(|link| held.get(&link).copied())
-        .collect();
-    epochs?.into_iter().min()
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum Unbuilt {
-    #[error("this node holds no block at height {0}")]
-    Block(u64),
-    #[error("this node holds no certificate for height {0}")]
-    Certificate(u64),
     #[error("the close at height {0} recorded no log size for {1}")]
     Unsized(u64, ProgramId),
     #[error("this node serves no commitment of {0}")]
@@ -316,29 +269,6 @@ pub enum Unbuilt {
     },
     #[error(transparent)]
     State(#[from] state::Error),
-}
-
-pub async fn header<E: Context>(
-    marshal: &MarshalMailbox,
-    serving: impl Fn(&str) -> Option<Arc<Serving<E>>>,
-    closed: &Closed,
-    program: &str,
-) -> std::result::Result<Header, Unbuilt> {
-    let next = closed.height + 1;
-    let block = marshal
-        .get_block(Height::new(next))
-        .await
-        .ok_or(Unbuilt::Block(next))?;
-    let certificate = marshal
-        .get_finalization(Height::new(next))
-        .await
-        .ok_or(Unbuilt::Certificate(next))?;
-    let opened = Opened {
-        height: closed.height,
-        block: block.encode().to_vec(),
-        certificate: certificate.encode().to_vec(),
-    };
-    header_of(&serving, closed, &opened, program).await
 }
 
 pub async fn header_of<E: Context>(
@@ -361,70 +291,6 @@ pub async fn header_of<E: Context>(
         roots_proof,
         validators: closed.validators.clone(),
         validators_proof: StateProof { location, proof },
-    })
-}
-
-pub async fn proven<E: Context>(
-    serving: impl Fn(&str) -> Option<Arc<Serving<E>>>,
-    closed: &Closed,
-    program: &str,
-    packet: Packet,
-) -> std::result::Result<Proven, Unbuilt> {
-    let key = commitment_key(&packet.destination, packet.seq);
-    let value = abi::encode(&packet);
-    let OpProof { location, proof } = prove(&serving, closed, program, &key, &value).await?;
-    Ok(Proven {
-        packet,
-        proof: StateProof { location, proof },
-    })
-}
-
-pub async fn low<E: Context>(
-    serving: &impl Fn(&str) -> Option<Arc<Serving<E>>>,
-    closed: &Closed,
-    program: &str,
-    to: &NetworkId,
-    n: u64,
-) -> std::result::Result<Option<ProvenLow>, Unbuilt> {
-    match prove(serving, closed, program, &low_key(to, n), &[]).await {
-        Ok(OpProof { location, proof }) => Ok(Some(ProvenLow {
-            n,
-            proof: StateProof { location, proof },
-        })),
-        Err(Unbuilt::Unproven { .. }) => Ok(None),
-        Err(unbuilt) => Err(unbuilt),
-    }
-}
-
-pub struct Asked<'a> {
-    pub program: &'a str,
-    pub rows: Vec<(Vec<u8>, Vec<u8>)>,
-}
-
-pub async fn acked<E: Context>(
-    closes: &Closes,
-    serving: &impl Fn(&str) -> Option<Arc<Serving<E>>>,
-    asked: Asked<'_>,
-) -> std::result::Result<Acked, Unbuilt> {
-    let Asked { program, rows } = asked;
-    let (closed, opened) = closes.newest_opened().ok_or(Unbuilt::Unopened)?;
-    let header = Some(header_of(serving, &closed, &opened, program).await?);
-    let mut acks = Vec::new();
-    for (key, value) in rows {
-        let Ok(settled) = abi::decode::<Settled>(&value) else {
-            continue;
-        };
-        let proof = match prove(serving, &closed, program, &key, &value).await {
-            Ok(OpProof { location, proof }) => StateProof { location, proof },
-            Err(Unbuilt::Unproven { .. }) => continue,
-            Err(unbuilt) => return Err(unbuilt),
-        };
-        acks.push(ProvenAck { settled, proof });
-    }
-    Ok(Acked {
-        height: closed.height,
-        header,
-        acks,
     })
 }
 
@@ -495,7 +361,6 @@ async fn prove<E: Context>(
         })
 }
 
-pub mod relay;
 
 #[cfg(test)]
 mod tests;

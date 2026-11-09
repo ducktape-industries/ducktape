@@ -97,17 +97,11 @@ fn the_egress_role_takes_unregister_after_expire_at_tag_8() {
 }
 
 #[test]
-fn the_egress_role_takes_offer_at_tag_11_after_its_programs_migrate_and_route() {
-    let offer = egress::Op::Offer {
-        capabilities: vec![egress::Capability::Http, egress::Capability::Process],
-    };
-    assert_eq!(abi::encode(&offer), [11, 2, 0, 0, 0, 0, 5]);
+fn the_egress_role_asks_an_endpoint_at_tag_10() {
     let endpoint = egress::Query::Endpoint {
         service: "s".into(),
     };
     assert_eq!(abi::encode(&endpoint), [10, 1, 0, 0, 0, b's']);
-    let capabilities = egress::Reply::Capabilities(vec![egress::Capability::Chain]);
-    assert_eq!(abi::encode(&capabilities), [11, 1, 0, 0, 0, 3]);
 }
 
 #[test]

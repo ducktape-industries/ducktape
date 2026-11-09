@@ -57,7 +57,12 @@ impl Fault for Error {
             | Self::Halo(halo::Error::Io(_))
             | Self::Halo(halo::Error::Unreachable(_))
             | Self::Halo(halo::Error::Closed) => Failure::Transient("state_stream_cut"),
-            Self::Halo(halo::Error::NoLane(_))
+            Self::Halo(halo::Error::Refused {
+                reason: halo::Refusal::BacklogFull,
+                ..
+            }) => Failure::Transient("state_stream_refused"),
+            Self::Halo(halo::Error::Refused { .. })
+            | Self::Halo(halo::Error::NoLane(_))
             | Self::Halo(halo::Error::NoDatagrams(_))
             | Self::Halo(halo::Error::Oversized(_))
             | Self::State(_)

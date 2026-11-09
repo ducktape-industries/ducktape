@@ -13,7 +13,6 @@ chain-frame = { workspace = true }
 commonware-codec = { workspace = true }
 commonware-cryptography = { workspace = true }
 commonware-runtime = { workspace = true }
-egress-lane = { workspace = true }
 halo-lane = { workspace = true }
 futures = { workspace = true }
 halo = { workspace = true }
@@ -24,7 +23,6 @@ libc = "0.2"
 http-body = "1"
 http-body-util = "0.1"
 light = { workspace = true }
-model-gateway = { path = "../model-gateway" }
 model-wire = { workspace = true }
 async-trait = { workspace = true }
 delivery = { path = "../networking/delivery" }
@@ -33,6 +31,8 @@ node-client = { workspace = true }
 node-home = { workspace = true }
 rand = "0.8"
 reqwest = { workspace = true }
+rustix = { workspace = true }
+sandbox = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio-tungstenite = { workspace = true }
@@ -43,5 +43,6 @@ tracing = { workspace = true }
 url = "2"
 
 [dev-dependencies]
+halo = { workspace = true, features = ["sim"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }

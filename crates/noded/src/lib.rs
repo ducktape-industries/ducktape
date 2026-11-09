@@ -8,14 +8,12 @@ mod config;
 mod cores;
 mod crosspond;
 mod ctx;
-pub mod egress;
 use node_client::endpoint;
 mod exchange;
 pub use exchange::{Synced, streamed_blobs};
 pub use snapshot::fetch as fetch_snapshot;
 mod fill;
 mod fork;
-mod forward;
 mod founding;
 mod halo;
 mod halo_self;
@@ -24,7 +22,6 @@ mod history;
 mod home;
 mod link;
 pub mod live;
-pub mod machine;
 mod mesh;
 mod network;
 mod onboarding;
@@ -66,13 +63,11 @@ pub use ::halo_lane::LANE as HALO_LANE;
 pub use carry::{Carry, carry_history, restore_archives, restore_history};
 pub use config::{
     ConsensusSettings, CpuList, DEFAULT_HTTP, DEFAULT_LOG, LightSettings, LoadSettings,
-    MachineEntry, MachineSettings, NodeConfig, Resolve, Settings, memory_quantity, permits,
+    NodeConfig, Resolve, Settings, permits,
 };
 pub use cores::pin_block_threads;
-pub use egress_lane::LANE as EGRESS_LANE;
 pub use endpoint::{Endpoint, Scheme};
 pub use fork::{Forked, fork};
-pub use forward::LANE as FORWARD_LANE;
 pub use founding::Founding;
 pub use home::DescriptorChain;
 pub use mesh::Mesh;
@@ -205,8 +200,6 @@ pub struct Daemon<E: Context> {
     pub blobs: blob::service::Service,
     halo: Arc<::halo::Halo>,
     pub live: Arc<live::Relay<E>>,
-    egress: egress::Egress,
-    egress_lane: Arc<::halo::Streams<Arc<::halo::Links>>>,
     halo_lane: Arc<::halo::Streams<Arc<::halo::Links>>>,
     crosspond: crosspond::Closes,
     settling: Arc<settling::Settling>,
@@ -214,13 +207,11 @@ pub struct Daemon<E: Context> {
     answered: tokio::sync::mpsc::UnboundedSender<server::Answered>,
     queried: tokio::sync::mpsc::UnboundedSender<census::Queried>,
     key: commonware_cryptography::ed25519::PrivateKey,
-    machine: Option<commonware_cryptography::ed25519::PrivateKey>,
     catalog: catalog::online::Online,
     mesh: std::net::SocketAddr,
     /// Each validator's newest finalize vote, as a height (`network.rs`).
     votes: Votes,
     halo_self: watch::Sender<wire::HaloSelf>,
-    forward: forward::Forwarding,
     state_lane: state_lane::Lane<E>,
     solo: Option<fork::Solo>,
     #[cfg(feature = "testkit")]

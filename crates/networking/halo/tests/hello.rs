@@ -9,7 +9,7 @@ use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use futures::FutureExt as _;
 use halo::sim::SimNet;
-use halo::{Class, Error, Lane, Members, Pacer, Plane, Seat, Transport as _};
+use halo::{Class, Error, Lane, Members, Pacer, Plane, Refusal, Seat, Transport as _};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 const LANE: &str = "hello";
@@ -67,11 +67,9 @@ async fn a_strangers_stream_reaches_a_lane_capped_below_critical_and_a_silent_me
     let mut silent = net.join(member).connect(&server).await.unwrap();
     let mut asking = net.join(stranger.clone()).connect(&server).await.unwrap();
     asking.write_all(&hello(ID, Class::Critical)).await.unwrap();
+    assert_eq!(asking.read_u8().await.unwrap(), 0, "the stranger is told its stream was taken");
+    let inbound = lane.accept().await.expect("the lane is bound");
     let mut byte = [0u8; 1];
-    let inbound = tokio::select! {
-        inbound = lane.accept() => inbound.expect("the lane is bound"),
-        read = asking.read(&mut byte) => panic!("the stranger's stream ended before its lane took it: {read:?}"),
-    };
     assert_eq!(inbound.from, stranger);
     assert_eq!(
         inbound.class,
@@ -100,10 +98,9 @@ async fn a_strangers_stream_on_a_lane_capped_critical_is_dropped_and_a_validator
         .write_all(&hello(CRITICAL_ID, Class::Member))
         .await
         .unwrap();
-    let mut byte = [0u8; 1];
     tokio::select! {
         inbound = critical.accept() => panic!("the critical lane took a stranger's stream: {}", inbound.is_some()),
-        read = asking.read(&mut byte) => assert_eq!(read.unwrap(), 0, "the stranger's stream on the critical lane is closed"),
+        told = asking.read_u8() => assert_eq!(told.unwrap(), Refusal::CriticalUnseated as u8, "the stranger is told why its stream on the critical lane is refused"),
     }
     let mut theirs = net.join(member.clone()).connect(&server).await.unwrap();
     theirs

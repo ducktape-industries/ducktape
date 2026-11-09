@@ -155,7 +155,7 @@ fn genesis(validators: Vec<validators::Member>) -> Genesis {
             founding(
                 "halo",
                 HALO,
-                abi::encode(&halo::Genesis { lanes: Vec::new() }),
+                abi::encode(&halo::Genesis { lanes: Vec::new(), codes: Vec::new() }),
             ),
             founding("access", ACCESS, Vec::new()),
         ],

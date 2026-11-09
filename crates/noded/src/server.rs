@@ -26,7 +26,7 @@ use node::{BLOCK_BYTES, Preconfirm, Taken};
 use statesync::Request as SyncRequest;
 
 use crate::changes::{self, Fanout, Published, Subscription, Watched};
-use crate::ctx::{Ctx, EgressSigner};
+use crate::ctx::Ctx;
 use crate::readers::{Pass, Read as Reading};
 use crate::wire::{
     Admin, BlockAsk, Blocks, CatalogAsk, CatalogPage, ConsentAsk, Consented, FactsAsk, FactsPage,
@@ -217,6 +217,7 @@ fn router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
         .route(route::ADMIN, post(admin::<E>))
         .route(live_wire::PORT_ROUTE, get(live_port::<E>))
         .route(route::QUERY, post(query::<E>))
+        .route(route::SCAN, post(scan_rows::<E>))
         .route(route::SUBMIT, post(submit::<E>))
         .route(route::BLOB_PUT, post(blob_put::<E>))
         .route(route::BLOB_PUT_PART, post(blob_put_part::<E>))
@@ -233,10 +234,6 @@ fn router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
         .route(live_wire::ROUTE, get(live_socket::<E>))
         .route(halo::RELAY_ROUTE, get(halo_relay::<E>))
         .route(halo::SEEN_ROUTE, get(seen))
-        .route(route::FORWARD, get(forward::<E>))
-        .route(route::EGRESS_READ, post(egress_read::<E>))
-        .route(route::EGRESS_SET, post(beside::<E>))
-        .route(route::MODEL_ACCOUNTS, post(beside::<E>))
         .merge(blob_reads)
         .merge(chain_reads)
         .fallback_service(node_home::page_service(&daemon.dir));
@@ -299,6 +296,7 @@ pub(crate) fn halo_lane_router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
     Router::new()
         .route(route::STATUS, get(status::<E>))
         .route(route::QUERY, post(query::<E>))
+        .route(route::SCAN, post(scan_rows::<E>))
         .route(route::HEADS, get(heads::<E>))
         .merge(judged_blobs(&daemon, Router::new()))
         .merge(judged_chain(&daemon, Router::new()))
@@ -324,8 +322,8 @@ pub(crate) fn halo_lane_router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
 
 async fn unrouted_on_the_lane(method: axum::http::Method, uri: axum::http::Uri) -> Response {
     let sentence = format!(
-        "the halo lane serves no {method} {}: it serves a halo node only status, query, heads, \
-         blob and block reads, proofs, changes, watches, submit and blob put; ask a member's own \
+        "the halo lane serves no {method} {}: it serves a halo node only status, query, scan, \
+         heads, blob and block reads, proofs, changes, watches, submit and blob put; ask a member's own \
          API for the rest",
         uri.path()
     );
@@ -649,6 +647,18 @@ async fn query<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<Vec<u8>> {
     };
     match ctx.query(query).await {
         Ok(Ok((program, queried))) => counted(&ctx, program, queried),
+        Ok(Err(refusal)) => Reply::Refused(refusal),
+        Err(error) => failed(error),
+    }
+}
+
+async fn scan_rows<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<Vec<abi::Entry>> {
+    let query: Query = match abi::decode(&body) {
+        Ok(query) => query,
+        Err(refusal) => return Reply::Refused(refusal),
+    };
+    match ctx.scan(query).await {
+        Ok(Ok(entries)) => Reply::Answered(entries),
         Ok(Err(refusal)) => Reply::Refused(refusal),
         Err(error) => failed(error),
     }
@@ -1553,26 +1563,15 @@ async fn admin<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<()> {
             Ok(()) => Reply::Answered(()),
             Err(error) => Reply::Refused(Refusal::new(reason::INVALID_INPUT, error)),
         },
-        Admin::EgressReload => match ctx.reload_egress() {
-            Ok(()) => Reply::Answered(()),
-            Err(refused) => Reply::Refused(Refusal::new(refused.reason(), refused.to_string())),
-        },
     }
 }
 
 async fn consent<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<Consented> {
     let signed = operator_signed(&ctx, &body, crate::wire::CONSENT, "a consent ask");
-    let (signer, payload) = match signed {
-        Ok(signed) => signed,
+    let payload = match signed {
+        Ok(payload) => payload,
         Err(reply) => return reply,
     };
-    if let EgressSigner::Granted = signer {
-        return Reply::Refused(Refusal::new(
-            reason::UNAUTHORIZED,
-            "the node's key consents for asks signed by the node's own key or its operator's"
-                .to_owned(),
-        ));
-    }
     match abi::decode::<ConsentAsk>(&payload) {
         Ok(asked) => ctx
             .consent(&asked)
@@ -1608,7 +1607,7 @@ fn operator_signed<E: Context, T>(
     body: &[u8],
     target: &str,
     what: &str,
-) -> Result<(EgressSigner, Vec<u8>), Reply<T>> {
+) -> Result<Vec<u8>, Reply<T>> {
     let submission = match node::verify(body, &ctx.network_id()) {
         Ok(submission) => submission,
         Err(refusal) => return Err(Reply::Refused(refusal)),
@@ -1620,21 +1619,19 @@ fn operator_signed<E: Context, T>(
             format!("{what} is addressed to {target}"),
         )));
     }
-    let signer = match ctx.egress_signer(&submission.signer) {
-        Ok(signer) => signer,
+    let operates = match ctx.operates(&submission.signer) {
+        Ok(operates) => operates,
         Err(error) => {
             return Err(Reply::Refused(Refusal::new(
                 reason::CORRUPT,
-                format!("the workspace's egress-grants does not read: {error}"),
+                format!("the workspace's operator does not read: {error}"),
             )));
         }
     };
-    if let EgressSigner::Stranger = signer {
+    if !operates {
         return Err(Reply::Refused(Refusal::new(
             reason::UNAUTHORIZED,
-            format!(
-                "{what} is signed by the node's own key or a key the workspace's egress-grants lists"
-            ),
+            format!("{what} is signed by the node's own key or its operator's"),
         )));
     }
     let fresh = match ctx.view().source().fresh(&submission) {
@@ -1644,7 +1641,7 @@ fn operator_signed<E: Context, T>(
     if let Err(refusal) = fresh {
         return Err(Reply::Refused(refusal));
     }
-    Ok((signer, submission.payload))
+    Ok(submission.payload)
 }
 
 async fn sync<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<statesync::Response> {
@@ -1817,44 +1814,6 @@ async fn halo_relay<E: Context>(ctx: Ctx<E>, upgrade: WebSocketUpgrade) -> Respo
     upgrade.on_upgrade(move |socket| relayed(socket, halo))
 }
 
-async fn egress_read<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<crate::wire::Fetched> {
-    match crate::egress::read::called(ctx.forwarding(), body.to_vec()).await {
-        Ok(fetched) => Reply::Answered(fetched),
-        Err(refusal) => Reply::Refused(refusal),
-    }
-}
-
-async fn beside<E: Context>(ctx: Ctx<E>, uri: axum::http::Uri, Whole(body): Whole) -> Response {
-    use axum::http::StatusCode;
-    use axum::response::IntoResponse as _;
-    let Some(halo) = ctx.halo_beside() else {
-        let said = "this node runs no halo node beside it: egress set and model accounts go to a halo node";
-        return (StatusCode::NOT_FOUND, said).into_response();
-    };
-    let route = uri.path();
-    match halo.relayed(route, body.to_vec()).await {
-        Ok((status, answer)) => {
-            let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
-            let set = status == StatusCode::OK && route == route::EGRESS_SET;
-            if set && let Err(refused) = ctx.refresh_crosspond() {
-                tracing::warn!(
-                    target: "ducktape::egress",
-                    event = "egress_crosspond_unread",
-                    %refused,
-                    "the halo node beside this node took an egress set whose crosspond peers this node does not read"
-                );
-            }
-            (status, answer).into_response()
-        }
-        Err(error) => (StatusCode::BAD_GATEWAY, error.to_string()).into_response(),
-    }
-}
-
-async fn forward<E: Context>(ctx: Ctx<E>, upgrade: WebSocketUpgrade) -> Response {
-    let daemon = ctx.forwarding();
-    upgrade.on_upgrade(move |socket| crate::forward::called(socket, daemon))
-}
-
 async fn relayed(socket: WebSocket, halo: Arc<halo::Halo>) {
     if let Err(error) = halo.relayed(piped(socket)).await {
         tracing::debug!(
@@ -1954,7 +1913,6 @@ mod tests {
             account: 21,
             generation: 3,
             expires_at: u64::MAX,
-            key: crate::wire::ConsentKey::Node,
         };
         let consented = super::consented(&key, "net", &asked);
         assert_eq!(consented.key, key.public_key().as_ref());

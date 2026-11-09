@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use halo::sim::{SimLink, SimNet};
-use halo::{Class, Error, Lane, LaneId, Members, Paced, Pacer, Plane, Seat};
+use halo::{Class, Error, Lane, LaneId, Members, Paced, Pacer, Plane, Refusal, Seat};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
 
 const LANE: &str = "lane";
@@ -56,10 +56,11 @@ fn served(id: LaneId) -> Vec<Lane> {
     vec![lane(LANE, id, Class::Critical, true)]
 }
 
-/// Whether the serving side let the stream go: the asker reads its end, and it ends.
-async fn let_go(stream: &mut Paced<DuplexStream>) -> bool {
-    let mut byte = [0u8; 1];
-    matches!(stream.read(&mut byte).await, Ok(0))
+fn refused(opened: Result<Paced<DuplexStream>, Error>) -> Option<Refusal> {
+    match opened {
+        Err(Error::Refused { reason, .. }) => Some(reason),
+        _ => None,
+    }
 }
 
 #[tokio::test]
@@ -90,17 +91,37 @@ async fn a_stream_is_handed_to_the_handler_bound_by_its_lanes_name() {
 }
 
 #[tokio::test]
-async fn a_stream_for_an_id_the_table_does_not_map_is_let_go() {
+async fn a_stream_for_an_id_the_table_does_not_map_is_refused_at_its_open() {
     let pair = pair();
     pair.asking.lanes(served(3));
     pair.serving.lanes(served(4));
     let _served = pair.serving.streams(LANE, 4).unwrap();
     let wanting = pair.asking.streams(LANE, 4).unwrap();
-    let mut stream = wanting
-        .open(&pair.server, Class::Member, b"")
+    let opened = wanting.open(&pair.server, Class::Member, b"").await;
+    assert_eq!(refused(opened), Some(Refusal::NoLane));
+}
+
+#[tokio::test]
+async fn a_stream_its_lane_has_no_room_for_is_refused_at_its_open_and_the_next_is_taken() {
+    let pair = pair();
+    pair.asking.lanes(served(0));
+    pair.serving.lanes(served(0));
+    let unbound = pair.asking.streams(LANE, 4).unwrap();
+    let nothing = unbound.open(&pair.server, Class::Member, b"").await;
+    assert_eq!(refused(nothing), Some(Refusal::Unbound));
+    let bound = pair.serving.streams(LANE, 1).unwrap();
+    let _first = unbound
+        .open(&pair.server, Class::Member, b"first")
         .await
         .unwrap();
-    assert!(let_go(&mut stream).await);
+    let full = unbound.open(&pair.server, Class::Member, b"second").await;
+    assert_eq!(refused(full), Some(Refusal::BacklogFull));
+    assert_eq!(bound.accept().await.unwrap().meta, b"first");
+    let _third = unbound
+        .open(&pair.server, Class::Member, b"third")
+        .await
+        .unwrap();
+    assert_eq!(bound.accept().await.unwrap().meta, b"third");
 }
 
 #[tokio::test]
@@ -111,19 +132,16 @@ async fn a_paused_lane_refuses_an_open_and_lets_go_what_arrives() {
     pair.serving.lanes(paused);
     let bound = pair.serving.streams(LANE, 4).unwrap();
     let wanting = pair.asking.streams(LANE, 4).unwrap();
-    let refused = wanting.open(&pair.server, Class::Member, b"").await;
+    let unlisted = wanting.open(&pair.server, Class::Member, b"").await;
     assert!(
-        matches!(&refused, Err(Error::NoLane(name)) if name == LANE),
+        matches!(&unlisted, Err(Error::NoLane(name)) if name == LANE),
         "{:?}",
-        refused.err()
+        unlisted.err()
     );
 
     pair.asking.lanes(served(0));
-    let mut early = wanting
-        .open(&pair.server, Class::Member, b"early")
-        .await
-        .unwrap();
-    assert!(let_go(&mut early).await);
+    let early = wanting.open(&pair.server, Class::Member, b"early").await;
+    assert_eq!(refused(early), Some(Refusal::NoLane));
 
     pair.serving.lanes(served(0));
     let _resumed = wanting
@@ -140,11 +158,8 @@ async fn a_name_bound_before_the_table_lists_it_is_served_once_it_does() {
     let bound = pair.serving.streams(LANE, 4).unwrap();
     pair.asking.lanes(served(0));
     let wanting = pair.asking.streams(LANE, 4).unwrap();
-    let mut early = wanting
-        .open(&pair.server, Class::Member, b"early")
-        .await
-        .unwrap();
-    assert!(let_go(&mut early).await);
+    let early = wanting.open(&pair.server, Class::Member, b"early").await;
+    assert_eq!(refused(early), Some(Refusal::NoLane));
 
     pair.serving.lanes(served(0));
     let _listed = wanting

@@ -1,0 +1,1353 @@
+//! Where a run's work happens: its folder (the work tree, its inputs, `out` and the log) and the
+//! process that runs it: a shell command in its own process group, wrapped in bubblewrap and confined
+//! by `sandbox` inside, with the toolchain folder it names first on its PATH, and how it is stopped.
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
+
+use abi::BlobId;
+use serde_json::Value;
+use tokio::process::{Child, Command};
+use tokio::sync::oneshot;
+
+use super::{Machine, Sentence as _, Talk};
+use super::decide::{End, Ending};
+use super::out::Packed;
+use super::wrap::{self, Overlay};
+
+pub const COMMITS: &str = "commits";
+
+pub const OUTPUT: &str = "output";
+
+const READ_DEVICES: [&str; 2] = ["/dev/random", "/dev/urandom"];
+
+const WRITE_DEVICES: [&str; 3] = ["/dev/full", "/dev/null", "/dev/zero"];
+
+const SEEN: &str = "run";
+
+const GIT_REMOTE: &str = "git-remote-duck";
+
+const ORIGIN_HEADS: &str = "+refs/heads/*:refs/remotes/origin/*";
+
+const CUT_FIRST: std::time::Duration = std::time::Duration::from_secs(1);
+
+const CUT_LAST: std::time::Duration = std::time::Duration::from_secs(30);
+
+const CUT_SIGNS: [&str; 12] = [
+    "early EOF",
+    "unexpected EOF",
+    "error sending request",
+    "connection reset",
+    "Connection refused",
+    "connection closed",
+    "502 Bad Gateway",
+    "503 Service Unavailable",
+    "504 Gateway Timeout",
+    "the node failed (502)",
+    "the node failed (503)",
+    "the node failed (504)",
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Workload {
+    pub toolchain: Option<String>,
+    pub command: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub workdir: Option<String>,
+    pub inputs: Vec<Input>,
+    pub keep: String,
+    pub outputs: Outputs,
+    pub hold: bool,
+    pub label: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outputs {
+    Files,
+    Blobs { kind: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Input {
+    Forge {
+        path: String,
+        repo: String,
+        commit: String,
+        pack: Vec<BlobId>,
+    },
+    Chunks {
+        path: String,
+        chunks: Vec<BlobId>,
+    },
+    Blob {
+        path: String,
+        blob: BlobId,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Commit {
+    pub repo: String,
+    pub commit: String,
+    pub path: String,
+}
+
+impl Input {
+    fn path(&self) -> &str {
+        match self {
+            Input::Forge { path, .. } | Input::Chunks { path, .. } | Input::Blob { path, .. } => {
+                path
+            }
+        }
+    }
+}
+
+pub struct Forge {
+    pub chain: String,
+    pub node: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Kill {
+    Group(Option<u32>),
+}
+
+impl Workload {
+    pub fn read(asked: &Value) -> Result<Workload, String> {
+        let env = match &asked["env"] {
+            Value::Null => Vec::new(),
+            Value::Object(named) => named
+                .iter()
+                .map(|(name, value)| {
+                    let value = value
+                        .as_str()
+                        .ok_or_else(|| format!("env {name} is no text"))?;
+                    let named = !name.is_empty() && !name.contains(['=', '\0']);
+                    let valued = !value.contains('\0');
+                    match named && valued {
+                        true => Ok((name.clone(), value.to_owned())),
+                        false => Err(format!(
+                            "env {name:?} is no NAME=VALUE: a name is not empty and holds no = \
+                             or NUL, and a value holds no NUL"
+                        )),
+                    }
+                })
+                .collect::<Result<_, String>>()?,
+            other => return Err(format!("env {other} is no object of texts")),
+        };
+        let inputs = match &asked["inputs"] {
+            Value::Null => Vec::new(),
+            Value::Array(inputs) => inputs.iter().map(input).collect::<Result<_, String>>()?,
+            other => return Err(format!("inputs {other} is no list")),
+        };
+        let command = texts(&asked["command"]);
+        if command.is_empty() {
+            return Err("the run names no command".into());
+        }
+        let keep = optional(&asked["keep"]["to"]).ok_or(
+            "the run names no keep.to, the files folder its log and out are written under",
+        )?;
+        let outputs = outputs(&asked["keep"])?;
+        Ok(Workload {
+            toolchain: optional(&asked["toolchain"]),
+            command,
+            env,
+            workdir: optional(&asked["workdir"]),
+            inputs,
+            keep,
+            outputs,
+            hold: asked["hold"].as_bool().unwrap_or(false),
+            label: optional(&asked["label"]),
+        })
+    }
+}
+
+fn outputs(keep: &Value) -> Result<Outputs, String> {
+    let how = match &keep["outputs"] {
+        Value::Null => None,
+        Value::String(how) => Some(how.as_str()),
+        other => return Err(format!("keep.outputs {other} is neither files nor blobs")),
+    };
+    let kind = optional(&keep["kind"]);
+    let worded = kind.as_deref().is_none_or(blob::is_kind);
+    if !worded {
+        return Err("keep.kind is a blob kind: one non-empty word without spaces or NUL".into());
+    }
+    match (how, kind) {
+        (None | Some("files"), None) => Ok(Outputs::Files),
+        (None | Some("blobs"), Some(kind)) => Ok(Outputs::Blobs { kind }),
+        (Some("blobs"), None) => Ok(Outputs::Blobs {
+            kind: OUTPUT.to_owned(),
+        }),
+        (Some("files"), Some(_)) => Err(
+            "keep.kind is the kind each file in out is put as a blob, so it does not go with \
+             outputs files"
+                .into(),
+        ),
+        (Some(other), _) => Err(format!("keep.outputs {other:?} is neither files nor blobs")),
+    }
+}
+
+fn optional(value: &Value) -> Option<String> {
+    value.as_str().map(str::to_owned)
+}
+
+fn texts(value: &Value) -> Vec<String> {
+    let items = value.as_array().map(Vec::as_slice).unwrap_or_default();
+    items.iter().filter_map(optional).collect()
+}
+
+fn text(value: &Value, field: &str) -> Result<String, String> {
+    optional(&value[field]).ok_or_else(|| format!("a workload input has no {field}"))
+}
+
+pub fn variant(value: &Value) -> Result<(&str, &Value), String> {
+    let object = value.as_object().filter(|object| object.len() == 1);
+    let named = object.and_then(|object| object.iter().next());
+    named
+        .map(|(name, body)| (name.as_str(), body))
+        .ok_or_else(|| format!("{value} is no variant"))
+}
+
+fn input(value: &Value) -> Result<Input, String> {
+    let path = text(value, "path")?;
+    let named: Vec<&str> = ["forge", "chunks", "blob"]
+        .into_iter()
+        .filter(|source| !value[*source].is_null())
+        .collect();
+    match named.as_slice() {
+        ["forge"] => Ok(Input::Forge {
+            repo: text(&value["forge"], "repo")?,
+            commit: text(&value["forge"], "commit")?,
+            pack: blobs_of(&value["forge"]["pack"])?,
+            path,
+        }),
+        ["chunks"] => Ok(Input::Chunks {
+            chunks: blobs_of(&value["chunks"])?,
+            path,
+        }),
+        ["blob"] => Ok(Input::Blob {
+            blob: blob_of(&value["blob"])?,
+            path,
+        }),
+        _ => Err(format!(
+            "input {path} names not exactly one of forge, chunks and blob"
+        )),
+    }
+}
+
+pub fn blob_of(value: &Value) -> Result<BlobId, String> {
+    let (kind, digest) = variant(value)?;
+    let digest = digest.as_str().ok_or("a blob id's digest is no text")?;
+    super::blob_id(&format!("{}:{digest}", kind.to_lowercase()))
+}
+
+fn blobs_of(value: &Value) -> Result<Vec<BlobId>, String> {
+    match value {
+        Value::Null => Ok(Vec::new()),
+        Value::Array(ids) => ids.iter().map(blob_of).collect(),
+        other => Err(format!("{other} is no list of blob ids")),
+    }
+}
+
+pub fn refuses(
+    workload: &Workload,
+    toolchains: &BTreeMap<String, PathBuf>,
+    git: bool,
+) -> Option<String> {
+    let lacking = workload
+        .toolchain
+        .as_ref()
+        .filter(|named| !toolchains.contains_key(*named));
+    if let Some(named) = lacking {
+        let held: Vec<&str> = toolchains.keys().map(String::as_str).collect();
+        return Some(format!(
+            "this machine holds no toolchain {named}; it holds [{}]",
+            held.join(", ")
+        ));
+    }
+    let forges = workload
+        .inputs
+        .iter()
+        .any(|input| matches!(input, Input::Forge { .. }));
+    let unclonable = forges && !git;
+    unclonable
+        .then(|| format!("{GIT_REMOTE} is not on this machine's PATH, so it clones no forge input"))
+}
+
+fn repo_name(text: &str) -> bool {
+    let mut bytes = text.bytes();
+    let first = bytes
+        .next()
+        .is_some_and(|byte| byte.is_ascii_alphanumeric());
+    first && bytes.all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+}
+
+fn object_id(text: &str) -> bool {
+    let sized = text.len() == 40 || text.len() == 64;
+    sized
+        && text
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn commit_line(line: &str) -> Option<Commit> {
+    let mut words = line.splitn(3, ' ');
+    let (repo, commit, path) = (words.next()?, words.next()?, words.next()?);
+    let read = repo_name(repo) && object_id(commit) && path.starts_with('/');
+    read.then(|| Commit {
+        repo: repo.to_owned(),
+        commit: commit.to_owned(),
+        path: path.to_owned(),
+    })
+}
+
+pub fn commits(text: &str) -> (Vec<Commit>, Vec<String>) {
+    let mut read = Vec::new();
+    let mut refused = Vec::new();
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        match commit_line(line) {
+            Some(commit) => read.push(commit),
+            None => refused.push(format!(
+                "out/{COMMITS} line {line:?} is no `<repo> <commit> <path>`"
+            )),
+        }
+    }
+    (read, refused)
+}
+
+pub fn git_dir(dir: &Path, path: &str) -> Result<PathBuf, String> {
+    inside(&dir.join("work"), path)
+}
+
+fn repository(dir: &Path, path: &str) -> Result<PathBuf, String> {
+    let at = git_dir(dir, path)?;
+    let root = std::fs::canonicalize(dir).sentence()?;
+    let git = std::fs::canonicalize(at.join(".git"))
+        .map_err(|error| format!("{path} holds no git repository: {error}"))?;
+    let held = git.starts_with(&root) && git.is_dir();
+    if !held {
+        return Err(format!("{path}'s repository lies outside the run's folder"));
+    }
+    let shared = std::fs::symlink_metadata(git.join("commondir")).is_ok();
+    if shared {
+        return Err(format!(
+            "{path}'s repository shares another's objects (commondir)"
+        ));
+    }
+    let objects = std::fs::canonicalize(git.join("objects"))
+        .map_err(|error| format!("{path}'s repository holds no objects: {error}"))?;
+    let kept = objects.starts_with(&root) && objects.is_dir();
+    if !kept {
+        return Err(format!("{path}'s objects lie outside the run's folder"));
+    }
+    let borrowed = std::fs::symlink_metadata(objects.join("info").join("alternates")).is_ok();
+    if borrowed {
+        return Err(format!(
+            "{path}'s repository borrows objects from elsewhere (objects/info/alternates)"
+        ));
+    }
+    if let Some(link) = linked(&objects)? {
+        return Err(format!(
+            "{path}'s objects hold a link, {}, which the machine never follows",
+            link.display()
+        ));
+    }
+    Ok(git)
+}
+
+fn linked(dir: &Path) -> Result<Option<PathBuf>, String> {
+    for entry in std::fs::read_dir(dir).sentence()? {
+        let entry = entry.sentence()?;
+        let kind = entry.file_type().sentence()?;
+        if kind.is_symlink() {
+            return Ok(Some(entry.path()));
+        }
+        if kind.is_dir() {
+            let found = linked(&entry.path())?;
+            if found.is_some() {
+                return Ok(found);
+            }
+        }
+    }
+    Ok(None)
+}
+
+pub fn packs(dir: &Path) -> (Vec<Packed>, Vec<String>) {
+    let listed = dir.join("out").join(COMMITS);
+    let plain = match std::fs::symlink_metadata(&listed) {
+        Ok(meta) => meta.file_type().is_file(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return (Vec::new(), Vec::new());
+        }
+        Err(error) => {
+            return (
+                Vec::new(),
+                vec![format!("out/{COMMITS} was not read: {error}")],
+            );
+        }
+    };
+    if !plain {
+        let why = format!("out/{COMMITS} is no plain file, and the machine never follows a link");
+        return (Vec::new(), vec![why]);
+    }
+    let text = match std::fs::read_to_string(&listed) {
+        Ok(text) => text,
+        Err(error) => {
+            return (
+                Vec::new(),
+                vec![format!("out/{COMMITS} was not read: {error}")],
+            );
+        }
+    };
+    let (lines, mut refused) = commits(&text);
+    let mut packs = Vec::new();
+    for line in lines {
+        match repository(dir, &line.path) {
+            Ok(git) => packs.push(Packed {
+                git,
+                repo: line.repo,
+                commit: line.commit,
+            }),
+            Err(why) => refused.push(format!("{} {}: {why}", line.repo, line.commit)),
+        }
+    }
+    (packs, refused)
+}
+
+pub fn clones() -> bool {
+    on_path(GIT_REMOTE).is_some()
+}
+
+pub fn on_path(program: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(program))
+        .find(|found| found.is_file())
+}
+
+fn resolved(program: &str, toolchain: Option<&Path>) -> PathBuf {
+    let named = program.contains('/');
+    if named {
+        return PathBuf::from(program);
+    }
+    let held = toolchain
+        .map(|folder| folder.join("bin").join(program))
+        .filter(|found| found.is_file());
+    held.or_else(|| on_path(program))
+        .unwrap_or_else(|| PathBuf::from(program))
+}
+
+fn toolchained(
+    folder: Option<&Path>,
+    dir: &Path,
+) -> Result<Vec<(String, std::ffi::OsString)>, String> {
+    let Some(folder) = folder else {
+        return Ok(Vec::new());
+    };
+    let bins = [
+        folder.join("bin"),
+        PathBuf::from("/usr/local/bin"),
+        PathBuf::from("/usr/bin"),
+        PathBuf::from("/bin"),
+    ];
+    let path = std::env::join_paths(bins).unwrap_or_default();
+    let mut env = vec![
+        ("PATH".to_owned(), path),
+        ("TOOLCHAIN".to_owned(), folder.as_os_str().to_owned()),
+    ];
+    let named = folder.join("env");
+    let text = match std::fs::read_to_string(&named) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(format!("{} is not read: {error}", named.display())),
+    };
+    let places = [
+        ("${TOOLCHAIN}", folder.to_path_buf()),
+        ("${WORK}", dir.join("work")),
+        ("${OUT}", dir.join("out")),
+        ("${TMPDIR}", dir.join("tmp")),
+        ("${CACHE}", dir.join("cache")),
+    ];
+    let lines = text.lines().map(str::trim);
+    for line in lines.filter(|line| !line.is_empty() && !line.starts_with('#')) {
+        let (name, value) = line
+            .split_once('=')
+            .ok_or_else(|| format!("{} line {line:?} is no NAME=VALUE", named.display()))?;
+        let mut value = value.to_owned();
+        for (mark, path) in &places {
+            value = value.replace(mark, &path.to_string_lossy());
+        }
+        env.push((name.to_owned(), value.into()));
+    }
+    Ok(env)
+}
+
+pub fn inside(root: &Path, path: &str) -> Result<PathBuf, String> {
+    let mut at = root.to_path_buf();
+    for component in Path::new(path).components() {
+        match component {
+            Component::Normal(part) => at.push(part),
+            Component::RootDir | Component::CurDir => {}
+            Component::ParentDir | Component::Prefix(_) => {
+                return Err(format!("{path} reaches outside the run's work tree"));
+            }
+        }
+    }
+    Ok(at)
+}
+
+pub fn fresh(dir: &Path) -> Result<(), String> {
+    match std::fs::remove_dir_all(dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.to_string()),
+    }
+    for part in ["work", "out", "cache"] {
+        std::fs::create_dir_all(dir.join(part)).sentence()?;
+    }
+    Ok(())
+}
+
+pub async fn start(
+    machine: &Machine,
+    dir: &Path,
+    workload: &Workload,
+    talk: &Talk,
+    forge: &Forge,
+    wrapping: Wrapping<'_>,
+) -> Result<(Child, Kill), String> {
+    let made = dir.to_path_buf();
+    blocking(move || fresh(&made)).await?;
+    let log = File::create(dir.join("log")).sentence()?;
+    for input in &workload.inputs {
+        let at = inside(&dir.join("work"), input.path())?;
+        place(input, &at, talk, forge, &log).await?;
+    }
+    launch(machine, dir, workload, &log, wrapping)
+}
+
+async fn place(
+    input: &Input,
+    at: &Path,
+    talk: &Talk,
+    forge: &Forge,
+    log: &File,
+) -> Result<(), String> {
+    match input {
+        Input::Forge {
+            repo, commit, pack, ..
+        } => clone(at, (repo, commit), pack, forge, talk, log).await,
+        Input::Chunks { chunks, .. } => fetch_chunks(at, chunks, talk).await,
+        Input::Blob { blob, .. } => fetch_blob(at, *blob, talk).await,
+    }
+}
+
+async fn clone(
+    at: &Path,
+    (repo, commit): (&str, &str),
+    pack: &[BlobId],
+    forge: &Forge,
+    talk: &Talk,
+    log: &File,
+) -> Result<(), String> {
+    let url = format!("duck://{}/forge/{repo}", forge.chain);
+    let node = format!("duck.{}.node={}", forge.chain, forge.node);
+    let mut init = Command::new("git");
+    init.args(["init", "--quiet"]).arg(at).stdin(Stdio::null());
+    git(init, log, repo).await?;
+    let mut origin = Command::new("git");
+    origin
+        .arg("-C")
+        .arg(at)
+        .args(["remote", "add", "origin", &url])
+        .stdin(Stdio::null());
+    git(origin, log, repo).await?;
+    fetched(at, &node, ORIGIN_HEADS, log, repo).await?;
+    let fetched = match fetched(at, &node, commit, log, repo).await {
+        Ok(()) => git(checkout(at, commit), log, repo).await,
+        Err(missing) => Err(missing),
+    };
+    let Err(missing) = fetched else {
+        return Ok(());
+    };
+    if pack.is_empty() {
+        return Err(format!("{missing}, and the run was handed no pack to fill it"));
+    }
+    let bytes = joined_chunks(pack, talk).await?;
+    let held = at.with_extension("pack");
+    let kept = held.clone();
+    blocking(move || written(&kept, &bytes)).await?;
+    let filled = filled(at, &held, log, repo).await;
+    let _ = std::fs::remove_file(&held);
+    filled?;
+    git(checkout(at, commit), log, repo).await
+}
+
+async fn fetched(
+    at: &Path,
+    node: &str,
+    wanted: &str,
+    log: &File,
+    repo: &str,
+) -> Result<(), String> {
+    let mut pause = CUT_FIRST;
+    loop {
+        let mut fetch = Command::new("git");
+        fetch
+            .arg("-C")
+            .arg(at)
+            .args([
+                "-c",
+                node,
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "origin",
+                wanted,
+            ])
+            .stdin(Stdio::null())
+            .stdout(log.try_clone().sentence()?)
+            .stderr(Stdio::piped());
+        let ran = fetch.output().await.sentence()?;
+        std::io::Write::write_all(&mut &*log, &ran.stderr).sentence()?;
+        if ran.status.success() {
+            return Ok(());
+        }
+        let failed = format!("git failed on forge input {repo}: {}", ran.status);
+        if !cut(&String::from_utf8_lossy(&ran.stderr)) {
+            return Err(failed);
+        }
+        tracing::warn!(
+            target: super::TARGET,
+            event = "machine_input_cut",
+            repo,
+            wanted,
+            pause_ms = pause.as_millis() as u64,
+            "the node cut the fetch of a forge input; the machine fetches it again"
+        );
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(CUT_LAST);
+    }
+}
+
+fn cut(said: &str) -> bool {
+    CUT_SIGNS.iter().any(|sign| said.contains(sign))
+}
+
+fn checkout(at: &Path, commit: &str) -> Command {
+    let mut checkout = Command::new("git");
+    checkout
+        .arg("-C")
+        .arg(at)
+        .args([
+            "-c",
+            "advice.detachedHead=false",
+            "checkout",
+            "--quiet",
+            commit,
+        ])
+        .stdin(Stdio::null());
+    checkout
+}
+
+async fn filled(at: &Path, pack: &Path, log: &File, repo: &str) -> Result<(), String> {
+    let mut index = Command::new("git");
+    index
+        .arg("-C")
+        .arg(at)
+        .args(["index-pack", "--stdin", "--fix-thin"])
+        .stdin(File::open(pack).sentence()?);
+    git(index, log, repo).await
+}
+
+async fn git(mut command: Command, log: &File, repo: &str) -> Result<(), String> {
+    command
+        .stdout(log.try_clone().sentence()?)
+        .stderr(log.try_clone().sentence()?);
+    let status = command.status().await.sentence()?;
+    if status.success() {
+        return Ok(());
+    }
+    Err(format!("git failed on forge input {repo}: {status}"))
+}
+
+async fn fetch_chunks(at: &Path, chunks: &[BlobId], talk: &Talk) -> Result<(), String> {
+    let bytes = joined_chunks(chunks, talk).await?;
+    let at = at.to_path_buf();
+    blocking(move || written(&at, &bytes)).await
+}
+
+async fn joined_chunks(chunks: &[BlobId], talk: &Talk) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    for id in chunks {
+        let framed = (talk.client.blob(*id).await.sentence()?)
+            .ok_or_else(|| format!("the node holds no blob {}", super::blob_text(id)))?;
+        let (_, body) = blob::parse(&framed)
+            .ok_or_else(|| format!("blob {} is not framed", super::blob_text(id)))?;
+        bytes.extend_from_slice(body);
+    }
+    Ok(bytes)
+}
+
+async fn fetch_blob(at: &Path, id: BlobId, talk: &Talk) -> Result<(), String> {
+    let framed = talk
+        .client
+        .blob(id)
+        .await
+        .sentence()?
+        .ok_or_else(|| format!("the node holds no blob {}", super::blob_text(&id)))?;
+    let at = at.to_path_buf();
+    blocking(move || {
+        let (_, body) = blob::parse(&framed)
+            .ok_or_else(|| format!("blob {} is not framed", super::blob_text(&id)))?;
+        written(&at, body)
+    })
+    .await
+}
+
+pub async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|error| format!("the machine's disk work was lost: {error}"))?
+}
+
+fn written(at: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = at.parent() {
+        std::fs::create_dir_all(parent).sentence()?;
+    }
+    std::fs::write(at, bytes).sentence()
+}
+
+pub enum Wrapping<'a> {
+    Bubblewrap {
+        bwrap: &'a Path,
+        overlay: Option<&'a Overlay>,
+        net: Option<(&'a Path, &'a str)>,
+    },
+    #[cfg_attr(all(target_os = "linux", not(test)), expect(dead_code))]
+    Bare,
+}
+
+impl Wrapping<'_> {
+    fn seen_at(&self, dir: &Path) -> PathBuf {
+        match self {
+            Wrapping::Bubblewrap { .. } => dir.with_file_name(SEEN),
+            Wrapping::Bare => dir.to_path_buf(),
+        }
+    }
+}
+
+pub fn log_end(log: &Path) -> std::io::Result<(u64, Vec<u8>)> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut file = File::open(log)?;
+    let size = file.metadata()?.len();
+    let from = size.saturating_sub(super::decide::TAIL_BYTES);
+    file.seek(SeekFrom::Start(from))?;
+    let mut end = Vec::new();
+    file.take(super::decide::TAIL_BYTES).read_to_end(&mut end)?;
+    Ok((size, end))
+}
+
+struct Prepared {
+    rules: sandbox::Rules,
+    program: PathBuf,
+    args: Vec<String>,
+    env: Vec<(String, std::ffi::OsString)>,
+    cwd: PathBuf,
+}
+
+pub fn launch(
+    machine: &Machine,
+    dir: &Path,
+    workload: &Workload,
+    log: &File,
+    wrapping: Wrapping<'_>,
+) -> Result<(Child, Kill), String> {
+    let at = wrapping.seen_at(dir);
+    let prepared = prepared(machine, dir, &at, workload)?;
+    let Prepared {
+        rules,
+        program,
+        args,
+        env,
+        cwd,
+    } = prepared;
+    let command = match wrapping {
+        Wrapping::Bubblewrap {
+            bwrap,
+            overlay,
+            net,
+        } => {
+            let env_file = dir.join("env");
+            wrap::env_file(&env_file, &env)?;
+            let resolv = dir.join("resolv.conf");
+            let net = match net {
+                Some((pasta, text)) => {
+                    std::fs::write(&resolv, text).sentence()?;
+                    let owner = std::fs::metadata(dir).sentence()?;
+                    Some(wrap::Net {
+                        pasta,
+                        resolv: &resolv,
+                        uid: std::os::unix::fs::MetadataExt::uid(&owner),
+                        gid: std::os::unix::fs::MetadataExt::gid(&owner),
+                    })
+                }
+                None => None,
+            };
+            let mounts = wrap::Mounts {
+                dir,
+                at: &at,
+                cache: overlay,
+                net,
+            };
+            wrap::wrapped(bwrap, &rules, &mounts, &cwd, &env_file, &program, &args)?
+        }
+        Wrapping::Bare => {
+            let mut command = wrap::inner(&rules, &program, &args)?;
+            command.current_dir(&cwd).env_clear().envs(env);
+            command
+        }
+    };
+    let started = command.get_program().to_string_lossy().into_owned();
+    let mut command = Command::from(command);
+    command
+        .stdin(Stdio::null())
+        .stdout(log.try_clone().sentence()?)
+        .stderr(log.try_clone().sentence()?)
+        .kill_on_drop(true);
+    super::group::own_group(&mut command);
+    let child = command
+        .spawn()
+        .map_err(|error| format!("{started} does not start: {error}"))?;
+    let kill = Kill::Group(child.id());
+    Ok((child, kill))
+}
+
+fn prepared(
+    machine: &Machine,
+    dir: &Path,
+    at: &Path,
+    workload: &Workload,
+) -> Result<Prepared, String> {
+    let worked = |root: &Path| match &workload.workdir {
+        Some(path) => inside(&root.join("work"), path),
+        None => Ok(root.join("work")),
+    };
+    std::fs::create_dir_all(worked(dir)?).sentence()?;
+    std::fs::create_dir_all(dir.join("tmp")).sentence()?;
+    let cwd = worked(at)?;
+    let tmp = at.join("tmp");
+    let toolchain = match &workload.toolchain {
+        Some(named) => Some(
+            machine
+                .toolchains
+                .get(named)
+                .ok_or_else(|| format!("this machine holds no toolchain {named}"))?
+                .clone(),
+        ),
+        None => None,
+    };
+    let mut env = toolchained(toolchain.as_deref(), at)?;
+    let (program, args) = workload
+        .command
+        .split_first()
+        .ok_or("the workload names no command")?;
+    env.push(("HOME".into(), tmp.clone().into_os_string()));
+    env.push(("TMPDIR".into(), tmp.into_os_string()));
+    env.push(("RES_OPTIONS".into(), "use-vc".into()));
+    let asked = workload.env.iter();
+    env.extend(asked.map(|(name, value)| (name.clone(), value.into())));
+    env.push(("OUT".into(), at.join("out").into_os_string()));
+    env.push(("WORK".into(), at.join("work").into_os_string()));
+    env.push(("CACHE".into(), at.join("cache").into_os_string()));
+    Ok(Prepared {
+        rules: rules(at, machine, toolchain.as_deref()),
+        program: resolved(program, toolchain.as_deref()),
+        args: args.to_vec(),
+        env,
+        cwd,
+    })
+}
+
+fn rules(dir: &Path, machine: &Machine, toolchain: Option<&Path>) -> sandbox::Rules {
+    let mut read = machine.read.clone();
+    read.extend(toolchain.map(Path::to_path_buf));
+    read.extend(READ_DEVICES.iter().map(PathBuf::from));
+    let parts = ["work", "out", "tmp", "cache"];
+    let mut write: Vec<PathBuf> = parts.iter().map(|part| dir.join(part)).collect();
+    write.extend(WRITE_DEVICES.iter().map(PathBuf::from));
+    let connect = machine.connect.clone().unwrap_or_default();
+    sandbox::Rules {
+        read,
+        write,
+        connect,
+        listen: false,
+    }
+}
+
+enum Waited {
+    Exited(std::io::Result<std::process::ExitStatus>),
+    Stopped(Ending),
+}
+
+pub async fn wait(mut child: Child, kill: Kill, stop: oneshot::Receiver<Ending>) -> (End, Ending) {
+    let waited = tokio::select! {
+        status = child.wait() => Waited::Exited(status),
+        ending = stop => Waited::Stopped(ending.unwrap_or(Ending::Dropped)),
+    };
+    let (status, ending) = match waited {
+        Waited::Exited(status) => (status, Ending::Running),
+        Waited::Stopped(ending) => {
+            killed(&kill, &mut child).await;
+            (child.wait().await, ending)
+        }
+    };
+    cleared(&kill).await;
+    let end = match status {
+        Ok(status) => status.code().map_or(End::Signalled, End::Exited),
+        Err(error) => End::Unwaited(error.to_string()),
+    };
+    (end, ending)
+}
+
+async fn killed(kill: &Kill, child: &mut Child) {
+    let Kill::Group(pid) = kill;
+    let ended = pid.is_some_and(|pid| super::group::kill_group(pid).is_ok());
+    if !ended {
+        let _ = child.start_kill();
+    }
+}
+
+async fn cleared(kill: &Kill) {
+    if let Kill::Group(Some(pid)) = kill {
+        let _ = super::group::kill_group(*pid);
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::super::out;
+    use super::*;
+    use serde_json::json;
+    use crate::placed::compute::decide::{Outcome, ended};
+
+    #[test]
+    fn a_kept_kind_puts_out_as_blobs_of_that_kind_and_blobs_alone_puts_them_as_output() {
+        let kept = |keep: Value| {
+            Workload::read(&json!({"command": ["x"], "keep": keep})).map(|read| read.outputs)
+        };
+        let blobs = |kind: &str| {
+            Ok(Outputs::Blobs {
+                kind: kind.to_owned(),
+            })
+        };
+        let program = json!({"to": "/a", "kind": "program"});
+        let both = json!({"to": "/a", "outputs": "blobs", "kind": "program"});
+        let files = json!({"to": "/a", "outputs": "files"});
+        assert_eq!(kept(json!({"to": "/a", "outputs": "blobs"})), blobs(OUTPUT));
+        assert_eq!(kept(program), blobs("program"));
+        assert_eq!(kept(both), blobs("program"));
+        assert_eq!(kept(files), Ok(Outputs::Files));
+        let clash = json!({"to": "/a", "outputs": "files", "kind": "program"});
+        assert!(kept(clash).unwrap_err().contains("outputs files"));
+        let spaced = json!({"to": "/a", "kind": "two words"});
+        assert!(kept(spaced).unwrap_err().contains("one non-empty word"));
+    }
+
+    pub(in crate::placed::compute) fn workload(command: &[&str]) -> Workload {
+        Workload {
+            toolchain: None,
+            command: command.iter().map(|part| part.to_string()).collect(),
+            env: vec![("GREETING".into(), "hi".into())],
+            workdir: None,
+            inputs: Vec::new(),
+            keep: "/shared/x".into(),
+            outputs: Outputs::Files,
+            hold: false,
+            label: None,
+        }
+    }
+
+    fn opened(dir: &Path) -> File {
+        fresh(dir).unwrap();
+        File::create(dir.join("log")).unwrap()
+    }
+
+    fn shell_machine() -> Machine {
+        let system = ["/usr", "/bin", "/lib", "/lib64", "/etc"];
+        let read = system
+            .iter()
+            .map(PathBuf::from)
+            .filter(|path| path.exists())
+            .collect();
+        Machine {
+            read,
+            connect: None,
+            toolchains: BTreeMap::new(),
+        }
+    }
+
+    fn started(launched: Result<(Child, Kill), String>) -> Option<(Child, Kill)> {
+        match (launched, sandbox::backend()) {
+            (Ok(started), Ok(_)) => Some(started),
+            (Err(refused), Err(below)) => {
+                assert!(refused.contains(&below.to_string()), "{refused}");
+                None
+            }
+            (Err(refused), Ok(backend)) => {
+                panic!("a shell run does not start under {backend}: {refused}")
+            }
+            (Ok(_), Err(below)) => panic!("a shell run started unconfined where {below}"),
+        }
+    }
+
+    #[test]
+    fn a_wrapped_run_sees_one_path_whatever_its_name_and_its_folders_are_made_on_the_host() {
+        let root = tempfile::tempdir().unwrap();
+        let wrapping = Wrapping::Bubblewrap {
+            bwrap: Path::new("/usr/bin/bwrap"),
+            overlay: None,
+            net: None,
+        };
+        let mut shell = workload(&["true"]);
+        shell.workdir = Some("app".into());
+        let seen: Vec<_> = ["r-1", "r-2"]
+            .iter()
+            .map(|name| {
+                let dir = root.path().join("m").join(name);
+                let at = wrapping.seen_at(&dir);
+                let made = prepared(&shell_machine(), &dir, &at, &shell).unwrap();
+                assert!(dir.join("work/app").is_dir() && dir.join("tmp").is_dir());
+                (made.cwd, made.env, made.rules.write)
+            })
+            .collect();
+        assert_eq!(seen[0], seen[1]);
+        let at = root.path().join("m/run");
+        assert_eq!(seen[0].0, at.join("work/app"));
+        let cache = ("CACHE".to_owned(), at.join("cache").into_os_string());
+        assert!(seen[0].1.contains(&cache), "{:?}", seen[0].1);
+        assert!(!at.exists(), "the seen path is the namespace's alone");
+    }
+
+    #[tokio::test]
+    async fn a_shell_run_sees_only_its_own_environment_and_ends_as_its_command_exits() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("1-1");
+        let log = opened(&dir);
+        let script = "echo \"$GREETING\"; echo \"home=$HOME cargo=$CARGO_MANIFEST_DIR\"; \
+                      echo made > \"$OUT/x\"; exit 3";
+        let shell = workload(&["sh", "-c", script]);
+        let launched = launch(&shell_machine(), &dir, &shell, &log, Wrapping::Bare);
+        let Some((child, kill)) = started(launched) else {
+            return;
+        };
+        let (_kept, stop) = oneshot::channel();
+        let (end, ending) = wait(child, kill, stop).await;
+        assert_eq!((end.clone(), ending), (End::Exited(3), Ending::Running));
+        assert_eq!(ended(&end, ending).0, Outcome::Failed);
+        let logged = std::fs::read_to_string(dir.join("log")).unwrap();
+        let lines: Vec<&str> = logged.lines().collect();
+        assert_eq!(lines[0], "hi");
+        let home = format!("home={} cargo=", dir.join("tmp").display());
+        assert_eq!(lines[1], home, "a run's home is its own tmp: {logged}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("out/x")).unwrap(),
+            "made\n"
+        );
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(dir.join("out/x"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o077, 0, "a run writes under umask 077");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stopped_shell_run_ends_with_its_whole_group_and_reads_as_cancelled() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("2-1");
+        let log = opened(&dir);
+        let script = "tail -f /dev/null & wait";
+        let shell = workload(&["sh", "-c", script]);
+        let launched = launch(&shell_machine(), &dir, &shell, &log, Wrapping::Bare);
+        let Some((child, kill)) = started(launched) else {
+            return;
+        };
+        let (stopper, stop) = oneshot::channel();
+        stopper.send(Ending::Stopped).unwrap();
+        let (end, ending) = wait(child, kill, stop).await;
+        assert_eq!((end.clone(), ending), (End::Signalled, Ending::Stopped));
+        assert_eq!(ended(&end, ending).0, Outcome::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn a_run_whose_stopper_goes_away_is_stopped_as_dropped() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("3-1");
+        let log = opened(&dir);
+        let shell = workload(&["sh", "-c", "tail -f /dev/null & wait"]);
+        let launched = launch(&shell_machine(), &dir, &shell, &log, Wrapping::Bare);
+        let Some((child, kill)) = started(launched) else {
+            return;
+        };
+        let (stopper, stop) = oneshot::channel::<Ending>();
+        drop(stopper);
+        let (end, ending) = wait(child, kill, stop).await;
+        assert_eq!((end, ending), (End::Signalled, Ending::Dropped));
+    }
+
+    #[tokio::test]
+    async fn a_shell_run_reads_no_key_and_no_other_run_and_signals_no_machine() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("machine.key"), "the machine's key").unwrap();
+        let other = root.path().join("work").join("m").join("1-1");
+        fresh(&other).unwrap();
+        std::fs::write(other.join("out").join("result"), "another run's output").unwrap();
+        let dir = root.path().join("work").join("m").join("2-1");
+        let log = opened(&dir);
+        let script = "cat \"$KEY\"; cat \"$THEIRS/out/result\"; \
+                      echo planted > \"$THEIRS/work/planted\"; kill -0 \"$MACHINE\"; echo ran";
+        let mut shell = workload(&["sh", "-c", script]);
+        shell.env = vec![
+            (
+                "KEY".into(),
+                workspace.join("machine.key").display().to_string(),
+            ),
+            ("THEIRS".into(), other.display().to_string()),
+            ("MACHINE".into(), std::process::id().to_string()),
+        ];
+        let launched = launch(&shell_machine(), &dir, &shell, &log, Wrapping::Bare);
+        let Some((child, kill)) = started(launched) else {
+            return;
+        };
+        let (_kept, stop) = oneshot::channel();
+        let (end, _) = wait(child, kill, stop).await;
+        let logged = std::fs::read_to_string(dir.join("log")).unwrap();
+        assert!(!logged.contains("the machine's key"), "{logged}");
+        assert!(!logged.contains("another run's output"), "{logged}");
+        assert_eq!(logged.matches("Permission denied").count(), 3, "{logged}");
+        assert!(logged.contains("Operation not permitted"), "{logged}");
+        assert!(logged.ends_with("ran\n"), "{logged}");
+        assert_eq!(end, End::Exited(0));
+        assert!(!other.join("work").join("planted").exists());
+    }
+
+    #[test]
+    fn an_input_lands_inside_the_work_tree_and_never_above_it() {
+        let root = Path::new("/w");
+        assert_eq!(inside(root, "/src/a").unwrap(), Path::new("/w/src/a"));
+        assert_eq!(inside(root, "out").unwrap(), Path::new("/w/out"));
+        assert!(inside(root, "/src/../../key").is_err());
+    }
+
+    #[test]
+    fn a_runs_commits_list_reads_each_line_and_names_each_it_refuses() {
+        let commit = "ab".repeat(20);
+        let text = format!(
+            "core {commit} /src\n\napp nothex /src\n../x {commit} /src\ncore {commit} relative\n"
+        );
+        let (read, refused) = commits(&text);
+        assert_eq!(
+            read,
+            [Commit {
+                repo: "core".into(),
+                commit: commit.clone(),
+                path: "/src".into(),
+            }]
+        );
+        assert_eq!(refused.len(), 3, "{refused:?}");
+    }
+
+    #[test]
+    fn a_commits_path_lies_in_the_runs_work_tree() {
+        let dir = Path::new("/w/1-1");
+        assert_eq!(git_dir(dir, "/src").unwrap(), Path::new("/w/1-1/work/src"));
+        assert!(git_dir(dir, "/src/../../etc").is_err());
+    }
+
+    #[test]
+    fn a_run_reads_as_the_pods_shape_and_is_refused_a_toolchain_the_machine_lacks() {
+        let asked = json!({
+            "toolchain": "rust-1.92",
+            "command": ["cargo", "test"],
+            "env": {"CARGO_TERM_COLOR": "never"},
+            "inputs": [
+                {"path": "/src", "forge": {"repo": "core", "commit": "ab"}},
+                {"path": "/in/a", "chunks": [{"sha256": "00".repeat(32)}]},
+            ],
+            "keep": {"to": "/shared/jobs/J-1/runs/r1"},
+        });
+        let read = Workload::read(&asked).unwrap();
+        assert_eq!(read.toolchain.as_deref(), Some("rust-1.92"));
+        assert_eq!(
+            read.env,
+            [("CARGO_TERM_COLOR".to_owned(), "never".to_owned())]
+        );
+        assert_eq!(
+            (read.keep.as_str(), &read.outputs),
+            ("/shared/jobs/J-1/runs/r1", &Outputs::Files)
+        );
+        let neither = json!({"command": ["x"], "keep": {"to": "/a", "outputs": "both"}});
+        assert!(Workload::read(&neither).unwrap_err().contains("neither"));
+        assert!(matches!(read.inputs[0], Input::Forge { .. }));
+        assert!(matches!(&read.inputs[1], Input::Chunks { chunks, .. } if chunks.len() == 1));
+        let two = json!({
+            "command": ["x"],
+            "keep": {"to": "/a"},
+            "inputs": [{"path": "/a", "blob": {"sha256": "00"}, "chunks": []}],
+        });
+        assert!(Workload::read(&two).unwrap_err().contains("exactly one"));
+        let unkept = Workload::read(&json!({"command": ["x"]})).unwrap_err();
+        assert!(unkept.contains("keep.to"), "{unkept}");
+        let mut held = BTreeMap::new();
+        held.insert(
+            "rust-1.91".to_owned(),
+            PathBuf::from("/opt/toolchains/rust-1.91"),
+        );
+        let refused = refuses(&read, &held, true).unwrap();
+        assert!(refused.contains("no toolchain rust-1.92"), "{refused}");
+        held.insert(
+            "rust-1.92".to_owned(),
+            PathBuf::from("/opt/toolchains/rust-1.92"),
+        );
+        assert_eq!(refuses(&read, &held, true), None);
+        assert!(refuses(&read, &held, false).unwrap().contains(GIT_REMOTE));
+    }
+
+    #[test]
+    fn a_toolchain_puts_its_bin_first_and_its_programs_are_found_there() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("cargo"), "").unwrap();
+        assert_eq!(resolved("cargo", Some(root.path())), bin.join("cargo"));
+        assert_eq!(
+            resolved("/x/cargo", Some(root.path())),
+            Path::new("/x/cargo")
+        );
+        let dir = Path::new("/w/1-1");
+        let env = toolchained(Some(root.path()), dir).unwrap();
+        let path: Vec<PathBuf> = std::env::split_paths(&env[0].1).collect();
+        assert_eq!((env[0].0.as_str(), path[0].clone()), ("PATH", bin));
+        assert_eq!(
+            path[1],
+            Path::new("/usr/local/bin"),
+            "what the host installs itself, as git-remote-duck, is found"
+        );
+        assert!(toolchained(None, dir).unwrap().is_empty());
+        let lines = "# rustup\nRUSTUP_HOME=${TOOLCHAIN}/rustup\n\nCARGO_HOME=${TMPDIR}/cargo\n";
+        std::fs::write(root.path().join("env"), lines).unwrap();
+        let env = toolchained(Some(root.path()), dir).unwrap();
+        let named: Vec<(&str, String)> = env[2..]
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.to_string_lossy().into_owned()))
+            .collect();
+        let rustup = format!("{}/rustup", root.path().display());
+        assert_eq!(
+            named,
+            [
+                ("RUSTUP_HOME", rustup),
+                ("CARGO_HOME", "/w/1-1/tmp/cargo".to_owned())
+            ]
+        );
+        std::fs::write(root.path().join("env"), "NOEQUALS\n").unwrap();
+        let refused = toolchained(Some(root.path()), dir).unwrap_err();
+        assert!(refused.contains("no NAME=VALUE"), "{refused}");
+    }
+
+    #[test]
+    fn a_fetch_the_node_cut_or_answered_502_is_fetched_again_and_a_missing_repository_is_not() {
+        let read_cut = "error: error decoding response body\n\ncaused by: unexpected EOF during chunk size line\nfatal: early EOF";
+        assert!(cut(read_cut));
+        assert!(cut(
+            "fatal: no node of duckpond answered: HTTP status server error (502 Bad Gateway)"
+        ));
+        assert!(!cut(
+            "fatal: repository 'duck://duckpond-725bcad1/forge/nope' not found"
+        ));
+        assert!(cut(
+            "duck: listing objects, page 30fatal: remote error: the node failed (502): error code: 502"
+        ));
+        let progress = "duck: read 502/993 objects (504 KiB)\rfatal: no commit 1f2e in duck://duckpond-725bcad1/forge/core";
+        assert!(!cut(progress));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_commit_is_packed_only_from_a_repository_inside_the_runs_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let (_, made, commit) = out::tests::made_commit(root.path());
+        let dir = root.path().join("run");
+        let work = dir.join("work");
+        std::fs::create_dir_all(dir.join("out")).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        std::os::unix::fs::symlink(&made, work.join("away")).unwrap();
+        let from = made.to_string_lossy().into_owned();
+        out::tests::git_in(&work, &["clone", "--quiet", &from, "src"]);
+        for name in ["linked", "common", "loose"] {
+            out::tests::git_in(&work, &["clone", "--quiet", &from, name]);
+        }
+        let objects = work.join("linked/.git/objects");
+        std::fs::remove_dir_all(&objects).unwrap();
+        std::os::unix::fs::symlink(made.join(".git/objects"), &objects).unwrap();
+        std::fs::write(
+            work.join("common/.git/commondir"),
+            made.join(".git").to_string_lossy().as_bytes(),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            made.join(".git/objects/pack"),
+            work.join("loose/.git/objects/borrowed"),
+        )
+        .unwrap();
+        let lines = format!(
+            "core {commit} /src\ncore {commit} /away\ncore {commit} /linked\ncore {commit} /common\ncore {commit} /loose\n"
+        );
+        std::fs::write(dir.join("out").join(COMMITS), lines).unwrap();
+        let (packs, refused) = packs(&dir);
+        assert_eq!(packs.len(), 1, "{refused:?}");
+        let inside = std::fs::canonicalize(work.join("src/.git")).unwrap();
+        assert_eq!(packs[0].git, inside);
+        assert_eq!(refused.len(), 4, "{refused:?}");
+        assert!(
+            refused[0].contains("/away's repository lies outside"),
+            "{refused:?}"
+        );
+        assert!(
+            refused[1].contains("/linked's objects lie outside"),
+            "{refused:?}"
+        );
+        assert!(
+            refused[2].contains("/common's repository shares"),
+            "{refused:?}"
+        );
+        assert!(
+            refused[3].contains("/loose's objects hold a link"),
+            "{refused:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_forge_input_forge_lacks_is_filled_from_the_pack_the_machines_packer_made() {
+        let root = tempfile::tempdir().unwrap();
+        let (_, made, commit) = out::tests::made_commit(root.path());
+        let pack = root.path().join("made.pack");
+        out::packed(&made.join(".git"), &commit, &pack).unwrap();
+        out::tests::git_in(root.path(), &["clone", "--quiet", "origin", "fresh"]);
+        let fresh = root.path().join("fresh");
+        let log = File::create(root.path().join("log")).unwrap();
+        assert!(git(checkout(&fresh, &commit), &log, "core").await.is_err());
+        filled(&fresh, &pack, &log, "core").await.unwrap();
+        git(checkout(&fresh, &commit), &log, "core").await.unwrap();
+        assert_eq!(std::fs::read_to_string(fresh.join("b")).unwrap(), "b");
+    }
+}

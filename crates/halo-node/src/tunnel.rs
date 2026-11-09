@@ -1,4 +1,4 @@
-//! A halo node's one way to its network: a Unix socket in its workspace whose every connection goes
+//! A halo's one way to its network: a Unix socket in its workspace whose every connection goes
 //! over halo to a member on the `ducktape/halo` lane, trying the members in the order its round set.
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -10,7 +10,7 @@ use node_client::Client;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
 
-use crate::egress::TARGET;
+use crate::mesh::TARGET;
 
 pub const MEMBER: &str = "halo-member.sock";
 pub const ATTACHED: &str = "halo-attached.sock";

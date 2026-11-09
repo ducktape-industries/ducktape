@@ -1,6 +1,6 @@
-//! Age ephemeral delivery: a receiver asks with a one-time X25519 recipient whose secret only it
-//! keeps, a sender seals the value to that recipient as an age v1 file, and the receiver accepts
-//! the file once, which drops the key. Transports carry the two; nothing here draws randomness.
+//! Age delivery: a value sealed as an age v1 file to a one-time X25519 recipient its receiver
+//! accepts once, or to a node's lasting one, its ed25519 key read as X25519, which the node opens
+//! with its seed. Transports carry the file; nothing here draws randomness.
 pub mod age;
 #[cfg(test)]
 mod age_tests;
@@ -9,6 +9,8 @@ mod tests;
 
 use std::fmt;
 
+use curve25519_dalek::edwards::CompressedEdwardsY;
+use sha2::{Digest as _, Sha512};
 use x25519_dalek::{PublicKey, StaticSecret};
 
 pub use age::{FILE_KEY, PAYLOAD_NONCE};
@@ -42,6 +44,21 @@ impl std::error::Error for Refused {}
 
 pub fn public(secret: &[u8; KEY]) -> [u8; KEY] {
     PublicKey::from(&StaticSecret::from(*secret)).to_bytes()
+}
+
+pub fn node_recipient(ed25519: &[u8; KEY]) -> Result<[u8; KEY], Refused> {
+    let point = (CompressedEdwardsY(*ed25519).decompress()).ok_or(Refused::LowOrderKey)?;
+    if point.is_small_order() {
+        return Err(Refused::LowOrderKey);
+    }
+    Ok(point.to_montgomery().to_bytes())
+}
+
+pub fn open_as_node(ed25519_seed: &[u8; KEY], file: &[u8]) -> Result<Vec<u8>, Refused> {
+    let hashed = Sha512::digest(ed25519_seed);
+    let mut identity = [0; KEY];
+    identity.copy_from_slice(&hashed[..KEY]);
+    age::open(&identity, file)
 }
 
 /// A request's one-time key, which its receiver holds until it accepts the answer.

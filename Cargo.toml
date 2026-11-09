@@ -23,7 +23,7 @@
 #   crates/node-client/ — the /v1 wire and the client a node's clients speak,
 #                        and the seats a halo node reads, without the node
 #   crates/node-home/  — a node's home folder without the node: keys,
-#                        node.toml, egress.toml, logs and page
+#                        node.toml, logs and page
 #   crates/noded/      — the daemon library: the /v1 http+ws surface, the
 #                        lookup mesh, the chain's stores in the home
 #   crates/sandbox/    — a run's command confined to its folders and ports, by
@@ -57,11 +57,9 @@ members = [
     "crates/networking/node-seal",
     "crates/noded",
     "crates/keystore",
-    "crates/model-gateway",
     "crates/ducktape-home",
     "crates/sandbox",
     "crates/halo-node",
-    "crates/networking/egress-lane",
     "crates/networking/halo-lane",
     "bin/node",
     "bin/halo",
@@ -180,21 +178,20 @@ sandbox = { path = "crates/sandbox" }
 # the daemon library the `ducktape` binary runs.
 noded = { path = "crates/noded" }
 halo-node = { path = "crates/halo-node" }
-egress-lane = { path = "crates/networking/egress-lane" }
 halo = { path = "crates/networking/halo" }
 halo-lane = { path = "crates/networking/halo-lane" }
 # the live wire: what a client and a node say over QUIC or a websocket to
 # publish and subscribe to tracks; a client links this and nothing of the node.
 live-wire = { path = "crates/networking/live-wire" }
 blob = { path = "crates/blob", default-features = false }
-borsh-json = { git = "duck://duckpond-725bcad1/forge/programs", rev = "939a19949b3526e1ed7302bc4de7a40c775ecac1" }
-crosspond = { git = "duck://duckpond-725bcad1/forge/programs", rev = "939a19949b3526e1ed7302bc4de7a40c775ecac1" }
-files = { git = "duck://duckpond-725bcad1/forge/programs", rev = "939a19949b3526e1ed7302bc4de7a40c775ecac1" }
-identity = { git = "duck://duckpond-725bcad1/forge/programs", rev = "939a19949b3526e1ed7302bc4de7a40c775ecac1" }
-programs = { git = "duck://duckpond-725bcad1/forge/programs", rev = "939a19949b3526e1ed7302bc4de7a40c775ecac1" }
-programs-sdk = { package = "program", git = "duck://duckpond-725bcad1/forge/programs", rev = "939a19949b3526e1ed7302bc4de7a40c775ecac1" }
-ducklink = { git = "duck://duckpond-725bcad1/forge/programs", rev = "939a19949b3526e1ed7302bc4de7a40c775ecac1" }
-store = { git = "duck://duckpond-725bcad1/forge/programs", rev = "939a19949b3526e1ed7302bc4de7a40c775ecac1" }
+borsh-json = { git = "duck://duckpond-725bcad1/forge/programs", rev = "778f0b4f750187dcd340412c68ec61cd8ce7fcf0" }
+crosspond = { git = "duck://duckpond-725bcad1/forge/programs", rev = "778f0b4f750187dcd340412c68ec61cd8ce7fcf0" }
+files = { git = "duck://duckpond-725bcad1/forge/programs", rev = "778f0b4f750187dcd340412c68ec61cd8ce7fcf0" }
+identity = { git = "duck://duckpond-725bcad1/forge/programs", rev = "778f0b4f750187dcd340412c68ec61cd8ce7fcf0" }
+programs = { git = "duck://duckpond-725bcad1/forge/programs", rev = "778f0b4f750187dcd340412c68ec61cd8ce7fcf0" }
+programs-sdk = { package = "program", git = "duck://duckpond-725bcad1/forge/programs", rev = "778f0b4f750187dcd340412c68ec61cd8ce7fcf0" }
+ducklink = { git = "duck://duckpond-725bcad1/forge/programs", rev = "778f0b4f750187dcd340412c68ec61cd8ce7fcf0" }
+store = { git = "duck://duckpond-725bcad1/forge/programs", rev = "778f0b4f750187dcd340412c68ec61cd8ce7fcf0" }
 model-wire = { git = "duck://duckpond-725bcad1/forge/programs", rev = "c12256b5a4f71bafb070e1f9c953588053472333" }
 
 # the rng bounds commonware-runtime 2026.9.0 depends on (a different

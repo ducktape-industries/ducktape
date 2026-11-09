@@ -10,8 +10,8 @@ use crate::run::{HaloConfig, Listen, LoadConfig};
 use crate::{Descriptor, Error, Result, Workspace};
 
 pub use node_home::{
-    ConsensusSettings, CpuList, DEFAULT_HTTP, DEFAULT_LOG, LightSettings, LoadSettings,
-    MachineEntry, MachineSettings, Settings, memory_quantity, permits,
+    ConsensusSettings, CpuList, DEFAULT_HTTP, DEFAULT_LOG, LightSettings, LoadSettings, Settings,
+    permits,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,12 +94,9 @@ fn load_config(load: LoadSettings) -> LoadConfig {
         live_linger: load
             .live_linger_ms
             .map_or(default.live_linger, |ms| Duration::from_millis(ms.get())),
-        egress_lane_backlog: load
-            .egress_lane_backlog
-            .unwrap_or(default.egress_lane_backlog),
-        forward_lane_backlog: load
-            .forward_lane_backlog
-            .unwrap_or(default.forward_lane_backlog),
+        halo_lane_backlog: load
+            .halo_lane_backlog
+            .unwrap_or(default.halo_lane_backlog),
         state_lane_backlog: load
             .state_lane_backlog
             .unwrap_or(default.state_lane_backlog),

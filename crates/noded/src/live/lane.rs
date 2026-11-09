@@ -589,6 +589,7 @@ impl<E: crate::Context> PeerLink<E> {
                         halo::Error::NoLane(_)
                         | halo::Error::NoDatagrams(_)
                         | halo::Error::Oversized(_)
+                        | halo::Error::Refused { .. }
                         | halo::Error::Closed
                         | halo::Error::Io(_),
                         _,

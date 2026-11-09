@@ -1,0 +1,381 @@
+//! The halo's place in the mesh: halo started on its key, the member and attached tunnels its
+//! computer's programs reach the network through, and the relays it dials, kept in its book and
+//! proven against its light node.
+pub(crate) mod book;
+pub(crate) mod vouched;
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use abi::chain::RECENT;
+use abi::role::egress::DEFAULT_WAIT;
+use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
+use futures::StreamExt as _;
+use halo::{Class, Halo, Seat};
+use halo_lane::LANE as HALO_LANE;
+use node_client::{Client, seating};
+use tokio::sync::watch;
+
+use crate::tunnel::Tunnel;
+use crate::{Error, LightNode, Result};
+use book::Book;
+
+pub(crate) const TARGET: &str = "ducktape::halo";
+
+pub(crate) struct Mesh {
+    pub(crate) halo: Halo,
+    pub(crate) light: Option<Arc<LightNode>>,
+    key: PrivateKey,
+    book: Book,
+    peers: Vec<String>,
+    dialing: watch::Sender<Vec<PublicKey>>,
+    through: watch::Receiver<Option<PublicKey>>,
+}
+
+impl Mesh {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn join<E: commonware_runtime::Metrics>(
+        context: &E,
+        key: PrivateKey,
+        book: Book,
+        udp: std::net::UdpSocket,
+        peers: Vec<String>,
+        chain_id: String,
+        light: Option<Arc<LightNode>>,
+        tunnels: [Tunnel; 2],
+    ) -> Result<Mesh> {
+        let config = halo::Config {
+            chain: chain_id,
+            egress_bytes_per_sec: None,
+            udp: udp.into(),
+            queues: halo::Queues::default(),
+            reach: halo::Https::shared(),
+        };
+        let halo = Halo::start(context, key.clone(), config)
+            .map_err(|error| node_home::Error::Address(format!("--halo: {error}")))?;
+        let streams = Arc::new(halo.plane().streams(HALO_LANE, 0)?);
+        let (dialing, dial_order) = watch::channel(Vec::new());
+        let [member, attached] = tunnels;
+        let through = member.serve(streams.clone(), dial_order.clone())?;
+        attached.serve(streams, dial_order)?;
+        let mut mesh = Mesh {
+            halo,
+            light,
+            key,
+            book,
+            peers,
+            dialing,
+            through,
+        };
+        let relay = mesh.first_peer().await?;
+        mesh.halo.seat(mesh.book.seats());
+        let lanes = match (told_lanes(&mesh.halo, &relay).await, mesh.book.lanes()) {
+            (Ok(told), Some(kept)) => retold(&told, &kept).unwrap_or(kept),
+            (Ok(told), None) => lanes_of(&told),
+            (Err(_), Some(kept)) => kept,
+            (Err(error), None) => return Err(error),
+        };
+        mesh.book.keep_lanes(&lanes);
+        mesh.halo.plane().lanes(lanes);
+        mesh.dialing.send_replace(vec![relay]);
+        Ok(mesh)
+    }
+
+    pub(crate) async fn keep(mut self, client: Client) -> Result<()> {
+        let mut failed_rounds: u64 = 0;
+        loop {
+            let relay = self.through.borrow().clone();
+            let mut linked = relay.as_ref().map(|relay| self.halo.link_changes(relay));
+            let mut told = relay.as_ref().map(|relay| self.halo.told_lanes(relay));
+            match self.round(&client).await {
+                Ok(()) => failed_rounds = 0,
+                Err(error) => {
+                    failed_rounds += 1;
+                    if failed_rounds.is_power_of_two() {
+                        tracing::info!(
+                            target: TARGET,
+                            event = "halo_round_failed",
+                            %error,
+                            failed_rounds,
+                            "the halo could not refresh its relays; it tries again"
+                        );
+                    }
+                    self.rejoin().await;
+                }
+            }
+            let waited = blocks_before_the_next_round(failed_rounds.max(1));
+            tokio::select! {
+                () = blocks(&client, u64::from(waited)) => {}
+                _ = changed(linked.as_mut()) => {}
+                _ = told_changed(told.as_mut()) => {}
+                _ = self.through.changed() => {}
+            }
+            if let Some(told) = told.as_mut() {
+                adopt_told(&self.halo, &mut self.book, told);
+            }
+        }
+    }
+
+    async fn round(&mut self, client: &Client) -> Result<()> {
+        let status = client.status().await?;
+        match seating(client, &self.key, &status).await {
+            Ok(seating) => {
+                self.book.add(seating.seats);
+                self.book.keep_lanes(&seating.lanes);
+            }
+            Err(error) => tracing::debug!(
+                target: TARGET,
+                event = "halo_seating_unread",
+                %error,
+                "the halo could not read the chain's members or lanes; it dials the relays it knows"
+            ),
+        }
+        let seats = self.book.seats();
+        let seated: Vec<PublicKey> = seats.iter().map(|seat| seat.key.clone()).collect();
+        let proven = self.proven_members(&seated).await?;
+        let relays: Vec<PublicKey> = seated
+            .into_iter()
+            .filter(|key| vouched::relayable(proven.as_deref(), &[], key))
+            .collect();
+        self.halo.seat(seats);
+        if let Some(lanes) = self.book.lanes() {
+            self.halo.plane().lanes(lanes);
+        }
+        let order: Vec<PublicKey> = self
+            .book
+            .by_last_served()
+            .into_iter()
+            .filter(|key| key != self.halo.me())
+            .filter(|key| relays.contains(key))
+            .collect();
+        if order.is_empty() {
+            return Err(Error::Unrelayed("the halo knows no relay it trusts".into()));
+        }
+        self.dialing.send_replace(order);
+        if let Some(relay) = self.through.borrow().clone() {
+            self.book.served(&relay);
+        }
+        Ok(())
+    }
+
+    async fn rejoin(&mut self) {
+        if let Err(error) = moved_to_a_fresh_port(&self.halo) {
+            tracing::info!(
+                target: TARGET,
+                event = "halo_unmoved",
+                %error,
+                "the halo could not move to a fresh UDP port; it tries again from the one it has"
+            );
+        }
+        match self.first_peer().await {
+            Ok(relay) => {
+                self.dialing.send_replace(vec![relay]);
+            }
+            Err(error) => tracing::info!(
+                target: TARGET,
+                event = "halo_peers_unreached",
+                %error,
+                "the halo reached none of the relays its book and its peers name; it tries again"
+            ),
+        }
+    }
+
+    async fn proven_members(&self, seated: &[PublicKey]) -> Result<Option<Vec<Vec<u8>>>> {
+        let Some(light) = &self.light else {
+            return Ok(None);
+        };
+        let mut proven = light.trusted().map_err(Error::Setup)?.validators;
+        let unproven: Vec<PublicKey> = seated
+            .iter()
+            .filter(|key| !proven.iter().any(|known| known.as_slice() == key.as_ref()))
+            .cloned()
+            .collect();
+        match vouched::members(light, &unproven).await {
+            Ok(members) => proven.extend(members),
+            Err(why) => tracing::info!(
+                target: TARGET,
+                event = "halo_members_unproven",
+                %why,
+                "the halo relays through the validators it proved alone"
+            ),
+        }
+        Ok(Some(proven))
+    }
+
+    async fn first_peer(&mut self) -> Result<PublicKey> {
+        let seats = self.book.seats();
+        let kept = self.book.by_last_served().into_iter().filter_map(|key| {
+            let seat = seats.iter().find(|seat| seat.key == key)?;
+            seat.halo.clone().or_else(|| seat.https.clone())
+        });
+        let mut asked: Vec<String> = Vec::new();
+        for at in kept.chain(self.peers.iter().cloned()) {
+            if !asked.contains(&at) {
+                asked.push(at);
+            }
+        }
+        if asked.is_empty() {
+            return Err(Error::Setup(
+                "no peer to reach the network through: give --peers or write peers in halo-node.toml"
+                    .to_owned(),
+            ));
+        }
+        let halo = &self.halo;
+        let light = self.light.as_deref();
+        let mut introductions: futures::stream::FuturesUnordered<_> = asked
+            .iter()
+            .map(|peer| async move { (peer, introduced(halo, peer, light).await) })
+            .collect();
+        let mut unreached = Vec::new();
+        while let Some((peer, answered)) = introductions.next().await {
+            match answered {
+                Ok(key) => {
+                    let web = peer.starts_with("wss://") || peer.starts_with("ws://");
+                    self.book.add([Seat {
+                        key: key.clone(),
+                        halo: (!web).then(|| peer.clone()),
+                        https: web.then(|| peer.clone()),
+                        validator: true,
+                    }]);
+                    return Ok(key);
+                }
+                Err(why) => unreached.push(format!("{peer}: {why}")),
+            }
+        }
+        Err(Error::Setup(format!(
+            "the halo reached none of its peers [{}]",
+            unreached.join("; ")
+        )))
+    }
+}
+
+async fn introduced(
+    halo: &Halo,
+    peer: &str,
+    light: Option<&LightNode>,
+) -> std::result::Result<PublicKey, String> {
+    let key = halo
+        .introduce(peer)
+        .await
+        .map_err(|unintroduced| unintroduced.to_string())?;
+    let Some(light) = light else {
+        return Ok(key);
+    };
+    let trusted = light.trusted()?;
+    let validator = trusted
+        .validators
+        .iter()
+        .any(|validator| validator.as_slice() == key.as_ref());
+    match validator {
+        true => Ok(key),
+        false => Err(format!(
+            "its key {} is no validator its light node trusts",
+            hex::encode(key.as_ref())
+        )),
+    }
+}
+
+async fn blocks(client: &Client, count: u64) {
+    let Ok(mut changes) = client.changes(RECENT).await else {
+        return;
+    };
+    for _ in 0..count {
+        if changes.next().await.is_none() {
+            return;
+        }
+    }
+}
+
+async fn changed<T>(watched: Option<&mut watch::Receiver<T>>) {
+    match watched {
+        Some(watched) => {
+            let _ = watched.changed().await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
+async fn told_changed(
+    told: Option<&mut watch::Receiver<Option<HashMap<String, halo::LaneId>>>>,
+) {
+    changed(told).await;
+}
+
+fn blocks_before_the_next_round(failed_rounds: u64) -> u32 {
+    let doublings = u32::try_from(failed_rounds.saturating_sub(1)).unwrap_or(u32::MAX);
+    let doubled = 2u64.saturating_pow(doublings).min(DEFAULT_WAIT);
+    u32::try_from(doubled).unwrap_or(u32::MAX)
+}
+
+fn moved_to_a_fresh_port(halo: &Halo) -> std::io::Result<std::net::SocketAddr> {
+    let bound = halo.udp()?;
+    let fresh = std::net::UdpSocket::bind(std::net::SocketAddr::new(bound.ip(), 0))?;
+    halo.rebind(fresh)?;
+    halo.udp()
+}
+
+async fn told_lanes(halo: &Halo, relay: &PublicKey) -> Result<HashMap<String, halo::LaneId>> {
+    let mut told = halo.told_lanes(relay);
+    let waited = tokio::time::timeout(halo::quic::IDLE, told.wait_for(Option::is_some)).await;
+    let Ok(Ok(lanes)) = waited else {
+        return Err(Error::Unrelayed(format!(
+            "{relay} told no lanes within a link's idle timeout"
+        )));
+    };
+    let told = lanes
+        .iter()
+        .flatten()
+        .map(|(name, id)| (name.clone(), *id))
+        .collect();
+    Ok(told)
+}
+
+fn lanes_of(told: &HashMap<String, halo::LaneId>) -> Vec<halo::Lane> {
+    let mut lanes: Vec<halo::Lane> = told
+        .iter()
+        .map(|(name, id)| halo::Lane {
+            name: name.clone(),
+            id: *id,
+            cap: abi::role::halo::Class::Member,
+            enabled: true,
+            pinned: false,
+            since: 0,
+        })
+        .collect();
+    lanes.sort_by(|one, other| one.name.cmp(&other.name));
+    lanes
+}
+
+fn retold(told: &HashMap<String, halo::LaneId>, kept: &[halo::Lane]) -> Option<Vec<halo::Lane>> {
+    let enabled: Vec<&halo::Lane> = kept.iter().filter(|lane| lane.enabled).collect();
+    let same_count = enabled.len() == told.len();
+    let same_ids = enabled
+        .iter()
+        .all(|lane| told.get(&lane.name) == Some(&lane.id));
+    let same = same_count && same_ids;
+    (!same).then(|| lanes_of(told))
+}
+
+fn adopt_told(
+    halo: &Halo,
+    book: &mut Book,
+    told: &mut watch::Receiver<Option<HashMap<String, halo::LaneId>>>,
+) {
+    let Some(theirs) = told.borrow_and_update().clone() else {
+        return;
+    };
+    let fresh = match book.lanes() {
+        Some(kept) => retold(&theirs, &kept),
+        None => Some(lanes_of(&theirs)),
+    };
+    if let Some(lanes) = fresh {
+        book.keep_lanes(&lanes);
+        halo.plane().lanes(lanes);
+    }
+}
+
+pub(crate) fn tunnels(dir: &std::path::Path) -> Result<[Tunnel; 2]> {
+    let member = Tunnel::bind(&dir.join(crate::tunnel::MEMBER), Class::Member)?;
+    let attached = Tunnel::bind(&dir.join(crate::tunnel::ATTACHED), Class::Client)?;
+    Ok([member, attached])
+}

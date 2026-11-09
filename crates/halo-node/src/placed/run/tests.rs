@@ -1,0 +1,85 @@
+// What a placed program's host asks of its grants before it takes an awaited call: a sandboxed run
+// needs Process, an unconfined command needs Shell, and a target it serves no grant for is refused.
+use super::*;
+
+fn process(ask: &ProcessAsk) -> Needs {
+    needed(PROCESS, &abi::encode(ask)).unwrap()
+}
+
+#[test]
+fn a_sandboxed_run_needs_process_and_a_command_needs_shell() {
+    let confined = ProcessAsk::Confined(abi::role::halo::Confined {
+        name: "build".into(),
+        requester: 1,
+        workload: Vec::new(),
+        read: Vec::new(),
+        toolchains: Vec::new(),
+        connect: None,
+        cache_bound: None,
+        packs: String::new(),
+    });
+    assert_eq!(process(&confined), Needs::AnyOf(&[Capability::Process]));
+    let run = ProcessAsk::Run {
+        argv: vec!["sh".into()],
+    };
+    assert_eq!(process(&run), Needs::AnyOf(&[Capability::Shell]));
+    let start = ProcessAsk::Start {
+        argv: vec!["sh".into()],
+        background: true,
+    };
+    assert_eq!(process(&start), Needs::AnyOf(&[Capability::Shell]));
+    let next = ProcessAsk::Next {
+        id: 1,
+        every_ms: None,
+    };
+    assert_eq!(
+        process(&next),
+        Needs::AnyOf(&[Capability::Process, Capability::Shell])
+    );
+}
+
+fn entry(key: &[u8]) -> Entry {
+    Entry {
+        key: key.to_vec(),
+        value: b"v".to_vec(),
+    }
+}
+
+#[test]
+fn a_scan_is_paged_at_most_max_page() {
+    let most = u64::from(MAX_PAGE);
+    assert_eq!(paged(Scan::prefix(b"q/")).limit, Some(most));
+    assert_eq!(paged(Scan::prefix(b"q/").limit(most + 1)).limit, Some(most));
+    assert_eq!(paged(Scan::prefix(b"q/").limit(3)).limit, Some(3));
+}
+
+#[test]
+fn a_full_page_names_where_the_next_starts_and_rows_outside_the_range_are_dropped() {
+    let scan = Scan::prefix(b"q/").limit(2);
+    let entries = vec![entry(b"p/x"), entry(b"q/a"), entry(b"q/b"), entry(b"q/c")];
+    let (rows, next) = page(&scan, entries);
+    let keys: Vec<&[u8]> = rows.iter().map(|row| row.key.as_slice()).collect();
+    assert_eq!(keys, vec![b"q/a".as_slice(), b"q/b".as_slice()]);
+    assert_eq!(next, Some(b"q/b\0".to_vec()));
+
+    let backwards = Scan::prefix(b"q/").limit(1).reverse();
+    let (_, next) = page(&backwards, vec![entry(b"q/c")]);
+    assert_eq!(next, Some(b"q/c".to_vec()));
+
+    let (rows, next) = page(&scan, vec![entry(b"q/a")]);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(next, None);
+}
+
+#[test]
+fn every_placement_reads_its_placement_and_proves() {
+    assert_eq!(needed(PLACEMENT, &[]).unwrap(), Needs::Every);
+    assert_eq!(needed(PROVE, &[]).unwrap(), Needs::Every);
+}
+
+#[test]
+fn a_target_no_host_serves_is_refused_and_an_unread_ask_too() {
+    let refused = needed("store", &[]).unwrap_err();
+    assert_eq!(refused.reason, reason::UNSUPPORTED);
+    assert!(needed(PROCESS, &[0xFF]).is_err());
+}

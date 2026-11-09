@@ -102,16 +102,7 @@ KEY=$(ducktape --workspace "$ROOT/node" identity --create)
 
 Edit `$MANIFEST`: replace NETWORK with your name, set `time` to current Unix milliseconds, and put `$KEY` in the validator's `key`. Use `address = "tcp://127.0.0.1:9000"` and replace the halo placeholder with the actual value of `$HALO`. Keep the bundled programs, roles and parameter files together. Do not reuse another network's state directory.
 
-Create `$ROOT/node/egress.toml` for a model connection you own. For an Anthropic-compatible endpoint:
-
-```toml
-relay = true
-[services.model]
-base = "https://YOUR-MODEL-ENDPOINT"
-secrets = { x-api-key = "MODEL_API_KEY" }
-```
-
-`MODEL_API_KEY` names an environment variable in the node process, not its value. Supply it through your own secret store. Omit `secrets` for a gateway that needs no key; do not put credentials on chain. The endpoint must implement the chosen model wire, not just accept arbitrary HTTP.
+Model access is not node configuration: it is added in step 3, once the network runs.
 
 ```sh
 ducktape --workspace "$ROOT/node" init "$MANIFEST" --halo-address "$HALO"
@@ -133,16 +124,13 @@ ducktape --node "$URL" op identity '{"create":{"name":"bootstrap","scheme":"ed25
 
 Let the CLI prompt for the wallet password, or supply `DUCKTAPE_PASSWORD` from your secret store. The recovery file contains the mnemonic: do not load it into the agent's model context or upload it. Have the person back it up securely. Record the bootstrap account from `bootstrap.json`'s `returned` as `BOOTSTRAP`; account numbers are not fixed.
 
-Re-read the node's public key into `KEY` if this is a new shell, then register and assign your own service:
+Model calls are answered by the `model` extension running as a placement on a halo you own (README, Answer calls outside the chain): halo `place` puts its code, the one halo `{"code":{"program":"model"}}` answers, on that halo. Add your model account to it from the app's Models screen: the app seals the account, credential included, to that halo's key on your machine and sends model `add`, so the credential reaches the chain only sealed, and the halo marks the account ready once it opens it. The CLI has no command that seals an account. Then route harness's provider to the provider the account was added under (`PROVIDER`):
 
 ```sh
-KEY=$(ducktape --workspace "$ROOT/node" identity)
-ducktape --node "$URL" op egress '{"register":{"service":"model"}}' --land
-ducktape --node "$URL" op egress "{\"assign\":{\"service\":\"model\",\"nodes\":[\"$KEY\"]}}" --land
-ducktape --node "$URL" op harness '{"set_route":{"provider":"anthropic","services":[{"service":"model","wire":"anthropic_messages"}]}}' --land
+ducktape --node "$URL" op harness '{"set_route":{"provider":"anthropic","services":[{"service":"PROVIDER","wire":"anthropic_messages"}]}}' --land
 ```
 
-Query egress `{"serving":{"service":"model"}}` and the same for `relay`, with `--confirmed`; the node key must be serving both. Query harness `{"provider_route":{"provider":"anthropic"}}` to inspect the route. A route row alone is not proof of a successful model response.
+Query harness `{"provider_route":{"provider":"anthropic"}}` to inspect the route. A ready account or a route row alone is not proof of a successful model response.
 
 ## 4. Select the default agents, or leave them absent
 
@@ -188,35 +176,21 @@ If chief does not answer, inspect `harness` query `{"final_errors":{"agent":CHIE
 
 To stop your node cleanly, use `ducktape --workspace "$ROOT/node" --node "$URL" shutdown`; the account workspace does not contain the node's local admin authority. Retain its workspace and your wallet/recovery material privately; starting again uses `run`, not another `init`.
 
-## 6. Connect a computer through harness-extension-local
+## 6. Connect a computer through the workspace extension
 
-A computer serves an agent's tools (`bash`, `bash_background`, `stop`, `read`, `write`, `edit`, `grep`, `glob`) from a halo node running on it: the node runs the `harness-extension-local` endpoint wasm for a service whose egress endpoint names that code, and gives it the computer's commands and files from the folder the service's settings name. Run that halo node under a dedicated OS user without wallets or secrets. Commands and file contents returned by tools become public chain data. The folder is the working directory, not a sandbox: commands and paths reach whatever that user reaches.
+A computer serves an agent's tools (`bash`, `stop`, `read`, `write`, `edit`, `grep`, `glob`) from a halo node running on it: the node runs the `workspace` extension's halo code where it is placed, in the placement's folder, and answers the tool calls harness makes there. Run that halo node under a dedicated OS user without wallets or secrets. Commands and file contents returned by tools become public chain data. The folder is the working directory. `bash` runs commands outside the sandbox, as that user, so the workspace placement must grant `shell`. A command reaches whatever that user reaches, and with `shell` the file tools reach paths outside the folder as well.
 
-Choose a distinct `SERVICE` for this computer; sharing one service across computers distributes calls between them, and one halo node may serve several such services, each with its own settings. Build the wasm from the programs `harness-extension-local` crate and put it as a blob of kind program; `CODE` is its sha256 and `BOX_KEY` the halo node's key. The service owner runs:
-
-```sh
-ducktape --node "$URL" op egress "{\"register\":{\"service\":\"$SERVICE\"}}" --land
-ducktape --node "$URL" op egress "{\"endpoint\":{\"service\":\"$SERVICE\",\"endpoint\":{\"code\":{\"sha256\":\"$CODE\"},\"needs\":[\"chain\",\"stream\",\"secrets\",\"process\",\"workdir\"]}}}" --land
-ducktape --node "$URL" op egress "{\"assign\":{\"service\":\"$SERVICE\",\"nodes\":[\"$BOX_KEY\"]}}" --land
-```
-
-On the computer, write the service's settings in the halo node's workspace `HALO_HOME`, with `AGENTS` the accounts allowed to execute here (comma-separated) and `MANAGER` the account that manages them, then reload:
+Join the computer to the network as a halo node owned by your account (setup `Join { node, owner }`, README); it registers itself with the halo program, and `BOX_KEY` is its key as halo `nodes_of` lists it under your account. As its owner, place the workspace extension on it with halo `place`, using the code halo `{"code":{"program":"workspace"}}` answers and the shape halo's schema gives, then say which agents may call there:
 
 ```sh
-mkdir -p "$HOME/agent-work" "$HALO_HOME/service-secrets/$SERVICE"
-printf '{"dir":"%s","manager":%s,"agents":[%s]}\n' "$HOME/agent-work" "$MANAGER" "$AGENTS" \
-  > "$HALO_HOME/service-secrets/$SERVICE/settings"
-chmod 600 "$HALO_HOME/service-secrets/$SERVICE/settings"
-ducktape --workspace "$HALO_HOME" egress reload
+ducktape --node "$URL" op workspace "{\"allow\":{\"node\":\"$BOX_KEY\",\"agents\":[$AGENTS]}}" --land
 ```
 
-A halo node with settings for a service runs it as wasm and offers `chain`, `stream`, `secrets`, `process` and `workdir`. The app's founding writes the same settings through the node's `LocalTools { service, dir, manager, agents }` ask. The computer dials out to its relay; it opens no port.
+Only active agents the node's owner manages and allows there are served; others are refused. The computer dials out to its relay; it opens no port.
 
-Provide the supplied `bash.toml` text to the chosen agent. Ask it to write that tool to its own on-chain `/home/<agent>/tools/bash.toml`, changing only the step's `service` to this computer's service. Query harness `{"agent_tools":{"agent":AGENT}}`: confirm `bash` comes from that path and no load problem is reported. Other agents' requests are refused even if they know the service name.
+Ask an allowed agent to call `bash` with `uname -sm; ls -A` in the empty working directory. Observe its actual tool result and record the call id, exit code and output from this computer. A placement row or an operator running the command instead is not this direct-call proof. If the model cannot answer, retain that blocker as in step5; do not claim execution succeeded.
 
-Query egress Serving for the service and confirm `BOX_KEY`, then ask that agent to call `bash` with `uname -sm; ls -A` in the empty working directory. Observe its actual tool result and record the request/call id, exit code and output from this computer. A Serving row or an operator running the command instead is not this direct-call proof. If the model cannot answer, retain that blocker as in step5; do not claim execution succeeded.
-
-To disconnect the computer, its service owner assigns `nodes: []` to that service; removing the settings file and reloading stops the halo node serving it.
+To disconnect the computer, its owner allows no agents there (`agents: []`) or takes the placement away with halo `unplace`.
 
 ## Boundaries
 

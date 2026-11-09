@@ -2,7 +2,7 @@
 //! settles an earlier height, with its finalization and validator set, and checks the rows a node
 //! proves under the roots that block settles, so a reader need not believe the node it asks.
 pub use abi::role::crosspond::{CertificateKind, Header, StateProof};
-use abi::{Entry, ProgramId, ProgramRoot};
+use abi::{Entry, ProgramRoot};
 use borsh::{BorshDeserialize, BorshSerialize};
 use commonware_codec::{Decode as _, Encode as _, ReadExt as _, varint::UInt};
 use commonware_cryptography::sha256::Digest;
@@ -36,38 +36,7 @@ pub struct Accepted {
     pub roots: Vec<ProgramRoot>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub struct Prove {
-    pub program: ProgramId,
-    pub rows: Vec<Asked>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub struct Asked {
-    pub key: Vec<u8>,
-    pub value: Option<Vec<u8>>,
-    pub before: Option<u64>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub struct Proved {
-    pub header: Header,
-    pub rows: Vec<Proven>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub struct Proven {
-    pub key: Vec<u8>,
-    pub found: Found,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub enum Found {
-    Written { value: Vec<u8>, proof: StateProof },
-    Absent,
-    Before(u64),
-    Unheld,
-}
+pub use abi::prove::{Asked, Found, Prove, Proved, Proven};
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Refused {

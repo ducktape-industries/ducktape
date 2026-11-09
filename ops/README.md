@@ -35,7 +35,7 @@ names it in `DUCKTAPE_WEB_URL` and `DUCKTAPE_WEB_SHA256`. `ops/release-ducktape.
 | `macos-aarch64` | the mac relay (44), once it lists the step | `ducktape-macos-aarch64` and `halo-macos-aarch64`, each with its `.sha256` |
 | `mirror` | the signer (63), app `ops/signer/ducktape-mirror.sh` | uploads to R2 under `ducktape/`: both packs, each binary and its `.sha256`, then `release.json` |
 
-The four compute-machine checks run on `trusted` besides `pods`: actions-pods starts a run on that label through egress `compute-trusted`, whose route takes only offers of the providers duckpond trusts (resources `Selector::Provider`). Any member may offer compute, so what validators and every downloader run is built only where the release names.
+The four compute-machine checks run on `trusted` besides `pods`: actions-pods asks compute for a run on that label with `wants` naming the providers duckpond trusts (ownership policy 150), so it lands only on their offers. Any member may offer compute, so what validators and every downloader run is built only where the release names.
 
 A compute run reads none of its machine user's home, so a host's `git duck login` is invisible to it. Each of those four checks names duckpond's node in its own env instead (`GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_0` `duck.duckpond-725bcad1.node`, `GIT_CONFIG_VALUE_0` `https://duckpond.ducktape.industries`), which git-remote-duck reads for the script's clones and cargo's `duck://` dependencies alike, so any trusted machine builds a release with no git config of its own.
 
@@ -205,7 +205,7 @@ A roll to a new node contract follows `node-roll/README.md`: who is told, what i
 ## Build hosts' tools
 
 - `toolchain/install DEST`, run as root on a build host, installs the
-  toolchain folder a compute machine names in `[machine] toolchains` (core
+  toolchain folder a compute offer names in its `toolchains` (core
   README "Run compute work"): Rust 1.96.1 with rustfmt, clippy and every
   target core's, programs' and app's `rust-toolchain.toml` name (a run
   can't add one, since the folder is read-only to it), binaryen 132 and

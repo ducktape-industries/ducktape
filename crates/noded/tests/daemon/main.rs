@@ -25,7 +25,7 @@ use std::thread::JoinHandle;
 
 use abi::role::validators::{Motion, Op, QueryPolicy};
 
-use abi::role::{egress, halo};
+use abi::role::halo;
 
 use abi::{BlobId, HashKind, HostOp, HostReply, Outcome, Scan, reason, role};
 
@@ -51,17 +51,13 @@ use host::{Layer, Submission, Tip};
 use node::{Frame, Preconfirm};
 
 use noded::wire::{
-    Admin, BlockAsk, BlockRef, Blocks, Change, EgressPlan, EgressSet, FactsAsk, Head, Reached,
-    Submitted, TxAsk, TxPlace, TxRange, TxRef,
+    Admin, BlockAsk, BlockRef, Blocks, Change, FactsAsk, Head, Submitted, TxAsk, TxPlace, TxRange,
+    TxRef,
 };
 
 use noded::{
     Endpoint, HaloConfig, Listen, Listeners, LoadConfig, Logs, Running, Upload, Workspace,
 };
-
-use tracing::instrument::WithSubscriber as _;
-
-use tracing_subscriber::layer::SubscriberExt as _;
 
 const NETWORK: &str = "daemon";
 
@@ -382,7 +378,7 @@ fn founding_with(
     ];
     std::fs::write(
         root.join("halo.params"),
-        abi::encode(&halo::Genesis { lanes }),
+        abi::encode(&halo::Genesis { lanes, codes: Vec::new() }),
     )
     .unwrap();
     let putter = ed25519::PrivateKey::from_seed(PUTTER_SEED);
@@ -631,65 +627,6 @@ fn reached(runtime: &::tokio::runtime::Runtime, root: &Path, dialer: Seat, diale
     }
 }
 
-async fn recorded_services(client: &Client, key: &[u8]) -> Vec<String> {
-    let row = client
-        .state_value("egress", &fixture_egress::node_key(key))
-        .await
-        .unwrap();
-    row.map(|bytes| abi::decode::<egress::NodeRow>(&bytes).unwrap().services)
-        .unwrap_or_default()
-}
-
-async fn recorded(
-    client: &Client,
-    changes: &mut (impl futures::Stream<Item = node_client::Result<Change>> + Unpin),
-    key: &[u8],
-    wanted: &[&str],
-) {
-    while recorded_services(client, key).await != wanted {
-        changes.next().await.unwrap().unwrap();
-    }
-}
-
-fn ping(service: &str) -> egress::Op {
-    egress::Op::Request {
-        request: egress::Request::Http {
-            service: service.to_owned(),
-            head: egress::http::Head {
-                method: egress::http::Method::Get,
-                target: "/ping".to_owned(),
-                headers: Vec::new(),
-            },
-            body: Vec::new(),
-        },
-        delivery: egress::Delivery::Whole,
-        wait: None,
-    }
-}
-
-async fn request(client: &Client, service: &str) -> Outcome {
-    let anchor = client.status().await.unwrap().anchor();
-    let putter = ed25519::PrivateKey::from_seed(PUTTER_SEED);
-    let op = abi::encode(&ping(service));
-    let frame = Frame::sign(&putter, NETWORK.as_bytes(), anchor, None, "egress", op);
-    client.land(&frame).await.unwrap().1.outcome
-}
-
-async fn answered(
-    client: &Client,
-    changes: &mut (impl futures::Stream<Item = node_client::Result<Change>> + Unpin),
-    id: u64,
-) -> egress::Answer {
-    let key = fixture_egress::answer_key(id);
-    loop {
-        let answer = client.state_value("egress", &key).await.unwrap();
-        if let Some(bytes) = answer {
-            return abi::decode(&bytes).unwrap();
-        }
-        changes.next().await.unwrap().unwrap();
-    }
-}
-
 const RPC_BLOCKING_THREADS: std::num::NonZeroUsize =
     std::num::NonZeroUsize::new(512).expect("nonzero");
 
@@ -714,7 +651,6 @@ mod blobs;
 mod changes;
 mod dial;
 mod fork;
-mod forward;
 mod http;
 mod load;
 mod logs;
@@ -722,7 +658,6 @@ mod members;
 mod query;
 mod reach;
 mod reads;
-mod services;
 mod setup;
 mod state_lane;
 mod storage;

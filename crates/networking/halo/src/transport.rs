@@ -9,6 +9,7 @@ use commonware_cryptography::ed25519::PublicKey;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::LaneId;
+use crate::plane::Refusal;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -20,6 +21,8 @@ pub enum Error {
     NoDatagrams(PublicKey),
     #[error("the datagram is {0} bytes, past what the path carries")]
     Oversized(usize),
+    #[error("{member} refused the stream: {reason}")]
+    Refused { member: PublicKey, reason: Refusal },
     #[error("halo is closed")]
     Closed,
     #[error("io: {0}")]

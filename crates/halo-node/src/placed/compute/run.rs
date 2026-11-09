@@ -1,0 +1,246 @@
+//! One confined run from its ask to what it kept: its inputs placed, its command wrapped and
+//! waited on, its cache layer merged or cleared, and its log, out and packs put as chunks.
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use abi::role::halo::{Confined, Kept, Phase, RunOutcome};
+use tokio::sync::{oneshot, watch};
+
+use super::backend::{self, Forge, Outputs, Workload, Wrapping};
+use super::cache::{Cache, Lease};
+use super::decide::{self, End, Ending, Outcome, Unsaid};
+use super::wrap::{self, Overlay};
+use super::{Machine, Talk, out};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Heard {
+    Phase(Phase),
+    Kept(Kept),
+}
+
+pub(crate) struct Asked {
+    pub(crate) talk: Talk,
+    pub(crate) root: PathBuf,
+    pub(crate) cache: Option<Arc<Cache>>,
+    pub(crate) confined: Confined,
+}
+
+pub(crate) async fn driven(
+    asked: Asked,
+    heard: watch::Sender<Heard>,
+    stop: oneshot::Receiver<Ending>,
+) {
+    let kept = kept(&asked, &heard, stop).await;
+    let _ = heard.send(Heard::Kept(kept));
+}
+
+fn outcome_of(outcome: Outcome) -> RunOutcome {
+    match outcome {
+        Outcome::Passed => RunOutcome::Passed,
+        Outcome::Failed => RunOutcome::Failed,
+        Outcome::Errored => RunOutcome::Errored,
+        Outcome::Cancelled => RunOutcome::Cancelled,
+    }
+}
+
+fn errored(line: String) -> Kept {
+    Kept {
+        outcome: RunOutcome::Errored,
+        exit_code: None,
+        line,
+        tail: String::new(),
+        changes: Vec::new(),
+        outputs: Vec::new(),
+        unpacked: Vec::new(),
+    }
+}
+
+fn unpacked_summary(summary: String, unpacked: &[String]) -> String {
+    if unpacked.is_empty() {
+        return summary;
+    }
+    format!("{summary}; not packed: {}", unpacked.join("; "))
+}
+
+async fn forge(talk: &Talk) -> Result<Forge, String> {
+    let status = talk.client.status().await.map_err(|error| error.to_string())?;
+    let chain = format!("{}-{}", status.network, hex::encode(&status.genesis[..4]));
+    Ok(Forge {
+        chain,
+        node: talk.client.base().to_owned(),
+    })
+}
+
+fn machine_of(confined: &Confined) -> Machine {
+    Machine {
+        read: confined.read.iter().map(PathBuf::from).collect(),
+        connect: confined.connect.clone(),
+        toolchains: (confined.toolchains.iter())
+            .map(|(name, path)| (name.clone(), PathBuf::from(path)))
+            .collect(),
+    }
+}
+
+async fn leased(
+    cache: Option<&Arc<Cache>>,
+    name: &str,
+    requester: u64,
+) -> Result<Option<Lease>, String> {
+    let Some(cache) = cache.cloned() else {
+        return Ok(None);
+    };
+    let run = name.to_owned();
+    backend::blocking(move || cache.lease(&run, requester))
+        .await
+        .map(Some)
+}
+
+#[cfg(target_os = "linux")]
+fn wrapping<'a>(
+    bwrap: Option<&'a Path>,
+    overlay: Option<&'a Overlay>,
+    net: Option<(&'a Path, &'a str)>,
+) -> Result<Wrapping<'a>, String> {
+    let bwrap = bwrap
+        .ok_or("bwrap is not on this computer's PATH: a confined run starts only inside it")?;
+    Ok(Wrapping::Bubblewrap {
+        bwrap,
+        overlay,
+        net,
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn wrapping<'a>(
+    bwrap: Option<&'a Path>,
+    overlay: Option<&'a Overlay>,
+    net: Option<(&'a Path, &'a str)>,
+) -> Result<Wrapping<'a>, String> {
+    let _ = (bwrap, overlay, net);
+    Ok(Wrapping::Bare)
+}
+
+async fn kept(
+    asked: &Asked,
+    heard: &watch::Sender<Heard>,
+    stop: oneshot::Receiver<Ending>,
+) -> Kept {
+    let Asked {
+        talk,
+        root,
+        cache,
+        confined,
+    } = asked;
+    let name = &confined.name;
+    let read = serde_json::from_slice(&confined.workload).map_err(|error| error.to_string());
+    let workload = match read.and_then(|asked| Workload::read(&asked)) {
+        Ok(workload) => workload,
+        Err(why) => return errored(format!("the run does not read: {why}")),
+    };
+    let machine = machine_of(confined);
+    if let Some(why) = backend::refuses(&workload, &machine.toolchains, backend::clones()) {
+        return errored(why);
+    }
+    if let Err(error) = super::group::private_root(root) {
+        return errored(format!("the run's folder is not private: {error}"));
+    }
+    let forge = match forge(talk).await {
+        Ok(forge) => forge,
+        Err(why) => return errored(format!("the node did not answer: {why}")),
+    };
+    let dir = root.join("runs").join(name);
+    let leased = leased(cache.as_ref(), name, confined.requester).await;
+    let (bwrap, pasta) = (backend::on_path("bwrap"), backend::on_path("pasta"));
+    let resolv = match pasta {
+        Some(_) => Some(wrap::resolv().await),
+        None => None,
+    };
+    let started = match &leased {
+        Ok(lease) => {
+            let overlay = lease.as_ref().map(|lease| &lease.overlay);
+            let net = pasta.as_deref().zip(resolv.as_deref());
+            match wrapping(bwrap.as_deref(), overlay, net) {
+                Ok(wrapping) => {
+                    backend::start(&machine, &dir, &workload, talk, &forge, wrapping).await
+                }
+                Err(why) => Err(why),
+            }
+        }
+        Err(error) => Err(error.clone()),
+    };
+    let (end, ending) = match started {
+        Ok((child, kill)) => {
+            let _ = heard.send(Heard::Phase(Phase::Running));
+            backend::wait(child, kill, stop).await
+        }
+        Err(error) => {
+            let why = format!("the run did not start: {error}");
+            let log = std::fs::OpenOptions::new()
+                .append(true)
+                .open(dir.join("log"));
+            let _ = log.and_then(|mut log| writeln!(log, "{why}"));
+            (End::Unwaited(why), Ending::Running)
+        }
+    };
+    let _ = heard.send(Heard::Phase(Phase::Keeping));
+    let (mut outcome, exit_code, line) = decide::ended(&end, ending);
+    if let (Ok(Some(lease)), Some(cache)) = (leased, cache.clone()) {
+        let passed = outcome == Outcome::Passed;
+        let _ = backend::blocking(move || cache.release(lease, passed)).await;
+    }
+    let listed = dir.clone();
+    let (packs, mut unpacked) = backend::blocking(move || Ok(backend::packs(&listed)))
+        .await
+        .unwrap_or_else(|error| (Vec::new(), vec![error]));
+    let outputs = match &workload.outputs {
+        Outputs::Files => Vec::new(),
+        Outputs::Blobs { kind } => match out::outputs(talk, &dir, kind).await {
+            Ok(named) => named,
+            Err(error) => {
+                let why = Unsaid::why(error);
+                unpacked.push(format!("the outputs were not put: {why}"));
+                outcome = decide::unkept(outcome);
+                Vec::new()
+            }
+        },
+    };
+    let log = dir.join("log");
+    let tail = backend::blocking(move || {
+        backend::log_end(&log)
+            .map(|(_, end)| decide::tail(&end))
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .unwrap_or_else(|error| format!("the log's last lines were not read: {error}"));
+    let with_out = workload.outputs == Outputs::Files;
+    match out::written(talk, &dir, &workload.keep, &confined.packs, packs, with_out).await {
+        Ok((changes, refused)) => {
+            unpacked.extend(refused);
+            let gone = dir.clone();
+            let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(gone)).await;
+            Kept {
+                outcome: outcome_of(outcome),
+                exit_code,
+                line: unpacked_summary(line, &unpacked),
+                tail,
+                changes,
+                outputs,
+                unpacked,
+            }
+        }
+        Err(error) => Kept {
+            outcome: outcome_of(decide::unkept(outcome)),
+            exit_code,
+            line: format!(
+                "{line}; its log and out were not kept and stay in {}: {}",
+                dir.display(),
+                Unsaid::why(error)
+            ),
+            tail,
+            changes: Vec::new(),
+            outputs,
+            unpacked,
+        },
+    }
+}

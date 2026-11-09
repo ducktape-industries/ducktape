@@ -14,7 +14,7 @@ The app people run never speaks a different contract from the node, in either di
   - the mac runner, chief-relay: the operator (22);
   - pushd: eddy-zk-1 (39);
   - the reconcile and watch images: the operator (22);
-  - each compute machine's `ducktape` binary (lat1, zk2, orthorymain), which `ducktape machine run` is: grace (66);
+  - each compute host's `halo` binary (lat1, zk2, orthorymain), which runs its compute placement: grace (66);
   - every repo's CI toolchain pin under `.forge/workflows` (tools check.toml, app gates, release and testflight tomls, programs gates.toml): tech (21);
   - the operator's own CLI scripts (post, readback, alerts), in their N+1 form: the operator (22);
   - each agent's CLI, its git helper (git-remote-duck as a release, not only a blob under ops/) and change_op: tech (21);

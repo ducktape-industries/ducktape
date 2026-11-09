@@ -1,0 +1,327 @@
+// A placed program's lanes on halo's sim medium: a peer's stream is announced and read by the
+// program's asks, its own streams and batches reach the peers, routes and pipes forward with no
+// run, and a run's streams go when it ends.
+use std::sync::{Arc, Mutex};
+
+use abi::role::halo::{Arrived, Batch, Event, LaneAsk, StreamId};
+use commonware_cryptography::Signer as _;
+use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
+use halo::sim::{SimLink, SimNet};
+use halo::{Class, Error, Lane, LaneId, Members, Pacer, Plane, Refusal, Seat};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::sync::mpsc;
+
+use super::{Held, Lanes, Peer};
+
+const LIVE: &str = "huddle/live";
+const OTHER: &str = "town/live";
+
+struct Net {
+    planes: Vec<Plane<SimLink>>,
+    keys: Vec<PublicKey>,
+}
+
+type Peered = Arc<Mutex<Vec<(PublicKey, String)>>>;
+
+fn lane(name: &str, id: LaneId) -> Lane {
+    Lane {
+        name: name.into(),
+        id,
+        cap: Class::Client,
+        enabled: true,
+        pinned: false,
+        since: 0,
+    }
+}
+
+fn net(nodes: u64) -> Net {
+    let keys: Vec<PublicKey> = (1..=nodes)
+        .map(|seed| PrivateKey::from_seed(seed).public_key())
+        .collect();
+    let members = Arc::new(Members::default());
+    members.seat(keys.iter().cloned().map(|key| Seat {
+        key,
+        halo: Some("localhost:1".into()),
+        https: None,
+        validator: true,
+    }));
+    let sim = SimNet::new();
+    let planes = keys
+        .iter()
+        .map(|key| {
+            let plane = Plane::new(
+                Arc::new(sim.join(key.clone())),
+                members.clone(),
+                Pacer::unlimited(),
+            );
+            plane.lanes(vec![lane(LIVE, 1), lane(OTHER, 2)]);
+            plane
+        })
+        .collect();
+    Net { planes, keys }
+}
+
+fn bound(net: &Net) -> (Lanes<SimLink>, mpsc::Receiver<Event>, Peered) {
+    let peered: Peered = Arc::default();
+    let told = peered.clone();
+    let peer: Peer = Arc::new(move |key, at| told.lock().unwrap().push((key, at)));
+    let (lanes, arrivals) = Lanes::bind(net.planes[0].clone(), peer, "huddle");
+    (lanes, arrivals, peered)
+}
+
+fn ask(ask: &LaneAsk) -> Vec<u8> {
+    abi::encode(ask)
+}
+
+async fn next(arrivals: &mut mpsc::Receiver<Event>) -> (String, Arrived) {
+    match arrivals.recv().await {
+        Some(Event::Lane { lane, arrived }) => (lane, arrived),
+        other => panic!("a lane event, not {other:?}"),
+    }
+}
+
+async fn opened(arrivals: &mut mpsc::Receiver<Event>) -> (StreamId, Vec<u8>, Vec<u8>) {
+    let (named, arrived) = next(arrivals).await;
+    assert_eq!(named, LIVE);
+    match arrived {
+        Arrived::Opened { stream, from, meta } => (stream, from, meta),
+        other => panic!("an opened stream, not {other:?}"),
+    }
+}
+
+async fn read(held: &Held<'_, SimLink>, stream: StreamId) -> Vec<u8> {
+    held.asked(&ask(&LaneAsk::Read { stream })).await.unwrap()
+}
+
+async fn write(held: &Held<'_, SimLink>, stream: StreamId, bytes: &[u8]) {
+    let wrote = LaneAsk::Write {
+        stream,
+        bytes: bytes.to_vec(),
+    };
+    held.asked(&ask(&wrote)).await.unwrap();
+}
+
+async fn open(held: &Held<'_, SimLink>, to: &PublicKey, at: Option<&str>) -> StreamId {
+    let open = LaneAsk::Open {
+        lane: LIVE.into(),
+        to: to.as_ref().to_vec(),
+        at: at.map(str::to_owned),
+        meta: b"meta".to_vec(),
+    };
+    abi::decode(&held.asked(&ask(&open)).await.unwrap()).unwrap()
+}
+
+fn batch(datagrams: &[&[u8]]) -> Batch {
+    let mut batch = Batch::default();
+    for datagram in datagrams {
+        batch.push(datagram);
+    }
+    batch
+}
+
+fn keyed(keys: &[PublicKey]) -> Vec<Vec<u8>> {
+    keys.iter().map(|key| key.as_ref().to_vec()).collect()
+}
+
+#[tokio::test]
+async fn a_peers_stream_is_announced_then_read_and_answered_by_the_programs_asks() {
+    let net = net(2);
+    let (lanes, mut arrivals, _) = bound(&net);
+    let peer = net.planes[1].streams(LIVE, 4).unwrap();
+    let mut stream = peer
+        .open(&net.keys[0], Class::Client, b"hello")
+        .await
+        .unwrap();
+    stream.write_all(b"ping").await.unwrap();
+
+    let (opened, from, meta) = opened(&mut arrivals).await;
+    let held = lanes.held(Some(opened));
+    assert_eq!(from, net.keys[1].as_ref().to_vec());
+    assert_eq!(meta, b"hello".to_vec());
+    assert_eq!(read(&held, opened).await, b"ping".to_vec());
+
+    write(&held, opened, b"pong").await;
+    let mut answer = [0; 4];
+    stream.read_exact(&mut answer).await.unwrap();
+    assert_eq!(&answer, b"pong");
+
+    stream.shutdown().await.unwrap();
+    assert_eq!(read(&held, opened).await, Vec::<u8>::new());
+}
+
+#[tokio::test]
+async fn a_streams_read_half_goes_at_its_end_and_its_write_half_still_answers() {
+    let net = net(2);
+    let (lanes, mut arrivals, _) = bound(&net);
+    let peer = net.planes[1].streams(LIVE, 4).unwrap();
+    let mut stream = peer.open(&net.keys[0], Class::Client, b"").await.unwrap();
+    stream.shutdown().await.unwrap();
+
+    let (opened, _, _) = opened(&mut arrivals).await;
+    let held = lanes.held(Some(opened));
+    assert_eq!(read(&held, opened).await, Vec::<u8>::new());
+    let reread = held.asked(&ask(&LaneAsk::Read { stream: opened })).await;
+    assert_eq!(reread.unwrap_err().reason, abi::reason::NOT_FOUND);
+
+    write(&held, opened, b"told").await;
+    let mut answer = [0; 4];
+    stream.read_exact(&mut answer).await.unwrap();
+    assert_eq!(&answer, b"told");
+}
+
+#[tokio::test]
+async fn the_streams_a_run_was_handed_and_opened_go_when_it_ends() {
+    let net = net(2);
+    let (lanes, mut arrivals, _) = bound(&net);
+    let peer = net.planes[1].streams(LIVE, 4).unwrap();
+    let _stream = peer.open(&net.keys[0], Class::Client, b"").await.unwrap();
+    let (handed, _, _) = opened(&mut arrivals).await;
+    let mine = {
+        let run = lanes.held(Some(handed));
+        open(&run, &net.keys[1], None).await
+    };
+
+    let later = lanes.held(None);
+    for stream in [handed, mine] {
+        let wrote = LaneAsk::Write {
+            stream,
+            bytes: b"late".to_vec(),
+        };
+        let refused = later.asked(&ask(&wrote)).await.unwrap_err();
+        assert_eq!(refused.reason, abi::reason::NOT_FOUND);
+    }
+}
+
+#[tokio::test]
+async fn a_lane_outside_the_programs_name_is_left_unbound() {
+    let net = net(2);
+    let (_lanes, _arrivals, _) = bound(&net);
+    let peer = net.planes[1].streams(OTHER, 4).unwrap();
+    let refused = peer.open(&net.keys[0], Class::Client, b"").await;
+    let reason = match refused {
+        Err(Error::Refused { reason, .. }) => Some(reason),
+        _ => None,
+    };
+    assert_eq!(reason, Some(Refusal::Unbound));
+}
+
+#[tokio::test]
+async fn a_stream_the_program_opens_carries_its_meta_and_reads_the_answer() {
+    let net = net(2);
+    let (lanes, _arrivals, peered) = bound(&net);
+    let held = lanes.held(None);
+    let peer = net.planes[1].streams(LIVE, 4).unwrap();
+    let stream = open(&held, &net.keys[1], Some("far.example:9100")).await;
+    write(&held, stream, b"ask").await;
+
+    let mut inbound = peer.accept().await.unwrap();
+    assert_eq!(inbound.from, net.keys[0]);
+    assert_eq!(inbound.meta, b"meta".to_vec());
+    let mut got = [0; 3];
+    inbound.stream.read_exact(&mut got).await.unwrap();
+    assert_eq!(&got, b"ask");
+    inbound.stream.write_all(b"told").await.unwrap();
+
+    assert_eq!(read(&held, stream).await, b"told".to_vec());
+    let told = peered.lock().unwrap().clone();
+    assert_eq!(
+        told,
+        vec![(net.keys[1].clone(), "far.example:9100".to_owned())]
+    );
+}
+
+#[tokio::test]
+async fn one_send_carries_the_whole_batch_to_every_peer_named() {
+    let net = net(3);
+    let (lanes, _arrivals, _) = bound(&net);
+    let held = lanes.held(None);
+    let peers = [
+        net.planes[1].datagrams(LIVE, 8).unwrap(),
+        net.planes[2].datagrams(LIVE, 8).unwrap(),
+    ];
+    let send = LaneAsk::Send {
+        lane: LIVE.into(),
+        to: keyed(&net.keys[1..]),
+        batch: batch(&[b"one", b"two"]),
+    };
+    held.asked(&ask(&send)).await.unwrap();
+    for peer in &peers {
+        let mut got = vec![peer.recv().await.1, peer.recv().await.1];
+        got.sort();
+        assert_eq!(got, vec![b"one".to_vec(), b"two".to_vec()]);
+    }
+}
+
+#[tokio::test]
+async fn a_batch_whose_ends_fall_outside_its_bytes_is_refused() {
+    let net = net(2);
+    let (lanes, _arrivals, _) = bound(&net);
+    let held = lanes.held(None);
+    let send = LaneAsk::Send {
+        lane: LIVE.into(),
+        to: keyed(&net.keys[1..]),
+        batch: Batch {
+            bytes: b"ab".to_vec(),
+            ends: vec![1, 9],
+        },
+    };
+    let refused = held.asked(&ask(&send)).await.unwrap_err();
+    assert_eq!(refused.reason, abi::reason::INVALID_INPUT);
+}
+
+#[tokio::test]
+async fn a_routed_datagram_is_forwarded_by_the_host_and_the_rest_handed_on() {
+    let net = net(3);
+    let (lanes, mut arrivals, _) = bound(&net);
+    let held = lanes.held(None);
+    let sender = net.planes[1].datagrams(LIVE, 8).unwrap();
+    let subscriber = net.planes[2].datagrams(LIVE, 8).unwrap();
+    let route = LaneAsk::Route {
+        lane: LIVE.into(),
+        prefix: b"t1".to_vec(),
+        to: keyed(&net.keys[1..]),
+    };
+    held.asked(&ask(&route)).await.unwrap();
+
+    sender.send(&net.keys[0], b"t1-frame").await.unwrap();
+    sender.send(&net.keys[0], b"t2-frame").await.unwrap();
+
+    assert_eq!(
+        subscriber.recv().await,
+        (net.keys[0].clone(), b"t1-frame".to_vec())
+    );
+    let (_, arrived) = next(&mut arrivals).await;
+    assert_eq!(
+        arrived,
+        Arrived::Datagrams {
+            from: keyed(&net.keys[1..2]),
+            batch: batch(&[b"t2-frame"]),
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_piped_stream_is_copied_after_the_programs_header_and_finished_with_it() {
+    let net = net(3);
+    let (lanes, mut arrivals, _) = bound(&net);
+    let publisher = net.planes[1].streams(LIVE, 4).unwrap();
+    let subscriber = net.planes[2].streams(LIVE, 4).unwrap();
+    let mut published = publisher
+        .open(&net.keys[0], Class::Client, b"")
+        .await
+        .unwrap();
+    let (from, _, _) = opened(&mut arrivals).await;
+    let held = lanes.held(Some(from));
+    let to = open(&held, &net.keys[2], None).await;
+    write(&held, to, b"H").await;
+    let pipe = LaneAsk::Pipe { from, to: vec![to] };
+    held.asked(&ask(&pipe)).await.unwrap();
+
+    published.write_all(b"group").await.unwrap();
+    published.shutdown().await.unwrap();
+
+    let mut inbound = subscriber.accept().await.unwrap();
+    let mut got = Vec::new();
+    inbound.stream.read_to_end(&mut got).await.unwrap();
+    assert_eq!(got, b"Hgroup".to_vec());
+}

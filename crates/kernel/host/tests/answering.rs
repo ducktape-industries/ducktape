@@ -69,7 +69,7 @@ fn genesis_with(members: &[&[u8]], limits: Limits, callers: usize) -> Genesis {
             founding(
                 "halo",
                 HALO,
-                abi::encode(&halo::Genesis { lanes: Vec::new() }),
+                abi::encode(&halo::Genesis { lanes: Vec::new(), codes: Vec::new() }),
                 &[role::HALO],
             ),
             founding("awaiter", AWAITER, Vec::new(), &[]),

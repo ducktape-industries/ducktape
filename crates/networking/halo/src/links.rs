@@ -10,7 +10,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context as TaskContext, Poll};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use commonware_codec::DecodeExt as _;
@@ -64,6 +64,22 @@ impl Default for Queues {
 pub enum Path {
     Direct,
     Relayed,
+}
+
+/// A key this node holds an open link to: whether it is a seated member, the path its best link
+/// takes, and since when (unix ms) its oldest open link has been up.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Linked {
+    pub key: PublicKey,
+    pub member: bool,
+    pub path: Path,
+    pub since_ms: u64,
+}
+
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
 }
 
 pub struct Carried {
@@ -125,6 +141,7 @@ struct Link {
     connection: quinn::Connection,
     preferred: bool,
     path: Path,
+    since_ms: u64,
     _endpoint: Option<quinn::Endpoint>,
 }
 
@@ -438,6 +455,33 @@ impl Links {
 
     pub async fn linked(&self, key: &PublicKey) {
         self.reached(key, |peer| peer.live().is_some()).await;
+    }
+
+    /// Every key but this node's own that it holds an open link to now, in key order.
+    pub fn connected(&self) -> Vec<Linked> {
+        let mut connected: Vec<Linked> = self
+            .all()
+            .into_iter()
+            .filter(|(key, _)| *key != self.me)
+            .filter_map(|(key, peer)| {
+                let held = peer.held();
+                let path = Peer::best(&held)?.path;
+                let since_ms = held
+                    .iter()
+                    .filter(|link| link.open())
+                    .map(|link| link.since_ms)
+                    .min()?;
+                drop(held);
+                Some(Linked {
+                    member: self.members.seated(&key),
+                    path,
+                    since_ms,
+                    key,
+                })
+            })
+            .collect();
+        connected.sort_by(|a, b| a.key.as_ref().cmp(b.key.as_ref()));
+        connected
     }
 
     pub async fn direct(&self, key: &PublicKey) {
@@ -780,6 +824,7 @@ impl Links {
             connection: connection.clone(),
             preferred: preferred(&self.me, key, side),
             path,
+            since_ms: unix_ms(),
             _endpoint: endpoint,
         };
         self.peers
@@ -1290,6 +1335,35 @@ mod tests {
                 .get(&member)
                 .is_some_and(|peer| !peer.told.borrow().is_empty() || !peer.said().is_empty());
             assert!(!moved, "a stranger's word moved nothing of a member's");
+        });
+    }
+
+    #[test]
+    fn connected_names_each_linked_key_with_its_path_and_since_until_its_link_ends() {
+        runtime::Runner::default().start(|context| async move {
+            let me = PrivateKey::from_seed(1).public_key();
+            let stranger_key = PrivateKey::from_seed(3).public_key();
+            let node = started(&context.child("node"), 1, vec![seat(me.clone(), 1)]);
+            assert!(node.connected().is_empty(), "nothing is linked yet");
+            let port = node.udp().unwrap().port();
+            let stranger = started(&context.child("stranger"), 3, vec![seat(me.clone(), port)]);
+            let before = unix_ms();
+            let stream = stranger.connect(&me).await.unwrap();
+            node.linked(&stranger_key).await;
+            let connected = node.connected();
+            assert_eq!(connected.len(), 1, "{connected:?}");
+            let linked = &connected[0];
+            assert_eq!(linked.key, stranger_key);
+            assert!(!linked.member, "a stranger is no seated member");
+            assert_eq!(linked.path, Path::Direct);
+            assert!(
+                linked.since_ms >= before && linked.since_ms <= unix_ms(),
+                "{linked:?} since {before}"
+            );
+            drop(stream);
+            drop(stranger);
+            node.unlinked(&stranger_key).await;
+            assert!(node.connected().is_empty(), "an ended link is not listed");
         });
     }
 

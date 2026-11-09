@@ -1,10 +1,9 @@
-//! A node's home folder without the node: its keys, settings, egress config, logs and page.
+//! A node's home folder without the node: its keys, settings, logs and page.
 //! noded and halo-node open a home through it.
 
 pub mod archive;
 mod config;
 mod cpus;
-pub mod egress;
 mod logs;
 mod page;
 mod signal;
@@ -14,15 +13,14 @@ mod workspace;
 use abi::Refusal;
 
 pub use config::{
-    ConsensusSettings, DEFAULT_HTTP, DEFAULT_LOG, LightSettings, LoadSettings, MachineEntry,
-    MachineSettings, Settings, memory_quantity, permits,
+    ConsensusSettings, DEFAULT_HTTP, DEFAULT_LOG, LightSettings, LoadSettings, Settings, permits,
 };
 pub use cpus::CpuList;
 pub use logs::{Logs, RING};
 pub use page::{Page, cors, place as place_page, served as page_served, service as page_service};
 pub use signal::signalled;
 pub use sockets::settle_sockets;
-pub use workspace::{Descriptor, HaloNode, MACHINE_SECRET, RUNTIME, Stamp, Workspace};
+pub use workspace::{Descriptor, HaloNode, RUNTIME, Stamp, Workspace};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -48,10 +46,6 @@ pub enum Error {
     NetworkName(String),
     #[error("refused: {}: {}", .0.reason, .0.sentence)]
     Refused(Refusal),
-    #[error("egress: {0}")]
-    Egress(#[from] egress::Refused),
-    #[error("machine.key is this workspace's identity key: a machine signs with a key of its own")]
-    MachineIsIdentity,
     #[error(
         "{} holds no key: a node signs with a key its deployment names with --node-keys or one \
          minted in its own workspace, and a copy of another node's home holds none; open a copy \

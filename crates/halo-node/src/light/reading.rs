@@ -99,6 +99,18 @@ impl LightNode {
         }
     }
 
+    pub async fn proof(&self, asked: &Prove) -> Result<(u64, light::Proved), String> {
+        match self.proved(asked).await? {
+            Proof::At(at) => {
+                let (accepted, proved) = *at;
+                Ok((accepted.height, proved))
+            }
+            Proof::Early(opens) => Err(format!(
+                "no source proved a close from the trusted epoch on, which opens at {opens}"
+            )),
+        }
+    }
+
     async fn proved(&self, asked: &Prove) -> Result<Proof, String> {
         let trust = self.trusted()?;
         let mut refused = Vec::new();

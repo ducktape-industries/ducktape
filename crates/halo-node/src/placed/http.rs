@@ -1,0 +1,177 @@
+//! A placed program's `http`: a whole request, or one opened and read a chunk at a time, to a
+//! public http or https url, sent from this halo; loopback, private and reserved addresses refuse.
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+
+use abi::role::egress::http;
+use abi::{Refusal, reason};
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use reqwest::redirect;
+use url::Url;
+
+#[derive(Default)]
+pub(crate) struct Streams {
+    opened: u64,
+    held: HashMap<u64, reqwest::Response>,
+}
+
+fn refused(why: impl std::fmt::Display) -> Refusal {
+    Refusal::new(reason::WRONG_STATE, why.to_string())
+}
+
+struct PublicOnly;
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0} has no public address")]
+struct NotPublic(String);
+
+impl Resolve for PublicOnly {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let found = tokio::net::lookup_host((host.as_str(), 0)).await?;
+            let public: Vec<SocketAddr> = found.filter(|address| public(address.ip())).collect();
+            if public.is_empty() {
+                return Err(Box::new(NotPublic(host)) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let addresses: Addrs = Box::new(public.into_iter());
+            Ok(addresses)
+        })
+    }
+}
+
+fn public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => public_v4(ip),
+        IpAddr::V6(ip) => match ip.to_ipv4_mapped() {
+            Some(mapped) => public_v4(mapped),
+            None => public_v6(ip),
+        },
+    }
+}
+
+fn public_v4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    let this_network = a == 0;
+    let shared = a == 100 && (64..128).contains(&b);
+    let protocol = a == 192 && b == 0 && c == 0;
+    let benchmarking = a == 198 && (18..20).contains(&b);
+    let reserved = a >= 240;
+    let special = this_network || shared || protocol || benchmarking || reserved;
+    let local = ip.is_loopback() || ip.is_private() || ip.is_link_local();
+    let unrouted = ip.is_multicast() || ip.is_documentation();
+    !(special || local || unrouted)
+}
+
+fn public_v6(ip: Ipv6Addr) -> bool {
+    let local = ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local();
+    let unrouted = ip.is_unspecified() || ip.is_multicast();
+    !(local || unrouted)
+}
+
+fn public_url(target: &str) -> Result<Url, Refusal> {
+    let url = Url::parse(target).map_err(|error| {
+        Refusal::new(
+            reason::INVALID_INPUT,
+            format!("the URL does not parse: {error}"),
+        )
+    })?;
+    let literal = (url.host_str())
+        .and_then(|host| host.trim_start_matches('[').trim_end_matches(']').parse().ok());
+    if literal.is_some_and(|ip: IpAddr| !public(ip)) {
+        return Err(Refusal::new(
+            reason::INVALID_INPUT,
+            format!("{url} is not a public address"),
+        ));
+    }
+    Ok(url)
+}
+
+fn method(method: http::Method) -> reqwest::Method {
+    match method {
+        http::Method::Get => reqwest::Method::GET,
+        http::Method::Post => reqwest::Method::POST,
+        http::Method::Put => reqwest::Method::PUT,
+        http::Method::Patch => reqwest::Method::PATCH,
+        http::Method::Delete => reqwest::Method::DELETE,
+    }
+}
+
+async fn sent(payload: &[u8]) -> Result<reqwest::Response, Refusal> {
+    let (head, body): (http::Head, Vec<u8>) = abi::decode(payload)?;
+    head.check_url()?;
+    let url = public_url(&head.target)?;
+    let client = reqwest::Client::builder()
+        .redirect(redirect::Policy::none())
+        .no_proxy()
+        .dns_resolver(Arc::new(PublicOnly))
+        .build()
+        .map_err(refused)?;
+    let mut request = client.request(method(head.method), url);
+    for (name, value) in &head.headers {
+        request = request.header(name, value);
+    }
+    request.body(body).send().await.map_err(refused)
+}
+
+fn headers_of(response: &reqwest::Response) -> Vec<(String, String)> {
+    response
+        .headers()
+        .iter()
+        .filter_map(|(name, value)| {
+            let value = value.to_str().ok()?;
+            Some((name.as_str().to_owned(), value.to_owned()))
+        })
+        .collect()
+}
+
+pub(crate) async fn fetched(payload: &[u8]) -> Result<Vec<u8>, Refusal> {
+    let response = sent(payload).await?;
+    let status = response.status().as_u16();
+    let headers = headers_of(&response);
+    let body = response.bytes().await.map_err(refused)?.to_vec();
+    Ok(abi::encode(&http::Response {
+        status,
+        headers,
+        body,
+    }))
+}
+
+pub(crate) async fn opened(payload: &[u8], streams: &mut Streams) -> Result<Vec<u8>, Refusal> {
+    let response = sent(payload).await?;
+    let status = response.status().as_u16();
+    let headers = headers_of(&response);
+    let stream = streams.opened;
+    streams.opened += 1;
+    streams.held.insert(stream, response);
+    Ok(abi::encode(&http::Opened {
+        status,
+        headers,
+        stream,
+    }))
+}
+
+pub(crate) async fn next_chunk(payload: &[u8], streams: &mut Streams) -> Result<Vec<u8>, Refusal> {
+    let stream: u64 = abi::decode(payload)?;
+    let Some(response) = streams.held.get_mut(&stream) else {
+        return Err(Refusal::new(
+            reason::NOT_FOUND,
+            format!("no stream {stream} is open: it ended, or was never opened"),
+        ));
+    };
+    match response.chunk().await {
+        Ok(Some(chunk)) => Ok(abi::encode(&Some(chunk.to_vec()))),
+        Ok(None) => {
+            streams.held.remove(&stream);
+            Ok(abi::encode(&None::<Vec<u8>>))
+        }
+        Err(error) => {
+            streams.held.remove(&stream);
+            Err(refused(format!("stream {stream} broke off: {error}")))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

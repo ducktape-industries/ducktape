@@ -1,7 +1,7 @@
 use super::*;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use tokio::io::AsyncReadExt as _;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 async fn scripted(answers: Vec<(u16, Vec<u8>)>) -> (String, Arc<AtomicUsize>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -147,18 +147,31 @@ fn handshake(status: u16, body: Option<Vec<u8>>) -> tokio_tungstenite::tungsteni
 }
 
 #[test]
-fn a_socket_refused_for_its_anchor_drops_the_held_read_pass_so_the_next_try_signs_a_fresh_one() {
+fn each_request_refused_for_its_anchor_tries_again_and_drops_the_held_pass_only_if_it_sent_it() {
     use commonware_cryptography::{Signer as _, ed25519::PrivateKey};
     let client = Client::new("http://127.0.0.1:1").asking_as(PrivateKey::from_seed(1));
-    *client.held_pass() = Some("stale".to_owned());
+    *client.held_pass() = Some("aged".to_owned());
     let anchor = abi::encode(&Refusal::new(reason::ANCHOR, "aged out"));
     let refused = handshake_refused(handshake(400, Some(anchor)));
     assert!(
         matches!(&refused, Error::Refused(refusal) if refusal.reason == reason::ANCHOR),
         "{refused}"
     );
-    assert!(client.stale_pass(&refused));
-    assert!(client.held_pass().is_none());
+    assert!(client.stale(&refused, Some("aged".to_owned())));
+    assert!(client.held_pass().is_none(), "the first refused drops the pass it sent");
+    *client.held_pass() = Some("fresh".to_owned());
+    assert!(
+        client.stale(&refused, Some("aged".to_owned())),
+        "the second, in flight on the same pass, tries again too"
+    );
+    assert_eq!(
+        client.held_pass().as_deref(),
+        Some("fresh"),
+        "and keeps the pass the first one renewed"
+    );
+    let other = handshake_refused(handshake(400, Some(abi::encode(&Refusal::new(reason::WRONG_STATE, "no")))));
+    assert!(!client.stale(&other, Some("fresh".to_owned())));
+    assert!(!client.stale(&refused, None), "a request that sent no pass is not stale");
 }
 
 #[test]

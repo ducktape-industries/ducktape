@@ -174,9 +174,7 @@ The claim keeps the node's state and `egress.toml`, and its volume stays when
 the claim is deleted (`ops/k8s/network.yaml`). The node's `identity.key` is in
 the Secret `node-keys`, never on the claim: `/keys` is a memory volume of the
 `found` pod, so the key leaves with the pod and a copy of the claim holds no key
-that signs. `deploy` refuses a namespace with no `node-keys`. A `machine.key`
-for the node is minted the same way (`ducktape --node-keys /keys machine init`)
-and added to the Secret.
+that signs. `deploy` refuses a namespace with no `node-keys`.
 
 ## 7. Start the node
 
@@ -371,7 +369,7 @@ The desktop app's harness view builds the same sequence for an agent
 
 ## 11. Keep the keys
 
-- The node's keys are `identity.key` (and `machine.key`) in the Secret
+- The node's keys are `identity.key` in the Secret
   `node-keys`, which the node mounts at `/secrets/node` and names with
   `--node-keys`. The claim holds no copy, so back the Secret up.
 - Keep `founder`'s and `chief`'s wallet files (key, password, mnemonic) as

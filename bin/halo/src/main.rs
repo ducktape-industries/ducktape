@@ -1,67 +1,33 @@
-//! `halo`: a halo node, the light end of a ducktape network, holding no consensus and no state:
-//! `serve` answers egress for the member relaying it, and `run` runs the halo node a workspace
-//! joined as, with the node API its computer's programs attach to.
+//! `halo`: the light end of a ducktape network, holding no consensus and no state: it reaches the
+//! network through a member, serves its computer's programs the node API, and runs what its owner
+//! placed on it.
+use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::Parser;
 use node_home::{Page, Settings, Workspace};
 
 #[derive(Parser)]
-#[command(name = "halo", about = "a halo node of a ducktape network", version)]
+#[command(name = "halo", about = "a halo of a ducktape network", version)]
 struct Cli {
+    #[arg(long, help = "the workspace folder [default: the ducktape home]")]
+    workspace: Option<PathBuf>,
     #[arg(
         long,
-        global = true,
-        help = "the workspace folder [default: the ducktape home]"
+        help = "the HTTP address it serves [default: the workspace's node.toml]"
     )]
-    workspace: Option<PathBuf>,
-    #[command(subcommand)]
-    verb: Verb,
-}
-
-#[derive(Subcommand)]
-enum Verb {
-    #[command(
-        about = "serve what this workspace's egress.toml names with its key, reading and \
-                 answering over halo through a member on the ducktape/halo lane"
+    http: Option<SocketAddr>,
+    #[arg(
+        long,
+        help = "the UDP address halo binds [default: the workspace's node.toml]"
     )]
-    Serve {
-        #[arg(
-            long,
-            help = "the local UDP address halo binds; the halo node only dials out from it"
-        )]
-        halo: SocketAddr,
-        #[command(flatten)]
-        bootstrap: BootstrapFlags,
-    },
-    #[command(
-        about = "run the halo node this workspace joined as: its egress, its web app, and the \
-                 node API the programs on this computer attach to"
-    )]
-    Run {
-        #[arg(
-            long,
-            help = "the HTTP address it serves [default: the workspace's node.toml]"
-        )]
-        http: Option<SocketAddr>,
-        #[arg(
-            long,
-            help = "the UDP address halo binds [default: the workspace's node.toml]"
-        )]
-        halo: Option<SocketAddr>,
-        #[arg(long, help = "the log filter [default: the workspace's node.toml]")]
-        log: Option<String>,
-        #[arg(long, help = "a folder holding the web app to serve")]
-        web: Option<PathBuf>,
-        #[command(flatten)]
-        bootstrap: BootstrapFlags,
-    },
-}
-
-#[derive(clap::Args)]
-struct BootstrapFlags {
+    halo: Option<SocketAddr>,
+    #[arg(long, help = "the log filter [default: the workspace's node.toml]")]
+    log: Option<String>,
+    #[arg(long, help = "a folder holding the web app to serve")]
+    web: Option<PathBuf>,
     #[arg(
         long,
         value_delimiter = ',',
@@ -75,19 +41,49 @@ struct BootstrapFlags {
                 [default: the workspace's halo-node.toml]"
     )]
     chain_id: Option<String>,
+    #[arg(
+        long,
+        help = "the account that owns this halo and alone places on it \
+                [default: the workspace's halo-node.toml]"
+    )]
+    owner: Option<u64>,
 }
 
-impl BootstrapFlags {
-    fn bootstrap(self) -> halo_node::process::Bootstrap {
-        halo_node::process::Bootstrap {
-            peers: self.peers,
-            chain_id: self.chain_id,
-        }
-    }
+#[derive(Parser)]
+#[command(name = "halo confine")]
+struct Confine {
+    #[arg(long)]
+    read: Vec<PathBuf>,
+    #[arg(long)]
+    write: Vec<PathBuf>,
+    #[arg(long)]
+    connect: Vec<u16>,
+    #[arg(long)]
+    listen: bool,
+    #[arg(long)]
+    env: PathBuf,
+    #[arg(last = true, required = true)]
+    command: Vec<OsString>,
 }
 
 fn main() -> ExitCode {
-    match execute(Cli::parse()) {
+    let confining = std::env::args_os().nth(1).is_some_and(|verb| verb == "confine");
+    let done = match confining {
+        true => {
+            let asked = Confine::parse_from(std::env::args_os().skip(1));
+            let Confine {
+                read,
+                write,
+                connect,
+                listen,
+                env,
+                command,
+            } = asked;
+            halo_node::confine(read, write, connect, listen, env, command)
+        }
+        false => execute(Cli::parse()),
+    };
+    match done {
         Ok(()) => ExitCode::SUCCESS,
         Err(said) => {
             eprintln!("halo: {said}");
@@ -102,31 +98,17 @@ fn execute(cli: Cli) -> Result<(), String> {
         None => ducktape_home::root().map_err(|error| error.to_string())?,
     };
     let workspace = Workspace::at(dir);
-    match cli.verb {
-        Verb::Serve { halo, bootstrap } => {
-            halo_node::process::serve(workspace, halo, &bootstrap.bootstrap())
-        }
-        Verb::Run {
-            http,
-            halo,
-            log,
-            web,
-            bootstrap,
-        } => {
-            let flags = Settings {
-                http,
-                halo,
-                log,
-                ..Settings::default()
-            };
-            let page = web.map(Page::Folder);
-            halo_node::process::run(
-                &workspace,
-                page.as_ref(),
-                &flags,
-                &bootstrap.bootstrap(),
-                None,
-            )
-        }
-    }
+    let flags = Settings {
+        http: cli.http,
+        halo: cli.halo,
+        log: cli.log,
+        ..Settings::default()
+    };
+    let page = cli.web.map(Page::Folder);
+    let bootstrap = halo_node::process::Bootstrap {
+        peers: cli.peers,
+        chain_id: cli.chain_id,
+        owner: cli.owner,
+    };
+    halo_node::process::run(&workspace, page.as_ref(), &flags, &bootstrap, None)
 }

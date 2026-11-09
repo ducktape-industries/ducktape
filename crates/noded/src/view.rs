@@ -327,7 +327,7 @@ pub(crate) mod tests {
     }
 
     fn genesis(key: &ed25519::PrivateKey) -> Genesis {
-        let lanes = halo::Genesis { lanes: Vec::new() };
+        let lanes = halo::Genesis { lanes: Vec::new(), codes: Vec::new() };
         let validator = validators::Member {
             key: key.public_key().as_ref().to_vec(),
             address: Some("v1:1".to_owned()),

@@ -1,0 +1,472 @@
+//! One run of a placed program: the event it is handed, its host calls served for what its
+//! placement grants, and each awaited call answered until it is done.
+#[cfg(test)]
+mod tests;
+
+use std::collections::VecDeque;
+use std::num::NonZeroUsize;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use abi::chain::{Layer, Preconfirm, Tip};
+use abi::role::awaits::Ticket;
+use abi::role::halo::{
+    Arrived, Capability, Event, HTTP, HTTP_NEXT, HTTP_OPEN, LANE, MAX_PAGE, PLACEMENT, PROCESS,
+    PROVE, Placement, ProcessAsk, Row, Rows, SECRETS, SUBMIT, StreamId, WORKDIR,
+};
+use abi::{
+    Blob, BlobId, Cause, Entry, Env, HostOp, HostReply, Invocation, Origin, ProgramCall, ProgramId,
+    Refusal, Scan, reason,
+};
+use chain_frame::frame::Frame;
+use commonware_cryptography::ed25519::PrivateKey;
+use halo::{Links, Plane};
+use node_client::Client;
+use node_client::wire::Head;
+use runtime::{Code, Host, Ran, Runtime};
+use tokio::sync::{Semaphore, mpsc, watch};
+
+use super::lane::{Held, Lanes, Peer};
+use super::workdir::Reach;
+use super::{TARGET, http, process, proven, secrets, workdir};
+use crate::LightNode;
+use crate::mesh::vouched;
+
+pub(crate) struct Served {
+    pub(crate) client: Client,
+    pub(crate) key: PrivateKey,
+    pub(crate) network: String,
+    pub(crate) runtime: Runtime,
+    pub(crate) processes: process::Processes,
+    pub(crate) logs: PathBuf,
+    pub(crate) plane: Plane<Arc<Links>>,
+    pub(crate) peer: Peer,
+    pub(crate) light: Arc<LightNode>,
+    pub(crate) newest: watch::Sender<Option<Head>>,
+}
+
+pub(crate) struct Placed {
+    pub(crate) placement: Placement,
+    code: Code,
+    folder: PathBuf,
+    handed: AtomicU64,
+    lanes: Option<Lanes<Arc<Links>>>,
+}
+
+impl Placed {
+    pub(crate) fn new(
+        placement: Placement,
+        code: Code,
+        folder: PathBuf,
+        loaded: u64,
+        lanes: Option<Lanes<Arc<Links>>>,
+    ) -> Placed {
+        Placed {
+            placement,
+            code,
+            folder,
+            handed: AtomicU64::new(loaded),
+            lanes,
+        }
+    }
+
+    pub(crate) fn reconcile_lanes(&self) {
+        if let Some(lanes) = &self.lanes {
+            lanes.reconcile();
+        }
+    }
+
+    pub(crate) fn hand(&self, height: u64) -> Option<Event> {
+        let since = self.handed.fetch_max(height, Ordering::AcqRel);
+        (since < height).then_some(Event::Head { height, since })
+    }
+}
+
+struct Hosted<'a> {
+    grants: &'a [Capability],
+    client: &'a Client,
+    light: &'a LightNode,
+    awaited: VecDeque<(Ticket, String, Vec<u8>)>,
+    tickets: Ticket,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Needs {
+    Every,
+    AnyOf(&'static [Capability]),
+}
+
+fn needed(target: &str, payload: &[u8]) -> Result<Needs, Refusal> {
+    let needs = match target {
+        PLACEMENT | PROVE => Needs::Every,
+        HTTP | HTTP_OPEN | HTTP_NEXT => Needs::AnyOf(&[Capability::Http]),
+        SECRETS => Needs::AnyOf(&[Capability::Secrets]),
+        PROCESS => process_needs(&abi::decode(payload)?),
+        WORKDIR => Needs::AnyOf(&[Capability::Workdir]),
+        SUBMIT => Needs::AnyOf(&[Capability::Submit]),
+        LANE => Needs::AnyOf(&[Capability::Lane]),
+        other => {
+            return Err(Refusal::new(
+                reason::UNSUPPORTED,
+                format!("a placed program's host serves no {other}"),
+            ));
+        }
+    };
+    Ok(needs)
+}
+
+fn process_needs(ask: &ProcessAsk) -> Needs {
+    match ask {
+        ProcessAsk::Confined(_) => Needs::AnyOf(&[Capability::Process]),
+        ProcessAsk::Run { .. } | ProcessAsk::Start { .. } => Needs::AnyOf(&[Capability::Shell]),
+        ProcessAsk::Next { .. } | ProcessAsk::Stop { .. } => {
+            Needs::AnyOf(&[Capability::Process, Capability::Shell])
+        }
+    }
+}
+
+fn paged(asked: Scan) -> Scan {
+    let most = u64::from(MAX_PAGE);
+    let limit = asked.limit.map_or(most, |limit| limit.min(most));
+    Scan {
+        limit: Some(limit),
+        ..asked
+    }
+}
+
+fn page(scan: &Scan, entries: Vec<Entry>) -> (Vec<Row>, Option<Vec<u8>>) {
+    let limit = scan.limit.map_or(usize::MAX, |limit| limit as usize);
+    let rows: Vec<Row> = entries
+        .into_iter()
+        .filter(|entry| scan.admits(&entry.key))
+        .take(limit)
+        .map(|Entry { key, value }| Row { key, value })
+        .collect();
+    let full = rows.len() >= limit;
+    let next = match (rows.last().filter(|_| full), scan.reverse) {
+        (None, _) => None,
+        (Some(last), false) => Some([last.key.as_slice(), &[0]].concat()),
+        (Some(last), true) => Some(last.key.clone()),
+    };
+    (rows, next)
+}
+
+fn unserved(op: &HostOp) -> Refusal {
+    let name = format!("{op:?}");
+    let name = name
+        .split([' ', '(', '{'])
+        .next()
+        .unwrap_or_default()
+        .to_owned();
+    Refusal::new(
+        reason::UNSUPPORTED,
+        format!("a placed program's host serves no {name}"),
+    )
+}
+
+impl Hosted<'_> {
+    fn granted(&self, any: &[Capability]) -> Result<(), Refusal> {
+        let held = any
+            .iter()
+            .any(|capability| self.grants.contains(capability));
+        if held {
+            return Ok(());
+        }
+        let names: Vec<&str> = any.iter().map(|capability| capability.as_str()).collect();
+        Err(Refusal::new(
+            reason::UNAUTHORIZED,
+            format!("the placement grants no {}", names.join(" or ")),
+        ))
+    }
+
+    fn admitted(&self, target: &str, payload: &[u8]) -> Result<(), Refusal> {
+        match needed(target, payload)? {
+            Needs::Every => Ok(()),
+            Needs::AnyOf(any) => self.granted(any),
+        }
+    }
+
+    async fn query(&self, program: &ProgramId, request: Vec<u8>) -> Result<Vec<u8>, Refusal> {
+        let unread = |why: String| Refusal::new(reason::WRONG_STATE, why);
+        let scan = paged(abi::decode(&request)?);
+        let entries = self
+            .client
+            .scan(Layer::Confirmed, program, &scan)
+            .await
+            .map_err(|error| unread(error.to_string()))?;
+        let (rows, next) = page(&scan, entries);
+        let row = |row: &Row| (row.key.clone(), row.value.clone());
+        let rows = proven(self.light, program, rows, row)
+            .await
+            .map_err(unread)?;
+        Ok(abi::encode(&Rows { rows, next }))
+    }
+
+    async fn blob(&self, id: BlobId) -> Result<Option<Blob>, Refusal> {
+        let unread = |error: String| Refusal::new(reason::WRONG_STATE, error);
+        let framed = self
+            .client
+            .blobs(&[id])
+            .await
+            .map_err(|error| unread(error.to_string()))?;
+        if framed.first().is_none_or(Option::is_none) {
+            return Ok(None);
+        }
+        let kind = framed
+            .first()
+            .and_then(Option::as_ref)
+            .and_then(|framed| blob::parse(framed))
+            .map(|(header, _)| header.kind);
+        let body = vouched::joined(&[id], framed).map_err(unread)?;
+        Ok(kind.map(|kind| Blob { kind, body }))
+    }
+}
+
+#[async_trait::async_trait]
+impl Host for Hosted<'_> {
+    async fn call(&mut self, op: HostOp, _fuel: &mut Option<u64>) -> HostReply {
+        match op {
+            HostOp::Output(_) => HostReply::Done,
+            HostOp::Query { program, request } => {
+                HostReply::Query(self.query(&program, request).await)
+            }
+            HostOp::BlobGet(id) => match self.blob(id).await {
+                Ok(blob) => HostReply::Blob(blob),
+                Err(refusal) => HostReply::Refused(refusal),
+            },
+            HostOp::Await {
+                target, payload, ..
+            } => match self.admitted(&target, &payload) {
+                Ok(()) => {
+                    let ticket = self.tickets;
+                    self.tickets += 1;
+                    self.awaited.push_back((ticket, target, payload));
+                    HostReply::Ticket(ticket)
+                }
+                Err(refusal) => HostReply::Refused(refusal),
+            },
+            other => HostReply::Refused(unserved(&other)),
+        }
+    }
+}
+
+pub(crate) fn spawn(served: &Arc<Served>, placed: &Arc<Placed>, event: Event, head: Head) {
+    tokio::spawn(logged(served.clone(), placed.clone(), event, head));
+}
+
+async fn logged(served: Arc<Served>, placed: Arc<Placed>, event: Event, head: Head) {
+    let ended = run(&served, &placed, event, head).await;
+    if let Err(why) = ended {
+        tracing::info!(
+            target: TARGET,
+            event = "placed_run_refused",
+            id = placed.placement.id,
+            program = %placed.placement.program,
+            %why,
+            "a placed program's run ended refused"
+        );
+    }
+}
+
+fn handed_stream(event: &Event) -> Option<StreamId> {
+    match event {
+        Event::Lane {
+            arrived: Arrived::Opened { stream, .. },
+            ..
+        } => Some(*stream),
+        Event::Lane { .. } | Event::Placed { .. } | Event::Head { .. } => None,
+    }
+}
+
+async fn run(served: &Served, placed: &Placed, event: Event, head: Head) -> Result<(), String> {
+    let roles = vouched::proven_roles(&served.light).await?;
+    let placement = &placed.placement;
+    let env = Env {
+        network: served.network.as_bytes().to_vec(),
+        height: head.height,
+        time: head.time,
+        me: placement.program.clone(),
+        origin: Origin::System,
+        sender: None,
+        roles,
+        cause: Cause::Direct,
+    };
+    let mut hosted = Hosted {
+        grants: &placement.grants,
+        client: &served.client,
+        light: &served.light,
+        awaited: VecDeque::new(),
+        tickets: 0,
+    };
+    let held = placed
+        .lanes
+        .as_ref()
+        .map(|lanes| lanes.held(handed_stream(&event)));
+    let mut streams = http::Streams::default();
+    let mut fuel = None;
+    let asked = Invocation {
+        env: env.clone(),
+        call: ProgramCall::Execute(abi::encode(&event)),
+    };
+    let mut ran = served
+        .runtime
+        .start(&placed.code, asked, &mut hosted, &mut fuel)
+        .await;
+    loop {
+        let suspended = match ran {
+            Ok(Ran::Done(Ok(()))) => return Ok(()),
+            Ok(Ran::Done(Err(refusal))) => return Err(refusal.sentence),
+            Ok(Ran::Parked(suspended)) => suspended,
+            Err(fault) => return Err(fault.to_string()),
+        };
+        let Some((ticket, target, payload)) = hosted.awaited.pop_front() else {
+            return Err("the program parked with nothing awaited".to_owned());
+        };
+        let answer = match target.as_str() {
+            HTTP => http::fetched(&payload).await,
+            HTTP_OPEN => http::opened(&payload, &mut streams).await,
+            HTTP_NEXT => http::next_chunk(&payload, &mut streams).await,
+            PROCESS => process_asked(served, placed, &payload).await,
+            WORKDIR => workdir_asked(placed, &payload).await,
+            SECRETS => {
+                let opener = secrets::Opener::new(&served.key, &placed.placement.program);
+                secrets::asked(placed.folder.clone(), opener, &payload).await
+            }
+            SUBMIT => submitted(served, &payload).await,
+            LANE => lane_asked(held.as_ref(), &payload).await,
+            PROVE => proved(served, &payload).await,
+            PLACEMENT => Ok(abi::encode(&placed.placement)),
+            other => Err(Refusal::new(
+                reason::UNSUPPORTED,
+                format!("a placed program's host serves no {other}"),
+            )),
+        };
+        let resumed = Invocation {
+            env: env.clone(),
+            call: ProgramCall::Resume { ticket, answer },
+        };
+        ran = served
+            .runtime
+            .resume(suspended, resumed, &mut hosted, &mut fuel)
+            .await;
+    }
+}
+
+async fn process_asked(
+    served: &Served,
+    placed: &Placed,
+    payload: &[u8],
+) -> Result<Vec<u8>, Refusal> {
+    let ask = abi::decode(payload)?;
+    let placement = &placed.placement;
+    let logs = served.logs.join(placement.id.to_string());
+    let talk = super::compute::Talk {
+        client: served.client.clone(),
+        key: served.key.clone(),
+    };
+    served
+        .processes
+        .asked(&placement.program, &placed.folder, &logs, talk, ask)
+        .await
+}
+
+fn in_flight() -> usize {
+    std::thread::available_parallelism().map_or(1, NonZeroUsize::get)
+}
+
+pub(crate) fn serve_lanes(
+    served: &Arc<Served>,
+    placed: &Arc<Placed>,
+    mut arrivals: mpsc::Receiver<Event>,
+) {
+    let served = served.clone();
+    let placed = Arc::downgrade(placed);
+    let running = Arc::new(Semaphore::new(in_flight()));
+    tokio::spawn(async move {
+        let mut newest = served.newest.subscribe();
+        while let Some(event) = arrivals.recv().await {
+            let Ok(permit) = running.clone().acquire_owned().await else {
+                return;
+            };
+            let Some(placed) = placed.upgrade() else {
+                return;
+            };
+            let head = match newest.wait_for(Option::is_some).await {
+                Ok(head) => *head,
+                Err(_) => return,
+            };
+            let Some(head) = head else {
+                return;
+            };
+            let served = served.clone();
+            tokio::spawn(async move {
+                logged(served, placed, event, head).await;
+                drop(permit);
+            });
+        }
+    });
+}
+
+async fn proved(served: &Served, payload: &[u8]) -> Result<Vec<u8>, Refusal> {
+    let asked: light::Prove = abi::decode(payload)?;
+    let proof = served
+        .light
+        .proof(&asked)
+        .await
+        .map_err(|why| Refusal::new(reason::WRONG_STATE, why))?;
+    Ok(abi::encode(&proof))
+}
+
+async fn lane_asked(
+    held: Option<&Held<'_, Arc<Links>>>,
+    payload: &[u8],
+) -> Result<Vec<u8>, Refusal> {
+    match held {
+        Some(held) => held.asked(payload).await,
+        None => Err(Refusal::new(
+            reason::UNSUPPORTED,
+            "this placement binds no lanes",
+        )),
+    }
+}
+
+async fn workdir_asked(placed: &Placed, payload: &[u8]) -> Result<Vec<u8>, Refusal> {
+    let ask = abi::decode(payload)?;
+    let reach = Reach::of(&placed.placement.grants);
+    workdir::asked(placed.folder.clone(), reach, placed.placement.id, ask).await
+}
+
+async fn submitted(served: &Served, payload: &[u8]) -> Result<Vec<u8>, Refusal> {
+    let (program, op): (String, Vec<u8>) = abi::decode(payload)?;
+    served.submit(&program, op).await.map(|()| Vec::new())
+}
+
+impl Served {
+    pub(crate) async fn submit(&self, program: &str, op: Vec<u8>) -> Result<(), Refusal> {
+        let newest = *self.newest.borrow();
+        let Some(head) = newest else {
+            return Err(Refusal::new(
+                reason::WRONG_STATE,
+                "this halo has verified no head to sign at yet",
+            ));
+        };
+        let anchor = Tip {
+            height: head.height,
+            id: head.id,
+        };
+        let frame = Frame::sign(
+            &self.key,
+            self.network.as_bytes(),
+            anchor,
+            None,
+            program,
+            op,
+        );
+        self.client
+            .submit(frame.encode(), Preconfirm::Off)
+            .await
+            .map(|_| ())
+            .map_err(|error| Refusal::new(reason::WRONG_STATE, error.to_string()))
+    }
+}

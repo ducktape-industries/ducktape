@@ -77,7 +77,7 @@ fn genesis(network: &[u8]) -> Genesis {
             founding(
                 "halo",
                 HALO,
-                abi::encode(&halo::Genesis { lanes: Vec::new() }),
+                abi::encode(&halo::Genesis { lanes: Vec::new(), codes: Vec::new() }),
             ),
             founding("access", ACCESS, Vec::new()),
         ],

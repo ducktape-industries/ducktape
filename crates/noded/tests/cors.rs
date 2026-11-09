@@ -56,7 +56,7 @@ fn founding(root: &Path, key: &ed25519::PrivateKey, halo: &str, p2p: u16) -> Pat
     }];
     std::fs::write(
         root.join("halo.params"),
-        abi::encode(&abi::role::halo::Genesis { lanes }),
+        abi::encode(&abi::role::halo::Genesis { lanes, codes: Vec::new() }),
     )
     .unwrap();
     let holders: Vec<(Vec<u8>, u64)> = Vec::new();

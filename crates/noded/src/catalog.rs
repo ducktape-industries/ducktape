@@ -16,6 +16,7 @@ use crate::{Error, Result};
 pub mod online;
 
 const FILE: &str = "catalog.toml";
+const GUEST: &str = ".halo.wasm";
 const MANIFESTS: [&str; 2] = ["agent-ready.toml", "founding.toml"];
 const SYSTEM: [&str; 10] = [
     "programs",
@@ -87,7 +88,8 @@ impl Shelf {
     pub fn read(folder: &Path) -> Result<Shelf> {
         let (founding, _) = Founding::read(&manifest(folder)?)?;
         let shelved = Catalog::read(folder)?.shelved(&founding)?;
-        let (offered, codes) = shelved.into_iter().unzip();
+        let (offered, mut codes): (Vec<Offered>, Vec<_>) = shelved.into_iter().unzip();
+        codes.extend(guests(folder)?);
         let onboarding = crate::onboarding::read(folder)?;
         Ok(Shelf {
             offered,
@@ -148,6 +150,27 @@ impl Shelf {
         }
         Ok(body)
     }
+}
+
+fn guests(folder: &Path) -> Result<Vec<(blob::contract::Entry, PathBuf)>> {
+    let mut guests = Vec::new();
+    for entry in std::fs::read_dir(folder)? {
+        let path = entry?.path();
+        let guest = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.ends_with(GUEST));
+        if !guest {
+            continue;
+        }
+        let framed =
+            blob::frame(host::CODE_KIND, &std::fs::read(&path)?).map_err(Error::Refused)?;
+        let code = blob::contract::Entry::of(&framed).ok_or_else(|| {
+            Error::Setup(format!("{}'s framed code does not parse", path.display()))
+        })?;
+        guests.push((code, path));
+    }
+    Ok(guests)
 }
 
 impl Catalog {

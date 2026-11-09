@@ -1,4 +1,0 @@
-source = "https://duckpond.ducktape.industries"
-network = "duckpond"
-relay_key = "75bf265d1e35103677d009f4fbba0401996c437f56e0481b3a9f9c1e53afe37d"
-relay_halo = "duckpond.ducktape.industries:9100"

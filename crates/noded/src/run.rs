@@ -146,8 +146,7 @@ pub struct LoadConfig {
     pub live_lane_backlog: NonZeroUsize,
     pub live_lane_per_sender: NonZeroUsize,
     pub live_linger: Duration,
-    pub egress_lane_backlog: NonZeroUsize,
-    pub forward_lane_backlog: NonZeroUsize,
+    pub halo_lane_backlog: NonZeroUsize,
     pub state_lane_backlog: NonZeroUsize,
     pub rpc_cpus: Option<Vec<usize>>,
     pub rpc_blocking_threads: Option<NonZeroUsize>,
@@ -172,8 +171,7 @@ impl Default for LoadConfig {
             live_lane_backlog: live.lane_backlog,
             live_lane_per_sender: live.lane_per_sender,
             live_linger: live.linger,
-            egress_lane_backlog: live.lane_backlog,
-            forward_lane_backlog: live.lane_backlog,
+            halo_lane_backlog: live.lane_backlog,
             state_lane_backlog: live.lane_backlog,
             rpc_cpus: None,
             rpc_blocking_threads: None,
@@ -237,18 +235,6 @@ impl<E: Context> Running<E> {
 
     pub fn child(&self, label: &'static str) -> E {
         self.daemon.context.child(label)
-    }
-
-    pub fn attached_halo_node(&self) -> Result<crate::HaloNode> {
-        let halo = self.daemon.halo.udp()?;
-        Ok(crate::HaloNode {
-            chain_id: self.daemon.descriptor.network.clone(),
-            peers: vec![crate::transport::loopback(halo).to_string()],
-        })
-    }
-
-    pub fn halo_node_beside(&self, http: SocketAddr) -> tokio::sync::watch::Receiver<u64> {
-        self.daemon.egress.run_beside(format!("http://{http}"))
     }
 
     pub async fn stopped(self, signalled: impl Future<Output = ()>) -> Result<()> {
@@ -412,14 +398,6 @@ async fn adopt<E: Context>(
     halo: String,
     invite: Option<Invite>,
 ) -> Result<()> {
-    if let Some(aside) = workspace.egress_aside()? {
-        tracing::warn!(
-            target: "ducktape::node",
-            event = "egress_set_aside",
-            aside = %aside.display(),
-            "a join serves no egress until its operator asks; the node set aside the egress.toml it found"
-        );
-    }
     let status = enrolled(&mut context, workspace, &source, address, halo, invite).await?;
     let source = source.asking_as(workspace.identity()?);
     let descriptor = Descriptor {
@@ -584,7 +562,6 @@ async fn start<E: Context>(
     let descriptor = workspace.descriptor()?;
     descriptor.named()?;
     let identity = workspace.identity()?;
-    let egress = crate::egress::Egress::open(workspace.clone()).map_err(node_home::Error::from)?;
     crate::roll::resynced(&context, workspace, &descriptor).await?;
     let mut node = opened(&context, workspace, &descriptor).await?;
     node.meter_queries(load.query_fuel.map(NonZeroU64::get));
@@ -812,14 +789,8 @@ async fn start<E: Context>(
     let (answered, answers) = tokio::sync::mpsc::unbounded_channel();
     let (queried, queries) = tokio::sync::mpsc::unbounded_channel();
     let halo_self = watch::Sender::new(crate::halo_self::first(&halo));
-    let forward = crate::forward::Forwarding::bind(
-        &halo,
-        load.forward_lane_backlog,
-        workspace.forward_offers(),
-    )?;
     let state_lane = crate::state_lane::Lane::bind(&halo, load.state_lane_backlog)?;
-    let egress_lane = crate::egress::lane::bind(&halo, load.egress_lane_backlog)?;
-    let halo_lane = crate::halo::bind(&halo, load.egress_lane_backlog)?;
+    let halo_lane = crate::halo::bind(&halo, load.halo_lane_backlog)?;
     let block_time = Duration::from_millis(descriptor.block_time_ms);
     let (solo_handle, driving) = match solo {
         true => {
@@ -867,21 +838,17 @@ async fn start<E: Context>(
         blobs,
         halo,
         live,
-        egress,
         crosspond,
         settling,
         answered,
         queried,
         key: identity.clone(),
-        machine: workspace.machine_key().ok(),
         catalog: crate::catalog::online::Online::new(
             crate::catalog::online::published(),
             workspace.dir(),
         ),
         mesh: transport::loopback(p2p),
         halo_self,
-        forward,
-        egress_lane,
         halo_lane,
         state_lane,
         solo: solo_handle,
@@ -991,26 +958,18 @@ async fn start<E: Context>(
         handle.spawn(crate::fill::fill(daemon.clone(), source, following));
     }
     if let Some(handle) = rpc.handle() {
-        crate::forward::spawn(daemon.clone(), handle);
-    }
-    if let Some(handle) = rpc.handle() {
         crate::state_lane::spawn(daemon.clone(), handle);
-    }
-    if let Some(handle) = rpc.handle() {
-        crate::egress::lane::spawn(daemon.clone(), handle);
     }
     if let Some(handle) = rpc.handle() {
         crate::halo::spawn(daemon.clone(), handle);
     }
-    let anchors = marshal.as_ref().map(|marshal| marshal.mailbox().clone());
-    let relaying = crate::crosspond::relay::spawn(daemon.clone(), anchors);
     let reading = crate::reads::spawn(daemon.clone());
     let leading = crate::sessions::spawn(daemon.clone());
     let dialing = context.child("halo_self").spawn({
         let daemon = daemon.clone();
         move |_| crate::halo_self::dialing(daemon)
     });
-    let mut tasks = vec![pump, relayed, relaying, reading, leading, dialing];
+    let mut tasks = vec![pump, relayed, reading, leading, dialing];
     if let Some(driving) = driving {
         let driven = context
             .child("solo")
@@ -2157,8 +2116,7 @@ async fn applied<E: Context>(
     published(node, daemon, anchor.clone());
     let replayed = matches!(sequenced, Sequenced::Replayed);
     let opens_an_epoch = !replayed && closes;
-    let relays = !daemon.egress.crosspond().is_empty();
-    let linked = relays || node.host().role(role::CROSSPOND).is_ok();
+    let linked = node.host().role(role::CROSSPOND).is_ok();
     if closes && linked {
         record_close(daemon, node, block.height)?;
     }
@@ -2171,7 +2129,7 @@ async fn applied<E: Context>(
         .is_some_and(|last| daemon.network.closes_an_epoch(last));
     let carried = block.records().last().map(|(_, settled)| settled.height);
     if let Some(carried) = carried.filter(|_| linked) {
-        record_opening(daemon, node, block, carried, finalization.as_ref(), relays)?;
+        record_opening(daemon, node, block, carried, finalization.as_ref())?;
     }
     if opening {
         serve_close(daemon, node, closed.take(), block, finalization.as_ref());
@@ -2306,7 +2264,6 @@ fn record_opening<E: Context>(
     block: &Block,
     height: u64,
     finalization: Option<&consensus::Certificate>,
-    relays: bool,
 ) -> Result<()> {
     let at_the_tip = node.tip()?.height == block.height;
     let Some(certificate) = finalization.filter(|_| at_the_tip) else {
@@ -2317,7 +2274,7 @@ fn record_opening<E: Context>(
         block: block.encode().to_vec(),
         certificate: certificate.encode().to_vec(),
     })?;
-    if relays || !opened {
+    if !opened {
         return Ok(());
     }
     daemon.crosspond.forget_before(height)

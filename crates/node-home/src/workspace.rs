@@ -3,12 +3,11 @@ use std::path::{Path, PathBuf};
 
 use borsh::{BorshDeserialize, BorshSerialize};
 use commonware_codec::DecodeExt as _;
-use commonware_cryptography::{Signer as _, ed25519};
+use commonware_cryptography::ed25519;
 use rand_core::CryptoRng;
 use serde::Deserialize;
 
 use crate::config::Settings;
-use crate::egress::{Config as EgressConfig, Refused as EgressRefused};
 use crate::{Error, Result};
 
 const IDENTITY: &str = "identity.key";
@@ -19,16 +18,9 @@ const ANCHOR: &str = "anchor";
 const HTTP: &str = "http";
 const SOURCE: &str = "source";
 pub const RUNTIME: &str = "runtime";
-const EGRESS: &str = "egress.toml";
-const EGRESS_FRESH: &str = "egress.toml.fresh";
-const EGRESS_BEFORE_JOIN: &str = "egress.toml.before-join";
-const EGRESS_GRANTS: &str = "egress-grants";
-const OPERATOR: &str = "operator";
 const HALO_NODE: &str = "halo-node.toml";
-const FORWARD: &str = "forward.toml";
+const OPERATOR: &str = "operator";
 const NODE: &str = "node.toml";
-const MACHINE: &str = "machine.key";
-pub const MACHINE_SECRET: &str = "machine.secret";
 const STAMP: &str = "contract";
 const APPLIED_FILES: [&str; 3] = [ANCHOR, HTTP, STAMP];
 const UNSTAMPED: Stamp = Stamp {
@@ -66,22 +58,7 @@ const FOUNDER_HALO: &str = "halo";
 pub struct HaloNode {
     pub chain_id: String,
     pub peers: Vec<String>,
-}
-
-#[derive(Deserialize)]
-struct BeforePeers {
-    network: String,
-    relay_halo: String,
-    source: String,
-}
-
-fn relayed_through(source: &str) -> Option<String> {
-    if let Some(host) = source.strip_prefix("https://") {
-        return Some(format!("wss://{host}"));
-    }
-    source
-        .strip_prefix("http://")
-        .map(|host| format!("ws://{host}"))
+    pub owner: u64,
 }
 
 impl HaloNode {
@@ -93,9 +70,10 @@ impl HaloNode {
             .map(toml::Value::String)
             .collect();
         format!(
-            "chain_id = {}\npeers = {}\n",
+            "chain_id = {}\npeers = {}\nowner = {}\n",
             toml::Value::String(self.chain_id.clone()),
             toml::Value::Array(peers),
+            self.owner,
         )
     }
 }
@@ -194,45 +172,11 @@ impl Workspace {
         }
     }
 
-    pub fn machine_key(&self) -> Result<ed25519::PrivateKey> {
-        let key = self.key(MACHINE)?;
-        let has_identity = self.keys.join(IDENTITY).exists();
-        if !has_identity {
-            return Ok(key);
-        }
-        let shared = self.identity()?.public_key() == key.public_key();
-        if shared {
-            return Err(Error::MachineIsIdentity);
-        }
-        Ok(key)
-    }
-
-    pub fn machine_key_or_create(&self, rng: impl CryptoRng) -> Result<ed25519::PrivateKey> {
-        self.minted(MACHINE, rng)?;
-        self.machine_key()
-    }
-
     pub fn forget_seal_key(&self) -> std::io::Result<()> {
         match std::fs::remove_file(self.dir.join(RETIRED_SEAL_KEY)) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
             _ => Ok(()),
         }
-    }
-
-    pub fn machine_secret(&self) -> PathBuf {
-        self.dir.join(MACHINE_SECRET)
-    }
-
-    pub fn set_up_machine(&self, mut rng: impl CryptoRng, settings: &str) -> Result<bool> {
-        if self.settings()?.machine.is_some() {
-            return Ok(false);
-        }
-        self.minted(MACHINE, &mut rng)?;
-        let mut secret = [0u8; 32];
-        rng.fill_bytes(&mut secret);
-        write_private(&self.machine_secret(), hex::encode(secret).as_bytes())?;
-        self.append_settings(settings)?;
-        Ok(true)
     }
 
     pub fn set_up_light(&self, settings: &str) -> Result<bool> {
@@ -293,14 +237,6 @@ impl Workspace {
         Ok(())
     }
 
-    pub fn set_up_egress(&self, text: &str, founder: &[u8]) -> Result<()> {
-        std::fs::write(self.dir.join(EGRESS), text)?;
-        let granted = format!("{}\n", hex::encode(founder));
-        std::fs::write(self.dir.join(EGRESS_GRANTS), &granted)?;
-        std::fs::write(self.dir.join(OPERATOR), granted)?;
-        Ok(())
-    }
-
     pub fn joined(&self) -> bool {
         self.dir.join(DESCRIPTOR).exists()
     }
@@ -311,30 +247,31 @@ impl Workspace {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        let error = match toml::from_str::<HaloNode>(&text) {
-            Ok(halo_node) => return Ok(Some(halo_node)),
-            Err(error) => error,
-        };
-        let Ok(before) = toml::from_str::<BeforePeers>(&text) else {
-            return Err(Error::Setup(format!("{HALO_NODE}: {error}")));
-        };
-        let relayed = relayed_through(&before.source);
-        Ok(Some(HaloNode {
-            chain_id: before.network,
-            peers: std::iter::once(before.relay_halo).chain(relayed).collect(),
-        }))
+        toml::from_str::<HaloNode>(&text)
+            .map(Some)
+            .map_err(|error| Error::Setup(format!("{HALO_NODE}: {error}")))
     }
 
-    pub fn join_as_halo_node(&self, halo_node: &HaloNode, operator: &[u8]) -> Result<()> {
+    pub fn join_as_halo_node(&self, halo_node: &HaloNode) -> Result<()> {
         std::fs::create_dir_all(&self.dir)?;
-        let egress_unset = !self.dir.join(EGRESS).exists();
-        if egress_unset {
-            std::fs::write(self.dir.join(EGRESS), "")?;
-        }
-        let granted = format!("{}\n", hex::encode(operator));
-        std::fs::write(self.dir.join(EGRESS_GRANTS), &granted)?;
-        std::fs::write(self.dir.join(OPERATOR), granted)?;
         std::fs::write(self.dir.join(HALO_NODE), halo_node.text())?;
+        Ok(())
+    }
+
+    pub fn operator(&self) -> Result<Option<Vec<u8>>> {
+        let text = match std::fs::read_to_string(self.dir.join(OPERATOR)) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        hex::decode(text.trim())
+            .map(Some)
+            .map_err(|error| Error::Setup(format!("{OPERATOR}: {error}")))
+    }
+
+    pub fn set_operator(&self, key: &[u8]) -> Result<()> {
+        std::fs::create_dir_all(&self.dir)?;
+        std::fs::write(self.dir.join(OPERATOR), format!("{}\n", hex::encode(key)))?;
         Ok(())
     }
 
@@ -380,15 +317,6 @@ impl Workspace {
         Ok(aside)
     }
 
-    pub fn egress_aside(&self) -> Result<Option<PathBuf>> {
-        let aside = self.dir.join(EGRESS_BEFORE_JOIN);
-        match std::fs::rename(self.dir.join(EGRESS), &aside) {
-            Ok(()) => Ok(Some(aside)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error.into()),
-        }
-    }
-
     fn runtime_aside(&self, to: &Path, journals: &str) -> Result<()> {
         let listed = match std::fs::read_dir(self.runtime_dir()) {
             Ok(listed) => listed,
@@ -427,64 +355,6 @@ impl Workspace {
 
     pub fn write_source(&self, base: &str) -> Result<()> {
         Ok(std::fs::write(self.dir.join(SOURCE), base)?)
-    }
-
-    pub fn egress(&self) -> std::result::Result<EgressConfig, EgressRefused> {
-        let text = match std::fs::read_to_string(self.dir.join(EGRESS)) {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(EgressConfig::default());
-            }
-            Err(error) => return Err(EgressRefused::Unread(error)),
-        };
-        self.egress_from(&text)
-    }
-
-    pub fn egress_from(&self, text: &str) -> std::result::Result<EgressConfig, EgressRefused> {
-        EgressConfig::parse(
-            text,
-            |variable| std::env::var(variable).ok(),
-            |file| std::fs::read_to_string(self.dir.join(file)),
-        )
-    }
-
-    pub fn write_egress(&self, text: &str) -> std::io::Result<()> {
-        let fresh = self.dir.join(EGRESS_FRESH);
-        std::fs::write(&fresh, text)?;
-        std::fs::rename(fresh, self.dir.join(EGRESS))
-    }
-
-    pub fn egress_grants(&self) -> std::io::Result<Vec<Vec<u8>>> {
-        let text = match std::fs::read_to_string(self.dir.join(EGRESS_GRANTS)) {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(error),
-        };
-        text.lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .map(|line| {
-                hex::decode(line).map_err(|error| {
-                    std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{line}: {error}"))
-                })
-            })
-            .collect()
-    }
-
-    pub fn operator(&self) -> std::io::Result<Option<Vec<u8>>> {
-        let text = match std::fs::read_to_string(self.dir.join(OPERATOR)) {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        let line = text.trim();
-        hex::decode(line).map(Some).map_err(|error| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{line}: {error}"))
-        })
-    }
-
-    pub fn forward_offers(&self) -> PathBuf {
-        self.dir.join(FORWARD)
     }
 
     pub fn settings_file(&self) -> PathBuf {
@@ -540,22 +410,17 @@ mod tests {
     use crate::Error;
 
     #[test]
-    fn a_halo_node_file_from_before_peers_reads_as_its_relay_and_source_and_is_left_as_it_was() {
+    fn a_joined_halo_node_reads_back_as_written_with_its_owner() {
         let dir = tempfile::tempdir().unwrap();
-        let before = include_str!("workspace/compute-halo.halo-node.toml");
-        std::fs::write(dir.path().join(HALO_NODE), before).unwrap();
         let workspace = Workspace::at(dir.path());
-        let read = workspace.halo_node().unwrap().unwrap();
-        let wanted = HaloNode {
+        let written = HaloNode {
             chain_id: "duckpond".to_owned(),
-            peers: vec![
-                "duckpond.ducktape.industries:9100".to_owned(),
-                "wss://duckpond.ducktape.industries".to_owned(),
-            ],
+            peers: vec!["duckpond.ducktape.industries:9100".to_owned()],
+            owner: 15,
         };
-        assert_eq!(read, wanted);
-        let kept = std::fs::read_to_string(dir.path().join(HALO_NODE)).unwrap();
-        assert_eq!(kept, before);
+        workspace.join_as_halo_node(&written).unwrap();
+        assert!(dir.path().join(HALO_NODE).exists());
+        assert_eq!(workspace.halo_node().unwrap(), Some(written));
     }
 
     #[test]
@@ -606,39 +471,6 @@ mod tests {
     }
 
     #[test]
-    fn a_machine_key_is_private_reads_back_and_is_never_the_identity_key() {
-        let dir = tempfile::tempdir().unwrap();
-        let workspace = Workspace::at(dir.path());
-        commonware_runtime::deterministic::Runner::default().start(|mut context| async move {
-            let identity = workspace.identity_or_create(&mut context).unwrap();
-            let machine = workspace.machine_key_or_create(&mut context).unwrap();
-            assert_ne!(machine.public_key(), identity.public_key());
-            let again = workspace.machine_key_or_create(&mut context).unwrap();
-            assert_eq!(again.public_key(), machine.public_key());
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                let mode = std::fs::metadata(dir.path().join("machine.key"))
-                    .unwrap()
-                    .permissions()
-                    .mode();
-                assert_eq!(mode & 0o777, 0o600);
-            }
-            std::fs::copy(
-                dir.path().join("identity.key"),
-                dir.path().join("machine.key"),
-            )
-            .unwrap();
-            assert!(matches!(
-                workspace.machine_key(),
-                Err(Error::MachineIsIdentity)
-            ));
-            let refused = workspace.machine_key_or_create(&mut context);
-            assert!(matches!(refused, Err(Error::MachineIsIdentity)));
-        });
-    }
-
-    #[test]
     fn a_setup_code_is_kept_private_and_the_same_until_forgotten() {
         let dir = tempfile::tempdir().unwrap();
         let workspace = Workspace::at(dir.path());
@@ -660,43 +492,17 @@ mod tests {
     }
 
     #[test]
-    fn a_machine_set_up_mints_its_key_and_secret_and_names_it_in_the_settings_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let workspace = Workspace::at(dir.path());
-        commonware_runtime::deterministic::Runner::default().start(|mut context| async move {
-            let settings = "[machine]\nnice = 10\n";
-            assert!(workspace.set_up_machine(&mut context, settings).unwrap());
-            assert!(workspace.machine_key().is_ok());
-            let secret = std::fs::read_to_string(workspace.machine_secret()).unwrap();
-            assert_eq!(secret.len(), 64);
-            assert_eq!(
-                workspace.settings().unwrap().machine.unwrap().nice,
-                Some(10)
-            );
-            assert!(!workspace.set_up_machine(&mut context, settings).unwrap());
-            let kept = std::fs::read_to_string(dir.path().join("node.toml")).unwrap();
-            assert_eq!(kept.matches("[machine]").count(), 1);
-        });
-    }
-
-    #[test]
     fn node_keys_named_elsewhere_sign_and_a_copy_of_the_home_holds_none() {
         let home = tempfile::tempdir().unwrap();
         let keys = tempfile::tempdir().unwrap();
         let workspace = Workspace::at(home.path()).node_keys_in(keys.path());
         commonware_runtime::deterministic::Runner::default().start(|mut context| async move {
             let identity = workspace.identity_or_create(&mut context).unwrap();
-            let machine = workspace.machine_key_or_create(&mut context).unwrap();
             assert_eq!(
                 workspace.identity().unwrap().public_key(),
                 identity.public_key()
             );
-            assert_eq!(
-                workspace.machine_key().unwrap().public_key(),
-                machine.public_key()
-            );
             assert!(keys.path().join("identity.key").exists());
-            assert!(keys.path().join("machine.key").exists());
             let in_the_home = std::fs::read_dir(home.path()).unwrap().count();
             assert_eq!(
                 in_the_home, 0,

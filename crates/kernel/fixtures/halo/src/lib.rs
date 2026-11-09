@@ -14,6 +14,13 @@ mod program {
 
     struct Halo;
 
+    fn lanes_only() -> Refusal {
+        Refusal::new(
+            reason::INVALID_INPUT,
+            "the kernel's halo fixture keeps lanes only",
+        )
+    }
+
     fn lane_key(name: &str) -> Vec<u8> {
         [LANES, name.as_bytes()].concat()
     }
@@ -123,6 +130,12 @@ mod program {
                 Op::Open { name, cap } => open(ctx, name, cap, env.height),
                 Op::Set { name, cap, enabled } => set(ctx, name, cap, enabled),
                 Op::Close { name } => close(ctx, name),
+                Op::Register { .. }
+                | Op::Leave
+                | Op::Place { .. }
+                | Op::Unplace { .. }
+                | Op::Code { .. }
+                | Op::Claim { .. } => Err(lanes_only()),
             }
         }
 
@@ -138,6 +151,12 @@ mod program {
             let reply = match abi::decode(request)? {
                 Ask::Lanes => Reply::Lanes(lanes(ctx)?),
                 Ask::Lane { name } => Reply::Lane(lane(ctx, &name)?),
+                Ask::Nodes { .. }
+                | Ask::Node { .. }
+                | Ask::Placements { .. }
+                | Ask::Placement { .. }
+                | Ask::NodesOf { .. }
+                | Ask::Code { .. } => return Err(lanes_only()),
             };
             ctx.respond(abi::encode(&reply));
             Ok(())

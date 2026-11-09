@@ -24,7 +24,12 @@ impl<E: Context> Daemon<E> {
     pub(crate) async fn admit_hold(&self, frame: &[u8]) -> Result<Admitted, Refusal> {
         let submission = node::verify_hold(frame, &self.descriptor.id())?;
         let tips = self.tips.subscribe();
-        crate::forward::fresh(&self.current, tips, &self.finalized, &submission).await?;
+        let view = self
+            .current
+            .for_anchor(tips, &self.finalized, submission.anchor.height)
+            .await
+            .map_err(unchecked)?;
+        view.source().fresh(&submission).map_err(unchecked)??;
         let signer = PublicKey::decode(submission.signer.as_slice())
             .map_err(|_| Refusal::new(reason::INVALID_INPUT, "a hold is signed with a node key"))?;
         let member = self.halo.members().seated(&signer);
@@ -40,6 +45,13 @@ impl<E: Context> Daemon<E> {
             lapses_past: submission.anchor.height + ANCHOR_WINDOW,
         })
     }
+}
+
+fn unchecked(error: impl std::fmt::Display) -> Refusal {
+    Refusal::new(
+        reason::WRONG_STATE,
+        format!("this node could not check the call against its tip: {error}"),
+    )
 }
 
 struct Holding {

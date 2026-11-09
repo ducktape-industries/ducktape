@@ -256,7 +256,7 @@ fn founding(root: &Path, seats: &[&Seat], epoch_length: u64) -> PathBuf {
     ];
     std::fs::write(
         root.join("halo.params"),
-        abi::encode(&halo::Genesis { lanes }),
+        abi::encode(&halo::Genesis { lanes, codes: Vec::new() }),
     )
     .unwrap();
     let putter = ed25519::PrivateKey::from_seed(PUTTER_SEED);

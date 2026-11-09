@@ -120,6 +120,11 @@ where
         self.committed.view(self.layers(layer))
     }
 
+    pub fn scan(&self, layer: Layer, program: &str, scan: &abi::Scan) -> Result<Vec<abi::Entry>> {
+        let place = self.loaded.place(program);
+        self.view(layer).scan(place, scan).map_err(Error::from)
+    }
+
     pub fn fresh(&self, submission: &Submission) -> Result<std::result::Result<(), Refusal>> {
         fresh(
             &self.view(Layer::Confirmed),

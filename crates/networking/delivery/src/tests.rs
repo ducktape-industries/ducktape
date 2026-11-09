@@ -36,3 +36,17 @@ fn a_kept_seed_is_the_same_request() {
 fn a_low_order_recipient_is_refused() {
     assert_eq!(seal([0; KEY], &seeds(), b"sk"), Err(Refused::LowOrderKey));
 }
+
+#[test]
+fn a_value_sealed_to_a_nodes_ed25519_key_opens_with_that_nodes_seed_alone() {
+    let seed = [7; KEY];
+    let public = ed25519_dalek::SigningKey::from_bytes(&seed)
+        .verifying_key()
+        .to_bytes();
+    let file = seal(node_recipient(&public).unwrap(), &seeds(), b"accounts").unwrap();
+    assert_eq!(open_as_node(&seed, &file).unwrap(), b"accounts");
+    assert_eq!(open_as_node(&[8; KEY], &file), Err(Refused::Unopenable));
+    let mut neutral = [0; KEY];
+    neutral[0] = 1;
+    assert_eq!(node_recipient(&neutral), Err(Refused::LowOrderKey));
+}

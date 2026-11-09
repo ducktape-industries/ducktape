@@ -185,7 +185,7 @@ fn a_lane_the_validators_vote_open_is_served_from_its_block() {
     let taker = Seat::new(root.path(), "n0");
     let gatherer = Seat::new(root.path(), "n1");
     let founding = founding(root.path(), &[&taker, &gatherer], EPOCH_LENGTH);
-    let unlaned = halo::Genesis { lanes: Vec::new() };
+    let unlaned = halo::Genesis { lanes: Vec::new(), codes: Vec::new() };
     std::fs::write(root.path().join("halo.params"), abi::encode(&unlaned)).unwrap();
     taker.init(&founding);
     gatherer.init(&founding);

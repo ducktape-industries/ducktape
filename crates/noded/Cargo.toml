@@ -5,7 +5,6 @@ version.workspace = true
 
 [dependencies]
 abi = { workspace = true }
-egress-lane = { workspace = true }
 node-client = { workspace = true }
 node-home = { workspace = true }
 halo-lane = { workspace = true }
@@ -61,7 +60,6 @@ tower-http = { workspace = true, features = ["cors", "fs"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
 # the model accounts a service with `gateway = true` is served from
-model-gateway = { path = "../model-gateway" }
 # the harness wire a gateway service answers in, and each provider's adapter steps
 model-wire = { workspace = true }
 # the setup channel a client speaks to the node before it is founded

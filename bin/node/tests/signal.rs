@@ -65,7 +65,7 @@ fn founding(root: &Path, key: &str) -> PathBuf {
     ];
     std::fs::write(
         root.join("halo.params"),
-        abi::encode(&halo::Genesis { lanes }),
+        abi::encode(&halo::Genesis { lanes, codes: Vec::new() }),
     )
     .unwrap();
     let holders: Vec<(Vec<u8>, u64)> = Vec::new();

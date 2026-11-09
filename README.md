@@ -434,7 +434,7 @@ the release channel's newest programs pack (the pack `/v1/catalog` offers, so
 an app seeds a new network with what the channel publishes now, not with what
 this binary was built with), in path order with their bytes, and `next` naming
 the last one when more follow; a pack without `onboarding/` answers none.
-`Found { network, time, founder, halo, services, picked }` founds the network from
+`Found { network, time, founder, halo, picked }` founds the network from
 a programs folder (its `agent-ready.toml`, else its `founding.toml`), keeping of
 what the catalog offers only `picked`, every required program and all they need
 (no catalog: the founding file whole), and holding each of the founding file's
@@ -444,29 +444,24 @@ else `programs` beside the binary, else the programs archive the build names
 zstd-compressed tar), downloaded, checked against its sha256 and unpacked into
 the workspace's `programs`, where a retry finds it under the network's name and the
 time the ask names (a device binds a network's keys to both), and this node as its one validator at `halo`; then it writes
-`egress.toml` relaying and serving each of `services` as a gateway and
-`egress-grants` and `operator` naming the founder's key; where it keeps
-`ducktape-industries/resources` it offers this computer as compute: it mints `machine.key`
-and `machine.secret` and, unless `node.toml` names a `[machine]`, appends one that is `on`
-with one machine named `compute-<the node key's first 4 bytes in hex>` (capacity 1, reading
-the host's system folders that exist and hold no workspace, connecting to 443, its run API on
-a free loopback port), which `egress.toml` serves as the service of that name with the
-secret, and names `machine.key`'s public half in `Founded`'s `machine`; then it answers `Founded`, and the process
+`operator` naming the founder's key; it mints the founder halo's key
+(`halo/identity.key`), then answers `Founded` with the node's key, that halo's key and the
+host's system folders that exist and hold no workspace (the folders a compute run there may
+read, for the founder's app to place compute on that halo and offer it), and the process
 runs the node on the same http socket, so an app that connects as soon as it
 hears `Founded` waits in the socket's backlog rather than being refused. A `Found` that fails answers why and the node waits for the
 next.
 
-`Join { node, operator }` sets the node up as a halo node of a network that runs
-already, so a member serves models from their own computer: it reads the network's
-status from `node` (a running node's URL), keeps `halo-node.toml` naming the
-network's chain id and the halo and `wss://` addresses of each validator, which it
-relays through, writes `egress-grants` and `operator` naming `operator` (the key of the account that
-keeps model accounts here) and an empty `egress.toml` when there is none, answers
-`Joined`, and from then on the process serves the network's egress as a halo node:
-it holds no membership and opens no port, dialing the validators' egress lane and
-answering the services it serves. Its http socket answers `/v1/model/accounts`
-(below; a frame there must also be anchored on one of the network's recent blocks,
-and each is taken once), its web app, and `410` to `/v1/setup`.
+`Join { node, owner }` sets the node up as a halo node of a network that runs
+already, so a member serves models and compute from their own computer: it reads the
+network's status and seating from `node` (a running node's URL), keeps `halo-node.toml`
+naming the network's chain id, `owner` and the halo and `wss://` addresses of each
+validator, which it reaches the network through, adds the light client's settings (the
+network, its epoch and the validators `node` named), answers `Joined`, and from then on
+the process runs as that halo node: it holds no membership and opens no port, dialing the
+validators over halo, registering itself with the halo program until it is listed, and
+running what is placed on it. Its http socket answers the node API for the programs on its
+own computer, such as git: each call goes over halo to its relay.
 
 Any node joins through a running one: `ducktape run --join <source>` on a
 workspace that joined no network signs an enrollment with the node's key and
@@ -570,12 +565,12 @@ for that validator, and valset `voices` with a key names the validators it
 votes for.
 
 The workspace (`--workspace`, default `$DUCKTAPE_HOME` else `~/.ducktape`)
-holds `identity.key` (unless `--node-keys <dir>` names the directory holding it
-and `machine.key`, as a deployment does so that a copy of the workspace holds no
+holds `identity.key` (unless `--node-keys <dir>` names the directory holding it,
+as a deployment does so that a copy of the workspace holds no
 key that signs), the network descriptor, the anchor the node started
 from, the node a joined node read its state from (`source`), the address its
 HTTP surface bound, the runtime's storage and, when the
-operator writes them, `node.toml`, `egress.toml`, `egress-grants` and `machine.key`. Under `schemas/` the
+operator writes it, `node.toml`. Under `schemas/` the
 CLI keeps the schema section of each program code it has spoken to in JSON,
 and under `tools/` its tools section (`{}` for a code that carries none),
 each named by the code's id, so `ducktape query`, `ducktape op` and
@@ -587,17 +582,16 @@ again.
 
 A program reaches something outside the chain through the program bound to the
 egress role (`abi::role::egress`): it calls that program with a `Request`, the
-chain elects a key serving the request's service, and the halo node holding that
-key answers in a later block. A `Request::Http` names a service and an `http::Head`: for the
-reserved `http` service the target is a full URL on the public internet, for any
-other service a path under the base the halo node's operator gives it. `relay` is
-the other reserved service: it is answered with nothing, a later block's call
-back. Any other service is registered on chain by an account. Any key serves any
-service by sending `Serve` naming it, the reserved ones too, and the chain elects
-among the keys serving it. A service's owner may `Assign` keys, and then the
-chain elects only among those. A service whose row names an endpoint (below) is
-elected only among keys whose `Offer` covers the capabilities it needs. A member
-node answers nothing itself: it relays for halo nodes.
+chain elects a key serving the request's service, and the halo holding that key
+answers in a later block through its egress placement (below). A `Request::Http`
+names a service and an `http::Head`: for the reserved `http` service the target
+is a full URL on the public internet, for any other service a path under the
+service's own base. `relay` is the other reserved service: it is answered with
+nothing, a later block's call back. Any other service is registered on chain by
+an account. Any key serves any service by sending `Serve` naming it, the
+reserved ones too, and the chain elects among the keys serving it. A service's
+owner may `Assign` keys, and then the chain elects only among those. A member
+node answers nothing itself.
 
 A request waits `wait` blocks for its answer, `DEFAULT_WAIT` (64) when the
 caller names none. The egress program schedules its own expiry through the
@@ -611,7 +605,7 @@ A request also says how its reply comes back. `Delivery::Whole` asks for one
 answer: the whole response, or a failure. `Delivery::Events { deliver }` asks
 for the response's events as they arrive; only the requester can ask its
 service for a stream (an Anthropic request sets `"stream": true` in the body it
-builds). When such a request's response is `text/event-stream`, the node reads
+builds). When such a request's response is `text/event-stream`, the halo reads
 the body as it arrives and sends its complete events in `Op::Events` frames,
 in order: each `Event`'s `seq` counts from 0 and `data` is the event's lines as
 received, without the blank line that ends it. Egress hands each event to the
@@ -619,298 +613,88 @@ requester as `deliver` followed by the encoded `Event`, each `seq` once and in
 order whatever order the frames land in: it keeps an event that lands early
 until the ones before it arrive, drops a repeat, and holds the end until every
 event it counts is heard. It pushes the request's expiry `wait` blocks past
-each block that carries a frame. When the body ends, the node sends `Op::EndStream` with
+each block that carries a frame. When the body ends, the halo sends `Op::EndStream` with
 the number of events it sent and `StreamEnd::Complete`, the response's status
 and headers. When the body breaks off, it sends `StreamEnd::Cut` with the
 reason `stream_broken`. An event unended when the body ends is dropped. Any
 other response to an events request, and every response to a whole request,
 comes back whole.
 
-A halo node answers the requests the chain elected its key for. After each
-block, its relay tells it which open requests those are. It calls each new one
-and signs the answer with its own key. It also sends `Serve` while the chain's
-record of the services it serves differs from its `egress.toml`. It submits each
-of these frames again every block until a block carries it, and signs one again
-at once when its anchor grows old. A stream's first frame goes out when its
-first event arrives. Its next frame waits until a block carries the previous
-frame, then carries every event read since, or the end. Pool acceptance alone
-does not release the next batch. Other requests and `Serve` frames proceed
-independently. Events together larger than a block carries go out in halves,
-in order, each half waiting until the previous frame is carried. An answer larger than a block carries goes out as a
-failure; one event or an end larger than a block carries ends the stream `Cut`
-(`event_too_large`, `end_too_large`) and the halo node drops the rest. On a network that binds no
-egress role the halo node does none of this.
+### Halos
 
-A halo node logs `egress_called` at debug under `ducktape::egress`
-when a call ends. Its `call_ms` measures local time from scheduling the call
-through reading its answer, and `first_ms` is the time to its first complete
-stream event (`None` for a whole answer or a stream with no complete event).
-`served_by` is `halo node`. These times include local scheduling and body
-preparation, not the time to elect the serving key or commit the answer. Turn
-on the plane by setting `log = 'info,ducktape::egress=debug'` in the halo node's
-`node.toml` before starting it. An aborted call has no ending event.
+A halo is a key with no node of its own: the `halo` binary, holding no
+consensus and no state, which reaches the network through any member, checks
+what it is told against the chain, serves its computer's programs the node API
+(below), and runs the program code its owner placed on it. Each release
+publishes it beside `ducktape` as `halo-<platform>` (ops/README.md § A ducktape
+release). It needs no valset row. `halo` reads the chain id, the peers to reach
+the network through and its `owner` (the account that owns it and alone places
+on it) from the workspace's `halo-node.toml`, which setup's Join writes, and
+`--chain-id`, `--peers <host:port>,<host:port>` and `--owner` override them;
+`--http`, `--halo` and `--log` override the workspace's `node.toml`, and `--web`
+names a folder holding the web app it serves. A peer is a halo `host:port`,
+reached over UDP, or a node's `wss://` (or `ws://`) address, reached as QUIC in
+a WebSocket, which is how a validator whose host name resolves only to a proxy
+that carries no UDP is reached. It keeps every relay it has known in
+`halo-peers.json` in its workspace and starts from the one that served last.
+A halo that is a light node (`[light]`, under `POST /v1/prove` below) checks
+each row it reads against the validators it trusts; setup's Join writes
+`[light]` with the validators its source names at join, so a joined halo is one.
 
-A halo node is a key with no node of its own: the `halo` binary, holding no
-consensus and no state, which serves egress over halo's lane `ducktape/egress`,
-which the validators' vote opens. Each release publishes it beside `ducktape`
-as `halo-<platform>` (ops/README.md § A ducktape release). It needs no valset row: halo takes any key's
-connection and egress takes any key's `Serve`, so nothing about where the halo
-node runs goes on chain. `halo serve --halo <bind>` and `halo run` read the
-chain id and the peers to reach the network through from the workspace's
-`halo-node.toml` (`chain_id`, `peers`, which Join writes), and `--chain-id <id>`
-and `--peers <host:port>,<host:port>` override them; with no chain id either way
-the halo node stops and says so. A peer is a halo `host:port`, reached over UDP,
-or a node's `wss://` (or `ws://`) address, reached as QUIC in a WebSocket, which is
-how a validator whose host name resolves only to a proxy that carries no UDP is
-reached; the halo node tries every peer at once and keeps the first to answer. A
-`halo-node.toml` from before `peers` reads as its `network` for the chain id and
-its `relay_halo` and its `source` (as `wss://`) as peers, and is left as it was,
-so the build before still reads it. halo's ALPN names the chain
-(`ducktape-halo/<chain id>`). For one release the bare `ducktape-halo` is offered
-and served beside it, so two chains still agree on that one; once it goes,
-another chain's halo fails at the handshake. The
-halo node reaches a peer by its address alone and learns its key at the
-handshake, and a handshake that fails names its QUIC or TLS error; a light node seats it only when the key is a validator of its trust.
-It keeps every relay it has known in `halo-peers.json` in its workspace, with
-each one's last registered halo address and when it last served, and the last
-lane table it read, and only ever adds to it; once the book holds a relay, it
-starts from the one that served last and the configured peers are not dialed.
-Each round it reads the members and halo's lane table over the `ducktape/halo`
-lane through the relay. A cleared halo address, a member's row gone, or a
-read that fails or does not decode takes nothing out: the round seats what the
-book holds and dials the relay that served last first; a moved address replaces
-the one before. Only what the chain or the Join seed says changes a seat, so a
-round that fails does not cut its own backoff short. Any member relays.
-`halo run` runs the halo node a workspace joined as (setup's Join) with its web
-app and the node API below, and `ducktape run` of such a workspace runs the same.
-That node is its relay: the halo node reads the relay's node API over halo's
-`ducktape/halo` lane, through a tunnel it listens for on a Unix socket in its
-workspace (`halo-member.sock`, mode 0600, so no host firewall stands between
-them and no other local user rides it), and takes after each block the tip, the
-requests egress assigned to the halo node's key with their bodies, and the halo
-node's service row. The halo node decides and calls from its own `egress.toml`,
-signs each frame with its own key at the relay's tip, and pools it through the
-relay's node API, which answers whether it took it. A body part the relay does
-not hold fails only its own request, and the halo node hears of a request only
-once its body is read. A request that leaves the assigned list ends its call, and
-a role change, `Unbound` or the halo node's end ends every call. A halo node
-that is a light node (`[light]`, under `POST /v1/prove` below) checks each relay,
-body and call itself; setup's Join writes `[light]` with the validators its source
-names at join, so a joined halo node is one. Without `[light]` it trusts every
-member with its upstream: it calls what a relay lists, unchecked against the chain. When the relay goes, the halo node keeps what
-it holds and reads through the next member: a frame not yet taken is
-signed again at the new relay's tip, and one a block already carried counts
-as done. A frame no block carries is refused on the halo node itself with the
-refusal a node's pool gives, so an answer larger than a block carries goes
-out as a failure here too. While the halo node's lane table does not list
-the lane enabled (before the vote opens it, or after a vote pauses or closes
-it), the halo node waits for the next change to the halo program and reads again.
-A connection attempt with no live link tries the relay's UDP addresses and
-its HTTPS address, when listed. A failed HTTPS attempt does not suppress
-later demands while the relay's membership and addresses stay the same.
-With no member reachable it waits until one links; after a round in which
-every relay it reached dropped it, it waits for the next block. When a read
-of its node fails (status, the halo program's changes or the next block), or
-it reaches every member and none serves the lane, the round
-ends and the halo node tries again a block time later, for as long as it runs,
-logging `egress_node_lost` at the first failure and at each power of two
-after. A round in which the relays tell the halo node nothing (no session message
-of any kind) for one egress wait of blocks (`DEFAULT_WAIT`, 64), counted on
-its node's own block changes, ends as `Silent`: a healthy relay tells the halo node
-something on every tip, and egress's default wait is the span a request that
-names no wait of its own lives, so a session, dial or link that never answers
-after a relay restarts holds the halo node no longer than that. Before its first status read answers it knows no block time, so it
-tries again each time its halo link to its first relay changes: while halo
-stays linked and the node's HTTP keeps failing, it waits for the next link
-change. It stops only when its identity, its `egress.toml` or the halo socket
-fails at start. A service's owner takes a halo node down with egress
-`Assign { service, nodes: [] }`, which stops electing its key, then
-`remove_key` if the key was ever added to an account.
+The halo program (`abi::role::halo`) holds three things. Lanes: each halo lane's
+name, id, class and whether it is served, opened by the validators' vote.
+Nodes: each halo lists itself with `Register { owner }`, signed with its own
+key, which asks that account to claim it; the account signs `Claim { node }` to
+become the node's owner. A halo sends Register on each head whose `Node` neither
+lists it under its owner nor asks that owner, and `NodesOf { owner }` answers an
+owner's halos a page at a time.
+Placements: the node's owner, or the validators' vote, places a program's halo
+code on a node with `Place { node, program, code, grants, folder }`; its owner,
+the node itself or the vote takes one away with `Unplace`. The program also
+keeps each program's current halo code (`Code { program }`): the validators'
+vote sets it (`Op::Code`), and a network's founding seeds it from halo's
+`Genesis.codes`, which the founding pack fills with each extension's halo code
+it builds and holds. An app that places an extension reads the code to place
+from there.
 
-```toml
-# $DUCKTAPE_HOME/egress.toml: read when the node starts and on `ducktape egress reload`;
-# absent means it serves nothing. `run --join` on a workspace that has not joined yet renames
-# one it finds to egress.toml.before-join, so a join serves nothing until its operator asks
-relay = true                  # answer `relay` requests
-http = true                   # answer `http` requests, to the public internet
-private = false               # optional: let `http` reach loopback, private and link-local addresses
+A halo runs placements only as a light node: on each head it reads what is
+placed on it, proves each placement row, and runs exactly that code, read from
+the chain's blobs, one run per event, each served only what its placement
+grants: `http` (a request through this halo, `http.open` and `http.next` for a
+body a chunk at a time), `secrets` (files of the placement's own, values
+sealed to this node for the program, and `Seal`: a value sealed as an age file
+to a recipient the program names, with the halo's own randomness),
+`process` (a run confined by the sandbox: landlock or seatbelt), `workdir`
+(files inside the placement's folder, its `secrets/` left out), `submit` (a
+frame signed with the halo's key at its newest head), `lane` (streams and
+datagrams on a halo lane its program registered; a run's streams go when it
+ends, and a placement runs at most as many lane runs at once as the computer
+has CPUs) and `shell` (commands outside the sandbox, and workdir paths
+anywhere). Every placement may read its own `Placement` and ask its light node
+for a proof (`prove`). It reads chain rows, not program answers: its query
+is a borsh `abi::Scan` of a program's rows, which the halo pages at
+`halo::MAX_PAGE`, asks a member's `/v1/scan` for, and answers as `halo::Rows`
+holding only the rows in the range its light node proves, with where the next
+page starts. Each extension is a program pair in programs
+(`crates/halo-extension-<name>/{contract,chain,halo}`): the chain side keeps its
+own queue of work and the halo side, the placed code, finds its work there.
 
-[services.anthropic]          # a registered service this node fronts; the provider's route names it (SetRoute, found-a-network § 10 step 6)
-base = "http://127.0.0.1:4141"   # a model gateway, such as ccs
-secrets = { x-api-key = "CCS_KEY" }   # header = the environment variable holding its value
+Egress's placed code (programs `crates/halo-extension-egress`) serves the
+services whose endpoint is its code (egress `Endpoint { service, endpoint }`
+names a service's endpoint: a blob of kind program and the capabilities it
+needs). On each head it sends the requests elected to its node since the last
+one, answering whole or as the reply's events; a load fails what an earlier run
+on the node left half done.
 
-[services.pods]
-base = "http://10.0.0.5:8080"
-secrets = { authorization = { file = "pods.key" } }   # header = a file, under the workspace
-
-[services.photos]
-base = "http://127.0.0.1:8090"
-shared = true                 # optional: answer off-chain reads of it (`/v1/egress/read`)
-
-[wasm]                        # optional: services answered by the endpoint wasm their row names
-offer = ["http", "chain"]     # capabilities this halo node grants, kept on chain as its Offer
-fuel = 1000000000             # each run's fuel
-memory_bytes = 67108864       # each run's linear memory
-services = ["photos"]
-
-[crosspond.duckpond]          # a network this node relays crosspond packets to, under the operator's name for it
-network = "725bcad1…"         # that network's genesis digest, all 64 hex
-halo = "203.0.113.7:9200"     # where that network's validators take halo, or
-https = "https://node.example"   # where they serve HTTPS; at least one of the two
-```
-
-A service marked `shared` is also read off chain, with nothing written: `POST
-/v1/egress/read` takes a frame signed under `ducktape:egress-read` (`Frame::sign_egress_read`)
-whose target is the service and whose payload is a `ReadAsk { path, offset, limit }`. The node
-checks the frame against its tip as a forward is checked, then reads the keys serving the
-service from the egress program (`Serving`). It answers a service it shares itself; else it
-hands the frame on halo's `ducktape/egress` lane, as a stream whose meta is not empty, to each
-key serving it, then to each other member, which hands it only to the halo nodes serving it, so
-a read never goes from member to member twice. Each hand waits at most the node's wait for one
-request (`DEFAULT_WAIT` blocks), then the next key is tried. A node answers a handed stream
-only from a validator, out of its own `egress.toml`, so a resident full node answers its readers
-only the services it shares itself. The answering node
-sends the service `GET <path>` with `Range: bytes=<offset>-<offset+limit-1>`, its secrets and
-`ducktape-reader: <the signer's key in hex>`, and answers a `Fetched { status, content_type,
-total, body, next }`: at most `limit` bytes, and no more than a block carries, from `offset`
-(cut from a whole answer when the service ignores the range), the total its `Content-Range` or
-`Content-Length` says, and the offset the next read starts at while bytes remain. A service
-without `shared` is refused, so a service that spends or runs work is never called this way.
-
-With a `[crosspond.<name>]` entry the node serves `crosspond`, and each entry
-names one network by its genesis digest and the address its validators are
-dialed at; two entries naming one network are refused. The validators the node
-dials are the keys the crosspond program's `Link` row for that network trusts
-(`Query::Link`'s `validators`), and while the row is open halo seats them as
-peers at the entry's address. At each block the node reads the packets its
-network's crosspond program owes each linked network and the receipts it holds
-from it, and with anything to carry it opens a stream to one of those
-validators on halo's `ducktape/crosspond` lane, its meta this network's genesis
-digest. The node at the other end answers only a key its own `Link` row for
-that digest trusts, and lands on its own chain, signed with its node key, only
-that network's `Header`, `DeliverProven` and `Acked`; it answers each landing
-with the receipt's refusal or none. While its
-`egress.toml` has a `[crosspond.*]` entry, or its network binds the
-`crosspond` role, the node records a close at each block that closes an epoch,
-and from a block that writes crosspond's state on, it remembers each block's
-close until a later block stamps one of those heights: the program roots, the
-commitments' log sizes and the validators of the epoch after it. It keeps that
-close, and the block whose record names it, its opening, with that block's
-certificate. An epoch keeps its first close and its newest. It keeps
-the records in its block history (`history/` in the workspace), so they
-survive a restart, and records the close block again when a restart replays it.
-A node that starts recording records from the next close on; it holds no record
-of an earlier close. It proves the owed packets against
-the newest close whose opening is final, waiting one block
-when the packets are newer. If the other network trusts an earlier epoch than
-that close's, the node lands that close's `Header` there first. Each header the node builds names
-the certificate kind its validators sign with, `Ed25519SimplexFinalize`: ed25519
-signatures over `<network>_FINALIZE` in a simplex finalization certificate,
-the one kind the crosspond abi names. When that network refuses a header
-`not_yet`, because too few of the validators it trusts signed, the node lands
-the header of each recorded epoch in between, then that one again. Then it
-lands one `DeliverProven` with as many proven packets as one block there
-carries, with the close's header when it fits beside the first packet (else it
-lands that `Header` alone first), and with its network's newest low-water row for that network proven
-at the same close when that row's write is in the close's log and fits beside
-the first packet. For each packet the other network settled that it still
-owes there, it lands one `Acked`: the settled rows with op proofs at its newest
-recorded close, with that close's header, as many as one frame carries. A
-frame that carries its header proves under it whatever header the other network
-holds by then. The node checks none of what it lands:
-the crosspond program that reads it does. A landing the other network refuses
-ends that round with its reason, and a validator that is not reached is tried
-again at the next block. A
-relaying node drops a record once every linked network holds a header of its
-epoch or later; a node with no `[crosspond.*]` entry keeps only its newest
-close and opening. A halo node does not serve `crosspond`: it has
-no node of its own to prove from.
-
-A secret is the name of an environment variable or `{ file = "<path>" }`, a
-file read whole with its surrounding whitespace trimmed; a relative path is
-under the workspace. The node reads every secret each time it loads the file.
-A variable is set when the process starts, so a new secret that must arrive
-while the node runs is a file.
-
-`ducktape egress reload` makes the running node load `egress.toml` again; no
-restart is needed. From the next request on, the node calls each service at its
-new base with its new secrets, and it sends `Serve` while the chain's record
-differs from the new list. A request already being called finishes against the
-service it started with. If the file does not load (it does not parse, a
-variable is not set, a secret file does not read), the node refuses the reload
-with the reason and the problem, and it keeps serving what it served before.
-
-`ducktape egress set FILE` sends the running node a whole `egress.toml`
-instead, over `/v1/egress/set`. The node loads it as a reload loads the file.
-With `--dry` it changes nothing; otherwise it writes the text as its
-`egress.toml` (a new file renamed over the old) and serves it from the next
-request on. It answers how many services it then serves and how many are
-added, removed and changed, and for each service whether its base answers a
-plain `GET` from this node (with any status) or fails, and why; a base that
-has not answered within `DEFAULT_WAIT` block times, the wait a request gets,
-fails. Sets are written one at a time. A text that
-does not load is refused as a reload is, and the node keeps its file and what
-it serves. The CLI signs with the active wallet key, or with the node's own
-key under `--node-key`. The node takes the set from its own key or from a key
-the workspace's `egress-grants` file lists (one public key in hex per line),
-which it reads again at each set, so a grant takes effect without a restart.
-It refuses every other signer as `unauthorized`. A set carries no secrets:
-one whose services name any `secrets` entry, a variable or a file, is
-refused as `invalid_input` whoever signs it, naming the service. A secret
-reaches `egress.toml` only when the operator writes it there; a service
-that needs one sits behind a proxy in the cluster that holds it. Only the
-node's own key may set `private = true`; from a granted key the set is
-refused as `unauthorized`, naming `private`.
-
-A service with `gateway = true` in place of a `base` is served from the
-node's own model accounts (`model-accounts.json` in the workspace, readable by
-its owner alone) and takes no `secrets`. Each account names the service it
-serves, its base, any headers it adds and its credential: none, a key header,
-or an OAuth2 grant the node refreshes itself a minute before it expires and
-once more when the provider answers 401. A gateway speaks the harness wire
-(programs `docs/harness-wire.md`): the service's name says its provider (`anthropic` or
-`openai`, or the word before its first dot, as in `anthropic.21`), and each ask (`POST /turn`,
-`POST /summary`, `GET /models/{name}`, `GET /models`) is spelled in the provider's wire with
-model-wire's `adapt` steps and its answer read back, a streamed turn folded into harness-wire
-events as they arrive. A call goes to the account the request's `target` pins, else first to
-the one it prefers, then the rest in the order they were added; a 429 falls over to the next
-unless the call is pinned or none is left. The node adds the account's headers and its
-credential, and names the account that answered in `x-harness-account` and every account it
-holds for the service in `x-harness-pool`, beside the provider's usage windows in harness's
-words (`x-harness-window-*`). Every service a model account the node holds names is served as a gateway
-too, with no line in `egress.toml`, from the account's adding until the last
-account for it is removed. A gateway answers only requests harness sent (the
-request's requester is the harness program); any other is refused.
-
-`/v1/model/accounts` takes a frame addressed to `$model-accounts` carrying a
-borsh `AccountsAsk`, signed by the node's own key or the operator's (the key the
-workspace's `operator` names: the founder's on a node that founded its network; any other key `egress-grants` lists is refused
-`unauthorized`): `List { after, limit }` answers the accounts by
-name, 20 a page unless `limit` says otherwise, each with its service, base and
-kind and never a secret; `Recipient` answers a one-time X25519 recipient, the
-one the node waits on until a sealed secret names it (asking again replaces
-it); `AddKey` adds an account
-whose key arrives sealed; `BeginLogin { facts }` (JSON: the account's name,
-service, base and credential header, and the provider's authorize and token
-URLs, client id, scopes, redirect URI, extra authorize parameters and the ID
-token claims an account header takes) answers a login id and the URL to sign
-in at, the node keeping the PKCE verifier and state; `FinishLogin { login,
-pasted }` trades the pasted code, `code#state` or redirect URL, sealed, for
-the grant and adds the account; `Remove { name }` removes one; `Held { after, limit }`
-answers the page as `List` does, each account with the account that added it (`owner`, none for
-the operator's) and whether it has to sign in again (`needs_login`), with who asked (`Operator` or
-`Member(account)`) and whether members may add accounts; `MembersAdd { add }`, the operator's
-alone, sets that, kept beside the accounts as `model-members.json`. Once it is on, an ask signed
-by any other key the network's identity program names (`OfKey`) is that account's as a member:
-it adds an account only to its own service (`anthropic.<account>`) or to a service the
-operator's own accounts already serve, at one of their bases, and it sees, signs in again and
-removes only the accounts it added. Each asker gets its own one-time recipient, and a login is
-finished only by whoever began it. A grant the provider's token URL refuses (400 or 401) is
-marked `needs_login` and leaves the service's pool, the call falling over to the next account; a
-login begun under its name by the account that added it replaces it. A sealed secret is
-`Sealed { to, file }`: an age v1 file to the one-time recipient `to`
-(`delivery::seal` seals one), which the node opens once with the key it kept
-and then forgets; a restarted node keeps none, so the sender asks again.
+With the crosspond role bound, every node records a close at each block that
+closes an epoch, and from a block that writes crosspond's state on, it
+remembers each block's close until a later block stamps one of those heights:
+the program roots, the commitments' log sizes and the validators of the epoch
+after it. It keeps that close, and the block whose record names it, its
+opening, with that block's certificate, in its block history (`history/` in the
+workspace), so they survive a restart; `POST /v1/prove` answers proofs from
+them. Carrying packets between linked networks is crosspond's placed code
+(programs `crates/halo-extension-crosspond`), on a halo lane.
 
 `/v1/catalog` takes a borsh `CatalogAsk { after, limit }` and answers a
 `CatalogPage { offered, next }` of the app catalog of the release channel the
@@ -920,107 +704,29 @@ catalog's order. A first page (`after` none) reads the channel's `release.json`
 and, unless the workspace's `apps` folder already holds it, downloads the
 `programs-<sha256>.tar.zst` it names, refusing one whose bytes are not that
 sha256; later pages read the same pack. So every node, founded, joined or
-started from a genesis, offers the apps its channel publishes, and a halo node
+started from a genesis, offers the apps its channel publishes, and a halo
 answers them from its source, as every `/v1` read. `/v1/catalog/put` takes a
 signed blobs `Put` as `/v1/blob/put` does, without the bytes: the node stages
-each named blob from the code of the pack it last listed, refusing a blob that
-pack does not hold, and pools the frame. `/v1/consent` takes a frame addressed to `$consent`
-carrying a borsh `ConsentAsk { account, generation, expires_at, key }`, signed by the
+each named blob from the code of the pack it last listed, each extension's halo
+code (`*.halo.wasm`) included, refusing a blob that pack does not hold, and
+pools the frame. `/v1/consent` takes a frame addressed to `$consent`
+carrying a borsh `ConsentAsk { account, generation, expires_at }`, signed by the
 node's own key or the operator's (any other key refused `unauthorized`), and
 answers `Consented { key, proof }`: the consent (identity's `Admission` under its
-consent namespace) of the key `key` names, `Node` the node's or `Machine` the
-workspace's `machine.key` (none refused `not_found`), to joining `account`, which
-that account's manager sends as identity `AddKey`: so the founder's account comes
-to hold the first validator's vote, and the founder's machine its account.
+consent namespace) of the node's key to joining `account`, which that account's
+manager sends as identity `AddKey`: so the founder's account comes to hold the
+first validator's vote.
 
-A service request goes to `base` joined with its path; a path that would leave
-`base` fails. The node adds the service's secrets, and it adds
-`ducktape-chain`, `ducktape-program` (the program that asked) and
-`ducktape-request` (the request id), plus `ducktape-deadline-ms` (remaining milliseconds
-before the last answer window, derived from the request expiry, current tip and network block
-time). The deadline is recomputed on each connection attempt; callers cannot supply it,
-and a configured service header cannot override it. A service can use one incoming budget across all its upstream work. The
-egress lane carries the block time and request expiry heights to halo nodes serving without a node.
-The identity headers let a proxy in front of the service decide
-what each program may do. A request may set none of those headers itself, nor
-`host`, `content-length`, `transfer-encoding` or `connection`. An `http` request
-gets no secrets and no `ducktape-*` headers, and reaches only public addresses,
-checked for an address in the URL and after the DNS lookup, unless `private =
-true`. No redirect is followed and no proxy is used: the whole response,
-redirects included, is the answer, and every node can read it. The node acts as
-an HTTP proxy in both directions: it forwards no hop-by-hop header
-(`connection` and every header it names, `proxy-connection`, `keep-alive`, `te`,
-`transfer-encoding`, `upgrade`, `proxy-authenticate`, `proxy-authorization`),
-so none of them is sent upstream or written into an answer.
+### The node API on a halo's computer
 
-A service whose streamed answer can be picked up again by the same request
-says so with the response header `ducktape-reattach: request`. When such a
-stream breaks before its end, the node sends the same request again (the same
-`ducktape-request` id) one block later, and again each block while the
-connection is refused, for as long as the request's expiry is still ahead (the
-wait from the stream's last event). The request sent again carries
-`ducktape-heard: N`, the number of whole events the node already took from the
-stream (an event cut off part way is not counted), and the service answers
-with the events after those N. The new stream's events carry on with the next
-event number, so the program that asked sees one stream. A stream without that header, an `http` request, or a
-request whose expiry comes first ends cut (`stream_broken`), as before.
-
-### Endpoint wasm
-
-A service's owner may name an endpoint on its row (egress `Endpoint { service,
-endpoint }`): a blob of kind program holding a wasm module, and the capabilities
-it needs, from `http`, `stream`, `files`, `chain`, `submit`, `process`,
-`secrets` and `workdir`. A halo node whose `[wasm] services` lists the service
-answers its requests by running that module on the kernel's program ABI with
-`[wasm]`'s `fuel` and `memory_bytes`, each bounding nothing when left out: it
-executes the encoded request row and body; `Output` is a whole answer and
-`Event` a stream event, `Query` reads the chain (`chain`), `BlobGet` a blob
-(`files`). Its awaits:
-
-- `http` with the borsh `(service, http::Head, body)` calls the request's own
-  `[services]` base or the public internet through this halo node and resumes
-  with the whole response; `http.open` with the same resumes with its status,
-  headers and a stream id that `http.next` reads a chunk at a time (`http`).
-- `secrets` gets or puts one of the service's files under the halo node's
-  `service-secrets/<service>/` (`secrets`).
-- `process` runs a command whole, or starts one (in the background with its
-  log, if asked) that `Next` waits on, beating every `every_ms` if asked, and
-  `Stop` kills with its process group (`process`).
-- `workdir` reads, writes (landed whole through a file beside it) and walks a
-  page of files as ripgrep walks them (`workdir`).
-
-`process` and `workdir` work from the folder the service's settings name, and
-reach whatever the user the halo node runs as reaches: the folder is the
-working directory, not a sandbox. A host call whose capability the halo node
-does not grant is refused; `submit` is not served yet. A streamed request that
-sent events ends with the status and headers of the `http::Response` its output
-holds. The halo node keeps its chain `Offer` equal to `[wasm] offer`.
-
-A service's settings, `service-secrets/<service>/settings` (JSON `dir`,
-`manager`, `agents`), are its operator's: the endpoint reads them through
-`secrets` and may not write them. A halo node with settings for a service runs
-it: it adds the service to `[wasm] services` (making a `[wasm]` table if
-egress.toml has none) and `chain`, `stream`, `secrets`, `process` and `workdir`
-to its offer, and keeps the ids of the requests it ran for such a service in
-`wasm-taken` until egress no longer assigns them, so a request taken before a
-restart does not run again. The app's `LocalTools { service, dir, manager,
-agents }` ask, signed by the operator, writes a service's settings (`dir: None`
-removes them). The `harness-extension-local` program in programs is the
-endpoint that serves an agent's tools this way.
-
-### The node API on a halo node's computer
-
-`halo run` answers on its HTTP the node API that programs on the same computer
-call, such as a machine or git over `duck://`. Reads (status, queries, blocks,
-blobs, `/v1/changes`, `/v1/watch`, `/v1/heads`) go to its source. `POST
-/v1/submit`, `/v1/blob/put` and `/v1/blob/put/part` go to its relay as calls on
-the egress lane, each answered with the status and body the member's own HTTP
-gives; a blob put travels at halo's client class, below egress. A halo node that
-is no member uploads its blobs this way.
-On a founder computer, the node hands what `ducktape egress set` and the app's
-model-account asks post to it on to the halo node beside it, answering with that
-halo node's status and body, and `ducktape egress reload` reloads both readers of
-`egress.toml`: the node's crosspond peers and the halo node's services.
+`halo` answers on its HTTP the node API that programs on the same computer
+call, such as git over `duck://`. Reads (status, queries, blocks,
+blobs, `/v1/changes`, `/v1/watch`, `/v1/heads`) go to its source, and writes
+(`POST /v1/submit`, `/v1/blob/put` and `/v1/blob/put/part`) go to its relay,
+each answered with the status and body the member's own HTTP gives. The halo
+reaches its relay through a tunnel it listens for on a Unix socket in its
+workspace (`halo-member.sock`, mode 0600, so no host firewall stands between
+them and no other local user rides it).
 
 ## Configure a node
 
@@ -1030,7 +736,7 @@ the flag with `_` for `-`. A flag overrides the file, and the file overrides
 the built-in default. `listen` and `halo` have no default, so the node
 refuses to start unless the flag or the file names each. A key the file does
 not know is an error, so a misspelled key stops the node instead of being
-ignored. `egress.toml` stays its own file.
+ignored.
 
 ```toml
 listen = "127.0.0.1:9000"     # --listen; no default
@@ -1065,28 +771,6 @@ proven_closes = 4             # --proven-closes; default 4: how many closes back
 leader_timeout_ms = 1000          # --leader-timeout-ms; default one block time
 certification_timeout_ms = 30000  # --certification-timeout-ms; default 30 block times
 timeout_retry_ms = 2000           # --timeout-retry-ms; default 2 block times
-
-[machine]                     # no flag; `ducktape machine run` reads it too
-on = false                    # default false: true has `ducktape run` start `ducktape machine run` as its child
-cpus = "6-7"                  # default: the CPUs block_cpus leaves to the rpc runtime, else every CPU
-nice = 10                     # default: the node's own
-memory = "32Gi"               # default none: no cap; a byte count is a number
-work = "/var/lib/ducktape-work"  # default: machine inside the workspace; never the workspace or above it
-secret = "/etc/ducktape-machine/secret"  # required: the file holding the secret every run API call carries
-bwrap = "/opt/bwrap/bin/bwrap"  # default: bwrap on the machine's PATH
-
-[[machine.machines]]
-name = "lat1"
-labels = ["2v1k"]
-capacity = 8                  # how many runs it holds at once; its beats report capacity less those as free, and the host's load as readings
-service = "compute-lat1"      # the egress service whose halo upstream is listen
-listen = "127.0.0.1:8850"     # where it serves the run API, on loopback
-read = ["/usr", "/etc"]       # required: the folders its runs may read; never the workspace or work
-connect = [443]               # default none: its runs connect to no TCP port
-cache = "/var/lib/ducktape-machine/cache"  # default none: its runs share no build cache
-cache_bound = "200G"          # default none: a requester's cache grows unbounded
-serves = 152                  # default none: it takes any request; else only one whose requester (the egress route's picking account) that ownership policy admits
-toolchains = { "rust-1.96.1" = "/opt/toolchains/rust-1.96.1" }  # each a name and a folder the host holds
 ```
 
 The top level says where the node is reached, what it logs and which CPUs
@@ -1101,9 +785,8 @@ says how much work the node takes on at once and how fast it sends over
 halo; "Reach a node" describes each of its keys, and `ducktape run --help`
 shows each default. A count in `[load]` is above zero, and every count but
 `blob_gatherers` is at most what a tokio semaphore holds. `[consensus]`
-holds the consensus timeouts. `[machine]` names the machines this workspace
-offers as compute ("Run compute work") and, with `on`, has the node run them
-as its child.
+holds the consensus timeouts. A computer's compute settings are its compute
+offer on chain ("Run compute work"), never `node.toml`.
 
 The block time is the network's, from the founding file, so the defaults
 follow it. A view gives up on its leader after the leader timeout and on
@@ -1231,7 +914,9 @@ peers' streams waiting to be taken and the datagrams waiting per peer.
 `--live-linger-ms` is how long a
 closed session's last message gets to reach the client before the connection
 is closed under it. `--egress-lane-backlog` is how many streams egress halo nodes
-opened wait for the node to take them. `--query-fuel` is the fuel one query this node
+opened wait for the node to take them. A member answers every stream's hello with one byte,
+taken or why not (`no_lane`, `critical_unseated`, `unbound`, `backlog_full`), so a stream past
+a lane's backlog fails at its open and a halo's tunnel goes on to the next member. `--query-fuel` is the fuel one query this node
 answers off the chain may burn (`/v1/query` and the node's own reads), the queries it makes
 included; past it the query is refused as a `trap`, "the run spent its fuel". Frames never
 take it: they run on the network's `[limits]`. Without it every such query is still metered,
@@ -1269,35 +954,6 @@ An `Ops` stream sends one held program's merkle boundary nodes, then its raw ope
 `from` to the target's end in pages, then an end; an ask for a hold or range the node does not
 serve is answered with a framed refusal, not a cut. A `Blobs` stream reads one framed list of ids
 and answers each blob framed, or none, in order. Nothing in the node asks this lane yet.
-
-Every node also binds `ducktape/forward` at start, and it carries streams once a vote opens it
-(`Open { name: "ducktape/forward", cap: Client }`). It reaches a service on a member's machine
-that has no public port, such as a build runner's sshd, over the member's halo link, relayed
-when the member is behind a NAT. A call is a frame signed under `ducktape:forward` whose target
-is the service and whose payload is the member node's key. The caller opens the WebSocket
-`GET /v1/forward` on any node and sends the frame as its first message. That node checks the
-signature, the network and the anchor (as fresh as a signed query's), opens a lane stream to
-the member and passes the frame on. The member's node checks the same again, that the frame
-names its own key, and that its own `forward.toml` offers the service and lists the signer,
-all before it connects. A node that knows the anchor's block is finalized but has not applied
-it yet, such as a member a block behind the node the caller took its tip from, checks the anchor
-once it has; an anchor past every block it knows finalized is refused `anchor` at once.
-A signer the service does not list is refused `not_found`, the same
-as for a service the node does not offer, so no key learns what a member forwards:
-
-```toml
-[services.builds]
-address = "127.0.0.1:22"
-signers = ["<the caller's ed25519 key, hex>"]
-```
-
-The node re-reads `forward.toml` on every call, and a missing file offers nothing. The first
-message back is a `wire::Forwarded`: `Opened`, or `Refused` with the reason. Then each binary
-message carries the service's bytes. An empty one ends that direction, and a WebSocket that
-closes before both ends were sent is a cut. `ducktape forward <member key hex> <service>`
-pipes stdin and stdout through it, signed by the active wallet key, so ssh runs it as
-`ProxyCommand`. A stream opened while the link is relayed is cut when a punch replaces the
-relay; the caller opens again.
 
 Live tracks: the relay in every node (`crates/noded/src/live/`) lets a desktop
 client publish and subscribe to tracks of a room off consensus, in what the
@@ -1344,276 +1000,112 @@ ducktape run --listen 127.0.0.1:9000 --http 127.0.0.1:8844 --halo 0.0.0.0:9100  
 
 ## Run compute work
 
-A machine is a resources provider of kind `compute`: an account with a key
-that runs work others place on it through egress: `ducktape machine init` mints `machine.key` in the workspace (mode
-0600) and prints its public half, and the account's owner makes the account
-with identity's `CreateAgent`. `ducktape machine consent --account <n>` then
-prints machine.key's consent to joining account `n`, as the JSON identity's
-`AddKey` takes for its `consent`, and the owner sends that `AddKey`. A
-`machine.key` that is the workspace's `identity.key` is refused.
+Compute is the extension program `compute` (programs
+`crates/halo-extension-compute`). A halo node offers itself by holding a
+placement of compute's halo code with the `process` grant, and the node's owner
+sends compute `Offer` for it: its `labels`, `capacity`, whether it is
+`reserved`, the host folders a run may `read`, its `toolchains` (a name and a
+folder the host holds), the TCP ports a run may `connect` to and its
+`cache_bound`. A run is a compute row (toolchain, command, env, inputs,
+workdir, keep, labels); a placed node whose offer covers the run's labels claims
+it, and its guest hands it to the host as one `process` `Confined` ask that
+carries the run and the offer's confinement. The host keeps no compute settings
+of its own: `node.toml` has no table for it.
 
-`ducktape machine run` runs the machines `[machine]` names (`node.toml`, or
-`--config FILE`), against `--node` or the workspace's node, talking to
-resources and egress in JSON through their schemas. Each machine offers itself
-to resources (`Offer`: kind `compute`, its `labels` and `runner=landlock` and
-`toolchain=<name>` for each toolchain it holds, its `capacity`, reached through
-the egress service `service`, isolated by the Landlock ABI the kernel
-answers), beats every `DEFAULT_WAIT / 2` blocks (`abi::role::egress::DEFAULT_WAIT`),
-counted on the blocks it follows, with its capacity less the runs it holds as
-free and its host's load as readings: `node.<name>.cpu_used_m` (the busy share
-of `/proc/stat` since its last beat, in millicores) and `cpu_m`, `memory_used`
-and `memory` (`/proc/meminfo`, total less available), `disk_used` and `disk`
-(statvfs of its work root), and `network_received` and `network_sent` (bytes
-over the host's `en*`, `eth*` and `wl*` interfaces), each left out when it can't
-be read. Each running run adds `run.<request>.<attempt>.node.<name>` (1),
-`cpu_used_m` (its process tree's CPU time since the last beat, in millicores),
-`memory_used` (the tree's resident bytes) and `disk_used` (the blocks its folder
-and cache layer hold); the machine samples each running run's tree from `/proc`
-on every block it follows, the root's descendants by parent, each one's
-utime+stime plus cutime+cstime of the children it reaped, and its
-`write_bytes`. It withdraws when it stops. A machine that loses its node's block stream
-keeps its runs and run API going and follows again a block time later, as often
-as it takes. On the first block it hears again it beats at once, which makes a
-lapsed offer ready again, and asks resources (`request`) after each run it holds:
-a run whose attempt is no longer placed (lapsed into `lost`, requeued or
-cancelled) is stopped. Resources alone places runs: the machine
-starts each one it is given at once. It serves the run API on `listen`, the
-loopback address the egress halo node beside it calls as `service`'s upstream;
-every call carries the machine's secret (the file `[machine] secret` names) in
-its `ducktape-machine` header and egress's request id in `ducktape-request`,
-from which the machine reads who sent it (egress `Sender`) and which
-resources placement it is (egress `Placed`).
+The host runs each run in a work tree of its own under the placement's folder,
+with its inputs at their paths: `{path, forge: {repo, commit}}`, `{path, files:
+{path, snapshot}}` or `{path, blob}`. A forge input is a repository whose
+`origin` is the forge repository, with every branch fetched into
+`refs/remotes/origin/*` as a clone has them, and then the commit it names,
+cloned over `git-remote-duck`, which must be on the host's `PATH`; a fetch the
+node cuts (git names an early or unexpected EOF, a reset or refused connection,
+or a 502/503/504) is fetched again after 1 s, doubling to 30 s. A toolchain the
+offer does not name is refused. The host tells the guest `Placing`, `Running`
+and `Keeping` as the run moves; a stop from the guest ends the run's whole
+process group.
 
-- `POST /v1/runs` `{toolchain, command, env, inputs, workdir, keep: {to,
-  outputs, kind}, hold, label}`, each input `{path, forge: {repo, commit}}`, `{path, files: {path,
-  snapshot}}` or `{path, blob}`, starts a run named `<machine>-<tag>-<request>`
-  and answers 201 `{run: {name, requester, placement}}`; a toolchain the
-  machine does not hold, or a forge input with no `git-remote-duck` on its
-  `PATH`, is refused 422.
-- `GET /v1/runs/NAME/wait?every=S` streams a `note` as the run places its
-  inputs, runs and keeps its log, an `alive` every `S` seconds (else a quarter
-  egress wait) naming the log's size and last line, and `ended`: `{line,
-  outcome, exit_code, kept, outputs, tail}`. The machine commits a run's log
-  and out once the blobs bundle of their chunks is held, and a run that
-  exited 0 whose log, out or outputs were not kept ends `errored`. A keep step
-  or end report the node does not answer (a 5xx, a cut connection or stream)
-  is tried again after the node's next block, however long the node is away;
-  a refusal ends it at once. A forge input is a repository whose `origin` is
-  the forge repository, with every branch fetched into `refs/remotes/origin/*`
-  as a clone has them, and then the commit it names; a fetch the node cuts (git
-  names an early or unexpected EOF, a reset or refused connection, or a
-  502/503/504) is fetched again after 1 s, doubling to 30 s.
-- `GET /v1/runs/NAME` answers where the run stands, as the event a wait would
-  send now.
-- `DELETE /v1/runs/NAME`, from the run's requester alone, stops a live run and
-  answers its log's tail (the last 80 lines, at most 2048 bytes). A run asked
-  with `hold: true` is let go only once it has ended and its requester has
-  deleted it, so a wait cut short still reads its end; any other run is let go
-  once a wait has sent its end whole.
-
-A machine of a light node (`[light]`, under `POST /v1/prove` below) believes
-no node about who asked a run. Before it answers `POST /v1/runs` it reads the
-block egress made the request in (the `made` of egress `request`), waits for
-a close at or after it (a block's stamp, else an epoch's opening), and checks the
-request's egress `sender` and `picked` rows as the node named them, through
-`/v1/prove` and the `light` crate: the block that settles the close, finalized by more
-than a third of the set it trusts, its roots, and each row's op proof under
-egress's root. A read the node pages (`before`) goes on under a newer close,
-since a log only grows and a page below `before` reads the same there, once the
-close it paged under was at or after the height it reads from; one that paged
-below that height starts again from the newest op of the newer close. Egress drops those rows when the request ends, so the machine
-holds the request open until that close proves them: a light run's start
-waits a few blocks where blocks stamp, else up to one epoch. A close after the call that holds neither refuses the
-request 403 as forged, and nothing of it runs. The trust moves to each epoch it
-takes.
-
-When a run ends, its log goes into files under `keep.to` as one commit, with
-every file it wrote to `$OUT` unless `keep.outputs` is `blobs` or `keep.kind`
-names a blob kind: then it puts each as a held blob of that kind (`output`
-when `outputs: blobs` names none) and names it in the end (`{path, blob,
-size}`), so code a run builds is held as kind `program` under its code id
-with no put of its bytes through a block. `keep.kind` with `outputs: files` is
-refused. Exit 0 is `passed`, any other exit or a signal `failed`, a run it was
-told to stop `cancelled`, and one it could not start or wait for `errored`;
-the machine reports that outcome to resources, with readings: `wall_ms` (from
-the call that started it), `cpu_ms` and `disk_written` (its tree's CPU time and
-`write_bytes` as of the last block it was sampled on, each process's own plus
-the children it reaped), `memory_peak` (the most its tree held on any block)
-and, when cargo locked a profile folder in its cache layer, `cache_compiled`
-(the `.fingerprint` units the run wrote there); one that can't be read is left
-out. It reads its kind first and sends only the readings the kind names as
-provider meters, so a kind without them still records the run's end. Once egress
-vouched for who asked, the machine describes the run to resources (`Describe`,
-a blob of kind `card`): `{pod, node, requester, label, inputs, containers:
-[{name: run, image: toolchain, command, workdir, env names}], kept}`, never an
-env value.
-
-Each run starts inside bubblewrap (`[machine] bwrap`, an absolute path, else
-`bwrap` found on the machine's `PATH` at start; 0.10 or later, for `--overlay`),
-started from `/` with no environment at all: in user, pid, ipc and uts
-namespaces of its own and a mount namespace that binds only the machine's
-`read` paths, the machine's own program and the run's `work`, `out`, `tmp`
-and `cache`, dying with the machine. Its `/proc` (of its own pid namespace)
+Each run starts inside bubblewrap (`bwrap` found on the host's `PATH`; 0.10 or
+later, for `--overlay`), started from `/` with no environment at all: in user,
+pid, ipc and uts namespaces of its own and a mount namespace that binds only
+the offer's `read` paths, the halo's own program and the run's `work`, `out`,
+`tmp` and `cache`, dying with the halo. Its `/proc` (of its own pid namespace)
 and `/dev` are its own, so a `read` path beneath either is never bound over
-them. Inside it `ducktape machine confine` sets
-Landlock and seccomp and execs the command with exactly the environment below,
-which the machine writes to the run's `env` file (mode 0600, bound read-only);
-nothing a requester asks for reaches bubblewrap or `confine`, and an `env` name
-holding `=` or NUL, or a value holding NUL, is refused. The machine tries bubblewrap at
-start, with each machine's cache overlay, and refuses to run where it can't.
+them. Inside it `halo confine` sets Landlock and seccomp and execs the command
+with exactly the environment below, which the host writes to the run's `env`
+file (mode 0600, bound read-only); nothing a requester asks for reaches
+bubblewrap or `confine`, and an `env` name holding `=` or NUL, or a value
+holding NUL, is refused. A confined run starts only on Linux.
 
-Where pasta is found (`[machine] pasta`, an absolute path, else `pasta` on the
-machine's `PATH` at start), bubblewrap starts under `pasta --config-net --quiet
---foreground --no-map-gw -t none -u none -T none -U none`, so each run has a
-network namespace of its own: its own loopback, a copy of the host's address
-with a route out through pasta, nothing forwarded in, and no gateway address
-mapped to the host's loopback. There a run may bind and listen on any address,
-which only the run reaches. So that it reaches its own listeners, it may also
-connect to the ephemeral ports (`ip_local_port_range`), and since Landlock
-holds a connect by port alone, that range is open on every address it routes to.
-It keeps the host's uid and gid, and its `/etc/resolv.conf` names the
-nameservers that answered as it started, with `options use-vc no-aaaa`, since
-the namespace has no IPv6: the IPv4 ones outside loopback that the host's
-`/etc/resolv.conf` and systemd's `/run/systemd/resolve/resolv.conf` name, then
-1.1.1.1, 8.8.8.8 and 9.9.9.9, each asked a root NS query over TCP within 2 s.
-When none answers the machine logs `machine_no_nameserver` and names them all. Where AppArmor
-restricts unprivileged user namespaces, pasta needs a profile allowing
-`userns`, as bubblewrap's has. Without pasta a run shares the host's network
-and binds nothing.
+Where `pasta` is on the host's `PATH`, bubblewrap starts under `pasta
+--config-net --quiet --foreground --no-map-gw -t none -u none -T none -U none`,
+so each run has a network namespace of its own: its own loopback, a copy of the
+host's address with a route out through pasta, nothing forwarded in, and no
+gateway address mapped to the host's loopback. There a run may bind and listen
+on any address, which only the run reaches. So that it reaches its own
+listeners, it may also connect to the ephemeral ports (`ip_local_port_range`),
+and since Landlock holds a connect by port alone, that range is open on every
+address it routes to. Its `/etc/resolv.conf` names the nameservers that
+answered as it started, with `options use-vc no-aaaa`, since the namespace has
+no IPv6. Where AppArmor restricts unprivileged user namespaces, pasta needs a
+profile allowing `userns`, as bubblewrap's has. Without pasta a run shares the
+host's network and binds nothing.
 
-A run works in a work tree under
-`<work>/<machine>/<run>-<attempt>/` (`work` in `[machine]`, else `machine`
-inside the workspace: a workspace at `/data` runs in `/data/machine`, so a node
-whose workspace sits in a folder it can't write still runs work). The machine
-makes a missing `work` with mode 0700 and refuses one that isn't a folder its
-user owns with no access for group or others, or that is a symlink. It then
-resolves both paths and refuses a `work` that is the workspace or holds it.
-`ducktape machine run` runs only on Linux, where it can keep each run private;
-elsewhere it refuses to start. A run's
-inputs sit at their paths inside its work tree, it runs in a process group of its
-own under umask 077, and with an environment of only `OUT`, `WORK`, `CACHE`,
-`TMPDIR` and `HOME` (both its `tmp`), `RES_OPTIONS=use-vc`, its toolchain's
-and the workload's `env`. A run names a toolchain from the machine's
-`toolchains` (a name and a folder the host holds); the folder joins `read`,
-its `bin` comes first on the run's `PATH` (then `/usr/bin` and `/bin`), and
-each `NAME=VALUE` line of its `env` file is set with `${TOOLCHAIN}`,
-`${WORK}`, `${OUT}`, `${TMPDIR}` and `${CACHE}` filled in. Without a
-toolchain the command is found on the machine's `PATH`, and what it starts
-sees none. It runs as the node's user, confined
-by Landlock before it execs: it may write only its own `work`, `out` and
-`tmp` (where `TMPDIR` points unless the workload's `env` names one) and
-`/dev/null`, `/dev/zero` and `/dev/full`; read and execute only beneath the
-folders the machine's `read` lists, its own `/proc`, and `/dev/random` and
-`/dev/urandom`;
-connect only to the TCP ports `connect` lists, on any host, and bind or
-listen on none unless its network is its own (above);
-signal no process, and reach no abstract unix socket, outside its run; and
-make no socket but a stream TCP one or an unnamed `socketpair`, since a
-seccomp filter refuses unix, UDP, raw and every other socket, `listen` and
-io_uring, with EPERM. With no UDP a run resolves names over TCP: glibc does under
-`RES_OPTIONS=use-vc` where `connect` lists 53, and a musl userland resolves
-none. So it can't read
-the workspace's keys or another run's folder. `read` is required. At start the
-machine refuses a `read` path that does not resolve, or that is, holds or lies
-inside the workspace, `work` or a machine's `cache`, and refuses to run on a kernel
-without Landlock, below ABI 6 (Linux 6.12) or without seccomp; it logs the ABI and the rules
-it applies (`machine_confined`), and a run the kernel would not confine is
-never started. The host still fences what neither covers, the address
-behind an allowed port, SysV IPC and metadata changes (mode, owner, times),
-with its network policy and a read-only key mount. A run has the machine's
-CPU and memory. A stop, and the end of the command, ends the whole group.
+A run's environment is only `OUT`, `WORK`, `CACHE`, `TMPDIR` and `HOME` (both
+its `tmp`), `RES_OPTIONS=use-vc`, its toolchain's and the workload's `env`. A
+toolchain's folder joins `read`, its `bin` comes first on the run's `PATH`
+(then `/usr/bin` and `/bin`), and each `NAME=VALUE` line of its `env` file is
+set with `${TOOLCHAIN}`, `${WORK}`, `${OUT}`, `${TMPDIR}` and `${CACHE}` filled
+in. It runs as the halo's user under umask 077, confined by Landlock before it
+execs: it may write only its own `work`, `out` and `tmp` and `/dev/null`,
+`/dev/zero` and `/dev/full`; read and execute only beneath the `read` folders,
+its own `/proc`, and `/dev/random` and `/dev/urandom`; connect only to the TCP
+ports `connect` lists, on any host, and bind or listen on none unless its
+network is its own (above); signal no process, and reach no abstract unix
+socket, outside its run; and make no socket but a stream TCP one or an unnamed
+`socketpair`, since a seccomp filter refuses unix, UDP, raw and every other
+socket, `listen` and io_uring, with EPERM. With no UDP a run resolves names
+over TCP: glibc does under `RES_OPTIONS=use-vc` where `connect` lists 53, and a
+musl userland resolves none. A run the kernel would not confine is never
+started.
 
-A machine with a `cache` keeps a build cache there for each requester, under
-`accounts/<account>`, that each run of that requester sees at `$CACHE`, so no
-run reads what another account's runs wrote; at start it clears all else under
-`cache`. Each requester's cache is numbered versions, each read-only once made. A run sees the newest
-through an overlay of its own whose upper layer only it writes; when the run
-passes, the machine makes the next version from hard links to the newest with
-that layer applied (its whiteouts removing, an opaque folder replacing), and
-a failed run's layer is dropped. A version neither newest nor seen by a run is
-removed, and a layer left by a stopped machine is cleared at its start. With
-`cache_bound` set, a passed run's new version is sized (each file once) and,
-past the bound, followed by an empty version, so the next run builds cold and
-the full one is removed once no run sees it; a run that saw a version from
-before that merges nothing. A toolchain's `env` points a tool's cache into it, as `CARGO_HOME=${CACHE}/cargo`.
+The host keeps a build cache under the placement's folder for each requester,
+which each run of that requester sees at `$CACHE`, so no run reads what another
+account's runs wrote. Each requester's cache is numbered versions, each
+read-only once made. A run sees the newest through an overlay of its own whose
+upper layer only it writes; when the run passes, the host makes the next
+version from hard links to the newest with that layer applied, and a failed
+run's layer is dropped. With `cache_bound` set, a passed run's new version is
+sized and, past the bound, followed by an empty version, so the next run builds
+cold. A toolchain's `env` points a tool's cache into it, as
+`CARGO_HOME=${CACHE}/cargo`.
 
-A run that made commits lists each as a line `<repo> <commit> <path>` in
-`$OUT/commits`, `<path>` being the repository's work tree as the run's inputs
-name it. Each is packed against the repository's remote refs, which forge
-already holds, into `/shared/compute/packs/<repo>/<commit>.pack` in the run's files
-commit, and a line the machine can't pack is named in the run's summary (`not
-packed: …`). Such a repository and its objects lie inside the run's folder,
-with no link among the objects, no `commondir` and no
-`objects/info/alternates`, so a run never has the machine publish objects from
-elsewhere on its host. A forge input whose commit forge lacks is filled from
-its pack: the machine lays the pack into the repository and checks the commit
-out again.
+When a run ends the host puts its log and every file it wrote to `$OUT` as
+chunk blobs and answers the guest `Kept`: the outcome (exit 0 is `passed`, any
+other exit or a signal `failed`, a run it was told to stop `cancelled`, one it
+could not start or wait for `errored`), the exit code, a summary line, the
+log's tail, the files to commit under `keep.to` and, where `keep.outputs` is
+`blobs` or `keep.kind` names a blob kind, each output as a held blob of that
+kind (`{path, blob, size}`), so code a run builds is held as kind `program`
+under its code id with no put of its bytes through a block. A run that made
+commits lists each as a line `<repo> <commit> <path>` in `$OUT/commits`; each
+is packed against the repository's remote refs into the run's files commit, and
+a line the host can't pack is named in the summary (`not packed: …`). A forge
+input whose commit forge lacks is filled from its pack.
 
-The machine and every `ducktape` command ask the node through a patient client:
-a refused, reset or cut connection, a cut answer and a 429, 502, 503 or 504 are
-the node being away (a roll, a restart, its proxy's 502s), and the same request
-is asked again after 1 s, doubling to 30 s, until the node answers. Any other
-answer, a refusal or a 500 included, is returned at once (`node_away` logs
-each pause).
+Every `ducktape` command asks the node through a patient client: a refused,
+reset or cut connection, a cut answer and a 429, 502, 503 or 504 are the node
+being away (a roll, a restart, its proxy's 502s), and the same request is asked
+again after 1 s, doubling to 30 s, until the node answers. Any other answer, a
+refusal or a 500 included, is returned at once (`node_away` logs each pause).
 
-When the machine starts it reports as errored every claim resources holds on its
-offer from before the block it started at (`machine_ghost_ended`): it has no run
-of them, so a run of before the start, or one whose start never reached it,
-would otherwise hold a slot and keep a drain from ever ending. A claim picked
-since may be a run on its way, and is left to run.
-
-SIGUSR1 drains the machine: it withdraws its offers, so resources places
-nothing new on them, and goes on beating, running and reporting what it holds.
-At each block it checks whether it is idle: every run it holds has ended, its
-log and out kept and its outcome reported to resources, and resources reads
-each offer as `Gone`. Then it logs `machine_drained` and stops, so its binary
-can be swapped and it restarted with no run lost. A run whose end nobody has
-waited for yet, or a held run nobody let go, does not keep it draining: its end
-is in files and in resources. SIGTERM or SIGINT stops it at once, draining or
-not.
-
-When the machine stops it first stops every run it holds (their folders stay
-under `work`) and withdraws its offers. bubblewrap's `--die-with-parent` ends
-a run whose machine is killed outright; resources hears nothing of it and
-places its request again once the offer lapses. A run's folder is removed once
-its log and outputs are kept, and never before: a folder kept because keeping
-failed is named in the run's end. An `out` that is a symlink is refused.
-When another commit lands first, the outputs are committed again on the new
-head (`machine_commit_stale`, logged at the first attempt and each power of
-two). The machine starts and ends each run in a task of its own, and the work
-on a run's files that grows with them (making its folder fresh, writing
-inputs, listing, cutting and hashing outputs, removing folders) runs on
-tokio's blocking pool, so neither the network nor that disk work holds back
-the loop that beats. A task that panics is settled: what it started is
-stopped as on the machine's own stop.
-
-A machine attaches to a halo node, never to a member node: `ducktape machine
-run --node <halo node http>` reads the chain and sends its ops through that halo
-node (the node API on a halo node's computer, under Answer calls outside the
-chain). It runs on `cpus` (else the CPUs `block_cpus` leaves to the rpc runtime)
-at `nice`, and under `memory`: in a cgroup v2 child `machine` of its own cgroup
-(`memory.max`, and `cpuset.cpus` where the cpuset controller is there) when that
-cgroup delegates the memory controller to its children or lets the machine turn
-it on, otherwise as each process's address-space limit, which bounds each
-process's virtual size, not their sum. A machine running as a systemd service
-holds processes in its own cgroup, so the kernel refuses to turn the controller
-on there and the cap is the address-space limit. The `machine_limits` event says which (`memory`:
-`cgroup`, `rlimit` or `none`) and why (`reason`: `memory_unset`,
-`cgroup_made`, `cgroup_root`, `cgroup_v1`, `cgroup_unread`,
-`memory_undelegated`, `cgroup_unmade` or `cgroup_unset`). `cpus`, `nice` and
-`memory` are applied only on Linux; elsewhere a machine with any of them set
-refuses to start. The machine itself sits in the leaf `machine/agent`, and a
-run inherits all of these limits. `ducktape run` runs a full node's own halo
-node beside it, keyed by `halo/identity.key` in its node keys folder: the
-workspace, or the folder `--node-keys` names. It mints that key at start only
-where the keys are the workspace's own (setup's Found mints it too), so a
-workspace made before halo nodes still serves its egress; a node whose
-`--node-keys` folder holds no `halo/identity.key` refuses to start rather than
-serve under a key egress names for nothing. On a founder computer that offers compute,
-`ducktape run` runs the machines `[machine]` names in its own process, attached
-to that halo node; there `cpus`, `nice` and `memory` are
-refused, since they would bound the node as well. The `on` key is gone: a
-`node.toml` that still sets it is refused by name.
+`ducktape run` runs a full node's own halo node beside it, keyed by
+`halo/identity.key` in its node keys folder: the workspace, or the folder
+`--node-keys` names. It mints that key at start only where the keys are the
+workspace's own (setup's Found mints it too, and answers its public key in
+`Founded`, with the host folders a run there may read, so the founder's app can
+place compute on it and offer it), so a workspace made before halo nodes still
+serves; a node whose `--node-keys` folder holds no `halo/identity.key` refuses
+to start rather than serve under a key nothing names.
 
 ## Use a network
 
@@ -1636,9 +1128,6 @@ ducktape programs                       # every program and its code blob
 ducktape blob get sha256:…              # a blob's framed bytes
 ducktape blob put code.wasm --kind program --wait  # put a bundle, print its ids, wait until it is held
 ducktape blob unpack                    # with the node stopped, every blob back as one file, for an older build
-ducktape machine init                   # mint machine.key and print its public key
-ducktape machine consent --account 64   # machine.key's consent to joining account 64, as AddKey's JSON
-ducktape machine run                    # offer the machines [machine] names as compute and run what resources places
 ```
 
 A query is a call to a program's `query`, which changes nothing. A signed
@@ -1646,7 +1135,11 @@ query is a frame signed under the namespace `ducktape:query`
 (`node::Frame::sign_query`), never under `ducktape:frame`, which every op
 signs under: `/v1/submit` takes only an op's signature and `/v1/query` only a
 query's, so neither runs as the other. `/v1/query` takes a borsh
-`noded::wire::Query { layer, ask }`. `Ask::Signed(frame)` runs as
+`noded::wire::Query { layer, ask }`. `/v1/scan` takes the same `Query` whose
+payload is a borsh `abi::Scan { lo, hi, reverse, limit }`, signed, anchored
+and judged by the read lists as a query of its target is, and answers that
+program's raw entries in the range (`Vec<abi::Entry>`), at most `MOST_LISTED`;
+it is what a halo proves its placed programs' reads from. `Ask::Signed(frame)` runs as
 `Origin::External` of its signer, while its anchor is one of the last
 `host::ANCHOR_WINDOW` blocks, as an op's must be, so a captured query is not
 read again later. `Ask::Unsigned { target, payload }` is
@@ -1699,7 +1192,7 @@ contract at R only once every client channel has published a build that speaks
 it. Before it stamps, it reads `contract/<contract>/<client>.json` at
 `--clients` (the ducktape publisher, `https://dl.ducktape.industries`, unless
 named) for each of `noded::CLIENTS`: `desktop-stable`, `desktop-nightly`,
-`phone`, `web` and `harness-extension-local`. Each is a JSON object whose `client` and
+`phone` and `web`. Each is a JSON object whose `client` and
 `contract` name that channel and that contract. While any of them is missing or
 names something else, the roll is refused, naming each one. A node behind R
 that syncs from a source already on the contract follows a network that rolled,
@@ -1937,7 +1430,7 @@ second frame. `op --land --preconfirm` answers the landed JSON with the
 prediction under `preconfirmed`.
 A frame predicted to fail is still relayed and waits for a block. `blob put`,
 votes, `ducktape halo` and `ducktape clear-halo` never preconfirm. `ducktape logs`,
-`ducktape log-filter`, `ducktape egress reload`, `ducktape metrics` and
+`ducktape log-filter`, `ducktape metrics` and
 `ducktape shutdown` operate the node; the mutating ones are signed with the
 node's own identity key. Each verb's
 `--help` carries the rest.
@@ -2094,8 +1587,7 @@ given (`--node`, or a halo node's `source`). It believes none of them. It keeps
 its trust in the workspace's `light.trust`, moves it at each epoch close a source
 proves (the block that settles it, finalized by more than a third of the set it trusts),
 checks every row it reads under that close's roots, and asks the next source when
-one fails or answers what does not check. A machine and a halo node of the
-workspace share it. A light halo node opens the egress lane only to relays in the
+one fails or answers what does not check. A light halo node opens the egress lane only to relays in the
 validator set it proved, whatever `--node` lists; calls each request with the body
 its sources give for the request's blob ids, each part checked against its id,
 never the relay's. At the first close at or after the tip its own sources' heads
