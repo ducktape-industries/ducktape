@@ -68,7 +68,7 @@ async fn forge(talk: &Talk) -> Result<Forge, String> {
     let chain = format!("{}-{}", status.network, hex::encode(&status.genesis[..4]));
     Ok(Forge {
         chain,
-        node: talk.client.base().to_owned(),
+        node: talk.reachable_base.clone(),
     })
 }
 

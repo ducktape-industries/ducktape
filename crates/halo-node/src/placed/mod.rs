@@ -38,6 +38,11 @@ pub(crate) const TARGET: &str = "ducktape::placed";
 const FOLDERS: &str = "placed";
 const LOGS: &str = "process-logs";
 
+pub(crate) struct NodeApi {
+    pub(crate) client: Client,
+    pub(crate) reachable_base: String,
+}
+
 pub(crate) struct Host {
     served: Arc<Served>,
     me: Vec<u8>,
@@ -84,7 +89,7 @@ pub(crate) async fn hosted(host: Option<Host>) -> Result<()> {
 
 impl Host {
     pub(crate) fn new(
-        client: Client,
+        api: NodeApi,
         light: Arc<LightNode>,
         key: PrivateKey,
         network: String,
@@ -94,7 +99,8 @@ impl Host {
     ) -> Host {
         let me = key.public_key().as_ref().to_vec();
         let served = Served {
-            client,
+            client: api.client,
+            reachable_base: api.reachable_base,
             key,
             network,
             runtime: Runtime::new(Limits {

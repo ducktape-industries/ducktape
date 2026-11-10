@@ -46,6 +46,7 @@ pub async fn serve<E: commonware_runtime::Metrics>(
     udp: std::net::UdpSocket,
 ) -> Result<()> {
     let key = workspace.identity()?;
+    let reachable_base = reachable_base(http.local_addr()?);
     let [member, attached] = mesh::tunnels(workspace.dir())?;
     let client = member.client()?.asking_as(key.clone());
     let light = workspace
@@ -94,7 +95,10 @@ pub async fn serve<E: commonware_runtime::Metrics>(
     let serving = axum::serve(listener, app).into_future();
     let host = light.map(|light| {
         placed::Host::new(
-            client.clone(),
+            placed::NodeApi {
+                client: client.clone(),
+                reachable_base,
+            },
             light,
             key,
             network,
@@ -109,3 +113,19 @@ pub async fn serve<E: commonware_runtime::Metrics>(
         hosted = placed::hosted(host) => hosted,
     }
 }
+
+fn reachable_base(bound: std::net::SocketAddr) -> String {
+    let ip = match bound.ip() {
+        std::net::IpAddr::V4(ip) if ip.is_unspecified() => {
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        }
+        std::net::IpAddr::V6(ip) if ip.is_unspecified() => {
+            std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+        }
+        ip => ip,
+    };
+    format!("http://{}", std::net::SocketAddr::new(ip, bound.port()))
+}
+
+#[cfg(test)]
+mod tests;

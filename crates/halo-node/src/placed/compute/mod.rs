@@ -44,6 +44,7 @@ pub(crate) fn blob_id(text: &str) -> Result<abi::BlobId, String> {
 
 pub(crate) struct Talk {
     pub(crate) client: node_client::Client,
+    pub(crate) reachable_base: String,
     pub(crate) key: commonware_cryptography::ed25519::PrivateKey,
 }
 

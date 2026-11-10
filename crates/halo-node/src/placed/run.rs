@@ -35,6 +35,7 @@ use crate::{LightNode, Seek, Sought};
 
 pub(crate) struct Served {
     pub(crate) client: Client,
+    pub(crate) reachable_base: String,
     pub(crate) key: PrivateKey,
     pub(crate) network: String,
     pub(crate) runtime: Runtime,
@@ -403,6 +404,7 @@ async fn process_asked(
     let logs = served.logs.join(placement.id.to_string());
     let talk = super::compute::Talk {
         client: served.client.clone(),
+        reachable_base: served.reachable_base.clone(),
         key: served.key.clone(),
     };
     served
