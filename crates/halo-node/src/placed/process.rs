@@ -218,6 +218,8 @@ impl Processes {
         confined: Confined,
     ) -> Result<Started, Refusal> {
         let root = dir.join("compute");
+        super::compute::group::private_root(&root)
+            .map_err(|error| failed(format!("the runs' folder is not private: {error}")))?;
         let cache = self.cache_of(service, &root, confined.cache_bound)?;
         let id = self.numbered();
         let log = root.join("runs").join(&confined.name).join("log");

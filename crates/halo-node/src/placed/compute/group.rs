@@ -40,22 +40,29 @@ pub fn own_group(_: &mut Command) {}
 
 #[cfg(target_os = "linux")]
 pub fn private_root(root: &std::path::Path) -> std::io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+    use rustix::fs::{Mode, OFlags};
+    use std::os::unix::fs::DirBuilderExt as _;
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(root)?;
-    let meta = std::fs::symlink_metadata(root)?;
-    let folder = meta.file_type().is_dir();
-    let ours = meta.uid() == rustix::process::getuid().as_raw();
-    let private = meta.mode() & 0o077 == 0;
-    if folder && ours && private {
-        return Ok(());
+    let refused = |why: String| {
+        std::io::Error::other(format!(
+            "{} is not a folder this user owns ({why})",
+            root.display()
+        ))
+    };
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let folder =
+        rustix::fs::open(root, flags, Mode::empty()).map_err(|error| refused(error.to_string()))?;
+    let stat = rustix::fs::fstat(&folder)?;
+    if stat.st_uid != rustix::process::getuid().as_raw() {
+        return Err(refused(format!("owned by uid {}", stat.st_uid)));
     }
-    Err(std::io::Error::other(format!(
-        "{} is not a folder this user alone may enter (owned by it, no access for group or others, no symlink)",
-        root.display()
-    )))
+    if stat.st_mode & 0o077 != 0 {
+        rustix::fs::fchmod(&folder, Mode::from_raw_mode(0o700))?;
+    }
+    Ok(())
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -91,17 +98,21 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_work_root_is_made_private_and_one_that_is_not_ours_alone_is_refused() {
+    fn a_work_root_is_made_private_even_when_made_open_first_and_a_symlink_is_refused() {
         use std::os::unix::fs::PermissionsExt as _;
+        let mode = |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("work");
         private_root(&root).unwrap();
-        let mode = std::fs::metadata(&root).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o700);
-        private_root(&root).unwrap();
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(private_root(&root).is_err());
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(mode(&root) & 0o777, 0o700);
+        let open = dir.path().join("open");
+        std::fs::create_dir_all(open.join("cache")).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+        private_root(&open).unwrap();
+        assert_eq!(mode(&open) & 0o777, 0o700);
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+        assert!(private_root(&file).is_err());
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&root, &link).unwrap();
         assert!(private_root(&link).is_err());
