@@ -17,6 +17,7 @@ halo-lane = { workspace = true }
 futures = { workspace = true }
 halo = { workspace = true }
 hex = "0.4"
+host = { workspace = true }
 identity = { workspace = true }
 ignore = "0.4"
 libc = "0.2"

@@ -2550,6 +2550,10 @@ pub mod role {
             [b"relays/".as_slice(), &link.to_be_bytes()].concat()
         }
 
+        pub fn halos_key() -> Vec<u8> {
+            b"halos".to_vec()
+        }
+
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
         pub struct Packet {
             pub source: LinkId,
@@ -2680,7 +2684,8 @@ pub mod role {
             pub validators: Vec<Vec<u8>>,
         }
 
-        /// A halo running this network's crosspond placement for a link, reached at `at`.
+        /// A halo running a network's crosspond placement, reached at `at`: under `Relays` the
+        /// other network's for a link, under `Halos` this network's own.
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
         pub struct Relay {
             pub key: Vec<u8>,
@@ -2789,8 +2794,8 @@ pub mod role {
                 header: Header,
                 peer: LinkId,
                 opened: StateProof,
-                relays: Vec<Relay>,
-                relays_proof: StateProof,
+                halos: Vec<Relay>,
+                halos_proof: StateProof,
             } = 13,
             Door {
                 door: Option<Door>,
@@ -2801,6 +2806,9 @@ pub mod role {
                 header: Header,
                 opened: StateProof,
             } = 15,
+            Halos {
+                halos: Vec<Relay>,
+            } = 16,
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -2843,6 +2851,7 @@ pub mod role {
                 after: Option<LinkId>,
                 limit: Option<u32>,
             } = 14,
+            Halos = 15,
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -2866,6 +2875,7 @@ pub mod role {
             } = 11,
             Low(Option<u64>) = 12,
             Door(Option<Door>) = 13,
+            Halos(Vec<Relay>) = 15,
         }
     }
 }

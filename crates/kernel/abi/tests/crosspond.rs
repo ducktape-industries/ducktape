@@ -1,8 +1,8 @@
 use abi::Refusal;
 use abi::role::crosspond::{
     Acked, CertificateKind, Door, Header, Holder, LinkId, Op, Opened, Packet, Proven, ProvenAck,
-    ProvenLow, Query, Reply, Settled, StateProof, Status, commitment_key, low_key, opened_key,
-    relays_key, settled_key,
+    ProvenLow, Query, Relay, Reply, Settled, StateProof, Status, commitment_key, halos_key,
+    low_key, opened_key, relays_key, settled_key,
 };
 
 fn tag(value: &impl borsh::BorshSerialize) -> u8 {
@@ -105,7 +105,7 @@ fn settled_and_low_keys_name_their_link_and_order_by_sequence_number() {
 }
 
 #[test]
-fn the_opened_and_relays_rows_sit_under_the_writers_link() {
+fn the_opened_and_relays_rows_sit_under_the_writers_link_and_the_halos_row_beside_them() {
     assert_eq!(
         opened_key(5),
         [b"opened/".as_slice(), &5u64.to_be_bytes()].concat()
@@ -114,6 +114,7 @@ fn the_opened_and_relays_rows_sit_under_the_writers_link() {
         relays_key(5),
         [b"relays/".as_slice(), &5u64.to_be_bytes()].concat()
     );
+    assert_eq!(halos_key(), b"halos".to_vec());
     let opened = Opened {
         network: [1; 32],
         peer: Some(7),
@@ -314,8 +315,8 @@ fn the_crosspond_role_takes_its_ops_at_their_tags() {
                 header: header(),
                 peer: 9,
                 opened: proof(),
-                relays: Vec::new(),
-                relays_proof: proof(),
+                halos: Vec::new(),
+                halos_proof: proof(),
             },
         ),
         (
@@ -334,6 +335,15 @@ fn the_crosspond_role_takes_its_ops_at_their_tags() {
                 peer: 9,
                 header: header(),
                 opened: proof(),
+            },
+        ),
+        (
+            16,
+            Op::Halos {
+                halos: vec![Relay {
+                    key: vec![3; 32],
+                    at: "halo.example:9100".into(),
+                }],
             },
         ),
     ];
@@ -390,6 +400,7 @@ fn the_crosspond_role_asks_and_answers_at_its_tags() {
                 limit: None,
             },
         ),
+        (15, Query::Halos),
     ];
     for (expected, query) in queries {
         assert_eq!(tag(&query), expected, "{query:?}");
@@ -423,6 +434,7 @@ fn the_crosspond_role_asks_and_answers_at_its_tags() {
         ),
         (12, Reply::Low(Some(2))),
         (13, Reply::Door(None)),
+        (15, Reply::Halos(Vec::new())),
     ];
     let holders = [
         Holder::Vote,

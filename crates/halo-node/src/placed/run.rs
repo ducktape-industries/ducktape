@@ -269,6 +269,7 @@ impl Host for Hosted<'_> {
             HostOp::Query { program, request } => {
                 HostReply::Query(self.query(&program, request).await)
             }
+            HostOp::Crypto(op) => host::serve_crypto(op),
             HostOp::BlobGet(id) => match self.blob(id).await {
                 Ok(blob) => HostReply::Blob(blob),
                 Err(refusal) => HostReply::Refused(refusal),
