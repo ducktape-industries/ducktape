@@ -83,3 +83,25 @@ fn a_target_no_host_serves_is_refused_and_an_unread_ask_too() {
     assert_eq!(refused.reason, reason::UNSUPPORTED);
     assert!(needed(PROCESS, &[0xFF]).is_err());
 }
+
+#[test]
+fn a_listed_row_is_served_as_proven_and_one_the_chain_holds_not_is_dropped() {
+    let rows = vec![
+        Row {
+            key: b"q/1".to_vec(),
+            value: b"relayed".to_vec(),
+        },
+        Row {
+            key: b"q/2".to_vec(),
+            value: b"relayed".to_vec(),
+        },
+    ];
+    let found = vec![Sought::Written(b"proven".to_vec()), Sought::Missing];
+    assert_eq!(
+        held("model", rows, found),
+        vec![Row {
+            key: b"q/1".to_vec(),
+            value: b"proven".to_vec(),
+        }]
+    );
+}

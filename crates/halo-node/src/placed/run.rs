@@ -29,9 +29,9 @@ use tokio::sync::{Semaphore, mpsc, watch};
 
 use super::lane::{Held, Lanes, Peer};
 use super::workdir::Reach;
-use super::{TARGET, http, process, proven, secrets, workdir};
-use crate::LightNode;
+use super::{TARGET, http, process, secrets, workdir};
 use crate::mesh::vouched;
+use crate::{LightNode, Seek, Sought};
 
 pub(crate) struct Served {
     pub(crate) client: Client,
@@ -87,6 +87,7 @@ struct Hosted<'a> {
     grants: &'a [Capability],
     client: &'a Client,
     light: &'a LightNode,
+    head: u64,
     awaited: VecDeque<(Ticket, String, Vec<u8>)>,
     tickets: Ticket,
 }
@@ -165,6 +166,44 @@ fn unserved(op: &HostOp) -> Refusal {
     )
 }
 
+async fn proven_rows(
+    light: &LightNode,
+    program: &str,
+    rows: Vec<Row>,
+    after: u64,
+) -> Result<Vec<Row>, String> {
+    let sought: Vec<Seek> = (rows.iter())
+        .map(|row| Seek {
+            key: row.key.clone(),
+            value: None,
+        })
+        .collect();
+    let found = light.seek(program, &sought, after).await?;
+    Ok(held(program, rows, found))
+}
+
+fn held(program: &str, rows: Vec<Row>, found: Vec<Sought>) -> Vec<Row> {
+    rows.into_iter()
+        .zip(found)
+        .filter_map(|(row, found)| match found {
+            Sought::Written(value) => Some(Row {
+                key: row.key,
+                value,
+            }),
+            Sought::Missing => {
+                tracing::warn!(
+                    target: TARGET,
+                    event = "row_unproven",
+                    program,
+                    key = %abi::hex(&row.key),
+                    "a relay listed a row the chain holds at no close at or after the run's head"
+                );
+                None
+            }
+        })
+        .collect()
+}
+
 impl Hosted<'_> {
     fn granted(&self, any: &[Capability]) -> Result<(), Refusal> {
         let held = any
@@ -196,8 +235,7 @@ impl Hosted<'_> {
             .await
             .map_err(|error| unread(error.to_string()))?;
         let (rows, next) = page(&scan, entries);
-        let row = |row: &Row| (row.key.clone(), row.value.clone());
-        let rows = proven(self.light, program, rows, row)
+        let rows = proven_rows(self.light, program, rows, self.head)
             .await
             .map_err(unread)?;
         Ok(abi::encode(&Rows { rows, next }))
@@ -296,6 +334,7 @@ async fn run(served: &Served, placed: &Placed, event: Event, head: Head) -> Resu
         grants: &placement.grants,
         client: &served.client,
         light: &served.light,
+        head: head.height,
         awaited: VecDeque::new(),
         tickets: 0,
     };
