@@ -51,7 +51,6 @@ impl Wait {
             | HostOp::Defer
             | HostOp::Resume { .. }
             | HostOp::Client
-            | HostOp::EmitForeign { .. }
             | HostOp::Replay(_)
             | HostOp::Carry { .. } => None,
         }

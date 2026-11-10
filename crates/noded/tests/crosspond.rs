@@ -11,7 +11,7 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 
 use abi::role::crosspond::{
-    CertificateKind, Header, Link, Op, Packet, Proven, ProvenAck, Query, Receipt, Reply,
+    CertificateKind, Header, Link, LinkId, Op, Packet, Proven, ProvenAck, Query, Receipt, Reply,
     commitment_key, low_key, settled_key,
 };
 use abi::role::{self, halo, validators};
@@ -38,6 +38,7 @@ const PUTTER_ACCOUNT: u64 = 1;
 const HERE: &str = "here";
 const THERE: &str = "there";
 const PROGRAM: &str = "crosspond";
+const LINK: LinkId = 1;
 
 fn runner(dir: &Path) -> tokio::Runner {
     tokio::Runner::new(tokio::Config::new().with_storage_directory(dir))
@@ -256,7 +257,10 @@ fn founding(root: &Path, seats: &[&Seat], epoch_length: u64) -> PathBuf {
     ];
     std::fs::write(
         root.join("halo.params"),
-        abi::encode(&halo::Genesis { lanes, codes: Vec::new() }),
+        abi::encode(&halo::Genesis {
+            lanes,
+            codes: Vec::new(),
+        }),
     )
     .unwrap();
     let putter = ed25519::PrivateKey::from_seed(PUTTER_SEED);
@@ -322,12 +326,13 @@ fn opening(seats: &[&Seat], epoch_length: u64) -> Op {
         epoch: 0,
         kind: CertificateKind::Ed25519SimplexFinalize,
         validators: seats.iter().map(|seat| seat.key()).collect(),
+        peer: Some(LINK),
     }
 }
 
-fn send(to: &NetworkId, port: &str, op: &[u8]) -> Op {
+fn send(to: LinkId, port: &str, op: &[u8]) -> Op {
     Op::Send {
-        to: *to,
+        to,
         port: port.to_owned(),
         op: op.to_vec(),
         deadline: None,
@@ -368,10 +373,10 @@ fn a_packet_relayed_over_halo_lands_there_and_its_proven_ack_lands_here() {
         let (a, b) = (&near.client, &far.client);
         here.applied(a, PROGRAM, abi::encode(&open(&there))).await;
         let first = here
-            .applied(a, PROGRAM, abi::encode(&send(&there_id, PROGRAM, b"hello")))
+            .applied(a, PROGRAM, abi::encode(&send(LINK, PROGRAM, b"hello")))
             .await;
         let second = here
-            .applied(a, PROGRAM, abi::encode(&send(&there_id, "later", b"wait")))
+            .applied(a, PROGRAM, abi::encode(&send(LINK, "later", b"wait")))
             .await;
         assert_eq!(
             (
@@ -380,17 +385,14 @@ fn a_packet_relayed_over_halo_lands_there_and_its_proven_ack_lands_here() {
             ),
             (1, 2)
         );
-        let owed = [
-            outbound(a, &there_id, 1).await,
-            outbound(a, &there_id, 2).await,
-        ];
+        let owed = [outbound(a, LINK, 1).await, outbound(a, LINK, 2).await];
 
         there.applied(b, PROGRAM, abi::encode(&open(&here))).await;
         let settled = async {
-            let proven: Proven = held(b, PROGRAM, &proven_key(&here_id, 2)).await;
+            let proven: Proven = held(b, PROGRAM, &proven_key(LINK, 2)).await;
             assert_eq!(proven.packet.op, b"wait");
             let settle = Settle {
-                from: here_id,
+                from: LINK,
                 seq: 2,
                 output: b"waited".to_vec(),
             };
@@ -399,7 +401,7 @@ fn a_packet_relayed_over_halo_lands_there_and_its_proven_ack_lands_here() {
                 .await;
         };
         settled.await;
-        let acked = acks(a, &there_id, 2).await;
+        let acked = acks(a, LINK, 2).await;
         let results: Vec<(u64, Result<Vec<u8>, abi::Refusal>)> = acked
             .iter()
             .map(|(_, ack)| (ack.settled.seq, ack.settled.result.clone()))
@@ -409,18 +411,18 @@ fn a_packet_relayed_over_halo_lands_there_and_its_proven_ack_lands_here() {
             [(1, Ok(b"hello".to_vec())), (2, Ok(b"waited".to_vec()))]
         );
         for ((epoch, ack), packet) in acked.iter().zip(&owed) {
-            let header: Header = held(a, PROGRAM, &header_key(&there_id, *epoch)).await;
+            let header: Header = held(a, PROGRAM, &header_key(LINK, *epoch)).await;
             let root = trusted_root(&there, header);
             assert_eq!(binding(ack, packet, &root), Ok(()));
         }
 
-        let link_key = fixture_crosspond::link_key(&here_id);
+        let link_key = fixture_crosspond::link_key(LINK);
         let link = b.state_value(PROGRAM, &link_key).await.unwrap();
         let link: Link = abi::decode(&link.unwrap()).unwrap();
         let last = link.header.expect("the relay landed a header");
         let mut headers = Vec::new();
         for height in 0..=last {
-            let kept = b.state_value(PROGRAM, &header_key(&here_id, height)).await;
+            let kept = b.state_value(PROGRAM, &header_key(LINK, height)).await;
             let landed = kept
                 .unwrap()
                 .map(|header| (height, abi::decode(&header).unwrap()));
@@ -428,7 +430,7 @@ fn a_packet_relayed_over_halo_lands_there_and_its_proven_ack_lands_here() {
         }
         let mut proven = Vec::new();
         for seq in [1, 2] {
-            let each: Proven = held(b, PROGRAM, &proven_key(&here_id, seq)).await;
+            let each: Proven = held(b, PROGRAM, &proven_key(LINK, seq)).await;
             proven.push(each);
         }
         here.stop(a).await;
@@ -484,7 +486,7 @@ fn relayed(chain: &MockChain, op: Op) -> Result<Vec<u8>, programs_sdk::Error> {
 
 fn receipts(chain: &MockChain) -> Vec<Receipt> {
     let asked = Query::Receipts {
-        from: id_of(HERE),
+        from: LINK,
         after: 0,
     };
     match chain.query(PROGRAM, &asked).unwrap() {
@@ -495,16 +497,12 @@ fn receipts(chain: &MockChain) -> Vec<Receipt> {
 
 fn light_client(here: &Seat, headers: Vec<(u64, Header)>, mut proven: Vec<Proven>) -> Vec<Receipt> {
     let chain = light_chain(&open(here));
-    let here_id = id_of(HERE);
     for (epoch, header) in headers {
-        let header = Op::Header {
-            from: here_id,
-            header,
-        };
+        let header = Op::Header { link: LINK, header };
         relayed(&chain, header).unwrap();
         proven.retain(|each| {
             let deliver = Op::DeliverProven {
-                from: here_id,
+                link: LINK,
                 height: epoch,
                 header: None,
                 low: None,
@@ -524,7 +522,7 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
     Sha256::hash(&[bytes]).0
 }
 
-async fn acks(client: &Client, from: &NetworkId, last: u64) -> Vec<(u64, ProvenAck)> {
+async fn acks(client: &Client, from: LinkId, last: u64) -> Vec<(u64, ProvenAck)> {
     let mut acks = Vec::new();
     for seq in 1..=last {
         acks.push(held(client, PROGRAM, &acked_key(from, seq)).await);
@@ -532,7 +530,7 @@ async fn acks(client: &Client, from: &NetworkId, last: u64) -> Vec<(u64, ProvenA
     acks
 }
 
-async fn outbound(client: &Client, to: &NetworkId, seq: u64) -> Packet {
+async fn outbound(client: &Client, to: LinkId, seq: u64) -> Packet {
     held(client, PROGRAM, &commitment_key(to, seq)).await
 }
 
@@ -541,7 +539,7 @@ fn trusted_root(there: &Seat, header: Header) -> Root {
     let taken = relayed(
         &chain,
         Op::Header {
-            from: id_of(THERE),
+            link: LINK,
             header: header.clone(),
         },
     );
@@ -594,7 +592,7 @@ fn binding(ack: &ProvenAck, owed: &Packet, root: &Root) -> Result<(), Unbound> {
         location: proof.location,
         proof: proof.proof.clone(),
     };
-    let key = settled_key(&settled.source, settled.seq);
+    let key = settled_key(settled.destination, settled.seq);
     match state::holds(root, &proven, &key, &abi::encode(settled)) {
         true => Ok(()),
         false => Err(Unbound::Proof),
@@ -608,19 +606,11 @@ fn low_client(
     low: abi::role::crosspond::ProvenLow,
 ) -> Result<Vec<u8>, programs_sdk::Error> {
     let chain = light_chain(&open(here));
-    let here_id = id_of(HERE);
-    relayed(
-        &chain,
-        Op::Header {
-            from: here_id,
-            header,
-        },
-    )
-    .unwrap();
+    relayed(&chain, Op::Header { link: LINK, header }).unwrap();
     relayed(
         &chain,
         Op::DeliverProven {
-            from: here_id,
+            link: LINK,
             height: epoch,
             header: None,
             low: Some(low),
@@ -646,31 +636,31 @@ fn the_low_water_mark_crosses_proven_and_drops_the_rows_below_it_there() {
         here.applied(a, PROGRAM, abi::encode(&open(&there))).await;
         there.applied(b, PROGRAM, abi::encode(&open(&here))).await;
         for op in [b"one".as_slice(), b"two"] {
-            here.applied(a, PROGRAM, abi::encode(&send(&there_id, PROGRAM, op)))
+            here.applied(a, PROGRAM, abi::encode(&send(LINK, PROGRAM, op)))
                 .await;
         }
-        acks(a, &there_id, 2).await;
-        here.applied(a, PROGRAM, fixture_crosspond::low(&there_id, 3))
+        acks(a, LINK, 2).await;
+        here.applied(a, PROGRAM, fixture_crosspond::low(LINK, 3))
             .await;
-        here.applied(a, PROGRAM, abi::encode(&send(&there_id, PROGRAM, b"three")))
+        here.applied(a, PROGRAM, abi::encode(&send(LINK, PROGRAM, b"three")))
             .await;
         let (epoch, low): (u64, abi::role::crosspond::ProvenLow) =
-            held(b, PROGRAM, &lowered_key(&here_id, 3)).await;
+            held(b, PROGRAM, &lowered_key(LINK, 3)).await;
         for seq in [1, 2] {
-            let receipt = b.state_value(PROGRAM, &receipt_key(&here_id, seq)).await;
+            let receipt = b.state_value(PROGRAM, &receipt_key(LINK, seq)).await;
             assert_eq!(
                 receipt.unwrap(),
                 None,
                 "packet {seq} is below the proven mark"
             );
-            let settled = b.state_value(PROGRAM, &settled_key(&here_id, seq)).await;
+            let settled = b.state_value(PROGRAM, &settled_key(LINK, seq)).await;
             assert_eq!(
                 settled.unwrap(),
                 None,
                 "packet {seq} is below the proven mark"
             );
         }
-        let header: Header = held(b, PROGRAM, &header_key(&here_id, epoch)).await;
+        let header: Header = held(b, PROGRAM, &header_key(LINK, epoch)).await;
         here.stop(a).await;
         there.stop(b).await;
         ((epoch, low), header)
@@ -690,7 +680,7 @@ fn the_low_water_mark_crosses_proven_and_drops_the_rows_below_it_there() {
             location: low.proof.location,
             proof: low.proof.proof.clone(),
         },
-        &low_key(&there_id, 3),
+        &low_key(LINK, 3),
         &[],
     );
     assert!(held);
@@ -727,7 +717,7 @@ async fn vote(seat: &Seat, client: &Client, motion: validators::Motion) -> u64 {
 }
 
 async fn link_there(client: &Client) -> Link {
-    let key = fixture_crosspond::link_key(&id_of(HERE));
+    let key = fixture_crosspond::link_key(LINK);
     let link = client.state_value(PROGRAM, &key).await.unwrap();
     abi::decode(&link.unwrap()).unwrap()
 }
@@ -765,9 +755,9 @@ fn packets_cross_once_in_order_while_the_validators_turn_over_and_the_relay_rest
         c.applied(r, PROGRAM, abi::encode(&open(&there))).await;
         let opened = opening(&[a, b, c], TURNING);
         there.applied(&t, PROGRAM, abi::encode(&opened)).await;
-        c.applied(r, PROGRAM, abi::encode(&send(&there_id, PROGRAM, b"one")))
+        c.applied(r, PROGRAM, abi::encode(&send(LINK, PROGRAM, b"one")))
             .await;
-        acks(r, &there_id, 1).await;
+        acks(r, LINK, 1).await;
         link_there(&t)
             .await
             .header
@@ -792,9 +782,9 @@ fn packets_cross_once_in_order_while_the_validators_turn_over_and_the_relay_rest
 
     let second = runtime.block_on(async {
         let r = &live_c.client;
-        c.applied(r, PROGRAM, abi::encode(&send(&there_id, PROGRAM, b"two")))
+        c.applied(r, PROGRAM, abi::encode(&send(LINK, PROGRAM, b"two")))
             .await;
-        acks(r, &there_id, 2).await;
+        acks(r, LINK, 2).await;
         link_there(&t)
             .await
             .header
@@ -805,7 +795,7 @@ fn packets_cross_once_in_order_while_the_validators_turn_over_and_the_relay_rest
         let r = &live_c.client;
         let opens = epoch_of(r.status().await.unwrap().height) + 1;
         reach(r, first_of(opens)).await;
-        let payload = abi::encode(&send(&there_id, PROGRAM, b"three"));
+        let payload = abi::encode(&send(LINK, PROGRAM, b"three"));
         let (sent, _) = c.landed(r, PROGRAM, payload).await;
         b.stop(&live_b.client).await;
         let key = b.key();
@@ -824,14 +814,14 @@ fn packets_cross_once_in_order_while_the_validators_turn_over_and_the_relay_rest
 
     let crossed = runtime.block_on(async {
         let r = &live_c.client;
-        acks(r, &there_id, 3).await;
+        acks(r, LINK, 3).await;
         let link = link_there(&t).await;
         let last = link.header.expect("the relay landed a header");
         assert!(last > second, "the third packet proves past the second");
         assert_eq!(link.next_in, 4);
         let mut headers = Vec::new();
         for height in first..=last {
-            let key = header_key(&here_id, height);
+            let key = header_key(LINK, height);
             let kept = t.state_value(PROGRAM, &key).await.unwrap();
             let landed = kept.map(|header| (height, abi::decode(&header).unwrap()));
             headers.extend(landed);
@@ -848,7 +838,7 @@ fn packets_cross_once_in_order_while_the_validators_turn_over_and_the_relay_rest
         );
         let mut delivered = Vec::new();
         for seq in [1, 2, 3] {
-            let proven: Proven = held(&t, PROGRAM, &proven_key(&here_id, seq)).await;
+            let proven: Proven = held(&t, PROGRAM, &proven_key(LINK, seq)).await;
             delivered.push(proven);
         }
         c.stop(r).await;
@@ -865,17 +855,10 @@ fn packets_cross_once_in_order_while_the_validators_turn_over_and_the_relay_rest
     let mut delivered = crossed.delivered.clone();
     for (height, header) in &crossed.headers {
         let header = header.clone();
-        relayed(
-            &chain,
-            Op::Header {
-                from: here_id,
-                header,
-            },
-        )
-        .unwrap();
+        relayed(&chain, Op::Header { link: LINK, header }).unwrap();
         delivered.retain(|proven| {
             let deliver = Op::DeliverProven {
-                from: here_id,
+                link: LINK,
                 height: *height,
                 header: None,
                 low: None,
@@ -913,7 +896,7 @@ fn packets_cross_once_in_order_while_the_validators_turn_over_and_the_relay_rest
     relayed(
         &leaping,
         Op::Header {
-            from: here_id,
+            link: LINK,
             header: header_of(first),
         },
     )
@@ -921,7 +904,7 @@ fn packets_cross_once_in_order_while_the_validators_turn_over_and_the_relay_rest
     let leapt = relayed(
         &leaping,
         Op::Header {
-            from: here_id,
+            link: LINK,
             header: header_of(second),
         },
     );

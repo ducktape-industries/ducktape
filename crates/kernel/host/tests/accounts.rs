@@ -57,7 +57,10 @@ fn genesis() -> Genesis {
             founding(
                 "halo",
                 HALO,
-                abi::encode(&halo::Genesis { lanes: Vec::new(), codes: Vec::new() }),
+                abi::encode(&halo::Genesis {
+                    lanes: Vec::new(),
+                    codes: Vec::new(),
+                }),
             ),
             founding("access", ACCESS, Vec::new()),
         ],
@@ -173,7 +176,6 @@ fn told(applied: &host::Applied) -> Vec<String> {
                 match env.sender {
                     Some(Principal::Account(account)) => format!("as {account}"),
                     Some(Principal::System) => "as the system".to_owned(),
-                    Some(Principal::Foreign(_)) => "as a user of another network".to_owned(),
                     None => "as no one".to_owned(),
                 }
             }

@@ -1,6 +1,7 @@
 //! Who may publish and subscribe in a room: the room's program wrote the answer as state under
 //! the `live` table, and the node reads it on the confirmed layer. The account's row decides,
-//! failing that the `*` row for an account of this chain (a foreign alias has its own alone), and
+//! failing that the `*` row for an account of this chain (a linked network's user has its own
+//! alone), and
 //! no row means no. Nothing is cached: a row read once per control message is never stale.
 
 use std::future::Future;
@@ -29,15 +30,21 @@ pub trait Chain: Send + Sync + 'static {
     /// decode is a deny.
     fn grant(&self, program: &str, room: &str, account: Account) -> Answered<'_, Option<Grant>>;
     fn runs(&self, program: &str) -> Answered<'_, bool>;
-    /// The crosspond role's row for the link to `network`: `None` with no such link or no
-    /// program bound to the role.
-    fn link(&self, network: [u8; 32]) -> Answered<'_, Option<crosspond::Link>>;
+    /// Every crosspond link to `network`, with its row: empty with no program bound to the role,
+    /// and `None` when any of them does not read, so no link hides from the one-link rule.
+    fn links(
+        &self,
+        network: [u8; 32],
+    ) -> Answered<'_, Option<Vec<(crosspond::LinkId, crosspond::Link)>>>;
+    /// The account identity issued the user `account` of the network over `link`; `None` before
+    /// a packet of theirs was taken.
+    fn foreign(&self, link: crosspond::LinkId, account: Account) -> Answered<'_, Option<Account>>;
 }
 
-/// Whether `account` is one of this chain's, which a room's `*` row covers, and not the alias a
-/// linked network's user acts as here.
+/// Whether `account` is one of this chain's, which a room's `*` row covers, and not the account
+/// a linked network's user acts as here.
 pub fn of_this_chain(account: Account) -> bool {
-    (account & abi::Foreign::ALIASES) == 0
+    account < identity::FOREIGN
 }
 
 /// A grant row as the relay reads it: absent, or decoded with a row that is not a grant read
@@ -104,20 +111,78 @@ impl<E: crate::Context> Chain for Views<E> {
         })
     }
 
-    fn link(&self, network: [u8; 32]) -> Answered<'_, Option<crosspond::Link>> {
+    fn links(
+        &self,
+        network: [u8; 32],
+    ) -> Answered<'_, Option<Vec<(crosspond::LinkId, crosspond::Link)>>> {
         Box::pin(async move {
             let view = self.now()?;
             let source = view.source();
             let Ok(program) = source.role(abi::role::CROSSPOND) else {
-                return None;
+                return Some(Vec::new());
             };
-            let asked = abi::encode(&crosspond::Query::Link { network });
+            let mut found = Vec::new();
+            let mut after = None;
+            loop {
+                let asked = abi::encode(&crosspond::Query::To {
+                    network,
+                    after,
+                    limit: None,
+                });
+                let answered = source
+                    .query(
+                        Layer::Confirmed,
+                        self.time(),
+                        Origin::System,
+                        program,
+                        asked,
+                    )
+                    .await;
+                let Ok(Ok(bytes)) = answered else {
+                    return None;
+                };
+                let Ok(crosspond::Reply::Linked { links, next }) = abi::decode(&bytes) else {
+                    return None;
+                };
+                for link in links {
+                    let asked = abi::encode(&crosspond::Query::Link { link });
+                    let answered = source
+                        .query(
+                            Layer::Confirmed,
+                            self.time(),
+                            Origin::System,
+                            program,
+                            asked,
+                        )
+                        .await;
+                    let Ok(Ok(bytes)) = answered else {
+                        return None;
+                    };
+                    let Ok(crosspond::Reply::Link(Some(row))) = abi::decode(&bytes) else {
+                        return None;
+                    };
+                    found.push((link, row));
+                }
+                match next {
+                    Some(next) => after = Some(next),
+                    None => return Some(found),
+                }
+            }
+        })
+    }
+
+    fn foreign(&self, link: crosspond::LinkId, account: Account) -> Answered<'_, Option<Account>> {
+        Box::pin(async move {
+            let view = self.now()?;
+            let source = view.source();
+            let identity = source.role(abi::role::IDENTITY).ok()?;
+            let asked = abi::encode(&identity::Query::OfForeign { link, account });
             let answered = source
                 .query(
                     Layer::Confirmed,
                     self.time(),
                     Origin::System,
-                    program,
+                    identity,
                     asked,
                 )
                 .await;
@@ -125,7 +190,7 @@ impl<E: crate::Context> Chain for Views<E> {
                 return None;
             };
             match abi::decode(&bytes) {
-                Ok(crosspond::Reply::Link(row)) => row,
+                Ok(identity::Reply::Account(account)) => account,
                 Ok(_) | Err(_) => None,
             }
         })
@@ -221,8 +286,34 @@ impl Grants {
         candidates.first().copied()
     }
 
-    pub async fn link(&self, network: [u8; 32]) -> Option<crosspond::Link> {
-        self.chain.link(network).await
+    /// The one open link to `network`, which every session carried to or from there goes over;
+    /// `None` with none, with several, or with a link row that does not read, since the client
+    /// names a network and not which of its links.
+    pub async fn only_link(
+        &self,
+        network: [u8; 32],
+    ) -> Option<(crosspond::LinkId, crosspond::Link)> {
+        let links = self.chain.links(network).await?;
+        let mut open = links.into_iter().filter(|(_, row)| !row.closed);
+        let only = open.next()?;
+        open.next().is_none().then_some(only)
+    }
+
+    pub async fn carried_over(
+        &self,
+        network: [u8; 32],
+        carrier: &[u8],
+    ) -> Option<crosspond::LinkId> {
+        let (link, row) = self.only_link(network).await?;
+        row.validators
+            .iter()
+            .any(|key| key == carrier)
+            .then_some(link)
+    }
+
+    /// The account identity issued the user `account` of the network over `link`.
+    pub async fn foreign(&self, link: crosspond::LinkId, account: Account) -> Option<Account> {
+        self.chain.foreign(link, account).await
     }
 
     /// Moves when a block wrote grants: a decision read before and acted on after is re-read.
@@ -248,16 +339,6 @@ impl Grants {
     /// A block wrote the crosspond program's state: every carried session reads its link again.
     pub fn links_moved(&self) {
         self.held.notify_waiters();
-    }
-
-    /// Whether the link to `network` is open and trusts `carrier`, the key a session carried
-    /// from that network came from.
-    pub async fn trusts(&self, network: [u8; 32], carrier: &[u8]) -> bool {
-        let row = self.chain.link(network).await;
-        row.is_some_and(|row| {
-            let open = !row.closed;
-            open && row.validators.iter().any(|key| key == carrier)
-        })
     }
 
     /// What a held handshake waits on: a `notified` armed (`enable`) before a read sees a move
@@ -324,7 +405,14 @@ mod tests {
             Box::pin(async move { runs })
         }
 
-        fn link(&self, _: [u8; 32]) -> Answered<'_, Option<crosspond::Link>> {
+        fn links(
+            &self,
+            _: [u8; 32],
+        ) -> Answered<'_, Option<Vec<(crosspond::LinkId, crosspond::Link)>>> {
+            Box::pin(async { Some(Vec::new()) })
+        }
+
+        fn foreign(&self, _: crosspond::LinkId, _: Account) -> Answered<'_, Option<Account>> {
             Box::pin(async { None })
         }
     }
@@ -350,6 +438,70 @@ mod tests {
             Some(("gone", "away/room"))
         );
         assert_eq!(grants.place("net#0a1b2c3d/chat").await, None);
+    }
+
+    struct Linked(Option<Vec<(crosspond::LinkId, crosspond::Link)>>);
+
+    impl Chain for Linked {
+        fn account(&self, _: &[u8]) -> Answered<'_, Option<Account>> {
+            Box::pin(async { None })
+        }
+
+        fn grant(&self, _: &str, _: &str, _: Account) -> Answered<'_, Option<Grant>> {
+            Box::pin(async { None })
+        }
+
+        fn runs(&self, _: &str) -> Answered<'_, bool> {
+            Box::pin(async { false })
+        }
+
+        fn links(
+            &self,
+            _: [u8; 32],
+        ) -> Answered<'_, Option<Vec<(crosspond::LinkId, crosspond::Link)>>> {
+            let links = self.0.clone();
+            Box::pin(async move { links })
+        }
+
+        fn foreign(&self, _: crosspond::LinkId, _: Account) -> Answered<'_, Option<Account>> {
+            Box::pin(async { None })
+        }
+    }
+
+    fn link(closed: bool, keys: &[&[u8]]) -> crosspond::Link {
+        crosspond::Link {
+            network: [7; 32],
+            peer: Some(1),
+            name: "there".into(),
+            epoch_length: 4,
+            trusted: 0,
+            header: None,
+            next_in: 1,
+            next_out: 1,
+            refused: None,
+            closed,
+            validators: keys.iter().map(|key| key.to_vec()).collect(),
+        }
+    }
+
+    async fn over(
+        links: Option<Vec<(crosspond::LinkId, crosspond::Link)>>,
+        carrier: &[u8],
+    ) -> Option<crosspond::LinkId> {
+        let grants = Grants::new(Arc::new(Linked(links)));
+        grants.carried_over([7; 32], carrier).await
+    }
+
+    #[tokio::test]
+    async fn a_carried_session_goes_over_the_one_open_link_and_only_from_a_key_it_trusts() {
+        let (a, b) = (b"a".as_slice(), b"b".as_slice());
+        assert_eq!(over(Some(vec![(1, link(false, &[a]))]), a).await, Some(1));
+        assert_eq!(over(Some(vec![(1, link(false, &[a]))]), b).await, None);
+        let reopened = vec![(1, link(true, &[a])), (2, link(false, &[a]))];
+        assert_eq!(over(Some(reopened), a).await, Some(2));
+        let twins = vec![(1, link(false, &[a])), (2, link(false, &[b]))];
+        assert_eq!(over(Some(twins), a).await, None);
+        assert_eq!(over(None, a).await, None);
     }
 
     #[test]

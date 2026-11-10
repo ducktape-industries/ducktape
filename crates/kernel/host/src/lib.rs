@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 
 pub use abi::Roles;
 use abi::{
-    BlobId, Cause, Env, Foreign, HashKind, Invocation, ItemRef, Origin, Outcome, Principal,
-    ProgramCall, ProgramId, Receipt, Refusal, Root, Scan, hook, reason, rename,
+    BlobId, Cause, Env, HashKind, Invocation, ItemRef, Origin, Outcome, Principal, ProgramCall,
+    ProgramId, Receipt, Refusal, Root, Scan, hook, reason, rename,
     role::{self, access, identity, ownership, programs, validators},
 };
 use blob::{Blobs, Layered, Stage, Tidier};
@@ -2024,28 +2024,18 @@ where
         let emitter =
             Box::pin(self.own_sender(program, as_itself, height, time, overlay, stage, frame))
                 .await?;
-        for Emitted {
-            item,
-            message,
-            foreign,
-        } in emitted
-        {
-            let sender = match foreign {
-                Some(foreign) => foreign_sender(program, env, message.acting, foreign),
-                None => {
-                    Box::pin(self.sender(
-                        program,
-                        message.acting,
-                        &emitter,
-                        height,
-                        time,
-                        overlay,
-                        stage,
-                        frame,
-                    ))
-                    .await?
-                }
-            };
+        for Emitted { item, message } in emitted {
+            let sender = Box::pin(self.sender(
+                program,
+                message.acting,
+                &emitter,
+                height,
+                time,
+                overlay,
+                stage,
+                frame,
+            ))
+            .await?;
             let ran = match sender {
                 Err(refusal) => Run::finished(rejected(&message.target, refusal)),
                 Ok(sender) => {
@@ -2967,30 +2957,9 @@ fn needs_of(program: &str, bytes: &[u8]) -> std::result::Result<Vec<access::Need
     })
 }
 
-fn foreign_sender(
-    program: &str,
-    env: &Env,
-    acting: Option<identity::AccountNumber>,
-    foreign: Foreign,
-) -> Sender {
-    let bound_to_crosspond = env.roles.get(role::CROSSPOND).map(String::as_str) == Some(program);
-    match (bound_to_crosspond, acting) {
-        (false, _) => Err(Refusal::new(
-            reason::UNAUTHORIZED,
-            "only the program bound to the crosspond role sends as a foreign user",
-        )),
-        (true, Some(account)) => Err(Refusal::new(
-            reason::INVALID_INPUT,
-            format!("a message sent as a foreign user cannot also act as account {account}"),
-        )),
-        (true, None) => Ok(Some(Principal::Foreign(foreign))),
-    }
-}
-
 fn actor_of(env: &Env) -> Vec<access::Party> {
     let account = match env.sender {
         Some(Principal::Account(number)) => Some(access::Party::Account(number)),
-        Some(Principal::Foreign(foreign)) => Some(access::Party::Foreign(foreign)),
         Some(Principal::System) | None => None,
     };
     let program = match &env.origin {

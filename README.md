@@ -960,11 +960,12 @@ client publish and subscribe to tracks of a room off consensus, in what the
 room's program granted its account under the `live` table, over QUIC on a UDP
 socket of its own (`run --live 0.0.0.0:9200`, ALPN `ducktape-live`, the node
 key's certificate) or the WebSocket `/v1/live`; nodes carry a track between
-their clients over halo's lane `ducktape/live`. A client of a network this one's crosspond link
-holds open proves its key here with the hello naming that network's chain, and this node carries
+their clients over halo's lane `ducktape/live`. A client of a network that one open crosspond link
+here goes to proves its key here with the hello naming that network's chain, and this node carries
 its whole session over the lane to a validator the link trusts, which takes it only from a key
-its own link to this network trusts and runs it as the user's `abi::Foreign::alias`: a room lets
-that alias in by its own grant row, never by the `*` row. Both ends read again on every block that
+its own link to this network trusts and runs it as the account its identity issued that user for
+the link (`identity::Query::OfForeign`): a room lets that account in by its own grant row, never
+by the `*` row. Both ends read again on every block that
 moves identities or crosspond links: the session ends once the link closes or stops trusting the
 carrier, or the client's key no longer acts as its account at home. `GET /v1/live/port` names the QUIC port, or
 none without `--live`, and then clients take the WebSocket. The clocks a client must honour are `live-wire`'s:

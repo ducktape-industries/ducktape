@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use abi::live::Grant;
+use abi::role::crosspond::LinkId;
 use axum::Router;
 use axum::extract::State as AxumState;
 use axum::extract::ws::WebSocketUpgrade;
@@ -47,7 +48,12 @@ struct Ledger {
     grant_reads: Mutex<Vec<Row>>,
     parked: Mutex<Option<Parked>>,
     parked_account: Mutex<Option<Parked>>,
-    links: Mutex<HashMap<[u8; 32], abi::role::crosspond::Link>>,
+    links: Mutex<std::collections::BTreeMap<LinkId, abi::role::crosspond::Link>>,
+}
+
+/// The account the test's identity issues the user `account` of the network over `link`.
+fn alias(link: LinkId, account: Account) -> Account {
+    abi::role::identity::FOREIGN | (link << 32) | account
 }
 
 /// A grant read the test holds once its row is read: it says so, then waits for the word to
@@ -112,9 +118,11 @@ impl Ledger {
         (was_read, answers)
     }
 
-    /// An open crosspond link to `network` whose trusted set is `validator` alone.
+    /// A new open crosspond link to `network` whose trusted set is `validator` alone.
     fn links_to(&self, network: [u8; 32], validator: &PublicKey) {
         let row = abi::role::crosspond::Link {
+            network,
+            peer: Some(1),
             name: "linked".into(),
             epoch_length: 1,
             trusted: 0,
@@ -125,14 +133,29 @@ impl Ledger {
             closed: false,
             validators: vec![validator.as_ref().to_vec()],
         };
-        self.links.lock().unwrap().insert(network, row);
+        let mut links = self.links.lock().unwrap();
+        let link = links.len() as LinkId + 1;
+        links.insert(link, row);
     }
 
-    /// The link to `network` closed.
+    /// Every link to `network` closed.
     fn unlinks(&self, network: [u8; 32]) {
-        if let Some(row) = self.links.lock().unwrap().get_mut(&network) {
-            row.closed = true;
+        for row in self.links.lock().unwrap().values_mut() {
+            if row.network == network {
+                row.closed = true;
+            }
         }
+    }
+
+    /// The account the user `account` of `network` acts as over the newest open link to it.
+    fn alias_over(&self, network: [u8; 32], account: Account) -> Account {
+        let links = self.links.lock().unwrap();
+        let (link, _) = links
+            .iter()
+            .rev()
+            .find(|(_, row)| row.network == network && !row.closed)
+            .unwrap();
+        alias(*link, account)
     }
 
     fn unseat(&self, key: &PrivateKey) {
@@ -188,9 +211,23 @@ impl Chain for Ledger {
         })
     }
 
-    fn link(&self, network: [u8; 32]) -> Answered<'_, Option<abi::role::crosspond::Link>> {
-        let row = self.links.lock().unwrap().get(&network).cloned();
-        Box::pin(async move { row })
+    fn links(
+        &self,
+        network: [u8; 32],
+    ) -> Answered<'_, Option<Vec<(LinkId, abi::role::crosspond::Link)>>> {
+        let rows = self
+            .links
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, row)| row.network == network)
+            .map(|(link, row)| (*link, row.clone()))
+            .collect();
+        Box::pin(async move { Some(rows) })
+    }
+
+    fn foreign(&self, link: LinkId, account: Account) -> Answered<'_, Option<Account>> {
+        Box::pin(async move { Some(alias(link, account)) })
     }
 }
 
@@ -2626,11 +2663,7 @@ fn a_client_proved_for_a_linked_chain_is_carried_to_a_validator_its_link_trusts_
         ledger.grant("room", None, Grant::all());
         let (host, carrier) = linked(&context, &ledger);
 
-        let as_alias = abi::Foreign {
-            network: GENESIS,
-            account: 42,
-        }
-        .alias();
+        let as_alias = ledger.alias_over(GENESIS, 42);
         ledger.grant("room", Some(as_alias), Grant::all());
         let mut guest = Client::dial(&carrier).await;
         let Control::Welcome(welcome) = guest.handshake(&alice, HOSTED, &carrier.key, &alice).await

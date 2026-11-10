@@ -154,39 +154,6 @@ pub type NetworkId = [u8; 32];
 
 #[derive(
     Clone,
-    Copy,
-    Debug,
-    PartialEq,
-    Eq,
-    Hash,
-    PartialOrd,
-    Ord,
-    BorshSerialize,
-    BorshDeserialize,
-    BorshSchema,
-)]
-pub struct Foreign {
-    pub network: NetworkId,
-    pub account: role::identity::AccountNumber,
-}
-
-impl Foreign {
-    pub const ALIASES: role::identity::AccountNumber = 1 << 63;
-
-    pub fn alias(&self) -> role::identity::AccountNumber {
-        use sha2::{Digest as _, Sha256};
-        let digest = Sha256::new()
-            .chain_update(self.network)
-            .chain_update(self.account.to_le_bytes())
-            .finalize();
-        let mut low = [0u8; 8];
-        low.copy_from_slice(&digest[..8]);
-        Foreign::ALIASES | u64::from_le_bytes(low)
-    }
-}
-
-#[derive(
-    Clone,
     Debug,
     PartialEq,
     Eq,
@@ -200,7 +167,6 @@ impl Foreign {
 pub enum Principal {
     Account(role::identity::AccountNumber),
     System,
-    Foreign(Foreign),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -476,84 +442,82 @@ pub enum CryptoReply {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+#[borsh(use_discriminant = true)]
+#[repr(u8)]
 pub enum HostOp {
-    Get(Vec<u8>),
+    Get(Vec<u8>) = 0,
     Set {
         key: Vec<u8>,
         value: Vec<u8>,
-    },
-    Delete(Vec<u8>),
-    Scan(Scan),
-    CommittedGet(Vec<u8>),
-    CommittedScan(Scan),
+    } = 1,
+    Delete(Vec<u8>) = 2,
+    Scan(Scan) = 3,
+    CommittedGet(Vec<u8>) = 4,
+    CommittedScan(Scan) = 5,
     BlobPutAlone {
         hash: HashKind,
         kind: String,
         body: Vec<u8>,
-    },
-    BlobGet(BlobId),
-    BlobStat(BlobId),
+    } = 6,
+    BlobGet(BlobId) = 7,
+    BlobStat(BlobId) = 8,
     BlobRead {
         id: BlobId,
         offset: u64,
         len: u64,
-    },
-    Root(ProgramId),
+    } = 9,
+    Root(ProgramId) = 10,
     Query {
         program: ProgramId,
         request: Vec<u8>,
-    },
-    Emit(Message),
-    Event(Vec<u8>),
-    Output(Vec<u8>),
-    Respond(Vec<u8>),
-    Crypto(CryptoOp),
+    } = 11,
+    Emit(Message) = 12,
+    Event(Vec<u8>) = 13,
+    Output(Vec<u8>) = 14,
+    Respond(Vec<u8>) = 15,
+    Crypto(CryptoOp) = 16,
     Await {
         target: ProgramId,
         payload: Vec<u8>,
         acting: Option<role::identity::AccountNumber>,
-    },
-    Defer,
+    } = 17,
+    Defer = 18,
     Resume {
         frame: role::awaits::FrameId,
         ticket: role::awaits::Ticket,
         answer: role::awaits::Answer,
-    },
+    } = 19,
     Resource {
         program: ProgramId,
         key: String,
-    },
+    } = 20,
     SetOwned {
         key: Vec<u8>,
         value: Vec<u8>,
         kind: String,
-    },
-    BlobRelease(BlobId),
+    } = 21,
+    BlobRelease(BlobId) = 22,
     BlobPut {
         hash: HashKind,
         kind: String,
         body: Vec<u8>,
         line: Vec<u8>,
-    },
+    } = 23,
     BlobReleaseLines {
         prefix: Vec<u8>,
-    },
-    Client,
-    EmitForeign {
-        message: Message,
-        foreign: Foreign,
-    },
+    } = 24,
+    Client = 25,
     BlobHold {
         id: BlobId,
         line: Vec<u8>,
-    },
-    Replay(session::Replay),
+    } = 27,
+    Replay(session::Replay) = 28,
     /// An op of `account`, carried by the program that runs it: its target sees no program.
     Carry {
         target: ProgramId,
         payload: Vec<u8>,
         account: role::identity::AccountNumber,
-    },
+    } = 29,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -620,7 +584,6 @@ impl HostOp {
             | HostOp::BlobRelease(_)
             | HostOp::BlobReleaseLines { .. }
             | HostOp::Client
-            | HostOp::EmitForeign { .. }
             | HostOp::BlobHold { .. }
             | HostOp::Replay(_)
             | HostOp::Carry { .. } => None,
@@ -924,6 +887,8 @@ pub mod role {
 
         pub type AccountNumber = u64;
 
+        pub const FOREIGN: AccountNumber = 1 << 63;
+
         /// What an account is, in one field, so no account is two things
         /// at once. A `User` is a person who holds their own keys. A
         /// `Program` account is managed by the user its `manager` names:
@@ -942,6 +907,10 @@ pub mod role {
                 script: Option<Script>,
             },
             System(ProgramId),
+            Foreign {
+                link: crate::role::crosspond::LinkId,
+                account: AccountNumber,
+            },
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -985,8 +954,18 @@ pub mod role {
         #[borsh(use_discriminant = true)]
         #[repr(u8)]
         pub enum Op {
-            RegisterProgram { program: ProgramId } = 0,
-            RenameProgram { from: ProgramId, to: ProgramId } = 12,
+            RegisterProgram {
+                program: ProgramId,
+            } = 0,
+            RenameProgram {
+                from: ProgramId,
+                to: ProgramId,
+            } = 12,
+            Foreign {
+                link: crate::role::crosspond::LinkId,
+                account: AccountNumber,
+                name: String,
+            } = 19,
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -1014,6 +993,10 @@ pub mod role {
                 program: ProgramId,
                 account: AccountNumber,
             } = 4,
+            OfForeign {
+                link: crate::role::crosspond::LinkId,
+                account: AccountNumber,
+            } = 17,
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -1385,12 +1368,22 @@ pub mod role {
         #[borsh(use_discriminant = true)]
         #[repr(u8)]
         pub enum SecretAsk {
-            Get { name: String } = 0,
-            Put { name: String, value: Vec<u8> } = 1,
-            Open { sealed: Vec<u8> } = 2,
+            Get {
+                name: String,
+            } = 0,
+            Put {
+                name: String,
+                value: Vec<u8>,
+            } = 1,
+            Open {
+                sealed: Vec<u8>,
+            } = 2,
             /// Seals `plain` as an age file to the X25519 recipient `to` with the halo's own
             /// randomness; answered with the file.
-            Seal { to: Vec<u8>, plain: Vec<u8> } = 3,
+            Seal {
+                to: Vec<u8>,
+                plain: Vec<u8>,
+            } = 3,
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -1530,7 +1523,10 @@ pub mod role {
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
         pub enum Op {
             /// Lists `name` at the next free id, enabled and not pinned.
-            Open { name: String, cap: Class },
+            Open {
+                name: String,
+                cap: Class,
+            },
             /// Changes the cap and whether the lane is served; the id stays.
             /// A pinned lane refuses `enabled: false` (`invalid_input`).
             Set {
@@ -1540,10 +1536,14 @@ pub mod role {
             },
             /// Unlists `name`; its id is never handed out again. A pinned lane
             /// refuses it (`invalid_input`).
-            Close { name: String },
+            Close {
+                name: String,
+            },
             /// Lists the signing key as a node and asks `owner` to claim it; the owner stays
             /// whoever claimed it until a Claim of the account asked.
-            Register { owner: AccountNumber },
+            Register {
+                owner: AccountNumber,
+            },
             /// Unlists the signing key and every placement on it.
             Leave,
             /// Places program code on a listed node with its grants: the node's owner or the vote.
@@ -1555,13 +1555,17 @@ pub mod role {
                 folder: Option<String>,
             },
             /// Removes a placement: its node's owner, the node itself or the vote.
-            Unplace { id: PlacementId },
+            Unplace {
+                id: PlacementId,
+            },
             Code {
                 program: String,
                 code: Option<Code>,
             },
             /// Signed by the account a node's Register asks: binds it as the node's owner.
-            Claim { node: Vec<u8> },
+            Claim {
+                node: Vec<u8>,
+            },
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -1641,9 +1645,9 @@ pub mod role {
     }
 
     pub mod egress {
+        use crate::role::halo::Capability;
         use crate::role::identity::AccountNumber;
         use crate::role::scheduler::EntryId;
-        use crate::role::halo::Capability;
         use crate::{BlobId, BorshDeserialize, BorshSchema, BorshSerialize, NetworkId, ProgramId};
 
         pub const DEFAULT_WAIT: u64 = 64;
@@ -2077,7 +2081,7 @@ pub mod role {
 
     pub mod access {
         use crate::role::identity::AccountNumber;
-        use crate::{BorshDeserialize, BorshSchema, BorshSerialize, Foreign, ProgramId};
+        use crate::{BorshDeserialize, BorshSchema, BorshSerialize, ProgramId};
 
         #[derive(
             Clone,
@@ -2094,28 +2098,20 @@ pub mod role {
         pub enum Party {
             Account(AccountNumber),
             Program(ProgramId),
-            Foreign(Foreign),
         }
 
         impl Party {
             pub fn account(&self) -> Option<AccountNumber> {
                 match self {
                     Party::Account(number) => Some(*number),
-                    Party::Program(_) | Party::Foreign(_) => None,
+                    Party::Program(_) => None,
                 }
             }
 
             pub fn program(&self) -> Option<&ProgramId> {
                 match self {
-                    Party::Account(_) | Party::Foreign(_) => None,
+                    Party::Account(_) => None,
                     Party::Program(program) => Some(program),
-                }
-            }
-
-            pub fn foreign(&self) -> Option<&Foreign> {
-                match self {
-                    Party::Account(_) | Party::Program(_) => None,
-                    Party::Foreign(foreign) => Some(foreign),
                 }
             }
         }
@@ -2457,9 +2453,11 @@ pub mod role {
 
         use crate::role::identity::AccountNumber;
         use crate::{
-            BLOCK_BYTES, BorshDeserialize, BorshSchema, BorshSerialize, Foreign, NetworkId,
-            ProgramRoot, Refusal,
+            BLOCK_BYTES, BorshDeserialize, BorshSchema, BorshSerialize, NetworkId, ProgramRoot,
+            Refusal,
         };
+
+        pub type LinkId = u64;
 
         pub const BORSH_U64: usize = 8;
         pub const BORSH_LENGTH: usize = 4;
@@ -2501,7 +2499,7 @@ pub mod role {
             + FRAME_PROOF;
 
         pub const DELIVER_HEAD: usize =
-            BORSH_TAG + DIGEST + BORSH_U64 + BORSH_TAG + BORSH_TAG + BORSH_LENGTH;
+            BORSH_TAG + BORSH_U64 + BORSH_U64 + BORSH_TAG + BORSH_TAG + BORSH_LENGTH;
         pub const PROVEN_FIELDS: usize = BORSH_U64 + BORSH_LENGTH;
         pub const DELIVER_FIELDS: usize = DELIVER_HEAD + PROVEN_FIELDS;
 
@@ -2527,22 +2525,35 @@ pub mod role {
             }
         }
 
-        pub fn commitment_key(destination: &NetworkId, seq: u64) -> Vec<u8> {
-            [b"out/".as_slice(), destination, &seq.to_be_bytes()].concat()
+        pub fn commitment_key(link: LinkId, seq: u64) -> Vec<u8> {
+            [b"out/".as_slice(), &link.to_be_bytes(), &seq.to_be_bytes()].concat()
         }
 
-        pub fn settled_key(source: &NetworkId, seq: u64) -> Vec<u8> {
-            [b"settled/".as_slice(), source, &seq.to_be_bytes()].concat()
+        pub fn settled_key(link: LinkId, seq: u64) -> Vec<u8> {
+            [
+                b"settled/".as_slice(),
+                &link.to_be_bytes(),
+                &seq.to_be_bytes(),
+            ]
+            .concat()
         }
 
-        pub fn low_key(destination: &NetworkId, n: u64) -> Vec<u8> {
-            [b"low/".as_slice(), destination, &n.to_be_bytes()].concat()
+        pub fn low_key(link: LinkId, n: u64) -> Vec<u8> {
+            [b"low/".as_slice(), &link.to_be_bytes(), &n.to_be_bytes()].concat()
+        }
+
+        pub fn opened_key(link: LinkId) -> Vec<u8> {
+            [b"opened/".as_slice(), &link.to_be_bytes()].concat()
+        }
+
+        pub fn relays_key(link: LinkId) -> Vec<u8> {
+            [b"relays/".as_slice(), &link.to_be_bytes()].concat()
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
         pub struct Packet {
-            pub source: NetworkId,
-            pub destination: NetworkId,
+            pub source: LinkId,
+            pub destination: LinkId,
             pub seq: u64,
             pub from: AccountNumber,
             pub name: String,
@@ -2600,8 +2611,8 @@ pub mod role {
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
         pub struct Settled {
-            pub source: NetworkId,
-            pub destination: NetworkId,
+            pub source: LinkId,
+            pub destination: LinkId,
             pub seq: u64,
             pub packet: [u8; 32],
             pub result: Result<Vec<u8>, Refusal>,
@@ -2636,7 +2647,28 @@ pub mod role {
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+        pub struct Delivery {
+            pub to: LinkId,
+            pub seq: u64,
+            pub result: Result<Vec<u8>, Refusal>,
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+        pub struct Door {
+            pub roles: Vec<String>,
+            pub welcome: Option<Welcome>,
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+        pub struct Welcome {
+            pub role: String,
+            pub op: Vec<u8>,
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
         pub struct Link {
+            pub network: NetworkId,
+            pub peer: Option<LinkId>,
             pub name: String,
             pub epoch_length: u64,
             pub trusted: u64,
@@ -2655,7 +2687,14 @@ pub mod role {
             pub at: String,
         }
 
-        pub const MAX_RELAYS_PAGE: u32 = 64;
+        pub const MAX_PAGE: u32 = 64;
+
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+        pub struct Opened {
+            pub network: NetworkId,
+            pub peer: Option<LinkId>,
+            pub validators: [u8; 32],
+        }
 
         /// Who, beside the validators' vote, opens, repins and closes links and sets ports.
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -2691,39 +2730,41 @@ pub mod role {
                 epoch: u64,
                 kind: CertificateKind,
                 validators: Vec<Vec<u8>>,
+                peer: Option<LinkId>,
             } = 0,
             Repin {
-                network: NetworkId,
+                link: LinkId,
                 epoch: u64,
                 kind: CertificateKind,
                 validators: Vec<Vec<u8>>,
             } = 1,
             Close {
-                network: NetworkId,
+                link: LinkId,
             } = 2,
             Port {
                 role: String,
-                from: Vec<NetworkId>,
+                from: Vec<LinkId>,
             } = 3,
             Send {
-                to: NetworkId,
+                to: LinkId,
                 port: String,
                 op: Vec<u8>,
                 deadline: Option<u64>,
             } = 4,
             SendFor {
-                to: NetworkId,
+                to: LinkId,
                 port: String,
                 op: Vec<u8>,
                 deadline: Option<u64>,
                 account: AccountNumber,
+                told: Option<Vec<u8>>,
             } = 5,
             Header {
-                from: NetworkId,
+                link: LinkId,
                 header: Header,
             } = 7,
             DeliverProven {
-                from: NetworkId,
+                link: LinkId,
                 height: u64,
                 header: Option<Header>,
                 low: Option<ProvenLow>,
@@ -2733,37 +2774,75 @@ pub mod role {
                 holder: Holder,
             } = 10,
             Acked {
-                from: NetworkId,
+                link: LinkId,
                 acked: Acked,
             } = 11,
             Relays {
-                network: NetworkId,
+                link: LinkId,
                 relays: Vec<Relay>,
             } = 12,
+            Join {
+                network: NetworkId,
+                name: String,
+                genesis: u64,
+                epoch_length: u64,
+                header: Header,
+                peer: LinkId,
+                opened: StateProof,
+                relays: Vec<Relay>,
+                relays_proof: StateProof,
+            } = 13,
+            Door {
+                door: Option<Door>,
+            } = 14,
+            Confirm {
+                link: LinkId,
+                peer: LinkId,
+                header: Header,
+                opened: StateProof,
+            } = 15,
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
         #[borsh(use_discriminant = true)]
         #[repr(u8)]
         pub enum Query {
-            Link { network: NetworkId } = 0,
-            Outbound { to: NetworkId, after: u64 } = 1,
-            Receipts { from: NetworkId, after: u64 } = 2,
-            Status { to: NetworkId, seq: u64 } = 3,
+            Link {
+                link: LinkId,
+            } = 0,
+            Outbound {
+                to: LinkId,
+                after: u64,
+            } = 1,
+            Receipts {
+                from: LinkId,
+                after: u64,
+            } = 2,
+            Status {
+                to: LinkId,
+                seq: u64,
+            } = 3,
             Ports = 4,
-            Name(Foreign) = 5,
-            Named { network: NetworkId, name: String } = 6,
             Home = 7,
-            Linked { name: String } = 8,
+            Linked {
+                name: String,
+                after: Option<LinkId>,
+                limit: Option<u32>,
+            } = 8,
             Holder = 9,
-            Alias(AccountNumber) = 10,
             Relays {
-                after: Option<NetworkId>,
+                after: Option<LinkId>,
                 limit: Option<u32>,
             } = 11,
             Low {
-                to: NetworkId,
+                to: LinkId,
             } = 12,
+            Door = 13,
+            To {
+                network: NetworkId,
+                after: Option<LinkId>,
+                limit: Option<u32>,
+            } = 14,
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -2774,18 +2853,19 @@ pub mod role {
             Outbound(Vec<Packet>) = 1,
             Receipts(Vec<Receipt>) = 2,
             Status(Option<Status>) = 3,
-            Ports(BTreeMap<String, Vec<NetworkId>>) = 4,
-            Name(Option<String>) = 5,
-            Named(Vec<AccountNumber>) = 6,
+            Ports(BTreeMap<String, Vec<LinkId>>) = 4,
             Home(NetworkId) = 7,
-            Linked(Vec<NetworkId>) = 8,
+            Linked {
+                links: Vec<LinkId>,
+                next: Option<LinkId>,
+            } = 8,
             Holder(Holder) = 9,
-            Alias(Option<Foreign>) = 10,
             Relays {
-                relays: Vec<(NetworkId, Vec<Relay>)>,
-                next: Option<NetworkId>,
+                relays: Vec<(LinkId, Vec<Relay>)>,
+                next: Option<LinkId>,
             } = 11,
             Low(Option<u64>) = 12,
+            Door(Option<Door>) = 13,
         }
     }
 }
@@ -2801,8 +2881,8 @@ pub mod live {
     /// The reserved table a program writes live grants in: key
     /// `live/<room>/<who>`, `who` the account number in decimal or `*` for
     /// every account of this chain; value a borsh [`Grant`]. A linked
-    /// network's user, acting as its [`crate::Foreign::alias`], is let in by
-    /// its own row alone.
+    /// network's user, acting as the account identity issued it (at or above
+    /// [`crate::role::identity::FOREIGN`]), is let in by its own row alone.
     pub const TABLE: &str = "live";
 
     /// A track name, in bytes: UTF-8, `/`-separated segments, none empty.

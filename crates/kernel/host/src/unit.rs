@@ -6,7 +6,7 @@ use abi::role::awaits::{Answer, FrameId, Ticket};
 use abi::role::identity::AccountNumber;
 use abi::role::ownership::{self, Write};
 use abi::{
-    BlobId, Cause, Env, Foreign, HostOp, HostReply, Invocation, ItemRef, Message, Origin, Outcome,
+    BlobId, Cause, Env, HostOp, HostReply, Invocation, ItemRef, Message, Origin, Outcome,
     ProgramCall, ProgramId, Receipt, Refusal, Roles, reason, role,
 };
 use blob::{Blobs, Layered, Stage};
@@ -679,7 +679,6 @@ where
             | HostOp::BlobReleaseLines { .. }
             | HostOp::BlobHold { .. }
             | HostOp::Emit(_)
-            | HostOp::EmitForeign { .. }
             | HostOp::Event(_)
             | HostOp::Output(_)
             | HostOp::Respond(_) => {
@@ -971,14 +970,11 @@ pub struct Resumed {
 pub struct Emitted {
     pub item: ItemRef,
     pub message: Message,
-    pub foreign: Option<Foreign>,
 }
 
 impl Emitted {
     pub fn as_its_emitter(&self) -> bool {
-        let sent_as_a_foreign_user = self.foreign.is_some();
-        let acts_as_another_account = self.message.acting.is_some();
-        !(sent_as_a_foreign_user || acts_as_another_account)
+        self.message.acting.is_none()
     }
 }
 
@@ -1201,7 +1197,7 @@ where
     }
 
     /// Keeps the message for the frame to run once this handler returns.
-    fn emit(&mut self, message: Message, foreign: Option<Foreign>) -> HostReply {
+    fn emit(&mut self, message: Message) -> HostReply {
         let item = ItemRef {
             source: self.env.me.clone(),
             item: self.frame.next_item,
@@ -1210,7 +1206,6 @@ where
         self.effects.emitted.push(Emitted {
             item: item.clone(),
             message,
-            foreign,
         });
         HostReply::Item(item)
     }
@@ -1307,11 +1302,7 @@ where
             HostOp::BlobHold { id, line } => self.hold(id, &line, fuel).await,
             HostOp::Emit(message) => {
                 *fuel = fuel.map(|left| left.saturating_sub(EMIT_FUEL));
-                Ok(self.emit(message, None))
-            }
-            HostOp::EmitForeign { message, foreign } => {
-                *fuel = fuel.map(|left| left.saturating_sub(EMIT_FUEL));
-                Ok(self.emit(message, Some(foreign)))
+                Ok(self.emit(message))
             }
             HostOp::Await {
                 target,

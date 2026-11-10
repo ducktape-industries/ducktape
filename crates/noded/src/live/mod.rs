@@ -565,11 +565,7 @@ async fn proven<E: crate::Context>(relay: &Relay<E>, link: &mut Link) -> Result<
     let this_chain = hello.chain == relay.network.genesis;
     let linked = match this_chain {
         true => false,
-        false => relay
-            .grants
-            .link(hello.chain)
-            .await
-            .is_some_and(|row| !row.closed),
+        false => relay.grants.only_link(hello.chain).await.is_some(),
     };
     let served = this_chain || linked;
     let key_shaped = scheme.is_none_or(|scheme| scheme.pubkey_wellformed(&hello.key));
@@ -702,8 +698,8 @@ async fn serve<E: crate::Context>(relay: Weak<Relay<E>>, mut link: Link) {
     session(relay, link, account, key, generation).await;
 }
 
-/// A session a linked network's validator carries here: taken only from a key the link to that
-/// network trusts, and acting as the foreign account's alias.
+/// A session a linked network's validator carries here: taken only from a key the one open link
+/// to that network trusts, and acting as the account identity issued its user over that link.
 pub(super) async fn guest<E: crate::Context>(
     relay: Weak<Relay<E>>,
     inbound: halo::Inbound<halo::Carried>,
@@ -714,31 +710,36 @@ pub(super) async fn guest<E: crate::Context>(
         return;
     };
     let carrier = inbound.from.as_ref().to_vec();
-    if !strong.grants.trusts(network, &carrier).await {
-        tracing::debug!(target: "ducktape::live", from = %inbound.from, reason = "untrusted", "the live lane dropped a carried session from a key the link to its network does not trust");
+    let Some(over) = strong.grants.carried_over(network, &carrier).await else {
+        tracing::debug!(target: "ducktape::live", from = %inbound.from, reason = "untrusted", "the live lane dropped a carried session from a key the one open link to its network does not trust");
         return;
-    }
+    };
+    let Some(alias) = strong.grants.foreign(over, account).await else {
+        tracing::debug!(target: "ducktape::live", from = %inbound.from, reason = "unknown", "the live lane dropped a carried session of a user this network has no account for");
+        return;
+    };
     let link = Link::carried(inbound.stream, &strong.config);
     let outlet = link.outlet.clone();
     let held = strong.grants.held();
     let generation = strong.grants.identity_generation();
     drop(strong);
-    let alias = abi::Foreign { network, account }.alias();
     let served = session(relay.clone(), link, alias, carrier.clone(), generation);
     tokio::pin!(served);
     tokio::select! {
         () = &mut served => return,
-        reason = untrusted(&relay, &held, network, &carrier) => outlet.close(reason),
+        reason = untrusted(&relay, &held, network, over, &carrier) => outlet.close(reason),
     }
     served.await;
 }
 
-/// Until the link to `network` closes or stops trusting `carrier`, the key a carried session
-/// came from: read again on every move of the identity table or the links.
+/// Until `link`, the one a carried session was admitted over, stops being the one open link to
+/// `network` or stops trusting `carrier`, the key the session came from: read again on every
+/// move of the identity table or the links.
 async fn untrusted<E: crate::Context>(
     relay: &Weak<Relay<E>>,
     held: &Notify,
     network: [u8; 32],
+    link: abi::role::crosspond::LinkId,
     carrier: &[u8],
 ) -> &'static str {
     loop {
@@ -748,9 +749,9 @@ async fn untrusted<E: crate::Context>(
         let Some(strong) = relay.upgrade() else {
             return "relay_gone";
         };
-        let trusted = strong.grants.trusts(network, carrier).await;
+        let over = strong.grants.carried_over(network, carrier).await == Some(link);
         drop(strong);
-        if !trusted {
+        if !over {
             return "untrusted";
         }
         moved.await;
@@ -774,11 +775,7 @@ async fn disowned<E: crate::Context>(
             return "relay_gone";
         };
         let owned = strong.grants.account(key).await == Some(account);
-        let linked = strong
-            .grants
-            .link(chain)
-            .await
-            .is_some_and(|row| !row.closed);
+        let linked = strong.grants.only_link(chain).await.is_some();
         drop(strong);
         if !owned {
             return "no_account";
@@ -808,8 +805,8 @@ async fn carry<E: crate::Context>(
         account,
     };
     let held = strong.grants.held();
-    let opened = match strong.grants.link(chain).await {
-        Some(row) => strong.plane.carry(&row.validators, &meta).await,
+    let opened = match strong.grants.only_link(chain).await {
+        Some((_, row)) => strong.plane.carry(&row.validators, &meta).await,
         None => None,
     };
     drop(strong);

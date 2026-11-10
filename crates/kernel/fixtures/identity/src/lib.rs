@@ -3,7 +3,8 @@
 //! execute adds one more holding. The system's `RegisterProgram` gives a
 //! program the next account from [`PROGRAMS_FROM`], refused while the key
 //! `#closed/<program>` holds a nonzero number. A program runs the account the key
-//! `#runs/<program>` holds. It keeps no profiles.
+//! `#runs/<program>` holds, and the crosspond role's program every account from
+//! `identity::FOREIGN` up. It keeps no profiles and issues no foreign accounts.
 
 /// The first account number a program is given.
 pub const PROGRAMS_FROM: u64 = 1000;
@@ -49,6 +50,12 @@ mod program {
                 let program = match abi::decode(payload)? {
                     identity::Op::RegisterProgram { program } => program,
                     identity::Op::RenameProgram { from, to } => return rename(ctx, &from, &to),
+                    identity::Op::Foreign { .. } => {
+                        return Err(Refusal::new(
+                            reason::UNSUPPORTED,
+                            "no foreign accounts here",
+                        ));
+                    }
                 };
                 let closed: Option<u64> = ctx.record([b"#closed/", program.as_bytes()].concat())?;
                 if closed.is_some_and(|number| number != 0) {
@@ -81,19 +88,23 @@ mod program {
             Ok(Resource::default())
         }
 
-        fn query(ctx: &mut Query, _env: &Env, request: &[u8]) -> Result<(), Refusal> {
+        fn query(ctx: &mut Query, env: &Env, request: &[u8]) -> Result<(), Refusal> {
             let key = match abi::decode(request)? {
                 identity::Query::Account(key) => key,
                 identity::Query::OfProgram(program) => program_key(&program),
                 identity::Query::Runs { program, account } => {
                     let runs: Option<u64> = ctx.record([b"#runs/", program.as_bytes()].concat())?;
-                    if runs != Some(account) {
+                    let crosspond = env.roles.get(abi::role::CROSSPOND) == Some(&program);
+                    let foreign = crosspond && account >= identity::FOREIGN;
+                    if runs != Some(account) && !foreign {
                         return Err(Refusal::new(reason::UNAUTHORIZED, program));
                     }
                     ctx.respond(abi::encode(&identity::Reply::Account(Some(account))));
                     return Ok(());
                 }
-                identity::Query::Profile(_) | identity::Query::Profiles { .. } => {
+                identity::Query::Profile(_)
+                | identity::Query::Profiles { .. }
+                | identity::Query::OfForeign { .. } => {
                     return Err(Refusal::new(
                         reason::UNSUPPORTED,
                         "this identity names no one",

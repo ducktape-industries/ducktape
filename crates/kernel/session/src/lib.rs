@@ -306,7 +306,6 @@ impl Host for Overlay<'_> {
             | HostOp::BlobPut { .. }
             | HostOp::BlobReleaseLines { .. }
             | HostOp::Client
-            | HostOp::EmitForeign { .. }
             | HostOp::BlobHold { .. }
             | HostOp::Replay(_)
             | HostOp::Carry { .. } => {

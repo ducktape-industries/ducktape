@@ -67,6 +67,9 @@ pub(crate) fn agent(
         Kind::System(program) => Err(format!(
             "the key {key} acts as account {number}, program {program}'s own account. {AGENTS_ONLY}"
         )),
+        Kind::Foreign { link, .. } => Err(format!(
+            "the key {key} acts as account {number} ({name}), a user of the network over link {link}. {AGENTS_ONLY}"
+        )),
     }
 }
 

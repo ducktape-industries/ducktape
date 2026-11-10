@@ -179,19 +179,8 @@ fn every_existing_host_op_keeps_its_tag_and_bytes() {
 
 #[test]
 fn each_appended_variant_encodes_at_the_tag_after_the_last_existing_one() {
-    let foreign = abi::Foreign {
-        network: [5; 32],
-        account: 7,
-    };
-    let foreign_bytes = [&[5u8; 32][..], &number(7)].concat();
-    assert_eq!(
-        abi::encode(&Principal::Foreign(foreign)),
-        tagged(2, &[&foreign_bytes])
-    );
-    assert_eq!(
-        abi::encode(&Party::Foreign(foreign)),
-        tagged(2, &[&foreign_bytes])
-    );
+    assert!(abi::decode::<Principal>(&[2]).is_err());
+    assert!(abi::decode::<Party>(&[2]).is_err());
     let crosspond = Request::Crosspond { link: [5; 32] };
     assert_eq!(abi::encode(&crosspond), tagged(2, &[&[5; 32]]));
     assert_eq!(crosspond.service(), egress::CROSSPOND);
@@ -201,20 +190,7 @@ fn each_appended_variant_encodes_at_the_tag_after_the_last_existing_one() {
         [egress::HTTP, egress::RELAY, egress::CROSSPOND]
     );
     assert_eq!(egress::CROSSPOND, "crosspond");
-    let message = Message {
-        target: "p".into(),
-        payload: vec![7],
-        reply: true,
-        acting: None,
-    };
-    let message_bytes = [&framed(b"p")[..], &framed(&[7]), &[1, 0]].concat();
-    let emit = HostOp::EmitForeign { message, foreign };
-    assert_eq!(
-        abi::encode(&emit),
-        tagged(26, &[&message_bytes, &foreign_bytes])
-    );
-    assert_eq!(abi::decode::<HostOp>(&abi::encode(&emit)).unwrap(), emit);
-    assert_eq!(emit.as_put(), None);
+    assert!(abi::decode::<HostOp>(&[26]).is_err());
     let carry = HostOp::Carry {
         target: "p".into(),
         payload: vec![7],
