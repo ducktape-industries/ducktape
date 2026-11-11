@@ -38,26 +38,75 @@ fn head(height: u64) -> Head {
     }
 }
 
-#[tokio::test]
-async fn the_newest_head_is_the_last_heard_however_far_its_reader_lags() {
-    let (newest, mut read) = watch::channel(None);
-    let heard = futures::stream::iter((1..=300).map(|height| Ok(head(height))));
-    let ended = follow(heard, &newest).await;
-    assert!(matches!(ended, Err(Error::Client(node_client::Error::Closed))));
-    assert!(read.has_changed().unwrap());
-    assert_eq!(*read.borrow_and_update(), Some(head(300)));
+type Feed = futures::channel::mpsc::UnboundedReceiver<node_client::Result<Head>>;
+type Subscribed = futures::future::Ready<node_client::Result<Feed>>;
+type Asked = std::sync::Arc<std::sync::Mutex<Vec<tokio::time::Instant>>>;
+
+fn subscriptions(feeds: Vec<node_client::Result<Feed>>) -> (impl Fn() -> Subscribed, Asked) {
+    let feeds = std::sync::Mutex::new(std::collections::VecDeque::from(feeds));
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let at = asked.clone();
+    let subscribe = move || {
+        at.lock().unwrap().push(tokio::time::Instant::now());
+        let next = feeds.lock().unwrap().pop_front();
+        futures::future::ready(next.unwrap_or_else(|| Ok(futures::channel::mpsc::unbounded().1)))
+    };
+    (subscribe, asked)
 }
 
-#[tokio::test]
-async fn a_broken_socket_ends_following_and_keeps_the_last_good_head() {
-    let (newest, read) = watch::channel(None);
-    let heard = futures::stream::iter([
-        Ok(head(7)),
-        Ok(head(8)),
+#[tokio::test(start_paused = true)]
+async fn the_newest_head_is_the_last_heard_however_far_its_reader_lags() {
+    let (newest, mut read) = watch::channel(None);
+    let (feed, heads) = futures::channel::mpsc::unbounded();
+    for height in 1..=300 {
+        feed.unbounded_send(Ok(head(height))).unwrap();
+    }
+    let (subscribe, _) = subscriptions(vec![Ok(heads)]);
+    tokio::select! {
+        _ = follow(subscribe, &newest) => unreachable!("following never ends"),
+        held = read.wait_for(|held| *held == Some(head(300))) => { held.unwrap(); }
+    }
+    drop(feed);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_broken_head_stream_is_subscribed_again_at_once_and_its_heads_keep_coming() {
+    let (newest, mut read) = watch::channel(None);
+    let (first, first_heads) = futures::channel::mpsc::unbounded();
+    let (second, second_heads) = futures::channel::mpsc::unbounded();
+    first.unbounded_send(Ok(head(7))).unwrap();
+    first
+        .unbounded_send(Err(node_client::Error::Closed))
+        .unwrap();
+    second.unbounded_send(Ok(head(8))).unwrap();
+    let (subscribe, asked) = subscriptions(vec![Ok(first_heads), Ok(second_heads)]);
+    tokio::select! {
+        _ = follow(subscribe, &newest) => unreachable!("following never ends"),
+        held = read.wait_for(|held| *held == Some(head(8))) => { held.unwrap(); }
+    }
+    let asked = asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 2);
+    assert!(asked[1] - asked[0] < halo::quic::IDLE);
+    drop((first, second));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_subscription_that_hears_nothing_is_asked_again_only_after_a_links_idle_timeout() {
+    let (newest, mut read) = watch::channel(None);
+    let (feed, heads) = futures::channel::mpsc::unbounded();
+    feed.unbounded_send(Ok(head(1))).unwrap();
+    let (subscribe, asked) = subscriptions(vec![
         Err(node_client::Error::Closed),
-        Ok(head(9)),
+        Err(node_client::Error::Closed),
+        Ok(heads),
     ]);
-    let ended = follow(heard, &newest).await;
-    assert!(matches!(ended, Err(Error::Client(node_client::Error::Closed))));
-    assert_eq!(*read.borrow(), Some(head(8)));
+    tokio::select! {
+        _ = follow(subscribe, &newest) => unreachable!("following never ends"),
+        held = read.wait_for(|held| *held == Some(head(1))) => { held.unwrap(); }
+    }
+    let asked = asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 3);
+    assert!(asked[1] - asked[0] >= halo::quic::IDLE);
+    assert!(asked[2] - asked[1] >= halo::quic::IDLE);
+    drop(feed);
 }

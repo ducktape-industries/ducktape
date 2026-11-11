@@ -127,10 +127,9 @@ impl Host {
 
     pub(crate) async fn run(mut self) -> Result<()> {
         let served = self.served.clone();
-        let heads = served.client.heads().await?;
         let mut newest = served.newest.subscribe();
         tokio::select! {
-            ended = follow(heads, &served.newest) => ended,
+            ended = follow(|| served.client.heads(), &served.newest) => ended,
             ended = self.track(&mut newest) => ended,
         }
     }
@@ -311,14 +310,61 @@ impl Host {
     }
 }
 
-async fn follow(
-    mut heads: impl futures::Stream<Item = node_client::Result<Head>> + Unpin,
-    newest: &watch::Sender<Option<Head>>,
-) -> Result<()> {
-    while let Some(head) = heads.next().await {
-        newest.send_replace(Some(head?));
+struct Dropped {
+    heard: bool,
+    why: node_client::Error,
+}
+
+async fn follow<S, F>(subscribe: impl Fn() -> F, newest: &watch::Sender<Option<Head>>) -> Result<()>
+where
+    F: std::future::Future<Output = node_client::Result<S>>,
+    S: futures::Stream<Item = node_client::Result<Head>> + Unpin,
+{
+    let mut drops: u64 = 0;
+    loop {
+        let dropped = heard(subscribe().await, newest).await;
+        drops += 1;
+        if drops.is_power_of_two() {
+            tracing::info!(
+                target: TARGET,
+                event = "halo_heads_dropped",
+                attempts = drops,
+                why = %dropped.why,
+                "the halo's head stream from its node ended; it subscribes again and keeps its placements running"
+            );
+        }
+        let unheard = !dropped.heard;
+        if unheard {
+            tokio::time::sleep(halo::quic::IDLE).await;
+        }
     }
-    Err(Error::Client(node_client::Error::Closed))
+}
+
+async fn heard<S>(
+    subscribed: node_client::Result<S>,
+    newest: &watch::Sender<Option<Head>>,
+) -> Dropped
+where
+    S: futures::Stream<Item = node_client::Result<Head>> + Unpin,
+{
+    let mut heads = match subscribed {
+        Ok(heads) => heads,
+        Err(why) => return Dropped { heard: false, why },
+    };
+    let mut heard = false;
+    while let Some(head) = heads.next().await {
+        match head {
+            Ok(head) => {
+                newest.send_replace(Some(head));
+                heard = true;
+            }
+            Err(why) => return Dropped { heard, why },
+        }
+    }
+    Dropped {
+        heard,
+        why: node_client::Error::Closed,
+    }
 }
 
 pub(crate) async fn proven<T>(
