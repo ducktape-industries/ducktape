@@ -5,12 +5,37 @@ use super::*;
 
 impl LightNode {
     pub async fn follow(&self) -> Result<(), String> {
+        self.following(|height| self.past(height)).await
+    }
+
+    pub(super) async fn following<F>(&self, past: impl Fn(u64) -> F) -> Result<(), String>
+    where
+        F: std::future::Future<Output = Result<u64, String>>,
+    {
         let mut heard = 0;
+        let mut unheard: u64 = 0;
         loop {
             let trust = self.trusted()?;
             let length = trust.epoch_length;
             let next = opening(trust.epoch, length).max(opening(heard / length, length));
-            heard = self.past(next).await?;
+            heard = match past(next).await {
+                Ok(heard) => heard,
+                Err(why) => {
+                    unheard += 1;
+                    if unheard.is_power_of_two() {
+                        tracing::warn!(
+                            target: TARGET,
+                            event = "light_heads_unheard",
+                            attempts = unheard,
+                            %why,
+                            "no source told the light node its heads; it asks again after a link's idle timeout"
+                        );
+                    }
+                    tokio::time::sleep(halo::quic::IDLE).await;
+                    continue;
+                }
+            };
+            unheard = 0;
             let asked = Prove {
                 program: light::NETWORK.into(),
                 rows: Vec::new(),

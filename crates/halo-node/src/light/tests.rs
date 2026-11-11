@@ -151,3 +151,30 @@ fn a_stamped_close_waits_for_the_next_block_and_an_opening_for_the_next_epoch() 
     assert_eq!(next_close(&at(10), 4, 9), 10);
     assert_eq!(next_close(&at(10), 4, 11), 11);
 }
+
+#[tokio::test(start_paused = true)]
+async fn heads_no_source_told_are_asked_again_after_a_links_idle_timeout_and_following_goes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = Workspace::at(dir.path());
+    let first = Client::new("http://127.0.0.1:9");
+    let light = LightNode::open(&workspace, &settings(Vec::new()), &first).unwrap();
+    let (asked, mut heard) = tokio::sync::watch::channel(Vec::new());
+    let past = |_: u64| {
+        asked.send_modify(|at| at.push(tokio::time::Instant::now()));
+        let refused = asked.borrow().len() < 3;
+        async move {
+            match refused {
+                true => Err("no source told its heads: HTTP error: 500".to_owned()),
+                false => std::future::pending::<Result<u64, String>>().await,
+            }
+        }
+    };
+    tokio::select! {
+        ended = light.following(past) => panic!("following ended: {ended:?}"),
+        thrice = heard.wait_for(|at| at.len() == 3) => {
+            let at = thrice.unwrap().clone();
+            assert!(at[1] - at[0] >= halo::quic::IDLE);
+            assert!(at[2] - at[1] >= halo::quic::IDLE);
+        }
+    }
+}
