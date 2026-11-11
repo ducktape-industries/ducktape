@@ -58,9 +58,29 @@ impl LightNode {
         rows: &[Seek],
         after: u64,
     ) -> Result<Vec<Sought>, String> {
+        let proved = |asked: Prove| async move { self.proved(&asked).await };
+        let past = |height| self.past(height);
+        self.seeking(program, rows, after, proved, past).await
+    }
+
+    pub(super) async fn seeking<P, F, Q, G>(
+        &self,
+        program: &str,
+        rows: &[Seek],
+        after: u64,
+        proved: P,
+        past: Q,
+    ) -> Result<Vec<Sought>, String>
+    where
+        P: Fn(Prove) -> F,
+        F: std::future::Future<Output = Result<Proof, String>>,
+        Q: Fn(u64) -> G,
+        G: std::future::Future<Output = Result<u64, String>>,
+    {
         let mut sought: Vec<Option<Sought>> = rows.iter().map(|_| None).collect();
         let mut before: Vec<Option<u64>> = vec![None; rows.len()];
         let mut paged = None;
+        let mut waited = None;
         loop {
             let open: Vec<usize> = (0..rows.len())
                 .filter(|at| sought[*at].is_none())
@@ -80,12 +100,16 @@ impl LightNode {
                     })
                     .collect(),
             };
-            let (accepted, proved) = match self.proved(&asked).await? {
+            let (accepted, proved) = match proved(asked).await? {
                 Proof::At(at) => *at,
-                Proof::Early(opens) => {
+                Proof::Early(early) if waited == Some(early.ends) => {
+                    return Err(format!("{early}, which a source's heads have passed"));
+                }
+                Proof::Early(early) => {
                     before.fill(None);
                     paged = None;
-                    self.past(opens).await?;
+                    waited = Some(early.ends);
+                    past(early.ends).await?;
                     continue;
                 }
             };
@@ -119,7 +143,7 @@ impl LightNode {
                 before.fill(None);
                 paged = None;
                 let length = self.trusted()?.epoch_length;
-                self.past(next_close(&accepted, length, self.tip())).await?;
+                past(next_close(&accepted, length, self.tip())).await?;
             }
         }
     }
@@ -130,16 +154,14 @@ impl LightNode {
                 let (accepted, proved) = *at;
                 Ok((accepted.height, proved))
             }
-            Proof::Early(opens) => Err(format!(
-                "no source proved a close from the trusted epoch on, which opens at {opens}"
-            )),
+            Proof::Early(early) => Err(early.to_string()),
         }
     }
 
     async fn proved(&self, asked: &Prove) -> Result<Proof, String> {
         let trust = self.trusted()?;
         let mut refused = Vec::new();
-        let mut early = false;
+        let mut proven = None;
         for source in &self.sources {
             let proved = match source.prove(asked).await {
                 Ok(proved) => proved,
@@ -150,13 +172,14 @@ impl LightNode {
             };
             match trust.read(&asked.program, &proved) {
                 Ok((moved, accepted)) => {
+                    self.behind.store(0, Ordering::Relaxed);
                     self.moved(moved)?;
                     if stamped(&accepted, trust.epoch_length) {
                         self.stamps.store(true, Ordering::Relaxed);
                     }
                     return Ok(Proof::At(Box::new((accepted, proved))));
                 }
-                Err(Refused::Earlier { .. }) => early = true,
+                Err(Refused::Earlier { header, .. }) => proven = proven.max(Some(header)),
                 Err(refusal) => {
                     tracing::warn!(
                         target: TARGET,
@@ -169,10 +192,28 @@ impl LightNode {
                 }
             }
         }
-        match early {
-            true => Ok(Proof::Early(opening(trust.epoch, trust.epoch_length))),
-            false => Err(refused.join("; ")),
+        let Some(proven) = proven else {
+            return Err(refused.join("; "));
+        };
+        let early = Early {
+            trusted: trust.epoch,
+            proven,
+            ends: opening(trust.epoch, trust.epoch_length),
+        };
+        let attempts = self.behind.fetch_add(1, Ordering::Relaxed) + 1;
+        if attempts.is_power_of_two() {
+            tracing::warn!(
+                target: TARGET,
+                event = "light_proof_early",
+                attempts,
+                trusted = early.trusted,
+                proven = early.proven,
+                ends = early.ends,
+                "no source proves a close from the trusted epoch on; a read waits for the epoch's \
+                 end once and fails if its sources are still behind it"
+            );
         }
+        Ok(Proof::Early(early))
     }
 
     async fn past(&self, height: u64) -> Result<u64, String> {

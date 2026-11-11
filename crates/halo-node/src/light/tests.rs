@@ -1,4 +1,4 @@
-use light::StateProof;
+use light::{CertificateKind, Header, Proven, StateProof};
 
 use super::*;
 
@@ -177,4 +177,91 @@ async fn heads_no_source_told_are_asked_again_after_a_links_idle_timeout_and_fol
             assert!(at[2] - at[1] >= halo::quic::IDLE);
         }
     }
+}
+
+fn early(ends: u64) -> Proof {
+    Proof::Early(Early {
+        trusted: ends / 64 - 1,
+        proven: 2,
+        ends,
+    })
+}
+
+fn found(key: &[u8], value: &[u8]) -> Proof {
+    let accepted = Accepted {
+        epoch: 6,
+        height: 447,
+        block: 448,
+        roots: Vec::new(),
+    };
+    let header = Header {
+        kind: CertificateKind::Ed25519SimplexFinalize,
+        block: Vec::new(),
+        certificate: Vec::new(),
+        roots: Vec::new(),
+        roots_proof: Vec::new(),
+        validators: Vec::new(),
+        validators_proof: StateProof {
+            location: 0,
+            proof: Vec::new(),
+        },
+    };
+    let rows = vec![Proven {
+        key: key.to_vec(),
+        found: written(value),
+    }];
+    Proof::At(Box::new((accepted, Proved { header, rows })))
+}
+
+async fn sought_through(answers: Vec<Proof>) -> (Result<Vec<Sought>, String>, Vec<u64>, usize) {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = Workspace::at(dir.path());
+    let first = Client::new("http://127.0.0.1:9");
+    let light = LightNode::open(&workspace, &settings(Vec::new()), &first).unwrap();
+    let answers = Mutex::new(answers.into_iter());
+    let asked = Mutex::new(0);
+    let waited = Mutex::new(Vec::new());
+    let proved = |_: Prove| {
+        *asked.lock().unwrap() += 1;
+        let answer = answers.lock().unwrap().next();
+        async move { answer.ok_or_else(|| "no answer left".to_owned()) }
+    };
+    let past = |height: u64| {
+        waited.lock().unwrap().push(height);
+        async move { Ok(height + 1) }
+    };
+    let rows = [Seek {
+        key: b"row".to_vec(),
+        value: None,
+    }];
+    let sought = light.seeking("halo", &rows, 0, proved, past).await;
+    let waited = waited.into_inner().unwrap();
+    (sought, waited, asked.into_inner().unwrap())
+}
+
+#[tokio::test]
+async fn a_read_its_sources_prove_early_waits_for_the_trusted_epochs_end_and_goes_on() {
+    let (sought, waited, asked) = sought_through(vec![early(384), found(b"row", b"value")]).await;
+    assert_eq!(sought.unwrap(), [Sought::Written(b"value".to_vec())]);
+    assert_eq!(waited, [384]);
+    assert_eq!(asked, 2);
+}
+
+#[tokio::test]
+async fn a_read_whose_sources_stay_behind_past_the_trusted_epochs_end_fails_with_why() {
+    let (sought, waited, asked) = sought_through(vec![early(384), early(384), early(384)]).await;
+    let why = sought.unwrap_err();
+    assert!(why.contains("trusted epoch 5"), "{why}");
+    assert!(why.contains("epoch 2"), "{why}");
+    assert!(why.contains("ends at height 384"), "{why}");
+    assert_eq!(waited, [384]);
+    assert_eq!(asked, 2);
+}
+
+#[tokio::test]
+async fn a_trust_moved_while_its_read_waited_waits_for_its_own_end() {
+    let (sought, waited, asked) = sought_through(vec![early(384), early(448), early(448)]).await;
+    assert!(sought.is_err());
+    assert_eq!(waited, [384, 448]);
+    assert_eq!(asked, 3);
 }

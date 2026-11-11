@@ -21,6 +21,7 @@ pub struct LightNode {
     sources: Vec<Client>,
     tip: AtomicU64,
     stamps: AtomicBool,
+    behind: AtomicU64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -37,7 +38,25 @@ pub struct Seek {
 
 enum Proof {
     At(Box<(Accepted, Proved)>),
-    Early(u64),
+    Early(Early),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Early {
+    trusted: u64,
+    proven: u64,
+    ends: u64,
+}
+
+impl std::fmt::Display for Early {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "no source proves a close from the trusted epoch {} on: the newest they prove is of \
+             epoch {}, and the trusted epoch ends at height {}",
+            self.trusted, self.proven, self.ends
+        )
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -119,6 +138,7 @@ impl LightNode {
             sources: vec![first.clone()],
             tip: AtomicU64::new(0),
             stamps: AtomicBool::new(false),
+            behind: AtomicU64::new(0),
         })
     }
 
