@@ -197,9 +197,20 @@ impl<T: Transport> Plane<T> {
     }
 
     /// Serves `lanes` from now on, in place of the table before: what the halo role lists. A
-    /// table that replaces one warns for each enabled name nothing on this node binds; the first
-    /// is taken before the node's services bind, so it says nothing.
+    /// table that replaces a different one warns for each enabled name nothing on this node binds;
+    /// the first is taken before the node's services bind, so it says nothing, and the table it
+    /// already serves changes nothing.
     pub fn lanes(&self, lanes: Vec<Lane>) {
+        let unchanged = self
+            .shared
+            .lanes
+            .read()
+            .expect("the lanes lock is never poisoned")
+            .as_ref()
+            == Some(&lanes);
+        if unchanged {
+            return;
+        }
         let served: Vec<String> = lanes
             .iter()
             .filter(|lane| lane.enabled)

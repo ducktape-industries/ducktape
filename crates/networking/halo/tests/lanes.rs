@@ -259,7 +259,7 @@ fn warned(during: impl FnOnce()) -> String {
 }
 
 #[tokio::test]
-async fn a_table_that_replaces_one_warns_for_each_served_name_nothing_binds() {
+async fn a_changed_table_warns_for_each_served_name_nothing_binds_and_the_same_one_is_quiet() {
     let pair = pair();
     let table = vec![
         lane(LANE, 0, Class::Critical, true),
@@ -270,13 +270,17 @@ async fn a_table_that_replaces_one_warns_for_each_served_name_nothing_binds() {
     assert_eq!(first, "", "the first table is taken before anything binds");
 
     let _bound = pair.serving.streams(LANE, 4).unwrap();
-    let again = warned(|| pair.serving.lanes(table));
+    let moved = table[..2].to_vec();
+    let again = warned(|| pair.serving.lanes(moved.clone()));
     let unbound: Vec<&str> = again
         .lines()
         .filter(|line| line.contains("halo_unbound"))
         .collect();
     assert_eq!(unbound.len(), 1, "{again}");
     assert!(unbound[0].contains("idle"), "{again}");
+
+    let same = warned(|| pair.serving.lanes(moved));
+    assert!(!same.contains("halo_unbound"), "{same}");
 
     let unlisted = warned(|| {
         pair.serving.datagrams("nowhere", 4).unwrap();

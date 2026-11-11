@@ -2,6 +2,8 @@
 //! computer's programs reach the network through, and the relays it dials, kept in its book and
 //! proven against its light node.
 pub(crate) mod book;
+#[cfg(test)]
+mod tests;
 pub(crate) mod vouched;
 
 use std::collections::HashMap;
@@ -30,6 +32,7 @@ pub(crate) struct Mesh {
     peers: Vec<String>,
     dialing: watch::Sender<Vec<PublicKey>>,
     through: watch::Receiver<Option<PublicKey>>,
+    chain: Option<Vec<halo::Lane>>,
 }
 
 impl Mesh {
@@ -66,12 +69,12 @@ impl Mesh {
             peers,
             dialing,
             through,
+            chain: None,
         };
         let relay = mesh.first_peer().await?;
         mesh.halo.seat(mesh.book.seats());
         let lanes = match (told_lanes(&mesh.halo, &relay).await, mesh.book.lanes()) {
-            (Ok(told), Some(kept)) => retold(&told, &kept).unwrap_or(kept),
-            (Ok(told), None) => lanes_of(&told),
+            (Ok(told), kept) => serving(&told, kept.as_deref()),
             (Err(_), Some(kept)) => kept,
             (Err(error), None) => return Err(error),
         };
@@ -110,9 +113,7 @@ impl Mesh {
                 _ = told_changed(told.as_mut()) => {}
                 _ = self.through.changed() => {}
             }
-            if let Some(told) = told.as_mut() {
-                adopt_told(&self.halo, &mut self.book, told);
-            }
+            self.serve();
         }
     }
 
@@ -121,7 +122,7 @@ impl Mesh {
         match seating(client, &self.key, &status).await {
             Ok(seating) => {
                 self.book.add(seating.seats);
-                self.book.keep_lanes(&seating.lanes);
+                self.chain = Some(seating.lanes);
             }
             Err(error) => tracing::debug!(
                 target: TARGET,
@@ -138,9 +139,7 @@ impl Mesh {
             .filter(|key| vouched::relayable(proven.as_deref(), &[], key))
             .collect();
         self.halo.seat(seats);
-        if let Some(lanes) = self.book.lanes() {
-            self.halo.plane().lanes(lanes);
-        }
+        self.serve();
         let order: Vec<PublicKey> = self
             .book
             .by_last_served()
@@ -156,6 +155,19 @@ impl Mesh {
             self.book.served(&relay);
         }
         Ok(())
+    }
+
+    fn serve(&mut self) {
+        let relay = self.through.borrow().clone();
+        let told = relay.and_then(|relay| self.halo.told_lanes(&relay).borrow().clone());
+        let chain = self.chain.clone().or_else(|| self.book.lanes());
+        let lanes = match (told, chain) {
+            (Some(told), chain) => serving(&told, chain.as_deref()),
+            (None, Some(chain)) => chain,
+            (None, None) => return,
+        };
+        self.book.keep_lanes(&lanes);
+        self.halo.plane().lanes(lanes);
     }
 
     async fn rejoin(&mut self) {
@@ -346,32 +358,18 @@ fn lanes_of(told: &HashMap<String, halo::LaneId>) -> Vec<halo::Lane> {
     lanes
 }
 
-fn retold(told: &HashMap<String, halo::LaneId>, kept: &[halo::Lane]) -> Option<Vec<halo::Lane>> {
-    let enabled: Vec<&halo::Lane> = kept.iter().filter(|lane| lane.enabled).collect();
+fn agrees(told: &HashMap<String, halo::LaneId>, chain: &[halo::Lane]) -> bool {
+    let enabled: Vec<&halo::Lane> = chain.iter().filter(|lane| lane.enabled).collect();
     let same_count = enabled.len() == told.len();
     let same_ids = enabled
         .iter()
         .all(|lane| told.get(&lane.name) == Some(&lane.id));
-    let same = same_count && same_ids;
-    (!same).then(|| lanes_of(told))
+    same_count && same_ids
 }
 
-fn adopt_told(
-    halo: &Halo,
-    book: &mut Book,
-    told: &mut watch::Receiver<Option<HashMap<String, halo::LaneId>>>,
-) {
-    let Some(theirs) = told.borrow_and_update().clone() else {
-        return;
-    };
-    let fresh = match book.lanes() {
-        Some(kept) => retold(&theirs, &kept),
-        None => Some(lanes_of(&theirs)),
-    };
-    if let Some(lanes) = fresh {
-        book.keep_lanes(&lanes);
-        halo.plane().lanes(lanes);
-    }
+fn serving(told: &HashMap<String, halo::LaneId>, chain: Option<&[halo::Lane]>) -> Vec<halo::Lane> {
+    let agreed = chain.filter(|chain| agrees(told, chain));
+    agreed.map_or_else(|| lanes_of(told), <[halo::Lane]>::to_vec)
 }
 
 pub(crate) fn tunnels(dir: &std::path::Path) -> Result<[Tunnel; 2]> {
