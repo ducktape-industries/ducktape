@@ -28,6 +28,7 @@ use futures::StreamExt as _;
 use node_client::Client;
 use node_client::wire::Head;
 use runtime::{Limits, Runtime};
+use tokio::sync::watch;
 
 use crate::mesh::vouched::{joined, keyed, proven_role};
 use crate::{Error, LightNode, Result, Seek, Sought};
@@ -125,11 +126,20 @@ impl Host {
     }
 
     pub(crate) async fn run(mut self) -> Result<()> {
-        let client = self.served.client.clone();
-        let mut heads = client.heads().await?;
-        while let Some(head) = heads.next().await {
-            let head = head?;
-            self.served.newest.send_replace(Some(head));
+        let served = self.served.clone();
+        let heads = served.client.heads().await?;
+        let mut newest = served.newest.subscribe();
+        tokio::select! {
+            ended = follow(heads, &served.newest) => ended,
+            ended = self.track(&mut newest) => ended,
+        }
+    }
+
+    async fn track(&mut self, newest: &mut watch::Receiver<Option<Head>>) -> Result<()> {
+        while newest.changed().await.is_ok() {
+            let Some(head) = *newest.borrow_and_update() else {
+                continue;
+            };
             if let Err(why) = self.register().await {
                 tracing::warn!(
                     target: TARGET,
@@ -299,6 +309,16 @@ impl Host {
             arrivals,
         ))
     }
+}
+
+async fn follow(
+    mut heads: impl futures::Stream<Item = node_client::Result<Head>> + Unpin,
+    newest: &watch::Sender<Option<Head>>,
+) -> Result<()> {
+    while let Some(head) = heads.next().await {
+        newest.send_replace(Some(head?));
+    }
+    Err(Error::Client(node_client::Error::Closed))
 }
 
 pub(crate) async fn proven<T>(
