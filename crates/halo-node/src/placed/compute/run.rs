@@ -66,9 +66,13 @@ fn unpacked_summary(summary: String, unpacked: &[String]) -> String {
 async fn forge(talk: &Talk) -> Result<Forge, String> {
     let status = talk.client.status().await.map_err(|error| error.to_string())?;
     let chain = format!("{}-{}", status.network, hex::encode(&status.genesis[..4]));
+    let seated = node_client::seating(&talk.client, &talk.key, &status)
+        .await
+        .map_err(|error| error.to_string())?;
     Ok(Forge {
         chain,
         node: talk.reachable_base.clone(),
+        members: seated.seats.into_iter().filter_map(|seat| seat.https).collect(),
     })
 }
 

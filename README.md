@@ -1052,8 +1052,12 @@ profile allowing `userns`, as bubblewrap's has. Without pasta a run shares the
 host's network and binds nothing.
 
 A run's environment is only `OUT`, `WORK`, `CACHE`, `TMPDIR` and `HOME` (both
-its `tmp`), `RES_OPTIONS=use-vc`, its toolchain's and the workload's `env`. A
-toolchain's folder joins `read`, its `bin` comes first on the run's `PATH`
+its `tmp`), `RES_OPTIONS=use-vc`, its toolchain's and the workload's `env`. Its `HOME`
+holds a `.gitconfig` naming as `duck.<network>.node` the first member whose
+chain address is a `ws://` or `wss://` one on a port `connect` lists (as
+`http://` or `https://`), so git-remote-duck in the run reaches forge and a
+`duck://` dependency its cache lacks is fetched with nothing set first; with no
+such member the file is not written. A toolchain's folder joins `read`, its `bin` comes first on the run's `PATH`
 (then `/usr/bin` and `/bin`), and each `NAME=VALUE` line of its `env` file is
 set with `${TOOLCHAIN}`, `${WORK}`, `${OUT}`, `${TMPDIR}` and `${CACHE}` filled
 in. It runs as the halo's user under umask 077, confined by Landlock before it

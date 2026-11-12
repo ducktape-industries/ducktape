@@ -7,6 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 
 use abi::BlobId;
+use node_client::endpoint::{Endpoint, Scheme};
 use serde_json::Value;
 use tokio::process::{Child, Command};
 use tokio::sync::oneshot;
@@ -106,6 +107,7 @@ impl Input {
 pub struct Forge {
     pub chain: String,
     pub node: String,
+    pub members: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -510,6 +512,29 @@ pub fn fresh(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn homed(dir: &Path, forge: &Forge, connect: &[u16]) -> Result<(), String> {
+    let home = dir.join("tmp");
+    std::fs::create_dir_all(&home).sentence()?;
+    let Some(node) = reached(&forge.members, connect) else {
+        return Ok(());
+    };
+    let config = format!("[duck \"{}\"]\n\tnode = {node}\n", forge.chain);
+    std::fs::write(home.join(".gitconfig"), config).sentence()
+}
+
+fn reached(members: &[String], connect: &[u16]) -> Option<String> {
+    let web = |scheme| match scheme {
+        Scheme::Wss => Some("https"),
+        Scheme::Ws => Some("http"),
+        Scheme::Tcp | Scheme::Tls => None,
+    };
+    members
+        .iter()
+        .filter_map(|address| address.parse::<Endpoint>().ok())
+        .filter(|endpoint| connect.contains(&endpoint.port))
+        .find_map(|endpoint| Some(format!("{}://{}", web(endpoint.scheme)?, endpoint.authority())))
+}
+
 pub async fn start(
     machine: &Machine,
     dir: &Path,
@@ -520,6 +545,7 @@ pub async fn start(
 ) -> Result<(Child, Kill), String> {
     let made = dir.to_path_buf();
     blocking(move || fresh(&made)).await?;
+    homed(dir, forge, machine.connect.as_deref().unwrap_or_default())?;
     let log = File::create(dir.join("log")).sentence()?;
     for input in &workload.inputs {
         let at = inside(&dir.join("work"), input.path())?;
@@ -1031,6 +1057,34 @@ pub(super) mod tests {
         let cache = ("CACHE".to_owned(), at.join("cache").into_os_string());
         assert!(seen[0].1.contains(&cache), "{:?}", seen[0].1);
         assert!(!at.exists(), "the seen path is the namespace's alone");
+    }
+
+    #[tokio::test]
+    async fn a_runs_git_names_as_its_node_a_member_the_runs_connect_list_reaches() {
+        let forge = Forge {
+            chain: "pond-0a1b2c3d".into(),
+            node: "http://127.0.0.1:9180".into(),
+            members: vec!["ws://10.0.0.1:9000".into(), "wss://pond.test:443".into()],
+        };
+        let root = tempfile::tempdir().unwrap();
+        let unreached = root.path().join("1-0");
+        homed(&unreached, &forge, &[]).unwrap();
+        assert!(!unreached.join("tmp/.gitconfig").exists());
+        let dir = root.path().join("1-1");
+        let log = opened(&dir);
+        homed(&dir, &forge, &[443]).unwrap();
+        let asked = workload(&["git", "config", "--get", "duck.pond-0a1b2c3d.node"]);
+        let launched = launch(&shell_machine(), &dir, &asked, &log, Wrapping::Bare);
+        let Some((child, kill)) = started(launched) else {
+            return;
+        };
+        let (_kept, stop) = oneshot::channel();
+        let (end, _) = wait(child, kill, stop).await;
+        let logged = std::fs::read_to_string(dir.join("log")).unwrap();
+        assert_eq!(
+            (end, logged.as_str()),
+            (End::Exited(0), "https://pond.test:443\n")
+        );
     }
 
     #[tokio::test]
