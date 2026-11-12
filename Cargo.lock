@@ -3107,6 +3107,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "kept-rows"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "blob",
+ "borsh",
+ "borsh-json",
+ "hex",
+ "node-client",
+ "node-home",
+ "program 0.1.0 (git+duck://duckpond-725bcad1/forge/programs?rev=e54a5b2722e68654b8255ba718c851bad83f8eb4)",
+ "sha2 0.10.9",
+ "tokio",
+ "wasmparser 0.251.0",
+]
+
+[[package]]
 name = "keyscheme"
 version = "0.1.0"
 dependencies = [

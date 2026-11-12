@@ -38,6 +38,7 @@ members = [
     "crates/kernel/abi",
     "crates/kernel/chain-frame",
     "crates/node-client",
+    "crates/kept-rows",
     "crates/node-home",
     "crates/kernel/program",
     "crates/kernel/runtime",
