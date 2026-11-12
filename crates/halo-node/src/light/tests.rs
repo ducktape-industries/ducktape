@@ -188,11 +188,24 @@ fn early(ends: u64) -> Proof {
 }
 
 fn found(key: &[u8], value: &[u8]) -> Proof {
+    proof(Vec::new(), key, written(value))
+}
+
+fn logged_at(size: u64, found: Found) -> Proof {
+    let root = abi::ProgramRoot {
+        program: "halo".to_owned(),
+        root: abi::Root([0; 32]),
+        size,
+    };
+    proof(vec![root], b"row", found)
+}
+
+fn proof(roots: Vec<abi::ProgramRoot>, key: &[u8], found: Found) -> Proof {
     let accepted = Accepted {
         epoch: 6,
         height: 447,
         block: 448,
-        roots: Vec::new(),
+        roots,
     };
     let header = Header {
         kind: CertificateKind::Ed25519SimplexFinalize,
@@ -208,7 +221,7 @@ fn found(key: &[u8], value: &[u8]) -> Proof {
     };
     let rows = vec![Proven {
         key: key.to_vec(),
-        found: written(value),
+        found,
     }];
     Proof::At(Box::new((accepted, Proved { header, rows })))
 }
@@ -264,4 +277,124 @@ async fn a_trust_moved_while_its_read_waited_waits_for_its_own_end() {
     assert!(sought.is_err());
     assert_eq!(waited, [384, 448]);
     assert_eq!(asked, 3);
+}
+
+async fn reads_through(reads: Vec<Vec<Proof>>) -> Vec<(Result<Vec<Sought>, String>, usize)> {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = Workspace::at(dir.path());
+    let first = Client::new("http://127.0.0.1:9");
+    let light = LightNode::open(&workspace, &settings(Vec::new()), &first).unwrap();
+    let rows = [Seek {
+        key: b"row".to_vec(),
+        value: None,
+    }];
+    let mut read = Vec::new();
+    for answers in reads {
+        let answers = Mutex::new(answers.into_iter());
+        let asked = Mutex::new(0);
+        let proved = |_: Prove| {
+            *asked.lock().unwrap() += 1;
+            let answer = answers.lock().unwrap().next();
+            async move { answer.ok_or_else(|| "no answer left".to_owned()) }
+        };
+        let past = |height: u64| async move { Ok(height + 1) };
+        let sought = light.seeking("halo", &rows, 0, proved, past).await;
+        read.push((sought, asked.into_inner().unwrap()));
+    }
+    read
+}
+
+#[tokio::test]
+async fn a_row_paged_back_for_is_proven_again_over_only_the_log_written_since() {
+    let read = reads_through(vec![
+        vec![
+            logged_at(100, Found::Before(90)),
+            logged_at(100, written(b"value")),
+        ],
+        vec![
+            logged_at(120, Found::Before(110)),
+            logged_at(120, Found::Before(95)),
+        ],
+        vec![logged_at(130, Found::Before(118))],
+    ])
+    .await;
+    let value = [Sought::Written(b"value".to_vec())];
+    let asked: Vec<usize> = read.iter().map(|(_, asked)| *asked).collect();
+    for (sought, _) in read {
+        assert_eq!(sought.unwrap(), value);
+    }
+    assert_eq!(asked, [2, 2, 1]);
+}
+
+#[tokio::test]
+async fn a_row_found_on_the_first_page_pages_back_in_full_next_time() {
+    let read = reads_through(vec![
+        vec![logged_at(100, written(b"value"))],
+        vec![
+            logged_at(120, Found::Before(110)),
+            logged_at(120, Found::Before(95)),
+        ],
+    ])
+    .await;
+    assert!(read[1].0.is_err());
+    assert_eq!(read[1].1, 3);
+}
+
+#[tokio::test]
+async fn a_log_shorter_than_the_one_a_row_was_paged_back_in_forgets_it() {
+    let read = reads_through(vec![
+        vec![
+            logged_at(100, Found::Before(90)),
+            logged_at(100, written(b"value")),
+        ],
+        vec![
+            logged_at(50, Found::Before(40)),
+            logged_at(50, written(b"new")),
+        ],
+    ])
+    .await;
+    assert_eq!(
+        read[1].0.as_ref().unwrap(),
+        &[Sought::Written(b"new".to_vec())]
+    );
+    assert_eq!(read[1].1, 2);
+}
+
+#[tokio::test]
+async fn a_row_proven_missing_is_paged_back_for_in_full_again() {
+    let read = reads_through(vec![
+        vec![
+            logged_at(100, Found::Before(90)),
+            logged_at(100, written(b"value")),
+        ],
+        vec![logged_at(110, Found::Absent)],
+        vec![
+            logged_at(120, Found::Before(115)),
+            logged_at(120, Found::Before(95)),
+        ],
+    ])
+    .await;
+    assert_eq!(read[1].0.as_ref().unwrap(), &[Sought::Missing]);
+    assert!(read[2].0.is_err());
+}
+
+#[tokio::test]
+async fn a_walk_that_went_on_under_newer_closes_is_remembered_at_the_size_it_started_at() {
+    let read = reads_through(vec![
+        vec![
+            logged_at(100, Found::Before(90)),
+            logged_at(150, written(b"value")),
+        ],
+        vec![
+            logged_at(160, Found::Before(140)),
+            logged_at(160, written(b"newer")),
+        ],
+        vec![logged_at(170, Found::Before(150))],
+    ])
+    .await;
+    let newer = [Sought::Written(b"newer".to_vec())];
+    assert_eq!(read[1].0.as_ref().unwrap(), &newer);
+    assert_eq!(read[1].1, 2);
+    assert_eq!(read[2].0.as_ref().unwrap(), &newer);
+    assert_eq!(read[2].1, 1);
 }

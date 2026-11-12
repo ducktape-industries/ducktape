@@ -1,6 +1,6 @@
 //! How a light node reads: it follows each epoch close, proves a row at the first close at or after
-//! a height (a block's stamp, else an epoch's opening), paging back through the log under that or a
-//! newer close, and asks its sources in turn.
+//! a height (a block's stamp, else an epoch's opening), paging back through the log only as far as
+//! the log's size when it last paged back for that row, and asks its sources in turn.
 use super::*;
 
 impl LightNode {
@@ -79,6 +79,7 @@ impl LightNode {
     {
         let mut sought: Vec<Option<Sought>> = rows.iter().map(|_| None).collect();
         let mut before: Vec<Option<u64>> = vec![None; rows.len()];
+        let mut started: Vec<Option<u64>> = vec![None; rows.len()];
         let mut paged = None;
         let mut waited = None;
         loop {
@@ -121,10 +122,30 @@ impl LightNode {
             let mut waits = false;
             for at in open {
                 let key = &rows[at].key;
+                let whole = rows[at].value.is_none();
+                if before[at].is_none() {
+                    started[at] = logged(&accepted, program);
+                }
+                let size = started[at];
                 let found = proved.rows.iter().find(|row| &row.key == key);
-                match step(found.map(|row| &row.found), accepted.height >= after) {
-                    Step::Found(value) => sought[at] = Some(Sought::Written(value)),
-                    Step::Missing => sought[at] = Some(Sought::Missing),
+                let stepped = match step(found.map(|row| &row.found), accepted.height >= after) {
+                    Step::Page(end) if whole => match self.recall(program, key, end, size) {
+                        Some(value) => Step::Found(value),
+                        None => Step::Page(end),
+                    },
+                    stepped => stepped,
+                };
+                match stepped {
+                    Step::Found(value) => {
+                        if whole {
+                            self.remember(program, key, size, &value, before[at].is_some());
+                        }
+                        sought[at] = Some(Sought::Written(value));
+                    }
+                    Step::Missing => {
+                        self.forget(program, key);
+                        sought[at] = Some(Sought::Missing);
+                    }
                     Step::Page(end) if goes_back(before[at], end) => {
                         before[at] = Some(end);
                         paged = Some(accepted.height);
@@ -146,6 +167,44 @@ impl LightNode {
                 past(next_close(&accepted, length, self.tip())).await?;
             }
         }
+    }
+
+    fn remembered(&self) -> std::sync::MutexGuard<'_, BTreeMap<(String, Vec<u8>), Remembered>> {
+        self.remembered
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn remember(&self, program: &str, key: &[u8], size: Option<u64>, value: &[u8], paged: bool) {
+        let mut remembered = self.remembered();
+        let row = (program.to_owned(), key.to_vec());
+        let Some(size) = size.filter(|_| paged || remembered.contains_key(&row)) else {
+            return;
+        };
+        let value = value.to_vec();
+        remembered.insert(row, Remembered { size, value });
+    }
+
+    fn forget(&self, program: &str, key: &[u8]) {
+        self.remembered()
+            .remove(&(program.to_owned(), key.to_vec()));
+    }
+
+    fn recall(&self, program: &str, key: &[u8], end: u64, size: Option<u64>) -> Option<Vec<u8>> {
+        let size = size?;
+        let mut remembered = self.remembered();
+        let row = (program.to_owned(), key.to_vec());
+        let held = remembered.get(&row)?.size;
+        if size < held {
+            remembered.remove(&row);
+            return None;
+        }
+        if end > held {
+            return None;
+        }
+        let kept = remembered.get_mut(&row)?;
+        kept.size = size;
+        Some(kept.value.clone())
     }
 
     pub async fn proof(&self, asked: &Prove) -> Result<(u64, light::Proved), String> {

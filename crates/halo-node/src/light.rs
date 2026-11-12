@@ -1,6 +1,7 @@
 //! A light node's trust: one epoch's validator set, moved by each epoch close a source proves and
 //! kept in the workspace, and the rows it reads through any of its sources, each checked under
 //! that trust, so it believes no node it asks.
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -22,6 +23,13 @@ pub struct LightNode {
     tip: AtomicU64,
     stamps: AtomicBool,
     behind: AtomicU64,
+    remembered: Mutex<BTreeMap<(String, Vec<u8>), Remembered>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Remembered {
+    size: u64,
+    value: Vec<u8>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -93,6 +101,12 @@ fn stamped(accepted: &Accepted, epoch_length: u64) -> bool {
     accepted.block > accepted.epoch.saturating_mul(epoch_length)
 }
 
+fn logged(accepted: &Accepted, program: &str) -> Option<u64> {
+    (accepted.roots.iter())
+        .find(|root| root.program == program)
+        .map(|root| root.size)
+}
+
 fn next_close(accepted: &Accepted, epoch_length: u64, heard: u64) -> u64 {
     match stamped(accepted, epoch_length) {
         true => accepted.block.max(heard),
@@ -139,6 +153,7 @@ impl LightNode {
             tip: AtomicU64::new(0),
             stamps: AtomicBool::new(false),
             behind: AtomicU64::new(0),
+            remembered: Mutex::default(),
         })
     }
 
