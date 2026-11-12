@@ -1014,11 +1014,13 @@ carries the run and the offer's confinement. The host keeps no compute settings
 of its own: `node.toml` has no table for it.
 
 The host runs each run in a work tree of its own under the placement's folder,
-with its inputs at their paths: `{path, forge: {repo, commit}}`, `{path, files:
-{path, snapshot}}` or `{path, blob}`. A forge input is a repository whose
-`origin` is the forge repository, with every branch fetched into
-`refs/remotes/origin/*` as a clone has them, and then the commit it names,
-cloned over `git-remote-duck`, which must be on the host's `PATH`; a fetch the
+with its inputs at their paths: `{path, forge: {repo, commit, depth?}}`,
+`{path, files: {path, snapshot}}` or `{path, blob}`. A forge input is a
+repository whose `origin` is the forge repository, checked out at the commit
+it names over `git-remote-duck`: with `depth` (a count above 0), that commit
+and the commits under it to that depth alone (`git fetch --depth`), and
+without it every branch fetched into `refs/remotes/origin/*` as a clone has
+them, then the commit. `git-remote-duck` must be on the host's `PATH`; a fetch the
 node cuts (git names an early or unexpected EOF, a reset or refused connection,
 or a 502/503/504) is fetched again after 1 s, doubling to 30 s. A toolchain the
 offer does not name is refused. The host tells the guest `Placing`, `Running`

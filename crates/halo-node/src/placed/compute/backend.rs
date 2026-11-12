@@ -76,6 +76,7 @@ pub enum Input {
         repo: String,
         commit: String,
         pack: Vec<BlobId>,
+        depth: Option<u32>,
     },
     Chunks {
         path: String,
@@ -204,6 +205,17 @@ fn text(value: &Value, field: &str) -> Result<String, String> {
     optional(&value[field]).ok_or_else(|| format!("a workload input has no {field}"))
 }
 
+fn depth_of(value: &Value) -> Result<Option<u32>, String> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let above_zero = value.as_u64().filter(|commits| *commits > 0);
+    above_zero
+        .and_then(|commits| u32::try_from(commits).ok())
+        .map(Some)
+        .ok_or_else(|| format!("a forge input's depth {value} is no count of commits above 0"))
+}
+
 pub fn variant(value: &Value) -> Result<(&str, &Value), String> {
     let object = value.as_object().filter(|object| object.len() == 1);
     let named = object.and_then(|object| object.iter().next());
@@ -223,6 +235,7 @@ fn input(value: &Value) -> Result<Input, String> {
             repo: text(&value["forge"], "repo")?,
             commit: text(&value["forge"], "commit")?,
             pack: blobs_of(&value["forge"]["pack"])?,
+            depth: depth_of(&value["forge"]["depth"])?,
             path,
         }),
         ["chunks"] => Ok(Input::Chunks {
@@ -563,16 +576,26 @@ async fn place(
 ) -> Result<(), String> {
     match input {
         Input::Forge {
-            repo, commit, pack, ..
-        } => clone(at, (repo, commit), pack, forge, talk, log).await,
+            repo,
+            commit,
+            pack,
+            depth,
+            ..
+        } => clone(at, (repo, commit), *depth, pack, forge, talk, log).await,
         Input::Chunks { chunks, .. } => fetch_chunks(at, chunks, talk).await,
         Input::Blob { blob, .. } => fetch_blob(at, *blob, talk).await,
     }
 }
 
+enum Cloned {
+    CheckedOut,
+    Missing(String),
+}
+
 async fn clone(
     at: &Path,
     (repo, commit): (&str, &str),
+    depth: Option<u32>,
     pack: &[BlobId],
     forge: &Forge,
     talk: &Talk,
@@ -580,22 +603,8 @@ async fn clone(
 ) -> Result<(), String> {
     let url = format!("duck://{}/forge/{repo}", forge.chain);
     let node = format!("duck.{}.node={}", forge.chain, forge.node);
-    let mut init = Command::new("git");
-    init.args(["init", "--quiet"]).arg(at).stdin(Stdio::null());
-    git(init, log, repo).await?;
-    let mut origin = Command::new("git");
-    origin
-        .arg("-C")
-        .arg(at)
-        .args(["remote", "add", "origin", &url])
-        .stdin(Stdio::null());
-    git(origin, log, repo).await?;
-    fetched(at, &node, ORIGIN_HEADS, log, repo).await?;
-    let fetched = match fetched(at, &node, commit, log, repo).await {
-        Ok(()) => git(checkout(at, commit), log, repo).await,
-        Err(missing) => Err(missing),
-    };
-    let Err(missing) = fetched else {
+    let outcome = cloned(at, (&url, &node), (commit, depth), log, repo).await?;
+    let Cloned::Missing(missing) = outcome else {
         return Ok(());
     };
     if pack.is_empty() {
@@ -611,10 +620,42 @@ async fn clone(
     git(checkout(at, commit), log, repo).await
 }
 
+async fn cloned(
+    at: &Path,
+    (url, node): (&str, &str),
+    (commit, depth): (&str, Option<u32>),
+    log: &File,
+    repo: &str,
+) -> Result<Cloned, String> {
+    let mut init = Command::new("git");
+    init.args(["init", "--quiet"]).arg(at).stdin(Stdio::null());
+    git(init, log, repo).await?;
+    let mut origin = Command::new("git");
+    origin
+        .arg("-C")
+        .arg(at)
+        .args(["remote", "add", "origin", url])
+        .stdin(Stdio::null());
+    git(origin, log, repo).await?;
+    let whole = depth.is_none();
+    if whole {
+        fetched(at, node, ORIGIN_HEADS, None, log, repo).await?;
+    }
+    let checked_out = match fetched(at, node, commit, depth, log, repo).await {
+        Ok(()) => git(checkout(at, commit), log, repo).await,
+        Err(missing) => Err(missing),
+    };
+    Ok(match checked_out {
+        Ok(()) => Cloned::CheckedOut,
+        Err(missing) => Cloned::Missing(missing),
+    })
+}
+
 async fn fetched(
     at: &Path,
     node: &str,
     wanted: &str,
+    depth: Option<u32>,
     log: &File,
     repo: &str,
 ) -> Result<(), String> {
@@ -624,15 +665,9 @@ async fn fetched(
         fetch
             .arg("-C")
             .arg(at)
-            .args([
-                "-c",
-                node,
-                "fetch",
-                "--quiet",
-                "--no-tags",
-                "origin",
-                wanted,
-            ])
+            .args(["-c", node, "fetch", "--quiet", "--no-tags"])
+            .args(depth.map(|depth| format!("--depth={depth}")))
+            .args(["origin", wanted])
             .stdin(Stdio::null())
             .stdout(log.try_clone().sentence()?)
             .stderr(Stdio::piped());
@@ -1403,5 +1438,50 @@ pub(super) mod tests {
         filled(&fresh, &pack, &log, "core").await.unwrap();
         git(checkout(&fresh, &commit), &log, "core").await.unwrap();
         assert_eq!(std::fs::read_to_string(fresh.join("b")).unwrap(), "b");
+    }
+
+    #[test]
+    fn a_forge_inputs_depth_is_a_count_of_commits_above_zero_or_left_out() {
+        let read = |forge: serde_json::Value| {
+            let inputs = json!([{"path": "/src", "forge": forge}]);
+            Workload::read(&json!({"command": ["x"], "keep": {"to": "/a"}, "inputs": inputs}))
+        };
+        let depth = |forge| match &read(forge).unwrap().inputs[0] {
+            Input::Forge { depth, .. } => *depth,
+            other => panic!("{other:?} is no forge input"),
+        };
+        assert_eq!(depth(json!({"repo": "core", "commit": "ab"})), None);
+        assert_eq!(
+            depth(json!({"repo": "core", "commit": "ab", "depth": 1})),
+            Some(1)
+        );
+        for bad in [json!(0), json!("1"), json!(-1), json!(u64::MAX)] {
+            let refused = read(json!({"repo": "core", "commit": "ab", "depth": bad})).unwrap_err();
+            assert!(refused.contains("depth"), "{refused}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_forge_input_with_a_depth_holds_that_many_commits_and_no_branch_heads() {
+        let root = tempfile::tempdir().unwrap();
+        let (origin, _, _) = out::tests::made_commit(root.path());
+        std::fs::write(origin.join("c"), "c").unwrap();
+        out::tests::git_in(&origin, &["add", "c"]);
+        out::tests::git_in(&origin, &["commit", "--quiet", "-m", "c"]);
+        let commit = out::tests::git_in(&origin, &["rev-parse", "HEAD"]);
+        let url = format!("file://{}", origin.display());
+        let node = "duck.test.node=http://localhost";
+        let log = File::create(root.path().join("log")).unwrap();
+        let cases = [("whole", None, "2", 1), ("shallow", Some(1), "1", 0)];
+        for (name, depth, commits, heads) in cases {
+            let at = root.path().join(name);
+            let outcome = cloned(&at, (&url, node), (&commit, depth), &log, "core").await;
+            assert!(matches!(outcome, Ok(Cloned::CheckedOut)), "{name}");
+            assert_eq!(std::fs::read_to_string(at.join("c")).unwrap(), "c");
+            let counted = out::tests::git_in(&at, &["rev-list", "--count", "HEAD"]);
+            assert_eq!(counted, commits, "{name}");
+            let branches = out::tests::git_in(&at, &["for-each-ref", "refs/remotes/origin"]);
+            assert_eq!(branches.lines().count(), heads, "{name}");
+        }
     }
 }
