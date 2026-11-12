@@ -105,6 +105,7 @@ pub async fn serve<E: commonware_runtime::Metrics>(
             halo_node.owner,
             workspace.dir().to_path_buf(),
             &mesh.halo,
+            halo_node.evict,
         )
     });
     tokio::select! {

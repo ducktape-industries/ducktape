@@ -1395,6 +1395,25 @@ pub mod role {
             Next { id: u64, every_ms: Option<u64> } = 2,
             Stop { id: u64 } = 3,
             Confined(Confined) = 4,
+            /// Which of `queued` this computer takes now beside `unstarted`; answered with their ids.
+            Admit(Admit) = 5,
+            /// A confined run this computer may evict once under memory stall, answering
+            /// `Waited::Evicted`; a plain `Confined` run is never evicted.
+            Evictable(Confined) = 6,
+        }
+
+        /// The runs an `Admit` weighs.
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        pub struct Admit {
+            pub unstarted: Vec<Candidate>,
+            pub queued: Vec<Candidate>,
+        }
+
+        /// A run by its id, with the peak resident bytes it reached when it was evicted.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        pub struct Candidate {
+            pub id: u64,
+            pub peak: Option<u64>,
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -1473,6 +1492,15 @@ pub mod role {
             Phase(Phase) = 2,
             Kept(Kept) = 3,
             Logged { bytes: u64, line: String } = 4,
+            /// The computer stopped the run under memory stall; it was not kept.
+            Evicted(Evicted) = 5,
+        }
+
+        /// An evicted run's peak resident bytes and its log's last lines.
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        pub struct Evicted {
+            pub peak: u64,
+            pub tail: String,
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]

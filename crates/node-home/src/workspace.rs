@@ -59,6 +59,12 @@ pub struct HaloNode {
     pub chain_id: String,
     pub peers: Vec<String>,
     pub owner: u64,
+    #[serde(default = "evicting")]
+    pub evict: bool,
+}
+
+fn evicting() -> bool {
+    true
 }
 
 impl HaloNode {
@@ -70,10 +76,11 @@ impl HaloNode {
             .map(toml::Value::String)
             .collect();
         format!(
-            "chain_id = {}\npeers = {}\nowner = {}\n",
+            "chain_id = {}\npeers = {}\nowner = {}\nevict = {}\n",
             toml::Value::String(self.chain_id.clone()),
             toml::Value::Array(peers),
             self.owner,
+            self.evict,
         )
     }
 }
@@ -417,6 +424,7 @@ mod tests {
             chain_id: "duckpond".to_owned(),
             peers: vec!["duckpond.ducktape.industries:9100".to_owned()],
             owner: 15,
+            evict: false,
         };
         workspace.join_as_halo_node(&written).unwrap();
         assert!(dir.path().join(HALO_NODE).exists());

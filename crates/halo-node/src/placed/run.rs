@@ -120,7 +120,9 @@ fn needed(target: &str, payload: &[u8]) -> Result<Needs, Refusal> {
 
 fn process_needs(ask: &ProcessAsk) -> Needs {
     match ask {
-        ProcessAsk::Confined(_) => Needs::AnyOf(&[Capability::Process]),
+        ProcessAsk::Confined(_) | ProcessAsk::Evictable(_) | ProcessAsk::Admit(_) => {
+            Needs::AnyOf(&[Capability::Process])
+        }
         ProcessAsk::Run { .. } | ProcessAsk::Start { .. } => Needs::AnyOf(&[Capability::Shell]),
         ProcessAsk::Next { .. } | ProcessAsk::Stop { .. } => {
             Needs::AnyOf(&[Capability::Process, Capability::Shell])

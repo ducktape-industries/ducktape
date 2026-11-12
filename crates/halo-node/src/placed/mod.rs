@@ -89,6 +89,7 @@ pub(crate) async fn hosted(host: Option<Host>) -> Result<()> {
 }
 
 impl Host {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         api: NodeApi,
         light: Arc<LightNode>,
@@ -97,6 +98,7 @@ impl Host {
         owner: AccountNumber,
         home: PathBuf,
         halo: &halo::Halo,
+        evicts: bool,
     ) -> Host {
         let me = key.public_key().as_ref().to_vec();
         let served = Served {
@@ -108,7 +110,7 @@ impl Host {
                 fuel: None,
                 memory_bytes: None,
             }),
-            processes: process::Processes::default(),
+            processes: process::Processes::new(evicts),
             logs: home.join(LOGS),
             plane: halo.plane().clone(),
             peer: lane::peer_through(halo.peering()),

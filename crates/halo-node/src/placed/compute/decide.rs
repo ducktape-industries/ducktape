@@ -6,6 +6,7 @@ pub enum Ending {
     Running,
     Stopped,
     Dropped,
+    Evicted,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

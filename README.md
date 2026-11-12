@@ -1004,14 +1004,26 @@ ducktape run --listen 127.0.0.1:9000 --http 127.0.0.1:8844 --halo 0.0.0.0:9100  
 Compute is the extension program `compute` (programs
 `crates/halo-extension-compute`). A halo node offers itself by holding a
 placement of compute's halo code with the `process` grant, and the node's owner
-sends compute `Offer` for it: its `labels`, `capacity`, whether it is
+sends compute `Offer` for it: its `labels`, whether it is
 `reserved`, the host folders a run may `read`, its `toolchains` (a name and a
 folder the host holds), the TCP ports a run may `connect` to and its
 `cache_bound`. A run is a compute row (toolchain, command, env, inputs,
 workdir, keep, labels); a placed node whose offer covers the run's labels claims
-it, and its guest hands it to the host as one `process` `Confined` ask that
-carries the run and the offer's confinement. The host keeps no compute settings
-of its own: `node.toml` has no table for it.
+it when its host admits it. On each head the guest asks the host `process`
+`Admit` with the covered queued runs and its claimed runs not started yet, and
+the host answers which it takes now by what the computer has free: an idle core
+for each, available memory at the largest peak a run on it reached (an evicted
+run at its own peak) while memory pressure (`/proc/pressure/memory` `some
+avg10`) is 0, free disk at the largest work tree a run left, and no more new
+runs than it runs measured now, at least one; a computer that measures none of
+this takes one run when it runs none. The guest hands each claimed run to the
+host as one `process` `Evictable` ask (`Confined` for a run evicted once, which
+is never evicted) that carries the run and the offer's confinement. When the
+`full` memory stall total grew since the last beat, the host stops the newest
+`Evictable` run (never its oldest) and answers `Evicted` with its peak and log
+tail, and compute puts it back in its queue under the same id; it looks again
+once that run is reaped. Its one setting is `evict = false` in
+`halo-node.toml`, which turns eviction off on that computer.
 
 The host runs each run in a work tree of its own under the placement's folder,
 with its inputs at their paths: `{path, forge: {repo, commit, depth?}}`,

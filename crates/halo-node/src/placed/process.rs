@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use abi::role::halo::{Confined, Ended, Phase, ProcessAsk, Started, Stopped, Waited};
+use abi::role::halo::{Admit, Confined, Ended, Phase, ProcessAsk, Started, Stopped, Waited};
 use abi::{Refusal, reason};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
@@ -20,6 +20,7 @@ use super::compute::Talk;
 use super::compute::cache::Cache;
 use super::compute::backend::log_end;
 use super::compute::decide::{Ending, last_line};
+use super::compute::load::{self, Evictable, Free, Running, Seen, Stall, Tracked};
 use super::compute::run::{self as confined_run, Asked, Heard};
 
 struct Run {
@@ -31,6 +32,7 @@ struct Confining {
     heard: tokio::sync::Mutex<watch::Receiver<Heard>>,
     stop: Mutex<Option<oneshot::Sender<Ending>>>,
     log: PathBuf,
+    tracked: Arc<Tracked>,
 }
 
 fn logged(log: &Path) -> Waited {
@@ -45,15 +47,18 @@ fn logged(log: &Path) -> Waited {
 
 type Key = (String, u64);
 
-#[derive(Default)]
 struct Table {
     runs: Mutex<BTreeMap<Key, Arc<Run>>>,
     confined: Mutex<BTreeMap<Key, Arc<Confining>>>,
     caches: Mutex<BTreeMap<String, Arc<Cache>>>,
     count: AtomicU64,
+    cpu: Mutex<Option<load::CpuTimes>>,
+    stall: Mutex<Stall>,
+    seen: Arc<Seen>,
+    evicts: bool,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Processes(Arc<Table>);
 
 fn failed(why: String) -> Refusal {
@@ -124,6 +129,19 @@ fn log_for(logs: &Path, id: u64) -> std::io::Result<(PathBuf, File)> {
 }
 
 impl Processes {
+    pub fn new(evicts: bool) -> Processes {
+        Processes(Arc::new(Table {
+            runs: Mutex::default(),
+            confined: Mutex::default(),
+            caches: Mutex::default(),
+            count: AtomicU64::new(0),
+            cpu: Mutex::default(),
+            stall: Mutex::default(),
+            seen: Arc::default(),
+            evicts,
+        }))
+    }
+
     fn runs(&self) -> MutexGuard<'_, BTreeMap<Key, Arc<Run>>> {
         self.0.runs.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -168,9 +186,15 @@ impl Processes {
                 Ok(abi::encode(&started))
             }
             ProcessAsk::Confined(confined) => {
-                let started = self.confined(service, dir, talk, confined)?;
+                let kept = Tracked::kept_to_its_end();
+                let started = self.confined(service, dir, talk, confined, kept)?;
                 Ok(abi::encode(&started))
             }
+            ProcessAsk::Evictable(confined) => {
+                let started = self.confined(service, dir, talk, confined, Tracked::evictable())?;
+                Ok(abi::encode(&started))
+            }
+            ProcessAsk::Admit(admit) => Ok(abi::encode(&self.admitted(dir, &admit))),
             ProcessAsk::Next { id, every_ms } => {
                 let key = (service.to_owned(), id);
                 let confining = self.confining().get(&key).cloned();
@@ -216,7 +240,9 @@ impl Processes {
         dir: &Path,
         talk: Talk,
         confined: Confined,
+        tracked: Tracked,
     ) -> Result<Started, Refusal> {
+        let tracked = Arc::new(tracked);
         let root = dir.join("compute");
         super::compute::group::private_root(&root)
             .map_err(|error| failed(format!("the runs' folder is not private: {error}")))?;
@@ -231,12 +257,15 @@ impl Processes {
             root,
             cache: Some(cache),
             confined,
+            tracked: tracked.clone(),
+            seen: self.0.seen.clone(),
         };
         tokio::spawn(confined_run::driven(asked, said, stopped));
         let run = Confining {
             heard: tokio::sync::Mutex::new(heard),
             stop: Mutex::new(Some(stop)),
             log: log.clone(),
+            tracked,
         };
         self.confining()
             .insert((service.to_owned(), id), Arc::new(run));
@@ -258,7 +287,10 @@ impl Processes {
         let moved = match every_ms {
             Some(every) => match tokio::time::timeout(Duration::from_millis(every), changed).await {
                 Ok(moved) => moved,
-                Err(_) => return Ok(logged(&run.log)),
+                Err(_) => {
+                    self.beat(run);
+                    return Ok(logged(&run.log));
+                }
             },
             None => changed.await,
         };
@@ -270,7 +302,98 @@ impl Processes {
                 self.confining().remove(key);
                 Ok(Waited::Kept(kept))
             }
+            Heard::Evicted(evicted) => {
+                self.confining().remove(key);
+                Ok(Waited::Evicted(evicted))
+            }
         }
+    }
+
+    fn admitted(&self, dir: &Path, admit: &Admit) -> Vec<u64> {
+        let now = load::cpu_times();
+        let before = {
+            let mut cpu = self.0.cpu.lock().unwrap_or_else(PoisonError::into_inner);
+            std::mem::replace(&mut *cpu, now)
+        };
+        let idle_cores = before
+            .zip(now)
+            .and_then(|(before, now)| load::idle_cores(before, now));
+        let free = Free {
+            idle_cores,
+            memory: load::memory_available(),
+            memory_stalled: load::memory_stalled(),
+            disk: load::disk_free(dir),
+        };
+        let largest = self.0.seen.largest();
+        load::admitted(&free, largest, self.running(), &admit.unstarted, &admit.queued)
+    }
+
+    fn running(&self) -> Running {
+        let mut running = Running::default();
+        for run in self.confining().values() {
+            let tracked = &run.tracked;
+            let measured = tracked.running() && tracked.peak() > 0;
+            running.runs += u64::from(tracked.running());
+            running.measured += u64::from(measured);
+            running.starting += u64::from(tracked.starting());
+        }
+        running
+    }
+
+    fn beat(&self, run: &Confining) {
+        if let Some(bytes) = run.tracked.group().and_then(load::tree_resident) {
+            run.tracked.sampled(bytes);
+            self.0.seen.peaked(bytes);
+        }
+        if self.0.evicts {
+            self.evict_under_stall();
+        }
+    }
+
+    fn evict_under_stall(&self) {
+        let Some(full) = load::memory_full_total() else {
+            return;
+        };
+        let running = self.evictables();
+        let evicted = {
+            let mut stall = self.0.stall.lock().unwrap_or_else(PoisonError::into_inner);
+            let (next, evicted) = stall.looked(full, &running);
+            *stall = next;
+            evicted
+        };
+        if let Some(number) = evicted {
+            self.evict(number);
+        }
+    }
+
+    fn evictables(&self) -> Vec<Evictable> {
+        let confining = self.confining();
+        let running = confining.iter().filter(|(_, run)| run.tracked.running());
+        running
+            .map(|((_, number), run)| Evictable {
+                number: *number,
+                evictable: run.tracked.evictable && stoppable(run),
+            })
+            .collect()
+    }
+
+    fn evict(&self, number: u64) {
+        let found = (self.confining().iter())
+            .find(|((_, id), _)| *id == number)
+            .map(|(_, run)| run.clone());
+        let Some(run) = found else {
+            return;
+        };
+        let stop = run.stop.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let sent = stop.is_some_and(|stop| stop.send(Ending::Evicted).is_ok());
+        tracing::warn!(
+            target: super::compute::TARGET,
+            event = "run_evicted",
+            run = number,
+            peak = run.tracked.peak(),
+            sent,
+            "every task stalled on memory: the newest run this computer may evict goes back to compute's queue"
+        );
     }
 
     fn started(
@@ -345,6 +468,11 @@ impl Processes {
             signal: said.signal,
         })
     }
+}
+
+fn stoppable(run: &Confining) -> bool {
+    let stop = run.stop.lock().unwrap_or_else(PoisonError::into_inner);
+    stop.is_some()
 }
 
 fn confined_stop(run: &Confining) -> Stopped {

@@ -4,12 +4,13 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use abi::role::halo::{Confined, Kept, Phase, RunOutcome};
+use abi::role::halo::{Confined, Evicted, Kept, Phase, RunOutcome};
 use tokio::sync::{oneshot, watch};
 
 use super::backend::{self, Forge, Outputs, Workload, Wrapping};
 use super::cache::{Cache, Lease};
 use super::decide::{self, End, Ending, Outcome, Unsaid};
+use super::load::{self, Seen, Tracked};
 use super::wrap::{self, Overlay};
 use super::{Machine, Talk, out};
 
@@ -17,6 +18,7 @@ use super::{Machine, Talk, out};
 pub(crate) enum Heard {
     Phase(Phase),
     Kept(Kept),
+    Evicted(Evicted),
 }
 
 pub(crate) struct Asked {
@@ -24,6 +26,8 @@ pub(crate) struct Asked {
     pub(crate) root: PathBuf,
     pub(crate) cache: Option<Arc<Cache>>,
     pub(crate) confined: Confined,
+    pub(crate) tracked: Arc<Tracked>,
+    pub(crate) seen: Arc<Seen>,
 }
 
 pub(crate) async fn driven(
@@ -31,8 +35,8 @@ pub(crate) async fn driven(
     heard: watch::Sender<Heard>,
     stop: oneshot::Receiver<Ending>,
 ) {
-    let kept = kept(&asked, &heard, stop).await;
-    let _ = heard.send(Heard::Kept(kept));
+    let finished = finished(&asked, &heard, stop).await;
+    let _ = heard.send(finished);
 }
 
 fn outcome_of(outcome: Outcome) -> RunOutcome {
@@ -44,8 +48,8 @@ fn outcome_of(outcome: Outcome) -> RunOutcome {
     }
 }
 
-fn errored(line: String) -> Kept {
-    Kept {
+fn errored(line: String) -> Heard {
+    Heard::Kept(Kept {
         outcome: RunOutcome::Errored,
         exit_code: None,
         line,
@@ -53,7 +57,7 @@ fn errored(line: String) -> Kept {
         changes: Vec::new(),
         outputs: Vec::new(),
         unpacked: Vec::new(),
-    }
+    })
 }
 
 fn unpacked_summary(summary: String, unpacked: &[String]) -> String {
@@ -125,16 +129,43 @@ fn wrapping<'a>(
     Ok(Wrapping::Bare)
 }
 
-async fn kept(
+async fn evicted(
+    dir: &Path,
+    leased: Result<Option<Lease>, String>,
+    cache: Option<Arc<Cache>>,
+    tracked: &Tracked,
+) -> Heard {
+    if let (Ok(Some(lease)), Some(cache)) = (leased, cache) {
+        let _ = backend::blocking(move || cache.release(lease, false)).await;
+    }
+    let log = dir.join("log");
+    let tail = backend::blocking(move || {
+        backend::log_end(&log)
+            .map(|(_, end)| decide::tail(&end))
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .unwrap_or_else(|error| format!("the log's last lines were not read: {error}"));
+    let gone = dir.to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(gone)).await;
+    Heard::Evicted(Evicted {
+        peak: tracked.peak(),
+        tail,
+    })
+}
+
+async fn finished(
     asked: &Asked,
     heard: &watch::Sender<Heard>,
     stop: oneshot::Receiver<Ending>,
-) -> Kept {
+) -> Heard {
     let Asked {
         talk,
         root,
         cache,
         confined,
+        tracked,
+        seen,
     } = asked;
     let name = &confined.name;
     let read = serde_json::from_slice(&confined.workload).map_err(|error| error.to_string());
@@ -176,6 +207,8 @@ async fn kept(
     let (end, ending) = match started {
         Ok((child, kill)) => {
             let _ = heard.send(Heard::Phase(Phase::Running));
+            let backend::Kill::Group(group) = &kill;
+            tracked.started(*group);
             backend::wait(child, kill, stop).await
         }
         Err(error) => {
@@ -187,6 +220,10 @@ async fn kept(
             (End::Unwaited(why), Ending::Running)
         }
     };
+    tracked.waited();
+    if ending == Ending::Evicted {
+        return evicted(&dir, leased, cache.clone(), tracked).await;
+    }
     let _ = heard.send(Heard::Phase(Phase::Keeping));
     let (mut outcome, exit_code, line) = decide::ended(&end, ending);
     if let (Ok(Some(lease)), Some(cache)) = (leased, cache.clone()) {
@@ -217,13 +254,16 @@ async fn kept(
     })
     .await
     .unwrap_or_else(|error| format!("the log's last lines were not read: {error}"));
+    let measured = dir.clone();
+    let tree = backend::blocking(move || Ok(load::tree_bytes(&measured))).await;
+    seen.left(tree.unwrap_or_default());
     let with_out = workload.outputs == Outputs::Files;
     match out::written(talk, &dir, &workload.keep, &confined.packs, packs, with_out).await {
         Ok((changes, refused)) => {
             unpacked.extend(refused);
             let gone = dir.clone();
             let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(gone)).await;
-            Kept {
+            Heard::Kept(Kept {
                 outcome: outcome_of(outcome),
                 exit_code,
                 line: unpacked_summary(line, &unpacked),
@@ -231,9 +271,9 @@ async fn kept(
                 changes,
                 outputs,
                 unpacked,
-            }
+            })
         }
-        Err(error) => Kept {
+        Err(error) => Heard::Kept(Kept {
             outcome: outcome_of(decide::unkept(outcome)),
             exit_code,
             line: format!(
@@ -245,6 +285,6 @@ async fn kept(
             changes: Vec::new(),
             outputs,
             unpacked,
-        },
+        }),
     }
 }

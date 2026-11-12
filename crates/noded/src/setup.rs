@@ -266,6 +266,7 @@ async fn joined(workspace: &Workspace, key: &PrivateKey, asked: Join) -> Result<
         chain_id: status.network,
         peers,
         owner: asked.owner,
+        evict: true,
     };
     workspace.join_as_halo_node(&halo_node)?;
     workspace.set_up_light(&light)?;
