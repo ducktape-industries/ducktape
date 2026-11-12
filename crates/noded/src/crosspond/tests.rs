@@ -161,3 +161,41 @@ fn every_height_after_a_stamp_stays_for_a_later_one_and_every_earlier_one_goes()
     assert!(closes.open(stamping(12)).unwrap());
     assert_eq!(heights(&closes), [7, 12]);
 }
+
+#[test]
+fn a_renamed_program_is_proven_under_its_places_root_and_size() {
+    let closed = Closed {
+        epoch: 2,
+        height: 15,
+        roots: vec![
+            (host::NETWORK.to_owned(), Root([1; 32])),
+            ("voice".to_owned(), Root([2; 32])),
+        ],
+        sizes: BTreeMap::from([(host::NETWORK.to_owned(), 40), ("voice".to_owned(), 9)]),
+        validators: vec![vec![2; 32]],
+    };
+    let place_of = |program: &str| match program {
+        "speech" => Some("voice".to_owned()),
+        "voice" => None,
+        other => Some(other.to_owned()),
+    };
+    assert_eq!(
+        logged_as(&closed, &place_of, "speech").ok(),
+        Some(("voice".to_owned(), 9))
+    );
+    let (roots, _) =
+        light::roots::open(&closed.programs().ok().unwrap(), &[host::NETWORK, "voice"]).unwrap();
+    let voice = roots.iter().find(|(_, root)| root.program == "voice");
+    assert_eq!(
+        voice.map(|(_, root)| (root.root, root.size)),
+        Some((Root([2; 32]), 9))
+    );
+    assert!(matches!(
+        logged_as(&closed, &place_of, "voice"),
+        Err(Unbuilt::Unrooted(15, _))
+    ));
+    assert!(matches!(
+        logged_as(&closed, &place_of, "chat"),
+        Err(Unbuilt::Unsized(15, _))
+    ));
+}

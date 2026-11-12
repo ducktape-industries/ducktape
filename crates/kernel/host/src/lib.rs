@@ -43,7 +43,7 @@ pub use clock::Inside;
 pub use crypto::serve as serve_crypto;
 pub use holdings::{Counted, HoldingKey, Holdings, holdings};
 pub use namespace::{
-    BLOBS, INDEXED_AT, NETWORK, PARKED, PROGRAMS, RECENT, RESERVED, SPENT, epoch_validators,
+    BLOBS, INDEXED_AT, NETWORK, PARKED, PROGRAMS, RECENT, RESERVED, SPENT, epoch_validators, place,
 };
 pub use parking::PAGE_FUEL;
 pub use reads::{ReadSet, Written};

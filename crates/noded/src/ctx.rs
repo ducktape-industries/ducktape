@@ -235,7 +235,8 @@ impl<E: Context> Ctx<E> {
         asked: light::Prove,
     ) -> std::result::Result<light::Proved, crate::crosspond::Unbuilt> {
         let serving = |program: &str| self.view.sync().serving(program).cloned();
-        crate::crosspond::rows(&self.daemon.crosspond, &serving, asked).await
+        let place_of = |program: &str| self.view.source().place_of(program);
+        crate::crosspond::rows(&self.daemon.crosspond, &serving, &place_of, asked).await
     }
 
     pub(crate) fn logs(&self) -> Vec<String> {

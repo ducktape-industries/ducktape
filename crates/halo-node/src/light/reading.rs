@@ -1,6 +1,7 @@
 //! How a light node reads: it follows each epoch close, proves a row at the first close at or after
 //! a height (a block's stamp, else an epoch's opening), paging back through the log only as far as
-//! the log's size when it last paged back for that row, and asks its sources in turn.
+//! the log's size when it last paged back for that row, and asks its sources in turn; a renamed
+//! program's rows come from its place's log, which the network's place row must bind it to.
 use super::*;
 
 impl LightNode {
@@ -60,10 +61,10 @@ impl LightNode {
     ) -> Result<Vec<Sought>, String> {
         let proved = |asked: Prove| async move { self.proved(&asked).await };
         let past = |height| self.past(height);
-        self.seeking(program, rows, after, proved, past).await
+        self.bound_seeking(program, rows, after, proved, past).await
     }
 
-    pub(super) async fn seeking<P, F, Q, G>(
+    pub(super) async fn bound_seeking<P, F, Q, G>(
         &self,
         program: &str,
         rows: &[Seek],
@@ -77,18 +78,59 @@ impl LightNode {
         Q: Fn(u64) -> G,
         G: std::future::Future<Output = Result<u64, String>>,
     {
+        let read = self.seeking(program, rows, after, &proved, &past).await?;
+        if read.log == program {
+            return Ok(read.sought);
+        }
+        let place = [Seek {
+            key: host::place(program),
+            value: None,
+        }];
+        let placed = self
+            .seeking(light::NETWORK, &place, read.close, &proved, &past)
+            .await?;
+        match binds(&placed.sought, &read.log) {
+            true => Ok(read.sought),
+            false => Err(format!(
+                "a source proved {program}'s rows in the log of {}, where no close at or after \
+                 {} places it",
+                read.log, read.close
+            )),
+        }
+    }
+
+    pub(super) async fn seeking<P, F, Q, G>(
+        &self,
+        program: &str,
+        rows: &[Seek],
+        after: u64,
+        proved: P,
+        past: Q,
+    ) -> Result<Read, String>
+    where
+        P: Fn(Prove) -> F,
+        F: std::future::Future<Output = Result<Proof, String>>,
+        Q: Fn(u64) -> G,
+        G: std::future::Future<Output = Result<u64, String>>,
+    {
         let mut sought: Vec<Option<Sought>> = rows.iter().map(|_| None).collect();
         let mut before: Vec<Option<u64>> = vec![None; rows.len()];
         let mut started: Vec<Option<u64>> = vec![None; rows.len()];
         let mut paged = None;
         let mut waited = None;
+        let mut read_as: Option<String> = None;
+        let mut close = 0;
         loop {
             let open: Vec<usize> = (0..rows.len())
                 .filter(|at| sought[*at].is_none())
                 .take(MOST_LISTED as usize)
                 .collect();
             if open.is_empty() {
-                return Ok(sought.into_iter().flatten().collect());
+                return Ok(Read {
+                    sought: sought.into_iter().flatten().collect(),
+                    log: read_as.unwrap_or_else(|| program.to_owned()),
+                    close,
+                });
             }
             let asked = Prove {
                 program: program.into(),
@@ -119,12 +161,23 @@ impl LightNode {
                 paged = None;
                 continue;
             }
+            let log = placed_at(
+                program,
+                accepted.roots.iter().map(|root| root.program.as_str()),
+            );
+            let first = read_as.get_or_insert_with(|| log.to_owned());
+            if first.as_str() != log {
+                return Err(format!(
+                    "sources proved {program}'s rows in the logs of both {first} and {log}"
+                ));
+            }
+            close = close.max(accepted.height);
             let mut waits = false;
             for at in open {
                 let key = &rows[at].key;
                 let whole = rows[at].value.is_none();
                 if before[at].is_none() {
-                    started[at] = logged(&accepted, program);
+                    started[at] = logged(&accepted, log);
                 }
                 let size = started[at];
                 let found = proved.rows.iter().find(|row| &row.key == key);
@@ -211,7 +264,14 @@ impl LightNode {
         match self.proved(asked).await? {
             Proof::At(at) => {
                 let (accepted, proved) = *at;
-                Ok((accepted.height, proved))
+                let opened = accepted.roots.iter().map(|root| root.program.as_str());
+                match placed_at(&asked.program, opened) == asked.program {
+                    true => Ok((accepted.height, proved)),
+                    false => Err(format!(
+                        "a source proved {} in another program's log, which only a seek binds",
+                        asked.program
+                    )),
+                }
             }
             Proof::Early(early) => Err(early.to_string()),
         }
@@ -229,7 +289,13 @@ impl LightNode {
                     continue;
                 }
             };
-            match trust.read(&asked.program, &proved) {
+            let opened = proved
+                .header
+                .roots
+                .iter()
+                .map(|(_, root)| root.program.as_str());
+            let log = placed_at(&asked.program, opened).to_owned();
+            match trust.read(&log, &proved) {
                 Ok((moved, accepted)) => {
                     self.behind.store(0, Ordering::Relaxed);
                     self.moved(moved)?;

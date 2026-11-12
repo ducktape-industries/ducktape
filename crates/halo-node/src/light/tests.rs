@@ -247,7 +247,7 @@ async fn sought_through(answers: Vec<Proof>) -> (Result<Vec<Sought>, String>, Ve
         key: b"row".to_vec(),
         value: None,
     }];
-    let sought = light.seeking("halo", &rows, 0, proved, past).await;
+    let sought = (light.seeking("halo", &rows, 0, proved, past).await).map(|read| read.sought);
     let waited = waited.into_inner().unwrap();
     (sought, waited, asked.into_inner().unwrap())
 }
@@ -298,7 +298,7 @@ async fn reads_through(reads: Vec<Vec<Proof>>) -> Vec<(Result<Vec<Sought>, Strin
             async move { answer.ok_or_else(|| "no answer left".to_owned()) }
         };
         let past = |height: u64| async move { Ok(height + 1) };
-        let sought = light.seeking("halo", &rows, 0, proved, past).await;
+        let sought = (light.seeking("halo", &rows, 0, proved, past).await).map(|read| read.sought);
         read.push((sought, asked.into_inner().unwrap()));
     }
     read
@@ -397,4 +397,118 @@ async fn a_walk_that_went_on_under_newer_closes_is_remembered_at_the_size_it_sta
     assert_eq!(read[1].1, 2);
     assert_eq!(read[2].0.as_ref().unwrap(), &newer);
     assert_eq!(read[2].1, 1);
+}
+
+#[tokio::test]
+async fn a_row_proven_in_another_programs_log_reads_as_that_log_at_its_close() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = Workspace::at(dir.path());
+    let first = Client::new("http://127.0.0.1:9");
+    let light = LightNode::open(&workspace, &settings(Vec::new()), &first).unwrap();
+    let place = abi::ProgramRoot {
+        program: "voice".to_owned(),
+        root: abi::Root([0; 32]),
+        size: 90,
+    };
+    let answers = Mutex::new(vec![proof(vec![place], b"row", written(b"value"))].into_iter());
+    let proved = |_: Prove| {
+        let answer = answers.lock().unwrap().next();
+        async move { answer.ok_or_else(|| "no answer left".to_owned()) }
+    };
+    let past = |height: u64| async move { Ok(height + 1) };
+    let rows = [Seek {
+        key: b"row".to_vec(),
+        value: None,
+    }];
+    let read = light
+        .seeking("speech", &rows, 0, proved, past)
+        .await
+        .unwrap();
+    assert_eq!(read.sought, [Sought::Written(b"value".to_vec())]);
+    assert_eq!(read.log, "voice");
+    assert_eq!(read.close, 447);
+}
+
+#[test]
+fn a_read_is_of_the_one_program_its_header_opens_beside_the_network() {
+    assert_eq!(placed_at("halo", [light::NETWORK, "halo"]), "halo");
+    assert_eq!(placed_at("speech", [light::NETWORK, "voice"]), "voice");
+    assert_eq!(placed_at(light::NETWORK, [light::NETWORK]), light::NETWORK);
+    assert_eq!(
+        placed_at("speech", [light::NETWORK, "voice", "chat"]),
+        "speech"
+    );
+}
+
+#[test]
+fn only_the_networks_place_row_naming_the_log_binds_a_program_to_it() {
+    assert!(binds(&[Sought::Written(b"voice".to_vec())], "voice"));
+    assert!(!binds(&[Sought::Written(b"chat".to_vec())], "voice"));
+    assert!(!binds(&[Sought::Missing], "voice"));
+    assert!(!binds(&[], "voice"));
+}
+
+fn placed(log: &str, size: u64) -> Vec<abi::ProgramRoot> {
+    vec![abi::ProgramRoot {
+        program: log.to_owned(),
+        root: abi::Root([0; 32]),
+        size,
+    }]
+}
+
+async fn bound_through(
+    program: &str,
+    answers: Vec<Proof>,
+) -> (Result<Vec<Sought>, String>, Vec<String>) {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = Workspace::at(dir.path());
+    let first = Client::new("http://127.0.0.1:9");
+    let light = LightNode::open(&workspace, &settings(Vec::new()), &first).unwrap();
+    let answers = Mutex::new(answers.into_iter());
+    let asked = Mutex::new(Vec::new());
+    let proved = |prove: Prove| {
+        asked.lock().unwrap().push(prove.program.clone());
+        let answer = answers.lock().unwrap().next();
+        async move { answer.ok_or_else(|| "no answer left".to_owned()) }
+    };
+    let past = |height: u64| async move { Ok(height + 1) };
+    let rows = [Seek {
+        key: b"row".to_vec(),
+        value: None,
+    }];
+    let sought = light.bound_seeking(program, &rows, 0, proved, past).await;
+    (sought, asked.into_inner().unwrap())
+}
+
+#[tokio::test]
+async fn a_read_in_its_own_log_asks_the_network_nothing() {
+    let answers = vec![proof(placed("halo", 9), b"row", written(b"value"))];
+    let (sought, asked) = bound_through("halo", answers).await;
+    assert_eq!(sought.unwrap(), [Sought::Written(b"value".to_vec())]);
+    assert_eq!(asked, ["halo"]);
+}
+
+#[tokio::test]
+async fn a_read_in_its_places_log_holds_once_the_network_places_it_there() {
+    let key = host::place("speech");
+    let answers = vec![
+        proof(placed("voice", 9), b"row", written(b"value")),
+        proof(Vec::new(), &key, written(b"voice")),
+    ];
+    let (sought, asked) = bound_through("speech", answers).await;
+    assert_eq!(sought.unwrap(), [Sought::Written(b"value".to_vec())]);
+    assert_eq!(asked, ["speech", light::NETWORK]);
+}
+
+#[tokio::test]
+async fn a_read_in_a_log_the_network_places_elsewhere_is_refused() {
+    let key = host::place("speech");
+    let answers = vec![
+        proof(placed("voice", 9), b"row", written(b"value")),
+        proof(Vec::new(), &key, written(b"chat")),
+    ];
+    let (sought, asked) = bound_through("speech", answers).await;
+    let why = sought.unwrap_err();
+    assert!(why.contains("log of voice"), "{why}");
+    assert_eq!(asked, ["speech", light::NETWORK]);
 }

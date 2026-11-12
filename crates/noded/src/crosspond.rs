@@ -297,16 +297,14 @@ pub async fn header_of<E: Context>(
 pub async fn rows<E: Context>(
     closes: &Closes,
     serving: &impl Fn(&str) -> Option<Arc<Serving<E>>>,
+    place_of: &impl Fn(&str) -> Option<String>,
     asked: light::Prove,
 ) -> std::result::Result<light::Proved, Unbuilt> {
     let (closed, opened) = closes.newest_opened().ok_or(Unbuilt::Unopened)?;
     let light::Prove { program, rows } = asked;
-    let header = header_of(serving, &closed, &opened, &program).await?;
-    let size = *closed
-        .sizes
-        .get(&program)
-        .ok_or_else(|| Unbuilt::Unsized(closed.height, program.clone()))?;
-    let log = serving(&program).ok_or_else(|| Unbuilt::Unserved(program.clone()))?;
+    let (place, size) = logged_as(&closed, place_of, &program)?;
+    let header = header_of(serving, &closed, &opened, &place).await?;
+    let log = serving(&place).ok_or_else(|| Unbuilt::Unserved(place.clone()))?;
     let pages = Some(NonZeroU64::MIN);
     let mut proven = Vec::with_capacity(rows.len());
     for light::Asked { key, value, before } in rows {
@@ -323,6 +321,20 @@ pub async fn rows<E: Context>(
         header,
         rows: proven,
     })
+}
+
+fn logged_as(
+    closed: &Closed,
+    place_of: &impl Fn(&str) -> Option<String>,
+    program: &str,
+) -> std::result::Result<(ProgramId, u64), Unbuilt> {
+    let place =
+        place_of(program).ok_or_else(|| Unbuilt::Unrooted(closed.height, program.to_owned()))?;
+    let size = *closed
+        .sizes
+        .get(&place)
+        .ok_or_else(|| Unbuilt::Unsized(closed.height, place.clone()))?;
+    Ok((place, size))
 }
 
 fn found(read: RowAt) -> light::Found {
@@ -360,7 +372,6 @@ async fn prove<E: Context>(
             size,
         })
 }
-
 
 #[cfg(test)]
 mod tests;

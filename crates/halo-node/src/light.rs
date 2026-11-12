@@ -44,6 +44,13 @@ pub struct Seek {
     pub value: Option<Vec<u8>>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct Read {
+    sought: Vec<Sought>,
+    log: String,
+    close: u64,
+}
+
 enum Proof {
     At(Box<(Accepted, Proved)>),
     Early(Early),
@@ -105,6 +112,20 @@ fn logged(accepted: &Accepted, program: &str) -> Option<u64> {
     (accepted.roots.iter())
         .find(|root| root.program == program)
         .map(|root| root.size)
+}
+
+fn placed_at<'a>(program: &'a str, opened: impl IntoIterator<Item = &'a str>) -> &'a str {
+    let others: Vec<&str> = (opened.into_iter())
+        .filter(|log| *log != light::NETWORK)
+        .collect();
+    match others.as_slice() {
+        &[log] => log,
+        _ => program,
+    }
+}
+
+fn binds(placed: &[Sought], log: &str) -> bool {
+    matches!(placed, [Sought::Written(place)] if place.as_slice() == log.as_bytes())
 }
 
 fn next_close(accepted: &Accepted, epoch_length: u64, heard: u64) -> u64 {
