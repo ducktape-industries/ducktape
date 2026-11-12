@@ -4,6 +4,7 @@
 pub mod age;
 #[cfg(test)]
 mod age_tests;
+pub mod armor;
 #[cfg(test)]
 mod tests;
 
@@ -27,6 +28,7 @@ pub enum Refused {
     TooLong,
     /// A file sealed to no recipient.
     NoRecipient,
+    Unarmored,
 }
 
 impl fmt::Display for Refused {
@@ -36,6 +38,7 @@ impl fmt::Display for Refused {
             Refused::Unopenable => "it was not sealed to this key, or it changed on the way",
             Refused::TooLong => "the value is too long for one file",
             Refused::NoRecipient => "it is sealed to no one",
+            Refused::Unarmored => "it is not an age armored file",
         })
     }
 }
