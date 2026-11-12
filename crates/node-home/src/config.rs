@@ -80,6 +80,8 @@ pub struct LightSettings {
     pub validators: Vec<String>,
     #[serde(default)]
     pub sources: Vec<String>,
+    #[serde(default)]
+    pub verify: bool,
 }
 
 pub fn permits(count: NonZeroUsize) -> Result<NonZeroUsize> {

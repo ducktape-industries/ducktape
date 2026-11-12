@@ -105,3 +105,25 @@ fn a_listed_row_is_served_as_proven_and_one_the_chain_holds_not_is_dropped() {
         }]
     );
 }
+
+#[tokio::test]
+async fn an_unverified_placement_reads_its_rows_as_its_node_lists_them_without_waiting() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = node_home::Workspace::at(dir.path());
+    let settings = node_home::LightSettings {
+        network: "duckpond".to_owned(),
+        epoch_length: 64,
+        epoch: 5,
+        validators: vec![hex::encode([7; 32])],
+        sources: Vec::new(),
+        verify: false,
+    };
+    let unreachable = Client::new("http://127.0.0.1:9");
+    let light = LightNode::open(&workspace, &settings, &unreachable).unwrap();
+    let rows = vec![Row {
+        key: b"queue/assigned".to_vec(),
+        value: b"row".to_vec(),
+    }];
+    let read = proven_rows(&light, "model", rows.clone(), u64::MAX).await;
+    assert_eq!(read, Ok(rows));
+}

@@ -1,5 +1,5 @@
 //! What this halo runs: the program code its owner placed on it, read on each head and each row
-//! proven against the light node, one run per event, each served only what its placement grants.
+//! read through the light node, one run per event, each served only what its placement grants.
 mod compute;
 
 pub use compute::wrap::confine;
@@ -373,6 +373,9 @@ pub(crate) async fn proven<T>(
     rows: Vec<T>,
     told: impl Fn(&T) -> (Vec<u8>, Vec<u8>),
 ) -> std::result::Result<Vec<T>, String> {
+    if !light.verifies() {
+        return Ok(rows);
+    }
     let told: Vec<(Vec<u8>, Vec<u8>)> = rows.iter().map(&told).collect();
     let sought: Vec<Seek> = (told.iter())
         .map(|(key, _)| Seek {

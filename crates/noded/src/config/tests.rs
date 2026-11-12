@@ -431,6 +431,7 @@ fn a_light_table_parses_and_a_machine_table_is_refused() {
             epoch: 7,
             validators: vec!["75bf".into()],
             sources: vec!["http://127.0.0.1:8845".into()],
+            verify: false,
         })
     );
     let machine = Settings::parse("[machine]\nnice = 10\n").unwrap_err();

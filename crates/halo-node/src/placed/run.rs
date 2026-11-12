@@ -173,6 +173,9 @@ async fn proven_rows(
     rows: Vec<Row>,
     after: u64,
 ) -> Result<Vec<Row>, String> {
+    if !light.verifies() {
+        return Ok(rows);
+    }
     let sought: Vec<Seek> = (rows.iter())
         .map(|row| Seek {
             key: row.key.clone(),

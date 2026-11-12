@@ -1,4 +1,5 @@
-//! How a light node reads: it follows each epoch close, proves a row at the first close at or after
+//! How a light node reads: unless it verifies, it takes each row as its node tells it; when it
+//! verifies, it follows each epoch close, proves a row at the first close at or after
 //! a height (a block's stamp, else an epoch's opening), paging back through the log only as far as
 //! the log's size when it last paged back for that row, and asks its sources in turn; a renamed
 //! program's rows come from its place's log, which the network's place row must bind it to.
@@ -59,9 +60,31 @@ impl LightNode {
         rows: &[Seek],
         after: u64,
     ) -> Result<Vec<Sought>, String> {
+        match self.verify {
+            true => self.verified(program, rows, after).await,
+            false => self.unverified(program, rows).await,
+        }
+    }
+
+    async fn verified(
+        &self,
+        program: &str,
+        rows: &[Seek],
+        after: u64,
+    ) -> Result<Vec<Sought>, String> {
         let proved = |asked: Prove| async move { self.proved(&asked).await };
         let past = |height| self.past(height);
         self.bound_seeking(program, rows, after, proved, past).await
+    }
+
+    async fn unverified(&self, program: &str, rows: &[Seek]) -> Result<Vec<Sought>, String> {
+        let Some(node) = self.sources.first() else {
+            return Err("the light node has no node to read through".to_owned());
+        };
+        let scan = |scan: Scan| async move {
+            (node.scan(Layer::Confirmed, program, &scan).await).map_err(|error| error.to_string())
+        };
+        told(rows, scan).await
     }
 
     pub(super) async fn bound_seeking<P, F, Q, G>(

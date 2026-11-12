@@ -1,11 +1,13 @@
 //! A light node's trust: one epoch's validator set, moved by each epoch close a source proves and
-//! kept in the workspace, and the rows it reads through any of its sources, each checked under
-//! that trust, so it believes no node it asks.
+//! kept in the workspace, and the rows it reads through its node: taken as told unless `[light]
+//! verify` is set, and then each checked under that trust, so it believes no node it asks.
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use abi::chain::Layer;
+use abi::{Entry, Scan};
 use futures::StreamExt as _;
 use light::{Accepted, Asked, Found, Prove, Proved, Refused, Trust};
 
@@ -24,6 +26,7 @@ pub struct LightNode {
     stamps: AtomicBool,
     behind: AtomicU64,
     remembered: Mutex<BTreeMap<(String, Vec<u8>), Remembered>>,
+    verify: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -128,6 +131,32 @@ fn binds(placed: &[Sought], log: &str) -> bool {
     matches!(placed, [Sought::Written(place)] if place.as_slice() == log.as_bytes())
 }
 
+fn exact(key: &[u8]) -> Scan {
+    Scan {
+        lo: key.to_vec(),
+        hi: Some([key, &[0]].concat()),
+        reverse: false,
+        limit: Some(1),
+    }
+}
+
+async fn told<S, F>(rows: &[Seek], scan: S) -> Result<Vec<Sought>, String>
+where
+    S: Fn(Scan) -> F,
+    F: std::future::Future<Output = Result<Vec<Entry>, String>>,
+{
+    let mut sought = Vec::with_capacity(rows.len());
+    for row in rows {
+        let entries = scan(exact(&row.key)).await?;
+        let read = entries.into_iter().find(|entry| entry.key == row.key);
+        sought.push(match read {
+            Some(entry) => Sought::Written(entry.value),
+            None => Sought::Missing,
+        });
+    }
+    Ok(sought)
+}
+
 fn next_close(accepted: &Accepted, epoch_length: u64, heard: u64) -> u64 {
     match stamped(accepted, epoch_length) {
         true => accepted.block.max(heard),
@@ -167,6 +196,12 @@ impl LightNode {
         let read = std::fs::read(&kept)
             .ok()
             .and_then(|bytes| abi::decode::<Trust>(&bytes).ok());
+        tracing::info!(
+            target: TARGET,
+            event = "light_opened",
+            verify = settings.verify,
+            "the light node reads rows through its node, proving them only when it verifies"
+        );
         Ok(LightNode {
             trust: Mutex::new(kept_trust(configured, read)),
             kept,
@@ -175,11 +210,16 @@ impl LightNode {
             stamps: AtomicBool::new(false),
             behind: AtomicU64::new(0),
             remembered: Mutex::default(),
+            verify: settings.verify,
         })
     }
 
     pub fn tip(&self) -> u64 {
         self.tip.load(Ordering::Relaxed)
+    }
+
+    pub fn verifies(&self) -> bool {
+        self.verify
     }
 
     pub fn stamps(&self) -> bool {

@@ -104,6 +104,7 @@ fn settings(sources: Vec<String>) -> LightSettings {
         epoch: 5,
         validators: vec![hex::encode([7; 32])],
         sources,
+        verify: true,
     }
 }
 
@@ -511,4 +512,78 @@ async fn a_read_in_a_log_the_network_places_elsewhere_is_refused() {
     let why = sought.unwrap_err();
     assert!(why.contains("log of voice"), "{why}");
     assert_eq!(asked, ["speech", light::NETWORK]);
+}
+
+#[test]
+fn a_light_node_verifies_only_when_its_settings_say_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = Workspace::at(dir.path());
+    let first = Client::new("http://127.0.0.1:9");
+    let verifying = LightNode::open(&workspace, &settings(Vec::new()), &first).unwrap();
+    assert!(verifying.verifies());
+    let told = LightSettings {
+        verify: false,
+        ..settings(Vec::new())
+    };
+    let trusting = LightNode::open(&workspace, &told, &first).unwrap();
+    assert!(!trusting.verifies());
+}
+
+#[test]
+fn an_exact_scan_admits_only_its_own_key() {
+    let scan = exact(b"queue/assigned");
+    assert!(scan.admits(b"queue/assigned"));
+    assert!(!scan.admits(b"queue/assigned\0"));
+    assert!(!scan.admits(b"queue/assigne"));
+    assert_eq!(scan.limit, Some(1));
+}
+
+#[tokio::test]
+async fn an_unverified_read_takes_each_row_as_its_node_tells_it() {
+    let asked = Mutex::new(Vec::new());
+    let scan = |scan: Scan| {
+        asked.lock().unwrap().push(scan.lo.clone());
+        let entries = match scan.lo.as_slice() {
+            b"held" => vec![Entry {
+                key: b"held".to_vec(),
+                value: b"value".to_vec(),
+            }],
+            b"near" => vec![Entry {
+                key: b"near\0".to_vec(),
+                value: b"other".to_vec(),
+            }],
+            _ => Vec::new(),
+        };
+        async move { Ok(entries) }
+    };
+    let rows: Vec<Seek> = [b"held".as_slice(), b"near", b"gone"]
+        .iter()
+        .map(|key| Seek {
+            key: key.to_vec(),
+            value: None,
+        })
+        .collect();
+    let sought = told(&rows, scan).await.unwrap();
+    assert_eq!(
+        sought,
+        [
+            Sought::Written(b"value".to_vec()),
+            Sought::Missing,
+            Sought::Missing
+        ]
+    );
+    assert_eq!(
+        asked.into_inner().unwrap(),
+        [b"held".to_vec(), b"near".to_vec(), b"gone".to_vec()]
+    );
+}
+
+#[tokio::test]
+async fn an_unverified_read_stops_on_a_node_that_does_not_answer() {
+    let scan = |_: Scan| async { Err::<Vec<Entry>, String>("refused".to_owned()) };
+    let rows = [Seek {
+        key: b"held".to_vec(),
+        value: None,
+    }];
+    assert_eq!(told(&rows, scan).await, Err("refused".to_owned()));
 }
