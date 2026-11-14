@@ -14,7 +14,7 @@ use std::sync::Arc;
 use axum::Router;
 use node_home::{HaloNode, Workspace};
 
-pub use light::{LightNode, Seek, Sought};
+pub use light::{LightNode, Patience, Seek, Sought};
 pub use placed::confine;
 pub use tunnel::Tunnel;
 

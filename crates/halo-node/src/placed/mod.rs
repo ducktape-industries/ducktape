@@ -31,7 +31,7 @@ use runtime::{Limits, Runtime};
 use tokio::sync::watch;
 
 use crate::mesh::vouched::{joined, keyed, proven_role};
-use crate::{Error, LightNode, Result, Seek, Sought};
+use crate::{Error, LightNode, Patience, Result, Seek, Sought};
 use lane::Lanes;
 use run::{Placed, Served};
 
@@ -271,7 +271,7 @@ impl Host {
     }
 
     async fn halo(&self) -> std::result::Result<String, String> {
-        proven_role(&self.served.light, abi::role::HALO).await
+        proven_role(&self.served.light, abi::role::HALO, Patience::Fails).await
     }
 
     async fn load(
@@ -385,7 +385,7 @@ pub(crate) async fn proven<T>(
             value: None,
         })
         .collect();
-    let found = light.seek(program, &sought, 0).await?;
+    let found = light.seek(program, &sought, 0, Patience::Fails).await?;
     let proven = rows
         .into_iter()
         .zip(told.iter().zip(found))

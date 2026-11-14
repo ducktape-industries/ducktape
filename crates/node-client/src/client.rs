@@ -1180,7 +1180,7 @@ impl Error {
     }
 }
 
-fn known<T>(sent: Result<T>) -> Result<()> {
+pub fn known<T>(sent: Result<T>) -> Result<()> {
     match sent {
         Ok(_) => Ok(()),
         Err(Error::Refused(refusal)) if refusal.reason == reason::DUPLICATE => Ok(()),

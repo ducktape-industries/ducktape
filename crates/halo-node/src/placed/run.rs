@@ -1,5 +1,6 @@
 //! One run of a placed program: the event it is handed, its host calls served for what its
-//! placement grants, and each awaited call answered until it is done.
+//! placement grants, and each awaited call answered until it is done; a run asks its node again
+//! until it answers, and re-signs a frame whose anchor aged out unless the chain carried it.
 #[cfg(test)]
 mod tests;
 
@@ -23,7 +24,7 @@ use chain_frame::frame::Frame;
 use commonware_cryptography::ed25519::PrivateKey;
 use halo::{Links, Plane};
 use node_client::Client;
-use node_client::wire::Head;
+use node_client::wire::{Head, TxAsk, TxRef};
 use runtime::{Code, Host, Ran, Runtime};
 use tokio::sync::{Semaphore, mpsc, watch};
 
@@ -31,7 +32,7 @@ use super::lane::{Held, Lanes, Peer};
 use super::workdir::Reach;
 use super::{TARGET, http, process, secrets, workdir};
 use crate::mesh::vouched;
-use crate::{LightNode, Seek, Sought};
+use crate::{LightNode, Patience, Seek, Sought};
 
 pub(crate) struct Served {
     pub(crate) client: Client,
@@ -184,7 +185,7 @@ async fn proven_rows(
             value: None,
         })
         .collect();
-    let found = light.seek(program, &sought, after).await?;
+    let found = light.seek(program, &sought, after, Patience::Waits).await?;
     Ok(held(program, rows, found))
 }
 
@@ -325,7 +326,7 @@ fn handed_stream(event: &Event) -> Option<StreamId> {
 }
 
 async fn run(served: &Served, placed: &Placed, event: Event, head: Head) -> Result<(), String> {
-    let roles = vouched::proven_roles(&served.light).await?;
+    let roles = vouched::proven_roles(&served.light, Patience::Waits).await?;
     let placement = &placed.placement;
     let env = Env {
         network: served.network.as_bytes().to_vec(),
@@ -337,9 +338,10 @@ async fn run(served: &Served, placed: &Placed, event: Event, head: Head) -> Resu
         roles,
         cause: Cause::Direct,
     };
+    let patient = served.client.clone().patient();
     let mut hosted = Hosted {
         grants: &placement.grants,
-        client: &served.client,
+        client: &patient,
         light: &served.light,
         head: head.height,
         awaited: VecDeque::new(),
@@ -459,7 +461,7 @@ async fn proved(served: &Served, payload: &[u8]) -> Result<Vec<u8>, Refusal> {
     let asked: light::Prove = abi::decode(payload)?;
     let proof = served
         .light
-        .proof(&asked)
+        .proof(&asked, Patience::Waits)
         .await
         .map_err(|why| Refusal::new(reason::WRONG_STATE, why))?;
     Ok(abi::encode(&proof))
@@ -491,29 +493,78 @@ async fn submitted(served: &Served, payload: &[u8]) -> Result<Vec<u8>, Refusal> 
 
 impl Served {
     pub(crate) async fn submit(&self, program: &str, op: Vec<u8>) -> Result<(), Refusal> {
-        let newest = *self.newest.borrow();
-        let Some(head) = newest else {
-            return Err(Refusal::new(
-                reason::WRONG_STATE,
-                "this halo has verified no head to sign at yet",
-            ));
-        };
+        let client = self.client.clone().patient();
+        let mut newest = self.newest.subscribe();
+        loop {
+            let Some(head) = *newest.borrow_and_update() else {
+                return Err(Refusal::new(
+                    reason::WRONG_STATE,
+                    "this halo has verified no head to sign at yet",
+                ));
+            };
+            let frame = self.signed(head, program, op.clone());
+            match sent(client.submit(frame.encode(), Preconfirm::Off).await) {
+                Sent::Landed => return Ok(()),
+                Sent::Refused(refusal) => return Err(refusal),
+                Sent::AgedOut => {}
+            }
+            if carried(&client, &frame).await? {
+                return Ok(());
+            }
+            let newer = |told: &Option<Head>| told.is_some_and(|told| told.height > head.height);
+            if newest.wait_for(newer).await.is_err() {
+                return Err(Refusal::new(
+                    reason::WRONG_STATE,
+                    "this halo hears no more heads to sign at",
+                ));
+            }
+        }
+    }
+
+    fn signed(&self, head: Head, program: &str, op: Vec<u8>) -> Frame {
         let anchor = Tip {
             height: head.height,
             id: head.id,
         };
-        let frame = Frame::sign(
+        Frame::sign(
             &self.key,
             self.network.as_bytes(),
             anchor,
             None,
             program,
             op,
-        );
-        self.client
-            .submit(frame.encode(), Preconfirm::Off)
-            .await
-            .map(|_| ())
-            .map_err(|error| Refusal::new(reason::WRONG_STATE, error.to_string()))
+        )
     }
+}
+
+enum Sent {
+    Landed,
+    AgedOut,
+    Refused(Refusal),
+}
+
+fn sent<T>(answered: node_client::Result<T>) -> Sent {
+    let error = match node_client::known(answered) {
+        Ok(()) => return Sent::Landed,
+        Err(error) => error,
+    };
+    let aged_out = match &error {
+        node_client::Error::Refused(refusal) => refusal.reason == reason::ANCHOR,
+        _ => false,
+    };
+    match aged_out {
+        true => Sent::AgedOut,
+        false => Sent::Refused(Refusal::new(reason::WRONG_STATE, error.to_string())),
+    }
+}
+
+async fn carried(client: &Client, frame: &Frame) -> Result<bool, Refusal> {
+    let ask = TxAsk {
+        tx: TxRef::Hash(frame.body.submission().id()),
+        most: 0,
+    };
+    let located = client.tx(ask).await;
+    located
+        .map(|located| located.is_some())
+        .map_err(|error| Refusal::new(reason::WRONG_STATE, error.to_string()))
 }

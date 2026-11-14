@@ -47,6 +47,21 @@ pub struct Seek {
     pub value: Option<Vec<u8>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Patience {
+    Fails,
+    Waits,
+}
+
+impl Patience {
+    fn through(self, source: &Client) -> Client {
+        match self {
+            Patience::Fails => source.clone(),
+            Patience::Waits => source.clone().patient(),
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct Read {
     sought: Vec<Sought>,

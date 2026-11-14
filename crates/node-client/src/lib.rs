@@ -4,7 +4,7 @@ pub mod wire;
 
 use abi::Refusal;
 
-pub use client::{Client, Heights, Pooled, Upload};
+pub use client::{Client, Heights, Pooled, Upload, known};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

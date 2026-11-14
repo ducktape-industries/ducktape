@@ -42,7 +42,7 @@ impl LightNode {
                 program: light::NETWORK.into(),
                 rows: Vec::new(),
             };
-            if let Err(why) = self.proved(&asked).await {
+            if let Err(why) = self.proved(&asked, Patience::Fails).await {
                 tracing::warn!(
                     target: TARGET,
                     event = "light_close_unfollowed",
@@ -59,10 +59,11 @@ impl LightNode {
         program: &str,
         rows: &[Seek],
         after: u64,
+        patience: Patience,
     ) -> Result<Vec<Sought>, String> {
         match self.verify {
-            true => self.verified(program, rows, after).await,
-            false => self.unverified(program, rows).await,
+            true => self.verified(program, rows, after, patience).await,
+            false => self.unverified(program, rows, patience).await,
         }
     }
 
@@ -71,16 +72,23 @@ impl LightNode {
         program: &str,
         rows: &[Seek],
         after: u64,
+        patience: Patience,
     ) -> Result<Vec<Sought>, String> {
-        let proved = |asked: Prove| async move { self.proved(&asked).await };
+        let proved = |asked: Prove| async move { self.proved(&asked, patience).await };
         let past = |height| self.past(height);
         self.bound_seeking(program, rows, after, proved, past).await
     }
 
-    async fn unverified(&self, program: &str, rows: &[Seek]) -> Result<Vec<Sought>, String> {
+    async fn unverified(
+        &self,
+        program: &str,
+        rows: &[Seek],
+        patience: Patience,
+    ) -> Result<Vec<Sought>, String> {
         let Some(node) = self.sources.first() else {
             return Err("the light node has no node to read through".to_owned());
         };
+        let node = &patience.through(node);
         let scan = |scan: Scan| async move {
             (node.scan(Layer::Confirmed, program, &scan).await).map_err(|error| error.to_string())
         };
@@ -283,8 +291,12 @@ impl LightNode {
         Some(kept.value.clone())
     }
 
-    pub async fn proof(&self, asked: &Prove) -> Result<(u64, light::Proved), String> {
-        match self.proved(asked).await? {
+    pub async fn proof(
+        &self,
+        asked: &Prove,
+        patience: Patience,
+    ) -> Result<(u64, light::Proved), String> {
+        match self.proved(asked, patience).await? {
             Proof::At(at) => {
                 let (accepted, proved) = *at;
                 let opened = accepted.roots.iter().map(|root| root.program.as_str());
@@ -300,11 +312,12 @@ impl LightNode {
         }
     }
 
-    async fn proved(&self, asked: &Prove) -> Result<Proof, String> {
+    async fn proved(&self, asked: &Prove, patience: Patience) -> Result<Proof, String> {
         let trust = self.trusted()?;
         let mut refused = Vec::new();
         let mut proven = None;
         for source in &self.sources {
+            let source = patience.through(source);
             let proved = match source.prove(asked).await {
                 Ok(proved) => proved,
                 Err(error) => {

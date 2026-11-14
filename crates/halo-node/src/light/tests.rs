@@ -1,4 +1,8 @@
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+
 use light::{CertificateKind, Header, Proven, StateProof};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use super::*;
 
@@ -586,4 +590,105 @@ async fn an_unverified_read_stops_on_a_node_that_does_not_answer() {
         value: None,
     }];
     assert_eq!(told(&rows, scan).await, Err("refused".to_owned()));
+}
+
+enum Answered {
+    Cut,
+    With(u16, Vec<u8>),
+}
+
+async fn scripted(at: std::path::PathBuf, answers: Vec<Answered>) -> (Client, Arc<AtomicUsize>) {
+    let listener = tokio::net::UnixListener::bind(&at).unwrap();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counted = asked.clone();
+    tokio::spawn(async move {
+        for answer in answers {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            read_asked(&mut stream).await;
+            counted.fetch_add(1, Ordering::SeqCst);
+            let Answered::With(status, body) = answer else {
+                continue;
+            };
+            let head = format!(
+                "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(head.as_bytes()).await.unwrap();
+            stream.write_all(&body).await.unwrap();
+        }
+    });
+    (Client::over_unix(at).unwrap(), asked)
+}
+
+async fn read_asked(stream: &mut tokio::net::UnixStream) {
+    let mut read = Vec::new();
+    loop {
+        let end = read.windows(4).position(|window| window == b"\r\n\r\n");
+        if let Some(end) = end {
+            let head = String::from_utf8_lossy(&read[..end]).to_ascii_lowercase();
+            let body = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .map_or(0, |length| length.trim().parse::<usize>().unwrap());
+            let whole = read.len() >= end + 4 + body;
+            if whole {
+                return;
+            }
+        }
+        let mut chunk = [0; 4096];
+        let n = stream.read(&mut chunk).await.unwrap();
+        if n == 0 {
+            return;
+        }
+        read.extend_from_slice(&chunk[..n]);
+    }
+}
+
+fn told_by(dir: &std::path::Path, first: &Client) -> LightNode {
+    let workspace = Workspace::at(dir);
+    let as_told = LightSettings {
+        verify: false,
+        ..settings(Vec::new())
+    };
+    LightNode::open(&workspace, &as_told, first).unwrap()
+}
+
+fn assigned() -> [Seek; 1] {
+    [Seek {
+        key: b"queue/assigned".to_vec(),
+        value: None,
+    }]
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_read_that_waits_is_asked_again_when_its_node_cuts_it_and_reads_the_next_answer() {
+    let entries = abi::encode(&vec![Entry {
+        key: b"queue/assigned".to_vec(),
+        value: b"row".to_vec(),
+    }]);
+    let dir = tempfile::tempdir().unwrap();
+    let answers = vec![Answered::Cut, Answered::With(200, entries)];
+    let (node, asked) = scripted(dir.path().join("node.sock"), answers).await;
+    let light = told_by(dir.path(), &node);
+    let read = light.seek("model", &assigned(), 0, Patience::Waits).await;
+    assert_eq!(read, Ok(vec![Sought::Written(b"row".to_vec())]));
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_read_that_waits_ends_on_the_first_refusal_after_a_cut_and_one_that_fails_on_the_cut() {
+    let refusal = abi::Refusal::new(abi::reason::WRONG_STATE, "the call ended");
+    let ended = abi::encode(&refusal);
+    let dir = tempfile::tempdir().unwrap();
+    let answers = vec![Answered::Cut, Answered::With(400, ended)];
+    let (node, asked) = scripted(dir.path().join("waits.sock"), answers).await;
+    let light = told_by(dir.path(), &node);
+    let read = light.seek("model", &assigned(), 0, Patience::Waits).await;
+    assert!(read.is_err(), "{read:?}");
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
+    let (node, asked) = scripted(dir.path().join("fails.sock"), vec![Answered::Cut]).await;
+    let light = told_by(dir.path(), &node);
+    let read = light.seek("model", &assigned(), 0, Patience::Fails).await;
+    assert!(read.is_err(), "{read:?}");
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
 }

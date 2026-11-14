@@ -127,3 +127,18 @@ async fn an_unverified_placement_reads_its_rows_as_its_node_lists_them_without_w
     let read = proven_rows(&light, "model", rows.clone(), u64::MAX).await;
     assert_eq!(read, Ok(rows));
 }
+
+fn refused(reason: &str) -> node_client::Result<()> {
+    Err(node_client::Error::Refused(Refusal::new(reason, "no")))
+}
+
+#[test]
+fn a_held_send_is_landed_an_aged_anchor_is_signed_again_and_any_other_refusal_ends_it() {
+    assert!(matches!(sent(Ok(())), Sent::Landed));
+    assert!(matches!(sent(refused(reason::DUPLICATE)), Sent::Landed));
+    assert!(matches!(sent(refused(reason::ANCHOR)), Sent::AgedOut));
+    let Sent::Refused(ended) = sent(refused(reason::WRONG_STATE)) else {
+        panic!("a refusal that is neither held nor aged goes to the program");
+    };
+    assert_eq!(ended.reason, reason::WRONG_STATE);
+}

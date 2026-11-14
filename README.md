@@ -1117,6 +1117,15 @@ being away (a roll, a restart, its proxy's 502s), and the same request is asked
 again after 1 s, doubling to 30 s, until the node answers. Any other answer, a
 refusal or a 500 included, is returned at once (`node_away` logs each pause).
 
+A halo's placed runs ask their node the same way, the light reads a run makes
+included, so a run whose call a dropped link cut finishes once the link is back.
+A frame it sends again that the node already holds counts as sent; one refused
+because its anchor aged out counts as sent if the chain carried it, and is
+signed again at a newer head if not. The halo's own housekeeping (listing its
+placements, its head stream, compute's talk) and its mesh rounds ask once and
+try again on the next head or round, so a round whose relay is gone fails and
+the halo rejoins through another peer.
+
 `ducktape run` runs a full node's own halo node beside it, keyed by
 `halo/identity.key` in its node keys folder: the workspace, or the folder
 `--node-keys` names. It mints that key at start only where the keys are the
