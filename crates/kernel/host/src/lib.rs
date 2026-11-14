@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 pub use abi::Roles;
 use abi::{
     BlobId, Cause, Env, HashKind, Invocation, ItemRef, Origin, Outcome, Principal, ProgramCall,
-    ProgramId, Receipt, Refusal, Root, Scan, hook, reason, rename,
+    ProgramId, Receipt, Refusal, Root, Scan, carrier, hook, reason, rename,
     role::{self, access, identity, ownership, programs, validators},
 };
 use blob::{Blobs, Layered, Stage, Tidier};
@@ -322,6 +322,7 @@ where
     read_responder: Option<Responder>,
     measured_depth_from: u64,
     renamed_from: u64,
+    carrier_from: u64,
 }
 
 #[derive(Clone)]
@@ -602,6 +603,7 @@ where
             measured_depth_from,
             counted_depth_from,
             renamed_from,
+            carrier_from,
         } = namespace::Activations::of(&genesis.network, None);
         let mut host = Host {
             store,
@@ -623,6 +625,7 @@ where
             read_responder,
             measured_depth_from,
             renamed_from,
+            carrier_from,
         };
         let mut receipts = Vec::new();
         for entry in role_entries {
@@ -706,6 +709,7 @@ where
             measured_depth_from,
             counted_depth_from,
             renamed_from,
+            carrier_from,
         } = namespace::Activations::of(network.as_bytes(), Some(parent.as_slice()));
         host.layout_from = layout_from;
         host.reads_from = reads_from;
@@ -713,6 +717,7 @@ where
         host.read_responder = read_responder;
         host.measured_depth_from = measured_depth_from;
         host.renamed_from = renamed_from;
+        host.carrier_from = carrier_from;
         host.loaded.count_depth_from(counted_depth_from);
         host.network = network.as_bytes().to_vec();
         host.parent = Some(parent);
@@ -798,6 +803,7 @@ where
             measured_depth_from,
             counted_depth_from,
             renamed_from,
+            carrier_from,
         } = namespace::Activations::of(&network, parent.as_deref());
         let tidier = tidier_of(&store, &blobs)?;
         let mut host = Host {
@@ -820,6 +826,7 @@ where
             read_responder,
             measured_depth_from,
             renamed_from,
+            carrier_from,
         };
         host.sync_code()?;
         host.index()?;
@@ -894,6 +901,7 @@ where
             preparation_responder: self.preparation_responder,
             read_responder: self.read_responder,
             measured_depth_from: self.measured_depth_from,
+            carrier_from: self.carrier_from,
         }
     }
 
@@ -934,6 +942,7 @@ where
             preparation_responder: self.preparation_responder,
             read_responder: self.read_responder,
             measured_depth_from: self.measured_depth_from,
+            carrier_from: self.carrier_from,
             context: std::marker::PhantomData,
         })
     }
@@ -1320,6 +1329,24 @@ where
                     stage,
                 )
                 .await?;
+            if let Outcome::Rejected(_) = receipt.outcome {
+                overlay.restore(checkpoint);
+            }
+            return Ok(Submitted::Carried { receipt, account });
+        }
+        if self.carries_at(&submission.target, height) {
+            let receipt = match abi::decode::<carrier::Act>(&submission.payload) {
+                Err(refusal) => rejected(carrier::PROGRAM, refusal),
+                Ok(act) => {
+                    let carried = Carried {
+                        act,
+                        signer: submission.signer,
+                        account,
+                        client: submission.client,
+                    };
+                    self.carry(carried, height, time, overlay, stage).await?
+                }
+            };
             if let Outcome::Rejected(_) = receipt.outcome {
                 overlay.restore(checkpoint);
             }
@@ -1721,6 +1748,41 @@ where
             .await
     }
 
+    fn carries_at(&self, target: &str, height: u64) -> bool {
+        target == carrier::PROGRAM && height >= self.carrier_from
+    }
+
+    async fn carry(
+        &self,
+        carried: Carried,
+        height: u64,
+        time: u64,
+        overlay: &mut Overlay,
+        stage: &mut Stage,
+    ) -> Result<Receipt> {
+        let role = carried.act.role();
+        let Some(program) = self.roles.get(role).cloned() else {
+            let refusal = Refusal::new(
+                reason::UNSUPPORTED,
+                format!("no program fills the {role} role"),
+            );
+            return Ok(rejected(carrier::PROGRAM, refusal));
+        };
+        let env = Env {
+            network: self.network.to_vec(),
+            height,
+            time,
+            me: program.clone(),
+            origin: Origin::External(carried.signer),
+            sender: carried.account.map(Principal::Account),
+            roles: self.roles.clone(),
+            cause: Cause::Direct,
+        };
+        let call = ProgramCall::Carrier(carried.act);
+        self.run_from(carried.client, &program, call, env, overlay, stage)
+            .await
+    }
+
     async fn run_from(
         &self,
         client: Option<String>,
@@ -1792,9 +1854,9 @@ where
             return Ok(Run::finished(rejected(program, too_deep)));
         }
         let checkpoint = overlay.checkpoint();
-        if let Some(payload) = gated(&call, &env)
+        if let Some(asked) = gated(&call, &env)
             && let Err(refusal) =
-                Box::pin(self.gate(program, payload, &env, overlay, stage, frame)).await?
+                Box::pin(self.gate(program, asked, &env, overlay, stage, frame)).await?
         {
             overlay.restore(checkpoint);
             return Ok(Run::finished(rejected(program, refusal)));
@@ -1816,7 +1878,7 @@ where
     async fn gate(
         &self,
         program: &str,
-        payload: &[u8],
+        asked: ProgramCall,
         env: &Env,
         overlay: &mut Overlay,
         stage: &mut Stage,
@@ -1831,7 +1893,7 @@ where
             vec![&*overlay],
             &*stage,
             env.clone(),
-            payload.to_vec(),
+            asked,
             &mut frame.fuel,
         )
         .await?;
@@ -2933,15 +2995,12 @@ fn kept_on_disk(reason: &'static str, blob: Option<BlobId>, error: &str) {
     );
 }
 
-fn gated<'c>(call: &'c ProgramCall, env: &Env) -> Option<&'c [u8]> {
-    let ProgramCall::Execute(payload) = call else {
-        return None;
-    };
+fn gated(call: &ProgramCall, env: &Env) -> Option<ProgramCall> {
     let completes = matches!(env.cause, Cause::Completion { .. });
     let by_the_system = env.origin == Origin::System;
     match completes || by_the_system {
         true => None,
-        false => Some(payload),
+        false => unit::started(call).map(unit::Started::access),
     }
 }
 
@@ -2986,6 +3045,13 @@ fn put_code(overlay: &mut Overlay, stage: &mut Stage, code: &[u8]) -> BlobId {
         .expect("the code kind is one word");
     overlay.set(BLOBS, namespace::blob(&id), Vec::new());
     id
+}
+
+struct Carried {
+    act: carrier::Act,
+    signer: Vec<u8>,
+    account: Option<identity::AccountNumber>,
+    client: Option<String>,
 }
 
 pub(crate) fn rejected(program: &str, refusal: Refusal) -> Receipt {

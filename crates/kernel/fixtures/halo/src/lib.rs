@@ -4,6 +4,7 @@
 
 #[cfg(target_arch = "wasm32")]
 mod program {
+    use abi::carrier::{self, halo::Listed};
     use abi::role::access::{Need, Resource};
     use abi::role::halo::{Class, Founded, Genesis, Lane, Op, Query as Ask, Reply};
     use abi::{Env, Origin, Refusal, Scan, reason};
@@ -11,6 +12,7 @@ mod program {
 
     const LANES: &[u8] = b"l/";
     const NEXT: &[u8] = b"next";
+    const NODES: &[u8] = b"n/";
 
     struct Halo;
 
@@ -19,6 +21,35 @@ mod program {
             reason::INVALID_INPUT,
             "the kernel's halo fixture keeps lanes only",
         )
+    }
+
+    fn node_key(key: &[u8]) -> Vec<u8> {
+        [NODES, key].concat()
+    }
+
+    fn register(ctx: &mut Execute, env: &Env, owner: u64) -> Result<(), Refusal> {
+        let Origin::External(key) = &env.origin else {
+            return Err(Refusal::new(
+                reason::UNAUTHORIZED,
+                "a node registers itself",
+            ));
+        };
+        let asks_for_another = env
+            .sender
+            .as_ref()
+            .is_some_and(|sender| *sender != abi::Principal::Account(owner));
+        if asks_for_another {
+            return Err(Refusal::new(
+                reason::UNAUTHORIZED,
+                "a key that holds an account asks only for that account",
+            ));
+        }
+        let listed = Listed {
+            owner: None,
+            asks: Some(owner),
+        };
+        ctx.put(node_key(key), &listed);
+        Ok(())
     }
 
     fn lane_key(name: &str) -> Vec<u8> {
@@ -159,6 +190,24 @@ mod program {
                 | Ask::Code { .. } => return Err(lanes_only()),
             };
             ctx.respond(abi::encode(&reply));
+            Ok(())
+        }
+
+        fn carrier(ctx: &mut Execute, env: &Env, act: carrier::Act) -> Result<(), Refusal> {
+            let carrier::Act::Halo(carrier::halo::Act::Register { owner }) = act;
+            register(ctx, env, owner)
+        }
+
+        fn read(ctx: &mut Query, _env: &Env, read: carrier::Read) -> Result<(), Refusal> {
+            let carrier::Read::Halo(read) = read;
+            let answer = match read {
+                carrier::halo::Read::Lanes => carrier::halo::Answer::Lanes(lanes(ctx)?),
+                carrier::halo::Read::Node { key } => {
+                    carrier::halo::Answer::Node(ctx.record(node_key(&key))?)
+                }
+                carrier::halo::Read::Placements { .. } => return Err(lanes_only()),
+            };
+            ctx.respond(abi::encode(&carrier::Answer::Halo(answer)));
             Ok(())
         }
     }

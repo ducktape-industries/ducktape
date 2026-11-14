@@ -756,6 +756,28 @@ where
     ask(world, layers, stage, stack, origin, program, call, fuel).await
 }
 
+pub async fn carried<'a, E>(
+    world: World<'a, E>,
+    layers: Vec<&'a Overlay>,
+    stage: &'a Stage,
+    origin: Origin,
+    read: abi::carrier::Read,
+    fuel: &mut Option<u64>,
+) -> Result<std::result::Result<Vec<u8>, Refusal>>
+where
+    E: Context + Spawner,
+{
+    let role = read.role();
+    let Some(program) = world.roles.get(role).cloned() else {
+        return Ok(Err(Refusal::new(
+            reason::UNSUPPORTED,
+            format!("no program fills the {role} role"),
+        )));
+    };
+    let call = ProgramCall::Read(read);
+    ask(world, layers, stage, &[], origin, program, call, fuel).await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn resource<'a, E>(
     world: World<'a, E>,
@@ -816,23 +838,14 @@ pub async fn access<'a, E>(
     layers: Vec<&'a Overlay>,
     stage: &'a Stage,
     env: Env,
-    payload: Vec<u8>,
+    asked: ProgramCall,
     fuel: &mut Option<u64>,
 ) -> Result<std::result::Result<Vec<u8>, Refusal>>
 where
     E: Context + Spawner,
 {
     let stack = vec![env.me.clone()];
-    read(
-        world,
-        layers,
-        stage,
-        stack,
-        env,
-        ProgramCall::Access(payload),
-        fuel,
-    )
-    .await
+    read(world, layers, stage, stack, env, asked, fuel).await
 }
 
 async fn read<'a, E>(
@@ -997,12 +1010,49 @@ impl Effects {
     }
 }
 
+pub(crate) enum Started<'a> {
+    Op(&'a [u8]),
+    Act(&'a abi::carrier::Act),
+}
+
+impl Started<'_> {
+    pub(crate) fn access(self) -> ProgramCall {
+        match self {
+            Started::Op(payload) => ProgramCall::Access(payload.to_vec()),
+            Started::Act(act) => ProgramCall::CarrierAccess(act.clone()),
+        }
+    }
+}
+
+pub(crate) fn started(call: &ProgramCall) -> Option<Started<'_>> {
+    match call {
+        ProgramCall::Execute(payload) => Some(Started::Op(payload)),
+        ProgramCall::Carrier(act) => Some(Started::Act(act)),
+        ProgramCall::Init(_)
+        | ProgramCall::Query(_)
+        | ProgramCall::Hook(_)
+        | ProgramCall::Resume { .. }
+        | ProgramCall::Access(_)
+        | ProgramCall::Resource(_)
+        | ProgramCall::Hooks(_)
+        | ProgramCall::Session(_)
+        | ProgramCall::Renamed { .. }
+        | ProgramCall::Read(_)
+        | ProgramCall::CarrierAccess(_) => None,
+    }
+}
+
+pub(crate) fn runs_op(call: &ProgramCall) -> bool {
+    let resumes = matches!(call, ProgramCall::Resume { .. });
+    resumes || started(call).is_some()
+}
+
 /// Whether the ownership role guards what a run writes: an op, or an op
 /// resumed, unless the kernel runs it, the validators' vote sent it, or it
 /// is the ownership role's own. A network that binds no ownership role
 /// guards nothing, so its runs note no write.
 pub(crate) fn guarded(env: &Env, call: &ProgramCall) -> bool {
-    let runs_an_op = matches!(call, ProgramCall::Execute(_) | ProgramCall::Resume { .. });
+    let runs_an_op = runs_op(call);
     let by_the_kernel = env.origin == Origin::System;
     let voted = match &env.origin {
         Origin::Program(program) => env.roles.get(role::VALIDATORS) == Some(program),
@@ -1395,10 +1445,7 @@ where
     drop(loading);
     let checkpoint = overlay.checkpoint();
     let mut fuel = frame.fuel;
-    let may_park = matches!(
-        invocation.call,
-        ProgramCall::Execute(_) | ProgramCall::Resume { .. }
-    );
+    let may_park = runs_op(&invocation.call);
     let guarded = guarded(&invocation.env, &invocation.call);
     let guardian = invocation
         .env

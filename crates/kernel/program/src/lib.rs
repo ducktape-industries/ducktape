@@ -157,6 +157,28 @@ mod context {
         fn renamed(_ctx: &mut Execute, _env: &Env, _from: &str, _to: &str) -> Result<(), Refusal> {
             Ok(())
         }
+        fn carrier(_ctx: &mut Execute, _env: &Env, _act: abi::carrier::Act) -> Result<(), Refusal> {
+            Err(Refusal::new(
+                reason::UNSUPPORTED,
+                "this program takes no carrier act",
+            ))
+        }
+        fn carrier_access(
+            _ctx: &mut Query,
+            _env: &Env,
+            _act: &abi::carrier::Act,
+        ) -> Result<Vec<Need>, Refusal> {
+            Err(Refusal::new(
+                reason::UNSUPPORTED,
+                "this program takes no carrier act",
+            ))
+        }
+        fn read(_ctx: &mut Query, _env: &Env, _read: abi::carrier::Read) -> Result<(), Refusal> {
+            Err(Refusal::new(
+                reason::UNSUPPORTED,
+                "this program answers no carrier read",
+            ))
+        }
     }
 
     pub fn dispatch<P: Program>(invocation: Invocation) -> ProgramReply {
@@ -171,6 +193,9 @@ mod context {
             ProgramCall::Hooks(records) => hooks::<P>(&env, records),
             ProgramCall::Session(call) => P::session(&mut Execute(()), &env, call),
             ProgramCall::Renamed { from, to } => P::renamed(&mut Execute(()), &env, &from, &to),
+            ProgramCall::Carrier(act) => P::carrier(&mut Execute(()), &env, act),
+            ProgramCall::Read(read) => P::read(&mut Query(()), &env, read),
+            ProgramCall::CarrierAccess(act) => carrier_access::<P>(&env, &act),
             ProgramCall::Resume { .. } => Err(Refusal::new(
                 reason::UNSUPPORTED,
                 "this program awaits nothing",
@@ -181,6 +206,13 @@ mod context {
     fn access<P: Program>(env: &Env, payload: &[u8]) -> ProgramReply {
         let mut ctx = Query(());
         let needs = P::access(&mut ctx, env, payload)?;
+        ctx.reply(&needs);
+        Ok(())
+    }
+
+    fn carrier_access<P: Program>(env: &Env, act: &abi::carrier::Act) -> ProgramReply {
+        let mut ctx = Query(());
+        let needs = P::carrier_access(&mut ctx, env, act)?;
         ctx.reply(&needs);
         Ok(())
     }

@@ -38,6 +38,7 @@ where
     pub(crate) preparation_responder: Option<crate::Responder>,
     pub(crate) read_responder: Option<crate::Responder>,
     pub(crate) measured_depth_from: u64,
+    pub(crate) carrier_from: u64,
 }
 
 impl<'a, E> Source<'a, E>
@@ -348,17 +349,27 @@ where
             runs: Runs::Query,
             ..self.world(height, time)
         };
-        let answer = unit::query(
-            world,
-            self.layers(layer),
-            stage,
-            &[],
-            origin,
-            program.to_owned(),
-            request,
-            &mut fuel,
-        )
-        .await?;
+        let carried = program == abi::carrier::PROGRAM;
+        let answer = if carried {
+            match abi::decode::<abi::carrier::Read>(&request) {
+                Ok(read) => {
+                    unit::carried(world, self.layers(layer), stage, origin, read, &mut fuel).await?
+                }
+                Err(refusal) => Err(refusal),
+            }
+        } else {
+            unit::query(
+                world,
+                self.layers(layer),
+                stage,
+                &[],
+                origin,
+                program.to_owned(),
+                request,
+                &mut fuel,
+            )
+            .await?
+        };
         let ran_out = matches!(&answer, Err(refusal) if refusal.reason == abi::reason::TRAP && refusal.sentence == runtime::OUT_OF_FUEL);
         Ok(Queried {
             answer,
@@ -386,6 +397,7 @@ pub struct Snapshot<E> {
     pub(crate) preparation_responder: Option<crate::Responder>,
     pub(crate) read_responder: Option<crate::Responder>,
     pub(crate) measured_depth_from: u64,
+    pub(crate) carrier_from: u64,
     pub(crate) context: PhantomData<fn() -> E>,
 }
 
@@ -403,6 +415,7 @@ impl<E> Clone for Snapshot<E> {
             preparation_responder: self.preparation_responder,
             read_responder: self.read_responder,
             measured_depth_from: self.measured_depth_from,
+            carrier_from: self.carrier_from,
             context: PhantomData,
         }
     }
@@ -426,6 +439,7 @@ where
             preparation_responder: self.preparation_responder,
             read_responder: self.read_responder,
             measured_depth_from: self.measured_depth_from,
+            carrier_from: self.carrier_from,
         }
     }
 
