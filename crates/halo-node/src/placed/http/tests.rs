@@ -48,3 +48,21 @@ fn a_name_with_no_public_address_does_not_resolve() {
     let error = resolved.err().expect("localhost has only loopback addresses");
     assert_eq!(error.to_string(), "localhost has no public address");
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("error sending request for url (https://api.example.com/v1)")]
+struct Sending(#[source] Closed);
+
+#[derive(Debug, thiserror::Error)]
+#[error("connection closed before message completed")]
+struct Closed;
+
+#[test]
+fn a_refusal_keeps_every_cause_of_the_error_that_made_it() {
+    let refusal = refused(&Sending(Closed));
+    let told = "error sending request for url (https://api.example.com/v1): connection closed before message completed";
+    assert_eq!(
+        (refusal.reason.as_str(), refusal.sentence.as_str()),
+        (reason::WRONG_STATE, told)
+    );
+}

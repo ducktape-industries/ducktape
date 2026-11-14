@@ -16,8 +16,19 @@ pub(crate) struct Streams {
     held: HashMap<u64, reqwest::Response>,
 }
 
-fn refused(why: impl std::fmt::Display) -> Refusal {
-    Refusal::new(reason::WRONG_STATE, why.to_string())
+fn refused(error: &dyn std::error::Error) -> Refusal {
+    Refusal::new(reason::WRONG_STATE, with_causes(error))
+}
+
+fn with_causes(error: &dyn std::error::Error) -> String {
+    let mut told = error.to_string();
+    let mut cause = error.source();
+    while let Some(next) = cause {
+        told.push_str(": ");
+        told.push_str(&next.to_string());
+        cause = next.source();
+    }
+    told
 }
 
 struct PublicOnly;
@@ -107,12 +118,13 @@ async fn sent(payload: &[u8]) -> Result<reqwest::Response, Refusal> {
         .no_proxy()
         .dns_resolver(Arc::new(PublicOnly))
         .build()
-        .map_err(refused)?;
+        .map_err(|error| refused(&error))?;
     let mut request = client.request(method(head.method), url);
     for (name, value) in &head.headers {
         request = request.header(name, value);
     }
-    request.body(body).send().await.map_err(refused)
+    let sent = request.body(body).send().await;
+    sent.map_err(|error| refused(&error))
 }
 
 fn headers_of(response: &reqwest::Response) -> Vec<(String, String)> {
@@ -130,7 +142,8 @@ pub(crate) async fn fetched(payload: &[u8]) -> Result<Vec<u8>, Refusal> {
     let response = sent(payload).await?;
     let status = response.status().as_u16();
     let headers = headers_of(&response);
-    let body = response.bytes().await.map_err(refused)?.to_vec();
+    let read = response.bytes().await;
+    let body = read.map_err(|error| refused(&error))?.to_vec();
     Ok(abi::encode(&http::Response {
         status,
         headers,
@@ -168,7 +181,8 @@ pub(crate) async fn next_chunk(payload: &[u8], streams: &mut Streams) -> Result<
         }
         Err(error) => {
             streams.held.remove(&stream);
-            Err(refused(format!("stream {stream} broke off: {error}")))
+            let why = format!("stream {stream} broke off: {}", with_causes(&error));
+            Err(Refusal::new(reason::WRONG_STATE, why))
         }
     }
 }
