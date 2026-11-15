@@ -133,6 +133,30 @@ fn refused_by(receipt: &Receipt) -> (&str, &str) {
     (receipt.program.as_str(), refusal.reason.as_str())
 }
 
+#[test]
+fn a_carrier_read_reaches_the_program_its_role_names_and_any_other_read_its_target() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let host = found(context.child("found"), dir.path()).await;
+        let source = host.source();
+        let account = carrier::Read::Identity(carrier::identity::Read::Account(SIGNER.to_vec()));
+        let reached = source
+            .reached(carrier::PROGRAM, &abi::encode(&account))
+            .unwrap();
+        assert_eq!(reached.program(), "identity");
+        let direct = source.reached("identity", b"any payload").unwrap();
+        assert_eq!(direct.program(), "identity");
+        let link = carrier::Read::Crosspond(carrier::crosspond::Read::Link { link: 1 });
+        let unfilled = source.reached(carrier::PROGRAM, &abi::encode(&link)).err();
+        assert_eq!(
+            unfilled.map(|refusal| refusal.reason),
+            Some(reason::UNSUPPORTED.into())
+        );
+        let undecoded = source.reached(carrier::PROGRAM, &[0xff]).err();
+        assert!(undecoded.is_some());
+    });
+}
+
 async fn read(host: &Host<Ctx>, request: Vec<u8>) -> Result<carrier::Answer, String> {
     host.query(
         Layer::Confirmed,

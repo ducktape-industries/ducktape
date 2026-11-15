@@ -766,19 +766,13 @@ pub async fn carried<'a, E>(
     layers: Vec<&'a Overlay>,
     stage: &'a Stage,
     origin: Origin,
+    program: ProgramId,
     read: abi::carrier::Read,
     fuel: &mut Option<u64>,
 ) -> Result<std::result::Result<Vec<u8>, Refusal>>
 where
     E: Context + Spawner,
 {
-    let role = read.role();
-    let Some(program) = world.roles.get(role).cloned() else {
-        return Ok(Err(Refusal::new(
-            reason::UNSUPPORTED,
-            format!("no program fills the {role} role"),
-        )));
-    };
     let call = ProgramCall::Read(read);
     ask(world, layers, stage, &[], origin, program, call, fuel).await
 }

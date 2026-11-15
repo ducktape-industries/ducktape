@@ -130,6 +130,7 @@ async fn admitted<E: Context>(
     layer: Layer,
     ask: VerifiedAsk,
     time: u64,
+    reads: impl FnOnce(&Asking) -> Result<ProgramId, Refusal>,
 ) -> host::Result<Result<Asking, Refusal>> {
     let asking = match ask {
         VerifiedAsk::Signed(submission) => signed_query(&newest.source(), submission)?,
@@ -142,7 +143,7 @@ async fn admitted<E: Context>(
         Err(refusal) => return Ok(Err(refusal)),
     };
     let admitted = match crate::readers::judged(newest, &asking.reader, time).await? {
-        Ok(judged) => judged.admitted(&Read::Program(&asking.target)),
+        Ok(judged) => reads(&asking).and_then(|program| judged.admitted(&Read::Program(&program))),
         Err(refusal) => Err(refusal),
     };
     Ok(admitted.map(|()| asking))
@@ -159,7 +160,12 @@ async fn asked<E: Context>(
         reader,
         target,
         payload,
-    } = match admitted(source, newest, layer, ask, time).await? {
+    } = match admitted(source, newest, layer, ask, time, |asking| {
+        let reached = source.reached(&asking.target, &asking.payload)?;
+        Ok(reached.program().to_owned())
+    })
+    .await?
+    {
         Ok(asking) => asking,
         Err(refusal) => return Ok(Err(refusal)),
     };
@@ -179,7 +185,11 @@ async fn scanned<E: Context>(
 ) -> host::Result<Result<Vec<Entry>, Refusal>> {
     let Asking {
         target, payload, ..
-    } = match admitted(source, newest, layer, ask, time).await? {
+    } = match admitted(source, newest, layer, ask, time, |asking| {
+        Ok(asking.target.clone())
+    })
+    .await?
+    {
         Ok(asking) => asking,
         Err(refusal) => return Ok(Err(refusal)),
     };

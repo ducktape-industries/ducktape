@@ -48,7 +48,7 @@ pub use namespace::{
 pub use parking::PAGE_FUEL;
 pub use reads::{ReadSet, Written};
 pub use runtime::{Limits, OUT_OF_FUEL};
-pub use snapshot::{Queried, Snapshot, Source};
+pub use snapshot::{Queried, Reached, Snapshot, Source};
 pub use state::{LOCAL, Steps, Wrote};
 pub use unit::Places;
 

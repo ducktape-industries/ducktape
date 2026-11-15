@@ -114,6 +114,24 @@ where
         bound(self.roles, role)
     }
 
+    pub fn reached(&self, program: &str, request: &[u8]) -> std::result::Result<Reached, Refusal> {
+        if program != abi::carrier::PROGRAM {
+            return Ok(Reached::Program(program.to_owned()));
+        }
+        let read = abi::decode::<abi::carrier::Read>(request)?;
+        let role = read.role();
+        match self.roles.get(role) {
+            Some(program) => Ok(Reached::Carried {
+                program: program.clone(),
+                read,
+            }),
+            None => Err(Refusal::new(
+                reason::UNSUPPORTED,
+                format!("no program fills the {role} role"),
+            )),
+        }
+    }
+
     pub fn root(&self) -> Result<Root> {
         Ok(light::roots::root(&self.committed.roots()?))
     }
@@ -351,26 +369,26 @@ where
             runs: Runs::Query,
             ..self.world(height, time)
         };
-        let carried = program == abi::carrier::PROGRAM;
-        let answer = if carried {
-            match abi::decode::<abi::carrier::Read>(&request) {
-                Ok(read) => {
-                    unit::carried(world, self.layers(layer), stage, origin, read, &mut fuel).await?
-                }
-                Err(refusal) => Err(refusal),
+        let answer = match self.reached(program, &request) {
+            Ok(Reached::Carried { program, read }) => {
+                let layers = self.layers(layer);
+                unit::carried(world, layers, stage, origin, program, read, &mut fuel).await?
             }
-        } else {
-            unit::query(
-                world,
-                self.layers(layer),
-                stage,
-                &[],
-                origin,
-                program.to_owned(),
-                request,
-                &mut fuel,
-            )
-            .await?
+            Ok(Reached::Program(program)) => {
+                let layers = self.layers(layer);
+                unit::query(
+                    world,
+                    layers,
+                    stage,
+                    &[],
+                    origin,
+                    program,
+                    request,
+                    &mut fuel,
+                )
+                .await?
+            }
+            Err(refusal) => Err(refusal),
         };
         let ran_out = matches!(&answer, Err(refusal) if refusal.reason == abi::reason::TRAP && refusal.sentence == runtime::OUT_OF_FUEL);
         Ok(Queried {
@@ -378,6 +396,22 @@ where
             fuel: fuel.map_or(0, |left| budget.saturating_sub(left)),
             ran_out,
         })
+    }
+}
+
+pub enum Reached {
+    Program(ProgramId),
+    Carried {
+        program: ProgramId,
+        read: abi::carrier::Read,
+    },
+}
+
+impl Reached {
+    pub fn program(&self) -> &str {
+        match self {
+            Reached::Program(program) | Reached::Carried { program, .. } => program,
+        }
     }
 }
 
