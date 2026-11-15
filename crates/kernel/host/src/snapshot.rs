@@ -39,6 +39,7 @@ where
     pub(crate) read_responder: Option<crate::Responder>,
     pub(crate) measured_depth_from: u64,
     pub(crate) carrier_from: u64,
+    pub(crate) kernel_from: u64,
 }
 
 impl<'a, E> Source<'a, E>
@@ -268,6 +269,7 @@ where
             recorder: None,
             runs: Runs::Chain,
             clock: self.clock,
+            kernel_from: self.kernel_from,
         }
     }
 
@@ -398,6 +400,7 @@ pub struct Snapshot<E> {
     pub(crate) read_responder: Option<crate::Responder>,
     pub(crate) measured_depth_from: u64,
     pub(crate) carrier_from: u64,
+    pub(crate) kernel_from: u64,
     pub(crate) context: PhantomData<fn() -> E>,
 }
 
@@ -416,6 +419,7 @@ impl<E> Clone for Snapshot<E> {
             read_responder: self.read_responder,
             measured_depth_from: self.measured_depth_from,
             carrier_from: self.carrier_from,
+            kernel_from: self.kernel_from,
             context: PhantomData,
         }
     }
@@ -440,6 +444,7 @@ where
             read_responder: self.read_responder,
             measured_depth_from: self.measured_depth_from,
             carrier_from: self.carrier_from,
+            kernel_from: self.kernel_from,
         }
     }
 

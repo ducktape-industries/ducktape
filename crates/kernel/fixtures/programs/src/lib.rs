@@ -58,6 +58,10 @@ mod program {
     struct Programs;
 
     impl Program for Programs {
+        fn kernel_read(ctx: &mut Query, env: &Env, read: abi::kernel::Read) -> Result<(), Refusal> {
+            Self::query(ctx, env, &read.inner())
+        }
+
         fn init(ctx: &mut Execute, _env: &Env, params: &[u8]) -> Result<(), Refusal> {
             let genesis: programs::Genesis = abi::decode(params)?;
             for entry in genesis.programs {

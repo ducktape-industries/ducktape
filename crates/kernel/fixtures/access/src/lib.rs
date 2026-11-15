@@ -129,6 +129,10 @@ mod program {
     }
 
     impl Program for Access {
+        fn kernel(ctx: &mut Execute, env: &Env, ask: abi::kernel::Ask) -> Result<(), Refusal> {
+            Self::execute(ctx, env, &ask.inner())
+        }
+
         fn execute(ctx: &mut Execute, env: &Env, payload: &[u8]) -> Result<(), Refusal> {
             match abi::decode(payload)? {
                 Op::Check {

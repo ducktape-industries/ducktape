@@ -128,6 +128,10 @@ mod program {
     }
 
     impl Program for Valset {
+        fn kernel_read(ctx: &mut Query, env: &Env, read: abi::kernel::Read) -> Result<(), Refusal> {
+            Self::query(ctx, env, &read.inner())
+        }
+
         fn init(ctx: &mut Execute, _env: &Env, params: &[u8]) -> Result<(), Refusal> {
             let genesis: Genesis = abi::decode(params)?;
             ctx.set(VALIDATORS, abi::encode(&genesis.validators));

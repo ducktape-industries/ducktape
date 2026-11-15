@@ -286,7 +286,7 @@ where
             Some(id) => id,
             None => parked::take_frame(self.committed.reads(), overlay)?,
         };
-        let park = awaits::Op::Park {
+        let park = abi::kernel::awaits::Ask::Park {
             frame: id,
             program: program.to_owned(),
             calls,
@@ -378,7 +378,7 @@ where
             return Ok(Run { receipt, status });
         };
         parked::remove(self.committed.reads(), overlay, id, program)?;
-        let close = awaits::Op::Close { frame: id };
+        let close = abi::kernel::awaits::Ask::Close { frame: id };
         let closed = Box::pin(self.tell_awaits(
             Origin::System,
             close,
@@ -440,7 +440,7 @@ where
             }
             Waiter::Call { ticket } => {
                 let answer = answer_of(outcome);
-                let resolve = awaits::Op::Resolve { ticket, answer };
+                let resolve = abi::kernel::awaits::Ask::Resolve { ticket, answer };
                 let origin = Origin::Program(program.to_owned());
                 Box::pin(self.tell_awaits(origin, resolve, env, overlay, stage, frame, depth + 1))
                     .await?
@@ -454,7 +454,7 @@ where
     pub(crate) async fn tell_awaits(
         &self,
         origin: Origin,
-        op: awaits::Op,
+        op: abi::kernel::awaits::Ask,
         env: &Env,
         overlay: &mut Overlay,
         stage: &mut Stage,
@@ -483,7 +483,8 @@ where
             roles: self.roles.clone(),
             cause: Cause::Direct,
         };
-        let call = ProgramCall::Execute(abi::encode(&op));
+        let kernel = self.world(env.height, env.time).kernel();
+        let call = unit::kernel_ask(abi::kernel::Ask::Awaits(op), kernel);
         let ran = Box::pin(self.run_frame(
             &role,
             call,

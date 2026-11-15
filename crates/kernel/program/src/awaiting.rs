@@ -218,6 +218,10 @@ fn run<P: AwaitingProgram>(invocation: Invocation) -> ProgramReply {
                 "an awaiting program takes no carrier act or read",
             ))
         }
+        ProgramCall::Kernel(_) | ProgramCall::KernelRead(_) => Err(Refusal::new(
+            reason::UNSUPPORTED,
+            "an awaiting program takes no kernel ask",
+        )),
         ProgramCall::Hook(_) | ProgramCall::Hooks(_) => Err(Refusal::new(
             reason::UNSUPPORTED,
             "an awaiting program is no hook",

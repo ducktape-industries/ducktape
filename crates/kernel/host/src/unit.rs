@@ -420,6 +420,7 @@ where
     pub recorder: Option<&'a Recorder>,
     pub runs: Runs,
     pub clock: Option<&'a Clock>,
+    pub kernel_from: u64,
 }
 
 impl<E> Clone for World<'_, E>
@@ -437,6 +438,10 @@ impl<'a, E> World<'a, E>
 where
     E: Context + Spawner,
 {
+    pub fn kernel(&self) -> bool {
+        kernel_at(self.height, self.kernel_from)
+    }
+
     fn note(&self, note: impl FnOnce(&mut ReadSet)) {
         if let Some(recorder) = self.recorder {
             recorder.note(note);
@@ -778,6 +783,49 @@ where
     ask(world, layers, stage, &[], origin, program, call, fuel).await
 }
 
+fn kernel_at(height: u64, kernel_from: u64) -> bool {
+    height >= kernel_from
+}
+
+pub(crate) fn kernel_ask(ask: abi::kernel::Ask, kernel: bool) -> ProgramCall {
+    match kernel {
+        true => ProgramCall::Kernel(ask),
+        false => ProgramCall::Execute(ask.inner()),
+    }
+}
+
+fn kernel_read_call(read: abi::kernel::Read, kernel: bool) -> ProgramCall {
+    match kernel {
+        true => ProgramCall::KernelRead(read),
+        false => ProgramCall::Query(read.inner()),
+    }
+}
+
+pub async fn kernel_read<'a, E>(
+    world: World<'a, E>,
+    layers: Vec<&'a Overlay>,
+    stage: &'a Stage,
+    read: abi::kernel::Read,
+    fuel: &mut Option<u64>,
+) -> Result<std::result::Result<Vec<u8>, Refusal>>
+where
+    E: Context + Spawner,
+{
+    let program = crate::bound(world.roles, read.role())?.clone();
+    let call = kernel_read_call(read, world.kernel());
+    ask(
+        world,
+        layers,
+        stage,
+        &[],
+        Origin::System,
+        program,
+        call,
+        fuel,
+    )
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn resource<'a, E>(
     world: World<'a, E>,
@@ -1038,7 +1086,9 @@ pub(crate) fn started(call: &ProgramCall) -> Option<Started<'_>> {
         | ProgramCall::Session(_)
         | ProgramCall::Renamed { .. }
         | ProgramCall::Read(_)
-        | ProgramCall::CarrierAccess(_) => None,
+        | ProgramCall::CarrierAccess(_)
+        | ProgramCall::Kernel(_)
+        | ProgramCall::KernelRead(_) => None,
     }
 }
 
@@ -1573,6 +1623,38 @@ pub(crate) fn discard_unrostered(
     }
     stage.retain(|id| kept.contains(id));
     Ok(())
+}
+
+#[cfg(test)]
+mod kernel_tests {
+    use super::{kernel_ask, kernel_at, kernel_read_call};
+    use abi::ProgramCall;
+    use abi::kernel::{Ask, Read, awaits, programs};
+
+    #[test]
+    fn a_kernel_ask_goes_as_its_entry_from_the_activation_and_as_the_role_s_bytes_below_it() {
+        let from = 10;
+        assert!(!kernel_at(from - 1, from));
+        assert!(kernel_at(from, from));
+        let ask = Ask::Awaits(awaits::Ask::Close { frame: 4 });
+        let read = Read::Programs(programs::Read::Hooks(9));
+        assert_eq!(
+            kernel_ask(ask.clone(), kernel_at(from, from)),
+            ProgramCall::Kernel(ask.clone())
+        );
+        assert_eq!(
+            kernel_ask(ask.clone(), kernel_at(from - 1, from)),
+            ProgramCall::Execute(ask.inner())
+        );
+        assert_eq!(
+            kernel_read_call(read.clone(), kernel_at(from, from)),
+            ProgramCall::KernelRead(read.clone())
+        );
+        assert_eq!(
+            kernel_read_call(read.clone(), kernel_at(from - 1, from)),
+            ProgramCall::Query(read.inner())
+        );
+    }
 }
 
 #[cfg(test)]

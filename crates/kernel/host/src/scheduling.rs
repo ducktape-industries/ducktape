@@ -1,7 +1,8 @@
 //! Scheduled runs: at the end of each block the host runs every entry the scheduler role holds due
 //! at that height, as the program that scheduled it, and hands the scheduler each run's receipt.
-use abi::role::scheduler::{Entry, EntryId, Op, Query, Reply};
-use abi::role::{self, identity};
+use abi::kernel::scheduler::{Ask, Read, Reply};
+use abi::role;
+use abi::role::scheduler::{Entry, EntryId};
 use abi::{Cause, Env, Origin, Outcome, Principal, ProgramCall, Receipt, Refusal, reason};
 use blob::Stage;
 use commonware_runtime::Spawner;
@@ -38,10 +39,7 @@ where
         };
         let mut after = None;
         loop {
-            let page = match self
-                .due(&scheduler, height, after, time, overlay, stage)
-                .await?
-            {
+            let page = match self.due(height, after, time, overlay, stage).await? {
                 Ok(page) => page,
                 Err(refusal) => {
                     ran.refusals.push(refusal);
@@ -92,10 +90,7 @@ where
         stage: &mut Stage,
         ran: &mut Ran,
     ) -> Result<()> {
-        let entry = match self
-            .entry(scheduler, id, height, time, overlay, stage)
-            .await?
-        {
+        let entry = match self.entry(id, height, time, overlay, stage).await? {
             Ok(entry) => entry,
             Err(refusal) => {
                 ran.refusals.push(refusal);
@@ -120,7 +115,7 @@ where
             height,
             applied = matches!(receipt.outcome, Outcome::Applied { .. }),
         );
-        let op = Op::Ran {
+        let op = Ask::Ran {
             entry: entry.id,
             receipt,
         };
@@ -156,7 +151,7 @@ where
         overlay: &mut Overlay,
         stage: &mut Stage,
     ) -> Result<Receipt> {
-        let asked = identity::Query::OfProgram(entry.scheduler.clone());
+        let asked = abi::kernel::identity::Read::OfProgram(entry.scheduler.clone());
         let fuel = &mut self.loaded.limits().fuel;
         let sender = match self
             .source()
@@ -185,7 +180,7 @@ where
     async fn tell_scheduler(
         &self,
         scheduler: &str,
-        op: Op,
+        op: Ask,
         height: u64,
         time: u64,
         overlay: &mut Overlay,
@@ -201,7 +196,8 @@ where
             roles: self.roles.clone(),
             cause: Cause::Direct,
         };
-        let call = ProgramCall::Execute(abi::encode(&op));
+        let kernel = self.world(height, time).kernel();
+        let call = unit::kernel_ask(abi::kernel::Ask::Scheduler(op), kernel);
         let told = self
             .source()
             .run(scheduler, call, env, overlay, stage)
@@ -214,20 +210,19 @@ where
 
     async fn due(
         &self,
-        scheduler: &str,
         height: u64,
         after: Option<EntryId>,
         time: u64,
         overlay: &Overlay,
         stage: &Stage,
     ) -> Result<std::result::Result<Page, Refusal>> {
-        let query = Query::Due {
+        let query = Read::Due {
             height,
             after,
             limit: None,
         };
         let reply = self
-            .ask_scheduler(scheduler, &query, height, time, overlay, stage)
+            .ask_scheduler(&query, height, time, overlay, stage)
             .await?;
         Ok(reply.and_then(|reply| match reply {
             Reply::Due { entries, next } => Ok(Page { entries, next }),
@@ -237,16 +232,15 @@ where
 
     async fn entry(
         &self,
-        scheduler: &str,
         id: EntryId,
         height: u64,
         time: u64,
         overlay: &Overlay,
         stage: &Stage,
     ) -> Result<std::result::Result<Option<Entry>, Refusal>> {
-        let query = Query::Entry { id };
+        let query = Read::Entry { id };
         let reply = self
-            .ask_scheduler(scheduler, &query, height, time, overlay, stage)
+            .ask_scheduler(&query, height, time, overlay, stage)
             .await?;
         Ok(reply.and_then(|reply| match reply {
             Reply::Entry(entry) => Ok(entry),
@@ -256,21 +250,17 @@ where
 
     async fn ask_scheduler(
         &self,
-        scheduler: &str,
-        query: &Query,
+        query: &Read,
         height: u64,
         time: u64,
         overlay: &Overlay,
         stage: &Stage,
     ) -> Result<std::result::Result<Reply, Refusal>> {
-        let reply = unit::query(
+        let reply = unit::kernel_read(
             self.world(height, time),
             vec![overlay],
             stage,
-            &[],
-            Origin::System,
-            scheduler.to_owned(),
-            abi::encode(query),
+            abi::kernel::Read::Scheduler(query.clone()),
             &mut self.loaded.limits().fuel,
         )
         .await?;

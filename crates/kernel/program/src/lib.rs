@@ -179,6 +179,22 @@ mod context {
                 "this program answers no carrier read",
             ))
         }
+        fn kernel(_ctx: &mut Execute, _env: &Env, _ask: abi::kernel::Ask) -> Result<(), Refusal> {
+            Err(Refusal::new(
+                reason::UNSUPPORTED,
+                "this program takes no kernel ask",
+            ))
+        }
+        fn kernel_read(
+            _ctx: &mut Query,
+            _env: &Env,
+            _read: abi::kernel::Read,
+        ) -> Result<(), Refusal> {
+            Err(Refusal::new(
+                reason::UNSUPPORTED,
+                "this program answers no kernel read",
+            ))
+        }
     }
 
     pub fn dispatch<P: Program>(invocation: Invocation) -> ProgramReply {
@@ -196,6 +212,8 @@ mod context {
             ProgramCall::Carrier(act) => P::carrier(&mut Execute(()), &env, act),
             ProgramCall::Read(read) => P::read(&mut Query(()), &env, read),
             ProgramCall::CarrierAccess(act) => carrier_access::<P>(&env, &act),
+            ProgramCall::Kernel(ask) => P::kernel(&mut Execute(()), &env, ask),
+            ProgramCall::KernelRead(read) => P::kernel_read(&mut Query(()), &env, read),
             ProgramCall::Resume { .. } => Err(Refusal::new(
                 reason::UNSUPPORTED,
                 "this program awaits nothing",

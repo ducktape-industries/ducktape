@@ -4,6 +4,7 @@ use borsh::{BorshDeserialize, BorshSchema, BorshSerialize};
 
 pub mod carrier;
 pub mod chain;
+pub mod kernel;
 pub mod prove;
 pub mod session;
 pub mod view_sign;
@@ -637,6 +638,8 @@ pub enum ProgramCall {
     Carrier(carrier::Act),
     Read(carrier::Read),
     CarrierAccess(carrier::Act),
+    Kernel(kernel::Ask),
+    KernelRead(kernel::Read),
 }
 
 pub mod hook {

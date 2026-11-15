@@ -37,6 +37,14 @@ mod program {
     struct Identity;
 
     impl Program for Identity {
+        fn kernel(ctx: &mut Execute, env: &Env, ask: abi::kernel::Ask) -> Result<(), Refusal> {
+            Self::execute(ctx, env, &ask.inner())
+        }
+
+        fn kernel_read(ctx: &mut Query, env: &Env, read: abi::kernel::Read) -> Result<(), Refusal> {
+            Self::query(ctx, env, &read.inner())
+        }
+
         fn init(ctx: &mut Execute, _env: &Env, params: &[u8]) -> Result<(), Refusal> {
             let held: Vec<(Vec<u8>, identity::AccountNumber)> = abi::decode(params)?;
             for (key, account) in held {

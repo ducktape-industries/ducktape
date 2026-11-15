@@ -59,6 +59,7 @@ pub const MAX_DEPTH: u32 = 11;
 pub const UNMEASURED_DEPTH: u32 = 8;
 pub use abi::BLOCK_BYTES;
 pub use abi::chain::{ANCHOR_WINDOW, BlockId, Layer, Submission, SubmissionId, Tip};
+use abi::kernel;
 const _: () = assert!(blob::SEGMENT_BYTES == BLOCK_BYTES as u64);
 pub const HOOK_FUEL: u64 = 2_000_000;
 const STREAK_LOG_EVERY: u64 = 64;
@@ -323,6 +324,7 @@ where
     measured_depth_from: u64,
     renamed_from: u64,
     carrier_from: u64,
+    kernel_from: u64,
 }
 
 #[derive(Clone)]
@@ -604,6 +606,7 @@ where
             counted_depth_from,
             renamed_from,
             carrier_from,
+            kernel_from,
         } = namespace::Activations::of(&genesis.network, None);
         let mut host = Host {
             store,
@@ -626,6 +629,7 @@ where
             measured_depth_from,
             renamed_from,
             carrier_from,
+            kernel_from,
         };
         let mut receipts = Vec::new();
         for entry in role_entries {
@@ -710,6 +714,7 @@ where
             counted_depth_from,
             renamed_from,
             carrier_from,
+            kernel_from,
         } = namespace::Activations::of(network.as_bytes(), Some(parent.as_slice()));
         host.layout_from = layout_from;
         host.reads_from = reads_from;
@@ -718,6 +723,7 @@ where
         host.measured_depth_from = measured_depth_from;
         host.renamed_from = renamed_from;
         host.carrier_from = carrier_from;
+        host.kernel_from = kernel_from;
         host.loaded.count_depth_from(counted_depth_from);
         host.network = network.as_bytes().to_vec();
         host.parent = Some(parent);
@@ -804,6 +810,7 @@ where
             counted_depth_from,
             renamed_from,
             carrier_from,
+            kernel_from,
         } = namespace::Activations::of(&network, parent.as_deref());
         let tidier = tidier_of(&store, &blobs)?;
         let mut host = Host {
@@ -827,6 +834,7 @@ where
             measured_depth_from,
             renamed_from,
             carrier_from,
+            kernel_from,
         };
         host.sync_code()?;
         host.index()?;
@@ -902,6 +910,7 @@ where
             read_responder: self.read_responder,
             measured_depth_from: self.measured_depth_from,
             carrier_from: self.carrier_from,
+            kernel_from: self.kernel_from,
         }
     }
 
@@ -929,6 +938,10 @@ where
         self.read_responder = responder;
     }
 
+    pub fn set_kernel_from(&mut self, height: u64) {
+        self.kernel_from = height;
+    }
+
     pub fn snapshot(&self) -> Result<Snapshot<E>> {
         Ok(Snapshot {
             pinned: self.store.pin()?,
@@ -943,6 +956,7 @@ where
             read_responder: self.read_responder,
             measured_depth_from: self.measured_depth_from,
             carrier_from: self.carrier_from,
+            kernel_from: self.kernel_from,
             context: std::marker::PhantomData,
         })
     }
@@ -1068,8 +1082,14 @@ where
         overlay: &mut Overlay,
         stage: &Stage,
     ) -> Result<()> {
-        let validators::Reply::Members(members) = self
-            .ask_validators(validators::Query::Members, height, time, overlay, stage)
+        let kernel::validators::Reply::Members(members) = self
+            .ask_validators(
+                abi::kernel::validators::Read::Members,
+                height,
+                time,
+                overlay,
+                stage,
+            )
             .await?
         else {
             return Err(Error::Corrupt(
@@ -1087,8 +1107,14 @@ where
                 members.len()
             )));
         }
-        let validators::Reply::Validators(seated) = self
-            .ask_validators(validators::Query::Validators, height, time, overlay, stage)
+        let kernel::validators::Reply::Validators(seated) = self
+            .ask_validators(
+                abi::kernel::validators::Read::Validators,
+                height,
+                time,
+                overlay,
+                stage,
+            )
             .await?
         else {
             return Err(Error::Corrupt(
@@ -1106,20 +1132,17 @@ where
 
     async fn ask_validators(
         &self,
-        query: validators::Query,
+        query: abi::kernel::validators::Read,
         height: u64,
         time: u64,
         overlay: &Overlay,
         stage: &Stage,
-    ) -> Result<validators::Reply> {
-        let reply = unit::query(
+    ) -> Result<kernel::validators::Reply> {
+        let reply = unit::kernel_read(
             self.world(height, time),
             vec![overlay],
             stage,
-            &[],
-            Origin::System,
-            self.role(role::VALIDATORS)?.clone(),
-            abi::encode(&query),
+            abi::kernel::Read::Validators(query.clone()),
             &mut self.loaded.limits().fuel,
         )
         .await?;
@@ -1304,7 +1327,7 @@ where
             overlay.set(SPENT, anchored, Vec::new());
         }
         overlay.set(LOCAL, id.to_vec(), Vec::new());
-        let asked = identity::Query::Account(submission.signer.clone());
+        let asked = abi::kernel::identity::Read::Account(submission.signer.clone());
         let account = match self
             .known(accounts, asked, height, time, overlay, stage)
             .await?
@@ -1392,21 +1415,18 @@ where
             batched: Vec::new(),
             tallies: BTreeMap::new(),
         };
-        let reply = unit::query(
+        let reply = unit::kernel_read(
             self.world(height, time),
             vec![overlay],
             stage,
-            &[],
-            Origin::System,
-            self.role(role::PROGRAMS)?.clone(),
-            abi::encode(&programs::Query::Hooks(height)),
+            abi::kernel::Read::Programs(abi::kernel::programs::Read::Hooks(height)),
             &mut self.loaded.limits().fuel,
         )
         .await?;
         let Ok(bytes) = reply else {
             return Ok(none());
         };
-        let Ok(programs::Reply::Hooks(listed)) = abi::decode::<programs::Reply>(&bytes) else {
+        let Ok(kernel::programs::Reply::Hooks(listed)) = abi::decode(&bytes) else {
             return Ok(none());
         };
         let mut hooks = none();
@@ -1577,7 +1597,7 @@ where
         stage: &Stage,
         frame: &mut Frame,
     ) -> Result<Sender> {
-        let asked = identity::Query::OfProgram(program.to_owned());
+        let asked = abi::kernel::identity::Read::OfProgram(program.to_owned());
         let account = self
             .account(asked, height, time, overlay, stage, &mut frame.fuel)
             .await?;
@@ -1633,7 +1653,7 @@ where
         stage: &Stage,
         frame: &mut Frame,
     ) -> Result<Sender> {
-        let asked = identity::Query::Runs {
+        let asked = abi::kernel::identity::Read::Runs {
             program: program.to_owned(),
             account,
         };
@@ -1652,7 +1672,7 @@ where
     async fn known(
         &self,
         accounts: &mut Accounts,
-        asked: identity::Query,
+        asked: abi::kernel::identity::Read,
         height: u64,
         time: u64,
         overlay: &Overlay,
@@ -1688,7 +1708,7 @@ where
     /// refusal, or a reply that is not its interface's, rejects the frame.
     async fn account(
         &self,
-        asked: identity::Query,
+        asked: abi::kernel::identity::Read,
         height: u64,
         time: u64,
         overlay: &Overlay,
@@ -1701,29 +1721,16 @@ where
 
     async fn account_in<'w>(
         &'w self,
-        asked: identity::Query,
+        asked: abi::kernel::identity::Read,
         world: World<'w, E>,
         overlay: &'w Overlay,
         stage: &'w Stage,
         fuel: &mut Option<u64>,
     ) -> Result<std::result::Result<Option<identity::AccountNumber>, Refusal>> {
-        let reply = unit::query(
-            world,
-            vec![overlay],
-            stage,
-            &[],
-            Origin::System,
-            self.role(role::IDENTITY)?.clone(),
-            abi::encode(&asked),
-            fuel,
-        )
-        .await?;
+        let read = abi::kernel::Read::Identity(asked.clone());
+        let reply = unit::kernel_read(world, vec![overlay], stage, read, fuel).await?;
         Ok(reply.and_then(|bytes| match abi::decode(&bytes) {
-            Ok(identity::Reply::Account(account)) => Ok(account),
-            Ok(other) => Err(Refusal::new(
-                reason::UNEXPECTED_REPLY,
-                format!("the identity program answered {asked:?} with {other:?}"),
-            )),
+            Ok(kernel::identity::Reply::Account(account)) => Ok(account),
             Err(refusal) => Err(Refusal::new(
                 reason::UNEXPECTED_REPLY,
                 format!(
@@ -1904,11 +1911,11 @@ where
         if needs.is_empty() {
             return Ok(Ok(()));
         }
-        let check = access::Op::Check {
+        let check = abi::kernel::Ask::Access(abi::kernel::access::Ask::Check {
             program: program.to_owned(),
             actor: actor_of(env),
             needs,
-        };
+        });
         let invocation = Invocation {
             env: Env {
                 me: checker.clone(),
@@ -1917,7 +1924,7 @@ where
                 cause: Cause::Direct,
                 ..env.clone()
             },
-            call: ProgramCall::Execute(abi::encode(&check)),
+            call: unit::kernel_ask(check, world.kernel()),
         };
         let (receipt, effects) =
             unit::execute(world, overlay, stage, frame, &checker, None, invocation).await?;
@@ -2039,12 +2046,14 @@ where
         let Some(guardian) = self.roles.get(role::OWNERSHIP).cloned() else {
             return Ok(Ok(()));
         };
-        let guard = ownership::Op::Guard(ownership::Guard {
+        let guard = ownership::Guard {
             program: program.to_owned(),
             origin: env.origin.clone(),
             sender: env.sender.clone(),
             writes,
-        });
+        };
+        let guard = abi::kernel::Ask::Ownership(abi::kernel::ownership::Ask::Guard(guard));
+        let world = self.world(env.height, env.time);
         let invocation = Invocation {
             env: Env {
                 me: guardian.clone(),
@@ -2053,9 +2062,8 @@ where
                 cause: Cause::Direct,
                 ..env.clone()
             },
-            call: ProgramCall::Execute(abi::encode(&guard)),
+            call: unit::kernel_ask(guard, world.kernel()),
         };
-        let world = self.world(env.height, env.time);
         let (receipt, effects) =
             unit::execute(world, overlay, stage, frame, &guardian, None, invocation).await?;
         match (receipt.outcome, effects.quiet()) {
@@ -2246,21 +2254,18 @@ where
         overlay: &mut Overlay,
         stage: &mut Stage,
     ) -> Result<Vec<Receipt>> {
-        let reply = unit::query(
+        let reply = unit::kernel_read(
             self.world(height, time),
             vec![&*overlay],
             &*stage,
-            &[],
-            Origin::System,
-            self.role(role::PROGRAMS)?.clone(),
-            abi::encode(&programs::Query::At(height)),
+            abi::kernel::Read::Programs(abi::kernel::programs::Read::At(height)),
             &mut self.loaded.limits().fuel,
         )
         .await?;
         let Ok(bytes) = reply else {
             return Ok(Vec::new());
         };
-        let Ok(programs::Reply::Programs(entries)) = abi::decode::<programs::Reply>(&bytes) else {
+        let Ok(kernel::programs::Reply::Programs(entries)) = abi::decode(&bytes) else {
             return Ok(Vec::new());
         };
         let roles = match self
@@ -2388,19 +2393,16 @@ where
         overlay: &Overlay,
         stage: &Stage,
     ) -> Result<()> {
-        let reply = unit::query(
+        let reply = unit::kernel_read(
             self.world(height, time),
             vec![overlay],
             stage,
-            &[],
-            Origin::System,
-            self.role(role::PROGRAMS)?.clone(),
-            abi::encode(&programs::Query::At(u64::MAX - 1)),
+            abi::kernel::Read::Programs(abi::kernel::programs::Read::At(u64::MAX - 1)),
             &mut self.loaded.limits().fuel,
         )
         .await?;
-        let Ok(Ok(programs::Reply::Programs(entries))) =
-            reply.map(|bytes| abi::decode::<programs::Reply>(&bytes))
+        let Ok(Ok(kernel::programs::Reply::Programs(entries))) =
+            reply.map(|bytes| abi::decode::<kernel::programs::Reply>(&bytes))
         else {
             return Ok(());
         };
@@ -2421,20 +2423,17 @@ where
         overlay: &Overlay,
         stage: &Stage,
     ) -> Result<std::result::Result<Roles, Refusal>> {
-        let reply = unit::query(
+        let reply = unit::kernel_read(
             self.world(height, time),
             vec![overlay],
             stage,
-            &[],
-            Origin::System,
-            self.role(role::PROGRAMS)?.clone(),
-            abi::encode(&programs::Query::Roles),
+            abi::kernel::Read::Programs(abi::kernel::programs::Read::Roles),
             &mut self.loaded.limits().fuel,
         )
         .await?;
         Ok(reply.and_then(|bytes| {
-            let roles = match abi::decode::<programs::Reply>(&bytes) {
-                Ok(programs::Reply::Roles(roles)) => roles,
+            let roles = match abi::decode::<kernel::programs::Reply>(&bytes) {
+                Ok(kernel::programs::Reply::Roles(roles)) => roles,
                 Ok(_) | Err(_) => {
                     return Err(Refusal::new(
                         reason::UNEXPECTED_REPLY,
@@ -2496,20 +2495,17 @@ where
         overlay: &Overlay,
         stage: &Stage,
     ) -> Result<Vec<(ProgramId, ProgramId)>> {
-        let reply = unit::query(
+        let reply = unit::kernel_read(
             self.world(height, time),
             vec![overlay],
             stage,
-            &[],
-            Origin::System,
-            self.role(role::PROGRAMS)?.clone(),
-            abi::encode(&programs::Query::Renames(height)),
+            abi::kernel::Read::Programs(abi::kernel::programs::Read::Renames(height)),
             &mut self.loaded.limits().fuel,
         )
         .await?;
-        let decoded = reply.map(|bytes| abi::decode::<programs::Reply>(&bytes));
+        let decoded = reply.map(|bytes| abi::decode::<kernel::programs::Reply>(&bytes));
         Ok(match decoded {
-            Ok(Ok(programs::Reply::Renames(renames))) => renames,
+            Ok(Ok(kernel::programs::Reply::Renames(renames))) => renames,
             _ => Vec::new(),
         })
     }
@@ -2628,7 +2624,7 @@ where
         overlay: &mut Overlay,
         stage: &mut Stage,
     ) -> Result<Receipt> {
-        let op = identity::Op::RegisterProgram {
+        let op = abi::kernel::identity::Ask::RegisterProgram {
             program: program.to_owned(),
         };
         self.tell_identity(op, height, time, overlay, stage).await
@@ -2643,7 +2639,7 @@ where
         overlay: &mut Overlay,
         stage: &mut Stage,
     ) -> Result<Receipt> {
-        let op = identity::Op::RenameProgram {
+        let op = abi::kernel::identity::Ask::RenameProgram {
             from: from.to_owned(),
             to: to.to_owned(),
         };
@@ -2697,7 +2693,7 @@ where
 
     async fn tell_identity(
         &self,
-        op: identity::Op,
+        op: abi::kernel::identity::Ask,
         height: u64,
         time: u64,
         overlay: &mut Overlay,
@@ -2717,7 +2713,10 @@ where
         self.source()
             .run(
                 identity,
-                ProgramCall::Execute(abi::encode(&op)),
+                unit::kernel_ask(
+                    abi::kernel::Ask::Identity(op),
+                    self.world(height, time).kernel(),
+                ),
                 env,
                 overlay,
                 stage,

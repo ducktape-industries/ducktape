@@ -108,6 +108,14 @@ mod program {
     }
 
     impl Program for Awaits {
+        fn kernel(ctx: &mut Execute, env: &Env, ask: abi::kernel::Ask) -> Result<(), Refusal> {
+            Self::execute(ctx, env, &ask.inner())
+        }
+
+        fn kernel_read(ctx: &mut Query, env: &Env, read: abi::kernel::Read) -> Result<(), Refusal> {
+            Self::query(ctx, env, &read.inner())
+        }
+
         fn execute(ctx: &mut Execute, env: &Env, payload: &[u8]) -> Result<(), Refusal> {
             match abi::decode(payload)? {
                 Op::Park {

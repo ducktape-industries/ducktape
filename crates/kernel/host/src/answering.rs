@@ -450,20 +450,20 @@ where
         stage: &Stage,
         frame: &mut Frame,
     ) -> Result<bool> {
-        let asked = awaits::Query::Ticket { ticket: id };
-        let reply = unit::query(
+        let asked = abi::kernel::Read::Awaits(abi::kernel::awaits::Read::Ticket { ticket: id });
+        let reply = unit::kernel_read(
             self.world(height, time),
             vec![overlay],
             stage,
-            &[],
-            Origin::System,
-            self.role(role::AWAITS)?.clone(),
-            abi::encode(&asked),
+            asked,
             &mut frame.fuel,
         )
         .await?;
-        let row = reply.and_then(|bytes| abi::decode::<awaits::Reply>(&bytes));
-        Ok(matches!(row, Ok(awaits::Reply::Ticket(Some(_)))))
+        let row = reply.and_then(|bytes| abi::decode::<abi::kernel::awaits::Reply>(&bytes));
+        Ok(matches!(
+            row,
+            Ok(abi::kernel::awaits::Reply::Ticket(Some(_)))
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -568,7 +568,7 @@ where
             roles: self.roles.clone(),
             cause: Cause::Direct,
         };
-        let resolve = awaits::Op::Resolve { ticket: id, answer };
+        let resolve = abi::kernel::awaits::Ask::Resolve { ticket: id, answer };
         let told = self
             .tell_awaits(Origin::System, resolve, &env, overlay, stage, frame, 1)
             .await?;
