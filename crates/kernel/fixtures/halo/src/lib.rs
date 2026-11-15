@@ -194,12 +194,22 @@ mod program {
         }
 
         fn carrier(ctx: &mut Execute, env: &Env, act: carrier::Act) -> Result<(), Refusal> {
-            let carrier::Act::Halo(carrier::halo::Act::Register { owner }) = act;
+            let carrier::Act::Halo(carrier::halo::Act::Register { owner }) = act else {
+                return Err(Refusal::new(
+                    reason::UNSUPPORTED,
+                    "halo takes only its own acts",
+                ));
+            };
             register(ctx, env, owner)
         }
 
         fn read(ctx: &mut Query, _env: &Env, read: carrier::Read) -> Result<(), Refusal> {
-            let carrier::Read::Halo(read) = read;
+            let carrier::Read::Halo(read) = read else {
+                return Err(Refusal::new(
+                    reason::UNSUPPORTED,
+                    "halo answers only its own reads",
+                ));
+            };
             let answer = match read {
                 carrier::halo::Read::Lanes => carrier::halo::Answer::Lanes(lanes(ctx)?),
                 carrier::halo::Read::Node { key } => {

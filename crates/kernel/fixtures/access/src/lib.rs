@@ -164,6 +164,19 @@ mod program {
             Ok(Resource::default())
         }
 
+        fn read(ctx: &mut Query, _env: &Env, read: abi::carrier::Read) -> Result<(), Refusal> {
+            let abi::carrier::Read::Access(abi::carrier::access::Read::Readable { reader }) = read
+            else {
+                return Err(Refusal::new(
+                    reason::UNSUPPORTED,
+                    "access answers only its own reads",
+                ));
+            };
+            let answer = abi::carrier::access::Answer::Readable(readable(ctx, reader)?);
+            ctx.respond(abi::encode(&abi::carrier::Answer::Access(answer)));
+            Ok(())
+        }
+
         fn query(ctx: &mut Query, _env: &Env, request: &[u8]) -> Result<(), Refusal> {
             let reply = match abi::decode(request)? {
                 Ask::List { program, key } => Reply::List(ctx.record(list_key(&program, &key))?),

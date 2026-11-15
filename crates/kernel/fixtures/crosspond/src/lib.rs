@@ -400,6 +400,19 @@ mod program {
             Ok(Resource::default())
         }
 
+        fn read(ctx: &mut Query, _env: &Env, read: abi::carrier::Read) -> Result<()> {
+            let abi::carrier::Read::Crosspond(abi::carrier::crosspond::Read::Link { link }) = read
+            else {
+                return Err(Refusal::new(
+                    reason::UNSUPPORTED,
+                    "this fixture answers links",
+                ));
+            };
+            let answer = abi::carrier::crosspond::Answer::Link(ctx.record(link_key(link))?);
+            ctx.reply(&abi::carrier::Answer::Crosspond(answer));
+            Ok(())
+        }
+
         fn query(ctx: &mut Query, _env: &Env, request: &[u8]) -> Result<()> {
             let reply = match abi::decode(request)? {
                 Ask::Link { link } => Reply::Link(ctx.record(link_key(link))?),

@@ -96,6 +96,30 @@ mod program {
             Ok(Resource::default())
         }
 
+        fn read(ctx: &mut Query, _env: &Env, read: abi::carrier::Read) -> Result<(), Refusal> {
+            use abi::carrier::identity::{Answer, Read};
+            let abi::carrier::Read::Identity(read) = read else {
+                return Err(Refusal::new(
+                    reason::UNSUPPORTED,
+                    "identity answers only its own reads",
+                ));
+            };
+            let key = match read {
+                Read::Account(key) => key,
+                Read::OfProgram(program) => program_key(&program),
+                Read::OfForeign { .. } => {
+                    return Err(Refusal::new(
+                        reason::UNSUPPORTED,
+                        "this identity names no one",
+                    ));
+                }
+            };
+            let account = ctx.get(&key).map(|bytes| abi::decode(&bytes)).transpose()?;
+            let answer = abi::carrier::Answer::Identity(Answer::Account(account));
+            ctx.respond(abi::encode(&answer));
+            Ok(())
+        }
+
         fn query(ctx: &mut Query, env: &Env, request: &[u8]) -> Result<(), Refusal> {
             let key = match abi::decode(request)? {
                 identity::Query::Account(key) => key,

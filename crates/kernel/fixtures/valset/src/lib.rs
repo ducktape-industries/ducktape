@@ -185,6 +185,59 @@ mod program {
             Ok(())
         }
 
+        fn carrier(ctx: &mut Execute, env: &Env, act: abi::carrier::Act) -> Result<(), Refusal> {
+            let abi::carrier::Act::Valset(abi::carrier::valset::Act::Enroll {
+                address,
+                halo,
+                invite,
+            }) = act
+            else {
+                return Err(Refusal::new(
+                    reason::UNSUPPORTED,
+                    "valset takes only its own acts",
+                ));
+            };
+            let op = Op::Enroll {
+                address,
+                halo,
+                invite,
+            };
+            Self::execute(ctx, env, &abi::encode(&op))
+        }
+
+        fn carrier_access(
+            _ctx: &mut Query,
+            _env: &Env,
+            _act: &abi::carrier::Act,
+        ) -> Result<Vec<Need>, Refusal> {
+            Ok(Vec::new())
+        }
+
+        fn read(ctx: &mut Query, _env: &Env, read: abi::carrier::Read) -> Result<(), Refusal> {
+            use abi::carrier::valset::{Answer, Read};
+            let abi::carrier::Read::Valset(read) = read else {
+                return Err(Refusal::new(
+                    reason::UNSUPPORTED,
+                    "valset answers only its own reads",
+                ));
+            };
+            let roster = Roster::read(ctx)?;
+            let answer = match read {
+                Read::Validators => Answer::Validators(
+                    roster
+                        .validators
+                        .into_iter()
+                        .map(|member| member.key)
+                        .collect(),
+                ),
+                Read::Members => Answer::Members([roster.validators, roster.residents].concat()),
+                Read::QueryPolicy => Answer::QueryPolicy(roster.queries),
+                Read::HaloCleared => Answer::HaloCleared(roster.haloless),
+            };
+            ctx.respond(abi::encode(&abi::carrier::Answer::Valset(answer)));
+            Ok(())
+        }
+
         fn access(_ctx: &mut Query, _env: &Env, _payload: &[u8]) -> Result<Vec<Need>, Refusal> {
             Ok(Vec::new())
         }
