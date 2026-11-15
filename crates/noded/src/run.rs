@@ -213,17 +213,19 @@ pub struct Running<E: Context> {
     rpc: crate::server::Rpc,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Stop {
     Asked,
     Signalled,
+    FounderHalo(String),
 }
 
 impl Stop {
-    fn reason(self) -> &'static str {
+    fn reason(&self) -> &'static str {
         match self {
             Stop::Asked => "shutdown",
             Stop::Signalled => "signal",
+            Stop::FounderHalo(_) => "founder_halo",
         }
     }
 }
@@ -239,9 +241,14 @@ impl<E: Context> Running<E> {
 
     pub async fn stopped(self, signalled: impl Future<Output = ()>) -> Result<()> {
         let mut down = self.daemon.shutdown.subscribe();
+        let mut halo = self.daemon.founder_halo.stopped();
         let stop = tokio::select! {
             _ = down.wait_for(|down| *down) => Stop::Asked,
             () = signalled => Stop::Signalled,
+            stopped = halo.wait_for(Option::is_some) => {
+                let why = stopped.ok().and_then(|why| why.clone());
+                Stop::FounderHalo(why.unwrap_or_default())
+            }
         };
         self.close(stop).await
     }
@@ -277,7 +284,12 @@ impl<E: Context> Running<E> {
             height,
             "the node stopped taking blocks and closed its state"
         );
-        Ok(())
+        match stop {
+            Stop::FounderHalo(why) => Err(crate::Error::Setup(format!(
+                "the founder's halo stopped, so the node stops for its unit to start both again: {why}"
+            ))),
+            Stop::Asked | Stop::Signalled => Ok(()),
+        }
     }
 }
 
@@ -823,6 +835,7 @@ async fn start<E: Context>(
             height: tip.height,
         },
         dir: workspace.dir().to_path_buf(),
+        founder_halo: Default::default(),
         counting: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
         activity,
         logs,
@@ -970,6 +983,7 @@ async fn start<E: Context>(
         move |_| crate::halo_self::dialing(daemon)
     });
     let mut tasks = vec![pump, relayed, reading, leading, dialing];
+    crate::founder_halo::resumed(&daemon, workspace)?;
     if let Some(driving) = driving {
         let driven = context
             .child("solo")

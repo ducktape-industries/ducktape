@@ -10,6 +10,7 @@ use borsh::{BorshDeserialize, BorshSerialize};
 pub const NODE_CONTRACT: u32 = 13;
 pub const ADMIN: &str = "$admin";
 pub const CONSENT: &str = "$consent";
+pub const FOUNDER_HALO: &str = "$founder_halo";
 pub const HOLD_HEADER: &str = "ducktape-hold";
 pub const READ_HEADER: &str = "ducktape-read";
 pub const READ_PARAM: &str = "read";
@@ -38,6 +39,7 @@ pub mod route {
     pub const CATALOG: &str = "/v1/catalog";
     pub const CATALOG_PUT: &str = "/v1/catalog/put";
     pub const CONSENT: &str = "/v1/consent";
+    pub const FOUNDER_HALO: &str = "/v1/founder-halo";
     /// `/v1/changes/<program>[?keys]`: a websocket of each block's writes
     /// to the program (`?keys`: the keys alone), a ping carrying the block's
     /// height for a block that wrote nothing there and for each epoch's last
@@ -156,6 +158,11 @@ pub struct ConsentAsk {
 pub struct Consented {
     pub key: Vec<u8>,
     pub proof: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct FounderHalo {
+    pub owner: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]

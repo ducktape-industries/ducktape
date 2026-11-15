@@ -79,7 +79,8 @@ pub fn run(
             }
         }
         println!("http {address}");
-        let running = crate::serve(&context, workspace, halo_node, http, udp);
+        let listed = tokio::sync::watch::channel(false).0;
+        let running = crate::serve(&context, workspace, halo_node, http, udp, listed);
         tokio::select! {
             ran = running => ran.map_err(said),
             () = signalled => Ok(()),

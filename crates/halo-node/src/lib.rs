@@ -46,6 +46,7 @@ pub async fn serve<E: commonware_runtime::Metrics>(
     halo_node: HaloNode,
     http: std::net::TcpListener,
     udp: std::net::UdpSocket,
+    listed: tokio::sync::watch::Sender<bool>,
 ) -> Result<()> {
     let key = workspace.identity()?;
     let reachable_base = reachable_base(http.local_addr()?);
@@ -108,6 +109,7 @@ pub async fn serve<E: commonware_runtime::Metrics>(
             workspace.dir().to_path_buf(),
             &mesh.halo,
             halo_node.evict,
+            listed,
         )
     });
     let lost = mesh.halo.endpoint_lost();

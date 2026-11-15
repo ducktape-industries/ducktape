@@ -52,6 +52,7 @@ pub(crate) struct Host {
     home: PathBuf,
     running: BTreeMap<String, Arc<Placed>>,
     handing: BTreeMap<String, u64>,
+    listed: tokio::sync::watch::Sender<bool>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -100,6 +101,7 @@ impl Host {
         home: PathBuf,
         halo: &halo::Halo,
         evicts: bool,
+        listed: tokio::sync::watch::Sender<bool>,
     ) -> Host {
         let me = key.public_key().as_ref().to_vec();
         let served = Served {
@@ -126,6 +128,7 @@ impl Host {
             home,
             running: BTreeMap::new(),
             handing: BTreeMap::new(),
+            listed,
         }
     }
 
@@ -189,8 +192,13 @@ impl Host {
             return Err("halo answered Node with something else".to_owned());
         };
         match listing(node.as_ref(), self.owner) {
-            Listing::Owned => self.registration = Registration::Held,
-            Listing::Asked => {}
+            Listing::Owned => {
+                self.registration = Registration::Held;
+                self.listed.send_replace(true);
+            }
+            Listing::Asked => {
+                self.listed.send_replace(true);
+            }
             Listing::Unasked => {
                 let op = abi::encode(&Op::Register { owner: self.owner });
                 self.served

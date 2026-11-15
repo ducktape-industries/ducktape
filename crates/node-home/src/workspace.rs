@@ -132,7 +132,7 @@ impl Workspace {
     }
 
     pub fn founder_halo(&self) -> Workspace {
-        self.clone().node_keys_in(self.keys.join(FOUNDER_HALO))
+        Workspace::at(self.dir.join(FOUNDER_HALO)).node_keys_in(self.keys.join(FOUNDER_HALO))
     }
 
     pub fn halo_identity(&self, rng: impl CryptoRng) -> Result<ed25519::PrivateKey> {

@@ -234,7 +234,11 @@ fn host_read(workspace: &Workspace) -> Result<Vec<String>> {
     Ok(read)
 }
 
-async fn joined(workspace: &Workspace, key: &PrivateKey, asked: Join) -> Result<HaloNode> {
+pub(crate) async fn joined(
+    workspace: &Workspace,
+    key: &PrivateKey,
+    asked: Join,
+) -> Result<HaloNode> {
     let client = Client::new(asked.node.clone());
     let status = client.status().await?;
     let seating = node_client::seating(&client, key, &status).await?;
@@ -268,8 +272,8 @@ async fn joined(workspace: &Workspace, key: &PrivateKey, asked: Join) -> Result<
         owner: asked.owner,
         evict: true,
     };
-    workspace.join_as_halo_node(&halo_node)?;
     workspace.set_up_light(&light)?;
+    workspace.join_as_halo_node(&halo_node)?;
     Ok(halo_node)
 }
 
