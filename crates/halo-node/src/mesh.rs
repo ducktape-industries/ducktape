@@ -58,9 +58,11 @@ impl Mesh {
             .map_err(|error| node_home::Error::Address(format!("--halo: {error}")))?;
         let streams = Arc::new(halo.plane().streams(HALO_LANE, 0)?);
         let (dialing, dial_order) = watch::channel(Vec::new());
+        let (back, way_back) = watch::channel(0);
+        tokio::spawn(ways_back(halo.peering(), dial_order.clone(), back));
         let [member, attached] = tunnels;
-        let through = member.serve(streams.clone(), dial_order.clone())?;
-        attached.serve(streams, dial_order)?;
+        let through = member.serve(streams.clone(), dial_order.clone(), way_back.clone())?;
+        attached.serve(streams, dial_order, way_back)?;
         let mut mesh = Mesh {
             halo,
             light,
@@ -284,6 +286,50 @@ async fn introduced(
             "its key {} is no validator its light node trusts",
             hex::encode(key.as_ref())
         )),
+    }
+}
+
+async fn ways_back(
+    peering: halo::Peering,
+    mut dialing: watch::Receiver<Vec<PublicKey>>,
+    back: watch::Sender<u64>,
+) {
+    let mut seen = 0;
+    loop {
+        let members = dialing.borrow_and_update().clone();
+        let mut changes: Vec<_> = members
+            .iter()
+            .map(|member| peering.link_changes(member))
+            .collect();
+        let newest = peering
+            .connected()
+            .into_iter()
+            .filter(|link| members.contains(&link.key))
+            .map(|link| link.since_ms)
+            .max()
+            .unwrap_or(0);
+        if newest > seen {
+            seen = newest;
+            back.send_modify(|way| *way += 1);
+        }
+        let linked = async {
+            match changes.is_empty() {
+                true => std::future::pending::<()>().await,
+                false => {
+                    let changed = changes.iter_mut().map(|change| Box::pin(change.changed()));
+                    let _ = futures::future::select_all(changed).await;
+                }
+            }
+        };
+        tokio::select! {
+            () = linked => {}
+            moved = dialing.changed() => {
+                if moved.is_err() {
+                    return;
+                }
+                back.send_modify(|way| *way += 1);
+            }
+        }
     }
 }
 

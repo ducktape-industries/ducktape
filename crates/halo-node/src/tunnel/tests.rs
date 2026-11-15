@@ -4,7 +4,11 @@ use axum::Router;
 use axum::extract::ws::{Message, WebSocketUpgrade};
 use axum::response::IntoResponse;
 use axum::routing::get;
+use commonware_cryptography::Signer as _;
+use commonware_cryptography::ed25519::PrivateKey;
 use futures::StreamExt as _;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio_tungstenite::tungstenite;
 
 use super::*;
@@ -57,4 +61,77 @@ async fn a_client_over_a_unix_socket_reaches_its_node_by_http_and_by_websocket()
     let pushed = socket.next().await.unwrap().unwrap();
     assert_eq!(pushed, tungstenite::Message::Binary(vec![7u8]));
     let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_connection_no_member_takes_is_held_until_a_way_back_opens_and_then_piped() {
+    let (mut asker, local) = UnixStream::pair().unwrap();
+    let member = PrivateKey::from_seed(1).public_key();
+    let (_order, dialing) = watch::channel(vec![member.clone()]);
+    let (way, back) = watch::channel(0u64);
+    let (passing, through) = watch::channel(None);
+    let (mut near, far) = tokio::io::duplex(64);
+    let far = Arc::new(std::sync::Mutex::new(Some(far)));
+    let linked = Arc::new(AtomicBool::new(false));
+    let opens = Arc::new(AtomicU32::new(0));
+    let open = {
+        let (far, linked, opens) = (far.clone(), linked.clone(), opens.clone());
+        move |_: PublicKey| {
+            let (far, linked, opens) = (far.clone(), linked.clone(), opens.clone());
+            async move {
+                opens.fetch_add(1, Ordering::SeqCst);
+                match linked.load(Ordering::SeqCst) {
+                    true => Ok(far.lock().unwrap().take().unwrap()),
+                    false => Err(halo::transport::Error::Unreachable(
+                        PrivateKey::from_seed(1).public_key(),
+                    )),
+                }
+            }
+        }
+    };
+    let ways = Ways {
+        dialing,
+        back,
+        passing: Arc::new(passing),
+    };
+    tokio::spawn(piped(local, open, ways));
+    tokio::time::sleep(halo::quic::IDLE * 10).await;
+    assert_eq!(opens.load(Ordering::SeqCst), 1, "no way back, no second try");
+    assert_eq!(*through.borrow(), None);
+    linked.store(true, Ordering::SeqCst);
+    way.send_modify(|way| *way += 1);
+    asker.write_all(b"ping").await.unwrap();
+    let mut heard = [0u8; 4];
+    near.read_exact(&mut heard).await.unwrap();
+    assert_eq!(&heard, b"ping");
+    assert_eq!(opens.load(Ordering::SeqCst), 2);
+    assert_eq!(*through.borrow(), Some(member));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_member_that_refuses_the_stream_answers_and_the_connection_closes() {
+    let (mut asker, local) = UnixStream::pair().unwrap();
+    let member = PrivateKey::from_seed(1).public_key();
+    let (_order, dialing) = watch::channel(vec![member.clone()]);
+    let (_way, back) = watch::channel(0u64);
+    let (passing, through) = watch::channel(None);
+    let refused = member.clone();
+    let open = move |_: PublicKey| {
+        let member = refused.clone();
+        async move {
+            Err::<tokio::io::DuplexStream, _>(halo::transport::Error::Refused {
+                member,
+                reason: halo::Refusal::Unbound,
+            })
+        }
+    };
+    let ways = Ways {
+        dialing,
+        back,
+        passing: Arc::new(passing),
+    };
+    piped(local, open, ways).await;
+    let mut heard = Vec::new();
+    assert_eq!(asker.read_to_end(&mut heard).await.unwrap(), 0);
+    assert_eq!(*through.borrow(), None);
 }

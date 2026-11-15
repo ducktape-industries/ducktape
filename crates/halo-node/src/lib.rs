@@ -34,6 +34,8 @@ pub enum Error {
     Stopped,
     #[error("no relay serves this halo: {0}")]
     Unrelayed(String),
+    #[error("the halo's QUIC endpoint stopped taking links")]
+    EndpointLost,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -108,7 +110,16 @@ pub async fn serve<E: commonware_runtime::Metrics>(
             halo_node.evict,
         )
     });
+    let lost = mesh.halo.endpoint_lost();
     tokio::select! {
+        () = lost => {
+            tracing::error!(
+                target: mesh::TARGET,
+                event = "halo_endpoint_lost",
+                "the halo's QUIC endpoint stopped taking links; the halo exits so its unit starts it afresh"
+            );
+            Err(Error::EndpointLost)
+        }
         served = serving => served.map_err(Error::from),
         kept = mesh.keep(client) => kept,
         hosted = placed::hosted(host) => hosted,

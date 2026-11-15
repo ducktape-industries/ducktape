@@ -23,6 +23,8 @@ pub enum Error {
     Oversized(usize),
     #[error("{member} refused the stream: {reason}")]
     Refused { member: PublicKey, reason: Refusal },
+    #[error("{member} answered the stream's hello with {told}, which this build does not know")]
+    Untold { member: PublicKey, told: u8 },
     #[error("halo is closed")]
     Closed,
     #[error("io: {0}")]

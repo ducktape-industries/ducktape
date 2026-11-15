@@ -590,6 +590,7 @@ impl<E: crate::Context> PeerLink<E> {
                         | halo::Error::NoDatagrams(_)
                         | halo::Error::Oversized(_)
                         | halo::Error::Refused { .. }
+                        | halo::Error::Untold { .. }
                         | halo::Error::Closed
                         | halo::Error::Io(_),
                         _,

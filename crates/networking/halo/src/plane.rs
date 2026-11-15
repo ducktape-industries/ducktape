@@ -459,9 +459,10 @@ impl<T: Transport> Streams<T> {
                     member: to.clone(),
                     reason,
                 }),
-                None => Err(Error::Io(std::io::Error::other(format!(
-                    "{told} answers no hello"
-                )))),
+                None => Err(Error::Untold {
+                    member: to.clone(),
+                    told,
+                }),
             },
         }
     }

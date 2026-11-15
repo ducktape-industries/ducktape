@@ -62,6 +62,7 @@ impl Fault for Error {
                 ..
             }) => Failure::Transient("state_stream_refused"),
             Self::Halo(halo::Error::Refused { .. })
+            | Self::Halo(halo::Error::Untold { .. })
             | Self::Halo(halo::Error::NoLane(_))
             | Self::Halo(halo::Error::NoDatagrams(_))
             | Self::Halo(halo::Error::Oversized(_))

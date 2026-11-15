@@ -1,6 +1,6 @@
 //! One run of a placed program: the event it is handed, its host calls served for what its
-//! placement grants, and each awaited call answered until it is done; a run asks its node again
-//! until it answers, and re-signs a frame whose anchor aged out unless the chain carried it.
+//! placement grants, and every call it awaits in flight at once, each answer resuming it as it
+//! lands; a run asks its node until it answers and re-signs a frame whose anchor aged out.
 #[cfg(test)]
 mod tests;
 
@@ -22,6 +22,8 @@ use abi::{
 };
 use chain_frame::frame::Frame;
 use commonware_cryptography::ed25519::PrivateKey;
+use futures::StreamExt as _;
+use futures::stream::FuturesUnordered;
 use halo::{Links, Plane};
 use node_client::Client;
 use node_client::wire::{Head, TxAsk, TxRef};
@@ -77,6 +79,10 @@ impl Placed {
         if let Some(lanes) = &self.lanes {
             lanes.reconcile();
         }
+    }
+
+    pub(crate) fn handed(&self) -> u64 {
+        self.handed.load(Ordering::Acquire)
     }
 
     pub(crate) fn hand(&self, height: u64) -> Option<Event> {
@@ -351,7 +357,7 @@ async fn run(served: &Served, placed: &Placed, event: Event, head: Head) -> Resu
         .lanes
         .as_ref()
         .map(|lanes| lanes.held(handed_stream(&event)));
-    let mut streams = http::Streams::default();
+    let streams = http::Streams::default();
     let mut fuel = None;
     let asked = Invocation {
         env: env.clone(),
@@ -361,6 +367,8 @@ async fn run(served: &Served, placed: &Placed, event: Event, head: Head) -> Resu
         .runtime
         .start(&placed.code, asked, &mut hosted, &mut fuel)
         .await;
+    let (lanes, streams) = (held.as_ref(), &streams);
+    let mut flying = FuturesUnordered::new();
     loop {
         let suspended = match ran {
             Ok(Ran::Done(Ok(()))) => return Ok(()),
@@ -368,27 +376,14 @@ async fn run(served: &Served, placed: &Placed, event: Event, head: Head) -> Resu
             Ok(Ran::Parked(suspended)) => suspended,
             Err(fault) => return Err(fault.to_string()),
         };
-        let Some((ticket, target, payload)) = hosted.awaited.pop_front() else {
+        for (ticket, target, payload) in hosted.awaited.drain(..) {
+            flying.push(async move {
+                let answer = answered(served, placed, lanes, streams, &target, &payload).await;
+                (ticket, answer)
+            });
+        }
+        let Some((ticket, answer)) = flying.next().await else {
             return Err("the program parked with nothing awaited".to_owned());
-        };
-        let answer = match target.as_str() {
-            HTTP => http::fetched(&payload).await,
-            HTTP_OPEN => http::opened(&payload, &mut streams).await,
-            HTTP_NEXT => http::next_chunk(&payload, &mut streams).await,
-            PROCESS => process_asked(served, placed, &payload).await,
-            WORKDIR => workdir_asked(placed, &payload).await,
-            SECRETS => {
-                let opener = secrets::Opener::new(&served.key, &placed.placement.program);
-                secrets::asked(placed.folder.clone(), opener, &payload).await
-            }
-            SUBMIT => submitted(served, &payload).await,
-            LANE => lane_asked(held.as_ref(), &payload).await,
-            PROVE => proved(served, &payload).await,
-            PLACEMENT => Ok(abi::encode(&placed.placement)),
-            other => Err(Refusal::new(
-                reason::UNSUPPORTED,
-                format!("a placed program's host serves no {other}"),
-            )),
         };
         let resumed = Invocation {
             env: env.clone(),
@@ -398,6 +393,35 @@ async fn run(served: &Served, placed: &Placed, event: Event, head: Head) -> Resu
             .runtime
             .resume(suspended, resumed, &mut hosted, &mut fuel)
             .await;
+    }
+}
+
+async fn answered(
+    served: &Served,
+    placed: &Placed,
+    lanes: Option<&Held<'_, Arc<Links>>>,
+    streams: &http::Streams,
+    target: &str,
+    payload: &[u8],
+) -> Result<Vec<u8>, Refusal> {
+    match target {
+        HTTP => http::fetched(payload).await,
+        HTTP_OPEN => http::opened(payload, streams).await,
+        HTTP_NEXT => http::next_chunk(payload, streams).await,
+        PROCESS => process_asked(served, placed, payload).await,
+        WORKDIR => workdir_asked(placed, payload).await,
+        SECRETS => {
+            let opener = secrets::Opener::new(&served.key, &placed.placement.program);
+            secrets::asked(placed.folder.clone(), opener, payload).await
+        }
+        SUBMIT => submitted(served, payload).await,
+        LANE => lane_asked(lanes, payload).await,
+        PROVE => proved(served, payload).await,
+        PLACEMENT => Ok(abi::encode(&placed.placement)),
+        other => Err(Refusal::new(
+            reason::UNSUPPORTED,
+            format!("a placed program's host serves no {other}"),
+        )),
     }
 }
 

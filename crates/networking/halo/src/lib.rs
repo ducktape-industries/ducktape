@@ -59,6 +59,14 @@ impl Peering {
         let changed = self.members.peer(peers);
         self.links.peered(changed);
     }
+
+    pub fn connected(&self) -> Vec<Linked> {
+        self.links.connected()
+    }
+
+    pub fn link_changes(&self, key: &PublicKey) -> tokio::sync::watch::Receiver<()> {
+        self.links.link_changes(key)
+    }
 }
 
 pub struct Halo {
@@ -192,6 +200,10 @@ impl Halo {
 
     pub fn udp(&self) -> std::io::Result<SocketAddr> {
         self.links.udp()
+    }
+
+    pub fn endpoint_lost(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        self.links.endpoint_lost()
     }
 
     pub async fn introduce(&self, at: &str) -> Result<PublicKey, Unintroduced> {

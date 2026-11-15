@@ -339,6 +339,7 @@ pub struct Links {
     received: mpsc::Sender<(PublicKey, Bytes)>,
     datagrams: tokio::sync::Mutex<mpsc::Receiver<(PublicKey, Bytes)>>,
     opened: Registered<Counter>,
+    lost: watch::Sender<bool>,
 }
 
 impl Links {
@@ -373,6 +374,7 @@ impl Links {
             received,
             datagrams: tokio::sync::Mutex::new(datagrams),
             opened,
+            lost: watch::channel(false).0,
         });
         tokio::spawn(accepting(
             Arc::downgrade(&links),
@@ -384,6 +386,13 @@ impl Links {
 
     pub fn udp(&self) -> io::Result<SocketAddr> {
         self.quic.local()
+    }
+
+    pub fn endpoint_lost(&self) -> impl Future<Output = ()> + Send + 'static {
+        let mut lost = self.lost.subscribe();
+        async move {
+            let _ = lost.wait_for(|lost| *lost).await;
+        }
     }
 
     pub fn rebind(&self, udp: std::net::UdpSocket) -> io::Result<()> {
@@ -1001,6 +1010,9 @@ async fn accepting(links: Weak<Links>, endpoint: quinn::Endpoint) {
             links.carry(&peer, connection, Side::Accepted, Path::Direct, None);
         });
     }
+    if let Some(links) = links.upgrade() {
+        links.lost.send_replace(true);
+    }
 }
 
 async fn carried(links: Weak<Links>, peer: PublicKey, connection: quinn::Connection) {
@@ -1218,6 +1230,16 @@ mod tests {
             "test",
         )
         .unwrap()
+    }
+
+    #[test]
+    fn an_endpoint_that_stops_taking_links_is_told_lost() {
+        runtime::Runner::default().start(|context| async move {
+            let links = started(&context, 1, vec![]);
+            let lost = links.endpoint_lost();
+            links.quic.endpoint().close(0u32.into(), b"gone");
+            lost.await;
+        });
     }
 
     #[test]

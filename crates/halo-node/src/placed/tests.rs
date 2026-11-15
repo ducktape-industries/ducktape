@@ -1,5 +1,6 @@
 // How a halo reads its own listing on each head (owned, it is held; asked of its owner, it waits
-// for the owner's claim; otherwise it asks again) and keeps the newest head it heard to sign at.
+// for the owner's claim; otherwise it asks again), keeps the newest head it heard to sign at, and
+// what a swapped placement takes over.
 use super::*;
 
 fn node(owner: Option<AccountNumber>, asks: Option<AccountNumber>) -> Node {
@@ -28,6 +29,12 @@ fn an_unlisted_node_or_one_asking_another_asks_again() {
     assert_eq!(listing(None, 7), Listing::Unasked);
     assert_eq!(listing(Some(&node(None, Some(8))), 7), Listing::Unasked);
     assert_eq!(listing(Some(&node(Some(8), None)), 7), Listing::Unasked);
+}
+
+#[test]
+fn a_swap_takes_over_from_the_old_codes_last_head_and_only_a_fresh_load_is_placed() {
+    assert_eq!(taking_over(3, Some(40), 45), (40, None));
+    assert_eq!(taking_over(3, None, 45), (45, Some(Event::Placed { id: 3 })));
 }
 
 fn head(height: u64) -> Head {

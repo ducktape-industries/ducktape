@@ -66,3 +66,31 @@ fn a_refusal_keeps_every_cause_of_the_error_that_made_it() {
         (reason::WRONG_STATE, told)
     );
 }
+
+fn held(streams: &Streams, stream: u64) -> futures::channel::mpsc::UnboundedSender<std::io::Result<bytes::Bytes>> {
+    let (send, chunks) = futures::channel::mpsc::unbounded();
+    let body = reqwest::Body::wrap_stream(chunks);
+    let response = reqwest::Response::from(axum::http::Response::new(body));
+    streams
+        .held()
+        .insert(stream, Arc::new(tokio::sync::Mutex::new(response)));
+    send
+}
+
+#[tokio::test]
+async fn a_stream_waiting_for_its_next_chunk_holds_up_no_other_stream() {
+    let streams = Streams::default();
+    let _quiet = held(&streams, 0);
+    let talking = held(&streams, 1);
+    talking
+        .unbounded_send(Ok(bytes::Bytes::from_static(b"hi")))
+        .unwrap();
+    let (quiet, talked) = (abi::encode(&0u64), abi::encode(&1u64));
+    let waiting = next_chunk(&quiet, &streams);
+    futures::pin_mut!(waiting);
+    let answered = tokio::select! {
+        _ = &mut waiting => unreachable!("stream 0 has no chunk yet"),
+        answered = next_chunk(&talked, &streams) => answered.unwrap(),
+    };
+    assert_eq!(answered, abi::encode(&Some(b"hi".to_vec())));
+}

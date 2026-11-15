@@ -51,6 +51,7 @@ pub(crate) struct Host {
     registration: Registration,
     home: PathBuf,
     running: BTreeMap<PlacementId, Arc<Placed>>,
+    handing: BTreeMap<PlacementId, u64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -124,6 +125,7 @@ impl Host {
             registration: Registration::Unread,
             home,
             running: BTreeMap::new(),
+            handing: BTreeMap::new(),
         }
     }
 
@@ -203,6 +205,7 @@ impl Host {
     async fn reconcile(&mut self, head: &Head) -> std::result::Result<(), String> {
         let listed = self.listed().await?;
         self.running.retain(|id, _| listed.contains_key(id));
+        self.handing.retain(|id, _| listed.contains_key(id));
         for (id, placement) in listed {
             let unchanged = self
                 .running
@@ -211,7 +214,10 @@ impl Host {
             if unchanged {
                 continue;
             }
-            let (placed, arrivals) = match self.load(placement, head.height).await {
+            let running = self.running.get(&id).map(|placed| placed.handed());
+            let swapped = running.or_else(|| self.handing.get(&id).copied());
+            let (loaded, first) = taking_over(id, swapped, head.height);
+            let (placed, arrivals) = match self.load(placement, loaded).await {
                 Ok((placed, arrivals)) => (Arc::new(placed), arrivals),
                 Err(why) => {
                     tracing::warn!(
@@ -222,13 +228,19 @@ impl Host {
                         "the halo could not load a placement; it tries again on the next head"
                     );
                     self.running.remove(&id);
+                    if let Some(handed) = swapped {
+                        self.handing.insert(id, handed);
+                    }
                     continue;
                 }
             };
             if let Some(arrivals) = arrivals {
                 run::serve_lanes(&self.served, &placed, arrivals);
             }
-            run::spawn(&self.served, &placed, Event::Placed { id }, *head);
+            if let Some(first) = first {
+                run::spawn(&self.served, &placed, first, *head);
+            }
+            self.handing.remove(&id);
             self.running.insert(id, placed);
         }
         Ok(())
@@ -309,6 +321,13 @@ impl Host {
             Placed::new(placement, code, folder, loaded, lanes),
             arrivals,
         ))
+    }
+}
+
+fn taking_over(id: PlacementId, swapped: Option<u64>, height: u64) -> (u64, Option<Event>) {
+    match swapped {
+        Some(handed) => (handed, None),
+        None => (height, Some(Event::Placed { id })),
     }
 }
 

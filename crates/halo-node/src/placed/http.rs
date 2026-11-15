@@ -2,7 +2,8 @@
 //! public http or https url, sent from this halo; loopback, private and reserved addresses refuse.
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use abi::role::egress::http;
 use abi::{Refusal, reason};
@@ -10,10 +11,18 @@ use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::redirect;
 use url::Url;
 
+type Held = Arc<tokio::sync::Mutex<reqwest::Response>>;
+
 #[derive(Default)]
 pub(crate) struct Streams {
-    opened: u64,
-    held: HashMap<u64, reqwest::Response>,
+    opened: AtomicU64,
+    held: Mutex<HashMap<u64, Held>>,
+}
+
+impl Streams {
+    fn held(&self) -> MutexGuard<'_, HashMap<u64, Held>> {
+        self.held.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 }
 
 fn refused(error: &dyn std::error::Error) -> Refusal {
@@ -151,13 +160,14 @@ pub(crate) async fn fetched(payload: &[u8]) -> Result<Vec<u8>, Refusal> {
     }))
 }
 
-pub(crate) async fn opened(payload: &[u8], streams: &mut Streams) -> Result<Vec<u8>, Refusal> {
+pub(crate) async fn opened(payload: &[u8], streams: &Streams) -> Result<Vec<u8>, Refusal> {
     let response = sent(payload).await?;
     let status = response.status().as_u16();
     let headers = headers_of(&response);
-    let stream = streams.opened;
-    streams.opened += 1;
-    streams.held.insert(stream, response);
+    let stream = streams.opened.fetch_add(1, Ordering::AcqRel);
+    streams
+        .held()
+        .insert(stream, Arc::new(tokio::sync::Mutex::new(response)));
     Ok(abi::encode(&http::Opened {
         status,
         headers,
@@ -165,22 +175,23 @@ pub(crate) async fn opened(payload: &[u8], streams: &mut Streams) -> Result<Vec<
     }))
 }
 
-pub(crate) async fn next_chunk(payload: &[u8], streams: &mut Streams) -> Result<Vec<u8>, Refusal> {
+pub(crate) async fn next_chunk(payload: &[u8], streams: &Streams) -> Result<Vec<u8>, Refusal> {
     let stream: u64 = abi::decode(payload)?;
-    let Some(response) = streams.held.get_mut(&stream) else {
+    let Some(response) = streams.held().get(&stream).cloned() else {
         return Err(Refusal::new(
             reason::NOT_FOUND,
             format!("no stream {stream} is open: it ended, or was never opened"),
         ));
     };
-    match response.chunk().await {
+    let chunk = response.lock().await.chunk().await;
+    match chunk {
         Ok(Some(chunk)) => Ok(abi::encode(&Some(chunk.to_vec()))),
         Ok(None) => {
-            streams.held.remove(&stream);
+            streams.held().remove(&stream);
             Ok(abi::encode(&None::<Vec<u8>>))
         }
         Err(error) => {
-            streams.held.remove(&stream);
+            streams.held().remove(&stream);
             let why = format!("stream {stream} broke off: {}", with_causes(&error));
             Err(Refusal::new(reason::WRONG_STATE, why))
         }
