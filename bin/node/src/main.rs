@@ -1739,7 +1739,7 @@ enum SetUpEnded {
 
 #[cfg(unix)]
 fn activated_http() -> Result<Option<std::net::TcpListener>, String> {
-    service::activated_http()
+    node_home::service::activated_http()
 }
 
 #[cfg(not(unix))]

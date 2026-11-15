@@ -14,7 +14,6 @@ pub use exchange::{Synced, streamed_blobs};
 pub use snapshot::fetch as fetch_snapshot;
 mod fill;
 mod fork;
-mod founder_halo;
 mod founding;
 mod halo;
 mod halo_self;
@@ -191,7 +190,6 @@ pub struct Daemon<E: Context> {
     slowed: health::Slowed,
     started: health::Started,
     dir: std::path::PathBuf,
-    founder_halo: founder_halo::Serving,
     counting: std::sync::Arc<tokio::sync::Semaphore>,
     activity: activity::Index,
     pub logs: Logs,

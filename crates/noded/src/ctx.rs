@@ -72,10 +72,6 @@ impl<E: Context> Ctx<E> {
         Ok(crate::server::consented(&self.daemon.key, network, asked))
     }
 
-    pub(crate) async fn founder_halo(&self, asked: crate::wire::FounderHalo) -> Result<()> {
-        crate::founder_halo::named(&self.daemon, asked).await
-    }
-
     pub(crate) fn catalog(&self) -> &crate::catalog::online::Online {
         &self.daemon.catalog
     }

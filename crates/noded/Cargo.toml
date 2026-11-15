@@ -4,12 +4,11 @@ edition.workspace = true
 version.workspace = true
 
 [dependencies]
+halo-node = { workspace = true }
 abi = { workspace = true }
 node-client = { workspace = true }
 node-home = { workspace = true }
 halo-lane = { workspace = true }
-# the founder's halo, served beside the node that founded
-halo-node = { workspace = true }
 arc-swap = { workspace = true }
 axum = { version = "0.8", features = ["http2", "ws"] }
 blob = { workspace = true, features = ["node"] }

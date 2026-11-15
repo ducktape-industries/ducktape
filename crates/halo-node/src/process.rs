@@ -43,6 +43,17 @@ impl Bootstrap {
     }
 }
 
+pub fn join(workspace: &Workspace, node: String, owner: u64) -> Result<HaloNode, String> {
+    let workspace = workspace.clone();
+    let runtime = Config::new().with_storage_directory(workspace.runtime_dir());
+    Runner::new(runtime).start(|mut context| async move {
+        let key = workspace.identity_or_create(&mut context).map_err(said)?;
+        crate::join::joined(&workspace, &key, node, owner)
+            .await
+            .map_err(said)
+    })
+}
+
 fn said(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
@@ -79,8 +90,7 @@ pub fn run(
             }
         }
         println!("http {address}");
-        let listed = tokio::sync::watch::channel(false).0;
-        let running = crate::serve(&context, workspace, halo_node, http, udp, listed);
+        let running = crate::serve(&context, workspace, halo_node, http, udp);
         tokio::select! {
             ran = running => ran.map_err(said),
             () = signalled => Ok(()),

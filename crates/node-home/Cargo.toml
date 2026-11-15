@@ -15,6 +15,7 @@ hex = "0.4"
 node-seal = { path = "../networking/node-seal" }
 rand_core = { workspace = true }
 reqwest = { workspace = true }
+rustix = { workspace = true, features = ["thread"] }
 serde = { workspace = true }
 sha2 = { workspace = true }
 tar = "0.4"
@@ -26,9 +27,6 @@ tracing = { workspace = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
 zstd = { workspace = true }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-rustix = { workspace = true, features = ["thread"] }
 
 [dev-dependencies]
 commonware-runtime = { workspace = true }

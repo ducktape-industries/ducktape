@@ -6,6 +6,7 @@ mod config;
 mod cpus;
 mod logs;
 mod page;
+pub mod service;
 mod signal;
 mod sockets;
 mod workspace;

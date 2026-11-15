@@ -2,6 +2,7 @@
 //! what it is told against the chain, serves its computer's programs the node API, and runs the
 //! program code its owner placed on it.
 mod attached;
+mod join;
 mod light;
 mod mesh;
 mod placed;
@@ -14,7 +15,10 @@ use std::sync::Arc;
 use axum::Router;
 use node_home::{HaloNode, Workspace};
 
+pub use join::joined;
 pub use light::{LightNode, Patience, Seek, Sought};
+
+pub const LISTED: &str = "/v1/listed";
 pub use placed::confine;
 pub use tunnel::Tunnel;
 
@@ -46,7 +50,6 @@ pub async fn serve<E: commonware_runtime::Metrics>(
     halo_node: HaloNode,
     http: std::net::TcpListener,
     udp: std::net::UdpSocket,
-    listed: tokio::sync::watch::Sender<bool>,
 ) -> Result<()> {
     let key = workspace.identity()?;
     let reachable_base = reachable_base(http.local_addr()?);
@@ -74,7 +77,8 @@ pub async fn serve<E: commonware_runtime::Metrics>(
             }
         });
     }
-    let routes = attached::routes(attached.client()?);
+    let (listed, listing) = tokio::sync::watch::channel(false);
+    let routes = attached::routes(attached.client()?).merge(listed_route(listing));
     let tunnels = [member, attached];
     let book = mesh::book::Book::open(workspace.dir());
     let network = halo_node.chain_id.clone();
@@ -125,6 +129,24 @@ pub async fn serve<E: commonware_runtime::Metrics>(
         served = serving => served.map_err(Error::from),
         kept = mesh.keep(client) => kept,
         hosted = placed::hosted(host) => hosted,
+    }
+}
+
+fn listed_route(listing: tokio::sync::watch::Receiver<bool>) -> Router {
+    Router::new()
+        .route(LISTED, axum::routing::get(answered_listed))
+        .with_state(listing)
+}
+
+async fn answered_listed(
+    axum::extract::State(mut listing): axum::extract::State<tokio::sync::watch::Receiver<bool>>,
+) -> (axum::http::StatusCode, &'static str) {
+    match listing.wait_for(|listed| *listed).await {
+        Ok(_) => (axum::http::StatusCode::OK, "listed"),
+        Err(_) => (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "this halo hosts no placements, so it never lists itself",
+        ),
     }
 }
 

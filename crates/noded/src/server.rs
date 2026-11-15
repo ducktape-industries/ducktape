@@ -214,7 +214,6 @@ fn router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
         .route(route::PROGRAMS, get(programs::<E>))
         .route(route::CATALOG_PUT, post(catalog_put::<E>))
         .route(route::CONSENT, post(consent::<E>))
-        .route(route::FOUNDER_HALO, post(founder_halo::<E>))
         .route(route::ADMIN, post(admin::<E>))
         .route(live_wire::PORT_ROUTE, get(live_port::<E>))
         .route(route::QUERY, post(query::<E>))
@@ -1581,22 +1580,6 @@ async fn consent<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<Consented
     }
 }
 
-async fn founder_halo<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<()> {
-    let signed = operator_signed(&ctx, &body, crate::wire::FOUNDER_HALO, "a founder halo ask");
-    let payload = match signed {
-        Ok(payload) => payload,
-        Err(reply) => return reply,
-    };
-    let asked = match abi::decode::<crate::wire::FounderHalo>(&payload) {
-        Ok(asked) => asked,
-        Err(refusal) => return Reply::Refused(refusal),
-    };
-    match ctx.founder_halo(asked).await {
-        Ok(()) => Reply::Answered(()),
-        Err(error) => failed(error),
-    }
-}
-
 pub(crate) fn consented(
     key: &commonware_cryptography::ed25519::PrivateKey,
     network: &str,
@@ -1962,7 +1945,6 @@ mod tests {
         let served = [
             crate::wire::capabilities::FLUSHED,
             crate::wire::capabilities::READS,
-            crate::wire::capabilities::FOUNDER_HALO,
         ];
         assert_eq!(names, served.map(str::to_owned));
     }

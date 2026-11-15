@@ -400,7 +400,26 @@ the app reads it to found a network on this computer with no terminal.
 `ducktape service status` says whether the service manager runs the node,
 `ducktape service stop` stops it until the next login or install, and
 `ducktape service uninstall` stops it and removes the definition, keeping the
-workspace.
+workspace. Install's JSON also names `workspace`, the folder it installed.
+
+A halo joins a network by itself and is kept running the same way:
+`halo --workspace <workspace> --join <node http> --owner <account> service
+install`. `--join` reads the member's status and seating, as a ducktape Join
+does, and keeps the validators' halo and wss addresses as peers, the chain id
+and the owner in `halo-node.toml` and the validators its light node trusts in
+`node.toml`; a workspace that has joined keeps what it holds. `service install`
+then gives the workspace a service of its own under the same names, running
+`halo --workspace <workspace>` with any `--peers`, `--chain-id`, `--owner`,
+`--halo`, `--log` and `--web` given, holding its `http` socket, and prints one
+line of JSON, `address`.
+`halo service status`, `stop` and `uninstall` act as `ducktape service`'s do.
+`GET /v1/listed` on a halo's HTTP answers 200 once the halo program lists it
+as owned by, or asking, its owner, and 503 at once from a halo with no light
+node, which hosts nothing. A founded node's founder halo key is
+`halo/identity.key` in its keys folder: the workspace's own, so
+`<workspace>/halo/identity.key`, the key `halo --workspace <workspace>/halo`
+runs as, unless the node runs with `--node-keys`, which keeps it under that
+folder instead.
 
 Or found it from the app: `ducktape run` on a workspace that founded and
 joined no network, with no `--join`, sets the node up first. It keeps in
@@ -445,7 +464,7 @@ zstd-compressed tar), downloaded, checked against its sha256 and unpacked into
 the workspace's `programs`, where a retry finds it under the network's name and the
 time the ask names (a device binds a network's keys to both), and this node as its one validator at `halo`; then it writes
 `operator` naming the founder's key; it mints the founder halo's key
-(`halo/identity.key`, served once the app names its owner on `/v1/founder-halo`), then answers `Founded` with the node's key, that halo's key and the
+(`halo/identity.key`), then answers `Founded` with the node's key, that halo's key and the
 host's system folders that exist and hold no workspace (the folders a compute run there may
 read, for the founder's app to place compute on that halo and offer it), and the process
 runs the node on the same http socket, so an app that connects as soon as it
@@ -715,15 +734,7 @@ node's own key or the operator's (any other key refused `unauthorized`), and
 answers `Consented { key, proof }`: the consent (identity's `Admission` under its
 consent namespace) of the node's key to joining `account`, which that account's
 manager sends as identity `AddKey`: so the founder's account comes to hold the
-first validator's vote. `/v1/founder-halo` takes a frame addressed to
-`$founder_halo` carrying a borsh `FounderHalo { owner }`, signed the same way:
-the node joins the founder halo setup minted to its own network as `Join` would
-(its own workspace under `halo/`, owned by `owner`) and serves it beside itself,
-so it registers with the halo program, asking `owner` to claim it. The node
-answers once the halo program lists it, or refuses with why serving stopped; a
-second ask waits on the halo it serves. A halo that stops stops the node with
-a failure, so its service unit starts both again, and a node whose workspace
-names an operator serves its joined founder halo at each start.
+first validator's vote.
 
 ### The node API on a halo's computer
 
@@ -1533,8 +1544,8 @@ serves beyond its contract, all kept in `crates/node-client/src/wire/capabilitie
 A client uses a capability only when its node names it and passes over a name
 it does not know, so a newer client never sends an older node a value it
 cannot decode. `flushed` is the flushed layer: `Layer::Flushed` in a query and
-`&flushed` on `/v1/watch`. `founder_halo` is `/v1/founder-halo`. A node from
-before the route answers 404, which a client reads as no capabilities.
+`&flushed` on `/v1/watch`. A node from before the route answers 404, which a
+client reads as no capabilities.
 
 `POST /v1/blocks/facts` takes a borsh `noded::wire::FactsAsk` (`before`,
 `limit`) and answers a `FactsPage`: each block's facts, newest first, with the

@@ -3,10 +3,12 @@
 //! placed on it.
 use std::ffi::OsString;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
+use halo_node::process::Bootstrap;
+use node_home::service::{self, LOG, Unit};
 use node_home::{Page, Settings, Workspace};
 
 #[derive(Parser)]
@@ -47,6 +49,43 @@ struct Cli {
                 [default: the workspace's halo-node.toml]"
     )]
     owner: Option<u64>,
+    #[arg(
+        long,
+        help = "a member node's HTTP address to join its network through, when this workspace \
+                has joined none: it keeps the peers, chain id and owner (--owner) in \
+                halo-node.toml and the validators its light node trusts in node.toml"
+    )]
+    join: Option<String>,
+    #[command(subcommand)]
+    verb: Option<Verb>,
+}
+
+#[derive(Subcommand)]
+enum Verb {
+    #[command(
+        subcommand,
+        about = "keep this workspace's halo running under the OS's service manager"
+    )]
+    Service(ServiceVerb),
+}
+
+#[derive(Subcommand)]
+enum ServiceVerb {
+    #[command(
+        about = "register this workspace's halo with the service manager, run with the peers, \
+                 chain id and owner given here, and start it; it starts again at each login. \
+                 Prints JSON: the address the halo answers at"
+    )]
+    Install,
+    #[command(about = "print whether the service manager runs this workspace's halo")]
+    Status,
+    #[command(about = "stop this workspace's halo until the next login or install")]
+    Stop,
+    #[command(
+        about = "stop this workspace's halo and remove it from the service manager; the \
+                 workspace stays"
+    )]
+    Uninstall,
 }
 
 #[derive(Parser)]
@@ -67,7 +106,9 @@ struct Confine {
 }
 
 fn main() -> ExitCode {
-    let confining = std::env::args_os().nth(1).is_some_and(|verb| verb == "confine");
+    let confining = std::env::args_os()
+        .nth(1)
+        .is_some_and(|verb| verb == "confine");
     let done = match confining {
         true => {
             let asked = Confine::parse_from(std::env::args_os().skip(1));
@@ -104,11 +145,101 @@ fn execute(cli: Cli) -> Result<(), String> {
         log: cli.log,
         ..Settings::default()
     };
-    let page = cli.web.map(Page::Folder);
-    let bootstrap = halo_node::process::Bootstrap {
+    let bootstrap = Bootstrap {
         peers: cli.peers,
         chain_id: cli.chain_id,
         owner: cli.owner,
     };
-    halo_node::process::run(&workspace, page.as_ref(), &flags, &bootstrap, None)
+    if let Some(node) = cli.join {
+        joined(&workspace, node, bootstrap.owner)?;
+    }
+    match cli.verb {
+        Some(Verb::Service(verb)) => {
+            serviced(&workspace, &flags, &bootstrap, cli.web.as_deref(), verb)
+        }
+        None => {
+            let page = cli.web.map(Page::Folder);
+            let http = service::activated_http()?;
+            halo_node::process::run(&workspace, page.as_ref(), &flags, &bootstrap, http)
+        }
+    }
+}
+
+fn joined(workspace: &Workspace, node: String, owner: Option<u64>) -> Result<(), String> {
+    let unjoined = workspace.halo_node().map_err(said)?.is_none();
+    if !unjoined {
+        return Ok(());
+    }
+    let Some(owner) = owner else {
+        return Err("--join needs --owner: the account that owns this halo".to_owned());
+    };
+    halo_node::process::join(workspace, node, owner).map(drop)
+}
+
+fn serviced(
+    workspace: &Workspace,
+    flags: &Settings,
+    bootstrap: &Bootstrap,
+    web: Option<&Path>,
+    verb: ServiceVerb,
+) -> Result<(), String> {
+    let dir = service::workspace_dir(workspace.dir())?;
+    let id = service::service_id(&dir);
+    match verb {
+        ServiceVerb::Install => install(workspace, flags, bootstrap, web, &dir, id),
+        ServiceVerb::Status => service::status(&id).map(|standing| println!("{standing}")),
+        ServiceVerb::Stop => service::stop(&id),
+        ServiceVerb::Uninstall => service::uninstall(&id),
+    }
+}
+
+fn install(
+    workspace: &Workspace,
+    flags: &Settings,
+    bootstrap: &Bootstrap,
+    web: Option<&Path>,
+    dir: &Path,
+    id: String,
+) -> Result<(), String> {
+    bootstrap.over(workspace.halo_node().map_err(said)?)?;
+    let (http, _) = node_home::settle_sockets(workspace, flags).map_err(said)?;
+    let binary = std::env::current_exe().map_err(said)?;
+    let mut arguments = vec![
+        binary.display().to_string(),
+        "--workspace".to_owned(),
+        dir.display().to_string(),
+    ];
+    if let Some(peers) = &bootstrap.peers {
+        arguments.extend(["--peers".to_owned(), peers.join(",")]);
+    }
+    if let Some(chain_id) = &bootstrap.chain_id {
+        arguments.extend(["--chain-id".to_owned(), chain_id.clone()]);
+    }
+    if let Some(owner) = bootstrap.owner {
+        arguments.extend(["--owner".to_owned(), owner.to_string()]);
+    }
+    if let Some(halo) = flags.halo {
+        arguments.extend(["--halo".to_owned(), halo.to_string()]);
+    }
+    if let Some(log) = &flags.log {
+        arguments.extend(["--log".to_owned(), log.clone()]);
+    }
+    if let Some(web) = web {
+        let web = service::workspace_dir(web)?;
+        arguments.extend(["--web".to_owned(), web.display().to_string()]);
+    }
+    let unit = Unit {
+        id,
+        arguments,
+        http,
+        log: dir.join(LOG),
+    };
+    service::keep_private(&unit.log)?;
+    service::install(&unit)?;
+    println!("{{\"address\":\"http://{http}\"}}");
+    Ok(())
+}
+
+fn said(error: impl std::fmt::Display) -> String {
+    error.to_string()
 }

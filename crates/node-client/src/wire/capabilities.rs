@@ -3,9 +3,8 @@
 
 pub const FLUSHED: &str = "flushed";
 pub const READS: &str = "reads";
-pub const FOUNDER_HALO: &str = "founder_halo";
 
-pub const SERVED: &[&str] = &[FLUSHED, READS, FOUNDER_HALO];
+pub const SERVED: &[&str] = &[FLUSHED, READS];
 
 pub fn served() -> Vec<String> {
     SERVED.iter().map(|name| name.to_string()).collect()
