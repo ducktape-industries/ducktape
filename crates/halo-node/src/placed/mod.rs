@@ -50,8 +50,8 @@ pub(crate) struct Host {
     owner: AccountNumber,
     registration: Registration,
     home: PathBuf,
-    running: BTreeMap<PlacementId, Arc<Placed>>,
-    handing: BTreeMap<PlacementId, u64>,
+    running: BTreeMap<String, Arc<Placed>>,
+    handing: BTreeMap<String, u64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -204,19 +204,17 @@ impl Host {
 
     async fn reconcile(&mut self, head: &Head) -> std::result::Result<(), String> {
         let listed = self.listed().await?;
-        self.running.retain(|id, _| listed.contains_key(id));
-        self.handing.retain(|id, _| listed.contains_key(id));
-        for (id, placement) in listed {
-            let unchanged = self
-                .running
-                .get(&id)
-                .is_some_and(|placed| placed.placement == placement);
-            if unchanged {
+        self.running.retain(|program, _| listed.contains_key(program));
+        self.handing.retain(|program, _| listed.contains_key(program));
+        for (program, placement) in listed {
+            let held = (self.running.get(&program))
+                .map(|placed| (&placed.placement, placed.handed()));
+            let handing = self.handing.get(&program).copied();
+            let Some((loaded, first)) = taking_over(held, handing, &placement, head.height) else {
                 continue;
-            }
-            let running = self.running.get(&id).map(|placed| placed.handed());
-            let swapped = running.or_else(|| self.handing.get(&id).copied());
-            let (loaded, first) = taking_over(id, swapped, head.height);
+            };
+            let id = placement.id;
+            self.running.remove(&program);
             let (placed, arrivals) = match self.load(placement, loaded).await {
                 Ok((placed, arrivals)) => (Arc::new(placed), arrivals),
                 Err(why) => {
@@ -227,9 +225,8 @@ impl Host {
                         %why,
                         "the halo could not load a placement; it tries again on the next head"
                     );
-                    self.running.remove(&id);
-                    if let Some(handed) = swapped {
-                        self.handing.insert(id, handed);
+                    if first.is_none() {
+                        self.handing.insert(program, loaded);
                     }
                     continue;
                 }
@@ -240,13 +237,13 @@ impl Host {
             if let Some(first) = first {
                 run::spawn(&self.served, &placed, first, *head);
             }
-            self.handing.remove(&id);
-            self.running.insert(id, placed);
+            self.handing.remove(&program);
+            self.running.insert(program, placed);
         }
         Ok(())
     }
 
-    async fn listed(&self) -> std::result::Result<BTreeMap<PlacementId, Placement>, String> {
+    async fn listed(&self) -> std::result::Result<BTreeMap<String, Placement>, String> {
         let halo = self.halo().await?;
         let mut listed = BTreeMap::new();
         let mut after = None;
@@ -273,7 +270,7 @@ impl Host {
                 (key, abi::encode(placement))
             };
             for placement in proven(&self.served.light, &halo, placements, placed).await? {
-                listed.insert(placement.id, placement);
+                listed.insert(placement.program.clone(), placement);
             }
             match next {
                 Some(next) => after = Some(next),
@@ -324,10 +321,16 @@ impl Host {
     }
 }
 
-fn taking_over(id: PlacementId, swapped: Option<u64>, height: u64) -> (u64, Option<Event>) {
-    match swapped {
-        Some(handed) => (handed, None),
-        None => (height, Some(Event::Placed { id })),
+fn taking_over(
+    held: Option<(&Placement, u64)>,
+    handing: Option<u64>,
+    listed: &Placement,
+    height: u64,
+) -> Option<(u64, Option<Event>)> {
+    match (held, handing) {
+        (Some((running, _)), _) if running == listed => None,
+        (Some((_, handed)), _) | (None, Some(handed)) => Some((handed, None)),
+        (None, None) => Some((height, Some(Event::Placed { id: listed.id }))),
     }
 }
 

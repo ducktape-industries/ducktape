@@ -31,10 +31,31 @@ fn an_unlisted_node_or_one_asking_another_asks_again() {
     assert_eq!(listing(Some(&node(Some(8), None)), 7), Listing::Unasked);
 }
 
+fn placed(id: PlacementId, program: &str, code: &[u8]) -> Placement {
+    let framed = blob::frame("program", code).unwrap();
+    Placement {
+        id,
+        node: vec![1],
+        program: program.to_owned(),
+        code: blob::id_of(abi::HashKind::Sha256, &framed).unwrap(),
+        grants: Vec::new(),
+        folder: None,
+        by: 7,
+        since: id,
+    }
+}
+
 #[test]
 fn a_swap_takes_over_from_the_old_codes_last_head_and_only_a_fresh_load_is_placed() {
-    assert_eq!(taking_over(3, Some(40), 45), (40, None));
-    assert_eq!(taking_over(3, None, 45), (45, Some(Event::Placed { id: 3 })));
+    let old = placed(3, "model", b"old");
+    let new = placed(4, "model", b"new");
+    assert_eq!(taking_over(Some((&old, 40)), None, &old, 45), None);
+    assert_eq!(taking_over(Some((&old, 40)), None, &new, 45), Some((40, None)));
+    assert_eq!(taking_over(None, Some(40), &new, 46), Some((40, None)));
+    assert_eq!(
+        taking_over(None, None, &new, 45),
+        Some((45, Some(Event::Placed { id: 4 })))
+    );
 }
 
 fn head(height: u64) -> Head {
