@@ -62,3 +62,20 @@ fn every_kernel_namespace_shows_under_a_kernel_name_and_a_program_as_itself() {
     }
     assert_eq!(abi::shown_name("chat"), "chat");
 }
+
+#[test]
+fn kernel_entries_and_the_carrier_start_at_2640000_on_duckpond_and_are_unannounced_on_sealpond() {
+    let duckpond = Activations::of(b"duckpond", None);
+    assert_eq!(
+        (duckpond.kernel_from, duckpond.carrier_from),
+        (2640000, 2640000)
+    );
+    assert_eq!(Activations::of(b"lab", Some(b"duckpond")), duckpond);
+    let sealpond = Activations::of(b"sealpond", None);
+    assert_eq!(
+        (sealpond.kernel_from, sealpond.carrier_from),
+        (u64::MAX, u64::MAX)
+    );
+    let independent = Activations::of(b"independent", None);
+    assert_eq!((independent.kernel_from, independent.carrier_from), (0, 0));
+}
