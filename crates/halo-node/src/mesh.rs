@@ -173,14 +173,6 @@ impl Mesh {
     }
 
     async fn rejoin(&mut self) {
-        if let Err(error) = moved_to_a_fresh_port(&self.halo) {
-            tracing::info!(
-                target: TARGET,
-                event = "halo_unmoved",
-                %error,
-                "the halo could not move to a fresh UDP port; it tries again from the one it has"
-            );
-        }
         match self.first_peer().await {
             Ok(relay) => {
                 self.dialing.send_replace(vec![relay]);
@@ -363,13 +355,6 @@ fn blocks_before_the_next_round(failed_rounds: u64) -> u32 {
     let doublings = u32::try_from(failed_rounds.saturating_sub(1)).unwrap_or(u32::MAX);
     let doubled = 2u64.saturating_pow(doublings).min(DEFAULT_WAIT);
     u32::try_from(doubled).unwrap_or(u32::MAX)
-}
-
-fn moved_to_a_fresh_port(halo: &Halo) -> std::io::Result<std::net::SocketAddr> {
-    let bound = halo.udp()?;
-    let fresh = std::net::UdpSocket::bind(std::net::SocketAddr::new(bound.ip(), 0))?;
-    halo.rebind(fresh)?;
-    halo.udp()
 }
 
 async fn told_lanes(halo: &Halo, relay: &PublicKey) -> Result<HashMap<String, halo::LaneId>> {

@@ -395,10 +395,6 @@ impl Links {
         }
     }
 
-    pub fn rebind(&self, udp: std::net::UdpSocket) -> io::Result<()> {
-        self.quic.endpoint().rebind(udp)
-    }
-
     pub fn unlink(&self, key: &PublicKey) {
         let Some(peer) = self.known(key) else {
             return;

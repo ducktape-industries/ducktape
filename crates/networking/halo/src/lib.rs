@@ -190,10 +190,6 @@ impl Halo {
         &self.plane
     }
 
-    pub fn rebind(&self, udp: std::net::UdpSocket) -> std::io::Result<()> {
-        self.links.rebind(udp)
-    }
-
     pub fn unlink(&self, member: &PublicKey) {
         self.links.unlink(member);
     }
