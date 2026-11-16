@@ -282,10 +282,103 @@ mod manager {
     }
 
     pub fn stop(id: &str) -> Result<(), String> {
-        if !loaded(id) {
+        let Ok(printed) = ran("launchctl", &["print", &service(id)]) else {
             return Ok(());
+        };
+        let standing = super::launchd_standing(&printed);
+        ran("launchctl", &["bootout", &service(id)])?;
+        if let Standing::Running(pid) = standing {
+            exited(pid)?;
         }
-        ran("launchctl", &["bootout", &service(id)]).map(drop)
+        Ok(())
+    }
+
+    fn exited(pid: u32) -> Result<(), String> {
+        use std::ffi::{c_int, c_void};
+        use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+        #[repr(C)]
+        struct Kevent {
+            ident: usize,
+            filter: i16,
+            flags: u16,
+            fflags: u32,
+            data: isize,
+            udata: *mut c_void,
+        }
+        unsafe extern "C" {
+            fn kqueue() -> c_int;
+            fn kevent(
+                queue: c_int,
+                changes: *const Kevent,
+                changed: c_int,
+                events: *mut Kevent,
+                held: c_int,
+                timeout: *const c_void,
+            ) -> c_int;
+        }
+        const EVFILT_PROC: i16 = -5;
+        const EV_ADD: u16 = 0x1;
+        const EV_ONESHOT: u16 = 0x10;
+        const NOTE_EXIT: u32 = 0x8000_0000;
+        const EV_ERROR: u16 = 0x4000;
+        const ESRCH: isize = 3;
+        let ident = usize::try_from(pid).map_err(|error| error.to_string())?;
+        // SAFETY: kqueue takes no arguments and answers a new descriptor, or -1
+        let queue = unsafe { kqueue() };
+        if queue < 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        // SAFETY: the descriptor kqueue answered is this process's alone, closed once dropped
+        let queue = unsafe { OwnedFd::from_raw_fd(queue) };
+        let watch = Kevent {
+            ident,
+            filter: EVFILT_PROC,
+            flags: EV_ADD | EV_ONESHOT,
+            fflags: NOTE_EXIT,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        let mut heard = Kevent {
+            ident: 0,
+            filter: 0,
+            flags: 0,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        // SAFETY: one change is read from `watch` and at most one event is written to `heard`;
+        // a null timeout waits until the process exits, or answers at once if it is gone
+        let answered = unsafe {
+            kevent(
+                queue.as_raw_fd(),
+                &watch,
+                1,
+                &mut heard,
+                1,
+                std::ptr::null(),
+            )
+        };
+        if answered == -1 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        let refused = heard.flags & EV_ERROR != 0;
+        if refused {
+            return match heard.data {
+                ESRCH => Ok(()),
+                errno => Err(format!(
+                    "watching pid {pid} for its exit: {}",
+                    i32::try_from(errno).map_or_else(
+                        |_| format!("errno {errno}"),
+                        |raw| std::io::Error::from_raw_os_error(raw).to_string()
+                    )
+                )),
+            };
+        }
+        let exit_heard = heard.fflags & NOTE_EXIT != 0;
+        match exit_heard {
+            true => Ok(()),
+            false => Err(format!("kqueue answered pid {pid} with no exit")),
+        }
     }
 
     pub fn uninstall(id: &str) -> Result<(), String> {
