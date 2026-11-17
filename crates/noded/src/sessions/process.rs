@@ -38,8 +38,7 @@ impl Process {
         let rules = sandbox::Rules {
             read: readable(&exe),
             write: vec![dir.to_path_buf()],
-            connect: Vec::new(),
-            listen: false,
+            net: sandbox::Net::default(),
         };
         let confined = rules
             .confined()

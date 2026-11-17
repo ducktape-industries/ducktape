@@ -255,6 +255,55 @@ fn listed(dir: &Path, under: &str, files: &mut Vec<(PathBuf, String)>) -> Result
     Ok(())
 }
 
+pub async fn put_bytes(
+    talk: &Talk,
+    dir: &Path,
+    items: Vec<(String, Vec<u8>)>,
+) -> Result<Vec<abi::BlobId>, Unsaid> {
+    let dir = dir.to_path_buf();
+    let (entries, uploads, ids) = blocking(move || written_items(&dir, items))
+        .await
+        .map_err(Unsaid::Refused)?;
+    let paths: Vec<PathBuf> = uploads.iter().map(|upload| upload.path.clone()).collect();
+    let put = match entries.is_empty() {
+        true => Ok(()),
+        false => put(talk, entries, uploads).await,
+    };
+    let _ = blocking(move || {
+        paths
+            .iter()
+            .for_each(|path| drop(std::fs::remove_file(path)));
+        Ok(())
+    })
+    .await;
+    put.map(|()| ids)
+}
+
+type Written = (Vec<blob::contract::Entry>, Vec<Upload>, Vec<abi::BlobId>);
+
+fn written_items(dir: &Path, items: Vec<(String, Vec<u8>)>) -> Result<Written, String> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    std::fs::create_dir_all(dir).sentence()?;
+    let mut entries: Vec<blob::contract::Entry> = Vec::new();
+    let mut uploads = Vec::new();
+    let mut ids = Vec::new();
+    for (kind, bytes) in items {
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = dir.join(format!("{}.{n}", std::process::id()));
+        std::fs::write(&path, &bytes).sentence()?;
+        let entry = blob::file_entry(&kind, &path).map_err(|refusal| refusal.sentence)?;
+        ids.push(entry.id);
+        match entries.iter().any(|held| held.id == entry.id) {
+            true => std::fs::remove_file(&path).sentence()?,
+            false => {
+                entries.push(entry);
+                uploads.push(Upload { kind, path });
+            }
+        }
+    }
+    Ok((entries, uploads, ids))
+}
+
 pub async fn put(
     talk: &Talk,
     entries: Vec<blob::contract::Entry>,
@@ -331,6 +380,24 @@ pub(super) mod tests {
     use super::*;
 
     const PACKS_AT: &str = "/shared/compute/packs";
+
+    #[test]
+    fn bytes_are_written_once_per_blob_and_answered_in_order() {
+        let root = tempfile::tempdir().unwrap();
+        let items = vec![
+            ("chunk".to_owned(), b"a".to_vec()),
+            ("chunk".to_owned(), b"b".to_vec()),
+            ("chunk".to_owned(), b"a".to_vec()),
+        ];
+        let (entries, uploads, ids) = written_items(root.path(), items).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(uploads.len(), 2);
+        assert_eq!(ids.len(), 3);
+        assert_eq!(ids[0], ids[2]);
+        assert_ne!(ids[0], ids[1]);
+        assert_eq!(ids[1], entries[1].id);
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 2);
+    }
 
     #[test]
     fn outputs_are_listed_under_out_in_path_order_beside_the_log() {

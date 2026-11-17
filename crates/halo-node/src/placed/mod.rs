@@ -6,6 +6,8 @@ pub use compute::wrap::confine;
 mod http;
 mod lane;
 mod process;
+mod query;
+mod resident;
 mod run;
 mod secrets;
 mod workdir;
@@ -13,14 +15,15 @@ mod workdir;
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use abi::AccountNumber;
 use abi::chain::Layer;
 use abi::role::halo::{
-    Capability, Event, MAX_PAGE, Node, Op, PLACED, Placement, PlacementId, Query, Reply,
+    Capability, Event, LISTENING, MAX_PAGE, Node, Op, PLACED, Placement, PlacementId, Port, Query,
+    Reply,
 };
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
@@ -28,7 +31,7 @@ use futures::StreamExt as _;
 use node_client::Client;
 use node_client::wire::Head;
 use runtime::{Limits, Runtime};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 use crate::mesh::vouched::{joined, keyed, proven_role};
 use crate::{Error, LightNode, Patience, Result, Seek, Sought};
@@ -52,7 +55,14 @@ pub(crate) struct Host {
     home: PathBuf,
     running: BTreeMap<String, Arc<Placed>>,
     handing: BTreeMap<String, u64>,
+    gone: mpsc::UnboundedReceiver<resident::Gone>,
     listed: tokio::sync::watch::Sender<bool>,
+}
+
+enum Woke {
+    Head,
+    Gone(resident::Gone),
+    Closed,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -104,8 +114,9 @@ impl Host {
         listed: tokio::sync::watch::Sender<bool>,
     ) -> Host {
         let me = key.public_key().as_ref().to_vec();
+        let (told_gone, gone) = mpsc::unbounded_channel();
         let served = Served {
-            client: api.client,
+            client: api.client.clone(),
             reachable_base: api.reachable_base,
             key,
             network,
@@ -113,12 +124,14 @@ impl Host {
                 fuel: None,
                 memory_bytes: None,
             }),
-            processes: process::Processes::new(evicts),
+            processes: process::Processes::new(evicts, api.client),
             logs: home.join(LOGS),
             plane: halo.plane().clone(),
             peer: lane::peer_through(halo.peering()),
             light,
             newest: tokio::sync::watch::channel(None).0,
+            gone: told_gone,
+            compiled: Default::default(),
         };
         Host {
             served: Arc::new(served),
@@ -128,6 +141,7 @@ impl Host {
             home,
             running: BTreeMap::new(),
             handing: BTreeMap::new(),
+            gone,
             listed,
         }
     }
@@ -142,36 +156,75 @@ impl Host {
     }
 
     async fn track(&mut self, newest: &mut watch::Receiver<Option<Head>>) -> Result<()> {
-        while newest.changed().await.is_ok() {
-            let Some(head) = *newest.borrow_and_update() else {
-                continue;
+        loop {
+            let woke = tokio::select! {
+                changed = newest.changed() => match changed {
+                    Ok(()) => Woke::Head,
+                    Err(_) => Woke::Closed,
+                },
+                gone = self.gone.recv() => match gone {
+                    Some(gone) => Woke::Gone(gone),
+                    None => Woke::Closed,
+                },
             };
-            if let Err(why) = self.register().await {
-                tracing::warn!(
-                    target: TARGET,
-                    event = "halo_unregistered",
-                    height = head.height,
-                    %why,
-                    "the halo could not list itself under its owner; it tries again on the next head"
-                );
-            }
-            if let Err(why) = self.reconcile(&head).await {
-                tracing::info!(
-                    target: TARGET,
-                    event = "placements_unread",
-                    height = head.height,
-                    %why,
-                    "the halo could not read what is placed on it; it keeps running what it had"
-                );
-            }
-            for placed in self.running.values() {
-                placed.reconcile_lanes();
-                if let Some(event) = placed.hand(head.height) {
-                    run::spawn(&self.served, placed, event, head);
-                }
+            match woke {
+                Woke::Head => self.headed(*newest.borrow_and_update()).await,
+                Woke::Gone(gone) => self.unplace(gone),
+                Woke::Closed => return Err(Error::Client(node_client::Error::Closed)),
             }
         }
-        Err(Error::Client(node_client::Error::Closed))
+    }
+
+    async fn headed(&mut self, head: Option<Head>) {
+        let Some(head) = head else {
+            return;
+        };
+        if let Err(why) = self.register().await {
+            tracing::warn!(
+                target: TARGET,
+                event = "halo_unregistered",
+                height = head.height,
+                %why,
+                "the halo could not list itself under its owner; it tries again on the next head"
+            );
+        }
+        if let Err(why) = self.reconcile(&head).await {
+            tracing::info!(
+                target: TARGET,
+                event = "placements_unread",
+                height = head.height,
+                %why,
+                "the halo could not read what is placed on it; it keeps running what it had"
+            );
+        }
+        for placed in self.running.values() {
+            placed.reconcile_lanes();
+            if let Some(event) = placed.hand(head.height) {
+                run::spawn(&self.served, placed, event, head);
+            }
+        }
+    }
+
+    fn unplace(&self, gone: resident::Gone) {
+        tracing::warn!(
+            target: TARGET,
+            event = "resident_gone",
+            id = gone.placement,
+            why = %gone.why,
+            "a resident ended, so the halo takes its placement away"
+        );
+        let served = self.served.clone();
+        tokio::spawn(async move {
+            if let Err(why) = unplaced(&served, gone.placement).await {
+                tracing::warn!(
+                    target: TARGET,
+                    event = "resident_unplace_unsent",
+                    id = gone.placement,
+                    %why,
+                    "the halo could not take away the placement whose resident ended"
+                );
+            }
+        });
     }
 
     async fn register(&mut self) -> std::result::Result<(), String> {
@@ -250,7 +303,23 @@ impl Host {
             self.handing.remove(&program);
             self.running.insert(program, placed);
         }
+        let running: BTreeSet<PlacementId> = (self.running.values())
+            .map(|placed| placed.placement.id)
+            .collect();
+        self.served.processes.let_go(&running);
         Ok(())
+    }
+
+    async fn listening(&self, id: PlacementId) -> std::result::Result<Vec<Port>, String> {
+        let halo = self.halo().await?;
+        let sought = [Seek {
+            key: listening_key(id),
+            value: None,
+        }];
+        let found = (self.served.light)
+            .seek(&halo, &sought, 0, Patience::Fails)
+            .await?;
+        ports_of(found.into_iter().next())
     }
 
     async fn listed(&self) -> std::result::Result<BTreeMap<String, Placement>, String> {
@@ -324,8 +393,12 @@ impl Host {
             }
             false => (None, None),
         };
+        let listen = match placement.grants.contains(&Capability::Listen) {
+            true => self.listening(placement.id).await?,
+            false => Vec::new(),
+        };
         Ok((
-            Placed::new(placement, code, folder, loaded, lanes),
+            Placed::new(placement, code, folder, loaded, lanes, listen),
             arrivals,
         ))
     }
@@ -401,6 +474,12 @@ where
     }
 }
 
+async fn unplaced(served: &Served, id: PlacementId) -> std::result::Result<(), String> {
+    let halo = proven_role(&served.light, abi::role::HALO, Patience::Fails).await?;
+    let op = abi::encode(&Op::Unplace { id });
+    (served.submit(&halo, op).await).map_err(|refusal| refusal.sentence)
+}
+
 pub(crate) async fn proven<T>(
     light: &LightNode,
     program: &str,
@@ -451,6 +530,17 @@ pub(crate) fn folder(home: &Path, program: &str, named: Option<&str>) -> PathBuf
     }
 }
 
+fn listening_key(id: PlacementId) -> Vec<u8> {
+    [LISTENING, &id.to_be_bytes()].concat()
+}
+
+fn ports_of(found: Option<Sought>) -> std::result::Result<Vec<Port>, String> {
+    match found {
+        Some(Sought::Written(ports)) => abi::decode(&ports).map_err(|refusal| refusal.sentence),
+        Some(Sought::Missing) | None => Ok(Vec::new()),
+    }
+}
+
 fn placed_key(node: &[u8], id: PlacementId) -> Vec<u8> {
     let mut key = keyed(PLACED, node);
     key.extend_from_slice(&id.to_be_bytes());
@@ -468,5 +558,18 @@ mod current_tests {
         assert!(!current(&now, b"placed v1"));
         assert!(!current(&now, b"placed"));
         assert!(!current(&Sought::Missing, b"placed v2"));
+    }
+
+    #[test]
+    fn a_placement_without_a_listen_row_listens_on_no_port() {
+        let port = Port {
+            port: 443,
+            proto: abi::role::halo::Proto::Tcp,
+        };
+        let written = Sought::Written(abi::encode(&vec![port]));
+        assert_eq!(ports_of(Some(written)), Ok(vec![port]));
+        assert_eq!(ports_of(Some(Sought::Missing)), Ok(Vec::new()));
+        assert_eq!(ports_of(None), Ok(Vec::new()));
+        assert!(ports_of(Some(Sought::Written(vec![1]))).is_err());
     }
 }

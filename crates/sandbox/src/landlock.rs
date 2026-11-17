@@ -11,7 +11,7 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 
-use crate::{Backend, FLOOR, Refused, Rules};
+use crate::{Backend, FLOOR, Net, Refused, Rules};
 
 const CREATE_RULESET_VERSION: libc::c_uint = 1;
 const NO_FLAGS: libc::c_uint = 0;
@@ -31,6 +31,7 @@ const RIGHTS_ON_A_FILE: u64 = EXECUTE | WRITE_FILE | READ_FILE | TRUNCATE | IOCT
 const READ_RIGHTS: u64 = EXECUTE | READ_FILE | READ_DIR;
 const BIND_TCP: u64 = 1 << 0;
 const CONNECT_TCP: u64 = 1 << 1;
+const NO_NET_RIGHT: u64 = 0;
 const SCOPE_ABSTRACT_UNIX_SOCKET: u64 = 1 << 0;
 const SCOPE_SIGNAL: u64 = 1 << 1;
 
@@ -105,12 +106,24 @@ pub fn backend() -> Result<Backend, Refused> {
 impl Rules {
     pub fn confined(&self) -> Result<Confined, Refused> {
         backend()?;
+        let (handled_access_net, connect, filter) = match &self.net {
+            Net::Ports {
+                connect,
+                listen: true,
+            } => (CONNECT_TCP, connect.as_slice(), stream_tcp_only(true)),
+            Net::Ports {
+                connect,
+                listen: false,
+            } => (
+                BIND_TCP | CONNECT_TCP,
+                connect.as_slice(),
+                stream_tcp_only(false),
+            ),
+            Net::Own => (NO_NET_RIGHT, &[][..], inet_only()),
+        };
         let handled = RulesetAttr {
             handled_access_fs: EVERY_FS_RIGHT_THROUGH_ABI_6,
-            handled_access_net: match self.listen {
-                true => CONNECT_TCP,
-                false => BIND_TCP | CONNECT_TCP,
-            },
+            handled_access_net,
             scoped: SCOPE_ABSTRACT_UNIX_SOCKET | SCOPE_SIGNAL,
         };
         // SAFETY: the attribute is a live RulesetAttr and the size given is its own.
@@ -129,12 +142,12 @@ impl Rules {
         for path in &self.write {
             beneath(&ruleset, path, EVERY_FS_RIGHT_THROUGH_ABI_6)?;
         }
-        for port in &self.connect {
+        for port in connect {
             connectable(&ruleset, *port)?;
         }
         Ok(Confined {
             ruleset: Arc::new(ruleset),
-            filter: Arc::new(stream_tcp_only(self.listen)),
+            filter: Arc::new(filter),
         })
     }
 }
@@ -232,6 +245,23 @@ fn stream_tcp_only(listen: bool) -> Vec<libc::sock_filter> {
     filter
 }
 
+fn inet_only() -> Vec<libc::sock_filter> {
+    let step = |code, k, jt, jf| libc::sock_filter { code, jt, jf, k };
+    vec![
+        step(LOAD_WORD, ARCH_AT, 0, 0),
+        step(JUMP_IF_EQUAL, NATIVE_ARCH, 0, 8),
+        step(LOAD_WORD, SYSCALL_NUMBER_AT, 0, 0),
+        step(JUMP_IF_AT_LEAST, X32_SYSCALL_BIT, 6, 0),
+        step(JUMP_IF_EQUAL, libc::SYS_io_uring_setup as u32, 5, 0),
+        step(JUMP_IF_EQUAL, libc::SYS_socket as u32, 0, 3),
+        step(LOAD_WORD, FAMILY_AT, 0, 0),
+        step(JUMP_IF_EQUAL, libc::AF_INET as u32, 1, 0),
+        step(JUMP_IF_EQUAL, libc::AF_INET6 as u32, 0, 1),
+        step(RETURN, ALLOW, 0, 0),
+        step(RETURN, REFUSE_WITH_EPERM, 0, 0),
+    ]
+}
+
 fn owned(answered: libc::c_long) -> Result<OwnedFd, Refused> {
     let fd = i32::try_from(answered)
         .ok()
@@ -314,7 +344,7 @@ mod tests {
     use std::os::linux::net::SocketAddrExt as _;
     use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 
-    use crate::Rules;
+    use crate::{Net, Rules};
 
     fn within<T: Send + 'static>(
         rules: &Rules,
@@ -358,8 +388,10 @@ mod tests {
         let rules = Rules {
             read: vec![readable.clone()],
             write: vec![writable.clone()],
-            connect: vec![to.port()],
-            listen: false,
+            net: Net::Ports {
+                connect: vec![to.port()],
+                listen: false,
+            },
         };
         let seen = within(&rules, move || {
             (
@@ -446,8 +478,7 @@ mod tests {
         let rules = Rules {
             read: vec![readable.clone()],
             write: Vec::new(),
-            connect: Vec::new(),
-            listen: false,
+            net: Net::default(),
         };
         let made = match (rules.confined(), super::abi()) {
             (Ok(confined), Ok(_)) => confined,
@@ -477,6 +508,24 @@ mod tests {
             .collect();
         let each = (Ok("words".to_owned()), Err(PermissionDenied));
         assert_eq!(seen, [each.clone(), each]);
+    }
+
+    #[test]
+    fn an_own_network_admits_every_inet_socket_and_refuses_the_rest_on_eperm() {
+        let filter = super::inet_only();
+        let last = filter.len() - 1;
+        assert_eq!(filter[last].k, super::REFUSE_WITH_EPERM);
+        assert_eq!(filter[last - 1].k, super::ALLOW);
+        let lands = |at: usize, jump: u8| at + 1 + usize::from(jump);
+        assert_eq!(lands(1, filter[1].jf), last, "another arch");
+        assert_eq!(lands(3, filter[3].jt), last, "x32");
+        assert_eq!(lands(4, filter[4].jt), last, "io_uring");
+        assert_eq!(lands(5, filter[5].jf), last - 1, "not a socket");
+        assert_eq!(lands(7, filter[7].jt), last - 1, "inet");
+        assert_eq!(lands(8, filter[8].jt), last - 1, "inet6");
+        assert_eq!(lands(8, filter[8].jf), last, "another family");
+        let watches_types = filter.iter().any(|step| step.k == super::SOCKET_TYPE_MASK);
+        assert!(!watches_types);
     }
 
     #[test]

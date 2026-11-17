@@ -22,6 +22,7 @@ use super::compute::cache::Cache;
 use super::compute::decide::{Ending, last_line};
 use super::compute::load::{self, Evictable, Free, Running, Seen, Stall, Tracked};
 use super::compute::run::{self as confined_run, Asked, Heard};
+use super::resident::{Placing, Residents};
 
 struct Run {
     pid: u32,
@@ -56,6 +57,7 @@ struct Table {
     stall: Mutex<Stall>,
     seen: Arc<Seen>,
     evicts: bool,
+    residents: Residents,
 }
 
 #[derive(Clone)]
@@ -129,7 +131,7 @@ fn log_for(logs: &Path, id: u64) -> std::io::Result<(PathBuf, File)> {
 }
 
 impl Processes {
-    pub fn new(evicts: bool) -> Processes {
+    pub fn new(evicts: bool, client: node_client::Client) -> Processes {
         Processes(Arc::new(Table {
             runs: Mutex::default(),
             confined: Mutex::default(),
@@ -139,6 +141,7 @@ impl Processes {
             stall: Mutex::default(),
             seen: Arc::default(),
             evicts,
+            residents: Residents::new(super::resident::Sandboxed::new(client)),
         }))
     }
 
@@ -174,6 +177,7 @@ impl Processes {
         logs: &Path,
         talk: Talk,
         ask: ProcessAsk,
+        placing: Placing<'_>,
     ) -> Result<Vec<u8>, Refusal> {
         match ask {
             ProcessAsk::Run { argv } => {
@@ -207,14 +211,14 @@ impl Processes {
                 };
                 Ok(abi::encode(&waited))
             }
-            ProcessAsk::Stop { id } => {
-                let key = (service.to_owned(), id);
-                let confining = self.confining().get(&key).cloned();
-                let stopped = match confining {
-                    Some(run) => Some(confined_stop(&run)),
-                    None => self.stop(service, id).await,
-                };
-                Ok(abi::encode(&stopped))
+            ProcessAsk::Stop { id } => Ok(abi::encode(&self.stopped(service, id).await)),
+            ProcessAsk::Resident(resident) => {
+                let kept = self.0.residents.keep(placing, resident).await?;
+                Ok(abi::encode(&kept))
+            }
+            ProcessAsk::Retire { name } => {
+                let retired = self.0.residents.retire(placing.placement, name).await;
+                Ok(abi::encode(&retired))
             }
         }
     }
@@ -466,6 +470,19 @@ impl Processes {
         let ended = said.ok_or_else(|| failed(format!("command {id} ended unread")))?;
         self.runs().remove(&(service.to_owned(), id));
         Ok(Waited::Ended(ended))
+    }
+
+    pub fn let_go(&self, running: &std::collections::BTreeSet<abi::role::halo::PlacementId>) {
+        self.0.residents.let_go(running);
+    }
+
+    async fn stopped(&self, service: &str, id: u64) -> Option<Stopped> {
+        let key = (service.to_owned(), id);
+        let confining = self.confining().get(&key).cloned();
+        if let Some(run) = confining {
+            return Some(confined_stop(&run));
+        }
+        self.stop(service, id).await
     }
 
     async fn stop(&self, service: &str, id: u64) -> Option<Stopped> {

@@ -39,7 +39,7 @@ mod tests {
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::PathBuf;
 
-    use crate::Rules;
+    use crate::{Net, Rules};
 
     const PROBE: &str = "SANDBOX_PROBE_UNIX";
     const EPERM: i32 = 1;
@@ -73,8 +73,10 @@ mod tests {
         let rules = Rules {
             read,
             write: vec![writable.clone(), PathBuf::from("/dev/null")],
-            connect: vec![allowed.local_addr().unwrap().port()],
-            listen: false,
+            net: Net::Ports {
+                connect: vec![allowed.local_addr().unwrap().port()],
+                listen: false,
+            },
         };
         let script = "cat \"$R/file\"; echo \" $?\"; echo x 2>/dev/null > \"$R/file\"; echo $?; \
                       echo made > \"$W/made\"; echo $?; cat \"$H/file\" 2>/dev/null; echo $?; \
@@ -126,8 +128,7 @@ mod tests {
         let rules = Rules {
             read: system(),
             write: vec![PathBuf::from("/dev/null")],
-            connect: Vec::new(),
-            listen: false,
+            net: Net::default(),
         };
         let ran = rules
             .confined()

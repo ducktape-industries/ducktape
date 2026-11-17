@@ -1,0 +1,207 @@
+//! What `QUERY` answers a placed program: a program's query run on this halo as the kernel runs
+//! it, its code the roster's at the run's head and every row it reads proven there.
+use std::collections::BTreeMap;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use abi::chain::Layer;
+use abi::role::halo::{QueryAsk, Row};
+use abi::{
+    BlobId, Cause, Entry, Env, HostOp, HostReply, Invocation, Origin, ProgramCall, ProgramId,
+    Refusal, Scan, reason,
+};
+use futures::future::BoxFuture;
+use node_client::Client;
+use runtime::{Code, Host, Ran};
+
+use super::run::{Served, fetched, proven_rows, unserved};
+use crate::mesh::vouched::joined;
+use crate::{Patience, Seek, Sought};
+
+const ROSTER: &str = "$programs";
+
+pub(crate) type Compiled = Mutex<BTreeMap<BlobId, Code>>;
+
+pub(crate) async fn asked(served: &Served, at: &Env, payload: &[u8]) -> Result<Vec<u8>, Refusal> {
+    let QueryAsk {
+        program,
+        query: request,
+    } = abi::decode(payload)?;
+    let origin = Origin::Program(at.me.clone());
+    let call = ProgramCall::Query(request);
+    read(served, at, Vec::new(), origin, program, call).await
+}
+
+fn read<'a>(
+    served: &'a Served,
+    at: &'a Env,
+    stack: Vec<ProgramId>,
+    origin: Origin,
+    program: ProgramId,
+    call: ProgramCall,
+) -> BoxFuture<'a, Result<Vec<u8>, Refusal>> {
+    Box::pin(async move {
+        let cycles = stack.contains(&program);
+        if cycles {
+            return Err(Refusal::new(
+                reason::PROTOCOL,
+                format!("{program} is already answering a query on this stack"),
+            ));
+        }
+        let code = code_of(served, &program, at.height).await?;
+        let env = Env {
+            network: at.network.clone(),
+            height: at.height,
+            time: at.time,
+            me: program.clone(),
+            origin,
+            sender: None,
+            roles: at.roles.clone(),
+            cause: Cause::Direct,
+        };
+        let mut stack = stack;
+        stack.push(program);
+        let mut reading = Reading {
+            served,
+            at,
+            client: served.client.clone().patient(),
+            me: env.me.clone(),
+            stack,
+            response: Vec::new(),
+        };
+        let invocation = Invocation { env, call };
+        let mut fuel = None;
+        let ran = (served.runtime)
+            .start(&code, invocation, &mut reading, &mut fuel)
+            .await;
+        match ran {
+            Ok(Ran::Done(Ok(()))) => Ok(reading.response),
+            Ok(Ran::Done(Err(refusal))) => Err(refusal),
+            Ok(Ran::Parked(_)) => Err(Refusal::new(reason::PROTOCOL, "a query awaits nothing")),
+            Err(fault) => Err(Refusal::new(reason::WRONG_STATE, fault.to_string())),
+        }
+    })
+}
+
+fn compiled(served: &Served) -> MutexGuard<'_, BTreeMap<BlobId, Code>> {
+    served
+        .compiled
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+async fn code_of(served: &Served, program: &str, head: u64) -> Result<Code, Refusal> {
+    let unread = |why: String| Refusal::new(reason::WRONG_STATE, why);
+    let row = Seek {
+        key: program.as_bytes().to_vec(),
+        value: None,
+    };
+    let sought = (served.light)
+        .seek(ROSTER, &[row], head, Patience::Waits)
+        .await
+        .map_err(unread)?;
+    let Some(Sought::Written(value)) = sought.first() else {
+        return Err(Refusal::new(
+            reason::NOT_FOUND,
+            format!("no program {program} runs at {head}"),
+        ));
+    };
+    let id: BlobId = abi::decode(value)?;
+    let held = compiled(served).get(&id).cloned();
+    if let Some(code) = held {
+        return Ok(code);
+    }
+    let framed = (served.client.blobs(&[id]).await).map_err(|error| unread(error.to_string()))?;
+    let module = joined(&[id], framed).map_err(unread)?;
+    let code = (served.runtime.load(&module)).map_err(|fault| unread(fault.to_string()))?;
+    compiled(served).insert(id, code.clone());
+    Ok(code)
+}
+
+struct Reading<'a> {
+    served: &'a Served,
+    at: &'a Env,
+    client: Client,
+    me: ProgramId,
+    stack: Vec<ProgramId>,
+    response: Vec<u8>,
+}
+
+impl Reading<'_> {
+    async fn got(&self, key: Vec<u8>) -> Result<Option<Vec<u8>>, Refusal> {
+        let row = Seek { key, value: None };
+        let sought = (self.served.light)
+            .seek(&self.me, &[row], self.at.height, Patience::Waits)
+            .await
+            .map_err(|why| Refusal::new(reason::WRONG_STATE, why))?;
+        Ok(match sought.into_iter().next() {
+            Some(Sought::Written(value)) => Some(value),
+            Some(Sought::Missing) | None => None,
+        })
+    }
+
+    async fn scanned(&self, scan: Scan) -> Result<Vec<Entry>, Refusal> {
+        let unread = |why: String| Refusal::new(reason::WRONG_STATE, why);
+        let entries = (self.client.scan(Layer::Confirmed, &self.me, &scan).await)
+            .map_err(|error| unread(error.to_string()))?;
+        let limit = scan.limit.map_or(usize::MAX, |limit| limit as usize);
+        let rows: Vec<Row> = (entries.into_iter())
+            .filter(|entry| scan.admits(&entry.key))
+            .take(limit)
+            .map(|Entry { key, value }| Row { key, value })
+            .collect();
+        let rows = proven_rows(&self.served.light, &self.me, rows, self.at.height)
+            .await
+            .map_err(unread)?;
+        Ok(rows
+            .into_iter()
+            .map(|Row { key, value }| Entry { key, value })
+            .collect())
+    }
+
+    async fn nested(&self, program: ProgramId, call: ProgramCall) -> Result<Vec<u8>, Refusal> {
+        let origin = Origin::Program(self.me.clone());
+        read(
+            self.served,
+            self.at,
+            self.stack.clone(),
+            origin,
+            program,
+            call,
+        )
+        .await
+    }
+}
+
+fn replied<T>(answer: Result<T, Refusal>, reply: impl FnOnce(T) -> HostReply) -> HostReply {
+    match answer {
+        Ok(value) => reply(value),
+        Err(refusal) => HostReply::Refused(refusal),
+    }
+}
+
+#[async_trait::async_trait]
+impl Host for Reading<'_> {
+    async fn call(&mut self, op: HostOp, _fuel: &mut Option<u64>) -> HostReply {
+        match op {
+            HostOp::Respond(bytes) => {
+                self.response.extend(bytes);
+                HostReply::Done
+            }
+            HostOp::Get(key) | HostOp::CommittedGet(key) => {
+                replied(self.got(key).await, HostReply::Value)
+            }
+            HostOp::Scan(scan) | HostOp::CommittedScan(scan) => {
+                replied(self.scanned(scan).await, HostReply::Entries)
+            }
+            HostOp::Query { program, request } => {
+                HostReply::Query(self.nested(program, ProgramCall::Query(request)).await)
+            }
+            HostOp::Resource { program, key } => {
+                HostReply::Query(self.nested(program, ProgramCall::Resource(key)).await)
+            }
+            HostOp::BlobGet(id) => replied(fetched(&self.client, id).await, HostReply::Blob),
+            HostOp::Crypto(op) => host::serve_crypto(op),
+            other => HostReply::Refused(unserved(&other)),
+        }
+    }
+}

@@ -863,6 +863,7 @@ pub fn launch(
                         resolv: &resolv,
                         uid: std::os::unix::fs::MetadataExt::uid(&owner),
                         gid: std::os::unix::fs::MetadataExt::gid(&owner),
+                        forwards: &[],
                     })
                 }
                 None => None,
@@ -953,8 +954,10 @@ fn rules(dir: &Path, machine: &Machine, toolchain: Option<&Path>) -> sandbox::Ru
     sandbox::Rules {
         read,
         write,
-        connect,
-        listen: false,
+        net: sandbox::Net::Ports {
+            connect,
+            listen: false,
+        },
     }
 }
 

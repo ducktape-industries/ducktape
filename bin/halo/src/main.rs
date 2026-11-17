@@ -100,6 +100,8 @@ struct Confine {
     #[arg(long)]
     listen: bool,
     #[arg(long)]
+    own_net: bool,
+    #[arg(long)]
     env: PathBuf,
     #[arg(last = true, required = true)]
     command: Vec<OsString>,
@@ -117,10 +119,11 @@ fn main() -> ExitCode {
                 write,
                 connect,
                 listen,
+                own_net,
                 env,
                 command,
             } = asked;
-            halo_node::confine(read, write, connect, listen, env, command)
+            halo_node::confine(read, write, connect, listen, own_net, env, command)
         }
         false => execute(Cli::parse()),
     };

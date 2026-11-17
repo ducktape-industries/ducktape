@@ -13,8 +13,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use abi::chain::{Layer, Preconfirm, Tip};
 use abi::kernel::awaits::Ticket;
 use abi::role::halo::{
-    Arrived, Capability, Event, HTTP, HTTP_NEXT, HTTP_OPEN, LANE, MAX_PAGE, PLACEMENT, PROCESS,
-    PROVE, Placement, ProcessAsk, Row, Rows, SECRETS, SUBMIT, StreamId, WORKDIR,
+    Arrived, BLOBS, BlobsAsk, Capability, Event, HTTP, HTTP_NEXT, HTTP_OPEN, LANE, MAX_PAGE,
+    PLACEMENT, PROCESS, PROVE, Placement, Port, ProcessAsk, QUERY, Row, Rows, SECRETS, SUBMIT,
+    StreamId, WORKDIR,
 };
 use abi::{
     Blob, BlobId, Cause, Entry, Env, HostOp, HostReply, Invocation, Origin, ProgramCall, ProgramId,
@@ -48,6 +49,8 @@ pub(crate) struct Served {
     pub(crate) peer: Peer,
     pub(crate) light: Arc<LightNode>,
     pub(crate) newest: watch::Sender<Option<Head>>,
+    pub(crate) gone: mpsc::UnboundedSender<super::resident::Gone>,
+    pub(crate) compiled: super::query::Compiled,
 }
 
 pub(crate) struct Placed {
@@ -56,6 +59,7 @@ pub(crate) struct Placed {
     folder: PathBuf,
     handed: AtomicU64,
     lanes: Option<Lanes<Arc<Links>>>,
+    listen: Vec<Port>,
 }
 
 impl Placed {
@@ -65,6 +69,7 @@ impl Placed {
         folder: PathBuf,
         loaded: u64,
         lanes: Option<Lanes<Arc<Links>>>,
+        listen: Vec<Port>,
     ) -> Placed {
         Placed {
             placement,
@@ -72,6 +77,7 @@ impl Placed {
             folder,
             handed: AtomicU64::new(loaded),
             lanes,
+            listen,
         }
     }
 
@@ -104,16 +110,17 @@ struct Hosted<'a> {
 enum Needs {
     Every,
     AnyOf(&'static [Capability]),
+    AllOf(&'static [Capability]),
 }
 
 fn needed(target: &str, payload: &[u8]) -> Result<Needs, Refusal> {
     let needs = match target {
-        PLACEMENT | PROVE => Needs::Every,
+        PLACEMENT | PROVE | QUERY => Needs::Every,
         HTTP | HTTP_OPEN | HTTP_NEXT => Needs::AnyOf(&[Capability::Http]),
         SECRETS => Needs::AnyOf(&[Capability::Secrets]),
         PROCESS => process_needs(&abi::decode(payload)?),
         WORKDIR => Needs::AnyOf(&[Capability::Workdir]),
-        SUBMIT => Needs::AnyOf(&[Capability::Submit]),
+        SUBMIT | BLOBS => Needs::AnyOf(&[Capability::Submit]),
         LANE => Needs::AnyOf(&[Capability::Lane]),
         other => {
             return Err(Refusal::new(
@@ -134,6 +141,8 @@ fn process_needs(ask: &ProcessAsk) -> Needs {
         ProcessAsk::Next { .. } | ProcessAsk::Stop { .. } => {
             Needs::AnyOf(&[Capability::Process, Capability::Shell])
         }
+        ProcessAsk::Resident(_) => Needs::AllOf(&[Capability::Process, Capability::Http]),
+        ProcessAsk::Retire { .. } => Needs::AnyOf(&[Capability::Process]),
     }
 }
 
@@ -163,7 +172,7 @@ fn page(scan: &Scan, entries: Vec<Entry>) -> (Vec<Row>, Option<Vec<u8>>) {
     (rows, next)
 }
 
-fn unserved(op: &HostOp) -> Refusal {
+pub(super) fn unserved(op: &HostOp) -> Refusal {
     let name = format!("{op:?}");
     let name = name
         .split([' ', '(', '{'])
@@ -176,7 +185,7 @@ fn unserved(op: &HostOp) -> Refusal {
     )
 }
 
-async fn proven_rows(
+pub(super) async fn proven_rows(
     light: &LightNode,
     program: &str,
     rows: Vec<Row>,
@@ -232,10 +241,25 @@ impl Hosted<'_> {
         ))
     }
 
+    fn granted_all(&self, all: &[Capability]) -> Result<(), Refusal> {
+        let missing: Vec<&str> = (all.iter())
+            .filter(|capability| !self.grants.contains(capability))
+            .map(|capability| capability.as_str())
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        Err(Refusal::new(
+            reason::UNAUTHORIZED,
+            format!("the placement grants no {}", missing.join(" and ")),
+        ))
+    }
+
     fn admitted(&self, target: &str, payload: &[u8]) -> Result<(), Refusal> {
         match needed(target, payload)? {
             Needs::Every => Ok(()),
             Needs::AnyOf(any) => self.granted(any),
+            Needs::AllOf(all) => self.granted_all(all),
         }
     }
 
@@ -255,23 +279,26 @@ impl Hosted<'_> {
     }
 
     async fn blob(&self, id: BlobId) -> Result<Option<Blob>, Refusal> {
-        let unread = |error: String| Refusal::new(reason::WRONG_STATE, error);
-        let framed = self
-            .client
-            .blobs(&[id])
-            .await
-            .map_err(|error| unread(error.to_string()))?;
-        if framed.first().is_none_or(Option::is_none) {
-            return Ok(None);
-        }
-        let kind = framed
-            .first()
-            .and_then(Option::as_ref)
-            .and_then(|framed| blob::parse(framed))
-            .map(|(header, _)| header.kind);
-        let body = vouched::joined(&[id], framed).map_err(unread)?;
-        Ok(kind.map(|kind| Blob { kind, body }))
+        fetched(self.client, id).await
     }
+}
+
+pub(super) async fn fetched(client: &Client, id: BlobId) -> Result<Option<Blob>, Refusal> {
+    let unread = |error: String| Refusal::new(reason::WRONG_STATE, error);
+    let framed = client
+        .blobs(&[id])
+        .await
+        .map_err(|error| unread(error.to_string()))?;
+    if framed.first().is_none_or(Option::is_none) {
+        return Ok(None);
+    }
+    let kind = framed
+        .first()
+        .and_then(Option::as_ref)
+        .and_then(|framed| blob::parse(framed))
+        .map(|(header, _)| header.kind);
+    let body = vouched::joined(&[id], framed).map_err(unread)?;
+    Ok(kind.map(|kind| Blob { kind, body }))
 }
 
 #[async_trait::async_trait]
@@ -368,6 +395,7 @@ async fn run(served: &Served, placed: &Placed, event: Event, head: Head) -> Resu
         .start(&placed.code, asked, &mut hosted, &mut fuel)
         .await;
     let (lanes, streams) = (held.as_ref(), &streams);
+    let at = &env;
     let mut flying = FuturesUnordered::new();
     loop {
         let suspended = match ran {
@@ -378,7 +406,7 @@ async fn run(served: &Served, placed: &Placed, event: Event, head: Head) -> Resu
         };
         for (ticket, target, payload) in hosted.awaited.drain(..) {
             flying.push(async move {
-                let answer = answered(served, placed, lanes, streams, &target, &payload).await;
+                let answer = answered(served, placed, at, lanes, streams, &target, &payload).await;
                 (ticket, answer)
             });
         }
@@ -399,6 +427,7 @@ async fn run(served: &Served, placed: &Placed, event: Event, head: Head) -> Resu
 async fn answered(
     served: &Served,
     placed: &Placed,
+    at: &Env,
     lanes: Option<&Held<'_, Arc<Links>>>,
     streams: &http::Streams,
     target: &str,
@@ -415,9 +444,11 @@ async fn answered(
             secrets::asked(placed.folder.clone(), opener, payload).await
         }
         SUBMIT => submitted(served, payload).await,
+        BLOBS => blobs_put(served, placed, payload).await,
         LANE => lane_asked(lanes, payload).await,
         PROVE => proved(served, payload).await,
         PLACEMENT => Ok(abi::encode(&placed.placement)),
+        QUERY => super::query::asked(served, at, payload).await,
         other => Err(Refusal::new(
             reason::UNSUPPORTED,
             format!("a placed program's host serves no {other}"),
@@ -440,7 +471,19 @@ async fn process_asked(
     };
     served
         .processes
-        .asked(&placement.program, &placed.folder, &logs, talk, ask)
+        .asked(
+            &placement.program,
+            &placed.folder,
+            &logs,
+            talk,
+            ask,
+            super::resident::Placing {
+                placement: placement.id,
+                folder: &placed.folder,
+                listen: &placed.listen,
+                gone: &served.gone,
+            },
+        )
         .await
 }
 
@@ -508,6 +551,19 @@ async fn workdir_asked(placed: &Placed, payload: &[u8]) -> Result<Vec<u8>, Refus
     let ask = abi::decode(payload)?;
     let reach = Reach::of(&placed.placement.grants);
     workdir::asked(placed.folder.clone(), reach, placed.placement.id, ask).await
+}
+
+async fn blobs_put(served: &Served, placed: &Placed, payload: &[u8]) -> Result<Vec<u8>, Refusal> {
+    let BlobsAsk { blobs: items } = abi::decode(payload)?;
+    let talk = super::compute::Talk {
+        client: served.client.clone(),
+        reachable_base: served.reachable_base.clone(),
+        key: served.key.clone(),
+    };
+    let blobs = placed.folder.join("blobs");
+    let put = super::compute::out::put_bytes(&talk, &blobs, items).await;
+    let ids = put.map_err(|unsaid| Refusal::new(reason::WRONG_STATE, unsaid.why()))?;
+    Ok(abi::encode(&ids))
 }
 
 async fn submitted(served: &Served, payload: &[u8]) -> Result<Vec<u8>, Refusal> {

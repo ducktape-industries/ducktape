@@ -109,3 +109,32 @@ fn a_value_sealed_to_a_recipient_opens_with_its_key_alone() {
     let refused = ask(folder.path(), short).unwrap_err();
     assert_eq!(refused.reason, abi::reason::INVALID_INPUT);
 }
+
+#[test]
+fn a_made_secret_is_made_once_and_every_later_making_answers_it() {
+    let folder = tempfile::tempdir().unwrap();
+    let make = |name: &str| SecretAsk::Make {
+        name: name.into(),
+        len: 32,
+    };
+    let first: Vec<u8> = abi::decode(&ask(folder.path(), make("exit-key")).unwrap()).unwrap();
+    let again: Vec<u8> = abi::decode(&ask(folder.path(), make("exit-key")).unwrap()).unwrap();
+    assert_eq!(first.len(), 32);
+    assert_eq!(first, again);
+    let other: Vec<u8> = abi::decode(&ask(folder.path(), make("hy2-key")).unwrap()).unwrap();
+    assert_ne!(first, other);
+    let put = SecretAsk::Put {
+        name: "given".into(),
+        value: b"owner's".to_vec(),
+    };
+    ask(folder.path(), put).unwrap();
+    let given: Vec<u8> = abi::decode(&ask(folder.path(), make("given")).unwrap()).unwrap();
+    assert_eq!(given, b"owner's");
+    let left: Vec<String> = std::fs::read_dir(folder.path().join("secrets"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    let mut left = left;
+    left.sort();
+    assert_eq!(left, ["exit-key", "given", "hy2-key"]);
+}

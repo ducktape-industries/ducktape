@@ -1,6 +1,6 @@
-//! Confinement for a run: its command takes on rules (the folders it may read and write, the TCP
-//! ports it may connect to, binding and listening only where `listen` says its network is its own,
-//! no signal outside it) before it runs, by Landlock and seccomp at `FLOOR`, or Seatbelt on macOS.
+//! Confinement for a run: its command takes on rules (the folders it may read and write, its
+//! network as `Net` says, no signal outside it) before it runs, by Landlock and seccomp at `FLOOR`,
+//! or Seatbelt on macOS.
 #[cfg(not(any(
     all(
         target_os = "linux",
@@ -44,8 +44,26 @@ pub const FLOOR: u32 = 6;
 pub struct Rules {
     pub read: Vec<PathBuf>,
     pub write: Vec<PathBuf>,
-    pub connect: Vec<u16>,
-    pub listen: bool,
+    pub net: Net,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Net {
+    /// Stream TCP only, connecting to `connect`, binding and listening only where `listen` says
+    /// the run's network is its own.
+    Ports { connect: Vec<u16>, listen: bool },
+    /// The run's network is its own: any TCP or UDP socket, bound or connecting anywhere.
+    /// Only Linux has one; Seatbelt refuses it.
+    Own,
+}
+
+impl Default for Net {
+    fn default() -> Self {
+        Net::Ports {
+            connect: Vec::new(),
+            listen: false,
+        }
+    }
 }
 
 /// What confines a run on this system.
@@ -87,6 +105,8 @@ pub enum Refused {
     },
     #[error("{} is no UTF-8 path, and a Seatbelt profile names paths as text", path.display())]
     NotUtf8 { path: PathBuf },
+    #[error("Seatbelt gives a run no network of its own, so it confines none to one")]
+    NoOwnNetwork,
     #[error("Landlock refused {step}: {error}")]
     Syscall {
         step: &'static str,

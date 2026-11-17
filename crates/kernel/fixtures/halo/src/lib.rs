@@ -187,7 +187,8 @@ mod program {
                 | Ask::Placements { .. }
                 | Ask::Placement { .. }
                 | Ask::NodesOf { .. }
-                | Ask::Code { .. } => return Err(lanes_only()),
+                | Ask::Code { .. }
+                | Ask::Listening { .. } => return Err(lanes_only()),
             };
             ctx.respond(abi::encode(&reply));
             Ok(())

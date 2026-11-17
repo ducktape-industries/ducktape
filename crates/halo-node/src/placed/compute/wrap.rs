@@ -5,6 +5,8 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use abi::role::halo::{Port, Proto};
+
 pub struct Overlay {
     pub lower: PathBuf,
     pub upper: PathBuf,
@@ -23,6 +25,7 @@ pub struct Net<'a> {
     pub resolv: &'a Path,
     pub uid: u32,
     pub gid: u32,
+    pub forwards: &'a [Port],
 }
 
 const BOUND: [&str; 3] = ["work", "out", "tmp"];
@@ -40,20 +43,9 @@ const UNSHARED: [&str; 10] = [
     "/dev",
 ];
 
-const PASTA: [&str; 12] = [
-    "--config-net",
-    "--quiet",
-    "--foreground",
-    "--no-map-gw",
-    "-t",
-    "none",
-    "-u",
-    "none",
-    "-T",
-    "none",
-    "-U",
-    "none",
-];
+const PASTA: [&str; 4] = ["--config-net", "--quiet", "--foreground", "--no-map-gw"];
+
+const NONE: &str = "none";
 
 const PROC: &str = "/proc";
 
@@ -73,13 +65,28 @@ const ROOT_NS_QUERY: [u8; 19] = [
     0, 17, 0x6a, 0x63, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1,
 ];
 
-fn bwrapped(bwrap: &Path, pasta: Option<&Path>) -> Command {
-    let Some(pasta) = pasta else {
+fn bwrapped(bwrap: &Path, net: Option<&Net<'_>>) -> Command {
+    let Some(net) = net else {
         return Command::new(bwrap);
     };
-    let mut command = Command::new(pasta);
-    command.args(PASTA).arg("--").arg(bwrap);
+    let mut command = Command::new(net.pasta);
+    command.args(PASTA);
+    command.arg("-t").arg(forwarded(net.forwards, Proto::Tcp));
+    command.arg("-u").arg(forwarded(net.forwards, Proto::Udp));
+    command.args(["-T", NONE, "-U", NONE]);
+    command.arg("--").arg(bwrap);
     command
+}
+
+fn forwarded(forwards: &[Port], proto: Proto) -> String {
+    let ports: Vec<String> = (forwards.iter())
+        .filter(|forward| forward.proto == proto)
+        .map(|forward| forward.port.to_string())
+        .collect();
+    match ports.is_empty() {
+        true => NONE.to_owned(),
+        false => ports.join(","),
+    }
 }
 
 pub async fn resolv() -> String {
@@ -237,7 +244,7 @@ pub fn wrapped(
 ) -> Result<Command, String> {
     let exe = std::env::current_exe()
         .map_err(|error| format!("the machine's own program is not found: {error}"))?;
-    let mut command = bwrapped(bwrap, mounts.net.as_ref().map(|net| net.pasta));
+    let mut command = bwrapped(bwrap, mounts.net.as_ref());
     command.env_clear().current_dir("/");
     command.args(UNSHARED);
     if let Some(net) = &mounts.net {
@@ -281,9 +288,6 @@ pub fn wrapped(
     }
     command.arg("--chdir").arg(cwd).arg("--").arg(&exe);
     command.arg("confine");
-    if mounts.net.is_some() {
-        command.arg("--listen");
-    }
     let read = rules
         .read
         .iter()
@@ -298,8 +302,18 @@ pub fn wrapped(
     for path in &rules.write {
         command.arg("--write").arg(path);
     }
-    for port in &rules.connect {
-        command.arg("--connect").arg(port.to_string());
+    match &rules.net {
+        sandbox::Net::Own => {
+            command.arg("--own-net");
+        }
+        sandbox::Net::Ports { connect, .. } => {
+            if mounts.net.is_some() {
+                command.arg("--listen");
+            }
+            for port in connect {
+                command.arg("--connect").arg(port.to_string());
+            }
+        }
     }
     command.arg("--env").arg(env);
     command.arg("--").arg(program).args(args);
@@ -342,22 +356,22 @@ pub fn confine(
     write: Vec<PathBuf>,
     connect: Vec<u16>,
     listen: bool,
+    own_net: bool,
     env: PathBuf,
     command: Vec<OsString>,
 ) -> Result<(), String> {
     use std::os::unix::process::CommandExt as _;
     let (program, args) = command.split_first().ok_or("confine names no command")?;
     let env = env_read(&env)?;
-    let connect = match listen {
-        true => listening(connect, ephemeral()?),
-        false => connect,
+    let net = match (own_net, listen) {
+        (true, _) => sandbox::Net::Own,
+        (false, true) => sandbox::Net::Ports {
+            connect: listening(connect, ephemeral()?),
+            listen,
+        },
+        (false, false) => sandbox::Net::Ports { connect, listen },
     };
-    let rules = sandbox::Rules {
-        read,
-        write,
-        connect,
-        listen,
-    };
+    let rules = sandbox::Rules { read, write, net };
     let mut confined = inner(&rules, Path::new(program), args)?;
     let error = confined.env_clear().envs(env).exec();
     Err(format!(
@@ -400,8 +414,10 @@ mod tests {
                 "/w/run/cache".into(),
                 "/dev/null".into(),
             ],
-            connect: vec![443],
-            listen: false,
+            net: sandbox::Net::Ports {
+                connect: vec![443],
+                listen: false,
+            },
         };
         let overlay = Overlay {
             lower: "/c/3".into(),
@@ -480,8 +496,7 @@ mod tests {
         let rules = sandbox::Rules {
             read: vec!["/proc".into(), "/usr".into(), "/proc/self".into()],
             write: vec!["/w/run/work".into()],
-            connect: vec![],
-            listen: false,
+            net: sandbox::Net::default(),
         };
         let mounts = Mounts {
             dir: Path::new("/w/r-1"),
@@ -506,6 +521,37 @@ mod tests {
     }
 
     #[test]
+    fn pasta_forwards_each_granted_port_by_its_protocol_and_nothing_outbound() {
+        let forwards = [
+            Port {
+                port: 443,
+                proto: Proto::Tcp,
+            },
+            Port {
+                port: 443,
+                proto: Proto::Udp,
+            },
+            Port {
+                port: 8443,
+                proto: Proto::Udp,
+            },
+        ];
+        let net = Net {
+            pasta: Path::new("/usr/bin/pasta"),
+            resolv: Path::new("/w/r-1/resolv.conf"),
+            uid: 994,
+            gid: 985,
+            forwards: &forwards,
+        };
+        let command = bwrapped(Path::new("/opt/bwrap"), Some(&net));
+        let args = texts(&command);
+        assert_eq!(after(&args, "-t"), ["443"]);
+        assert_eq!(after(&args, "-u"), ["443,8443"]);
+        assert_eq!(after(&args, "-T"), ["none"]);
+        assert_eq!(after(&args, "-U"), ["none"]);
+    }
+
+    #[test]
     fn a_run_with_its_own_network_starts_under_pasta_with_nothing_forwarded_and_may_listen() {
         let mounts = Mounts {
             dir: Path::new("/w/r-1"),
@@ -516,6 +562,7 @@ mod tests {
                 resolv: Path::new("/w/r-1/resolv.conf"),
                 uid: 994,
                 gid: 985,
+                forwards: &[],
             }),
         };
         let command = wrapped(
@@ -532,7 +579,7 @@ mod tests {
         assert_eq!(command.get_envs().count(), 0);
         let args = texts(&command);
         let bwrap = args.iter().position(|arg| arg == "/opt/bwrap").unwrap();
-        assert_eq!(args[..bwrap - 1], PASTA);
+        assert_eq!(args[..PASTA.len()], PASTA);
         assert_eq!(args[bwrap - 1], "--");
         assert!(args[..bwrap].iter().any(|arg| arg == "--no-map-gw"));
         for closed in ["-t", "-u", "-T", "-U"] {
@@ -607,8 +654,7 @@ mod tests {
         let rules = sandbox::Rules {
             read: Vec::new(),
             write: Vec::new(),
-            connect: Vec::new(),
-            listen: false,
+            net: sandbox::Net::default(),
         };
         let mounts = Mounts {
             dir: Path::new("/w/r-1"),

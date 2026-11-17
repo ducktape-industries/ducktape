@@ -1,7 +1,6 @@
-//! A placed program's secrets: files under its folder's `secrets`, private to the halo's user,
-//! each read whole and written whole then renamed over the old, so no read sees half a value; and
-//! a value sealed to this node for this program alone, opened with the node's key; and a value
-//! sealed to a recipient the program names, with this halo's own randomness.
+//! A placed program's secrets under its folder's `secrets`, written whole and renamed over: values
+//! it puts or the halo makes once, values sealed to this node for it alone, and values the halo
+//! seals with its own randomness to a recipient the program names.
 use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
@@ -75,6 +74,28 @@ fn answered(dir: &Path, opener: &Opener, ask: SecretAsk) -> Result<Vec<u8>, Refu
         }
         SecretAsk::Open { sealed } => opener.open(&sealed),
         SecretAsk::Seal { to, plain } => sealed(&to, &plain),
+        SecretAsk::Make { name, len } => made(dir, &name, len),
+    }
+}
+
+fn made(dir: &Path, name: &str, len: u8) -> Result<Vec<u8>, Refusal> {
+    let file = named(name)?;
+    let failing = |error: std::io::Error| failed(name, &error);
+    let mut value = vec![0; len as usize];
+    OsRng.fill_bytes(&mut value);
+    let mut tag = [0u8; 8];
+    OsRng.fill_bytes(&mut tag);
+    let fresh = format!("{file}.{}", abi::hex(&tag));
+    kept(dir, &fresh, &value).map_err(failing)?;
+    let linked = std::fs::hard_link(dir.join(&fresh), dir.join(file));
+    let _ = std::fs::remove_file(dir.join(&fresh));
+    match linked {
+        Ok(()) => Ok(abi::encode(&value)),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let kept = std::fs::read(dir.join(file)).map_err(failing)?;
+            Ok(abi::encode(&kept))
+        }
+        Err(error) => Err(failing(error)),
     }
 }
 

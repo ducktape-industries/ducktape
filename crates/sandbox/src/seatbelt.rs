@@ -2,7 +2,7 @@
 //! of it beneath `write`, outbound TCP to each port in `connect`, and signals inside the sandbox.
 use std::path::Path;
 
-use crate::{Refused, Rules};
+use crate::{Net, Refused, Rules};
 
 const NAME_SERVER_PORT: u16 = 53;
 const NAME_SERVER_SOCKET: &str = "/private/var/run/mDNSResponder";
@@ -30,18 +30,25 @@ pub fn profile(rules: &Rules) -> Result<String, Refused> {
             "(allow file* file-map-executable process-exec {at})"
         ));
     }
-    for port in &rules.connect {
-        lines.push(format!(
-            "(allow network-outbound (remote tcp \"*:{port}\"))"
-        ));
-    }
-    let resolves_names = rules.connect.contains(&NAME_SERVER_PORT);
+    lines.extend(network(&rules.net)?);
+    Ok(lines.join("\n"))
+}
+
+fn network(net: &Net) -> Result<Vec<String>, Refused> {
+    let connect = match net {
+        Net::Own => return Err(Refused::NoOwnNetwork),
+        Net::Ports { connect, .. } => connect,
+    };
+    let mut lines: Vec<String> = (connect.iter())
+        .map(|port| format!("(allow network-outbound (remote tcp \"*:{port}\"))"))
+        .collect();
+    let resolves_names = connect.contains(&NAME_SERVER_PORT);
     if resolves_names {
         lines.push(format!(
             "(allow network-outbound (literal \"{NAME_SERVER_SOCKET}\"))"
         ));
     }
-    Ok(lines.join("\n"))
+    Ok(lines)
 }
 
 fn beneath(path: &Path) -> Result<String, Refused> {
@@ -63,7 +70,7 @@ fn beneath(path: &Path) -> Result<String, Refused> {
 #[cfg(test)]
 mod tests {
     use super::profile;
-    use crate::{Refused, Rules};
+    use crate::{Net, Refused, Rules};
 
     fn unescaped_quotes(line: &str) -> usize {
         let mut count = 0;
@@ -85,8 +92,10 @@ mod tests {
         let rules = Rules {
             read: vec![root.path().to_path_buf()],
             write: Vec::new(),
-            connect: vec![443],
-            listen: false,
+            net: Net::Ports {
+                connect: vec![443],
+                listen: false,
+            },
         };
         let made = profile(&rules).unwrap();
         let lines: Vec<&str> = made.lines().collect();
@@ -110,8 +119,10 @@ mod tests {
         let rules = Rules {
             read: Vec::new(),
             write: Vec::new(),
-            connect: vec![53],
-            listen: false,
+            net: Net::Ports {
+                connect: vec![53],
+                listen: false,
+            },
         };
         let made = profile(&rules).unwrap();
         let socket = "(allow network-outbound (literal \"/private/var/run/mDNSResponder\"))";
@@ -127,8 +138,7 @@ mod tests {
         let rules = Rules {
             read: vec![folder.clone(), file.clone()],
             write: vec![folder.clone()],
-            connect: Vec::new(),
-            listen: false,
+            net: Net::default(),
         };
         let made = profile(&rules).unwrap();
         let (folder, file) = (folder.display(), file.display());
@@ -151,8 +161,7 @@ mod tests {
         let rules = Rules {
             read: vec![sly],
             write: Vec::new(),
-            connect: Vec::new(),
-            listen: false,
+            net: Net::default(),
         };
         let made = profile(&rules).unwrap();
         let opened = made
@@ -167,13 +176,22 @@ mod tests {
     }
 
     #[test]
+    fn an_own_network_is_refused_for_seatbelt_has_none() {
+        let rules = Rules {
+            read: Vec::new(),
+            write: Vec::new(),
+            net: Net::Own,
+        };
+        assert!(matches!(profile(&rules), Err(Refused::NoOwnNetwork)));
+    }
+
+    #[test]
     fn a_path_that_is_not_there_is_refused() {
         let root = tempfile::tempdir().unwrap();
         let rules = Rules {
             read: vec![root.path().join("nowhere")],
             write: Vec::new(),
-            connect: Vec::new(),
-            listen: false,
+            net: Net::default(),
         };
         let refused = profile(&rules).unwrap_err();
         assert!(matches!(refused, Refused::Unopened { .. }), "{refused}");
