@@ -186,8 +186,10 @@ runs as no one (`None`). A program may send a message as another account
 (`Message.acting`, the program SDK's `emit_as`): the host asks the identity role
 `Runs { program, account }` and runs the message as that account only when
 the role answers with it, so a program account whose script calls a program
-acts through that program with no key held anywhere. The interfaces are `abi::role::{programs,
-validators, identity, awaits, egress, scheduler, halo, access, ownership}`; the programs repository's `docs/roles.md` walks through them.
+acts through that program with no key held anywhere. Each role program's interface is its
+contract crate in the programs repository (`crates/system/<name>/contract`, `crates/app/<name>/contract`);
+abi keeps only what the kernel and the carrier send it (`abi::kernel`, `abi::carrier`), and the programs
+repository's `docs/roles.md` walks through them.
 
 Egress delivery can answer whole, deliver events individually, or deliver batches of
 ready events. Both streaming modes use the same node-side SSE transport; the egress
@@ -258,7 +260,7 @@ Historical replay must retain that height after activation. The native worker
 is part of the node executable; installing program code does not install it.
 
 A program can schedule a run for a later block through the program bound to
-the scheduler role (`abi::role::scheduler`), an optional row. It sends that
+the scheduler role (programs' `scheduler-contract`), an optional row. It sends that
 program `Schedule { height, target, payload }` (the program SDK's
 `ctx.schedule`) and gets back an entry id; the scheduler records the sending
 program as the entry's owner, so a program schedules only as itself, and it
@@ -600,7 +602,7 @@ again.
 ## Answer calls outside the chain
 
 A program reaches something outside the chain through the program bound to the
-egress role (`abi::role::egress`): it calls that program with a `Request`, the
+egress role (programs' `egress-contract`): it calls that program with a `Request`, the
 chain elects a key serving the request's service, and the halo holding that key
 answers in a later block through its egress placement (below). A `Request::Http`
 names a service and an `http::Head`: for the reserved `http` service the target

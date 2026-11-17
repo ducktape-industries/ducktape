@@ -10,18 +10,17 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 
-use abi::role::crosspond::{
-    CertificateKind, Header, Link, LinkId, Op, Packet, Proven, ProvenAck, Query, Receipt, Reply,
-    commitment_key, low_key, settled_key,
-};
-use abi::role::{self, halo, validators};
+use abi::role::{self, halo};
 use abi::{NetworkId, Outcome, Root, reason};
 use commonware_cryptography::{Digestible as _, Hasher as _, Sha256, Signer as _, ed25519};
 use commonware_runtime::{Runner as _, tokio};
+use crosspond_contract::{
+    CertificateKind, Header, Link, LinkId, Op, Packet, Proven, ProvenAck, Query, Receipt, Reply,
+    commitment_key, low_key, settled_key,
+};
 use fixture_crosspond::{Settle, acked_key, header_key, lowered_key, proven_key, receipt_key};
 use fixture_wasm::{
-    ACCESS, AWAITS, BLOBS, CROSSPOND, EGRESS, HALO, IDENTITY, PROBE, PROGRAMS, RELAY, SCHEDULER,
-    VALSET,
+    ACCESS, AWAITS, BLOBS, CROSSPOND, HALO, IDENTITY, PROBE, PROGRAMS, RELAY, SCHEDULER, VALSET,
 };
 use futures::StreamExt as _;
 use node::Frame;
@@ -231,7 +230,6 @@ fn founding(root: &Path, seats: &[&Seat], epoch_length: u64) -> PathBuf {
         ("awaits", AWAITS),
         ("halo", HALO),
         ("access", ACCESS),
-        ("egress", EGRESS),
         ("scheduler", SCHEDULER),
         (PROGRAM, CROSSPOND),
     ];
@@ -297,7 +295,7 @@ fn founding(root: &Path, seats: &[&Seat], epoch_length: u64) -> PathBuf {
          [[programs]]\nid = \"halo\"\ncode = \"halo.wasm\"\nparams = \"halo.params\"\n\
          roles = [\"halo\"]\n\
          [[programs]]\nid = \"access\"\ncode = \"access.wasm\"\nroles = [\"access\"]\n\
-         [[programs]]\nid = \"egress\"\ncode = \"egress.wasm\"\nroles = [\"egress\"]\n\
+         \
          [[programs]]\nid = \"scheduler\"\ncode = \"scheduler.wasm\"\nroles = [\"scheduler\"]\n\
          [[programs]]\nid = \"{PROGRAM}\"\ncode = \"{PROGRAM}.wasm\"\n\
          params = \"crosspond.params\"\nroles = [\"crosspond\"]\n"
@@ -603,7 +601,7 @@ fn low_client(
     here: &Seat,
     epoch: u64,
     header: Header,
-    low: abi::role::crosspond::ProvenLow,
+    low: crosspond_contract::ProvenLow,
 ) -> Result<Vec<u8>, programs_sdk::Error> {
     let chain = light_chain(&open(here));
     relayed(&chain, Op::Header { link: LINK, header }).unwrap();
@@ -644,7 +642,7 @@ fn the_low_water_mark_crosses_proven_and_drops_the_rows_below_it_there() {
             .await;
         here.applied(a, PROGRAM, abi::encode(&send(LINK, PROGRAM, b"three")))
             .await;
-        let (epoch, low): (u64, abi::role::crosspond::ProvenLow) =
+        let (epoch, low): (u64, crosspond_contract::ProvenLow) =
             held(b, PROGRAM, &lowered_key(LINK, 3)).await;
         for seq in [1, 2] {
             let receipt = b.state_value(PROGRAM, &receipt_key(LINK, seq)).await;
@@ -685,7 +683,7 @@ fn the_low_water_mark_crosses_proven_and_drops_the_rows_below_it_there() {
     );
     assert!(held);
     assert!(low_client(&here, epoch, header.clone(), low.clone()).is_ok());
-    let raised = abi::role::crosspond::ProvenLow { n: 4, ..low };
+    let raised = crosspond_contract::ProvenLow { n: 4, ..low };
     let refused = low_client(&here, epoch, header, raised).unwrap_err();
     assert_eq!(refused.code, reason::INVALID_INPUT);
 }
@@ -711,8 +709,8 @@ async fn reach(client: &Client, height: u64) -> u64 {
     }
 }
 
-async fn vote(seat: &Seat, client: &Client, motion: validators::Motion) -> u64 {
-    let op = validators::Op::Vote(motion);
+async fn vote(seat: &Seat, client: &Client, motion: fixture_valset::Motion) -> u64 {
+    let op = fixture_valset::Op::Vote(motion);
     seat.landed(client, "valset", abi::encode(&op)).await.0
 }
 
@@ -767,14 +765,14 @@ fn packets_cross_once_in_order_while_the_validators_turn_over_and_the_relay_rest
     runtime.block_on(async {
         let r = &live_c.client;
         let key = a.key();
-        let voted = vote(c, r, validators::Motion::Remove { key }).await;
+        let voted = vote(c, r, fixture_valset::Motion::Remove { key }).await;
         reach(r, first_of(epoch_of(voted) + 1)).await;
     });
     stopped(a, live_a, &runtime);
     runtime.block_on(async {
         let r = &live_c.client;
         let key = b.key();
-        let voted = vote(c, r, validators::Motion::Demote { key }).await;
+        let voted = vote(c, r, fixture_valset::Motion::Demote { key }).await;
         reach(r, first_of(epoch_of(voted) + 1)).await;
     });
     stopped(c, live_c, &runtime);
@@ -799,7 +797,7 @@ fn packets_cross_once_in_order_while_the_validators_turn_over_and_the_relay_rest
         let (sent, _) = c.landed(r, PROGRAM, payload).await;
         b.stop(&live_b.client).await;
         let key = b.key();
-        let voted = vote(c, r, validators::Motion::Promote { key }).await;
+        let voted = vote(c, r, fixture_valset::Motion::Promote { key }).await;
         assert_eq!(epoch_of(sent), epoch_of(voted));
         let close = first_of(epoch_of(voted) + 1) - 1;
         assert_eq!(reach(r, close).await, close);

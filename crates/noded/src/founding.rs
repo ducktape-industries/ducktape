@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use abi::role::validators::{Member, QueryPolicy};
+use abi::kernel::validators::{Member, QueryPolicy};
 use host::{Founding as FoundingProgram, FoundingView, Genesis, Limits};
 use serde::Deserialize;
 
@@ -177,7 +177,7 @@ impl Founding {
         let namespaces = self
             .namespaces
             .iter()
-            .map(|name| abi::role::programs::Namespace {
+            .map(|name| abi::kernel::programs::Namespace {
                 name: name.clone(),
                 holder: holder.clone(),
             })
@@ -202,13 +202,13 @@ impl Founding {
 }
 
 pub fn halo_address(text: &str) -> Result<String> {
-    abi::role::validators::registered_halo(text).map_err(Error::Refused)?;
+    abi::carrier::valset::registered_halo(text).map_err(Error::Refused)?;
     Ok(text.to_owned())
 }
 
 #[cfg(test)]
 mod tests {
-    use abi::role::validators::QueryPolicy;
+    use abi::kernel::validators::QueryPolicy;
 
     use super::{Descriptor, Founding, halo_address};
     use crate::Error;

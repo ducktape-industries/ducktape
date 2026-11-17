@@ -226,7 +226,12 @@ fn answered(dir: &Path, reach: Reach, id: u64, ask: WorkdirAsk) -> Result<Vec<u8
     }
 }
 
-pub async fn asked(dir: PathBuf, reach: Reach, id: u64, ask: WorkdirAsk) -> Result<Vec<u8>, Refusal> {
+pub async fn asked(
+    dir: PathBuf,
+    reach: Reach,
+    id: u64,
+    ask: WorkdirAsk,
+) -> Result<Vec<u8>, Refusal> {
     let done = tokio::task::spawn_blocking(move || answered(&dir, reach, id, ask)).await;
     done.map_err(|error| Refusal::new(reason::WRONG_STATE, error.to_string()))?
 }

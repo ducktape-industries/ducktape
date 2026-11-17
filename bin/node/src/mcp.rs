@@ -7,12 +7,12 @@ mod tests;
 
 use std::collections::BTreeMap;
 
-use abi::role::identity::{AccountNumber, Kind, Profile};
 use abi::{BlobId, Outcome};
 use borsh_json::discover::{self, Ask, Refusal, Side};
 use borsh_json::spoken;
 use futures::StreamExt as _;
 use futures::stream::FuturesUnordered;
+use identity_contract::{AccountNumber, Kind, Profile};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};

@@ -4,15 +4,16 @@
 //! program the next account from [`PROGRAMS_FROM`], refused while the key
 //! `#closed/<program>` holds a nonzero number. A program runs the account the key
 //! `#runs/<program>` holds, and the crosspond role's program every account from
-//! `identity::FOREIGN` up. It keeps no profiles and issues no foreign accounts.
+//! `abi::FOREIGN` up. It keeps no profiles and issues no foreign accounts.
 
 /// The first account number a program is given.
 pub const PROGRAMS_FROM: u64 = 1000;
 
 #[cfg(target_arch = "wasm32")]
 mod program {
-    use abi::role::access::{Need, Resource};
-    use abi::{Env, Origin, Refusal, reason, role::identity};
+    use abi::kernel::access::{Need, Resource};
+    use abi::kernel::identity;
+    use abi::{AccountNumber, Env, FOREIGN, Origin, Refusal, reason};
     use program::{Execute, Program, Query, Reads};
 
     const NEXT: &[u8] = b"#next";
@@ -46,7 +47,7 @@ mod program {
         }
 
         fn init(ctx: &mut Execute, _env: &Env, params: &[u8]) -> Result<(), Refusal> {
-            let held: Vec<(Vec<u8>, identity::AccountNumber)> = abi::decode(params)?;
+            let held: Vec<(Vec<u8>, AccountNumber)> = abi::decode(params)?;
             for (key, account) in held {
                 ctx.set(key, abi::encode(&account));
             }
@@ -56,14 +57,8 @@ mod program {
         fn execute(ctx: &mut Execute, env: &Env, payload: &[u8]) -> Result<(), Refusal> {
             if env.origin == Origin::System {
                 let program = match abi::decode(payload)? {
-                    identity::Op::RegisterProgram { program } => program,
-                    identity::Op::RenameProgram { from, to } => return rename(ctx, &from, &to),
-                    identity::Op::Foreign { .. } => {
-                        return Err(Refusal::new(
-                            reason::UNSUPPORTED,
-                            "no foreign accounts here",
-                        ));
-                    }
+                    identity::Ask::RegisterProgram { program } => program,
+                    identity::Ask::RenameProgram { from, to } => return rename(ctx, &from, &to),
                 };
                 let closed: Option<u64> = ctx.record([b"#closed/", program.as_bytes()].concat())?;
                 if closed.is_some_and(|number| number != 0) {
@@ -77,9 +72,9 @@ mod program {
                 }
                 return Ok(());
             }
-            let (key, account): (Vec<u8>, identity::AccountNumber) = abi::decode(payload)?;
+            let (key, account): (Vec<u8>, AccountNumber) = abi::decode(payload)?;
             ctx.set(key, abi::encode(&account));
-            if account == identity::AccountNumber::MAX {
+            if account == AccountNumber::MAX {
                 return Err(Refusal::new(
                     reason::INVALID_INPUT,
                     "no account is numbered so",
@@ -122,25 +117,17 @@ mod program {
 
         fn query(ctx: &mut Query, env: &Env, request: &[u8]) -> Result<(), Refusal> {
             let key = match abi::decode(request)? {
-                identity::Query::Account(key) => key,
-                identity::Query::OfProgram(program) => program_key(&program),
-                identity::Query::Runs { program, account } => {
+                identity::Read::Account(key) => key,
+                identity::Read::OfProgram(program) => program_key(&program),
+                identity::Read::Runs { program, account } => {
                     let runs: Option<u64> = ctx.record([b"#runs/", program.as_bytes()].concat())?;
                     let crosspond = env.roles.get(abi::role::CROSSPOND) == Some(&program);
-                    let foreign = crosspond && account >= identity::FOREIGN;
+                    let foreign = crosspond && account >= FOREIGN;
                     if runs != Some(account) && !foreign {
                         return Err(Refusal::new(reason::UNAUTHORIZED, program));
                     }
                     ctx.respond(abi::encode(&identity::Reply::Account(Some(account))));
                     return Ok(());
-                }
-                identity::Query::Profile(_)
-                | identity::Query::Profiles { .. }
-                | identity::Query::OfForeign { .. } => {
-                    return Err(Refusal::new(
-                        reason::UNSUPPORTED,
-                        "this identity names no one",
-                    ));
                 }
             };
             let account = ctx.get(&key).map(|bytes| abi::decode(&bytes)).transpose()?;

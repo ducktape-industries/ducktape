@@ -180,7 +180,7 @@ fn an_epoch_boundary_reseats_the_validators() {
         peers[0]
             .submit(frame(&alice, vec![set(b"epoch", b"0")]))
             .await;
-        let promote = validators::Op::Vote(validators::Motion::Promote {
+        let promote = fixture_valset::Op::Vote(fixture_valset::Motion::Promote {
             key: member(&keys[3]).key,
         });
         for frame in [enroll(&keys[3]), enroll(&keys[4]), valset(&alice, &promote)] {
@@ -259,7 +259,7 @@ fn the_new_epochs_first_view_finalizes_while_its_newcomer_is_cut_off() {
         .await;
 
         let alice = key(11);
-        let promote = validators::Op::Vote(validators::Motion::Promote {
+        let promote = fixture_valset::Op::Vote(fixture_valset::Motion::Promote {
             key: member(&newcomer).key,
         });
         for frame in [enroll(&newcomer), valset(&alice, &promote)] {

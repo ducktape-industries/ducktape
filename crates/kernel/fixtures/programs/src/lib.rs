@@ -1,4 +1,4 @@
-use abi::{ProgramId, role::programs};
+use abi::{ProgramId, kernel::programs};
 use borsh::{BorshDeserialize, BorshSerialize};
 
 #[derive(BorshSerialize, BorshDeserialize)]
@@ -33,8 +33,8 @@ pub fn rename_key(program: &str) -> Vec<u8> {
 
 #[cfg(target_arch = "wasm32")]
 mod program {
-    use abi::role::access::{Need, Resource};
-    use abi::{Env, ProgramId, Refusal, Roles, Scan, reason, role::programs};
+    use abi::kernel::access::{Need, Resource};
+    use abi::{Env, ProgramId, Refusal, Roles, Scan, kernel::programs, reason};
     use program::{Execute, Program, Query, Reads};
 
     use crate::{Change, ROLES, hook_key, key, rename_key};
@@ -111,22 +111,22 @@ mod program {
 
         fn query(ctx: &mut Query, _env: &Env, request: &[u8]) -> Result<(), Refusal> {
             let reply = match abi::decode(request)? {
-                programs::Query::At(_) => programs::Reply::Programs(
+                programs::Read::At(_) => programs::Reply::Programs(
                     ctx.scan(Scan::prefix(b"p/"))
                         .into_iter()
                         .map(|entry| abi::decode(&entry.value))
                         .collect::<Result<Vec<programs::Entry>, Refusal>>()?,
                 ),
-                programs::Query::Roles => {
+                programs::Read::Roles => {
                     programs::Reply::Roles(ctx.record(ROLES)?.unwrap_or_default())
                 }
-                programs::Query::Hooks(_) => programs::Reply::Hooks(
+                programs::Read::Hooks(_) => programs::Reply::Hooks(
                     ctx.scan(Scan::prefix(b"h/"))
                         .into_iter()
                         .map(|entry| String::from_utf8_lossy(&entry.key[2..]).into_owned())
                         .collect(),
                 ),
-                programs::Query::Renames(_) => programs::Reply::Renames(
+                programs::Read::Renames(_) => programs::Reply::Renames(
                     ctx.scan(Scan::prefix(b"r/"))
                         .into_iter()
                         .map(|entry| {

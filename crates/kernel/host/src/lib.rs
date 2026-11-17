@@ -17,9 +17,10 @@ use std::time::{Duration, Instant};
 
 pub use abi::Roles;
 use abi::{
-    BlobId, Cause, Env, HashKind, Invocation, ItemRef, Origin, Outcome, Principal, ProgramCall,
-    ProgramId, Receipt, Refusal, Root, Scan, carrier, hook, reason, rename,
-    role::{self, access, identity, ownership, programs, validators},
+    AccountNumber, BlobId, Cause, Env, HashKind, Invocation, ItemRef, Origin, Outcome, Principal,
+    ProgramCall, ProgramId, Receipt, Refusal, Root, Scan, carrier, hook,
+    kernel::{access, ownership, programs, validators},
+    reason, rename, role,
 };
 use blob::{Blobs, Layered, Stage, Tidier};
 use commonware_runtime::Spawner;
@@ -382,7 +383,7 @@ enum Submitted {
     Stale(Receipt),
     Carried {
         receipt: Receipt,
-        account: Option<identity::AccountNumber>,
+        account: Option<AccountNumber>,
     },
 }
 
@@ -391,7 +392,7 @@ pub(crate) struct Accounts(BTreeMap<Vec<u8>, Asked>);
 
 struct Asked {
     code: Option<BlobId>,
-    reply: std::result::Result<Option<identity::AccountNumber>, Refusal>,
+    reply: std::result::Result<Option<AccountNumber>, Refusal>,
     reads: ReadSet,
     mark: u64,
 }
@@ -1625,7 +1626,7 @@ where
     async fn sender(
         &self,
         program: &str,
-        acting: Option<identity::AccountNumber>,
+        acting: Option<AccountNumber>,
         own: &Sender,
         height: u64,
         time: u64,
@@ -1646,7 +1647,7 @@ where
     async fn run_by(
         &self,
         program: &str,
-        account: identity::AccountNumber,
+        account: AccountNumber,
         height: u64,
         time: u64,
         overlay: &Overlay,
@@ -1677,7 +1678,7 @@ where
         time: u64,
         overlay: &Overlay,
         stage: &Stage,
-    ) -> Result<std::result::Result<Option<identity::AccountNumber>, Refusal>> {
+    ) -> Result<std::result::Result<Option<AccountNumber>, Refusal>> {
         let code = self.loaded.code(self.role(role::IDENTITY)?);
         let key = abi::encode(&asked);
         if let Some(known) = accounts.0.get(&key)
@@ -1714,7 +1715,7 @@ where
         overlay: &Overlay,
         stage: &Stage,
         fuel: &mut Option<u64>,
-    ) -> Result<std::result::Result<Option<identity::AccountNumber>, Refusal>> {
+    ) -> Result<std::result::Result<Option<AccountNumber>, Refusal>> {
         let world = self.world(height, time);
         self.account_in(asked, world, overlay, stage, fuel).await
     }
@@ -1726,7 +1727,7 @@ where
         overlay: &'w Overlay,
         stage: &'w Stage,
         fuel: &mut Option<u64>,
-    ) -> Result<std::result::Result<Option<identity::AccountNumber>, Refusal>> {
+    ) -> Result<std::result::Result<Option<AccountNumber>, Refusal>> {
         let read = abi::kernel::Read::Identity(asked.clone());
         let reply = unit::kernel_read(world, vec![overlay], stage, read, fuel).await?;
         Ok(reply.and_then(|bytes| match abi::decode(&bytes) {
@@ -3049,7 +3050,7 @@ fn put_code(overlay: &mut Overlay, stage: &mut Stage, code: &[u8]) -> BlobId {
 struct Carried {
     act: carrier::Act,
     signer: Vec<u8>,
-    account: Option<identity::AccountNumber>,
+    account: Option<AccountNumber>,
     client: Option<String>,
 }
 

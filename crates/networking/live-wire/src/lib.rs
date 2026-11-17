@@ -4,8 +4,8 @@
 
 use std::time::Duration;
 
+pub use abi::AccountNumber as Account;
 pub use abi::Scheme;
-pub use abi::role::identity::AccountNumber as Account;
 use borsh::{BorshDeserialize, BorshSerialize};
 
 /// The QUIC ALPN a client dials the node's live socket (`run --live`) with.

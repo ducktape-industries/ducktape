@@ -27,7 +27,7 @@ governor = { workspace = true }
 halo = { workspace = true }
 hex = "0.4"
 # the identity Admission the node's key signs to consent to an account
-identity = { workspace = true }
+identity-contract = { workspace = true }
 keyscheme = { workspace = true }
 light = { workspace = true }
 live-wire = { workspace = true }
@@ -77,7 +77,8 @@ tower = { version = "0.5", features = ["util"] }
 crosspond = { workspace = true, features = ["program"] }
 fixture-awaiter = { path = "../kernel/fixtures/awaiter" }
 fixture-crosspond = { path = "../kernel/fixtures/crosspond" }
-fixture-egress = { path = "../kernel/fixtures/egress" }
+crosspond-contract = { workspace = true }
+egress-contract = { workspace = true }
 fixture-oracle = { path = "../kernel/fixtures/oracle" }
 fixture-programs = { path = "../kernel/fixtures/programs" }
 fixture-probe = { path = "../kernel/fixtures/probe" }

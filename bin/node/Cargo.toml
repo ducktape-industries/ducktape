@@ -21,7 +21,8 @@ files = { workspace = true }
 futures = { workspace = true }
 hex = "0.4"
 host = { workspace = true }
-identity = { workspace = true }
+identity-contract = { workspace = true }
+valset-contract = { workspace = true }
 keyscheme = { workspace = true }
 keystore = { workspace = true }
 node = { workspace = true }
@@ -30,7 +31,7 @@ noded = { workspace = true }
 node-client = { workspace = true }
 node-home = { workspace = true }
 light = { workspace = true }
-programs = { workspace = true }
+programs-contract = { workspace = true }
 programs-sdk = { workspace = true }
 rand = { version = "0.10", features = ["sys_rng"] }
 rand_core = { workspace = true }

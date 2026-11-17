@@ -1,8 +1,8 @@
 //! A program whose execute awaits: it calls `target` with each ask, as itself, as an account it
 //! runs or carrying that account's op, one after another or all together, keeps each answer, and
 //! outputs them with the height it finished at, the client it read then and the heap it kept.
-use abi::role::awaits::Answer;
-use abi::role::identity::AccountNumber;
+use abi::AccountNumber;
+use abi::kernel::awaits::Answer;
 use borsh::{BorshDeserialize, BorshSerialize};
 
 pub const ANSWERS: &[u8] = b"answers";
@@ -34,8 +34,8 @@ mod program {
     use core::task::Poll;
 
     use abi::Env;
-    use abi::role::access::{Need, Resource};
-    use abi::role::awaits::Answer;
+    use abi::kernel::access::{Need, Resource};
+    use abi::kernel::awaits::Answer;
     use abi::{ProgramReply, Refusal, reason};
     use program::awaiting::{AwaitingProgram, Call, Ctx};
     use program::{Query, Reads as _};

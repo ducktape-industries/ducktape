@@ -50,7 +50,10 @@ fn a_swap_takes_over_from_the_old_codes_last_head_and_only_a_fresh_load_is_place
     let old = placed(3, "model", b"old");
     let new = placed(4, "model", b"new");
     assert_eq!(taking_over(Some((&old, 40)), None, &old, 45), None);
-    assert_eq!(taking_over(Some((&old, 40)), None, &new, 45), Some((40, None)));
+    assert_eq!(
+        taking_over(Some((&old, 40)), None, &new, 45),
+        Some((40, None))
+    );
     assert_eq!(taking_over(None, Some(40), &new, 46), Some((40, None)));
     assert_eq!(
         taking_over(None, None, &new, 45),

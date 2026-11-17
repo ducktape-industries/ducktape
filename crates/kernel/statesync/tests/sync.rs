@@ -8,10 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use abi::{
-    BlobId, HostOp, role,
-    role::{halo, validators},
-};
+use abi::{BlobId, HostOp, kernel::validators, role, role::halo};
 use commonware_codec::{Decode as _, Encode as _, EncodeSize as _};
 use commonware_consensus::marshal::Start;
 use commonware_consensus::simplex::scheme::ed25519::Scheme;
@@ -118,7 +115,10 @@ fn genesis(members: &[validators::Member]) -> Genesis {
                 program: "halo".into(),
                 roles: roles_of("halo"),
                 code: HALO.to_vec(),
-                params: abi::encode(&halo::Genesis { lanes: Vec::new(), codes: Vec::new() }),
+                params: abi::encode(&halo::Genesis {
+                    lanes: Vec::new(),
+                    codes: Vec::new(),
+                }),
             },
             Founding {
                 program: "access".into(),
@@ -134,7 +134,7 @@ fn genesis(members: &[validators::Member]) -> Genesis {
         time: TIME,
         member_cap: 16,
         namespaces: Vec::new(),
-        queries: abi::role::validators::QueryPolicy::Signed,
+        queries: abi::kernel::validators::QueryPolicy::Signed,
     }
 }
 
@@ -708,7 +708,7 @@ fn a_tip_certificate_verifies_against_the_validators_not_the_members() {
         let residents: Vec<_> = (21..=23).map(|seed| member(&key(seed))).collect();
         let enrolls = (21..=23).map(|seed| {
             let resident = key(seed);
-            let enroll = validators::Op::Enroll {
+            let enroll = fixture_valset::Op::Enroll {
                 address: member(&resident).address,
                 halo: member(&resident).halo,
                 invite: None,

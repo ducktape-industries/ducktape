@@ -1,4 +1,4 @@
-use abi::role::validators::MAX_MEMBERS;
+use abi::kernel::validators::MAX_MEMBERS;
 use commonware_codec::EncodeSize as _;
 use commonware_codec::types::lazy::Lazy;
 use commonware_consensus::simplex::scheme::ed25519::Scheme;

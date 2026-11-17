@@ -10,9 +10,9 @@ use std::time::{Duration, SystemTime};
 
 use abi::Outcome;
 use abi::Scan;
+use abi::carrier::valset::{Grant, INVITE_NAMESPACE, Invite};
 use abi::carrier::{self, valset};
 use abi::role;
-use abi::role::validators::{Grant, INVITE_NAMESPACE, Invite};
 use blob::contract::{BUNDLES, Bundle};
 use blob::service::Fetched;
 use commonware_codec::Encode as _;

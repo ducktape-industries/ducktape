@@ -5,8 +5,8 @@
 //! port, writes each packet's settled row once its result is final, writes a low row when told,
 //! keeps each low-water proof a delivery carried, and keeps each ack it is given and drops the
 //! packet it acks.
-use abi::role::crosspond::LinkId;
-use abi::role::identity::{AccountNumber, FOREIGN};
+use abi::carrier::crosspond::LinkId;
+use abi::{AccountNumber, FOREIGN};
 use borsh::{BorshDeserialize, BorshSerialize};
 
 pub const SETTLE: u8 = 0xff;
@@ -106,12 +106,12 @@ fn varint(bytes: &[u8]) -> Option<u64> {
 
 #[cfg(target_arch = "wasm32")]
 mod program {
-    use abi::role::access::{Need, Resource};
-    use abi::role::crosspond::{
+    use abi::kernel::access::{Need, Resource};
+    use abi::{Cause, Env, Message, Outcome, Refusal, Scan, reason};
+    use crosspond_contract::{
         Acked, Header, Link, LinkId, Op, Packet, Proven, Query as Ask, Receipt, Reply, Settled,
         commitment_key, low_key, settled_key,
     };
-    use abi::{Cause, Env, Message, Outcome, Refusal, Scan, reason};
     use program::{Execute, Program, Query, Reads};
 
     use crate::{

@@ -2,7 +2,8 @@
 //! `KernelRead`, below it as the `Execute` and `Query` bytes the roles' interfaces carried, and a
 //! block applies to the same state either way.
 use abi::carrier;
-use abi::role::{self, halo, validators};
+use abi::kernel::validators;
+use abi::role::{self, halo};
 use abi::{Outcome, Receipt, Root};
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
 use fixture_wasm::{AWAITS, BLOBS as BLOBS_PROGRAM, HALO, IDENTITY, PROGRAMS, VALSET};

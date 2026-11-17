@@ -17,8 +17,8 @@ use tokio::process::{Child, Command};
 use tokio::sync::{oneshot, watch};
 
 use super::compute::Talk;
-use super::compute::cache::Cache;
 use super::compute::backend::log_end;
+use super::compute::cache::Cache;
 use super::compute::decide::{Ending, last_line};
 use super::compute::load::{self, Evictable, Free, Running, Seen, Stall, Tracked};
 use super::compute::run::{self as confined_run, Asked, Heard};
@@ -157,7 +157,10 @@ impl Processes {
     }
 
     fn confining(&self) -> MutexGuard<'_, BTreeMap<Key, Arc<Confining>>> {
-        self.0.confined.lock().unwrap_or_else(PoisonError::into_inner)
+        self.0
+            .confined
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn numbered(&self) -> u64 {
@@ -285,13 +288,15 @@ impl Processes {
         let mut heard = run.heard.lock().await;
         let changed = heard.changed();
         let moved = match every_ms {
-            Some(every) => match tokio::time::timeout(Duration::from_millis(every), changed).await {
-                Ok(moved) => moved,
-                Err(_) => {
-                    self.beat(run);
-                    return Ok(logged(&run.log));
+            Some(every) => {
+                match tokio::time::timeout(Duration::from_millis(every), changed).await {
+                    Ok(moved) => moved,
+                    Err(_) => {
+                        self.beat(run);
+                        return Ok(logged(&run.log));
+                    }
                 }
-            },
+            }
             None => changed.await,
         };
         moved.map_err(|_| failed(format!("run {} was let go before it kept", key.1)))?;
@@ -325,7 +330,13 @@ impl Processes {
             disk: load::disk_free(dir),
         };
         let largest = self.0.seen.largest();
-        load::admitted(&free, largest, self.running(), &admit.unstarted, &admit.queued)
+        load::admitted(
+            &free,
+            largest,
+            self.running(),
+            &admit.unstarted,
+            &admit.queued,
+        )
     }
 
     fn running(&self) -> Running {
@@ -384,7 +395,11 @@ impl Processes {
         let Some(run) = found else {
             return;
         };
-        let stop = run.stop.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let stop = run
+            .stop
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
         let sent = stop.is_some_and(|stop| stop.send(Ending::Evicted).is_ok());
         tracing::warn!(
             target: super::compute::TARGET,
@@ -476,7 +491,11 @@ fn stoppable(run: &Confining) -> bool {
 }
 
 fn confined_stop(run: &Confining) -> Stopped {
-    let stop = run.stop.lock().unwrap_or_else(PoisonError::into_inner).take();
+    let stop = run
+        .stop
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
     let stopped = stop.is_some_and(|stop| stop.send(Ending::Stopped).is_ok());
     Stopped {
         stopped,

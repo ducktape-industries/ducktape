@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use abi::role::validators;
+use abi::kernel::validators;
 use abi::{BlobId, Origin, ProgramId, Refusal, Roles, Root, Scan, reason};
 use blob::{Blobs, Stage};
 use commonware_runtime::Spawner;

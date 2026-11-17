@@ -45,7 +45,9 @@ fn a_name_with_no_public_address_does_not_resolve() {
         .build()
         .unwrap();
     let resolved = runtime.block_on(PublicOnly.resolve("localhost".parse().unwrap()));
-    let error = resolved.err().expect("localhost has only loopback addresses");
+    let error = resolved
+        .err()
+        .expect("localhost has only loopback addresses");
     assert_eq!(error.to_string(), "localhost has no public address");
 }
 
@@ -67,7 +69,10 @@ fn a_refusal_keeps_every_cause_of_the_error_that_made_it() {
     );
 }
 
-fn held(streams: &Streams, stream: u64) -> futures::channel::mpsc::UnboundedSender<std::io::Result<bytes::Bytes>> {
+fn held(
+    streams: &Streams,
+    stream: u64,
+) -> futures::channel::mpsc::UnboundedSender<std::io::Result<bytes::Bytes>> {
     let (send, chunks) = futures::channel::mpsc::unbounded();
     let body = reqwest::Body::wrap_stream(chunks);
     let response = reqwest::Response::from(axum::http::Response::new(body));

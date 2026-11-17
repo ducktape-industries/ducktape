@@ -10,3 +10,4 @@ crate-type = ["cdylib", "rlib"]
 abi = { workspace = true }
 program = { workspace = true }
 borsh = { workspace = true }
+crosspond-contract = { workspace = true }

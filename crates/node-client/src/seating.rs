@@ -3,8 +3,8 @@
 
 use abi::carrier::{self, valset};
 use abi::chain::Layer;
+use abi::kernel::validators::Member;
 use abi::role;
-use abi::role::validators::Member;
 use abi::{ProgramId, Refusal, reason};
 use chain_frame::frame::Frame;
 use commonware_codec::DecodeExt as _;
@@ -111,7 +111,7 @@ fn corrupt(sentence: String) -> Error {
 #[cfg(test)]
 mod tests {
     use abi::carrier::{self, valset};
-    use abi::role::validators::Member;
+    use abi::kernel::validators::Member;
     use commonware_cryptography::Signer as _;
     use commonware_cryptography::ed25519::PrivateKey;
 

@@ -9,7 +9,7 @@ use std::path::Path;
 use std::time::UNIX_EPOCH;
 
 use abi::Receipt;
-use abi::{BlobId, Origin, ProgramId, Refusal, role::validators};
+use abi::{BlobId, Origin, ProgramId, Refusal, kernel::validators};
 use commonware_cryptography::Digestible as _;
 use commonware_runtime::Spawner;
 use commonware_storage::Context;

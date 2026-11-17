@@ -5,8 +5,10 @@ use std::sync::Arc;
 use abi::Receipt;
 use abi::{
     Blob, BlobHeader, BlobId, Cause, CryptoOp, CryptoReply, Entry, Env, HashKind, HostOp,
-    HostReply, ItemRef, Message, Origin, Outcome, Principal, Refusal, Scan, Scheme, hook, reason,
-    role::{self, halo, identity, programs, validators},
+    HostReply, ItemRef, Message, Origin, Outcome, Principal, Refusal, Scan, Scheme, hook,
+    kernel::{identity, programs, validators},
+    reason,
+    role::{self, halo},
 };
 use blob::contract as blobs;
 use commonware_codec::Encode as _;
@@ -131,7 +133,7 @@ fn genesis(programs: Vec<Founding>) -> Genesis {
         time: TIME,
         member_cap: 16,
         namespaces: Vec::new(),
-        queries: abi::role::validators::QueryPolicy::Signed,
+        queries: abi::kernel::validators::QueryPolicy::Signed,
     }
 }
 
@@ -192,7 +194,7 @@ fn submit(target: &str, payload: Vec<u8>) -> Submission {
 }
 
 fn enroll(key: &[u8], address: &str) -> Submission {
-    let enroll = validators::Op::Enroll {
+    let enroll = fixture_valset::Op::Enroll {
         address: Some(address.to_owned()),
         halo: address.to_owned(),
         invite: None,
@@ -204,8 +206,8 @@ fn enroll(key: &[u8], address: &str) -> Submission {
 }
 
 fn promote(key: &[u8]) -> Submission {
-    let motion = validators::Motion::Promote { key: key.to_vec() };
-    submit("valset", abi::encode(&validators::Op::Vote(motion)))
+    let motion = fixture_valset::Motion::Promote { key: key.to_vec() };
+    submit("valset", abi::encode(&fixture_valset::Op::Vote(motion)))
 }
 
 fn anchor(height: u64) -> Tip {
@@ -323,7 +325,7 @@ fn answers(bytes: &[u8]) -> Vec<Reply> {
 
 /// The account identity says `program` runs as.
 async fn account_of(host: &Host<Ctx>, program: &str) -> Option<u64> {
-    let asked = identity::Query::OfProgram(program.into());
+    let asked = identity::Read::OfProgram(program.into());
     let reply = host
         .query(
             Layer::Confirmed,
@@ -335,10 +337,8 @@ async fn account_of(host: &Host<Ctx>, program: &str) -> Option<u64> {
         .await
         .unwrap()
         .unwrap();
-    match abi::decode(&reply).unwrap() {
-        identity::Reply::Account(account) => account,
-        other => panic!("{other:?}"),
-    }
+    let identity::Reply::Account(account) = abi::decode(&reply).unwrap();
+    account
 }
 
 async fn ask_over(
@@ -647,11 +647,11 @@ fn the_halo_role_opens_a_lane_on_the_validators_vote_alone() {
             name: "third".into(),
             cap: halo::Class::Member,
         });
-        let motion = validators::Motion::Role {
+        let motion = fixture_valset::Motion::Role {
             role: role::HALO.into(),
             op: open.clone(),
         };
-        let voted = submit("valset", abi::encode(&validators::Op::Vote(motion)));
+        let voted = submit("valset", abi::encode(&fixture_valset::Op::Vote(motion)));
         let applied = host
             .apply(block(1, vec![submit("halo", open), voted]))
             .await
@@ -668,8 +668,8 @@ fn the_halo_role_opens_a_lane_on_the_validators_vote_alone() {
 }
 
 /// The validators' vote on `motion`, through the fixture valset: its receipt.
-async fn vote(host: &mut Host<Ctx>, height: u64, motion: validators::Motion) -> Receipt {
-    let voted = submit("valset", abi::encode(&validators::Op::Vote(motion)));
+async fn vote(host: &mut Host<Ctx>, height: u64, motion: fixture_valset::Motion) -> Receipt {
+    let voted = submit("valset", abi::encode(&fixture_valset::Op::Vote(motion)));
     let mut applied = host.apply(block(height, vec![voted])).await.unwrap();
     applied.submissions.remove(0)
 }
@@ -680,7 +680,7 @@ fn a_role_motion_runs_its_op_on_the_program_bound_to_the_role() {
         let dir = tempfile::tempdir().unwrap();
         let mut host = found(context.child("found"), "net", dir.path(), standard()).await;
         let relay = host.programs().unwrap()["ping"];
-        let motion = validators::Motion::Role {
+        let motion = fixture_valset::Motion::Role {
             role: role::PROGRAMS.into(),
             op: change("echo", relay, Vec::new()),
         };
@@ -688,7 +688,7 @@ fn a_role_motion_runs_its_op_on_the_program_bound_to_the_role() {
         host.apply(block(2, Vec::new())).await.unwrap();
         assert_eq!(host.programs().unwrap()["echo"], relay);
 
-        let motion = validators::Motion::Role {
+        let motion = fixture_valset::Motion::Role {
             role: "ledger".into(),
             op: Vec::new(),
         };
@@ -840,7 +840,7 @@ fn dropping_a_program_drops_every_role_it_filled_in_the_same_block() {
 }
 
 async fn halo_vote(host: &mut Host<Ctx>, height: u64, op: &halo::Op) -> Receipt {
-    let motion = validators::Motion::Role {
+    let motion = fixture_valset::Motion::Role {
         role: role::HALO.into(),
         op: abi::encode(op),
     };
@@ -2085,7 +2085,7 @@ fn an_epoch_is_recorded_as_the_block_ending_the_one_before_commits() {
             .into_iter()
             .map(|receipt| receipt.outcome)
             .collect();
-        let enacted = ok(&abi::encode(&validators::Voted::Enacted));
+        let enacted = ok(&abi::encode(&fixture_valset::Voted::Enacted));
         assert_eq!(outcomes, vec![ok(b""), ok(b""), enacted]);
         assert_eq!(host.epoch_members(0).unwrap(), Some(founding.clone()));
         assert_eq!(

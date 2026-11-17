@@ -1,7 +1,7 @@
 //! A program others call: it answers a call at once, with who called it or the origin it saw,
 //! refuses it, or defers it and answers in a later submission that resolves the ticket through the
 //! awaits role.
-use abi::role::awaits::{Answer, Ticket};
+use abi::kernel::awaits::{Answer, Ticket};
 use borsh::{BorshDeserialize, BorshSerialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -24,7 +24,7 @@ pub fn owed_key(ticket: Ticket) -> Vec<u8> {
 
 #[cfg(target_arch = "wasm32")]
 mod program {
-    use abi::role::access::{Need, Resource};
+    use abi::kernel::access::{Need, Resource};
     use abi::{Cause, Env, Refusal, reason};
     use program::{Execute, Program, Query, Reads};
 

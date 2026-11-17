@@ -1,7 +1,8 @@
 //! The account each frame acts as, asked of the identity role: across repeat signers, an account
 //! given or changed mid-block, and an identity write rolled back, the senders and identity's root
 //! are the ones the kernel gave when it asked once per frame.
-use abi::role::{self, halo, validators};
+use abi::kernel::validators;
+use abi::role::{self, halo};
 use abi::{Outcome, Principal};
 use commonware_runtime::{Runner as _, deterministic};
 use fixture_probe::{Reply, Step};

@@ -3,9 +3,9 @@
 //! blobs role holds that blob the kernel holds it for the caller and resumes the frame.
 mod preparation;
 
-use abi::role::awaits::{self, Ticket};
+use abi::kernel::awaits::{self, Ticket};
+use abi::kernel::validators;
 use abi::role::reads::{self, Entry, Op, Read, Row, State};
-use abi::role::validators;
 use abi::{BlobId, Cause, Env, Origin, Outcome, ProgramCall, Receipt, Refusal, Scan, reason, role};
 use blob::Stage;
 use commonware_runtime::Spawner;

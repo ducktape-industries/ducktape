@@ -30,6 +30,7 @@ fixture-identity = { path = "../fixtures/identity" }
 fixture-oracle = { path = "../fixtures/oracle" }
 fixture-ownership = { path = "../fixtures/ownership" }
 fixture-programs = { path = "../fixtures/programs" }
+fixture-scheduler = { path = "../fixtures/scheduler" }
 fixture-probe = { path = "../fixtures/probe" }
 fixture-relay = { path = "../fixtures/relay" }
 fixture-valset = { path = "../fixtures/valset" }

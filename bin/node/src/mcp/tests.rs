@@ -1,11 +1,11 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
-use abi::role::identity::{Category, Kind, Profile, Standing};
 use abi::{BlobId, Outcome, Refusal};
 use borsh_json::Interface;
 use borsh_json::discover;
 use borsh_json::tools::{Described, Told};
+use identity_contract::{Category, Kind, Profile, Standing};
 use serde_json::{Value, json};
 
 use super::{Landed, Network, serve};

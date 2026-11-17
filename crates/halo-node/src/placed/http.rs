@@ -5,7 +5,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use abi::role::egress::http;
+use abi::role::halo::http;
 use abi::{Refusal, reason};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::redirect;
@@ -21,7 +21,9 @@ pub(crate) struct Streams {
 
 impl Streams {
     fn held(&self) -> MutexGuard<'_, HashMap<u64, Held>> {
-        self.held.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.held
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
@@ -97,8 +99,12 @@ fn public_url(target: &str) -> Result<Url, Refusal> {
             format!("the URL does not parse: {error}"),
         )
     })?;
-    let literal = (url.host_str())
-        .and_then(|host| host.trim_start_matches('[').trim_end_matches(']').parse().ok());
+    let literal = (url.host_str()).and_then(|host| {
+        host.trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse()
+            .ok()
+    });
     if literal.is_some_and(|ip: IpAddr| !public(ip)) {
         return Err(Refusal::new(
             reason::INVALID_INPUT,

@@ -11,7 +11,8 @@ use std::net::SocketAddr;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::PathBuf;
 
-use abi::role::validators::{Grant, Invite, Motion, Op, QueryPolicy, Voted};
+use abi::carrier::valset::{Grant, Invite};
+use abi::kernel::validators::QueryPolicy;
 use abi::{BlobId, HashKind, Outcome, Receipt, Scheme, role};
 use clap::{Args, Parser, Subcommand};
 use commonware_cryptography::{Signer as _, ed25519};
@@ -26,6 +27,7 @@ use noded::{
     Client, ConsensusSettings, CpuList, Endpoint, HaloConfig, LoadConfig, LoadSettings, Logs,
     NodeConfig, Settings, Upload, Workspace,
 };
+use valset_contract::{Motion, Op, Voted};
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[global_allocator]
@@ -787,16 +789,16 @@ impl ScheduledSet {
             "none" => None,
             code => Some(blob_id(code)?),
         };
-        let entry = programs::Entry {
+        let entry = programs_contract::Entry {
             program: self.program,
             code: self.code,
             params: hex::decode(&self.params).sentence()?,
         };
-        let scheduled = programs::Scheduled {
+        let scheduled = programs_contract::Scheduled {
             height: self.at,
-            change: programs::Change::Set(entry),
+            change: programs_contract::Change::Set(entry),
         };
-        Ok(abi::encode(&programs::Op::ScheduleOver {
+        Ok(abi::encode(&programs_contract::Op::ScheduleOver {
             scheduled,
             expected,
         }))
@@ -1687,7 +1689,7 @@ fn motion(verb: VoteVerb) -> Result<Motion, String> {
 }
 
 fn registered_halo(text: &str) -> Result<String, String> {
-    abi::role::validators::registered_halo(text).map_err(|refusal| refusal.sentence)?;
+    abi::carrier::valset::registered_halo(text).map_err(|refusal| refusal.sentence)?;
     Ok(text.to_owned())
 }
 
@@ -2262,25 +2264,25 @@ mod tests {
             hex::encode(&op),
             "03e4b006000000000000080000006964656e7469747900d7b70d38569bb0358681a14b5b7e9c24e38a4492e3ab3c1ccb1108fcb9b1370c0000000001001e4d25ba830def4c9f5ef690d4dfed9b6994c9ced476fae329b7e40ea762f9fd"
         );
-        let decoded: programs::Op = abi::decode(&op).unwrap();
+        let decoded: programs_contract::Op = abi::decode(&op).unwrap();
         assert_eq!(abi::encode(&decoded), op);
         let Ok(Motion::Role { op: fresh, .. }) = vote("none", "") else {
             panic!("not a role motion");
         };
-        let fresh: programs::Op = abi::decode(&fresh).unwrap();
+        let fresh: programs_contract::Op = abi::decode(&fresh).unwrap();
         assert!(matches!(
             fresh,
-            programs::Op::ScheduleOver { expected: None, .. }
+            programs_contract::Op::ScheduleOver { expected: None, .. }
         ));
         assert!(vote(&live["sha256:".len()..], "").is_err());
         let Ok(Motion::Role { op: carried, .. }) = vote(live, "0aff") else {
             panic!("not a role motion");
         };
-        let carried: programs::Op = abi::decode(&carried).unwrap();
-        let programs::Op::ScheduleOver { scheduled, .. } = carried else {
+        let carried: programs_contract::Op = abi::decode(&carried).unwrap();
+        let programs_contract::Op::ScheduleOver { scheduled, .. } = carried else {
             panic!("not a schedule-over");
         };
-        let programs::Change::Set(entry) = scheduled.change else {
+        let programs_contract::Change::Set(entry) = scheduled.change else {
             panic!("not a set");
         };
         assert_eq!(entry.params, [0x0a, 0xff]);

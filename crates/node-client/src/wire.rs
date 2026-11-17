@@ -189,7 +189,7 @@ pub struct Offered {
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct Join {
     pub node: String,
-    pub owner: abi::role::identity::AccountNumber,
+    pub owner: abi::AccountNumber,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -465,7 +465,7 @@ pub enum HaloSelf {
 }
 
 pub mod activity {
-    use abi::role::identity::AccountNumber;
+    use abi::AccountNumber;
     use abi::{ProgramId, Refusal};
     use borsh::{BorshDeserialize, BorshSerialize};
 

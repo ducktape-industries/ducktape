@@ -3,8 +3,8 @@
 
 #[cfg(target_arch = "wasm32")]
 mod program {
-    use abi::role::access::{Need, Resource};
-    use abi::role::awaits::{Answer, Call, FrameId, Op, Query as Ask, Reply, Ticket, TicketRow};
+    use abi::kernel::access::{Need, Resource};
+    use abi::kernel::awaits::{Answer, Ask as Op, Call, FrameId, Read, Reply, Ticket, TicketRow};
     use abi::{Env, Origin, ProgramId, Refusal, Scan, reason};
     use program::{Execute, Program, Query, Reads};
 
@@ -137,15 +137,8 @@ mod program {
         }
 
         fn query(ctx: &mut Query, _env: &Env, request: &[u8]) -> Result<(), Refusal> {
-            let reply = match abi::decode(request)? {
-                Ask::Ticket { ticket } => Reply::Ticket(ctx.record(ticket_key(ticket))?),
-                Ask::Owed { .. } => {
-                    return Err(Refusal::new(
-                        reason::UNSUPPORTED,
-                        "the fixture lists no tickets",
-                    ));
-                }
-            };
+            let Read::Ticket { ticket } = abi::decode(request)?;
+            let reply = Reply::Ticket(ctx.record(ticket_key(ticket))?);
             ctx.respond(abi::encode(&reply));
             Ok(())
         }

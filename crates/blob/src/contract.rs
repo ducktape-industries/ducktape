@@ -1,8 +1,8 @@
 // The blobs program's contract: its ops, queries and replies, the bundle it records, and the
 // keys it records them under. The blobs program, the host's Held check and the node's watcher read it.
 
+use abi::AccountNumber;
 use abi::BlobId;
-use abi::role::identity::AccountNumber;
 use borsh::{BorshDeserialize, BorshSchema, BorshSerialize};
 
 use crate::{Collision, id_of, parse};

@@ -2,9 +2,9 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
-use abi::role::awaits::{Answer, FrameId, Ticket};
-use abi::role::identity::AccountNumber;
-use abi::role::ownership::{self, Write};
+use abi::AccountNumber;
+use abi::kernel::awaits::{Answer, FrameId, Ticket};
+use abi::kernel::ownership::{self, Write};
 use abi::{
     BlobId, Cause, Env, HostOp, HostReply, Invocation, ItemRef, Message, Origin, Outcome,
     ProgramCall, ProgramId, Receipt, Refusal, Roles, reason, role,

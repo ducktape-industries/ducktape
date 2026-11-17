@@ -1,7 +1,8 @@
 //! A block's apply never waits on the blob store's tidy: a round held mid-copy leaves every block
 //! free to apply, and the round finishes its move once let go.
 use abi::HashKind;
-use abi::role::{self, halo, validators};
+use abi::kernel::validators;
+use abi::role::{self, halo};
 use commonware_runtime::{Metrics as _, Runner as _, Supervisor as _, deterministic};
 use fixture_wasm::{ACCESS, AWAITS, BLOBS as BLOBS_PROGRAM, HALO, IDENTITY, PROGRAMS, VALSET};
 use host::{BLOBS_DIR, Block, BlockId, Founding, Genesis, Host, Limits};
@@ -49,7 +50,10 @@ fn genesis() -> Genesis {
             founding(
                 "halo",
                 HALO,
-                abi::encode(&halo::Genesis { lanes: Vec::new(), codes: Vec::new() }),
+                abi::encode(&halo::Genesis {
+                    lanes: Vec::new(),
+                    codes: Vec::new(),
+                }),
             ),
             founding("access", ACCESS, Vec::new()),
         ],
@@ -60,7 +64,7 @@ fn genesis() -> Genesis {
         time: TIME,
         member_cap: 16,
         namespaces: Vec::new(),
-        queries: abi::role::validators::QueryPolicy::Signed,
+        queries: abi::kernel::validators::QueryPolicy::Signed,
     }
 }
 

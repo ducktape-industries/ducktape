@@ -384,7 +384,7 @@ pub async fn consent(
         .bound(role::IDENTITY)
         .map_err(|refusal| refusal.sentence)?
         .to_owned();
-    let query = identity::Query::Generation { key: key.clone() };
+    let query = identity_contract::Query::Generation { key: key.clone() };
     let request = abi::encode(&query);
     let answer = ask(
         client,
@@ -396,11 +396,11 @@ pub async fn consent(
     )
     .await?;
     let generation = match abi::decode(&answer).map_err(|refusal| refusal.sentence)? {
-        identity::Reply::Generation(generation) => generation,
+        identity_contract::Reply::Generation(generation) => generation,
         _ => return Err(format!("program {program} answered no generation")),
     };
     let expires_at = asked.expires.unwrap_or(u64::MAX);
-    let admission = identity::Admission {
+    let admission = identity_contract::Admission {
         network: status.network.into_bytes(),
         scheme: asked.scheme,
         key,
@@ -411,8 +411,8 @@ pub async fn consent(
     Ok(signed(signer, &admission))
 }
 
-pub fn signed(signer: &ed25519::PrivateKey, admission: &identity::Admission) -> Value {
-    let proof = signer.sign(identity::CONSENT_NAMESPACE, &admission.preimage());
+pub fn signed(signer: &ed25519::PrivateKey, admission: &identity_contract::Admission) -> Value {
+    let proof = signer.sign(identity_contract::CONSENT_NAMESPACE, &admission.preimage());
     json!({
         "key": hex::encode(signer.public_key().as_ref()),
         "account": admission.account,
@@ -571,7 +571,7 @@ mod tests {
     #[test]
     fn a_consent_verifies_over_identitys_admission_as_the_network_checks_it() {
         let signer = ed25519::PrivateKey::from_seed(7);
-        let admission = identity::Admission {
+        let admission = identity_contract::Admission {
             network: b"sealpond".to_vec(),
             scheme: Scheme::Ed25519,
             key: signer.public_key().as_ref().to_vec(),
@@ -588,13 +588,13 @@ mod tests {
         let verifies = |preimage: &[u8]| {
             keyscheme::KeyScheme::Ed25519.verify(
                 &key,
-                identity::CONSENT_NAMESPACE,
+                identity_contract::CONSENT_NAMESPACE,
                 preimage,
                 &proof,
             )
         };
         assert!(verifies(&admission.preimage()));
-        let elsewhere = identity::Admission {
+        let elsewhere = identity_contract::Admission {
             network: b"duckpond".to_vec(),
             ..admission
         };

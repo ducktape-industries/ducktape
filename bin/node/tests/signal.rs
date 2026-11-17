@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 
 use abi::role::halo;
-use fixture_wasm::{ACCESS, AWAITS, BLOBS, EGRESS, HALO, IDENTITY, PROGRAMS, VALSET};
+use fixture_wasm::{ACCESS, AWAITS, BLOBS, HALO, IDENTITY, PROGRAMS, VALSET};
 use futures::StreamExt as _;
 use noded::Client;
 use tokio_tungstenite::tungstenite::Message;
@@ -38,7 +38,7 @@ fn said(command: &mut Command) -> String {
 }
 
 fn founding(root: &Path, key: &str) -> PathBuf {
-    let programs: [(&str, &[u8]); 8] = [
+    let programs: [(&str, &[u8]); 7] = [
         ("programs", PROGRAMS),
         ("valset", VALSET),
         ("identity", IDENTITY),
@@ -46,7 +46,6 @@ fn founding(root: &Path, key: &str) -> PathBuf {
         ("awaits", AWAITS),
         ("halo", HALO),
         ("access", ACCESS),
-        ("egress", EGRESS),
     ];
     for (id, code) in programs {
         std::fs::write(root.join(format!("{id}.wasm")), code).unwrap();
@@ -65,7 +64,10 @@ fn founding(root: &Path, key: &str) -> PathBuf {
     ];
     std::fs::write(
         root.join("halo.params"),
-        abi::encode(&halo::Genesis { lanes, codes: Vec::new() }),
+        abi::encode(&halo::Genesis {
+            lanes,
+            codes: Vec::new(),
+        }),
     )
     .unwrap();
     let holders: Vec<(Vec<u8>, u64)> = Vec::new();
@@ -82,7 +84,7 @@ fn founding(root: &Path, key: &str) -> PathBuf {
          [[programs]]\nid = \"halo\"\ncode = \"halo.wasm\"\nparams = \"halo.params\"\n\
          roles = [\"halo\"]\n\
          [[programs]]\nid = \"access\"\ncode = \"access.wasm\"\nroles = [\"access\"]\n\
-         [[programs]]\nid = \"egress\"\ncode = \"egress.wasm\"\nroles = [\"egress\"]\n"
+         "
     );
     let path = root.join("founding.toml");
     std::fs::write(&path, text).unwrap();
@@ -239,8 +241,8 @@ fn role_votes_report_the_enacted_operations_refusal() {
             panic!("{role}: vote itself refused");
         };
         assert_eq!(
-            abi::decode::<abi::role::validators::Voted>(&voted).unwrap(),
-            abi::role::validators::Voted::Enacted
+            abi::decode::<valset_contract::Voted>(&voted).unwrap(),
+            valset_contract::Voted::Enacted
         );
         let ran = receipt
             .nested

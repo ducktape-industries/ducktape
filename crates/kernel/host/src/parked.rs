@@ -1,6 +1,6 @@
 //! The kernel's record of parked frames, in `$parked`: what each frame runs as and for whom, who
 //! waits on it, its packed memory image as a blob held on the frame's line, and the counters.
-use abi::role::awaits::{FrameId, Ticket};
+use abi::kernel::awaits::{FrameId, Ticket};
 use abi::{BlobId, Cause, HashKind, ItemRef, Origin, Principal, ProgramId, Scan};
 use blob::{Layered, Stage};
 use borsh::{BorshDeserialize, BorshSerialize};

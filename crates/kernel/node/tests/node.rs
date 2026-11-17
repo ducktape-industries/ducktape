@@ -1,9 +1,6 @@
 use std::path::Path;
 
-use abi::{
-    HostOp, HostReply, Message, Outcome, reason, role,
-    role::{halo, validators},
-};
+use abi::{HostOp, HostReply, Message, Outcome, kernel::validators, reason, role, role::halo};
 use commonware_codec::{DecodeExt as _, Encode as _};
 use commonware_cryptography::{Digestible as _, Signer as _, ed25519};
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
@@ -155,7 +152,10 @@ fn genesis(validators: Vec<validators::Member>) -> Genesis {
             founding(
                 "halo",
                 HALO,
-                abi::encode(&halo::Genesis { lanes: Vec::new(), codes: Vec::new() }),
+                abi::encode(&halo::Genesis {
+                    lanes: Vec::new(),
+                    codes: Vec::new(),
+                }),
             ),
             founding("access", ACCESS, Vec::new()),
         ],
@@ -166,7 +166,7 @@ fn genesis(validators: Vec<validators::Member>) -> Genesis {
         time: TIME,
         member_cap: 16,
         namespaces: Vec::new(),
-        queries: abi::role::validators::QueryPolicy::Signed,
+        queries: abi::kernel::validators::QueryPolicy::Signed,
     }
 }
 
@@ -1211,14 +1211,14 @@ fn an_epoch_seats_the_validators_the_boundary_block_leaves() {
         };
 
         let enroll = |key: &ed25519::PrivateKey, address: &str| {
-            let enroll = validators::Op::Enroll {
+            let enroll = fixture_valset::Op::Enroll {
                 address: Some(address.to_owned()),
                 halo: address.to_owned(),
                 invite: None,
             };
             frame(key, "valset", abi::encode(&enroll))
         };
-        let promote = validators::Op::Vote(validators::Motion::Promote {
+        let promote = fixture_valset::Op::Vote(fixture_valset::Motion::Promote {
             key: key(2).public_key().as_ref().to_vec(),
         });
         let seating = [

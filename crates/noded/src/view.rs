@@ -289,7 +289,8 @@ pub(crate) mod tests {
     use std::future::Future;
     use std::sync::Arc;
 
-    use abi::role::{self, halo, validators};
+    use abi::kernel::validators;
+    use abi::role::{self, halo};
     use commonware_cryptography::{Signer as _, ed25519};
     use commonware_runtime::{Runner as _, Supervisor as _, tokio as runtime};
     use consensus::{Network, Timeouts};
@@ -327,7 +328,10 @@ pub(crate) mod tests {
     }
 
     fn genesis(key: &ed25519::PrivateKey) -> Genesis {
-        let lanes = halo::Genesis { lanes: Vec::new(), codes: Vec::new() };
+        let lanes = halo::Genesis {
+            lanes: Vec::new(),
+            codes: Vec::new(),
+        };
         let validator = validators::Member {
             key: key.public_key().as_ref().to_vec(),
             address: Some("v1:1".to_owned()),

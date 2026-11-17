@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["access", "awaiter", "awaits", "egress", "oracle", "ownership", "probe", "probe-batch", "programs", "valset", "relay", "identity", "blobs", "scheduler", "halo", "crosspond", "session"]
+members = ["access", "awaiter", "awaits", "oracle", "ownership", "probe", "probe-batch", "programs", "valset", "relay", "identity", "blobs", "scheduler", "halo", "crosspond", "session"]
 
 [workspace.package]
 version = "0.1.0"
@@ -11,6 +11,11 @@ abi = { path = "../abi" }
 program = { path = "../program" }
 blob = { path = "../../blob" }
 borsh = { version = "1", default-features = false, features = ["derive", "std"] }
+crosspond-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "c9379e835339cb5c9ff259e3e6cc1272c470122a" }
+access-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "c9379e835339cb5c9ff259e3e6cc1272c470122a" }
+
+[patch."duck://duckpond-725bcad1/forge/core"]
+abi = { path = "../abi" }
 
 [profile.release]
 panic = "abort"

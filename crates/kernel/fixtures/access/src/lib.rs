@@ -2,7 +2,7 @@
 //! rules against the owners and defaults each program answers for its own keys, and the role's
 //! queries answered from them.
 use abi::ProgramId;
-use abi::role::access::{Need, Ownership, Party};
+use abi::kernel::access::{Need, Ownership, Party};
 use borsh::{BorshDeserialize, BorshSerialize};
 
 #[derive(BorshSerialize, BorshDeserialize)]
@@ -35,9 +35,8 @@ pub fn readers_key(program: &str) -> Vec<u8> {
 
 #[cfg(target_arch = "wasm32")]
 mod program {
-    use abi::role::access::{
-        Action, Need, Ownership, Party, Query as Ask, Readable, Reader, Reply, Resource, writers,
-    };
+    use abi::carrier::access::{Readable, Reader};
+    use abi::kernel::access::{Action, Need, Ownership, Party, Resource};
     use abi::{Env, Origin, Principal, Refusal, Scan, reason};
     use program::{Execute, Program, Query, Reads};
 
@@ -57,13 +56,17 @@ mod program {
         account.into_iter().chain(program).collect()
     }
 
-    fn check(ctx: &mut Execute, program: &str, actor: &[Party], need: Need) -> Result<(), Refusal> {
-        let listed = writers(
-            &need.key,
+    fn allowed(ctx: &Execute, program: &str, key: &str, actor: &[Party]) -> Result<bool, Refusal> {
+        let writers = access_contract::writers(
+            key,
             |at| ctx.record::<Ownership>(list_key(program, at)),
             |at| ctx.resource(program, at),
         )?;
-        if !listed.allows(actor) {
+        Ok(writers.allows(actor))
+    }
+
+    fn check(ctx: &mut Execute, program: &str, actor: &[Party], need: Need) -> Result<(), Refusal> {
+        if !allowed(ctx, program, &need.key, actor)? {
             return Err(Refusal::new(
                 reason::UNAUTHORIZED,
                 format!("{actor:?} may not act on {program}'s {}", need.key),
@@ -177,19 +180,11 @@ mod program {
             Ok(())
         }
 
-        fn query(ctx: &mut Query, _env: &Env, request: &[u8]) -> Result<(), Refusal> {
-            let reply = match abi::decode(request)? {
-                Ask::List { program, key } => Reply::List(ctx.record(list_key(&program, &key))?),
-                Ask::Resource { program, key } => Reply::Resource(ctx.resource(&program, &key)?),
-                Ask::Writers { program, key } => Reply::Writers(writers(
-                    &key,
-                    |at| ctx.record::<Ownership>(list_key(&program, at)),
-                    |at| ctx.resource(&program, at),
-                )?),
-                Ask::Readable { reader } => Reply::Readable(readable(ctx, reader)?),
-            };
-            ctx.reply(&reply);
-            Ok(())
+        fn query(_ctx: &mut Query, _env: &Env, _request: &[u8]) -> Result<(), Refusal> {
+            Err(Refusal::new(
+                reason::UNSUPPORTED,
+                "the fixture access answers no query",
+            ))
         }
     }
 

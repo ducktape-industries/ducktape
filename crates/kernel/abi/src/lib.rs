@@ -168,7 +168,7 @@ pub type NetworkId = [u8; 32];
     BorshSchema,
 )]
 pub enum Principal {
-    Account(role::identity::AccountNumber),
+    Account(AccountNumber),
     System,
 }
 
@@ -327,8 +327,8 @@ pub enum Cause {
     Direct,
     Message(ItemRef),
     Completion { item: ItemRef, outcome: Outcome },
-    Call { ticket: role::awaits::Ticket },
-    Scheduled { entry: role::scheduler::EntryId },
+    Call { ticket: kernel::awaits::Ticket },
+    Scheduled { entry: kernel::scheduler::EntryId },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -353,7 +353,7 @@ pub struct Message {
     pub target: ProgramId,
     pub payload: Vec<u8>,
     pub reply: bool,
-    pub acting: Option<role::identity::AccountNumber>,
+    pub acting: Option<AccountNumber>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -482,13 +482,13 @@ pub enum HostOp {
     Await {
         target: ProgramId,
         payload: Vec<u8>,
-        acting: Option<role::identity::AccountNumber>,
+        acting: Option<AccountNumber>,
     } = 17,
     Defer = 18,
     Resume {
-        frame: role::awaits::FrameId,
-        ticket: role::awaits::Ticket,
-        answer: role::awaits::Answer,
+        frame: kernel::awaits::FrameId,
+        ticket: kernel::awaits::Ticket,
+        answer: kernel::awaits::Answer,
     } = 19,
     Resource {
         program: ProgramId,
@@ -519,7 +519,7 @@ pub enum HostOp {
     Carry {
         target: ProgramId,
         payload: Vec<u8>,
-        account: role::identity::AccountNumber,
+        account: AccountNumber,
     } = 29,
 }
 
@@ -607,7 +607,7 @@ pub enum HostReply {
     Query(Result<Vec<u8>, Refusal>),
     Crypto(CryptoReply),
     Refused(Refusal),
-    Ticket(role::awaits::Ticket),
+    Ticket(kernel::awaits::Ticket),
     Client(Option<String>),
 }
 
@@ -624,8 +624,8 @@ pub enum ProgramCall {
     Query(Vec<u8>),
     Hook(hook::Record),
     Resume {
-        ticket: role::awaits::Ticket,
-        answer: role::awaits::Answer,
+        ticket: kernel::awaits::Ticket,
+        answer: kernel::awaits::Answer,
     },
     Access(Vec<u8>),
     Resource(String),
@@ -643,7 +643,7 @@ pub enum ProgramCall {
 }
 
 pub mod hook {
-    use crate::{BorshDeserialize, BorshSerialize, ProgramId, role::identity::AccountNumber};
+    use crate::{AccountNumber, BorshDeserialize, BorshSerialize, ProgramId};
 
     pub const BATCH_EXPORT: &str = "hooks";
 
@@ -664,6 +664,10 @@ pub mod rename {
 
 pub type ProgramReply = Result<(), Refusal>;
 
+pub type AccountNumber = u64;
+
+pub const FOREIGN: AccountNumber = 1 << 63;
+
 pub mod role {
     pub const PROGRAMS: &str = "programs";
     pub const VALIDATORS: &str = "validators";
@@ -679,418 +683,12 @@ pub mod role {
     pub const SESSIONS: &str = "sessions";
     pub const REQUIRED: &[&str] = &[PROGRAMS, VALIDATORS, IDENTITY, BLOBS, AWAITS, HALO];
 
-    /// Which code runs at a height.
-    pub mod programs {
-        use crate::{BlobId, BorshDeserialize, BorshSchema, BorshSerialize, ProgramId, Roles};
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub struct Entry {
-            pub program: ProgramId,
-            pub code: BlobId,
-            pub params: Vec<u8>,
-        }
-
-        /// A view with no program behind it: its name on the rail and the blob
-        /// that is the view itself.
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub struct View {
-            pub name: ProgramId,
-            pub view: BlobId,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub struct Namespace {
-            pub name: String,
-            pub holder: Option<Vec<u8>>,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-        #[borsh(use_discriminant = true)]
-        #[repr(u8)]
-        pub enum Query {
-            At(u64) = 0,
-            Roles = 4,
-            Hooks(u64) = 5,
-            Renames(u64) = 12,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-        #[borsh(use_discriminant = true)]
-        #[repr(u8)]
-        pub enum Reply {
-            Programs(Vec<Entry>) = 0,
-            Roles(Roles) = 4,
-            Hooks(Vec<ProgramId>) = 5,
-            Renames(Vec<(ProgramId, ProgramId)>) = 9,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-        pub struct Genesis {
-            pub programs: Vec<Entry>,
-            pub views: Vec<View>,
-            pub hooks: Vec<ProgramId>,
-            pub roles: Roles,
-            pub namespaces: Vec<Namespace>,
-        }
-    }
-
-    /// The consensus set.
-    pub mod validators {
-        use crate::{BorshDeserialize, BorshSchema, BorshSerialize};
-
-        /// The most members a network's cap can name.
-        pub const MAX_MEMBERS: u32 = 128;
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub struct Member {
-            pub key: Vec<u8>,
-            pub address: Option<String>,
-            pub halo: String,
-        }
-
-        #[derive(
-            Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema,
-        )]
-        pub enum QueryPolicy {
-            Signed,
-            Open,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-        #[borsh(use_discriminant = true)]
-        #[repr(u8)]
-        pub enum Query {
-            Validators = 0,
-            Members = 1,
-            QueryPolicy = 6,
-            /// The keys of the members that have no direct halo address.
-            HaloCleared = 7,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-        #[borsh(use_discriminant = true)]
-        #[repr(u8)]
-        pub enum Reply {
-            Validators(Vec<Vec<u8>>) = 0,
-            Members(Vec<Member>) = 1,
-            QueryPolicy(QueryPolicy) = 6,
-            HaloCleared(Vec<Vec<u8>>) = 7,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-        pub struct Genesis {
-            pub validators: Vec<Member>,
-            /// How many members (validators and residents) the network ever holds
-            /// at once: 1..=MAX_MEMBERS, fixed at founding.
-            pub member_cap: u32,
-            pub queries: QueryPolicy,
-        }
-
-        pub const INVITE_NAMESPACE: &[u8] = b"ducktape:invite";
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub enum Op {
-            Enroll {
-                address: Option<String>,
-                halo: String,
-                invite: Option<Invite>,
-            },
-            Leave,
-            Vote(Motion),
-            SetHalo {
-                halo: String,
-            },
-            /// The member has no direct halo address: members reach it relayed or punched through.
-            ClearHalo,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub enum Motion {
-            Promote {
-                key: Vec<u8>,
-            },
-            Demote {
-                key: Vec<u8>,
-            },
-            Remove {
-                key: Vec<u8>,
-            },
-            Door {
-                open: bool,
-            },
-            /// The validators' vote on an op of the program bound to `role`:
-            /// on enactment the op runs on that program as the vote.
-            Role {
-                role: String,
-                op: Vec<u8>,
-            },
-            Queries {
-                policy: QueryPolicy,
-            },
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-        pub enum Voted {
-            Counted { votes: u64, needed: u64 },
-            Enacted,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub struct Grant {
-            pub network: Vec<u8>,
-            pub nonce: [u8; 16],
-            pub expires: u64,
-        }
-
-        impl Grant {
-            pub fn preimage(&self) -> Vec<u8> {
-                crate::encode(self)
-            }
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub struct Invite {
-            pub issuer: Vec<u8>,
-            pub grant: Grant,
-            pub signature: Vec<u8>,
-        }
-
-        pub fn registered_halo(halo: &str) -> Result<(), crate::Refusal> {
-            let refused = |why: &str| {
-                crate::Refusal::new(
-                    crate::reason::INVALID_INPUT,
-                    format!("halo: `{halo}` {why}"),
-                )
-            };
-            let Some((host, port)) = halo.rsplit_once(':') else {
-                return Err(refused("is not host:port"));
-            };
-            let ported = port.parse::<u16>().is_ok_and(|port| port != 0);
-            if host.is_empty() || !ported {
-                return Err(refused("is not host:port"));
-            }
-            let bare = host
-                .strip_prefix('[')
-                .and_then(|inner| inner.strip_suffix(']'))
-                .unwrap_or(host);
-            let name = bare.trim_end_matches('.').to_ascii_lowercase();
-            let named_localhost = name == "localhost" || name.ends_with(".localhost");
-            let bind_only = bare
-                .parse::<core::net::IpAddr>()
-                .map(|ip| ip.to_canonical())
-                .is_ok_and(|ip| ip.is_unspecified() || ip.is_loopback());
-            if named_localhost || bind_only {
-                return Err(refused(
-                    "is an unspecified or loopback host: register the host:port other members dial",
-                ));
-            }
-            Ok(())
-        }
-    }
-
-    /// Who holds a key or runs as a program (the account a frame acts as),
-    /// and how each account reads to the programs and views that name it.
-    pub mod identity {
-        use crate::{BorshDeserialize, BorshSchema, BorshSerialize, ProgramId};
-
-        pub type AccountNumber = u64;
-
-        pub const FOREIGN: AccountNumber = 1 << 63;
-
-        /// What an account is, in one field, so no account is two things
-        /// at once. A `User` is a person who holds their own keys. A
-        /// `Program` account is managed by the user its `manager` names:
-        /// it holds the keys that user gives it, acts only while its
-        /// `standing` is `Active`, and its `script` runs its actions: the
-        /// script `calls` one program and hands it `config`, text that
-        /// program alone gives a meaning. A `System` account is a
-        /// program's own account and holds no keys.
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub enum Kind {
-            User,
-            Program {
-                manager: AccountNumber,
-                category: Category,
-                standing: Standing,
-                script: Option<Script>,
-            },
-            System(ProgramId),
-            Foreign {
-                link: crate::role::crosspond::LinkId,
-                account: AccountNumber,
-            },
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub struct Script {
-            pub calls: ProgramId,
-            pub config: String,
-        }
-
-        /// What a manager declares a program account to be. The enum only
-        /// grows at its end.
-        #[derive(
-            Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema,
-        )]
-        pub enum Category {
-            Agent,
-        }
-
-        /// Whether a program account acts.
-        /// `Revoked` is final.
-        #[derive(
-            Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema,
-        )]
-        pub enum Standing {
-            Active,
-            Suspended,
-            Revoked,
-        }
-
-        /// An account as others show it: its name and what it is.
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub struct Profile {
-            pub number: AccountNumber,
-            pub name: String,
-            pub kind: Kind,
-        }
-
-        /// The writes the kernel makes, with the `System` origin: as it admits
-        /// a program it gives the program its account (one that has one keeps
-        /// it), and as it renames a program the account moves to the new id.
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-        #[borsh(use_discriminant = true)]
-        #[repr(u8)]
-        pub enum Op {
-            RegisterProgram {
-                program: ProgramId,
-            } = 0,
-            RenameProgram {
-                from: ProgramId,
-                to: ProgramId,
-            } = 12,
-            Foreign {
-                link: crate::role::crosspond::LinkId,
-                account: AccountNumber,
-                name: String,
-            } = 19,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-        #[borsh(use_discriminant = true)]
-        #[repr(u8)]
-        pub enum Query {
-            /// The kernel's: the account a frame signed by this key acts
-            /// as, `None` for a key that holds none. Refused while that
-            /// account does not act (a program account whose [`Standing`] is
-            /// not `Active`). The host rejects a frame whose key is
-            /// refused.
-            Account(Vec<u8>) = 0,
-            /// The kernel's: the account of a program, answered as
-            /// `Account`.
-            OfProgram(ProgramId) = 1,
-            /// One account's profile, `None` for a number no account has.
-            Profile(AccountNumber) = 2,
-            /// Every account's profile, ascending by number from past
-            /// `after`, at most `limit` of them (the program may cap it).
-            Profiles {
-                after: Option<AccountNumber>,
-                limit: u32,
-            } = 3,
-            Runs {
-                program: ProgramId,
-                account: AccountNumber,
-            } = 4,
-            OfForeign {
-                link: crate::role::crosspond::LinkId,
-                account: AccountNumber,
-            } = 17,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-        #[borsh(use_discriminant = true)]
-        #[repr(u8)]
-        pub enum Reply {
-            Account(Option<AccountNumber>) = 0,
-            Profile(Option<Profile>) = 1,
-            /// `next` is the `after` of the following page; `None` at the end.
-            Profiles {
-                profiles: Vec<Profile>,
-                next: Option<AccountNumber>,
-            } = 2,
-        }
-    }
-
-    pub mod awaits {
-        use crate::{BorshDeserialize, BorshSchema, BorshSerialize, ProgramId, Refusal, reason};
-
-        pub type Ticket = u64;
-        pub type FrameId = u64;
-        pub type Answer = Result<Vec<u8>, Refusal>;
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub struct Call {
-            pub ticket: Ticket,
-            pub target: ProgramId,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub enum Op {
-            Park {
-                frame: FrameId,
-                program: ProgramId,
-                calls: Vec<Call>,
-            },
-            Resolve {
-                ticket: Ticket,
-                answer: Answer,
-            },
-            Close {
-                frame: FrameId,
-            },
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub struct TicketRow {
-            pub ticket: Ticket,
-            pub frame: FrameId,
-            pub caller: ProgramId,
-            pub target: ProgramId,
-            pub opened: u64,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub enum Query {
-            Ticket {
-                ticket: Ticket,
-            },
-            Owed {
-                target: ProgramId,
-                after: Option<Ticket>,
-                limit: u32,
-            },
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub enum Reply {
-            Ticket(Option<TicketRow>),
-            Tickets(Vec<TicketRow>),
-        }
-
-        pub fn cancelled(program: &str) -> Refusal {
-            Refusal::new(
-                reason::WRONG_STATE,
-                format!("{program} changed code while its frame awaited"),
-            )
-        }
-    }
-
     /// The lanes halo carries between members: each named lane's wire id, the
     /// class its streams are served at most, whether it is served and whether
     /// it is pinned. Only the validators' vote changes the table, and no vote
     /// pauses or closes a pinned lane.
     pub mod halo {
-        use crate::role::identity::AccountNumber;
+        use crate::AccountNumber;
         use crate::{BlobId, BorshDeserialize, BorshSchema, BorshSerialize};
 
         /// The lane byte on the wire: a stream hello's first byte, a
@@ -1398,10 +996,20 @@ pub mod role {
         #[borsh(use_discriminant = true)]
         #[repr(u8)]
         pub enum ProcessAsk {
-            Run { argv: Vec<String> } = 0,
-            Start { argv: Vec<String>, background: bool } = 1,
-            Next { id: u64, every_ms: Option<u64> } = 2,
-            Stop { id: u64 } = 3,
+            Run {
+                argv: Vec<String>,
+            } = 0,
+            Start {
+                argv: Vec<String>,
+                background: bool,
+            } = 1,
+            Next {
+                id: u64,
+                every_ms: Option<u64>,
+            } = 2,
+            Stop {
+                id: u64,
+            } = 3,
             Confined(Confined) = 4,
             /// Which of `queued` this computer takes now beside `unstarted`; answered with their ids.
             Admit(Admit) = 5,
@@ -1499,7 +1107,10 @@ pub mod role {
             Ended(Ended) = 1,
             Phase(Phase) = 2,
             Kept(Kept) = 3,
-            Logged { bytes: u64, line: String } = 4,
+            Logged {
+                bytes: u64,
+                line: String,
+            } = 4,
             /// The computer stopped the run under memory stall; it was not kept.
             Evicted(Evicted) = 5,
         }
@@ -1678,210 +1289,6 @@ pub mod role {
             pub lanes: Vec<Founded>,
             pub codes: Vec<(String, Code)>,
         }
-    }
-
-    pub mod egress {
-        use crate::role::halo::Capability;
-        use crate::role::identity::AccountNumber;
-        use crate::role::scheduler::EntryId;
-        use crate::{BlobId, BorshDeserialize, BorshSchema, BorshSerialize, NetworkId, ProgramId};
-
-        pub const DEFAULT_WAIT: u64 = 64;
-
-        pub const HTTP: &str = "http";
-        pub const RELAY: &str = "relay";
-        pub const CROSSPOND: &str = "crosspond";
-        pub const RESERVED: [&str; 3] = [HTTP, RELAY, CROSSPOND];
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        #[borsh(use_discriminant = true)]
-        #[repr(u8)]
-        pub enum Op {
-            Register {
-                service: String,
-            } = 0,
-            Assign {
-                service: String,
-                nodes: Vec<Vec<u8>>,
-            } = 1,
-            Serve {
-                services: Vec<String>,
-            } = 2,
-            Request {
-                request: Request,
-                delivery: Delivery,
-                wait: Option<u64>,
-            } = 3,
-            Answer {
-                id: u64,
-                answer: Answer,
-            } = 4,
-            Events(Vec<Event>) = 5,
-            EndStream {
-                id: u64,
-                events: u64,
-                end: StreamEnd,
-            } = 6,
-            Expire {
-                id: u64,
-            } = 7,
-            Unregister {
-                service: String,
-            } = 8,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub enum Request {
-            Relay {
-                note: Vec<u8>,
-            },
-            Http {
-                service: String,
-                head: http::Head,
-                body: Vec<BlobId>,
-            },
-            Crosspond {
-                link: NetworkId,
-            },
-        }
-
-        impl Request {
-            pub fn service(&self) -> &str {
-                match self {
-                    Request::Relay { .. } => RELAY,
-                    Request::Http { service, .. } => service,
-                    Request::Crosspond { .. } => CROSSPOND,
-                }
-            }
-
-            pub fn parts(&self) -> &[BlobId] {
-                match self {
-                    Request::Relay { .. } | Request::Crosspond { .. } => &[],
-                    Request::Http { body, .. } => body,
-                }
-            }
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub enum Answer {
-            Output(Vec<u8>),
-            Failed(String),
-            Declined(String),
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub enum Delivery {
-            Whole,
-            Events { deliver: Vec<u8> },
-            Batches { deliver: Vec<u8> },
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub struct Event {
-            pub id: u64,
-            pub seq: u64,
-            pub data: Vec<u8>,
-        }
-
-        impl Event {
-            pub fn payload(&self, deliver: &[u8]) -> Vec<u8> {
-                let mut payload = deliver.to_vec();
-                payload.extend(crate::encode(self));
-                payload
-            }
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub enum StreamEnd {
-            Complete {
-                status: u16,
-                headers: Vec<(String, String)>,
-            },
-            Cut {
-                reason: String,
-            },
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub struct ServiceRow {
-            pub name: String,
-            pub owner: AccountNumber,
-            pub nodes: Vec<Vec<u8>>,
-            pub registered: u64,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub struct RequestRow {
-            pub id: u64,
-            pub requester: ProgramId,
-            pub request: Request,
-            pub delivery: Delivery,
-            pub node: Vec<u8>,
-            pub made: u64,
-            pub expiry: EntryId,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub struct NodeRow {
-            pub key: Vec<u8>,
-            pub services: Vec<String>,
-            pub since: u64,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub struct Endpoint {
-            pub code: BlobId,
-            pub needs: Vec<Capability>,
-            pub base: Option<String>,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-        #[borsh(use_discriminant = true)]
-        #[repr(u8)]
-        pub enum Query {
-            Assigned {
-                key: Vec<u8>,
-                after: Option<Vec<u8>>,
-                limit: Option<u64>,
-            } = 0,
-            Node {
-                key: Vec<u8>,
-            } = 1,
-            Request {
-                id: u64,
-            } = 2,
-            Sender {
-                id: u64,
-            } = 6,
-            Endpoint {
-                service: String,
-            } = 7,
-            ServingPage {
-                service: String,
-                after: Option<Vec<u8>>,
-                limit: Option<u64>,
-            } = 9,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-        #[borsh(use_discriminant = true)]
-        #[repr(u8)]
-        pub enum Reply {
-            Assigned {
-                height: u64,
-                rows: Vec<RequestRow>,
-                next: Option<Vec<u8>>,
-            } = 0,
-            Node(Option<NodeRow>) = 1,
-            Request(Option<RequestRow>) = 2,
-            Sender(Option<u64>) = 6,
-            Endpoint(Option<Endpoint>) = 7,
-            ServingPage {
-                height: u64,
-                keys: Vec<Vec<u8>>,
-                next: Option<Vec<u8>>,
-            } = 9,
-        }
 
         pub mod http {
             use crate::{BorshDeserialize, BorshSchema, BorshSerialize, Refusal, reason};
@@ -2012,352 +1419,8 @@ pub mod role {
         }
     }
 
-    pub mod scheduler {
-        use crate::{BorshDeserialize, BorshSchema, BorshSerialize, ProgramId, Receipt};
-
-        pub type EntryId = u64;
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub enum Op {
-            Schedule {
-                height: u64,
-                target: ProgramId,
-                payload: Vec<u8>,
-            },
-            Cancel {
-                entry: EntryId,
-            },
-            Ran {
-                entry: EntryId,
-                receipt: Receipt,
-            },
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub struct Entry {
-            pub id: EntryId,
-            pub scheduler: ProgramId,
-            pub height: u64,
-            pub target: ProgramId,
-            pub payload: Vec<u8>,
-            pub receipt: Option<Receipt>,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub enum Query {
-            Due {
-                height: u64,
-                after: Option<EntryId>,
-                limit: Option<u32>,
-            },
-            Entry {
-                id: EntryId,
-            },
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub enum Reply {
-            Due {
-                entries: Vec<Entry>,
-                next: Option<EntryId>,
-            },
-            Entry(Option<Entry>),
-        }
-    }
-
-    pub mod ownership {
-        use crate::{BorshDeserialize, BorshSchema, BorshSerialize, Origin, Principal, ProgramId};
-
-        pub fn record_key(program: &str, key: &[u8]) -> Vec<u8> {
-            let mut bytes = b"record/".to_vec();
-            escaped(&mut bytes, program.as_bytes());
-            escaped(&mut bytes, key);
-            bytes
-        }
-
-        pub fn follows_key(program: &str) -> Vec<u8> {
-            let mut bytes = b"follows/".to_vec();
-            escaped(&mut bytes, program.as_bytes());
-            bytes
-        }
-
-        fn escaped(out: &mut Vec<u8>, bytes: &[u8]) {
-            for &byte in bytes {
-                out.push(byte);
-                if byte == 0 {
-                    out.push(0xFF);
-                }
-            }
-            out.extend_from_slice(&[0, 0]);
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub struct Write {
-            pub key: Vec<u8>,
-            pub claimed: Option<String>,
-            pub existed: bool,
-            pub kept: bool,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub struct Guard {
-            pub program: ProgramId,
-            pub origin: Origin,
-            pub sender: Option<Principal>,
-            pub writes: Vec<Write>,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        #[borsh(use_discriminant = true)]
-        #[repr(u8)]
-        pub enum Op {
-            Guard(Guard) = 0,
-        }
-    }
-
-    pub mod access {
-        use crate::role::identity::AccountNumber;
-        use crate::{BorshDeserialize, BorshSchema, BorshSerialize, ProgramId};
-
-        #[derive(
-            Clone,
-            Debug,
-            PartialEq,
-            Eq,
-            PartialOrd,
-            Ord,
-            Hash,
-            BorshSerialize,
-            BorshDeserialize,
-            BorshSchema,
-        )]
-        pub enum Party {
-            Account(AccountNumber),
-            Program(ProgramId),
-        }
-
-        impl Party {
-            pub fn account(&self) -> Option<AccountNumber> {
-                match self {
-                    Party::Account(number) => Some(*number),
-                    Party::Program(_) => None,
-                }
-            }
-
-            pub fn program(&self) -> Option<&ProgramId> {
-                match self {
-                    Party::Account(_) => None,
-                    Party::Program(program) => Some(program),
-                }
-            }
-        }
-
-        #[derive(
-            Clone, Debug, Default, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema,
-        )]
-        pub enum Ownership {
-            #[default]
-            Owner,
-            Listed(Vec<Party>),
-            Anyone,
-        }
-
-        impl Ownership {
-            pub fn allows(&self, owner: Option<&Party>, actor: &[Party]) -> bool {
-                let owns = owner.is_some_and(|owner| actor.contains(owner));
-                match self {
-                    Ownership::Owner => owns,
-                    Ownership::Listed(listed) => {
-                        owns || listed.iter().any(|party| actor.contains(party))
-                    }
-                    Ownership::Anyone => true,
-                }
-            }
-
-            pub fn settled(self, owner: Option<&Party>) -> Ownership {
-                let Ownership::Listed(mut listed) = self else {
-                    return self;
-                };
-                listed.sort_unstable();
-                listed.dedup();
-                listed.retain(|party| Some(party) != owner);
-                match listed.is_empty() {
-                    true => Ownership::Owner,
-                    false => Ownership::Listed(listed),
-                }
-            }
-
-            pub fn listed(&self) -> &[Party] {
-                match self {
-                    Ownership::Listed(listed) => listed,
-                    Ownership::Owner | Ownership::Anyone => &[],
-                }
-            }
-
-            pub fn accounts(&self) -> impl Iterator<Item = AccountNumber> + '_ {
-                self.listed().iter().filter_map(Party::account)
-            }
-
-            pub fn programs(&self) -> impl Iterator<Item = &ProgramId> {
-                self.listed().iter().filter_map(Party::program)
-            }
-        }
-
-        #[derive(
-            Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema,
-        )]
-        pub enum Action {
-            Write,
-            Delete,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub struct Need {
-            pub key: String,
-            pub action: Action,
-        }
-
-        impl Need {
-            pub fn write(key: impl Into<String>) -> Need {
-                Need {
-                    key: key.into(),
-                    action: Action::Write,
-                }
-            }
-
-            pub fn delete(key: impl Into<String>) -> Need {
-                Need {
-                    key: key.into(),
-                    action: Action::Delete,
-                }
-            }
-        }
-
-        #[derive(
-            Clone, Debug, Default, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema,
-        )]
-        pub struct Resource {
-            pub owner: Option<Party>,
-            pub default: Option<Ownership>,
-        }
-
-        impl Resource {
-            pub fn owned(owner: Party) -> Resource {
-                Resource {
-                    owner: Some(owner),
-                    default: None,
-                }
-            }
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub enum Writers {
-            Anyone,
-            Listed {
-                at: String,
-                owner: Option<Party>,
-                list: Ownership,
-            },
-        }
-
-        impl Writers {
-            pub fn allows(&self, actor: &[Party]) -> bool {
-                match self {
-                    Writers::Anyone => true,
-                    Writers::Listed { owner, list, .. } => list.allows(owner.as_ref(), actor),
-                }
-            }
-        }
-
-        pub fn writers<E>(
-            key: &str,
-            mut list: impl FnMut(&str) -> Result<Option<Ownership>, E>,
-            mut resource: impl FnMut(&str) -> Result<Resource, E>,
-        ) -> Result<Writers, E> {
-            for at in ancestors(key) {
-                let set = list(at)?;
-                let Resource { owner, default } = resource(at)?;
-                let Some(list) = set.or(default) else {
-                    continue;
-                };
-                return Ok(Writers::Listed {
-                    at: at.to_owned(),
-                    owner,
-                    list,
-                });
-            }
-            Ok(Writers::Anyone)
-        }
-
-        pub fn ancestors(key: &str) -> impl Iterator<Item = &str> {
-            let cuts = key.match_indices('/').map(|(at, _)| at).collect::<Vec<_>>();
-            std::iter::once(key)
-                .chain(cuts.into_iter().rev().map(|at| &key[..at]))
-                .filter(|at| !at.is_empty() && !at.ends_with('/'))
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        #[borsh(use_discriminant = true)]
-        #[repr(u8)]
-        pub enum Op {
-            Check {
-                program: ProgramId,
-                actor: Vec<Party>,
-                needs: Vec<Need>,
-            } = 0,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        #[borsh(use_discriminant = true)]
-        #[repr(u8)]
-        pub enum Query {
-            List { program: ProgramId, key: String } = 0,
-            Resource { program: ProgramId, key: String } = 1,
-            Writers { program: ProgramId, key: String } = 2,
-            Readable { reader: Reader } = 4,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        #[borsh(use_discriminant = true)]
-        #[repr(u8)]
-        pub enum Reply {
-            List(Option<Ownership>) = 0,
-            Resource(Resource) = 1,
-            Writers(Writers) = 2,
-            Readable(Readable) = 4,
-        }
-
-        /// Who reads: a signing key (empty for an unsigned read), or an account a program reads for.
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub enum Reader {
-            Key(Vec<u8>),
-            Account(AccountNumber),
-        }
-
-        /// What one reader may read: its account, and the listed names it does not read.
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub struct Readable {
-            pub account: Option<AccountNumber>,
-            pub unread: Vec<ProgramId>,
-        }
-
-        #[test]
-        fn a_node_asks_readable_in_these_bytes() {
-            let asked = Query::Readable {
-                reader: Reader::Key(vec![9]),
-            };
-            assert_eq!(crate::encode(&asked), [4, 0, 1, 0, 0, 0, 9]);
-            let answered = Reply::Readable(Readable {
-                account: Some(5),
-                unread: vec!["x".to_owned()],
-            });
-            let bytes = [4, 1, 5, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, b'x'];
-            assert_eq!(crate::encode(&answered), bytes);
-        }
-    }
-
     pub mod reads {
-        use crate::role::awaits::Ticket;
+        use crate::kernel::awaits::Ticket;
         use crate::{
             BlobId, BorshDeserialize, BorshSchema, BorshSerialize, HashKind, ProgramId, Refusal,
             reason,
@@ -2365,7 +1428,7 @@ pub mod role {
 
         pub const PROGRAM: &str = "$reads";
         pub const KIND: &str = "read";
-        pub const WAIT: u64 = crate::role::egress::DEFAULT_WAIT;
+        pub const WAIT: u64 = 64;
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
         pub struct Entry {
@@ -2483,437 +1546,6 @@ pub mod role {
             members.get(index).map(Vec::as_slice)
         }
     }
-
-    pub mod crosspond {
-        use std::collections::BTreeMap;
-
-        use crate::role::identity::AccountNumber;
-        use crate::{
-            BLOCK_BYTES, BorshDeserialize, BorshSchema, BorshSerialize, NetworkId, ProgramRoot,
-            Refusal,
-        };
-
-        pub type LinkId = u64;
-
-        pub const BORSH_U64: usize = 8;
-        pub const BORSH_LENGTH: usize = 4;
-        pub const BORSH_TAG: usize = 1;
-        pub const DIGEST: usize = 32;
-        pub const WIDEST_VARINT: usize = varint_len(u64::MAX);
-        pub const NODE_KEY: usize = 32;
-        pub const NODE_SIGNATURE: usize = 64;
-        pub const PROGRAM_ID: usize = 64;
-
-        pub const SETTLED_TAG: usize = b"\xffducktape:settled".len();
-        pub const SETTLED_FRAME: usize = SETTLED_TAG + BORSH_U64 + DIGEST;
-        pub const BLOCK_FRAMES: u64 = 2;
-        pub const BLOCK_ENVELOPE: usize = WIDEST_VARINT
-            + DIGEST
-            + WIDEST_VARINT
-            + varint_len(BLOCK_FRAMES)
-            + varint_len(SETTLED_FRAME as u64)
-            + SETTLED_FRAME
-            + varint_len(BLOCK_BYTES as u64);
-
-        pub const FRAME_SCHEME: usize = BORSH_TAG;
-        pub const FRAME_SIGNER: usize = BORSH_LENGTH + NODE_KEY;
-        pub const FRAME_NETWORK: usize = BORSH_LENGTH;
-        pub const FRAME_ANCHOR: usize = BORSH_U64 + DIGEST;
-        pub const FRAME_SALT: usize = BORSH_TAG;
-        pub const FRAME_TARGET: usize = BORSH_LENGTH;
-        pub const FRAME_PAYLOAD: usize = BORSH_LENGTH;
-        pub const FRAME_CLIENT: usize = BORSH_TAG;
-        pub const FRAME_PROOF: usize = BORSH_LENGTH + NODE_SIGNATURE;
-        pub const FRAME_ENVELOPE: usize = FRAME_SCHEME
-            + FRAME_SIGNER
-            + FRAME_NETWORK
-            + FRAME_ANCHOR
-            + FRAME_SALT
-            + FRAME_TARGET
-            + FRAME_PAYLOAD
-            + FRAME_CLIENT
-            + FRAME_PROOF;
-
-        pub const DELIVER_HEAD: usize =
-            BORSH_TAG + BORSH_U64 + BORSH_U64 + BORSH_TAG + BORSH_TAG + BORSH_LENGTH;
-        pub const PROVEN_FIELDS: usize = BORSH_U64 + BORSH_LENGTH;
-        pub const DELIVER_FIELDS: usize = DELIVER_HEAD + PROVEN_FIELDS;
-
-        pub const OP_PROOF_DIGESTS: usize = 122;
-        pub const OP_PROOF_LEAVES: u64 = 1 << 62;
-        pub const LONGEST_OP_PROOF: usize = varint_len(OP_PROOF_LEAVES)
-            + WIDEST_VARINT
-            + varint_len(OP_PROOF_DIGESTS as u64)
-            + OP_PROOF_DIGESTS * DIGEST;
-
-        pub const RELAY_FRAME_ROOM: usize =
-            BLOCK_ENVELOPE + FRAME_ENVELOPE + PROGRAM_ID + DELIVER_FIELDS + LONGEST_OP_PROOF;
-
-        pub fn max_packet(network: &str) -> usize {
-            BLOCK_BYTES.saturating_sub(RELAY_FRAME_ROOM.saturating_add(network.len()))
-        }
-
-        pub const fn varint_len(value: u64) -> usize {
-            let bits = (u64::BITS - value.leading_zeros()) as usize;
-            match bits {
-                0 => 1,
-                bits => bits.div_ceil(7),
-            }
-        }
-
-        pub fn commitment_key(link: LinkId, seq: u64) -> Vec<u8> {
-            [b"out/".as_slice(), &link.to_be_bytes(), &seq.to_be_bytes()].concat()
-        }
-
-        pub fn settled_key(link: LinkId, seq: u64) -> Vec<u8> {
-            [
-                b"settled/".as_slice(),
-                &link.to_be_bytes(),
-                &seq.to_be_bytes(),
-            ]
-            .concat()
-        }
-
-        pub fn low_key(link: LinkId, n: u64) -> Vec<u8> {
-            [b"low/".as_slice(), &link.to_be_bytes(), &n.to_be_bytes()].concat()
-        }
-
-        pub fn opened_key(link: LinkId) -> Vec<u8> {
-            [b"opened/".as_slice(), &link.to_be_bytes()].concat()
-        }
-
-        pub fn relays_key(link: LinkId) -> Vec<u8> {
-            [b"relays/".as_slice(), &link.to_be_bytes()].concat()
-        }
-
-        pub fn halos_key() -> Vec<u8> {
-            b"halos".to_vec()
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub struct Packet {
-            pub source: LinkId,
-            pub destination: LinkId,
-            pub seq: u64,
-            pub from: AccountNumber,
-            pub name: String,
-            pub via: Option<String>,
-            pub port: String,
-            pub op: Vec<u8>,
-            pub sent: u64,
-            pub deadline: Option<u64>,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub struct StateProof {
-            pub location: u64,
-            pub proof: Vec<u8>,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub struct Proven {
-            pub packet: Packet,
-            pub proof: StateProof,
-        }
-
-        #[derive(
-            Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema,
-        )]
-        #[borsh(use_discriminant = true)]
-        #[repr(u8)]
-        pub enum CertificateKind {
-            /// Ed25519 signatures over `<network>_FINALIZE`, as a simplex finalization certificate.
-            Ed25519SimplexFinalize = 0,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub struct Header {
-            pub kind: CertificateKind,
-            pub block: Vec<u8>,
-            pub certificate: Vec<u8>,
-            pub roots: Vec<(u32, ProgramRoot)>,
-            pub roots_proof: Vec<u8>,
-            pub validators: Vec<Vec<u8>>,
-            pub validators_proof: StateProof,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub struct Ack {
-            pub seq: u64,
-            pub result: Result<Vec<u8>, Refusal>,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub struct Receipt {
-            pub seq: u64,
-            pub result: Option<Result<Vec<u8>, Refusal>>,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub struct Settled {
-            pub source: LinkId,
-            pub destination: LinkId,
-            pub seq: u64,
-            pub packet: [u8; 32],
-            pub result: Result<Vec<u8>, Refusal>,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub struct ProvenAck {
-            pub settled: Settled,
-            pub proof: StateProof,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub struct Acked {
-            pub height: u64,
-            pub header: Option<Header>,
-            pub acks: Vec<ProvenAck>,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub struct ProvenLow {
-            pub n: u64,
-            pub proof: StateProof,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        #[borsh(use_discriminant = true)]
-        #[repr(u8)]
-        pub enum Status {
-            Pending = 0,
-            Refused { reason: String } = 1,
-            Done(Result<Vec<u8>, Refusal>) = 2,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub struct Delivery {
-            pub to: LinkId,
-            pub seq: u64,
-            pub result: Result<Vec<u8>, Refusal>,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub struct Door {
-            pub roles: Vec<String>,
-            pub welcome: Option<Welcome>,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub struct Welcome {
-            pub role: String,
-            pub op: Vec<u8>,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub struct Link {
-            pub network: NetworkId,
-            pub peer: Option<LinkId>,
-            pub name: String,
-            pub epoch_length: u64,
-            pub trusted: u64,
-            pub header: Option<u64>,
-            pub next_in: u64,
-            pub next_out: u64,
-            pub refused: Option<String>,
-            pub closed: bool,
-            pub validators: Vec<Vec<u8>>,
-        }
-
-        /// A halo running a network's crosspond placement, reached at `at`: under `Relays` the
-        /// other network's for a link, under `Halos` this network's own.
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub struct Relay {
-            pub key: Vec<u8>,
-            pub at: String,
-        }
-
-        pub const MAX_PAGE: u32 = 64;
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub struct Opened {
-            pub network: NetworkId,
-            pub peer: Option<LinkId>,
-            pub validators: [u8; 32],
-        }
-
-        /// Who, beside the validators' vote, opens, repins and closes links and sets ports.
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        #[borsh(use_discriminant = true)]
-        #[repr(u8)]
-        pub enum Holder {
-            /// The validators' vote alone.
-            Vote = 0,
-            /// One account, beside the vote.
-            Account(AccountNumber) = 1,
-            /// Any of several accounts, beside the vote.
-            Accounts(Vec<AccountNumber>) = 2,
-        }
-
-        impl Holder {
-            pub fn lists(&self, account: AccountNumber) -> bool {
-                match self {
-                    Holder::Vote => false,
-                    Holder::Account(held) => *held == account,
-                    Holder::Accounts(held) => held.contains(&account),
-                }
-            }
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        #[borsh(use_discriminant = true)]
-        #[repr(u8)]
-        pub enum Op {
-            Open {
-                network: NetworkId,
-                name: String,
-                epoch_length: u64,
-                epoch: u64,
-                kind: CertificateKind,
-                validators: Vec<Vec<u8>>,
-                peer: Option<LinkId>,
-            } = 0,
-            Repin {
-                link: LinkId,
-                epoch: u64,
-                kind: CertificateKind,
-                validators: Vec<Vec<u8>>,
-            } = 1,
-            Close {
-                link: LinkId,
-            } = 2,
-            Port {
-                role: String,
-                from: Vec<LinkId>,
-            } = 3,
-            Send {
-                to: LinkId,
-                port: String,
-                op: Vec<u8>,
-                deadline: Option<u64>,
-            } = 4,
-            SendFor {
-                to: LinkId,
-                port: String,
-                op: Vec<u8>,
-                deadline: Option<u64>,
-                account: AccountNumber,
-                told: Option<Vec<u8>>,
-            } = 5,
-            Header {
-                link: LinkId,
-                header: Header,
-            } = 7,
-            DeliverProven {
-                link: LinkId,
-                height: u64,
-                header: Option<Header>,
-                low: Option<ProvenLow>,
-                packets: Vec<Proven>,
-            } = 9,
-            Hold {
-                holder: Holder,
-            } = 10,
-            Acked {
-                link: LinkId,
-                acked: Acked,
-            } = 11,
-            Relays {
-                link: LinkId,
-                relays: Vec<Relay>,
-            } = 12,
-            Join {
-                network: NetworkId,
-                name: String,
-                genesis: u64,
-                epoch_length: u64,
-                header: Header,
-                peer: LinkId,
-                opened: StateProof,
-                halos: Vec<Relay>,
-                halos_proof: StateProof,
-            } = 13,
-            Door {
-                door: Option<Door>,
-            } = 14,
-            Confirm {
-                link: LinkId,
-                peer: LinkId,
-                header: Header,
-                opened: StateProof,
-            } = 15,
-            Halos {
-                halos: Vec<Relay>,
-            } = 16,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        #[borsh(use_discriminant = true)]
-        #[repr(u8)]
-        pub enum Query {
-            Link {
-                link: LinkId,
-            } = 0,
-            Outbound {
-                to: LinkId,
-                after: u64,
-            } = 1,
-            Receipts {
-                from: LinkId,
-                after: u64,
-            } = 2,
-            Status {
-                to: LinkId,
-                seq: u64,
-            } = 3,
-            Ports = 4,
-            Home = 7,
-            Linked {
-                name: String,
-                after: Option<LinkId>,
-                limit: Option<u32>,
-            } = 8,
-            Holder = 9,
-            Relays {
-                after: Option<LinkId>,
-                limit: Option<u32>,
-            } = 11,
-            Low {
-                to: LinkId,
-            } = 12,
-            Door = 13,
-            To {
-                network: NetworkId,
-                after: Option<LinkId>,
-                limit: Option<u32>,
-            } = 14,
-            Halos = 15,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        #[borsh(use_discriminant = true)]
-        #[repr(u8)]
-        pub enum Reply {
-            Link(Option<Link>) = 0,
-            Outbound(Vec<Packet>) = 1,
-            Receipts(Vec<Receipt>) = 2,
-            Status(Option<Status>) = 3,
-            Ports(BTreeMap<String, Vec<LinkId>>) = 4,
-            Home(NetworkId) = 7,
-            Linked {
-                links: Vec<LinkId>,
-                next: Option<LinkId>,
-            } = 8,
-            Holder(Holder) = 9,
-            Relays {
-                relays: Vec<(LinkId, Vec<Relay>)>,
-                next: Option<LinkId>,
-            } = 11,
-            Low(Option<u64>) = 12,
-            Door(Option<Door>) = 13,
-            Halos(Vec<Relay>) = 15,
-        }
-    }
 }
 
 /// Who may publish and subscribe to a room's live tracks through a node:
@@ -2922,13 +1554,13 @@ pub mod role {
 /// No row for an account and no `*` row means the account may do nothing in
 /// the room.
 pub mod live {
-    use crate::{BorshDeserialize, BorshSerialize, role::identity::AccountNumber};
+    use crate::{AccountNumber, BorshDeserialize, BorshSerialize};
 
     /// The reserved table a program writes live grants in: key
     /// `live/<room>/<who>`, `who` the account number in decimal or `*` for
     /// every account of this chain; value a borsh [`Grant`]. A linked
     /// network's user, acting as the account identity issued it (at or above
-    /// [`crate::role::identity::FOREIGN`]), is let in by its own row alone.
+    /// [`crate::FOREIGN`]), is let in by its own row alone.
     pub const TABLE: &str = "live";
 
     /// A track name, in bytes: UTF-8, `/`-separated segments, none empty.
@@ -3043,7 +1675,7 @@ mod tests {
 
     #[test]
     fn a_registered_halo_address_names_a_host_other_members_dial() {
-        use role::validators::registered_halo;
+        use crate::carrier::valset::registered_halo;
         for dialed in [
             "a.example.org:9100",
             "203.0.113.7:9100",
@@ -3126,26 +1758,6 @@ mod tests {
     }
 
     #[test]
-    fn the_programs_role_keeps_at_on_tag_zero_and_asks_hooks_on_tag_five() {
-        use role::programs::{Query, Reply};
-        let at = Query::At(7);
-        let hooks = Query::Hooks(7);
-        assert_eq!(encode(&at), [&[0u8][..], &7u64.to_le_bytes()].concat());
-        assert_eq!(encode(&hooks), [&[5u8][..], &7u64.to_le_bytes()].concat());
-        assert_eq!(decode::<Query>(&encode(&hooks)).unwrap(), hooks);
-        let listed = Reply::Hooks(vec!["activity".into()]);
-        assert_eq!(encode(&listed)[0], 5);
-        assert_eq!(decode::<Reply>(&encode(&listed)).unwrap(), listed);
-        assert_eq!(encode(&Reply::Programs(Vec::new())), [0u8, 0, 0, 0, 0]);
-        assert_eq!(
-            decode::<Query>(&[1, 0, 0, 0, 0, 0, 0, 0, 0])
-                .unwrap_err()
-                .reason,
-            reason::PROTOCOL
-        );
-    }
-
-    #[test]
     fn a_grant_row_is_keyed_by_room_and_account_or_star() {
         assert_eq!(live::key("lobby", Some(42)), b"live/lobby/42".to_vec());
         assert_eq!(live::key("lobby", None), b"live/lobby/*".to_vec());
@@ -3217,75 +1829,8 @@ mod tests {
     }
 
     #[test]
-    fn the_egress_role_asks_on_fixed_tags_a_program_extends_after() {
-        use role::egress::{Query, Reply};
-        let assigned = Query::Assigned {
-            key: vec![7],
-            after: None,
-            limit: None,
-        };
-        assert_eq!(encode(&assigned)[0], 0);
-        assert_eq!(encode(&Query::Node { key: vec![7] })[0], 1);
-        let none = Reply::Assigned {
-            height: 0,
-            rows: Vec::new(),
-            next: None,
-        };
-        assert_eq!(encode(&none)[0], 0);
-        assert_eq!(encode(&Reply::Node(None)), [1, 0]);
-        let paged = Query::ServingPage {
-            service: "s".into(),
-            after: None,
-            limit: None,
-        };
-        assert_eq!(encode(&paged)[0], 9);
-        let none = Reply::ServingPage {
-            height: 0,
-            keys: Vec::new(),
-            next: None,
-        };
-        assert_eq!(encode(&none)[0], 9);
-    }
-
-    #[test]
-    fn stream_deliveries_keep_event_and_batch_callbacks_distinct() {
-        use role::egress::Delivery;
-        let modes = [
-            Delivery::Whole,
-            Delivery::Events { deliver: vec![7] },
-            Delivery::Batches { deliver: vec![7] },
-        ];
-        for (tag, mode) in modes.into_iter().enumerate() {
-            let bytes = encode(&mode);
-            assert_eq!(bytes[0], tag as u8);
-            assert_eq!(borsh::from_slice::<Delivery>(&bytes).unwrap(), mode);
-        }
-    }
-
-    #[test]
-    fn a_streamed_event_reaches_its_requester_as_the_requesters_own_op() {
-        use role::egress::Event;
-        #[derive(Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-        enum Requester {
-            Other,
-            Streamed(Event),
-        }
-        let event = Event {
-            id: 7,
-            seq: 3,
-            data: b"event: delta\ndata: {}\n".to_vec(),
-        };
-        let streamed_tag = encode(&Requester::Other)[0] + 1;
-        let delivered = event.payload(&[streamed_tag]);
-        assert_eq!(
-            decode::<Requester>(&delivered).unwrap(),
-            Requester::Streamed(event)
-        );
-    }
-
-    #[test]
     fn an_egress_head_names_a_url_or_a_path_and_leaves_framing_to_the_node() {
-        use role::egress::http::{Head, Method};
+        use role::halo::http::{Head, Method};
         let head = |headers: &[(&str, &str)], target: &str| Head {
             method: Method::Post,
             target: target.into(),
@@ -3378,54 +1923,8 @@ mod tests {
     }
 
     #[test]
-    fn a_key_answers_to_the_nearest_list_on_it_or_above_it() {
-        use role::access::{Ownership, Party, Resource, Writers, ancestors, writers};
-        assert_eq!(
-            ancestors("a/b/c").collect::<Vec<_>>(),
-            ["a/b/c", "a/b", "a"]
-        );
-        assert_eq!(
-            ancestors("/home/x").collect::<Vec<_>>(),
-            ["/home/x", "/home"]
-        );
-        let owner = Party::Account(1);
-        let resource = |at: &str| -> Result<Resource, ()> {
-            Ok(match at {
-                "a" => Resource::owned(owner.clone()),
-                "a/b/c" => Resource {
-                    owner: Some(Party::Account(2)),
-                    default: Some(Ownership::Owner),
-                },
-                _ => Resource::default(),
-            })
-        };
-        let set = |at: &str| -> Result<Option<Ownership>, ()> {
-            Ok((at == "a").then_some(Ownership::Owner))
-        };
-        let above = writers("a/b", set, resource).unwrap();
-        assert_eq!(
-            above,
-            Writers::Listed {
-                at: "a".into(),
-                owner: Some(owner.clone()),
-                list: Ownership::Owner
-            }
-        );
-        assert!(above.allows(std::slice::from_ref(&owner)));
-        assert!(!above.allows(&[Party::Program("x".into())]));
-        let defaulted = writers("a/b/c", set, resource).unwrap();
-        assert!(defaulted.allows(&[Party::Account(2)]));
-        assert!(!defaulted.allows(std::slice::from_ref(&owner)));
-        assert_eq!(
-            writers("z", set, resource).unwrap(),
-            Writers::Anyone,
-            "no list anywhere is anyone"
-        );
-    }
-
-    #[test]
     fn a_record_key_is_ownerships_records_key_byte_for_byte() {
-        use role::ownership::{Guard, Op, Write, record_key};
+        use kernel::ownership::{Ask as Op, Guard, Write, record_key};
         let expected = b"record/chat\0\0m\0\xff/7\0\0".to_vec();
         assert_eq!(record_key("chat", b"m\0/7"), expected);
         assert_eq!(record_key("", b""), b"record/\0\0\0\0".to_vec());
@@ -3493,7 +1992,7 @@ mod tests {
 
     #[test]
     fn a_scheduled_run_and_its_entry_round_trip() {
-        use role::scheduler::{Entry, Op, Query, Reply};
+        use kernel::scheduler::{Ask as Op, Entry, Read as Query, Reply};
         let receipt = Receipt {
             program: "t".into(),
             outcome: Outcome::Rejected(Refusal::new("x", "y")),

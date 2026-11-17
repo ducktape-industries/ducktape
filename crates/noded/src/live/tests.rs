@@ -7,8 +7,8 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use abi::carrier::crosspond::LinkId;
 use abi::live::Grant;
-use abi::role::crosspond::LinkId;
 use axum::Router;
 use axum::extract::State as AxumState;
 use axum::extract::ws::WebSocketUpgrade;
@@ -48,12 +48,12 @@ struct Ledger {
     grant_reads: Mutex<Vec<Row>>,
     parked: Mutex<Option<Parked>>,
     parked_account: Mutex<Option<Parked>>,
-    links: Mutex<std::collections::BTreeMap<LinkId, abi::role::crosspond::Link>>,
+    links: Mutex<std::collections::BTreeMap<LinkId, abi::carrier::crosspond::Link>>,
 }
 
 /// The account the test's identity issues the user `account` of the network over `link`.
 fn alias(link: LinkId, account: Account) -> Account {
-    abi::role::identity::FOREIGN | (link << 32) | account
+    abi::FOREIGN | (link << 32) | account
 }
 
 /// A grant read the test holds once its row is read: it says so, then waits for the word to
@@ -120,7 +120,7 @@ impl Ledger {
 
     /// A new open crosspond link to `network` whose trusted set is `validator` alone.
     fn links_to(&self, network: [u8; 32], validator: &PublicKey) {
-        let row = abi::role::crosspond::Link {
+        let row = abi::carrier::crosspond::Link {
             network,
             peer: Some(1),
             name: "linked".into(),
@@ -214,7 +214,7 @@ impl Chain for Ledger {
     fn links(
         &self,
         network: [u8; 32],
-    ) -> Answered<'_, Option<Vec<(LinkId, abi::role::crosspond::Link)>>> {
+    ) -> Answered<'_, Option<Vec<(LinkId, abi::carrier::crosspond::Link)>>> {
         let rows = self
             .links
             .lock()

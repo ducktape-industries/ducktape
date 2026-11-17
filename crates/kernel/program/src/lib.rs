@@ -2,8 +2,9 @@ pub use abi;
 pub use abi::{
     Blob, BlobHeader, BlobId, Cause, CryptoOp, CryptoReply, Entry, Env, HashKind, HostOp,
     HostReply, Invocation, ItemRef, Message, Origin, Outcome, ProgramCall, ProgramId, ProgramReply,
-    Refusal, Root, Scan, Scheme, reason,
-    role::access::{Need, Resource},
+    Refusal, Root, Scan, Scheme,
+    kernel::access::{Need, Resource},
+    reason,
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -479,7 +480,7 @@ mod context {
 
         pub fn emit_as(
             &mut self,
-            account: abi::role::identity::AccountNumber,
+            account: abi::AccountNumber,
             target: impl Into<ProgramId>,
             payload: impl Into<Vec<u8>>,
             reply: bool,
@@ -513,7 +514,7 @@ mod context {
             }
         }
 
-        pub fn defer(&mut self) -> Result<abi::role::awaits::Ticket, Refusal> {
+        pub fn defer(&mut self) -> Result<abi::kernel::awaits::Ticket, Refusal> {
             match host(&HostOp::Defer) {
                 HostReply::Ticket(ticket) => Ok(ticket),
                 HostReply::Refused(refusal) => Err(refusal),
@@ -523,9 +524,9 @@ mod context {
 
         pub fn resume(
             &mut self,
-            frame: abi::role::awaits::FrameId,
-            ticket: abi::role::awaits::Ticket,
-            answer: abi::role::awaits::Answer,
+            frame: abi::kernel::awaits::FrameId,
+            ticket: abi::kernel::awaits::Ticket,
+            answer: abi::kernel::awaits::Answer,
         ) -> Result<(), Refusal> {
             match host(&HostOp::Resume {
                 frame,
@@ -541,11 +542,11 @@ mod context {
         pub fn resolve(
             &mut self,
             env: &Env,
-            ticket: abi::role::awaits::Ticket,
-            answer: abi::role::awaits::Answer,
+            ticket: abi::kernel::awaits::Ticket,
+            answer: abi::kernel::awaits::Answer,
         ) -> Result<(), Refusal> {
             let awaits = env.roles.bound(abi::role::AWAITS)?.clone();
-            let op = abi::role::awaits::Op::Resolve { ticket, answer };
+            let op = abi::kernel::awaits::Ask::Resolve { ticket, answer };
             self.emit(awaits, abi::encode(&op), false);
             Ok(())
         }

@@ -7,16 +7,49 @@ pub const RESIDENTS: &[u8] = b"residents";
 pub const QUERIES: &[u8] = b"queries";
 pub const HALOLESS: &[u8] = b"haloless";
 
+use abi::carrier::valset::Invite;
+use abi::kernel::validators::QueryPolicy;
+use borsh::{BorshDeserialize, BorshSerialize};
+
+#[derive(BorshSerialize, BorshDeserialize)]
+pub enum Op {
+    Enroll {
+        address: Option<String>,
+        halo: String,
+        invite: Option<Invite>,
+    },
+    Leave,
+    Vote(Motion),
+    SetHalo {
+        halo: String,
+    },
+    ClearHalo,
+}
+
+#[derive(BorshSerialize, BorshDeserialize)]
+pub enum Motion {
+    Promote { key: Vec<u8> },
+    Demote { key: Vec<u8> },
+    Remove { key: Vec<u8> },
+    Door { open: bool },
+    Role { role: String, op: Vec<u8> },
+    Queries { policy: QueryPolicy },
+}
+
+#[derive(Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub enum Voted {
+    Counted { votes: u64, needed: u64 },
+    Enacted,
+}
+
 #[cfg(target_arch = "wasm32")]
 mod program {
-    use abi::role::access::{Need, Resource};
-    use abi::role::validators::{
-        Genesis, Member, Motion, Op, Query as Ask, QueryPolicy, Reply, Voted,
-    };
+    use abi::kernel::access::{Need, Resource};
+    use abi::kernel::validators::{Genesis, Member, QueryPolicy, Read as Ask, Reply};
     use abi::{Env, Origin, Refusal, reason};
     use program::{Execute, Program, Query, Reads};
 
-    use crate::{HALOLESS, QUERIES, RESIDENTS, VALIDATORS};
+    use crate::{HALOLESS, Motion, Op, QUERIES, RESIDENTS, VALIDATORS, Voted};
 
     struct Valset;
 
@@ -257,8 +290,6 @@ mod program {
                         .collect(),
                 ),
                 Ask::Members => Reply::Members([roster.validators, roster.residents].concat()),
-                Ask::QueryPolicy => Reply::QueryPolicy(roster.queries),
-                Ask::HaloCleared => Reply::HaloCleared(roster.haloless),
             };
             ctx.respond(abi::encode(&reply));
             Ok(())

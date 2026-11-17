@@ -10,7 +10,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use abi::chain::RECENT;
-use abi::role::egress::DEFAULT_WAIT;
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use futures::StreamExt as _;
 use halo::{Class, Halo, Seat};
@@ -345,15 +344,15 @@ async fn changed<T>(watched: Option<&mut watch::Receiver<T>>) {
     }
 }
 
-async fn told_changed(
-    told: Option<&mut watch::Receiver<Option<HashMap<String, halo::LaneId>>>>,
-) {
+async fn told_changed(told: Option<&mut watch::Receiver<Option<HashMap<String, halo::LaneId>>>>) {
     changed(told).await;
 }
 
+const LONGEST_ROUND_WAIT: u64 = 64;
+
 fn blocks_before_the_next_round(failed_rounds: u64) -> u32 {
     let doublings = u32::try_from(failed_rounds.saturating_sub(1)).unwrap_or(u32::MAX);
-    let doubled = 2u64.saturating_pow(doublings).min(DEFAULT_WAIT);
+    let doubled = 2u64.saturating_pow(doublings).min(LONGEST_ROUND_WAIT);
     u32::try_from(doubled).unwrap_or(u32::MAX)
 }
 

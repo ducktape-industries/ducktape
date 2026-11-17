@@ -3,7 +3,8 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use abi::role::{self, halo, validators};
+use abi::kernel::validators;
+use abi::role::{self, halo};
 use abi::{Entry, Message, Outcome, Scan};
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
 use fixture_probe::Step;
@@ -63,7 +64,10 @@ fn genesis(network: &[u8]) -> Genesis {
             founding(
                 "halo",
                 HALO,
-                abi::encode(&halo::Genesis { lanes: Vec::new(), codes: Vec::new() }),
+                abi::encode(&halo::Genesis {
+                    lanes: Vec::new(),
+                    codes: Vec::new(),
+                }),
             ),
             founding("access", ACCESS, Vec::new()),
         ],

@@ -2,12 +2,12 @@
 //! serving it as duckpond's would be, and how each was answered. `awaiter <path>` writes the caller
 //! program a founding loads; `drive <node> <case>...` runs the cases and fails on any unanswered.
 use abi::chain::Layer;
-use abi::role::awaits::Answer;
-use abi::role::egress::http::{Head, Method, Response};
-use abi::role::egress::{DEFAULT_WAIT, Delivery, Op, Request};
+use abi::kernel::awaits::Answer;
+use abi::role::halo::http::{Head, Method, Response};
 use abi::{BlobId, Outcome, role};
 use blob::contract::{Entry, Query as BlobQuery, Reply as BlobReply};
 use commonware_cryptography::{Signer as _, ed25519};
+use egress_contract::{DEFAULT_WAIT, Delivery, Op, Request};
 use fixture_awaiter::{ANSWERS, Plan};
 use futures::StreamExt as _;
 use model_wire::{Message, UserBlock};

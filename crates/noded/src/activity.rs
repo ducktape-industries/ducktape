@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 
+use abi::AccountNumber;
 use abi::hook::Record;
-use abi::role::identity::AccountNumber;
 use abi::{Entry, Outcome, Receipt, Refusal, reason};
 use borsh::{BorshDeserialize, BorshSerialize};
 use fluent31::{Db, Options, Snapshot, WriteBatch};

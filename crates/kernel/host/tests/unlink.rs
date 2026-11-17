@@ -3,7 +3,8 @@
 use std::fmt::Debug;
 use std::sync::{Arc, Mutex};
 
-use abi::role::{self, halo, validators};
+use abi::kernel::validators;
+use abi::role::{self, halo};
 use abi::{BlobId, HashKind, HostOp};
 use commonware_runtime::{Runner as _, deterministic};
 use fixture_probe::Step;
@@ -61,7 +62,10 @@ fn genesis() -> Genesis {
             founding(
                 "halo",
                 HALO,
-                abi::encode(&halo::Genesis { lanes: Vec::new(), codes: Vec::new() }),
+                abi::encode(&halo::Genesis {
+                    lanes: Vec::new(),
+                    codes: Vec::new(),
+                }),
             ),
             founding("access", ACCESS, Vec::new()),
         ],
@@ -72,7 +76,7 @@ fn genesis() -> Genesis {
         time: TIME,
         member_cap: 16,
         namespaces: Vec::new(),
-        queries: abi::role::validators::QueryPolicy::Signed,
+        queries: abi::kernel::validators::QueryPolicy::Signed,
     }
 }
 

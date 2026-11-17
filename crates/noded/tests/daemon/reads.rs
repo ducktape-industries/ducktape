@@ -2,7 +2,7 @@
 
 use super::*;
 
-use abi::role::awaits::Answer;
+use abi::kernel::awaits::Answer;
 use abi::role::reads;
 use fixture_awaiter::{ANSWERS, Plan};
 

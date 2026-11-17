@@ -141,7 +141,7 @@ fn stopped(at: StopAt) {
                 matches!(receipt.outcome, Outcome::Applied { .. }),
                 "{receipt:?}"
             );
-            let change = fixture_programs::Change::Set(abi::role::programs::Entry {
+            let change = fixture_programs::Change::Set(abi::kernel::programs::Entry {
                 program: "after".into(),
                 code,
                 params: Vec::new(),

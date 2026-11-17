@@ -23,7 +23,8 @@ use std::sync::{Arc, Mutex as StdMutex, mpsc};
 
 use std::thread::JoinHandle;
 
-use abi::role::validators::{Motion, Op, QueryPolicy};
+use abi::kernel::validators::QueryPolicy;
+use fixture_valset::{Motion, Op};
 
 use abi::role::halo;
 
@@ -38,8 +39,8 @@ use commonware_runtime::{Runner as _, Supervisor as _, tokio};
 use fixture_probe::{Reply, Step};
 
 use fixture_wasm::{
-    ACCESS, AWAITER, AWAITS, BLOBS, EGRESS, HALO, IDENTITY, ORACLE, PROBE, PROGRAMS, RELAY,
-    SCHEDULER, VALSET,
+    ACCESS, AWAITER, AWAITS, BLOBS, HALO, IDENTITY, ORACLE, PROBE, PROGRAMS, RELAY, SCHEDULER,
+    VALSET,
 };
 
 use futures::channel::oneshot;
@@ -362,7 +363,6 @@ fn founding_with(
     std::fs::write(root.join("awaits.wasm"), AWAITS).unwrap();
     std::fs::write(root.join("halo.wasm"), HALO).unwrap();
     std::fs::write(root.join("access.wasm"), ACCESS).unwrap();
-    std::fs::write(root.join("egress.wasm"), EGRESS).unwrap();
     std::fs::write(root.join("scheduler.wasm"), SCHEDULER).unwrap();
     let lanes = vec![
         halo::Founded {
@@ -378,7 +378,10 @@ fn founding_with(
     ];
     std::fs::write(
         root.join("halo.params"),
-        abi::encode(&halo::Genesis { lanes, codes: Vec::new() }),
+        abi::encode(&halo::Genesis {
+            lanes,
+            codes: Vec::new(),
+        }),
     )
     .unwrap();
     let putter = ed25519::PrivateKey::from_seed(PUTTER_SEED);
@@ -408,7 +411,7 @@ fn founding_with(
          [[programs]]\nid = \"halo\"\ncode = \"halo.wasm\"\nparams = \"halo.params\"\n\
          roles = [\"halo\"]\n\
          [[programs]]\nid = \"access\"\ncode = \"access.wasm\"\nroles = [\"access\"]\n\
-         [[programs]]\nid = \"egress\"\ncode = \"egress.wasm\"\nroles = [\"egress\"]\n\
+         \
          [[programs]]\nid = \"scheduler\"\ncode = \"scheduler.wasm\"\nroles = [\"scheduler\"]\n\
          {programs}"
     );

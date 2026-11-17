@@ -3,7 +3,8 @@
 //! height, and a later admission under a live place gets a place of its own.
 use std::collections::BTreeMap;
 
-use abi::role::{self, halo, identity, validators};
+use abi::kernel::{identity, validators};
+use abi::role::{self, halo};
 use abi::{HostOp, HostReply, Origin, Outcome, Receipt, reason};
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
 use fixture_probe::{RENAMED_AS, RENAMES, Reply, Step};
@@ -74,7 +75,10 @@ fn genesis() -> Genesis {
             founding(
                 "halo",
                 HALO,
-                abi::encode(&halo::Genesis { lanes: Vec::new(), codes: Vec::new() }),
+                abi::encode(&halo::Genesis {
+                    lanes: Vec::new(),
+                    codes: Vec::new(),
+                }),
             ),
             founding("access", ACCESS, Vec::new()),
         ],
@@ -165,7 +169,7 @@ async fn ask(host: &Host<Ctx>, program: &str, steps: Vec<Step>) -> Result<Vec<Re
 }
 
 async fn account(host: &Host<Ctx>, program: &str) -> Option<u64> {
-    let asked = identity::Query::OfProgram(program.to_owned());
+    let asked = identity::Read::OfProgram(program.to_owned());
     let answer = host
         .query(
             Layer::Confirmed,
@@ -177,9 +181,7 @@ async fn account(host: &Host<Ctx>, program: &str) -> Option<u64> {
         .await
         .unwrap()
         .unwrap();
-    let identity::Reply::Account(number) = abi::decode(&answer).unwrap() else {
-        panic!("identity answered OfProgram with another reply");
-    };
+    let identity::Reply::Account(number) = abi::decode(&answer).unwrap();
     number
 }
 
@@ -294,7 +296,7 @@ fn an_admission_under_a_live_place_gets_a_place_of_its_own() {
         host.apply(block(1, vec![rename()])).await.unwrap();
         host.apply(block(2, Vec::new())).await.unwrap();
         let code = host.programs().unwrap()[RENAMED];
-        let again = Change::Set(abi::role::programs::Entry {
+        let again = Change::Set(abi::kernel::programs::Entry {
             program: "probe".into(),
             code,
             params: abi::encode(&vec![get(b"k"), set(b"k", b"fresh")]),

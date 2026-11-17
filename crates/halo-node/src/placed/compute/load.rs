@@ -232,7 +232,10 @@ pub fn cpu_times() -> Option<CpuTimes> {
 }
 
 pub fn idle_cores(before: CpuTimes, now: CpuTimes) -> Option<u64> {
-    let total = now.total.checked_sub(before.total).filter(|total| *total > 0)?;
+    let total = now
+        .total
+        .checked_sub(before.total)
+        .filter(|total| *total > 0)?;
     let idle = now.idle.checked_sub(before.idle)?;
     Some(idle.saturating_mul(now.cores) / total)
 }
@@ -248,9 +251,7 @@ pub fn memory_available() -> Option<u64> {
 
 fn pressure(kind: &str) -> Option<String> {
     let pressure = std::fs::read_to_string("/proc/pressure/memory").ok()?;
-    let line = pressure
-        .lines()
-        .find_map(|line| line.strip_prefix(kind))?;
+    let line = pressure.lines().find_map(|line| line.strip_prefix(kind))?;
     Some(line.to_owned())
 }
 
@@ -301,7 +302,11 @@ fn children(pid: u32) -> Vec<u32> {
     let mut children = Vec::new();
     for task in tasks.flatten() {
         let listed = std::fs::read_to_string(task.path().join("children")).unwrap_or_default();
-        children.extend(listed.split_whitespace().filter_map(|pid| pid.parse::<u32>().ok()));
+        children.extend(
+            listed
+                .split_whitespace()
+                .filter_map(|pid| pid.parse::<u32>().ok()),
+        );
     }
     children
 }

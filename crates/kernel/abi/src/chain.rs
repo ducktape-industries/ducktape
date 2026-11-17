@@ -3,7 +3,7 @@
 use borsh::{BorshDeserialize, BorshSerialize};
 use sha2::{Digest as _, Sha256};
 
-use crate::ProgramId;
+use crate::{BLOCK_BYTES, ProgramId};
 
 pub const ANCHOR_WINDOW: u64 = 256;
 pub const RECENT: &str = "$recent";
@@ -50,4 +50,51 @@ pub enum Layer {
 pub enum Preconfirm {
     Off,
     On,
+}
+
+pub const BORSH_U64: usize = 8;
+pub const BORSH_LENGTH: usize = 4;
+pub const BORSH_TAG: usize = 1;
+pub const DIGEST: usize = 32;
+pub const WIDEST_VARINT: usize = varint_len(u64::MAX);
+pub const NODE_KEY: usize = 32;
+pub const NODE_SIGNATURE: usize = 64;
+pub const PROGRAM_ID: usize = 64;
+
+pub const SETTLED_TAG: usize = b"\xffducktape:settled".len();
+pub const SETTLED_FRAME: usize = SETTLED_TAG + BORSH_U64 + DIGEST;
+pub const BLOCK_FRAMES: u64 = 2;
+pub const BLOCK_ENVELOPE: usize = WIDEST_VARINT
+    + DIGEST
+    + WIDEST_VARINT
+    + varint_len(BLOCK_FRAMES)
+    + varint_len(SETTLED_FRAME as u64)
+    + SETTLED_FRAME
+    + varint_len(BLOCK_BYTES as u64);
+
+pub const FRAME_SCHEME: usize = BORSH_TAG;
+pub const FRAME_SIGNER: usize = BORSH_LENGTH + NODE_KEY;
+pub const FRAME_NETWORK: usize = BORSH_LENGTH;
+pub const FRAME_ANCHOR: usize = BORSH_U64 + DIGEST;
+pub const FRAME_SALT: usize = BORSH_TAG;
+pub const FRAME_TARGET: usize = BORSH_LENGTH;
+pub const FRAME_PAYLOAD: usize = BORSH_LENGTH;
+pub const FRAME_CLIENT: usize = BORSH_TAG;
+pub const FRAME_PROOF: usize = BORSH_LENGTH + NODE_SIGNATURE;
+pub const FRAME_ENVELOPE: usize = FRAME_SCHEME
+    + FRAME_SIGNER
+    + FRAME_NETWORK
+    + FRAME_ANCHOR
+    + FRAME_SALT
+    + FRAME_TARGET
+    + FRAME_PAYLOAD
+    + FRAME_CLIENT
+    + FRAME_PROOF;
+
+pub const fn varint_len(value: u64) -> usize {
+    let bits = (u64::BITS - value.leading_zeros()) as usize;
+    match bits {
+        0 => 1,
+        bits => bits.div_ceil(7),
+    }
 }

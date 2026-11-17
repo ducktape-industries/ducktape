@@ -41,7 +41,7 @@ pub fn seen(height: u64, position: u32) -> Vec<u8> {
 
 #[cfg(target_arch = "wasm32")]
 mod program {
-    use abi::role::access::{Need, Resource};
+    use abi::kernel::access::{Need, Resource};
     use abi::{Env, Refusal, hook};
     use program::{Execute, Program, Query, Reads};
 

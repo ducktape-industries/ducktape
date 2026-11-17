@@ -13,7 +13,7 @@ use tokio::sync::Notify;
 
 use abi::carrier;
 use abi::live::{self, Grant};
-use abi::{Origin, role::crosspond, role::identity};
+use abi::{FOREIGN, Origin};
 use host::Layer;
 use live_wire::Account;
 
@@ -36,16 +36,20 @@ pub trait Chain: Send + Sync + 'static {
     fn links(
         &self,
         network: [u8; 32],
-    ) -> Answered<'_, Option<Vec<(crosspond::LinkId, crosspond::Link)>>>;
+    ) -> Answered<'_, Option<Vec<(carrier::crosspond::LinkId, carrier::crosspond::Link)>>>;
     /// The account identity issued the user `account` of the network over `link`; `None` before
     /// a packet of theirs was taken.
-    fn foreign(&self, link: crosspond::LinkId, account: Account) -> Answered<'_, Option<Account>>;
+    fn foreign(
+        &self,
+        link: carrier::crosspond::LinkId,
+        account: Account,
+    ) -> Answered<'_, Option<Account>>;
 }
 
 /// Whether `account` is one of this chain's, which a room's `*` row covers, and not the account
 /// a linked network's user acts as here.
 pub fn of_this_chain(account: Account) -> bool {
-    account < identity::FOREIGN
+    account < FOREIGN
 }
 
 /// A grant row as the relay reads it: absent, or decoded with a row that is not a grant read
@@ -97,7 +101,7 @@ impl<E: crate::Context> Chain for Views<E> {
     fn links(
         &self,
         network: [u8; 32],
-    ) -> Answered<'_, Option<Vec<(crosspond::LinkId, crosspond::Link)>>> {
+    ) -> Answered<'_, Option<Vec<(carrier::crosspond::LinkId, carrier::crosspond::Link)>>> {
         Box::pin(async move {
             let view = self.now()?;
             let source = view.source();
@@ -134,7 +138,11 @@ impl<E: crate::Context> Chain for Views<E> {
         })
     }
 
-    fn foreign(&self, link: crosspond::LinkId, account: Account) -> Answered<'_, Option<Account>> {
+    fn foreign(
+        &self,
+        link: carrier::crosspond::LinkId,
+        account: Account,
+    ) -> Answered<'_, Option<Account>> {
         Box::pin(async move {
             let view = self.now()?;
             let source = view.source();
@@ -284,7 +292,7 @@ impl Grants {
     pub async fn only_link(
         &self,
         network: [u8; 32],
-    ) -> Option<(crosspond::LinkId, crosspond::Link)> {
+    ) -> Option<(carrier::crosspond::LinkId, carrier::crosspond::Link)> {
         let links = self.chain.links(network).await?;
         let mut open = links.into_iter().filter(|(_, row)| !row.closed);
         let only = open.next()?;
@@ -295,7 +303,7 @@ impl Grants {
         &self,
         network: [u8; 32],
         carrier: &[u8],
-    ) -> Option<crosspond::LinkId> {
+    ) -> Option<carrier::crosspond::LinkId> {
         let (link, row) = self.only_link(network).await?;
         row.validators
             .iter()
@@ -304,7 +312,11 @@ impl Grants {
     }
 
     /// The account identity issued the user `account` of the network over `link`.
-    pub async fn foreign(&self, link: crosspond::LinkId, account: Account) -> Option<Account> {
+    pub async fn foreign(
+        &self,
+        link: carrier::crosspond::LinkId,
+        account: Account,
+    ) -> Option<Account> {
         self.chain.foreign(link, account).await
     }
 
@@ -400,11 +412,16 @@ mod tests {
         fn links(
             &self,
             _: [u8; 32],
-        ) -> Answered<'_, Option<Vec<(crosspond::LinkId, crosspond::Link)>>> {
+        ) -> Answered<'_, Option<Vec<(carrier::crosspond::LinkId, carrier::crosspond::Link)>>>
+        {
             Box::pin(async { Some(Vec::new()) })
         }
 
-        fn foreign(&self, _: crosspond::LinkId, _: Account) -> Answered<'_, Option<Account>> {
+        fn foreign(
+            &self,
+            _: carrier::crosspond::LinkId,
+            _: Account,
+        ) -> Answered<'_, Option<Account>> {
             Box::pin(async { None })
         }
     }
@@ -432,7 +449,7 @@ mod tests {
         assert_eq!(grants.place("net#0a1b2c3d/chat").await, None);
     }
 
-    struct Linked(Option<Vec<(crosspond::LinkId, crosspond::Link)>>);
+    struct Linked(Option<Vec<(carrier::crosspond::LinkId, carrier::crosspond::Link)>>);
 
     impl Chain for Linked {
         fn account(&self, _: &[u8]) -> Answered<'_, Option<Account>> {
@@ -450,18 +467,23 @@ mod tests {
         fn links(
             &self,
             _: [u8; 32],
-        ) -> Answered<'_, Option<Vec<(crosspond::LinkId, crosspond::Link)>>> {
+        ) -> Answered<'_, Option<Vec<(carrier::crosspond::LinkId, carrier::crosspond::Link)>>>
+        {
             let links = self.0.clone();
             Box::pin(async move { links })
         }
 
-        fn foreign(&self, _: crosspond::LinkId, _: Account) -> Answered<'_, Option<Account>> {
+        fn foreign(
+            &self,
+            _: carrier::crosspond::LinkId,
+            _: Account,
+        ) -> Answered<'_, Option<Account>> {
             Box::pin(async { None })
         }
     }
 
-    fn link(closed: bool, keys: &[&[u8]]) -> crosspond::Link {
-        crosspond::Link {
+    fn link(closed: bool, keys: &[&[u8]]) -> carrier::crosspond::Link {
+        carrier::crosspond::Link {
             network: [7; 32],
             peer: Some(1),
             name: "there".into(),
@@ -477,9 +499,9 @@ mod tests {
     }
 
     async fn over(
-        links: Option<Vec<(crosspond::LinkId, crosspond::Link)>>,
+        links: Option<Vec<(carrier::crosspond::LinkId, carrier::crosspond::Link)>>,
         carrier: &[u8],
-    ) -> Option<crosspond::LinkId> {
+    ) -> Option<carrier::crosspond::LinkId> {
         let grants = Grants::new(Arc::new(Linked(links)));
         grants.carried_over([7; 32], carrier).await
     }

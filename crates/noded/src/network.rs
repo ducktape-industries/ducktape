@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use abi::role::validators::Member;
+use abi::kernel::validators::Member;
 
 use crate::wire::{Network, PeerStatus};
 use crate::{Context, Daemon, Error, Result};

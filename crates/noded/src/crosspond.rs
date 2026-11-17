@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
-use abi::role::crosspond::{CertificateKind, Header, StateProof};
+use abi::prove::{CertificateKind, Header, StateProof};
 use abi::{ProgramId, ProgramRoot, Root};
 use arc_swap::ArcSwap;
 use borsh::{BorshDeserialize, BorshSerialize};

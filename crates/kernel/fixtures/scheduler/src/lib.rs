@@ -1,12 +1,30 @@
 //! The scheduler role for the kernel's tests: a program schedules a run of another program for a
 //! later height, may cancel it before it runs, and the kernel stores each run's receipt on its entry.
 
+use abi::ProgramId;
+use abi::kernel::scheduler::EntryId;
+use borsh::{BorshDeserialize, BorshSerialize};
+
+#[derive(BorshSerialize, BorshDeserialize)]
+pub enum Op {
+    Schedule {
+        height: u64,
+        target: ProgramId,
+        payload: Vec<u8>,
+    },
+    Cancel {
+        entry: EntryId,
+    },
+}
+
 #[cfg(target_arch = "wasm32")]
 mod program {
-    use abi::role::access::{Need, Resource};
-    use abi::role::scheduler::{Entry, EntryId, Op, Query as Ask, Reply};
+    use abi::kernel::access::{Need, Resource};
+    use abi::kernel::scheduler::{Ask as Kernel, Entry, EntryId, Read as Ask, Reply};
     use abi::{Env, Origin, ProgramId, Receipt, Refusal, Scan, reason};
     use program::{Execute, Program, Query, Reads};
+
+    use crate::Op;
 
     const NEXT: &[u8] = b"next";
 
@@ -151,6 +169,9 @@ mod program {
         }
 
         fn execute(ctx: &mut Execute, env: &Env, payload: &[u8]) -> Result<(), Refusal> {
+            if let Ok(Kernel::Ran { entry, receipt }) = abi::decode(payload) {
+                return ran(ctx, env, entry, receipt);
+            }
             match abi::decode(payload)? {
                 Op::Schedule {
                     height,
@@ -158,7 +179,6 @@ mod program {
                     payload,
                 } => schedule(ctx, env, height, target, payload),
                 Op::Cancel { entry } => cancel(ctx, env, entry),
-                Op::Ran { entry, receipt } => ran(ctx, env, entry, receipt),
             }
         }
 

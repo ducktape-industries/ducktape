@@ -1,9 +1,9 @@
 //! The node `ducktape mcp` speaks to: each program's live code and the sections it carries, the
 //! active wallet key's signed queries and ops, and chunk blobs put through the node's upload.
-use abi::role::identity::{AccountNumber, Query, Reply};
 use abi::{BlobId, Outcome, role};
 use commonware_cryptography::{Signer as _, ed25519};
 use host::Layer;
+use identity_contract::{AccountNumber, Query, Reply};
 use node::Frame;
 use noded::wire::Status;
 use noded::{Client, Workspace};
@@ -100,8 +100,8 @@ impl Live<'_> {
             .map_err(|refusal| refusal.sentence)?
             .to_string();
         let key = self.key.public_key().as_ref().to_vec();
-        let Reply::Account(number) = self
-            .identity(&status, &program, &Query::Account(key))
+        let Reply::Number(number) = self
+            .identity(&status, &program, &Query::OfKey { key })
             .await?
         else {
             return Err(format!("program {program} answered no account"));
@@ -109,7 +109,7 @@ impl Live<'_> {
         let profile = match number {
             None => None,
             Some(number) => match self
-                .identity(&status, &program, &Query::Profile(number))
+                .identity(&status, &program, &Query::Profile { number })
                 .await?
             {
                 Reply::Profile(profile) => profile,

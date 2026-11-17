@@ -14,14 +14,14 @@ fn an_unsigned_query_reads_as_no_key_and_is_answered_only_while_the_network_open
     let live = seat.start();
     let client = live.client.clone();
     client_runtime().block_on(async {
-        let account = abi::encode(&role::identity::Query::Account(Vec::new()));
+        let account = abi::encode(&abi::kernel::identity::Read::Account(Vec::new()));
         let answer = client
             .query_unsigned(Layer::Confirmed, "identity", account)
             .await
             .unwrap();
         assert_eq!(
-            abi::decode::<role::identity::Reply>(&answer).unwrap(),
-            role::identity::Reply::Account(None),
+            abi::decode::<abi::kernel::identity::Reply>(&answer).unwrap(),
+            abi::kernel::identity::Reply::Account(None),
             "the empty key holds no account"
         );
         let env = abi::encode(&vec![Step::Env]);

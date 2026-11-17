@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use abi::role::crosspond::{CertificateKind, Header, StateProof};
+use abi::prove::{CertificateKind, Header, StateProof};
 use abi::{ProgramRoot, Root};
 use commonware_codec::Encode as _;
 use commonware_consensus::simplex::scheme::ed25519::Scheme as Simplex;

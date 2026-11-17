@@ -2,7 +2,7 @@
 //! when no answer is ready, and resumes it when the awaits role hands an answer back.
 use std::collections::VecDeque;
 
-use abi::role::awaits::{self, Answer, Call, FrameId, Ticket};
+use abi::kernel::awaits::{self, Answer, Call, FrameId, Ticket};
 use abi::{Cause, Env, Origin, Outcome, Principal, ProgramCall, Receipt, Refusal, reason, role};
 use blob::{Layered, Stage};
 use commonware_runtime::Spawner;

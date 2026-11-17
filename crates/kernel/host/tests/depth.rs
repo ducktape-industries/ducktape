@@ -2,7 +2,8 @@
 //! in debug, and half of that stack in release.
 use std::path::Path;
 
-use abi::role::{self, halo, validators};
+use abi::kernel::validators;
+use abi::role::{self, halo};
 use abi::{Message, Outcome, Receipt};
 use commonware_runtime::{Runner as _, deterministic};
 use fixture_relay::Script;
@@ -62,7 +63,10 @@ fn genesis() -> Genesis {
             founding(
                 "halo",
                 HALO,
-                abi::encode(&halo::Genesis { lanes: Vec::new(), codes: Vec::new() }),
+                abi::encode(&halo::Genesis {
+                    lanes: Vec::new(),
+                    codes: Vec::new(),
+                }),
             ),
             founding("access", ACCESS, Vec::new()),
         ],

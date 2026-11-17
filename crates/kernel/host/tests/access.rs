@@ -3,8 +3,9 @@
 //! owners set and the owners and defaults the target answers for its keys.
 use std::path::Path;
 
-use abi::role::access::{Need, Ownership, Party, Resource};
-use abi::role::{self, halo, validators};
+use abi::kernel::access::{Need, Ownership, Party, Resource};
+use abi::kernel::validators;
+use abi::role::{self, halo};
 use abi::{HostOp, Message, Outcome, Receipt, Refusal, reason};
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
 use fixture_probe::{NEEDS, Step, resource_key};
@@ -72,7 +73,10 @@ fn genesis(probed: Vec<u8>) -> Genesis {
             founding(
                 "halo",
                 HALO,
-                abi::encode(&halo::Genesis { lanes: Vec::new(), codes: Vec::new() }),
+                abi::encode(&halo::Genesis {
+                    lanes: Vec::new(),
+                    codes: Vec::new(),
+                }),
                 &[role::HALO],
             ),
             founding("access", ACCESS, Vec::new(), &[role::ACCESS]),
@@ -86,7 +90,7 @@ fn genesis(probed: Vec<u8>) -> Genesis {
         time: TIME,
         member_cap: 16,
         namespaces: Vec::new(),
-        queries: abi::role::validators::QueryPolicy::Signed,
+        queries: abi::kernel::validators::QueryPolicy::Signed,
     }
 }
 
@@ -331,7 +335,7 @@ fn a_signed_frame_cannot_send_the_kernels_check_and_an_op_touching_nothing_runs(
     deterministic::Runner::default().start(|context| async move {
         let dir = tempfile::tempdir().unwrap();
         let mut host = found(context, dir.path(), probe(Vec::new(), Vec::new())).await;
-        let check = abi::role::access::Op::Check {
+        let check = abi::kernel::access::Ask::Check {
             program: "probe".into(),
             actor: Vec::new(),
             needs: vec![Need::write("doc")],

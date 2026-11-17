@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use abi::carrier;
-use abi::role::access::{Readable, Reader};
+use abi::carrier::access::{Readable, Reader};
 use abi::{Origin, ProgramId, Refusal, reason, role};
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;

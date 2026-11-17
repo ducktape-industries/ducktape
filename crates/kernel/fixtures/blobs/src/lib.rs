@@ -3,8 +3,9 @@
 
 #[cfg(target_arch = "wasm32")]
 mod program {
-    use abi::role::access::{Need, Resource};
-    use abi::role::{self, validators};
+    use abi::kernel::access::{Need, Resource};
+    use abi::kernel::validators;
+    use abi::role;
     use abi::{Env, Origin, Principal, Refusal, Scan, reason};
     use blob::contract::{
         Bundle, Custody, Entry, Holding, NEXT, Op, Query as Ask, Reply, bundle_key, index_key,
@@ -50,7 +51,7 @@ mod program {
         };
         let validators::Reply::Validators(seated) = ctx.ask(
             env.roles.bound(role::VALIDATORS)?.clone(),
-            &validators::Query::Validators,
+            &validators::Read::Validators,
         )?
         else {
             return Err(Refusal::new(reason::UNEXPECTED_REPLY, "validators"));

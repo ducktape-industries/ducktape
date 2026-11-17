@@ -2,7 +2,7 @@
 //! by the eight-byte deltas it sends and dropped when it leaves.
 #[cfg(target_arch = "wasm32")]
 mod program {
-    use abi::role::access::{Need, Resource};
+    use abi::kernel::access::{Need, Resource};
     use abi::session::{Call, Event};
     use abi::{Env, Refusal, reason};
     use program::{Execute, Program, Query, Reads};

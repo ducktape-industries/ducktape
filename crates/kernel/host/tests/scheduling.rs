@@ -3,8 +3,9 @@
 //! keeps its receipt.
 use std::path::Path;
 
-use abi::role::scheduler::{self, Entry, EntryId};
-use abi::role::{self, halo, identity, validators};
+use abi::kernel::scheduler::{self, Entry, EntryId};
+use abi::kernel::{identity, validators};
+use abi::role::{self, halo};
 use abi::{Cause, HostOp, HostReply, Message, Origin, Outcome, Principal, Receipt, Scan, reason};
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
 use fixture_awaiter::{ANSWERS, Plan};
@@ -70,7 +71,10 @@ fn genesis(bound: bool) -> Genesis {
             founding(
                 "halo",
                 HALO,
-                abi::encode(&halo::Genesis { lanes: Vec::new(), codes: Vec::new() }),
+                abi::encode(&halo::Genesis {
+                    lanes: Vec::new(),
+                    codes: Vec::new(),
+                }),
             ),
             founding("access", ACCESS, Vec::new()),
         ],
@@ -81,7 +85,7 @@ fn genesis(bound: bool) -> Genesis {
         time: TIME,
         member_cap: 16,
         namespaces: Vec::new(),
-        queries: abi::role::validators::QueryPolicy::Signed,
+        queries: abi::kernel::validators::QueryPolicy::Signed,
     }
 }
 
@@ -129,7 +133,7 @@ async fn until(host: &mut Host<Ctx>, from: u64, to: u64) {
 }
 
 fn schedule(height: u64, target: &str, steps: Vec<Step>) -> Vec<u8> {
-    abi::encode(&scheduler::Op::Schedule {
+    abi::encode(&fixture_scheduler::Op::Schedule {
         height,
         target: target.into(),
         payload: abi::encode(&steps),
@@ -156,7 +160,7 @@ fn set(key: &[u8], value: &[u8]) -> Step {
     })
 }
 
-fn answers(host: &Host<Ctx>, program: &str) -> Vec<abi::role::awaits::Answer> {
+fn answers(host: &Host<Ctx>, program: &str) -> Vec<abi::kernel::awaits::Answer> {
     let bytes = stored(host, program, ANSWERS).expect("the program kept its answers");
     abi::decode(&bytes).unwrap()
 }
@@ -173,7 +177,7 @@ fn stored(host: &Host<Ctx>, program: &str, key: &[u8]) -> Option<Vec<u8>> {
 }
 
 async fn entry(host: &Host<Ctx>, id: EntryId) -> Option<Entry> {
-    let asked = abi::encode(&scheduler::Query::Entry { id });
+    let asked = abi::encode(&scheduler::Read::Entry { id });
     let reply = host
         .query(Layer::Confirmed, TIME, Origin::System, "scheduler", asked)
         .await
@@ -200,8 +204,8 @@ fn replies(receipt: &Receipt) -> Vec<Reply> {
     }
 }
 
-async fn account_of(host: &Host<Ctx>, program: &str) -> identity::AccountNumber {
-    let asked = abi::encode(&identity::Query::OfProgram(program.into()));
+async fn account_of(host: &Host<Ctx>, program: &str) -> abi::AccountNumber {
+    let asked = abi::encode(&identity::Read::OfProgram(program.into()));
     let reply = host
         .query(Layer::Confirmed, TIME, Origin::System, "identity", asked)
         .await
@@ -298,7 +302,7 @@ fn only_the_scheduling_program_cancels_and_a_cancelled_entry_never_runs() {
         let [id] = scheduled(&host, "awaiter")[..] else {
             panic!("one entry was scheduled");
         };
-        let cancel = abi::encode(&scheduler::Op::Cancel { entry: id });
+        let cancel = abi::encode(&fixture_scheduler::Op::Cancel { entry: id });
 
         apply(&mut host, 2, vec![asks("other", vec![cancel.clone()])]).await;
         let [Err(refusal)] = &answers(&host, "other")[..] else {
@@ -335,7 +339,7 @@ fn a_cancel_after_the_run_is_refused() {
             panic!("one entry was scheduled");
         };
         apply(&mut host, 2, Vec::new()).await;
-        let cancel = abi::encode(&scheduler::Op::Cancel { entry: id });
+        let cancel = abi::encode(&fixture_scheduler::Op::Cancel { entry: id });
         let late = Submission {
             salt: Some(1),
             ..asks("awaiter", vec![cancel])
@@ -446,7 +450,7 @@ fn a_scheduled_run_can_schedule_a_later_entry() {
     });
 }
 
-fn owed(host: &Host<Ctx>) -> Vec<abi::role::awaits::Ticket> {
+fn owed(host: &Host<Ctx>) -> Vec<abi::kernel::awaits::Ticket> {
     let prefix = b"owed/";
     let scan = Scan {
         lo: prefix.to_vec(),
@@ -479,7 +483,7 @@ fn a_scheduled_run_parks_on_a_call_and_resumes_when_it_is_answered() {
             kept: 0,
             fail: false,
         };
-        let later = abi::encode(&scheduler::Op::Schedule {
+        let later = abi::encode(&fixture_scheduler::Op::Schedule {
             height: 3,
             target: "awaiter".into(),
             payload: abi::encode(&waits),
@@ -565,7 +569,7 @@ fn an_entry_an_earlier_run_of_its_block_cancels_does_not_run() {
                 acting: None,
             }))
         };
-        let cancel_next = emit(abi::encode(&scheduler::Op::Cancel { entry: 2 }));
+        let cancel_next = emit(abi::encode(&fixture_scheduler::Op::Cancel { entry: 2 }));
         let both = vec![
             emit(schedule(4, "probe", vec![cancel_next])),
             emit(schedule(4, "probe", vec![set(b"cancelled", b"ran")])),

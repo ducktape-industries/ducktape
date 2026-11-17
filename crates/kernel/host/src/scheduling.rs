@@ -1,8 +1,8 @@
 //! Scheduled runs: at the end of each block the host runs every entry the scheduler role holds due
 //! at that height, as the program that scheduled it, and hands the scheduler each run's receipt.
 use abi::kernel::scheduler::{Ask, Read, Reply};
+use abi::kernel::scheduler::{Entry, EntryId};
 use abi::role;
-use abi::role::scheduler::{Entry, EntryId};
 use abi::{Cause, Env, Origin, Outcome, Principal, ProgramCall, Receipt, Refusal, reason};
 use blob::Stage;
 use commonware_runtime::Spawner;

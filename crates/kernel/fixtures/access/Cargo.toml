@@ -8,5 +8,6 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 abi = { workspace = true }
+access-contract = { workspace = true }
 program = { workspace = true }
 borsh = { workspace = true }

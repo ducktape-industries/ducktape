@@ -2,7 +2,7 @@
 // selecting a read layer, and judged by what their signer may read before they run.
 
 use abi::carrier::{self, valset};
-use abi::role::validators::QueryPolicy;
+use abi::kernel::validators::QueryPolicy;
 use abi::{Entry, Origin, ProgramId, Refusal, Scan, reason};
 use host::{Layer, Source, Submission};
 use tokio::sync::watch;

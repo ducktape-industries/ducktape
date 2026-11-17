@@ -1,5 +1,4 @@
-use abi::role::access::Party;
-use abi::role::egress::{self, Request};
+use abi::kernel::access::Party;
 use abi::{BlobId, CryptoOp, HashKind, HostOp, Message, Principal, Scan};
 
 fn framed(bytes: &[u8]) -> Vec<u8> {
@@ -31,29 +30,6 @@ fn every_existing_party_keeps_its_bytes() {
         abi::encode(&Party::Program("p".into())),
         tagged(1, &[&framed(b"p")])
     );
-}
-
-#[test]
-fn every_existing_egress_request_and_reserved_service_keeps_its_bytes() {
-    let relay = Request::Relay { note: vec![7] };
-    assert_eq!(abi::encode(&relay), tagged(0, &[&framed(&[7])]));
-    let http = Request::Http {
-        service: "s".into(),
-        head: egress::http::Head {
-            method: egress::http::Method::Get,
-            target: "/".into(),
-            headers: Vec::new(),
-        },
-        body: vec![BlobId::Sha256([9; 32])],
-    };
-    let head = [&[0u8][..], &framed(b"/"), &framed(&[])].concat();
-    let body = [&1u32.to_le_bytes()[..], &[0], &[9; 32]].concat();
-    assert_eq!(
-        abi::encode(&http),
-        tagged(1, &[&framed(b"s"), &head, &body])
-    );
-    assert_eq!((egress::HTTP, egress::RELAY), ("http", "relay"));
-    assert_eq!(egress::RESERVED[..2], [egress::HTTP, egress::RELAY]);
 }
 
 #[test]
@@ -181,15 +157,6 @@ fn every_existing_host_op_keeps_its_tag_and_bytes() {
 fn each_appended_variant_encodes_at_the_tag_after_the_last_existing_one() {
     assert!(abi::decode::<Principal>(&[2]).is_err());
     assert!(abi::decode::<Party>(&[2]).is_err());
-    let crosspond = Request::Crosspond { link: [5; 32] };
-    assert_eq!(abi::encode(&crosspond), tagged(2, &[&[5; 32]]));
-    assert_eq!(crosspond.service(), egress::CROSSPOND);
-    assert!(crosspond.parts().is_empty());
-    assert_eq!(
-        egress::RESERVED,
-        [egress::HTTP, egress::RELAY, egress::CROSSPOND]
-    );
-    assert_eq!(egress::CROSSPOND, "crosspond");
     assert!(abi::decode::<HostOp>(&[26]).is_err());
     let carry = HostOp::Carry {
         target: "p".into(),

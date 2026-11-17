@@ -2,7 +2,7 @@
 //! keeping the last guard and a count and a record for each claimed create until its key goes,
 //! refuses a key a test denies, and can be told to send a message while it guards.
 use abi::ProgramId;
-use abi::role::ownership::Guard;
+use abi::kernel::ownership::Guard;
 use borsh::{BorshDeserialize, BorshSerialize};
 
 #[derive(BorshSerialize, BorshDeserialize)]
@@ -24,8 +24,8 @@ pub fn denied(program: &str, key: &[u8]) -> Vec<u8> {
 
 #[cfg(target_arch = "wasm32")]
 mod program {
-    use abi::role::access::{Need, Resource};
-    use abi::role::ownership::{Guard, Write, follows_key, record_key};
+    use abi::kernel::access::{Need, Resource};
+    use abi::kernel::ownership::{Guard, Write, follows_key, record_key};
     use abi::{Env, Origin, Refusal, reason};
     use program::{Execute, Program, Query, Reads};
 

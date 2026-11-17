@@ -739,7 +739,7 @@ async fn untrusted<E: crate::Context>(
     relay: &Weak<Relay<E>>,
     held: &Notify,
     network: [u8; 32],
-    link: abi::role::crosspond::LinkId,
+    link: abi::carrier::crosspond::LinkId,
     carrier: &[u8],
 ) -> &'static str {
     loop {

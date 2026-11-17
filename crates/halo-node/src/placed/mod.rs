@@ -17,11 +17,11 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use abi::AccountNumber;
 use abi::chain::Layer;
 use abi::role::halo::{
     Capability, Event, MAX_PAGE, Node, Op, PLACED, Placement, PlacementId, Query, Reply,
 };
-use abi::role::identity::AccountNumber;
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
 use futures::StreamExt as _;
@@ -212,11 +212,13 @@ impl Host {
 
     async fn reconcile(&mut self, head: &Head) -> std::result::Result<(), String> {
         let listed = self.listed().await?;
-        self.running.retain(|program, _| listed.contains_key(program));
-        self.handing.retain(|program, _| listed.contains_key(program));
+        self.running
+            .retain(|program, _| listed.contains_key(program));
+        self.handing
+            .retain(|program, _| listed.contains_key(program));
         for (program, placement) in listed {
-            let held = (self.running.get(&program))
-                .map(|placed| (&placed.placement, placed.handed()));
+            let held =
+                (self.running.get(&program)).map(|placed| (&placed.placement, placed.handed()));
             let handing = self.handing.get(&program).copied();
             let Some((loaded, first)) = taking_over(held, handing, &placement, head.height) else {
                 continue;

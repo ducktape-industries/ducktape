@@ -2,11 +2,11 @@
 //! candidate's stamp descends from live Sources (an ancestor only in a rollback vote); unstamped
 //! live code takes any stamp, and a repository this network's forge doesn't hold is the vote's.
 use abi::role;
-use abi::role::validators::Motion;
 use host::Layer;
 use noded::{Client, Workspace};
 use programs_sdk::source::{SECTION, Source};
 use serde_json::json;
+use valset_contract::Motion;
 
 use crate::{Sentence as _, json as spoken};
 
@@ -28,7 +28,7 @@ pub async fn checked(
         .bound(role::PROGRAMS)
         .map_err(|refusal| refusal.sentence)?
         .clone();
-    let sources = abi::encode(&programs::Query::Sources);
+    let sources = abi::encode(&programs_contract::Query::Sources);
     let asked = spoken::ask(
         client,
         &key,
@@ -38,7 +38,7 @@ pub async fn checked(
         Layer::Preconfirmed,
     )
     .await?;
-    let programs::Reply::Sources {
+    let programs_contract::Reply::Sources {
         programs: running, ..
     } = abi::decode(&asked).map_err(|refusal| refusal.sentence)?
     else {
@@ -130,30 +130,35 @@ fn forge_holds(program: &str, asked: node_client::Result<Vec<u8>>) -> Result<boo
     }
 }
 
-fn live_source(program: &str, provenance: programs::Provenance) -> Result<Option<Source>, String> {
+fn live_source(
+    program: &str,
+    provenance: programs_contract::Provenance,
+) -> Result<Option<Source>, String> {
     match provenance {
-        programs::Provenance::Commit(source) => Ok(Some(source)),
-        programs::Provenance::Unstamped => Ok(None),
-        programs::Provenance::Unread(why) => Err(format!(
+        programs_contract::Provenance::Commit(source) => Ok(Some(source)),
+        programs_contract::Provenance::Unstamped => Ok(None),
+        programs_contract::Provenance::Unread(why) => Err(format!(
             "Set {program} refused: live Sources does not read its code: {why}"
         )),
     }
 }
 
-fn set(motion: &Motion) -> Result<Option<programs::Entry>, String> {
+fn set(motion: &Motion) -> Result<Option<programs_contract::Entry>, String> {
     let Motion::Role { role: voted, op } = motion else {
         return Ok(None);
     };
     if voted != role::PROGRAMS {
         return Ok(None);
     }
-    let change = match abi::decode::<programs::Op>(op).map_err(|refusal| refusal.sentence)? {
-        programs::Op::ScheduleOver { scheduled, .. } => scheduled.change,
-        programs::Op::ScheduleOverIn { change, .. } => change,
-        _ => return Ok(None),
-    };
+    let change =
+        match abi::decode::<programs_contract::Op>(op).map_err(|refusal| refusal.sentence)? {
+            programs_contract::Op::ScheduleOver { scheduled, .. } => scheduled.change,
+            programs_contract::Op::ScheduleOverIn { change, .. } => change,
+            _ => return Ok(None),
+        };
     Ok(match change {
-        programs::Change::Set(entry) | programs::Change::Publish { entry, .. } => Some(entry),
+        programs_contract::Change::Set(entry)
+        | programs_contract::Change::Publish { entry, .. } => Some(entry),
         _ => None,
     })
 }
@@ -184,23 +189,23 @@ fn verdict(
 #[cfg(test)]
 mod tests {
     use abi::BlobId;
-    use abi::role::validators::Motion;
     use clap::Parser as _;
+    use valset_contract::Motion;
 
     use programs_sdk::source::Source;
 
     use super::{forge_holds, live_source, set, verdict};
     use crate::{Cli, Verb};
 
-    fn entry() -> programs::Entry {
-        programs::Entry {
+    fn entry() -> programs_contract::Entry {
+        programs_contract::Entry {
             program: "chat".into(),
             code: BlobId::Sha256([7; 32]),
             params: Vec::new(),
         }
     }
 
-    fn voted(role: &str, op: &programs::Op) -> Motion {
+    fn voted(role: &str, op: &programs_contract::Op) -> Motion {
         Motion::Role {
             role: role.into(),
             op: abi::encode(op),
@@ -209,23 +214,23 @@ mod tests {
 
     #[test]
     fn only_a_programs_set_or_publish_voted_through_the_programs_role_is_held_to_live_sources() {
-        let over = programs::Op::ScheduleOver {
-            scheduled: programs::Scheduled {
+        let over = programs_contract::Op::ScheduleOver {
+            scheduled: programs_contract::Scheduled {
                 height: 9,
-                change: programs::Change::Set(entry()),
+                change: programs_contract::Change::Set(entry()),
             },
             expected: None,
         };
-        let over_in = programs::Op::ScheduleOverIn {
+        let over_in = programs_contract::Op::ScheduleOverIn {
             blocks: 60,
-            change: programs::Change::Set(entry()),
+            change: programs_contract::Change::Set(entry()),
             expected: None,
         };
         assert_eq!(set(&voted("programs", &over)).unwrap(), Some(entry()));
         assert_eq!(set(&voted("programs", &over_in)).unwrap(), Some(entry()));
-        let publish = programs::Op::ScheduleOverIn {
+        let publish = programs_contract::Op::ScheduleOverIn {
             blocks: 60,
-            change: programs::Change::Publish {
+            change: programs_contract::Change::Publish {
                 entry: entry(),
                 roles: Vec::new(),
             },
@@ -247,13 +252,13 @@ mod tests {
             repo: "programs".into(),
             commit: "a1".into(),
         };
-        let commit = programs::Provenance::Commit(stamped.clone());
+        let commit = programs_contract::Provenance::Commit(stamped.clone());
         assert_eq!(live_source("chat", commit), Ok(Some(stamped)));
         assert_eq!(
-            live_source("arcade", programs::Provenance::Unstamped),
+            live_source("arcade", programs_contract::Provenance::Unstamped),
             Ok(None)
         );
-        let unread = programs::Provenance::Unread("its blob is not held here".into());
+        let unread = programs_contract::Provenance::Unread("its blob is not held here".into());
         let refused = live_source("chat", unread).unwrap_err();
         assert!(refused.contains("its blob is not held here"), "{refused}");
     }

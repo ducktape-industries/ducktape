@@ -57,8 +57,8 @@ impl Read {
 }
 
 pub mod halo {
+    use crate::AccountNumber;
     use crate::role::halo::{Lane, Placement, PlacementId};
-    use crate::role::identity::AccountNumber;
     use crate::{BorshDeserialize, BorshSchema, BorshSerialize};
 
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -97,7 +97,7 @@ pub mod halo {
 }
 
 pub mod valset {
-    use crate::role::validators::{Invite, Member, QueryPolicy};
+    use crate::kernel::validators::{Member, QueryPolicy};
     use crate::{BorshDeserialize, BorshSchema, BorshSerialize};
 
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -124,11 +124,64 @@ pub mod valset {
         QueryPolicy(QueryPolicy),
         HaloCleared(Vec<Vec<u8>>),
     }
+
+    pub const INVITE_NAMESPACE: &[u8] = b"ducktape:invite";
+
+    #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+    pub struct Grant {
+        pub network: Vec<u8>,
+        pub nonce: [u8; 16],
+        pub expires: u64,
+    }
+
+    impl Grant {
+        pub fn preimage(&self) -> Vec<u8> {
+            crate::encode(self)
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+    pub struct Invite {
+        pub issuer: Vec<u8>,
+        pub grant: Grant,
+        pub signature: Vec<u8>,
+    }
+
+    pub fn registered_halo(halo: &str) -> Result<(), crate::Refusal> {
+        let refused = |why: &str| {
+            crate::Refusal::new(
+                crate::reason::INVALID_INPUT,
+                format!("halo: `{halo}` {why}"),
+            )
+        };
+        let Some((host, port)) = halo.rsplit_once(':') else {
+            return Err(refused("is not host:port"));
+        };
+        let ported = port.parse::<u16>().is_ok_and(|port| port != 0);
+        if host.is_empty() || !ported {
+            return Err(refused("is not host:port"));
+        }
+        let bare = host
+            .strip_prefix('[')
+            .and_then(|inner| inner.strip_suffix(']'))
+            .unwrap_or(host);
+        let name = bare.trim_end_matches('.').to_ascii_lowercase();
+        let named_localhost = name == "localhost" || name.ends_with(".localhost");
+        let bind_only = bare
+            .parse::<core::net::IpAddr>()
+            .map(|ip| ip.to_canonical())
+            .is_ok_and(|ip| ip.is_unspecified() || ip.is_loopback());
+        if named_localhost || bind_only {
+            return Err(refused(
+                "is an unspecified or loopback host: register the host:port other members dial",
+            ));
+        }
+        Ok(())
+    }
 }
 
 pub mod access {
-    use crate::role::access::{Readable, Reader};
-    use crate::{BorshDeserialize, BorshSchema, BorshSerialize};
+    use crate::{AccountNumber, BorshDeserialize, BorshSchema, BorshSerialize, ProgramId};
 
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
     pub enum Read {
@@ -139,11 +192,23 @@ pub mod access {
     pub enum Answer {
         Readable(Readable),
     }
+
+    #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+    pub enum Reader {
+        Key(Vec<u8>),
+        Account(AccountNumber),
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+    pub struct Readable {
+        pub account: Option<AccountNumber>,
+        pub unread: Vec<ProgramId>,
+    }
 }
 
 pub mod identity {
-    use crate::role::crosspond::LinkId;
-    use crate::role::identity::AccountNumber;
+    use super::crosspond::LinkId;
+    use crate::AccountNumber;
     use crate::{BorshDeserialize, BorshSchema, BorshSerialize, ProgramId};
 
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -163,7 +228,6 @@ pub mod identity {
 }
 
 pub mod crosspond {
-    use crate::role::crosspond::{Link, LinkId};
     use crate::{BorshDeserialize, BorshSchema, BorshSerialize, NetworkId};
 
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -185,6 +249,23 @@ pub mod crosspond {
             links: Vec<LinkId>,
             next: Option<LinkId>,
         },
+    }
+
+    pub type LinkId = u64;
+
+    #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+    pub struct Link {
+        pub network: NetworkId,
+        pub peer: Option<LinkId>,
+        pub name: String,
+        pub epoch_length: u64,
+        pub trusted: u64,
+        pub header: Option<u64>,
+        pub next_in: u64,
+        pub next_out: u64,
+        pub refused: Option<String>,
+        pub closed: bool,
+        pub validators: Vec<Vec<u8>>,
     }
 }
 
@@ -228,7 +309,7 @@ pub mod sessions {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::role::access::Reader;
+    use crate::carrier::access::Reader;
     use crate::session::Session;
 
     #[test]

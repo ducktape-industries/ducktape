@@ -34,7 +34,7 @@ fn key(kind: &str, item: &ItemRef) -> Vec<u8> {
 
 #[cfg(target_arch = "wasm32")]
 mod program {
-    use abi::role::access::{Need, Resource};
+    use abi::kernel::access::{Need, Resource};
     use abi::{Cause, Env, ItemRef, Outcome, Refusal, reason};
     use program::{Execute, Program, Query, Reads};
 

@@ -7,8 +7,9 @@ mod preparation_pin;
 
 use std::path::Path;
 
+use abi::kernel::validators;
 use abi::role::reads::{self, Entry, Op, Read, Row, State};
-use abi::role::{self, halo, validators};
+use abi::role::{self, halo};
 use abi::{BlobId, Outcome, Receipt, Refusal, Scan, reason};
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
 use fixture_awaiter::{Finished, Plan};
@@ -69,7 +70,10 @@ fn genesis_with(members: &[&[u8]], limits: Limits, callers: usize) -> Genesis {
             founding(
                 "halo",
                 HALO,
-                abi::encode(&halo::Genesis { lanes: Vec::new(), codes: Vec::new() }),
+                abi::encode(&halo::Genesis {
+                    lanes: Vec::new(),
+                    codes: Vec::new(),
+                }),
                 &[role::HALO],
             ),
             founding("awaiter", AWAITER, Vec::new(), &[]),

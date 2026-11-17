@@ -5,8 +5,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use abi::Receipt;
-use abi::role::awaits::{self, Answer, Ticket, TicketRow};
-use abi::role::{self, halo, programs, validators};
+use abi::kernel::awaits::{self, Answer, Ticket, TicketRow};
+use abi::kernel::{programs, validators};
+use abi::role::{self, halo};
 use abi::{
     BlobId, HostOp, HostReply, ItemRef, Message, Origin, Outcome, Principal, Refusal, Scan, reason,
 };
@@ -84,7 +85,10 @@ fn genesis() -> Genesis {
             founding(
                 "halo",
                 HALO,
-                abi::encode(&halo::Genesis { lanes: Vec::new(), codes: Vec::new() }),
+                abi::encode(&halo::Genesis {
+                    lanes: Vec::new(),
+                    codes: Vec::new(),
+                }),
             ),
             founding("access", ACCESS, Vec::new()),
         ],
@@ -95,7 +99,7 @@ fn genesis() -> Genesis {
         time: TIME,
         member_cap: 16,
         namespaces: Vec::new(),
-        queries: abi::role::validators::QueryPolicy::Signed,
+        queries: abi::kernel::validators::QueryPolicy::Signed,
     }
 }
 
@@ -214,16 +218,14 @@ fn frames(host: &Host<Ctx>) -> usize {
 }
 
 async fn ticket(host: &Host<Ctx>, ticket: Ticket) -> Option<TicketRow> {
-    let asked = abi::encode(&awaits::Query::Ticket { ticket });
+    let asked = abi::encode(&awaits::Read::Ticket { ticket });
     let reply = host
         .query(Layer::Confirmed, TIME, Origin::System, "awaits", asked)
         .await
         .unwrap()
         .unwrap();
-    match abi::decode(&reply).unwrap() {
-        awaits::Reply::Ticket(row) => row,
-        other => panic!("{other:?}"),
-    }
+    let awaits::Reply::Ticket(row) = abi::decode(&reply).unwrap();
+    row
 }
 
 #[test]
@@ -534,11 +536,11 @@ fn only_the_called_program_resolves_its_ticket_and_only_the_kernel_parks() {
             )],
         )
         .await;
-        let forged = awaits::Op::Resolve {
+        let forged = awaits::Ask::Resolve {
             ticket: 0,
             answer: Ok(b"forged".to_vec()),
         };
-        let park = awaits::Op::Park {
+        let park = awaits::Ask::Park {
             frame: 7,
             program: "awaiter".into(),
             calls: Vec::new(),

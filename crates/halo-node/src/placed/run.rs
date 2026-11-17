@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use abi::chain::{Layer, Preconfirm, Tip};
-use abi::role::awaits::Ticket;
+use abi::kernel::awaits::Ticket;
 use abi::role::halo::{
     Arrived, Capability, Event, HTTP, HTTP_NEXT, HTTP_OPEN, LANE, MAX_PAGE, PLACEMENT, PROCESS,
     PROVE, Placement, ProcessAsk, Row, Rows, SECRETS, SUBMIT, StreamId, WORKDIR,

@@ -5,7 +5,7 @@
 #[cfg(target_arch = "wasm32")]
 mod program {
     use abi::carrier::{self, halo::Listed};
-    use abi::role::access::{Need, Resource};
+    use abi::kernel::access::{Need, Resource};
     use abi::role::halo::{Class, Founded, Genesis, Lane, Op, Query as Ask, Reply};
     use abi::{Env, Origin, Refusal, Scan, reason};
     use program::{Execute, Program, Query, Reads};

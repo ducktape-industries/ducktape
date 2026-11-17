@@ -3,8 +3,9 @@
 //! call to the ownership role with who acted and how each such key stood; its refusal undoes the run.
 use std::path::Path;
 
-use abi::role::ownership::{Guard, Write, record_key};
-use abi::role::{self, halo, validators};
+use abi::kernel::ownership::{Guard, Write, record_key};
+use abi::kernel::validators;
+use abi::role::{self, halo};
 use abi::{HostOp, Message, Origin, Outcome, Principal, Receipt, Refusal, reason};
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
 use fixture_awaiter::Plan;
@@ -86,7 +87,10 @@ fn genesis(init: Vec<u8>) -> Genesis {
             founding(
                 "halo",
                 HALO,
-                abi::encode(&halo::Genesis { lanes: Vec::new(), codes: Vec::new() }),
+                abi::encode(&halo::Genesis {
+                    lanes: Vec::new(),
+                    codes: Vec::new(),
+                }),
                 &[role::HALO],
             ),
             founding("access", ACCESS, Vec::new(), &[role::ACCESS]),
@@ -101,7 +105,7 @@ fn genesis(init: Vec<u8>) -> Genesis {
         time: TIME,
         member_cap: 16,
         namespaces: Vec::new(),
-        queries: abi::role::validators::QueryPolicy::Signed,
+        queries: abi::kernel::validators::QueryPolicy::Signed,
     }
 }
 

@@ -149,7 +149,7 @@ fn the_state_crate_holds_a_proof_exactly_where_the_proof_verifies() {
 
 #[test]
 fn the_longest_op_proof_a_relay_frame_makes_room_for_is_the_longest_one_element_proof() {
-    use abi::role::crosspond::{LONGEST_OP_PROOF, OP_PROOF_DIGESTS, OP_PROOF_LEAVES};
+    use abi::prove::{LONGEST_OP_PROOF, OP_PROOF_DIGESTS, OP_PROOF_LEAVES};
     use commonware_storage::merkle::Family as _;
     assert_eq!(OP_PROOF_DIGESTS, MAX_PROOF_DIGESTS_PER_ELEMENT);
     assert_eq!(OP_PROOF_LEAVES, *Family::MAX_LEAVES);

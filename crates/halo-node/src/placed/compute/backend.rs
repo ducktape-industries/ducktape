@@ -12,10 +12,10 @@ use serde_json::Value;
 use tokio::process::{Child, Command};
 use tokio::sync::oneshot;
 
-use super::{Machine, Sentence as _, Talk};
 use super::decide::{End, Ending};
 use super::out::Packed;
 use super::wrap::{self, Overlay};
+use super::{Machine, Sentence as _, Talk};
 
 pub const COMMITS: &str = "commits";
 
@@ -545,7 +545,13 @@ fn reached(members: &[String], connect: &[u16]) -> Option<String> {
         .iter()
         .filter_map(|address| address.parse::<Endpoint>().ok())
         .filter(|endpoint| connect.contains(&endpoint.port))
-        .find_map(|endpoint| Some(format!("{}://{}", web(endpoint.scheme)?, endpoint.authority())))
+        .find_map(|endpoint| {
+            Some(format!(
+                "{}://{}",
+                web(endpoint.scheme)?,
+                endpoint.authority()
+            ))
+        })
 }
 
 pub async fn start(
@@ -608,7 +614,9 @@ async fn clone(
         return Ok(());
     };
     if pack.is_empty() {
-        return Err(format!("{missing}, and the run was handed no pack to fill it"));
+        return Err(format!(
+            "{missing}, and the run was handed no pack to fill it"
+        ));
     }
     let bytes = joined_chunks(pack, talk).await?;
     let held = at.with_extension("pack");
@@ -993,8 +1001,8 @@ async fn cleared(kill: &Kill) {
 pub(super) mod tests {
     use super::super::out;
     use super::*;
-    use serde_json::json;
     use crate::placed::compute::decide::{Outcome, ended};
+    use serde_json::json;
 
     #[test]
     fn a_kept_kind_puts_out_as_blobs_of_that_kind_and_blobs_alone_puts_them_as_output() {

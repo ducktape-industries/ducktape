@@ -1,7 +1,7 @@
 //! What a node answers at `/v1/prove`: the rows a reader asks of one program, each proven or not
 //! under the header of the newest close the node holds. light checks it; a relay carries it.
-use crate::role::crosspond::{Header, StateProof};
-use crate::{BorshDeserialize, BorshSerialize, ProgramId};
+use crate::chain::{DIGEST, WIDEST_VARINT, varint_len};
+use crate::{BorshDeserialize, BorshSchema, BorshSerialize, ProgramId, ProgramRoot};
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct Prove {
@@ -38,4 +38,35 @@ pub enum Found {
     Before(u64),
     /// The node holds too little of the log to tell.
     Unheld,
+}
+
+pub const OP_PROOF_DIGESTS: usize = 122;
+pub const OP_PROOF_LEAVES: u64 = 1 << 62;
+pub const LONGEST_OP_PROOF: usize = varint_len(OP_PROOF_LEAVES)
+    + WIDEST_VARINT
+    + varint_len(OP_PROOF_DIGESTS as u64)
+    + OP_PROOF_DIGESTS * DIGEST;
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+pub struct StateProof {
+    pub location: u64,
+    pub proof: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+#[borsh(use_discriminant = true)]
+#[repr(u8)]
+pub enum CertificateKind {
+    Ed25519SimplexFinalize = 0,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+pub struct Header {
+    pub kind: CertificateKind,
+    pub block: Vec<u8>,
+    pub certificate: Vec<u8>,
+    pub roots: Vec<(u32, ProgramRoot)>,
+    pub roots_proof: Vec<u8>,
+    pub validators: Vec<Vec<u8>>,
+    pub validators_proof: StateProof,
 }

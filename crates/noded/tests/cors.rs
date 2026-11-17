@@ -6,7 +6,7 @@ use std::sync::mpsc;
 use commonware_cryptography::{Signer as _, ed25519};
 use commonware_runtime::{Runner as _, tokio};
 use fixture_probe::Step;
-use fixture_wasm::{ACCESS, AWAITS, BLOBS, EGRESS, HALO, IDENTITY, PROBE, PROGRAMS, VALSET};
+use fixture_wasm::{ACCESS, AWAITS, BLOBS, HALO, IDENTITY, PROBE, PROGRAMS, VALSET};
 use futures::channel::oneshot;
 use noded::wire::route;
 use noded::{HaloConfig, Listeners, LoadConfig, Logs, Workspace};
@@ -45,7 +45,6 @@ fn founding(root: &Path, key: &ed25519::PrivateKey, halo: &str, p2p: u16) -> Pat
         ("awaits", AWAITS),
         ("halo", HALO),
         ("access", ACCESS),
-        ("egress", EGRESS),
     ] {
         std::fs::write(root.join(format!("{name}.wasm")), code).unwrap();
     }
@@ -56,7 +55,10 @@ fn founding(root: &Path, key: &ed25519::PrivateKey, halo: &str, p2p: u16) -> Pat
     }];
     std::fs::write(
         root.join("halo.params"),
-        abi::encode(&abi::role::halo::Genesis { lanes, codes: Vec::new() }),
+        abi::encode(&abi::role::halo::Genesis {
+            lanes,
+            codes: Vec::new(),
+        }),
     )
     .unwrap();
     let holders: Vec<(Vec<u8>, u64)> = Vec::new();
@@ -77,7 +79,7 @@ fn founding(root: &Path, key: &ed25519::PrivateKey, halo: &str, p2p: u16) -> Pat
          [[programs]]\nid = \"halo\"\ncode = \"halo.wasm\"\nparams = \"halo.params\"\n\
          roles = [\"halo\"]\n\
          [[programs]]\nid = \"access\"\ncode = \"access.wasm\"\nroles = [\"access\"]\n\
-         [[programs]]\nid = \"egress\"\ncode = \"egress.wasm\"\nroles = [\"egress\"]\n"
+         "
     );
     let path = root.join("founding.toml");
     std::fs::write(&path, text).unwrap();

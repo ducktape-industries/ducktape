@@ -28,7 +28,13 @@ fn a_path_inside_the_folder_is_written_and_read() {
 #[test]
 fn a_path_that_leaves_the_folder_or_enters_its_secrets_is_refused_without_shell() {
     let dir = folder();
-    for path in ["/etc/hostname", "../x", "a/../../x", "secrets/key", "./secrets/key"] {
+    for path in [
+        "/etc/hostname",
+        "../x",
+        "a/../../x",
+        "secrets/key",
+        "./secrets/key",
+    ] {
         let refused = read_at(dir.path(), Reach::Folder, path).unwrap_err();
         assert_eq!(refused.reason, reason::UNAUTHORIZED, "{path}");
     }

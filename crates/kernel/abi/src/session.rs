@@ -1,6 +1,6 @@
 use crate::{
-    BlobId, BorshDeserialize, BorshSchema, BorshSerialize, ProgramId, Root, Scheme,
-    role::identity::AccountNumber, view_sign,
+    AccountNumber, BlobId, BorshDeserialize, BorshSchema, BorshSerialize, ProgramId, Root, Scheme,
+    view_sign,
 };
 
 /// The track a session publishes its signed [`Update`]s on: a [`Keyframe`] opening each group,
@@ -235,65 +235,6 @@ pub enum Standing {
     /// The input at `input` of its tick at `position` carries a proof its key did not make;
     /// the range is committed again without it.
     Unsigned { position: u64, input: u64 },
-}
-
-/// The sessions role's ops.
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-pub enum Op {
-    /// The calling program declares one of its rooms' session, or ends it with `None`.
-    Declare {
-        room: String,
-        declared: Option<Declared>,
-    },
-    /// A member node leads a session.
-    Claim(Session),
-    /// The leader commits one period's log.
-    Commit(Log),
-    /// The leader stops leading.
-    Release(Session),
-    /// Anyone shows the kernel that a commit's tick at `position` does not run from `state`
-    /// to the root its node signed.
-    Settle {
-        session: Session,
-        commit: u64,
-        position: u64,
-        state: Vec<(Vec<u8>, Vec<u8>)>,
-    },
-    /// Anyone shows the kernel that the input at `input` of a commit's tick at `position`
-    /// carries a proof its key did not make over [`input_statement`].
-    Unsigned {
-        session: Session,
-        commit: u64,
-        position: u64,
-        input: u64,
-    },
-}
-
-/// The sessions role's queries.
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-pub enum Query {
-    /// One session's row.
-    Session(Session),
-    /// Up to `limit` of a session's commits, from the one after `after`.
-    Commits {
-        session: Session,
-        after: Option<u64>,
-        limit: u32,
-    },
-    /// Up to `limit` declared sessions with their rows, in session order, from the one after
-    /// `after`.
-    Sessions { after: Option<Session>, limit: u32 },
-}
-
-/// The sessions role's replies, one per query.
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-pub enum Reply {
-    /// The row, if the session was ever declared.
-    Session(Option<Row>),
-    /// The page of commits, each by its number.
-    Commits(Vec<(u64, Committed)>),
-    /// The page of sessions, each with its row.
-    Sessions(Vec<(Session, Row)>),
 }
 
 /// The ticks a voided commit is committed again with, each by its number with its inputs: its

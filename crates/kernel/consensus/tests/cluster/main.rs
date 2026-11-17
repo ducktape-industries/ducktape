@@ -3,10 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use abi::{
-    HostOp, Root, role,
-    role::{halo, validators},
-};
+use abi::{HostOp, Root, kernel::validators, role, role::halo};
 use commonware_cryptography::{Digestible as _, Signer as _, ed25519};
 use commonware_p2p::simulated::{self, Link, Oracle};
 use commonware_runtime::{
@@ -78,12 +75,12 @@ fn member(key: &ed25519::PrivateKey) -> validators::Member {
     }
 }
 
-fn valset(key: &ed25519::PrivateKey, op: &validators::Op) -> Vec<u8> {
+fn valset(key: &ed25519::PrivateKey, op: &fixture_valset::Op) -> Vec<u8> {
     Frame::sign(key, NETWORK, origin(), None, "valset", abi::encode(op)).encode()
 }
 
 fn enroll(key: &ed25519::PrivateKey) -> Vec<u8> {
-    let enroll = validators::Op::Enroll {
+    let enroll = fixture_valset::Op::Enroll {
         address: member(key).address,
         halo: member(key).halo,
         invite: None,
@@ -156,7 +153,10 @@ fn genesis(members: &[validators::Member], epoch_length: u64) -> Genesis {
                 program: "halo".into(),
                 roles: roles_of("halo"),
                 code: HALO.to_vec(),
-                params: abi::encode(&halo::Genesis { lanes: Vec::new(), codes: Vec::new() }),
+                params: abi::encode(&halo::Genesis {
+                    lanes: Vec::new(),
+                    codes: Vec::new(),
+                }),
             },
             Founding {
                 program: "access".into(),
@@ -172,7 +172,7 @@ fn genesis(members: &[validators::Member], epoch_length: u64) -> Genesis {
         time: TIME,
         member_cap: 16,
         namespaces: Vec::new(),
-        queries: abi::role::validators::QueryPolicy::Signed,
+        queries: abi::kernel::validators::QueryPolicy::Signed,
     }
 }
 

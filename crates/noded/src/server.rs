@@ -1587,7 +1587,7 @@ pub(crate) fn consented(
 ) -> Consented {
     use commonware_cryptography::Signer as _;
     let public = key.public_key().as_ref().to_vec();
-    let admission = identity::Admission {
+    let admission = identity_contract::Admission {
         network: network.as_bytes().to_vec(),
         scheme: abi::Scheme::Ed25519,
         key: public.clone(),
@@ -1595,7 +1595,7 @@ pub(crate) fn consented(
         account: asked.account,
         expires_at: asked.expires_at,
     };
-    let proof = key.sign(identity::CONSENT_NAMESPACE, &admission.preimage());
+    let proof = key.sign(identity_contract::CONSENT_NAMESPACE, &admission.preimage());
     Consented {
         key: public,
         proof: proof.as_ref().to_vec(),
@@ -1916,7 +1916,7 @@ mod tests {
         };
         let consented = super::consented(&key, "net", &asked);
         assert_eq!(consented.key, key.public_key().as_ref());
-        let admission = identity::Admission {
+        let admission = identity_contract::Admission {
             network: b"net".to_vec(),
             scheme: abi::Scheme::Ed25519,
             key: consented.key.clone(),
@@ -1927,7 +1927,7 @@ mod tests {
         let proof =
             commonware_cryptography::ed25519::Signature::decode(&consented.proof[..]).unwrap();
         assert!(key.public_key().verify(
-            identity::CONSENT_NAMESPACE,
+            identity_contract::CONSENT_NAMESPACE,
             &admission.preimage(),
             &proof
         ));

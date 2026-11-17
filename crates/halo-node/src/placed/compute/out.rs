@@ -380,7 +380,9 @@ pub(super) mod tests {
         std::fs::create_dir_all(&run).unwrap();
         std::fs::write(run.join("log"), "").unwrap();
         std::os::unix::fs::symlink(root.path(), run.join("out")).unwrap();
-        let refused = gathered(&run, "/shared/c/1/", PACKS_AT, &[], true).err().unwrap();
+        let refused = gathered(&run, "/shared/c/1/", PACKS_AT, &[], true)
+            .err()
+            .unwrap();
         assert!(refused.contains("symlink"), "{refused}");
     }
 
@@ -480,7 +482,8 @@ pub(super) mod tests {
                 commit: "ab".repeat(20),
             },
         ];
-        let (chunked, unpacked) = gathered(&run, "/shared/fleet/3/", PACKS_AT, &packs, true).unwrap();
+        let (chunked, unpacked) =
+            gathered(&run, "/shared/fleet/3/", PACKS_AT, &packs, true).unwrap();
         let paths: Vec<&str> = chunked
             .changes
             .iter()
