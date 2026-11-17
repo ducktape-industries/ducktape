@@ -57,6 +57,7 @@ pub struct StateProof {
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
 pub enum CertificateKind {
+    /// Ed25519 signatures over `<network>_FINALIZE`, as a simplex finalization certificate.
     Ed25519SimplexFinalize = 0,
 }
 

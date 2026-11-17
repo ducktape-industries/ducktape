@@ -13,11 +13,11 @@ dependencies = [
 [[package]]
 name = "access-contract"
 version = "0.1.0"
-source = "git+duck://duckpond-725bcad1/forge/programs?rev=c9379e835339cb5c9ff259e3e6cc1272c470122a#c9379e835339cb5c9ff259e3e6cc1272c470122a"
+source = "git+duck://duckpond-725bcad1/forge/programs?rev=19c1ef16c0b9a2190ddaceaa9294eb3bb7562cfc#19c1ef16c0b9a2190ddaceaa9294eb3bb7562cfc"
 dependencies = [
  "abi",
  "borsh",
- "program 0.1.0 (git+duck://duckpond-725bcad1/forge/programs?rev=c9379e835339cb5c9ff259e3e6cc1272c470122a)",
+ "program 0.1.0 (git+duck://duckpond-725bcad1/forge/programs?rev=19c1ef16c0b9a2190ddaceaa9294eb3bb7562cfc)",
  "store",
 ]
 
@@ -47,7 +47,7 @@ dependencies = [
 [[package]]
 name = "blob"
 version = "0.1.0"
-source = "git+duck://duckpond-725bcad1/forge/core?rev=791d79b036c397b1251954f00610d8d8c306310f#791d79b036c397b1251954f00610d8d8c306310f"
+source = "git+duck://duckpond-725bcad1/forge/core?rev=bacf8ac68eca288f95bfcb09b90e3456e6b2b2f2#bacf8ac68eca288f95bfcb09b90e3456e6b2b2f2"
 dependencies = [
  "abi",
  "borsh",
@@ -119,11 +119,11 @@ dependencies = [
 [[package]]
 name = "crosspond-contract"
 version = "0.1.0"
-source = "git+duck://duckpond-725bcad1/forge/programs?rev=c9379e835339cb5c9ff259e3e6cc1272c470122a#c9379e835339cb5c9ff259e3e6cc1272c470122a"
+source = "git+duck://duckpond-725bcad1/forge/programs?rev=19c1ef16c0b9a2190ddaceaa9294eb3bb7562cfc#19c1ef16c0b9a2190ddaceaa9294eb3bb7562cfc"
 dependencies = [
  "abi",
  "borsh",
- "program 0.1.0 (git+duck://duckpond-725bcad1/forge/programs?rev=c9379e835339cb5c9ff259e3e6cc1272c470122a)",
+ "program 0.1.0 (git+duck://duckpond-725bcad1/forge/programs?rev=19c1ef16c0b9a2190ddaceaa9294eb3bb7562cfc)",
 ]
 
 [[package]]
@@ -155,7 +155,7 @@ checksum = "877a4ace8713b0bcf2a4e7eec82529c029f1d0619886d18145fea96c3ffe5c0f"
 [[package]]
 name = "error"
 version = "0.1.0"
-source = "git+duck://duckpond-725bcad1/forge/programs?rev=c9379e835339cb5c9ff259e3e6cc1272c470122a#c9379e835339cb5c9ff259e3e6cc1272c470122a"
+source = "git+duck://duckpond-725bcad1/forge/programs?rev=19c1ef16c0b9a2190ddaceaa9294eb3bb7562cfc#19c1ef16c0b9a2190ddaceaa9294eb3bb7562cfc"
 dependencies = [
  "borsh",
 ]
@@ -398,10 +398,10 @@ dependencies = [
 [[package]]
 name = "program"
 version = "0.1.0"
-source = "git+duck://duckpond-725bcad1/forge/programs?rev=c9379e835339cb5c9ff259e3e6cc1272c470122a#c9379e835339cb5c9ff259e3e6cc1272c470122a"
+source = "git+duck://duckpond-725bcad1/forge/programs?rev=19c1ef16c0b9a2190ddaceaa9294eb3bb7562cfc#19c1ef16c0b9a2190ddaceaa9294eb3bb7562cfc"
 dependencies = [
  "abi",
- "blob 0.1.0 (git+duck://duckpond-725bcad1/forge/core?rev=791d79b036c397b1251954f00610d8d8c306310f)",
+ "blob 0.1.0 (git+duck://duckpond-725bcad1/forge/core?rev=bacf8ac68eca288f95bfcb09b90e3456e6b2b2f2)",
  "borsh",
  "error",
  "program-derive",
@@ -411,7 +411,7 @@ dependencies = [
 [[package]]
 name = "program-derive"
 version = "0.1.0"
-source = "git+duck://duckpond-725bcad1/forge/programs?rev=c9379e835339cb5c9ff259e3e6cc1272c470122a#c9379e835339cb5c9ff259e3e6cc1272c470122a"
+source = "git+duck://duckpond-725bcad1/forge/programs?rev=19c1ef16c0b9a2190ddaceaa9294eb3bb7562cfc#19c1ef16c0b9a2190ddaceaa9294eb3bb7562cfc"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -507,11 +507,11 @@ dependencies = [
 [[package]]
 name = "store"
 version = "0.1.0"
-source = "git+duck://duckpond-725bcad1/forge/programs?rev=c9379e835339cb5c9ff259e3e6cc1272c470122a#c9379e835339cb5c9ff259e3e6cc1272c470122a"
+source = "git+duck://duckpond-725bcad1/forge/programs?rev=19c1ef16c0b9a2190ddaceaa9294eb3bb7562cfc#19c1ef16c0b9a2190ddaceaa9294eb3bb7562cfc"
 dependencies = [
  "abi",
  "borsh",
- "program 0.1.0 (git+duck://duckpond-725bcad1/forge/programs?rev=c9379e835339cb5c9ff259e3e6cc1272c470122a)",
+ "program 0.1.0 (git+duck://duckpond-725bcad1/forge/programs?rev=19c1ef16c0b9a2190ddaceaa9294eb3bb7562cfc)",
  "serde",
 ]
 

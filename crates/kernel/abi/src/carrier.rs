@@ -193,12 +193,14 @@ pub mod access {
         Readable(Readable),
     }
 
+    /// Who reads: a signing key (empty for an unsigned read), or an account a program reads for.
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
     pub enum Reader {
         Key(Vec<u8>),
         Account(AccountNumber),
     }
 
+    /// What one reader may read: its account, and the listed names it does not read.
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
     pub struct Readable {
         pub account: Option<AccountNumber>,

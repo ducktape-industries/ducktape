@@ -66,6 +66,7 @@ impl Read {
     }
 }
 
+/// Which code runs at a height.
 pub mod programs {
     use crate::{BlobId, BorshDeserialize, BorshSchema, BorshSerialize, ProgramId, Roles};
 
@@ -96,6 +97,8 @@ pub mod programs {
         pub params: Vec<u8>,
     }
 
+    /// A view with no program behind it: its name on the rail and the blob
+    /// that is the view itself.
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
     pub struct View {
         pub name: ProgramId,
@@ -454,6 +457,7 @@ pub mod access {
     }
 }
 
+/// The consensus set.
 pub mod validators {
     use crate::{BorshDeserialize, BorshSchema, BorshSerialize};
 
@@ -473,6 +477,7 @@ pub mod validators {
         Members(Vec<Member>) = 1,
     }
 
+    /// The most members a network's cap can name.
     pub const MAX_MEMBERS: u32 = 128;
 
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
