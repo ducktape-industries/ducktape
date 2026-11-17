@@ -1,9 +1,10 @@
 //! Who a halo node seats: the members, validators and halo-cleared keys the chain names,
 //! read through a client.
 
+use abi::carrier::{self, valset};
 use abi::chain::Layer;
+use abi::role;
 use abi::role::validators::Member;
-use abi::role::{self, validators};
 use abi::{ProgramId, Refusal, reason};
 use chain_frame::frame::Frame;
 use commonware_codec::DecodeExt as _;
@@ -20,7 +21,7 @@ pub struct Seating {
 }
 
 pub async fn seating(client: &Client, key: &PrivateKey, status: &Status) -> Result<Seating> {
-    let ask = |program: &ProgramId, query: Vec<u8>| {
+    let ask = |program: &str, query: Vec<u8>| {
         Frame::sign_query(
             key,
             status.network.as_bytes(),
@@ -31,44 +32,29 @@ pub async fn seating(client: &Client, key: &PrivateKey, status: &Status) -> Resu
         .encode()
     };
     let named = |name: &str| status.roles.bound(name).cloned().map_err(Error::Refused);
-    let valset = named(role::VALIDATORS)?;
-    let members = client
-        .query(
-            Layer::Confirmed,
-            ask(&valset, abi::encode(&validators::Query::Members)),
-        )
-        .await?;
-    let validators::Reply::Members(members) = abi::decode(&members).map_err(Error::Decode)? else {
+    let read = async |read: valset::Read| {
+        let asked = abi::encode(&carrier::Read::Valset(read));
+        let answer = client
+            .query(Layer::Confirmed, ask(carrier::PROGRAM, asked))
+            .await?;
+        valset_answer(&answer)
+    };
+    let valset::Answer::Members(members) = read(valset::Read::Members).await? else {
         return Err(corrupt(
-            "the validators program answered Members with another reply".into(),
+            "the validators program answered Members with another answer".into(),
         ));
     };
-    let validators = client
-        .query(
-            Layer::Confirmed,
-            ask(&valset, abi::encode(&validators::Query::Validators)),
-        )
-        .await?;
-    let validators::Reply::Validators(validators) =
-        abi::decode(&validators).map_err(Error::Decode)?
-    else {
+    let valset::Answer::Validators(validators) = read(valset::Read::Validators).await? else {
         return Err(corrupt(
-            "the validators program answered Validators with another reply".into(),
+            "the validators program answered Validators with another answer".into(),
         ));
     };
-    let cleared = client
-        .query(
-            Layer::Confirmed,
-            ask(&valset, abi::encode(&validators::Query::HaloCleared)),
-        )
-        .await;
-    let cleared = match cleared {
-        Ok(answer) => Ok(answer),
-        Err(Error::Refused(refusal)) => Err(refusal),
-        Err(error) => return Err(error),
+    let valset::Answer::HaloCleared(cleared) = read(valset::Read::HaloCleared).await? else {
+        return Err(corrupt(
+            "the validators program answered HaloCleared with another answer".into(),
+        ));
     };
-    let cleared = halo_cleared(cleared)?;
-    let halo = named(role::HALO)?;
+    let halo: ProgramId = named(role::HALO)?;
     let lanes = client
         .query(
             Layer::Confirmed,
@@ -109,32 +95,12 @@ fn relay_address(address: Option<&str>) -> Option<String> {
     web.then(|| endpoint.to_string())
 }
 
-pub fn halo_cleared(answer: std::result::Result<Vec<u8>, abi::Refusal>) -> Result<Vec<Vec<u8>>> {
-    let answer = match answer {
-        Ok(answer) => answer,
-        Err(refusal) => return halo_cleared_refused(refusal),
-    };
-    let validators::Reply::HaloCleared(cleared) = abi::decode(&answer).map_err(|refusal| {
-        corrupt(format!(
-            "the HaloCleared answer does not decode: {}",
-            refusal.sentence
-        ))
-    })?
-    else {
-        return Err(corrupt(
-            "the validators program answered HaloCleared with another reply".into(),
-        ));
-    };
-    Ok(cleared)
-}
-
-fn halo_cleared_refused(refusal: abi::Refusal) -> Result<Vec<Vec<u8>>> {
-    let valset_predates_the_query = refusal.reason == abi::reason::INVALID_INPUT;
-    match valset_predates_the_query {
-        true => Ok(Vec::new()),
-        false => Err(corrupt(format!(
-            "the validators program refused HaloCleared: {refusal}"
-        ))),
+pub fn valset_answer(answer: &[u8]) -> Result<valset::Answer> {
+    match abi::decode(answer).map_err(Error::Decode)? {
+        carrier::Answer::Valset(answer) => Ok(answer),
+        _ => Err(corrupt(
+            "the validators role answered with another role's answer".into(),
+        )),
     }
 }
 
@@ -144,11 +110,12 @@ fn corrupt(sentence: String) -> Error {
 
 #[cfg(test)]
 mod tests {
-    use abi::role::validators::{self, Member};
+    use abi::carrier::{self, valset};
+    use abi::role::validators::Member;
     use commonware_cryptography::Signer as _;
     use commonware_cryptography::ed25519::PrivateKey;
 
-    use super::{halo_cleared, relay_address, seats};
+    use super::{relay_address, seats, valset_answer};
 
     #[test]
     fn a_member_that_cleared_its_halo_address_is_seated_with_none() {
@@ -170,18 +137,13 @@ mod tests {
     }
 
     #[test]
-    fn a_validators_program_that_predates_halo_cleared_clears_no_one() {
-        let answered = abi::encode(&validators::Reply::HaloCleared(vec![vec![7]]));
-        assert_eq!(halo_cleared(Ok(answered)).unwrap(), vec![vec![7]]);
-        let undecoded = abi::Refusal::new(
-            abi::reason::INVALID_INPUT,
-            "valset: Query did not decode: Unexpected variant tag: 7",
-        );
-        assert_eq!(halo_cleared(Err(undecoded)).unwrap(), Vec::<Vec<u8>>::new());
-        let other = abi::Refusal::new(abi::reason::NOT_FOUND, "no such program");
-        assert!(halo_cleared(Err(other)).is_err());
-        let wrong = abi::encode(&validators::Reply::Members(Vec::new()));
-        assert!(halo_cleared(Ok(wrong)).is_err());
+    fn a_valset_answer_is_the_validators_role_s_and_no_other() {
+        let cleared = valset::Answer::HaloCleared(vec![vec![7]]);
+        let answered = abi::encode(&carrier::Answer::Valset(cleared.clone()));
+        assert_eq!(valset_answer(&answered).unwrap(), cleared);
+        let other = carrier::Answer::Identity(carrier::identity::Answer::Account(None));
+        assert!(valset_answer(&abi::encode(&other)).is_err());
+        assert!(valset_answer(&[0xff]).is_err());
     }
 
     #[test]

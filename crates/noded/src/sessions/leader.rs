@@ -6,13 +6,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Instant;
 
-use abi::role::identity;
+use abi::carrier::{self, sessions};
 use abi::session::{
-    Commit, Committed, Declared, Event, INPUT_TRACKS, Input, Keyframe, Log, Op, PRECONF_NAMESPACE,
-    Preconf, Query, Reply, Row, STATE_TRACK, Sent, Session, Signed, Standing, Tick, Update, Write,
-    again, input_statement,
+    Commit, Committed, Declared, Event, INPUT_TRACKS, Input, Keyframe, Log, PRECONF_NAMESPACE,
+    Preconf, Row, STATE_TRACK, Sent, Session, Signed, Standing, Tick, Update, Write, again,
+    input_statement,
 };
-use abi::{BlobId, Origin, ProgramId, Root, role};
+use abi::{BlobId, Origin, ProgramId, Root};
 use bytes::Bytes;
 use commonware_cryptography::{Digestible as _, Signer as _};
 use host::Layer;
@@ -32,14 +32,9 @@ const FIRST_SUBSCRIBE: RequestId = 3;
 type State = BTreeMap<Vec<u8>, Vec<u8>>;
 type Rows = watch::Receiver<(u64, Row)>;
 
-pub(crate) async fn lead<E: Context>(
-    daemon: Arc<Daemon<E>>,
-    role: ProgramId,
-    session: Session,
-    mut rows: Rows,
-) {
+pub(crate) async fn lead<E: Context>(daemon: Arc<Daemon<E>>, session: Session, mut rows: Rows) {
     tracing::info!(target: TARGET, event = "session_leading", program = %session.program, room = %session.room, "this node leads a session");
-    let ended = match Leader::start(daemon, role, session.clone(), &mut rows).await {
+    let ended = match Leader::start(daemon, session.clone(), &mut rows).await {
         Ok(leader) => leader.serve(rows).await,
         Err(error) => error,
     };
@@ -53,7 +48,6 @@ struct InFlight {
 
 struct Leader<E: Context> {
     daemon: Arc<Daemon<E>>,
-    role: ProgramId,
     session: Session,
     declared: Declared,
     code: BlobId,
@@ -115,7 +109,6 @@ fn input_account(name: &str) -> Option<u64> {
 impl<E: Context> Leader<E> {
     async fn start(
         daemon: Arc<Daemon<E>>,
-        role: ProgramId,
         session: Session,
         rows: &mut Rows,
     ) -> std::result::Result<Leader<E>, Error> {
@@ -132,7 +125,7 @@ impl<E: Context> Leader<E> {
             .join("sessions")
             .join(abi::hex(&super::decide::place(&session, &[])));
         let mut process = Process::spawn(&dir)?;
-        let rebuilt = rebuilt(&daemon, &role, &session, &row).await?;
+        let rebuilt = rebuilt(&daemon, &session, &row).await?;
         let snapshot = rebuilt
             .as_ref()
             .map_or_else(Vec::new, |log| log.snapshot.clone());
@@ -181,7 +174,6 @@ impl<E: Context> Leader<E> {
                 session.room
             ),
             daemon,
-            role,
             declared: row.declared,
             code,
             process,
@@ -221,7 +213,7 @@ impl<E: Context> Leader<E> {
                 self.origin_tick = row.tip.next;
                 return Ok(());
             };
-            let committed = commit_at(&self.daemon, &self.role, &self.session, voided).await?;
+            let committed = commit_at(&self.daemon, &self.session, voided).await?;
             let log = log_of(&self.daemon, &committed.commit).await?;
             let snapshot: Vec<(Vec<u8>, Vec<u8>)> = self.state.clone().into_iter().collect();
             let mut ticks = Vec::with_capacity(log.ticks.len());
@@ -241,7 +233,7 @@ impl<E: Context> Leader<E> {
                 present: self.base_present.iter().copied().collect(),
                 ticks,
             };
-            submit(&self.daemon, &self.role, &Op::Commit(again)).await;
+            submit(&self.daemon, sessions::Act::Commit(again)).await;
             let taken = rows
                 .wait_for(|(_, row)| row.redo.first() != Some(&voided))
                 .await;
@@ -646,9 +638,9 @@ impl<E: Context> Leader<E> {
             }
         }
         let nothing_to_commit = ticks.is_empty() || to < row.tip.next;
-        let op = match nothing_to_commit {
-            true => Op::Claim(self.session.clone()),
-            false => Op::Commit(Log {
+        let act = match nothing_to_commit {
+            true => sessions::Act::Claim(self.session.clone()),
+            false => sessions::Act::Commit(Log {
                 session: self.session.clone(),
                 code: self.code,
                 from: row.tip.next,
@@ -658,7 +650,7 @@ impl<E: Context> Leader<E> {
                 ticks,
             }),
         };
-        submit(&self.daemon, &self.role, &op).await;
+        submit(&self.daemon, act).await;
         self.in_flight = Some(InFlight {
             since: row.since,
             at: height,
@@ -679,56 +671,38 @@ fn signers(ticks: &[Tick]) -> BTreeSet<(u64, Vec<u8>)> {
 }
 
 async fn key_account<E: Context>(daemon: &Daemon<E>, key: &[u8]) -> Result<Option<u64>> {
-    let view = daemon.view()?;
-    let source = view.source();
-    let identity = source
-        .roles()
-        .get(role::IDENTITY)
-        .cloned()
-        .ok_or_else(|| Error::Session("no program is bound to the identity role".into()))?;
-    let asked = abi::encode(&identity::Query::Account(key.to_vec()));
-    let answer = source
-        .query(
-            Layer::Confirmed,
-            daemon.now(),
-            Origin::System,
-            &identity,
-            asked,
-        )
-        .await?
-        .map_err(Error::Refused)?;
-    match abi::decode(&answer).map_err(Error::Decode)? {
-        identity::Reply::Account(account) => Ok(account),
-        _ => Err(Error::Session(
-            "the identity role answered a key with something else".into(),
-        )),
-    }
+    identity_account(daemon, carrier::identity::Read::Account(key.to_vec())).await
 }
 
 async fn program_account<E: Context>(daemon: &Daemon<E>, program: &str) -> Result<u64> {
+    let asked = carrier::identity::Read::OfProgram(program.to_owned());
+    identity_account(daemon, asked)
+        .await?
+        .ok_or_else(|| Error::Session(format!("{program} holds no account to lead its session as")))
+}
+
+async fn identity_account<E: Context>(
+    daemon: &Daemon<E>,
+    read: carrier::identity::Read,
+) -> Result<Option<u64>> {
     let view = daemon.view()?;
     let source = view.source();
-    let identity = source
-        .roles()
-        .get(role::IDENTITY)
-        .cloned()
-        .ok_or_else(|| Error::Session("no program is bound to the identity role".into()))?;
-    let asked = abi::encode(&identity::Query::OfProgram(program.to_owned()));
+    let asked = abi::encode(&carrier::Read::Identity(read));
     let answer = source
         .query(
             Layer::Confirmed,
             daemon.now(),
             Origin::System,
-            &identity,
+            carrier::PROGRAM,
             asked,
         )
         .await?
         .map_err(Error::Refused)?;
     match abi::decode(&answer).map_err(Error::Decode)? {
-        identity::Reply::Account(Some(account)) => Ok(account),
-        _ => Err(Error::Session(format!(
-            "{program} holds no account to lead its session as"
-        ))),
+        carrier::Answer::Identity(carrier::identity::Answer::Account(account)) => Ok(account),
+        _ => Err(Error::Session(
+            "the identity role answered with something else".into(),
+        )),
     }
 }
 
@@ -760,17 +734,16 @@ pub(super) async fn log_of<E: Context>(daemon: &Daemon<E>, commit: &Commit) -> R
 
 pub(super) async fn commit_at<E: Context>(
     daemon: &Daemon<E>,
-    role: &ProgramId,
     session: &Session,
     index: u64,
 ) -> Result<Committed> {
-    let query = Query::Commits {
+    let read = sessions::Read::Commits {
         session: session.clone(),
         after: index.checked_sub(1),
         limit: 1,
     };
-    match ask(daemon, role, &query).await? {
-        Reply::Commits(page) => page
+    match ask(daemon, read).await? {
+        sessions::Answer::Commits(page) => page
             .into_iter()
             .find(|(at, _)| *at == index)
             .map(|(_, committed)| committed)
@@ -785,12 +758,11 @@ pub(super) async fn commit_at<E: Context>(
 /// state there is rebuilt from; none when the session's commits end at its start.
 async fn rebuilt<E: Context>(
     daemon: &Daemon<E>,
-    role: &ProgramId,
     session: &Session,
     row: &Row,
 ) -> Result<Option<Log>> {
     for index in (0..row.commits).rev() {
-        let committed = commit_at(daemon, role, session, index).await?;
+        let committed = commit_at(daemon, session, index).await?;
         let standing = committed.standing == Standing::Standing;
         let ends_at_the_tip = committed.commit.end_root == row.tip.root
             && committed.commit.to.saturating_add(1) == row.tip.next;

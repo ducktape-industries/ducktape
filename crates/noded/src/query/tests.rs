@@ -2,7 +2,7 @@ use super::*;
 
 use std::sync::Arc;
 
-use abi::role::validators;
+use abi::carrier::{self, valset};
 use commonware_cryptography::Signer as _;
 use fixture_probe::{Reply, Step};
 use node::Frame;
@@ -27,9 +27,9 @@ fn query_at(founded: &Founded, layer: Layer, anchor: host::Tip) -> Query {
 #[test]
 fn a_query_anchored_at_the_newest_tip_is_answered_over_a_layer_a_block_behind() {
     founded(|founded| async move {
-        let asked = abi::encode(&validators::Query::QueryPolicy);
+        let asked = abi::encode(&carrier::Read::Valset(valset::Read::QueryPolicy));
         let anchor = founded.next.tip();
-        let frame = Frame::sign_query(&founded.key, NETWORK, anchor, "valset", asked);
+        let frame = Frame::sign_query(&founded.key, NETWORK, anchor, carrier::PROGRAM, asked);
         let query = Query {
             layer: Layer::Preconfirmed,
             ask: Ask::Signed(frame.encode()),
@@ -48,8 +48,8 @@ fn a_query_anchored_at_the_newest_tip_is_answered_over_a_layer_a_block_behind() 
             .unwrap()
             .unwrap();
         assert_eq!(
-            abi::decode::<validators::Reply>(&queried.answer.unwrap()).unwrap(),
-            validators::Reply::QueryPolicy(QueryPolicy::Signed)
+            abi::decode::<carrier::Answer>(&queried.answer.unwrap()).unwrap(),
+            carrier::Answer::Valset(valset::Answer::QueryPolicy(QueryPolicy::Signed))
         );
     });
 }

@@ -4,8 +4,8 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use abi::ProgramId;
-use abi::session::{Committed, Op, Row, Session, Standing};
+use abi::carrier::sessions;
+use abi::session::{Committed, Row, Session, Standing};
 use session::Replayed;
 use tokio::sync::watch;
 
@@ -16,7 +16,6 @@ use crate::{Context, Daemon, Result};
 
 pub(crate) async fn check<E: Context>(
     daemon: Arc<Daemon<E>>,
-    role: ProgramId,
     session: Session,
     mut rows: watch::Receiver<(u64, Row)>,
 ) {
@@ -30,7 +29,7 @@ pub(crate) async fn check<E: Context>(
     loop {
         let commits = rows.borrow_and_update().1.commits;
         while next < commits {
-            match checked(&daemon, &role, &session, &dir, &mut process, next).await {
+            match checked(&daemon, &session, &dir, &mut process, next).await {
                 Ok(()) => {
                     next += 1;
                     unchecked = 0;
@@ -53,7 +52,6 @@ pub(crate) async fn check<E: Context>(
 
 async fn checked<E: Context>(
     daemon: &Daemon<E>,
-    role: &ProgramId,
     session: &Session,
     dir: &Path,
     process: &mut Option<Process>,
@@ -64,7 +62,7 @@ async fn checked<E: Context>(
         by,
         standing,
         ..
-    } = commit_at(daemon, role, session, index).await?;
+    } = commit_at(daemon, session, index).await?;
     if standing != Standing::Standing || by == daemon.identity {
         return Ok(());
     }
@@ -97,12 +95,12 @@ async fn checked<E: Context>(
         return Ok(());
     };
     tracing::warn!(target: TARGET, event = "session_forged", program = %session.program, room = %session.room, commit = index, position, "a session's node committed a tick to a root its code does not run to; settling it");
-    let settle = Op::Settle {
+    let settle = sessions::Act::Settle {
         session: session.clone(),
         commit: index,
         position,
         state: state.into_iter().collect(),
     };
-    submit(daemon, role, &settle).await;
+    submit(daemon, settle).await;
     Ok(())
 }

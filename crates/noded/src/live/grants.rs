@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::sync::Notify;
 
+use abi::carrier;
 use abi::live::{self, Grant};
 use abi::{Origin, role::crosspond, role::identity};
 use host::Layer;
@@ -60,26 +61,8 @@ impl<E: crate::Context> Chain for Views<E> {
         Box::pin(async move {
             let view = self.now()?;
             let source = view.source();
-            let Ok(identity) = source.role(abi::role::IDENTITY) else {
-                return None;
-            };
-            let asked = abi::encode(&identity::Query::Account(key));
-            let answered = source
-                .query(
-                    Layer::Confirmed,
-                    self.time(),
-                    Origin::System,
-                    identity,
-                    asked,
-                )
-                .await;
-            let Ok(Ok(bytes)) = answered else {
-                return None;
-            };
-            match abi::decode(&bytes) {
-                Ok(identity::Reply::Account(account)) => account,
-                Ok(_) | Err(_) => None,
-            }
+            let asked = carrier::Read::Identity(carrier::identity::Read::Account(key));
+            identity_account(&source, self.time(), asked).await
         })
     }
 
@@ -118,47 +101,27 @@ impl<E: crate::Context> Chain for Views<E> {
         Box::pin(async move {
             let view = self.now()?;
             let source = view.source();
-            let Ok(program) = source.role(abi::role::CROSSPOND) else {
+            if source.role(abi::role::CROSSPOND).is_err() {
                 return Some(Vec::new());
-            };
+            }
             let mut found = Vec::new();
             let mut after = None;
             loop {
-                let asked = abi::encode(&crosspond::Query::To {
+                let asked = carrier::crosspond::Read::To {
                     network,
                     after,
                     limit: None,
-                });
-                let answered = source
-                    .query(
-                        Layer::Confirmed,
-                        self.time(),
-                        Origin::System,
-                        program,
-                        asked,
-                    )
-                    .await;
-                let Ok(Ok(bytes)) = answered else {
-                    return None;
                 };
-                let Ok(crosspond::Reply::Linked { links, next }) = abi::decode(&bytes) else {
+                let carrier::crosspond::Answer::Linked { links, next } =
+                    crosspond_read(&source, self.time(), asked).await?
+                else {
                     return None;
                 };
                 for link in links {
-                    let asked = abi::encode(&crosspond::Query::Link { link });
-                    let answered = source
-                        .query(
-                            Layer::Confirmed,
-                            self.time(),
-                            Origin::System,
-                            program,
-                            asked,
-                        )
-                        .await;
-                    let Ok(Ok(bytes)) = answered else {
-                        return None;
-                    };
-                    let Ok(crosspond::Reply::Link(Some(row))) = abi::decode(&bytes) else {
+                    let asked = carrier::crosspond::Read::Link { link };
+                    let carrier::crosspond::Answer::Link(Some(row)) =
+                        crosspond_read(&source, self.time(), asked).await?
+                    else {
                         return None;
                     };
                     found.push((link, row));
@@ -175,26 +138,55 @@ impl<E: crate::Context> Chain for Views<E> {
         Box::pin(async move {
             let view = self.now()?;
             let source = view.source();
-            let identity = source.role(abi::role::IDENTITY).ok()?;
-            let asked = abi::encode(&identity::Query::OfForeign { link, account });
-            let answered = source
-                .query(
-                    Layer::Confirmed,
-                    self.time(),
-                    Origin::System,
-                    identity,
-                    asked,
-                )
-                .await;
-            let Ok(Ok(bytes)) = answered else {
-                return None;
-            };
-            match abi::decode(&bytes) {
-                Ok(identity::Reply::Account(account)) => account,
-                Ok(_) | Err(_) => None,
-            }
+            let asked =
+                carrier::Read::Identity(carrier::identity::Read::OfForeign { link, account });
+            identity_account(&source, self.time(), asked).await
         })
     }
+}
+
+async fn identity_account<E: crate::Context>(
+    source: &host::Source<'_, E>,
+    time: u64,
+    read: carrier::Read,
+) -> Option<Account> {
+    let answer = carried(source, time, read).await?;
+    match answer {
+        carrier::Answer::Identity(carrier::identity::Answer::Account(account)) => account,
+        _ => None,
+    }
+}
+
+async fn crosspond_read<E: crate::Context>(
+    source: &host::Source<'_, E>,
+    time: u64,
+    read: carrier::crosspond::Read,
+) -> Option<carrier::crosspond::Answer> {
+    match carried(source, time, carrier::Read::Crosspond(read)).await? {
+        carrier::Answer::Crosspond(answer) => Some(answer),
+        _ => None,
+    }
+}
+
+async fn carried<E: crate::Context>(
+    source: &host::Source<'_, E>,
+    time: u64,
+    read: carrier::Read,
+) -> Option<carrier::Answer> {
+    let asked = abi::encode(&read);
+    let answered = source
+        .query(
+            Layer::Confirmed,
+            time,
+            Origin::System,
+            carrier::PROGRAM,
+            asked,
+        )
+        .await;
+    let Ok(Ok(bytes)) = answered else {
+        return None;
+    };
+    abi::decode(&bytes).ok()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

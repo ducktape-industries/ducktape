@@ -1,8 +1,9 @@
 // Signed and unsigned queries and scans, checked against the newest applied anchor before
 // selecting a read layer, and judged by what their signer may read before they run.
 
-use abi::role::validators::{self, QueryPolicy};
-use abi::{Entry, Origin, ProgramId, Refusal, Scan, reason, role};
+use abi::carrier::{self, valset};
+use abi::role::validators::QueryPolicy;
+use abi::{Entry, Origin, ProgramId, Refusal, Scan, reason};
 use host::{Layer, Source, Submission};
 use tokio::sync::watch;
 
@@ -264,20 +265,17 @@ async fn query_policy<E: Context>(
     layer: Layer,
     time: u64,
 ) -> host::Result<Result<QueryPolicy, Refusal>> {
-    let bound = source.role(role::VALIDATORS)?;
-    let asked = abi::encode(&validators::Query::QueryPolicy);
+    let asked = abi::encode(&carrier::Read::Valset(valset::Read::QueryPolicy));
     let answer = source
-        .query(layer, time, Origin::System, bound, asked)
+        .query(layer, time, Origin::System, carrier::PROGRAM, asked)
         .await?;
     Ok(answer
         .map_err(unanswered)
         .and_then(|bytes| match abi::decode(&bytes)? {
-            validators::Reply::QueryPolicy(policy) => Ok(policy),
-            validators::Reply::Validators(_)
-            | validators::Reply::Members(_)
-            | validators::Reply::HaloCleared(_) => Err(Refusal::new(
+            carrier::Answer::Valset(valset::Answer::QueryPolicy(policy)) => Ok(policy),
+            _ => Err(Refusal::new(
                 reason::INVALID_INPUT,
-                "the validators program answered QueryPolicy with another reply",
+                "the validators program answered QueryPolicy with another answer",
             )),
         }))
 }

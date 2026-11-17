@@ -3,12 +3,10 @@
 //! session its new row, and stop leading one the role no longer names it for.
 use std::collections::BTreeSet;
 
-use abi::ProgramId;
 use abi::session::{Row, Session};
 use sha2::{Digest as _, Sha256};
 
 pub(crate) struct Reading {
-    pub role: ProgramId,
     pub height: u64,
     pub members: Vec<Vec<u8>>,
     pub sessions: Vec<(Session, Row)>,

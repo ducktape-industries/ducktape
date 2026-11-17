@@ -1,5 +1,5 @@
 use crate::DescriptorChain as _;
-use node_client::{halo_cleared, seats};
+use node_client::{seats, valset_answer};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -10,8 +10,9 @@ use std::time::{Duration, SystemTime};
 
 use abi::Outcome;
 use abi::Scan;
+use abi::carrier::{self, valset};
 use abi::role;
-use abi::role::validators::{self, Grant, INVITE_NAMESPACE, Invite, Op};
+use abi::role::validators::{Grant, INVITE_NAMESPACE, Invite};
 use blob::contract::{BUNDLES, Bundle};
 use blob::service::Fetched;
 use commonware_codec::Encode as _;
@@ -437,11 +438,11 @@ async fn enrolled<E: Context>(
 ) -> Result<crate::Status> {
     let halo = crate::founding::halo_address(&halo)?;
     let identity = workspace.identity_or_create(&mut *context)?;
-    let enroll = abi::encode(&Op::Enroll {
+    let enroll = abi::encode(&carrier::Act::Valset(valset::Act::Enroll {
         address: address.as_ref().map(Endpoint::to_string),
         halo,
         invite,
-    });
+    }));
     let pause = Duration::from_millis(source.status().await?.block_time_ms);
     let mut attempts: u64 = 0;
     loop {
@@ -480,10 +481,7 @@ async fn enrolling<E: Context>(
         status.network.as_bytes(),
         status.anchor(),
         Some(salt),
-        status
-            .roles
-            .bound(role::VALIDATORS)
-            .map_err(Error::Refused)?,
+        carrier::PROGRAM,
         enroll.to_vec(),
     );
     let (_, receipt) = source.land(&frame).await?;
@@ -1056,30 +1054,36 @@ async fn halo_seats<E: Context>(node: &Node<E>, network: &Network) -> Result<Vec
     let validators = node.epoch_validators(epoch)?.ok_or(Error::Corrupt(format!(
         "the state records no validators for epoch {epoch}"
     )))?;
-    let role = node.host().role(role::VALIDATORS)?.clone();
-    let asked = abi::encode(&validators::Query::Members);
-    let answer = node
-        .query(Layer::Confirmed, abi::Origin::System, &role, asked)
-        .await?
-        .map_err(|refusal| {
-            Error::Corrupt(format!("the validators program refused Members: {refusal}"))
-        })?;
-    let validators::Reply::Members(members) = abi::decode(&answer).map_err(|refusal| {
-        Error::Corrupt(format!(
-            "the Members answer does not decode: {}",
-            refusal.sentence
-        ))
-    })?
-    else {
+    let valset::Answer::Members(members) = valset_read(node, valset::Read::Members).await? else {
         return Err(Error::Corrupt(
-            "the validators program answered Members with another reply".into(),
+            "the validators program answered Members with another answer".into(),
         ));
     };
-    let asked = abi::encode(&validators::Query::HaloCleared);
-    let cleared = node
-        .query(Layer::Confirmed, abi::Origin::System, &role, asked)
-        .await?;
-    Ok(seats(&members, &validators, &halo_cleared(cleared)?))
+    let valset::Answer::HaloCleared(cleared) = valset_read(node, valset::Read::HaloCleared).await?
+    else {
+        return Err(Error::Corrupt(
+            "the validators program answered HaloCleared with another answer".into(),
+        ));
+    };
+    Ok(seats(&members, &validators, &cleared))
+}
+
+async fn valset_read<E: Context>(node: &Node<E>, read: valset::Read) -> Result<valset::Answer> {
+    let asked = abi::encode(&carrier::Read::Valset(read.clone()));
+    let answer = node
+        .query(
+            Layer::Confirmed,
+            abi::Origin::System,
+            carrier::PROGRAM,
+            asked,
+        )
+        .await?
+        .map_err(|refusal| {
+            Error::Corrupt(format!(
+                "the validators program refused {read:?}: {refusal}"
+            ))
+        })?;
+    Ok(valset_answer(&answer)?)
 }
 
 /// The lanes the halo role lists, at the confirmed tip.

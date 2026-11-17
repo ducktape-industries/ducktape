@@ -3,8 +3,8 @@
 
 use std::sync::Arc;
 
-use abi::role::access::{Query, Readable, Reader, Reply};
-use abi::role::validators;
+use abi::carrier;
+use abi::role::access::{Readable, Reader};
 use abi::{Origin, ProgramId, Refusal, reason, role};
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
@@ -131,21 +131,27 @@ async fn readable<E: Context>(
     time: u64,
     reader: Reader,
 ) -> host::Result<Result<Readable, Refusal>> {
-    let Some(access) = source.roles().get(role::ACCESS).cloned() else {
+    if source.roles().get(role::ACCESS).is_none() {
         return Ok(Ok(Readable {
             account: None,
             unread: Vec::new(),
         }));
-    };
-    let asked = abi::encode(&Query::Readable { reader });
+    }
+    let asked = carrier::Read::Access(carrier::access::Read::Readable { reader });
     let answer = source
-        .query(Layer::Confirmed, time, Origin::System, &access, asked)
+        .query(
+            Layer::Confirmed,
+            time,
+            Origin::System,
+            carrier::PROGRAM,
+            abi::encode(&asked),
+        )
         .await?;
     Ok(answer.and_then(|bytes| match abi::decode(&bytes)? {
-        Reply::Readable(readable) => Ok(readable),
-        Reply::List(_) | Reply::Resource(_) | Reply::Writers(_) => Err(Refusal::new(
+        carrier::Answer::Access(carrier::access::Answer::Readable(readable)) => Ok(readable),
+        _ => Err(Refusal::new(
             reason::INVALID_INPUT,
-            "the access program answered Readable with another reply",
+            "the access program answered Readable with another answer",
         )),
     }))
 }
@@ -154,20 +160,23 @@ async fn members<E: Context>(
     source: &Source<'_, E>,
     time: u64,
 ) -> host::Result<Result<Vec<Vec<u8>>, Refusal>> {
-    let bound = source.role(role::VALIDATORS)?.clone();
-    let asked = abi::encode(&validators::Query::Members);
+    let asked = carrier::Read::Valset(carrier::valset::Read::Members);
     let answer = source
-        .query(Layer::Confirmed, time, Origin::System, &bound, asked)
+        .query(
+            Layer::Confirmed,
+            time,
+            Origin::System,
+            carrier::PROGRAM,
+            abi::encode(&asked),
+        )
         .await?;
     Ok(answer.and_then(|bytes| match abi::decode(&bytes)? {
-        validators::Reply::Members(members) => {
+        carrier::Answer::Valset(carrier::valset::Answer::Members(members)) => {
             Ok(members.into_iter().map(|member| member.key).collect())
         }
-        validators::Reply::Validators(_)
-        | validators::Reply::QueryPolicy(_)
-        | validators::Reply::HaloCleared(_) => Err(Refusal::new(
+        _ => Err(Refusal::new(
             reason::INVALID_INPUT,
-            "the validators program answered Members with another reply",
+            "the validators program answered Members with another answer",
         )),
     }))
 }

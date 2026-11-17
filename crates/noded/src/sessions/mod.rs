@@ -11,8 +11,9 @@ mod tests;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use abi::session::{Op, Query, Reply, Row, Session};
-use abi::{Origin, ProgramId, role};
+use abi::carrier::{self, sessions};
+use abi::session::{Row, Session};
+use abi::{Origin, role};
 use commonware_runtime::Handle;
 use host::Layer;
 use node::{Frame, Preconfirm, Source};
@@ -66,12 +67,11 @@ async fn work<E: Context>(daemon: Arc<Daemon<E>>) {
                 Step::Lead(session, row) => {
                     let (rows, watching) = watch::channel((reading.height, row));
                     let daemon = daemon.clone();
-                    let role = reading.role.clone();
                     let leading = session.clone();
                     daemon
                         .context
                         .child("session")
-                        .spawn(move |_| leader::lead(daemon.clone(), role, leading, watching));
+                        .spawn(move |_| leader::lead(daemon.clone(), leading, watching));
                     led.insert(session, Led { rows });
                 }
                 Step::Follow(session, row) => {
@@ -84,7 +84,7 @@ async fn work<E: Context>(daemon: Arc<Daemon<E>>) {
                     }
                     led.remove(&session);
                     quit.insert(session.clone());
-                    submit(&daemon, &reading.role, &Op::Release(session)).await;
+                    submit(&daemon, sessions::Act::Release(session)).await;
                 }
                 Step::Stop(session) => {
                     led.remove(&session);
@@ -119,12 +119,11 @@ fn keep_checks<E: Context>(
         }
         let (rows, watching) = watch::channel(told);
         let daemon = daemon.clone();
-        let role = reading.role.clone();
         let checking = session.clone();
         daemon
             .context
             .child("check")
-            .spawn(move |_| checker::check(daemon.clone(), role, checking, watching));
+            .spawn(move |_| checker::check(daemon.clone(), checking, watching));
         checks.insert(session.clone(), rows);
     }
 }
@@ -147,20 +146,20 @@ async fn claim<E: Context>(
         return;
     }
     claimed.insert(session.clone(), reading.height);
-    submit(daemon, &reading.role, &Op::Claim(session)).await;
+    submit(daemon, sessions::Act::Claim(session)).await;
 }
 
-/// Signs `op` for `role` with the node's key and hands it to the pool; what the role made of it
-/// the next reading shows.
-pub(crate) async fn submit<E: Context>(daemon: &Daemon<E>, role: &ProgramId, op: &Op) {
+/// Signs `act` for the sessions role with the node's key and hands it to the pool; what the role
+/// made of it the next reading shows.
+pub(crate) async fn submit<E: Context>(daemon: &Daemon<E>, act: sessions::Act) {
     let frame = match daemon.view() {
         Ok(view) => Frame::sign(
             &daemon.key,
             &daemon.descriptor.id(),
             view.tip(),
             None,
-            role,
-            abi::encode(op),
+            carrier::PROGRAM,
+            abi::encode(&carrier::Act::Sessions(act)),
         ),
         Err(error) => {
             tracing::debug!(target: TARGET, event = "sessions_unsigned", reason = "node_stopped", %error);
@@ -180,9 +179,8 @@ pub(crate) async fn submit<E: Context>(daemon: &Daemon<E>, role: &ProgramId, op:
 
 pub(crate) async fn ask<E: Context>(
     daemon: &Daemon<E>,
-    role: &ProgramId,
-    query: &Query,
-) -> Result<Reply> {
+    read: sessions::Read,
+) -> Result<sessions::Answer> {
     let view = daemon.view()?;
     let answer = view
         .source()
@@ -190,20 +188,25 @@ pub(crate) async fn ask<E: Context>(
             Layer::Confirmed,
             daemon.now(),
             Origin::System,
-            role,
-            abi::encode(query),
+            carrier::PROGRAM,
+            abi::encode(&carrier::Read::Sessions(read)),
         )
         .await?
         .map_err(Error::Refused)?;
-    abi::decode(&answer).map_err(Error::Decode)
+    match abi::decode(&answer).map_err(Error::Decode)? {
+        carrier::Answer::Sessions(answer) => Ok(answer),
+        _ => Err(Error::Corrupt(
+            "the sessions role answered with another role's answer".into(),
+        )),
+    }
 }
 
 async fn read<E: Context>(daemon: &Daemon<E>) -> Result<Option<Reading>> {
     let view = daemon.view()?;
     let source = view.source();
-    let Some(role) = source.roles().get(role::SESSIONS).cloned() else {
+    if source.roles().get(role::SESSIONS).is_none() {
         return Ok(None);
-    };
+    }
     let height = view.tip().height;
     let epoch = daemon.network.epoch_after(height);
     let members = source
@@ -215,11 +218,11 @@ async fn read<E: Context>(daemon: &Daemon<E>) -> Result<Option<Reading>> {
     let mut sessions = Vec::new();
     let mut after = None;
     loop {
-        let query = Query::Sessions {
+        let read = sessions::Read::Sessions {
             after: after.clone(),
             limit: PAGE,
         };
-        let Reply::Sessions(page) = ask(daemon, &role, &query).await? else {
+        let sessions::Answer::Sessions(page) = ask(daemon, read).await? else {
             return Err(Error::Corrupt(
                 "the sessions role answered a listing with something else".into(),
             ));
@@ -232,7 +235,6 @@ async fn read<E: Context>(daemon: &Daemon<E>) -> Result<Option<Reading>> {
         }
     }
     Ok(Some(Reading {
-        role,
         height,
         members,
         sessions,

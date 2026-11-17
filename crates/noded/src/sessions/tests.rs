@@ -39,7 +39,6 @@ fn members() -> Vec<Vec<u8>> {
 
 fn reading(height: u64, sessions: Vec<(Session, Row)>) -> Reading {
     Reading {
-        role: "sessions".into(),
         height,
         members: members(),
         sessions,

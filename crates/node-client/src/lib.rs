@@ -45,4 +45,4 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub mod endpoint;
 mod seating;
 
-pub use seating::{Seating, halo_cleared, seating, seats};
+pub use seating::{Seating, seating, seats, valset_answer};
