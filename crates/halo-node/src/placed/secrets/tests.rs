@@ -1,17 +1,17 @@
 use std::os::unix::fs::PermissionsExt as _;
 
 use abi::role::halo::SecretAsk;
-use commonware_codec::Encode as _;
-use commonware_cryptography::Signer as _;
-use commonware_cryptography::ed25519::PrivateKey;
+use commonware_codec::{DecodeExt as _, Encode as _};
+use commonware_cryptography::ed25519::{PrivateKey, Signature};
+use commonware_cryptography::{Signer as _, Verifier as _};
 
 fn node() -> PrivateKey {
     PrivateKey::from_seed(5)
 }
 
 fn ask(folder: &std::path::Path, ask: SecretAsk) -> Result<Vec<u8>, abi::Refusal> {
-    let opener = super::Opener::new(&node(), "model");
-    super::answered(&folder.join(super::SECRETS), &opener, ask)
+    let node = super::NodeKey::new(&node(), "model");
+    super::answered(&folder.join(super::SECRETS), &node, ask)
 }
 
 #[test]
@@ -137,4 +137,35 @@ fn a_made_secret_is_made_once_and_every_later_making_answers_it() {
     let mut left = left;
     left.sort();
     assert_eq!(left, ["exit-key", "given", "hy2-key"]);
+}
+
+#[test]
+fn random_bytes_are_fresh_at_every_ask_and_kept_nowhere() {
+    let folder = tempfile::tempdir().unwrap();
+    let random = || -> Vec<u8> {
+        abi::decode(&ask(folder.path(), SecretAsk::Random { len: 32 }).unwrap()).unwrap()
+    };
+    let first = random();
+    let again = random();
+    assert_eq!(first.len(), 32);
+    assert_ne!(first, again);
+    assert!(!folder.path().join("secrets").exists());
+}
+
+#[test]
+fn a_signature_is_the_halo_key_over_the_placed_programs_own_view_statement() {
+    let folder = tempfile::tempdir().unwrap();
+    let sign = SecretAsk::Sign {
+        purpose: "device-entry/v1".into(),
+        message: vec![1, 2, 3],
+    };
+    let signature: Vec<u8> = abi::decode(&ask(folder.path(), sign).unwrap()).unwrap();
+    let signature = Signature::decode(&signature[..]).unwrap();
+    let key = node().public_key();
+    let signs_for = |program: &str| {
+        let statement = abi::view_sign::statement(program, "device-entry/v1", &[1, 2, 3]);
+        key.verify(abi::view_sign::VIEW_SIGN.as_bytes(), &statement, &signature)
+    };
+    assert!(signs_for("model"));
+    assert!(!signs_for("files"));
 }

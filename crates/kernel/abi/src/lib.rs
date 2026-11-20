@@ -1016,6 +1016,16 @@ pub mod role {
                 name: String,
                 len: u8,
             } = 4,
+            /// `len` fresh bytes of the halo's own randomness, kept nowhere.
+            Random {
+                len: u8,
+            } = 5,
+            /// The halo's key signs `view_sign::statement(<the placed program>, purpose, message)`
+            /// under `VIEW_SIGN`, the bytes a view's `key.sign` makes; answered with the signature.
+            Sign {
+                purpose: String,
+                message: Vec<u8>,
+            } = 6,
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]

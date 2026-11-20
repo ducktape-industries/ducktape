@@ -1,5 +1,8 @@
 //! What `QUERY` answers a placed program: a program's query run on this halo as the kernel runs
 //! it, its code the roster's at the run's head and every row it reads proven there.
+#[cfg(test)]
+mod tests;
+
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -9,6 +12,8 @@ use abi::{
     BlobId, Cause, Entry, Env, HostOp, HostReply, Invocation, Origin, ProgramCall, ProgramId,
     Refusal, Scan, reason,
 };
+use commonware_cryptography::Signer as _;
+use commonware_cryptography::ed25519::PrivateKey;
 use futures::future::BoxFuture;
 use node_client::Client;
 use runtime::{Code, Host, Ran};
@@ -26,9 +31,12 @@ pub(crate) async fn asked(served: &Served, at: &Env, payload: &[u8]) -> Result<V
         program,
         query: request,
     } = abi::decode(payload)?;
-    let origin = Origin::Program(at.me.clone());
     let call = ProgramCall::Query(request);
-    read(served, at, Vec::new(), origin, program, call).await
+    read(served, at, Vec::new(), asker(&served.key), program, call).await
+}
+
+fn asker(key: &PrivateKey) -> Origin {
+    Origin::External(key.public_key().as_ref().to_vec())
 }
 
 fn read<'a>(

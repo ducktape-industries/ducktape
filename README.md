@@ -686,9 +686,11 @@ the chain's blobs, one run per event, each served only what its placement
 grants: `http` (a request through this halo, `http.open` and `http.next` for a
 body a chunk at a time), `secrets` (files of the placement's own, values
 sealed to this node for the program, `Seal`: a value sealed as an age file
-to a recipient the program names, with the halo's own randomness, and `Make`:
+to a recipient the program names, with the halo's own randomness, `Make`:
 a secret of the halo's randomness made once under a name and answered from then
-on), `process` (a run confined by the sandbox: landlock or seatbelt, or a
+on, `Random`: fresh bytes of it kept nowhere, and `Sign`: the halo's key over
+the program's own view statement, the bytes a view's `key.sign` makes for it),
+`process` (a run confined by the sandbox: landlock or seatbelt, or a
 `Resident`: a program blob the halo keeps running by its name in the placement,
 in its own work folder with the files the ask carries, on a network of its own,
 inbound only on the placement's `listen` ports and outbound anywhere when it
@@ -705,7 +707,7 @@ has CPUs) and `shell` (commands outside the sandbox, and workdir paths
 anywhere). Every placement may read its own `Placement` and ask its light node
 for a proof (`prove`), and ask any program a query (`query`), run on the halo
 as the kernel runs it, over the roster's code and rows proven at the run's
-head. Its own rows it reads directly: its query
+head and asked as the halo's key, the signer of the frames it signs. Its own rows it reads directly: its query
 is a borsh `abi::Scan` of a program's rows, which the halo pages at
 `halo::MAX_PAGE`, asks a member's `/v1/scan` for, and answers as `halo::Rows`
 holding only the rows in the range its light node proves, with where the next

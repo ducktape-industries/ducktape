@@ -1,6 +1,6 @@
 //! A placed program's secrets under its folder's `secrets`, written whole and renamed over: values
-//! it puts or the halo makes once, values sealed to this node for it alone, and values the halo
-//! seals with its own randomness to a recipient the program names.
+//! it puts or the halo makes once and values sealed to this node for it alone; and the halo's own
+//! randomness and key for it: values sealed to a recipient, fresh bytes, its view statements signed.
 use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
@@ -8,25 +8,35 @@ use std::path::{Path, PathBuf};
 use abi::role::halo::SecretAsk;
 use abi::{ProgramId, Refusal, reason};
 use commonware_codec::Encode as _;
+use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
 use rand::RngCore as _;
 use rand::rngs::OsRng;
 
 pub(super) const SECRETS: &str = "secrets";
 
-pub(crate) struct Opener {
+pub(crate) struct NodeKey {
     seed: [u8; delivery::KEY],
+    key: PrivateKey,
     program: ProgramId,
 }
 
-impl Opener {
-    pub(crate) fn new(key: &PrivateKey, program: &str) -> Opener {
+impl NodeKey {
+    pub(crate) fn new(key: &PrivateKey, program: &str) -> NodeKey {
         let mut seed = [0; delivery::KEY];
         seed.copy_from_slice(&key.encode());
-        Opener {
+        NodeKey {
             seed,
+            key: key.clone(),
             program: program.to_owned(),
         }
+    }
+
+    fn sign(&self, purpose: &str, message: &[u8]) -> Vec<u8> {
+        let statement = abi::view_sign::statement(&self.program, purpose, message);
+        let namespace = abi::view_sign::VIEW_SIGN.as_bytes();
+        let signature = self.key.sign(namespace, &statement);
+        abi::encode(&signature.as_ref().to_vec())
     }
 
     fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, Refusal> {
@@ -49,16 +59,16 @@ impl Opener {
 
 pub(crate) async fn asked(
     folder: PathBuf,
-    opener: Opener,
+    node: NodeKey,
     payload: &[u8],
 ) -> Result<Vec<u8>, Refusal> {
     let ask: SecretAsk = abi::decode(payload)?;
-    tokio::task::spawn_blocking(move || answered(&folder.join(SECRETS), &opener, ask))
+    tokio::task::spawn_blocking(move || answered(&folder.join(SECRETS), &node, ask))
         .await
         .map_err(|error| Refusal::new(reason::WRONG_STATE, error.to_string()))?
 }
 
-fn answered(dir: &Path, opener: &Opener, ask: SecretAsk) -> Result<Vec<u8>, Refusal> {
+fn answered(dir: &Path, node: &NodeKey, ask: SecretAsk) -> Result<Vec<u8>, Refusal> {
     match ask {
         SecretAsk::Get { name } => match std::fs::read(dir.join(named(&name)?)) {
             Ok(value) => Ok(abi::encode(&Some(value))),
@@ -72,17 +82,24 @@ fn answered(dir: &Path, opener: &Opener, ask: SecretAsk) -> Result<Vec<u8>, Refu
             kept(dir, file, &value).map_err(|error| failed(&name, &error))?;
             Ok(Vec::new())
         }
-        SecretAsk::Open { sealed } => opener.open(&sealed),
+        SecretAsk::Open { sealed } => node.open(&sealed),
         SecretAsk::Seal { to, plain } => sealed(&to, &plain),
         SecretAsk::Make { name, len } => made(dir, &name, len),
+        SecretAsk::Random { len } => Ok(abi::encode(&random(len))),
+        SecretAsk::Sign { purpose, message } => Ok(node.sign(&purpose, &message)),
     }
+}
+
+fn random(len: u8) -> Vec<u8> {
+    let mut value = vec![0; len as usize];
+    OsRng.fill_bytes(&mut value);
+    value
 }
 
 fn made(dir: &Path, name: &str, len: u8) -> Result<Vec<u8>, Refusal> {
     let file = named(name)?;
     let failing = |error: std::io::Error| failed(name, &error);
-    let mut value = vec![0; len as usize];
-    OsRng.fill_bytes(&mut value);
+    let value = random(len);
     let mut tag = [0u8; 8];
     OsRng.fill_bytes(&mut tag);
     let fresh = format!("{file}.{}", abi::hex(&tag));

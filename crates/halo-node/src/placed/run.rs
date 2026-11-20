@@ -440,8 +440,8 @@ async fn answered(
         PROCESS => process_asked(served, placed, payload).await,
         WORKDIR => workdir_asked(placed, payload).await,
         SECRETS => {
-            let opener = secrets::Opener::new(&served.key, &placed.placement.program);
-            secrets::asked(placed.folder.clone(), opener, payload).await
+            let node = secrets::NodeKey::new(&served.key, &placed.placement.program);
+            secrets::asked(placed.folder.clone(), node, payload).await
         }
         SUBMIT => submitted(served, payload).await,
         BLOBS => blobs_put(served, placed, payload).await,
