@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use abi::kernel::validators::{Member, QueryPolicy};
 use host::{Founding as FoundingProgram, FoundingView, Genesis, Limits};
+use identity_contract::Founder;
 use serde::Deserialize;
 
 use crate::endpoint::Endpoint;
@@ -142,13 +143,27 @@ impl Founding {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        let holder = self
+            .founder
+            .as_deref()
+            .map(hex::decode)
+            .transpose()
+            .map_err(node_home::Error::from)?;
         let programs = self
             .programs
             .iter()
             .map(|program| {
-                let params = match &program.params {
-                    Some(path) => std::fs::read(base.join(path))?,
-                    None => Vec::new(),
+                let params = match (founded(holder.as_deref(), program), &program.params) {
+                    (Some(_), Some(path)) => {
+                        return Err(Error::Address(format!(
+                            "program {} fills identity, whose params name the founder, and also names params {}",
+                            program.id,
+                            path.display()
+                        )));
+                    }
+                    (Some(params), None) => params,
+                    (None, Some(path)) => std::fs::read(base.join(path))?,
+                    (None, None) => Vec::new(),
                 };
                 Ok(FoundingProgram {
                     program: program.id.clone(),
@@ -168,12 +183,6 @@ impl Founding {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let holder = self
-            .founder
-            .as_deref()
-            .map(hex::decode)
-            .transpose()
-            .map_err(node_home::Error::from)?;
         let namespaces = self
             .namespaces
             .iter()
@@ -199,6 +208,18 @@ impl Founding {
             namespaces,
         })
     }
+}
+
+fn founded(founder: Option<&[u8]>, program: &Program) -> Option<Vec<u8>> {
+    let fills = program.roles.iter().any(|role| role == abi::role::IDENTITY);
+    let key = founder.filter(|_| fills)?.to_vec();
+    let founder = Founder {
+        scheme: abi::Scheme::Ed25519,
+        key,
+    };
+    Some(abi::encode(&identity_contract::Genesis {
+        founder: Some(founder),
+    }))
 }
 
 pub fn halo_address(text: &str) -> Result<String> {
@@ -267,6 +288,33 @@ mod tests {
         assert_eq!(filling.programs[0].roles, ["egress", "later"]);
         let plain = genesis_of(&FILE.replace("HOOKS", "").replace("ROLES", ""));
         assert!(plain.programs[0].roles.is_empty());
+    }
+
+    #[test]
+    fn a_founding_that_names_its_founder_gives_identity_alone_the_founder() {
+        let founder = format!("founder = \"{}\"\n", "11".repeat(32));
+        let founded = |roles: &str| genesis_of(&FILE.replace("HOOKS", &founder).replace("ROLES", roles));
+        let identity = founded("roles = [\"identity\"]\n");
+        let expected = identity_contract::Genesis {
+            founder: Some(identity_contract::Founder {
+                scheme: abi::Scheme::Ed25519,
+                key: vec![0x11; 32],
+            }),
+        };
+        assert_eq!(identity.programs[0].params, abi::encode(&expected));
+        assert!(founded("").programs[0].params.is_empty());
+        let unfounded = FILE
+            .replace("HOOKS", "")
+            .replace("ROLES", "roles = [\"identity\"]\n");
+        assert!(genesis_of(&unfounded).programs[0].params.is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        let named = FILE.replace("HOOKS", &founder).replace(
+            "ROLES",
+            "roles = [\"identity\"]\nparams = \"identity.params\"\n",
+        );
+        let founding: Founding = toml::from_str(&named).unwrap();
+        let doubled = founding.genesis(dir.path()).map(|genesis| genesis.programs.len());
+        assert!(matches!(doubled, Err(Error::Address(_))), "{doubled:?}");
     }
 
     #[test]
