@@ -75,6 +75,37 @@ fn a_full_page_names_where_the_next_starts_and_rows_outside_the_range_are_droppe
 fn every_placement_reads_its_placement_and_proves() {
     assert_eq!(needed(PLACEMENT, &[]).unwrap(), Needs::Every);
     assert_eq!(needed(PROVE, &[]).unwrap(), Needs::Every);
+    assert_eq!(needed(HOLD, &[]).unwrap(), Needs::Every);
+}
+
+fn head(height: u64, since: u64) -> Option<Event> {
+    Some(Event::Head { height, since })
+}
+
+#[tokio::test]
+async fn a_held_placement_is_handed_no_head_and_the_next_covers_the_heights_between() {
+    let handing = Handing::new(3);
+    assert_eq!(handing.hand(5), head(5, 3));
+    let holding = Holding::default();
+    handing.held(&holding).await;
+    handing.held(&holding).await;
+    assert_eq!(handing.hand(6), None);
+    assert_eq!(handing.hand(7), None);
+    drop(holding);
+    assert_eq!(handing.hand(8), head(8, 5));
+}
+
+#[tokio::test]
+async fn a_second_run_holds_once_the_first_ended() {
+    let handing = Handing::new(0);
+    let first = Holding::default();
+    handing.held(&first).await;
+    let second = Holding::default();
+    let mut waiting = Box::pin(handing.held(&second));
+    assert!(futures::poll!(&mut waiting).is_pending());
+    drop(first);
+    waiting.await;
+    assert!(second.lock().await.is_some());
 }
 
 #[test]

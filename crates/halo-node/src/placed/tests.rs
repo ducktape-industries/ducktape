@@ -45,20 +45,38 @@ fn placed(id: PlacementId, program: &str, code: &[u8]) -> Placement {
     }
 }
 
+fn heads(height: u64, since: u64) -> Option<Event> {
+    Some(Event::Head { height, since })
+}
+
 #[test]
 fn a_swap_takes_over_from_the_old_codes_last_head_and_only_a_fresh_load_is_placed() {
     let old = placed(3, "model", b"old");
     let new = placed(4, "model", b"new");
-    assert_eq!(taking_over(Some((&old, 40)), None, &old, 45), None);
-    assert_eq!(
-        taking_over(Some((&old, 40)), None, &new, 45),
-        Some((40, None))
-    );
-    assert_eq!(taking_over(None, Some(40), &new, 46), Some((40, None)));
-    assert_eq!(
-        taking_over(None, None, &new, 45),
-        Some((45, Some(Event::Placed { id: 4 })))
-    );
+    let handing = Arc::new(Handing::new(40));
+    assert!(taking_over(Some((&old, &handing)), None, &old, 45).is_none());
+    let (swapped, first) = taking_over(Some((&old, &handing)), None, &new, 45).unwrap();
+    assert!(Arc::ptr_eq(&swapped, &handing) && first.is_none());
+    let (retried, first) = taking_over(None, Some(&handing), &new, 46).unwrap();
+    assert!(Arc::ptr_eq(&retried, &handing) && first.is_none());
+    let (fresh, first) = taking_over(None, None, &new, 45).unwrap();
+    assert_eq!(first, Some(Event::Placed { id: 4 }));
+    assert_eq!(fresh.hand(46), heads(46, 45));
+}
+
+#[tokio::test]
+async fn a_swapped_placement_keeps_the_hold_a_run_of_the_old_code_took() {
+    let old = placed(3, "files", b"old");
+    let new = placed(4, "files", b"new");
+    let handing = Arc::new(Handing::new(40));
+    let holding = run::Holding::default();
+    handing.held(&holding).await;
+    let (swapped, _) = taking_over(Some((&old, &handing)), None, &new, 45).unwrap();
+    assert_eq!(swapped.hand(46), None);
+    let (retried, _) = taking_over(None, Some(&swapped), &new, 47).unwrap();
+    assert_eq!(retried.hand(47), None);
+    drop(holding);
+    assert_eq!(retried.hand(48), heads(48, 40));
 }
 
 fn head(height: u64) -> Head {

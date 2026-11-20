@@ -869,6 +869,10 @@ pub mod role {
         /// the proof, from a close the halo's light node accepted; granted to every placement.
         pub const PROVE: &str = "prove";
         pub const QUERY: &str = "query";
+        /// Answers `()` once no other run of the caller's placement holds it; this run holds it
+        /// until it ends, and meanwhile the halo hands the placement no `Head`, the next one's
+        /// `since` covering every height between; granted to every placement.
+        pub const HOLD: &str = "hold";
         pub const BLOBS: &str = "blobs";
 
         /// A `QUERY` ask, answered with `program`'s reply bytes over rows proven at the run's head.

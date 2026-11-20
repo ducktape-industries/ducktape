@@ -36,7 +36,7 @@ use tokio::sync::{mpsc, watch};
 use crate::mesh::vouched::{joined, keyed, proven_role};
 use crate::{Error, LightNode, Patience, Result, Seek, Sought};
 use lane::Lanes;
-use run::{Placed, Served};
+use run::{Handing, Placed, Served};
 
 pub(crate) const TARGET: &str = "ducktape::placed";
 const FOLDERS: &str = "placed";
@@ -54,7 +54,7 @@ pub(crate) struct Host {
     registration: Registration,
     home: PathBuf,
     running: BTreeMap<String, Arc<Placed>>,
-    handing: BTreeMap<String, u64>,
+    handing: BTreeMap<String, Arc<Handing>>,
     gone: mpsc::UnboundedReceiver<resident::Gone>,
     listed: tokio::sync::watch::Sender<bool>,
 }
@@ -271,14 +271,14 @@ impl Host {
             .retain(|program, _| listed.contains_key(program));
         for (program, placement) in listed {
             let held =
-                (self.running.get(&program)).map(|placed| (&placed.placement, placed.handed()));
-            let handing = self.handing.get(&program).copied();
-            let Some((loaded, first)) = taking_over(held, handing, &placement, head.height) else {
+                (self.running.get(&program)).map(|placed| (&placed.placement, &placed.handing));
+            let handing = self.handing.get(&program);
+            let Some((handing, first)) = taking_over(held, handing, &placement, head.height) else {
                 continue;
             };
             let id = placement.id;
             self.running.remove(&program);
-            let (placed, arrivals) = match self.load(placement, loaded).await {
+            let (placed, arrivals) = match self.load(placement, handing.clone()).await {
                 Ok((placed, arrivals)) => (Arc::new(placed), arrivals),
                 Err(why) => {
                     tracing::warn!(
@@ -289,7 +289,7 @@ impl Host {
                         "the halo could not load a placement; it tries again on the next head"
                     );
                     if first.is_none() {
-                        self.handing.insert(program, loaded);
+                        self.handing.insert(program, handing);
                     }
                     continue;
                 }
@@ -365,7 +365,7 @@ impl Host {
     async fn load(
         &self,
         placement: Placement,
-        loaded: u64,
+        handing: Arc<Handing>,
     ) -> std::result::Result<(Placed, Option<tokio::sync::mpsc::Receiver<Event>>), String> {
         let framed = self
             .served
@@ -398,22 +398,25 @@ impl Host {
             false => Vec::new(),
         };
         Ok((
-            Placed::new(placement, code, folder, loaded, lanes, listen),
+            Placed::new(placement, code, folder, handing, lanes, listen),
             arrivals,
         ))
     }
 }
 
 fn taking_over(
-    held: Option<(&Placement, u64)>,
-    handing: Option<u64>,
+    held: Option<(&Placement, &Arc<Handing>)>,
+    handing: Option<&Arc<Handing>>,
     listed: &Placement,
     height: u64,
-) -> Option<(u64, Option<Event>)> {
+) -> Option<(Arc<Handing>, Option<Event>)> {
     match (held, handing) {
         (Some((running, _)), _) if running == listed => None,
-        (Some((_, handed)), _) | (None, Some(handed)) => Some((handed, None)),
-        (None, None) => Some((height, Some(Event::Placed { id: listed.id }))),
+        (Some((_, handing)), _) | (None, Some(handing)) => Some((handing.clone(), None)),
+        (None, None) => {
+            let first = Event::Placed { id: listed.id };
+            Some((Arc::new(Handing::new(height)), Some(first)))
+        }
     }
 }
 

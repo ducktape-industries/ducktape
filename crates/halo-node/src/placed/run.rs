@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use abi::chain::{Layer, Preconfirm, Tip};
 use abi::kernel::awaits::Ticket;
 use abi::role::halo::{
-    Arrived, BLOBS, BlobsAsk, Capability, Event, HTTP, HTTP_NEXT, HTTP_OPEN, LANE, MAX_PAGE,
+    Arrived, BLOBS, BlobsAsk, Capability, Event, HOLD, HTTP, HTTP_NEXT, HTTP_OPEN, LANE, MAX_PAGE,
     PLACEMENT, PROCESS, PROVE, Placement, Port, ProcessAsk, QUERY, Row, Rows, SECRETS, SUBMIT,
     StreamId, WORKDIR,
 };
@@ -29,7 +29,7 @@ use halo::{Links, Plane};
 use node_client::Client;
 use node_client::wire::{Head, TxAsk, TxRef};
 use runtime::{Code, Host, Ran, Runtime};
-use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore, mpsc, watch};
 
 use super::lane::{Held, Lanes, Peer};
 use super::workdir::Reach;
@@ -57,7 +57,7 @@ pub(crate) struct Placed {
     pub(crate) placement: Placement,
     code: Code,
     folder: PathBuf,
-    handed: AtomicU64,
+    pub(crate) handing: Arc<Handing>,
     lanes: Option<Lanes<Arc<Links>>>,
     listen: Vec<Port>,
 }
@@ -67,7 +67,7 @@ impl Placed {
         placement: Placement,
         code: Code,
         folder: PathBuf,
-        loaded: u64,
+        handing: Arc<Handing>,
         lanes: Option<Lanes<Arc<Links>>>,
         listen: Vec<Port>,
     ) -> Placed {
@@ -75,7 +75,7 @@ impl Placed {
             placement,
             code,
             folder,
-            handed: AtomicU64::new(loaded),
+            handing,
             lanes,
             listen,
         }
@@ -87,14 +87,46 @@ impl Placed {
         }
     }
 
-    pub(crate) fn handed(&self) -> u64 {
-        self.handed.load(Ordering::Acquire)
+    pub(crate) fn hand(&self, height: u64) -> Option<Event> {
+        self.handing.hand(height)
+    }
+}
+
+pub(crate) struct Handing {
+    handed: AtomicU64,
+    hold: Arc<Mutex<()>>,
+}
+
+pub(crate) type Holding = Mutex<Option<OwnedMutexGuard<()>>>;
+
+impl Handing {
+    pub(crate) fn new(loaded: u64) -> Handing {
+        Handing {
+            handed: AtomicU64::new(loaded),
+            hold: Arc::default(),
+        }
     }
 
     pub(crate) fn hand(&self, height: u64) -> Option<Event> {
+        if self.hold.try_lock().is_err() {
+            return None;
+        }
         let since = self.handed.fetch_max(height, Ordering::AcqRel);
         (since < height).then_some(Event::Head { height, since })
     }
+
+    pub(crate) async fn held(&self, holding: &Holding) {
+        let mut held = holding.lock().await;
+        if held.is_none() {
+            *held = Some(self.hold.clone().lock_owned().await);
+        }
+    }
+}
+
+struct Own<'a, 'h> {
+    lanes: Option<&'a Held<'h, Arc<Links>>>,
+    streams: &'a http::Streams,
+    holding: &'a Holding,
 }
 
 struct Hosted<'a> {
@@ -115,7 +147,7 @@ enum Needs {
 
 fn needed(target: &str, payload: &[u8]) -> Result<Needs, Refusal> {
     let needs = match target {
-        PLACEMENT | PROVE | QUERY => Needs::Every,
+        PLACEMENT | PROVE | QUERY | HOLD => Needs::Every,
         HTTP | HTTP_OPEN | HTTP_NEXT => Needs::AnyOf(&[Capability::Http]),
         SECRETS => Needs::AnyOf(&[Capability::Secrets]),
         PROCESS => process_needs(&abi::decode(payload)?),
@@ -394,8 +426,13 @@ async fn run(served: &Served, placed: &Placed, event: Event, head: Head) -> Resu
         .runtime
         .start(&placed.code, asked, &mut hosted, &mut fuel)
         .await;
-    let (lanes, streams) = (held.as_ref(), &streams);
-    let at = &env;
+    let holding = Holding::default();
+    let own = Own {
+        lanes: held.as_ref(),
+        streams: &streams,
+        holding: &holding,
+    };
+    let (own, at) = (&own, &env);
     let mut flying = FuturesUnordered::new();
     loop {
         let suspended = match ran {
@@ -406,7 +443,7 @@ async fn run(served: &Served, placed: &Placed, event: Event, head: Head) -> Resu
         };
         for (ticket, target, payload) in hosted.awaited.drain(..) {
             flying.push(async move {
-                let answer = answered(served, placed, at, lanes, streams, &target, &payload).await;
+                let answer = answered(served, placed, at, own, &target, &payload).await;
                 (ticket, answer)
             });
         }
@@ -428,15 +465,14 @@ async fn answered(
     served: &Served,
     placed: &Placed,
     at: &Env,
-    lanes: Option<&Held<'_, Arc<Links>>>,
-    streams: &http::Streams,
+    own: &Own<'_, '_>,
     target: &str,
     payload: &[u8],
 ) -> Result<Vec<u8>, Refusal> {
     match target {
         HTTP => http::fetched(payload).await,
-        HTTP_OPEN => http::opened(payload, streams).await,
-        HTTP_NEXT => http::next_chunk(payload, streams).await,
+        HTTP_OPEN => http::opened(payload, own.streams).await,
+        HTTP_NEXT => http::next_chunk(payload, own.streams).await,
         PROCESS => process_asked(served, placed, payload).await,
         WORKDIR => workdir_asked(placed, payload).await,
         SECRETS => {
@@ -445,7 +481,11 @@ async fn answered(
         }
         SUBMIT => submitted(served, payload).await,
         BLOBS => blobs_put(served, placed, payload).await,
-        LANE => lane_asked(lanes, payload).await,
+        LANE => lane_asked(own.lanes, payload).await,
+        HOLD => {
+            placed.handing.held(own.holding).await;
+            Ok(abi::encode(&()))
+        }
         PROVE => proved(served, payload).await,
         PLACEMENT => Ok(abi::encode(&placed.placement)),
         QUERY => super::query::asked(served, at, payload).await,

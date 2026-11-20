@@ -707,7 +707,10 @@ has CPUs) and `shell` (commands outside the sandbox, and workdir paths
 anywhere). Every placement may read its own `Placement` and ask its light node
 for a proof (`prove`), and ask any program a query (`query`), run on the halo
 as the kernel runs it, over the roster's code and rows proven at the run's
-head and asked as the halo's key, the signer of the frames it signs. Its own rows it reads directly: its query
+head and asked as the halo's key, the signer of the frames it signs, and `hold`
+the placement, answered once no other run of it holds it and held until the run
+ends, while the halo hands the placement no head (the next head's `since`
+covers the heights between). Its own rows it reads directly: its query
 is a borsh `abi::Scan` of a program's rows, which the halo pages at
 `halo::MAX_PAGE`, asks a member's `/v1/scan` for, and answers as `halo::Rows`
 holding only the rows in the range its light node proves, with where the next
