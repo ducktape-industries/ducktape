@@ -13,3 +13,28 @@ fn a_placement_asks_a_query_as_the_signer_of_the_frames_its_halo_signs() {
     let frame = Frame::sign(&key, b"network", anchor, None, "files", Vec::new());
     assert_eq!(super::asker(&key), abi::Origin::External(frame.body.signer));
 }
+
+fn blob(body: &[u8]) -> Option<abi::Blob> {
+    Some(abi::Blob {
+        kind: "chunk".into(),
+        body: body.to_vec(),
+    })
+}
+
+#[test]
+fn a_query_stats_a_blob_as_its_kind_and_body_length() {
+    let header = super::header(blob(b"sealed chunk"));
+    let header = header.expect("a held blob has a header");
+    assert_eq!((header.kind.as_str(), header.len), ("chunk", 12));
+    assert_eq!(super::header(None), None);
+}
+
+#[test]
+fn a_query_reads_a_blobs_slice_cut_at_its_end() {
+    let read = |offset, len| super::sliced(blob(b"0123456789"), offset, len);
+    assert_eq!(read(2, 3).as_deref(), Some(&b"234"[..]));
+    assert_eq!(read(8, 64).as_deref(), Some(&b"89"[..]));
+    assert_eq!(read(12, 4).as_deref(), Some(&b""[..]));
+    assert_eq!(read(0, u64::MAX).as_deref(), Some(&b"0123456789"[..]));
+    assert_eq!(super::sliced(None, 0, 4), None);
+}

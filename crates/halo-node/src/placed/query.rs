@@ -9,8 +9,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use abi::chain::Layer;
 use abi::role::halo::{QueryAsk, Row};
 use abi::{
-    BlobId, Cause, Entry, Env, HostOp, HostReply, Invocation, Origin, ProgramCall, ProgramId,
-    Refusal, Scan, reason,
+    Blob, BlobHeader, BlobId, Cause, Entry, Env, HostOp, HostReply, Invocation, Origin,
+    ProgramCall, ProgramId, Refusal, Scan, reason,
 };
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
@@ -180,6 +180,19 @@ impl Reading<'_> {
     }
 }
 
+fn header(blob: Option<Blob>) -> Option<BlobHeader> {
+    blob.map(|blob| BlobHeader {
+        kind: blob.kind,
+        len: blob.body.len() as u64,
+    })
+}
+
+fn sliced(blob: Option<Blob>, offset: u64, len: u64) -> Option<Vec<u8>> {
+    let body = blob?.body;
+    let (start, end) = blob::window(body.len() as u64, offset, len);
+    Some(body[start as usize..end as usize].to_vec())
+}
+
 fn replied<T>(answer: Result<T, Refusal>, reply: impl FnOnce(T) -> HostReply) -> HostReply {
     match answer {
         Ok(value) => reply(value),
@@ -208,6 +221,15 @@ impl Host for Reading<'_> {
                 HostReply::Query(self.nested(program, ProgramCall::Resource(key)).await)
             }
             HostOp::BlobGet(id) => replied(fetched(&self.client, id).await, HostReply::Blob),
+            HostOp::BlobStat(id) => replied(fetched(&self.client, id).await, |blob| {
+                HostReply::BlobHeader(header(blob))
+            }),
+            HostOp::BlobRead { id, offset, len } => {
+                replied(fetched(&self.client, id).await, |blob| {
+                    HostReply::Value(sliced(blob, offset, len))
+                })
+            }
+            HostOp::Client => HostReply::Client(None),
             HostOp::Crypto(op) => host::serve_crypto(op),
             other => HostReply::Refused(unserved(&other)),
         }
