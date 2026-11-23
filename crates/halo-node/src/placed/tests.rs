@@ -1,6 +1,6 @@
 // How a halo reads its own listing on each head (owned, it is held; asked of its owner, it waits
 // for the owner's claim; otherwise it asks again), keeps the newest head it heard to sign at, and
-// what a swapped placement takes over.
+// that a replaced placement starts as a fresh one does.
 use super::*;
 
 fn node(owner: Option<AccountNumber>, asks: Option<AccountNumber>) -> Node {
@@ -50,33 +50,16 @@ fn heads(height: u64, since: u64) -> Option<Event> {
 }
 
 #[test]
-fn a_swap_takes_over_from_the_old_codes_last_head_and_only_a_fresh_load_is_placed() {
+fn a_replacement_is_placed_afresh_from_its_load_and_the_running_one_is_left_alone() {
     let old = placed(3, "model", b"old");
     let new = placed(4, "model", b"new");
-    let handing = Arc::new(Handing::new(40));
-    assert!(taking_over(Some((&old, &handing)), None, &old, 45).is_none());
-    let (swapped, first) = taking_over(Some((&old, &handing)), None, &new, 45).unwrap();
-    assert!(Arc::ptr_eq(&swapped, &handing) && first.is_none());
-    let (retried, first) = taking_over(None, Some(&handing), &new, 46).unwrap();
-    assert!(Arc::ptr_eq(&retried, &handing) && first.is_none());
-    let (fresh, first) = taking_over(None, None, &new, 45).unwrap();
-    assert_eq!(first, Some(Event::Placed { id: 4 }));
-    assert_eq!(fresh.hand(46), heads(46, 45));
-}
-
-#[tokio::test]
-async fn a_swapped_placement_keeps_the_hold_a_run_of_the_old_code_took() {
-    let old = placed(3, "files", b"old");
-    let new = placed(4, "files", b"new");
-    let handing = Arc::new(Handing::new(40));
-    let holding = run::Holding::default();
-    handing.held(&holding).await;
-    let (swapped, _) = taking_over(Some((&old, &handing)), None, &new, 45).unwrap();
-    assert_eq!(swapped.hand(46), None);
-    let (retried, _) = taking_over(None, Some(&swapped), &new, 47).unwrap();
-    assert_eq!(retried.hand(47), None);
-    drop(holding);
-    assert_eq!(retried.hand(48), heads(48, 40));
+    assert!(taking_over(Some(&old), &old, 45).is_none());
+    let (swapped, first) = taking_over(Some(&old), &new, 45).unwrap();
+    assert_eq!(first, Event::Placed { id: 4 });
+    assert_eq!(swapped.hand(46), heads(46, 45));
+    let (fresh, first) = taking_over(None, &new, 47).unwrap();
+    assert_eq!(first, Event::Placed { id: 4 });
+    assert_eq!(fresh.hand(48), heads(48, 47));
 }
 
 fn head(height: u64) -> Head {

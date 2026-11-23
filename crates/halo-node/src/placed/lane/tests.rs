@@ -325,3 +325,16 @@ async fn a_piped_stream_is_copied_after_the_programs_header_and_finished_with_it
     inbound.stream.read_to_end(&mut got).await.unwrap();
     assert_eq!(got, b"Hgroup".to_vec());
 }
+
+#[tokio::test]
+async fn a_released_binding_frees_its_lanes_while_its_owner_is_still_held() {
+    let net = net(2);
+    let (old, _arrivals, _) = bound(&net);
+    let (taken, _, _) = bound(&net);
+    assert!(taken.bound(LIVE).is_err());
+    drop(taken);
+    old.release().await;
+    let (new, _, _) = bound(&net);
+    assert!(new.bound(LIVE).is_ok());
+    drop(old);
+}

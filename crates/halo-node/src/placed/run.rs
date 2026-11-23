@@ -30,6 +30,7 @@ use node_client::Client;
 use node_client::wire::{Head, Located, TxAsk, TxRef};
 use runtime::{Code, Host, Ran, Runtime};
 use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore, mpsc, watch};
+use tokio::task::JoinSet;
 
 use super::lane::{Held, Lanes, Peer};
 use super::workdir::Reach;
@@ -60,6 +61,7 @@ pub(crate) struct Placed {
     pub(crate) handing: Arc<Handing>,
     lanes: Option<Lanes<Arc<Links>>>,
     listen: Vec<Port>,
+    runs: Runs,
 }
 
 impl Placed {
@@ -78,6 +80,7 @@ impl Placed {
             handing,
             lanes,
             listen,
+            runs: Runs::default(),
         }
     }
 
@@ -89,6 +92,47 @@ impl Placed {
 
     pub(crate) fn hand(&self, height: u64) -> Option<Event> {
         self.handing.hand(height)
+    }
+
+    pub(crate) async fn end(&self) {
+        self.runs.end().await;
+        if let Some(lanes) = &self.lanes {
+            lanes.release().await;
+        }
+    }
+}
+
+pub(crate) struct Runs(std::sync::Mutex<Option<JoinSet<()>>>);
+
+impl Default for Runs {
+    fn default() -> Runs {
+        Runs(std::sync::Mutex::new(Some(JoinSet::new())))
+    }
+}
+
+impl Runs {
+    pub(crate) fn start(
+        &self,
+        run: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> bool {
+        let mut runs = self.0.lock().expect("the runs lock is never poisoned");
+        let Some(runs) = runs.as_mut() else {
+            return false;
+        };
+        while runs.try_join_next().is_some() {}
+        runs.spawn(run);
+        true
+    }
+
+    pub(crate) async fn end(&self) {
+        let runs = self
+            .0
+            .lock()
+            .expect("the runs lock is never poisoned")
+            .take();
+        if let Some(mut runs) = runs {
+            runs.shutdown().await;
+        }
     }
 }
 
@@ -363,7 +407,9 @@ impl Host for Hosted<'_> {
 }
 
 pub(crate) fn spawn(served: &Arc<Served>, placed: &Arc<Placed>, event: Event, head: Head) {
-    tokio::spawn(logged(served.clone(), placed.clone(), event, head));
+    placed
+        .runs
+        .start(logged(served.clone(), placed.clone(), event, head));
 }
 
 async fn logged(served: Arc<Served>, placed: Arc<Placed>, event: Event, head: Head) {
@@ -557,8 +603,9 @@ pub(crate) fn serve_lanes(
                 return;
             };
             let served = served.clone();
-            tokio::spawn(async move {
-                logged(served, placed, event, head).await;
+            let owned = placed.clone();
+            placed.runs.start(async move {
+                logged(served, owned, event, head).await;
                 drop(permit);
             });
         }

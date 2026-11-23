@@ -107,6 +107,15 @@ impl<T: Transport> Lanes<T> {
         }
     }
 
+    pub(crate) async fn release(&self) {
+        let mut tasks = std::mem::take(&mut *self.shared.tasks());
+        tasks.shutdown().await;
+        self.shared.bound().clear();
+        self.shared.readers().clear();
+        self.shared.writers().clear();
+        self.shared.routes().clear();
+    }
+
     fn bind_lane(&self, lane: &str) {
         let streams = self.plane.streams(lane, LANE_BACKLOG);
         let datagrams = self.plane.datagrams(lane, PER_SENDER);

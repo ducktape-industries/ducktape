@@ -252,3 +252,16 @@ fn a_frame_found_carried_answers_its_receipt_and_one_kept_without_says_so() {
     assert_eq!(told.reason, reason::WRONG_STATE);
     assert!(told.sentence.contains("block 5"), "{}", told.sentence);
 }
+
+#[tokio::test]
+async fn an_ended_placement_stops_its_runs_and_starts_none_after() {
+    let runs = Runs::default();
+    let (kept, stopped) = tokio::sync::oneshot::channel::<()>();
+    assert!(runs.start(async move {
+        let _kept = kept;
+        std::future::pending::<()>().await;
+    }));
+    runs.end().await;
+    assert!(stopped.await.is_err());
+    assert!(!runs.start(async {}));
+}

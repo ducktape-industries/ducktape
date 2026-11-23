@@ -54,7 +54,6 @@ pub(crate) struct Host {
     registration: Registration,
     home: PathBuf,
     running: BTreeMap<String, Arc<Placed>>,
-    handing: BTreeMap<String, Arc<Handing>>,
     gone: mpsc::UnboundedReceiver<resident::Gone>,
     listed: tokio::sync::watch::Sender<bool>,
 }
@@ -140,7 +139,6 @@ impl Host {
             registration: Registration::Unread,
             home,
             running: BTreeMap::new(),
-            handing: BTreeMap::new(),
             gone,
             listed,
         }
@@ -265,20 +263,25 @@ impl Host {
 
     async fn reconcile(&mut self, head: &Head) -> std::result::Result<(), String> {
         let listed = self.listed().await?;
-        self.running
-            .retain(|program, _| listed.contains_key(program));
-        self.handing
-            .retain(|program, _| listed.contains_key(program));
+        let unlisted: Vec<String> = (self.running.keys())
+            .filter(|program| !listed.contains_key(*program))
+            .cloned()
+            .collect();
+        for program in unlisted {
+            if let Some(placed) = self.running.remove(&program) {
+                placed.end().await;
+            }
+        }
         for (program, placement) in listed {
-            let held =
-                (self.running.get(&program)).map(|placed| (&placed.placement, &placed.handing));
-            let handing = self.handing.get(&program);
-            let Some((handing, first)) = taking_over(held, handing, &placement, head.height) else {
+            let held = (self.running.get(&program)).map(|placed| &placed.placement);
+            let Some((handing, first)) = taking_over(held, &placement, head.height) else {
                 continue;
             };
             let id = placement.id;
-            self.running.remove(&program);
-            let (placed, arrivals) = match self.load(placement, handing.clone()).await {
+            if let Some(replaced) = self.running.remove(&program) {
+                replaced.end().await;
+            }
+            let (placed, arrivals) = match self.load(placement, handing).await {
                 Ok((placed, arrivals)) => (Arc::new(placed), arrivals),
                 Err(why) => {
                     tracing::warn!(
@@ -288,19 +291,13 @@ impl Host {
                         %why,
                         "the halo could not load a placement; it tries again on the next head"
                     );
-                    if first.is_none() {
-                        self.handing.insert(program, handing);
-                    }
                     continue;
                 }
             };
             if let Some(arrivals) = arrivals {
                 run::serve_lanes(&self.served, &placed, arrivals);
             }
-            if let Some(first) = first {
-                run::spawn(&self.served, &placed, first, *head);
-            }
-            self.handing.remove(&program);
+            run::spawn(&self.served, &placed, first, *head);
             self.running.insert(program, placed);
         }
         let running: BTreeSet<PlacementId> = (self.running.values())
@@ -405,19 +402,15 @@ impl Host {
 }
 
 fn taking_over(
-    held: Option<(&Placement, &Arc<Handing>)>,
-    handing: Option<&Arc<Handing>>,
+    held: Option<&Placement>,
     listed: &Placement,
     height: u64,
-) -> Option<(Arc<Handing>, Option<Event>)> {
-    match (held, handing) {
-        (Some((running, _)), _) if running == listed => None,
-        (Some((_, handing)), _) | (None, Some(handing)) => Some((handing.clone(), None)),
-        (None, None) => {
-            let first = Event::Placed { id: listed.id };
-            Some((Arc::new(Handing::new(height)), Some(first)))
-        }
+) -> Option<(Arc<Handing>, Event)> {
+    if held == Some(listed) {
+        return None;
     }
+    let first = Event::Placed { id: listed.id };
+    Some((Arc::new(Handing::new(height)), first))
 }
 
 struct Dropped {
