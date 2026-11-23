@@ -699,7 +699,9 @@ differ, or leaves it, `Retire` ends it, and ending by itself ends the
 placement), `workdir`
 (files inside the placement's folder, its `secrets/` left out), `submit` (a
 frame signed with the halo's key at its newest head, and `blobs`: bytes put as
-blobs the network holds, answered by their ids, for a frame that names them),
+blobs the network holds, answered by their ids, for a frame that names them, and
+`land`: such a frame answered once a block applied it, with its output, or with
+its refusal),
 `lane` (streams and
 datagrams on a halo lane its program registered; a run's streams go when it
 ends, and a placement runs at most as many lane runs at once as the computer

@@ -862,6 +862,7 @@ pub mod role {
         pub const PROCESS: &str = "process";
         pub const WORKDIR: &str = "workdir";
         pub const SUBMIT: &str = "submit";
+        pub const LAND: &str = "land";
         pub const LANE: &str = "lane";
         /// Answers the caller's own `Placement`, granted to every placement.
         pub const PLACEMENT: &str = "placement";

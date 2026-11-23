@@ -72,6 +72,14 @@ fn a_full_page_names_where_the_next_starts_and_rows_outside_the_range_are_droppe
 }
 
 #[test]
+fn a_landing_is_asked_under_the_submit_grant() {
+    assert_eq!(
+        needed(LAND, &[]).unwrap(),
+        Needs::AnyOf(&[Capability::Submit])
+    );
+}
+
+#[test]
 fn every_placement_reads_its_placement_and_proves() {
     assert_eq!(needed(PLACEMENT, &[]).unwrap(), Needs::Every);
     assert_eq!(needed(PROVE, &[]).unwrap(), Needs::Every);
@@ -172,4 +180,75 @@ fn a_held_send_is_landed_an_aged_anchor_is_signed_again_and_any_other_refusal_en
         panic!("a refusal that is neither held nor aged goes to the program");
     };
     assert_eq!(ended.reason, reason::WRONG_STATE);
+}
+
+fn receipt(outcome: Outcome) -> node_client::Result<(u64, Receipt)> {
+    let receipt = Receipt {
+        program: "crosspond".into(),
+        outcome,
+        events: Vec::new(),
+        nested: Vec::new(),
+    };
+    Ok((9, receipt))
+}
+
+fn unpooled(reason: &str) -> node_client::Result<(u64, Receipt)> {
+    Err(node_client::Error::Refused(Refusal::new(reason, "no")))
+}
+
+#[test]
+fn a_landing_answers_the_blocks_outcome_or_a_pool_refusal() {
+    let applied = landing(receipt(Outcome::Applied { output: vec![1, 2] }));
+    assert!(matches!(applied, Landing::Answered(Ok(output)) if output == vec![1, 2]));
+    let rejected = Refusal::new(reason::ALREADY_EXISTS, "paired already");
+    let Landing::Answered(Err(told)) = landing(receipt(Outcome::Rejected(rejected.clone()))) else {
+        panic!("a frame the block refused answers that refusal");
+    };
+    assert_eq!(told, rejected);
+    let Landing::Answered(Err(told)) = landing(unpooled(reason::UNAUTHORIZED)) else {
+        panic!("a frame the node refused to pool answers that refusal");
+    };
+    assert_eq!(told.reason, reason::UNAUTHORIZED);
+}
+
+#[test]
+fn a_landing_with_no_verdict_from_a_block_answers_nothing_yet() {
+    let unlanded = landing(Err(node_client::Error::Unlanded));
+    assert!(matches!(unlanded, Landing::Unknown));
+    let aged = landing(unpooled(reason::ANCHOR));
+    assert!(matches!(aged, Landing::Unknown));
+    let closed = landing(Err(node_client::Error::Closed));
+    assert!(matches!(closed, Landing::Unknown));
+}
+
+fn located(receipt: Option<Receipt>) -> Located {
+    let tx = node_client::wire::Tx {
+        hash: [7; 32],
+        signer: Vec::new(),
+        anchor: Tip {
+            height: 3,
+            id: [0; 32],
+        },
+        target: "crosspond".into(),
+        size: 0,
+        payload: None,
+        receipt,
+    };
+    Located {
+        height: 5,
+        position: 0,
+        time: 0,
+        tx,
+    }
+}
+
+#[test]
+fn a_frame_found_carried_answers_its_receipt_and_one_kept_without_says_so() {
+    let Ok((_, kept)) = receipt(Outcome::Applied { output: vec![4] }) else {
+        panic!("the receipt helper answers a receipt");
+    };
+    assert_eq!(verdict(located(Some(kept))), Ok(vec![4]));
+    let told = verdict(located(None)).unwrap_err();
+    assert_eq!(told.reason, reason::WRONG_STATE);
+    assert!(told.sentence.contains("block 5"), "{}", told.sentence);
 }

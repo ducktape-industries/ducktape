@@ -10,16 +10,16 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use abi::chain::{Layer, Preconfirm, Tip};
+use abi::chain::{ANCHOR_WINDOW, Layer, Preconfirm, Tip};
 use abi::kernel::awaits::Ticket;
 use abi::role::halo::{
-    Arrived, BLOBS, BlobsAsk, Capability, Event, HOLD, HTTP, HTTP_NEXT, HTTP_OPEN, LANE, MAX_PAGE,
-    PLACEMENT, PROCESS, PROVE, Placement, Port, ProcessAsk, QUERY, Row, Rows, SECRETS, SUBMIT,
-    StreamId, WORKDIR,
+    Arrived, BLOBS, BlobsAsk, Capability, Event, HOLD, HTTP, HTTP_NEXT, HTTP_OPEN, LAND, LANE,
+    MAX_PAGE, PLACEMENT, PROCESS, PROVE, Placement, Port, ProcessAsk, QUERY, Row, Rows, SECRETS,
+    SUBMIT, StreamId, WORKDIR,
 };
 use abi::{
-    Blob, BlobId, Cause, Entry, Env, HostOp, HostReply, Invocation, Origin, ProgramCall, ProgramId,
-    Refusal, Scan, reason,
+    Blob, BlobId, Cause, Entry, Env, HostOp, HostReply, Invocation, Origin, Outcome, ProgramCall,
+    ProgramId, Receipt, Refusal, Scan, reason,
 };
 use chain_frame::frame::Frame;
 use commonware_cryptography::ed25519::PrivateKey;
@@ -27,7 +27,7 @@ use futures::StreamExt as _;
 use futures::stream::FuturesUnordered;
 use halo::{Links, Plane};
 use node_client::Client;
-use node_client::wire::{Head, TxAsk, TxRef};
+use node_client::wire::{Head, Located, TxAsk, TxRef};
 use runtime::{Code, Host, Ran, Runtime};
 use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore, mpsc, watch};
 
@@ -152,7 +152,7 @@ fn needed(target: &str, payload: &[u8]) -> Result<Needs, Refusal> {
         SECRETS => Needs::AnyOf(&[Capability::Secrets]),
         PROCESS => process_needs(&abi::decode(payload)?),
         WORKDIR => Needs::AnyOf(&[Capability::Workdir]),
-        SUBMIT | BLOBS => Needs::AnyOf(&[Capability::Submit]),
+        SUBMIT | LAND | BLOBS => Needs::AnyOf(&[Capability::Submit]),
         LANE => Needs::AnyOf(&[Capability::Lane]),
         other => {
             return Err(Refusal::new(
@@ -480,6 +480,7 @@ async fn answered(
             secrets::asked(placed.folder.clone(), node, payload).await
         }
         SUBMIT => submitted(served, payload).await,
+        LAND => landed(served, payload).await,
         BLOBS => blobs_put(served, placed, payload).await,
         LANE => lane_asked(own.lanes, payload).await,
         HOLD => {
@@ -611,32 +612,66 @@ async fn submitted(served: &Served, payload: &[u8]) -> Result<Vec<u8>, Refusal> 
     served.submit(&program, op).await.map(|()| Vec::new())
 }
 
+async fn landed(served: &Served, payload: &[u8]) -> Result<Vec<u8>, Refusal> {
+    let (program, op): (String, Vec<u8>) = abi::decode(payload)?;
+    served.land(&program, op).await
+}
+
+fn signable(newest: &mut watch::Receiver<Option<Head>>) -> Result<Head, Refusal> {
+    let Some(head) = *newest.borrow_and_update() else {
+        return Err(Refusal::new(
+            reason::WRONG_STATE,
+            "this halo has verified no head to sign at yet",
+        ));
+    };
+    Ok(head)
+}
+
+async fn newer_than(
+    newest: &mut watch::Receiver<Option<Head>>,
+    height: u64,
+) -> Result<(), Refusal> {
+    let newer = |told: &Option<Head>| told.is_some_and(|told| told.height > height);
+    match newest.wait_for(newer).await {
+        Ok(_) => Ok(()),
+        Err(_) => Err(Refusal::new(
+            reason::WRONG_STATE,
+            "this halo hears no more heads to sign at",
+        )),
+    }
+}
+
 impl Served {
     pub(crate) async fn submit(&self, program: &str, op: Vec<u8>) -> Result<(), Refusal> {
         let client = self.client.clone().patient();
         let mut newest = self.newest.subscribe();
         loop {
-            let Some(head) = *newest.borrow_and_update() else {
-                return Err(Refusal::new(
-                    reason::WRONG_STATE,
-                    "this halo has verified no head to sign at yet",
-                ));
-            };
+            let head = signable(&mut newest)?;
             let frame = self.signed(head, program, op.clone());
             match sent(client.submit(frame.encode(), Preconfirm::Off).await) {
                 Sent::Landed => return Ok(()),
                 Sent::Refused(refusal) => return Err(refusal),
                 Sent::AgedOut => {}
             }
-            if carried(&client, &frame).await? {
+            if carried(&client, &frame).await?.is_some() {
                 return Ok(());
             }
-            let newer = |told: &Option<Head>| told.is_some_and(|told| told.height > head.height);
-            if newest.wait_for(newer).await.is_err() {
-                return Err(Refusal::new(
-                    reason::WRONG_STATE,
-                    "this halo hears no more heads to sign at",
-                ));
+            newer_than(&mut newest, head.height).await?;
+        }
+    }
+
+    pub(crate) async fn land(&self, program: &str, op: Vec<u8>) -> Result<Vec<u8>, Refusal> {
+        let client = self.client.clone().patient();
+        let mut newest = self.newest.subscribe();
+        loop {
+            let head = signable(&mut newest)?;
+            let frame = self.signed(head, program, op.clone());
+            if let Landing::Answered(answer) = landing(client.land(&frame).await) {
+                return answer;
+            }
+            newer_than(&mut newest, head.height + ANCHOR_WINDOW).await?;
+            if let Some(located) = carried(&client, &frame).await? {
+                return verdict(located);
             }
         }
     }
@@ -678,13 +713,47 @@ fn sent<T>(answered: node_client::Result<T>) -> Sent {
     }
 }
 
-async fn carried(client: &Client, frame: &Frame) -> Result<bool, Refusal> {
+enum Landing {
+    Answered(Result<Vec<u8>, Refusal>),
+    Unknown,
+}
+
+fn landing(landed: node_client::Result<(u64, Receipt)>) -> Landing {
+    match landed {
+        Ok((_, receipt)) => Landing::Answered(applied(receipt.outcome)),
+        Err(node_client::Error::Refused(refusal)) => match refusal.reason == reason::ANCHOR {
+            true => Landing::Unknown,
+            false => Landing::Answered(Err(refusal)),
+        },
+        Err(_) => Landing::Unknown,
+    }
+}
+
+fn applied(outcome: Outcome) -> Result<Vec<u8>, Refusal> {
+    match outcome {
+        Outcome::Applied { output } => Ok(output),
+        Outcome::Rejected(refusal) => Err(refusal),
+    }
+}
+
+fn verdict(located: Located) -> Result<Vec<u8>, Refusal> {
+    match located.tx.receipt {
+        Some(receipt) => applied(receipt.outcome),
+        None => Err(Refusal::new(
+            reason::WRONG_STATE,
+            format!(
+                "the frame landed at block {}, and the node keeps no receipt of how it applied",
+                located.height
+            ),
+        )),
+    }
+}
+
+async fn carried(client: &Client, frame: &Frame) -> Result<Option<Located>, Refusal> {
     let ask = TxAsk {
         tx: TxRef::Hash(frame.body.submission().id()),
         most: 0,
     };
     let located = client.tx(ask).await;
-    located
-        .map(|located| located.is_some())
-        .map_err(|error| Refusal::new(reason::WRONG_STATE, error.to_string()))
+    located.map_err(|error| Refusal::new(reason::WRONG_STATE, error.to_string()))
 }
