@@ -194,7 +194,6 @@ fn router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
     let blob_reads = judged_blobs(&daemon, blob_reads);
     let chain_reads = Router::new()
         .route(route::BLOCKS, post(blocks::<E>))
-        .route(route::TX, post(tx::<E>))
         .route(route::BLOCK_FACTS, post(block_facts::<E>))
         .route(route::TXS, post(txs::<E>))
         .route(route::ACTIVITY, post(activity::<E>))
@@ -283,6 +282,7 @@ fn judged_chain<E: Context>(
 ) -> Router<Arc<Daemon<E>>> {
     Router::new()
         .route(route::BLOCK, post(block::<E>))
+        .route(route::TX, post(tx::<E>))
         .route(route::PROVE, post(prove::<E>))
         .merge(more)
         .route_layer(axum::middleware::from_fn_with_state(
@@ -323,7 +323,7 @@ pub(crate) fn halo_lane_router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
 async fn unrouted_on_the_lane(method: axum::http::Method, uri: axum::http::Uri) -> Response {
     let sentence = format!(
         "the halo lane serves no {method} {}: it serves a halo node only status, query, scan, \
-         heads, blob and block reads, proofs, changes, watches, submit and blob put; ask a member's own \
+         heads, blob, block and transaction reads, proofs, changes, watches, submit and blob put; ask a member's own \
          API for the rest",
         uri.path()
     );

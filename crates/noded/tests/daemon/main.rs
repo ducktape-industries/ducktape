@@ -654,6 +654,7 @@ mod blobs;
 mod changes;
 mod dial;
 mod fork;
+mod halo_lane;
 mod http;
 mod load;
 mod logs;
