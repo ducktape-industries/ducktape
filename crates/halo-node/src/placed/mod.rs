@@ -59,7 +59,7 @@ pub(crate) struct Host {
 }
 
 enum Woke {
-    Head,
+    Head(Option<Head>),
     Gone(resident::Gone),
     Closed,
 }
@@ -155,18 +155,8 @@ impl Host {
 
     async fn track(&mut self, newest: &mut watch::Receiver<Option<Head>>) -> Result<()> {
         loop {
-            let woke = tokio::select! {
-                changed = newest.changed() => match changed {
-                    Ok(()) => Woke::Head,
-                    Err(_) => Woke::Closed,
-                },
-                gone = self.gone.recv() => match gone {
-                    Some(gone) => Woke::Gone(gone),
-                    None => Woke::Closed,
-                },
-            };
-            match woke {
-                Woke::Head => self.headed(*newest.borrow_and_update()).await,
+            match woke(newest, &mut self.gone).await {
+                Woke::Head(head) => self.headed(head).await,
                 Woke::Gone(gone) => self.unplace(gone),
                 Woke::Closed => return Err(Error::Client(node_client::Error::Closed)),
             }
@@ -411,6 +401,22 @@ fn taking_over(
     }
     let first = Event::Placed { id: listed.id };
     Some((Arc::new(Handing::new(height)), first))
+}
+
+async fn woke(
+    newest: &mut watch::Receiver<Option<Head>>,
+    gone: &mut mpsc::UnboundedReceiver<resident::Gone>,
+) -> Woke {
+    tokio::select! {
+        changed = newest.changed() => match changed {
+            Ok(()) => Woke::Head(*newest.borrow_and_update()),
+            Err(_) => Woke::Closed,
+        },
+        gone = gone.recv() => match gone {
+            Some(gone) => Woke::Gone(gone),
+            None => Woke::Closed,
+        },
+    }
 }
 
 struct Dropped {

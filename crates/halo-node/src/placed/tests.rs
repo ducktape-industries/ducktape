@@ -142,3 +142,27 @@ async fn a_subscription_that_hears_nothing_is_asked_again_only_after_a_links_idl
     assert!(asked[2] - asked[1] >= halo::quic::IDLE);
     drop(feed);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_wake_carries_the_head_and_holding_it_lets_the_next_head_land() {
+    let (newest, mut read) = watch::channel(None);
+    let mut watching = newest.subscribe();
+    let (_told_gone, mut gone) = mpsc::unbounded_channel();
+    let (feed, heads) = futures::channel::mpsc::unbounded();
+    feed.unbounded_send(Ok(head(1))).unwrap();
+    let (subscribe, _) = subscriptions(vec![Ok(heads)]);
+    let handled = async {
+        let first = woke(&mut read, &mut gone).await;
+        feed.unbounded_send(Ok(head(2))).unwrap();
+        let second = watching.wait_for(|held| *held == Some(head(2))).await;
+        (first, second.map(|held| *held))
+    };
+    tokio::select! {
+        _ = follow(subscribe, &newest) => unreachable!("following never ends"),
+        (first, second) = handled => {
+            assert!(matches!(first, Woke::Head(Some(held)) if held == head(1)));
+            assert_eq!(second.unwrap(), Some(head(2)));
+        }
+    }
+    drop(feed);
+}
