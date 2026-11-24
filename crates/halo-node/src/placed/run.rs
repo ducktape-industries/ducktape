@@ -139,6 +139,7 @@ impl Runs {
 pub(crate) struct Handing {
     handed: AtomicU64,
     hold: Arc<Mutex<()>>,
+    unfinished: std::sync::Mutex<VecDeque<Event>>,
 }
 
 pub(crate) type Holding = Mutex<Option<OwnedMutexGuard<()>>>;
@@ -148,6 +149,7 @@ impl Handing {
         Handing {
             handed: AtomicU64::new(loaded),
             hold: Arc::default(),
+            unfinished: std::sync::Mutex::default(),
         }
     }
 
@@ -155,8 +157,23 @@ impl Handing {
         if self.hold.try_lock().is_err() {
             return None;
         }
+        let left = self
+            .unfinished
+            .lock()
+            .expect("the unfinished lock is never poisoned")
+            .pop_front();
+        if left.is_some() {
+            return left;
+        }
         let since = self.handed.fetch_max(height, Ordering::AcqRel);
         (since < height).then_some(Event::Head { height, since })
+    }
+
+    fn leave(&self, since: u64, height: u64, why: String) {
+        self.unfinished
+            .lock()
+            .expect("the unfinished lock is never poisoned")
+            .push_back(Event::Unfinished { since, height, why });
     }
 
     pub(crate) async fn held(&self, holding: &Holding) {
@@ -164,6 +181,14 @@ impl Handing {
         if held.is_none() {
             *held = Some(self.hold.clone().lock_owned().await);
         }
+    }
+}
+
+pub(crate) fn window(event: &Event, height: u64) -> Option<(u64, u64)> {
+    match event {
+        Event::Placed { .. } => Some((0, height)),
+        Event::Head { height, since } => Some((*since, *height)),
+        Event::Lane { .. } | Event::Unfinished { .. } => None,
     }
 }
 
@@ -413,16 +438,20 @@ pub(crate) fn spawn(served: &Arc<Served>, placed: &Arc<Placed>, event: Event, he
 }
 
 async fn logged(served: Arc<Served>, placed: Arc<Placed>, event: Event, head: Head) {
-    let ended = run(&served, &placed, event, head).await;
-    if let Err(why) = ended {
-        tracing::info!(
-            target: TARGET,
-            event = "placed_run_refused",
-            id = placed.placement.id,
-            program = %placed.placement.program,
-            %why,
-            "a placed program's run ended refused"
-        );
+    let window = window(&event, head.height);
+    let Err(why) = run(&served, &placed, event, head).await else {
+        return;
+    };
+    tracing::info!(
+        target: TARGET,
+        event = "placed_run_refused",
+        id = placed.placement.id,
+        program = %placed.placement.program,
+        %why,
+        "a placed program's run ended refused"
+    );
+    if let Some((since, height)) = window {
+        placed.handing.leave(since, height, why);
     }
 }
 
@@ -432,7 +461,10 @@ fn handed_stream(event: &Event) -> Option<StreamId> {
             arrived: Arrived::Opened { stream, .. },
             ..
         } => Some(*stream),
-        Event::Lane { .. } | Event::Placed { .. } | Event::Head { .. } => None,
+        Event::Lane { .. }
+        | Event::Placed { .. }
+        | Event::Head { .. }
+        | Event::Unfinished { .. } => None,
     }
 }
 

@@ -902,6 +902,12 @@ pub mod role {
             Head { height: u64, since: u64 },
             /// Something arrived on one of the lanes named under the program.
             Lane { lane: String, arrived: Arrived },
+            /// A run over (`since`, `height`] ended refused with `why`; what it left there is open.
+            Unfinished {
+                since: u64,
+                height: u64,
+                why: String,
+            },
         }
 
         /// A placed program's stream on one of its lanes, numbered by the halo it runs on.

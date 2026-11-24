@@ -104,6 +104,41 @@ async fn a_held_placement_is_handed_no_head_and_the_next_covers_the_heights_betw
 }
 
 #[tokio::test]
+async fn a_refused_runs_window_is_handed_once_while_unheld_and_the_next_head_covers_the_rest() {
+    let handing = Handing::new(3);
+    assert_eq!(handing.hand(5), head(5, 3));
+    handing.leave(3, 5, "the node stopped".to_owned());
+    let holding = Holding::default();
+    handing.held(&holding).await;
+    assert_eq!(handing.hand(6), None);
+    drop(holding);
+    let unfinished = Event::Unfinished {
+        since: 3,
+        height: 5,
+        why: "the node stopped".to_owned(),
+    };
+    assert_eq!(handing.hand(7), Some(unfinished));
+    assert_eq!(handing.hand(8), head(8, 5));
+    assert_eq!(handing.hand(8), None);
+}
+
+#[test]
+fn a_refused_placed_or_head_run_leaves_its_window_and_a_lane_or_unfinished_run_none() {
+    assert_eq!(window(&Event::Placed { id: 4 }, 45), Some((0, 45)));
+    let head = Event::Head {
+        height: 50,
+        since: 45,
+    };
+    assert_eq!(window(&head, 50), Some((45, 50)));
+    let unfinished = Event::Unfinished {
+        since: 45,
+        height: 50,
+        why: "the node stopped".to_owned(),
+    };
+    assert_eq!(window(&unfinished, 51), None);
+}
+
+#[tokio::test]
 async fn a_second_run_holds_once_the_first_ended() {
     let handing = Handing::new(0);
     let first = Holding::default();
