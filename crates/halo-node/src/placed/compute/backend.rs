@@ -432,7 +432,13 @@ pub fn packs(dir: &Path) -> (Vec<Packed>, Vec<String>) {
 }
 
 pub fn clones() -> bool {
-    on_path(GIT_REMOTE).is_some()
+    remote().is_some()
+}
+
+/// The git-remote-duck this machine clones with: the one on the halo's own PATH. A run gets this
+/// same file on its PATH, so what [`clones`] promised the run's own git fetches find too.
+fn remote() -> Option<PathBuf> {
+    on_path(GIT_REMOTE)
 }
 
 pub fn on_path(program: &str) -> Option<PathBuf> {
@@ -457,16 +463,19 @@ fn resolved(program: &str, toolchain: Option<&Path>) -> PathBuf {
 fn toolchained(
     folder: Option<&Path>,
     dir: &Path,
+    remote: Option<&Path>,
 ) -> Result<Vec<(String, std::ffi::OsString)>, String> {
     let Some(folder) = folder else {
         return Ok(Vec::new());
     };
-    let bins = [
+    let mut bins = vec![
         folder.join("bin"),
         PathBuf::from("/usr/local/bin"),
         PathBuf::from("/usr/bin"),
         PathBuf::from("/bin"),
     ];
+    let held = remote.and_then(Path::parent).map(Path::to_path_buf);
+    bins.extend(held.filter(|folder| !bins.contains(folder)));
     let path = std::env::join_paths(bins).unwrap_or_default();
     let mut env = vec![
         ("PATH".to_owned(), path),
@@ -921,7 +930,8 @@ fn prepared(
         ),
         None => None,
     };
-    let mut env = toolchained(toolchain.as_deref(), at)?;
+    let remote = remote();
+    let mut env = toolchained(toolchain.as_deref(), at, remote.as_deref())?;
     let (program, args) = workload
         .command
         .split_first()
@@ -935,7 +945,7 @@ fn prepared(
     env.push(("WORK".into(), at.join("work").into_os_string()));
     env.push(("CACHE".into(), at.join("cache").into_os_string()));
     Ok(Prepared {
-        rules: rules(at, machine, toolchain.as_deref()),
+        rules: rules(at, machine, toolchain.as_deref(), remote.as_deref()),
         program: resolved(program, toolchain.as_deref()),
         args: args.to_vec(),
         env,
@@ -943,9 +953,15 @@ fn prepared(
     })
 }
 
-fn rules(dir: &Path, machine: &Machine, toolchain: Option<&Path>) -> sandbox::Rules {
+fn rules(
+    dir: &Path,
+    machine: &Machine,
+    toolchain: Option<&Path>,
+    remote: Option<&Path>,
+) -> sandbox::Rules {
     let mut read = machine.read.clone();
     read.extend(toolchain.map(Path::to_path_buf));
+    read.extend(remote.map(Path::to_path_buf));
     read.extend(READ_DEVICES.iter().map(PathBuf::from));
     let parts = ["work", "out", "tmp", "cache"];
     let mut write: Vec<PathBuf> = parts.iter().map(|part| dir.join(part)).collect();
@@ -1335,7 +1351,7 @@ pub(super) mod tests {
             Path::new("/x/cargo")
         );
         let dir = Path::new("/w/1-1");
-        let env = toolchained(Some(root.path()), dir).unwrap();
+        let env = toolchained(Some(root.path()), dir, None).unwrap();
         let path: Vec<PathBuf> = std::env::split_paths(&env[0].1).collect();
         assert_eq!((env[0].0.as_str(), path[0].clone()), ("PATH", bin));
         assert_eq!(
@@ -1343,10 +1359,10 @@ pub(super) mod tests {
             Path::new("/usr/local/bin"),
             "what the host installs itself, as git-remote-duck, is found"
         );
-        assert!(toolchained(None, dir).unwrap().is_empty());
+        assert!(toolchained(None, dir, None).unwrap().is_empty());
         let lines = "# rustup\nRUSTUP_HOME=${TOOLCHAIN}/rustup\n\nCARGO_HOME=${TMPDIR}/cargo\n";
         std::fs::write(root.path().join("env"), lines).unwrap();
-        let env = toolchained(Some(root.path()), dir).unwrap();
+        let env = toolchained(Some(root.path()), dir, None).unwrap();
         let named: Vec<(&str, String)> = env[2..]
             .iter()
             .map(|(name, value)| (name.as_str(), value.to_string_lossy().into_owned()))
@@ -1360,8 +1376,41 @@ pub(super) mod tests {
             ]
         );
         std::fs::write(root.path().join("env"), "NOEQUALS\n").unwrap();
-        let refused = toolchained(Some(root.path()), dir).unwrap_err();
+        let refused = toolchained(Some(root.path()), dir, None).unwrap_err();
         assert!(refused.contains("no NAME=VALUE"), "{refused}");
+    }
+
+    #[test]
+    fn a_run_finds_the_git_remote_duck_the_machine_clones_with_and_reads_that_file_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("toolchain");
+        let home = root.path().join("home").join("bin");
+        std::fs::create_dir_all(&home).unwrap();
+        let remote = home.join(GIT_REMOTE);
+        std::fs::write(&remote, "").unwrap();
+        let dir = Path::new("/w/1-1");
+        let env = toolchained(Some(&folder), dir, Some(&remote)).unwrap();
+        let path: Vec<PathBuf> = std::env::split_paths(&env[0].1).collect();
+        assert_eq!(
+            path.last(),
+            Some(&home),
+            "a helper in the halo's own bin is on the run's PATH"
+        );
+        let usual = Path::new("/usr/local/bin/git-remote-duck");
+        let env = toolchained(Some(&folder), dir, Some(usual)).unwrap();
+        assert_eq!(std::env::split_paths(&env[0].1).count(), 4, "named once");
+        let read = rules(dir, &shell_machine(), Some(&folder), Some(&remote)).read;
+        assert!(read.contains(&remote), "{read:?}");
+        assert!(
+            !read.contains(&home),
+            "the rest of that folder stays unseen"
+        );
+        let read = rules(dir, &shell_machine(), Some(&folder), None).read;
+        assert!(
+            !read
+                .iter()
+                .any(|path| path.starts_with(root.path().join("home")))
+        );
     }
 
     #[test]
