@@ -366,7 +366,8 @@ impl Host {
             .runtime
             .load(&module)
             .map_err(|fault| fault.to_string())?;
-        let folder = folder(&self.home, &placement.program, placement.folder.as_deref());
+        let folder = folder(&self.home, &placement.program, placement.folder.as_deref())
+            .map_err(|error| error.to_string())?;
         std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
         let granted_lanes = placement.grants.contains(&Capability::Lane);
         let (lanes, arrivals) = match granted_lanes {
@@ -525,11 +526,11 @@ fn current(found: &Sought, told: &[u8]) -> bool {
     matches!(found, Sought::Written(value) if value == told)
 }
 
-pub(crate) fn folder(home: &Path, program: &str, named: Option<&str>) -> PathBuf {
-    match named {
+pub(crate) fn folder(home: &Path, program: &str, named: Option<&str>) -> std::io::Result<PathBuf> {
+    std::path::absolute(match named {
         Some(folder) => PathBuf::from(folder),
         None => home.join(FOLDERS).join(program),
-    }
+    })
 }
 
 fn listening_key(id: PlacementId) -> Vec<u8> {
