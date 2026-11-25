@@ -99,3 +99,46 @@ async fn a_stream_waiting_for_its_next_chunk_holds_up_no_other_stream() {
     };
     assert_eq!(answered, abi::encode(&Some(b"hi".to_vec())));
 }
+
+#[cfg(target_os = "linux")]
+fn keepalive_and_user_timeout_of_the_socket_at(local: SocketAddr) -> (bool, u32) {
+    use std::os::fd::FromRawFd;
+    for entry in std::fs::read_dir("/proc/self/fd").unwrap() {
+        let Ok(raw) = entry.unwrap().file_name().to_string_lossy().parse::<i32>() else {
+            continue;
+        };
+        // SAFETY: ManuallyDrop never closes the fd; it is only queried, and one closed meanwhile answers an error.
+        let socket = std::mem::ManuallyDrop::new(unsafe { std::net::TcpStream::from_raw_fd(raw) });
+        let is_the_socket = socket.local_addr().ok() == Some(local);
+        if is_the_socket {
+            let keepalive = rustix::net::sockopt::socket_keepalive(&*socket).unwrap();
+            let user_timeout = rustix::net::sockopt::tcp_user_timeout(&*socket).unwrap();
+            return (keepalive, user_timeout);
+        }
+    }
+    panic!("no socket of this process is bound at {local}");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_request_waiting_for_its_answer_keeps_no_keepalive_and_no_user_timeout() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let Ok(client) = client() else {
+        panic!("the placed http client builds");
+    };
+    let asked = tokio::spawn(client.get(format!("http://{address}/")).send());
+    let (mut server, peer) = listener.accept().await.unwrap();
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(server.read_u8().await.unwrap());
+    }
+    assert_eq!(
+        keepalive_and_user_timeout_of_the_socket_at(peer),
+        (false, 0)
+    );
+    let answer = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
+    server.write_all(answer).await.unwrap();
+    assert_eq!(asked.await.unwrap().unwrap().status(), 200);
+}

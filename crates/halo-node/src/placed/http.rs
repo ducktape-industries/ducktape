@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use abi::role::halo::http;
 use abi::{Refusal, reason};
@@ -124,16 +125,24 @@ fn method(method: http::Method) -> reqwest::Method {
     }
 }
 
+fn client() -> Result<reqwest::Client, Refusal> {
+    let builder = reqwest::Client::builder()
+        .redirect(redirect::Policy::none())
+        .no_proxy()
+        .dns_resolver(Arc::new(PublicOnly))
+        .tcp_keepalive(None::<Duration>)
+        .tcp_keepalive_interval(None::<Duration>)
+        .tcp_keepalive_retries(None::<u32>);
+    #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
+    let builder = builder.tcp_user_timeout(None::<Duration>);
+    builder.build().map_err(|error| refused(&error))
+}
+
 async fn sent(payload: &[u8]) -> Result<reqwest::Response, Refusal> {
     let (head, body): (http::Head, Vec<u8>) = abi::decode(payload)?;
     head.check_url()?;
     let url = public_url(&head.target)?;
-    let client = reqwest::Client::builder()
-        .redirect(redirect::Policy::none())
-        .no_proxy()
-        .dns_resolver(Arc::new(PublicOnly))
-        .build()
-        .map_err(|error| refused(&error))?;
+    let client = client()?;
     let mut request = client.request(method(head.method), url);
     for (name, value) in &head.headers {
         request = request.header(name, value);
