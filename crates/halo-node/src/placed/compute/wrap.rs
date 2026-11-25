@@ -258,7 +258,7 @@ pub fn wrapped(
     if let Some(net) = &mounts.net {
         let at = resolv_at(&rules.read, linked(Path::new(RESOLV)));
         command.arg("--ro-bind").arg(net.resolv).arg(&at);
-        resolv_read = (at != Path::new(RESOLV)).then_some(at);
+        resolv_read = Some(at);
     }
     command.arg("--ro-bind").arg(&exe).arg(&exe);
     command.arg("--ro-bind").arg(env).arg(env);
@@ -593,6 +593,7 @@ mod tests {
             .find(|three| three[0] == "--ro-bind" && three[2] == "/etc/resolv.conf")
             .unwrap();
         assert_eq!(resolv[1], "/w/r-1/resolv.conf");
+        assert!(after(&args, "--read").contains(&"/etc/resolv.conf"));
         assert!(args.iter().any(|arg| arg == "--listen"));
     }
 

@@ -249,14 +249,17 @@ fn inet_only() -> Vec<libc::sock_filter> {
     let step = |code, k, jt, jf| libc::sock_filter { code, jt, jf, k };
     vec![
         step(LOAD_WORD, ARCH_AT, 0, 0),
-        step(JUMP_IF_EQUAL, NATIVE_ARCH, 0, 8),
+        step(JUMP_IF_EQUAL, NATIVE_ARCH, 0, 11),
         step(LOAD_WORD, SYSCALL_NUMBER_AT, 0, 0),
-        step(JUMP_IF_AT_LEAST, X32_SYSCALL_BIT, 6, 0),
-        step(JUMP_IF_EQUAL, libc::SYS_io_uring_setup as u32, 5, 0),
-        step(JUMP_IF_EQUAL, libc::SYS_socket as u32, 0, 3),
+        step(JUMP_IF_AT_LEAST, X32_SYSCALL_BIT, 9, 0),
+        step(JUMP_IF_EQUAL, libc::SYS_io_uring_setup as u32, 8, 0),
+        step(JUMP_IF_EQUAL, libc::SYS_socket as u32, 0, 6),
         step(LOAD_WORD, FAMILY_AT, 0, 0),
-        step(JUMP_IF_EQUAL, libc::AF_INET as u32, 1, 0),
-        step(JUMP_IF_EQUAL, libc::AF_INET6 as u32, 0, 1),
+        step(JUMP_IF_EQUAL, libc::AF_INET as u32, 4, 0),
+        step(JUMP_IF_EQUAL, libc::AF_INET6 as u32, 3, 0),
+        step(JUMP_IF_EQUAL, libc::AF_NETLINK as u32, 0, 3),
+        step(LOAD_WORD, PROTOCOL_AT, 0, 0),
+        step(JUMP_IF_EQUAL, libc::NETLINK_ROUTE as u32, 0, 1),
         step(RETURN, ALLOW, 0, 0),
         step(RETURN, REFUSE_WITH_EPERM, 0, 0),
     ]
@@ -511,7 +514,7 @@ mod tests {
     }
 
     #[test]
-    fn an_own_network_admits_every_inet_socket_and_refuses_the_rest_on_eperm() {
+    fn an_own_network_admits_every_inet_socket_and_route_netlink_and_refuses_the_rest_on_eperm() {
         let filter = super::inet_only();
         let last = filter.len() - 1;
         assert_eq!(filter[last].k, super::REFUSE_WITH_EPERM);
@@ -523,7 +526,11 @@ mod tests {
         assert_eq!(lands(5, filter[5].jf), last - 1, "not a socket");
         assert_eq!(lands(7, filter[7].jt), last - 1, "inet");
         assert_eq!(lands(8, filter[8].jt), last - 1, "inet6");
-        assert_eq!(lands(8, filter[8].jf), last, "another family");
+        assert_eq!(lands(9, filter[9].jt), 10, "netlink");
+        assert_eq!(lands(9, filter[9].jf), last, "another family");
+        assert_eq!(filter[11].k, libc::NETLINK_ROUTE as u32);
+        assert_eq!(lands(11, filter[11].jt), last - 1, "route netlink");
+        assert_eq!(lands(11, filter[11].jf), last, "another netlink protocol");
         let watches_types = filter.iter().any(|step| step.k == super::SOCKET_TYPE_MASK);
         assert!(!watches_types);
     }

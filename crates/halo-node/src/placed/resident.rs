@@ -25,6 +25,7 @@ const RESIDENTS: &str = "resident";
 const SEEN: &str = "run";
 const PARTS: [&str; 4] = ["work", "out", "tmp", "cache"];
 const NULL: &str = "/dev/null";
+const LOADER: [&str; 3] = ["/usr", "/lib", "/lib64"];
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Gone {
@@ -257,7 +258,12 @@ impl Launch for Sandboxed {
         wrap::env_file(&env_file, &env)?;
         let owner = std::fs::metadata(&dir).map_err(unwritten)?;
         let rules = sandbox::Rules {
-            read: vec![work.clone()],
+            read: LOADER
+                .iter()
+                .map(PathBuf::from)
+                .filter(|path| path.exists())
+                .chain([work.clone()])
+                .collect(),
             write: vec![work.clone(), tmp, PathBuf::from(NULL)],
             net: sandbox::Net::Own,
         };
