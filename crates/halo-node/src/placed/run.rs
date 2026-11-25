@@ -13,9 +13,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use abi::chain::{ANCHOR_WINDOW, Layer, Preconfirm, Tip};
 use abi::kernel::awaits::Ticket;
 use abi::role::halo::{
-    Arrived, BLOBS, BlobsAsk, Capability, Event, HOLD, HTTP, HTTP_NEXT, HTTP_OPEN, LAND, LANE,
-    MAX_PAGE, PLACEMENT, PROCESS, PROVE, Placement, Port, ProcessAsk, QUERY, Row, Rows, SECRETS,
-    SUBMIT, StreamId, WORKDIR,
+    Arrived, BLOBS, BLOBS_READ, BlobsAsk, BlobsRead, Capability, Event, HOLD, HTTP, HTTP_NEXT,
+    HTTP_OPEN, LAND, LANE, MAX_PAGE, PLACEMENT, PROCESS, PROVE, Placement, Port, ProcessAsk, QUERY,
+    Row, Rows, SECRETS, SUBMIT, StreamId, WORKDIR,
 };
 use abi::{
     Blob, BlobId, Cause, Entry, Env, HostOp, HostReply, Invocation, Origin, Outcome, ProgramCall,
@@ -216,7 +216,7 @@ enum Needs {
 
 fn needed(target: &str, payload: &[u8]) -> Result<Needs, Refusal> {
     let needs = match target {
-        PLACEMENT | PROVE | QUERY | HOLD => Needs::Every,
+        PLACEMENT | PROVE | QUERY | HOLD | BLOBS_READ => Needs::Every,
         HTTP | HTTP_OPEN | HTTP_NEXT => Needs::AnyOf(&[Capability::Http]),
         SECRETS => Needs::AnyOf(&[Capability::Secrets]),
         PROCESS => process_needs(&abi::decode(payload)?),
@@ -385,21 +385,33 @@ impl Hosted<'_> {
 }
 
 pub(super) async fn fetched(client: &Client, id: BlobId) -> Result<Option<Blob>, Refusal> {
-    let unread = |error: String| Refusal::new(reason::WRONG_STATE, error);
+    let mut read = fetched_all(client, &[id]).await?;
+    Ok(read.pop().flatten())
+}
+
+async fn fetched_all(client: &Client, ids: &[BlobId]) -> Result<Vec<Option<Blob>>, Refusal> {
     let framed = client
-        .blobs(&[id])
+        .blobs(ids)
         .await
-        .map_err(|error| unread(error.to_string()))?;
-    if framed.first().is_none_or(Option::is_none) {
-        return Ok(None);
+        .map_err(|error| Refusal::new(reason::WRONG_STATE, error.to_string()))?;
+    read_framed(ids, framed)
+}
+
+fn read_framed(ids: &[BlobId], framed: Vec<Option<Vec<u8>>>) -> Result<Vec<Option<Blob>>, Refusal> {
+    let unread = |error: String| Refusal::new(reason::WRONG_STATE, error);
+    if framed.len() != ids.len() {
+        let short = format!("{} blobs answered for {}", framed.len(), ids.len());
+        return Err(unread(short));
     }
-    let kind = framed
-        .first()
-        .and_then(Option::as_ref)
-        .and_then(|framed| blob::parse(framed))
-        .map(|(header, _)| header.kind);
-    let body = vouched::joined(&[id], framed).map_err(unread)?;
-    Ok(kind.map(|kind| Blob { kind, body }))
+    let read = ids.iter().zip(framed).map(|(id, framed)| {
+        let Some(framed) = framed else {
+            return Ok(None);
+        };
+        let kind = blob::parse(&framed).map(|(header, _)| header.kind);
+        let body = vouched::joined(&[*id], vec![Some(framed)]).map_err(unread)?;
+        Ok(kind.map(|kind| Blob { kind, body }))
+    });
+    read.collect()
 }
 
 #[async_trait::async_trait]
@@ -566,6 +578,7 @@ async fn answered(
             Ok(abi::encode(&()))
         }
         PROVE => proved(served, payload).await,
+        BLOBS_READ => blobs_read(served, payload).await,
         PLACEMENT => Ok(abi::encode(&placed.placement)),
         QUERY => super::query::asked(served, at, payload).await,
         other => Err(Refusal::new(
@@ -694,6 +707,12 @@ async fn submitted(served: &Served, payload: &[u8]) -> Result<Vec<u8>, Refusal> 
 async fn landed(served: &Served, payload: &[u8]) -> Result<Vec<u8>, Refusal> {
     let (program, op): (String, Vec<u8>) = abi::decode(payload)?;
     served.land(&program, op).await
+}
+
+async fn blobs_read(served: &Served, payload: &[u8]) -> Result<Vec<u8>, Refusal> {
+    let ask: BlobsRead = abi::decode(payload)?;
+    let read = fetched_all(&served.client, &ask.ids).await?;
+    Ok(abi::encode(&read))
 }
 
 fn signable(newest: &mut watch::Receiver<Option<Head>>) -> Result<Head, Refusal> {

@@ -707,7 +707,9 @@ datagrams on a halo lane its program registered; a run's streams go when it
 ends, and a placement runs at most as many lane runs at once as the computer
 has CPUs) and `shell` (commands outside the sandbox, and workdir paths
 anywhere). Every placement may read its own `Placement` and ask its light node
-for a proof (`prove`), and ask any program a query (`query`), run on the halo
+for a proof (`prove`), read blobs by id in one ask of its node (`blobs.read`,
+each answered as its kind and bytes, or none where its node holds none), and
+ask any program a query (`query`), run on the halo
 as the kernel runs it, over the roster's code and rows proven at the run's
 head and asked as the halo's key, the signer of the frames it signs, and `hold`
 the placement, answered once no other run of it holds it and held until the run

@@ -875,6 +875,7 @@ pub mod role {
         /// `since` covering every height between; granted to every placement.
         pub const HOLD: &str = "hold";
         pub const BLOBS: &str = "blobs";
+        pub const BLOBS_READ: &str = "blobs.read";
 
         /// A `QUERY` ask, answered with `program`'s reply bytes over rows proven at the run's head.
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -887,6 +888,12 @@ pub mod role {
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
         pub struct BlobsAsk {
             pub blobs: Vec<(String, Vec<u8>)>,
+        }
+
+        /// A `BLOBS_READ` ask of blob ids, answered with each one's `Option<Blob>` in order.
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        pub struct BlobsRead {
+            pub ids: Vec<crate::BlobId>,
         }
 
         /// The state prefix of a node's placements, proven row by row by the halo they run on.
