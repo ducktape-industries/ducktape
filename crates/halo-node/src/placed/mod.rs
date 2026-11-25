@@ -534,7 +534,7 @@ pub(crate) fn folder(home: &Path, program: &str, named: Option<&str>) -> std::io
 }
 
 fn listening_key(id: PlacementId) -> Vec<u8> {
-    [LISTENING, &id.to_be_bytes()].concat()
+    [LISTENING.as_bytes(), &id.to_be_bytes()].concat()
 }
 
 fn ports_of(found: Option<Sought>) -> std::result::Result<Vec<Port>, String> {
@@ -545,7 +545,7 @@ fn ports_of(found: Option<Sought>) -> std::result::Result<Vec<Port>, String> {
 }
 
 fn placed_key(node: &[u8], id: PlacementId) -> Vec<u8> {
-    let mut key = keyed(PLACED, node);
+    let mut key = keyed(PLACED.as_bytes(), node);
     key.extend_from_slice(&id.to_be_bytes());
     key
 }

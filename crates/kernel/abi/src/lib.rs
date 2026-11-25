@@ -890,8 +890,8 @@ pub mod role {
         }
 
         /// The state prefix of a node's placements, proven row by row by the halo they run on.
-        pub const PLACED: &[u8] = b"p/";
-        pub const LISTENING: &[u8] = b"l/";
+        pub const PLACED: &str = "p/";
+        pub const LISTENING: &str = "listening/";
 
         /// What one run of a placed program is handed.
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
