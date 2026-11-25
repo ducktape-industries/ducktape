@@ -910,17 +910,21 @@ open streams and send datagrams on the lanes the node serves capped below
 `Critical`, at no higher a class than that cap. A lane capped `Critical`
 (`ducktape/blobs`, what validators fetch the blocks they execute over) takes
 seated members alone; a joiner syncs by proof, not over it. Its authority comes
-from what it signs, never from the link. The node dials, opens streams to,
-sends datagrams to, relays to and introduces seated members alone. It ignores
+from what it signs, never from the link. The node dials, relays to and
+introduces seated members alone. It opens streams and sends datagrams to
+seated members, and on a lane capped below `Critical` also to a linked
+network's peer or to an unseated key while that key holds a link to it, at
+the lane id the key told it, so a node behind NAT is reached over the link
+it dialed. It ignores
 the addresses an unseated key tells it, tells its own reached address only to
 seated members, and forgets an unseated key once its last connection ends. On
 the live lane an unseated key's announce is taken only for the account the
 identity role names for that key, and only for a track name the room's grant
 lets that account publish; each block that writes identity or a grant checks
 its tracks again and ends those it no longer owns, and they end with its last
-connection. No node opens a stream to an unseated key, so its tracks are heard
-of but not fetched over halo, and it is pushed none: apps reach live over
-`/v1`.
+connection. The live lane opens streams to seated members alone, so an
+unseated key's tracks are heard of but not fetched over halo, and it is
+pushed none: apps reach live over `/v1`.
 
 A member whose `address` is `ws://` or `wss://` also carries halo on its
 `--http` socket: a member that does not reach it over UDP opens a WebSocket
@@ -1571,8 +1575,18 @@ serves beyond its contract, all kept in `crates/node-client/src/wire/capabilitie
 A client uses a capability only when its node names it and passes over a name
 it does not know, so a newer client never sends an older node a value it
 cannot decode. `flushed` is the flushed layer: `Layer::Flushed` in a query and
-`&flushed` on `/v1/watch`. A node from before the route answers 404, which a
-client reads as no capabilities.
+`&flushed` on `/v1/watch`; `lane_call` is `/v1/lane/call`. A node from before the route
+answers 404, which a client reads as no capabilities.
+
+`POST /v1/lane/call` takes a borsh `noded::wire::LaneCall` (`node`, `lane`, `meta`,
+`body`): the node opens one halo stream on `lane` to the node key `node` with
+`meta` as its hello's meta, writes `body` and finishes, and answers the bytes
+the far end writes before it finishes, whole. Each way carries at most
+`BLOCK_BYTES`, what `/v1/submit` takes; a longer answer is refused
+`capacity`. A lane the table does not list enabled is refused `not_found`, one
+capped `Critical` `invalid_input`, and a key the node neither seats nor holds
+a link to `wrong_state`. The node keeps nothing of a call: who may call and
+what the answer holds are the far end's program's to say.
 
 `POST /v1/blocks/facts` takes a borsh `noded::wire::FactsAsk` (`before`,
 `limit`) and answers a `FactsPage`: each block's facts, newest first, with the

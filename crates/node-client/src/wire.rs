@@ -61,6 +61,7 @@ pub mod route {
     pub const SNAPSHOT: &str = "/v1/snapshot";
     pub const NETWORK: &str = "/v1/network";
     pub const HALO_SELF: &str = "/v1/halo/self";
+    pub const LANE_CALL: &str = "/v1/lane/call";
     pub const FORK_AS: &str = "/v1/fork/as";
     pub const FORK_ADVANCE: &str = "/v1/fork/advance";
     pub const P2P: &str = "/v1/p2p";
@@ -98,6 +99,14 @@ impl Status {
 pub struct Submit {
     pub frame: Vec<u8>,
     pub preconfirm: Preconfirm,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct LaneCall {
+    pub node: Vec<u8>,
+    pub lane: String,
+    pub meta: Vec<u8>,
+    pub body: Vec<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]

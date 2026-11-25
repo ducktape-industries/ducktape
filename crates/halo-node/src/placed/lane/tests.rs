@@ -338,3 +338,20 @@ async fn a_released_binding_frees_its_lanes_while_its_owner_is_still_held() {
     assert!(new.bound(LIVE).is_ok());
     drop(old);
 }
+
+#[tokio::test]
+async fn a_relayed_stream_reaches_a_placement_naming_no_key_and_a_plain_binding_refuses_it() {
+    let net = net(3);
+    let (_lanes, mut arrivals, _) = bound(&net);
+    let _plain = net.planes[2].streams(OTHER, 4).unwrap();
+    let relayed = net.planes[1].open_relayed(LIVE, &net.keys[0], Class::Client, b"ask");
+    relayed.await.unwrap();
+    let (_, from, meta) = opened(&mut arrivals).await;
+    assert_eq!((from, meta), (Vec::new(), b"ask".to_vec()));
+    let refused = net.planes[1].open_relayed(OTHER, &net.keys[2], Class::Client, b"ask");
+    match refused.await {
+        Err(Error::Refused { reason, .. }) => assert_eq!(reason, Refusal::Unrelayed),
+        Err(other) => panic!("refused unrelayed, not {other}"),
+        Ok(_) => panic!("a plain binding took a relayed stream"),
+    }
+}

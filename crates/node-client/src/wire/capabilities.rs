@@ -3,8 +3,9 @@
 
 pub const FLUSHED: &str = "flushed";
 pub const READS: &str = "reads";
+pub const LANE_CALL: &str = "lane_call";
 
-pub const SERVED: &[&str] = &[FLUSHED, READS];
+pub const SERVED: &[&str] = &[FLUSHED, READS, LANE_CALL];
 
 pub fn served() -> Vec<String> {
     SERVED.iter().map(|name| name.to_string()).collect()

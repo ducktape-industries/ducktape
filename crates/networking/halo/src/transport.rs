@@ -1,5 +1,5 @@
 //! What halo needs from the medium under it: authenticated byte streams to and from members,
-//! datagrams, and the lane ids a linked network's peer told. Links (QUIC) is the real medium;
+//! datagrams, whether a key links now, and the lane ids a linked key told. Links (QUIC) is the real medium;
 //! the sim medium serves tests, with no peers.
 
 use std::future::Future;
@@ -47,6 +47,10 @@ pub trait Transport: Send + Sync + 'static {
     fn recv_datagram(&self) -> impl Future<Output = Option<(PublicKey, Bytes)>> + Send;
 
     fn served(&self, _lanes: Vec<(String, LaneId)>) {}
+
+    fn holds_link(&self, _to: &PublicKey) -> bool {
+        false
+    }
 
     fn lane_of(
         &self,

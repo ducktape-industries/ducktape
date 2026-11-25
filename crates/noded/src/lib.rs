@@ -20,6 +20,7 @@ mod halo_self;
 mod health;
 mod history;
 mod home;
+mod lane_call;
 mod link;
 pub mod live;
 mod mesh;
@@ -62,8 +63,8 @@ use tokio::sync::watch;
 pub use ::halo_lane::LANE as HALO_LANE;
 pub use carry::{Carry, carry_history, restore_archives, restore_history};
 pub use config::{
-    ConsensusSettings, CpuList, DEFAULT_HTTP, DEFAULT_LOG, LightSettings, LoadSettings,
-    NodeConfig, Resolve, Settings, permits,
+    ConsensusSettings, CpuList, DEFAULT_HTTP, DEFAULT_LOG, LightSettings, LoadSettings, NodeConfig,
+    Resolve, Settings, permits,
 };
 pub use cores::pin_block_threads;
 pub use endpoint::{Endpoint, Scheme};

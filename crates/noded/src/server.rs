@@ -209,6 +209,7 @@ fn router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
         .route(route::CAPABILITIES, get(capabilities))
         .route(route::NETWORK, get(network::<E>))
         .route(route::HALO_SELF, get(halo_self::<E>))
+        .route(route::LANE_CALL, post(lane_call::<E>))
         .route(route::BLOBS_HOLD, post(blobs_hold::<E>))
         .route(route::PROGRAMS, get(programs::<E>))
         .route(route::CATALOG_PUT, post(catalog_put::<E>))
@@ -1802,6 +1803,20 @@ async fn live_port<E: Context>(ctx: Ctx<E>) -> Reply<Option<u16>> {
 
 async fn halo_self<E: Context>(ctx: Ctx<E>) -> Reply<crate::wire::HaloSelf> {
     Reply::Answered(ctx.halo_self())
+}
+
+async fn lane_call<E: Context>(
+    ctx: Ctx<E>,
+    Capped(body): Capped<SUBMIT_BODY_BYTES>,
+) -> Reply<Vec<u8>> {
+    let call: crate::wire::LaneCall = match abi::decode(&body) {
+        Ok(call) => call,
+        Err(refusal) => return Reply::Refused(refusal),
+    };
+    match crate::lane_call::called(&ctx.halo(), call).await {
+        Ok(answer) => Reply::Answered(answer),
+        Err(refusal) => Reply::Refused(refusal),
+    }
 }
 
 async fn live_socket<E: Context>(ctx: Ctx<E>, upgrade: WebSocketUpgrade) -> Response {

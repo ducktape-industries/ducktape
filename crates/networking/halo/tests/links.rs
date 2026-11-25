@@ -15,21 +15,26 @@ type Context = runtime::Context;
 
 const ECHO: &str = "echo";
 const BULK: &str = "bulk";
+const ASK: &str = "ask";
 
-/// The lanes these tests bind, capped at nothing below `Critical`.
+/// The lanes these tests bind: echo and bulk capped at nothing below `Critical`, ask at `Member`.
 fn table() -> Vec<Lane> {
-    [ECHO, BULK]
-        .into_iter()
-        .zip(0..)
-        .map(|(name, id)| Lane {
-            name: name.into(),
-            id,
-            cap: Class::Critical,
-            enabled: true,
-            pinned: false,
-            since: 0,
-        })
-        .collect()
+    [
+        (ECHO, Class::Critical),
+        (BULK, Class::Critical),
+        (ASK, Class::Member),
+    ]
+    .into_iter()
+    .zip(0..)
+    .map(|((name, cap), id)| Lane {
+        name: name.into(),
+        id,
+        cap,
+        enabled: true,
+        pinned: false,
+        since: 0,
+    })
+    .collect()
 }
 
 struct Node {
@@ -172,6 +177,44 @@ fn a_member_no_one_can_reach_is_reached_over_the_connections_it_dials_when_seate
         let (_, from_first) = echoed(&first, &hidden.key, Class::Member, b"first").await;
         assert_eq!(from_first, b"first");
         assert_eq!(opened(&context, "hidden"), 0);
+    });
+}
+
+#[test]
+fn a_key_no_one_seats_is_opened_to_relayed_over_the_link_it_dialed_below_critical_alone() {
+    runtime::Runner::default().start(|context| async move {
+        let member = node(&context.child("member"), 1, None);
+        let unseated = node(&context.child("unseated"), 2, None);
+        member.halo.seat([member.seat.clone()]);
+        unseated.halo.seat([member.seat.clone()]);
+        let asked = unseated
+            .halo
+            .plane()
+            .streams_taking_relayed(ASK, 64)
+            .unwrap_or_else(|_| unreachable!());
+        tokio::spawn(async move {
+            while let Some(inbound) = asked.accept().await {
+                assert!(inbound.relayed);
+                let mut stream = inbound.stream;
+                tokio::spawn(async move {
+                    let _ = stream.write_all(&inbound.meta).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        member.halo.linked(&unseated.key).await;
+        let mut stream = member
+            .halo
+            .plane()
+            .open_relayed(ASK, &unseated.key, Class::Client, b"asked")
+            .await
+            .unwrap();
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).await.unwrap();
+        assert_eq!(answer, b"asked");
+        let critical = member.echo.open(&unseated.key, Class::Member, b"").await;
+        assert!(critical.is_err());
+        assert_eq!(opened(&context, "unseated"), 0);
     });
 }
 

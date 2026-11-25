@@ -917,6 +917,7 @@ pub mod role {
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
         pub enum Arrived {
             /// A peer opened a stream to the program, with its hello's meta; `LaneAsk::Read` reads it.
+            /// `from` is empty for a relayed stream, which carries no opener's authority.
             Opened {
                 stream: StreamId,
                 from: Vec<u8>,

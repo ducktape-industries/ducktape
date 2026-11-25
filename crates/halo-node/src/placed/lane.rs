@@ -117,7 +117,7 @@ impl<T: Transport> Lanes<T> {
     }
 
     fn bind_lane(&self, lane: &str) {
-        let streams = self.plane.streams(lane, LANE_BACKLOG);
+        let streams = self.plane.streams_taking_relayed(lane, LANE_BACKLOG);
         let datagrams = self.plane.datagrams(lane, PER_SENDER);
         let (streams, datagrams) = match (streams, datagrams) {
             (Ok(streams), Ok(datagrams)) => (Arc::new(streams), Arc::new(datagrams)),
@@ -418,7 +418,10 @@ impl<T: Transport> Shared<T> {
 
 async fn accepting<T: Transport>(shared: Arc<Shared<T>>, lane: String, streams: Arc<Streams<T>>) {
     while let Some(inbound) = streams.accept().await {
-        let from = inbound.from.as_ref().to_vec();
+        let from = match inbound.relayed {
+            true => Vec::new(),
+            false => inbound.from.as_ref().to_vec(),
+        };
         let meta = inbound.meta;
         let stream = shared.adopt(inbound.stream);
         let opened = Arrived::Opened { stream, from, meta };

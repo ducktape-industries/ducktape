@@ -13,8 +13,8 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::wire::{
-    Ask, BlockAsk, BlockRef, Blocks, Change, FactsAsk, FactsPage, Finalized, HaloSelf,
-    Head, Located, Network, Page, PartPut, Play, Query, READ_HEADER, READ_PARAM, Status, Submit,
+    Ask, BlockAsk, BlockRef, Blocks, Change, FactsAsk, FactsPage, Finalized, HaloSelf, Head,
+    Located, Network, Page, PartPut, Play, Query, READ_HEADER, READ_PARAM, Status, Submit,
     Submitted, TxAsk, TxPage, TxRange, activity, route,
 };
 use crate::{Error, Result};
@@ -207,6 +207,10 @@ impl Client {
         self.fetch(route::HALO_SELF).await
     }
 
+    pub async fn call_lane(&self, call: &crate::wire::LaneCall) -> Result<Vec<u8>> {
+        self.post(route::LANE_CALL, call).await
+    }
+
     /// The UDP port the node's relay takes live tracks at, `None` when it bound none.
     pub async fn live_port(&self) -> Result<Option<u16>> {
         self.fetch(live_wire::PORT_ROUTE).await
@@ -397,8 +401,8 @@ impl Client {
         let mut pause = AWAY_FIRST;
         loop {
             let end = held.saturating_add(PUT_SLICE_BYTES).min(total);
-            let sent = (self.put_part(opening, held, spans(pieces, held, end), &Used::default()))
-                .await;
+            let sent =
+                (self.put_part(opening, held, spans(pieces, held, end), &Used::default())).await;
             let answer = match sent {
                 Ok(answer) => answer,
                 Err(cut) if self.patient && away(&cut) => {

@@ -79,7 +79,9 @@ pub struct Linked {
 fn unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        })
 }
 
 pub struct Carried {
@@ -1166,6 +1168,10 @@ impl Transport for Arc<Links> {
 
     fn served(&self, lanes: Vec<(String, LaneId)>) {
         self.lanes.send_replace(lanes);
+    }
+
+    fn holds_link(&self, to: &PublicKey) -> bool {
+        self.known(to).is_some_and(|peer| peer.live().is_some())
     }
 
     async fn lane_of(&self, to: &PublicKey, name: &str) -> Result<LaneId, Error> {
