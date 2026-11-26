@@ -1,6 +1,8 @@
 //! A halo joining a network through one of its members: the peers and chain id it reaches the
 //! network by and the validators its light node trusts, read from that member's status and
 //! seating and kept in its workspace, with the account that owns it.
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+
 use commonware_cryptography::ed25519::PrivateKey;
 use node_client::Client;
 use node_home::{HaloNode, Workspace};
@@ -20,7 +22,13 @@ pub async fn joined(
         .seats
         .iter()
         .filter(|seat| seat.validator)
-        .flat_map(|seat| seat.halo.iter().chain(seat.https.iter()).cloned())
+        .flat_map(|seat| {
+            let halo = seat
+                .halo
+                .iter()
+                .flat_map(|at| dialed_from_this_host(at, held_by_this_host));
+            halo.chain(seat.https.iter().cloned())
+        })
         .collect();
     if peers.is_empty() {
         return Err(Error::Setup(format!(
@@ -51,6 +59,27 @@ pub async fn joined(
     Ok(halo_node)
 }
 
+fn held_by_this_host(ip: IpAddr) -> bool {
+    UdpSocket::bind(SocketAddr::new(ip, 0)).is_ok()
+}
+
+fn dialed_from_this_host(at: &str, held: impl Fn(IpAddr) -> bool) -> Vec<String> {
+    let registered = at.to_owned();
+    let Ok(address) = at.parse::<SocketAddr>() else {
+        return vec![registered];
+    };
+    let held_here = held(address.ip());
+    if !held_here {
+        return vec![registered];
+    }
+    let loopback = match address.ip() {
+        IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+    };
+    let on_loopback = SocketAddr::new(loopback, address.port()).to_string();
+    vec![on_loopback, registered]
+}
+
 fn light_settings(network: &str, epoch_length: u64, epoch: u64, validators: &[String]) -> String {
     let quoted = |text: &str| toml::Value::String(text.to_owned()).to_string();
     let listed: Vec<String> = validators.iter().map(|key| quoted(key)).collect();
@@ -63,6 +92,22 @@ fn light_settings(network: &str, epoch_length: u64, epoch: u64, validators: &[St
 
 #[cfg(test)]
 mod tests {
+    use std::net::IpAddr;
+
+    use super::dialed_from_this_host as dialed;
+
+    #[test]
+    fn a_validator_this_host_holds_is_written_as_a_loopback_peer_beside_its_own_address() {
+        let held = |_: IpAddr| true;
+        let unheld = |_: IpAddr| false;
+        let lan = "192.168.0.7:50206";
+        assert_eq!(dialed(lan, held), ["127.0.0.1:50206", lan]);
+        let unique_local = "[fd00::7]:9100";
+        assert_eq!(dialed(unique_local, held), ["[::1]:9100", unique_local]);
+        assert_eq!(dialed(lan, unheld), [lan]);
+        assert_eq!(dialed("a.example.org:9100", held), ["a.example.org:9100"]);
+    }
+
     #[test]
     fn a_joined_halo_trusts_the_validators_its_source_named_at_join() {
         let keys = ["aa".repeat(32), "bb".repeat(32)];

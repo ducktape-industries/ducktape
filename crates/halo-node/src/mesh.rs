@@ -32,6 +32,7 @@ pub(crate) struct Mesh {
     dialing: watch::Sender<Vec<PublicKey>>,
     through: watch::Receiver<Option<PublicKey>>,
     chain: Option<Vec<halo::Lane>>,
+    on_this_host: HashMap<PublicKey, String>,
 }
 
 impl Mesh {
@@ -71,9 +72,10 @@ impl Mesh {
             dialing,
             through,
             chain: None,
+            on_this_host: HashMap::new(),
         };
         let relay = mesh.first_peer().await?;
-        mesh.halo.seat(mesh.book.seats());
+        mesh.halo.seat(mesh.seats());
         let lanes = match (told_lanes(&mesh.halo, &relay).await, mesh.book.lanes()) {
             (Ok(told), kept) => serving(&told, kept.as_deref()),
             (Err(_), Some(kept)) => kept,
@@ -132,7 +134,7 @@ impl Mesh {
                 "the halo could not read the chain's members or lanes; it dials the relays it knows"
             ),
         }
-        let seats = self.book.seats();
+        let seats = self.seats();
         let seated: Vec<PublicKey> = seats.iter().map(|seat| seat.key.clone()).collect();
         let proven = self.proven_members(&seated).await?;
         let relays: Vec<PublicKey> = seated
@@ -174,6 +176,7 @@ impl Mesh {
     async fn rejoin(&mut self) {
         match self.first_peer().await {
             Ok(relay) => {
+                self.halo.seat(self.seats());
                 self.dialing.send_replace(vec![relay]);
             }
             Err(error) => tracing::info!(
@@ -183,6 +186,10 @@ impl Mesh {
                 "the halo reached none of the relays its book and its peers name; it tries again"
             ),
         }
+    }
+
+    fn seats(&self) -> Vec<Seat> {
+        seats_dialed_from_this_host(self.book.seats(), &self.on_this_host)
     }
 
     async fn proven_members(&self, seated: &[PublicKey]) -> Result<Option<Vec<Vec<u8>>>> {
@@ -208,7 +215,7 @@ impl Mesh {
     }
 
     async fn first_peer(&mut self) -> Result<PublicKey> {
-        let seats = self.book.seats();
+        let seats = self.seats();
         let kept = self.book.by_last_served().into_iter().filter_map(|key| {
             let seat = seats.iter().find(|seat| seat.key == key)?;
             seat.halo.clone().or_else(|| seat.https.clone())
@@ -235,13 +242,10 @@ impl Mesh {
         while let Some((peer, answered)) = introductions.next().await {
             match answered {
                 Ok(key) => {
-                    let web = peer.starts_with("wss://") || peer.starts_with("ws://");
-                    self.book.add([Seat {
-                        key: key.clone(),
-                        halo: (!web).then(|| peer.clone()),
-                        https: web.then(|| peer.clone()),
-                        validator: true,
-                    }]);
+                    if is_loopback(peer) {
+                        self.on_this_host.insert(key.clone(), peer.clone());
+                    }
+                    self.book.add([seat_answered_at(key.clone(), peer)]);
                     return Ok(key);
                 }
                 Err(why) => unreached.push(format!("{peer}: {why}")),
@@ -252,6 +256,38 @@ impl Mesh {
             unreached.join("; ")
         )))
     }
+}
+
+fn seats_dialed_from_this_host(
+    seats: Vec<Seat>,
+    on_this_host: &HashMap<PublicKey, String>,
+) -> Vec<Seat> {
+    seats
+        .into_iter()
+        .map(|seat| match on_this_host.get(&seat.key) {
+            Some(at) => Seat {
+                halo: Some(at.clone()),
+                ..seat
+            },
+            None => seat,
+        })
+        .collect()
+}
+
+fn seat_answered_at(key: PublicKey, peer: &str) -> Seat {
+    let web = peer.starts_with("wss://") || peer.starts_with("ws://");
+    let dialed_by_its_own_address = !web && !is_loopback(peer);
+    Seat {
+        key,
+        halo: dialed_by_its_own_address.then(|| peer.to_owned()),
+        https: web.then(|| peer.to_owned()),
+        validator: true,
+    }
+}
+
+fn is_loopback(peer: &str) -> bool {
+    peer.parse::<std::net::SocketAddr>()
+        .is_ok_and(|at| at.ip().is_loopback())
 }
 
 async fn introduced(

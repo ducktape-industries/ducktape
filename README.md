@@ -407,7 +407,9 @@ workspace. Install's JSON also names `workspace`, the folder it installed.
 A halo joins a network by itself and is kept running the same way:
 `halo --workspace <workspace> --join <node http> --owner <account> service
 install`. `--join` reads the member's status and seating, as a ducktape Join
-does, and keeps the validators' halo and wss addresses as peers, the chain id
+does, and keeps the validators' halo and wss addresses as peers (a validator's halo address that
+is one of this computer's own also as a loopback address on its port, so a halo beside
+its node keeps reaching it when the computer's address moves), the chain id
 and the owner in `halo-node.toml` and the validators its light node trusts in
 `node.toml`; a workspace that has joined keeps what it holds. `service install`
 then gives the workspace a service of its own under the same names, running
@@ -477,7 +479,8 @@ next.
 already, so a member serves models and compute from their own computer: it reads the
 network's status and seating from `node` (a running node's URL), keeps `halo-node.toml`
 naming the network's chain id, `owner` and the halo and `wss://` addresses of each
-validator, which it reaches the network through, adds the light client's settings (the
+validator (a validator on this computer also at a loopback address on its halo port), which
+it reaches the network through, adds the light client's settings (the
 network, its epoch and the validators `node` named), answers `Joined`, and from then on
 the process runs as that halo node: it holds no membership and opens no port, dialing the
 validators over halo, registering itself with the halo program until it is listed, and
