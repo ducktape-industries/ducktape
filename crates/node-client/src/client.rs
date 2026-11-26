@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use abi::Receipt;
-use abi::chain::{ANCHOR_WINDOW, Layer, Preconfirm, RECENT, SubmissionId};
+use abi::chain::{ANCHOR_WINDOW, Layer, Preconfirm, RECENT, SubmissionId, Tip};
 use abi::{BlobId, Entry, ProgramId, Refusal, Scan, reason};
 use borsh::{BorshDeserialize, BorshSerialize};
 use chain_frame::frame::Frame;
@@ -35,6 +35,13 @@ pub struct Client {
     patient: bool,
     asker: Option<commonware_cryptography::ed25519::PrivateKey>,
     pass: Arc<Mutex<Option<String>>>,
+    anchor: Arc<Mutex<Option<Anchor>>>,
+}
+
+#[derive(Clone)]
+struct Anchor {
+    network: String,
+    tip: Tip,
 }
 
 impl Client {
@@ -46,6 +53,7 @@ impl Client {
             patient: false,
             asker: None,
             pass: Arc::default(),
+            anchor: Arc::default(),
         }
     }
 
@@ -61,6 +69,7 @@ impl Client {
             patient: false,
             asker: None,
             pass: Arc::default(),
+            anchor: Arc::default(),
         })
     }
 
@@ -85,22 +94,67 @@ impl Client {
         let used = Used::default();
         let mut asking = || ask(used.clone());
         match self.patiently(&mut asking).await {
-            Err(error) if self.stale(&error, used.pass()) => self.patiently(&mut asking).await,
+            Err(error) if self.stale(&error, used.sent()) => self.patiently(&mut asking).await,
             answered => answered,
         }
     }
 
-    fn stale(&self, error: &Error, used: Option<String>) -> bool {
+    fn stale(&self, error: &Error, used: Sent) -> bool {
         let anchor_refused =
             matches!(error, Error::Refused(refusal) if refusal.reason == reason::ANCHOR);
-        let Some(used) = used.filter(|_| anchor_refused) else {
+        let anchored = used.pass.is_some() || used.anchor.is_some();
+        if !(anchor_refused && anchored) {
             return false;
-        };
-        let mut held = self.held_pass();
-        if held.as_ref() == Some(&used) {
-            *held = None;
+        }
+        if let Some(pass) = used.pass {
+            let mut held = self.held_pass();
+            if held.as_ref() == Some(&pass) {
+                *held = None;
+            }
+        }
+        if let Some(tip) = used.anchor {
+            let mut held = self.held_anchor();
+            let signed_at_held = held.as_ref().is_some_and(|anchor| anchor.tip == tip);
+            if signed_at_held {
+                *held = None;
+            }
         }
         true
+    }
+
+    fn held_anchor(&self) -> std::sync::MutexGuard<'_, Option<Anchor>> {
+        held(&self.anchor)
+    }
+
+    fn heard_status(&self, status: &Status) {
+        let tip = status.anchor();
+        let mut held = self.held_anchor();
+        let newer = held
+            .as_ref()
+            .is_none_or(|anchor| anchor.tip.height < tip.height);
+        if newer {
+            *held = Some(Anchor {
+                network: status.network.clone(),
+                tip,
+            });
+        }
+    }
+
+    async fn anchored(&self, used: &Used) -> Result<Anchor> {
+        let holding = self.held_anchor().clone();
+        let anchor = match holding {
+            Some(anchor) => anchor,
+            None => {
+                let status = self.status().await?;
+                let tip = status.anchor();
+                Anchor {
+                    network: status.network,
+                    tip,
+                }
+            }
+        };
+        used.held().anchor = Some(anchor.tip);
+        Ok(anchor)
     }
 
     fn held_pass(&self) -> std::sync::MutexGuard<'_, Option<String>> {
@@ -109,23 +163,23 @@ impl Client {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    async fn pass(&self) -> Result<Option<String>> {
+    async fn pass(&self, used: &Used) -> Result<Option<String>> {
         let Some(key) = &self.asker else {
             return Ok(None);
         };
         if let Some(pass) = self.held_pass().clone() {
             return Ok(Some(pass));
         }
-        let status = self.status().await?;
-        let frame = Frame::sign_read(key, status.network.as_bytes(), status.anchor());
+        let anchor = self.anchored(used).await?;
+        let frame = Frame::sign_read(key, anchor.network.as_bytes(), anchor.tip);
         let pass = hex::encode(frame.encode());
         *self.held_pass() = Some(pass.clone());
         Ok(Some(pass))
     }
 
     async fn passed(&self, used: &Used) -> Result<Option<String>> {
-        let pass = self.pass().await?;
-        *used.held() = pass.clone();
+        let pass = self.pass(used).await?;
+        used.held().pass = pass.clone();
         Ok(pass)
     }
 
@@ -176,11 +230,14 @@ impl Client {
     }
 
     pub async fn status(&self) -> Result<Status> {
-        self.answering(move |_| async move {
-            let response = self.http.get(self.url(route::STATUS)).send().await?;
-            answered(response).await
-        })
-        .await
+        let status: Status = self
+            .answering(move |_| async move {
+                let response = self.http.get(self.url(route::STATUS)).send().await?;
+                answered(response).await
+            })
+            .await?;
+        self.heard_status(&status);
+        Ok(status)
     }
 
     pub async fn build(&self) -> Result<Option<String>> {
@@ -325,30 +382,43 @@ impl Client {
     }
 
     pub async fn ask(&self, layer: Layer, target: &str, payload: Vec<u8>) -> Result<Vec<u8>> {
-        let ask = self.asking(target, payload).await?;
-        self.post(route::QUERY, &Query { layer, ask }).await
+        self.signed(route::QUERY, layer, target, payload).await
     }
 
     pub async fn scan(&self, layer: Layer, target: &str, scan: &Scan) -> Result<Vec<Entry>> {
-        let ask = self.asking(target, abi::encode(scan)).await?;
-        self.post(route::SCAN, &Query { layer, ask }).await
+        self.signed(route::SCAN, layer, target, abi::encode(scan))
+            .await
     }
 
-    async fn asking(&self, target: &str, payload: Vec<u8>) -> Result<Ask> {
+    async fn signed<T: BorshDeserialize>(
+        &self,
+        route: &str,
+        layer: Layer,
+        target: &str,
+        payload: Vec<u8>,
+    ) -> Result<T> {
+        self.answering(move |used| {
+            let payload = payload.clone();
+            async move {
+                let ask = self.asking(target, payload, &used).await?;
+                let body = abi::encode(&Query { layer, ask });
+                let asked = self.read(self.http.post(self.url(route)), &used).await?;
+                let response = asked.body(body).send().await?;
+                answered(response).await
+            }
+        })
+        .await
+    }
+
+    async fn asking(&self, target: &str, payload: Vec<u8>, used: &Used) -> Result<Ask> {
         let Some(key) = &self.asker else {
             return Ok(Ask::Unsigned {
                 target: target.to_owned(),
                 payload,
             });
         };
-        let status = self.status().await?;
-        let frame = Frame::sign_query(
-            key,
-            status.network.as_bytes(),
-            status.anchor(),
-            target,
-            payload,
-        );
+        let anchor = self.anchored(used).await?;
+        let frame = Frame::sign_query(key, anchor.network.as_bytes(), anchor.tip, target, payload);
         Ok(Ask::Signed(frame.encode()))
     }
 
@@ -699,7 +769,13 @@ impl Client {
     }
 
     pub async fn heads(&self) -> Result<impl Stream<Item = Result<Head>> + Unpin> {
-        self.socket(route::HEADS.to_owned()).await
+        let anchor = self.anchor.clone();
+        let heads = self.socket::<Head>(route::HEADS.to_owned()).await?;
+        Ok(heads.inspect(move |head| {
+            if let Ok(head) = head {
+                heard_head(&anchor, head);
+            }
+        }))
     }
 
     async fn socket<T: BorshDeserialize + Send + 'static>(
@@ -786,17 +862,39 @@ impl Client {
 }
 
 #[derive(Clone, Default)]
-struct Used(Arc<Mutex<Option<String>>>);
+struct Used(Arc<Mutex<Sent>>);
+
+#[derive(Clone, Default)]
+struct Sent {
+    pass: Option<String>,
+    anchor: Option<Tip>,
+}
 
 impl Used {
-    fn held(&self) -> std::sync::MutexGuard<'_, Option<String>> {
-        self.0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    fn held(&self) -> std::sync::MutexGuard<'_, Sent> {
+        held(&self.0)
     }
 
-    fn pass(&self) -> Option<String> {
+    fn sent(&self) -> Sent {
         self.held().clone()
+    }
+}
+
+fn held<T>(at: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    at.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn heard_head(at: &Mutex<Option<Anchor>>, head: &Head) {
+    let mut holding = held(at);
+    let Some(anchor) = holding.as_mut() else {
+        return;
+    };
+    let newer = anchor.tip.height < head.height;
+    if newer {
+        anchor.tip = Tip {
+            height: head.height,
+            id: head.id,
+        };
     }
 }
 

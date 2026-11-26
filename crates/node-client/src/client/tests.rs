@@ -157,11 +157,14 @@ fn each_request_refused_for_its_anchor_tries_again_and_drops_the_held_pass_only_
         matches!(&refused, Error::Refused(refusal) if refusal.reason == reason::ANCHOR),
         "{refused}"
     );
-    assert!(client.stale(&refused, Some("aged".to_owned())));
-    assert!(client.held_pass().is_none(), "the first refused drops the pass it sent");
+    assert!(client.stale(&refused, sent_pass("aged")));
+    assert!(
+        client.held_pass().is_none(),
+        "the first refused drops the pass it sent"
+    );
     *client.held_pass() = Some("fresh".to_owned());
     assert!(
-        client.stale(&refused, Some("aged".to_owned())),
+        client.stale(&refused, sent_pass("aged")),
         "the second, in flight on the same pass, tries again too"
     );
     assert_eq!(
@@ -170,8 +173,125 @@ fn each_request_refused_for_its_anchor_tries_again_and_drops_the_held_pass_only_
         "and keeps the pass the first one renewed"
     );
     let other = handshake_refused(handshake(400, Some(abi::encode(&Refusal::new(reason::WRONG_STATE, "no")))));
-    assert!(!client.stale(&other, Some("fresh".to_owned())));
-    assert!(!client.stale(&refused, None), "a request that sent no pass is not stale");
+    assert!(!client.stale(&other, sent_pass("fresh")));
+    assert!(
+        !client.stale(&refused, Sent::default()),
+        "a request that sent no pass and no anchor is not stale"
+    );
+}
+
+fn sent_pass(pass: &str) -> Sent {
+    Sent {
+        pass: Some(pass.to_owned()),
+        anchor: None,
+    }
+}
+
+fn tip(height: u64) -> Tip {
+    Tip {
+        height,
+        id: [height as u8; 32],
+    }
+}
+
+fn status_at(height: u64) -> Status {
+    Status {
+        network: "n".to_owned(),
+        time: 0,
+        block_time_ms: 1000,
+        epoch_length: 64,
+        height,
+        tip: tip(height).id,
+        root: abi::Root([0; 32]),
+        epoch: 0,
+        identity: Vec::new(),
+        contract: 0,
+        genesis: [0; 32],
+        roles: abi::Roles::default(),
+    }
+}
+
+#[tokio::test]
+async fn a_signed_client_reads_status_once_and_anchors_every_later_read_at_the_tip_it_holds() {
+    use commonware_cryptography::{Signer as _, ed25519::PrivateKey};
+    let none: Vec<Entry> = Vec::new();
+    let (base, asked) = scripted(vec![
+        (200, abi::encode(&status_at(5))),
+        (200, abi::encode(&none)),
+        (200, abi::encode(&none)),
+        (200, abi::encode(&none)),
+    ])
+    .await;
+    let client = Client::new(base).asking_as(PrivateKey::from_seed(1));
+    let scan = Scan {
+        lo: Vec::new(),
+        hi: None,
+        reverse: false,
+        limit: Some(1),
+    };
+    for _ in 0..3 {
+        let read = client.scan(Layer::Confirmed, "p", &scan).await.unwrap();
+        assert!(read.is_empty());
+    }
+    assert_eq!(
+        asked.load(Ordering::SeqCst),
+        4,
+        "one status for the first read, then each read is one request"
+    );
+    assert!(
+        client
+            .held_anchor()
+            .as_ref()
+            .is_some_and(|anchor| anchor.tip == tip(5))
+    );
+}
+
+#[test]
+fn a_head_moves_the_held_anchor_forward_only_once_a_status_named_the_network() {
+    let client = Client::new("http://127.0.0.1:1");
+    let head = |height: u64| Head {
+        height,
+        id: tip(height).id,
+        time: 0,
+    };
+    heard_head(&client.anchor, &head(7));
+    assert!(
+        client.held_anchor().is_none(),
+        "a head alone names no network to sign under"
+    );
+    client.heard_status(&status_at(5));
+    heard_head(&client.anchor, &head(7));
+    heard_head(&client.anchor, &head(6));
+    let held = client.held_anchor().clone().unwrap();
+    assert_eq!(held.tip, tip(7), "an older head leaves the newer tip held");
+    assert_eq!(held.network, "n");
+    client.heard_status(&status_at(6));
+    assert_eq!(client.held_anchor().as_ref().unwrap().tip, tip(7));
+}
+
+#[test]
+fn a_read_refused_for_its_anchor_drops_the_tip_it_was_signed_at_and_no_other() {
+    let client = Client::new("http://127.0.0.1:1");
+    client.heard_status(&status_at(5));
+    let anchor = abi::encode(&Refusal::new(reason::ANCHOR, "aged out"));
+    let refused = handshake_refused(handshake(400, Some(anchor)));
+    let at = |height: u64| Sent {
+        pass: None,
+        anchor: Some(tip(height)),
+    };
+    assert!(
+        client.stale(&refused, at(4)),
+        "a read signed at an older tip asks again"
+    );
+    assert!(
+        client.held_anchor().is_some(),
+        "and leaves the newer tip held"
+    );
+    assert!(client.stale(&refused, at(5)));
+    assert!(
+        client.held_anchor().is_none(),
+        "the tip it was signed at is dropped"
+    );
 }
 
 #[test]
