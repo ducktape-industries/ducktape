@@ -21,6 +21,7 @@ use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 
 use super::Config;
+use super::backlog::{Backlog, Taken};
 use super::groups::{self, GroupOut, Groups};
 
 /// The control stream outranks every group stream of the connection.
@@ -171,13 +172,7 @@ impl Outlet {
     }
 
     pub fn close(&self, reason: &'static str) {
-        self.closing.send_if_modified(|closing| {
-            let first = closing.is_none();
-            if first {
-                *closing = Some(reason);
-            }
-            first
-        });
+        close_once(&self.closing, reason);
     }
 
     pub fn closed(&self) -> Option<&'static str> {
@@ -198,7 +193,7 @@ impl Outlet {
 }
 
 /// What a connection's writer task takes from the outlet next.
-enum Drained {
+pub(super) enum Drained {
     Out(Out),
     Datagrams(Vec<(DatagramHeader, Bytes)>),
     Close,
@@ -208,9 +203,45 @@ struct Egress {
     ordered: mpsc::Receiver<Out>,
     latest: Arc<Latest>,
     closing: watch::Receiver<Option<&'static str>>,
+    closer: watch::Sender<Option<&'static str>>,
+}
+
+fn close_once(closing: &watch::Sender<Option<&'static str>>, reason: &'static str) {
+    closing.send_if_modified(|closing| {
+        let first = closing.is_none();
+        if first {
+            *closing = Some(reason);
+        }
+        first
+    });
 }
 
 impl Egress {
+    fn fall_behind(&self) {
+        close_once(&self.closer, "behind");
+    }
+
+    fn heed(&self, taken: Taken) {
+        match taken {
+            Taken::Kept => {}
+            Taken::Behind => self.fall_behind(),
+        }
+    }
+
+    fn ready_now(&mut self) -> Option<Drained> {
+        match self.ordered.try_recv() {
+            Ok(out) => return Some(Drained::Out(out)),
+            Err(mpsc::error::TryRecvError::Disconnected) => return Some(Drained::Close),
+            Err(mpsc::error::TryRecvError::Empty) => {}
+        }
+        let pending = self.latest.take();
+        if !pending.is_empty() {
+            return Some(Drained::Datagrams(pending));
+        }
+        let closing = self.closing.borrow().is_some();
+        closing.then_some(Drained::Close)
+    }
+
     /// What was queued before a close is still sent: a `GoAway` reaches the client.
     async fn next(&mut self) -> Drained {
         loop {
@@ -255,13 +286,14 @@ fn outlet(config: &Config) -> (Outlet, Egress) {
     let outlet = Outlet {
         ordered,
         latest: latest.clone(),
-        closing,
+        closing: closing.clone(),
         told: Arc::new(Notify::new()),
     };
     let egress = Egress {
         ordered: receiving,
         latest,
         closing: closed,
+        closer: closing,
     };
     (outlet, egress)
 }
@@ -671,7 +703,7 @@ impl Link {
         let (outlet, egress) = outlet(config);
         let closing = egress.closing.clone();
         let readers = vec![tokio::spawn(ws_reading(stream, inbound))];
-        let writer = tokio::spawn(ws_writing(sink, egress));
+        let writer = tokio::spawn(ws_writing(sink, egress, *config));
         Link {
             inbound: receiving,
             outlet,
@@ -787,7 +819,11 @@ const WS_GROUP_FRAME: usize = 1 + GroupHeader::LEN + 4 + 1;
 /// bytes and a 4-byte length), so one big group does not hold the socket from control; the last
 /// frame ends the group as the cache holds it, complete or cut, and a still-open group's live
 /// objects follow in later frames. A closed group with no objects is one ending frame.
-fn ws_group_frames(header: GroupHeader, objects: &[Bytes], end: Option<bool>) -> Vec<WsFrame> {
+pub(super) fn ws_group_frames(
+    header: GroupHeader,
+    objects: &[Bytes],
+    end: Option<bool>,
+) -> Vec<WsFrame> {
     let mut frames: Vec<WsFrame> = Vec::new();
     let mut slice: Vec<Vec<u8>> = Vec::new();
     let mut bytes = WS_GROUP_FRAME;
@@ -819,11 +855,12 @@ fn ws_group_frames(header: GroupHeader, objects: &[Bytes], end: Option<bool>) ->
     frames
 }
 
-async fn ws_writing(mut sink: WsSink, mut egress: Egress) {
+async fn ws_writing(mut sink: WsSink, mut egress: Egress, config: Config) {
     let mut ping = tokio::time::interval(KEEP_ALIVE);
+    let mut backlog = serial_backlog(config);
     loop {
-        let drained = tokio::select! {
-            drained = egress.next() => drained,
+        let next = tokio::select! {
+            next = serial_frames(&mut backlog, &mut egress) => next,
             _ = ping.tick() => {
                 if sink.send(Message::Ping(Default::default())).await.is_err() {
                     return;
@@ -831,7 +868,7 @@ async fn ws_writing(mut sink: WsSink, mut egress: Egress) {
                 continue;
             }
         };
-        let Some(frames) = ws_frames(drained) else {
+        let Some(frames) = next else {
             let _ = sink.close().await;
             return;
         };
@@ -844,47 +881,28 @@ async fn ws_writing(mut sink: WsSink, mut egress: Egress) {
     }
 }
 
-/// What the egress drained, as the frames a websocket or a carried stream writes; `None` once
-/// the session is closed.
-fn ws_frames(drained: Drained) -> Option<Vec<WsFrame>> {
-    let frames = match drained {
-        Drained::Out(Out::Control(control)) => vec![WsFrame::Control(control)],
-        Drained::Out(Out::Object { header, body, .. }) => vec![WsFrame::Group {
-            header,
-            objects: vec![body.to_vec()],
-            end: Ending::More,
-        }],
-        Drained::Out(Out::Group {
-            header,
-            objects,
-            end,
-            ..
-        }) => ws_group_frames(header, &objects, end),
-        // The session's queue is ordered and closes the session when it overflows, so no
-        // group reaches here with a hole: a group ends complete or cut as the relay said.
-        Drained::Out(Out::GroupEnd {
-            alias,
-            group,
-            complete,
-        }) => vec![WsFrame::Group {
-            header: GroupHeader { alias, group },
-            objects: Vec::new(),
-            end: match complete {
-                true => Ending::Complete,
-                false => Ending::Cut,
-            },
-        }],
-        Drained::Out(Out::Datagram { .. }) => Vec::new(),
-        Drained::Datagrams(datagrams) => datagrams
-            .into_iter()
-            .map(|(header, payload)| WsFrame::Datagram {
-                header,
-                payload: payload.to_vec(),
-            })
-            .collect(),
-        Drained::Close => return None,
-    };
-    Some(frames)
+fn serial_backlog(config: Config) -> Backlog {
+    Backlog::new(config.session_outbound.get(), config.group_queue.get())
+}
+
+async fn serial_frames(backlog: &mut Backlog, egress: &mut Egress) -> Option<Vec<WsFrame>> {
+    loop {
+        while let Some(drained) = egress.ready_now() {
+            let closes = matches!(drained, Drained::Close);
+            egress.heed(backlog.take(drained));
+            if closes {
+                break;
+            }
+        }
+        if let Some(frames) = backlog.frames() {
+            return Some(frames);
+        }
+        if backlog.closed() {
+            return None;
+        }
+        let drained = egress.next().await;
+        egress.heed(backlog.take(drained));
+    }
 }
 
 // ---- a carried stream: a session from a linked network, framed as a websocket's ----
@@ -899,7 +917,7 @@ impl Link {
         let (outlet, egress) = outlet(config);
         let closing = egress.closing.clone();
         let readers = vec![tokio::spawn(carried_reading(read, inbound))];
-        let writer = tokio::spawn(carried_writing(write, egress));
+        let writer = tokio::spawn(carried_writing(write, egress, *config));
         Link {
             inbound: receiving,
             outlet,
@@ -969,18 +987,16 @@ async fn carried_reading<R: AsyncRead + Unpin>(mut read: R, inbound: mpsc::Sende
     }
 }
 
-async fn carried_writing<W: AsyncWrite + Unpin>(mut write: W, mut egress: Egress) {
-    loop {
-        let Some(frames) = ws_frames(egress.next().await) else {
-            let _ = write.shutdown().await;
-            return;
-        };
+async fn carried_writing<W: AsyncWrite + Unpin>(mut write: W, mut egress: Egress, config: Config) {
+    let mut backlog = serial_backlog(config);
+    while let Some(frames) = serial_frames(&mut backlog, &mut egress).await {
         for frame in frames {
             if write_carried(&mut write, &frame).await.is_err() {
                 return;
             }
         }
     }
+    let _ = write.shutdown().await;
 }
 
 /// What one event of a carried session becomes on the way: passed on, skipped, or the end.
@@ -1328,5 +1344,56 @@ mod tests {
             outlet.told().now_or_never().is_none(),
             "an object is not a word to the session"
         );
+    }
+
+    #[tokio::test]
+    async fn a_carried_stream_writes_voice_before_video_and_only_the_newest_group_of_a_track() {
+        let config = Config::default();
+        let (outlet, egress) = outlet(&config);
+        let object = |group| Out::Object {
+            header: GroupHeader { alias: 1, group },
+            object: 0,
+            body: Bytes::from_static(b"v"),
+            priority: 128,
+        };
+        outlet.send(object(0));
+        outlet.send(object(0));
+        outlet.send(object(1));
+        let voice = DatagramHeader {
+            alias: 2,
+            group: 0,
+            object: 0,
+        };
+        outlet.send(Out::Datagram {
+            header: voice,
+            payload: Bytes::from_static(b"a"),
+        });
+        let (ours, mut theirs) = tokio::io::duplex(1 << 16);
+        let writer = tokio::spawn(carried_writing(ours, egress, config));
+        let mut frames = Vec::new();
+        for _ in 0..2 {
+            let Read::Frame(bytes) = read_carried(&mut theirs).await else {
+                panic!("the stream ended early");
+            };
+            frames.push(abi::decode::<WsFrame>(&bytes).unwrap());
+        }
+        assert_eq!(
+            frames,
+            vec![
+                WsFrame::Datagram {
+                    header: voice,
+                    payload: b"a".to_vec(),
+                },
+                WsFrame::Group {
+                    header: GroupHeader { alias: 1, group: 1 },
+                    objects: vec![b"v".to_vec()],
+                    end: Ending::More,
+                },
+            ],
+            "group 0, never started, is skipped for group 1"
+        );
+        outlet.close("session_ended");
+        assert!(matches!(read_carried(&mut theirs).await, Read::Ended));
+        writer.await.unwrap();
     }
 }

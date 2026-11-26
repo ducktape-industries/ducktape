@@ -1024,7 +1024,12 @@ none without `--live`, and then clients take the WebSocket. The clocks a client 
 `HANDSHAKE_WAIT` for each step of the handshake, `KEEP_ALIVE` and `IDLE` (a connection silent
 that long is closed, on either path), and `IDLE_SESSION` for a session holding nothing. The node
 pings a websocket every `KEEP_ALIVE` too, so a browser, which cannot send a ping, keeps its
-socket open by the pongs it answers.
+socket open by the pongs it answers. A websocket, or a session carried over the lane, is one
+ordered stream, so the node writes it as QUIC's streams would let it through: control first,
+then each track's newest datagram, then groups by track priority; a group a newer one of its
+track supersedes is cut short (ended `Cut` if any of it went out, skipped whole if none did), so
+a slow socket falls behind by groups, not by seconds. Its groups are admitted as a QUIC client's
+are (`live/groups.rs`), and more control than `session_outbound` waiting closes it as behind.
 
 Sessions: a room's program declares a room's session to the program bound to the `sessions`
 role (`abi::session`, `program::session::declare`), and a member node runs it off chain from

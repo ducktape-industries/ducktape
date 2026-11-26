@@ -4,6 +4,7 @@
 //! and does in a room what the room's program granted it. Objects fan out to every local
 //! subscriber and, over halo's live lane, to every node with a subscriber of its own.
 
+mod backlog;
 mod grants;
 mod groups;
 mod lane;
