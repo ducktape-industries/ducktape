@@ -49,8 +49,9 @@ pub struct Rules {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Net {
-    /// Stream TCP only, connecting to `connect`, binding and listening only where `listen` says
-    /// the run's network is its own.
+    /// Stream TCP, connecting to `connect`, binding and listening only where `listen` says the
+    /// run's network is its own; and where Landlock is ABI 10 (Linux 7.2) or later, UDP sockets
+    /// that bind, connect and send to no port.
     Ports { connect: Vec<u16>, listen: bool },
     /// The run's network is its own: any TCP or UDP socket, bound or connecting anywhere.
     /// Only Linux has one; Seatbelt refuses it.
@@ -92,7 +93,9 @@ pub enum Refused {
         "this kernel's Landlock is ABI {found}, below ABI {FLOOR} (Linux 6.12), the first that keeps a run from signalling processes outside it"
     )]
     BelowFloor { found: u32 },
-    #[error("this kernel offers no seccomp filter ({0}), which keeps a run to stream TCP sockets")]
+    #[error(
+        "this kernel offers no seccomp filter ({0}), which keeps a run to the sockets its network allows"
+    )]
     NoSeccomp(std::io::Error),
     #[error(
         "this macOS offers no /usr/bin/sandbox-exec ({0}), through which Seatbelt confines a run"

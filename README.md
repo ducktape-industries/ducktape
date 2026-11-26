@@ -1132,9 +1132,13 @@ execs: it may write only its own `work`, `out` and `tmp` and `/dev/null`,
 its own `/proc`, and `/dev/random` and `/dev/urandom`; connect only to the TCP
 ports `connect` lists, on any host, and bind or listen on none unless its
 network is its own (above); signal no process, and reach no abstract unix
-socket, outside its run; and make no socket but a stream TCP one or an unnamed
-`socketpair`, since a seccomp filter refuses unix, UDP, raw and every other
-socket, `listen` and io_uring, with EPERM. With no UDP a run resolves names
+socket, outside its run; and make no socket but a stream TCP one, an unnamed
+`socketpair` or, where the kernel's Landlock answers ABI 10 (Linux 7.2) or
+later, a UDP one, since a seccomp filter refuses unix, raw and every other
+socket, UDP below ABI 10, `listen` and io_uring, with EPERM. Landlock refuses
+that UDP socket a bind, a connect and a send to any port with EACCES, so it
+answers interface ioctls, as a JDK's `NetworkInterface` asks, and carries no
+datagram. With no UDP a run resolves names
 over TCP: glibc does under `RES_OPTIONS=use-vc` where `connect` lists 53, and a
 musl userland resolves none. A run the kernel would not confine is never
 started.

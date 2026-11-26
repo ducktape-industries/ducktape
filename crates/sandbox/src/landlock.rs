@@ -31,6 +31,9 @@ const RIGHTS_ON_A_FILE: u64 = EXECUTE | WRITE_FILE | READ_FILE | TRUNCATE | IOCT
 const READ_RIGHTS: u64 = EXECUTE | READ_FILE | READ_DIR;
 const BIND_TCP: u64 = 1 << 0;
 const CONNECT_TCP: u64 = 1 << 1;
+const BIND_UDP: u64 = 1 << 2;
+const CONNECT_SEND_UDP: u64 = 1 << 3;
+const UDP_RULES_FROM: u32 = 10;
 const NO_NET_RIGHT: u64 = 0;
 const SCOPE_ABSTRACT_UNIX_SOCKET: u64 = 1 << 0;
 const SCOPE_SIGNAL: u64 = 1 << 1;
@@ -105,19 +108,29 @@ pub fn backend() -> Result<Backend, Refused> {
 
 impl Rules {
     pub fn confined(&self) -> Result<Confined, Refused> {
-        backend()?;
+        let udp = abi()? >= UDP_RULES_FROM;
+        seccomp_offered()?;
+        let udp_rights = if udp {
+            BIND_UDP | CONNECT_SEND_UDP
+        } else {
+            NO_NET_RIGHT
+        };
         let (handled_access_net, connect, filter) = match &self.net {
             Net::Ports {
                 connect,
                 listen: true,
-            } => (CONNECT_TCP, connect.as_slice(), stream_tcp_only(true)),
+            } => (
+                CONNECT_TCP | udp_rights,
+                connect.as_slice(),
+                ports_only(true, udp),
+            ),
             Net::Ports {
                 connect,
                 listen: false,
             } => (
-                BIND_TCP | CONNECT_TCP,
+                BIND_TCP | CONNECT_TCP | udp_rights,
                 connect.as_slice(),
-                stream_tcp_only(false),
+                ports_only(false, udp),
             ),
             Net::Own => (NO_NET_RIGHT, &[][..], inet_only()),
         };
@@ -210,35 +223,57 @@ fn seccomp_offered() -> Result<(), Refused> {
     Ok(())
 }
 
-fn stream_tcp_only(listen: bool) -> Vec<libc::sock_filter> {
+fn ports_only(listen: bool, udp: bool) -> Vec<libc::sock_filter> {
     let step = |code, k, jt, jf| libc::sock_filter { code, jt, jf, k };
     let refuses_listen = u8::from(!listen);
+    let udp_steps = 4 * u8::from(udp);
+    let past = refuses_listen + udp_steps;
     let mut filter = vec![
         step(LOAD_WORD, ARCH_AT, 0, 0),
-        step(JUMP_IF_EQUAL, NATIVE_ARCH, 0, 14 + refuses_listen),
+        step(JUMP_IF_EQUAL, NATIVE_ARCH, 0, 14 + past),
         step(LOAD_WORD, SYSCALL_NUMBER_AT, 0, 0),
-        step(JUMP_IF_AT_LEAST, X32_SYSCALL_BIT, 12 + refuses_listen, 0),
-        step(
-            JUMP_IF_EQUAL,
-            libc::SYS_io_uring_setup as u32,
-            11 + refuses_listen,
-            0,
-        ),
+        step(JUMP_IF_AT_LEAST, X32_SYSCALL_BIT, 12 + past, 0),
+        step(JUMP_IF_EQUAL, libc::SYS_io_uring_setup as u32, 11 + past, 0),
     ];
     if !listen {
-        filter.push(step(JUMP_IF_EQUAL, libc::SYS_listen as u32, 11, 0));
+        filter.push(step(
+            JUMP_IF_EQUAL,
+            libc::SYS_listen as u32,
+            11 + udp_steps,
+            0,
+        ));
     }
     filter.extend([
-        step(JUMP_IF_EQUAL, libc::SYS_socket as u32, 0, 9),
+        step(JUMP_IF_EQUAL, libc::SYS_socket as u32, 0, 9 + udp_steps),
         step(LOAD_WORD, FAMILY_AT, 0, 0),
         step(JUMP_IF_EQUAL, libc::AF_INET as u32, 1, 0),
-        step(JUMP_IF_EQUAL, libc::AF_INET6 as u32, 0, 7),
+        step(JUMP_IF_EQUAL, libc::AF_INET6 as u32, 0, 7 + udp_steps),
         step(LOAD_WORD, TYPE_AT, 0, 0),
         step(AND_CONSTANT, SOCKET_TYPE_MASK, 0, 0),
-        step(JUMP_IF_EQUAL, libc::SOCK_STREAM as u32, 0, 4),
+        step(
+            JUMP_IF_EQUAL,
+            libc::SOCK_STREAM as u32,
+            0,
+            4 - u8::from(udp),
+        ),
         step(LOAD_WORD, PROTOCOL_AT, 0, 0),
-        step(JUMP_IF_EQUAL, DEFAULT_PROTOCOL, 1, 0),
-        step(JUMP_IF_EQUAL, libc::IPPROTO_TCP as u32, 0, 1),
+        step(JUMP_IF_EQUAL, DEFAULT_PROTOCOL, 1 + udp_steps, 0),
+        step(
+            JUMP_IF_EQUAL,
+            libc::IPPROTO_TCP as u32,
+            udp_steps,
+            1 + udp_steps,
+        ),
+    ]);
+    if udp {
+        filter.extend([
+            step(JUMP_IF_EQUAL, libc::SOCK_DGRAM as u32, 0, 4),
+            step(LOAD_WORD, PROTOCOL_AT, 0, 0),
+            step(JUMP_IF_EQUAL, DEFAULT_PROTOCOL, 1, 0),
+            step(JUMP_IF_EQUAL, libc::IPPROTO_UDP as u32, 0, 1),
+        ]);
+    }
+    filter.extend([
         step(RETURN, ALLOW, 0, 0),
         step(RETURN, REFUSE_WITH_EPERM, 0, 0),
     ]);
@@ -344,6 +379,7 @@ mod tests {
     use std::io::ErrorKind::PermissionDenied;
     use std::io::{Read as _, Write as _};
     use std::net::{TcpListener, TcpStream, UdpSocket};
+    use std::os::fd::FromRawFd as _;
     use std::os::linux::net::SocketAddrExt as _;
     use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 
@@ -425,8 +461,7 @@ mod tests {
     }
 
     #[test]
-    fn a_confined_thread_makes_no_unix_or_udp_socket_no_listener_and_no_io_uring_but_a_socketpair()
-    {
+    fn a_confined_thread_makes_no_unix_socket_no_listener_and_no_io_uring_but_a_socketpair() {
         let root = tempfile::tempdir().unwrap();
         let hidden = root.path().join("hidden");
         std::fs::create_dir_all(&hidden).unwrap();
@@ -456,7 +491,6 @@ mod tests {
             (
                 refusal(UnixStream::connect(&named)),
                 refusal(UnixStream::connect_addr(&address)),
-                refusal(UdpSocket::bind("127.0.0.1:0")),
                 ring.flatten(),
                 listen.flatten(),
                 heard,
@@ -466,7 +500,51 @@ mod tests {
             return;
         };
         let refused = Some(libc::EPERM);
-        assert_eq!(seen, (refused, refused, refused, refused, refused, *b"x"));
+        assert_eq!(seen, (refused, refused, refused, refused, *b"x"));
+    }
+
+    #[test]
+    fn a_confined_thread_makes_udp_sockets_only_from_abi_10_and_they_bind_connect_and_send_nowhere()
+    {
+        let seen = within(&Rules::default(), || {
+            // SAFETY: an inet datagram socket, owned below.
+            let made = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+            if made < 0 {
+                return Err(std::io::Error::last_os_error().raw_os_error());
+            }
+            // SAFETY: made is an open socket that nothing else owns.
+            let socket = unsafe { UdpSocket::from_raw_fd(made) };
+            // SAFETY: an ifreq is plain bytes, and all zero is a valid one.
+            let mut asked: libc::ifreq = unsafe { std::mem::zeroed() };
+            asked.ifr_name[0] = b'l' as libc::c_char;
+            asked.ifr_name[1] = b'o' as libc::c_char;
+            // SAFETY: asked is a live ifreq naming lo, and made is open.
+            let flags = unsafe { libc::ioctl(made, libc::SIOCGIFFLAGS, &raw mut asked) };
+            // SAFETY: a ping socket, closed below if it is made.
+            let ping = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, libc::IPPROTO_ICMP) };
+            let pinged = (ping < 0).then(|| std::io::Error::last_os_error().raw_os_error());
+            if ping >= 0 {
+                // SAFETY: ping is open and closed once.
+                unsafe { libc::close(ping) };
+            }
+            Ok((
+                flags,
+                refusal(socket.connect("127.0.0.1:9")),
+                refusal(socket.send_to(b"x", "127.0.0.1:9")),
+                refusal(UdpSocket::bind("127.0.0.1:0")),
+                pinged.flatten(),
+            ))
+        });
+        let Some(seen) = seen else {
+            return;
+        };
+        let refused = Some(libc::EACCES);
+        let expected = if super::abi().unwrap() < super::UDP_RULES_FROM {
+            Err(Some(libc::EPERM))
+        } else {
+            Ok((0, refused, refused, refused, Some(libc::EPERM)))
+        };
+        assert_eq!(seen, expected);
     }
 
     #[test]
@@ -535,34 +613,100 @@ mod tests {
         assert!(!watches_types);
     }
 
-    #[test]
-    fn the_filter_refuses_listen_unless_the_run_listens_and_each_refusal_lands_on_eperm() {
-        for listen in [false, true] {
-            let filter = super::stream_tcp_only(listen);
-            let last = filter.len() - 1;
-            assert_eq!(filter[last].k, super::REFUSE_WITH_EPERM);
-            assert_eq!(filter[last - 1].k, super::ALLOW);
-            let lands = |at: usize, jump: u8| at + 1 + usize::from(jump);
-            for (at, step) in filter.iter().enumerate() {
-                let jumps = [super::JUMP_IF_EQUAL, super::JUMP_IF_AT_LEAST].contains(&step.code);
-                if jumps {
-                    assert!(lands(at, step.jt.max(step.jf)) <= last, "{listen} {at}");
+    fn decided(filter: &[libc::sock_filter], arch: u32, number: u32, args: [u32; 3]) -> u32 {
+        let word = |at| match at {
+            super::SYSCALL_NUMBER_AT => number,
+            super::ARCH_AT => arch,
+            super::FAMILY_AT => args[0],
+            super::TYPE_AT => args[1],
+            super::PROTOCOL_AT => args[2],
+            other => panic!("a load at {other}"),
+        };
+        let (mut at, mut held) = (0, 0);
+        loop {
+            let step = filter[at];
+            let taken = match step.code {
+                super::LOAD_WORD => {
+                    held = word(step.k);
+                    0
                 }
+                super::AND_CONSTANT => {
+                    held &= step.k;
+                    0
+                }
+                super::JUMP_IF_EQUAL if held == step.k => step.jt,
+                super::JUMP_IF_EQUAL => step.jf,
+                super::JUMP_IF_AT_LEAST if held >= step.k => step.jt,
+                super::JUMP_IF_AT_LEAST => step.jf,
+                super::RETURN => return step.k,
+                other => panic!("a step coded {other}"),
+            };
+            at += 1 + usize::from(taken);
+        }
+    }
+
+    #[test]
+    fn the_ports_filter_admits_udp_and_listen_only_where_asked_and_refuses_the_rest_on_eperm() {
+        let native = super::NATIVE_ARCH;
+        let (socket, listen_call) = (libc::SYS_socket as u32, libc::SYS_listen as u32);
+        let (ring, read) = (libc::SYS_io_uring_setup as u32, libc::SYS_read as u32);
+        let (inet, inet6, unix) = (
+            libc::AF_INET as u32,
+            libc::AF_INET6 as u32,
+            libc::AF_UNIX as u32,
+        );
+        let (stream, datagram, raw) = (
+            libc::SOCK_STREAM as u32,
+            libc::SOCK_DGRAM as u32,
+            libc::SOCK_RAW as u32,
+        );
+        let cloexec = libc::SOCK_CLOEXEC as u32;
+        let (tcp, udp_protocol, icmp, udplite) = (
+            libc::IPPROTO_TCP as u32,
+            libc::IPPROTO_UDP as u32,
+            libc::IPPROTO_ICMP as u32,
+            libc::IPPROTO_UDPLITE as u32,
+        );
+        let (allow, refuse) = (super::ALLOW, super::REFUSE_WITH_EPERM);
+        let admits = |yes: bool| if yes { allow } else { refuse };
+        for listen in [false, true] {
+            for udp in [false, true] {
+                let filter = super::ports_only(listen, udp);
+                let on = |arch, number, args| decided(&filter, arch, number, args);
+                let seen = [
+                    on(native, socket, [inet, stream | cloexec, 0]),
+                    on(native, socket, [inet6, stream, tcp]),
+                    on(native, socket, [inet, datagram | cloexec, 0]),
+                    on(native, socket, [inet6, datagram, udp_protocol]),
+                    on(native, socket, [inet, datagram, icmp]),
+                    on(native, socket, [inet, datagram, udplite]),
+                    on(native, socket, [inet, raw, 0]),
+                    on(native, socket, [unix, stream, 0]),
+                    on(native, socket, [unix, datagram, 0]),
+                    on(native, listen_call, [0; 3]),
+                    on(native, ring, [0; 3]),
+                    on(native, super::X32_SYSCALL_BIT | socket, [inet, stream, 0]),
+                    on(0, socket, [inet, stream, 0]),
+                    on(native, read, [0; 3]),
+                ];
+                let expected = [
+                    allow,
+                    allow,
+                    admits(udp),
+                    admits(udp),
+                    refuse,
+                    refuse,
+                    refuse,
+                    refuse,
+                    refuse,
+                    admits(listen),
+                    refuse,
+                    refuse,
+                    refuse,
+                    allow,
+                ];
+                assert_eq!(seen, expected, "listen {listen}, udp {udp}");
             }
-            assert_eq!(lands(1, filter[1].jf), last, "another arch, {listen}");
-            assert_eq!(lands(3, filter[3].jt), last, "x32, {listen}");
-            assert_eq!(lands(4, filter[4].jt), last, "io_uring, {listen}");
-            let refuses = filter.iter().enumerate().any(|(at, step)| {
-                step.code == super::JUMP_IF_EQUAL
-                    && step.k == libc::SYS_listen as u32
-                    && lands(at, step.jt) == last
-            });
-            assert_eq!(refuses, !listen);
-            let socket = filter
-                .iter()
-                .position(|step| step.k == libc::SYS_socket as u32)
-                .unwrap();
-            assert_eq!(lands(socket, filter[socket].jf), last - 1);
         }
     }
 
