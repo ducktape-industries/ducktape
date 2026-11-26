@@ -10,7 +10,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use abi::role::halo::{Admit, Confined, Ended, Phase, ProcessAsk, Started, Stopped, Waited};
+use abi::role::halo::{
+    Admit, Confined, Ended, Phase, PlacementId, ProcessAsk, Started, Stopped, Waited,
+};
 use abi::{Refusal, reason};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
@@ -30,6 +32,7 @@ struct Run {
 }
 
 struct Confining {
+    placement: PlacementId,
     heard: tokio::sync::Mutex<watch::Receiver<Heard>>,
     stop: Mutex<Option<oneshot::Sender<Ending>>>,
     log: PathBuf,
@@ -194,11 +197,14 @@ impl Processes {
             }
             ProcessAsk::Confined(confined) => {
                 let kept = Tracked::kept_to_its_end();
-                let started = self.confined(service, dir, talk, confined, kept)?;
+                let placement = placing.placement;
+                let started = self.confined(service, placement, dir, talk, confined, kept)?;
                 Ok(abi::encode(&started))
             }
             ProcessAsk::Evictable(confined) => {
-                let started = self.confined(service, dir, talk, confined, Tracked::evictable())?;
+                let evictable = Tracked::evictable();
+                let placement = placing.placement;
+                let started = self.confined(service, placement, dir, talk, confined, evictable)?;
                 Ok(abi::encode(&started))
             }
             ProcessAsk::Admit(admit) => Ok(abi::encode(&self.admitted(dir, &admit))),
@@ -244,6 +250,7 @@ impl Processes {
     fn confined(
         &self,
         service: &str,
+        placement: PlacementId,
         dir: &Path,
         talk: Talk,
         confined: Confined,
@@ -269,6 +276,7 @@ impl Processes {
         };
         tokio::spawn(confined_run::driven(asked, said, stopped));
         let run = Confining {
+            placement,
             heard: tokio::sync::Mutex::new(heard),
             stop: Mutex::new(Some(stop)),
             log: log.clone(),
@@ -314,6 +322,13 @@ impl Processes {
             Heard::Evicted(evicted) => {
                 self.confining().remove(key);
                 Ok(Waited::Evicted(evicted))
+            }
+            Heard::LetGo => {
+                self.confining().remove(key);
+                Err(failed(format!(
+                    "run {} was let go with its placement",
+                    key.1
+                )))
             }
         }
     }
@@ -472,8 +487,10 @@ impl Processes {
         Ok(Waited::Ended(ended))
     }
 
-    pub fn let_go(&self, running: &std::collections::BTreeSet<abi::role::halo::PlacementId>) {
+    pub fn let_go(&self, running: &std::collections::BTreeSet<PlacementId>) {
         self.0.residents.let_go(running);
+        self.confining()
+            .retain(|_, run| running.contains(&run.placement));
     }
 
     async fn stopped(&self, service: &str, id: u64) -> Option<Stopped> {
@@ -518,5 +535,42 @@ fn confined_stop(run: &Confining) -> Stopped {
         stopped,
         exit_code: None,
         signal: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    fn confining(placement: PlacementId) -> (Arc<Confining>, oneshot::Receiver<Ending>) {
+        let (_, heard) = watch::channel(Heard::Phase(Phase::Placing));
+        let (stop, stopped) = oneshot::channel();
+        let run = Confining {
+            placement,
+            heard: tokio::sync::Mutex::new(heard),
+            stop: Mutex::new(Some(stop)),
+            log: PathBuf::from("log"),
+            tracked: Arc::new(Tracked::kept_to_its_end()),
+        };
+        (Arc::new(run), stopped)
+    }
+
+    #[test]
+    fn letting_a_placement_go_drops_the_confined_runs_it_started_and_keeps_the_others() {
+        let client = node_client::Client::new("http://127.0.0.1:9");
+        let processes = Processes::new(false, client);
+        let (gone, mut gone_stop) = confining(1);
+        let (kept, mut kept_stop) = confining(2);
+        processes.confining().insert(("compute".into(), 1), gone);
+        processes.confining().insert(("compute".into(), 2), kept);
+        processes.let_go(&BTreeSet::from([2]));
+        let dropped = gone_stop.try_recv();
+        assert!(matches!(dropped, Err(oneshot::error::TryRecvError::Closed)));
+        let waiting = kept_stop.try_recv();
+        assert!(matches!(waiting, Err(oneshot::error::TryRecvError::Empty)));
+        let left: Vec<u64> = processes.confining().keys().map(|(_, id)| *id).collect();
+        assert_eq!(left, [2]);
     }
 }

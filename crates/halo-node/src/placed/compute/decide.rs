@@ -57,6 +57,15 @@ pub fn ended(end: &End, ending: Ending) -> (Outcome, Option<i32>, String) {
     }
 }
 
+pub fn unstarted(stop: Result<Ending, tokio::sync::oneshot::error::TryRecvError>) -> Ending {
+    use tokio::sync::oneshot::error::TryRecvError;
+    match stop {
+        Ok(ending) => ending,
+        Err(TryRecvError::Closed) => Ending::Dropped,
+        Err(TryRecvError::Empty) => Ending::Running,
+    }
+}
+
 pub fn unkept(outcome: Outcome) -> Outcome {
     match outcome {
         Outcome::Passed => Outcome::Errored,
@@ -132,6 +141,18 @@ mod tests {
             ended(&End::Exited(0), Ending::Stopped).0,
             Outcome::Cancelled
         );
+    }
+
+    #[test]
+    fn a_run_that_did_not_start_ends_as_its_stop_says_and_one_let_go_ends_dropped() {
+        use tokio::sync::oneshot;
+        let (sent, mut asked) = oneshot::channel::<Ending>();
+        assert_eq!(unstarted(asked.try_recv()), Ending::Running);
+        sent.send(Ending::Stopped).unwrap();
+        assert_eq!(unstarted(asked.try_recv()), Ending::Stopped);
+        let (dropped, mut closed) = oneshot::channel::<Ending>();
+        drop(dropped);
+        assert_eq!(unstarted(closed.try_recv()), Ending::Dropped);
     }
 
     #[test]

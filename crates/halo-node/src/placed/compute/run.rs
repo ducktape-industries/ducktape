@@ -19,6 +19,7 @@ pub(crate) enum Heard {
     Phase(Phase),
     Kept(Kept),
     Evicted(Evicted),
+    LetGo,
 }
 
 pub(crate) struct Asked {
@@ -137,15 +138,29 @@ fn wrapping<'a>(
     Ok(Wrapping::Bare)
 }
 
+async fn cleared(dir: &Path, leased: Result<Option<Lease>, String>, cache: Option<Arc<Cache>>) {
+    if let (Ok(Some(lease)), Some(cache)) = (leased, cache) {
+        let _ = backend::blocking(move || cache.release(lease, false)).await;
+    }
+    let gone = dir.to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(gone)).await;
+}
+
+async fn let_go(
+    dir: &Path,
+    leased: Result<Option<Lease>, String>,
+    cache: Option<Arc<Cache>>,
+) -> Heard {
+    cleared(dir, leased, cache).await;
+    Heard::LetGo
+}
+
 async fn evicted(
     dir: &Path,
     leased: Result<Option<Lease>, String>,
     cache: Option<Arc<Cache>>,
     tracked: &Tracked,
 ) -> Heard {
-    if let (Ok(Some(lease)), Some(cache)) = (leased, cache) {
-        let _ = backend::blocking(move || cache.release(lease, false)).await;
-    }
     let log = dir.join("log");
     let tail = backend::blocking(move || {
         backend::log_end(&log)
@@ -154,8 +169,7 @@ async fn evicted(
     })
     .await
     .unwrap_or_else(|error| format!("the log's last lines were not read: {error}"));
-    let gone = dir.to_path_buf();
-    let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(gone)).await;
+    cleared(dir, leased, cache).await;
     Heard::Evicted(Evicted {
         peak: tracked.peak(),
         tail,
@@ -220,17 +234,20 @@ async fn finished(
             backend::wait(child, kill, stop).await
         }
         Err(error) => {
+            let mut stop = stop;
             let why = format!("the run did not start: {error}");
             let log = std::fs::OpenOptions::new()
                 .append(true)
                 .open(dir.join("log"));
             let _ = log.and_then(|mut log| writeln!(log, "{why}"));
-            (End::Unwaited(why), Ending::Running)
+            (End::Unwaited(why), decide::unstarted(stop.try_recv()))
         }
     };
     tracked.waited();
-    if ending == Ending::Evicted {
-        return evicted(&dir, leased, cache.clone(), tracked).await;
+    match ending {
+        Ending::Evicted => return evicted(&dir, leased, cache.clone(), tracked).await,
+        Ending::Dropped => return let_go(&dir, leased, cache.clone()).await,
+        Ending::Running | Ending::Stopped => {}
     }
     let _ = heard.send(Heard::Phase(Phase::Keeping));
     let (mut outcome, exit_code, line) = decide::ended(&end, ending);
