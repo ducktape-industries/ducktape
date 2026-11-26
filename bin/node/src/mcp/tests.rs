@@ -5,7 +5,6 @@ use abi::{BlobId, Outcome, Refusal};
 use borsh_json::Interface;
 use borsh_json::discover;
 use borsh_json::tools::{Described, Told};
-use identity_contract::{Category, Kind, Profile, Standing};
 use serde_json::{Value, json};
 
 use super::{Landed, Network, serve};
@@ -430,32 +429,28 @@ fn a_file_is_written_as_its_chunks_then_one_commit_and_read_back_as_text() {
     assert_eq!(sizes, [files::CHUNK_SIZE as usize, 1]);
 }
 
-fn profile(kind: Kind) -> Profile {
-    Profile {
-        number: 60,
-        name: "scout".into(),
-        kind,
-    }
+fn profile(kind: Value) -> Value {
+    json!({"number": 60, "name": "scout", "kind": kind})
 }
 
 #[test]
 fn only_an_agent_accounts_key_is_served_and_any_other_is_refused_with_how_to_make_one() {
     let key = "ab";
-    let agent = Kind::Program {
-        manager: 21,
-        category: Category::Agent,
-        standing: Standing::Active,
-        script: None,
-    };
+    let agent = json!({"program": {
+        "manager": 21,
+        "category": "agent",
+        "standing": "active",
+        "script": null,
+    }});
     let (seated, manager) = super::agent(key, Some(profile(agent))).unwrap();
     assert_eq!((seated.number, manager), (60, 21));
-    let person = super::agent(key, Some(profile(Kind::User))).unwrap_err();
+    let person = super::agent(key, Some(profile(json!("user")))).unwrap_err();
     assert!(
         person.starts_with("the key ab acts as account 60 (scout), a person's own account. ducktape mcp signs only as an agent account"),
         "{person}"
     );
     assert!(person.contains("create_agent"), "{person}");
-    let system = super::agent(key, Some(profile(Kind::System("chat".into())))).unwrap_err();
+    let system = super::agent(key, Some(profile(json!({"system": "chat"})))).unwrap_err();
     assert!(system.contains("program chat's own account"), "{system}");
     let none = super::agent(key, None).unwrap_err();
     assert!(

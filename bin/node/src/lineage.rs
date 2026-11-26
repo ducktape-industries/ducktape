@@ -5,8 +5,7 @@ use abi::role;
 use host::Layer;
 use noded::{Client, Workspace};
 use programs_sdk::source::{SECTION, Source};
-use serde_json::json;
-use valset_contract::Motion;
+use serde_json::{Value, json};
 
 use crate::{Sentence as _, json as spoken};
 
@@ -15,10 +14,10 @@ const FORGE: &str = "forge";
 pub async fn checked(
     workspace: &Workspace,
     client: &Client,
-    motion: &Motion,
+    voted: Option<&(String, Vec<u8>)>,
     rollback: bool,
 ) -> Result<(), String> {
-    let Some(candidate) = set(motion)? else {
+    let Some(op) = programs_op(voted) else {
         return Ok(());
     };
     let status = client.status().await.sentence()?;
@@ -28,7 +27,14 @@ pub async fn checked(
         .bound(role::PROGRAMS)
         .map_err(|refusal| refusal.sentence)?
         .clone();
-    let sources = abi::encode(&programs_contract::Query::Sources);
+    let programs = spoken::interface(workspace, client, &programs_role).await?;
+    let decoded = programs
+        .decode_op(op)
+        .map_err(|fault| format!("the vote's op does not read as a programs op: {fault}"))?;
+    let Some(candidate) = set(&decoded)? else {
+        return Ok(());
+    };
+    let sources = programs.encode_query(&json!("sources")).sentence()?;
     let asked = spoken::ask(
         client,
         &key,
@@ -38,25 +44,25 @@ pub async fn checked(
         Layer::Preconfirmed,
     )
     .await?;
-    let programs_contract::Reply::Sources {
-        programs: running, ..
-    } = abi::decode(&asked).map_err(|refusal| refusal.sentence)?
-    else {
-        return Err("programs answered Sources with another reply".to_owned());
+    let answered = spoken::reply(&programs, &programs_role, &asked)?;
+    let Some(running) = answered["sources"]["programs"].as_array() else {
+        return Err(format!("programs answered Sources as {answered}"));
     };
     let Some(live) = running
-        .into_iter()
-        .find(|live| live.program == candidate.program)
+        .iter()
+        .find(|live| live["program"].as_str() == Some(candidate.program.as_str()))
     else {
         return Ok(());
     };
-    if live.code == candidate.code {
+    if live["code"] == candidate.code {
         return Ok(());
     }
     let refused = |why: &str| format!("Set {} refused: {why}", candidate.program);
-    let live_source = live_source(&candidate.program, live.source)?;
+    let live_source = live_source(&candidate.program, &live["source"])?;
+    let code = crate::blob_of(&candidate.code)
+        .ok_or_else(|| refused(&format!("its code {} is no blob id", candidate.code)))?;
     let framed = client
-        .blob(candidate.code)
+        .blob(code)
         .await
         .sentence()?
         .ok_or_else(|| refused("the node holds no candidate code"))?;
@@ -118,6 +124,19 @@ pub async fn checked(
     )
 }
 
+#[derive(Debug, PartialEq)]
+struct Candidate {
+    program: String,
+    code: Value,
+}
+
+fn programs_op(voted: Option<&(String, Vec<u8>)>) -> Option<&[u8]> {
+    match voted {
+        Some((voted, op)) if voted == role::PROGRAMS => Some(op),
+        _ => None,
+    }
+}
+
 fn forge_holds(program: &str, asked: node_client::Result<Vec<u8>>) -> Result<bool, String> {
     match asked {
         Ok(_) => Ok(true),
@@ -130,37 +149,45 @@ fn forge_holds(program: &str, asked: node_client::Result<Vec<u8>>) -> Result<boo
     }
 }
 
-fn live_source(
-    program: &str,
-    provenance: programs_contract::Provenance,
-) -> Result<Option<Source>, String> {
-    match provenance {
-        programs_contract::Provenance::Commit(source) => Ok(Some(source)),
-        programs_contract::Provenance::Unstamped => Ok(None),
-        programs_contract::Provenance::Unread(why) => Err(format!(
+fn live_source(program: &str, provenance: &Value) -> Result<Option<Source>, String> {
+    if provenance == "unstamped" {
+        return Ok(None);
+    }
+    if let Some(why) = provenance.get("unread") {
+        return Err(format!(
             "Set {program} refused: live Sources does not read its code: {why}"
+        ));
+    }
+    let source = &provenance["commit"];
+    match (source["repo"].as_str(), source["commit"].as_str()) {
+        (Some(repo), Some(commit)) => Ok(Some(Source {
+            repo: repo.to_owned(),
+            commit: commit.to_owned(),
+        })),
+        _ => Err(format!(
+            "Set {program} refused: live Sources reads its code as {provenance}"
         )),
     }
 }
 
-fn set(motion: &Motion) -> Result<Option<programs_contract::Entry>, String> {
-    let Motion::Role { role: voted, op } = motion else {
-        return Ok(None);
+fn set(op: &Value) -> Result<Option<Candidate>, String> {
+    let change = match (op.get("schedule_over"), op.get("schedule_over_in")) {
+        (Some(over), _) => &over["scheduled"]["change"],
+        (_, Some(over_in)) => &over_in["change"],
+        _ => return Ok(None),
     };
-    if voted != role::PROGRAMS {
-        return Ok(None);
-    }
-    let change =
-        match abi::decode::<programs_contract::Op>(op).map_err(|refusal| refusal.sentence)? {
-            programs_contract::Op::ScheduleOver { scheduled, .. } => scheduled.change,
-            programs_contract::Op::ScheduleOverIn { change, .. } => change,
-            _ => return Ok(None),
-        };
-    Ok(match change {
-        programs_contract::Change::Set(entry)
-        | programs_contract::Change::Publish { entry, .. } => Some(entry),
-        _ => None,
-    })
+    let entry = match (change.get("set"), change.get("publish")) {
+        (Some(entry), _) => entry,
+        (_, Some(publish)) => &publish["entry"],
+        _ => return Ok(None),
+    };
+    let Some(program) = entry["program"].as_str() else {
+        return Err(format!("the programs op names no program: {op}"));
+    };
+    Ok(Some(Candidate {
+        program: program.to_owned(),
+        code: entry["code"].clone(),
+    }))
 }
 
 fn verdict(
@@ -188,62 +215,47 @@ fn verdict(
 
 #[cfg(test)]
 mod tests {
-    use abi::BlobId;
     use clap::Parser as _;
-    use valset_contract::Motion;
-
     use programs_sdk::source::Source;
+    use serde_json::json;
 
-    use super::{forge_holds, live_source, set, verdict};
+    use super::{Candidate, forge_holds, live_source, programs_op, set, verdict};
     use crate::{Cli, Verb};
 
-    fn entry() -> programs_contract::Entry {
-        programs_contract::Entry {
-            program: "chat".into(),
-            code: BlobId::Sha256([7; 32]),
-            params: Vec::new(),
-        }
+    fn entry() -> serde_json::Value {
+        json!({"program": "chat", "code": {"sha256": "07".repeat(32)}, "params": ""})
     }
 
-    fn voted(role: &str, op: &programs_contract::Op) -> Motion {
-        Motion::Role {
-            role: role.into(),
-            op: abi::encode(op),
+    fn candidate() -> Candidate {
+        Candidate {
+            program: "chat".into(),
+            code: json!({"sha256": "07".repeat(32)}),
         }
     }
 
     #[test]
     fn only_a_programs_set_or_publish_voted_through_the_programs_role_is_held_to_live_sources() {
-        let over = programs_contract::Op::ScheduleOver {
-            scheduled: programs_contract::Scheduled {
-                height: 9,
-                change: programs_contract::Change::Set(entry()),
-            },
-            expected: None,
-        };
-        let over_in = programs_contract::Op::ScheduleOverIn {
-            blocks: 60,
-            change: programs_contract::Change::Set(entry()),
-            expected: None,
-        };
-        assert_eq!(set(&voted("programs", &over)).unwrap(), Some(entry()));
-        assert_eq!(set(&voted("programs", &over_in)).unwrap(), Some(entry()));
-        let publish = programs_contract::Op::ScheduleOverIn {
-            blocks: 60,
-            change: programs_contract::Change::Publish {
-                entry: entry(),
-                roles: Vec::new(),
-            },
-            expected: None,
-        };
-        assert_eq!(set(&voted("programs", &publish)).unwrap(), Some(entry()));
-        assert_eq!(set(&voted("halo", &over)).unwrap(), None);
-        assert_eq!(set(&Motion::Door { open: true }).unwrap(), None);
-        let unreadable = Motion::Role {
-            role: "programs".into(),
-            op: vec![0xff],
-        };
-        assert!(set(&unreadable).is_err());
+        let over = json!({"schedule_over": {
+            "scheduled": {"height": 9, "change": {"set": entry()}},
+            "expected": null,
+        }});
+        let over_in = json!({"schedule_over_in": {
+            "blocks": 60, "change": {"set": entry()}, "expected": null,
+        }});
+        let publish = json!({"schedule_over_in": {
+            "blocks": 60, "change": {"publish": {"entry": entry(), "roles": []}}, "expected": null,
+        }});
+        assert_eq!(set(&over).unwrap(), Some(candidate()));
+        assert_eq!(set(&over_in).unwrap(), Some(candidate()));
+        assert_eq!(set(&publish).unwrap(), Some(candidate()));
+        assert_eq!(set(&json!({"cancel": {"program": "chat"}})).unwrap(), None);
+        let remove = json!({"schedule_over_in": {"blocks": 60, "change": {"remove": "chat"}, "expected": null}});
+        assert_eq!(set(&remove).unwrap(), None);
+        assert!(set(&json!({"schedule_over_in": {"change": {"set": {}}}})).is_err());
+        let programs = ("programs".to_owned(), vec![1]);
+        assert_eq!(programs_op(Some(&programs)), Some(&[1][..]));
+        assert_eq!(programs_op(Some(&("halo".to_owned(), vec![1]))), None);
+        assert_eq!(programs_op(None), None);
     }
 
     #[test]
@@ -252,15 +264,13 @@ mod tests {
             repo: "programs".into(),
             commit: "a1".into(),
         };
-        let commit = programs_contract::Provenance::Commit(stamped.clone());
-        assert_eq!(live_source("chat", commit), Ok(Some(stamped)));
-        assert_eq!(
-            live_source("arcade", programs_contract::Provenance::Unstamped),
-            Ok(None)
-        );
-        let unread = programs_contract::Provenance::Unread("its blob is not held here".into());
-        let refused = live_source("chat", unread).unwrap_err();
+        let commit = json!({"commit": {"repo": "programs", "commit": "a1"}});
+        assert_eq!(live_source("chat", &commit), Ok(Some(stamped)));
+        assert_eq!(live_source("arcade", &json!("unstamped")), Ok(None));
+        let unread = json!({"unread": "its blob is not held here"});
+        let refused = live_source("chat", &unread).unwrap_err();
         assert!(refused.contains("its blob is not held here"), "{refused}");
+        assert!(live_source("chat", &json!({"commit": {}})).is_err());
     }
 
     #[test]

@@ -7,12 +7,11 @@ mod tests;
 
 use std::collections::BTreeMap;
 
-use abi::{BlobId, Outcome};
+use abi::{AccountNumber, BlobId, Outcome};
 use borsh_json::discover::{self, Ask, Refusal, Side};
 use borsh_json::spoken;
 use futures::StreamExt as _;
 use futures::stream::FuturesUnordered;
-use identity_contract::{AccountNumber, Kind, Profile};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -46,31 +45,46 @@ pub(crate) struct Landed {
     pub outcome: Outcome,
 }
 
-pub(crate) fn agent(
-    key: &str,
-    profile: Option<Profile>,
-) -> Result<(Profile, AccountNumber), String> {
+#[derive(Debug)]
+pub(crate) struct Profile {
+    pub number: AccountNumber,
+    pub name: String,
+}
+
+pub(crate) fn agent(key: &str, profile: Option<Value>) -> Result<(Profile, AccountNumber), String> {
     let Some(profile) = profile else {
         return Err(format!(
             "the key {key} acts as no account. {AGENTS_ONLY}: make one with identity's create_agent from your own account, give it this key with identity's add_key (`ducktape wallet consent --account <agent>` with this key active signs its consent), then start ducktape mcp again"
         ));
     };
-    let (number, name) = (profile.number, profile.name.clone());
-    match &profile.kind {
-        Kind::Program { manager, .. } => {
-            let manager = *manager;
-            Ok((profile, manager))
-        }
-        Kind::User => Err(format!(
-            "the key {key} acts as account {number} ({name}), a person's own account. {AGENTS_ONLY}: make an agent with identity's create_agent and give it a key of its own with add_key"
-        )),
-        Kind::System(program) => Err(format!(
-            "the key {key} acts as account {number}, program {program}'s own account. {AGENTS_ONLY}"
-        )),
-        Kind::Foreign { link, .. } => Err(format!(
-            "the key {key} acts as account {number} ({name}), a user of the network over link {link}. {AGENTS_ONLY}"
-        )),
+    let (Some(number), Some(name)) = (profile["number"].as_u64(), profile["name"].as_str()) else {
+        return Err(format!(
+            "identity answered the key {key}'s profile as {profile}"
+        ));
+    };
+    let name = name.to_owned();
+    let kind = &profile["kind"];
+    if let Some(manager) = kind["program"]["manager"].as_u64() {
+        return Ok((Profile { number, name }, manager));
     }
+    Err(
+        match (kind.as_str(), kind.get("system"), kind.get("foreign")) {
+            (Some("user"), _, _) => format!(
+                "the key {key} acts as account {number} ({name}), a person's own account. {AGENTS_ONLY}: make an agent with identity's create_agent and give it a key of its own with add_key"
+            ),
+            (_, Some(program), _) => format!(
+                "the key {key} acts as account {number}, program {}'s own account. {AGENTS_ONLY}",
+                program.as_str().unwrap_or_default()
+            ),
+            (_, _, Some(foreign)) => format!(
+                "the key {key} acts as account {number} ({name}), a user of the network over link {}. {AGENTS_ONLY}",
+                foreign["link"]
+            ),
+            _ => format!(
+                "the key {key} acts as account {number} ({name}), whose kind identity answers as {kind}. {AGENTS_ONLY}"
+            ),
+        },
+    )
 }
 
 pub(crate) trait Network {

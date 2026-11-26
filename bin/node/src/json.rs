@@ -363,6 +363,7 @@ pub struct Consenting {
 }
 
 pub async fn consent(
+    workspace: &Workspace,
     client: &Client,
     signer: &ed25519::PrivateKey,
     asked: Consenting,
@@ -384,8 +385,10 @@ pub async fn consent(
         .bound(role::IDENTITY)
         .map_err(|refusal| refusal.sentence)?
         .to_owned();
-    let query = identity_contract::Query::Generation { key: key.clone() };
-    let request = abi::encode(&query);
+    let identity = interface(workspace, client, &program).await?;
+    let request = identity
+        .encode_query(&json!({"generation": {"key": hex::encode(&key)}}))
+        .sentence()?;
     let answer = ask(
         client,
         signer,
@@ -395,9 +398,11 @@ pub async fn consent(
         Layer::Preconfirmed,
     )
     .await?;
-    let generation = match abi::decode(&answer).map_err(|refusal| refusal.sentence)? {
-        identity_contract::Reply::Generation(generation) => generation,
-        _ => return Err(format!("program {program} answered no generation")),
+    let replied = reply(&identity, &program, &answer)?;
+    let Some(generation) = replied["generation"].as_u64() else {
+        return Err(format!(
+            "program {program} answered {replied}, not a generation"
+        ));
     };
     let expires_at = asked.expires.unwrap_or(u64::MAX);
     let admission = identity_contract::Admission {

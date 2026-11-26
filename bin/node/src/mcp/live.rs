@@ -1,12 +1,12 @@
 //! The node `ducktape mcp` speaks to: each program's live code and the sections it carries, the
 //! active wallet key's signed queries and ops, and chunk blobs put through the node's upload.
-use abi::{BlobId, Outcome, role};
+use abi::{AccountNumber, BlobId, Outcome, role};
 use commonware_cryptography::{Signer as _, ed25519};
 use host::Layer;
-use identity_contract::{AccountNumber, Query, Reply};
 use node::Frame;
 use noded::wire::Status;
 use noded::{Client, Workspace};
+use serde_json::{Value, json};
 
 use super::{Landed, Network};
 use crate::json::{self, Code};
@@ -77,9 +77,10 @@ impl Live<'_> {
         &self,
         status: &Status,
         program: &str,
-        query: &Query,
-    ) -> Result<Reply, String> {
-        let request = abi::encode(query);
+        query: Value,
+    ) -> Result<Value, String> {
+        let identity = json::interface(self.workspace, self.client, program).await?;
+        let request = identity.encode_query(&query).sentence()?;
         let answer = json::ask(
             self.client,
             &self.key,
@@ -89,7 +90,7 @@ impl Live<'_> {
             Layer::Preconfirmed,
         )
         .await?;
-        abi::decode(&answer).map_err(|refusal| refusal.sentence)
+        json::reply(&identity, program, &answer)
     }
 
     async fn account(&self) -> Result<(String, AccountNumber), String> {
@@ -99,22 +100,31 @@ impl Live<'_> {
             .bound(role::IDENTITY)
             .map_err(|refusal| refusal.sentence)?
             .to_string();
-        let key = self.key.public_key().as_ref().to_vec();
-        let Reply::Number(number) = self
-            .identity(&status, &program, &Query::OfKey { key })
-            .await?
-        else {
-            return Err(format!("program {program} answered no account"));
+        let of_key = json!({"of_key": {"key": self.public()}});
+        let answered = self.identity(&status, &program, of_key).await?;
+        let Some(number) = answered.get("number") else {
+            return Err(format!("program {program} answered no account: {answered}"));
         };
+        let number =
+            match number {
+                Value::Null => None,
+                number => Some(number.as_u64().ok_or_else(|| {
+                    format!("program {program} answered {answered}, not an account")
+                })?),
+            };
         let profile = match number {
             None => None,
-            Some(number) => match self
-                .identity(&status, &program, &Query::Profile { number })
-                .await?
-            {
-                Reply::Profile(profile) => profile,
-                _ => return Err(format!("program {program} answered no profile")),
-            },
+            Some(number) => {
+                let asked = json!({"profile": {"number": number}});
+                let answered = self.identity(&status, &program, asked).await?;
+                match answered.get("profile") {
+                    Some(Value::Null) => None,
+                    Some(profile) => Some(profile.clone()),
+                    None => {
+                        return Err(format!("program {program} answered no profile: {answered}"));
+                    }
+                }
+            }
         };
         let (profile, manager) = super::agent(&self.public(), profile)?;
         let whom = format!(

@@ -22,7 +22,6 @@ futures = { workspace = true }
 hex = "0.4"
 host = { workspace = true }
 identity-contract = { workspace = true }
-valset-contract = { workspace = true }
 keyscheme = { workspace = true }
 keystore = { workspace = true }
 node = { workspace = true }
@@ -31,7 +30,6 @@ noded = { workspace = true }
 node-client = { workspace = true }
 node-home = { workspace = true }
 light = { workspace = true }
-programs-contract = { workspace = true }
 programs-sdk = { workspace = true }
 rand = { version = "0.10", features = ["sys_rng"] }
 rand_core = { workspace = true }
@@ -49,6 +47,7 @@ tikv-jemallocator = { workspace = true }
 
 [dev-dependencies]
 halo-contract = { workspace = true }
+valset-contract = { workspace = true }
 borsh = { workspace = true }
 fixture-wasm = { workspace = true }
 live-wire = { workspace = true }

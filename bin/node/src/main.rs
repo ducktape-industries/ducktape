@@ -12,7 +12,6 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::PathBuf;
 
 use abi::carrier::valset::{Grant, Invite};
-use abi::kernel::validators::QueryPolicy;
 use abi::{BlobId, HashKind, Outcome, Receipt, Scheme, role};
 use clap::{Args, Parser, Subcommand};
 use commonware_cryptography::{Signer as _, ed25519};
@@ -27,7 +26,6 @@ use noded::{
     Client, ConsensusSettings, CpuList, Endpoint, HaloConfig, LoadConfig, LoadSettings, Logs,
     NodeConfig, Settings, Upload, Workspace,
 };
-use valset_contract::{Motion, Op, Voted};
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[global_allocator]
@@ -733,7 +731,10 @@ enum ProgramsVote {
     ScheduleOver {
         #[command(flatten)]
         set: ScheduledSet,
-        #[arg(long, help = "print the op's bytes as hex and send nothing")]
+        #[arg(
+            long,
+            help = "print the op as the JSON `ducktape op` takes and send nothing"
+        )]
         print: bool,
         #[arg(long, help = ROLLBACK)]
         rollback: bool,
@@ -784,24 +785,23 @@ struct ScheduledSet {
 }
 
 impl ScheduledSet {
-    fn op(self) -> Result<Vec<u8>, String> {
+    fn op(self) -> Result<serde_json::Value, String> {
         let expected = match self.expected.as_str() {
-            "none" => None,
-            code => Some(blob_id(code)?),
+            "none" => serde_json::Value::Null,
+            code => blob_json(&blob_id(code)?),
         };
-        let entry = programs_contract::Entry {
-            program: self.program,
-            code: self.code,
-            params: hex::decode(&self.params).sentence()?,
-        };
-        let scheduled = programs_contract::Scheduled {
-            height: self.at,
-            change: programs_contract::Change::Set(entry),
-        };
-        Ok(abi::encode(&programs_contract::Op::ScheduleOver {
-            scheduled,
-            expected,
-        }))
+        hex::decode(&self.params).sentence()?;
+        Ok(serde_json::json!({"schedule_over": {
+            "scheduled": {
+                "height": self.at,
+                "change": {"set": {
+                    "program": self.program,
+                    "code": blob_json(&self.code),
+                    "params": self.params.to_ascii_lowercase(),
+                }},
+            },
+            "expected": expected,
+        }}))
     }
 }
 
@@ -905,11 +905,11 @@ enum Queries {
     Open,
 }
 
-impl From<Queries> for QueryPolicy {
-    fn from(queries: Queries) -> QueryPolicy {
-        match queries {
-            Queries::Signed => QueryPolicy::Signed,
-            Queries::Open => QueryPolicy::Open,
+impl Queries {
+    fn spoken(self) -> &'static str {
+        match self {
+            Queries::Signed => "signed",
+            Queries::Open => "open",
         }
     }
 }
@@ -1138,7 +1138,7 @@ fn execute(cli: Cli) -> Result<(), String> {
         Verb::Vote(VoteVerb::Programs(ProgramsVote::ScheduleOver {
             set, print: true, ..
         })) => {
-            println!("{}", hex::encode(set.op()?));
+            println!("{}", set.op()?);
             Ok(())
         }
         verb => {
@@ -1427,29 +1427,35 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
         }
         Verb::Vote(verb) => {
             let rollback = verb.rollback();
-            let motion = motion(verb)?;
-            lineage::checked(workspace, client, &motion, rollback).await?;
-            let (height, output) = membership(workspace, client, Op::Vote(motion)).await?;
-            match abi::decode(&output).map_err(|refusal| refusal.sentence)? {
-                Voted::Counted { votes, needed } => {
-                    println!("counted {votes} of {needed} at block {height}")
-                }
-                Voted::Enacted => println!("enacted at block {height}"),
+            let motion = motion(workspace, client, verb).await?;
+            lineage::checked(workspace, client, motion.role.as_ref(), rollback).await?;
+            let vote = serde_json::json!({ "vote": motion.json });
+            let (height, answered) = membership(workspace, client, vote).await?;
+            let voted = &answered["returned"];
+            match (voted.as_str(), voted.get("counted")) {
+                (Some("enacted"), _) => println!("enacted at block {height}"),
+                (_, Some(counted)) => println!(
+                    "counted {} of {} at block {height}",
+                    counted["votes"], counted["needed"]
+                ),
+                _ => println!("voted at block {height}; valset answered {answered}"),
             }
             Ok(())
         }
         Verb::Leave => {
-            let (height, _) = membership(workspace, client, Op::Leave).await?;
+            let (height, _) = membership(workspace, client, serde_json::json!("leave")).await?;
             println!("left at block {height}");
             Ok(())
         }
         Verb::Halo { halo } => {
-            let (height, _) = membership(workspace, client, Op::SetHalo { halo }).await?;
+            let set_halo = serde_json::json!({ "set_halo": { "halo": halo } });
+            let (height, _) = membership(workspace, client, set_halo).await?;
             println!("halo address registered at block {height}");
             Ok(())
         }
         Verb::ClearHalo => {
-            let (height, _) = membership(workspace, client, Op::ClearHalo).await?;
+            let clear = serde_json::json!("clear_halo");
+            let (height, _) = membership(workspace, client, clear).await?;
             println!("halo address cleared at block {height}");
             Ok(())
         }
@@ -1473,7 +1479,7 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
                 network,
                 expires,
             };
-            json::print(&json::consent(client, &signer, asked).await?);
+            json::print(&json::consent(workspace, client, &signer, asked).await?);
             Ok(())
         }
         Verb::Sign {
@@ -1623,14 +1629,16 @@ fn print_receipt(at: &str, receipt: Receipt) {
 async fn membership(
     workspace: &Workspace,
     client: &Client,
-    op: Op,
-) -> Result<(u64, Vec<u8>), String> {
+    op: serde_json::Value,
+) -> Result<(u64, serde_json::Value), String> {
     let status = client.status().await.sentence()?;
     let identity = workspace.identity().sentence()?;
     let role = status
         .roles
         .bound(role::VALIDATORS)
         .map_err(|refusal| refusal.sentence)?;
+    let valset = json::interface(workspace, client, role).await?;
+    let payload = valset.encode_op(&op).sentence()?;
     let frame = Frame::sign_as(
         CLIENT,
         &identity,
@@ -1638,26 +1646,26 @@ async fn membership(
         status.anchor(),
         Some(salt()),
         role,
-        abi::encode(&op),
+        payload.clone(),
     );
     let (height, receipt) = client.land(&frame).await.sentence()?;
     match receipt.outcome {
         Outcome::Applied { output } => {
             if let (
-                Op::Vote(Motion::Role { .. }),
+                Some(_),
                 Some(Receipt {
                     program,
                     outcome: Outcome::Rejected(refusal),
                     ..
                 }),
-            ) = (&op, receipt.nested.first())
+            ) = (op["vote"].get("role"), receipt.nested.first())
             {
                 return Err(format!(
                     "refused at block {height}: {program}: {}: {}",
                     refusal.reason, refusal.sentence
                 ));
             }
-            Ok((height, output))
+            Ok((height, valset.returned(role, &payload, &output)))
         }
         Outcome::Rejected(refusal) => Err(format!(
             "refused at block {height}: {}: {}",
@@ -1666,26 +1674,49 @@ async fn membership(
     }
 }
 
-fn motion(verb: VoteVerb) -> Result<Motion, String> {
-    let key = |hex: String| hex::decode(hex).sentence();
+struct Motion {
+    json: serde_json::Value,
+    role: Option<(String, Vec<u8>)>,
+}
+
+async fn motion(workspace: &Workspace, client: &Client, verb: VoteVerb) -> Result<Motion, String> {
+    let key = |hex: String| hex::decode(&hex).map(|_| hex).sentence();
+    let plain = |json: serde_json::Value| Motion { json, role: None };
     Ok(match verb {
-        VoteVerb::Promote { key: member } => Motion::Promote { key: key(member)? },
-        VoteVerb::Demote { key: member } => Motion::Demote { key: key(member)? },
-        VoteVerb::Remove { key: member } => Motion::Remove { key: key(member)? },
-        VoteVerb::Open => Motion::Door { open: true },
-        VoteVerb::Close => Motion::Door { open: false },
-        VoteVerb::Role { role, op, .. } => Motion::Role {
-            role,
-            op: bytes(op)?,
-        },
-        VoteVerb::Queries { policy } => Motion::Queries {
-            policy: policy.into(),
-        },
-        VoteVerb::Programs(ProgramsVote::ScheduleOver { set, .. }) => Motion::Role {
-            role: role::PROGRAMS.to_owned(),
-            op: set.op()?,
-        },
+        VoteVerb::Promote { key: member } => {
+            plain(serde_json::json!({ "promote": { "key": key(member)? } }))
+        }
+        VoteVerb::Demote { key: member } => {
+            plain(serde_json::json!({ "demote": { "key": key(member)? } }))
+        }
+        VoteVerb::Remove { key: member } => {
+            plain(serde_json::json!({ "remove": { "key": key(member)? } }))
+        }
+        VoteVerb::Open => plain(serde_json::json!({ "door": { "open": true } })),
+        VoteVerb::Close => plain(serde_json::json!({ "door": { "open": false } })),
+        VoteVerb::Role { role, op, .. } => voted(role, bytes(op)?),
+        VoteVerb::Queries { policy } => {
+            plain(serde_json::json!({ "queries": { "policy": policy.spoken() } }))
+        }
+        VoteVerb::Programs(ProgramsVote::ScheduleOver { set, .. }) => {
+            let status = client.status().await.sentence()?;
+            let programs = status
+                .roles
+                .bound(role::PROGRAMS)
+                .map_err(|refusal| refusal.sentence)?;
+            let interface = json::interface(workspace, client, programs).await?;
+            let op = interface.encode_op(&set.op()?).sentence()?;
+            voted(role::PROGRAMS.to_owned(), op)
+        }
     })
+}
+
+fn voted(role: String, op: Vec<u8>) -> Motion {
+    let json = serde_json::json!({ "role": { "role": role, "op": hex::encode(&op) } });
+    Motion {
+        json,
+        role: Some((role, op)),
+    }
 }
 
 fn registered_halo(text: &str) -> Result<String, String> {
@@ -2088,6 +2119,22 @@ fn blob_text(id: &BlobId) -> String {
     format!("{kind}:{}", hex::encode(id.digest()))
 }
 
+fn blob_json(id: &BlobId) -> serde_json::Value {
+    let text = blob_text(id);
+    let (kind, digest) = text.split_once(':').unwrap_or((text.as_str(), ""));
+    let mut named = serde_json::Map::new();
+    named.insert(
+        kind.to_owned(),
+        serde_json::Value::String(digest.to_owned()),
+    );
+    serde_json::Value::Object(named)
+}
+
+fn blob_of(value: &serde_json::Value) -> Option<BlobId> {
+    let (kind, digest) = value.as_object()?.iter().next()?;
+    blob_id(&format!("{kind}:{}", digest.as_str()?)).ok()
+}
+
 fn blob_id(text: &str) -> Result<BlobId, String> {
     let (kind, digest) = text
         .split_once(':')
@@ -2125,8 +2172,8 @@ mod tests {
     use std::num::NonZeroU64;
 
     use super::{
-        Cli, ConsensusSettings, CpuList, LoadSettings, Motion, Scheme, Settings, Verb, WalletVerb,
-        halo_bound, motion,
+        Cli, ConsensusSettings, CpuList, LoadSettings, ProgramsVote, Scheme, Settings, Verb,
+        VoteVerb, WalletVerb, halo_bound,
     };
 
     #[test]
@@ -2230,8 +2277,9 @@ mod tests {
     }
 
     #[test]
-    fn a_programs_schedule_over_from_flags_is_the_set_byte_for_byte_and_none_expects_a_free_name() {
-        let vote = |expected: &str, params: &str| {
+    fn a_programs_schedule_over_from_flags_is_the_set_as_programs_reads_it_and_none_expects_a_free_name()
+     {
+        let op = |expected: &str, params: &str| {
             let parsed = Cli::try_parse_from([
                 "ducktape",
                 "vote",
@@ -2249,43 +2297,36 @@ mod tests {
                 params,
             ])
             .unwrap();
-            let Verb::Vote(verb) = parsed.verb else {
-                panic!("not a vote");
+            let Verb::Vote(VoteVerb::Programs(ProgramsVote::ScheduleOver { set, .. })) =
+                parsed.verb
+            else {
+                panic!("not a programs schedule-over");
             };
-            motion(verb)
+            set.op()
         };
         let live = "sha256:1e4d25ba830def4c9f5ef690d4dfed9b6994c9ced476fae329b7e40ea762f9fd";
-        let swap = vote(live, "");
-        let Ok(Motion::Role { role, op }) = swap else {
-            panic!("not a role motion");
-        };
-        assert_eq!(role, "programs");
         assert_eq!(
-            hex::encode(&op),
-            "03e4b006000000000000080000006964656e7469747900d7b70d38569bb0358681a14b5b7e9c24e38a4492e3ab3c1ccb1108fcb9b1370c0000000001001e4d25ba830def4c9f5ef690d4dfed9b6994c9ced476fae329b7e40ea762f9fd"
+            op(live, "").unwrap(),
+            serde_json::json!({"schedule_over": {
+                "scheduled": {"height": 438500, "change": {"set": {
+                    "program": "identity",
+                    "code": {"sha256": "d7b70d38569bb0358681a14b5b7e9c24e38a4492e3ab3c1ccb1108fcb9b1370c"},
+                    "params": "",
+                }}},
+                "expected": {"sha256": "1e4d25ba830def4c9f5ef690d4dfed9b6994c9ced476fae329b7e40ea762f9fd"},
+            }})
         );
-        let decoded: programs_contract::Op = abi::decode(&op).unwrap();
-        assert_eq!(abi::encode(&decoded), op);
-        let Ok(Motion::Role { op: fresh, .. }) = vote("none", "") else {
-            panic!("not a role motion");
-        };
-        let fresh: programs_contract::Op = abi::decode(&fresh).unwrap();
-        assert!(matches!(
-            fresh,
-            programs_contract::Op::ScheduleOver { expected: None, .. }
-        ));
-        assert!(vote(&live["sha256:".len()..], "").is_err());
-        let Ok(Motion::Role { op: carried, .. }) = vote(live, "0aff") else {
-            panic!("not a role motion");
-        };
-        let carried: programs_contract::Op = abi::decode(&carried).unwrap();
-        let programs_contract::Op::ScheduleOver { scheduled, .. } = carried else {
-            panic!("not a schedule-over");
-        };
-        let programs_contract::Change::Set(entry) = scheduled.change else {
-            panic!("not a set");
-        };
-        assert_eq!(entry.params, [0x0a, 0xff]);
+        let fresh = op("none", "").unwrap();
+        assert_eq!(fresh["schedule_over"]["expected"], serde_json::Value::Null);
+        assert!(op(&live["sha256:".len()..], "").is_err());
+        let carried = op(live, "0AFF").unwrap();
+        assert_eq!(
+            carried["schedule_over"]["scheduled"]["change"]["set"]["params"],
+            "0aff"
+        );
+        assert!(op(live, "0g").is_err());
+        let code = super::blob_id(live).unwrap();
+        assert_eq!(super::blob_of(&super::blob_json(&code)), Some(code));
     }
 
     #[test]
