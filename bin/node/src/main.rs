@@ -733,7 +733,7 @@ enum ProgramsVote {
         set: ScheduledSet,
         #[arg(
             long,
-            help = "print the op as the JSON `ducktape op` takes and send nothing"
+            help = "print the op's bytes as hex, encoded through the node's live programs schema, and send nothing"
         )]
         print: bool,
         #[arg(long, help = ROLLBACK)]
@@ -1135,12 +1135,6 @@ fn execute(cli: Cli) -> Result<(), String> {
             );
             Ok(())
         }
-        Verb::Vote(VoteVerb::Programs(ProgramsVote::ScheduleOver {
-            set, print: true, ..
-        })) => {
-            println!("{}", set.op()?);
-            Ok(())
-        }
         verb => {
             let client = client(&workspace, cli.node)?;
             client_runtime()?.block_on(talk(&workspace, &client, verb))
@@ -1427,7 +1421,15 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
         }
         Verb::Vote(verb) => {
             let rollback = verb.rollback();
+            let print = matches!(
+                verb,
+                VoteVerb::Programs(ProgramsVote::ScheduleOver { print: true, .. })
+            );
             let motion = motion(workspace, client, verb).await?;
+            if let (true, Some((_, op))) = (print, &motion.role) {
+                println!("{}", hex::encode(op));
+                return Ok(());
+            }
             lineage::checked(workspace, client, motion.role.as_ref(), rollback).await?;
             let vote = serde_json::json!({ "vote": motion.json });
             let (height, answered) = membership(workspace, client, vote).await?;
