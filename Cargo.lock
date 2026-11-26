@@ -2598,7 +2598,7 @@ dependencies = [
 [[package]]
 name = "halo-contract"
 version = "0.1.0"
-source = "git+duck://duckpond-725bcad1/forge/programs?rev=6e76eb8f01ae5b3d3408f273ddd25bac57054568#6e76eb8f01ae5b3d3408f273ddd25bac57054568"
+source = "git+duck://duckpond-725bcad1/forge/programs?rev=49316e6dbe432bf4035370d204b2644fff381bb1#49316e6dbe432bf4035370d204b2644fff381bb1"
 dependencies = [
  "abi",
  "borsh",
