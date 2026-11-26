@@ -1,6 +1,7 @@
 // The changes and heads sockets.
 
 use super::*;
+use noded::wire::Pushed;
 
 #[test]
 fn a_changes_subscriber_that_closes_is_answered() {
@@ -353,6 +354,56 @@ fn a_changes_stream_left_unread_past_two_epochs_stays_open_and_misses_no_block()
         }
         let contiguous = heights.windows(2).all(|pair| pair[1] == pair[0] + 1);
         assert!(contiguous, "{heights:?}");
+        seat.admin(&client, Admin::Shutdown).await;
+    });
+    live.thread.join().unwrap();
+}
+
+#[test]
+fn a_follow_is_seeded_at_its_first_reading_and_then_carries_each_later_write_once() {
+    apart!();
+    let root = tempfile::tempdir().unwrap();
+    let seat = Seat::new(root.path(), "n0");
+    let founding = founding(root.path(), &[&seat], EPOCH_LENGTH);
+    seat.init(&founding);
+    let live = seat.start();
+    let client = live.client.clone();
+
+    client_runtime().block_on(async {
+        let mut follow = client.follow(host::RECENT, &[Vec::new()]).await.unwrap();
+        let newest = |held: &BTreeMap<Vec<u8>, Vec<u8>>| {
+            let key = held
+                .keys()
+                .next_back()
+                .expect("the recent table is never empty");
+            u64::from_be_bytes(key.as_slice().try_into().unwrap())
+        };
+        let mut held = BTreeMap::new();
+        let mut seeded = None;
+        let mut blocks = 0;
+        while blocks < 3 {
+            match follow.next().await.unwrap().unwrap() {
+                Pushed::Seed { entries, .. } => {
+                    assert!(seeded.is_none(), "every seed page comes before its end");
+                    held.extend(entries);
+                }
+                Pushed::Seeded { height } => seeded = Some((height, newest(&held))),
+                Pushed::Block { height, writes, .. } => {
+                    let (at, recorded) = seeded.expect("the seed ends before the first block");
+                    assert!(height > at, "block {height} is not past the seed at {at}");
+                    for (key, value) in writes {
+                        match value {
+                            Some(value) => held.insert(key, value),
+                            None => held.remove(&key),
+                        };
+                    }
+                    let moved = newest(&held) - recorded;
+                    assert_eq!(moved, height - at, "block {height}, seeded at {at}");
+                    blocks += 1;
+                }
+                Pushed::Answer { .. } | Pushed::Flushed { .. } => {}
+            }
+        }
         seat.admin(&client, Admin::Shutdown).await;
     });
     live.thread.join().unwrap();

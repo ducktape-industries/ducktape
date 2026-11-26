@@ -138,7 +138,11 @@ async fn a_held_placement_is_handed_no_head_and_the_next_covers_the_heights_betw
 async fn a_refused_runs_window_is_handed_once_while_unheld_and_the_next_head_covers_the_rest() {
     let handing = Handing::new(3);
     assert_eq!(handing.hand(5), head(5, 3));
-    handing.leave(3, 5, "the node stopped".to_owned());
+    handing.leave(Event::Unfinished {
+        since: 3,
+        height: 5,
+        why: "the node stopped".to_owned(),
+    });
     let holding = Holding::default();
     handing.held(&holding).await;
     assert_eq!(handing.hand(6), None);
@@ -153,20 +157,73 @@ async fn a_refused_runs_window_is_handed_once_while_unheld_and_the_next_head_cov
     assert_eq!(handing.hand(8), None);
 }
 
+fn left_by(event: &Event, height: u64) -> Option<Event> {
+    left(event, height).map(|left| left.with("the node stopped".to_owned()))
+}
+
+fn unfinished(since: u64, height: u64) -> Event {
+    Event::Unfinished {
+        since,
+        height,
+        why: "the node stopped".to_owned(),
+    }
+}
+
 #[test]
 fn a_refused_placed_or_head_run_leaves_its_window_and_a_lane_or_unfinished_run_none() {
-    assert_eq!(window(&Event::Placed { id: 4 }, 45), Some((0, 45)));
+    assert_eq!(
+        left_by(&Event::Placed { id: 4 }, 45),
+        Some(unfinished(0, 45))
+    );
     let head = Event::Head {
         height: 50,
         since: 45,
     };
-    assert_eq!(window(&head, 50), Some((45, 50)));
-    let unfinished = Event::Unfinished {
+    assert_eq!(left_by(&head, 50), Some(unfinished(45, 50)));
+    assert_eq!(left_by(&unfinished(45, 50), 51), None);
+    let cut = Event::Cut {
+        id: 1,
+        why: "gone".to_owned(),
+    };
+    assert_eq!(left_by(&cut, 51), None);
+}
+
+#[test]
+fn a_refused_follow_run_leaves_its_window_with_the_writes_it_was_handed() {
+    let changed = Event::Changed {
+        id: 2,
+        since: 45,
+        height: 50,
+        writes: vec![(b"a".to_vec(), Some(b"1".to_vec())), (b"b".to_vec(), None)],
+    };
+    let unanswered = Event::Unanswered {
+        id: 2,
         since: 45,
         height: 50,
         why: "the node stopped".to_owned(),
+        writes: vec![(b"a".to_vec(), Some(b"1".to_vec())), (b"b".to_vec(), None)],
     };
-    assert_eq!(window(&unfinished, 51), None);
+    assert_eq!(left_by(&changed, 50), Some(unanswered));
+    let seeded = Event::Seeded {
+        id: 3,
+        since: 40,
+        height: 44,
+        entries: vec![(b"k".to_vec(), b"v".to_vec())],
+        after: abi::role::halo::Seeding::Load,
+    };
+    let from_seed = Event::Unanswered {
+        id: 3,
+        since: 40,
+        height: 44,
+        why: "the node stopped".to_owned(),
+        writes: vec![(b"k".to_vec(), Some(b"v".to_vec()))],
+    };
+    assert_eq!(left_by(&seeded, 44), Some(from_seed));
+    let unanswered_again = left_by(&left_by(&changed, 50).unwrap(), 51);
+    assert_eq!(
+        unanswered_again, None,
+        "an Unanswered run that fails leaves nothing more"
+    );
 }
 
 #[tokio::test]
@@ -323,11 +380,12 @@ fn a_frame_found_carried_answers_its_receipt_and_one_kept_without_says_so() {
 async fn an_ended_placement_stops_its_runs_and_starts_none_after() {
     let runs = Runs::default();
     let (kept, stopped) = tokio::sync::oneshot::channel::<()>();
-    assert!(runs.start(async move {
+    let started = runs.start(async move {
         let _kept = kept;
         std::future::pending::<()>().await;
-    }));
+    });
+    assert!(started.is_some());
     runs.end().await;
     assert!(stopped.await.is_err());
-    assert!(!runs.start(async {}));
+    assert!(runs.start(async {}).is_none());
 }

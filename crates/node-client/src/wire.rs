@@ -292,6 +292,13 @@ pub enum Pushed {
         writes: Vec<(Vec<u8>, Option<Vec<u8>>)>,
         answers: Vec<(u32, Outcome)>,
     },
+    Seed {
+        height: u64,
+        entries: Vec<(Vec<u8>, Vec<u8>)>,
+    },
+    Seeded {
+        height: u64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]

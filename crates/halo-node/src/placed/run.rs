@@ -4,7 +4,7 @@
 #[cfg(test)]
 mod tests;
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -13,9 +13,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use abi::chain::{ANCHOR_WINDOW, Layer, Preconfirm, Tip};
 use abi::kernel::awaits::Ticket;
 use abi::role::halo::{
-    Arrived, BLOBS, BLOBS_READ, BlobsAsk, BlobsRead, Capability, Event, HOLD, HTTP, HTTP_NEXT,
-    HTTP_OPEN, LAND, LANE, MAX_PAGE, PLACEMENT, PROCESS, PROVE, Placement, Port, ProcessAsk, QUERY,
-    Row, Rows, SECRETS, SUBMIT, StreamId, WORKDIR,
+    Arrived, BLOBS, BLOBS_READ, BlobsAsk, BlobsRead, Capability, Event, FOLLOW, FollowAsk, HOLD,
+    HTTP, HTTP_NEXT, HTTP_OPEN, LAND, LANE, MAX_PAGE, PLACEMENT, PROCESS, PROVE, Placement, Port,
+    ProcessAsk, QUERY, Row, Rows, SECRETS, SUBMIT, StreamId, WORKDIR,
 };
 use abi::{
     Blob, BlobId, Cause, Entry, Env, HostOp, HostReply, Invocation, Origin, Outcome, ProgramCall,
@@ -30,7 +30,7 @@ use node_client::Client;
 use node_client::wire::{Head, Located, TxAsk, TxRef};
 use runtime::{Code, Host, Ran, Runtime};
 use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore, mpsc, watch};
-use tokio::task::JoinSet;
+use tokio::task::{AbortHandle, JoinSet};
 
 use super::lane::{Held, Lanes, Peer};
 use super::workdir::Reach;
@@ -50,6 +50,7 @@ pub(crate) struct Served {
     pub(crate) peer: Peer,
     pub(crate) light: Arc<LightNode>,
     pub(crate) newest: watch::Sender<Option<Head>>,
+    pub(crate) roles: watch::Sender<Option<abi::Roles>>,
     pub(crate) gone: mpsc::UnboundedSender<super::resident::Gone>,
     pub(crate) compiled: super::query::Compiled,
 }
@@ -62,6 +63,7 @@ pub(crate) struct Placed {
     lanes: Option<Lanes<Arc<Links>>>,
     listen: Vec<Port>,
     runs: Runs,
+    follows: std::sync::Mutex<BTreeMap<u32, (FollowAsk, AbortHandle)>>,
 }
 
 impl Placed {
@@ -81,7 +83,29 @@ impl Placed {
             lanes,
             listen,
             runs: Runs::default(),
+            follows: std::sync::Mutex::default(),
         }
+    }
+
+    fn follow(self: &Arc<Self>, served: &Arc<Served>, ask: FollowAsk) {
+        let mut follows = self
+            .follows
+            .lock()
+            .expect("the follows lock is never poisoned");
+        let followed_already = follows
+            .get(&ask.id)
+            .is_some_and(|(held, task)| *held == ask && !task.is_finished());
+        if followed_already {
+            return;
+        }
+        if let Some((_, task)) = follows.remove(&ask.id) {
+            task.abort();
+        }
+        let task = super::follow::followed(served.clone(), self.clone(), ask.clone());
+        let Some(started) = self.runs.start(task) else {
+            return;
+        };
+        follows.insert(ask.id, (ask, started));
     }
 
     pub(crate) fn reconcile_lanes(&self) {
@@ -114,14 +138,11 @@ impl Runs {
     pub(crate) fn start(
         &self,
         run: impl std::future::Future<Output = ()> + Send + 'static,
-    ) -> bool {
+    ) -> Option<AbortHandle> {
         let mut runs = self.0.lock().expect("the runs lock is never poisoned");
-        let Some(runs) = runs.as_mut() else {
-            return false;
-        };
+        let runs = runs.as_mut()?;
         while runs.try_join_next().is_some() {}
-        runs.spawn(run);
-        true
+        Some(runs.spawn(run))
     }
 
     pub(crate) async fn end(&self) {
@@ -137,6 +158,7 @@ impl Runs {
 }
 
 pub(crate) struct Handing {
+    loaded: u64,
     handed: AtomicU64,
     hold: Arc<Mutex<()>>,
     unfinished: std::sync::Mutex<VecDeque<Event>>,
@@ -147,6 +169,7 @@ pub(crate) type Holding = Mutex<Option<OwnedMutexGuard<()>>>;
 impl Handing {
     pub(crate) fn new(loaded: u64) -> Handing {
         Handing {
+            loaded,
             handed: AtomicU64::new(loaded),
             hold: Arc::default(),
             unfinished: std::sync::Mutex::default(),
@@ -169,11 +192,19 @@ impl Handing {
         (since < height).then_some(Event::Head { height, since })
     }
 
-    fn leave(&self, since: u64, height: u64, why: String) {
+    pub(crate) fn loaded(&self) -> u64 {
+        self.loaded
+    }
+
+    pub(crate) async fn free(&self) {
+        drop(self.hold.lock().await);
+    }
+
+    fn leave(&self, left: Event) {
         self.unfinished
             .lock()
             .expect("the unfinished lock is never poisoned")
-            .push_back(Event::Unfinished { since, height, why });
+            .push_back(left);
     }
 
     pub(crate) async fn held(&self, holding: &Holding) {
@@ -184,11 +215,75 @@ impl Handing {
     }
 }
 
-pub(crate) fn window(event: &Event, height: u64) -> Option<(u64, u64)> {
+pub(crate) enum Left {
+    Window {
+        since: u64,
+        height: u64,
+    },
+    Follow {
+        id: u32,
+        since: u64,
+        height: u64,
+        writes: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    },
+}
+
+impl Left {
+    fn with(self, why: String) -> Event {
+        match self {
+            Left::Window { since, height } => Event::Unfinished { since, height, why },
+            Left::Follow {
+                id,
+                since,
+                height,
+                writes,
+            } => Event::Unanswered {
+                id,
+                since,
+                height,
+                why,
+                writes,
+            },
+        }
+    }
+}
+
+pub(crate) fn left(event: &Event, height: u64) -> Option<Left> {
     match event {
-        Event::Placed { .. } => Some((0, height)),
-        Event::Head { height, since } => Some((*since, *height)),
-        Event::Lane { .. } | Event::Unfinished { .. } => None,
+        Event::Placed { .. } => Some(Left::Window { since: 0, height }),
+        Event::Head { height, since } => Some(Left::Window {
+            since: *since,
+            height: *height,
+        }),
+        Event::Changed {
+            id,
+            since,
+            height,
+            writes,
+        } => Some(Left::Follow {
+            id: *id,
+            since: *since,
+            height: *height,
+            writes: writes.clone(),
+        }),
+        Event::Seeded {
+            id,
+            since,
+            height,
+            entries,
+            ..
+        } => Some(Left::Follow {
+            id: *id,
+            since: *since,
+            height: *height,
+            writes: (entries.iter())
+                .map(|(key, value)| (key.clone(), Some(value.clone())))
+                .collect(),
+        }),
+        Event::Lane { .. }
+        | Event::Unfinished { .. }
+        | Event::Cut { .. }
+        | Event::Unanswered { .. } => None,
     }
 }
 
@@ -216,7 +311,7 @@ enum Needs {
 
 fn needed(target: &str, payload: &[u8]) -> Result<Needs, Refusal> {
     let needs = match target {
-        PLACEMENT | PROVE | QUERY | HOLD | BLOBS_READ => Needs::Every,
+        PLACEMENT | PROVE | QUERY | HOLD | BLOBS_READ | FOLLOW => Needs::Every,
         HTTP | HTTP_OPEN | HTTP_NEXT => Needs::AnyOf(&[Capability::Http]),
         SECRETS => Needs::AnyOf(&[Capability::Secrets]),
         PROCESS => process_needs(&abi::decode(payload)?),
@@ -450,7 +545,7 @@ pub(crate) fn spawn(served: &Arc<Served>, placed: &Arc<Placed>, event: Event, he
 }
 
 async fn logged(served: Arc<Served>, placed: Arc<Placed>, event: Event, head: Head) {
-    let window = window(&event, head.height);
+    let left = left(&event, head.height);
     let Err(why) = run(&served, &placed, event, head).await else {
         return;
     };
@@ -462,8 +557,8 @@ async fn logged(served: Arc<Served>, placed: Arc<Placed>, event: Event, head: He
         %why,
         "a placed program's run ended refused"
     );
-    if let Some((since, height)) = window {
-        placed.handing.leave(since, height, why);
+    if let Some(left) = left {
+        placed.handing.leave(left.with(why));
     }
 }
 
@@ -476,12 +571,21 @@ fn handed_stream(event: &Event) -> Option<StreamId> {
         Event::Lane { .. }
         | Event::Placed { .. }
         | Event::Head { .. }
-        | Event::Unfinished { .. } => None,
+        | Event::Unfinished { .. }
+        | Event::Seeded { .. }
+        | Event::Changed { .. }
+        | Event::Cut { .. }
+        | Event::Unanswered { .. } => None,
     }
 }
 
-async fn run(served: &Served, placed: &Placed, event: Event, head: Head) -> Result<(), String> {
-    let roles = vouched::proven_roles(&served.light, Patience::Waits).await?;
+async fn run(
+    served: &Arc<Served>,
+    placed: &Arc<Placed>,
+    event: Event,
+    head: Head,
+) -> Result<(), String> {
+    let roles = held_roles(served).await?;
     let placement = &placed.placement;
     let env = Env {
         network: served.network.as_bytes().to_vec(),
@@ -551,9 +655,17 @@ async fn run(served: &Served, placed: &Placed, event: Event, head: Head) -> Resu
     }
 }
 
+pub(crate) async fn held_roles(served: &Served) -> Result<abi::Roles, String> {
+    let mut roles = served.roles.subscribe();
+    let held = roles.wait_for(Option::is_some).await;
+    let held = held.map_err(|_| "the halo stopped following the network's roles".to_owned())?;
+    let roles = held.clone();
+    roles.ok_or_else(|| "the network's roles are not held".to_owned())
+}
+
 async fn answered(
-    served: &Served,
-    placed: &Placed,
+    served: &Arc<Served>,
+    placed: &Arc<Placed>,
     at: &Env,
     own: &Own<'_, '_>,
     target: &str,
@@ -580,6 +692,11 @@ async fn answered(
         PROVE => proved(served, payload).await,
         BLOBS_READ => blobs_read(served, payload).await,
         PLACEMENT => Ok(abi::encode(&placed.placement)),
+        FOLLOW => {
+            let ask: FollowAsk = abi::decode(payload)?;
+            placed.follow(served, ask);
+            Ok(abi::encode(&()))
+        }
         QUERY => super::query::asked(served, at, payload).await,
         other => Err(Refusal::new(
             reason::UNSUPPORTED,

@@ -1283,6 +1283,10 @@ async fn watching<E: Context>(
     Pass(reader): Pass,
     upgrade: WebSocketUpgrade,
 ) -> Response {
+    let follow = match followed(query.as_deref(), &program, &reader) {
+        Ok(follow) => follow,
+        Err(refusal) => return Reply::<()>::Refused(refusal).into_response(),
+    };
     if let Err(refused) = admitted(&ctx, reader, &Reading::Program(&program)).await {
         return refused;
     }
@@ -1291,8 +1295,44 @@ async fn watching<E: Context>(
         true => Watched::Flushed,
         false => Watched::Confirmed,
     };
-    let watching = ctx.watch(program, keys, watched);
+    let watching = ctx.watch(program, keys, watched, follow);
     upgrade.on_upgrade(move |socket| crate::standing::serve(socket, watching))
+}
+
+fn followed(
+    query: Option<&str>,
+    program: &ProgramId,
+    reader: &[u8],
+) -> Result<crate::standing::Follow, abi::Refusal> {
+    let words = query.map_or(Vec::new(), |query| query.split('&').collect());
+    let mut prefixes = Vec::new();
+    for word in &words {
+        let Some(prefix) = word.strip_prefix("prefix=") else {
+            continue;
+        };
+        let decoded = hex::decode(prefix)
+            .map_err(|_| abi::Refusal::new(abi::reason::WRONG_STATE, "a prefix is not hex"))?;
+        prefixes.push(decoded);
+    }
+    let most = abi::role::halo::MAX_PAGE;
+    if prefixes.len() > usize::try_from(most).unwrap_or(usize::MAX) {
+        let why = format!("a follow names at most {most} prefixes");
+        return Err(abi::Refusal::new(abi::reason::WRONG_STATE, why));
+    }
+    let seeds = words.contains(&"seed");
+    let unbounded_seed = seeds && prefixes.is_empty();
+    if unbounded_seed {
+        return Err(abi::Refusal::new(
+            abi::reason::WRONG_STATE,
+            "a seed is read under prefixes only",
+        ));
+    }
+    Ok(crate::standing::Follow {
+        program: program.clone(),
+        prefixes,
+        seeds,
+        reader: reader.to_vec(),
+    })
 }
 
 fn keys_asked(query: Option<&str>) -> bool {
@@ -1960,6 +2000,8 @@ mod tests {
         let served = [
             crate::wire::capabilities::FLUSHED,
             crate::wire::capabilities::READS,
+            crate::wire::capabilities::LANE_CALL,
+            crate::wire::capabilities::FOLLOW,
         ];
         assert_eq!(names, served.map(str::to_owned));
     }

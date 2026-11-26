@@ -14,7 +14,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::wire::{
     Ask, BlockAsk, BlockRef, Blocks, Change, FactsAsk, FactsPage, Finalized, HaloSelf, Head,
-    Located, Network, Page, PartPut, Play, Query, READ_HEADER, READ_PARAM, Status, Submit,
+    Located, Network, Page, PartPut, Play, Pushed, Query, READ_HEADER, READ_PARAM, Status, Submit,
     Submitted, TxAsk, TxPage, TxRange, activity, route,
 };
 use crate::{Error, Result};
@@ -768,6 +768,23 @@ impl Client {
         self.socket(format!("{}/{program}", route::CHANGES)).await
     }
 
+    pub async fn follow(
+        &self,
+        program: &str,
+        prefixes: &[Vec<u8>],
+    ) -> Result<impl Stream<Item = Result<Pushed>> + Unpin + use<>> {
+        let words: Vec<String> = prefixes
+            .iter()
+            .map(|prefix| format!("prefix={}", hex::encode(prefix)))
+            .collect();
+        let path = format!("{}/{program}?{}&seed", route::WATCH, words.join("&"));
+        self.socket::<Pushed>(path).await
+    }
+
+    pub async fn capabilities(&self) -> Result<Vec<String>> {
+        self.fetch(route::CAPABILITIES).await
+    }
+
     pub async fn heads(&self) -> Result<impl Stream<Item = Result<Head>> + Unpin> {
         let anchor = self.anchor.clone();
         let heads = self.socket::<Head>(route::HEADS.to_owned()).await?;
@@ -783,12 +800,17 @@ impl Client {
         path: String,
     ) -> Result<impl Stream<Item = Result<T>> + Unpin + use<T>> {
         let base = format!("{}{path}", self.base.replacen("http", "ws", 1));
+        let asks_already = path.contains('?');
+        let joint = match asks_already {
+            true => '&',
+            false => '?',
+        };
         let socket = self
             .answering(|used| {
                 let base = base.clone();
                 async move {
                     let url = match self.passed(&used).await? {
-                        Some(pass) => format!("{base}?{READ_PARAM}={pass}"),
+                        Some(pass) => format!("{base}{joint}{READ_PARAM}={pass}"),
                         None => base,
                     };
                     let unbounded = WebSocketConfig {

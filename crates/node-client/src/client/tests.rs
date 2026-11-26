@@ -172,7 +172,10 @@ fn each_request_refused_for_its_anchor_tries_again_and_drops_the_held_pass_only_
         Some("fresh"),
         "and keeps the pass the first one renewed"
     );
-    let other = handshake_refused(handshake(400, Some(abi::encode(&Refusal::new(reason::WRONG_STATE, "no")))));
+    let other = handshake_refused(handshake(
+        400,
+        Some(abi::encode(&Refusal::new(reason::WRONG_STATE, "no"))),
+    ));
     assert!(!client.stale(&other, sent_pass("fresh")));
     assert!(
         !client.stale(&refused, Sent::default()),

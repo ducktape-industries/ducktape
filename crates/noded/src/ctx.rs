@@ -285,10 +285,12 @@ impl<E: Context> Ctx<E> {
         program: ProgramId,
         keys: bool,
         watched: Watched,
+        follow: crate::standing::Follow,
     ) -> crate::standing::Watching<E> {
         crate::standing::Watching {
             pull: self.daemon.changes.pull(program, keys, watched),
             daemon: self.daemon,
+            follow,
         }
     }
 

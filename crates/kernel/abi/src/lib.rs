@@ -876,6 +876,7 @@ pub mod role {
         pub const HOLD: &str = "hold";
         pub const BLOBS: &str = "blobs";
         pub const BLOBS_READ: &str = "blobs.read";
+        pub const FOLLOW: &str = "follow";
 
         /// A `QUERY` ask, answered with `program`'s reply bytes over rows proven at the run's head.
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -896,6 +897,21 @@ pub mod role {
             pub ids: Vec<crate::BlobId>,
         }
 
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        pub struct FollowAsk {
+            pub id: u32,
+            pub program: crate::ProgramId,
+            pub prefixes: Vec<Vec<u8>>,
+        }
+
+        #[derive(
+            Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema,
+        )]
+        pub enum Seeding {
+            Load,
+            Cut,
+        }
+
         /// The state prefix of a node's placements, proven row by row by the halo they run on.
         pub const PLACED: &str = "p/";
         pub const LISTENING: &str = "listening/";
@@ -904,16 +920,48 @@ pub mod role {
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
         pub enum Event {
             /// The node loaded this placement.
-            Placed { id: PlacementId },
+            Placed {
+                id: PlacementId,
+            },
             /// The node verified a new head; what landed after `since` is new to this placement.
-            Head { height: u64, since: u64 },
+            Head {
+                height: u64,
+                since: u64,
+            },
             /// Something arrived on one of the lanes named under the program.
-            Lane { lane: String, arrived: Arrived },
+            Lane {
+                lane: String,
+                arrived: Arrived,
+            },
             /// A run over (`since`, `height`] ended refused with `why`; what it left there is open.
             Unfinished {
                 since: u64,
                 height: u64,
                 why: String,
+            },
+            Seeded {
+                id: u32,
+                since: u64,
+                height: u64,
+                entries: Vec<(Vec<u8>, Vec<u8>)>,
+                after: Seeding,
+            },
+            Changed {
+                id: u32,
+                since: u64,
+                height: u64,
+                writes: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+            },
+            Cut {
+                id: u32,
+                why: String,
+            },
+            Unanswered {
+                id: u32,
+                since: u64,
+                height: u64,
+                why: String,
+                writes: Vec<(Vec<u8>, Option<Vec<u8>>)>,
             },
         }
 

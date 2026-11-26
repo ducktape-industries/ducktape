@@ -1,6 +1,8 @@
-//! What this halo runs: the program code its owner placed on it, read on each head and each row
-//! read through the light node, one run per event, each served only what its placement grants.
+//! What this halo runs: the program code its owner placed on it, read when its placements move and
+//! again on each head until every row is proven, one run per event, each served only what it grants.
 mod compute;
+mod follow;
+mod state;
 
 pub use compute::wrap::confine;
 mod http;
@@ -33,7 +35,7 @@ use node_client::wire::Head;
 use runtime::{Limits, Runtime};
 use tokio::sync::{mpsc, watch};
 
-use crate::mesh::vouched::{joined, keyed, proven_role};
+use crate::mesh::vouched::{joined, keyed};
 use crate::{Error, LightNode, Patience, Result, Seek, Sought};
 use lane::Lanes;
 use run::{Handing, Placed, Served};
@@ -56,12 +58,20 @@ pub(crate) struct Host {
     running: BTreeMap<String, Arc<Placed>>,
     gone: mpsc::UnboundedReceiver<resident::Gone>,
     listed: tokio::sync::watch::Sender<bool>,
+    reconciled: Reconciled,
 }
 
 enum Woke {
     Head(Option<Head>),
+    Placements,
     Gone(resident::Gone),
     Closed,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reconciled {
+    Owed,
+    Current,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -129,6 +139,7 @@ impl Host {
             peer: lane::peer_through(halo.peering()),
             light,
             newest: tokio::sync::watch::channel(None).0,
+            roles: tokio::sync::watch::channel(None).0,
             gone: told_gone,
             compiled: Default::default(),
         };
@@ -141,24 +152,68 @@ impl Host {
             running: BTreeMap::new(),
             gone,
             listed,
+            reconciled: Reconciled::Owed,
         }
     }
 
     pub(crate) async fn run(mut self) -> Result<()> {
         let served = self.served.clone();
         let mut newest = served.newest.subscribe();
+        let (moved, mut placements) = mpsc::unbounded_channel();
+        let state = state::followed(served.clone(), self.me.clone(), moved);
         tokio::select! {
             ended = follow(|| served.client.heads(), &served.newest) => ended,
-            ended = self.track(&mut newest) => ended,
+            why = state => Err(Error::Setup(why)),
+            ended = self.track(&mut newest, &mut placements) => ended,
         }
     }
 
-    async fn track(&mut self, newest: &mut watch::Receiver<Option<Head>>) -> Result<()> {
+    async fn track(
+        &mut self,
+        newest: &mut watch::Receiver<Option<Head>>,
+        placements: &mut mpsc::UnboundedReceiver<u64>,
+    ) -> Result<()> {
         loop {
-            match woke(newest, &mut self.gone).await {
+            match woke(newest, &mut self.gone, placements).await {
                 Woke::Head(head) => self.headed(head).await,
+                Woke::Placements => self.moved().await,
                 Woke::Gone(gone) => self.unplace(gone),
                 Woke::Closed => return Err(Error::Client(node_client::Error::Closed)),
+            }
+        }
+    }
+
+    async fn moved(&mut self) {
+        self.reconciled = Reconciled::Owed;
+        let head = *self.served.newest.borrow();
+        let Some(head) = head else {
+            return;
+        };
+        self.reconciliation(&head).await;
+    }
+
+    async fn reconciliation(&mut self, head: &Head) {
+        match self.reconcile(head).await {
+            Ok(reconciled) => {
+                self.reconciled = reconciled;
+                if reconciled == Reconciled::Owed {
+                    tracing::info!(
+                        target: TARGET,
+                        event = "placements_unproven",
+                        height = head.height,
+                        "a placement listed on this halo is not proven yet; the halo keeps what it runs and reads again on the next head"
+                    );
+                }
+            }
+            Err(why) => {
+                self.reconciled = Reconciled::Owed;
+                tracing::info!(
+                    target: TARGET,
+                    event = "placements_unread",
+                    height = head.height,
+                    %why,
+                    "the halo could not read what is placed on it; it keeps running what it had and reads again on the next head"
+                );
             }
         }
     }
@@ -176,14 +231,8 @@ impl Host {
                 "the halo could not list itself under its owner; it tries again on the next head"
             );
         }
-        if let Err(why) = self.reconcile(&head).await {
-            tracing::info!(
-                target: TARGET,
-                event = "placements_unread",
-                height = head.height,
-                %why,
-                "the halo could not read what is placed on it; it keeps running what it had"
-            );
+        if self.reconciled == Reconciled::Owed {
+            self.reconciliation(&head).await;
         }
         for placed in self.running.values() {
             placed.reconcile_lanes();
@@ -251,10 +300,10 @@ impl Host {
         Ok(())
     }
 
-    async fn reconcile(&mut self, head: &Head) -> std::result::Result<(), String> {
-        let listed = self.listed().await?;
+    async fn reconcile(&mut self, head: &Head) -> std::result::Result<Reconciled, String> {
+        let (listed, reconciled) = self.listed().await?;
         let unlisted: Vec<String> = (self.running.keys())
-            .filter(|program| !listed.contains_key(*program))
+            .filter(|program| reconciled == Reconciled::Current && !listed.contains_key(*program))
             .cloned()
             .collect();
         for program in unlisted {
@@ -294,7 +343,7 @@ impl Host {
             .map(|placed| placed.placement.id)
             .collect();
         self.served.processes.let_go(&running);
-        Ok(())
+        Ok(reconciled)
     }
 
     async fn listening(&self, id: PlacementId) -> std::result::Result<Vec<Port>, String> {
@@ -309,9 +358,12 @@ impl Host {
         ports_of(found.into_iter().next())
     }
 
-    async fn listed(&self) -> std::result::Result<BTreeMap<String, Placement>, String> {
+    async fn listed(
+        &self,
+    ) -> std::result::Result<(BTreeMap<String, Placement>, Reconciled), String> {
         let halo = self.halo().await?;
         let mut listed = BTreeMap::new();
+        let mut reconciled = Reconciled::Current;
         let mut after = None;
         loop {
             let asked = abi::encode(&Query::Placements {
@@ -335,18 +387,25 @@ impl Host {
                 let key = placed_key(&placement.node, placement.id);
                 (key, abi::encode(placement))
             };
-            for placement in proven(&self.served.light, &halo, placements, placed).await? {
+            let told = placements.len();
+            let proven = proven(&self.served.light, &halo, placements, placed).await?;
+            if proven.len() < told {
+                reconciled = Reconciled::Owed;
+            }
+            for placement in proven {
                 listed.insert(placement.program.clone(), placement);
             }
             match next {
                 Some(next) => after = Some(next),
-                None => return Ok(listed),
+                None => return Ok((listed, reconciled)),
             }
         }
     }
 
     async fn halo(&self) -> std::result::Result<String, String> {
-        proven_role(&self.served.light, abi::role::HALO, Patience::Fails).await
+        let roles = run::held_roles(&self.served).await?;
+        let halo = roles.get(abi::role::HALO).cloned();
+        halo.ok_or_else(|| "the network's roles bind no halo program".to_owned())
     }
 
     async fn load(
@@ -407,11 +466,16 @@ fn taking_over(
 async fn woke(
     newest: &mut watch::Receiver<Option<Head>>,
     gone: &mut mpsc::UnboundedReceiver<resident::Gone>,
+    placements: &mut mpsc::UnboundedReceiver<u64>,
 ) -> Woke {
     tokio::select! {
         changed = newest.changed() => match changed {
             Ok(()) => Woke::Head(*newest.borrow_and_update()),
             Err(_) => Woke::Closed,
+        },
+        moved = placements.recv() => match moved {
+            Some(_) => Woke::Placements,
+            None => Woke::Closed,
         },
         gone = gone.recv() => match gone {
             Some(gone) => Woke::Gone(gone),
@@ -478,7 +542,9 @@ where
 }
 
 async fn unplaced(served: &Served, id: PlacementId) -> std::result::Result<(), String> {
-    let halo = proven_role(&served.light, abi::role::HALO, Patience::Fails).await?;
+    let roles = run::held_roles(served).await?;
+    let halo = roles.get(abi::role::HALO).cloned();
+    let halo = halo.ok_or_else(|| "the network's roles bind no halo program".to_owned())?;
     let op = abi::encode(&Op::Unplace { id });
     (served.submit(&halo, op).await).map_err(|refusal| refusal.sentence)
 }

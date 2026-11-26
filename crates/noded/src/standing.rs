@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use abi::{Origin, ProgramId, Refusal, reason};
+use abi::{Entry, Origin, ProgramId, Refusal, Scan, reason};
 use axum::body::Bytes;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, close_code};
 use commonware_cryptography::{Hasher as _, Sha256, sha256};
@@ -17,12 +17,62 @@ use host::{Layer, ReadSet, Submission, Written};
 use crate::changes::{Merged, Pull, Told, Watched};
 use crate::readers::Read;
 use crate::view::{Reading, View};
-use crate::wire::{Outcome, Pushed, Watch};
+use crate::wire::{MOST_LISTED, Outcome, Pushed, Watch};
 use crate::{Context, Daemon, offload};
 
 pub(crate) struct Watching<E: Context> {
     pub(crate) pull: Pull<E>,
     pub(crate) daemon: Arc<Daemon<E>>,
+    pub(crate) follow: Follow,
+}
+
+#[derive(Clone)]
+pub(crate) struct Follow {
+    pub(crate) program: ProgramId,
+    pub(crate) prefixes: Vec<Vec<u8>>,
+    pub(crate) seeds: bool,
+    pub(crate) reader: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Seed {
+    Owed,
+    Given,
+}
+
+enum Seeded {
+    Before,
+    Now,
+    Unread,
+    Cut(Flow),
+}
+
+impl Follow {
+    fn owed(&self) -> Seed {
+        match self.seeds {
+            true => Seed::Owed,
+            false => Seed::Given,
+        }
+    }
+
+    fn narrows(&self) -> bool {
+        !self.prefixes.is_empty()
+    }
+
+    fn covers(&self, key: &[u8]) -> bool {
+        let under = |prefix: &Vec<u8>| key.starts_with(prefix);
+        !self.narrows() || self.prefixes.iter().any(under)
+    }
+
+    fn narrowed(
+        &self,
+        writes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    ) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+        writes
+            .into_iter()
+            .filter(|(key, _)| self.covers(key))
+            .collect()
+    }
 }
 
 #[derive(Clone)]
@@ -80,10 +130,16 @@ struct Socket<E: Context> {
     daemon: Arc<Daemon<E>>,
     standing: BTreeMap<u32, Standing>,
     stopping: bool,
+    seed: Seed,
+    follow: Follow,
 }
 
 pub(crate) async fn serve<E: Context>(socket: WebSocket, watching: Watching<E>) {
-    let Watching { pull, daemon } = watching;
+    let Watching {
+        pull,
+        daemon,
+        follow,
+    } = watching;
     let (client, mut frames) = socket.split();
     let mut pulling = pull.next();
     let mut socket = Socket {
@@ -92,6 +148,8 @@ pub(crate) async fn serve<E: Context>(socket: WebSocket, watching: Watching<E>) 
         daemon,
         standing: BTreeMap::new(),
         stopping: false,
+        seed: follow.owed(),
+        follow,
     };
     loop {
         let next = tokio::select! {
@@ -133,6 +191,14 @@ impl<E: Context> Socket<E> {
             written,
             closes,
         } = merged;
+        if let Err(flow) = self.still_reads().await {
+            return pulled_on(flow);
+        }
+        let writes = match self.seeded(height, reading.clone()).await {
+            Seeded::Before => self.follow.narrowed(writes),
+            Seeded::Now | Seeded::Unread => Vec::new(),
+            Seeded::Cut(flow) => return pulled_on(flow),
+        };
         let due: Vec<(u32, Asked)> = self
             .standing
             .iter()
@@ -148,7 +214,6 @@ impl<E: Context> Socket<E> {
             .into_iter()
             .filter_map(|(id, ran)| self.land(id, step, ran))
             .collect();
-        let writes: Vec<(Vec<u8>, Option<Vec<u8>>)> = writes.into_iter().collect();
         let quiet = writes.is_empty() && answers.is_empty();
         if quiet {
             return pulled_on(self.send(height, ping(height)).await);
@@ -172,6 +237,80 @@ impl<E: Context> Socket<E> {
             return pulled_on(sent);
         }
         pulled_on(self.send(height, ping(height)).await)
+    }
+
+    async fn still_reads(&mut self) -> Result<(), Flow> {
+        if !self.follow.narrows() {
+            return Ok(());
+        }
+        let Ok(newest) = self.daemon.view() else {
+            return Err(Flow::Stopped);
+        };
+        let height = newest.tip().height;
+        let time = self.daemon.now();
+        let reader = self.follow.reader.clone();
+        let program = self.follow.program.clone();
+        let judged = offload(move || {
+            let judging = crate::readers::judged(&newest, &reader, time);
+            match tokio::runtime::Handle::current().block_on(judging) {
+                Ok(Ok(judged)) => Ok(judged.admitted(&Read::Program(&program))),
+                Ok(Err(refusal)) => Ok(Err(refusal)),
+                Err(error) => Err(error),
+            }
+        })
+        .await;
+        let refusal = match judged {
+            Ok(Ok(Ok(()))) => return Ok(()),
+            Ok(Ok(Err(refusal))) => refusal,
+            Ok(Err(_)) | Err(_) => return Err(Flow::Stopped),
+        };
+        let closing = CloseFrame {
+            code: close_code::POLICY,
+            reason: refusal.sentence.into(),
+        };
+        match self.send(height, Message::Close(Some(closing))).await {
+            Flow::Watching => Err(Flow::Refused),
+            other => Err(other),
+        }
+    }
+
+    async fn seeded(&mut self, height: u64, reading: Option<Reading<E>>) -> Seeded {
+        if self.seed == Seed::Given {
+            return Seeded::Before;
+        }
+        let Some(reading) = reading else {
+            return Seeded::Unread;
+        };
+        for prefix in self.follow.prefixes.clone() {
+            let mut from = Some(prefix.clone());
+            while let Some(lo) = from {
+                let layer = self.layer();
+                let program = self.follow.program.clone();
+                let at = reading.clone();
+                let hi = past(&prefix);
+                let read = offload(move || seed_page(&at, layer, &program, lo, hi)).await;
+                let Ok(Ok(entries)) = read else {
+                    return Seeded::Cut(Flow::Stopped);
+                };
+                from = after_page(&entries);
+                let entries = entries
+                    .into_iter()
+                    .map(|Entry { key, value }| (key, value))
+                    .collect();
+                let sent = self
+                    .send(height, binary(&Pushed::Seed { height, entries }))
+                    .await;
+                if !matches!(sent, Flow::Watching) {
+                    return Seeded::Cut(sent);
+                }
+            }
+        }
+        let sent = self.send(height, binary(&Pushed::Seeded { height })).await;
+        if !matches!(sent, Flow::Watching) {
+            return Seeded::Cut(sent);
+        }
+        self.seed = Seed::Given;
+        Seeded::Now
     }
 
     fn layer(&self) -> Layer {
@@ -469,6 +608,39 @@ fn pulled_on(flow: Flow) -> Flow {
         Flow::Ended => Flow::Ended,
         Flow::Refused => Flow::Refused,
     }
+}
+
+fn seed_page<E: Context>(
+    reading: &Reading<E>,
+    layer: Layer,
+    program: &ProgramId,
+    lo: Vec<u8>,
+    hi: Option<Vec<u8>>,
+) -> host::Result<Vec<Entry>> {
+    let scan = Scan {
+        lo,
+        hi,
+        reverse: false,
+        limit: Some(u64::from(MOST_LISTED)),
+    };
+    reading.source().scan(layer, program, &scan)
+}
+
+fn after_page(entries: &[Entry]) -> Option<Vec<u8>> {
+    let full = entries.len() >= MOST_LISTED as usize;
+    let last = entries.last().filter(|_| full)?;
+    Some([last.key.as_slice(), &[0]].concat())
+}
+
+fn past(prefix: &[u8]) -> Option<Vec<u8>> {
+    let mut end = prefix.to_vec();
+    while let Some(last) = end.pop() {
+        if last < u8::MAX {
+            end.push(last + 1);
+            return Some(end);
+        }
+    }
+    None
 }
 
 fn binary(pushed: &Pushed) -> Message {
