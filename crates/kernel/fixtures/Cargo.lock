@@ -211,6 +211,7 @@ name = "fixture-halo"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "halo-contract",
  "program 0.1.0",
 ]
 
@@ -310,6 +311,15 @@ checksum = "85649ca51fd72272d7821adaf274ad91c288277713d9c18820d8499a7ff69e9a"
 dependencies = [
  "typenum",
  "version_check",
+]
+
+[[package]]
+name = "halo-contract"
+version = "0.1.0"
+source = "git+duck://duckpond-725bcad1/forge/programs?rev=6e76eb8f01ae5b3d3408f273ddd25bac57054568#6e76eb8f01ae5b3d3408f273ddd25bac57054568"
+dependencies = [
+ "abi",
+ "borsh",
 ]
 
 [[package]]

@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use abi::kernel::validators;
-use abi::role::{self, halo};
+use abi::role;
 use abi::{Entry, Message, Outcome, Scan};
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
 use fixture_probe::Step;
@@ -12,6 +12,7 @@ use fixture_relay::Script;
 use fixture_wasm::{
     ACCESS, AWAITS, BLOBS as BLOBS_PROGRAM, HALO, IDENTITY, PROBE, PROGRAMS, RELAY, VALSET,
 };
+use halo_contract as halo;
 use host::{Block, BlockId, Error, Founding, Genesis, Host, Layer, Limits, SPENT, Submission, Tip};
 
 const SIGNER: &[u8] = b"signer";

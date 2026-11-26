@@ -48,14 +48,14 @@ fn founding(root: &Path, key: &ed25519::PrivateKey, halo: &str, p2p: u16) -> Pat
     ] {
         std::fs::write(root.join(format!("{name}.wasm")), code).unwrap();
     }
-    let lanes = vec![abi::role::halo::Founded {
+    let lanes = vec![halo_contract::Founded {
         name: blob::contract::LANE.to_owned(),
         cap: abi::role::halo::Class::Critical,
         pinned: true,
     }];
     std::fs::write(
         root.join("halo.params"),
-        abi::encode(&abi::role::halo::Genesis {
+        abi::encode(&halo_contract::Genesis {
             lanes,
             codes: Vec::new(),
         }),

@@ -6,13 +6,14 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use abi::kernel::validators;
-use abi::role::{self, halo};
+use abi::role;
 use abi::{Entry, HostOp, HostReply, Outcome, Refusal, Scan, reason};
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic, tokio};
 use fixture_probe::{Reply, Step};
 use fixture_wasm::{
     ACCESS, AWAITS, BLOBS as BLOBS_PROGRAM, HALO, IDENTITY, PROBE, PROGRAMS, VALSET,
 };
+use halo_contract as halo;
 use host::{
     ANCHOR_WINDOW, Block, BlockId, Founding, Genesis, Host, INDEXED_AT, LOCAL, Layer, Limits,
     SPENT, Submission, Tip,

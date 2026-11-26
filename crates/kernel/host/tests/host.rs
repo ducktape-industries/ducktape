@@ -7,8 +7,7 @@ use abi::{
     Blob, BlobHeader, BlobId, Cause, CryptoOp, CryptoReply, Entry, Env, HashKind, HostOp,
     HostReply, ItemRef, Message, Origin, Outcome, Principal, Refusal, Scan, Scheme, hook,
     kernel::{identity, programs, validators},
-    reason,
-    role::{self, halo},
+    reason, role,
 };
 use blob::contract as blobs;
 use commonware_codec::Encode as _;
@@ -25,6 +24,7 @@ use fixture_wasm::{
     ACCESS, AWAITS, BLOBS as BLOBS_PROGRAM, HALO, IDENTITY, PROBE, PROBE_BATCH, PROGRAMS, RELAY,
     VALSET,
 };
+use halo_contract as halo;
 use host::{
     ANCHOR_WINDOW, BLOBS, Block, BlockId, Error, Flush, Founding, FoundingView, Genesis, Host,
     Layer, Limits, MAX_DEPTH, NETWORK, Predicted, Queried, RECENT, Roles, SPENT, Snapshot,

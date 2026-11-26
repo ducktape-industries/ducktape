@@ -1184,6 +1184,7 @@ dependencies = [
  "fixture-valset",
  "fixture-wasm",
  "futures",
+ "halo-contract",
  "host",
  "node",
  "rand_core 0.10.1",
@@ -2595,6 +2596,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "halo-contract"
+version = "0.1.0"
+source = "git+duck://duckpond-725bcad1/forge/programs?rev=6e76eb8f01ae5b3d3408f273ddd25bac57054568#6e76eb8f01ae5b3d3408f273ddd25bac57054568"
+dependencies = [
+ "abi",
+ "borsh",
+]
+
+[[package]]
 name = "halo-lane"
 version = "0.1.0"
 
@@ -2748,6 +2758,7 @@ dependencies = [
  "fixture-scheduler",
  "fixture-valset",
  "fixture-wasm",
+ "halo-contract",
  "keyscheme",
  "light",
  "runtime",
@@ -3470,6 +3481,7 @@ dependencies = [
  "fixture-relay",
  "fixture-valset",
  "fixture-wasm",
+ "halo-contract",
  "host",
  "keyscheme",
  "state",
@@ -3496,6 +3508,7 @@ dependencies = [
  "files",
  "fixture-wasm",
  "futures",
+ "halo-contract",
  "halo-node",
  "hex",
  "host",
@@ -3629,6 +3642,7 @@ dependencies = [
  "futures",
  "governor",
  "halo",
+ "halo-contract",
  "halo-lane",
  "halo-node",
  "hex",
@@ -5435,6 +5449,7 @@ dependencies = [
  "fixture-valset",
  "fixture-wasm",
  "futures",
+ "halo-contract",
  "host",
  "node",
  "state",

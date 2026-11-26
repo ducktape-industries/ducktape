@@ -94,9 +94,7 @@ fn load_config(load: LoadSettings) -> LoadConfig {
         live_linger: load
             .live_linger_ms
             .map_or(default.live_linger, |ms| Duration::from_millis(ms.get())),
-        halo_lane_backlog: load
-            .halo_lane_backlog
-            .unwrap_or(default.halo_lane_backlog),
+        halo_lane_backlog: load.halo_lane_backlog.unwrap_or(default.halo_lane_backlog),
         state_lane_backlog: load
             .state_lane_backlog
             .unwrap_or(default.state_lane_backlog),

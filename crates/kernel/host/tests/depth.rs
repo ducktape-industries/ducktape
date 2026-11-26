@@ -3,13 +3,14 @@
 use std::path::Path;
 
 use abi::kernel::validators;
-use abi::role::{self, halo};
+use abi::role;
 use abi::{Message, Outcome, Receipt};
 use commonware_runtime::{Runner as _, deterministic};
 use fixture_relay::Script;
 use fixture_wasm::{
     ACCESS, AWAITS, BLOBS as BLOBS_PROGRAM, HALO, IDENTITY, PROGRAMS, RELAY, VALSET,
 };
+use halo_contract as halo;
 use host::{Block, BlockId, Founding, Genesis, Host, Limits, MAX_DEPTH, Submission, Tip};
 
 const SIGNER: &[u8] = b"signer";

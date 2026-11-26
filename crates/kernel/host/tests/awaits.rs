@@ -7,7 +7,7 @@ use std::sync::Arc;
 use abi::Receipt;
 use abi::kernel::awaits::{self, Answer, Ticket, TicketRow};
 use abi::kernel::{programs, validators};
-use abi::role::{self, halo};
+use abi::role;
 use abi::{
     BlobId, HostOp, HostReply, ItemRef, Message, Origin, Outcome, Principal, Refusal, Scan, reason,
 };
@@ -21,6 +21,7 @@ use fixture_wasm::{
     ACCESS, AWAITER, AWAITS, BLOBS as BLOBS_PROGRAM, HALO, IDENTITY, ORACLE, PROBE, PROGRAMS,
     RELAY, VALSET,
 };
+use halo_contract as halo;
 use host::{
     Applied, BLOBS, Block, BlockId, Founding, Genesis, Host, Layer, Limits, PARKED, Submission, Tip,
 };

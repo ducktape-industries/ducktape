@@ -5,7 +5,7 @@ use std::path::Path;
 
 use abi::kernel::ownership::{Guard, Write, record_key};
 use abi::kernel::validators;
-use abi::role::{self, halo};
+use abi::role;
 use abi::{HostOp, Message, Origin, Outcome, Principal, Receipt, Refusal, reason};
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
 use fixture_awaiter::Plan;
@@ -15,6 +15,7 @@ use fixture_wasm::{
     ACCESS, AWAITER, AWAITS, BLOBS as BLOBS_PROGRAM, HALO, IDENTITY, OWNERSHIP, PROBE, PROGRAMS,
     VALSET,
 };
+use halo_contract as halo;
 use host::{Block, BlockId, Founding, Genesis, Host, Layer, Limits, Submission, Tip};
 
 const SIGNER: &[u8] = b"signer";

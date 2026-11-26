@@ -6,9 +6,9 @@ use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 
-use abi::role::halo;
 use fixture_wasm::{ACCESS, AWAITS, BLOBS, HALO, IDENTITY, PROGRAMS, VALSET};
 use futures::StreamExt as _;
+use halo_contract as halo;
 use noded::Client;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;

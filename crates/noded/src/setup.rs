@@ -258,7 +258,11 @@ mod tests {
         let held = std::fs::canonicalize(dir.path()).unwrap();
         for folder in &read {
             let folder = std::fs::canonicalize(folder).unwrap();
-            assert!(!held.starts_with(&folder), "{} holds the workspace", folder.display());
+            assert!(
+                !held.starts_with(&folder),
+                "{} holds the workspace",
+                folder.display()
+            );
         }
     }
 }

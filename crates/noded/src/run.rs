@@ -1088,21 +1088,26 @@ async fn valset_read<E: Context>(node: &Node<E>, read: valset::Read) -> Result<v
 
 /// The lanes the halo role lists, at the confirmed tip.
 async fn halo_lanes<E: Context>(node: &Node<E>) -> Result<Vec<Lane>> {
-    let role = node.host().role(role::HALO)?.clone();
-    let asked = abi::encode(&abi::role::halo::Query::Lanes);
+    let asked = abi::encode(&carrier::Read::Halo(carrier::halo::Read::Lanes));
     let answer = node
-        .query(Layer::Confirmed, abi::Origin::System, &role, asked)
+        .query(
+            Layer::Confirmed,
+            abi::Origin::System,
+            carrier::PROGRAM,
+            asked,
+        )
         .await?
         .map_err(|refusal| Error::Corrupt(format!("the halo program refused Lanes: {refusal}")))?;
-    let abi::role::halo::Reply::Lanes(lanes) = abi::decode(&answer).map_err(|refusal| {
-        Error::Corrupt(format!(
-            "the Lanes answer does not decode: {}",
-            refusal.sentence
-        ))
-    })?
+    let carrier::Answer::Halo(carrier::halo::Answer::Lanes(lanes)) =
+        abi::decode(&answer).map_err(|refusal| {
+            Error::Corrupt(format!(
+                "the Lanes answer does not decode: {}",
+                refusal.sentence
+            ))
+        })?
     else {
         return Err(Error::Corrupt(
-            "the halo program answered Lanes with another reply".into(),
+            "the halo program answered Lanes with another answer".into(),
         ));
     };
     Ok(lanes)

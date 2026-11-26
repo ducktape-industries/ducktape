@@ -3,7 +3,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use abi::{HostOp, Root, kernel::validators, role, role::halo};
+use abi::{HostOp, Root, kernel::validators, role};
+
 use commonware_cryptography::{Digestible as _, Signer as _, ed25519};
 use commonware_p2p::simulated::{self, Link, Oracle};
 use commonware_runtime::{
@@ -21,6 +22,7 @@ use fixture_probe::Step;
 use fixture_wasm::{ACCESS, AWAITS, BLOBS, HALO, IDENTITY, PROBE, PROGRAMS, RELAY, VALSET};
 use futures::StreamExt as _;
 use futures::channel::{mpsc, oneshot};
+use halo_contract as halo;
 use host::{Founding, Genesis, Layer, Limits, Tip};
 use node::{
     BLOCK_BYTES, Block, Frame, MESSAGE_BYTES, Mempool, Node, Preconfirm, Sequenced, Settled, Source,

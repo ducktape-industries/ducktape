@@ -67,7 +67,11 @@ async fn a_strangers_stream_reaches_a_lane_capped_below_critical_and_a_silent_me
     let mut silent = net.join(member).connect(&server).await.unwrap();
     let mut asking = net.join(stranger.clone()).connect(&server).await.unwrap();
     asking.write_all(&hello(ID, Class::Critical)).await.unwrap();
-    assert_eq!(asking.read_u8().await.unwrap(), 0, "the stranger is told its stream was taken");
+    assert_eq!(
+        asking.read_u8().await.unwrap(),
+        0,
+        "the stranger is told its stream was taken"
+    );
     let inbound = lane.accept().await.expect("the lane is bound");
     let mut byte = [0u8; 1];
     assert_eq!(inbound.from, stranger);

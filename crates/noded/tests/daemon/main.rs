@@ -26,7 +26,7 @@ use std::thread::JoinHandle;
 use abi::kernel::validators::QueryPolicy;
 use fixture_valset::{Motion, Op};
 
-use abi::role::halo;
+use halo_contract as halo;
 
 use abi::{BlobId, HashKind, HostOp, HostReply, Outcome, Scan, reason, role};
 

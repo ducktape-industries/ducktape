@@ -64,6 +64,7 @@ pub mod halo {
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
     pub enum Act {
         Register { owner: AccountNumber },
+        Unplace { id: PlacementId },
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]

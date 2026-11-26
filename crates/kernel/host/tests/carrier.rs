@@ -4,10 +4,11 @@
 use abi::Origin;
 use abi::carrier::{self, halo::Listed};
 use abi::kernel::validators;
-use abi::role::{self, halo};
+use abi::role;
 use abi::{Outcome, Receipt, reason};
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
 use fixture_wasm::{ACCESS, AWAITS, BLOBS as BLOBS_PROGRAM, HALO, IDENTITY, PROGRAMS, VALSET};
+use halo_contract as halo;
 use host::{Applied, Block, BlockId, Founding, Genesis, Host, Layer, Limits, Submission, Tip};
 
 const SIGNER: &[u8] = b"signer";

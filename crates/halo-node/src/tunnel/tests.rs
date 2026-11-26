@@ -96,7 +96,11 @@ async fn a_connection_no_member_takes_is_held_until_a_way_back_opens_and_then_pi
     };
     tokio::spawn(piped(local, open, ways));
     tokio::time::sleep(halo::quic::IDLE * 10).await;
-    assert_eq!(opens.load(Ordering::SeqCst), 1, "no way back, no second try");
+    assert_eq!(
+        opens.load(Ordering::SeqCst),
+        1,
+        "no way back, no second try"
+    );
     assert_eq!(*through.borrow(), None);
     linked.store(true, Ordering::SeqCst);
     way.send_modify(|way| *way += 1);

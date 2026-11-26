@@ -985,7 +985,7 @@ A node reads the table at start and again after any block that writes it or swap
 program's code, so every node changes lanes at the same block. It installs the lane table
 and updates the member seats before its status, tips or change streams announce that block.
 It does the same before announcing a state it re-adopted. Only the validators' vote
-changes it (`ducktape vote role halo <op>`, an `abi::role::halo::Op`): it opens a lane at the next
+changes it (`ducktape vote role halo <op>`, a `halo_contract::Op` (programs' halo contract)): it opens a lane at the next
 id, sets a lane's class or pauses it, or closes one; an id is never handed out twice. A lane is pinned only at founding, and no
 vote pauses or closes a pinned lane. Pin `ducktape/blobs`: a node fetches the blobs a block
 reads over it, so a vote that paused it would cut a node off from the very block that undoes

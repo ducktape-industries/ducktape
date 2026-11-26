@@ -29,6 +29,7 @@ tracing = { workspace = true }
 sim = []
 
 [dev-dependencies]
+halo-contract = { workspace = true }
 consensus = { path = ".", features = ["sim"] }
 fixture-programs = { path = "../fixtures/programs" }
 fixture-probe = { path = "../fixtures/probe" }

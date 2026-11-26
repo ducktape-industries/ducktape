@@ -71,6 +71,7 @@ zstd = { workspace = true }
 rustix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
+halo-contract = { workspace = true }
 # the daemon setup test seals a key to the node's one-time recipient
 delivery = { path = "../networking/delivery" }
 tower = { version = "0.5", features = ["util"] }

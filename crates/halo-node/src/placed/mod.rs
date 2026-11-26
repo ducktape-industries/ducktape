@@ -22,10 +22,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use abi::AccountNumber;
+use abi::carrier::{self, halo::Listed};
 use abi::chain::Layer;
 use abi::role::halo::{
-    Capability, Event, LISTENING, MAX_PAGE, Node, Op, PLACED, Placement, PlacementId, Port, Query,
-    Reply,
+    Capability, Event, LISTENING, MAX_PAGE, PLACED, Placement, PlacementId, Port,
 };
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
@@ -87,7 +87,7 @@ enum Listing {
     Unasked,
 }
 
-fn listing(node: Option<&Node>, owner: AccountNumber) -> Listing {
+fn listing(node: Option<&Listed>, owner: AccountNumber) -> Listing {
     let owned = node.is_some_and(|node| node.owner == Some(owner));
     let asked = node.is_some_and(|node| node.asks == Some(owner));
     match (owned, asked) {
@@ -268,17 +268,18 @@ impl Host {
         if self.registration == Registration::Held {
             return Ok(());
         }
-        let halo = self.halo().await?;
-        let asked = abi::encode(&Query::Node {
+        let asked = abi::encode(&carrier::Read::Halo(carrier::halo::Read::Node {
             key: self.me.clone(),
-        });
+        }));
         let answer = self
             .served
             .client
-            .ask(Layer::Confirmed, &halo, asked)
+            .ask(Layer::Confirmed, carrier::PROGRAM, asked)
             .await
             .map_err(|error| error.to_string())?;
-        let Reply::Node(node) = abi::decode(&answer).map_err(|refusal| refusal.sentence)? else {
+        let carrier::Answer::Halo(carrier::halo::Answer::Node(node)) =
+            abi::decode(&answer).map_err(|refusal| refusal.sentence)?
+        else {
             return Err("halo answered Node with something else".to_owned());
         };
         match listing(node.as_ref(), self.owner) {
@@ -290,9 +291,10 @@ impl Host {
                 self.listed.send_replace(true);
             }
             Listing::Unasked => {
-                let op = abi::encode(&Op::Register { owner: self.owner });
+                let register = carrier::halo::Act::Register { owner: self.owner };
+                let op = abi::encode(&carrier::Act::Halo(register));
                 self.served
-                    .submit(&halo, op)
+                    .submit(carrier::PROGRAM, op)
                     .await
                     .map_err(|refusal| refusal.sentence)?;
             }
@@ -366,20 +368,19 @@ impl Host {
         let mut reconciled = Reconciled::Current;
         let mut after = None;
         loop {
-            let asked = abi::encode(&Query::Placements {
+            let asked = abi::encode(&carrier::Read::Halo(carrier::halo::Read::Placements {
                 node: self.me.clone(),
                 after,
                 limit: Some(MAX_PAGE),
-            });
+            }));
             let answer = self
                 .served
                 .client
-                .ask(Layer::Confirmed, &halo, asked)
+                .ask(Layer::Confirmed, carrier::PROGRAM, asked)
                 .await
                 .map_err(|error| error.to_string())?;
-            let Reply::Placements {
-                placements, next, ..
-            } = abi::decode(&answer).map_err(|refusal| refusal.sentence)?
+            let carrier::Answer::Halo(carrier::halo::Answer::Placements { placements, next }) =
+                abi::decode(&answer).map_err(|refusal| refusal.sentence)?
             else {
                 return Err("halo answered Placements with something else".to_owned());
             };
@@ -542,11 +543,8 @@ where
 }
 
 async fn unplaced(served: &Served, id: PlacementId) -> std::result::Result<(), String> {
-    let roles = run::held_roles(served).await?;
-    let halo = roles.get(abi::role::HALO).cloned();
-    let halo = halo.ok_or_else(|| "the network's roles bind no halo program".to_owned())?;
-    let op = abi::encode(&Op::Unplace { id });
-    (served.submit(&halo, op).await).map_err(|refusal| refusal.sentence)
+    let op = abi::encode(&carrier::Act::Halo(carrier::halo::Act::Unplace { id }));
+    (served.submit(carrier::PROGRAM, op).await).map_err(|refusal| refusal.sentence)
 }
 
 pub(crate) async fn proven<T>(

@@ -1,11 +1,13 @@
 use std::path::Path;
 
-use abi::{HostOp, HostReply, Message, Outcome, kernel::validators, reason, role, role::halo};
+use abi::{HostOp, HostReply, Message, Outcome, kernel::validators, reason, role};
+
 use commonware_codec::{DecodeExt as _, Encode as _};
 use commonware_cryptography::{Digestible as _, Signer as _, ed25519};
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
 use fixture_probe::{Reply, Step};
 use fixture_wasm::{ACCESS, AWAITS, BLOBS, HALO, IDENTITY, PROBE, PROGRAMS, RELAY, VALSET};
+use halo_contract as halo;
 use host::{ANCHOR_WINDOW, Founding, Genesis, Layer, Limits, Tip};
 use keyscheme::KeyScheme;
 use node::{

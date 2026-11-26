@@ -4,13 +4,14 @@ use std::fmt::Debug;
 use std::sync::{Arc, Mutex};
 
 use abi::kernel::validators;
-use abi::role::{self, halo};
+use abi::role;
 use abi::{BlobId, HashKind, HostOp};
 use commonware_runtime::{Runner as _, deterministic};
 use fixture_probe::Step;
 use fixture_wasm::{
     ACCESS, AWAITS, BLOBS as BLOBS_PROGRAM, HALO, IDENTITY, PROBE, PROGRAMS, VALSET,
 };
+use halo_contract as halo;
 use host::{BLOBS, Block, BlockId, Founding, Genesis, Host, Layer, Limits, Submission, Tip};
 use tracing::field::{Field, Visit};
 use tracing::{Event, Subscriber};

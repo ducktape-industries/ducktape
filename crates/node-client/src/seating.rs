@@ -4,8 +4,7 @@
 use abi::carrier::{self, valset};
 use abi::chain::Layer;
 use abi::kernel::validators::Member;
-use abi::role;
-use abi::{ProgramId, Refusal, reason};
+use abi::{Refusal, reason};
 use chain_frame::frame::Frame;
 use commonware_codec::DecodeExt as _;
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
@@ -31,7 +30,6 @@ pub async fn seating(client: &Client, key: &PrivateKey, status: &Status) -> Resu
         )
         .encode()
     };
-    let named = |name: &str| status.roles.bound(name).cloned().map_err(Error::Refused);
     let read = async |read: valset::Read| {
         let asked = abi::encode(&carrier::Read::Valset(read));
         let answer = client
@@ -54,14 +52,13 @@ pub async fn seating(client: &Client, key: &PrivateKey, status: &Status) -> Resu
             "the validators program answered HaloCleared with another answer".into(),
         ));
     };
-    let halo: ProgramId = named(role::HALO)?;
+    let lanes = carrier::Read::Halo(carrier::halo::Read::Lanes);
     let lanes = client
-        .query(
-            Layer::Confirmed,
-            ask(&halo, abi::encode(&abi::role::halo::Query::Lanes)),
-        )
+        .query(Layer::Confirmed, ask(carrier::PROGRAM, abi::encode(&lanes)))
         .await?;
-    let abi::role::halo::Reply::Lanes(lanes) = abi::decode(&lanes).map_err(Error::Decode)? else {
+    let carrier::Answer::Halo(carrier::halo::Answer::Lanes(lanes)) =
+        abi::decode(&lanes).map_err(Error::Decode)?
+    else {
         return Err(corrupt(
             "the halo program answered Lanes with another reply".into(),
         ));

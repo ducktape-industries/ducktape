@@ -3,13 +3,8 @@
 // that a replaced placement starts as a fresh one does.
 use super::*;
 
-fn node(owner: Option<AccountNumber>, asks: Option<AccountNumber>) -> Node {
-    Node {
-        key: vec![1],
-        owner,
-        asks,
-        since: 0,
-    }
+fn node(owner: Option<AccountNumber>, asks: Option<AccountNumber>) -> Listed {
+    Listed { owner, asks }
 }
 
 #[test]

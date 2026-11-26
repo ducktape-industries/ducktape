@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 
-use abi::role::{self, halo};
+use abi::role;
+
 use abi::{NetworkId, Outcome, Root, reason};
 use commonware_cryptography::{Digestible as _, Hasher as _, Sha256, Signer as _, ed25519};
 use commonware_runtime::{Runner as _, tokio};
@@ -23,6 +24,7 @@ use fixture_wasm::{
     ACCESS, AWAITS, BLOBS, CROSSPOND, HALO, IDENTITY, PROBE, PROGRAMS, RELAY, SCHEDULER, VALSET,
 };
 use futures::StreamExt as _;
+use halo_contract as halo;
 use node::Frame;
 use noded::wire::Admin;
 use noded::{HaloConfig, Listeners, LoadConfig, Logs, Workspace};

@@ -5,13 +5,14 @@ use std::path::Path;
 
 use abi::kernel::access::{Need, Ownership, Party, Resource};
 use abi::kernel::validators;
-use abi::role::{self, halo};
+use abi::role;
 use abi::{HostOp, Message, Outcome, Receipt, Refusal, reason};
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
 use fixture_probe::{NEEDS, Step, resource_key};
 use fixture_wasm::{
     ACCESS, AWAITS, BLOBS as BLOBS_PROGRAM, HALO, IDENTITY, PROBE, PROGRAMS, RELAY, VALSET,
 };
+use halo_contract as halo;
 use host::{Block, BlockId, Founding, Genesis, Host, Layer, Limits, Submission, Tip};
 
 const OWNER: &[u8] = b"owner";

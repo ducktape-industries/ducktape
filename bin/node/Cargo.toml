@@ -48,6 +48,7 @@ wasmparser = { workspace = true }
 tikv-jemallocator = { workspace = true }
 
 [dev-dependencies]
+halo-contract = { workspace = true }
 borsh = { workspace = true }
 fixture-wasm = { workspace = true }
 live-wire = { workspace = true }

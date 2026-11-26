@@ -6,8 +6,9 @@
 mod program {
     use abi::carrier::{self, halo::Listed};
     use abi::kernel::access::{Need, Resource};
-    use abi::role::halo::{Class, Founded, Genesis, Lane, Op, Query as Ask, Reply};
+    use abi::role::halo::{Class, Lane};
     use abi::{Env, Origin, Refusal, Scan, reason};
+    use halo_contract::{Founded, Genesis, Op, Query as Ask, Reply};
     use program::{Execute, Program, Query, Reads};
 
     const LANES: &[u8] = b"l/";

@@ -2,9 +2,10 @@
 //! free to apply, and the round finishes its move once let go.
 use abi::HashKind;
 use abi::kernel::validators;
-use abi::role::{self, halo};
+use abi::role;
 use commonware_runtime::{Metrics as _, Runner as _, Supervisor as _, deterministic};
 use fixture_wasm::{ACCESS, AWAITS, BLOBS as BLOBS_PROGRAM, HALO, IDENTITY, PROGRAMS, VALSET};
+use halo_contract as halo;
 use host::{BLOBS_DIR, Block, BlockId, Founding, Genesis, Host, Limits};
 
 const SIGNER: &[u8] = b"signer";

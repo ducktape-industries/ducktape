@@ -8,12 +8,13 @@ mod preparation_pin;
 use std::path::Path;
 
 use abi::kernel::validators;
+use abi::role;
 use abi::role::reads::{self, Entry, Op, Read, Row, State};
-use abi::role::{self, halo};
 use abi::{BlobId, Outcome, Receipt, Refusal, Scan, reason};
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
 use fixture_awaiter::{Finished, Plan};
 use fixture_wasm::{AWAITER, AWAITS, BLOBS as BLOBS_PROGRAM, HALO, IDENTITY, PROGRAMS, VALSET};
+use halo_contract as halo;
 use host::{
     Applied, BLOBS, Block, BlockId, Founding, Genesis, Host, Layer, Limits, PAGE_FUEL, PARKED,
     Submission, Tip,

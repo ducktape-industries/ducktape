@@ -2,13 +2,14 @@
 //! given or changed mid-block, and an identity write rolled back, the senders and identity's root
 //! are the ones the kernel gave when it asked once per frame.
 use abi::kernel::validators;
-use abi::role::{self, halo};
+use abi::role;
 use abi::{Outcome, Principal};
 use commonware_runtime::{Runner as _, deterministic};
 use fixture_probe::{Reply, Step};
 use fixture_wasm::{
     ACCESS, AWAITS, BLOBS as BLOBS_PROGRAM, HALO, IDENTITY, PROBE, PROGRAMS, VALSET,
 };
+use halo_contract as halo;
 use host::{Block, BlockId, Founding, Genesis, Host, Limits, Submission, Tip};
 
 const SIGNER: &[u8] = b"signer";

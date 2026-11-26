@@ -293,7 +293,8 @@ mod tests {
     #[test]
     fn a_founding_that_names_its_founder_gives_identity_alone_the_founder() {
         let founder = format!("founder = \"{}\"\n", "11".repeat(32));
-        let founded = |roles: &str| genesis_of(&FILE.replace("HOOKS", &founder).replace("ROLES", roles));
+        let founded =
+            |roles: &str| genesis_of(&FILE.replace("HOOKS", &founder).replace("ROLES", roles));
         let identity = founded("roles = [\"identity\"]\n");
         let expected = identity_contract::Genesis {
             founder: Some(identity_contract::Founder {
@@ -313,7 +314,9 @@ mod tests {
             "roles = [\"identity\"]\nparams = \"identity.params\"\n",
         );
         let founding: Founding = toml::from_str(&named).unwrap();
-        let doubled = founding.genesis(dir.path()).map(|genesis| genesis.programs.len());
+        let doubled = founding
+            .genesis(dir.path())
+            .map(|genesis| genesis.programs.len());
         assert!(matches!(doubled, Err(Error::Address(_))), "{doubled:?}");
     }
 

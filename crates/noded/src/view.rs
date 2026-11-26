@@ -290,12 +290,13 @@ pub(crate) mod tests {
     use std::sync::Arc;
 
     use abi::kernel::validators;
-    use abi::role::{self, halo};
+    use abi::role;
     use commonware_cryptography::{Signer as _, ed25519};
     use commonware_runtime::{Runner as _, Supervisor as _, tokio as runtime};
     use consensus::{Network, Timeouts};
     use fixture_probe::Step;
     use fixture_wasm::{ACCESS, AWAITS, BLOBS, HALO, IDENTITY, PROBE, PROGRAMS, VALSET};
+    use halo_contract as halo;
     use host::{Founding, Genesis, Limits};
     use node::{Mempool, Node};
     use tokio::sync::watch;

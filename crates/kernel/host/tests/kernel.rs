@@ -3,10 +3,11 @@
 //! block applies to the same state either way.
 use abi::carrier;
 use abi::kernel::validators;
-use abi::role::{self, halo};
+use abi::role;
 use abi::{Outcome, Receipt, Root};
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
 use fixture_wasm::{AWAITS, BLOBS as BLOBS_PROGRAM, HALO, IDENTITY, PROGRAMS, VALSET};
+use halo_contract as halo;
 use host::{Block, BlockId, Founding, Genesis, Host, Limits, Submission, Tip};
 
 const SIGNER: &[u8] = b"signer";

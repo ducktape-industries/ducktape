@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use abi::kernel::{identity, validators};
-use abi::role::{self, halo};
+use abi::role;
 use abi::{HostOp, HostReply, Origin, Outcome, Receipt, reason};
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
 use fixture_probe::{RENAMED_AS, RENAMES, Reply, Step};
@@ -12,6 +12,7 @@ use fixture_programs::Change;
 use fixture_wasm::{
     ACCESS, AWAITS, BLOBS as BLOBS_PROGRAM, HALO, IDENTITY, PROBE, PROGRAMS, VALSET,
 };
+use halo_contract as halo;
 use host::{
     Applied, Block, BlockId, Founding, Genesis, Host, Layer, Limits, NETWORK, Places, Submission,
     Tip,

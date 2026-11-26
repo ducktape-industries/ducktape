@@ -22,6 +22,7 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+halo-contract = { workspace = true }
 blob = { workspace = true }
 commonware-utils = { workspace = true }
 fixture-programs = { path = "../fixtures/programs" }

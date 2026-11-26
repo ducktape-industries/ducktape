@@ -9,3 +9,4 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 abi = { workspace = true }
 program = { workspace = true }
+halo-contract = { workspace = true }
