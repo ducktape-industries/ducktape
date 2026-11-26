@@ -296,6 +296,7 @@ pub(crate) fn halo_lane_router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
     let http = daemon.http.clone();
     Router::new()
         .route(route::STATUS, get(status::<E>))
+        .route(route::CAPABILITIES, get(lane_capabilities))
         .route(route::QUERY, post(query::<E>))
         .route(route::SCAN, post(scan_rows::<E>))
         .route(route::HEADS, get(heads::<E>))
@@ -323,9 +324,9 @@ pub(crate) fn halo_lane_router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
 
 async fn unrouted_on_the_lane(method: axum::http::Method, uri: axum::http::Uri) -> Response {
     let sentence = format!(
-        "the halo lane serves no {method} {}: it serves a halo node only status, query, scan, \
-         heads, blob, block and transaction reads, proofs, changes, watches, submit and blob put; ask a member's own \
-         API for the rest",
+        "the halo lane serves no {method} {}: it serves a halo node only status, capabilities, \
+         query, scan, heads, blob, block and transaction reads, proofs, changes, watches, submit and \
+         blob put; ask a member's own API for the rest",
         uri.path()
     );
     (StatusCode::NOT_FOUND, sentence).into_response()
@@ -580,6 +581,10 @@ async fn status<E: Context>(ctx: Ctx<E>) -> Encoded {
 
 async fn capabilities() -> Reply<Vec<String>> {
     Reply::Answered(crate::wire::capabilities::served())
+}
+
+async fn lane_capabilities() -> Reply<Vec<String>> {
+    Reply::Answered(crate::wire::capabilities::served_on_the_lane())
 }
 
 async fn network<E: Context>(ctx: Ctx<E>) -> Reply<Network> {
@@ -2001,6 +2006,23 @@ mod tests {
             crate::wire::capabilities::FLUSHED,
             crate::wire::capabilities::READS,
             crate::wire::capabilities::LANE_CALL,
+            crate::wire::capabilities::FOLLOW,
+        ];
+        assert_eq!(names, served.map(str::to_owned));
+    }
+
+    #[tokio::test]
+    async fn lane_capabilities_name_only_what_the_lane_routes_so_no_lane_call() {
+        let response = lane_capabilities().await.into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let names: Vec<String> = abi::decode(&body).unwrap();
+        let served = [
+            crate::wire::capabilities::FLUSHED,
+            crate::wire::capabilities::READS,
             crate::wire::capabilities::FOLLOW,
         ];
         assert_eq!(names, served.map(str::to_owned));
