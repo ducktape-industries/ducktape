@@ -12,20 +12,22 @@ export PATH
 digest() {
   if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi
 }
+fetched() {
+  git init --quiet "$3"
+  git -C "$3" fetch --quiet --depth 1 "$1" "$2"
+  git -C "$3" checkout --quiet --detach FETCH_HEAD
+}
 
 if [[ "$what" == programs ]]; then
   work=$(mktemp -d)
-  git clone --quiet "${PROGRAMS_REPO:?the programs repository}" "$work/programs"
-  git -C "$work/programs" checkout --quiet --detach "${PROGRAMS_REV:?the programs commit or branch the release founds with}"
+  fetched "${PROGRAMS_REPO:?the programs repository}" "${PROGRAMS_REV:?the programs commit or branch the release founds with}" "$work/programs"
   programs_commit=$(git -C "$work/programs" rev-parse HEAD)
-  git clone --quiet "${LAB_REPO:?the programs-lab repository}" "$work/lab"
-  git -C "$work/lab" checkout --quiet --detach "${LAB_COMMIT:?the programs-lab commit the release offers}"
-  CARGO_TARGET_DIR="$work/lab-target" make -C "$work/lab" wasm-packed
+  fetched "${LAB_REPO:?the programs-lab repository}" "${LAB_COMMIT:?the programs-lab commit the release offers}" "$work/lab"
+  CARGO_TARGET_DIR="$work/lab-target" make -C "$work/lab" -j"$(nproc)" wasm-packed
   packed="$work/lab-target/wasm32-unknown-unknown/release/packed"
-  git clone --quiet "${BOARD_REPO:?the chief-main repository}" "$work/board"
-  git -C "$work/board" checkout --quiet --detach "${BOARD_COMMIT:?the chief-main commit whose board the release offers}"
+  fetched "${BOARD_REPO:?the chief-main repository}" "${BOARD_COMMIT:?the chief-main commit whose board the release offers}" "$work/board"
   CARGO_TARGET_DIR="$work/board-target" make -C "$work/board" pack OUT="$packed/board.wasm"
-  make -C "$work/programs" wasm-founding PACKED="$packed"
+  make -C "$work/programs" -j"$(nproc)" wasm-founding PACKED="$packed"
   founding="${CARGO_TARGET_DIR:-$work/programs/target}/wasm32-unknown-unknown/release/founding"
   dated=$(git -C "$work/programs" show -s --format=%ct HEAD)
   tar --sort=name --format=gnu --owner=0 --group=0 --numeric-owner --mtime="@$dated" \

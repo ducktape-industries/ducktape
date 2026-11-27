@@ -21,7 +21,7 @@ steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.s
 [jobs.env]
 DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape/nightly"
 PROGRAMS_REPO = "duck://duckpond-725bcad1/forge/programs"
-PROGRAMS_REV = "origin/dev"
+PROGRAMS_REV = "dev"
 LAB_REPO = "duck://duckpond-725bcad1/forge/programs-lab"
 LAB_COMMIT = "0a6faa63d6d93ac21956117234342af7d19dec73"
 BOARD_REPO = "duck://duckpond-725bcad1/forge/chief-main"

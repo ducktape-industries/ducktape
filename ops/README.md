@@ -15,10 +15,10 @@ scripts back a `make` target; see the repository `Makefile`.
 ## A ducktape release
 
 `.forge/workflows/release-ducktape.toml` runs on an actions `Trigger` at a
-core commit. Its `programs` check clones programs at the workflow's
-`PROGRAMS_REV` (a commit, or a branch such as `origin/dev`), packs programs-lab at `LAB_COMMIT` and
+core commit. Its `programs` check fetches programs at the workflow's
+`PROGRAMS_REV` (a commit, or a branch of the programs repository such as `dev`), each repository at depth 1, packs programs-lab at `LAB_COMMIT` and
 chief-main's board at `BOARD_COMMIT` beside it (the catalog's `packed` programs), builds the founding
-(`make wasm-founding PACKED=`) and packs that folder's contents as a zstd tar named by its sha256,
+(`make -j"$(nproc)" wasm-founding PACKED=`) and packs that folder's contents as a zstd tar named by its sha256,
 `programs-<sha256>.tar.zst`. Each platform's check then builds `ducktape`
 with `DUCKTAPE_PROGRAMS_URL` set to that name under `DUCKTAPE_PUBLISHED`
 (`https://dl.ducktape.industries/ducktape`) and `DUCKTAPE_PROGRAMS_SHA256` to
@@ -45,7 +45,7 @@ each binary at `DUCKTAPE_PUBLISHED` by those names.
 
 The nightly is `.forge/workflows/release-ducktape-nightly.toml`: the same
 checks on chief's daily forge `Dispatch` of `nightly` at `dev`, with
-`PROGRAMS_REV` and `APP_REV` at `origin/dev` and `DUCKTAPE_PUBLISHED` at
+`PROGRAMS_REV` at `dev`, `APP_REV` at `origin/dev` and `DUCKTAPE_PUBLISHED` at
 `https://dl.ducktape.industries/ducktape/nightly`, so each nightly binary
 fetches the packs published beside it. Its `mirror` runs with `CHANNEL`
 `nightly` and uploads under `ducktape/nightly/`, leaving the hand release
