@@ -1333,6 +1333,8 @@ impl Error {
             | Error::Unlanded
             | Error::Unheld { .. }
             | Error::Cut
+            | Error::Missing(_)
+            | Error::Misnamed(_)
             | Error::Setup(_) => None,
         }
     }
@@ -1420,6 +1422,9 @@ struct BuiltBy {
 fn built(body: &[u8]) -> Option<String> {
     serde_json::from_slice::<Built>(body).ok()?.build.commit
 }
+
+mod read;
+pub use read::Leaf;
 
 #[cfg(test)]
 mod tests;

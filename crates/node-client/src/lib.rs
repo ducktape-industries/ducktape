@@ -2,9 +2,9 @@
 mod client;
 pub mod wire;
 
-use abi::Refusal;
+use abi::{BlobId, Refusal};
 
-pub use client::{Client, Heights, Pooled, Upload, known};
+pub use client::{Client, Heights, Leaf, Pooled, Upload, known};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -32,6 +32,10 @@ pub enum Error {
     Cut,
     #[error("setup: {0}")]
     Setup(String),
+    #[error("the node lacks {} of the blobs the read lists", .0.len())]
+    Missing(Vec<BlobId>),
+    #[error("the node answered bytes that are not the blob {0:?}")]
+    Misnamed(BlobId),
 }
 
 impl From<tokio_tungstenite::tungstenite::Error> for Error {

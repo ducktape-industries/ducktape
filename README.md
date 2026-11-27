@@ -1221,6 +1221,7 @@ ducktape mcp                            # the Model Context Protocol on stdio fo
 ducktape programs                       # every program and its code blob
 ducktape blob get sha256:…              # a blob's framed bytes
 ducktape blob put code.wasm --kind program --wait  # put a bundle, print its ids, wait until it is held
+ducktape blob read sha256:… out.tar     # a files file object (files stat's node.file) into a local file, its chunks over --streams streams [default: CPU count], each checked against its id
 ducktape blob unpack                    # with the node stopped, every blob back as one file, for an older build
 ```
 

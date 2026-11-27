@@ -638,6 +638,19 @@ enum BlobVerb {
         #[arg(long, help = "wait until a quorum of validators hold the bundle")]
         wait: bool,
     },
+    #[command(
+        about = "read a file object (the id files stat names as node.file) into a local file: its \
+                 chunks come over several streams, each checked against its id"
+    )]
+    Read {
+        id: String,
+        to: PathBuf,
+        #[arg(
+            long,
+            help = "how many streams read its chunks [default: this machine's CPU count]"
+        )]
+        streams: Option<NonZeroUsize>,
+    },
     #[command(about = "list the blob ids the state names and the node lacks")]
     Missing,
     #[command(
@@ -1363,6 +1376,9 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
         Verb::Blob(BlobVerb::Put { files, kind, wait }) => {
             put_blobs(workspace, client, files, &kind, wait).await
         }
+        Verb::Blob(BlobVerb::Read { id, to, streams }) => {
+            read_file(client, blob_id(&id)?, to, streams).await
+        }
         Verb::Blob(BlobVerb::Missing) => {
             for id in client.missing_blobs().await.sentence()? {
                 println!("{}", blob_text(&id));
@@ -1531,6 +1547,57 @@ fn serve_session() -> Result<(), String> {
             session::wire::serve(&mut stdin, &mut stdout, host::serve_crypto).await
         })
         .map_err(|error| error.to_string())
+}
+
+async fn read_file(
+    client: &Client,
+    id: BlobId,
+    to: PathBuf,
+    streams: Option<NonZeroUsize>,
+) -> Result<(), String> {
+    let Some(body) = client.blob_body(id).await.sentence()? else {
+        return Err("absent".into());
+    };
+    let object: files::FileObj = abi::decode(&body).map_err(|refusal| refusal.sentence)?;
+    let chunks_its_size_takes = object.size.div_ceil(files::CHUNK_SIZE);
+    let laid_as_files_lays_it = object.chunks.len() as u64 == chunks_its_size_takes;
+    if !laid_as_files_lays_it {
+        return Err(format!(
+            "{} lists {} chunks for {} bytes, which files lays out as {chunks_its_size_takes}",
+            blob_text(&id),
+            object.chunks.len(),
+            object.size
+        ));
+    }
+    let leaves = object
+        .chunks
+        .iter()
+        .enumerate()
+        .map(|(index, chunk)| {
+            let offset = index as u64 * files::CHUNK_SIZE;
+            node_client::Leaf {
+                id: *chunk,
+                offset,
+                len: object.size.saturating_sub(offset).min(files::CHUNK_SIZE),
+            }
+        })
+        .collect();
+    let streams = streams
+        .or_else(|| std::thread::available_parallelism().ok())
+        .unwrap_or(NonZeroUsize::MIN);
+    match client.read_leaves(leaves, to, streams).await {
+        Ok(()) => Ok(()),
+        Err(node_client::Error::Missing(missing)) => {
+            for id in &missing {
+                eprintln!("missing {}", blob_text(id));
+            }
+            Err(format!(
+                "the node lacks {} of the file's chunks",
+                missing.len()
+            ))
+        }
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 async fn put_blobs(
