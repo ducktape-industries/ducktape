@@ -47,6 +47,8 @@ const PASTA: [&str; 4] = ["--config-net", "--quiet", "--foreground", "--no-map-g
 
 const NONE: &str = "none";
 
+const NO_UDP: &str = "--no-udp";
+
 const PROC: &str = "/proc";
 
 const RESOLV: &str = "/etc/resolv.conf";
@@ -65,15 +67,23 @@ const ROOT_NS_QUERY: [u8; 19] = [
     0, 17, 0x6a, 0x63, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1,
 ];
 
-fn bwrapped(bwrap: &Path, net: Option<&Net<'_>>) -> Command {
+fn bwrapped(bwrap: &Path, net: Option<&Net<'_>>, carried: &sandbox::Net) -> Command {
     let Some(net) = net else {
         return Command::new(bwrap);
     };
     let mut command = Command::new(net.pasta);
     command.args(PASTA);
     command.arg("-t").arg(forwarded(net.forwards, Proto::Tcp));
-    command.arg("-u").arg(forwarded(net.forwards, Proto::Udp));
-    command.args(["-T", NONE, "-U", NONE]);
+    command.args(["-T", NONE]);
+    match carried {
+        sandbox::Net::Own => {
+            command.arg("-u").arg(forwarded(net.forwards, Proto::Udp));
+            command.args(["-U", NONE]);
+        }
+        sandbox::Net::Ports { .. } => {
+            command.arg(NO_UDP);
+        }
+    }
     command.arg("--").arg(bwrap);
     command
 }
@@ -244,7 +254,7 @@ pub fn wrapped(
 ) -> Result<Command, String> {
     let exe = std::env::current_exe()
         .map_err(|error| format!("the machine's own program is not found: {error}"))?;
-    let mut command = bwrapped(bwrap, mounts.net.as_ref());
+    let mut command = bwrapped(bwrap, mounts.net.as_ref(), &rules.net);
     command.env_clear().current_dir("/");
     command.args(UNSHARED);
     if let Some(net) = &mounts.net {
@@ -543,7 +553,7 @@ mod tests {
             gid: 985,
             forwards: &forwards,
         };
-        let command = bwrapped(Path::new("/opt/bwrap"), Some(&net));
+        let command = bwrapped(Path::new("/opt/bwrap"), Some(&net), &sandbox::Net::Own);
         let args = texts(&command);
         assert_eq!(after(&args, "-t"), ["443"]);
         assert_eq!(after(&args, "-u"), ["443,8443"]);
@@ -552,7 +562,7 @@ mod tests {
     }
 
     #[test]
-    fn a_run_with_its_own_network_starts_under_pasta_with_nothing_forwarded_and_may_listen() {
+    fn a_run_with_its_own_network_starts_under_pasta_forwarding_nothing_and_no_udp_out() {
         let mounts = Mounts {
             dir: Path::new("/w/r-1"),
             at: Path::new("/w/run"),
@@ -582,9 +592,13 @@ mod tests {
         assert_eq!(args[..PASTA.len()], PASTA);
         assert_eq!(args[bwrap - 1], "--");
         assert!(args[..bwrap].iter().any(|arg| arg == "--no-map-gw"));
-        for closed in ["-t", "-u", "-T", "-U"] {
+        for closed in ["-t", "-T"] {
             assert_eq!(after(&args[..bwrap], closed), ["none"]);
         }
+        for udp_forward in ["-u", "-U"] {
+            assert!(!args[..bwrap].iter().any(|arg| arg == udp_forward));
+        }
+        assert!(args[..bwrap].iter().any(|arg| arg == NO_UDP));
         assert!(!args.iter().any(|arg| arg == "--unshare-net"));
         assert_eq!(after(&args, "--uid"), ["994"]);
         assert_eq!(after(&args, "--gid"), ["985"]);

@@ -1113,11 +1113,12 @@ bubblewrap or `confine`, and an `env` name holding `=` or NUL, or a value
 holding NUL, is refused. A confined run starts only on Linux.
 
 Where `pasta` is on the host's `PATH`, bubblewrap starts under `pasta
---config-net --quiet --foreground --no-map-gw -t none -u none -T none -U none`,
+--config-net --quiet --foreground --no-map-gw -t none -T none --no-udp`,
 so each run has a network namespace of its own: its own loopback, a copy of the
-host's address with a route out through pasta, nothing forwarded in, and no
-gateway address mapped to the host's loopback. There a run may bind and listen
-on any address, which only the run reaches. So that it reaches its own
+host's address with a route out through pasta for TCP alone, nothing forwarded
+in, and no gateway address mapped to the host's loopback. There a run may bind
+and listen on any address, and bind, connect and send UDP on any port, which
+only the run reaches. So that it reaches its own
 listeners, it may also connect to the ephemeral ports (`ip_local_port_range`),
 and since Landlock holds a connect by port alone, that range is open on every
 address it routes to. Its `/etc/resolv.conf` names the nameservers that
@@ -1142,12 +1143,12 @@ its own `/proc`, and `/dev/random` and `/dev/urandom`; connect only to the TCP
 ports `connect` lists, on any host, and bind or listen on none unless its
 network is its own (above); signal no process, and reach no abstract unix
 socket, outside its run; and make no socket but a stream TCP one, an unnamed
-`socketpair` or, where the kernel's Landlock answers ABI 10 (Linux 7.2) or
-later, a UDP one, since a seccomp filter refuses unix, raw and every other
-socket, UDP below ABI 10, `listen` and io_uring, with EPERM. Landlock refuses
-that UDP socket a bind, a connect and a send to any port with EACCES, so it
-answers interface ioctls, as a JDK's `NetworkInterface` asks, and carries no
-datagram. With no UDP a run resolves names
+`socketpair` or, where its network is its own or the kernel's Landlock answers
+ABI 10 (Linux 7.2) or later, a UDP one, since a seccomp filter refuses unix, raw
+and every other socket, UDP below ABI 10 on the host's network, `listen` and
+io_uring, with EPERM. On the host's network Landlock refuses that UDP socket a
+bind, a connect and a send to any port with EACCES, so it answers interface
+ioctls, as a JDK's `NetworkInterface` asks, and carries no datagram. With no UDP a run resolves names
 over TCP: glibc does under `RES_OPTIONS=use-vc` where `connect` lists 53, and a
 musl userland resolves none. A run the kernel would not confine is never
 started.

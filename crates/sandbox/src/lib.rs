@@ -49,9 +49,7 @@ pub struct Rules {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Net {
-    /// Stream TCP, connecting to `connect`, binding and listening only where `listen` says the
-    /// run's network is its own; and where Landlock is ABI 10 (Linux 7.2) or later, UDP sockets
-    /// that bind, connect and send to no port.
+    /// TCP to `connect`; `listen`: the run's own network, no UDP out, so bind and UDP go anywhere.
     Ports { connect: Vec<u16>, listen: bool },
     /// The run's network is its own: any TCP or UDP socket, bound or connecting anywhere.
     /// Only Linux has one; Seatbelt refuses it.

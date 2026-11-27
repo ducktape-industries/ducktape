@@ -135,7 +135,9 @@ fn an_upload_of_a_blob_the_store_holds_leaves_nothing_staged() {
             "an upload waits staged for its put"
         );
         let put = bundle(vec![entry.clone()], Custody::Receipted(Vec::new()));
+        let mut landed = taker.service.landed();
         taker.service.applied(1, &writes(0, &put));
+        landed.wait_for(|landed| *landed == 1).await.unwrap();
         assert!(taker.service.store().has(&entry.id));
         let left = staged(&taker);
         assert!(
@@ -167,7 +169,9 @@ fn a_staged_blob_the_store_took_meanwhile_leaves_nothing_staged_when_its_put_lan
             .unwrap();
         taker.service.store().write(&entry.id, &framed).unwrap();
         let put = bundle(vec![entry.clone()], Custody::Receipted(Vec::new()));
+        let mut landed = taker.service.landed();
         taker.service.applied(1, &writes(0, &put));
+        landed.wait_for(|landed| *landed == 1).await.unwrap();
         let left = staged(&taker);
         assert!(
             left.is_empty(),
@@ -416,7 +420,9 @@ fn an_upload_is_staged_only_when_it_carries_the_blobs_its_put_names() {
             .unwrap();
         assert!(!taker.service.store().has(&entry.id));
         let put = bundle(vec![entry.clone()], Custody::Receipted(Vec::new()));
+        let mut landed = taker.service.landed();
         taker.service.applied(1, &writes(0, &put));
+        landed.wait_for(|landed| *landed == 1).await.unwrap();
         assert_eq!(
             taker.service.store().framed(&entry.id).unwrap(),
             Some(framed)

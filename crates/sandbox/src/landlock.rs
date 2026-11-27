@@ -110,30 +110,7 @@ impl Rules {
     pub fn confined(&self) -> Result<Confined, Refused> {
         let udp = abi()? >= UDP_RULES_FROM;
         seccomp_offered()?;
-        let udp_rights = if udp {
-            BIND_UDP | CONNECT_SEND_UDP
-        } else {
-            NO_NET_RIGHT
-        };
-        let (handled_access_net, connect, filter) = match &self.net {
-            Net::Ports {
-                connect,
-                listen: true,
-            } => (
-                CONNECT_TCP | udp_rights,
-                connect.as_slice(),
-                ports_only(true, udp),
-            ),
-            Net::Ports {
-                connect,
-                listen: false,
-            } => (
-                BIND_TCP | CONNECT_TCP | udp_rights,
-                connect.as_slice(),
-                ports_only(false, udp),
-            ),
-            Net::Own => (NO_NET_RIGHT, &[][..], inet_only()),
-        };
+        let (handled_access_net, connect, filter) = network(&self.net, udp);
         let handled = RulesetAttr {
             handled_access_fs: EVERY_FS_RIGHT_THROUGH_ABI_6,
             handled_access_net,
@@ -221,6 +198,29 @@ fn seccomp_offered() -> Result<(), Refused> {
         return Err(Refused::NoSeccomp(io::Error::last_os_error()));
     }
     Ok(())
+}
+
+fn network(net: &Net, udp: bool) -> (u64, &[u16], Vec<libc::sock_filter>) {
+    let udp_rights = if udp {
+        BIND_UDP | CONNECT_SEND_UDP
+    } else {
+        NO_NET_RIGHT
+    };
+    match net {
+        Net::Ports {
+            connect,
+            listen: true,
+        } => (CONNECT_TCP, connect.as_slice(), ports_only(true, true)),
+        Net::Ports {
+            connect,
+            listen: false,
+        } => (
+            BIND_TCP | CONNECT_TCP | udp_rights,
+            connect.as_slice(),
+            ports_only(false, udp),
+        ),
+        Net::Own => (NO_NET_RIGHT, &[][..], inet_only()),
+    }
 }
 
 fn ports_only(listen: bool, udp: bool) -> Vec<libc::sock_filter> {
@@ -707,6 +707,36 @@ mod tests {
                 ];
                 assert_eq!(seen, expected, "listen {listen}, udp {udp}");
             }
+        }
+    }
+
+    #[test]
+    fn a_network_of_its_own_leaves_udp_to_it_at_any_abi_and_the_hosts_keeps_refusing_it() {
+        let (socket, inet) = (libc::SYS_socket as u32, libc::AF_INET as u32);
+        let datagram = libc::SOCK_DGRAM as u32;
+        let udp_protocol = libc::IPPROTO_UDP as u32;
+        let udp_rights = super::BIND_UDP | super::CONNECT_SEND_UDP;
+        for udp in [false, true] {
+            let own = Net::Ports {
+                connect: vec![443],
+                listen: true,
+            };
+            let (handled, connect, filter) = super::network(&own, udp);
+            assert_eq!(handled, super::CONNECT_TCP);
+            assert_eq!(connect, &[443u16][..]);
+            for protocol in [super::DEFAULT_PROTOCOL, udp_protocol] {
+                let asked = [inet, datagram, protocol];
+                let admitted = decided(&filter, super::NATIVE_ARCH, socket, asked);
+                assert_eq!(admitted, super::ALLOW, "udp {udp} protocol {protocol}");
+            }
+            let hosts = Net::Ports {
+                connect: vec![443],
+                listen: false,
+            };
+            let (handled, _, _) = super::network(&hosts, udp);
+            let expected = if udp { udp_rights } else { super::NO_NET_RIGHT };
+            assert_eq!(handled & udp_rights, expected);
+            assert_eq!(handled & super::BIND_TCP, super::BIND_TCP);
         }
     }
 
