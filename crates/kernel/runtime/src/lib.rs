@@ -96,6 +96,12 @@ pub struct Runtime {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrapFrames {
+    Dropped,
+    Kept,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Depth {
     Native,
     Counted,
@@ -119,21 +125,21 @@ struct Data {
 
 impl Runtime {
     pub fn new(limits: Limits) -> Runtime {
-        Runtime::with(limits, Depth::Native)
+        Runtime::with(limits, Depth::Native, TrapFrames::Dropped)
     }
 
     pub fn counted(limits: Limits) -> Runtime {
-        Runtime::with(limits, Depth::Counted)
+        Runtime::with(limits, Depth::Counted, TrapFrames::Dropped)
     }
 
-    fn with(limits: Limits, depth: Depth) -> Runtime {
+    pub fn with_trap_frames(limits: Limits) -> Runtime {
+        Runtime::with(limits, Depth::Native, TrapFrames::Kept)
+    }
+
+    fn with(limits: Limits, depth: Depth, frames: TrapFrames) -> Runtime {
         let mut config = Config::new();
         config
             .consume_fuel(limits.fuel.is_some())
-            // a trap's sentence reaches a reply run's `Completion`, so state:
-            // no backtrace is captured, nor read from the node's
-            // `WASMTIME_BACKTRACE_DETAILS`
-            .wasm_backtrace_max_frames(None)
             .wasm_backtrace_details(WasmBacktraceDetails::Disable)
             .cranelift_nan_canonicalization(true)
             .wasm_reference_types(true)
@@ -156,6 +162,12 @@ impl Runtime {
             .wasm_branch_hinting(false)
             .wasm_component_model(false)
             .with_host_stack(Arc::new(stacks::Stacks::default()));
+        match frames {
+            TrapFrames::Dropped => {
+                config.wasm_backtrace_max_frames(None);
+            }
+            TrapFrames::Kept => {}
+        }
         match depth {
             Depth::Native => {}
             Depth::Counted => {
@@ -472,7 +484,26 @@ fn trap(error: wasmtime::Error) -> Fault {
         Some(Trap::BadSignature) => "the run trapped: indirect call type mismatch",
         _ => "the run trapped",
     };
-    Fault::Trap(sentence.into())
+    match trapped_in(&error) {
+        Some(frames) => Fault::Trap(format!("{sentence} in {frames}")),
+        None => Fault::Trap(sentence.into()),
+    }
+}
+
+fn trapped_in(error: &wasmtime::Error) -> Option<String> {
+    let trace = error.downcast_ref::<wasmtime::WasmBacktrace>()?;
+    let frames: Vec<String> = trace.frames().iter().map(frame_named).collect();
+    let traced = !frames.is_empty();
+    traced.then(|| frames.join(" < "))
+}
+
+fn frame_named(frame: &wasmtime::FrameInfo) -> String {
+    let index = frame.func_index();
+    let name = frame.func_name().unwrap_or("?");
+    match frame.module_offset() {
+        Some(offset) => format!("wasm function {index} {name} at {offset:#x}"),
+        None => format!("wasm function {index} {name}"),
+    }
 }
 
 fn host_call<'a>(

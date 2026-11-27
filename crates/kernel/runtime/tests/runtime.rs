@@ -350,6 +350,45 @@ async fn a_run_on_a_reused_stack_overflows_as_one_on_a_fresh_stack_does() {
     }
 }
 
+const LOADS_PAST_ITS_MEMORY: &str = r#"
+(module
+  (memory (export "memory") 1)
+  (func (export "alloc") (param i32) (result i32) i32.const 0)
+  (func $past (result i64) (i64.load (i32.const 65536)))
+  (func (export "call") (param i32 i32) (result i64) (call $past)))
+"#;
+
+#[tokio::test]
+async fn a_runtime_that_keeps_trap_frames_names_the_functions_a_run_trapped_in() {
+    let wasm = wat::parse_str(LOADS_PAST_ITS_MEMORY).unwrap();
+    let mut sentences = Vec::new();
+    for runtime in [
+        Runtime::with_trap_frames(Limits::default()),
+        Runtime::new(Limits::default()),
+    ] {
+        let code = runtime.load(&wasm).unwrap();
+        let verdict = runtime
+            .run(
+                &code,
+                invocation(ProgramCall::Execute(Vec::new())),
+                &mut Bench::default(),
+                &mut None,
+            )
+            .await;
+        let Err(Fault::Trap(sentence)) = verdict else {
+            panic!("the run past its memory did not trap: {verdict:?}");
+        };
+        sentences.push(sentence);
+    }
+    let [kept, dropped] = &sentences[..] else {
+        panic!("two runs, two sentences");
+    };
+    assert_eq!(dropped, "the run trapped: out of bounds memory access");
+    let innermost = "the run trapped: out of bounds memory access in wasm function 1 past at 0x";
+    assert!(kept.starts_with(innermost), "{kept}");
+    assert!(kept.contains(" < wasm function 2 "), "{kept}");
+}
+
 #[test]
 fn a_refused_load_says_the_kernels_words_never_wasmtimes() {
     let runtime = Runtime::new(Limits::default());

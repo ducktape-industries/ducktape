@@ -129,7 +129,7 @@ impl Host {
             reachable_base: api.reachable_base,
             key,
             network,
-            runtime: Runtime::new(Limits {
+            runtime: Runtime::with_trap_frames(Limits {
                 fuel: None,
                 memory_bytes: None,
             }),
