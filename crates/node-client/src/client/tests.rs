@@ -312,3 +312,15 @@ fn a_health_answer_names_its_build_and_anything_else_names_none() {
     assert_eq!(built(br#"{"build":{"commit":null}}"#), None);
     assert_eq!(built(b"not json"), None);
 }
+
+#[test]
+fn a_part_ends_at_the_last_entry_it_holds_whole_or_at_the_slice_when_an_entry_outgrows_it() {
+    let slice = PUT_SLICE_BYTES;
+    let total = 3 * slice;
+    let entry_ends = [slice / 2, slice + 10, total];
+    assert_eq!(part_end(&entry_ends, 0, total), slice / 2);
+    assert_eq!(part_end(&entry_ends, slice / 2, total), slice + 10);
+    assert_eq!(part_end(&entry_ends, slice + 10, total), 2 * slice + 10);
+    assert_eq!(part_end(&entry_ends, 2 * slice + 10, total), total);
+    assert_eq!(part_end(&entry_ends, slice / 4, total), slice + 10);
+}

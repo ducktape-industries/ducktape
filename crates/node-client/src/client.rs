@@ -428,26 +428,43 @@ impl Client {
 
     pub async fn put_blobs(&self, frame: &Frame, uploads: Vec<Upload>) -> Result<Submitted> {
         let mut pieces = Vec::new();
+        let mut entry_ends = Vec::new();
+        let mut at = 0;
         for upload in uploads {
             let len = tokio::fs::metadata(&upload.path).await?.len();
-            pieces.push(Piece::Bytes(blob::header(&upload.kind, len).into()));
+            let header = blob::header(&upload.kind, len);
+            at += header.len() as u64 + len;
+            entry_ends.push(at);
+            pieces.push(Piece::Bytes(header.into()));
             pieces.push(Piece::File {
                 path: upload.path,
                 len,
             });
         }
-        self.put_pieces(frame, &pieces).await
+        self.put_pieces(frame, &pieces, &entry_ends).await
     }
 
     pub async fn put_framed(&self, frame: &Frame, framed: Vec<Vec<u8>>) -> Result<Submitted> {
+        let entry_ends: Vec<u64> = framed
+            .iter()
+            .scan(0, |at, bytes| {
+                *at += bytes.len() as u64;
+                Some(*at)
+            })
+            .collect();
         let pieces: Vec<Piece> = framed
             .into_iter()
             .map(|bytes| Piece::Bytes(bytes.into()))
             .collect();
-        self.put_pieces(frame, &pieces).await
+        self.put_pieces(frame, &pieces, &entry_ends).await
     }
 
-    async fn put_pieces(&self, frame: &Frame, pieces: &[Piece]) -> Result<Submitted> {
+    async fn put_pieces(
+        &self,
+        frame: &Frame,
+        pieces: &[Piece],
+        entry_ends: &[u64],
+    ) -> Result<Submitted> {
         let encoded = frame.encode();
         let mut opening = (encoded.len() as u32).to_le_bytes().to_vec();
         opening.extend_from_slice(&encoded);
@@ -463,14 +480,20 @@ impl Client {
                 })
                 .await;
         }
-        self.put_sliced(&opening, pieces, total).await
+        self.put_sliced(&opening, pieces, entry_ends, total).await
     }
 
-    async fn put_sliced(&self, opening: &[u8], pieces: &[Piece], total: u64) -> Result<Submitted> {
+    async fn put_sliced(
+        &self,
+        opening: &[u8],
+        pieces: &[Piece],
+        entry_ends: &[u64],
+        total: u64,
+    ) -> Result<Submitted> {
         let mut held: u64 = 0;
         let mut pause = AWAY_FIRST;
         loop {
-            let end = held.saturating_add(PUT_SLICE_BYTES).min(total);
+            let end = part_end(entry_ends, held, total);
             let sent =
                 (self.put_part(opening, held, spans(pieces, held, end), &Used::default())).await;
             let answer = match sent {
@@ -986,6 +1009,17 @@ async fn read_changes<T: BorshDeserialize>(
 type Part = std::pin::Pin<Box<dyn Stream<Item = std::io::Result<bytes::Bytes>> + Send>>;
 
 const PUT_SLICE_BYTES: u64 = 64 << 20;
+
+fn part_end(entry_ends: &[u64], held: u64, total: u64) -> u64 {
+    let slice_end = held.saturating_add(PUT_SLICE_BYTES).min(total);
+    let last_whole_entry = entry_ends
+        .iter()
+        .copied()
+        .take_while(|end| *end <= slice_end)
+        .last()
+        .filter(|end| *end > held);
+    last_whole_entry.unwrap_or(slice_end)
+}
 
 enum Piece {
     Bytes(bytes::Bytes),

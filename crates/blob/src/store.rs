@@ -50,7 +50,7 @@ const FRAMED: &str = "big";
 const HELD: &str = ".held";
 const STAGING: &str = ".staging";
 const PARTIAL: &str = ".partial";
-const HEADER_BYTES: u64 = 4 << 10;
+pub(crate) const HEADER_BYTES: u64 = 4 << 10;
 
 static OPEN: Mutex<BTreeMap<PathBuf, Weak<Shared>>> = Mutex::new(BTreeMap::new());
 
@@ -1337,15 +1337,6 @@ impl Blobs {
         let dir = self.dir().join(STAGING);
         fs::create_dir_all(&dir)?;
         Ok(dir.join(format!("{}.{upload}", name_of(id))))
-    }
-
-    pub fn parted(&self, upload: u64) -> PathBuf {
-        self.dir().join(STAGING).join(format!("put.{upload}"))
-    }
-
-    pub fn parting(&self, upload: u64) -> Result<PathBuf> {
-        fs::create_dir_all(self.dir().join(STAGING))?;
-        Ok(self.parted(upload))
     }
 
     pub fn clear_staging(&self) -> Result<()> {

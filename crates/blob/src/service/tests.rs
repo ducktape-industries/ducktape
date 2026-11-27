@@ -723,3 +723,223 @@ fn a_fetch_no_member_gives_and_its_source_does_not_serve_is_unheld_after_one_rou
         assert_eq!(partials_left(&service), 0);
     });
 }
+
+struct CutAtTheEnd(std::io::Cursor<Vec<u8>>);
+
+impl tokio::io::AsyncRead for CutAtTheEnd {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        task: &mut Task<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let every_byte_read = self.0.position() == self.0.get_ref().len() as u64;
+        if every_byte_read {
+            let cut = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "cut");
+            return std::task::Poll::Ready(Err(cut));
+        }
+        std::pin::Pin::new(&mut self.0).poll_read(task, buf)
+    }
+}
+
+struct StallsAtTheEnd {
+    bytes: std::io::Cursor<Vec<u8>>,
+    stalled: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl tokio::io::AsyncRead for StallsAtTheEnd {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        task: &mut Task<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let every_byte_read = self.bytes.position() == self.bytes.get_ref().len() as u64;
+        if every_byte_read {
+            if let Some(stalled) = self.stalled.take() {
+                let _ = stalled.send(());
+            }
+            return std::task::Poll::Pending;
+        }
+        std::pin::Pin::new(&mut self.bytes).poll_read(task, buf)
+    }
+}
+
+fn put_of(bodies: &[&str]) -> (Vec<Vec<u8>>, Vec<Entry>, Vec<u8>) {
+    let framed: Vec<Vec<u8>> = bodies
+        .iter()
+        .map(|body| frame("output", body.as_bytes()).unwrap())
+        .collect();
+    let entries = framed
+        .iter()
+        .map(|framed| Entry::of(framed).unwrap())
+        .collect();
+    let body = framed.concat();
+    (framed, entries, body)
+}
+
+fn staged_as_framed(service: &Service, framed: &[Vec<u8>]) -> bool {
+    framed.iter().all(|framed| {
+        let id = Entry::of(framed).unwrap().id;
+        std::fs::read(service.store().staged(&id)).ok().as_ref() == Some(framed)
+    })
+}
+
+#[test]
+fn a_part_cut_inside_an_entry_holds_every_byte_it_received_and_the_next_part_goes_on_from_there() {
+    runtime::Runner::default().start(|context| async move {
+        let (service, _dir) = quiet(&context);
+        let (framed, entries, body) = put_of(&[
+            "the first entry, whole in the first part",
+            "the second entry, cut in its middle",
+        ]);
+        let cut_at = framed[0].len() + framed[1].len() / 2;
+        let put = [6; 32];
+        let mut cut = CutAtTheEnd(std::io::Cursor::new(body[..cut_at].to_vec()));
+        let held = service
+            .stage_part(put, &entries, 0, &mut cut, u64::MAX)
+            .await
+            .unwrap();
+        assert!(
+            matches!(held, Parted::Held(at) if at == cut_at as u64),
+            "a cut part holds every byte it received"
+        );
+        let mut rest = &body[cut_at..];
+        let whole = service
+            .stage_part(put, &entries, cut_at as u64, &mut rest, u64::MAX)
+            .await
+            .unwrap();
+        assert!(
+            matches!(whole, Parted::Whole { .. }),
+            "the rest makes the put whole"
+        );
+        assert!(
+            staged_as_framed(&service, &framed),
+            "each entry is staged as the bytes that arrived"
+        );
+    });
+}
+
+#[test]
+fn a_part_dropped_inside_an_entry_holds_the_put_to_its_last_whole_entry() {
+    runtime::Runner::default().start(|context| async move {
+        let (service, _dir) = quiet(&context);
+        let (framed, entries, body) = put_of(&[
+            "the first entry, staged whole",
+            "the second entry, dropped in its middle",
+        ]);
+        let first_end = framed[0].len();
+        let dropped_at = first_end + framed[1].len() / 2;
+        let put = [7; 32];
+        let (stalled, at_the_stall) = tokio::sync::oneshot::channel();
+        let mut stalling = StallsAtTheEnd {
+            bytes: std::io::Cursor::new(body[..dropped_at].to_vec()),
+            stalled: Some(stalled),
+        };
+        tokio::select! {
+            _ = service.stage_part(put, &entries, 0, &mut stalling, u64::MAX) => {
+                panic!("a part whose body stalls does not end");
+            }
+            _ = at_the_stall => {}
+        }
+        let mut nothing: &[u8] = &[];
+        let held = service
+            .stage_part(put, &entries, 0, &mut nothing, u64::MAX)
+            .await
+            .unwrap();
+        assert!(
+            matches!(held, Parted::Held(at) if at == first_end as u64),
+            "a dropped part loses the entry it ended inside"
+        );
+        let mut rest = &body[first_end..];
+        let whole = service
+            .stage_part(put, &entries, first_end as u64, &mut rest, u64::MAX)
+            .await
+            .unwrap();
+        assert!(
+            matches!(whole, Parted::Whole { .. }),
+            "the resent entry makes the put whole"
+        );
+        assert!(
+            staged_as_framed(&service, &framed),
+            "both entries are staged as sent"
+        );
+    });
+}
+
+#[test]
+fn parts_cut_anywhere_across_entries_stage_each_entry_as_it_completes() {
+    runtime::Runner::default().start(|context| async move {
+        let (service, _dir) = quiet(&context);
+        let (framed, entries, body) =
+            put_of(&["one", "two, whose header and body two parts split", "three"]);
+        let total = body.len();
+        let cuts = [0, 5, framed[0].len() + 3, total - 2, total];
+        let put = [8; 32];
+        for pair in cuts.windows(2) {
+            let (from, to) = (pair[0], pair[1]);
+            let mut part = &body[from..to];
+            let answered = service
+                .stage_part(put, &entries, from as u64, &mut part, u64::MAX)
+                .await
+                .unwrap();
+            let last_part = to == total;
+            match last_part {
+                false => assert!(
+                    matches!(answered, Parted::Held(at) if at == to as u64),
+                    "the part {from}..{to} is held to its end"
+                ),
+                true => assert!(
+                    matches!(answered, Parted::Whole { .. }),
+                    "the last part makes the put whole"
+                ),
+            }
+        }
+        assert!(
+            staged_as_framed(&service, &framed),
+            "every entry is staged as sent"
+        );
+    });
+}
+
+#[test]
+fn an_entry_whose_bytes_are_not_its_blob_refuses_the_put_and_unstages_what_it_held() {
+    runtime::Runner::default().start(|context| async move {
+        let (service, _dir) = quiet(&context);
+        let (framed, entries, mut body) =
+            put_of(&["named and staged", "named, but other bytes arrive"]);
+        let last = body.len() - 1;
+        body[last] ^= 0xff;
+        let half = framed[0].len() + framed[1].len() / 2;
+        let put = [9; 32];
+        let mut first = &body[..half];
+        let held = service
+            .stage_part(put, &entries, 0, &mut first, u64::MAX)
+            .await
+            .unwrap();
+        assert!(matches!(held, Parted::Held(at) if at == half as u64));
+        assert!(
+            service.store().staged(&entries[0].id).exists(),
+            "the first entry is staged"
+        );
+        let mut rest = &body[half..];
+        let refused = service
+            .stage_part(put, &entries, half as u64, &mut rest, u64::MAX)
+            .await;
+        assert!(
+            refused.is_err(),
+            "bytes that are not the named blob are refused"
+        );
+        assert!(
+            !service.store().staged(&entries[0].id).exists(),
+            "the refused put's staged entry goes"
+        );
+        let mut nothing: &[u8] = &[];
+        let held = service
+            .stage_part(put, &entries, half as u64, &mut nothing, u64::MAX)
+            .await
+            .unwrap();
+        assert!(
+            matches!(held, Parted::Held(0)),
+            "a refused put starts again from its first byte"
+        );
+    });
+}
