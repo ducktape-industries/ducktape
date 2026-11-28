@@ -58,7 +58,7 @@ impl Read {
 
 pub mod halo {
     use crate::AccountNumber;
-    use crate::role::halo::{Capability, Code, Lane, PlacementId, Slot};
+    use crate::role::halo::{Capability, Code, Lane, Placement, PlacementId, Slot};
     use crate::{BorshDeserialize, BorshSchema, BorshSerialize};
 
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -83,6 +83,11 @@ pub mod halo {
         Node {
             key: Vec<u8>,
         } = 1,
+        Placements {
+            node: Vec<u8>,
+            after: Option<PlacementId>,
+            limit: Option<u32>,
+        } = 2,
         Running {
             node: Vec<u8>,
             after: Option<PlacementId>,
@@ -96,6 +101,10 @@ pub mod halo {
     pub enum Answer {
         Lanes(Vec<Lane>) = 0,
         Node(Option<Listed>) = 1,
+        Placements {
+            placements: Vec<Placement>,
+            next: Option<PlacementId>,
+        } = 2,
         Running {
             running: Vec<Running>,
             next: Option<PlacementId>,

@@ -172,7 +172,7 @@ fn each_appended_variant_encodes_at_the_tag_after_the_last_existing_one() {
 }
 
 #[test]
-fn the_halo_carrier_keeps_its_tags_and_refuses_the_retired_placements_read() {
+fn the_halo_carrier_keeps_its_tags_and_still_answers_placements_at_tag_two() {
     use abi::carrier::halo::{Act, Answer, Read};
     assert_eq!(abi::encode(&Read::Lanes), [0]);
     assert_eq!(
@@ -188,8 +188,25 @@ fn the_halo_carrier_keeps_its_tags_and_refuses_the_retired_placements_read() {
         abi::encode(&running),
         tagged(3, &[&framed(&[9]), &[0], &[0]])
     );
-    assert!(abi::decode::<Read>(&tagged(2, &[&framed(&[9]), &[0], &[0]])).is_err());
-    assert!(abi::decode::<Answer>(&tagged(2, &[&number(0)[..4], &[0]])).is_err());
+    let placements = Read::Placements {
+        node: vec![9],
+        after: None,
+        limit: None,
+    };
+    assert_eq!(
+        abi::encode(&placements),
+        tagged(2, &[&framed(&[9]), &[0], &[0]])
+    );
+    assert_eq!(
+        abi::decode::<Read>(&abi::encode(&placements)).unwrap(),
+        placements
+    );
+    let none = Answer::Placements {
+        placements: Vec::new(),
+        next: None,
+    };
+    assert_eq!(abi::encode(&none), tagged(2, &[&number(0)[..4], &[0]]));
+    assert_eq!(abi::decode::<Answer>(&abi::encode(&none)).unwrap(), none);
     let describe = Act::Describe {
         accepts: vec![abi::role::halo::Capability::Http],
     };

@@ -217,7 +217,9 @@ mod program {
                 carrier::halo::Read::Node { key } => {
                     carrier::halo::Answer::Node(ctx.record(node_key(&key))?)
                 }
-                carrier::halo::Read::Running { .. } => return Err(lanes_only()),
+                carrier::halo::Read::Placements { .. } | carrier::halo::Read::Running { .. } => {
+                    return Err(lanes_only());
+                }
             };
             ctx.respond(abi::encode(&carrier::Answer::Halo(answer)));
             Ok(())
