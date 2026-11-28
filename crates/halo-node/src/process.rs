@@ -29,6 +29,7 @@ impl Bootstrap {
             return Err("no owner: give --owner or write owner in halo-node.toml".to_owned());
         };
         let evict = kept.as_ref().is_none_or(|kept| kept.evict);
+        let accepts = kept.as_ref().and_then(|kept| kept.accepts.clone());
         let peers = self
             .peers
             .clone()
@@ -39,6 +40,7 @@ impl Bootstrap {
             peers,
             owner,
             evict,
+            accepts,
         })
     }
 }

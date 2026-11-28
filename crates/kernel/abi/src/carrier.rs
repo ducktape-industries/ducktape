@@ -58,36 +58,55 @@ impl Read {
 
 pub mod halo {
     use crate::AccountNumber;
-    use crate::role::halo::{Lane, Placement, PlacementId};
+    use crate::role::halo::{Capability, Code, Lane, PlacementId, Slot};
     use crate::{BorshDeserialize, BorshSchema, BorshSerialize};
 
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
     pub enum Act {
-        Register { owner: AccountNumber },
-        Unplace { id: PlacementId },
+        Register {
+            owner: AccountNumber,
+        },
+        Unplace {
+            id: PlacementId,
+        },
+        /// The grants this node's computer accepts, as its own config names them.
+        Describe {
+            accepts: Vec<Capability>,
+        },
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+    #[borsh(use_discriminant = true)]
+    #[repr(u8)]
     pub enum Read {
-        Lanes,
+        Lanes = 0,
         Node {
             key: Vec<u8>,
-        },
-        Placements {
+        } = 1,
+        Running {
             node: Vec<u8>,
             after: Option<PlacementId>,
             limit: Option<u32>,
-        },
+        } = 3,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+    #[borsh(use_discriminant = true)]
+    #[repr(u8)]
     pub enum Answer {
-        Lanes(Vec<Lane>),
-        Node(Option<Listed>),
-        Placements {
-            placements: Vec<Placement>,
+        Lanes(Vec<Lane>) = 0,
+        Node(Option<Listed>) = 1,
+        Running {
+            running: Vec<Running>,
             next: Option<PlacementId>,
-        },
+        } = 3,
+    }
+
+    /// A slot on the node with the approved code its program runs there.
+    #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+    pub struct Running {
+        pub slot: Slot,
+        pub code: Code,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]

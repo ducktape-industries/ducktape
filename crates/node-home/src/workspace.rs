@@ -61,6 +61,8 @@ pub struct HaloNode {
     pub owner: u64,
     #[serde(default = "evicting")]
     pub evict: bool,
+    #[serde(default)]
+    pub accepts: Option<Vec<String>>,
 }
 
 fn evicting() -> bool {
@@ -75,8 +77,15 @@ impl HaloNode {
             .cloned()
             .map(toml::Value::String)
             .collect();
+        let accepts = match &self.accepts {
+            Some(accepts) => {
+                let named = accepts.iter().cloned().map(toml::Value::String).collect();
+                format!("accepts = {}\n", toml::Value::Array(named))
+            }
+            None => String::new(),
+        };
         format!(
-            "chain_id = {}\npeers = {}\nowner = {}\nevict = {}\n",
+            "chain_id = {}\npeers = {}\nowner = {}\nevict = {}\n{accepts}",
             toml::Value::String(self.chain_id.clone()),
             toml::Value::Array(peers),
             self.owner,
@@ -425,6 +434,7 @@ mod tests {
             peers: vec!["duckpond.ducktape.industries:9100".to_owned()],
             owner: 15,
             evict: false,
+            accepts: Some(vec!["http".to_owned(), "submit".to_owned()]),
         };
         workspace.join_as_halo_node(&written).unwrap();
         assert!(dir.path().join(HALO_NODE).exists());

@@ -170,3 +170,31 @@ fn each_appended_variant_encodes_at_the_tag_after_the_last_existing_one() {
     assert_eq!(abi::decode::<HostOp>(&abi::encode(&carry)).unwrap(), carry);
     assert_eq!(carry.as_put(), None);
 }
+
+#[test]
+fn the_halo_carrier_keeps_its_tags_and_refuses_the_retired_placements_read() {
+    use abi::carrier::halo::{Act, Answer, Read};
+    assert_eq!(abi::encode(&Read::Lanes), [0]);
+    assert_eq!(
+        abi::encode(&Read::Node { key: vec![9] }),
+        tagged(0x01, &[&framed(&[9])])
+    );
+    let running = Read::Running {
+        node: vec![9],
+        after: None,
+        limit: None,
+    };
+    assert_eq!(
+        abi::encode(&running),
+        tagged(3, &[&framed(&[9]), &[0], &[0]])
+    );
+    assert!(abi::decode::<Read>(&tagged(2, &[&framed(&[9]), &[0], &[0]])).is_err());
+    assert!(abi::decode::<Answer>(&tagged(2, &[&number(0)[..4], &[0]])).is_err());
+    let describe = Act::Describe {
+        accepts: vec![abi::role::halo::Capability::Http],
+    };
+    assert_eq!(
+        abi::encode(&describe),
+        tagged(2, &[&1u32.to_le_bytes(), &[0]])
+    );
+}

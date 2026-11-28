@@ -1,6 +1,6 @@
 //! The halo: a key with no node of its own that reaches the network through any member, checks
 //! what it is told against the chain, serves its computer's programs the node API, and runs the
-//! program code its owner placed on it.
+//! approved code the network placed on it, within the grants its computer accepts.
 mod attached;
 mod join;
 mod light;
@@ -12,6 +12,7 @@ mod tunnel;
 use std::future::IntoFuture as _;
 use std::sync::Arc;
 
+use abi::role::halo::Capability;
 use axum::Router;
 use node_home::{HaloNode, Workspace};
 
@@ -43,6 +44,23 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+fn accepted(named: Option<&[String]>) -> Result<Vec<Capability>> {
+    let Some(named) = named else {
+        return Ok(Capability::ALL.to_vec());
+    };
+    let grant = |name: &String| {
+        let found = Capability::ALL
+            .into_iter()
+            .find(|grant| grant.as_str() == name);
+        found.ok_or_else(|| {
+            Error::Setup(format!(
+                "halo-node.toml accepts {name}, which names no grant"
+            ))
+        })
+    };
+    named.iter().map(grant).collect()
+}
 
 pub async fn serve<E: commonware_runtime::Metrics>(
     context: &E,
@@ -100,6 +118,7 @@ pub async fn serve<E: commonware_runtime::Metrics>(
         .fallback_service(node_home::page_service(workspace.dir()))
         .layer(node_home::cors());
     let serving = axum::serve(listener, app).into_future();
+    let accepts = accepted(halo_node.accepts.as_deref())?;
     let host = light.map(|light| {
         placed::Host::new(
             placed::NodeApi {
@@ -114,6 +133,7 @@ pub async fn serve<E: commonware_runtime::Metrics>(
             &mesh.halo,
             halo_node.evict,
             listed,
+            accepts,
         )
     });
     let lost = mesh.halo.endpoint_lost();

@@ -780,7 +780,7 @@ pub mod role {
             /// Runs commands unconfined on the computer (`ProcessAsk::Run`, `Start`), and lets
             /// Workdir reach paths outside the placement's folder.
             Shell,
-            /// Binds the ports its Place grants (`Op::Place::listen`) for a `ProcessAsk::Resident`.
+            /// Binds the ports its slot's PlaceOn grants (`Op::PlaceOn::listen`) for a `ProcessAsk::Resident`.
             Listen,
         }
 
@@ -812,7 +812,7 @@ pub mod role {
 
         pub type PlacementId = u64;
 
-        /// A program's halo code placed on a node, with what it may do there.
+        /// A slot resolved with its program's approved code: what placed code is handed.
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
         pub struct Placement {
             pub id: PlacementId,
@@ -823,6 +823,40 @@ pub mod role {
             pub folder: Option<String>,
             pub by: AccountNumber,
             pub since: u64,
+        }
+
+        /// Where a program's approved halo code runs: a node, and the folder it names there.
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+        pub struct Slot {
+            pub id: PlacementId,
+            pub node: Vec<u8>,
+            pub program: String,
+            pub folder: Option<String>,
+            pub by: AccountNumber,
+            pub since: u64,
+        }
+
+        /// The halo code the validators' vote approved for a program, with its grants.
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+        pub struct Code {
+            pub code: BlobId,
+            pub len: u64,
+            pub grants: Vec<Capability>,
+        }
+
+        impl Slot {
+            pub fn running(self, code: &Code) -> Placement {
+                Placement {
+                    id: self.id,
+                    node: self.node,
+                    program: self.program,
+                    code: code.code,
+                    grants: code.grants.clone(),
+                    folder: self.folder,
+                    by: self.by,
+                    since: self.since,
+                }
+            }
         }
 
         /// One row of a program's state, its key and value as the state holds them.
@@ -901,8 +935,10 @@ pub mod role {
             Cut,
         }
 
-        /// The state prefix of a node's placements, proven row by row by the halo they run on.
-        pub const PLACED: &str = "p/";
+        /// The state prefix of a node's slots, proven row by row by the halo they run on.
+        pub const SLOTS: &str = "s/";
+        /// The state prefix of each program's approved halo code, keyed by its name.
+        pub const CODES: &str = "c/";
         pub const LISTENING: &str = "listening/";
 
         /// What one run of a placed program is handed.

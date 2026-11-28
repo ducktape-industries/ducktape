@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use abi::Roles;
-use abi::role::halo::PLACED;
+use abi::role::halo::{CODES, SLOTS};
 use futures::StreamExt as _;
 use node_client::wire::{Pushed, capabilities};
 use tokio::sync::mpsc;
@@ -148,8 +148,8 @@ fn following(
     }
     drop(held);
     let halo = halo?;
-    let prefix = keyed(PLACED.as_bytes(), me);
-    let placed = placed(served.clone(), halo.clone(), prefix, moved.clone());
+    let prefixes = vec![keyed(SLOTS.as_bytes(), me), CODES.as_bytes().to_vec()];
+    let placed = placed(served.clone(), halo.clone(), prefixes, moved.clone());
     let ended = ended.clone();
     let task = tokio::spawn(async move {
         let why = placed.await;
@@ -164,12 +164,12 @@ fn following(
 async fn placed(
     served: Arc<Served>,
     halo: String,
-    prefix: Vec<u8>,
+    prefixes: Vec<Vec<u8>>,
     moved: mpsc::UnboundedSender<u64>,
 ) -> String {
     loop {
         let client = served.client.clone().patient();
-        let mut stream = match client.follow(&halo, std::slice::from_ref(&prefix)).await {
+        let mut stream = match client.follow(&halo, &prefixes).await {
             Ok(stream) => stream,
             Err(error) => {
                 return format!("the node refused to follow {halo}'s placements: {error}");

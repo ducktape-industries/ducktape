@@ -53,6 +53,7 @@ pub async fn joined(
         peers,
         owner,
         evict: true,
+        accepts: None,
     };
     workspace.set_up_light(&light)?;
     workspace.join_as_halo_node(&halo_node)?;

@@ -1,5 +1,5 @@
-//! What this halo runs: the program code its owner placed on it, read when its placements move and
-//! again on each head until every row is proven, one run per event, each served only what it grants.
+//! What this halo runs: each slot the network placed on it with its program's approved code, read
+//! when either moves and again on each head until every row is proven, one run per event.
 mod compute;
 mod follow;
 mod state;
@@ -22,10 +22,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use abi::AccountNumber;
-use abi::carrier::{self, halo::Listed};
+use abi::carrier::{
+    self,
+    halo::{Listed, Running},
+};
 use abi::chain::Layer;
 use abi::role::halo::{
-    Capability, Event, LISTENING, MAX_PAGE, PLACED, Placement, PlacementId, Port,
+    CODES, Capability, Event, LISTENING, MAX_PAGE, Placement, PlacementId, Port, SLOTS,
 };
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
@@ -59,6 +62,8 @@ pub(crate) struct Host {
     gone: mpsc::UnboundedReceiver<resident::Gone>,
     listed: tokio::sync::watch::Sender<bool>,
     reconciled: Reconciled,
+    accepts: Vec<Capability>,
+    description: Description,
 }
 
 enum Woke {
@@ -78,6 +83,13 @@ enum Reconciled {
 enum Registration {
     Unread,
     Held,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Description {
+    Owed,
+    Told,
+    Refused,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -121,6 +133,7 @@ impl Host {
         halo: &halo::Halo,
         evicts: bool,
         listed: tokio::sync::watch::Sender<bool>,
+        accepts: Vec<Capability>,
     ) -> Host {
         let me = key.public_key().as_ref().to_vec();
         let (told_gone, gone) = mpsc::unbounded_channel();
@@ -153,6 +166,8 @@ impl Host {
             gone,
             listed,
             reconciled: Reconciled::Owed,
+            accepts,
+            description: Description::Owed,
         }
     }
 
@@ -231,6 +246,11 @@ impl Host {
                 "the halo could not list itself under its owner; it tries again on the next head"
             );
         }
+        let describes =
+            self.registration == Registration::Held && self.description == Description::Owed;
+        if describes {
+            self.describe().await;
+        }
         if self.reconciled == Reconciled::Owed {
             self.reconciliation(&head).await;
         }
@@ -302,6 +322,25 @@ impl Host {
         Ok(())
     }
 
+    async fn describe(&mut self) {
+        let describe = carrier::halo::Act::Describe {
+            accepts: self.accepts.clone(),
+        };
+        let op = abi::encode(&carrier::Act::Halo(describe));
+        match self.served.land(carrier::PROGRAM, op).await {
+            Ok(_) => self.description = Description::Told,
+            Err(refusal) => {
+                tracing::warn!(
+                    target: TARGET,
+                    event = "halo_undescribed",
+                    why = %refusal.sentence,
+                    "the chain refused the grants this computer accepts; the halo tells them again when it starts"
+                );
+                self.description = Description::Refused;
+            }
+        }
+    }
+
     async fn reconcile(&mut self, head: &Head) -> std::result::Result<Reconciled, String> {
         let (listed, reconciled) = self.listed().await?;
         let unlisted: Vec<String> = (self.running.keys())
@@ -314,6 +353,21 @@ impl Host {
             }
         }
         for (program, placement) in listed {
+            let missing = unaccepted(&self.accepts, &placement);
+            if !missing.is_empty() {
+                if let Some(refused) = self.running.remove(&program) {
+                    refused.end().await;
+                }
+                let missing: Vec<&str> = missing.into_iter().map(Capability::as_str).collect();
+                tracing::warn!(
+                    target: TARGET,
+                    event = "placement_unaccepted",
+                    id = placement.id,
+                    ?missing,
+                    "a slot's code needs grants this computer does not accept, so the halo does not run it"
+                );
+                continue;
+            }
             let held = (self.running.get(&program)).map(|placed| &placed.placement);
             let Some((handing, first)) = taking_over(held, &placement, head.height) else {
                 continue;
@@ -368,7 +422,7 @@ impl Host {
         let mut reconciled = Reconciled::Current;
         let mut after = None;
         loop {
-            let asked = abi::encode(&carrier::Read::Halo(carrier::halo::Read::Placements {
+            let asked = abi::encode(&carrier::Read::Halo(carrier::halo::Read::Running {
                 node: self.me.clone(),
                 after,
                 limit: Some(MAX_PAGE),
@@ -379,21 +433,25 @@ impl Host {
                 .ask(Layer::Confirmed, carrier::PROGRAM, asked)
                 .await
                 .map_err(|error| error.to_string())?;
-            let carrier::Answer::Halo(carrier::halo::Answer::Placements { placements, next }) =
+            let carrier::Answer::Halo(carrier::halo::Answer::Running { running, next }) =
                 abi::decode(&answer).map_err(|refusal| refusal.sentence)?
             else {
-                return Err("halo answered Placements with something else".to_owned());
+                return Err("halo answered Running with something else".to_owned());
             };
-            let placed = |placement: &Placement| {
-                let key = placed_key(&placement.node, placement.id);
-                (key, abi::encode(placement))
+            let slotted = |running: &Running| {
+                let slot = &running.slot;
+                (slot_key(&slot.node, slot.id), abi::encode(slot))
             };
-            let told = placements.len();
-            let proven = proven(&self.served.light, &halo, placements, placed).await?;
+            let coded =
+                |running: &Running| (code_key(&running.slot.program), abi::encode(&running.code));
+            let told = running.len();
+            let slots = proven(&self.served.light, &halo, running, slotted).await?;
+            let proven = proven(&self.served.light, &halo, slots, coded).await?;
             if proven.len() < told {
                 reconciled = Reconciled::Owed;
             }
-            for placement in proven {
+            for running in proven {
+                let placement = running.slot.running(&running.code);
                 listed.insert(placement.program.clone(), placement);
             }
             match next {
@@ -450,6 +508,13 @@ impl Host {
             arrivals,
         ))
     }
+}
+
+fn unaccepted(accepts: &[Capability], placement: &Placement) -> Vec<Capability> {
+    (placement.grants.iter())
+        .filter(|grant| !accepts.contains(grant))
+        .copied()
+        .collect()
 }
 
 fn taking_over(
@@ -591,10 +656,7 @@ fn current(found: &Sought, told: &[u8]) -> bool {
 }
 
 pub(crate) fn folder(home: &Path, program: &str, named: Option<&str>) -> std::io::Result<PathBuf> {
-    std::path::absolute(match named {
-        Some(folder) => PathBuf::from(folder),
-        None => home.join(FOLDERS).join(program),
-    })
+    std::path::absolute(home.join(FOLDERS).join(named.unwrap_or(program)))
 }
 
 fn listening_key(id: PlacementId) -> Vec<u8> {
@@ -608,10 +670,14 @@ fn ports_of(found: Option<Sought>) -> std::result::Result<Vec<Port>, String> {
     }
 }
 
-fn placed_key(node: &[u8], id: PlacementId) -> Vec<u8> {
-    let mut key = keyed(PLACED.as_bytes(), node);
+fn slot_key(node: &[u8], id: PlacementId) -> Vec<u8> {
+    let mut key = keyed(SLOTS.as_bytes(), node);
     key.extend_from_slice(&id.to_be_bytes());
     key
+}
+
+fn code_key(program: &str) -> Vec<u8> {
+    keyed(CODES.as_bytes(), program.as_bytes())
 }
 
 #[cfg(test)]
@@ -638,5 +704,72 @@ mod current_tests {
         assert_eq!(ports_of(Some(Sought::Missing)), Ok(Vec::new()));
         assert_eq!(ports_of(None), Ok(Vec::new()));
         assert!(ports_of(Some(Sought::Written(vec![1]))).is_err());
+    }
+
+    #[test]
+    fn a_slots_folder_is_one_name_under_the_halos_own_root() {
+        let home = Path::new("/var/halo");
+        let named = folder(home, "exit", Some("vps1")).unwrap();
+        assert_eq!(named, Path::new("/var/halo/placed/vps1"));
+        let unnamed = folder(home, "exit", None).unwrap();
+        assert_eq!(unnamed, Path::new("/var/halo/placed/exit"));
+    }
+
+    #[test]
+    fn a_slot_and_its_code_are_proven_at_the_rows_the_halo_program_keeps() {
+        let slot = slot_key(&[7, 0], 3);
+        assert_eq!(
+            slot,
+            [b"s/".as_slice(), &[7, 0, 0xFF, 0, 0], &3u64.to_be_bytes()].concat()
+        );
+        assert_eq!(
+            code_key("compute"),
+            [b"c/".as_slice(), b"compute", &[0, 0]].concat()
+        );
+    }
+
+    #[test]
+    fn a_vote_that_changes_a_slots_code_takes_the_slot_over() {
+        let slot = abi::role::halo::Slot {
+            id: 3,
+            node: vec![7],
+            program: "compute".to_owned(),
+            folder: None,
+            by: 2,
+            since: 9,
+        };
+        let code = |byte: u8| abi::role::halo::Code {
+            code: abi::BlobId::Sha256([byte; 32]),
+            len: 1,
+            grants: vec![Capability::Process],
+        };
+        let held = slot.clone().running(&code(1));
+        assert!(taking_over(Some(&held), &slot.clone().running(&code(1)), 5).is_none());
+        assert!(taking_over(Some(&held), &slot.running(&code(2)), 5).is_some());
+    }
+
+    #[test]
+    fn a_slot_whose_code_needs_a_grant_this_computer_does_not_accept_is_not_run() {
+        let slot = abi::role::halo::Slot {
+            id: 66,
+            node: vec![7],
+            program: "workspace".to_owned(),
+            folder: None,
+            by: 2,
+            since: 9,
+        };
+        let code = abi::role::halo::Code {
+            code: abi::BlobId::Sha256([1; 32]),
+            len: 1,
+            grants: vec![Capability::Process, Capability::Shell],
+        };
+        let placement = slot.running(&code);
+        let all = [Capability::Process, Capability::Shell];
+        assert!(unaccepted(&all, &placement).is_empty());
+        assert_eq!(
+            unaccepted(&[Capability::Process], &placement),
+            vec![Capability::Shell]
+        );
+        assert_eq!(unaccepted(&[], &placement), code.grants);
     }
 }
