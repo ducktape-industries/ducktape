@@ -2032,9 +2032,6 @@ fn set_up_here(ink: &Ink, set_up: &noded::SetUp) -> String {
     )
 }
 
-const PROGRAMS_URL: Option<&str> = option_env!("DUCKTAPE_PROGRAMS_URL");
-const PROGRAMS_SHA256: Option<&str> = option_env!("DUCKTAPE_PROGRAMS_SHA256");
-
 fn programs_of(programs: Option<PathBuf>) -> Result<noded::Programs, String> {
     if let Some(folder) = programs {
         return Ok(noded::Programs::Folder(folder));
@@ -2045,21 +2042,7 @@ fn programs_of(programs: Option<PathBuf>) -> Result<noded::Programs, String> {
     if beside.is_dir() {
         return Ok(noded::Programs::Folder(beside));
     }
-    let Some((url, sum)) = PROGRAMS_URL.zip(PROGRAMS_SHA256) else {
-        return Err(
-            "this build names no programs to download: put a programs folder beside the binary \
-             or pass --programs"
-                .to_owned(),
-        );
-    };
-    let sha256 = hex::decode(sum)
-        .ok()
-        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
-        .ok_or("this build's programs checksum is not 32 bytes of hex")?;
-    Ok(noded::Programs::Archive {
-        url: url.to_owned(),
-        sha256,
-    })
+    Ok(noded::Programs::Released)
 }
 
 fn halo_bound(bound: Option<SocketAddr>) -> Result<String, String> {

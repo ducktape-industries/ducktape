@@ -1,4 +1,4 @@
-# The node's nightly: chief's daily Dispatch of "nightly" at core's dev builds the release-ducktape checks with the programs and web packs of programs' and app's dev, all under DUCKTAPE_PUBLISHED's ducktape/nightly.
+# The node's nightly: chief's daily Dispatch of "nightly" at core's dev packs programs' and app's dev and builds the node, which founds from the pack its channel names, all under DUCKTAPE_PUBLISHED's ducktape/nightly.
 # mirror is the signer's ducktape-mirror with CHANNEL nightly, which leaves ducktape/ (the hand release) as it is (ops/README.md § A ducktape release).
 name = "release-ducktape-nightly"
 
@@ -51,7 +51,7 @@ id = "linux-x86_64"
 runs-on = ["pods", "trusted"]
 timeout-minutes = 45
 runners = [38]
-needs = ["programs", "web"]
+needs = ["web"]
 image = "rust-1.96.1"
 steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.sh x86_64-unknown-linux-gnu \"$OUT\""]
 
@@ -66,7 +66,7 @@ id = "linux-aarch64"
 runs-on = ["pods", "trusted"]
 timeout-minutes = 45
 runners = [38]
-needs = ["programs", "web"]
+needs = ["web"]
 image = "rust-1.96.1"
 steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.sh aarch64-unknown-linux-gnu \"$OUT\""]
 
@@ -81,7 +81,7 @@ id = "macos-aarch64"
 runs-on = ["mac"]
 timeout-minutes = 45
 runners = [44]
-needs = ["programs", "web"]
+needs = ["web"]
 steps = ["ops/release-ducktape.sh aarch64-apple-darwin \"$OUT\""]
 
 [jobs.env]

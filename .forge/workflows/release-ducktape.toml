@@ -1,4 +1,4 @@
-# A ducktape release, by hand (actions Trigger at a commit): the programs a founding unpacks and the web app a node serves, each packed once, then the node for each platform built to fetch both, each kept as its check's outputs.
+# A ducktape release, by hand (actions Trigger at a commit): the nightly's programs pack and record taken by hash, the web app a node serves packed once, and the node for each platform, which founds from the pack its channel names, each kept as its check's outputs.
 # macos needs the mac relay to list its step; mirror is the signer's ducktape-mirror, which puts them at DUCKTAPE_PUBLISHED (ops/README.md § A ducktape release).
 name = "release-ducktape"
 
@@ -15,19 +15,10 @@ runs-on = ["pods", "trusted"]
 timeout-minutes = 180
 runners = [38]
 image = "rust-1.96.1"
-steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.sh programs \"$OUT\""]
+steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.sh released-programs \"$OUT\""]
 
 [jobs.env]
-DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape"
-PROGRAMS_REPO = "duck://duckpond-725bcad1/forge/programs"
-PROGRAMS_REV = "64eb9d01a683de9b8d7318c54b7eceea9cf4605c"
-LAB_REPO = "duck://duckpond-725bcad1/forge/programs-lab"
-LAB_COMMIT = "0a6faa63d6d93ac21956117234342af7d19dec73"
-BOARD_REPO = "duck://duckpond-725bcad1/forge/chief-main"
-BOARD_COMMIT = "0be06c2cca7b31a9503d488a4e4833d3aba059ce"
-GIT_CONFIG_COUNT = "1"
-GIT_CONFIG_KEY_0 = "duck.duckpond-725bcad1.node"
-GIT_CONFIG_VALUE_0 = "https://duckpond.ducktape.industries"
+PROGRAMS_CHANNEL = "https://dl.ducktape.industries/ducktape/nightly"
 
 [[jobs]]
 id = "web"
@@ -50,7 +41,7 @@ id = "linux-x86_64"
 runs-on = ["pods", "trusted"]
 timeout-minutes = 45
 runners = [38]
-needs = ["programs", "web"]
+needs = ["web"]
 image = "rust-1.96.1"
 steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.sh x86_64-unknown-linux-gnu \"$OUT\""]
 
@@ -65,7 +56,7 @@ id = "linux-aarch64"
 runs-on = ["pods", "trusted"]
 timeout-minutes = 45
 runners = [38]
-needs = ["programs", "web"]
+needs = ["web"]
 image = "rust-1.96.1"
 steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.sh aarch64-unknown-linux-gnu \"$OUT\""]
 
@@ -80,7 +71,7 @@ id = "macos-aarch64"
 runs-on = ["mac"]
 timeout-minutes = 45
 runners = [44]
-needs = ["programs", "web"]
+needs = ["web"]
 steps = ["ops/release-ducktape.sh aarch64-apple-darwin \"$OUT\""]
 
 [jobs.env]

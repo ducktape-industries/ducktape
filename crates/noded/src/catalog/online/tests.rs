@@ -112,6 +112,24 @@ async fn the_release_the_channel_names_is_offered_and_a_newer_one_replaces_it_wh
 }
 
 #[tokio::test]
+async fn a_founding_reads_the_folder_of_the_pack_the_channel_names_now() {
+    let served = Served::default();
+    let first = pack("code of chat 1");
+    release(&served, &named(&first), first);
+    let workspace = tempfile::tempdir().unwrap();
+    let online = Online::new(channel(&served).await, workspace.path());
+    let founds = online.newest().await.unwrap();
+    let code = std::fs::read(founds.folder().join("chat.wasm")).unwrap();
+    assert_eq!(code, b"code of chat 1");
+
+    let second = pack("code of chat 2");
+    release(&served, &named(&second), second);
+    let founds = online.newest().await.unwrap();
+    let code = std::fs::read(founds.folder().join("chat.wasm")).unwrap();
+    assert_eq!(code, b"code of chat 2");
+}
+
+#[tokio::test]
 async fn a_put_before_any_listing_reads_the_channel() {
     let served = Served::default();
     let only = pack("code of chat");

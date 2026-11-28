@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
-# A ducktape release's builds: `ops/release-ducktape.sh programs <out>` packs the programs a founding unpacks, `web <out>` the web app a node serves, and `<target> <out>` builds the node for one target, set to fetch both packs.
-# The release-ducktape workflow runs each in a check of its own; ops/README.md § A ducktape release says where the outputs are published.
+# A ducktape release's builds: `ops/release-ducktape.sh programs <out>` packs the programs a founding unpacks, `released-programs <out>` takes the pack and record PROGRAMS_CHANNEL publishes, `web <out>` packs the web app a node serves, and `<target> <out>` builds the node for one target.
+# The release workflows run each in a check of its own; ops/README.md § A ducktape release says where the outputs are published.
 set -euo pipefail
-what=${1:?programs, or the target triple to build for}
+what=${1:?programs, released-programs, web, or the target triple to build for}
 out=${2:?the folder the check keeps}
-published=${DUCKTAPE_PUBLISHED:?the URL the release is published under}
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 mkdir -p "$out"
 PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
@@ -43,6 +42,37 @@ if [[ "$what" == programs ]]; then
   exit 0
 fi
 
+if [[ "$what" == released-programs ]]; then
+  channel=${PROGRAMS_CHANNEL:?the release channel whose newest programs pack this release takes}
+  work=$(mktemp -d)
+  curl -fsSL "$channel/release.json" -o "$work/channel.json"
+  core=$(git -C "$repo" rev-parse HEAD)
+  core_time=$(git -C "$repo" show -s --format=%ct HEAD)
+  pack=$(python3 - "$work/channel.json" "$core" "$core_time" "$out/release.json" <<'PY'
+import json, re, sys
+channel, core, core_time, written = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+held = json.load(open(channel))
+pack = held["pack"]
+if not re.fullmatch(r"programs-[0-9a-f]{64}\.tar\.zst", pack):
+    sys.exit(f"the channel names the pack {pack}, which is not programs-<sha256>.tar.zst")
+record = {"commit": core, "time": core_time, "programs": held["programs"], "lab": held["lab"], "board": held["board"], "pack": pack}
+open(written, "w").write(json.dumps(record) + "\n")
+print(pack)
+PY
+)
+  sha=${pack#programs-}
+  sha=${sha%.tar.zst}
+  curl -fsSL "$channel/$pack" -o "$out/$pack"
+  held=$(digest "$out/$pack" | cut -d' ' -f1)
+  if [[ "$held" != "$sha" ]]; then
+    echo "$channel/$pack answered bytes of sha256 $held" >&2
+    exit 1
+  fi
+  printf '%s\n' "$sha" > "$out/programs.sha256"
+  echo "$pack from $channel"
+  exit 0
+fi
+
 if [[ "$what" == web ]]; then
   work=$(mktemp -d)
   git clone --quiet "${APP_REPO:?the app repository}" "$work/app"
@@ -64,10 +94,8 @@ case "$what" in
   aarch64-apple-darwin) platform=macos-aarch64 ;;
   *) echo "no release is built for $what" >&2; exit 1 ;;
 esac
-sha=$(cat "${NEEDS:?the outputs of the programs job}/programs/programs.sha256")
-export DUCKTAPE_PROGRAMS_URL="$published/programs-$sha.tar.zst"
-export DUCKTAPE_PROGRAMS_SHA256="$sha"
-web_sha=$(cat "$NEEDS/web/web.sha256")
+published=${DUCKTAPE_PUBLISHED:?the release channel the node founds from and fetches its web app under}
+web_sha=$(cat "${NEEDS:?the outputs of the web job}/web/web.sha256")
 export DUCKTAPE_WEB_URL="$published/web-$web_sha.tar.zst"
 export DUCKTAPE_WEB_SHA256="$web_sha"
 build=build
@@ -81,4 +109,4 @@ for binary in ducktape halo; do
   cp "${CARGO_TARGET_DIR:-$repo/target}/$what/release/$binary" "$out/$name"
   (cd "$out" && digest "$name" > "$name.sha256")
 done
-echo "ducktape-$platform and halo-$platform, fetching $DUCKTAPE_PROGRAMS_URL and $DUCKTAPE_WEB_URL"
+echo "ducktape-$platform and halo-$platform, founding from $published/release.json and fetching $DUCKTAPE_WEB_URL"

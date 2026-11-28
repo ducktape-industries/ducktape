@@ -462,10 +462,10 @@ a programs folder (its `agent-ready.toml`, else its `founding.toml`), keeping of
 what the catalog offers only `picked`, every required program and all they need
 (no catalog: the founding file whole), and holding each of the founding file's
 `namespaces` by the founder's key: `--programs`,
-else `programs` beside the binary, else the programs archive the build names
-(`DUCKTAPE_PROGRAMS_URL` and `DUCKTAPE_PROGRAMS_SHA256` at build time, a
-zstd-compressed tar), downloaded, checked against its sha256 and unpacked into
-the workspace's `programs`, where a retry finds it under the network's name and the
+else `programs` beside the binary, else the newest programs pack of the release
+channel the build names (`DUCKTAPE_PUBLISHED`, whose `release.json` names the pack
+by its sha256, the pack `Onboarding` reads; no build names a pack of its own),
+downloaded, checked against its sha256 and unpacked into the workspace's `apps`, where a retry finds it under the network's name and the
 time the ask names (a device binds a network's keys to both), and this node as its one validator at `halo`; then it writes
 `operator` naming the founder's key; it mints the founder halo's key
 (`halo/identity.key`), then answers `Founded` with the node's key, that halo's key and the

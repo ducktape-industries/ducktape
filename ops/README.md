@@ -15,20 +15,21 @@ scripts back a `make` target; see the repository `Makefile`.
 ## A ducktape release
 
 `.forge/workflows/release-ducktape.toml` runs on an actions `Trigger` at a
-core commit. Its `programs` check fetches programs at the workflow's
-`PROGRAMS_REV` (a commit, or a branch of the programs repository such as `dev`), each repository at depth 1, packs programs-lab at `LAB_COMMIT` and
-chief-main's board at `BOARD_COMMIT` beside it (the catalog's `packed` programs), builds the founding
-(`make -j"$(nproc)" wasm-founding PACKED=`) and packs that folder's contents as a zstd tar named by its sha256,
-`programs-<sha256>.tar.zst`. Each platform's check then builds `ducktape`
-with `DUCKTAPE_PROGRAMS_URL` set to that name under `DUCKTAPE_PUBLISHED`
-(`https://dl.ducktape.industries/ducktape`) and `DUCKTAPE_PROGRAMS_SHA256` to
-its sha256, so a setup-mode founding downloads exactly that pack (README §
-Run a node). The `web` check packs the web app the same way, and each build
-names it in `DUCKTAPE_WEB_URL` and `DUCKTAPE_WEB_SHA256`. `ops/release-ducktape.sh` is both steps.
+core commit. A node release builds only the node: no build names a programs
+pack, and a setup-mode founding takes the pack its release channel's
+`release.json` names at that time, by its sha256 (README § Run a node). Its
+`programs` check builds nothing: it takes the pack and record the nightly
+publishes (`PROGRAMS_CHANNEL`, `https://dl.ducktape.industries/ducktape/nightly`)
+and checks the pack against the sha256 its name holds, so this release's
+`release.json` names the nightly's pack. Each platform's check builds `ducktape`
+with `DUCKTAPE_PUBLISHED` (`https://dl.ducktape.industries/ducktape`) naming the
+channel it founds from. The `web` check packs the web app as a zstd tar named by
+its sha256, `web-<sha256>.tar.zst`, and each build names it in `DUCKTAPE_WEB_URL`
+and `DUCKTAPE_WEB_SHA256`. `ops/release-ducktape.sh` is each step.
 
 | check | runs on | output |
 |---|---|---|
-| `programs` | a compute machine (actions-pods, toolchain `rust-1.96.1`) | `programs-<sha256>.tar.zst`, `programs.sha256`, `release.json` (this core commit and its time, the programs commit `PROGRAMS_REV` resolved to, `LAB_COMMIT`, `BOARD_COMMIT`, the pack's name) |
+| `programs` | a compute machine (actions-pods, toolchain `rust-1.96.1`) | `programs-<sha256>.tar.zst`, `programs.sha256`, `release.json` (this core commit and its time, and the programs, lab and board commits and pack name of the nightly's record) |
 | `web` | a compute machine, with the host's `brotli` | `web-<sha256>.tar.zst` (app `ops/web/build.sh` at the workflow's `APP_REV`), `web.sha256` |
 | `linux-x86_64` | a compute machine | `ducktape-linux-x86_64` and `halo-linux-x86_64` (the halo binary, `halo-bin`), each with its `.sha256` |
 | `linux-aarch64` | a compute machine, cross-built with `cargo zigbuild` (zig and cargo-zigbuild from the toolchain, `toolchain/install`) where the host isn't aarch64 | `ducktape-linux-aarch64` and `halo-linux-aarch64`, each with its `.sha256` |
@@ -44,10 +45,16 @@ rerun of an older commit changes nothing. `ducktape.industries/start` links
 each binary at `DUCKTAPE_PUBLISHED` by those names.
 
 The nightly is `.forge/workflows/release-ducktape-nightly.toml`: the same
-checks on chief's daily forge `Dispatch` of `nightly` at `dev`, with
-`PROGRAMS_REV` at `dev`, `APP_REV` at `origin/dev` and `DUCKTAPE_PUBLISHED` at
-`https://dl.ducktape.industries/ducktape/nightly`, so each nightly binary
-fetches the packs published beside it. Its `mirror` runs with `CHANNEL`
+checks on chief's daily forge `Dispatch` of `nightly` at `dev`, except that its
+`programs` check packs programs, beside the node builds rather than before them.
+It fetches programs at `PROGRAMS_REV` (`dev`), each repository at depth 1,
+packs programs-lab at `LAB_COMMIT` and chief-main's board at `BOARD_COMMIT`
+beside it (the catalog's `packed` programs), builds the founding
+(`make -j"$(nproc)" wasm-founding PACKED=`) and packs that folder's contents as a
+zstd tar named by its sha256, `programs-<sha256>.tar.zst`. `APP_REV` is
+`origin/dev` and `DUCKTAPE_PUBLISHED`
+`https://dl.ducktape.industries/ducktape/nightly`, so each nightly binary founds
+from the newest pack published there. Its `mirror` runs with `CHANNEL`
 `nightly` and uploads under `ducktape/nightly/`, leaving the hand release
 under `ducktape/` as it is. Each mirror writes the binaries' urls, sha256s and
 sizes into the `release.json` it publishes, and the download page

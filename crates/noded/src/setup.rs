@@ -2,8 +2,11 @@
 //! answers only setup asks, each sealed under that code, until an app founds a network with its
 //! key as the founder, or joins one with this node as a halo node and its key as the operator.
 use std::net::{Ipv4Addr, SocketAddr, TcpListener as Bound, UdpSocket};
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
+
+use abi::Refusal;
 
 use axum::Router;
 use axum::body::Bytes;
@@ -15,13 +18,14 @@ use commonware_cryptography::ed25519::PrivateKey;
 use node_seal::SetupCode;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::catalog::Shelf;
+use crate::catalog::online::Online;
 use crate::founding::{Founding, Validator};
 use crate::wire::{Found, Join, SetupAnswer, SetupAsk, route};
 use crate::{Context, Error, Result};
 use crate::{HaloNode, Workspace};
 
 const UNROUTED: &str = "192.0.2.1:9";
-const UNPACKED: &str = "programs";
 const HOST_FOLDERS: [&str; 9] = [
     "/usr", "/bin", "/sbin", "/etc", "/lib", "/lib64", "/opt", "/System", "/Library",
 ];
@@ -29,7 +33,7 @@ const HOST_FOLDERS: [&str; 9] = [
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Programs {
     Folder(PathBuf),
-    Archive { url: String, sha256: [u8; 32] },
+    Released,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,7 +82,7 @@ pub async fn set_up<E: Context>(
         node: node.clone(),
         halo: candidates(halo),
     };
-    let online = Arc::new(crate::catalog::online::Online::new(
+    let online = Arc::new(Online::new(
         crate::catalog::online::published(),
         workspace.dir(),
     ));
@@ -91,7 +95,7 @@ pub async fn set_up<E: Context>(
                     network: asked.network.clone(),
                     halo: asked.halo.clone(),
                 };
-                match founded(&context, workspace, programs, &node, asked).await {
+                match founded(&context, workspace, programs, &online, &node, asked).await {
                     Ok(answer) => {
                         set_up = Some(named);
                         answer
@@ -106,7 +110,7 @@ pub async fn set_up<E: Context>(
                 }
                 Err(error) => SetupAnswer::Refused(error.to_string()),
             },
-            SetupAsk::Catalog => match fetched(workspace, programs).await {
+            SetupAsk::Catalog => match fetched(programs, online.newest()).await {
                 Ok(folder) => match crate::catalog::offered_in(&folder) {
                     Ok(offered) => SetupAnswer::Catalog(offered),
                     Err(error) => SetupAnswer::Refused(error.to_string()),
@@ -189,6 +193,7 @@ async fn founded<E: Context>(
     context: &E,
     workspace: &Workspace,
     programs: &Programs,
+    online: &Online,
     node: &[u8],
     asked: Found,
 ) -> Result<SetupAnswer> {
@@ -198,7 +203,7 @@ async fn founded<E: Context>(
             "the founder is an ed25519 public key, 32 bytes".to_owned(),
         ));
     }
-    let folder = std::fs::canonicalize(fetched(workspace, programs).await?)?;
+    let folder = std::fs::canonicalize(fetched(programs, online.listed()).await?)?;
     let (mut founding, base) = Founding::read(&crate::catalog::manifest(&folder)?)?;
     crate::catalog::Catalog::read(&folder)?.pick(&mut founding, &asked.picked)?;
     founding.founder = Some(hex::encode(&asked.founder));
@@ -240,12 +245,17 @@ async fn joined(workspace: &Workspace, key: &PrivateKey, asked: Join) -> Result<
         .map_err(|error| Error::Setup(error.to_string()))
 }
 
-async fn fetched(workspace: &Workspace, programs: &Programs) -> Result<PathBuf> {
-    let (url, sha256) = match programs {
-        Programs::Folder(folder) => return Ok(folder.clone()),
-        Programs::Archive { url, sha256 } => (url, sha256),
-    };
-    Ok(crate::archive::placed(workspace.dir(), UNPACKED, url, sha256).await?)
+async fn fetched(
+    programs: &Programs,
+    released: impl Future<Output = std::result::Result<Arc<Shelf>, Refusal>>,
+) -> Result<PathBuf> {
+    match programs {
+        Programs::Folder(folder) => Ok(folder.clone()),
+        Programs::Released => {
+            let shelf = released.await.map_err(|refusal| Error::Setup(refusal.sentence))?;
+            Ok(shelf.folder().to_owned())
+        }
+    }
 }
 
 #[cfg(test)]

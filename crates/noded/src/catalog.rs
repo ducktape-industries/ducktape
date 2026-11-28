@@ -79,6 +79,7 @@ pub fn offered_in(folder: &Path) -> Result<Vec<Offered>> {
 }
 
 pub struct Shelf {
+    folder: PathBuf,
     offered: Vec<Offered>,
     codes: Vec<(blob::contract::Entry, PathBuf)>,
     onboarding: Vec<OnboardingFile>,
@@ -92,10 +93,15 @@ impl Shelf {
         codes.extend(guests(folder)?);
         let onboarding = crate::onboarding::read(folder)?;
         Ok(Shelf {
+            folder: folder.to_owned(),
             offered,
             codes,
             onboarding,
         })
+    }
+
+    pub fn folder(&self) -> &Path {
+        &self.folder
     }
 
     pub fn page(&self, asked: &CatalogAsk) -> std::result::Result<CatalogPage, Refusal> {
