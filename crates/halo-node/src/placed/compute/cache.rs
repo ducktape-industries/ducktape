@@ -1,32 +1,107 @@
-//! A machine's build cache, one line per requester: numbered versions, each read-only once made. A
-//! run sees its requester's newest through an overlay of its own; a passed run's upper layer is
-//! merged into the next version (empty again past the bound); one neither newest nor seen goes.
+//! A machine's build cache, one line per requester: a manifest names the line's layers, each a
+//! passed run's upper renamed in place and never changed after. A run stacks the layers it leased;
+//! a full line folds them into one by hard links apart from any run, and one past its bound empties.
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
-use super::wrap::Overlay;
+use serde::{Deserialize, Serialize};
+
+use super::wrap::{self, Limit, Overlay};
 
 const RUNS: &str = "runs";
-const NEXT: &str = "next";
-const ACCOUNTS: &str = "accounts";
+const LINES: &str = "lines";
+const LAYERS: &str = "layers";
+const MANIFEST: &str = "manifest";
+const MANIFEST_WRITING: &str = "manifest.new";
+const FOLDING: &str = "folding";
+const UPPER: &str = "upper";
+const WORK: &str = "work";
 const MARKS: [&str; 2] = ["user.overlay.", "trusted.overlay."];
 
 pub struct Cache {
     root: PathBuf,
-    users: Mutex<BTreeMap<(u64, u64), usize>>,
-    merging: Mutex<BTreeMap<u64, u64>>,
+    lines: Mutex<BTreeMap<u64, Arc<Mutex<Line>>>>,
+    runs_leased: AtomicU64,
     bound: Option<u64>,
+    limit: Limit,
+}
+
+struct Line {
+    dir: PathBuf,
+    manifest: Manifest,
+    folding: bool,
+    leases_of_layer: BTreeMap<u64, usize>,
+    retired_but_leased: BTreeSet<u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Manifest {
+    generation: u64,
+    next: u64,
+    layers: Vec<Layer>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Layer {
+    number: u64,
+    bytes: u64,
 }
 
 pub struct Lease {
     requester: u64,
-    version: u64,
+    generation: u64,
+    layers: Vec<u64>,
     run: PathBuf,
     pub overlay: Overlay,
+}
+
+/// What a run's end left in its requester's line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Released {
+    /// The run's upper is the line's new top layer, by this number.
+    Added(u64),
+    /// The run's upper is gone, for this reason.
+    Unadded(Unadded),
+}
+
+/// Why a run's upper was not added.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unadded {
+    /// The run did not pass.
+    Failed,
+    /// The line emptied past its bound after the run leased it.
+    Reset,
+    /// The line holds as many layers as a mount takes, or is folding.
+    Full,
+}
+
+/// What a fold left in its line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Folded {
+    /// The folded layer, by this number, replaced every layer it was made from.
+    Replaced(u64),
+    /// Folded, the line was still past its bound, so it emptied.
+    Reset,
+    /// The fold failed for this reason, so the line emptied.
+    Failed(String),
+}
+
+pub struct Ended {
+    pub released: Released,
+    pub fold: Option<Fold>,
+}
+
+pub struct Fold {
+    line: Arc<Mutex<Line>>,
+    layers: Vec<PathBuf>,
+    number: u64,
+    into: PathBuf,
+    bound: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,12 +112,26 @@ pub enum Mark {
     Plain,
 }
 
+enum Take {
+    Add(u64),
+    Skip(Unadded),
+}
+
+enum Settle {
+    Replace,
+    Reset,
+}
+
 fn said(path: &Path) -> impl Fn(io::Error) -> String + '_ {
     move |error| format!("{}: {error}", path.display())
 }
 
 fn poisoned<T>(_: T) -> String {
     "the machine's cache is poisoned".into()
+}
+
+fn named(number: u64) -> String {
+    format!("{number:016x}")
 }
 
 fn removed(path: &Path) -> Result<(), String> {
@@ -71,21 +160,138 @@ fn opened(dir: &Path) {
     }
 }
 
-fn versions(root: &Path) -> Result<Vec<u64>, String> {
-    let mut versions: Vec<u64> = fs::read_dir(root)
-        .map_err(said(root))?
-        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
-        .collect();
-    versions.sort_unstable();
-    Ok(versions)
+fn all_removed(paths: &[PathBuf]) -> Result<(), String> {
+    paths.iter().try_for_each(|path| removed(path))
 }
 
-fn newest(root: &Path) -> Result<u64, String> {
-    let versions = versions(root)?;
-    versions
-        .last()
-        .copied()
-        .ok_or_else(|| format!("the cache {} holds no version", root.display()))
+fn taken(line: &Line, lease: &Lease, measured: Option<u64>, open: bool) -> Take {
+    let reset_since_leased = lease.generation != line.manifest.generation;
+    match (measured, reset_since_leased, open) {
+        (None, _, _) => Take::Skip(Unadded::Failed),
+        (Some(_), true, _) => Take::Skip(Unadded::Reset),
+        (Some(_), false, false) => Take::Skip(Unadded::Full),
+        (Some(bytes), false, true) => Take::Add(bytes),
+    }
+}
+
+fn settled(bytes: u64, bound: Option<u64>) -> Settle {
+    let still_over = bound.is_some_and(|bound| bytes > bound);
+    match still_over {
+        true => Settle::Reset,
+        false => Settle::Replace,
+    }
+}
+
+fn emptied(held: &mut Line, to_remove: &mut Vec<PathBuf>) -> Result<(), String> {
+    let layers = std::mem::take(&mut held.manifest.layers);
+    held.manifest.generation += 1;
+    to_remove.extend(held.retired(&layers));
+    held.written(&held.manifest)
+}
+
+impl Line {
+    fn empty(dir: PathBuf) -> Self {
+        Line {
+            dir,
+            manifest: Manifest::default(),
+            folding: false,
+            leases_of_layer: BTreeMap::new(),
+            retired_but_leased: BTreeSet::new(),
+        }
+    }
+
+    fn layer(&self, number: u64) -> PathBuf {
+        self.dir.join(LAYERS).join(named(number))
+    }
+
+    fn lowers(&self) -> Vec<PathBuf> {
+        let layers = self.manifest.layers.iter();
+        layers.map(|layer| self.layer(layer.number)).collect()
+    }
+
+    fn bytes(&self) -> u64 {
+        self.manifest.layers.iter().map(|layer| layer.bytes).sum()
+    }
+
+    fn written(&self, manifest: &Manifest) -> Result<(), String> {
+        let writing = self.dir.join(MANIFEST_WRITING);
+        let at = self.dir.join(MANIFEST);
+        let text = serde_json::to_vec(manifest).map_err(|error| error.to_string())?;
+        fs::write(&writing, text).map_err(said(&writing))?;
+        fs::rename(&writing, &at).map_err(said(&at))
+    }
+
+    fn retired(&mut self, layers: &[Layer]) -> Vec<PathBuf> {
+        let mut unleased = Vec::new();
+        for layer in layers {
+            match self.leases_of_layer.contains_key(&layer.number) {
+                true => {
+                    self.retired_but_leased.insert(layer.number);
+                }
+                false => unleased.push(self.layer(layer.number)),
+            }
+        }
+        unleased
+    }
+
+    fn unleased(&mut self, layers: &[u64]) -> Vec<PathBuf> {
+        let mut retired = Vec::new();
+        for number in layers {
+            let Some(count) = self.leases_of_layer.get_mut(number) else {
+                continue;
+            };
+            *count -= 1;
+            let last_lease = *count == 0;
+            if !last_lease {
+                continue;
+            }
+            self.leases_of_layer.remove(number);
+            if self.retired_but_leased.remove(number) {
+                retired.push(self.layer(*number));
+            }
+        }
+        retired
+    }
+
+    fn read(dir: PathBuf) -> Result<Option<Line>, String> {
+        let at = dir.join(MANIFEST);
+        let manifest = match fs::read(&at) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(said(&at)(error)),
+            Ok(bytes) => serde_json::from_slice::<Manifest>(&bytes),
+        };
+        let Ok(manifest) = manifest else {
+            return Ok(None);
+        };
+        let line = Line {
+            manifest,
+            ..Line::empty(dir)
+        };
+        for entry in fs::read_dir(&line.dir).map_err(said(&line.dir))? {
+            let entry = entry.map_err(said(&line.dir))?;
+            let kept = [LAYERS, MANIFEST]
+                .iter()
+                .any(|name| entry.file_name() == *name);
+            if !kept {
+                removed(&entry.path())?;
+            }
+        }
+        let listed: BTreeSet<String> = (line.manifest.layers.iter())
+            .map(|layer| named(layer.number))
+            .collect();
+        let layers = line.dir.join(LAYERS);
+        fs::create_dir_all(&layers).map_err(said(&layers))?;
+        for entry in fs::read_dir(&layers).map_err(said(&layers))? {
+            let entry = entry.map_err(said(&layers))?;
+            let name = entry.file_name();
+            let in_manifest = name.to_str().is_some_and(|name| listed.contains(name));
+            if !in_manifest {
+                removed(&entry.path())?;
+            }
+        }
+        let whole = line.lowers().iter().all(|layer| layer.is_dir());
+        Ok(whole.then_some(line))
+    }
 }
 
 impl Cache {
@@ -93,25 +299,37 @@ impl Cache {
         fs::create_dir_all(root).map_err(said(root))?;
         for entry in fs::read_dir(root).map_err(said(root))? {
             let entry = entry.map_err(said(root))?;
-            if entry.file_name() != ACCOUNTS {
+            if entry.file_name() != LINES {
                 removed(&entry.path())?;
             }
         }
         fs::create_dir_all(root.join(RUNS)).map_err(said(root))?;
-        let accounts = root.join(ACCOUNTS);
-        fs::create_dir_all(&accounts).map_err(said(&accounts))?;
-        for entry in fs::read_dir(&accounts).map_err(said(&accounts))? {
-            let line = entry.map_err(said(&accounts))?.path();
-            removed(&line.join(NEXT))?;
-            for older in versions(&line)?.iter().rev().skip(1) {
-                removed(&line.join(older.to_string()))?;
+        let lines_at = root.join(LINES);
+        fs::create_dir_all(&lines_at).map_err(said(&lines_at))?;
+        let mut lines = BTreeMap::new();
+        for entry in fs::read_dir(&lines_at).map_err(said(&lines_at))? {
+            let entry = entry.map_err(said(&lines_at))?;
+            let requester: Option<u64> = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse().ok());
+            let line = match requester {
+                Some(_) => Line::read(entry.path())?,
+                None => None,
+            };
+            match requester.zip(line) {
+                Some((requester, line)) => {
+                    lines.insert(requester, Arc::new(Mutex::new(line)));
+                }
+                None => removed(&entry.path())?,
             }
         }
         Ok(Cache {
             root: root.to_path_buf(),
-            users: Mutex::default(),
-            merging: Mutex::default(),
+            lines: Mutex::new(lines),
+            runs_leased: AtomicU64::new(0),
             bound: None,
+            limit: Limit::of_machine(),
         })
     }
 
@@ -119,110 +337,251 @@ impl Cache {
         Cache { bound, ..self }
     }
 
-    fn line(&self, requester: u64) -> PathBuf {
-        self.root.join(ACCOUNTS).join(requester.to_string())
+    fn line(&self, requester: u64) -> Result<Arc<Mutex<Line>>, String> {
+        let mut lines = self.lines.lock().map_err(poisoned)?;
+        let dir = self.root.join(LINES).join(requester.to_string());
+        let line = lines
+            .entry(requester)
+            .or_insert_with(|| Arc::new(Mutex::new(Line::empty(dir))));
+        Ok(line.clone())
     }
 
-    pub fn lease(&self, run: &str, requester: u64) -> Result<Lease, String> {
-        let mut users = self.users.lock().map_err(poisoned)?;
-        let line = self.line(requester);
-        fs::create_dir_all(&line).map_err(said(&line))?;
-        let version = match versions(&line)?.last() {
-            Some(newest) => *newest,
-            None => {
-                fs::create_dir(line.join("0")).map_err(said(&line))?;
-                0
-            }
-        };
-        let dir = self.root.join(RUNS).join(run);
-        removed(&dir)?;
-        for part in ["upper", "work"] {
-            fs::create_dir_all(dir.join(part)).map_err(said(&dir))?;
+    fn run_dir(&self, number: u64) -> PathBuf {
+        self.root.join(RUNS).join(named(number))
+    }
+
+    fn takes_one_more(&self, line: &Line) -> bool {
+        let mut lowers = line.lowers();
+        lowers.push(line.layer(line.manifest.next));
+        let run = self.run_dir(0);
+        wrap::mountable(&self.limit, &lowers, &run.join(UPPER), &run.join(WORK))
+    }
+
+    fn folds(&self, line: &Line) -> bool {
+        let over_bound = self.bound.is_some_and(|bound| line.bytes() > bound);
+        let layered = !line.manifest.layers.is_empty();
+        let stack_full = !self.takes_one_more(line);
+        !line.folding && layered && (over_bound || stack_full)
+    }
+
+    fn fold_of(&self, line: &Arc<Mutex<Line>>, held: &mut Line) -> Option<Fold> {
+        if !self.folds(held) {
+            return None;
         }
-        *users.entry((requester, version)).or_default() += 1;
+        held.folding = true;
+        let number = held.manifest.next;
+        held.manifest.next += 1;
+        Some(Fold {
+            line: line.clone(),
+            layers: held.lowers(),
+            number,
+            into: held.dir.join(FOLDING).join(named(number)),
+            bound: self.bound,
+        })
+    }
+
+    pub fn lease(&self, requester: u64) -> Result<Lease, String> {
+        let line = self.line(requester)?;
+        let run = self.run_dir(self.runs_leased.fetch_add(1, Ordering::Relaxed));
+        removed(&run)?;
+        for part in [UPPER, WORK] {
+            fs::create_dir_all(run.join(part)).map_err(said(&run))?;
+        }
+        let mut held = line.lock().map_err(poisoned)?;
+        let layers_at = held.dir.join(LAYERS);
+        if let Err(error) = fs::create_dir_all(&layers_at) {
+            drop(held);
+            removed(&run)?;
+            return Err(said(&layers_at)(error));
+        }
+        let layers: Vec<u64> = held
+            .manifest
+            .layers
+            .iter()
+            .map(|layer| layer.number)
+            .collect();
+        for number in &layers {
+            *held.leases_of_layer.entry(*number).or_default() += 1;
+        }
+        let generation = held.manifest.generation;
+        let lowers = held.lowers();
+        drop(held);
         let overlay = Overlay {
-            lower: line.join(version.to_string()),
-            upper: dir.join("upper"),
-            work: dir.join("work"),
+            lowers,
+            upper: run.join(UPPER),
+            work: run.join(WORK),
         };
         Ok(Lease {
             requester,
-            version,
-            run: dir,
+            generation,
+            layers,
+            run,
             overlay,
         })
     }
 
-    pub fn release(&self, lease: Lease, passed: bool) -> Result<(), String> {
-        let line = self.line(lease.requester);
-        let merged = match passed {
-            true => self.merge(&line, &lease),
-            false => Ok(()),
-        };
-        let mut users = self.users.lock().map_err(poisoned)?;
-        let leased = (lease.requester, lease.version);
-        if let Some(count) = users.get_mut(&leased) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                users.remove(&leased);
-            }
-        }
-        let newest = newest(&line)?;
-        for version in versions(&line)? {
-            let seen = users.contains_key(&(lease.requester, version));
-            if version != newest && !seen {
-                removed(&line.join(version.to_string()))?;
-            }
-        }
-        drop(users);
-        removed(&lease.run)?;
-        merged
-    }
-
-    fn merge(&self, line: &Path, lease: &Lease) -> Result<(), String> {
-        let mut fresh = self.merging.lock().map_err(poisoned)?;
-        if fresh
-            .get(&lease.requester)
-            .is_some_and(|start| lease.version < *start)
-        {
-            return Ok(());
-        }
+    pub fn release(&self, lease: Lease, passed: bool) -> Result<Ended, String> {
+        let line = self.line(lease.requester)?;
         let upper = &lease.overlay.upper;
-        let newest = newest(line)?;
-        let next = line.join(NEXT);
-        removed(&next)?;
-        linked(&line.join(newest.to_string()), &next).map_err(said(&next))?;
-        applied(upper, &next, &mark).map_err(said(upper))?;
-        let made = line.join((newest + 1).to_string());
-        fs::rename(&next, &made).map_err(said(&made))?;
-        let Some(bound) = self.bound else {
-            return Ok(());
+        let measured = match passed {
+            true => size(upper, &mut BTreeSet::new())
+                .map(Some)
+                .map_err(said(upper)),
+            false => Ok(None),
         };
-        if size(&made, &mut BTreeSet::new()).map_err(said(&made))? <= bound {
-            return Ok(());
-        }
-        let start = newest + 2;
-        fs::create_dir(line.join(start.to_string())).map_err(said(line))?;
-        fresh.insert(lease.requester, start);
-        Ok(())
+        let mut held = line.lock().map_err(poisoned)?;
+        let open = !held.folding && self.takes_one_more(&held);
+        let mut to_remove = Vec::new();
+        let released = match measured {
+            Err(error) => Err(error),
+            Ok(measured) => match taken(&held, &lease, measured, open) {
+                Take::Skip(why) => Ok(Released::Unadded(why)),
+                Take::Add(bytes) => added(&mut held, upper, bytes, &mut to_remove),
+            },
+        };
+        to_remove.extend(held.unleased(&lease.layers));
+        let fold = self.fold_of(&line, &mut held);
+        drop(held);
+        to_remove.push(lease.run);
+        all_removed(&to_remove)?;
+        released.map(|released| Ended { released, fold })
     }
 }
 
-fn linked(from: &Path, to: &Path) -> io::Result<()> {
-    fs::create_dir(to)?;
-    for entry in fs::read_dir(from)? {
-        let entry = entry?;
-        let (source, target) = (entry.path(), to.join(entry.file_name()));
-        let kind = entry.file_type()?;
-        if kind.is_dir() {
-            linked(&source, &target)?;
-        } else if kind.is_symlink() {
-            std::os::unix::fs::symlink(fs::read_link(&source)?, &target)?;
-        } else {
-            fs::hard_link(&source, &target)?;
+fn added(
+    held: &mut Line,
+    upper: &Path,
+    bytes: u64,
+    to_remove: &mut Vec<PathBuf>,
+) -> Result<Released, String> {
+    let number = held.manifest.next;
+    let layer = held.layer(number);
+    fs::rename(upper, &layer).map_err(said(&layer))?;
+    let mut manifest = held.manifest.clone();
+    manifest.next = number + 1;
+    manifest.layers.push(Layer { number, bytes });
+    if let Err(error) = held.written(&manifest) {
+        to_remove.push(layer);
+        return Err(error);
+    }
+    held.manifest = manifest;
+    Ok(Released::Added(number))
+}
+
+impl Fold {
+    pub fn run(self) -> Result<Folded, String> {
+        let built = self.built();
+        let mut held = self.line.lock().map_err(poisoned)?;
+        held.folding = false;
+        let mut to_remove = vec![self.into.clone()];
+        let replaced = built.and_then(|bytes| match settled(bytes, self.bound) {
+            Settle::Replace => self.replaced(&mut held, bytes, &mut to_remove).map(Some),
+            Settle::Reset => Ok(None),
+        });
+        let folded = match replaced {
+            Ok(Some(number)) => Folded::Replaced(number),
+            Ok(None) => match emptied(&mut held, &mut to_remove) {
+                Ok(()) => Folded::Reset,
+                Err(why) => Folded::Failed(why),
+            },
+            Err(why) => match emptied(&mut held, &mut to_remove) {
+                Ok(()) => Folded::Failed(why),
+                Err(also) => Folded::Failed(format!("{why}; {also}")),
+            },
+        };
+        drop(held);
+        all_removed(&to_remove)?;
+        Ok(folded)
+    }
+
+    fn built(&self) -> Result<u64, String> {
+        removed(&self.into)?;
+        let folding = self.into.parent().unwrap_or(&self.into);
+        fs::create_dir_all(folding).map_err(said(folding))?;
+        folded(&self.layers, &self.into, &mark).map_err(said(&self.into))?;
+        size(&self.into, &mut BTreeSet::new()).map_err(said(&self.into))
+    }
+
+    fn replaced(
+        &self,
+        held: &mut Line,
+        bytes: u64,
+        to_remove: &mut Vec<PathBuf>,
+    ) -> Result<u64, String> {
+        let layer = held.layer(self.number);
+        fs::rename(&self.into, &layer).map_err(said(&layer))?;
+        let mut manifest = held.manifest.clone();
+        let folded = Layer {
+            number: self.number,
+            bytes,
+        };
+        let folded_from = std::mem::replace(&mut manifest.layers, vec![folded]);
+        if let Err(error) = held.written(&manifest) {
+            to_remove.push(layer);
+            return Err(error);
+        }
+        held.manifest = manifest;
+        to_remove.extend(held.retired(&folded_from));
+        Ok(self.number)
+    }
+}
+
+fn folded(
+    layers: &[PathBuf],
+    into: &Path,
+    mark: &dyn Fn(&Path, &fs::Metadata) -> Mark,
+) -> io::Result<()> {
+    fs::create_dir(into)?;
+    let mut modes = BTreeMap::new();
+    for layer in layers {
+        laid(layer, into, mark, &mut modes)?;
+    }
+    for (dir, mode) in modes.into_iter().rev() {
+        let still_a_dir = fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir());
+        if still_a_dir {
+            fs::set_permissions(&dir, mode)?;
         }
     }
-    fs::set_permissions(to, fs::symlink_metadata(from)?.permissions())
+    Ok(())
+}
+
+fn laid(
+    from: &Path,
+    into: &Path,
+    mark: &dyn Fn(&Path, &fs::Metadata) -> Mark,
+    modes: &mut BTreeMap<PathBuf, fs::Permissions>,
+) -> io::Result<()> {
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let (source, target) = (entry.path(), into.join(entry.file_name()));
+        let meta = fs::symlink_metadata(&source)?;
+        let onto_dir = fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_dir());
+        match mark(&source, &meta) {
+            Mark::Whiteout => cleared(&target)?,
+            Mark::Dir if onto_dir => {
+                modes.insert(target.clone(), meta.permissions());
+                laid(&source, &target, mark, modes)?;
+            }
+            Mark::Dir | Mark::Opaque => {
+                cleared(&target)?;
+                fs::create_dir(&target)?;
+                modes.insert(target.clone(), meta.permissions());
+                laid(&source, &target, mark, modes)?;
+            }
+            Mark::Plain => {
+                cleared(&target)?;
+                linked(&source, &target, &meta)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn linked(source: &Path, target: &Path, meta: &fs::Metadata) -> io::Result<()> {
+    match meta.file_type().is_symlink() {
+        true => std::os::unix::fs::symlink(fs::read_link(source)?, target),
+        false => fs::hard_link(source, target),
+    }
 }
 
 fn size(dir: &Path, seen: &mut BTreeSet<(u64, u64)>) -> io::Result<u64> {
@@ -270,196 +629,5 @@ fn cleared(path: &Path) -> io::Result<()> {
     }
 }
 
-pub fn applied(
-    upper: &Path,
-    into: &Path,
-    mark: &dyn Fn(&Path, &fs::Metadata) -> Mark,
-) -> io::Result<()> {
-    for entry in fs::read_dir(upper)? {
-        let entry = entry?;
-        let (from, to) = (entry.path(), into.join(entry.file_name()));
-        let meta = fs::symlink_metadata(&from)?;
-        let onto_dir = fs::symlink_metadata(&to).is_ok_and(|meta| meta.is_dir());
-        match mark(&from, &meta) {
-            Mark::Whiteout => cleared(&to)?,
-            Mark::Dir if onto_dir => applied(&from, &to, mark)?,
-            Mark::Dir | Mark::Opaque | Mark::Plain => {
-                cleared(&to)?;
-                fs::rename(&from, &to)?;
-            }
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn put(path: &Path, text: &str) {
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, text).unwrap();
-    }
-
-    fn text(path: &Path) -> Option<String> {
-        fs::read_to_string(path).ok()
-    }
-
-    #[test]
-    fn an_upper_layer_merges_over_hard_links_and_leaves_the_version_it_came_from_whole() {
-        let root = tempfile::tempdir().unwrap();
-        let (old, upper, next) = (
-            root.path().join("0"),
-            root.path().join("upper"),
-            root.path().join("1"),
-        );
-        put(&old.join("a/keep"), "old");
-        put(&old.join("a/drop"), "x");
-        put(&old.join("b/x"), "x");
-        put(&old.join("c"), "c");
-        put(&upper.join("a/keep"), "new");
-        put(&upper.join("a/drop"), "");
-        put(&upper.join("b/y"), "y");
-        put(&upper.join("d"), "d");
-        let whiteouts = BTreeSet::from([upper.join("a/drop")]);
-        let opaque = BTreeSet::from([upper.join("b")]);
-        let marks = |path: &Path, meta: &fs::Metadata| match () {
-            () if whiteouts.contains(path) => Mark::Whiteout,
-            () if opaque.contains(path) => Mark::Opaque,
-            () if meta.is_dir() => Mark::Dir,
-            () => Mark::Plain,
-        };
-        linked(&old, &next).unwrap();
-        applied(&upper, &next, &marks).unwrap();
-        assert_eq!(text(&next.join("a/keep")).as_deref(), Some("new"));
-        assert_eq!(text(&next.join("a/drop")), None);
-        assert_eq!(
-            text(&next.join("b/x")),
-            None,
-            "an opaque folder hides the old one"
-        );
-        assert_eq!(text(&next.join("b/y")).as_deref(), Some("y"));
-        assert_eq!(text(&next.join("c")).as_deref(), Some("c"));
-        assert_eq!(text(&next.join("d")).as_deref(), Some("d"));
-        assert_eq!(text(&old.join("a/keep")).as_deref(), Some("old"));
-        assert_eq!(text(&old.join("a/drop")).as_deref(), Some("x"));
-        assert_eq!(text(&old.join("b/x")).as_deref(), Some("x"));
-    }
-
-    #[test]
-    fn a_line_past_its_bound_starts_again_empty_and_a_run_from_before_merges_nothing() {
-        let root = tempfile::tempdir().unwrap();
-        let line = root.path().join(ACCOUNTS).join("7");
-        let cache = Cache::open(root.path()).unwrap().bounded(Some(1));
-        let stale = cache.lease("r-1", 7).unwrap();
-        let first = cache.lease("r-2", 7).unwrap();
-        put(&first.overlay.upper.join("target/deps/a"), "bytes");
-        cache.release(first, true).unwrap();
-        assert_eq!(
-            versions(&line).unwrap(),
-            [0, 2],
-            "the full version goes, a leased one stays"
-        );
-        assert_eq!(fs::read_dir(line.join("2")).unwrap().count(), 0);
-        let fresh = cache.lease("r-3", 7).unwrap();
-        assert_eq!(fresh.overlay.lower, line.join("2"));
-        put(&stale.overlay.upper.join("target/deps/b"), "old");
-        cache.release(stale, true).unwrap();
-        assert_eq!(
-            versions(&line).unwrap(),
-            [2],
-            "a run from before the reset merges nothing"
-        );
-        cache.release(fresh, true).unwrap();
-        assert_eq!(
-            versions(&line).unwrap(),
-            [3],
-            "an empty layer stays within the bound"
-        );
-    }
-
-    #[test]
-    fn a_version_counts_each_hard_linked_file_once() {
-        let root = tempfile::tempdir().unwrap();
-        put(&root.path().join("deps/a"), &"x".repeat(8192));
-        fs::hard_link(root.path().join("deps/a"), root.path().join("a")).unwrap();
-        use std::os::unix::fs::MetadataExt as _;
-        let once = fs::metadata(root.path().join("a")).unwrap().blocks() * 512;
-        assert_eq!(size(root.path(), &mut BTreeSet::new()).unwrap(), once);
-    }
-
-    #[test]
-    fn a_layer_overlayfs_left_with_mode_000_is_still_cleared() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let root = tempfile::tempdir().unwrap();
-        let shut = root.path().join(RUNS).join("r-1").join("work").join("work");
-        fs::create_dir_all(&shut).unwrap();
-        fs::create_dir(shut.join("inner")).unwrap();
-        fs::set_permissions(&shut, fs::Permissions::from_mode(0o000)).unwrap();
-        Cache::open(root.path()).unwrap();
-        assert!(!root.path().join(RUNS).join("r-1").exists());
-    }
-
-    #[test]
-    fn a_passed_run_makes_the_next_version_and_a_failed_one_leaves_none() {
-        let root = tempfile::tempdir().unwrap();
-        let line = root.path().join(ACCOUNTS).join("7");
-        let cache = Cache::open(root.path()).unwrap();
-        let first = cache.lease("r-1", 7).unwrap();
-        assert_eq!(first.overlay.lower, line.join("0"));
-        put(&first.overlay.upper.join("registry/crate"), "bytes");
-        let held = cache.lease("r-2", 7).unwrap();
-        cache.release(first, true).unwrap();
-        assert_eq!(
-            versions(&line).unwrap(),
-            [0, 1],
-            "a version a run sees stays"
-        );
-        let made = line.join("1/registry/crate");
-        assert_eq!(text(&made).as_deref(), Some("bytes"));
-        put(&held.overlay.upper.join("broken"), "x");
-        cache.release(held, false).unwrap();
-        assert_eq!(versions(&line).unwrap(), [1]);
-        assert!(!line.join("1/broken").exists());
-        let next = cache.lease("r-3", 7).unwrap();
-        assert_eq!(next.overlay.lower, line.join("1"));
-        assert!(next.overlay.upper.starts_with(root.path().join(RUNS)));
-        drop(cache);
-        Cache::open(root.path()).unwrap();
-        assert!(
-            !next.overlay.upper.exists(),
-            "a run cut by a stop is cleared"
-        );
-        assert_eq!(versions(&line).unwrap(), [1]);
-    }
-
-    #[test]
-    fn a_run_sees_only_its_own_requesters_cache() {
-        let root = tempfile::tempdir().unwrap();
-        let cache = Cache::open(root.path()).unwrap();
-        let one = cache.lease("r-1", 7).unwrap();
-        put(&one.overlay.upper.join("target/lib.rlib"), "seven's");
-        cache.release(one, true).unwrap();
-        let other = cache.lease("r-2", 8).unwrap();
-        let lower = &other.overlay.lower;
-        assert_eq!(*lower, root.path().join(ACCOUNTS).join("8").join("0"));
-        assert!(!lower.join("target/lib.rlib").exists());
-        let again = cache.lease("r-3", 7).unwrap();
-        let built = again.overlay.lower.join("target/lib.rlib");
-        assert_eq!(text(&built).as_deref(), Some("seven's"));
-    }
-
-    #[test]
-    fn opening_clears_all_but_each_requesters_newest_version() {
-        let root = tempfile::tempdir().unwrap();
-        put(&root.path().join("3/target/old"), "unkeyed");
-        let line = root.path().join(ACCOUNTS).join("7");
-        put(&line.join("0/a"), "a");
-        put(&line.join("1/a"), "b");
-        put(&line.join(NEXT).join("a"), "c");
-        Cache::open(root.path()).unwrap();
-        assert!(!root.path().join("3").exists());
-        assert_eq!(versions(&line).unwrap(), [1]);
-        assert!(!line.join(NEXT).exists());
-    }
-}
+mod tests;

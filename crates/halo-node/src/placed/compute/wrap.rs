@@ -8,9 +8,61 @@ use std::process::Command;
 use abi::role::halo::{Port, Proto};
 
 pub struct Overlay {
-    pub lower: PathBuf,
+    pub lowers: Vec<PathBuf>,
     pub upper: PathBuf,
     pub work: PathBuf,
+}
+
+pub struct Limit {
+    pub bytes: usize,
+}
+
+impl Limit {
+    pub fn of_machine() -> Self {
+        Limit {
+            bytes: rustix::param::page_size(),
+        }
+    }
+}
+
+const OLD_ROOT: &str = "/oldroot";
+
+pub fn overlay_options(lowers: &[PathBuf], upper: &Path, work: &Path) -> OsString {
+    let mut options = OsString::from("upperdir=");
+    options.push(OLD_ROOT);
+    options.push(upper);
+    options.push(",workdir=");
+    options.push(OLD_ROOT);
+    options.push(work);
+    options.push(",lowerdir=");
+    for (place, lower) in lowers.iter().rev().enumerate() {
+        if place > 0 {
+            options.push(":");
+        }
+        options.push(OLD_ROOT);
+        options.push(lower);
+    }
+    options.push(",userxattr");
+    options
+}
+
+pub fn mountable(limit: &Limit, lowers: &[PathBuf], upper: &Path, work: &Path) -> bool {
+    overlay_options(lowers, upper, work).len() < limit.bytes
+}
+
+pub(super) fn cached(command: &mut Command, overlay: &Overlay, at: &Path) {
+    if overlay.lowers.is_empty() {
+        command.arg("--bind").arg(&overlay.upper).arg(at);
+        return;
+    }
+    for lower in &overlay.lowers {
+        command.arg("--overlay-src").arg(lower);
+    }
+    command
+        .arg("--overlay")
+        .arg(&overlay.upper)
+        .arg(&overlay.work)
+        .arg(at);
 }
 
 pub struct Mounts<'a> {
@@ -280,15 +332,7 @@ pub fn wrapped(
     }
     let cache = mounts.at.join("cache");
     match mounts.cache {
-        Some(overlay) => {
-            command
-                .arg("--overlay-src")
-                .arg(&overlay.lower)
-                .arg("--overlay")
-                .arg(&overlay.upper)
-                .arg(&overlay.work)
-                .arg(&cache);
-        }
+        Some(overlay) => cached(&mut command, overlay, &cache),
         None => {
             command
                 .arg("--bind")
@@ -430,7 +474,7 @@ mod tests {
             },
         };
         let overlay = Overlay {
-            lower: "/c/3".into(),
+            lowers: vec!["/c/l/0".into(), "/c/l/1".into()],
             upper: "/c/runs/r/upper".into(),
             work: "/c/runs/r/work".into(),
         };
@@ -467,7 +511,7 @@ mod tests {
                 ["/w/r-1/tmp", "/w/run/tmp"],
             ]
         );
-        assert_eq!(after(&args, "--overlay-src"), ["/c/3"]);
+        assert_eq!(after(&args, "--overlay-src"), ["/c/l/0", "/c/l/1"]);
         let overlaid: Vec<&str> = args
             .windows(4)
             .find(|four| four[0] == "--overlay")
@@ -662,6 +706,39 @@ mod tests {
             [443, 53, 40000, 40001, 40002]
         );
         assert_eq!(ports(""), None);
+    }
+
+    #[test]
+    fn a_line_with_no_layers_binds_the_runs_upper_where_its_cache_is() {
+        let overlay = Overlay {
+            lowers: Vec::new(),
+            upper: "/c/runs/r/upper".into(),
+            work: "/c/runs/r/work".into(),
+        };
+        let mut command = Command::new("/opt/bwrap");
+        cached(&mut command, &overlay, Path::new("/w/run/cache"));
+        let args = texts(&command);
+        assert_eq!(bound(&args), [["/c/runs/r/upper", "/w/run/cache"]]);
+        assert!(after(&args, "--overlay-src").is_empty(), "{args:?}");
+    }
+
+    #[test]
+    fn overlay_options_are_the_ones_bwrap_mounts_with_the_top_layer_first() {
+        let lowers = [PathBuf::from("/c/l1"), PathBuf::from("/c/l2")];
+        let options = overlay_options(&lowers, Path::new("/c/u"), Path::new("/c/w"));
+        assert_eq!(
+            options,
+            "upperdir=/oldroot/c/u,workdir=/oldroot/c/w,lowerdir=/oldroot/c/l2:/oldroot/c/l1,userxattr"
+        );
+        let fit = Limit {
+            bytes: options.len() + 1,
+        };
+        let over = Limit {
+            bytes: options.len(),
+        };
+        let (upper, work) = (Path::new("/c/u"), Path::new("/c/w"));
+        assert!(mountable(&fit, &lowers, upper, work));
+        assert!(!mountable(&over, &lowers, upper, work));
     }
 
     #[test]

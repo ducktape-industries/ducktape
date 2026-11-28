@@ -1,5 +1,5 @@
 //! One confined run from its ask to what it kept: its inputs placed, its command wrapped and
-//! waited on, its cache layer merged or cleared, and its log, out and packs put as chunks.
+//! waited on, its cache upper added as a layer or cleared, and its log, out and packs put as chunks.
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -8,7 +8,7 @@ use abi::role::halo::{Confined, Evicted, Kept, Phase, RunOutcome};
 use tokio::sync::{oneshot, watch};
 
 use super::backend::{self, Forge, Outputs, Workload, Wrapping};
-use super::cache::{Cache, Lease};
+use super::cache::{Cache, Ended, Fold, Folded, Lease, Released, Unadded};
 use super::decide::{self, End, Ending, Outcome, Unsaid};
 use super::load::{self, Seen, Tracked};
 use super::wrap::{self, Overlay};
@@ -99,18 +99,57 @@ fn machine_of(confined: &Confined) -> Machine {
     }
 }
 
-async fn leased(
-    cache: Option<&Arc<Cache>>,
-    name: &str,
-    requester: u64,
-) -> Result<Option<Lease>, String> {
+async fn leased(cache: Option<&Arc<Cache>>, requester: u64) -> Result<Option<Lease>, String> {
     let Some(cache) = cache.cloned() else {
         return Ok(None);
     };
-    let run = name.to_owned();
-    backend::blocking(move || cache.lease(&run, requester))
+    backend::blocking(move || cache.lease(requester))
         .await
         .map(Some)
+}
+
+fn folding(fold: Option<Fold>) {
+    let Some(fold) = fold else {
+        return;
+    };
+    tokio::task::spawn_blocking(move || match fold.run() {
+        Ok(Folded::Replaced(_) | Folded::Reset) => {}
+        Ok(Folded::Failed(error)) => tracing::warn!(
+            target: super::TARGET,
+            event = "cache_fold_failed",
+            %error,
+            "a cache line's fold failed, so the line emptied"
+        ),
+        Err(error) => tracing::warn!(
+            target: super::TARGET,
+            event = "cache_fold_unsettled",
+            %error,
+            "a cache line's fold left what it could not read or remove"
+        ),
+    });
+}
+
+fn cached(released: Result<Ended, String>) -> String {
+    let ended = match released {
+        Ok(ended) => ended,
+        Err(error) => return format!("the cache did not take this run's changes: {error}"),
+    };
+    let said = match ended.released {
+        Released::Added(layer) => {
+            format!("the cache keeps this run's changes as its layer {layer:016x}")
+        }
+        Released::Unadded(Unadded::Failed) => {
+            "the cache keeps nothing of this run: it did not pass".to_owned()
+        }
+        Released::Unadded(Unadded::Reset) => {
+            "the cache keeps nothing of this run: its line emptied past its bound after the run began".to_owned()
+        }
+        Released::Unadded(Unadded::Full) => {
+            "the cache keeps nothing of this run: its line is full and folding its layers".to_owned()
+        }
+    };
+    folding(ended.fold);
+    said
 }
 
 #[cfg(target_os = "linux")]
@@ -140,7 +179,8 @@ fn wrapping<'a>(
 
 async fn cleared(dir: &Path, leased: Result<Option<Lease>, String>, cache: Option<Arc<Cache>>) {
     if let (Ok(Some(lease)), Some(cache)) = (leased, cache) {
-        let _ = backend::blocking(move || cache.release(lease, false)).await;
+        let released = backend::blocking(move || cache.release(lease, false)).await;
+        folding(released.ok().and_then(|ended| ended.fold));
     }
     let gone = dir.to_path_buf();
     let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(gone)).await;
@@ -207,7 +247,7 @@ async fn finished(
         Err(why) => return errored(format!("the node did not answer: {why}")),
     };
     let dir = root.join("runs").join(name);
-    let leased = leased(cache.as_ref(), name, confined.requester).await;
+    let leased = leased(cache.as_ref(), confined.requester).await;
     let (bwrap, pasta) = (backend::on_path("bwrap"), backend::on_path("pasta"));
     let resolv = match pasta {
         Some(_) => Some(wrap::resolv().await),
@@ -253,7 +293,12 @@ async fn finished(
     let (mut outcome, exit_code, line) = decide::ended(&end, ending);
     if let (Ok(Some(lease)), Some(cache)) = (leased, cache.clone()) {
         let passed = outcome == Outcome::Passed;
-        let _ = backend::blocking(move || cache.release(lease, passed)).await;
+        let released = backend::blocking(move || cache.release(lease, passed)).await;
+        let said = cached(released);
+        let log = std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.join("log"));
+        let _ = log.and_then(|mut log| writeln!(log, "{said}"));
     }
     let listed = dir.clone();
     let (packs, mut unpacked) = backend::blocking(move || Ok(backend::packs(&listed)))
