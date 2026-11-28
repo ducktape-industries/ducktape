@@ -25,7 +25,7 @@ if [[ "$what" == programs ]]; then
   CARGO_TARGET_DIR="$work/lab-target" make -C "$work/lab" -j"$(nproc)" wasm-packed
   packed="$work/lab-target/wasm32-unknown-unknown/release/packed"
   fetched "${BOARD_REPO:?the chief-main repository}" "${BOARD_COMMIT:?the chief-main commit whose board the release offers}" "$work/board"
-  CARGO_TARGET_DIR="$work/board-target" make -C "$work/board" pack OUT="$packed/board.wasm"
+  CARGO_TARGET_DIR="$work/board-target" make -C "$work/board" -j"$(nproc)" pack OUT="$packed/board.wasm"
   make -C "$work/programs" -j"$(nproc)" wasm-founding PACKED="$packed"
   founding="${CARGO_TARGET_DIR:-$work/programs/target}/wasm32-unknown-unknown/release/founding"
   dated=$(git -C "$work/programs" show -s --format=%ct HEAD)
