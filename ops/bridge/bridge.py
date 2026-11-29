@@ -17,6 +17,9 @@ def ducktape(*args):
     return [os.environ.get("DUCKTAPE", "ducktape"), *(["--node", node] if node else []), *args]
 
 
+CONVERSATIONS = "ducktape-industries/conversations"
+
+
 def run(*args):
     done = subprocess.run(ducktape(*args), capture_output=True, text=True)
     if done.returncode != 0:
@@ -29,13 +32,13 @@ def query(program, asked):
 
 
 def send(seq, op):
-    done = subprocess.run(ducktape("op", "chat", op, "--land"), capture_output=True, text=True)
+    done = subprocess.run(ducktape("op", CONVERSATIONS, op, "--land"), capture_output=True, text=True)
     if done.returncode == 0:
         return
     told = done.stderr.strip()
     last = told.splitlines()[-1] if told else ""
     if not REJECTED.match(last):
-        raise SystemExit(f"bridge: ducktape op chat failed on change {seq}: {told}")
+        raise SystemExit(f"bridge: ducktape op conversations failed on change {seq}: {told}")
     print(f"bridge: change {seq}: {last}", file=sys.stderr)
 
 
@@ -68,8 +71,8 @@ class Bridge:
 
     def hand(self, change):
         source = change["source"]
-        heard = source["program"] == "chat" and source["object"]["kind"] == "message" and change["kind"] == "added"
-        message = query("chat", {"message_by_id": {"message_id": source["object"]["id"]}})["message"] if heard else None
+        heard = source["program"] == CONVERSATIONS and source["object"]["kind"] == "message" and change["kind"] == "added"
+        message = query(CONVERSATIONS, {"message_by_id": {"message_id": source["object"]["id"]}})["message"] if heard else None
         if message and not message["deleted"]:
             told = json.dumps({"change": change, "message": message})
             done = subprocess.run(

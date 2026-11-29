@@ -819,26 +819,34 @@ def decide(state, readings, now_ms):
     return {**state, "checks": checks, "unread": sorted(unread_now), "streaks": streaks, "outbox": outbox}
 
 
+CONVERSATIONS = "ducktape-industries/conversations"
+
+
+def room_at(channel, thread):
+    anchor = [] if thread is None else [{"kind": "message", "id": str(thread)}]
+    return {"resource": {"program": "chat", "kind": "room", "id": channel}, "anchor": anchor}
+
+
 def post_op(channel, item):
     paragraph = {"paragraph": [{"text": item["text"], "marks": []}]}
-    return {"post_message": {"channel_id": channel, "message_id": item["id"], "blocks": [paragraph], "thread": None}}
+    return {"post": {"at": room_at(channel, None), "message_id": item["id"], "blocks": [paragraph], "in_timeline": False}}
 
 
 def post_of(channel, item, thread):
     if not item.get("markdown"):
         return post_op(item.get("channel") or channel, item)
-    return {"post": {"channel_id": item["channel"], "message_id": item["id"], "text": item["text"], "thread": thread}}
+    return {"post_text": {"at": room_at(item["channel"], thread), "message_id": item["id"], "text": item["text"]}}
 
 
 def thread_of(cli, item):
     if "under" not in item:
         return True, None
-    found = cli.query("chat", {"message_by_id": {"message_id": item["under"]}}, confirmed=True).get("message")
+    found = cli.query(CONVERSATIONS, {"message_by_id": {"message_id": item["under"]}}, confirmed=True).get("message")
     return found is not None, None if found is None else found["seq"]
 
 
 def posted_already(cli, item):
-    found = cli.query("chat", {"message_by_id": {"message_id": item["id"]}}, confirmed=True)
+    found = cli.query(CONVERSATIONS, {"message_by_id": {"message_id": item["id"]}}, confirmed=True)
     return found.get("message") is not None
 
 
@@ -881,7 +889,7 @@ def flush(cli, channel, outbox, pager):
             if not ready:
                 left.append(item)
                 continue
-            cli.op("chat", post_of(channel, item, thread))
+            cli.op(CONVERSATIONS, post_of(channel, item, thread))
             item = {**item, "sent": True}
             problem = "sent, and no block carries it yet" if sent_before else None
         except Unread as error:

@@ -274,7 +274,7 @@ class Reconcile:
         first, *rest = item["text"].split("\n")
         key = item.get("key", item["id"].removeprefix("reconcile-"))
         notice = {"kind": "infra", "group": report_group(key), "subject": first, "link": None, "status": report_status(key), "detail": "; ".join(rest), "concerns": list(self.concerns)}
-        return {"notify": {"channel_id": self.channel, "message_id": item["id"], "thread": None, "notice": notice}}
+        return {"notify": {"at": {"resource": {"program": "chat", "kind": "room", "id": self.channel}, "anchor": []}, "message_id": item["id"], "notice": notice, "by": None, "text": None}}
 
     def judge_changes(self):
         main_text = self.state["main_text"]
@@ -356,9 +356,9 @@ class Reconcile:
         for item in self.state["outbox"]:
             item = {**item, "tried": item["tried"] + 1}
             try:
-                landed = self.cli.query("chat", {"message_by_id": {"message_id": item["id"]}}).get("message") is not None
+                landed = self.cli.query("ducktape-industries/conversations", {"message_by_id": {"message_id": item["id"]}}).get("message") is not None
                 if not landed:
-                    self.cli.op("chat", self.notice_op(item))
+                    self.cli.op("ducktape-industries/conversations", self.notice_op(item))
             except Unread as error:
                 if worth_a_line(item["tried"]):
                     say("report_unposted", id=item["id"], attempts=item["tried"], detail=str(error))

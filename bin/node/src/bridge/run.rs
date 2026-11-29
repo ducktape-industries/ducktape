@@ -14,7 +14,7 @@ use super::adapter::{Adapter, Event, Turn};
 use super::chain::{Chain, Sent};
 use super::heard::{self, Heard};
 use super::kept::{self, Input, Kept, KeptPlace, Wake, Where};
-use super::{ATTRIBUTION, CHAT};
+use super::{ATTRIBUTION, CHAT, CONVERSATIONS};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
@@ -53,12 +53,14 @@ impl Op {
                 } }),
             ),
             Op::Post { key, text } => (
-                CHAT,
-                json!({ "post": {
-                    "channel_id": channel,
+                CONVERSATIONS,
+                json!({ "post_text": {
+                    "at": {
+                        "resource": { "program": CHAT, "kind": "room", "id": channel },
+                        "anchor": [{ "kind": "message", "id": thread.to_string() }],
+                    },
                     "message_id": key,
                     "text": text,
-                    "thread": thread,
                 } }),
             ),
         }

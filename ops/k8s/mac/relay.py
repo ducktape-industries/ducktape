@@ -90,6 +90,7 @@ VIEWED = (
     "outputs",
 )
 CHAT = "chat"
+CONVERSATIONS = "ducktape-industries/conversations"
 EGRESS = "egress"
 EGRESS_SENDER = 7
 FILES_PROGRAM = "files"
@@ -348,7 +349,9 @@ def post_message(channel, message_id, requester, line, thread):
     plain = lambda text: borsh_text(text) + borsh_vec([])
     spans = [plain(line)] if requester is None else [mention(requester), plain(f" {line}")]
     paragraph = u8(0) + borsh_vec(spans)
-    return u8(4) + borsh_text(channel) + borsh_text(message_id) + borsh_vec([paragraph]) + borsh_option(thread, u64)
+    anchor = [] if thread is None else [borsh_text("message") + borsh_text(str(thread))]
+    at = borsh_text(CHAT) + borsh_text("room") + borsh_text(channel) + borsh_vec(anchor)
+    return u8(0) + at + borsh_text(message_id) + borsh_vec([paragraph]) + u8(0)
 
 
 def files_head():
@@ -1405,7 +1408,7 @@ class Service:
             return
         message_id = f"mac-{record['id']}-ended"
         payload = post_message(notify["channel"], message_id, record.get("requester"), ended_line(record), notify.get("thread"))
-        outcome, reason, sentence = receipt(self.signer.submit(CHAT, payload))
+        outcome, reason, sentence = receipt(self.signer.submit(CONVERSATIONS, payload))
         posted = outcome == "applied" or (outcome == "rejected" and reason == "already_exists")
         if posted:
             say("mac_posted", message=message_id)

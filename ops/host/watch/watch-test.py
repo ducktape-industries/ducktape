@@ -74,6 +74,11 @@ def hover_samples():
     yield HOVER[-1][1]
 
 
+def anchored(post):
+    anchor = post["at"]["anchor"]
+    return int(anchor[0]["id"]) if anchor else None
+
+
 class Killed(Exception):
     pass
 
@@ -233,10 +238,11 @@ class FakeCli:
 
     def op(self, program, op):
         self.ops.append(op)
-        posted = op.get("post_message") or op["post"]
-        text = posted["text"] if "post" in op else posted["blocks"][0]["paragraph"][0]["text"]
-        if posted["channel_id"] in self.refusing:
-            raise watch.Unread(f"chat: refused: {posted['channel_id']} is members-only")
+        posted = op.get("post") or op["post_text"]
+        text = posted["text"] if "post_text" in op else posted["blocks"][0]["paragraph"][0]["text"]
+        room = posted["at"]["resource"]["id"]
+        if room in self.refusing:
+            raise watch.Unread(f"conversations: refused: {room} is members-only")
         if self.dying:
             self.posted[posted["message_id"]] = text
             raise Killed()
@@ -532,7 +538,7 @@ class Flush(unittest.TestCase):
         left = watch.flush(cli, "alerts", [self.item()], pager)
         self.assertTrue(left[0]["sent"])
         self.assertEqual(watch.flush(cli, "alerts", left, pager), [])
-        self.assertEqual(cli.ops[0]["post_message"]["channel_id"], "alerts")
+        self.assertEqual(cli.ops[0]["post"]["at"]["resource"]["id"], "alerts")
         self.assertEqual(len(cli.ops), 1)
         self.assertEqual(runner.pages, [])
 
@@ -663,7 +669,7 @@ class Whole(unittest.TestCase):
                 http.answers[NODE + "/v1/status"] = (200, status(next(heights)))
                 watcher.tick()
                 clock.now += watch.SAMPLE_S
-            texts = [op["post_message"]["blocks"][0]["paragraph"][0]["text"] for op in cli.ops]
+            texts = [op["post"]["blocks"][0]["paragraph"][0]["text"] for op in cli.ops]
             self.assertEqual(len(texts), 2)
             self.assertTrue(texts[0].startswith("🔴 block rate: 0.25 blocks/s"))
             self.assertTrue(texts[1].startswith("🟢 block rate is good again"))
@@ -688,7 +694,7 @@ class Whole(unittest.TestCase):
             tick(up)
             self.assertEqual(len(cli.ops), 1)
             tick(up)
-            texts = [op["post_message"]["blocks"][0]["paragraph"][0]["text"] for op in cli.ops]
+            texts = [op["post"]["blocks"][0]["paragraph"][0]["text"] for op in cli.ops]
             self.assertEqual(texts, ["🔴 public /v1/status: no answer: timed out", "🟢 public /v1/status is good again: height 1"])
 
     def test_a_post_that_landed_before_the_pod_stopped_is_not_posted_again(self):
@@ -721,7 +727,7 @@ class Whole(unittest.TestCase):
                 free[0] = sample
                 watcher.tick()
                 posted.append(len(cli.ops))
-        texts = [op["post_message"]["blocks"][0]["paragraph"][0]["text"] for op in cli.ops]
+        texts = [op["post"]["blocks"][0]["paragraph"][0]["text"] for op in cli.ops]
         self.assertEqual(posted, [0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 2])
         shown = "10.0 GB free of 29.7 GB (33% free), bad under 10 GB free"
         self.assertEqual(texts, [f"🔴 node volume: {shown}", f"🟢 node volume is good again: {shown}"])
@@ -743,7 +749,7 @@ class Whole(unittest.TestCase):
                 watcher.tick()
                 clock.now += watch.SAMPLE_S
                 posted.append(len(cli.ops))
-        texts = [op["post_message"]["blocks"][0]["paragraph"][0]["text"] for op in cli.ops]
+        texts = [op["post"]["blocks"][0]["paragraph"][0]["text"] for op in cli.ops]
         self.assertEqual(posted[-3:], [1, 1, 2])
         line = "bad under 10 GB free, good again at 10.5 GB free"
         self.assertEqual(texts, [f"🔴 node volume: 10.0 GB free of 29.7 GB (33% free), {line}", f"🟢 node volume is good again: 10.6 GB free of 29.7 GB (35% free), {line}"])
@@ -820,8 +826,8 @@ class HitRate(unittest.TestCase):
                 posted.append(len(cli.ops))
             state = json.loads(store.path.read_text())
         self.assertEqual(posted, [0, 1, 1, 1, 1, 1])
-        self.assertEqual({op["post_message"]["channel_id"] for op in cli.ops}, {"spend"})
-        texts = [op["post_message"]["blocks"][0]["paragraph"][0]["text"] for op in cli.ops]
+        self.assertEqual({op["post"]["at"]["resource"]["id"] for op in cli.ops}, {"spend"})
+        texts = [op["post"]["blocks"][0]["paragraph"][0]["text"] for op in cli.ops]
         line = "bad under 80% hit rate once 1,000 tokens are uncached"
         named = "cache hits: tech (21), conversation 7 in chat/j-713"
         bad = f"🔴 {named}: 75.0% hit rate this UTC hour, 9,000 tokens read from cache and 3,000 not (cache_write and input); {line}"
@@ -841,7 +847,7 @@ class HitRate(unittest.TestCase):
                 cli.meter = {int(hour): [spent(21, 7, read, 10000 - read)]}
                 watcher.tick()
             alerted = json.loads(store.path.read_text())["alerted"]
-        texts = [op["post_message"]["blocks"][0]["paragraph"][0]["text"] for op in cli.ops]
+        texts = [op["post"]["blocks"][0]["paragraph"][0]["text"] for op in cli.ops]
         self.assertEqual([text.split("% hit rate this")[0].rsplit(" ", 1)[1] for text in texts], ["70.0", "60.0", "40.0", "70.0"])
         self.assertTrue(all(text.startswith("🔴 ") for text in texts))
         self.assertEqual(alerted, {"rule-hits/21/7": {"day": 1, "rate": 70.0}})
@@ -868,7 +874,7 @@ class HitRate(unittest.TestCase):
             watcher.tick()
             watcher.tick()
             held = json.loads(store.path.read_text())["rules_file"]
-        texts = [op["post_message"]["blocks"][0]["paragraph"][0]["text"] for op in cli.ops]
+        texts = [op["post"]["blocks"][0]["paragraph"][0]["text"] for op in cli.ops]
         self.assertEqual(len(texts), 2)
         self.assertTrue(texts[0].startswith("🔴 cache hits: tech (21), conversation 7 in chat/j-713: 10.0% hit rate"))
         self.assertEqual(texts[1], f"🔴 alert rules {RULES_FILE}: ValueError: rules named twice: rate; holding the 1 rules it held before")
@@ -902,8 +908,8 @@ class OverdueWakes(unittest.TestCase):
                 posted.append(len(cli.ops))
         self.assertEqual(posted, [0, 0, 1, 1, 1, 2])
         self.assertEqual(set(cli.wake_blocks), {60})
-        self.assertEqual({op["post_message"]["channel_id"] for op in cli.ops}, {"alerts"})
-        texts = [op["post_message"]["blocks"][0]["paragraph"][0]["text"] for op in cli.ops]
+        self.assertEqual({op["post"]["at"]["resource"]["id"] for op in cli.ops}, {"alerts"})
+        texts = [op["post"]["blocks"][0]["paragraph"][0]["text"] for op in cli.ops]
         line = "bad at 1 wake more than 60 blocks past its block"
         bad = f"🔴 booked wakes overdue: 3 booked wakes are more than 60 blocks past their block at block 1100; the oldest, wake 4 of chief (17), was due at block 900, 200 blocks ago; {line}"
         good = f"🟢 booked wakes overdue is good again: no booked wake is more than 60 blocks past its block at block 1100; {line}"
@@ -1013,15 +1019,15 @@ class ChangelogPosts(unittest.TestCase):
                 watcher.tick()
             self.assertEqual(http.asked.count(NIGHTLY_JSON), 1)
             self.assertEqual([log["exclude"] for log in cli.logs], [{"oid": oid(0)}] * 3)
-            self.assertEqual([(op["post"]["message_id"], op["post"]["thread"]) for op in cli.ops], [(f"release-nightly-{oid(4)[:12]}", None), (f"release-nightly-{oid(4)[:12]}-details", 1)])
-            self.assertEqual(cli.ops[0]["post"]["channel_id"], "release")
-            self.assertEqual(cli.ops[0]["post"]["text"], "\n".join([
+            self.assertEqual([(op["post_text"]["message_id"], anchored(op["post_text"])) for op in cli.ops], [(f"release-nightly-{oid(4)[:12]}", None), (f"release-nightly-{oid(4)[:12]}-details", 1)])
+            self.assertEqual(cli.ops[0]["post_text"]["at"]["resource"]["id"], "release")
+            self.assertEqual(cli.ops[0]["post_text"]["text"], "\n".join([
                 "#app 🌙 **Desktop nightly 0.1.0+4444444: what's new**",
                 "• host: pictures drawn at the window's pixels",
                 "• Selecting text brings up Copy and Paste.",
                 "*published 2026-10-22T05:02:38Z · rollback: the previous build · posted by watch*",
             ]))
-            self.assertEqual(cli.ops[1]["post"]["text"].splitlines()[1:], [
+            self.assertEqual(cli.ops[1]["post_text"]["text"].splitlines()[1:], [
                 "• Channel: Desktop nightly, 0.1.0+4444444, sequence 300",
                 f"• Source: app dev `{oid(4)}`",
                 f"• Since: `{oid(0)}`",
@@ -1031,8 +1037,8 @@ class ChangelogPosts(unittest.TestCase):
             clock.now += DAY
             watcher.tick()
             self.assertEqual(cli.logs[-1]["exclude"], {"oid": oid(4)})
-            self.assertEqual([op["post"]["message_id"] for op in cli.ops[2:]], [f"release-nightly-{oid(5)[:12]}", f"release-nightly-{oid(5)[:12]}-details"])
-            self.assertEqual(cli.ops[2]["post"]["text"].splitlines()[1:-1], ["• A long press on a message opens its menu."])
+            self.assertEqual([op["post_text"]["message_id"] for op in cli.ops[2:]], [f"release-nightly-{oid(5)[:12]}", f"release-nightly-{oid(5)[:12]}-details"])
+            self.assertEqual(cli.ops[2]["post_text"]["text"].splitlines()[1:-1], ["• A long press on a message opens its menu."])
             self.assertEqual(json.loads(watcher.store.path.read_text())["changelog"]["nightly"], {"sequence": 400, "commit": oid(5), "read": "2026-10-23"})
 
     def test_a_stable_cut_merged_back_with_dev_posts_only_the_cuts_own_note(self):
@@ -1042,9 +1048,9 @@ class ChangelogPosts(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             watcher = changelog_watch(pathlib.Path(temp) / "state.json", http, cli, Clock(), seeded)
             watcher.tick()
-        self.assertEqual([op["post"]["message_id"] for op in cli.ops], [f"release-stable-{oid(9)[:12]}", f"release-stable-{oid(9)[:12]}-details"])
-        self.assertEqual(cli.ops[0]["post"]["text"].splitlines()[1:-1], ["• A long press opens a message's menu, and pictures cost less memory."])
-        self.assertEqual(cli.ops[1]["post"]["text"].splitlines()[2:5], [f"• Source: app main `{oid(9)}`", f"• Since: `{oid(5)}`", "• Changes: 210"])
+        self.assertEqual([op["post_text"]["message_id"] for op in cli.ops], [f"release-stable-{oid(9)[:12]}", f"release-stable-{oid(9)[:12]}-details"])
+        self.assertEqual(cli.ops[0]["post_text"]["text"].splitlines()[1:-1], ["• A long press opens a message's menu, and pictures cost less memory."])
+        self.assertEqual(cli.ops[1]["post_text"]["text"].splitlines()[2:5], [f"• Source: app main `{oid(9)}`", f"• Since: `{oid(5)}`", "• Changes: 210"])
         self.assertEqual(watcher.state["changelog"]["stable"]["commit"], oid(9))
 
     def test_a_stable_cut_made_as_a_merge_posts_its_own_note(self):
@@ -1054,8 +1060,8 @@ class ChangelogPosts(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             watcher = changelog_watch(pathlib.Path(temp) / "state.json", http, cli, Clock(), seeded)
             watcher.tick()
-        self.assertEqual(cli.ops[0]["post"]["text"].splitlines()[1:-1], ["• The cut that is a merge."])
-        self.assertEqual(cli.ops[1]["post"]["text"].splitlines()[4], f"• Changes: {oid(2)[:8]}")
+        self.assertEqual(cli.ops[0]["post_text"]["text"].splitlines()[1:-1], ["• The cut that is a merge."])
+        self.assertEqual(cli.ops[1]["post_text"]["text"].splitlines()[4], f"• Changes: {oid(2)[:8]}")
 
     def test_the_same_commit_published_again_under_a_higher_sequence_is_no_move_and_is_read_once_a_day(self):
         seeded = {**NIGHTLY_CHANNEL, "since": oid(4), "since_sequence": 300}
@@ -1102,8 +1108,8 @@ class ChangelogPosts(unittest.TestCase):
             watcher = changelog_watch(path, http, cli, Clock(), seeded)
             watcher.tick()
             watcher.tick()
-        self.assertEqual([op["post"]["message_id"] for op in cli.ops], [f"release-nightly-{oid(4)[:12]}", f"release-nightly-{oid(4)[:12]}-details"])
-        self.assertEqual(cli.ops[1]["post"]["thread"], 1)
+        self.assertEqual([op["post_text"]["message_id"] for op in cli.ops], [f"release-nightly-{oid(4)[:12]}", f"release-nightly-{oid(4)[:12]}-details"])
+        self.assertEqual(anchored(cli.ops[1]["post_text"]), 1)
         self.assertEqual(http.asked.count(NIGHTLY_JSON), 1)
 
     def test_details_wait_for_their_root_to_be_in_a_block(self):
@@ -1114,11 +1120,11 @@ class ChangelogPosts(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             watcher = changelog_watch(pathlib.Path(temp) / "state.json", http, cli, Clock(), seeded)
             watcher.tick()
-            self.assertEqual([op["post"]["message_id"] for op in cli.ops], [f"release-nightly-{oid(4)[:12]}"])
+            self.assertEqual([op["post_text"]["message_id"] for op in cli.ops], [f"release-nightly-{oid(4)[:12]}"])
             cli.stalled = False
             watcher.tick()
             watcher.tick()
-        self.assertEqual([op["post"]["thread"] for op in cli.ops], [None, None, 1])
+        self.assertEqual([anchored(op["post_text"]) for op in cli.ops], [None, None, 1])
 
     def test_an_unread_channel_changes_nothing_logs_once_and_is_read_again_at_the_next_sample(self):
         seeded = {**NIGHTLY_CHANNEL, "since": oid(0), "since_sequence": 100}
@@ -1154,7 +1160,7 @@ class ChangelogPosts(unittest.TestCase):
             http.answers[NODE + "/v1/status"] = watch.Unread("down")
             watcher.tick()
             watcher.tick()
-        alerts = [op["post_message"]["message_id"] for op in cli.ops if "post_message" in op]
+        alerts = [op["post"]["message_id"] for op in cli.ops if "post" in op]
         self.assertEqual(len(alerts), 1)
         self.assertIn(alerts[0], cli.posted)
         self.assertEqual(runner.pages, [])

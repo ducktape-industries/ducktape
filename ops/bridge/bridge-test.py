@@ -76,14 +76,14 @@ def line(account, seq, value=""):
 def change(seq, message, kind="added", recipient=ACCOUNT):
     return {
         "seq": seq,
-        "source": {"program": "chat", "object": {"kind": "message", "id": message}},
+        "source": {"program": "ducktape-industries/conversations", "object": {"kind": "message", "id": message}},
         "recipient": recipient,
         "kind": kind,
     }
 
 
 def message(message_id, text, deleted=False):
-    return {"channel_id": "general", "seq": 4, "message_id": message_id, "text": text, "deleted": deleted}
+    return {"root_key": "chat room general", "seq": 4, "message_id": message_id, "text": text, "deleted": deleted}
 
 
 def alive(pid):
@@ -115,7 +115,7 @@ class Bridge(unittest.TestCase):
     def run_bridge(self, fixture, handler=None):
         with open(self.fixture, "w") as out:
             json.dump(fixture, out)
-        answer = '{"add_reaction": {"channel_id": "general", "seq": 4, "emoji": "👀"}}'
+        answer = '{"react": {"resource": {"program": "chat", "kind": "room", "id": "general"}, "seq": 4, "emoji": "👀", "on": true}}'
         told = f"cat >> \"$SEEN\"; echo >> \"$SEEN\"; echo \"pw=${{DUCKTAPE_PASSWORD:-}}\" >> \"$PASSWORDS\"; echo '{answer}'"
         env = dict(
             os.environ,
@@ -170,8 +170,8 @@ class Bridge(unittest.TestCase):
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("closed attribution's changes", done.stderr)
         self.assertEqual(self.seen_texts(), ["first", "fifth"])
-        self.assertEqual([row["program"] for row in self.posted()], ["chat", "chat"])
-        self.assertEqual(self.posted()[0]["op"]["add_reaction"]["emoji"], "👀")
+        self.assertEqual([row["program"] for row in self.posted()], ["ducktape-industries/conversations", "ducktape-industries/conversations"])
+        self.assertEqual(self.posted()[0]["op"]["react"]["emoji"], "👀")
         self.assertEqual(read(self.state), "6")
 
     def test_the_handler_never_sees_the_wallet_password_and_ducktape_does(self):
@@ -218,7 +218,7 @@ class Bridge(unittest.TestCase):
         fixture["answer"] = "ducktape: https://node.example did not answer: connection refused"
         done = self.run_bridge(fixture)
         self.assertNotEqual(done.returncode, 0)
-        self.assertIn("ducktape op chat failed on change 1: ducktape: https://node.example did not answer", done.stderr)
+        self.assertIn("ducktape op conversations failed on change 1: ducktape: https://node.example did not answer", done.stderr)
         self.assertFalse(os.path.exists(self.state))
 
     def test_a_failed_handler_stops_the_bridge_and_its_follower_before_its_change_counts(self):

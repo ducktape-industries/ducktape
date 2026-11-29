@@ -23,6 +23,7 @@ use chain::Chain as _;
 
 const ATTRIBUTION: &str = "ducktape-industries/attribution";
 const CHAT: &str = "chat";
+const CONVERSATIONS: &str = "ducktape-industries/conversations";
 const WAKE: &str = "ducktape-industries/wake";
 const WAKE_KIND: &str = "wake";
 

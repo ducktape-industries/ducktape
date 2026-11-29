@@ -152,22 +152,22 @@ Open a direct room, using the actual numeric CHIEF:
 ducktape --node "$URL" op chat "{\"create_dm_channel\":{\"counterpart\":$CHIEF,\"name\":\"chief\"}}" --land
 ```
 
-Its id is `dm-LOW-HIGH`, the smaller then larger of your bootstrap account and chief. Set `DM` accordingly. In a watching terminal, run `ducktape --node "$URL" changes chat`; follow events rather than a timed query loop. Post:
+Its id is `dm-LOW-HIGH`, the smaller then larger of your bootstrap account and chief. Set `DM` accordingly. In a watching terminal, run `ducktape --node "$URL" changes ducktape-industries/conversations`; follow events rather than a timed query loop. Post:
 
 ```sh
-ducktape --node "$URL" op chat "{\"post\":{\"channel_id\":\"$DM\",\"message_id\":\"bootstrap-hello\",\"text\":\"Hello. Reply here, then create tech and reviewer from the installed templates and run a tiny reviewed text change through our own forge.\",\"thread\":null}}" --land
+ducktape --node "$URL" op ducktape-industries/conversations "{\"post_text\":{\"at\":{\"resource\":{\"program\":\"chat\",\"kind\":\"room\",\"id\":\"$DM\"},\"anchor\":[]},\"message_id\":\"bootstrap-hello\",\"text\":\"Hello. Reply here, then create tech and reviewer from the installed templates and run a tiny reviewed text change through our own forge.\"}}" --land
 ```
 
 Read the posted message and record its returned sequence as `SEQ`:
 
 ```sh
-ducktape --node "$URL" query chat '{"message_by_id":{"message_id":"bootstrap-hello"}}' --confirmed
+ducktape --node "$URL" query ducktape-industries/conversations '{"message_by_id":{"message_id":"bootstrap-hello"}}' --confirmed
 ```
 
 Read its thread using the actual bootstrap account. `viewer` is a list of tagged principals, not a list of bare account numbers:
 
 ```sh
-ducktape --node "$URL" query chat "{\"thread\":{\"channel_id\":\"$DM\",\"root_seq\":$SEQ,\"viewer\":[{\"account\":$BOOTSTRAP}],\"page\":{}}}" --confirmed
+ducktape --node "$URL" query ducktape-industries/conversations "{\"thread\":{\"resource\":{\"program\":\"chat\",\"kind\":\"room\",\"id\":\"$DM\"},\"root_seq\":$SEQ,\"viewer\":[{\"account\":$BOOTSTRAP}],\"page\":{}}}" --confirmed
 ```
 
 Follow the returned cursor for more. Require an actual chief reply and inspect the workers and the reviewed merge it reports. Keep the network digest, actual account numbers and merge commit with your installation record. A routed card or a claimed result alone is not delivery.

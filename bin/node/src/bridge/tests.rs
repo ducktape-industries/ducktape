@@ -66,7 +66,7 @@ impl Net {
     ) {
         let row = json!({
             "message_id": id,
-            "channel_id": ROOM,
+            "root_key": format!("chat room {ROOM}"),
             "seq": seq,
             "thread": thread,
             "author": { "account": author },
@@ -78,7 +78,7 @@ impl Net {
     }
 
     fn attribute(&self, change: u64, id: &str) {
-        let source = json!({ "program": "chat", "object": { "kind": "message", "id": id } });
+        let source = json!({ "program": "ducktape-industries/conversations", "object": { "kind": "message", "id": id } });
         self.changes.borrow_mut().insert(
             change,
             json!({ "seq": change, "kind": "added", "detail": "", "source": source }),
@@ -117,7 +117,9 @@ impl Chain for Net {
                 let items: Vec<Value> = self.changes.borrow().values().cloned().collect();
                 json!({ "changes": { "height": 0, "items": items, "next": null } })
             }
-            ("chat", query) if query.get("message_by_id").is_some() => {
+            ("ducktape-industries/conversations", query)
+                if query.get("message_by_id").is_some() =>
+            {
                 let id = query["message_by_id"]["message_id"].as_str().unwrap();
                 json!({ "message": self.rows.borrow().get(id).cloned() })
             }
@@ -145,7 +147,7 @@ impl Chain for Net {
                     .remove(body["channel_id"].as_str().unwrap());
                 applied
             }
-            ("chat", "post") => {
+            ("ducktape-industries/conversations", "post_text") => {
                 let id = body["message_id"].as_str().unwrap().to_owned();
                 if self.rows.borrow().contains_key(&id) {
                     return Ok(Sent::Rejected {
@@ -153,10 +155,11 @@ impl Chain for Net {
                         sentence: "a message has that id".into(),
                     });
                 }
-                let channel = body["channel_id"].as_str().unwrap().to_owned();
+                let channel = body["at"]["resource"]["id"].as_str().unwrap().to_owned();
                 self.drafts.borrow_mut().remove(&channel);
+                let room = format!("chat room {channel}");
                 let row =
-                    json!({ "message_id": id, "channel_id": channel, "author": { "account": ME } });
+                    json!({ "message_id": id, "root_key": room, "author": { "account": ME } });
                 self.rows.borrow_mut().insert(id, row);
                 applied
             }
@@ -294,12 +297,18 @@ fn at(thread: u64) -> Where {
     }
 }
 
+fn posted_at(thread: u64) -> Value {
+    json!({
+        "resource": { "program": "chat", "kind": "room", "id": ROOM },
+        "anchor": [{ "kind": "message", "id": thread.to_string() }],
+    })
+}
+
 fn post(seq: u64, thread: u64, text: &str) -> Value {
-    json!({ "post": {
-        "channel_id": ROOM,
+    json!({ "post_text": {
+        "at": posted_at(thread),
         "message_id": format!("bridge-{ME}-{ROOM}-{seq}"),
         "text": text,
-        "thread": thread,
     } })
 }
 
@@ -561,11 +570,10 @@ fn a_mention_starts_at_once_whoever_else_answers_there_and_a_wake_the_model_arme
             said(next(seen).await, "Wake 7 is over.");
             script.play(1, Event::Answer("two".into()));
             assert_eq!(next(seen).await, Seen::Finished);
-            let wake = json!({ "post": {
-                "channel_id": ROOM,
+            let wake = json!({ "post_text": {
+                "at": posted_at(5),
                 "message_id": format!("bridge-{ME}-wake-7"),
                 "text": "two",
-                "thread": 5,
             } });
             assert_eq!(op(seen).await, wake);
             script.play(1, Event::Ended("exit status: 0".into()));

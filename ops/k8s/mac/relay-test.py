@@ -248,7 +248,7 @@ class Relay(unittest.TestCase):
         self.assertEqual(commit[0], "files")
         for path in run["outputs"]:
             self.assertIn(path.encode(), commit[1])
-        self.assertEqual(post[0], "chat")
+        self.assertEqual(post[0], relay.CONVERSATIONS)
         self.assertIn(b"mac run duckpond-41 succeeded: 3 outputs in " + base.encode(), post[1])
         self.assertIn(b"<@21>", post[1])
         status, waited = self.agent("GET", "/v1/runs/duckpond-41/wait?every=5")
@@ -275,7 +275,7 @@ class Relay(unittest.TestCase):
         self.assertEqual([program for program, _ in self.signer.submits], ["files"])
         run = self.agent("GET", "/v1/runs/duckpond-41")[1]["run"]
         self.assertEqual((run["state"], run["outputs"]), ("succeeded", [f"{TO}/duckpond-41/run.json"]))
-        self.assertEqual([program for program, _ in self.signer.submits], ["files", "files", "chat"])
+        self.assertEqual([program for program, _ in self.signer.submits], ["files", "files", relay.CONVERSATIONS])
 
     def test_a_read_files_does_not_answer_is_refused_once_with_its_reason(self):
         self.signer.files = {}

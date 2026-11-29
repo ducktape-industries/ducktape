@@ -4,7 +4,9 @@ use serde_json::{Value, json};
 
 use super::chain::Chain;
 use super::kept::{Input, Where};
-use super::{ATTRIBUTION, CHAT, WAKE, WAKE_KIND};
+use super::{ATTRIBUTION, CONVERSATIONS, WAKE, WAKE_KIND};
+
+const ROOM_KEY: &str = "chat room ";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Heard {
@@ -40,7 +42,7 @@ pub(crate) async fn classify<C: Chain>(chain: &C, change: Value) -> Result<Heard
     }
     match (program, kind) {
         (WAKE, WAKE_KIND) => Ok(woke(chain.account(), seq, id, &change["detail"])),
-        (CHAT, "message") => message(chain, seq, id).await,
+        (CONVERSATIONS, "message") => message(chain, seq, id).await,
         _ => Ok(Heard::Ignored(format!(
             "{program}'s {kind} {id} names no chat thread to answer in"
         ))),
@@ -66,7 +68,10 @@ fn woke(account: u64, seq: u64, id: &str, detail: &Value) -> Heard {
 async fn message<C: Chain>(chain: &C, seq: u64, id: &str) -> Result<Heard, String> {
     let me = chain.account();
     let reply = chain
-        .query(CHAT, json!({ "message_by_id": { "message_id": id } }))
+        .query(
+            CONVERSATIONS,
+            json!({ "message_by_id": { "message_id": id } }),
+        )
         .await?;
     let row = &reply["message"];
     if row.is_null() || row["deleted"] == json!(true) {
@@ -82,8 +87,14 @@ async fn message<C: Chain>(chain: &C, seq: u64, id: &str) -> Result<Heard, Strin
             "message {id} is this account's own"
         )));
     }
-    let (Some(channel), Some(at)) = (row["channel_id"].as_str(), row["seq"].as_u64()) else {
-        return Err(format!("chat's message {id} reads with no channel or seq"));
+    let Some(at) = row["seq"].as_u64() else {
+        return Err(format!("message {id} reads with no seq"));
+    };
+    let Some(channel) = row["root_key"]
+        .as_str()
+        .and_then(|key| key.strip_prefix(ROOM_KEY))
+    else {
+        return Ok(Heard::Ignored(format!("message {id} is in no chat room")));
     };
     let hears = chain
         .query(
@@ -117,7 +128,10 @@ async fn message<C: Chain>(chain: &C, seq: u64, id: &str) -> Result<Heard, Strin
 
 pub(crate) async fn answered<C: Chain>(chain: &C, key: &str) -> Result<bool, String> {
     let reply = chain
-        .query(CHAT, json!({ "message_by_id": { "message_id": key } }))
+        .query(
+            CONVERSATIONS,
+            json!({ "message_by_id": { "message_id": key } }),
+        )
         .await?;
     Ok(!reply["message"].is_null())
 }
