@@ -169,9 +169,7 @@ fn a_staged_blob_the_store_took_meanwhile_leaves_nothing_staged_when_its_put_lan
             .unwrap();
         taker.service.store().write(&entry.id, &framed).unwrap();
         let put = bundle(vec![entry.clone()], Custody::Receipted(Vec::new()));
-        let mut landed = taker.service.landed();
         taker.service.applied(1, &writes(0, &put));
-        landed.wait_for(|landed| *landed == 1).await.unwrap();
         let left = staged(&taker);
         assert!(
             left.is_empty(),

@@ -982,6 +982,15 @@ impl Inner {
         }
     }
 
+    fn unstage_held(&self, held: &[BlobId]) {
+        let mut staged_uploads = self.staged_uploads();
+        for id in held {
+            if staged_uploads.remove(id).is_some() {
+                remove_staged(&self.store, id);
+            }
+        }
+    }
+
     fn unstage_unlandable(&self, height: u64) {
         // The ids an open bundle awaits, among those no upload can land any more: the state
         // lock is taken alone, never under the staged uploads lock.
@@ -1012,13 +1021,16 @@ impl Inner {
         // what it lacks is known, so the store is not asked again.
         let known = self.state().lacking(n, &bundle);
         let mut absent = Vec::new();
+        let mut held = Vec::new();
         let missing = match known {
             Some(missing) => missing,
             None => {
                 let mut missing = BTreeSet::new();
                 for entry in &bundle.blobs {
                     let local = self.local(entry);
-                    if local != Local::Matches {
+                    if local == Local::Matches {
+                        held.push(entry.id);
+                    } else {
                         missing.insert(entry.id);
                     }
                     if local == Local::Absent {
@@ -1028,6 +1040,7 @@ impl Inner {
                 missing
             }
         };
+        self.unstage_held(&held);
         let mut state = self.state();
         let now = Instant::now();
         for entry in absent {
