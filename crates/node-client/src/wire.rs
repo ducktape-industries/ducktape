@@ -61,6 +61,7 @@ pub mod route {
     pub const SNAPSHOT: &str = "/v1/snapshot";
     pub const NETWORK: &str = "/v1/network";
     pub const HALO_SELF: &str = "/v1/halo/self";
+    pub const LISTED: &str = "/v1/listed";
     pub const LANE_CALL: &str = "/v1/lane/call";
     pub const FORK_AS: &str = "/v1/fork/as";
     pub const FORK_ADVANCE: &str = "/v1/fork/advance";

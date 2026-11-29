@@ -46,11 +46,12 @@ impl Bootstrap {
 }
 
 pub fn join(workspace: &Workspace, node: String, owner: u64) -> Result<HaloNode, String> {
+    let hold = workspace.hold().map_err(said)?;
     let workspace = workspace.clone();
     let runtime = Config::new().with_storage_directory(workspace.runtime_dir());
     Runner::new(runtime).start(|mut context| async move {
         let key = workspace.identity_or_create(&mut context).map_err(said)?;
-        crate::join::joined(&workspace, &key, node, owner)
+        crate::join::joined(&workspace, &key, node, owner, &hold)
             .await
             .map_err(said)
     })
@@ -67,6 +68,7 @@ pub fn run(
     bootstrap: &Bootstrap,
     http: Option<TcpListener>,
 ) -> Result<(), String> {
+    let hold = workspace.hold().map_err(said)?;
     let halo_node = bootstrap.over(workspace.halo_node().map_err(said)?)?;
     let (at, halo) = node_home::settle_sockets(workspace, flags).map_err(said)?;
     let http = match http {
@@ -92,7 +94,15 @@ pub fn run(
             }
         }
         println!("http {address}");
-        let running = crate::serve(&context, workspace, halo_node, http, udp);
+        let running = crate::serve(
+            &context,
+            workspace,
+            halo_node,
+            http,
+            udp,
+            tokio::sync::watch::Sender::new(false),
+            hold,
+        );
         tokio::select! {
             ran = running => ran.map_err(said),
             () = signalled => Ok(()),

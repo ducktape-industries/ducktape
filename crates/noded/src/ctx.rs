@@ -333,4 +333,10 @@ impl<E: Context> Ctx<E> {
     pub(crate) fn halo_self(&self) -> crate::wire::HaloSelf {
         self.daemon.halo_self.borrow().clone()
     }
+
+    pub(crate) fn founder_halo(
+        &self,
+    ) -> tokio::sync::watch::Receiver<crate::founder_halo::FounderHalo> {
+        self.daemon.founder_halo.subscribe()
+    }
 }

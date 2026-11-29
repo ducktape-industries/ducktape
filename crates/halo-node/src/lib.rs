@@ -19,7 +19,7 @@ use node_home::{HaloNode, Workspace};
 pub use join::joined;
 pub use light::{LightNode, Patience, Seek, Sought};
 
-pub const LISTED: &str = "/v1/listed";
+pub const LISTED: &str = node_client::wire::route::LISTED;
 pub use placed::confine;
 pub use tunnel::Tunnel;
 
@@ -68,6 +68,8 @@ pub async fn serve<E: commonware_runtime::Metrics>(
     halo_node: HaloNode,
     http: std::net::TcpListener,
     udp: std::net::UdpSocket,
+    listed: tokio::sync::watch::Sender<bool>,
+    _hold: node_home::Hold,
 ) -> Result<()> {
     let key = workspace.identity()?;
     let reachable_base = reachable_base(http.local_addr()?);
@@ -95,7 +97,7 @@ pub async fn serve<E: commonware_runtime::Metrics>(
             }
         });
     }
-    let (listed, listing) = tokio::sync::watch::channel(false);
+    let listing = listed.subscribe();
     let routes = attached::routes(attached.client()?).merge(listed_route(listing));
     let tunnels = [member, attached];
     let book = mesh::book::Book::open(workspace.dir());
@@ -170,7 +172,7 @@ async fn answered_listed(
     }
 }
 
-fn reachable_base(bound: std::net::SocketAddr) -> String {
+pub fn reachable_base(bound: std::net::SocketAddr) -> String {
     let ip = match bound.ip() {
         std::net::IpAddr::V4(ip) if ip.is_unspecified() => {
             std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)

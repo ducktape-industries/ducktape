@@ -264,6 +264,16 @@ impl Client {
         self.fetch(route::HALO_SELF).await
     }
 
+    pub async fn listed(&self) -> Result<()> {
+        let response = self.http.get(self.url(route::LISTED)).send().await?;
+        let status = response.status();
+        let body = response.bytes().await?;
+        match status {
+            StatusCode::OK => Ok(()),
+            status => Err(unanswered(status, &body)),
+        }
+    }
+
     pub async fn call_lane(&self, call: &crate::wire::LaneCall) -> Result<Vec<u8>> {
         self.post(route::LANE_CALL, call).await
     }

@@ -214,17 +214,19 @@ pub struct Running<E: Context> {
     rpc: crate::server::Rpc,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Stop {
     Asked,
     Signalled,
+    FounderHaloEnded(String),
 }
 
 impl Stop {
-    fn reason(self) -> &'static str {
+    fn reason(&self) -> &'static str {
         match self {
             Stop::Asked => "shutdown",
             Stop::Signalled => "signal",
+            Stop::FounderHaloEnded(_) => "founder_halo",
         }
     }
 }
@@ -243,6 +245,9 @@ impl<E: Context> Running<E> {
         let stop = tokio::select! {
             _ = down.wait_for(|down| *down) => Stop::Asked,
             () = signalled => Stop::Signalled,
+            why = crate::founder_halo::ended_serving(self.daemon.founder_halo.subscribe()) => {
+                Stop::FounderHaloEnded(why)
+            }
         };
         self.close(stop).await
     }
@@ -278,7 +283,10 @@ impl<E: Context> Running<E> {
             height,
             "the node stopped taking blocks and closed its state"
         );
-        Ok(())
+        match stop {
+            Stop::FounderHaloEnded(why) => Err(Error::Setup(why)),
+            Stop::Asked | Stop::Signalled => Ok(()),
+        }
     }
 }
 
@@ -787,6 +795,9 @@ async fn start<E: Context>(
     let (answered, answers) = tokio::sync::mpsc::unbounded_channel();
     let (queried, queries) = tokio::sync::mpsc::unbounded_channel();
     let halo_self = watch::Sender::new(crate::halo_self::first(&halo));
+    let founder_halo_start = crate::founder_halo::kept(workspace);
+    let founder_halo =
+        watch::Sender::new(crate::founder_halo::before_starting(&founder_halo_start));
     let state_lane = crate::state_lane::Lane::bind(&halo, load.state_lane_backlog)?;
     let halo_lane = crate::halo::bind(&halo, load.halo_lane_backlog)?;
     let block_time = Duration::from_millis(descriptor.block_time_ms);
@@ -847,6 +858,7 @@ async fn start<E: Context>(
         ),
         mesh: transport::loopback(p2p),
         halo_self,
+        founder_halo,
         halo_lane,
         state_lane,
         solo: solo_handle,
@@ -967,7 +979,12 @@ async fn start<E: Context>(
         let daemon = daemon.clone();
         move |_| crate::halo_self::dialing(daemon)
     });
-    let mut tasks = vec![pump, relayed, reading, leading, dialing];
+    let founding_halo = context.child("founder_halo").spawn({
+        let daemon = daemon.clone();
+        let node = halo_node::reachable_base(http);
+        move |_| crate::founder_halo::running(daemon, founder_halo_start, node)
+    });
+    let mut tasks = vec![pump, relayed, reading, leading, dialing, founding_halo];
     if let Some(driving) = driving {
         let driven = context
             .child("solo")

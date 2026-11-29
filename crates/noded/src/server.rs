@@ -209,6 +209,7 @@ fn router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
         .route(route::CAPABILITIES, get(capabilities))
         .route(route::NETWORK, get(network::<E>))
         .route(route::HALO_SELF, get(halo_self::<E>))
+        .route(route::LISTED, get(listed::<E>))
         .route(route::LANE_CALL, post(lane_call::<E>))
         .route(route::BLOBS_HOLD, post(blobs_hold::<E>))
         .route(route::PROGRAMS, get(programs::<E>))
@@ -1848,6 +1849,10 @@ async fn live_port<E: Context>(ctx: Ctx<E>) -> Reply<Option<u16>> {
 
 async fn halo_self<E: Context>(ctx: Ctx<E>) -> Reply<crate::wire::HaloSelf> {
     Reply::Answered(ctx.halo_self())
+}
+
+async fn listed<E: Context>(ctx: Ctx<E>) -> (axum::http::StatusCode, String) {
+    crate::founder_halo::answered(ctx.founder_halo()).await
 }
 
 async fn lane_call<E: Context>(

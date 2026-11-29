@@ -5,7 +5,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 
 use commonware_cryptography::ed25519::PrivateKey;
 use node_client::Client;
-use node_home::{HaloNode, Workspace};
+use node_home::{HaloNode, Hold, Workspace};
 
 use crate::{Error, Result};
 
@@ -14,6 +14,7 @@ pub async fn joined(
     key: &PrivateKey,
     node: String,
     owner: u64,
+    _hold: &Hold,
 ) -> Result<HaloNode> {
     let client = Client::new(node);
     let status = client.status().await?;

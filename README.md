@@ -421,9 +421,18 @@ line of JSON, `address`.
 as owned by, or asking, its owner, and 503 at once from a halo with no light
 node, which hosts nothing. A founded node's founder halo key is
 `halo/identity.key` in its keys folder: the workspace's own, so
-`<workspace>/halo/identity.key`, the key `halo --workspace <workspace>/halo`
-runs as, unless the node runs with `--node-keys`, which keeps it under that
-folder instead.
+`<workspace>/halo/identity.key`, unless the node runs with `--node-keys`, which
+keeps it under that folder instead. A node holding that key runs the founder
+halo itself, in its own process, from `<workspace>/halo`: once, it joins through
+the node with the account of the `operator` key as its owner, and after that it
+serves as it joined. The node's own `GET /v1/listed` waits until that halo is
+listed and answers 200, or answers 503 with why it is not: the node holds no
+founder halo key, or the halo did not start. Once that halo has served, its end
+is the node's: the node stops with the halo's reason, so its service starts both
+again, as a halo's own unit starts a halo that lost its endpoint. One process at
+a time holds a halo's home, by an exclusive lock on `hold` in it: `halo`, or a
+founded node starting its halo, on a home another process holds is refused with
+`another process holds <home>/hold` before it writes anything.
 
 Or found it from the app: `ducktape run` on a workspace that founded and
 joined no network, with no `--join`, sets the node up first. It keeps in
@@ -468,7 +477,7 @@ by its sha256, the pack `Onboarding` reads; no build names a pack of its own),
 downloaded, checked against its sha256 and unpacked into the workspace's `apps`, where a retry finds it under the network's name and the
 time the ask names (a device binds a network's keys to both), and this node as its one validator at `halo`; then it writes
 `operator` naming the founder's key; it mints the founder halo's key
-(`halo/identity.key`), then answers `Founded` with the node's key, that halo's key and the
+(`halo/identity.key`), which the node runs as its founder halo, then answers `Founded` with the node's key, that halo's key and the
 host's system folders that exist and hold no workspace (the folders a compute run there may
 read, for the founder's app to place compute on that halo and offer it), and the process
 runs the node on the same http socket, so an app that connects as soon as it

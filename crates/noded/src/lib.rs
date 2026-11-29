@@ -14,6 +14,7 @@ pub use exchange::{Synced, streamed_blobs};
 pub use snapshot::fetch as fetch_snapshot;
 mod fill;
 mod fork;
+mod founder_halo;
 mod founding;
 mod halo;
 mod halo_self;
@@ -213,6 +214,7 @@ pub struct Daemon<E: Context> {
     /// Each validator's newest finalize vote, as a height (`network.rs`).
     votes: Votes,
     halo_self: watch::Sender<wire::HaloSelf>,
+    founder_halo: watch::Sender<founder_halo::FounderHalo>,
     state_lane: state_lane::Lane<E>,
     solo: Option<fork::Solo>,
     #[cfg(feature = "testkit")]

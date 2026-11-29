@@ -240,7 +240,8 @@ fn host_read(workspace: &Workspace) -> Result<Vec<String>> {
 }
 
 async fn joined(workspace: &Workspace, key: &PrivateKey, asked: Join) -> Result<HaloNode> {
-    halo_node::joined(workspace, key, asked.node, asked.owner)
+    let hold = workspace.hold()?;
+    halo_node::joined(workspace, key, asked.node, asked.owner, &hold)
         .await
         .map_err(|error| Error::Setup(error.to_string()))
 }

@@ -21,7 +21,7 @@ pub use logs::{Logs, RING};
 pub use page::{Page, cors, place as place_page, served as page_served, service as page_service};
 pub use signal::signalled;
 pub use sockets::settle_sockets;
-pub use workspace::{Descriptor, HaloNode, RUNTIME, Stamp, Workspace};
+pub use workspace::{Descriptor, HaloNode, Hold, RUNTIME, Stamp, Workspace};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -64,6 +64,8 @@ pub enum Error {
     ForeignForkKeys(std::path::PathBuf),
     #[error("setup: {0}")]
     Setup(String),
+    #[error("another process holds {}", .0.display())]
+    Held(std::path::PathBuf),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

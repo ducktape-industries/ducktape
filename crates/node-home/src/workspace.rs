@@ -53,6 +53,11 @@ impl Descriptor {
 }
 
 const FOUNDER_HALO: &str = "halo";
+const HOLD: &str = "hold";
+
+pub struct Hold {
+    _held: std::fs::File,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct HaloNode {
@@ -141,7 +146,23 @@ impl Workspace {
     }
 
     pub fn founder_halo(&self) -> Workspace {
-        self.clone().node_keys_in(self.keys.join(FOUNDER_HALO))
+        Workspace::at(self.dir.join(FOUNDER_HALO)).node_keys_in(self.keys.join(FOUNDER_HALO))
+    }
+
+    pub fn hold(&self) -> Result<Hold> {
+        std::fs::create_dir_all(&self.dir)?;
+        let path = self.dir.join(HOLD);
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)?;
+        let locked = rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive);
+        match locked {
+            Ok(()) => Ok(Hold { _held: file }),
+            Err(rustix::io::Errno::WOULDBLOCK) => Err(Error::Held(path)),
+            Err(errno) => Err(Error::Io(errno.into())),
+        }
     }
 
     pub fn halo_identity(&self, rng: impl CryptoRng) -> Result<ed25519::PrivateKey> {
@@ -485,6 +506,31 @@ mod tests {
             assert!(own.path().join("halo").join("identity.key").exists());
             let kept = founder.halo_identity(&mut context).unwrap();
             assert_eq!(kept.public_key(), minted.public_key());
+        });
+    }
+
+    #[test]
+    fn a_home_is_held_by_one_holder_at_a_time_and_free_once_it_lets_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Workspace::at(dir.path().join("halo"));
+        let held = home.hold().unwrap();
+        let path = dir.path().join("halo").join("hold");
+        assert!(matches!(home.hold(), Err(Error::Held(refused)) if refused == path));
+        drop(held);
+        home.hold().unwrap();
+    }
+
+    #[test]
+    fn the_founder_halo_lives_in_the_halo_folder_with_its_key_among_the_node_keys() {
+        let home = tempfile::tempdir().unwrap();
+        let keys = tempfile::tempdir().unwrap();
+        let halo = Workspace::at(home.path())
+            .node_keys_in(keys.path())
+            .founder_halo();
+        assert_eq!(halo.dir(), home.path().join("halo"));
+        commonware_runtime::deterministic::Runner::default().start(|mut context| async move {
+            halo.create_identity(&mut context).unwrap();
+            assert!(keys.path().join("halo").join("identity.key").exists());
         });
     }
 

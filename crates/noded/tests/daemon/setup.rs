@@ -79,6 +79,7 @@ fn an_unfounded_node_founds_what_its_setup_code_asks_and_keeps_the_founder_as_it
     client_runtime().block_on(async {
         let status = client.status().await.unwrap();
         assert_eq!(status.time, FOUNDED_AT);
+        client.listed().await.unwrap();
         seat.admin(&client, Admin::Shutdown).await;
     });
     live.thread.join().unwrap();

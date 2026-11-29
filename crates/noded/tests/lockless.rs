@@ -1,14 +1,14 @@
 // Source lint: the modules an RPC request runs through name no lock and never reach marshal's
 // mailbox, and a handler takes the request context, never the daemon.
 
-const REQUEST_PATH: [&str; 29] = [
+const REQUEST_PATH: [&str; 28] = [
     "server.rs",
     "query.rs",
     "ctx.rs",
     "view.rs",
     "changes.rs",
     "pool.rs",
-    "logs.rs",
+    "founder_halo.rs",
     "relay.rs",
     "blocks.rs",
     "network.rs",
@@ -27,7 +27,6 @@ const REQUEST_PATH: [&str; 29] = [
     "snapshot/stream.rs",
     "standing.rs",
     "census.rs",
-    "forward.rs",
     "state_lane.rs",
     "health.rs",
     "fork.rs",
