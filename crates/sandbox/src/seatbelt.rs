@@ -94,6 +94,7 @@ mod tests {
             write: Vec::new(),
             net: Net::Ports {
                 connect: vec![443],
+                peers: Vec::new(),
                 listen: false,
             },
         };
@@ -121,6 +122,7 @@ mod tests {
             write: Vec::new(),
             net: Net::Ports {
                 connect: vec![53],
+                peers: Vec::new(),
                 listen: false,
             },
         };

@@ -49,8 +49,12 @@ pub struct Rules {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Net {
-    /// TCP to `connect`; `listen`: the run's own network, no UDP out, so bind and UDP go anywhere.
-    Ports { connect: Vec<u16>, listen: bool },
+    /// TCP to `connect`, TCP and UDP to `peers`; `listen`: the run's own network, bound anywhere.
+    Ports {
+        connect: Vec<u16>,
+        peers: Vec<u16>,
+        listen: bool,
+    },
     /// The run's network is its own: any TCP or UDP socket, bound or connecting anywhere.
     /// Only Linux has one; Seatbelt refuses it.
     Own,
@@ -60,6 +64,7 @@ impl Default for Net {
     fn default() -> Self {
         Net::Ports {
             connect: Vec::new(),
+            peers: Vec::new(),
             listen: false,
         }
     }

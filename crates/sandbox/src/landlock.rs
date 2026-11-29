@@ -110,7 +110,7 @@ impl Rules {
     pub fn confined(&self) -> Result<Confined, Refused> {
         let udp = abi()? >= UDP_RULES_FROM;
         seccomp_offered()?;
-        let (handled_access_net, connect, filter) = network(&self.net, udp);
+        let (handled_access_net, filter) = network(&self.net, udp);
         let handled = RulesetAttr {
             handled_access_fs: EVERY_FS_RIGHT_THROUGH_ABI_6,
             handled_access_net,
@@ -132,8 +132,8 @@ impl Rules {
         for path in &self.write {
             beneath(&ruleset, path, EVERY_FS_RIGHT_THROUGH_ABI_6)?;
         }
-        for port in connect {
-            connectable(&ruleset, *port)?;
+        for (port, rights) in reached(&self.net, handled_access_net) {
+            connectable(&ruleset, port, rights)?;
         }
         Ok(Confined {
             ruleset: Arc::new(ruleset),
@@ -200,27 +200,32 @@ fn seccomp_offered() -> Result<(), Refused> {
     Ok(())
 }
 
-fn network(net: &Net, udp: bool) -> (u64, &[u16], Vec<libc::sock_filter>) {
+fn network(net: &Net, udp: bool) -> (u64, Vec<libc::sock_filter>) {
     let udp_rights = if udp {
         BIND_UDP | CONNECT_SEND_UDP
     } else {
         NO_NET_RIGHT
     };
     match net {
-        Net::Ports {
-            connect,
-            listen: true,
-        } => (CONNECT_TCP, connect.as_slice(), ports_only(true, true)),
-        Net::Ports {
-            connect,
-            listen: false,
-        } => (
-            BIND_TCP | CONNECT_TCP | udp_rights,
-            connect.as_slice(),
-            ports_only(false, udp),
+        Net::Ports { listen: true, .. } => (
+            CONNECT_TCP | (udp_rights & CONNECT_SEND_UDP),
+            ports_only(true, udp),
         ),
-        Net::Own => (NO_NET_RIGHT, &[][..], inet_only()),
+        Net::Ports { listen: false, .. } => {
+            (BIND_TCP | CONNECT_TCP | udp_rights, ports_only(false, udp))
+        }
+        Net::Own => (NO_NET_RIGHT, inet_only()),
     }
+}
+
+fn reached(net: &Net, handled: u64) -> Vec<(u16, u64)> {
+    let Net::Ports { connect, peers, .. } = net else {
+        return Vec::new();
+    };
+    let to_peers = handled & (CONNECT_TCP | CONNECT_SEND_UDP);
+    let connected = connect.iter().map(|port| (*port, CONNECT_TCP));
+    let peered = peers.iter().map(|port| (*port, to_peers));
+    connected.chain(peered).collect()
 }
 
 fn ports_only(listen: bool, udp: bool) -> Vec<libc::sock_filter> {
@@ -342,9 +347,9 @@ fn beneath(ruleset: &OwnedFd, path: &Path, rights: u64) -> Result<(), Refused> {
     checked(added, "add_rule")
 }
 
-fn connectable(ruleset: &OwnedFd, port: u16) -> Result<(), Refused> {
+fn connectable(ruleset: &OwnedFd, port: u16, rights: u64) -> Result<(), Refused> {
     let rule = NetPortAttr {
-        allowed_access: CONNECT_TCP,
+        allowed_access: rights,
         port: u64::from(port),
     };
     // SAFETY: the rule is a live NetPortAttr.
@@ -429,6 +434,7 @@ mod tests {
             write: vec![writable.clone()],
             net: Net::Ports {
                 connect: vec![to.port()],
+                peers: Vec::new(),
                 listen: false,
             },
         };
@@ -711,33 +717,79 @@ mod tests {
     }
 
     #[test]
-    fn a_network_of_its_own_leaves_udp_to_it_at_any_abi_and_the_hosts_keeps_refusing_it() {
+    fn a_network_of_its_own_binds_udp_anywhere_and_sends_it_only_to_its_peers() {
         let (socket, inet) = (libc::SYS_socket as u32, libc::AF_INET as u32);
         let datagram = libc::SOCK_DGRAM as u32;
         let udp_protocol = libc::IPPROTO_UDP as u32;
-        let udp_rights = super::BIND_UDP | super::CONNECT_SEND_UDP;
+        let (tcp, sends) = (super::CONNECT_TCP, super::CONNECT_SEND_UDP);
+        let udp_rights = super::BIND_UDP | sends;
         for udp in [false, true] {
+            let sent = if udp { sends } else { super::NO_NET_RIGHT };
             let own = Net::Ports {
                 connect: vec![443],
+                peers: vec![40000],
                 listen: true,
             };
-            let (handled, connect, filter) = super::network(&own, udp);
-            assert_eq!(handled, super::CONNECT_TCP);
-            assert_eq!(connect, &[443u16][..]);
+            let (handled, filter) = super::network(&own, udp);
+            assert_eq!(handled, tcp | sent);
+            assert_eq!(
+                super::reached(&own, handled),
+                [(443, tcp), (40000, tcp | sent)]
+            );
+            let admits = if udp {
+                super::ALLOW
+            } else {
+                super::REFUSE_WITH_EPERM
+            };
             for protocol in [super::DEFAULT_PROTOCOL, udp_protocol] {
                 let asked = [inet, datagram, protocol];
                 let admitted = decided(&filter, super::NATIVE_ARCH, socket, asked);
-                assert_eq!(admitted, super::ALLOW, "udp {udp} protocol {protocol}");
+                assert_eq!(admitted, admits, "udp {udp} protocol {protocol}");
             }
             let hosts = Net::Ports {
                 connect: vec![443],
+                peers: Vec::new(),
                 listen: false,
             };
-            let (handled, _, _) = super::network(&hosts, udp);
+            let (handled, _) = super::network(&hosts, udp);
             let expected = if udp { udp_rights } else { super::NO_NET_RIGHT };
             assert_eq!(handled & udp_rights, expected);
             assert_eq!(handled & super::BIND_TCP, super::BIND_TCP);
+            assert_eq!(super::reached(&hosts, handled), [(443, tcp)]);
         }
+    }
+
+    #[test]
+    fn a_confined_thread_with_its_own_network_binds_udp_and_sends_only_to_its_peers() {
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let to = peer.local_addr().unwrap();
+        let barred = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let barred_at = barred.local_addr().unwrap();
+        let rules = Rules {
+            read: Vec::new(),
+            write: Vec::new(),
+            net: Net::Ports {
+                connect: Vec::new(),
+                peers: vec![to.port()],
+                listen: true,
+            },
+        };
+        let seen = within(&rules, move || {
+            let socket = UdpSocket::bind("127.0.0.1:0").map_err(|error| error.raw_os_error())?;
+            let sent = socket.send_to(b"carried", to).map(drop);
+            Ok::<_, Option<i32>>((refusal(sent), refusal(socket.send_to(b"x", barred_at))))
+        });
+        let Some(seen) = seen else {
+            return;
+        };
+        if super::abi().unwrap() < super::UDP_RULES_FROM {
+            assert_eq!(seen, Err(Some(libc::EPERM)));
+            return;
+        }
+        assert_eq!(seen, Ok((None, Some(libc::EACCES))));
+        let mut carried = [0u8; 16];
+        let (read, _) = peer.recv_from(&mut carried).unwrap();
+        assert_eq!(&carried[..read], b"carried");
     }
 
     #[test]

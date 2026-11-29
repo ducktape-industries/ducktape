@@ -972,6 +972,7 @@ fn rules(
         write,
         net: sandbox::Net::Ports {
             connect,
+            peers: Vec::new(),
             listen: false,
         },
     }

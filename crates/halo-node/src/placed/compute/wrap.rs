@@ -99,8 +99,6 @@ const PASTA: [&str; 4] = ["--config-net", "--quiet", "--foreground", "--no-map-g
 
 const NONE: &str = "none";
 
-const NO_UDP: &str = "--no-udp";
-
 const PROC: &str = "/proc";
 
 const RESOLV: &str = "/etc/resolv.conf";
@@ -119,23 +117,15 @@ const ROOT_NS_QUERY: [u8; 19] = [
     0, 17, 0x6a, 0x63, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1,
 ];
 
-fn bwrapped(bwrap: &Path, net: Option<&Net<'_>>, carried: &sandbox::Net) -> Command {
+fn bwrapped(bwrap: &Path, net: Option<&Net<'_>>) -> Command {
     let Some(net) = net else {
         return Command::new(bwrap);
     };
     let mut command = Command::new(net.pasta);
     command.args(PASTA);
     command.arg("-t").arg(forwarded(net.forwards, Proto::Tcp));
-    command.args(["-T", NONE]);
-    match carried {
-        sandbox::Net::Own => {
-            command.arg("-u").arg(forwarded(net.forwards, Proto::Udp));
-            command.args(["-U", NONE]);
-        }
-        sandbox::Net::Ports { .. } => {
-            command.arg(NO_UDP);
-        }
-    }
+    command.arg("-u").arg(forwarded(net.forwards, Proto::Udp));
+    command.args(["-T", NONE, "-U", NONE]);
     command.arg("--").arg(bwrap);
     command
 }
@@ -228,11 +218,6 @@ fn resolv_text(servers: &[std::net::IpAddr]) -> String {
     text
 }
 
-fn listening(mut connect: Vec<u16>, ephemeral: std::ops::RangeInclusive<u16>) -> Vec<u16> {
-    connect.extend(ephemeral);
-    connect
-}
-
 fn ephemeral() -> Result<std::ops::RangeInclusive<u16>, String> {
     let at = "/proc/sys/net/ipv4/ip_local_port_range";
     let read = std::fs::read_to_string(at).map_err(|error| format!("{at} is not read: {error}"))?;
@@ -306,7 +291,7 @@ pub fn wrapped(
 ) -> Result<Command, String> {
     let exe = std::env::current_exe()
         .map_err(|error| format!("the machine's own program is not found: {error}"))?;
-    let mut command = bwrapped(bwrap, mounts.net.as_ref(), &rules.net);
+    let mut command = bwrapped(bwrap, mounts.net.as_ref());
     command.env_clear().current_dir("/");
     command.args(UNSHARED);
     if let Some(net) = &mounts.net {
@@ -420,10 +405,15 @@ pub fn confine(
     let net = match (own_net, listen) {
         (true, _) => sandbox::Net::Own,
         (false, true) => sandbox::Net::Ports {
-            connect: listening(connect, ephemeral()?),
+            connect,
+            peers: ephemeral()?.collect(),
             listen,
         },
-        (false, false) => sandbox::Net::Ports { connect, listen },
+        (false, false) => sandbox::Net::Ports {
+            connect,
+            peers: Vec::new(),
+            listen,
+        },
     };
     let rules = sandbox::Rules { read, write, net };
     let mut confined = inner(&rules, Path::new(program), args)?;
@@ -470,6 +460,7 @@ mod tests {
             ],
             net: sandbox::Net::Ports {
                 connect: vec![443],
+                peers: Vec::new(),
                 listen: false,
             },
         };
@@ -597,7 +588,7 @@ mod tests {
             gid: 985,
             forwards: &forwards,
         };
-        let command = bwrapped(Path::new("/opt/bwrap"), Some(&net), &sandbox::Net::Own);
+        let command = bwrapped(Path::new("/opt/bwrap"), Some(&net));
         let args = texts(&command);
         assert_eq!(after(&args, "-t"), ["443"]);
         assert_eq!(after(&args, "-u"), ["443,8443"]);
@@ -606,7 +597,7 @@ mod tests {
     }
 
     #[test]
-    fn a_run_with_its_own_network_starts_under_pasta_forwarding_nothing_and_no_udp_out() {
+    fn a_run_with_its_own_network_starts_under_pasta_with_nothing_forwarded_and_may_listen() {
         let mounts = Mounts {
             dir: Path::new("/w/r-1"),
             at: Path::new("/w/run"),
@@ -636,13 +627,9 @@ mod tests {
         assert_eq!(args[..PASTA.len()], PASTA);
         assert_eq!(args[bwrap - 1], "--");
         assert!(args[..bwrap].iter().any(|arg| arg == "--no-map-gw"));
-        for closed in ["-t", "-T"] {
+        for closed in ["-t", "-u", "-T", "-U"] {
             assert_eq!(after(&args[..bwrap], closed), ["none"]);
         }
-        for udp_forward in ["-u", "-U"] {
-            assert!(!args[..bwrap].iter().any(|arg| arg == udp_forward));
-        }
-        assert!(args[..bwrap].iter().any(|arg| arg == NO_UDP));
         assert!(!args.iter().any(|arg| arg == "--unshare-net"));
         assert_eq!(after(&args, "--uid"), ["994"]);
         assert_eq!(after(&args, "--gid"), ["985"]);
@@ -701,10 +688,6 @@ mod tests {
         assert_eq!(named, ["192.168.1.1", "8.8.8.8", "1.1.1.1", "9.9.9.9"]);
         assert_eq!(ports("32768\t60999\n"), Some(32768..=60999));
         assert_eq!(ports("9 3"), None);
-        assert_eq!(
-            listening(vec![443, 53], 40000..=40002),
-            [443, 53, 40000, 40001, 40002]
-        );
         assert_eq!(ports(""), None);
     }
 
