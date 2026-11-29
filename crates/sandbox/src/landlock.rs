@@ -33,7 +33,6 @@ const BIND_TCP: u64 = 1 << 0;
 const CONNECT_TCP: u64 = 1 << 1;
 const BIND_UDP: u64 = 1 << 2;
 const CONNECT_SEND_UDP: u64 = 1 << 3;
-const UDP_RULES_FROM: u32 = 10;
 const NO_NET_RIGHT: u64 = 0;
 const SCOPE_ABSTRACT_UNIX_SOCKET: u64 = 1 << 0;
 const SCOPE_SIGNAL: u64 = 1 << 1;
@@ -108,7 +107,7 @@ pub fn backend() -> Result<Backend, Refused> {
 
 impl Rules {
     pub fn confined(&self) -> Result<Confined, Refused> {
-        let udp = abi()? >= UDP_RULES_FROM;
+        let udp = abi()? >= crate::UDP_FROM;
         seccomp_offered()?;
         let (handled_access_net, filter) = network(&self.net, udp);
         let handled = RulesetAttr {
@@ -545,7 +544,7 @@ mod tests {
             return;
         };
         let refused = Some(libc::EACCES);
-        let expected = if super::abi().unwrap() < super::UDP_RULES_FROM {
+        let expected = if super::abi().unwrap() < crate::UDP_FROM {
             Err(Some(libc::EPERM))
         } else {
             Ok((0, refused, refused, refused, Some(libc::EPERM)))
@@ -782,7 +781,7 @@ mod tests {
         let Some(seen) = seen else {
             return;
         };
-        if super::abi().unwrap() < super::UDP_RULES_FROM {
+        if super::abi().unwrap() < crate::UDP_FROM {
             assert_eq!(seen, Err(Some(libc::EPERM)));
             return;
         }

@@ -1148,7 +1148,8 @@ socket, UDP below ABI 10, `listen` and io_uring, with EPERM. On the host's
 network Landlock refuses that UDP socket a bind, a connect and a send to any
 port with EACCES, so it answers interface ioctls, as a JDK's `NetworkInterface`
 asks, and carries no datagram; in a network of its own it binds anywhere and
-sends only to the ephemeral ports, as above. With no UDP a run resolves names
+sends only to the ephemeral ports, as above, and below ABI 10 the run's log
+begins by saying it has no UDP. With no UDP a run resolves names
 over TCP: glibc does under `RES_OPTIONS=use-vc` where `connect` lists 53, and a
 musl userland resolves none. A run the kernel would not confine is never
 started.

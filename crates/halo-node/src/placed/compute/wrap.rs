@@ -404,11 +404,16 @@ pub fn confine(
     let env = env_read(&env)?;
     let net = match (own_net, listen) {
         (true, _) => sandbox::Net::Own,
-        (false, true) => sandbox::Net::Ports {
-            connect,
-            peers: ephemeral()?.collect(),
-            listen,
-        },
+        (false, true) => {
+            if let Some(said) = no_udp(sandbox::backend()) {
+                eprintln!("{said}");
+            }
+            sandbox::Net::Ports {
+                connect,
+                peers: ephemeral()?.collect(),
+                listen,
+            }
+        }
         (false, false) => sandbox::Net::Ports {
             connect,
             peers: Vec::new(),
@@ -424,9 +429,29 @@ pub fn confine(
     ))
 }
 
+fn no_udp(backend: Result<sandbox::Backend, sandbox::Refused>) -> Option<String> {
+    let backend = backend.ok().filter(|backend| !backend.udp())?;
+    Some(format!(
+        "this run has no UDP: this computer confines it by {backend}, and a network of its own carries UDP only from Landlock ABI {}, so every UDP socket the run opens is refused with EPERM",
+        sandbox::UDP_FROM
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_run_whose_landlock_carries_no_udp_is_told_so_and_one_whose_landlock_does_is_not() {
+        let below = no_udp(Ok(sandbox::Backend::Landlock { abi: 6 })).unwrap();
+        assert!(below.contains("Landlock ABI 6 and seccomp"), "{below}");
+        assert!(below.contains("from Landlock ABI 10"), "{below}");
+        let at = sandbox::Backend::Landlock {
+            abi: sandbox::UDP_FROM,
+        };
+        assert_eq!(no_udp(Ok(at)), None);
+        assert_eq!(no_udp(Err(sandbox::Refused::Unsupported)), None);
+    }
 
     fn texts(command: &Command) -> Vec<String> {
         command

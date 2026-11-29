@@ -39,6 +39,7 @@ pub use landlock::{Confined, backend};
 pub use macos::{Confined, backend};
 
 pub const FLOOR: u32 = 6;
+pub const UDP_FROM: u32 = 10;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Rules {
@@ -84,6 +85,15 @@ impl fmt::Display for Backend {
         match self {
             Backend::Landlock { abi } => write!(out, "Landlock ABI {abi} and seccomp"),
             Backend::Seatbelt => write!(out, "Seatbelt through /usr/bin/sandbox-exec"),
+        }
+    }
+}
+
+impl Backend {
+    pub fn udp(self) -> bool {
+        match self {
+            Backend::Landlock { abi } => abi >= UDP_FROM,
+            Backend::Seatbelt => false,
         }
     }
 }
