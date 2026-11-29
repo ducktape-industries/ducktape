@@ -1,6 +1,6 @@
 // How a halo reads its own listing on each head (owned, it is held; asked of its owner, it waits
 // for the owner's claim; otherwise it asks again), keeps the newest head it heard to sign at, and
-// that a replaced placement starts as a fresh one does.
+// that a replaced placement starts as a fresh one does and one that did not load is read again.
 use super::*;
 
 fn node(owner: Option<AccountNumber>, asks: Option<AccountNumber>) -> Listed {
@@ -55,6 +55,14 @@ fn a_replacement_is_placed_afresh_from_its_load_and_the_running_one_is_left_alon
     let (fresh, first) = taking_over(None, &new, 47).unwrap();
     assert_eq!(first, Event::Placed { id: 4 });
     assert_eq!(fresh.hand(48), heads(48, 47));
+}
+
+#[test]
+fn a_placement_that_did_not_load_is_read_again_on_the_next_head() {
+    assert!(settled(Reconciled::Current, false) == Reconciled::Current);
+    assert!(settled(Reconciled::Current, true) == Reconciled::Owed);
+    assert!(settled(Reconciled::Owed, false) == Reconciled::Owed);
+    assert!(settled(Reconciled::Owed, true) == Reconciled::Owed);
 }
 
 fn head(height: u64) -> Head {

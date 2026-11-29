@@ -1,5 +1,5 @@
 //! What this halo runs: each slot the network placed on it with its program's approved code, read
-//! when either moves and again on each head until every row is proven, one run per event.
+//! when either moves and again on each head until every row is proven and loaded, one run per event.
 mod compute;
 mod follow;
 mod state;
@@ -209,17 +209,7 @@ impl Host {
 
     async fn reconciliation(&mut self, head: &Head) {
         match self.reconcile(head).await {
-            Ok(reconciled) => {
-                self.reconciled = reconciled;
-                if reconciled == Reconciled::Owed {
-                    tracing::info!(
-                        target: TARGET,
-                        event = "placements_unproven",
-                        height = head.height,
-                        "a placement listed on this halo is not proven yet; the halo keeps what it runs and reads again on the next head"
-                    );
-                }
-            }
+            Ok(reconciled) => self.reconciled = reconciled,
             Err(why) => {
                 self.reconciled = Reconciled::Owed;
                 tracing::info!(
@@ -342,9 +332,10 @@ impl Host {
     }
 
     async fn reconcile(&mut self, head: &Head) -> std::result::Result<Reconciled, String> {
-        let (listed, reconciled) = self.listed().await?;
+        let (listed, proven) = self.listed(head.height).await?;
+        let mut unloaded = false;
         let unlisted: Vec<String> = (self.running.keys())
-            .filter(|program| reconciled == Reconciled::Current && !listed.contains_key(*program))
+            .filter(|program| proven == Reconciled::Current && !listed.contains_key(*program))
             .cloned()
             .collect();
         for program in unlisted {
@@ -386,6 +377,7 @@ impl Host {
                         %why,
                         "the halo could not load a placement; it tries again on the next head"
                     );
+                    unloaded = true;
                     continue;
                 }
             };
@@ -399,7 +391,7 @@ impl Host {
             .map(|placed| placed.placement.id)
             .collect();
         self.served.processes.let_go(&running);
-        Ok(reconciled)
+        Ok(settled(proven, unloaded))
     }
 
     async fn listening(&self, id: PlacementId) -> std::result::Result<Vec<Port>, String> {
@@ -416,6 +408,7 @@ impl Host {
 
     async fn listed(
         &self,
+        height: u64,
     ) -> std::result::Result<(BTreeMap<String, Placement>, Reconciled), String> {
         let halo = self.halo().await?;
         let mut listed = BTreeMap::new();
@@ -449,6 +442,12 @@ impl Host {
             let proven = proven(&self.served.light, &halo, slots, coded).await?;
             if proven.len() < told {
                 reconciled = Reconciled::Owed;
+                tracing::info!(
+                    target: TARGET,
+                    event = "placements_unproven",
+                    height,
+                    "a placement listed on this halo is not proven yet; the halo keeps what it runs and reads again on the next head"
+                );
             }
             for running in proven {
                 let placement = running.slot.running(&running.code);
@@ -515,6 +514,13 @@ fn unaccepted(accepts: &[Capability], placement: &Placement) -> Vec<Capability> 
         .filter(|grant| !accepts.contains(grant))
         .copied()
         .collect()
+}
+
+fn settled(proven: Reconciled, unloaded: bool) -> Reconciled {
+    match (proven, unloaded) {
+        (Reconciled::Current, false) => Reconciled::Current,
+        _ => Reconciled::Owed,
+    }
 }
 
 fn taking_over(
