@@ -9,7 +9,6 @@ mod http;
 mod lane;
 mod process;
 mod query;
-mod resident;
 mod run;
 mod secrets;
 mod workdir;
@@ -27,9 +26,7 @@ use abi::carrier::{
     halo::{Listed, Running},
 };
 use abi::chain::Layer;
-use abi::role::halo::{
-    CODES, Capability, Event, LISTENING, MAX_PAGE, Placement, PlacementId, Port, SLOTS,
-};
+use abi::role::halo::{CODES, Capability, Event, MAX_PAGE, Placement, PlacementId, SLOTS};
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
 use futures::StreamExt as _;
@@ -59,7 +56,6 @@ pub(crate) struct Host {
     registration: Registration,
     home: PathBuf,
     running: BTreeMap<String, Arc<Placed>>,
-    gone: mpsc::UnboundedReceiver<resident::Gone>,
     listed: tokio::sync::watch::Sender<bool>,
     reconciled: Reconciled,
     accepts: Vec<Capability>,
@@ -69,7 +65,6 @@ pub(crate) struct Host {
 enum Woke {
     Head(Option<Head>),
     Placements,
-    Gone(resident::Gone),
     Closed,
 }
 
@@ -136,9 +131,8 @@ impl Host {
         accepts: Vec<Capability>,
     ) -> Host {
         let me = key.public_key().as_ref().to_vec();
-        let (told_gone, gone) = mpsc::unbounded_channel();
         let served = Served {
-            client: api.client.clone(),
+            client: api.client,
             reachable_base: api.reachable_base,
             key,
             network,
@@ -146,17 +140,13 @@ impl Host {
                 fuel: None,
                 memory_bytes: None,
             }),
-            processes: process::Processes::new(
-                compute::cgroup::Eviction::opened(evicts),
-                api.client,
-            ),
+            processes: process::Processes::new(compute::cgroup::Eviction::opened(evicts)),
             logs: home.join(LOGS),
             plane: halo.plane().clone(),
             peer: lane::peer_through(halo.peering()),
             light,
             newest: tokio::sync::watch::channel(None).0,
             roles: tokio::sync::watch::channel(None).0,
-            gone: told_gone,
             compiled: Default::default(),
         };
         Host {
@@ -166,7 +156,6 @@ impl Host {
             registration: Registration::Unread,
             home,
             running: BTreeMap::new(),
-            gone,
             listed,
             reconciled: Reconciled::Owed,
             accepts,
@@ -192,10 +181,9 @@ impl Host {
         placements: &mut mpsc::UnboundedReceiver<u64>,
     ) -> Result<()> {
         loop {
-            match woke(newest, &mut self.gone, placements).await {
+            match woke(newest, placements).await {
                 Woke::Head(head) => self.headed(head).await,
                 Woke::Placements => self.moved().await,
-                Woke::Gone(gone) => self.unplace(gone),
                 Woke::Closed => return Err(Error::Client(node_client::Error::Closed)),
             }
         }
@@ -253,28 +241,6 @@ impl Host {
                 run::spawn(&self.served, placed, event, head);
             }
         }
-    }
-
-    fn unplace(&self, gone: resident::Gone) {
-        tracing::warn!(
-            target: TARGET,
-            event = "resident_gone",
-            id = gone.placement,
-            why = %gone.why,
-            "a resident ended, so the halo takes its placement away"
-        );
-        let served = self.served.clone();
-        tokio::spawn(async move {
-            if let Err(why) = unplaced(&served, gone.placement).await {
-                tracing::warn!(
-                    target: TARGET,
-                    event = "resident_unplace_unsent",
-                    id = gone.placement,
-                    %why,
-                    "the halo could not take away the placement whose resident ended"
-                );
-            }
-        });
     }
 
     async fn register(&mut self) -> std::result::Result<(), String> {
@@ -397,18 +363,6 @@ impl Host {
         Ok(settled(proven, unloaded))
     }
 
-    async fn listening(&self, id: PlacementId) -> std::result::Result<Vec<Port>, String> {
-        let halo = self.halo().await?;
-        let sought = [Seek {
-            key: listening_key(id),
-            value: None,
-        }];
-        let found = (self.served.light)
-            .seek(&halo, &sought, 0, Patience::Fails)
-            .await?;
-        ports_of(found.into_iter().next())
-    }
-
     async fn listed(
         &self,
         height: u64,
@@ -501,12 +455,8 @@ impl Host {
             }
             false => (None, None),
         };
-        let listen = match placement.grants.contains(&Capability::Listen) {
-            true => self.listening(placement.id).await?,
-            false => Vec::new(),
-        };
         Ok((
-            Placed::new(placement, code, folder, handing, lanes, listen),
+            Placed::new(placement, code, folder, handing, lanes),
             arrivals,
         ))
     }
@@ -540,7 +490,6 @@ fn taking_over(
 
 async fn woke(
     newest: &mut watch::Receiver<Option<Head>>,
-    gone: &mut mpsc::UnboundedReceiver<resident::Gone>,
     placements: &mut mpsc::UnboundedReceiver<u64>,
 ) -> Woke {
     tokio::select! {
@@ -550,10 +499,6 @@ async fn woke(
         },
         moved = placements.recv() => match moved {
             Some(_) => Woke::Placements,
-            None => Woke::Closed,
-        },
-        gone = gone.recv() => match gone {
-            Some(gone) => Woke::Gone(gone),
             None => Woke::Closed,
         },
     }
@@ -616,11 +561,6 @@ where
     }
 }
 
-async fn unplaced(served: &Served, id: PlacementId) -> std::result::Result<(), String> {
-    let op = abi::encode(&carrier::Act::Halo(carrier::halo::Act::Unplace { id }));
-    (served.submit(carrier::PROGRAM, op).await).map_err(|refusal| refusal.sentence)
-}
-
 pub(crate) async fn proven<T>(
     light: &LightNode,
     program: &str,
@@ -668,17 +608,6 @@ pub(crate) fn folder(home: &Path, program: &str, named: Option<&str>) -> std::io
     std::path::absolute(home.join(FOLDERS).join(named.unwrap_or(program)))
 }
 
-fn listening_key(id: PlacementId) -> Vec<u8> {
-    [LISTENING.as_bytes(), &id.to_be_bytes()].concat()
-}
-
-fn ports_of(found: Option<Sought>) -> std::result::Result<Vec<Port>, String> {
-    match found {
-        Some(Sought::Written(ports)) => abi::decode(&ports).map_err(|refusal| refusal.sentence),
-        Some(Sought::Missing) | None => Ok(Vec::new()),
-    }
-}
-
 fn slot_key(node: &[u8], id: PlacementId) -> Vec<u8> {
     let mut key = keyed(SLOTS.as_bytes(), node);
     key.extend_from_slice(&id.to_be_bytes());
@@ -700,19 +629,6 @@ mod current_tests {
         assert!(!current(&now, b"placed v1"));
         assert!(!current(&now, b"placed"));
         assert!(!current(&Sought::Missing, b"placed v2"));
-    }
-
-    #[test]
-    fn a_placement_without_a_listen_row_listens_on_no_port() {
-        let port = Port {
-            port: 443,
-            proto: abi::role::halo::Proto::Tcp,
-        };
-        let written = Sought::Written(abi::encode(&vec![port]));
-        assert_eq!(ports_of(Some(written)), Ok(vec![port]));
-        assert_eq!(ports_of(Some(Sought::Missing)), Ok(Vec::new()));
-        assert_eq!(ports_of(None), Ok(Vec::new()));
-        assert!(ports_of(Some(Sought::Written(vec![1]))).is_err());
     }
 
     #[test]

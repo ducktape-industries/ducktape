@@ -683,9 +683,7 @@ become the node's owner. A halo sends Register on each head whose `Node` neither
 lists it under its owner nor asks that owner, and `NodesOf { owner }` answers an
 owner's halos a page at a time.
 Placements: the node's owner, or the validators' vote, places a program's halo
-code on a node with `Place { node, program, code, grants, folder, listen }`, `listen`
-the ports (TCP or UDP) the placement may serve on, kept beside the placement and
-answered by `Listening { id }`; its owner,
+code on a node with `Place { node, program, code, grants, folder }`; its owner,
 the node itself or the vote takes one away with `Unplace`. The program also
 keeps each program's current halo code (`Code { program }`): the validators'
 vote sets it (`Op::Code`), and a network's founding seeds it from halo's
@@ -703,13 +701,7 @@ to a recipient the program names, with the halo's own randomness, `Make`:
 a secret of the halo's randomness made once under a name and answered from then
 on, `Random`: fresh bytes of it kept nowhere, and `Sign`: the halo's key over
 the program's own view statement, the bytes a view's `key.sign` makes for it),
-`process` (a run confined by the sandbox: landlock or seatbelt, or a
-`Resident`: a program blob the halo keeps running by its name in the placement,
-in its own work folder with the files the ask carries, on a network of its own,
-inbound only on the placement's `listen` ports and outbound anywhere when it
-also holds `http`; each ask starts it, starts it again when its spec or files
-differ, or leaves it, `Retire` ends it, and ending by itself ends the
-placement), `workdir`
+`process` (a run confined by the sandbox: landlock or seatbelt), `workdir`
 (files inside the placement's folder, its `secrets/` left out), `submit` (a
 frame signed with the halo's key at its newest head, and `blobs`: bytes put as
 blobs the network holds, answered by their ids, for a frame that names them, and
@@ -741,11 +733,6 @@ names a service's endpoint: a blob of kind program and the capabilities it
 needs). On each head it sends the requests elected to its node since the last
 one, answering whole or as the reply's events; a load fails what an earlier run
 on the node left half done.
-
-The exit's placed code (programs `crates/halo-extension-exit`) keeps a sing-box
-server as its `Resident` for the phones of the ownership group its owner's
-settings name, and publishes to each phone, sealed to its chat device key, the
-address and ports to dial.
 
 With the crosspond role bound, every node records a close at each block that
 closes an epoch, and from a block that writes crosspond's state on, it

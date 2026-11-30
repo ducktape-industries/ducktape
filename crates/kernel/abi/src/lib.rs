@@ -780,12 +780,10 @@ pub mod role {
             /// Runs commands unconfined on the computer (`ProcessAsk::Run`, `Start`), and lets
             /// Workdir reach paths outside the placement's folder.
             Shell,
-            /// Binds the ports its slot's PlaceOn grants (`Op::PlaceOn::listen`) for a `ProcessAsk::Resident`.
-            Listen,
         }
 
         impl Capability {
-            pub const ALL: [Capability; 8] = [
+            pub const ALL: [Capability; 7] = [
                 Capability::Http,
                 Capability::Secrets,
                 Capability::Process,
@@ -793,7 +791,6 @@ pub mod role {
                 Capability::Submit,
                 Capability::Lane,
                 Capability::Shell,
-                Capability::Listen,
             ];
 
             pub fn as_str(self) -> &'static str {
@@ -805,7 +802,6 @@ pub mod role {
                     Capability::Submit => "submit",
                     Capability::Lane => "lane",
                     Capability::Shell => "shell",
-                    Capability::Listen => "listen",
                 }
             }
         }
@@ -939,7 +935,6 @@ pub mod role {
         pub const SLOTS: &str = "s/";
         /// The state prefix of each program's approved halo code, keyed by its name.
         pub const CODES: &str = "c/";
-        pub const LISTENING: &str = "listening/";
 
         /// What one run of a placed program is handed.
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -1144,42 +1139,6 @@ pub mod role {
             /// A confined run this computer may evict once under memory stall, answering
             /// `Waited::Evicted`; a plain `Confined` run is never evicted.
             Evictable(Confined) = 6,
-            /// The placement's sandboxed process `name`, kept to this spec until `Retire` or its
-            /// placement ends, on a network of its own: inbound only on the placement's Listen
-            /// ports and outbound anywhere, so it needs Http beside Process; answered with
-            /// `Residing`. Ending by itself ends the placement.
-            Resident(Resident) = 7,
-            /// Ends the placement's resident `name`; answered with `Option<Stopped>`.
-            Retire {
-                name: String,
-            } = 8,
-        }
-
-        /// A resident process: `program` is a blob of the network, kept executable in the
-        /// resident's own work folder with `files` written beside it, which is all it sees, and
-        /// run there with `args`.
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-        pub struct Resident {
-            pub name: String,
-            pub program: BlobId,
-            pub args: Vec<String>,
-            pub files: Vec<ResidentFile>,
-        }
-
-        /// A file of a resident's work folder, by its single name there.
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-        pub struct ResidentFile {
-            pub name: String,
-            pub bytes: Vec<u8>,
-        }
-
-        /// What a `Resident` ask did: started one where none ran, started it again where the
-        /// running one's spec differed, or left the running one as it was.
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-        pub enum Residing {
-            Started { pid: u32, log: Option<String> },
-            Restarted { pid: u32, log: Option<String> },
-            Left,
         }
 
         /// The runs an `Admit` weighs.
@@ -1328,43 +1287,6 @@ pub mod role {
         pub struct Walked {
             pub files: Vec<Found>,
             pub next: Option<u64>,
-        }
-
-        /// A port a placement listens on.
-        #[derive(
-            Clone,
-            Copy,
-            Debug,
-            PartialEq,
-            Eq,
-            PartialOrd,
-            Ord,
-            Hash,
-            BorshSerialize,
-            BorshDeserialize,
-            BorshSchema,
-        )]
-        pub struct Port {
-            pub port: u16,
-            pub proto: Proto,
-        }
-
-        #[derive(
-            Clone,
-            Copy,
-            Debug,
-            PartialEq,
-            Eq,
-            PartialOrd,
-            Ord,
-            Hash,
-            BorshSerialize,
-            BorshDeserialize,
-            BorshSchema,
-        )]
-        pub enum Proto {
-            Tcp,
-            Udp,
         }
 
         pub mod http {

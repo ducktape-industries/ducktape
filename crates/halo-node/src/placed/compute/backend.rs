@@ -872,7 +872,6 @@ pub fn launch(
                         resolv: &resolv,
                         uid: std::os::unix::fs::MetadataExt::uid(&owner),
                         gid: std::os::unix::fs::MetadataExt::gid(&owner),
-                        forwards: &[],
                     })
                 }
                 None => None,

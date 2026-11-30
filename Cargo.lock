@@ -2052,6 +2052,14 @@ dependencies = [
 [[package]]
 name = "error"
 version = "0.1.0"
+source = "git+duck://duckpond-725bcad1/forge/programs?rev=7d106a1fec9e3ea37bf6a97092e6a292b6de4fcb#7d106a1fec9e3ea37bf6a97092e6a292b6de4fcb"
+dependencies = [
+ "borsh",
+]
+
+[[package]]
+name = "error"
+version = "0.1.0"
 source = "git+duck://duckpond-725bcad1/forge/programs?rev=b6e185f3c81d4f360f9085623032f04adafeefa1#b6e185f3c81d4f360f9085623032f04adafeefa1"
 dependencies = [
  "borsh",
@@ -2598,10 +2606,11 @@ dependencies = [
 [[package]]
 name = "halo-contract"
 version = "0.1.0"
-source = "git+duck://duckpond-725bcad1/forge/programs?rev=49316e6dbe432bf4035370d204b2644fff381bb1#49316e6dbe432bf4035370d204b2644fff381bb1"
+source = "git+duck://duckpond-725bcad1/forge/programs?rev=7d106a1fec9e3ea37bf6a97092e6a292b6de4fcb#7d106a1fec9e3ea37bf6a97092e6a292b6de4fcb"
 dependencies = [
  "abi",
  "borsh",
+ "program 0.1.0 (git+duck://duckpond-725bcad1/forge/programs?rev=7d106a1fec9e3ea37bf6a97092e6a292b6de4fcb)",
 ]
 
 [[package]]
@@ -4313,6 +4322,19 @@ dependencies = [
 [[package]]
 name = "program"
 version = "0.1.0"
+source = "git+duck://duckpond-725bcad1/forge/programs?rev=7d106a1fec9e3ea37bf6a97092e6a292b6de4fcb#7d106a1fec9e3ea37bf6a97092e6a292b6de4fcb"
+dependencies = [
+ "abi",
+ "blob",
+ "borsh",
+ "error 0.1.0 (git+duck://duckpond-725bcad1/forge/programs?rev=7d106a1fec9e3ea37bf6a97092e6a292b6de4fcb)",
+ "program-derive 0.1.0 (git+duck://duckpond-725bcad1/forge/programs?rev=7d106a1fec9e3ea37bf6a97092e6a292b6de4fcb)",
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "program"
+version = "0.1.0"
 source = "git+duck://duckpond-725bcad1/forge/programs?rev=b6e185f3c81d4f360f9085623032f04adafeefa1#b6e185f3c81d4f360f9085623032f04adafeefa1"
 dependencies = [
  "abi",
@@ -4328,6 +4350,16 @@ dependencies = [
 name = "program-derive"
 version = "0.1.0"
 source = "git+duck://duckpond-725bcad1/forge/programs?rev=19c1ef16c0b9a2190ddaceaa9294eb3bb7562cfc#19c1ef16c0b9a2190ddaceaa9294eb3bb7562cfc"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "program-derive"
+version = "0.1.0"
+source = "git+duck://duckpond-725bcad1/forge/programs?rev=7d106a1fec9e3ea37bf6a97092e6a292b6de4fcb#7d106a1fec9e3ea37bf6a97092e6a292b6de4fcb"
 dependencies = [
  "proc-macro2",
  "quote",

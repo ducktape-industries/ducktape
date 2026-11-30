@@ -14,7 +14,7 @@ use abi::chain::{ANCHOR_WINDOW, Layer, Preconfirm, Tip};
 use abi::kernel::awaits::Ticket;
 use abi::role::halo::{
     Arrived, BLOBS, BLOBS_READ, BlobsAsk, BlobsRead, Capability, Event, FOLLOW, FollowAsk, HOLD,
-    HTTP, HTTP_NEXT, HTTP_OPEN, LAND, LANE, MAX_PAGE, PLACEMENT, PROCESS, PROVE, Placement, Port,
+    HTTP, HTTP_NEXT, HTTP_OPEN, LAND, LANE, MAX_PAGE, PLACEMENT, PROCESS, PROVE, Placement,
     ProcessAsk, QUERY, Row, Rows, SECRETS, SUBMIT, StreamId, WORKDIR,
 };
 use abi::{
@@ -51,7 +51,6 @@ pub(crate) struct Served {
     pub(crate) light: Arc<LightNode>,
     pub(crate) newest: watch::Sender<Option<Head>>,
     pub(crate) roles: watch::Sender<Option<abi::Roles>>,
-    pub(crate) gone: mpsc::UnboundedSender<super::resident::Gone>,
     pub(crate) compiled: super::query::Compiled,
 }
 
@@ -61,7 +60,6 @@ pub(crate) struct Placed {
     folder: PathBuf,
     pub(crate) handing: Arc<Handing>,
     lanes: Option<Lanes<Arc<Links>>>,
-    listen: Vec<Port>,
     runs: Runs,
     follows: std::sync::Mutex<BTreeMap<u32, (FollowAsk, AbortHandle)>>,
 }
@@ -73,7 +71,6 @@ impl Placed {
         folder: PathBuf,
         handing: Arc<Handing>,
         lanes: Option<Lanes<Arc<Links>>>,
-        listen: Vec<Port>,
     ) -> Placed {
         Placed {
             placement,
@@ -81,7 +78,6 @@ impl Placed {
             folder,
             handing,
             lanes,
-            listen,
             runs: Runs::default(),
             follows: std::sync::Mutex::default(),
         }
@@ -306,7 +302,6 @@ struct Hosted<'a> {
 enum Needs {
     Every,
     AnyOf(&'static [Capability]),
-    AllOf(&'static [Capability]),
 }
 
 fn needed(target: &str, payload: &[u8]) -> Result<Needs, Refusal> {
@@ -337,8 +332,6 @@ fn process_needs(ask: &ProcessAsk) -> Needs {
         ProcessAsk::Next { .. } | ProcessAsk::Stop { .. } => {
             Needs::AnyOf(&[Capability::Process, Capability::Shell])
         }
-        ProcessAsk::Resident(_) => Needs::AllOf(&[Capability::Process, Capability::Http]),
-        ProcessAsk::Retire { .. } => Needs::AnyOf(&[Capability::Process]),
     }
 }
 
@@ -437,25 +430,10 @@ impl Hosted<'_> {
         ))
     }
 
-    fn granted_all(&self, all: &[Capability]) -> Result<(), Refusal> {
-        let missing: Vec<&str> = (all.iter())
-            .filter(|capability| !self.grants.contains(capability))
-            .map(|capability| capability.as_str())
-            .collect();
-        if missing.is_empty() {
-            return Ok(());
-        }
-        Err(Refusal::new(
-            reason::UNAUTHORIZED,
-            format!("the placement grants no {}", missing.join(" and ")),
-        ))
-    }
-
     fn admitted(&self, target: &str, payload: &[u8]) -> Result<(), Refusal> {
         match needed(target, payload)? {
             Needs::Every => Ok(()),
             Needs::AnyOf(any) => self.granted(any),
-            Needs::AllOf(all) => self.granted_all(all),
         }
     }
 
@@ -726,12 +704,7 @@ async fn process_asked(
             &logs,
             talk,
             ask,
-            super::resident::Placing {
-                placement: placement.id,
-                folder: &placed.folder,
-                listen: &placed.listen,
-                gone: &served.gone,
-            },
+            placement.id,
         )
         .await
 }

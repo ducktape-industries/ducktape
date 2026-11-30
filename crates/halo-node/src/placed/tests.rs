@@ -150,13 +150,12 @@ async fn a_subscription_that_hears_nothing_is_asked_again_only_after_a_links_idl
 async fn a_wake_carries_the_head_and_holding_it_lets_the_next_head_land() {
     let (newest, mut read) = watch::channel(None);
     let mut watching = newest.subscribe();
-    let (_told_gone, mut gone) = mpsc::unbounded_channel();
     let (_moved, mut placements) = mpsc::unbounded_channel();
     let (feed, heads) = futures::channel::mpsc::unbounded();
     feed.unbounded_send(Ok(head(1))).unwrap();
     let (subscribe, _) = subscriptions(vec![Ok(heads)]);
     let handled = async {
-        let first = woke(&mut read, &mut gone, &mut placements).await;
+        let first = woke(&mut read, &mut placements).await;
         feed.unbounded_send(Ok(head(2))).unwrap();
         let second = watching.wait_for(|held| *held == Some(head(2))).await;
         (first, second.map(|held| *held))

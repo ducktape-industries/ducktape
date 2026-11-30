@@ -25,7 +25,6 @@ use super::compute::cgroup::{Eviction, Group};
 use super::compute::decide::{Ending, last_line};
 use super::compute::load::{self, Evictable, Free, Running, Seen, Stall, Tracked};
 use super::compute::run::{self as confined_run, Asked, Heard};
-use super::resident::{Placing, Residents};
 
 struct Run {
     pid: u32,
@@ -61,7 +60,6 @@ struct Table {
     stall: Mutex<Stall>,
     seen: Arc<Seen>,
     eviction: Eviction,
-    residents: Residents,
 }
 
 #[derive(Clone)]
@@ -135,7 +133,7 @@ fn log_for(logs: &Path, id: u64) -> std::io::Result<(PathBuf, File)> {
 }
 
 impl Processes {
-    pub fn new(eviction: Eviction, client: node_client::Client) -> Processes {
+    pub fn new(eviction: Eviction) -> Processes {
         Processes(Arc::new(Table {
             runs: Mutex::default(),
             confined: Mutex::default(),
@@ -145,7 +143,6 @@ impl Processes {
             stall: Mutex::default(),
             seen: Arc::default(),
             eviction,
-            residents: Residents::new(super::resident::Sandboxed::new(client)),
         }))
     }
 
@@ -181,7 +178,7 @@ impl Processes {
         logs: &Path,
         talk: Talk,
         ask: ProcessAsk,
-        placing: Placing<'_>,
+        placement: PlacementId,
     ) -> Result<Vec<u8>, Refusal> {
         match ask {
             ProcessAsk::Run { argv } => {
@@ -198,13 +195,11 @@ impl Processes {
             }
             ProcessAsk::Confined(confined) => {
                 let kept = Tracked::kept_to_its_end();
-                let placement = placing.placement;
                 let started = self.confined(service, placement, dir, talk, confined, kept)?;
                 Ok(abi::encode(&started))
             }
             ProcessAsk::Evictable(confined) => {
                 let evictable = Tracked::evictable();
-                let placement = placing.placement;
                 let started = self.confined(service, placement, dir, talk, confined, evictable)?;
                 Ok(abi::encode(&started))
             }
@@ -219,14 +214,6 @@ impl Processes {
                 Ok(abi::encode(&waited))
             }
             ProcessAsk::Stop { id } => Ok(abi::encode(&self.stopped(service, id).await)),
-            ProcessAsk::Resident(resident) => {
-                let kept = self.0.residents.keep(placing, resident).await?;
-                Ok(abi::encode(&kept))
-            }
-            ProcessAsk::Retire { name } => {
-                let retired = self.0.residents.retire(placing.placement, name).await;
-                Ok(abi::encode(&retired))
-            }
         }
     }
 
@@ -496,7 +483,6 @@ impl Processes {
     }
 
     pub fn let_go(&self, running: &std::collections::BTreeSet<PlacementId>) {
-        self.0.residents.let_go(running);
         self.confining()
             .retain(|_, run| running.contains(&run.placement));
     }
@@ -567,8 +553,7 @@ mod tests {
 
     #[test]
     fn a_halo_whose_runs_cgroup_was_refused_admits_no_run() {
-        let client = node_client::Client::new("http://127.0.0.1:9");
-        let processes = Processes::new(Eviction::Refused("no PSI here".into()), client);
+        let processes = Processes::new(Eviction::Refused("no PSI here".into()));
         let admit = Admit {
             unstarted: Vec::new(),
             queued: vec![abi::role::halo::Candidate { id: 1, peak: None }],
@@ -579,8 +564,7 @@ mod tests {
 
     #[test]
     fn letting_a_placement_go_drops_the_confined_runs_it_started_and_keeps_the_others() {
-        let client = node_client::Client::new("http://127.0.0.1:9");
-        let processes = Processes::new(Eviction::Off, client);
+        let processes = Processes::new(Eviction::Off);
         let (gone, mut gone_stop) = confining(1);
         let (kept, mut kept_stop) = confining(2);
         processes.confining().insert(("compute".into(), 1), gone);

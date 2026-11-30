@@ -47,6 +47,18 @@ dependencies = [
 [[package]]
 name = "blob"
 version = "0.1.0"
+source = "git+duck://duckpond-725bcad1/forge/core?rev=7c62308183b9edc7fafe48950a32007a9f6dc477#7c62308183b9edc7fafe48950a32007a9f6dc477"
+dependencies = [
+ "abi",
+ "borsh",
+ "imbl",
+ "sha1-checked",
+ "sha2",
+]
+
+[[package]]
+name = "blob"
+version = "0.1.0"
 source = "git+duck://duckpond-725bcad1/forge/core?rev=bacf8ac68eca288f95bfcb09b90e3456e6b2b2f2#bacf8ac68eca288f95bfcb09b90e3456e6b2b2f2"
 dependencies = [
  "abi",
@@ -156,6 +168,14 @@ checksum = "877a4ace8713b0bcf2a4e7eec82529c029f1d0619886d18145fea96c3ffe5c0f"
 name = "error"
 version = "0.1.0"
 source = "git+duck://duckpond-725bcad1/forge/programs?rev=19c1ef16c0b9a2190ddaceaa9294eb3bb7562cfc#19c1ef16c0b9a2190ddaceaa9294eb3bb7562cfc"
+dependencies = [
+ "borsh",
+]
+
+[[package]]
+name = "error"
+version = "0.1.0"
+source = "git+duck://duckpond-725bcad1/forge/programs?rev=7d106a1fec9e3ea37bf6a97092e6a292b6de4fcb#7d106a1fec9e3ea37bf6a97092e6a292b6de4fcb"
 dependencies = [
  "borsh",
 ]
@@ -316,10 +336,11 @@ dependencies = [
 [[package]]
 name = "halo-contract"
 version = "0.1.0"
-source = "git+duck://duckpond-725bcad1/forge/programs?rev=49316e6dbe432bf4035370d204b2644fff381bb1#49316e6dbe432bf4035370d204b2644fff381bb1"
+source = "git+duck://duckpond-725bcad1/forge/programs?rev=7d106a1fec9e3ea37bf6a97092e6a292b6de4fcb#7d106a1fec9e3ea37bf6a97092e6a292b6de4fcb"
 dependencies = [
  "abi",
  "borsh",
+ "program 0.1.0 (git+duck://duckpond-725bcad1/forge/programs?rev=7d106a1fec9e3ea37bf6a97092e6a292b6de4fcb)",
 ]
 
 [[package]]
@@ -413,8 +434,21 @@ dependencies = [
  "abi",
  "blob 0.1.0 (git+duck://duckpond-725bcad1/forge/core?rev=bacf8ac68eca288f95bfcb09b90e3456e6b2b2f2)",
  "borsh",
- "error",
- "program-derive",
+ "error 0.1.0 (git+duck://duckpond-725bcad1/forge/programs?rev=19c1ef16c0b9a2190ddaceaa9294eb3bb7562cfc)",
+ "program-derive 0.1.0 (git+duck://duckpond-725bcad1/forge/programs?rev=19c1ef16c0b9a2190ddaceaa9294eb3bb7562cfc)",
+ "sha2",
+]
+
+[[package]]
+name = "program"
+version = "0.1.0"
+source = "git+duck://duckpond-725bcad1/forge/programs?rev=7d106a1fec9e3ea37bf6a97092e6a292b6de4fcb#7d106a1fec9e3ea37bf6a97092e6a292b6de4fcb"
+dependencies = [
+ "abi",
+ "blob 0.1.0 (git+duck://duckpond-725bcad1/forge/core?rev=7c62308183b9edc7fafe48950a32007a9f6dc477)",
+ "borsh",
+ "error 0.1.0 (git+duck://duckpond-725bcad1/forge/programs?rev=7d106a1fec9e3ea37bf6a97092e6a292b6de4fcb)",
+ "program-derive 0.1.0 (git+duck://duckpond-725bcad1/forge/programs?rev=7d106a1fec9e3ea37bf6a97092e6a292b6de4fcb)",
  "sha2",
 ]
 
@@ -422,6 +456,16 @@ dependencies = [
 name = "program-derive"
 version = "0.1.0"
 source = "git+duck://duckpond-725bcad1/forge/programs?rev=19c1ef16c0b9a2190ddaceaa9294eb3bb7562cfc#19c1ef16c0b9a2190ddaceaa9294eb3bb7562cfc"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "program-derive"
+version = "0.1.0"
+source = "git+duck://duckpond-725bcad1/forge/programs?rev=7d106a1fec9e3ea37bf6a97092e6a292b6de4fcb#7d106a1fec9e3ea37bf6a97092e6a292b6de4fcb"
 dependencies = [
  "proc-macro2",
  "quote",

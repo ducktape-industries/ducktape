@@ -164,10 +164,13 @@ mod program {
                 Op::Close { name } => close(ctx, name),
                 Op::Register { .. }
                 | Op::Leave
-                | Op::Place { .. }
                 | Op::Unplace { .. }
                 | Op::Code { .. }
-                | Op::Claim { .. } => Err(lanes_only()),
+                | Op::Claim { .. }
+                | Op::PlaceOn { .. }
+                | Op::Placers { .. }
+                | Op::Terms { .. }
+                | Op::Migrate { .. } => Err(lanes_only()),
             }
         }
 
@@ -189,7 +192,8 @@ mod program {
                 | Ask::Placement { .. }
                 | Ask::NodesOf { .. }
                 | Ask::Code { .. }
-                | Ask::Listening { .. } => return Err(lanes_only()),
+                | Ask::Terms { .. }
+                | Ask::Machine { .. } => return Err(lanes_only()),
             };
             ctx.respond(abi::encode(&reply));
             Ok(())
