@@ -146,7 +146,10 @@ impl Host {
                 fuel: None,
                 memory_bytes: None,
             }),
-            processes: process::Processes::new(evicts, api.client),
+            processes: process::Processes::new(
+                compute::cgroup::Eviction::opened(evicts),
+                api.client,
+            ),
             logs: home.join(LOGS),
             plane: halo.plane().clone(),
             peer: lane::peer_through(halo.peering()),

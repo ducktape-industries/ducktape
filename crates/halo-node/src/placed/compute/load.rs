@@ -268,9 +268,9 @@ pub fn memory_stalled() -> bool {
         .is_some_and(|avg10| avg10 > 0.0)
 }
 
-pub fn memory_full_total() -> Option<u64> {
-    let full = pressure("full ")?;
-    field(&full, "total")?.parse().ok()
+pub fn full_total(text: &str) -> Option<u64> {
+    let full = text.lines().find_map(|line| line.strip_prefix("full "))?;
+    field(full, "total")?.parse().ok()
 }
 
 pub fn disk_free(root: &Path) -> Option<u64> {

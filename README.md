@@ -1088,12 +1088,18 @@ avg10`) is 0, free disk at the largest work tree a run left, and no more new
 runs than it runs measured now, at least one; a computer that measures none of
 this takes one run when it runs none. The guest hands each claimed run to the
 host as one `process` `Evictable` ask (`Confined` for a run evicted once, which
-is never evicted) that carries the run and the offer's confinement. When the
-`full` memory stall total grew since the last beat, the host stops the newest
-`Evictable` run (never its oldest) and answers `Evicted` with its peak and log
-tail, and compute puts it back in its queue under the same id; it looks again
-once that run is reaped. Its one setting is `evict = false` in
-`halo-node.toml`, which turns eviction off on that computer.
+is never evicted) that carries the run and the offer's confinement. The host
+starts every confined run in `runs`, a cgroup v2 child of the halo's own
+cgroup, so the runs' memory stalls are counted apart from the rest of the
+computer's. When the `full` total of that child's `memory.pressure` grew since
+the last beat, the host stops the newest `Evictable` run (never its oldest) and
+answers `Evicted` with its peak and log tail, and compute puts it back in its
+queue under the same id; it looks again once that run is reaped. A halo whose
+user cannot write its own cgroup, or whose kernel keeps no pressure (PSI),
+cannot make `runs`: it admits no run, and refuses any confined run asked of it
+with the reason. Its one setting
+is `evict = false` in `halo-node.toml`, which turns eviction off on that
+computer: its runs then start in the halo's own cgroup and are never evicted.
 
 The host runs each run in a work tree of its own under the placement's folder,
 with its inputs at their paths: `{path, forge: {repo, commit, depth?}}`,

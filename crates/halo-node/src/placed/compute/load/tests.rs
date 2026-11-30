@@ -208,3 +208,14 @@ fn idle_cores_are_the_idle_share_of_the_ticks_since_the_last_look() {
     assert_eq!(idle_cores(before, now), Some(4));
     assert_eq!(idle_cores(now, now), None);
 }
+
+#[test]
+fn a_full_total_reads_from_the_full_line_of_a_pressure_file_alone() {
+    let text = "some avg10=0.31 avg60=0.10 avg300=0.02 total=9000\n\
+                full avg10=0.00 avg60=0.00 avg300=0.00 total=578370\n";
+    assert_eq!(full_total(text), Some(578370));
+    assert_eq!(
+        full_total("some avg10=0.00 avg60=0.00 avg300=0.00 total=1\n"),
+        None
+    );
+}

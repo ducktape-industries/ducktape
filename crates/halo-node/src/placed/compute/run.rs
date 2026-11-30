@@ -9,6 +9,7 @@ use tokio::sync::{oneshot, watch};
 
 use super::backend::{self, Forge, Outputs, Workload, Wrapping};
 use super::cache::{Cache, Ended, Fold, Folded, Lease, Released, Unadded};
+use super::cgroup::Group;
 use super::decide::{self, End, Ending, Outcome, Unsaid};
 use super::load::{self, Seen, Tracked};
 use super::wrap::{self, Overlay};
@@ -27,6 +28,7 @@ pub(crate) struct Asked {
     pub(crate) root: PathBuf,
     pub(crate) cache: Option<Arc<Cache>>,
     pub(crate) confined: Confined,
+    pub(crate) group: Option<Arc<Group>>,
     pub(crate) tracked: Arc<Tracked>,
     pub(crate) seen: Arc<Seen>,
 }
@@ -89,13 +91,14 @@ async fn forge(talk: &Talk) -> Result<Forge, String> {
     })
 }
 
-fn machine_of(confined: &Confined) -> Machine {
+fn machine_of(confined: &Confined, group: Option<Arc<Group>>) -> Machine {
     Machine {
         read: confined.read.iter().map(PathBuf::from).collect(),
         connect: confined.connect.clone(),
         toolchains: (confined.toolchains.iter())
             .map(|(name, path)| (name.clone(), PathBuf::from(path)))
             .collect(),
+        group,
     }
 }
 
@@ -226,6 +229,7 @@ async fn finished(
         root,
         cache,
         confined,
+        group,
         tracked,
         seen,
     } = asked;
@@ -235,7 +239,7 @@ async fn finished(
         Ok(workload) => workload,
         Err(why) => return errored(format!("the run does not read: {why}")),
     };
-    let machine = machine_of(confined);
+    let machine = machine_of(confined, group.clone());
     if let Some(why) = backend::refuses(&workload, &machine.toolchains, backend::clones()) {
         return errored(why);
     }

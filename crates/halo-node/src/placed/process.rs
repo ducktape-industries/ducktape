@@ -21,6 +21,7 @@ use tokio::sync::{oneshot, watch};
 use super::compute::Talk;
 use super::compute::backend::log_end;
 use super::compute::cache::Cache;
+use super::compute::cgroup::{Eviction, Group};
 use super::compute::decide::{Ending, last_line};
 use super::compute::load::{self, Evictable, Free, Running, Seen, Stall, Tracked};
 use super::compute::run::{self as confined_run, Asked, Heard};
@@ -59,7 +60,7 @@ struct Table {
     cpu: Mutex<Option<load::CpuTimes>>,
     stall: Mutex<Stall>,
     seen: Arc<Seen>,
-    evicts: bool,
+    eviction: Eviction,
     residents: Residents,
 }
 
@@ -134,7 +135,7 @@ fn log_for(logs: &Path, id: u64) -> std::io::Result<(PathBuf, File)> {
 }
 
 impl Processes {
-    pub fn new(evicts: bool, client: node_client::Client) -> Processes {
+    pub fn new(eviction: Eviction, client: node_client::Client) -> Processes {
         Processes(Arc::new(Table {
             runs: Mutex::default(),
             confined: Mutex::default(),
@@ -143,7 +144,7 @@ impl Processes {
             cpu: Mutex::default(),
             stall: Mutex::default(),
             seen: Arc::default(),
-            evicts,
+            eviction,
             residents: Residents::new(super::resident::Sandboxed::new(client)),
         }))
     }
@@ -256,6 +257,7 @@ impl Processes {
         confined: Confined,
         tracked: Tracked,
     ) -> Result<Started, Refusal> {
+        let group = self.0.eviction.placing().map_err(failed)?;
         let tracked = Arc::new(tracked);
         let root = dir.join("compute");
         super::compute::group::private_root(&root)
@@ -271,6 +273,7 @@ impl Processes {
             root,
             cache: Some(cache),
             confined,
+            group,
             tracked: tracked.clone(),
             seen: self.0.seen.clone(),
         };
@@ -334,6 +337,10 @@ impl Processes {
     }
 
     fn admitted(&self, dir: &Path, admit: &Admit) -> Vec<u64> {
+        let refused = !self.0.eviction.admits();
+        if refused {
+            return Vec::new();
+        }
         let now = load::cpu_times();
         let before = {
             let mut cpu = self.0.cpu.lock().unwrap_or_else(PoisonError::into_inner);
@@ -375,13 +382,14 @@ impl Processes {
             run.tracked.sampled(bytes);
             self.0.seen.peaked(bytes);
         }
-        if self.0.evicts {
-            self.evict_under_stall();
+        match &self.0.eviction {
+            Eviction::On(group) => self.evict_under_stall(group),
+            Eviction::Off | Eviction::Refused(_) => {}
         }
     }
 
-    fn evict_under_stall(&self) {
-        let Some(full) = load::memory_full_total() else {
+    fn evict_under_stall(&self, group: &Group) {
+        let Ok(full) = group.full_total() else {
             return;
         };
         let running = self.evictables();
@@ -426,7 +434,7 @@ impl Processes {
             run = number,
             peak = run.tracked.peak(),
             sent,
-            "every task stalled on memory: the newest run this computer may evict goes back to compute's queue"
+            "every task of this computer's runs stalled on memory: the newest run it may evict goes back to compute's queue"
         );
     }
 
@@ -558,9 +566,21 @@ mod tests {
     }
 
     #[test]
+    fn a_halo_whose_runs_cgroup_was_refused_admits_no_run() {
+        let client = node_client::Client::new("http://127.0.0.1:9");
+        let processes = Processes::new(Eviction::Refused("no PSI here".into()), client);
+        let admit = Admit {
+            unstarted: Vec::new(),
+            queued: vec![abi::role::halo::Candidate { id: 1, peak: None }],
+        };
+        let dir = tempfile::tempdir().unwrap();
+        assert!(processes.admitted(dir.path(), &admit).is_empty());
+    }
+
+    #[test]
     fn letting_a_placement_go_drops_the_confined_runs_it_started_and_keeps_the_others() {
         let client = node_client::Client::new("http://127.0.0.1:9");
-        let processes = Processes::new(false, client);
+        let processes = Processes::new(Eviction::Off, client);
         let (gone, mut gone_stop) = confining(1);
         let (kept, mut kept_stop) = confining(2);
         processes.confining().insert(("compute".into(), 1), gone);

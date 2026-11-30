@@ -2,6 +2,7 @@
 //! placement's folder, wrapped in bubblewrap with Landlock and seccomp inside, its log and out kept.
 pub(crate) mod backend;
 pub(crate) mod cache;
+pub(crate) mod cgroup;
 pub(crate) mod decide;
 pub(crate) mod group;
 pub(crate) mod load;
@@ -15,6 +16,7 @@ pub(crate) struct Machine {
     pub(crate) read: Vec<std::path::PathBuf>,
     pub(crate) connect: Option<Vec<u16>>,
     pub(crate) toolchains: std::collections::BTreeMap<String, std::path::PathBuf>,
+    pub(crate) group: Option<std::sync::Arc<cgroup::Group>>,
 }
 
 pub(crate) fn blob_text(id: &abi::BlobId) -> String {
