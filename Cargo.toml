@@ -195,7 +195,7 @@ store = { git = "duck://duckpond-725bcad1/forge/programs", rev = "b6e185f3c81d4f
 identity-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "b6e185f3c81d4f360f9085623032f04adafeefa1" }
 valset-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "b6e185f3c81d4f360f9085623032f04adafeefa1" }
 crosspond-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "b6e185f3c81d4f360f9085623032f04adafeefa1" }
-halo-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "7d106a1fec9e3ea37bf6a97092e6a292b6de4fcb" }
+halo-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "43c391777fb0d297b50b88aadaa7b50fb0a3fe27" }
 egress-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "b6e185f3c81d4f360f9085623032f04adafeefa1" }
 model-wire = { git = "duck://duckpond-725bcad1/forge/programs", rev = "c12256b5a4f71bafb070e1f9c953588053472333" }
 
