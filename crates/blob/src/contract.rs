@@ -47,6 +47,8 @@ pub enum Op {
     Receipt { bundle: u64 },
     /// Ends the sender's own bundles' custody of every listed blob that stays readable without it.
     Taken { blobs: Vec<BlobId> },
+    /// Ends the sender's own bundles' custody, over bundles `from` up to `to`, of every blob of `kind` they name.
+    Release { from: u64, to: u64, kind: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -144,6 +146,12 @@ pub fn index_key(id: &BlobId, n: u64) -> Vec<u8> {
     [index_prefix(id), n.to_be_bytes().to_vec()].concat()
 }
 
+pub fn index_blob(key: &[u8]) -> Option<BlobId> {
+    let named = key.strip_prefix(INDEX)?;
+    let id = named.get(..named.len().checked_sub(size_of::<u64>())?)?;
+    abi::decode(id).ok()
+}
+
 pub fn indexed_bundle(key: &[u8], id: &BlobId) -> Option<u64> {
     let number = key.strip_prefix(index_prefix(id).as_slice())?;
     Some(u64::from_be_bytes(number.try_into().ok()?))
@@ -176,7 +184,7 @@ mod tests {
     }
 
     #[test]
-    fn a_bundle_key_reads_back_its_number_and_an_index_key_its_bundle() {
+    fn a_bundle_key_reads_back_its_number_and_an_index_key_its_bundle_and_blob() {
         assert_eq!(bundle_of(&bundle_key(7)), Some(7));
         assert_eq!(bundle_of(b"b/short"), None);
         assert_eq!(bundle_of(NEXT), None);
@@ -184,6 +192,9 @@ mod tests {
         let other = BlobId::Sha256([4; 32]);
         assert_eq!(indexed_bundle(&index_key(&id, 9), &id), Some(9));
         assert_eq!(indexed_bundle(&index_key(&other, 9), &id), None);
+        assert_eq!(index_blob(&index_key(&id, 9)), Some(id));
+        assert_eq!(index_blob(&bundle_key(9)), None);
+        assert_eq!(index_blob(INDEX), None);
     }
 
     fn bundle(custody: Custody) -> Bundle {

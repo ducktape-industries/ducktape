@@ -1,6 +1,6 @@
 // A blobs program for the kernel's tests, on the blobs contract: an account puts a bundle, a
-// current validator's key receipts it, a quorum of receipts marks it held, and its putter's
-// Taken unindexes each blob a program holds.
+// current validator's key receipts it, a quorum of receipts marks it held, its putter's Taken
+// unindexes each blob a program holds, and its Release every blob of a kind over a range.
 
 #[cfg(target_arch = "wasm32")]
 mod program {
@@ -127,6 +127,39 @@ mod program {
         Ok(())
     }
 
+    fn release(
+        ctx: &mut Execute,
+        env: &Env,
+        from: u64,
+        to: u64,
+        kind: String,
+    ) -> Result<(), Refusal> {
+        let Some(Principal::Account(sender)) = env.sender else {
+            return Err(Refusal::new(
+                reason::UNAUTHORIZED,
+                "an account ends its own bundles' custody",
+            ));
+        };
+        let mut released: u64 = 0;
+        for n in from..to {
+            let Some(put) = bundle(ctx, n)? else {
+                continue;
+            };
+            if put.putter != sender {
+                continue;
+            }
+            for entry in put.blobs.iter().filter(|entry| entry.kind == kind) {
+                let key = index_key(&entry.id, n);
+                if ctx.get(&key).is_some() {
+                    ctx.delete(key);
+                    released += 1;
+                }
+            }
+        }
+        ctx.output(abi::encode(&released));
+        Ok(())
+    }
+
     fn held(ctx: &Query, blob: abi::BlobId) -> Result<Option<Holding>, Refusal> {
         for entry in ctx.scan(Scan::prefix(index_prefix(&blob))) {
             let Some(n) = indexed_bundle(&entry.key, &blob) else {
@@ -157,6 +190,7 @@ mod program {
                 Op::Put { blobs } => put(ctx, env, blobs),
                 Op::Receipt { bundle } => receipt(ctx, env, bundle),
                 Op::Taken { blobs } => taken(ctx, env, blobs),
+                Op::Release { from, to, kind } => release(ctx, env, from, to, kind),
             }
         }
 

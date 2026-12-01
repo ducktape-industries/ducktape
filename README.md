@@ -1435,7 +1435,10 @@ from current program holds or held bundles, and changes no upload-bundle custody
 A bundle's custody is its putter's, and only the putter ends it: the blobs program's
 `Taken { blobs }` drops each of the sender's own bundles' claim on every listed blob
 that stays readable without it (a program holds it), so from then on the blob lives
-exactly as long as a program's line does.
+exactly as long as a program's line does. `Release { from, to, kind }` drops the
+sender's own claim, in its bundles numbered `from` up to but not including `to`, on
+every blob of `kind` they name, whether or not a program holds it, and returns how
+many claims it dropped: a putter lets go of a long run of bundles a range at a time.
 A failed frame rolls back its line changes. A program that holds one blob on several
 lines holds it while any of them does, and `BlobRelease` lets go of it on all of
 them. `BlobReleaseLines { prefix }` lets go, in one op, of every line the program
@@ -1448,7 +1451,9 @@ caller who means a folder passes its trailing `/`. The roster row keeps only how
 it is a key of its own, so a put rewrites one small row however many paths share
 the blob. Once no program holds it, the row goes, and after that block commits the
 node deletes the blob's file, unless a held bundle names it or a program runs it
-as code. Every node does this, so a read of a released blob that no held bundle
+as code. A block that drops a bundle's claim on a blob has the node check it the
+same way. A bundle's claim counts whatever its custody, so a blob that a bundle
+still receipting names stays: a blob goes once no program line and no bundle names it. Every node does this, so a read of a released blob that no held bundle
 names answers no blob, the same as a read of an id nobody put.
 A row written before rows named their holders
 names none, and nothing releases it. A joiner streams only the programs' code

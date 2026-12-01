@@ -1295,7 +1295,7 @@ where
             slowest,
         };
         let applied = applied?;
-        self.unlink(&applied.writes, block.height, block.time).await;
+        self.unlink(&applied.writes, block.height);
         self.tidier.wake();
         Ok(applied)
     }
@@ -2842,7 +2842,7 @@ where
         Ok(())
     }
 
-    async fn unlink(&self, writes: &Writes, height: u64, time: u64) {
+    fn unlink(&self, writes: &Writes, height: u64) {
         let dropped: Vec<&Vec<u8>> = writes
             .programs
             .get(BLOBS)
@@ -2851,9 +2851,10 @@ where
             .filter(|(key, slot)| slot.is_none() && !namespace::is_index(key))
             .map(|(key, _)| key)
             .collect();
+        let unindexed = self.unindexed(writes);
         let retention = self.blobs.retention();
         let due = retention.due(height);
-        let nothing_to_unlink = dropped.is_empty() && due.is_empty();
+        let nothing_to_unlink = dropped.is_empty() && unindexed.is_empty() && due.is_empty();
         if nothing_to_unlink {
             return;
         }
@@ -2861,28 +2862,30 @@ where
             Ok(programs) => programs.into_values().collect(),
             Err(error) => return kept_on_disk("running_unread", None, &error.to_string()),
         };
+        let mut candidates = unindexed;
+        for key in dropped {
+            match abi::decode::<BlobId>(key) {
+                Ok(id) => {
+                    candidates.insert(id);
+                }
+                Err(refusal) => kept_on_disk("roster_key", None, &refusal.sentence),
+            }
+        }
         let mut released = BTreeSet::new();
         let mut kept = BTreeSet::new();
-        for key in dropped {
-            let id = match abi::decode::<BlobId>(key) {
-                Ok(id) => id,
-                Err(refusal) => {
-                    kept_on_disk("roster_key", None, &refusal.sentence);
-                    continue;
-                }
-            };
+        for id in candidates {
             released.insert(id);
             if running.contains(&id) {
                 continue;
             }
-            let still_read = match self.readable(&id, time).await {
-                Ok(readable) => readable,
+            let still_named = match self.named(&id) {
+                Ok(named) => named,
                 Err(error) => {
-                    kept_on_disk("readable_unread", Some(id), &error.to_string());
+                    kept_on_disk("named_unread", Some(id), &error.to_string());
                     continue;
                 }
             };
-            if still_read {
+            if still_named {
                 continue;
             }
             if retention.keeps(height) {
@@ -2897,7 +2900,7 @@ where
             }
         }
         for id in due.iter().filter(|id| !released.contains(*id)) {
-            self.unheld(id, &running, time).await;
+            self.unheld(id, &running);
         }
         let lapsed: Vec<BlobId> = due.into_iter().filter(|id| !kept.contains(id)).collect();
         if let Err(error) = retention.forget(&lapsed) {
@@ -2905,19 +2908,45 @@ where
         }
     }
 
-    async fn unheld(&self, id: &BlobId, running: &BTreeSet<BlobId>, time: u64) {
+    fn unindexed(&self, writes: &Writes) -> BTreeSet<BlobId> {
+        let Some(program) = self.roles.get(role::BLOBS) else {
+            return BTreeSet::new();
+        };
+        writes
+            .programs
+            .get(program)
+            .into_iter()
+            .flatten()
+            .filter(|(_, slot)| slot.is_none())
+            .filter_map(|(key, _)| blob::contract::index_blob(key))
+            .collect()
+    }
+
+    fn unheld(&self, id: &BlobId, running: &BTreeSet<BlobId>) {
         if running.contains(id) {
             return;
         }
-        match self.readable(id, time).await {
+        match self.named(id) {
             Ok(true) => {}
             Ok(false) => {
                 if let Err(error) = self.blobs.remove(id) {
                     kept_on_disk("remove_failed", Some(*id), &error.to_string());
                 }
             }
-            Err(error) => kept_on_disk("readable_unread", Some(*id), &error.to_string()),
+            Err(error) => kept_on_disk("named_unread", Some(*id), &error.to_string()),
         }
+    }
+
+    fn named(&self, id: &BlobId) -> Result<bool> {
+        let view = self.store.view(Vec::new());
+        if view.get(BLOBS, &namespace::blob(id))?.is_some() {
+            return Ok(true);
+        }
+        let Some(program) = self.roles.get(role::BLOBS) else {
+            return Ok(false);
+        };
+        let claims = Scan::prefix(blob::contract::index_prefix(id)).limit(1);
+        Ok(!view.scan(program, &claims)?.is_empty())
     }
 
     fn forget(&self, height: u64, overlay: &mut Overlay) -> Result<()> {

@@ -239,6 +239,110 @@ fn a_bundle_its_putter_took_once_a_program_holds_its_blob_lets_that_programs_rel
 }
 
 #[test]
+fn a_putters_release_of_a_kind_drops_its_bundles_claims_and_the_blobs_no_program_holds() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let stranger: &[u8] = b"stranger";
+        let mut founded = standard();
+        for program in &mut founded.programs {
+            let is_identity = program.program == "identity";
+            if is_identity {
+                let held = vec![(SIGNER.to_vec(), ACCOUNT), (stranger.to_vec(), ACCOUNT + 1)];
+                program.params = abi::encode(&held);
+            }
+        }
+        let mut host = found(context, "net", dir.path(), founded).await;
+        let framed = |kind: &str, body: &[u8]| {
+            blobs::Entry::of(&blob::frame(kind, body).unwrap()).unwrap()
+        };
+        let orphan = framed("chunk", b"orphan");
+        let kept = framed("chunk", b"kept");
+        let code = framed("program", b"code");
+        let ids = [orphan.id, kept.id, code.id];
+        let put = Submission {
+            salt: Some(1),
+            ..submit(
+                "blobs",
+                abi::encode(&blobs::Op::Put {
+                    blobs: vec![orphan.clone(), kept.clone(), code.clone()],
+                }),
+            )
+        };
+        let uploads = script(vec![
+            put_blob("chunk", b"orphan"),
+            put_blob("chunk", b"kept"),
+            put_blob("program", b"code"),
+        ]);
+        host.apply(block(1, vec![submit("probe", uploads), put]))
+            .await
+            .unwrap();
+        let receipt = Submission {
+            signer: b"v1".to_vec(),
+            ..submit("blobs", abi::encode(&blobs::Op::Receipt { bundle: 0 }))
+        };
+        let receipting = Submission {
+            salt: Some(2),
+            ..submit(
+                "blobs",
+                abi::encode(&blobs::Op::Put {
+                    blobs: vec![orphan.clone()],
+                }),
+            )
+        };
+        host.apply(block(2, vec![receipt, receipting])).await.unwrap();
+        act(
+            &mut host,
+            3,
+            "probe",
+            vec![
+                op(HostOp::BlobRelease(orphan.id)),
+                op(HostOp::BlobRelease(code.id)),
+            ],
+        )
+        .await;
+        assert!(ids.iter().all(|id| host.blobs().has(id)));
+        let release = |height: u64, from: u64, to: u64| Submission {
+            salt: Some(height),
+            ..submit(
+                "blobs",
+                abi::encode(&blobs::Op::Release {
+                    from,
+                    to,
+                    kind: "chunk".into(),
+                }),
+            )
+        };
+        let indexed = |host: &Host<Ctx>, id: &BlobId| {
+            host.view(Layer::Confirmed)
+                .get("blobs", &blobs::index_key(id, 0))
+                .unwrap()
+                .is_some()
+        };
+        let by_another_account = Submission {
+            signer: stranger.to_vec(),
+            ..release(4, 0, 2)
+        };
+        let other = host.apply(block(4, vec![by_another_account])).await.unwrap();
+        assert_eq!(abi::decode::<u64>(output(&other.submissions[0])), Ok(0));
+        assert!(ids.iter().all(|id| indexed(&host, id)));
+        assert!(host.blobs().has(&orphan.id), "only its putter ends a bundle's custody");
+        let released = host.apply(block(5, vec![release(5, 0, 1)])).await.unwrap();
+        assert_eq!(abi::decode::<u64>(output(&released.submissions[0])), Ok(2));
+        assert!(!indexed(&host, &orphan.id));
+        assert!(!indexed(&host, &kept.id));
+        assert!(indexed(&host, &code.id), "a release names one kind");
+        assert!(host.blobs().has(&orphan.id), "a bundle still receipting names it");
+        assert!(host.blobs().has(&kept.id), "a program still holds it");
+        assert!(host.blobs().has(&code.id));
+        let last = host.apply(block(6, vec![release(6, 1, 2)])).await.unwrap();
+        assert_eq!(abi::decode::<u64>(output(&last.submissions[0])), Ok(1));
+        assert!(!host.blobs().has(&orphan.id), "its last claim went, so it goes");
+        act(&mut host, 7, "probe", vec![op(HostOp::BlobRelease(kept.id))]).await;
+        assert!(!host.blobs().has(&kept.id));
+    });
+}
+
+#[test]
 fn an_unreadable_id_is_not_adopted_and_queries_cannot_create_custody() {
     deterministic::Runner::default().start(|context| async move {
         let dir = tempfile::tempdir().unwrap();
