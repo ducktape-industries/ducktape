@@ -148,7 +148,7 @@ impl LightNode {
         let mut before: Vec<Option<u64>> = vec![None; rows.len()];
         let mut started: Vec<Option<u64>> = vec![None; rows.len()];
         let mut paged = None;
-        let mut waited = None;
+        let mut passed: Option<u64> = None;
         let mut read_as: Option<String> = None;
         let mut close = 0;
         loop {
@@ -176,14 +176,14 @@ impl LightNode {
             };
             let (accepted, proved) = match proved(asked).await? {
                 Proof::At(at) => *at,
-                Proof::Early(early) if waited == Some(early.ends) => {
-                    return Err(format!("{early}, which a source's heads have passed"));
-                }
                 Proof::Early(early) => {
+                    let heads_passed_its_end = passed.is_some_and(|head| head > early.ends);
+                    if heads_passed_its_end {
+                        return Err(format!("{early}, which a source's heads have passed"));
+                    }
                     before.fill(None);
                     paged = None;
-                    waited = Some(early.ends);
-                    past(early.ends).await?;
+                    passed = Some(past(early.waits).await?);
                     continue;
                 }
             };
@@ -247,8 +247,7 @@ impl LightNode {
             if waits {
                 before.fill(None);
                 paged = None;
-                let length = self.trusted()?.epoch_length;
-                past(next_close(&accepted, length, self.tip())).await?;
+                past(accepted.block.max(self.tip())).await?;
             }
         }
     }
@@ -356,11 +355,7 @@ impl LightNode {
         let Some(proven) = proven else {
             return Err(refused.join("; "));
         };
-        let early = Early {
-            trusted: trust.epoch,
-            proven,
-            ends: opening(trust.epoch, trust.epoch_length),
-        };
+        let early = behind(&trust, proven, self.tip());
         let attempts = self.behind.fetch_add(1, Ordering::Relaxed) + 1;
         if attempts.is_power_of_two() {
             tracing::warn!(
@@ -369,9 +364,10 @@ impl LightNode {
                 attempts,
                 trusted = early.trusted,
                 proven = early.proven,
+                waits = early.waits,
                 ends = early.ends,
-                "no source proves a close from the trusted epoch on; a read waits for the epoch's \
-                 end once and fails if its sources are still behind it"
+                "no source proves a close from the trusted epoch on; a read asks again at its \
+                 sources' next head and fails if they pass the trusted epoch's end still behind it"
             );
         }
         Ok(Proof::Early(early))

@@ -143,7 +143,7 @@ fn a_light_node_reads_only_through_the_node_it_was_opened_with() {
 }
 
 #[test]
-fn a_stamped_close_waits_for_the_next_block_and_an_opening_for_the_next_epoch() {
+fn a_block_past_its_epochs_opening_is_stamped() {
     let at = |block: u64| Accepted {
         epoch: 2,
         height: block - 1,
@@ -151,10 +151,15 @@ fn a_stamped_close_waits_for_the_next_block_and_an_opening_for_the_next_epoch() 
         roots: Vec::new(),
     };
     assert!(!stamped(&at(8), 4));
-    assert_eq!(next_close(&at(8), 4, 9), 12);
     assert!(stamped(&at(10), 4));
-    assert_eq!(next_close(&at(10), 4, 9), 10);
-    assert_eq!(next_close(&at(10), 4, 11), 11);
+}
+
+#[test]
+fn a_read_behind_waits_past_its_newest_head_and_no_earlier_than_the_trusted_epoch() {
+    let trusted = trust("duckpond", 64, 5);
+    let early = behind(&trusted, 2, 100);
+    assert_eq!((early.waits, early.ends), (319, 384));
+    assert_eq!(behind(&trusted, 4, 330).waits, 330);
 }
 
 #[tokio::test(start_paused = true)]
@@ -184,10 +189,11 @@ async fn heads_no_source_told_are_asked_again_after_a_links_idle_timeout_and_fol
     }
 }
 
-fn early(ends: u64) -> Proof {
+fn early(waits: u64, ends: u64) -> Proof {
     Proof::Early(Early {
         trusted: ends / 64 - 1,
         proven: 2,
+        waits,
         ends,
     })
 }
@@ -206,8 +212,12 @@ fn logged_at(size: u64, found: Found) -> Proof {
 }
 
 fn proof(roots: Vec<abi::ProgramRoot>, key: &[u8], found: Found) -> Proof {
+    proof_in(6, roots, key, found)
+}
+
+fn proof_in(epoch: u64, roots: Vec<abi::ProgramRoot>, key: &[u8], found: Found) -> Proof {
     let accepted = Accepted {
-        epoch: 6,
+        epoch,
         height: 447,
         block: 448,
         roots,
@@ -258,30 +268,42 @@ async fn sought_through(answers: Vec<Proof>) -> (Result<Vec<Sought>, String>, Ve
 }
 
 #[tokio::test]
-async fn a_read_its_sources_prove_early_waits_for_the_trusted_epochs_end_and_goes_on() {
-    let (sought, waited, asked) = sought_through(vec![early(384), found(b"row", b"value")]).await;
+async fn a_read_its_sources_prove_early_asks_again_at_their_next_head_and_goes_on() {
+    let answers = vec![early(330, 384), found(b"row", b"value")];
+    let (sought, waited, asked) = sought_through(answers).await;
     assert_eq!(sought.unwrap(), [Sought::Written(b"value".to_vec())]);
-    assert_eq!(waited, [384]);
+    assert_eq!(waited, [330]);
     assert_eq!(asked, 2);
 }
 
 #[tokio::test]
 async fn a_read_whose_sources_stay_behind_past_the_trusted_epochs_end_fails_with_why() {
-    let (sought, waited, asked) = sought_through(vec![early(384), early(384), early(384)]).await;
+    let answers = vec![early(383, 384), early(384, 384), early(385, 384)];
+    let (sought, waited, asked) = sought_through(answers).await;
     let why = sought.unwrap_err();
     assert!(why.contains("trusted epoch 5"), "{why}");
     assert!(why.contains("epoch 2"), "{why}");
     assert!(why.contains("ends at height 384"), "{why}");
-    assert_eq!(waited, [384]);
-    assert_eq!(asked, 2);
+    assert_eq!(waited, [383, 384]);
+    assert_eq!(asked, 3);
 }
 
 #[tokio::test]
-async fn a_trust_moved_while_its_read_waited_waits_for_its_own_end() {
-    let (sought, waited, asked) = sought_through(vec![early(384), early(448), early(448)]).await;
+async fn a_trust_moved_while_its_read_waited_fails_only_past_its_own_end() {
+    let answers = vec![early(384, 384), early(448, 448), early(448, 448)];
+    let (sought, waited, asked) = sought_through(answers).await;
     assert!(sought.is_err());
     assert_eq!(waited, [384, 448]);
     assert_eq!(asked, 3);
+}
+
+#[tokio::test]
+async fn a_read_waiting_at_an_epochs_opening_asks_again_at_the_next_head() {
+    let opening = proof_in(7, Vec::new(), b"row", Found::Unheld);
+    let (sought, waited, asked) = sought_through(vec![opening, found(b"row", b"value")]).await;
+    assert_eq!(sought.unwrap(), [Sought::Written(b"value".to_vec())]);
+    assert_eq!(waited, [448]);
+    assert_eq!(asked, 2);
 }
 
 async fn reads_through(reads: Vec<Vec<Proof>>) -> Vec<(Result<Vec<Sought>, String>, usize)> {

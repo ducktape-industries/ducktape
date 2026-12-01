@@ -78,6 +78,7 @@ enum Proof {
 struct Early {
     trusted: u64,
     proven: u64,
+    waits: u64,
     ends: u64,
 }
 
@@ -172,10 +173,14 @@ where
     Ok(sought)
 }
 
-fn next_close(accepted: &Accepted, epoch_length: u64, heard: u64) -> u64 {
-    match stamped(accepted, epoch_length) {
-        true => accepted.block.max(heard),
-        false => opening(accepted.epoch, epoch_length),
+fn behind(trust: &Trust, proven: u64, heard: u64) -> Early {
+    let first_of_the_trusted_epoch = trust.epoch.saturating_mul(trust.epoch_length);
+    let last_before_the_trusted_epoch = first_of_the_trusted_epoch.saturating_sub(1);
+    Early {
+        trusted: trust.epoch,
+        proven,
+        waits: heard.max(last_before_the_trusted_epoch),
+        ends: opening(trust.epoch, trust.epoch_length),
     }
 }
 
