@@ -169,6 +169,76 @@ fn a_held_upload_can_gain_path_custody_without_rewriting_its_bundle() {
 }
 
 #[test]
+fn a_bundle_its_putter_took_once_a_program_holds_its_blob_lets_that_programs_release_drop_it() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let stranger: &[u8] = b"stranger";
+        let mut founded = standard();
+        for program in &mut founded.programs {
+            let is_identity = program.program == "identity";
+            if is_identity {
+                let held = vec![(SIGNER.to_vec(), ACCOUNT), (stranger.to_vec(), ACCOUNT + 1)];
+                program.params = abi::encode(&held);
+            }
+        }
+        let mut host = found(context, "net", dir.path(), founded).await;
+        let entry = blobs::Entry::of(&blob::frame("chunk", b"uploaded").unwrap()).unwrap();
+        let id = entry.id;
+        let put = Submission {
+            salt: Some(1),
+            ..submit("blobs", abi::encode(&blobs::Op::Put { blobs: vec![entry] }))
+        };
+        host.apply(block(
+            1,
+            vec![
+                submit("probe", script(vec![put_blob("chunk", b"uploaded")])),
+                put,
+            ],
+        ))
+        .await
+        .unwrap();
+        let receipt = Submission {
+            signer: b"v1".to_vec(),
+            ..submit("blobs", abi::encode(&blobs::Op::Receipt { bundle: 0 }))
+        };
+        host.apply(block(2, vec![receipt])).await.unwrap();
+        act(&mut host, 3, "probe", vec![op(HostOp::BlobRelease(id))]).await;
+        let take = |height: u64| Submission {
+            salt: Some(height),
+            ..submit("blobs", abi::encode(&blobs::Op::Taken { blobs: vec![id] }))
+        };
+        let indexed = |host: &Host<Ctx>| {
+            host.view(Layer::Confirmed)
+                .get("blobs", &blobs::index_key(&id, 0))
+                .unwrap()
+                .is_some()
+        };
+        host.apply(block(4, vec![take(4)])).await.unwrap();
+        assert!(indexed(&host), "no program holds it, so its bundle keeps it");
+        assert!(host.blobs().has(&id));
+        act(&mut host, 5, "probe", vec![hold(id, b"file/chunk")]).await;
+        let by_another_account = Submission {
+            signer: stranger.to_vec(),
+            ..take(6)
+        };
+        let other = host.apply(block(6, vec![by_another_account])).await.unwrap();
+        assert!(matches!(
+            other.submissions[0].outcome,
+            Outcome::Applied { .. }
+        ));
+        assert!(indexed(&host), "only its putter ends a bundle's custody");
+        host.apply(block(7, vec![take(7)])).await.unwrap();
+        assert!(!indexed(&host));
+        assert_eq!(
+            ask(&host, Layer::Confirmed, "probe", read_blob(id)).await,
+            blob_reply("chunk", b"uploaded")
+        );
+        act(&mut host, 8, "probe", vec![release_prefix(b"file/")]).await;
+        assert!(!host.blobs().has(&id));
+    });
+}
+
+#[test]
 fn an_unreadable_id_is_not_adopted_and_queries_cannot_create_custody() {
     deterministic::Runner::default().start(|context| async move {
         let dir = tempfile::tempdir().unwrap();

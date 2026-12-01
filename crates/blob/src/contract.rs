@@ -45,6 +45,8 @@ impl Entry {
 pub enum Op {
     Put { blobs: Vec<Entry> },
     Receipt { bundle: u64 },
+    /// Ends the sender's own bundles' custody of every listed blob that stays readable without it.
+    Taken { blobs: Vec<BlobId> },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]

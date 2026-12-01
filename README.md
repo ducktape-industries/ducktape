@@ -1432,6 +1432,10 @@ row written before lines existed. `BlobHold { id, line }` attaches an already
 readable blob to the caller's line without uploading, copying or hashing its bytes.
 It uses the same replacement and release rules as a put, refuses IDs not readable
 from current program holds or held bundles, and changes no upload-bundle custody.
+A bundle's custody is its putter's, and only the putter ends it: the blobs program's
+`Taken { blobs }` drops each of the sender's own bundles' claim on every listed blob
+that stays readable without it (a program holds it), so from then on the blob lives
+exactly as long as a program's line does.
 A failed frame rolls back its line changes. A program that holds one blob on several
 lines holds it while any of them does, and `BlobRelease` lets go of it on all of
 them. `BlobReleaseLines { prefix }` lets go, in one op, of every line the program

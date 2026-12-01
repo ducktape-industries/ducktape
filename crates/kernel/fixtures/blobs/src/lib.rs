@@ -1,12 +1,13 @@
 // A blobs program for the kernel's tests, on the blobs contract: an account puts a bundle, a
-// current validator's key receipts it, and a quorum of receipts marks it held.
+// current validator's key receipts it, a quorum of receipts marks it held, and its putter's
+// Taken unindexes each blob a program holds.
 
 #[cfg(target_arch = "wasm32")]
 mod program {
     use abi::kernel::access::{Need, Resource};
     use abi::kernel::validators;
     use abi::role;
-    use abi::{Env, Origin, Principal, Refusal, Scan, reason};
+    use abi::{Env, HostOp, HostReply, Origin, Principal, Refusal, Scan, reason};
     use blob::contract::{
         Bundle, Custody, Entry, Holding, NEXT, Op, Query as Ask, Reply, bundle_key, index_key,
         index_prefix, indexed_bundle, quorum,
@@ -82,6 +83,50 @@ mod program {
         Ok(())
     }
 
+    fn taken(ctx: &mut Execute, env: &Env, blobs: Vec<abi::BlobId>) -> Result<(), Refusal> {
+        let Some(Principal::Account(sender)) = env.sender else {
+            return Err(Refusal::new(
+                reason::UNAUTHORIZED,
+                "an account ends its own bundles' custody",
+            ));
+        };
+        let mut taken: u64 = 0;
+        for blob in blobs {
+            let mut custody = Vec::new();
+            for entry in ctx.scan(Scan::prefix(index_prefix(&blob))) {
+                let Some(n) = indexed_bundle(&entry.key, &blob) else {
+                    continue;
+                };
+                let Some(put) = bundle(ctx, n)? else {
+                    continue;
+                };
+                let put_by_the_sender = put.putter == sender;
+                if put_by_the_sender {
+                    custody.push(entry.key);
+                }
+            }
+            if custody.is_empty() {
+                continue;
+            }
+            for key in &custody {
+                ctx.delete(key.clone());
+            }
+            let readable_without_its_bundles = matches!(
+                ctx.host(&HostOp::BlobStat(blob)),
+                HostReply::BlobHeader(Some(_))
+            );
+            if readable_without_its_bundles {
+                taken += 1;
+                continue;
+            }
+            for key in custody {
+                ctx.set(key, Vec::new());
+            }
+        }
+        ctx.output(abi::encode(&taken));
+        Ok(())
+    }
+
     fn held(ctx: &Query, blob: abi::BlobId) -> Result<Option<Holding>, Refusal> {
         for entry in ctx.scan(Scan::prefix(index_prefix(&blob))) {
             let Some(n) = indexed_bundle(&entry.key, &blob) else {
@@ -111,6 +156,7 @@ mod program {
             match abi::decode(payload)? {
                 Op::Put { blobs } => put(ctx, env, blobs),
                 Op::Receipt { bundle } => receipt(ctx, env, bundle),
+                Op::Taken { blobs } => taken(ctx, env, blobs),
             }
         }
 
