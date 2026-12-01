@@ -275,13 +275,20 @@ fn seats_dialed_from_this_host(
 }
 
 fn seat_answered_at(key: PublicKey, peer: &str) -> Seat {
-    let web = peer.starts_with("wss://") || peer.starts_with("ws://");
-    let dialed_by_its_own_address = !web && !is_loopback(peer);
+    let seat = seat_at(key, peer, true);
+    if is_loopback(peer) {
+        return Seat { halo: None, ..seat };
+    }
+    seat
+}
+
+pub(crate) fn seat_at(key: PublicKey, at: &str, validator: bool) -> Seat {
+    let web = at.starts_with("wss://") || at.starts_with("ws://");
     Seat {
         key,
-        halo: dialed_by_its_own_address.then(|| peer.to_owned()),
-        https: web.then(|| peer.to_owned()),
-        validator: true,
+        halo: (!web).then(|| at.to_owned()),
+        https: web.then(|| at.to_owned()),
+        validator,
     }
 }
 

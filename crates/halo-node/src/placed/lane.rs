@@ -492,12 +492,7 @@ async fn forwarded<T: Transport>(
 
 pub(crate) fn peer_through(peering: halo::Peering) -> Peer {
     Arc::new(move |key: PublicKey, at: String| {
-        peering.peer([halo::Seat {
-            key,
-            halo: Some(at),
-            https: None,
-            validator: false,
-        }]);
+        peering.peer([crate::mesh::seat_at(key, &at, false)]);
     })
 }
 

@@ -100,3 +100,17 @@ fn a_loopback_peer_names_its_key_and_leaves_the_chains_address_in_the_book() {
     assert!(!is_loopback("192.168.0.7:50206"));
     assert!(!is_loopback("ws://127.0.0.1:9000"));
 }
+
+#[test]
+fn a_linked_peer_at_a_web_address_is_relayed_and_at_any_other_is_dialed() {
+    let web = seat_at(key(1), "wss://linked.example.org", false);
+    assert_eq!(web.halo, None);
+    assert_eq!(web.https.as_deref(), Some("wss://linked.example.org"));
+    assert!(!web.validator);
+    let plain = seat_at(key(2), "ws://127.0.0.1:9000", false);
+    assert_eq!(plain.halo, None);
+    assert_eq!(plain.https.as_deref(), Some("ws://127.0.0.1:9000"));
+    let udp = seat_at(key(3), "198.51.100.7:9002", false);
+    assert_eq!(udp.halo.as_deref(), Some("198.51.100.7:9002"));
+    assert_eq!(udp.https, None);
+}
