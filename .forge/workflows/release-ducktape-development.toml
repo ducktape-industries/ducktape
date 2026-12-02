@@ -1,0 +1,89 @@
+# The development node: each push to dev takes the programs pack and record the development channel names (programs' release-pack-development.toml puts one there at each programs push), packs the web app and builds the node for each platform with DUCKTAPE_PUBLISHED naming that channel, and the signer's ducktape-mirror puts the binaries under ducktape/development/ beside the pack.
+# A newer push supersedes a run no runner has taken yet, and a taken run goes on to its end; ops/README.md § A ducktape release says how the channels are put together.
+name = "release-ducktape-development"
+
+[on]
+push = ["dev"]
+trigger = false
+supersede = "unstarted"
+
+[notify]
+channel = "ci"
+
+[[jobs]]
+id = "programs"
+runs-on = ["pods", "trusted"]
+timeout-minutes = 20
+runners = [38]
+image = "rust-1.96.1"
+steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.sh released-programs \"$OUT\""]
+
+[jobs.env]
+PROGRAMS_CHANNEL = "https://dl.ducktape.industries/ducktape/development"
+
+[[jobs]]
+id = "web"
+runs-on = ["pods", "trusted"]
+timeout-minutes = 75
+runners = [38]
+image = "rust-1.96.1"
+steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.sh web \"$OUT\""]
+
+[jobs.env]
+DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape/development"
+APP_REPO = "duck://duckpond-725bcad1/forge/app"
+APP_REV = "origin/dev"
+GIT_CONFIG_COUNT = "1"
+GIT_CONFIG_KEY_0 = "duck.duckpond-725bcad1.node"
+GIT_CONFIG_VALUE_0 = "https://duckpond.ducktape.industries"
+
+[[jobs]]
+id = "linux-x86_64"
+runs-on = ["pods", "trusted"]
+timeout-minutes = 45
+runners = [38]
+needs = ["web"]
+image = "rust-1.96.1"
+steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.sh x86_64-unknown-linux-gnu \"$OUT\""]
+
+[jobs.env]
+DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape/development"
+GIT_CONFIG_COUNT = "1"
+GIT_CONFIG_KEY_0 = "duck.duckpond-725bcad1.node"
+GIT_CONFIG_VALUE_0 = "https://duckpond.ducktape.industries"
+
+[[jobs]]
+id = "linux-aarch64"
+runs-on = ["pods", "trusted"]
+timeout-minutes = 45
+runners = [38]
+needs = ["web"]
+image = "rust-1.96.1"
+steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.sh aarch64-unknown-linux-gnu \"$OUT\""]
+
+[jobs.env]
+DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape/development"
+GIT_CONFIG_COUNT = "1"
+GIT_CONFIG_KEY_0 = "duck.duckpond-725bcad1.node"
+GIT_CONFIG_VALUE_0 = "https://duckpond.ducktape.industries"
+
+[[jobs]]
+id = "macos-aarch64"
+runs-on = ["mac"]
+timeout-minutes = 45
+runners = [44]
+needs = ["web"]
+steps = ["ops/release-ducktape.sh aarch64-apple-darwin \"$OUT\""]
+
+[jobs.env]
+DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape/development"
+
+[[jobs]]
+id = "mirror"
+runs-on = ["sign:dev.ducktape.app"]
+runners = [63]
+needs = ["programs", "web", "linux-x86_64", "linux-aarch64", "macos-aarch64"]
+steps = ["ducktape-mirror"]
+
+[jobs.env]
+CHANNEL = "development"

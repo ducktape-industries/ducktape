@@ -6,8 +6,10 @@ what=${1:?programs, released-programs, web, or the target triple to build for}
 out=${2:?the folder the check keeps}
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 mkdir -p "$out"
-PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+PATH="$PATH:${CARGO_HOME:-$HOME/.cargo}/bin"
 export PATH
+built=$(mktemp -d)
+export CARGO_HOME="$built/cargo" CARGO_TARGET_DIR="$built/target" ZIG_GLOBAL_CACHE_DIR="$built/zig"
 digest() {
   if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi
 }
@@ -20,25 +22,15 @@ fetched() {
 if [[ "$what" == programs ]]; then
   work=$(mktemp -d)
   fetched "${PROGRAMS_REPO:?the programs repository}" "${PROGRAMS_REV:?the programs commit or branch the release founds with}" "$work/programs"
-  programs_commit=$(git -C "$work/programs" rev-parse HEAD)
-  fetched "${LAB_REPO:?the programs-lab repository}" "${LAB_COMMIT:?the programs-lab commit the release offers}" "$work/lab"
-  CARGO_TARGET_DIR="$work/lab-target" make -C "$work/lab" -j"$(nproc)" wasm-packed
-  packed="$work/lab-target/wasm32-unknown-unknown/release/packed"
-  fetched "${BOARD_REPO:?the chief-main repository}" "${BOARD_COMMIT:?the chief-main commit whose board the release offers}" "$work/board"
-  CARGO_TARGET_DIR="$work/board-target" make -C "$work/board" -j"$(nproc)" pack OUT="$packed/board.wasm"
-  make -C "$work/programs" -j"$(nproc)" wasm-founding PACKED="$packed"
-  founding="${CARGO_TARGET_DIR:-$work/programs/target}/wasm32-unknown-unknown/release/founding"
-  dated=$(git -C "$work/programs" show -s --format=%ct HEAD)
-  tar --sort=name --format=gnu --owner=0 --group=0 --numeric-owner --mtime="@$dated" \
-    -C "$founding" -cf - . | zstd -q -19 -o "$out/programs.tar.zst"
-  sha=$(digest "$out/programs.tar.zst" | cut -d' ' -f1)
-  mv "$out/programs.tar.zst" "$out/programs-$sha.tar.zst"
-  printf '%s\n' "$sha" > "$out/programs.sha256"
+  "$work/programs/tools/release-pack.sh" "$out"
   core=$(git -C "$repo" rev-parse HEAD)
   core_time=$(git -C "$repo" show -s --format=%ct HEAD)
-  printf '{"commit": "%s", "time": %s, "programs": "%s", "lab": "%s", "board": "%s", "pack": "programs-%s.tar.zst"}\n' \
-    "$core" "$core_time" "$programs_commit" "$LAB_COMMIT" "$BOARD_COMMIT" "$sha" > "$out/release.json"
-  echo "programs-$sha.tar.zst from programs $programs_commit"
+  python3 - "$out/release.json" "$core" "$core_time" <<'PY'
+import json, sys
+written, core, core_time = sys.argv[1], sys.argv[2], int(sys.argv[3])
+packed = json.load(open(written))
+open(written, "w").write(json.dumps({"commit": core, "time": core_time, **packed}) + "\n")
+PY
   exit 0
 fi
 
@@ -56,6 +48,8 @@ pack = held["pack"]
 if not re.fullmatch(r"programs-[0-9a-f]{64}\.tar\.zst", pack):
     sys.exit(f"the channel names the pack {pack}, which is not programs-<sha256>.tar.zst")
 record = {"commit": core, "time": core_time, "programs": held["programs"], "lab": held["lab"], "board": held["board"], "pack": pack}
+if "programs_time" in held:
+    record["programs_time"] = held["programs_time"]
 open(written, "w").write(json.dumps(record) + "\n")
 print(pack)
 PY
