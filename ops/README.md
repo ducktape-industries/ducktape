@@ -31,8 +31,8 @@ and `DUCKTAPE_WEB_SHA256`. `ops/release-ducktape.sh` is each step.
 |---|---|---|
 | `programs` | a compute machine (actions-pods, toolchain `rust-1.96.1`) | `programs-<sha256>.tar.zst`, `programs.sha256`, `release.json` (this core commit and its time, and the programs, lab and board commits and pack name of the nightly's record) |
 | `web` | a compute machine, with the host's `brotli` | `web-<sha256>.tar.zst` (app `ops/web/build.sh` at the workflow's `APP_REV`), `web.sha256` |
-| `linux-x86_64` | a compute machine | `ducktape-linux-x86_64` and `halo-linux-x86_64` (the halo binary, `halo-bin`), each with its `.sha256` |
-| `linux-aarch64` | a compute machine, cross-built with `cargo zigbuild` (zig and cargo-zigbuild from the toolchain, `toolchain/install`) where the host isn't aarch64 | `ducktape-linux-aarch64` and `halo-linux-aarch64`, each with its `.sha256` |
+| `linux-x86_64` | a compute machine, built with `cargo zigbuild` against glibc 2.28 (`x86_64-unknown-linux-gnu.2.28`; zig and cargo-zigbuild from the toolchain, `toolchain/install`), so it runs on any glibc from 2.28 on | `ducktape-linux-x86_64` and `halo-linux-x86_64` (the halo binary, `halo-bin`), each with its `.sha256`; either runs as git-remote-duck when called by that name |
+| `linux-aarch64` | a compute machine, built the same way against glibc 2.28 (`aarch64-unknown-linux-gnu.2.28`) | `ducktape-linux-aarch64` and `halo-linux-aarch64`, each with its `.sha256` |
 | `macos-aarch64` | the mac relay (44), once it lists the step | `ducktape-macos-aarch64` and `halo-macos-aarch64`, each with its `.sha256` |
 | `mirror` | the signer (63), app `ops/signer/ducktape-mirror.sh` | uploads to R2 under `ducktape/`: both packs, each binary and its `.sha256`, then `release.json` |
 
@@ -68,8 +68,8 @@ A roll to a new node contract follows `node-roll/README.md`: who is told, what i
 - `k8s/deploy NETWORK COMMIT [--found]` builds `k8s/Containerfile`: its
   first stage builds ducktape from `git archive COMMIT` with Rust 1.96.1 on
   Debian trixie, and the image runs that binary on trixie. Cargo.toml names
-  fluent31 on forge, and the build stage fetches it with the pinned
-  git-remote-duck (`k8s/git-remote-duck`). A commit from before change 569
+  fluent31 on forge, and the build stage fetches it with a pinned ducktape
+  as git-remote-duck (`k8s/released-ducktape`). A commit from before change 569
   names fluent31 by GitHub's URL; the build stage rewrites that URL to forge
   (`url.duck://duckpond-725bcad1/forge/fluent31.insteadOf`), so those images
   take fluent31 from forge too. It pushes the image to
@@ -234,17 +234,15 @@ A roll to a new node contract follows `node-roll/README.md`: who is told, what i
   and an `env` that keeps npm's cache in the run's `$CACHE`. lat1 and zk2
   hold it at `/opt/toolchains/node-26` (toolchain `node-26`), for
   landing's `check*.mjs` and other node scripts.
-- `k8s/git-remote-duck DEST` is the one pin of git-remote-duck that every
-  image takes (mac, and the build stage of
-  every image that builds ducktape, which fetches fluent31 from forge): a
-  release name, the network blob that holds its x86_64 Linux binary and
-  that binary's sha256.
-  It reads the blob from duckpond's public node (`/v1/blob/get`, or the node
-  `DUCK_NODE` names), checks the sha256 and writes the binary to `DEST`. The
-  same bytes, with a `SHA256SUMS`, are in files at
-  `/shared/releases/git-remote-duck/<commit>/`. A new release is built from
-  qa's `feat/duck-push` at that commit, put as a blob (`blob_put`) and
-  copied there, and this file names it.
+- `k8s/released-ducktape DEST` is how an image's build stage gets
+  git-remote-duck to fetch ducktape's `duck://` dependencies with: it fetches
+  the x86_64 Linux ducktape the script pins, by blob id from duckpond's node
+  (`DUCK_NODE` overrides it), checks it against the sha256 the script commits
+  and writes it to `DEST`, which the image names `git-remote-duck`. The pinned
+  blob is a trusted build held in a blobs bundle of tech's; a new pin is a
+  trusted build put through blobs and committed here by its id and sha256. `ducktape` and
+  `halo` run as git's remote helper when called by that name
+  (crates/git-remote-duck), so a release carries no separate helper.
 
 ## A Ducktape OS image
 
@@ -628,8 +626,8 @@ up; `BOOT_BOUND` (seconds) bounds a boot that hangs. On a compute machine:
   `interrupted` each run it believed the Mac held that the Mac no longer
   lists, and tells the Mac to forget the runs deleted while it was away.
 - `k8s/mac/deploy FORGE COMMIT` builds `k8s/mac/Containerfile`
-  around the ducktape CLI built from `git archive COMMIT` and
-  git-remote-duck, pushes it to the cluster node's registry, and applies
+  around the ducktape CLI built from `git archive COMMIT`, with
+  git-remote-duck a link to it, pushes it to the cluster node's registry, and applies
   `k8s/mac/mac.yaml`. The relay's own calls (`MAC_DUCKTAPE`) and its forge reads
   (`MAC_NODE`) go to the node inside the cluster at `http://node-http.duckpond.svc:8844`.
 - `mac/mac.py` is the Mac's side, kept running by the LaunchAgent
@@ -637,8 +635,8 @@ up; `BOOT_BOUND` (seconds) bounds a boot that hangs. On a compute machine:
   iOS simulator runtime, XcodeGen, rustup's cargo first on `PATH` (so the
   app's `rust-toolchain.toml` holds) and Rust's iOS targets. The app pins
   its git dependencies by forge URL (`duck://duckpond-725bcad1/forge/<repo>`)
-  and cargo fetches them with git-remote-duck, built for macOS from core on
-  the Mac, on the LaunchAgent's `PATH`. `MAC_ONLY` names the only commands
+  and cargo fetches them with git-remote-duck, a link to the Mac's
+  `ducktape`, on the LaunchAgent's `PATH`. `MAC_ONLY` names the only commands
   the Mac runs: the phone's `ios-check` and `ios-driver`, the desktop
   release's `ops/release-macos.sh` and TestFlight's
   `ops/testflight-archive.sh` (app `.forge/workflows/`), and the `ducktape`

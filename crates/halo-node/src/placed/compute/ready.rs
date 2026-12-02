@@ -1,5 +1,6 @@
 //! Whether this computer runs confined work, read once as its halo starts: Linux, bwrap that gives
-//! a run its own /proc, git with git-remote-duck to clone inputs, and the runs cgroup while it evicts.
+//! a run its own /proc, git to clone inputs (the node is its own git-remote-duck), and the runs
+//! cgroup while it evicts.
 use std::path::Path;
 
 use super::backend;
@@ -9,7 +10,6 @@ use super::wrap;
 pub struct Found {
     pub bwrap: Option<Result<(), String>>,
     pub git: bool,
-    pub remote: bool,
 }
 
 pub async fn checked(evicts: bool) -> Eviction {
@@ -24,7 +24,6 @@ pub async fn checked(evicts: bool) -> Eviction {
     let found = Found {
         bwrap,
         git: backend::on_path("git").is_some(),
-        remote: backend::clones(),
     };
     verdict(found, eviction)
 }
@@ -50,9 +49,6 @@ pub fn verdict(found: Found, eviction: Eviction) -> Eviction {
     if !found.git {
         missing.push("git is not on this computer's PATH".to_owned());
     }
-    if !found.remote {
-        missing.push("git-remote-duck is not on this computer's PATH".to_owned());
-    }
     if let Some(why) = eviction.refused() {
         missing.push(why.to_owned());
     }
@@ -70,7 +66,6 @@ mod tests {
         Found {
             bwrap: Some(Ok(())),
             git: true,
-            remote: true,
         }
     }
 
@@ -80,16 +75,10 @@ mod tests {
         let lacking = Found {
             bwrap: None,
             git: false,
-            remote: false,
         };
         let refused = verdict(lacking, Eviction::Refused("no PSI here".to_owned()));
         let why = refused.refused().unwrap();
-        for named in [
-            "bwrap is not",
-            "git is not",
-            "git-remote-duck is not",
-            "no PSI here",
-        ] {
+        for named in ["bwrap is not", "git is not", "no PSI here"] {
             assert!(why.contains(named), "{why}");
         }
         let unmounted = Found {

@@ -18,6 +18,7 @@ pub(crate) struct Machine {
     pub(crate) connect: Option<Vec<u16>>,
     pub(crate) toolchains: std::collections::BTreeMap<String, std::path::PathBuf>,
     pub(crate) group: Option<std::sync::Arc<cgroup::Group>>,
+    pub(crate) helper: std::path::PathBuf,
 }
 
 pub(crate) fn blob_text(id: &abi::BlobId) -> String {

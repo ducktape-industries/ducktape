@@ -418,14 +418,25 @@ pub fn packs(dir: &Path) -> (Vec<Packed>, Vec<String>) {
     (packs, refused)
 }
 
-pub fn clones() -> bool {
-    remote().is_some()
+pub fn helper(root: &Path, run: &str) -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().sentence()?;
+    let folder = root.join("bin");
+    std::fs::create_dir_all(&folder).sentence()?;
+    let link = folder.join(GIT_REMOTE);
+    if std::fs::read_link(&link).is_ok_and(|held| held == exe) {
+        return Ok(link);
+    }
+    let made = folder.join(format!("{GIT_REMOTE}.{run}"));
+    std::os::unix::fs::symlink(&exe, &made).sentence()?;
+    std::fs::rename(&made, &link).sentence()?;
+    Ok(link)
 }
 
-/// The git-remote-duck this machine clones with: the one on the halo's own PATH. A run gets this
-/// same file on its PATH, so what [`clones`] promised the run's own git fetches find too.
-fn remote() -> Option<PathBuf> {
-    on_path(GIT_REMOTE)
+fn helped(helper: &Path) -> std::ffi::OsString {
+    let held = std::env::var_os("PATH").unwrap_or_default();
+    let folders =
+        (helper.parent().map(Path::to_path_buf).into_iter()).chain(std::env::split_paths(&held));
+    std::env::join_paths(folders).unwrap_or_default()
 }
 
 pub fn on_path(program: &str) -> Option<PathBuf> {
@@ -564,7 +575,7 @@ pub async fn start(
     let log = File::create(dir.join("log")).sentence()?;
     for input in &workload.inputs {
         let at = inside(&dir.join("work"), input.path())?;
-        place(input, &at, talk, forge, &log).await?;
+        place(input, &at, talk, (forge, &machine.helper), &log).await?;
     }
     launch(machine, dir, workload, &log, wrapping)
 }
@@ -573,7 +584,7 @@ async fn place(
     input: &Input,
     at: &Path,
     talk: &Talk,
-    forge: &Forge,
+    (forge, helper): (&Forge, &Path),
     log: &File,
 ) -> Result<(), String> {
     match input {
@@ -583,7 +594,7 @@ async fn place(
             pack,
             depth,
             ..
-        } => clone(at, (repo, commit), *depth, pack, forge, talk, log).await,
+        } => clone(at, (repo, commit), *depth, pack, (forge, helper), talk, log).await,
         Input::Chunks { chunks, .. } => fetch_chunks(at, chunks, talk).await,
         Input::Blob { blob, .. } => fetch_blob(at, *blob, talk).await,
     }
@@ -599,13 +610,14 @@ async fn clone(
     (repo, commit): (&str, &str),
     depth: Option<u32>,
     pack: &[BlobId],
-    forge: &Forge,
+    (forge, helper): (&Forge, &Path),
     talk: &Talk,
     log: &File,
 ) -> Result<(), String> {
     let url = format!("duck://{}/forge/{repo}", forge.chain);
     let node = format!("duck.{}.node={}", forge.chain, forge.node);
-    let outcome = cloned(at, (&url, &node), (commit, depth), log, repo).await?;
+    let path = helped(helper);
+    let outcome = cloned(at, (&url, &node, &path), (commit, depth), log, repo).await?;
     let Cloned::Missing(missing) = outcome else {
         return Ok(());
     };
@@ -626,7 +638,7 @@ async fn clone(
 
 async fn cloned(
     at: &Path,
-    (url, node): (&str, &str),
+    (url, node, path): (&str, &str, &std::ffi::OsStr),
     (commit, depth): (&str, Option<u32>),
     log: &File,
     repo: &str,
@@ -643,9 +655,9 @@ async fn cloned(
     git(origin, log, repo).await?;
     let whole = depth.is_none();
     if whole {
-        fetched(at, node, ORIGIN_HEADS, None, log, repo).await?;
+        fetched(at, (node, path), ORIGIN_HEADS, None, log, repo).await?;
     }
-    let checked_out = match fetched(at, node, commit, depth, log, repo).await {
+    let checked_out = match fetched(at, (node, path), commit, depth, log, repo).await {
         Ok(()) => git(checkout(at, commit), log, repo).await,
         Err(missing) => Err(missing),
     };
@@ -657,7 +669,7 @@ async fn cloned(
 
 async fn fetched(
     at: &Path,
-    node: &str,
+    (node, path): (&str, &std::ffi::OsStr),
     wanted: &str,
     depth: Option<u32>,
     log: &File,
@@ -672,6 +684,7 @@ async fn fetched(
             .args(["-c", node, "fetch", "--quiet", "--no-tags"])
             .args(depth.map(|depth| format!("--depth={depth}")))
             .args(["origin", wanted])
+            .env("PATH", path)
             .stdin(Stdio::null())
             .stdout(log.try_clone().sentence()?)
             .stderr(Stdio::piped());
@@ -919,8 +932,7 @@ fn prepared(
         ),
         None => None,
     };
-    let remote = remote();
-    let mut env = toolchained(toolchain.as_deref(), at, remote.as_deref())?;
+    let mut env = toolchained(toolchain.as_deref(), at, Some(&machine.helper))?;
     let (program, args) = workload
         .command
         .split_first()
@@ -934,7 +946,7 @@ fn prepared(
     env.push(("WORK".into(), at.join("work").into_os_string()));
     env.push(("CACHE".into(), at.join("cache").into_os_string()));
     Ok(Prepared {
-        rules: rules(at, machine, toolchain.as_deref(), remote.as_deref()),
+        rules: rules(at, machine, toolchain.as_deref()),
         program: resolved(program, toolchain.as_deref()),
         args: args.to_vec(),
         env,
@@ -942,15 +954,11 @@ fn prepared(
     })
 }
 
-fn rules(
-    dir: &Path,
-    machine: &Machine,
-    toolchain: Option<&Path>,
-    remote: Option<&Path>,
-) -> sandbox::Rules {
+fn rules(dir: &Path, machine: &Machine, toolchain: Option<&Path>) -> sandbox::Rules {
     let mut read = machine.read.clone();
     read.extend(toolchain.map(Path::to_path_buf));
-    read.extend(remote.map(Path::to_path_buf));
+    read.push(machine.helper.clone());
+    read.extend(std::fs::canonicalize(&machine.helper).ok());
     read.extend(READ_DEVICES.iter().map(PathBuf::from));
     let parts = ["work", "out", "tmp", "cache"];
     let mut write: Vec<PathBuf> = parts.iter().map(|part| dir.join(part)).collect();
@@ -1067,6 +1075,7 @@ pub(super) mod tests {
             connect: None,
             toolchains: BTreeMap::new(),
             group: None,
+            helper: PathBuf::from("/usr/local/bin/git-remote-duck"),
         }
     }
 
@@ -1347,7 +1356,7 @@ pub(super) mod tests {
         assert_eq!(
             path[1],
             Path::new("/usr/local/bin"),
-            "what the host installs itself, as git-remote-duck, is found"
+            "what the host installs itself is found"
         );
         assert!(toolchained(None, dir, None).unwrap().is_empty());
         let lines = "# rustup\nRUSTUP_HOME=${TOOLCHAIN}/rustup\n\nCARGO_HOME=${TMPDIR}/cargo\n";
@@ -1371,6 +1380,31 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn the_node_keeps_a_git_remote_duck_that_runs_its_own_executable() {
+        let root = tempfile::tempdir().unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let link = helper(root.path(), "1-1").unwrap();
+        assert_eq!(link, root.path().join("bin").join(GIT_REMOTE));
+        assert_eq!(std::fs::read_link(&link).unwrap(), exe);
+        assert_eq!(helper(root.path(), "1-2").unwrap(), link);
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("/elsewhere", &link).unwrap();
+        helper(root.path(), "1-3").unwrap();
+        assert_eq!(std::fs::read_link(&link).unwrap(), exe);
+        let path = helped(&link);
+        assert_eq!(
+            std::env::split_paths(&path).next(),
+            Some(root.path().join("bin")),
+            "the node's own git finds the helper first"
+        );
+        let names: Vec<_> = std::fs::read_dir(root.path().join("bin"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, [std::ffi::OsString::from(GIT_REMOTE)]);
+    }
+
+    #[test]
     fn a_run_finds_the_git_remote_duck_the_machine_clones_with_and_reads_that_file_alone() {
         let root = tempfile::tempdir().unwrap();
         let folder = root.path().join("toolchain");
@@ -1389,17 +1423,15 @@ pub(super) mod tests {
         let usual = Path::new("/usr/local/bin/git-remote-duck");
         let env = toolchained(Some(&folder), dir, Some(usual)).unwrap();
         assert_eq!(std::env::split_paths(&env[0].1).count(), 4, "named once");
-        let read = rules(dir, &shell_machine(), Some(&folder), Some(&remote)).read;
+        let machine = Machine {
+            helper: remote.clone(),
+            ..shell_machine()
+        };
+        let read = rules(dir, &machine, Some(&folder)).read;
         assert!(read.contains(&remote), "{read:?}");
         assert!(
             !read.contains(&home),
             "the rest of that folder stays unseen"
-        );
-        let read = rules(dir, &shell_machine(), Some(&folder), None).read;
-        assert!(
-            !read
-                .iter()
-                .any(|path| path.starts_with(root.path().join("home")))
         );
     }
 
@@ -1522,10 +1554,11 @@ pub(super) mod tests {
         let url = format!("file://{}", origin.display());
         let node = "duck.test.node=http://localhost";
         let log = File::create(root.path().join("log")).unwrap();
+        let path = helped(&root.path().join("bin").join(GIT_REMOTE));
         let cases = [("whole", None, "2", 1), ("shallow", Some(1), "1", 0)];
         for (name, depth, commits, heads) in cases {
             let at = root.path().join(name);
-            let outcome = cloned(&at, (&url, node), (&commit, depth), &log, "core").await;
+            let outcome = cloned(&at, (&url, node, &path), (&commit, depth), &log, "core").await;
             assert!(matches!(outcome, Ok(Cloned::CheckedOut)), "{name}");
             assert_eq!(std::fs::read_to_string(at.join("c")).unwrap(), "c");
             let counted = out::tests::git_in(&at, &["rev-list", "--count", "HEAD"]);

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the mac relay's image around the ducktape CLI built from the source of DUCKTAPE_COMMIT and git-remote-duck, pushes it to the cluster node's registry, and applies mac.yaml.
+# Builds the mac relay's image around the ducktape CLI built from the source of DUCKTAPE_COMMIT (git-remote-duck too), pushes it to the cluster node's registry, and applies mac.yaml.
 # Usage: ops/k8s/mac/deploy FORGE DUCKTAPE_COMMIT
 set -euo pipefail
 here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -15,7 +15,7 @@ socket="$stage.ssh"
 trap 'ssh -S "$socket" -O exit "$node" 2>/dev/null; rm -rf "$stage"' EXIT
 mkdir "$stage/src"
 git -C "$(git -C "$here" rev-parse --show-toplevel)" archive "$commit" | tar -x -C "$stage/src"
-duck_release=$("$here/../git-remote-duck" "$stage/git-remote-duck")
+duck_release=$("$here/../released-ducktape" "$stage/git-remote-duck")
 cp "$here/relay.py" "$stage/relay.py"
 tag=$(cat "$here/Containerfile" "$stage/relay.py" <(echo "$commit $duck_release") | sha256sum | cut -c1-12)
 nice -n 19 podman build --file "$here/Containerfile" --build-arg COMMIT="$commit" \

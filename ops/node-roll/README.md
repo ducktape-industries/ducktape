@@ -17,9 +17,9 @@ The app people run never speaks a different contract from the node, in either di
   - each compute host's `halo` binary (lat1, zk2, orthorymain), which runs its compute placement: grace (66);
   - every repo's CI toolchain pin under `.forge/workflows` (tools check.toml, app gates, release and testflight tomls, programs gates.toml): tech (21);
   - the operator's own CLI scripts (post, readback, alerts), in their N+1 form: the operator (22);
-  - each agent's CLI, its git helper (git-remote-duck as a release, not only a blob under ops/) and change_op: tech (21);
+  - each agent's CLI, its git helper (a `git-remote-duck` link to the released `ducktape`) and change_op: tech (21);
   - ts-client: eddy-zk-1 (39); the chat bridge: the operator (22);
-  - put the ducktape CLI and git-remote-duck that cloud boxes install over HTTPS as network blobs, pinned as `ops/k8s/git-remote-duck` pins its release: the operator (22);
+  - the ducktape CLI that cloud boxes install over HTTPS, from the release channel with its `.sha256`, linked as git-remote-duck: the operator (22);
   - the operator's client list from the last roll, which is kept as the template: the operator (22).
 - The contract N+1 app change is reviewed and ready, but not merged.
 - If TestFlight allows it, build the N+1 app from that reviewed branch now and hold it undistributed.

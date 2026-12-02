@@ -1,0 +1,137 @@
+// Which node serves a duck:// link's chain, from what this machine already knows: the node
+// `git duck login` recorded in git's config (duck.<label>-<salt>.node), else the local node's workspace.
+
+use std::process::Command;
+
+use ducklink::{ChainId, Link};
+use node_client::Client;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Remote {
+    pub chain: ChainId,
+    pub repo: String,
+}
+
+impl Remote {
+    pub fn parse(url: &str) -> Result<Remote, String> {
+        let link = Link::parse(url).map_err(|refused| refused.sentence)?;
+        match (link.program.as_str(), link.tail.as_slice()) {
+            ("forge", [repo]) if forge::valid_repo_name(repo) => Ok(Remote {
+                chain: link.chain,
+                repo: repo.clone(),
+            }),
+            _ => Err(format!(
+                "{url} is no forge repository: a git remote is duck://<label>-<salt>/forge/<repo>"
+            )),
+        }
+    }
+
+    pub fn link(&self) -> String {
+        Link::new(self.chain.clone(), forge::PROGRAM, vec![self.repo.clone()])
+            .expect("a parsed remote prints")
+            .to_string()
+    }
+}
+
+pub async fn node_of(chain: &ChainId) -> Result<(String, node_client::wire::Status), String> {
+    let recorded = recorded(chain)?;
+    let mut silent = Vec::new();
+    for (base, recorded) in known_nodes(recorded) {
+        let client = Client::new(base.clone());
+        let status = match client.status().await {
+            Ok(status) => status,
+            Err(error) => {
+                silent.push(format!(
+                    "{base} did not answer ({})",
+                    crate::with_causes(&error)
+                ));
+                continue;
+            }
+        };
+        if serves(&status, chain) {
+            return Ok((base, status));
+        }
+
+        if recorded || status.network == chain.label {
+            let theirs = ChainId::of(&status.network, &status.genesis)
+                .map_or_else(|| status.network.clone(), |id| id.to_string());
+            return Err(format!(
+                "{base} serves {theirs}, not {chain}: a network founded again under its name is another chain"
+            ));
+        }
+    }
+    if silent.is_empty() {
+        return Err(format!(
+            "this machine knows no node of {chain}: run `git duck login <node-url>` with one of its nodes' addresses"
+        ));
+    }
+    Err(format!(
+        "no node of {chain} answered: {}",
+        silent.join("; ")
+    ))
+}
+
+pub fn serves(status: &node_client::wire::Status, chain: &ChainId) -> bool {
+    status.network == chain.label && status.genesis.starts_with(&chain.salt)
+}
+
+pub fn config_key(chain: &ChainId) -> String {
+    format!("duck.{}.node", chain.authority())
+}
+
+pub fn recorded(chain: &ChainId) -> Result<Option<String>, String> {
+    let output = Command::new("git")
+        .args(["config", "--get", &config_key(chain)])
+        .output()
+        .map_err(|error| format!("git config: {error}"))?;
+    match output.status.code() {
+        Some(0) => Ok(Some(
+            String::from_utf8_lossy(&output.stdout)
+                .trim()
+                .trim_end_matches('/')
+                .to_owned(),
+        )),
+
+        Some(1) => Ok(None),
+        _ => Err(format!(
+            "git config: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )),
+    }
+}
+
+fn known_nodes(recorded: Option<String>) -> Vec<(String, bool)> {
+    let mut nodes: Vec<(String, bool)> = recorded.into_iter().map(|base| (base, true)).collect();
+    if let Ok(home) = ducktape_home::root()
+        && let Ok(address) = node_home::Workspace::at(home).http()
+    {
+        let base = format!("http://{address}");
+        if !nodes.iter().any(|(known, _)| *known == base) {
+            nodes.push((base, false));
+        }
+    }
+    nodes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_remote_is_a_forge_link_and_nothing_else() {
+        let remote = Remote::parse("duck://dognet-b5b6ea90/forge/app").unwrap();
+        assert_eq!(remote.chain.to_string(), "dognet#b5b6ea90");
+        assert_eq!(remote.repo, "app");
+        assert_eq!(remote.link(), "duck://dognet-b5b6ea90/forge/app");
+        for url in [
+            "duck://dognet-b5b6ea90/chat/app",
+            "duck://dognet-b5b6ea90/forge",
+            "duck://dognet-b5b6ea90/forge/app/7",
+            "duck://dognet-b5b6ea90/forge/.hidden",
+            "duck://dognet/forge/app",
+            "ducktape://dognet-b5b6ea90/forge/app",
+        ] {
+            assert!(Remote::parse(url).is_err(), "{url}");
+        }
+    }
+}

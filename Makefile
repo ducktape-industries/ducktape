@@ -52,13 +52,15 @@ all: prereqs
 node: prereqs
 	$(CARGO) build $(LOCKED) --release -p node-bin
 
-## the `ducktape` binary into $(BIN_DEST). The binary embeds no wasm: a
-## network's programs are files the founding file names, and a joiner receives
-## them over state sync.
+## the `ducktape` binary into $(BIN_DEST), with git-remote-duck and git-duck
+## linked to it. The binary embeds no wasm: a network's programs are files the
+## founding file names, and a joiner receives them over state sync.
 install-node: prereqs
 	$(CARGO) build $(LOCKED) --release -p node-bin
 	mkdir -p "$(BIN_DEST)"
 	install -m 0755 target/release/ducktape "$(BIN_DEST)/"
+	ln -sf ducktape "$(BIN_DEST)/git-remote-duck"
+	ln -sf ducktape "$(BIN_DEST)/git-duck"
 
 ## install the node and the desktop app at the immutable revision in
 ## ops/app/APP_REV. The app checkout and its destination are owned by the app's

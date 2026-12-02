@@ -1,5 +1,5 @@
 # The node image: ducktape built from the source of one forge commit, run on Debian, home at /data.
-# Built by ops/k8s/deploy from a staged context holding `git archive` of that commit under src/ and git-remote-duck.
+# Built by ops/k8s/deploy from a staged context holding `git archive` of that commit under src/ and a released ducktape as git-remote-duck.
 FROM docker.io/library/rust:1.96.1-trixie AS build
 WORKDIR /src
 COPY src/ .

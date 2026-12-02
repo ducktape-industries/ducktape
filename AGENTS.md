@@ -125,8 +125,9 @@ under `ops/`.
   to land; chief merges one of them only if eddy agrees.
 - `main` moves only on an explicit, user-requested release of `dev`: a forge
   change from `dev` into `main`.
-- A checkout reaches forge through a remote `forge`, with git-remote-duck
-  (release `git-remote-duck-cf039a64`, pinned in `ops/k8s/git-remote-duck`) on `PATH`:
+- A checkout reaches forge through a remote `forge`, with git-remote-duck on
+  `PATH` (a link named `git-remote-duck` to a `ducktape` or `halo` binary, which
+  `make install-node` makes):
   `git remote add forge duck://duckpond-725bcad1/forge/core` and
   `git config duck.duckpond-725bcad1.node https://duckpond.ducktape.industries`.
   `git fetch forge` needs nothing more. A push signs with a git key on a

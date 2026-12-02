@@ -91,7 +91,7 @@ async fn forge(talk: &Talk) -> Result<Forge, String> {
     })
 }
 
-fn machine_of(confined: &Confined, group: Option<Arc<Group>>) -> Machine {
+fn machine_of(confined: &Confined, group: Option<Arc<Group>>, helper: PathBuf) -> Machine {
     Machine {
         read: confined.read.iter().map(PathBuf::from).collect(),
         connect: confined.connect.clone(),
@@ -99,6 +99,7 @@ fn machine_of(confined: &Confined, group: Option<Arc<Group>>) -> Machine {
             .map(|(name, path)| (name.clone(), PathBuf::from(path)))
             .collect(),
         group,
+        helper,
     }
 }
 
@@ -239,12 +240,16 @@ async fn finished(
         Ok(workload) => workload,
         Err(why) => return errored(format!("the run does not read: {why}")),
     };
-    let machine = machine_of(confined, group.clone());
-    if let Some(why) = backend::refuses(&workload, &machine.toolchains) {
-        return errored(why);
-    }
     if let Err(error) = super::group::private_root(root) {
         return errored(format!("the run's folder is not private: {error}"));
+    }
+    let helper = match backend::helper(root, name) {
+        Ok(helper) => helper,
+        Err(why) => return errored(format!("the node keeps no git-remote-duck: {why}")),
+    };
+    let machine = machine_of(confined, group.clone(), helper);
+    if let Some(why) = backend::refuses(&workload, &machine.toolchains) {
+        return errored(why);
     }
     let forge = match forge(talk).await {
         Ok(forge) => forge,

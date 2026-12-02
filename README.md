@@ -31,9 +31,12 @@ cd ducktape
 make install-node
 ```
 
-This puts the `ducktape` binary in `~/.cargo/bin`. `make install` also
-delegates the desktop installation to the pinned checkout of forge's `app`.
-The clone and that checkout need git-remote-duck on `PATH`.
+This puts the `ducktape` binary in `~/.cargo/bin`, with `git-remote-duck` and
+`git-duck` linked to it: `ducktape` and `halo` run as git's remote helper for
+`duck://` links (crates/git-remote-duck) when they are called by either name.
+`make install` also delegates the desktop installation to the pinned checkout
+of forge's `app`. The clone and that checkout need git-remote-duck on `PATH`;
+any link of that name to a released `ducktape` does.
 
 On Linux GNU targets, the node binary links jemalloc for Rust and native
 allocations instead of glibc malloc, which can retain freed buffers in
@@ -1112,7 +1115,9 @@ repository whose `origin` is the forge repository, checked out at the commit
 it names over `git-remote-duck`: with `depth` (a count above 0), that commit
 and the commits under it to that depth alone (`git fetch --depth`), and
 without it every branch fetched into `refs/remotes/origin/*` as a clone has
-them, then the commit. `git-remote-duck` must be on the host's `PATH`; a fetch the
+them, then the commit. The node clones with its own executable as
+`git-remote-duck` (a link it keeps in the placement's `bin/`, put first on the
+run's `PATH` and readable inside it), so no host install is needed; a fetch the
 node cuts (git names an early or unexpected EOF, a reset or refused connection,
 or a 502/503/504) is fetched again after 1 s, doubling to 30 s. A toolchain the
 offer does not name is refused. The host tells the guest `Placing`, `Running`

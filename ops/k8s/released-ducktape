@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Fetches the pinned git-remote-duck release from duckpond's public node as one blob, checks its sha256 and prints the release's name.
-# Usage: ops/k8s/git-remote-duck DEST, where DUCK_NODE overrides the node it reads from.
+# Fetches the pinned x86_64 Linux ducktape from duckpond's public node as one blob, checks its sha256 and writes it to DEST: named git-remote-duck, it is git's helper an image's build stage fetches duck:// dependencies with.
+# Usage: ops/k8s/released-ducktape DEST, where DUCK_NODE overrides the node it reads from; prints the release's name.
 set -euo pipefail
-release=git-remote-duck-cf039a64
-blob=a99bc24703cce0b21c8bf1f459bf1440ec149a57a97089a459d740a0476047b8
-sha256=44cac3c40f343c3c30d9922f39edab9312ee8de1f512d2cb2daed86c9661de0b
+release=ducktape-linux-x86_64-66e1ecce
+blob=a404902a7cce638c01abfabcd13626e5ea5c61ae862d1c7d320ae6b196b9afd5
+sha256=ad38a7d7e1a8d20fa15d47c68394c11f0466c9e41e1f8beaec6ab80d4a184a1f
 node=${DUCK_NODE:-https://duckpond.ducktape.industries}
-dest=${1:?usage: ops/k8s/git-remote-duck DEST}
+dest=${1:?usage: ops/k8s/released-ducktape DEST}
 python3 - "$node" "$blob" "$sha256" "$dest" <<'PY'
 import hashlib
 import os
@@ -19,7 +19,7 @@ ask = urllib.request.Request(
     f"{node}/v1/blob/get",
     data=b"\x00" + bytes.fromhex(blob),
     method="POST",
-    headers={"User-Agent": "ops/k8s/git-remote-duck"},
+    headers={"User-Agent": "ops/k8s/released-ducktape"},
 )
 with urllib.request.urlopen(ask) as answered:
     answer = answered.read()

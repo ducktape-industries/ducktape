@@ -98,12 +98,15 @@ published=${DUCKTAPE_PUBLISHED:?the release channel the node founds from and fet
 web_sha=$(cat "${NEEDS:?the outputs of the web job}/web/web.sha256")
 export DUCKTAPE_WEB_URL="$published/web-$web_sha.tar.zst"
 export DUCKTAPE_WEB_SHA256="$web_sha"
+glibc=2.28
 build=build
-if [[ "$what" == aarch64-unknown-linux-gnu && "$(uname -m)" != aarch64 ]]; then
+target=$what
+if [[ "$what" == *-linux-gnu ]]; then
   build=zigbuild
+  target=$what.$glibc
 fi
 cd "$repo"
-cargo "$build" --locked --release -p node-bin -p halo-bin --target "$what"
+cargo "$build" --locked --release -p node-bin -p halo-bin --target "$target"
 for binary in ducktape halo; do
   name=$binary-$platform
   cp "${CARGO_TARGET_DIR:-$repo/target}/$what/release/$binary" "$out/$name"

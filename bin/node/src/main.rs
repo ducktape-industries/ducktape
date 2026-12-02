@@ -949,13 +949,17 @@ fn raise_open_file_limit() {
     }
 }
 
-fn main() {
+fn main() -> std::process::ExitCode {
+    if let Some(code) = git_remote_duck::helped() {
+        return code;
+    }
     raise_open_file_limit();
     let cli = Cli::parse();
     if let Err(error) = execute(cli) {
         eprintln!("ducktape: {error}");
         std::process::exit(1);
     }
+    std::process::ExitCode::SUCCESS
 }
 
 fn workspace_of(dir: Option<PathBuf>, node_keys: Option<PathBuf>) -> Result<Workspace, String> {

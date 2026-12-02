@@ -61,6 +61,7 @@ members = [
     "crates/ducktape-home",
     "crates/sandbox",
     "crates/halo-node",
+    "crates/git-remote-duck",
     "crates/networking/halo-lane",
     "bin/node",
     "bin/halo",
@@ -179,6 +180,7 @@ sandbox = { path = "crates/sandbox" }
 # the daemon library the `ducktape` binary runs.
 noded = { path = "crates/noded" }
 halo-node = { path = "crates/halo-node" }
+git-remote-duck = { path = "crates/git-remote-duck" }
 halo = { path = "crates/networking/halo" }
 halo-lane = { path = "crates/networking/halo-lane" }
 # the live wire: what a client and a node say over QUIC or a websocket to
@@ -191,6 +193,9 @@ files = { git = "duck://duckpond-725bcad1/forge/programs", rev = "b6e185f3c81d4f
 programs-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "b6e185f3c81d4f360f9085623032f04adafeefa1" }
 programs-sdk = { package = "program", git = "duck://duckpond-725bcad1/forge/programs", rev = "b6e185f3c81d4f360f9085623032f04adafeefa1" }
 ducklink = { git = "duck://duckpond-725bcad1/forge/programs", rev = "b6e185f3c81d4f360f9085623032f04adafeefa1" }
+forge = { git = "duck://duckpond-725bcad1/forge/programs", rev = "b6e185f3c81d4f360f9085623032f04adafeefa1" }
+gitcore = { git = "duck://duckpond-725bcad1/forge/programs", rev = "b6e185f3c81d4f360f9085623032f04adafeefa1" }
+identity = { git = "duck://duckpond-725bcad1/forge/programs", rev = "b6e185f3c81d4f360f9085623032f04adafeefa1" }
 store = { git = "duck://duckpond-725bcad1/forge/programs", rev = "b6e185f3c81d4f360f9085623032f04adafeefa1" }
 identity-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "b6e185f3c81d4f360f9085623032f04adafeefa1" }
 valset-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "b6e185f3c81d4f360f9085623032f04adafeefa1" }

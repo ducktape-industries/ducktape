@@ -114,6 +114,9 @@ struct Confine {
 }
 
 fn main() -> ExitCode {
+    if let Some(code) = git_remote_duck::helped() {
+        return code;
+    }
     let confining = std::env::args_os()
         .nth(1)
         .is_some_and(|verb| verb == "confine");

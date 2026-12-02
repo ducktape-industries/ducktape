@@ -11,4 +11,5 @@ path = "src/main.rs"
 clap = { workspace = true }
 ducktape-home = { workspace = true }
 halo-node = { workspace = true }
+git-remote-duck = { workspace = true }
 node-home = { workspace = true }
