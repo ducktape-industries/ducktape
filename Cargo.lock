@@ -2963,6 +2963,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "ducktape-home",
+ "git-remote-duck",
  "halo-node",
  "node-home",
 ]
@@ -3949,6 +3950,7 @@ dependencies = [
  "files",
  "fixture-wasm",
  "futures",
+ "git-remote-duck",
  "halo-contract",
  "halo-node",
  "hex",
