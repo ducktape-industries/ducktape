@@ -9,11 +9,13 @@ use serde::Deserialize;
 
 use crate::founding::{Founding, Program, View};
 use crate::wire::{
-    CatalogAsk, CatalogPage, Offered, OnboardingAsk, OnboardingFile, OnboardingPage,
+    CatalogAsk, CatalogPage, Offered, OnboardingAsk, OnboardingFile, OnboardingPage, Shape,
+    ShapesAsk,
 };
 use crate::{Error, Result};
 
 pub mod online;
+mod shape;
 
 const FILE: &str = "catalog.toml";
 const GUEST: &str = ".halo.wasm";
@@ -76,6 +78,17 @@ pub fn manifest(folder: &Path) -> Result<PathBuf> {
 
 pub fn offered_in(folder: &Path) -> Result<Vec<Offered>> {
     Ok(Shelf::read(folder)?.offered)
+}
+
+pub fn shapes_in(folder: &Path, asked: &ShapesAsk) -> Result<Vec<Shape>> {
+    let catalog = Catalog::read(folder)?;
+    let wanted = (catalog.programs.iter()).filter(|entry| asked.programs.contains(&entry.id));
+    let mut shapes = Vec::new();
+    for entry in wanted {
+        let code = std::fs::read(catalog.base.join(&entry.code))?;
+        shapes.extend(shape::shape_of(&entry.id, &code));
+    }
+    Ok(shapes)
 }
 
 pub struct Shelf {

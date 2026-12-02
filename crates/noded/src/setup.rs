@@ -1,8 +1,8 @@
 //! A workspace that has neither founded nor joined a network: the node prints a setup code and
 //! answers only setup asks, each sealed under that code, until an app founds a network with its
 //! key as the founder, or joins one with this node as a halo node and its key as the operator.
-use std::net::{Ipv4Addr, SocketAddr, TcpListener as Bound, UdpSocket};
 use std::future::Future;
+use std::net::{Ipv4Addr, SocketAddr, TcpListener as Bound, UdpSocket};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -113,6 +113,13 @@ pub async fn set_up<E: Context>(
             SetupAsk::Catalog => match fetched(programs, online.newest()).await {
                 Ok(folder) => match crate::catalog::offered_in(&folder) {
                     Ok(offered) => SetupAnswer::Catalog(offered),
+                    Err(error) => SetupAnswer::Refused(error.to_string()),
+                },
+                Err(error) => SetupAnswer::Refused(error.to_string()),
+            },
+            SetupAsk::Shapes(asked) => match fetched(programs, online.newest()).await {
+                Ok(folder) => match crate::catalog::shapes_in(&folder, &asked) {
+                    Ok(shapes) => SetupAnswer::Shapes(shapes),
                     Err(error) => SetupAnswer::Refused(error.to_string()),
                 },
                 Err(error) => SetupAnswer::Refused(error.to_string()),
@@ -253,7 +260,9 @@ async fn fetched(
     match programs {
         Programs::Folder(folder) => Ok(folder.clone()),
         Programs::Released => {
-            let shelf = released.await.map_err(|refusal| Error::Setup(refusal.sentence))?;
+            let shelf = released
+                .await
+                .map_err(|refusal| Error::Setup(refusal.sentence))?;
             Ok(shelf.folder().to_owned())
         }
     }

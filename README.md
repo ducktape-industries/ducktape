@@ -466,6 +466,11 @@ the release channel's newest programs pack (the pack `/v1/catalog` offers, so
 an app seeds a new network with what the channel publishes now, not with what
 this binary was built with), in path order with their bytes, and `next` naming
 the last one when more follow; a pack without `onboarding/` answers none.
+`Shapes { programs }` answers, for each of the named programs that pack offers,
+its op, its query and its reply as its code's `ducktape.schema` section declares them, each
+the borsh of a schema container holding only the definitions that root reaches,
+so an app checks it speaks the pack's programs before it founds with them; a
+program the pack does not offer, or whose code carries no schema, is left out.
 `Found { network, time, founder, halo, picked }` founds the network from
 a programs folder (its `agent-ready.toml`, else its `founding.toml`), keeping of
 what the catalog offers only `picked`, every required program and all they need

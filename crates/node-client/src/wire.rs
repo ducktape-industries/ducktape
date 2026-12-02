@@ -221,12 +221,28 @@ pub struct OnboardingFile {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct ShapesAsk {
+    pub programs: Vec<String>,
+}
+
+/// A program's op, query and reply as the pack's code declares them: each the borsh of a
+/// `BorshSchemaContainer` holding the definitions that root reaches.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct Shape {
+    pub id: String,
+    pub op: Vec<u8>,
+    pub query: Vec<u8>,
+    pub reply: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub enum SetupAsk {
     Facts,
     Found(Found),
     Join(Join),
     Catalog,
     Onboarding(OnboardingAsk),
+    Shapes(ShapesAsk),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -246,6 +262,7 @@ pub enum SetupAnswer {
     },
     Catalog(Vec<Offered>),
     Onboarding(OnboardingPage),
+    Shapes(Vec<Shape>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
