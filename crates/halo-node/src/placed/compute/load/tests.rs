@@ -1,6 +1,9 @@
+use std::time::Duration;
+
 use super::*;
 
 const GIB: u64 = 1 << 30;
+const EVERY_CORE: u64 = 64;
 
 fn queued(ids: &[u64]) -> Vec<Candidate> {
     ids.iter()
@@ -21,10 +24,14 @@ fn free(cores: u64, memory: u64) -> Free {
 }
 
 fn running(runs: u64, measured: u64, starting: u64) -> Running {
+    let busy = std::iter::repeat_n(EVERY_CORE, runs as usize)
+        .chain(std::iter::repeat_n(0, starting as usize))
+        .collect();
     Running {
         runs,
         measured,
         starting,
+        busy,
     }
 }
 
@@ -53,6 +60,7 @@ fn a_cold_node_with_a_deep_queue_takes_one_run_and_then_as_many_as_it_runs_measu
     let warm = Largest {
         peak: GIB,
         tree: GIB,
+        cores: 0,
     };
     let four = admitted(&free(64, 100 * GIB), warm, running(4, 4, 0), &[], &deep);
     assert_eq!(four, [1, 2, 3, 4]);
@@ -93,6 +101,7 @@ fn available_memory_covers_each_run_at_the_largest_peak_and_an_evicted_run_at_it
     let largest = Largest {
         peak: 10 * GIB,
         tree: GIB,
+        cores: 0,
     };
     let deep = queued(&[1, 2, 3, 4]);
     let taken = admitted(&free(64, 35 * GIB), largest, running(4, 4, 0), &[], &deep);
@@ -123,6 +132,7 @@ fn free_disk_covers_each_run_at_the_largest_work_tree() {
     let largest = Largest {
         peak: 0,
         tree: 100 * GIB,
+        cores: 0,
     };
     let tight = Free {
         disk: Some(250 * GIB),
@@ -218,4 +228,87 @@ fn a_full_total_reads_from_the_full_line_of_a_pressure_file_alone() {
         full_total("some avg10=0.00 avg60=0.00 avg300=0.00 total=1\n"),
         None
     );
+}
+
+#[test]
+fn each_run_holds_the_busiest_runs_cores_so_a_node_takes_only_what_its_idle_cores_serve() {
+    let busy = Largest {
+        peak: GIB,
+        tree: GIB,
+        cores: 27,
+    };
+    let deep = queued(&[1, 2, 3, 4]);
+    let taken = admitted(&free(64, 100 * GIB), busy, running(4, 4, 0), &[], &deep);
+    assert_eq!(taken, [1, 2], "64 idle cores serve two runs of 27");
+    let unstarted = queued(&[90]);
+    let taken = admitted(
+        &free(64, 100 * GIB),
+        busy,
+        running(4, 4, 0),
+        &unstarted,
+        &deep,
+    );
+    assert_eq!(taken, [1], "a run not started yet holds its 27 cores");
+    let saturated = admitted(&free(20, 100 * GIB), busy, running(3, 3, 0), &[], &deep);
+    assert!(saturated.is_empty(), "20 idle cores serve no run of 27");
+}
+
+#[test]
+fn a_node_that_runs_nothing_takes_one_run_while_a_core_is_idle() {
+    let busy = Largest {
+        peak: GIB,
+        tree: GIB,
+        cores: 56,
+    };
+    let deep = queued(&[1, 2]);
+    let idle = admitted(&free(50, 100 * GIB), busy, running(0, 0, 0), &[], &deep);
+    assert_eq!(idle, [1]);
+    let full = admitted(&free(0, 100 * GIB), busy, running(0, 0, 0), &[], &deep);
+    assert!(full.is_empty());
+}
+
+#[test]
+fn a_run_that_spawned_holds_the_cores_it_has_not_yet_shown_busy() {
+    let busy = Largest {
+        peak: GIB,
+        tree: GIB,
+        cores: 56,
+    };
+    let deep = queued(&[1, 2]);
+    let spawned = Running {
+        runs: 1,
+        measured: 1,
+        starting: 0,
+        busy: vec![0],
+    };
+    let taken = admitted(&free(60, 100 * GIB), busy, spawned, &[], &deep);
+    assert!(taken.is_empty(), "60 idle cores less the 56 it holds");
+    let linking = Running {
+        runs: 1,
+        measured: 1,
+        starting: 0,
+        busy: vec![1],
+    };
+    let wide = Largest { cores: 27, ..busy };
+    let taken = admitted(&free(63, 100 * GIB), wide, linking, &[], &deep);
+    assert_eq!(taken, [1], "63 idle cores less the 26 a one-core run holds");
+}
+
+#[test]
+fn a_run_keeps_as_many_cores_busy_as_its_tree_ticked_over_the_beat() {
+    let at = Instant::now();
+    let before = Sample { at, ticks: 1000 };
+    let now = Sample {
+        at: at + Duration::from_secs(2),
+        ticks: 1430,
+    };
+    assert_eq!(cores_used(before, now, 100), Some(3), "430 ticks over 200");
+    assert_eq!(cores_used(before, before, 100), None);
+}
+
+#[test]
+fn a_process_counts_its_own_ticks_and_those_of_the_children_it_reaped() {
+    let stat = "4242 (rustc (x) y) R 1 4242 4242 0 -1 4194560 100 0 0 0 1500 250 7 3 20 0 56 0 987654 1000 200";
+    assert_eq!(stat_ticks(stat), Some(1760));
+    assert_eq!(stat_ticks("4242 (gone"), None);
 }

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use abi::role::halo::{
     Admit, Confined, Ended, Phase, PlacementId, ProcessAsk, Started, Stopped, Waited,
@@ -360,18 +360,33 @@ impl Processes {
             running.runs += u64::from(tracked.running());
             running.measured += u64::from(measured);
             running.starting += u64::from(tracked.starting());
+            let confined = tracked.running() || tracked.starting();
+            if confined {
+                running.busy.push(tracked.cores());
+            }
         }
         running
     }
 
     fn beat(&self, run: &Confining) {
-        if let Some(bytes) = run.tracked.group().and_then(load::tree_resident) {
-            run.tracked.sampled(bytes);
-            self.0.seen.peaked(bytes);
+        if let Some(group) = run.tracked.group() {
+            self.measure(run, group);
         }
         match &self.0.eviction {
             Eviction::On(group) => self.evict_under_stall(group),
             Eviction::Off | Eviction::Refused(_) => {}
+        }
+    }
+
+    fn measure(&self, run: &Confining, group: u32) {
+        if let Some(bytes) = load::tree_resident(group) {
+            run.tracked.sampled(bytes);
+            self.0.seen.peaked(bytes);
+        }
+        let ticks = load::tree_ticks(group);
+        let cores = ticks.and_then(|ticks| run.tracked.ran(ticks, Instant::now()));
+        if let Some(cores) = cores {
+            self.0.seen.used(cores);
         }
     }
 
