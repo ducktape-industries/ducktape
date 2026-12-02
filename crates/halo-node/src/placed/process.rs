@@ -21,9 +21,9 @@ use tokio::sync::{oneshot, watch};
 use super::compute::Talk;
 use super::compute::backend::log_end;
 use super::compute::cache::Cache;
-use super::compute::cgroup::{Eviction, Group};
+use super::compute::cgroup::Eviction;
 use super::compute::decide::{Ending, last_line};
-use super::compute::load::{self, Evictable, Free, Running, Seen, Stall, Tracked};
+use super::compute::load::{self, Evictable, Free, Pressure, Running, Seen, Stall, Tracked};
 use super::compute::run::{self as confined_run, Asked, Heard};
 
 struct Run {
@@ -335,7 +335,7 @@ impl Processes {
         let free = Free {
             idle_cores,
             memory: load::memory_available(),
-            memory_stalled: load::memory_stalled(),
+            memory_stalled: self.looked_at_stall(),
             disk: load::disk_free(dir),
         };
         let largest = self.0.seen.largest();
@@ -368,10 +368,7 @@ impl Processes {
         if let Some(group) = run.tracked.group() {
             self.measure(run, group);
         }
-        match &self.0.eviction {
-            Eviction::On(group) => self.evict_under_stall(group),
-            Eviction::Off | Eviction::Refused(_) => {}
-        }
+        self.looked_at_stall();
     }
 
     fn measure(&self, run: &Confining, group: u32) {
@@ -386,20 +383,28 @@ impl Processes {
         }
     }
 
-    fn evict_under_stall(&self, group: &Group) {
-        let Ok(full) = group.full_total() else {
-            return;
+    fn looked_at_stall(&self) -> bool {
+        let Some(full) = self.0.eviction.full_total() else {
+            return false;
         };
-        let running = self.evictables();
-        let evicted = {
+        let running = match &self.0.eviction {
+            Eviction::On(_) => self.evictables(),
+            Eviction::Off | Eviction::Refused(_) => Vec::new(),
+        };
+        let (stalled, evicted) = {
             let mut stall = self.0.stall.lock().unwrap_or_else(PoisonError::into_inner);
-            let (next, evicted) = stall.looked(full, &running);
+            let now = Pressure {
+                full,
+                at: Instant::now(),
+            };
+            let (next, evicted) = stall.looked(now, &running);
             *stall = next;
-            evicted
+            (next.stalled(), evicted)
         };
         if let Some(number) = evicted {
             self.evict(number);
         }
+        stalled
     }
 
     fn evictables(&self) -> Vec<Evictable> {

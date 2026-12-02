@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use abi::role::halo::Candidate;
 
@@ -220,39 +220,77 @@ pub fn victim(running: &[Evictable]) -> Option<u64> {
         .max()
 }
 
+const STALL_WINDOW: Duration = Duration::from_secs(10);
+const STALL_PERCENT: u128 = 60;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pressure {
+    pub full: u64,
+    pub at: Instant,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Stall {
-    #[default]
-    Unseen,
-    Seen(u64),
-    Evicting(u64),
+pub struct Stall {
+    baseline: Option<Pressure>,
+    stalled: bool,
+    evicting: Option<u64>,
 }
 
 impl Stall {
-    pub fn looked(self, full: u64, running: &[Evictable]) -> (Stall, Option<u64>) {
-        match self {
-            Stall::Unseen => (Stall::Seen(full), None),
-            Stall::Seen(before) => stalled_since(before, full, running),
-            Stall::Evicting(number) => still_evicting(number, running),
+    pub fn stalled(&self) -> bool {
+        self.stalled
+    }
+
+    pub fn looked(self, now: Pressure, running: &[Evictable]) -> (Stall, Option<u64>) {
+        match (self.evicting, self.baseline) {
+            (Some(number), _) => still_evicting(self, number, now, running),
+            (None, None) => (self.based(now), None),
+            (None, Some(before)) => stalled_since(self, before, now, running),
+        }
+    }
+
+    fn based(self, now: Pressure) -> Stall {
+        Stall {
+            baseline: Some(now),
+            evicting: None,
+            ..self
         }
     }
 }
 
-fn still_evicting(number: u64, running: &[Evictable]) -> (Stall, Option<u64>) {
+fn still_evicting(
+    stall: Stall,
+    number: u64,
+    now: Pressure,
+    running: &[Evictable],
+) -> (Stall, Option<u64>) {
     let open = running.iter().any(|run| run.number == number);
     match open {
-        true => (Stall::Evicting(number), None),
-        false => (Stall::Unseen, None),
+        true => (stall, None),
+        false => (stall.based(now), None),
     }
 }
 
-fn stalled_since(before: u64, full: u64, running: &[Evictable]) -> (Stall, Option<u64>) {
-    let stalled = full > before;
-    let chosen = victim(running).filter(|_| stalled);
-    match chosen {
-        Some(number) => (Stall::Evicting(number), Some(number)),
-        None => (Stall::Seen(full), None),
+fn stalled_since(
+    stall: Stall,
+    before: Pressure,
+    now: Pressure,
+    running: &[Evictable],
+) -> (Stall, Option<u64>) {
+    let window = now.at.saturating_duration_since(before.at);
+    let measured = window >= STALL_WINDOW;
+    if !measured {
+        return (stall, None);
     }
+    let full = u128::from(now.full.saturating_sub(before.full));
+    let stalled = full.saturating_mul(100) > window.as_micros().saturating_mul(STALL_PERCENT);
+    let evicting = victim(running).filter(|_| stalled);
+    let next = Stall {
+        baseline: Some(now),
+        stalled,
+        evicting,
+    };
+    (next, evicting)
 }
 
 pub fn cpu_times() -> Option<CpuTimes> {
@@ -309,23 +347,14 @@ pub fn memory_available() -> Option<u64> {
     Some(kib.saturating_mul(1024))
 }
 
-fn pressure(kind: &str) -> Option<String> {
-    let pressure = std::fs::read_to_string("/proc/pressure/memory").ok()?;
-    let line = pressure.lines().find_map(|line| line.strip_prefix(kind))?;
-    Some(line.to_owned())
-}
-
 fn field<'a>(line: &'a str, name: &str) -> Option<&'a str> {
     line.split_whitespace()
         .find_map(|part| part.strip_prefix(name)?.strip_prefix('='))
 }
 
-pub fn memory_stalled() -> bool {
-    let some = pressure("some ");
-    let avg10 = some.as_deref().and_then(|line| field(line, "avg10"));
-    avg10
-        .and_then(|avg10| avg10.parse::<f64>().ok())
-        .is_some_and(|avg10| avg10 > 0.0)
+pub fn host_full_total() -> Option<u64> {
+    let pressure = std::fs::read_to_string("/proc/pressure/memory").ok()?;
+    full_total(&pressure)
 }
 
 pub fn full_total(text: &str) -> Option<u64> {

@@ -177,30 +177,74 @@ fn the_newest_evictable_run_goes_and_the_oldest_never() {
 }
 
 #[test]
-fn a_full_stall_evicts_one_run_and_looks_again_only_once_it_is_reaped() {
+fn a_full_stall_past_its_level_over_a_window_shuts_admission_and_evicts_one_run_at_a_time() {
     let run = |number: u64, evictable: bool| Evictable { number, evictable };
     let both = [run(1, true), run(2, true)];
-    let (stall, evicted) = Stall::Unseen.looked(100, &both);
-    assert_eq!((stall, evicted), (Stall::Seen(100), None));
-    let (stall, evicted) = stall.looked(100, &both);
-    assert_eq!((stall, evicted), (Stall::Seen(100), None));
-    let (stall, evicted) = stall.looked(150, &both);
-    assert_eq!((stall, evicted), (Stall::Evicting(2), Some(2)));
+    let start = Instant::now();
+    let at = |secs: u64, full: u64| Pressure {
+        full,
+        at: start + Duration::from_secs(secs),
+    };
+    let seen = |baseline: Pressure, stalled: bool| Stall {
+        baseline: Some(baseline),
+        stalled,
+        evicting: None,
+    };
+    let (stall, evicted) = Stall::default().looked(at(0, 100), &both);
+    assert_eq!((stall, evicted), (seen(at(0, 100), false), None));
+    let (stall, evicted) = stall.looked(at(5, 4_000_100), &both);
+    assert_eq!(
+        (stall, evicted),
+        (seen(at(0, 100), false), None),
+        "a window shorter than ten seconds keeps its baseline"
+    );
+    let (stall, evicted) = stall.looked(at(10, 6_000_100), &both);
+    assert_eq!(
+        (stall, evicted),
+        (seen(at(10, 6_000_100), false), None),
+        "sixty percent is not past the level"
+    );
+    let (stall, evicted) = stall.looked(at(20, 6_000_101), &both);
+    assert_eq!(
+        (stall, evicted),
+        (seen(at(20, 6_000_101), false), None),
+        "a microsecond's rise is no stall"
+    );
+    let (stall, evicted) = stall.looked(at(30, 12_000_102), &both);
+    let evicting = Stall {
+        baseline: Some(at(30, 12_000_102)),
+        stalled: true,
+        evicting: Some(2),
+    };
+    assert_eq!((stall, evicted), (evicting, Some(2)));
+    assert!(stall.stalled(), "a stalled computer takes no new runs");
     let going = [run(1, true), run(2, false)];
-    let (stall, evicted) = stall.looked(300, &going);
+    let (stall, evicted) = stall.looked(at(40, 22_000_102), &going);
+    assert_eq!((stall, evicted), (evicting, None), "one at a time");
+    let (stall, evicted) = stall.looked(at(50, 32_000_102), &[run(1, true)]);
     assert_eq!(
         (stall, evicted),
-        (Stall::Evicting(2), None),
-        "one at a time"
+        (seen(at(50, 32_000_102), true), None),
+        "a fresh baseline once it is gone, still stalled until a window says otherwise"
     );
-    let (stall, evicted) = stall.looked(400, &[run(1, true)]);
+    let (stall, evicted) = stall.looked(at(55, 33_000_102), &[run(1, true)]);
     assert_eq!(
         (stall, evicted),
-        (Stall::Unseen, None),
-        "a fresh baseline once it is gone"
+        (seen(at(50, 32_000_102), true), None),
+        "a short window keeps the stall it measured last"
     );
-    let (stall, evicted) = stall.looked(400, &[run(1, true)]);
-    assert_eq!((stall, evicted), (Stall::Seen(400), None));
+    let (stall, evicted) = stall.looked(at(60, 42_000_102), &[run(1, true)]);
+    assert_eq!(
+        (stall, evicted),
+        (seen(at(60, 42_000_102), true), None),
+        "the oldest run is never evicted"
+    );
+    let (stall, evicted) = stall.looked(at(70, 43_000_102), &[]);
+    assert_eq!(
+        (stall, evicted),
+        (seen(at(70, 43_000_102), false), None),
+        "a window under the level opens admission again"
+    );
 }
 
 #[test]

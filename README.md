@@ -1079,18 +1079,22 @@ it when its host admits it. On each head the guest asks the host `process`
 the host answers which it takes now by what the computer has free: idle cores
 for each at the most a run on it kept busy (one before it measured any; a run
 it runs holds what it may still take of that), available memory at the largest peak a run on it reached (an evicted
-run at its own peak) while memory pressure (`/proc/pressure/memory` `some
-avg10`) is 0, free disk at the largest work tree a run left, and no more new
+run at its own peak) while the runs' memory is not stalled (below), free disk at the largest work tree a run left, and no more new
 runs than it runs measured now, at least one; a computer that measures none of
 this takes one run when it runs none. The guest hands each claimed run to the
 host as one `process` `Evictable` ask (`Confined` for a run evicted once, which
 is never evicted) that carries the run and the offer's confinement. The host
 starts every confined run in `runs`, a cgroup v2 child of the halo's own
 cgroup, so the runs' memory stalls are counted apart from the rest of the
-computer's. When the `full` total of that child's `memory.pressure` grew since
-the last beat, the host stops the newest `Evictable` run (never its oldest) and
-answers `Evicted` with its peak and log tail, and compute puts it back in its
-queue under the same id; it looks again once that run is reaped. A halo reads
+computer's. The host keeps one memory stall, read from the `full` total of that
+child's `memory.pressure` (of `/proc/pressure/memory` on a computer that does
+not evict) at each beat and each admission: it is stalled when that total grew
+by more than 60% of a window of at least 10 seconds since its baseline
+(systemd-oomd's default limit over PSI's 10-second window), and stays so until
+a window measures under that level. A stalled computer takes no new runs, and
+one that evicts stops the newest `Evictable` run (never its oldest) and answers
+`Evicted` with its peak and log tail, and compute puts it back in its queue
+under the same id; it takes a fresh baseline once that run is reaped. A halo reads
 once, as it starts, whether its computer runs confined work: Linux; `bwrap` on
 its `PATH` that gives a run its own `/proc` (it runs `true` in the run's
 namespaces); `git` and `git-remote-duck` on its `PATH`; and, while it evicts,
