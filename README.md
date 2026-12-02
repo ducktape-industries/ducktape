@@ -666,7 +666,10 @@ the network through and its `owner` (the account that owns it and alone places
 on it) from the workspace's `halo-node.toml`, which setup's Join writes, and
 `--chain-id`, `--peers <host:port>,<host:port>` and `--owner` override them;
 `--http`, `--halo` and `--log` override the workspace's `node.toml`, and `--web`
-names a folder holding the web app it serves. A peer is a halo `host:port`,
+names a folder holding the web app it serves. `--relay <host:port>` binds a
+listener of its own that serves halo's WebSocket relay (`/v1/halo`) and
+nothing else, so a tunnel carries other keys' halo links to it without reaching
+the node API on `--http`. A peer is a halo `host:port`,
 reached over UDP, or a node's `wss://` (or `ws://`) address, reached as QUIC in
 a WebSocket, which is how a validator whose host name resolves only to a proxy
 that carries no UDP is reached. It keeps every relay it has known in

@@ -26,6 +26,12 @@ struct Cli {
         help = "the UDP address halo binds [default: the workspace's node.toml]"
     )]
     halo: Option<SocketAddr>,
+    #[arg(
+        long,
+        help = "an HTTP address it serves halo's own WebSocket relay on and nothing else, for a \
+                tunnel to carry other keys' halo links to it [default: none]"
+    )]
+    relay: Option<SocketAddr>,
     #[arg(long, help = "the log filter [default: the workspace's node.toml]")]
     log: Option<String>,
     #[arg(long, help = "a folder holding the web app to serve")]
@@ -157,13 +163,25 @@ fn execute(cli: Cli) -> Result<(), String> {
         joined(&workspace, node, bootstrap.owner)?;
     }
     match cli.verb {
-        Some(Verb::Service(verb)) => {
-            serviced(&workspace, &flags, &bootstrap, cli.web.as_deref(), verb)
-        }
+        Some(Verb::Service(verb)) => serviced(
+            &workspace,
+            &flags,
+            &bootstrap,
+            cli.web.as_deref(),
+            cli.relay,
+            verb,
+        ),
         None => {
             let page = cli.web.map(Page::Folder);
             let http = service::activated_http()?;
-            halo_node::process::run(&workspace, page.as_ref(), &flags, &bootstrap, http)
+            halo_node::process::run(
+                &workspace,
+                page.as_ref(),
+                &flags,
+                &bootstrap,
+                http,
+                cli.relay,
+            )
         }
     }
 }
@@ -184,12 +202,13 @@ fn serviced(
     flags: &Settings,
     bootstrap: &Bootstrap,
     web: Option<&Path>,
+    relay: Option<SocketAddr>,
     verb: ServiceVerb,
 ) -> Result<(), String> {
     let dir = service::workspace_dir(workspace.dir())?;
     let id = service::service_id(&dir);
     match verb {
-        ServiceVerb::Install => install(workspace, flags, bootstrap, web, &dir, id),
+        ServiceVerb::Install => install(workspace, flags, bootstrap, web, relay, &dir, id),
         ServiceVerb::Status => service::status(&id).map(|standing| println!("{standing}")),
         ServiceVerb::Stop => service::stop(&id),
         ServiceVerb::Uninstall => service::uninstall(&id),
@@ -201,6 +220,7 @@ fn install(
     flags: &Settings,
     bootstrap: &Bootstrap,
     web: Option<&Path>,
+    relay: Option<SocketAddr>,
     dir: &Path,
     id: String,
 ) -> Result<(), String> {
@@ -223,6 +243,9 @@ fn install(
     }
     if let Some(halo) = flags.halo {
         arguments.extend(["--halo".to_owned(), halo.to_string()]);
+    }
+    if let Some(relay) = relay {
+        arguments.extend(["--relay".to_owned(), relay.to_string()]);
     }
     if let Some(log) = &flags.log {
         arguments.extend(["--log".to_owned(), log.clone()]);

@@ -15,7 +15,7 @@ commonware-cryptography = { workspace = true }
 commonware-runtime = { workspace = true }
 halo-lane = { workspace = true }
 futures = { workspace = true }
-halo = { workspace = true }
+halo = { workspace = true, features = ["http"] }
 hex = "0.4"
 host = { workspace = true }
 ignore = "0.4"

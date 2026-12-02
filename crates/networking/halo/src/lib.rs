@@ -13,6 +13,8 @@ pub mod plane;
 pub mod quic;
 pub mod reach;
 pub mod relay;
+#[cfg(feature = "http")]
+pub mod served;
 #[cfg(feature = "sim")]
 pub mod sim;
 mod traffic;
@@ -35,6 +37,8 @@ pub use plane::{Datagrams, Inbound, Plane, Refusal, Streams, Taken};
 pub use quic::Udp;
 pub use reach::{Https, RELAY_ROUTE, Reach, Reached, SEEN_ROUTE};
 pub use relay::Pipe;
+#[cfg(feature = "http")]
+pub use served::Relaying;
 pub use transport::{Error, Transport};
 
 const EGRESS_BURST: u64 = 256 << 10;

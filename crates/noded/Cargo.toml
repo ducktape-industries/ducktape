@@ -24,7 +24,7 @@ consensus = { workspace = true }
 fluent31 = { workspace = true }
 futures = { workspace = true }
 governor = { workspace = true }
-halo = { workspace = true }
+halo = { workspace = true, features = ["http"] }
 hex = "0.4"
 # the identity Admission the node's key signs to consent to an account
 identity-contract = { workspace = true }

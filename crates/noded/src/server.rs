@@ -1877,42 +1877,7 @@ async fn live_socket<E: Context>(ctx: Ctx<E>, upgrade: WebSocketUpgrade) -> Resp
 }
 
 async fn halo_relay<E: Context>(ctx: Ctx<E>, upgrade: WebSocketUpgrade) -> Response {
-    let halo = ctx.halo();
-    upgrade.on_upgrade(move |socket| relayed(socket, halo))
-}
-
-async fn relayed(socket: WebSocket, halo: Arc<halo::Halo>) {
-    if let Err(error) = halo.relayed(piped(socket)).await {
-        tracing::debug!(
-            target: "ducktape::halo",
-            %error,
-            reason = "unrelayed",
-            "a halo link carried on this node's http did not come up"
-        );
-    }
-}
-
-fn piped(socket: WebSocket) -> halo::Pipe {
-    let (sink, stream) = socket.split();
-    let send = sink
-        .sink_map_err(std::io::Error::other)
-        .with(|packet: Bytes| {
-            futures::future::ready(Ok::<Message, std::io::Error>(Message::Binary(packet)))
-        });
-    let recv = stream.filter_map(|message| {
-        futures::future::ready(match message {
-            Ok(Message::Binary(packet)) => Some(Ok(packet)),
-            Ok(Message::Ping(_) | Message::Pong(_)) => None,
-            Ok(Message::Text(_) | Message::Close(_)) => {
-                Some(Err(std::io::ErrorKind::ConnectionAborted.into()))
-            }
-            Err(error) => Some(Err(std::io::Error::other(error))),
-        })
-    });
-    halo::Pipe {
-        send: Box::pin(send),
-        recv: Box::pin(recv),
-    }
+    ctx.halo().relaying().upgraded(upgrade)
 }
 
 const CLIENT_IP: &str = "cf-connecting-ip";

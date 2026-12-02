@@ -62,11 +62,13 @@ fn accepted(named: Option<&[String]>) -> Result<Vec<Capability>> {
     named.iter().map(grant).collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn serve<E: commonware_runtime::Metrics>(
     context: &E,
     workspace: Workspace,
     halo_node: HaloNode,
     http: std::net::TcpListener,
+    relay: Option<std::net::TcpListener>,
     udp: std::net::UdpSocket,
     listed: tokio::sync::watch::Sender<bool>,
     _hold: node_home::Hold,
@@ -139,6 +141,7 @@ pub async fn serve<E: commonware_runtime::Metrics>(
         )
     });
     let lost = mesh.halo.endpoint_lost();
+    let relaying = mesh.halo.relaying();
     tokio::select! {
         () = lost => {
             tracing::error!(
@@ -149,9 +152,19 @@ pub async fn serve<E: commonware_runtime::Metrics>(
             Err(Error::EndpointLost)
         }
         served = serving => served.map_err(Error::from),
+        relayed = relayed(relay, relaying) => relayed,
         kept = mesh.keep(client) => kept,
         hosted = placed::hosted(host) => hosted,
     }
+}
+
+async fn relayed(relay: Option<std::net::TcpListener>, relaying: halo::Relaying) -> Result<()> {
+    let Some(relay) = relay else {
+        return std::future::pending().await;
+    };
+    relay.set_nonblocking(true)?;
+    let listener = tokio::net::TcpListener::from_std(relay)?;
+    relaying.serve(listener).await.map_err(Error::from)
 }
 
 fn listed_route(listing: tokio::sync::watch::Receiver<bool>) -> Router {

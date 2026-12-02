@@ -4,10 +4,12 @@ edition.workspace = true
 version.workspace = true
 
 [features]
+http = ["dep:axum"]
 sim = []
 
 [dependencies]
 abi = { workspace = true }
+axum = { version = "0.8", features = ["ws"], optional = true }
 borsh = { workspace = true }
 bytes = "1"
 commonware-codec = { workspace = true }
@@ -25,6 +27,6 @@ tracing = { workspace = true }
 x509-parser = { workspace = true }
 
 [dev-dependencies]
-halo = { workspace = true, features = ["sim"] }
+halo = { workspace = true, features = ["http", "sim"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }
 tracing-subscriber = "0.3"
