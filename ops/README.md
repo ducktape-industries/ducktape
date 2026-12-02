@@ -569,7 +569,9 @@ up; `BOOT_BOUND` (seconds) bounds a boot that hangs. On a compute machine:
   When it ends, `log` goes into files at
   `/shared/actions/<repo>/<commit>/<workflow>/<job>-<attempt>/log`, every
   other output is put as a blob of kind `output` in one bundle and recorded
-  with actions `Outputs`, and the check is reported: passed, failed when a
+  with actions `Outputs` (once files holds the log's chunks and actions the
+  outputs, the relay sends blobs `Taken` for them as the account that put
+  them, so their bundle lets go), and the check is reported: passed, failed when a
   step exited non-zero, errored otherwise. A check that runs past its job's
   `timeout-minutes` (actions `Query::TimeLimit`, read when it is claimed, its
   deadline counted from then and set again when the relay restarts) is sent a

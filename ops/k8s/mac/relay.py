@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # The mac service's relay, the egress service `mac`: agents' runs (a phone build of a forge commit, then a UI script in the iOS simulator) held on the cluster for a Mac that dials out to it, pulls them and sends back their states and outputs.
-# A run's script and media are read from files when it is asked for, its source is bundled from forge for the Mac, its outputs go into files in one commit, and one post says it ended. With MAC_LABELS it is also an actions runner for the Mac: it claims the checks those labels cover while the Mac is idle and reports them.
+# A run's script and media are read from files when it is asked for, its source is bundled from forge for the Mac, its outputs go into files in one commit, and one post says it ended. With MAC_LABELS it is also an actions runner for the Mac: it claims the checks those labels cover while the Mac is idle and reports them. Once files or actions holds what it put, Taken ends its upload bundles' custody.
 # ops/k8s/mac/mac.yaml runs it, relay-test.py tests it, and ops/mac/mac.py is the Mac's side.
 import calendar
 import hmac
@@ -99,6 +99,7 @@ CHUNK_SIZE = 1 << 20
 KEEPALIVE = (10, 5, 3)
 HASHES = {"sha256": (0, 32), "sha1": (1, 20)}
 ACTIONS = "actions"
+BLOBS = "blobs"
 OUTPUT = "output"
 LOG = "log"
 FOLLOW_PAUSE = 5
@@ -238,6 +239,10 @@ def actions_outputs(check, files):
 
 def actions_check(check):
     return u8(0) + u64(check)
+
+
+def blobs_taken(blobs):
+    return u8(2) + borsh_vec([blob_id(blob) for blob in blobs])
 
 
 def actions_queued(after):
@@ -1337,6 +1342,8 @@ class Service:
                 return self.unsent(name, sentence)
             if outcome == "rejected":
                 notes.append(f"its outputs were not recorded: {reason}: {sentence}")
+            else:
+                self.taken(blobs)
         state = {"succeeded": "passed", "failed": "failed" if final.get("exit") is not None or final.get("past_its_limit") else "errored"}.get(final["state"], "errored")
         summary = "; ".join(part for part in (final.get("reason") or "every step passed", *notes) if part)
         unreported, rejected = self.reported_now(final["check"], state, summary, log)
@@ -1378,6 +1385,7 @@ class Service:
             outcome, reason, sentence = receipt(self.signer.submit(FILES_PROGRAM, commit(base)))
             match outcome:
                 case "applied":
+                    self.taken([blob for blobs in chunks.values() for blob in blobs])
                     return None
                 case "rejected" if moved_under(outcome, reason, sentence):
                     say("mac_recommitted", reason="files_moved", detail=json.dumps(f"{reason}: {sentence}"))
@@ -1385,6 +1393,13 @@ class Service:
                     return "refused", f"files refused the write: {reason}: {sentence}"
                 case _:
                     return "unsent", f"the write was not sent: {sentence}"
+
+    def taken(self, blobs):
+        if not blobs:
+            return
+        outcome, reason, sentence = receipt(self.signer.submit(BLOBS, blobs_taken(blobs)))
+        if outcome != "applied":
+            say("mac_untaken", blobs=len(blobs), reason=reason or outcome, detail=json.dumps(sentence))
 
     def chunked(self, files):
         pieces = [(path, data[start : start + CHUNK_SIZE]) for path, data in files for start in range(0, len(data), CHUNK_SIZE)]
