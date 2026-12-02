@@ -1,7 +1,7 @@
 // A blob a client is pulling when a block needs it: the block's fetch takes the pull over on its
 // own task, at its own class, even when the client's task never runs again.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::future::Future as _;
 use std::pin::pin;
 use std::sync::Arc;
@@ -13,9 +13,10 @@ use commonware_runtime::{Runner as _, Supervisor as _, tokio as runtime};
 use halo::{Class, Halo, Lane, Queues, Seat};
 
 use super::{
-    Config, Kept, Parted, Service, Source, TransferFailure, Turn, answer, generation_path, seed,
+    Config, Due, Kept, Parted, Service, Source, TransferFailure, Turn, answer, generation_path,
+    seed,
 };
-use crate::contract::{Bundle, Custody, Entry, LANE};
+use crate::contract::{Bundle, Custody, Entry, LANE, bundle_key};
 use crate::{Blobs, frame, id_of};
 
 mod recovery;
@@ -941,5 +942,105 @@ fn an_entry_whose_bytes_are_not_its_blob_refuses_the_put_and_unstages_what_it_he
             matches!(held, Parted::Held(0)),
             "a refused put starts again from its first byte"
         );
+    });
+}
+
+fn bundle_written(n: u64, blobs: Vec<Entry>) -> BTreeMap<Vec<u8>, Option<Vec<u8>>> {
+    let bundle = Bundle {
+        putter: 14,
+        height: n,
+        blobs,
+        custody: Custody::Receipted(Vec::new()),
+    };
+    BTreeMap::from([(bundle_key(n), Some(abi::encode(&bundle)))])
+}
+
+#[test]
+fn a_staged_upload_its_bundle_names_lands_and_is_owed_while_every_gatherer_is_held() {
+    runtime::Runner::default().start(|context| async move {
+        let (holder, holder_seat) = member(&context.child("holder"), 1);
+        let (asker, asker_seat) = member(&context.child("asker"), 2);
+        for halo in [&holder, &asker] {
+            halo.seat(vec![holder_seat.clone(), asker_seat.clone()]);
+        }
+        let lane = holder
+            .plane()
+            .streams(LANE, Config::default().backlog.get())
+            .unwrap();
+        let fetched = tempfile::tempdir().unwrap();
+        let one_gatherer = Config {
+            gatherers: std::num::NonZeroUsize::MIN,
+            ..Config::default()
+        };
+        let service = Service::start(
+            asker,
+            Blobs::open(fetched.path()).unwrap(),
+            Vec::new(),
+            one_gatherer,
+        )
+        .unwrap();
+        let mut landed = service.landed();
+        let (_, held_back, _) = put_of(&["no member gives this"]);
+        service.applied(1, &bundle_written(1, held_back));
+        let unanswered = lane.accept().await.unwrap();
+        let (_, staged, body) = put_of(&["a read's answer"]);
+        service
+            .stage(&staged, &mut body.as_slice(), u64::MAX)
+            .await
+            .unwrap();
+        service.applied(2, &bundle_written(2, staged.clone()));
+        landed.wait_for(|landed| *landed == 1).await.unwrap();
+        assert!(service.store().has(&staged[0].id));
+        let owed = service.applied(3, &BTreeMap::new());
+        let receipt = Due {
+            bundle: 2,
+            posted: None,
+        };
+        assert_eq!(owed, vec![receipt]);
+        drop(unanswered);
+    });
+}
+
+#[test]
+fn an_upload_that_arrives_while_a_gatherer_pulls_its_want_lands_and_is_owed() {
+    runtime::Runner::default().start(|context| async move {
+        let (holder, holder_seat) = member(&context.child("holder"), 1);
+        let (asker, asker_seat) = member(&context.child("asker"), 2);
+        for halo in [&holder, &asker] {
+            halo.seat(vec![holder_seat.clone(), asker_seat.clone()]);
+        }
+        let lane = holder
+            .plane()
+            .streams(LANE, Config::default().backlog.get())
+            .unwrap();
+        let fetched = tempfile::tempdir().unwrap();
+        let one_gatherer = Config {
+            gatherers: std::num::NonZeroUsize::MIN,
+            ..Config::default()
+        };
+        let service = Service::start(
+            asker,
+            Blobs::open(fetched.path()).unwrap(),
+            Vec::new(),
+            one_gatherer,
+        )
+        .unwrap();
+        let mut landed = service.landed();
+        let (_, late, body) = put_of(&["an upload after its bundle"]);
+        service.applied(1, &bundle_written(1, late.clone()));
+        let unanswered = lane.accept().await.unwrap();
+        service
+            .stage(&late, &mut body.as_slice(), u64::MAX)
+            .await
+            .unwrap();
+        landed.wait_for(|landed| *landed == 1).await.unwrap();
+        assert!(service.store().has(&late[0].id));
+        let owed = service.applied(2, &BTreeMap::new());
+        let receipt = Due {
+            bundle: 1,
+            posted: None,
+        };
+        assert_eq!(owed, vec![receipt]);
+        drop(unanswered);
     });
 }

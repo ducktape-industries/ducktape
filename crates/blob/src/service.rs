@@ -37,6 +37,7 @@ const CHUNK: usize = 64 << 10;
 /// This node's own lane table does not serve the blobs lane, so it asks no member.
 const NO_LANE: &str = "no_lane";
 const NO_MEMBER_GAVE_IT: &str = "no_member_gave_it";
+const UNADOPTED: &str = "unadopted";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Config {
@@ -98,6 +99,16 @@ struct Wanted {
     due: Instant,
     rounds: u32,
     pulling: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Wanting {
+    /// No open bundle wants the blob.
+    Unwanted,
+    /// The adopter took the want and ends it.
+    Adopting,
+    /// A gatherer's round holds the want and ends it.
+    Pulling,
 }
 
 enum Next {
@@ -885,9 +896,6 @@ impl Inner {
         }
     }
 
-    /// What this node holds of entry, as the block thread asks it: an upload staged here but
-    /// not adopted yet reads as absent, so the bundle wants it and the gatherer adopts it off
-    /// the block thread; the bundle hears of it then.
     fn local(&self, entry: &Entry) -> Local {
         held_here(&self.store, entry)
     }
@@ -954,7 +962,13 @@ impl Inner {
             .retain(|_, parted| parted.last_landing > height);
     }
 
-    fn claim(&self, id: BlobId, upload: u64, last_landing: u64, temp: Temp) -> std::io::Result<()> {
+    fn claim(
+        self: &Arc<Self>,
+        id: BlobId,
+        upload: u64,
+        last_landing: u64,
+        temp: Temp,
+    ) -> std::io::Result<()> {
         let mut staged_uploads = self.staged_uploads();
         temp.rename(&self.store.staged(&id))?;
         staged_uploads
@@ -962,11 +976,7 @@ impl Inner {
             .or_default()
             .insert(upload, last_landing);
         drop(staged_uploads);
-        // A bundle already open wanting it: its gatherer adopts it now, not after its pause.
-        if let Some(want) = self.state().wanted.get_mut(&id) {
-            want.due = Instant::now();
-        }
-        self.work.notify_waiters();
+        self.adopt_for_its_want(id);
         Ok(())
     }
 
@@ -1016,7 +1026,7 @@ impl Inner {
         }
     }
 
-    fn record(&self, n: u64, bundle: Bundle) {
+    fn record(self: &Arc<Self>, n: u64, bundle: Bundle) {
         // A bundle recorded again (a receipt added, its custody held) names the same blobs:
         // what it lacks is known, so the store is not asked again.
         let known = self.state().lacking(n, &bundle);
@@ -1041,6 +1051,7 @@ impl Inner {
             }
         };
         self.unstage_held(&held);
+        let absent_ids: Vec<BlobId> = absent.iter().map(|entry| entry.id).collect();
         let mut state = self.state();
         let now = Instant::now();
         for entry in absent {
@@ -1055,7 +1066,60 @@ impl Inner {
         }
         state.track(n, bundle, missing);
         drop(state);
+        for id in self.staged_among(&absent_ids) {
+            self.adopt_for_its_want(id);
+        }
         self.work.notify_waiters();
+    }
+
+    fn staged_among(&self, ids: &[BlobId]) -> Vec<BlobId> {
+        let staged_uploads = self.staged_uploads();
+        ids.iter()
+            .copied()
+            .filter(|id| staged_uploads.contains_key(id))
+            .collect()
+    }
+
+    fn adopt_for_its_want(self: &Arc<Self>, id: BlobId) {
+        let wanting = self.take_want(&id);
+        let unwanted = wanting == Wanting::Unwanted;
+        if unwanted {
+            return;
+        }
+        let inner = self.clone();
+        tokio::task::spawn_blocking(move || inner.adopt_wanted(&id, wanting));
+    }
+
+    fn take_want(&self, id: &BlobId) -> Wanting {
+        let mut state = self.state();
+        let Some(want) = state.wanted.get_mut(id) else {
+            return Wanting::Unwanted;
+        };
+        if want.pulling {
+            return Wanting::Pulling;
+        }
+        want.pulling = true;
+        Wanting::Adopting
+    }
+
+    fn adopt_wanted(&self, id: &BlobId, wanting: Wanting) {
+        let held = self.adopt_staged(id) && self.store.has(id);
+        match held {
+            true => {
+                self.landed.send_modify(|landed| *landed += 1);
+                self.gathered(id, Ok(()));
+            }
+            false => self.unadopted(id, wanting),
+        }
+        self.work.notify_waiters();
+    }
+
+    fn unadopted(&self, id: &BlobId, wanting: Wanting) {
+        match wanting {
+            Wanting::Adopting => self.gathered(id, Err(UNADOPTED)),
+            Wanting::Pulling => {}
+            Wanting::Unwanted => {}
+        }
     }
 
     fn unsent(&self, height: u64) {
@@ -1561,7 +1625,7 @@ impl Inner {
     }
 
     async fn stage_all(
-        &self,
+        self: &Arc<Self>,
         entries: &[Entry],
         body: &mut (impl AsyncRead + Unpin),
         last_landing: u64,
@@ -1583,7 +1647,7 @@ impl Inner {
     }
 
     async fn stage(
-        &self,
+        self: &Arc<Self>,
         entry: &Entry,
         body: &mut (impl AsyncRead + Unpin),
         last_landing: u64,
@@ -1607,7 +1671,7 @@ impl Inner {
     }
 
     async fn receive(
-        &self,
+        self: &Arc<Self>,
         state: &mut PartState,
         entries: &[Entry],
         body: &mut (impl AsyncRead + Unpin),
@@ -1673,7 +1737,11 @@ impl Inner {
         Received::Whole
     }
 
-    fn staged_entry(&self, filling: Filling, last_landing: u64) -> Result<Option<u64>, Refusal> {
+    fn staged_entry(
+        self: &Arc<Self>,
+        filling: Filling,
+        last_landing: u64,
+    ) -> Result<Option<u64>, Refusal> {
         let Filled { id, upload, temp } = filling.filled()?;
         if self.store.has(&id) {
             return Ok(None);
