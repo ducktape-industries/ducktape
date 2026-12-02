@@ -1995,15 +1995,7 @@ async fn readopted<E: Context>(
     });
     daemon.tips.send_replace(tip.height);
     daemon.readopted(head).await;
-    let blobs_role = node.host().role(role::BLOBS)?;
-    let bundles: std::collections::BTreeMap<Vec<u8>, Option<Vec<u8>>> = node
-        .view(Layer::Confirmed)
-        .scan(blobs_role, &Scan::prefix(BUNDLES))
-        .map_err(host::Error::from)?
-        .into_iter()
-        .map(|entry| (entry.key, Some(entry.value)))
-        .collect();
-    daemon.blobs.applied(tip.height, &bundles);
+    daemon.blobs.readopted(tip.height, bundles(node)?);
     let Some(consensus) = consensus.as_mut() else {
         daemon.pool.offer(Offer::Every);
         return Ok(());

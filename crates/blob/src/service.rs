@@ -280,11 +280,28 @@ impl Service {
             let Some(n) = bundle_of(key) else {
                 continue;
             };
-            let Some(bundle) = value.as_deref().and_then(|bytes| abi::decode(bytes).ok()) else {
+            let Some(bytes) = value.as_deref() else {
+                self.inner.state().forget(n);
+                continue;
+            };
+            let Ok(bundle) = abi::decode::<Bundle>(bytes) else {
                 continue;
             };
             self.inner.record(n, bundle);
         }
+        self.settled(height)
+    }
+
+    pub fn readopted(&self, height: u64, bundles: Vec<(u64, Bundle)>) -> Vec<Due> {
+        let recorded: BTreeSet<u64> = bundles.iter().map(|(n, _)| *n).collect();
+        self.inner.state().keep_only(&recorded);
+        for (n, bundle) in bundles {
+            self.inner.record(n, bundle);
+        }
+        self.settled(height)
+    }
+
+    fn settled(&self, height: u64) -> Vec<Due> {
         self.inner.unsent(height);
         self.inner.unstage_unlandable(height);
         self.inner.unpart_unlandable(height);

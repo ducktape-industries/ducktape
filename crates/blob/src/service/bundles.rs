@@ -31,7 +31,10 @@ impl State {
     /// Opens bundle n lacking `missing`, or takes its new record; a receipt posted for it
     /// already is kept.
     pub(super) fn track(&mut self, n: u64, bundle: Bundle, missing: BTreeSet<BlobId>) {
-        let posted = self.close(n).and_then(|open| open.posted);
+        let closed = self.close(n);
+        let (posted, lacked) = closed
+            .map(|open| (open.posted, open.missing))
+            .unwrap_or_default();
         for id in &missing {
             self.awaiting.entry(*id).or_default().insert(n);
         }
@@ -41,6 +44,36 @@ impl State {
             missing,
         };
         self.open.insert(n, open);
+        self.unwant(&lacked);
+    }
+
+    pub(super) fn forget(&mut self, n: u64) {
+        let Some(closed) = self.close(n) else {
+            return;
+        };
+        self.unwant(&closed.missing);
+    }
+
+    /// Closes each open bundle the state's records no longer hold.
+    pub(super) fn keep_only(&mut self, recorded: &BTreeSet<u64>) {
+        let gone: Vec<u64> = self
+            .open
+            .keys()
+            .filter(|n| !recorded.contains(n))
+            .copied()
+            .collect();
+        for n in gone {
+            self.forget(n);
+        }
+    }
+
+    fn unwant(&mut self, lacked: &BTreeSet<BlobId>) {
+        for id in lacked {
+            let awaited = self.awaiting.contains_key(id);
+            if !awaited {
+                self.wanted.remove(id);
+            }
+        }
     }
 
     fn close(&mut self, n: u64) -> Option<Open> {

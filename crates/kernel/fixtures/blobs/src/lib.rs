@@ -116,6 +116,11 @@ mod program {
                 HostReply::BlobHeader(Some(_))
             );
             if readable_without_its_bundles {
+                for key in &custody {
+                    if let Some(n) = indexed_bundle(key, &blob) {
+                        unname(ctx, n, |entry| entry.id == blob)?;
+                    }
+                }
                 taken += 1;
                 continue;
             }
@@ -155,8 +160,26 @@ mod program {
                     released += 1;
                 }
             }
+            unname(ctx, n, |entry| entry.kind == kind)?;
         }
         ctx.output(abi::encode(&released));
+        Ok(())
+    }
+
+    fn unname(ctx: &mut Execute, n: u64, ended: impl Fn(&Entry) -> bool) -> Result<(), Refusal> {
+        let Some(mut put) = bundle(ctx, n)? else {
+            return Ok(());
+        };
+        let named = put.blobs.len();
+        put.blobs.retain(|entry| !ended(entry));
+        if put.blobs.len() == named {
+            return Ok(());
+        }
+        if put.blobs.is_empty() {
+            ctx.delete(bundle_key(n));
+        } else {
+            ctx.put(bundle_key(n), &put);
+        }
         Ok(())
     }
 

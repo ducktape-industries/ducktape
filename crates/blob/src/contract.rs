@@ -43,12 +43,24 @@ impl Entry {
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
 pub enum Op {
-    Put { blobs: Vec<Entry> },
-    Receipt { bundle: u64 },
+    Put {
+        blobs: Vec<Entry>,
+    },
+    Receipt {
+        bundle: u64,
+    },
     /// Ends the sender's own bundles' custody of every listed blob that stays readable without it.
-    Taken { blobs: Vec<BlobId> },
+    /// Those bundles name it no more.
+    Taken {
+        blobs: Vec<BlobId>,
+    },
     /// Ends the sender's own bundles' custody, over bundles `from` up to `to`, of every blob of `kind` they name.
-    Release { from: u64, to: u64, kind: String },
+    /// Those bundles name it no more.
+    Release {
+        from: u64,
+        to: u64,
+        kind: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]

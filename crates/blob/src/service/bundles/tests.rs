@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Mutex;
+use tokio::time::Instant;
 
-use super::super::{Adopting, Due, Local, State, adopt_unlocked, held_here, unlandable};
+use super::super::{Adopting, Due, Local, State, Wanted, adopt_unlocked, held_here, unlandable};
 use super::Tally;
 use crate::contract::{Bundle, Custody, Entry};
 use crate::{Blobs, frame};
@@ -111,6 +112,63 @@ fn a_blob_gone_from_the_store_holds_its_bundle_open_again() {
     state.lacks(1, blobs[0].id);
     assert!(owed(&mut state).is_empty());
     assert_eq!(state.awaiting[&blobs[0].id], BTreeSet::from([1]));
+}
+
+fn ids(entries: &[Entry]) -> BTreeSet<abi::BlobId> {
+    entries.iter().map(|entry| entry.id).collect()
+}
+
+fn wanted(state: &mut State, entries: &[Entry]) {
+    for entry in entries {
+        let want = Wanted {
+            id: entry.id,
+            declared: Some(entry.clone()),
+            due: Instant::now(),
+            rounds: 0,
+            pulling: false,
+        };
+        state.wanted.insert(entry.id, want);
+    }
+}
+
+fn wants(state: &State) -> BTreeSet<abi::BlobId> {
+    state.wanted.keys().copied().collect()
+}
+
+#[test]
+fn a_blob_no_open_bundle_names_any_more_is_wanted_no_more() {
+    let blobs = entries(3);
+    let mut state = State::default();
+    wanted(&mut state, &blobs);
+    state.track(1, bundle(&blobs, unheld()), ids(&blobs));
+    state.track(2, bundle(&blobs[2..], unheld()), ids(&blobs[2..]));
+    state.track(1, bundle(&blobs[1..], unheld()), ids(&blobs[1..]));
+    assert_eq!(
+        wants(&state),
+        ids(&blobs[1..]),
+        "bundle 1 names its first blob no more"
+    );
+    state.forget(1);
+    assert_eq!(
+        wants(&state),
+        ids(&blobs[2..]),
+        "bundle 2 still lacks its blob"
+    );
+    assert_eq!(state.awaiting[&blobs[2].id], BTreeSet::from([2]));
+    state.forget(2);
+    assert!(state.wanted.is_empty() && state.awaiting.is_empty() && state.open.is_empty());
+}
+
+#[test]
+fn a_readopted_state_closes_the_open_bundles_its_records_lack() {
+    let blobs = entries(2);
+    let mut state = State::default();
+    wanted(&mut state, &blobs);
+    state.track(1, bundle(&blobs[..1], unheld()), ids(&blobs[..1]));
+    state.track(2, bundle(&blobs[1..], unheld()), ids(&blobs[1..]));
+    state.keep_only(&BTreeSet::from([2]));
+    assert_eq!(state.open.keys().copied().collect::<Vec<_>>(), vec![2]);
+    assert_eq!(wants(&state), ids(&blobs[1..]));
 }
 
 #[test]

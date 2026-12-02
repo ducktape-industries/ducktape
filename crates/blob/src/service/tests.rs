@@ -1,7 +1,7 @@
 // A blob a client is pulling when a block needs it: the block's fetch takes the pull over on its
 // own task, at its own class, even when the client's task never runs again.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::future::Future as _;
 use std::pin::pin;
 use std::sync::Arc;
@@ -945,13 +945,17 @@ fn an_entry_whose_bytes_are_not_its_blob_refuses_the_put_and_unstages_what_it_he
     });
 }
 
-fn bundle_written(n: u64, blobs: Vec<Entry>) -> BTreeMap<Vec<u8>, Option<Vec<u8>>> {
-    let bundle = Bundle {
+fn recorded(n: u64, blobs: Vec<Entry>) -> Bundle {
+    Bundle {
         putter: 14,
         height: n,
         blobs,
         custody: Custody::Receipted(Vec::new()),
-    };
+    }
+}
+
+fn bundle_written(n: u64, blobs: Vec<Entry>) -> BTreeMap<Vec<u8>, Option<Vec<u8>>> {
+    let bundle = recorded(n, blobs);
     BTreeMap::from([(bundle_key(n), Some(abi::encode(&bundle)))])
 }
 
@@ -1042,5 +1046,52 @@ fn an_upload_that_arrives_while_a_gatherer_pulls_its_want_lands_and_is_owed() {
         };
         assert_eq!(owed, vec![receipt]);
         drop(unanswered);
+    });
+}
+
+#[test]
+fn a_bundle_rewritten_without_a_blob_or_deleted_ends_the_want_it_held_open() {
+    runtime::Runner::default().start(|context| async move {
+        let (asker, asker_seat) = member(&context.child("asker"), 2);
+        asker.seat(vec![asker_seat]);
+        let fetched = tempfile::tempdir().unwrap();
+        let service = Service::start(
+            asker,
+            Blobs::open(fetched.path()).unwrap(),
+            Vec::new(),
+            Config::default(),
+        )
+        .unwrap();
+        let (_, put, _) = put_of(&["released", "kept"]);
+        let wanted = || service.wanted().into_iter().collect::<BTreeSet<_>>();
+        service.applied(1, &bundle_written(1, put.clone()));
+        assert_eq!(wanted(), BTreeSet::from([put[0].id, put[1].id]));
+        service.applied(2, &bundle_written(1, put[1..].to_vec()));
+        assert_eq!(wanted(), BTreeSet::from([put[1].id]));
+        service.applied(3, &BTreeMap::from([(bundle_key(1), None)]));
+        assert!(wanted().is_empty());
+    });
+}
+
+#[test]
+fn a_readopted_state_without_a_bundle_ends_the_wants_it_held_open() {
+    runtime::Runner::default().start(|context| async move {
+        let (asker, asker_seat) = member(&context.child("asker"), 2);
+        asker.seat(vec![asker_seat]);
+        let fetched = tempfile::tempdir().unwrap();
+        let service = Service::start(
+            asker,
+            Blobs::open(fetched.path()).unwrap(),
+            Vec::new(),
+            Config::default(),
+        )
+        .unwrap();
+        let (_, put, _) = put_of(&["deleted with its bundle", "kept"]);
+        let wanted = || service.wanted().into_iter().collect::<BTreeSet<_>>();
+        service.applied(1, &bundle_written(1, put[..1].to_vec()));
+        service.applied(1, &bundle_written(2, put[1..].to_vec()));
+        assert_eq!(wanted(), BTreeSet::from([put[0].id, put[1].id]));
+        service.readopted(5, vec![(2, recorded(2, put[1..].to_vec()))]);
+        assert_eq!(wanted(), BTreeSet::from([put[1].id]));
     });
 }
