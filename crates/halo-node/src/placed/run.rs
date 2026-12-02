@@ -32,7 +32,7 @@ use runtime::{Code, Host, Ran, Runtime};
 use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore, mpsc, watch};
 use tokio::task::{AbortHandle, JoinSet};
 
-use super::lane::{Held, Lanes, Peer};
+use super::lane::{Held, Lanes};
 use super::workdir::Reach;
 use super::{TARGET, http, process, secrets, workdir};
 use crate::mesh::vouched;
@@ -47,7 +47,7 @@ pub(crate) struct Served {
     pub(crate) processes: process::Processes,
     pub(crate) logs: PathBuf,
     pub(crate) plane: Plane<Arc<Links>>,
-    pub(crate) peer: Peer,
+    pub(crate) peering: halo::Peering,
     pub(crate) light: Arc<LightNode>,
     pub(crate) newest: watch::Sender<Option<Head>>,
     pub(crate) roles: watch::Sender<Option<abi::Roles>>,

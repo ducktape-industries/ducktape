@@ -143,7 +143,7 @@ impl Host {
             processes: process::Processes::new(compute::cgroup::Eviction::opened(evicts)),
             logs: home.join(LOGS),
             plane: halo.plane().clone(),
-            peer: lane::peer_through(halo.peering()),
+            peering: halo.peering(),
             light,
             newest: tokio::sync::watch::channel(None).0,
             roles: tokio::sync::watch::channel(None).0,
@@ -448,7 +448,7 @@ impl Host {
             true => {
                 let (lanes, arrivals) = Lanes::bind(
                     self.served.plane.clone(),
-                    self.served.peer.clone(),
+                    lane::peer_through(self.served.peering.peers()),
                     &placement.program,
                 );
                 (Some(lanes), Some(arrivals))

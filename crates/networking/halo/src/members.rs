@@ -2,8 +2,9 @@
 //! registered on the chain if it has one, the HTTPS address it serves if any, and whether it votes;
 //! and the peers, members of linked networks halo dials for lanes, which are no members here.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use commonware_cryptography::ed25519::PublicKey;
 
@@ -18,7 +19,13 @@ pub struct Seat {
 #[derive(Default)]
 pub struct Members {
     seats: RwLock<HashMap<PublicKey, Seat>>,
-    peers: RwLock<HashMap<PublicKey, Seat>>,
+    peers: RwLock<HashMap<PublicKey, Peered>>,
+    holders: AtomicU64,
+}
+
+struct Peered {
+    seat: Seat,
+    holders: BTreeSet<u64>,
 }
 
 fn replace(
@@ -45,15 +52,47 @@ impl Members {
         replace(&self.seats, seats)
     }
 
-    pub fn peer(&self, peers: impl IntoIterator<Item = Seat>) -> Vec<PublicKey> {
-        replace(&self.peers, peers)
+    pub fn holder(&self) -> u64 {
+        self.holders.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn peer(&self, holder: u64, peers: impl IntoIterator<Item = Seat>) -> Vec<PublicKey> {
+        let mut held = self.peers.write().expect("the seats lock is never poisoned");
+        peers
+            .into_iter()
+            .filter_map(|seat| {
+                let key = seat.key.clone();
+                let peered = held.entry(key.clone()).or_insert_with(|| Peered {
+                    seat: seat.clone(),
+                    holders: BTreeSet::new(),
+                });
+                let moved = peered.holders.is_empty() || peered.seat != seat;
+                peered.seat = seat;
+                peered.holders.insert(holder);
+                moved.then_some(key)
+            })
+            .collect()
+    }
+
+    pub fn let_go(&self, holder: u64) -> Vec<PublicKey> {
+        let mut held = self.peers.write().expect("the seats lock is never poisoned");
+        let mut gone = Vec::new();
+        held.retain(|key, peered| {
+            peered.holders.remove(&holder);
+            let kept = !peered.holders.is_empty();
+            if !kept {
+                gone.push(key.clone());
+            }
+            kept
+        });
+        gone
     }
 
     fn read(&self) -> std::sync::RwLockReadGuard<'_, HashMap<PublicKey, Seat>> {
         self.seats.read().expect("the seats lock is never poisoned")
     }
 
-    fn peers(&self) -> std::sync::RwLockReadGuard<'_, HashMap<PublicKey, Seat>> {
+    fn peers(&self) -> std::sync::RwLockReadGuard<'_, HashMap<PublicKey, Peered>> {
         self.peers.read().expect("the seats lock is never poisoned")
     }
 
@@ -77,7 +116,7 @@ impl Members {
         if let Some(seat) = self.read().get(key) {
             return of(seat);
         }
-        self.peers().get(key).and_then(of)
+        self.peers().get(key).and_then(|peered| of(&peered.seat))
     }
 
     pub fn halo(&self, key: &PublicKey) -> Option<String> {
@@ -247,7 +286,7 @@ mod tests {
     fn a_peer_is_dialed_at_its_addresses_but_is_no_member_and_never_a_candidate() {
         let members = Members::default();
         members.seat([seat(0, true), seat(1, false)]);
-        let changed = members.peer([Seat {
+        let changed = members.peer(members.holder(), [Seat {
             https: Some("wss://peer.example".into()),
             ..seat(7, false)
         }]);
@@ -265,7 +304,29 @@ mod tests {
                 .contains(&key(7))
         );
         assert!(!members.peered(&key(1)) && members.dialable(&key(1)));
-        assert_eq!(members.peer([]), vec![key(7)]);
+    }
+
+    #[test]
+    fn a_key_stays_peered_while_any_holder_holds_it_and_goes_with_its_last() {
+        let members = Members::default();
+        let (one, two) = (members.holder(), members.holder());
+        assert_eq!(members.peer(one, [seat(7, false)]), vec![key(7)]);
+        assert_eq!(members.peer(one, [seat(8, false)]), vec![key(8)]);
+        assert!(members.peered(&key(7)) && members.peered(&key(8)));
+        assert!(members.peer(two, [seat(7, false)]).is_empty());
+        let moved = Seat {
+            https: Some("wss://moved.example".into()),
+            ..seat(7, false)
+        };
+        assert_eq!(members.peer(two, [moved]), vec![key(7)]);
+        assert_eq!(
+            members.https(&key(7)).as_deref(),
+            Some("wss://moved.example")
+        );
+        assert_eq!(members.let_go(one), vec![key(8)]);
+        assert!(members.peered(&key(7)) && !members.dialable(&key(8)));
+        assert_eq!(members.let_go(two), vec![key(7)]);
         assert!(!members.dialable(&key(7)));
+        assert!(members.let_go(two).is_empty());
     }
 }

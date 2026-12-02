@@ -1,6 +1,6 @@
 //! halo: the network between members, off consensus. It carries lanes over QUIC to and from any
-//! key that links, a lane capped `Critical` from seated members alone, dialing only seated members,
-//! at a class capped by who asks and by the lane. The halo role's table names lanes, ids and caps.
+//! key that links, a lane capped `Critical` from seated members alone, keeping links to seated
+//! members and held peers, at a class capped by who asks and by the lane. The role's table names lanes.
 
 pub mod class;
 mod control;
@@ -58,10 +58,33 @@ pub struct Peering {
     members: Arc<Members>,
 }
 
-impl Peering {
+pub struct Peers {
+    holder: u64,
+    links: Arc<Links>,
+    members: Arc<Members>,
+}
+
+impl Peers {
     pub fn peer(&self, peers: impl IntoIterator<Item = Seat>) {
-        let changed = self.members.peer(peers);
+        let changed = self.members.peer(self.holder, peers);
         self.links.peered(changed);
+    }
+}
+
+impl Drop for Peers {
+    fn drop(&mut self) {
+        let gone = self.members.let_go(self.holder);
+        self.links.unpeered(gone);
+    }
+}
+
+impl Peering {
+    pub fn peers(&self) -> Peers {
+        Peers {
+            holder: self.members.holder(),
+            links: self.links.clone(),
+            members: self.members.clone(),
+        }
     }
 
     pub fn connected(&self) -> Vec<Linked> {
@@ -77,6 +100,7 @@ pub struct Halo {
     links: Arc<Links>,
     members: Arc<Members>,
     plane: Plane<Arc<Links>>,
+    peers: Peers,
     me: PublicKey,
     membership: tokio::sync::watch::Sender<()>,
 }
@@ -103,10 +127,16 @@ impl Halo {
             None => Pacer::unlimited(),
         };
         let plane = Plane::new(Arc::new(links.clone()), members.clone(), pacer);
+        let peers = Peers {
+            holder: members.holder(),
+            links: links.clone(),
+            members: members.clone(),
+        };
         Ok(Halo {
             links,
             members,
             plane,
+            peers,
             me,
             membership: tokio::sync::watch::channel(()).0,
         })
@@ -128,7 +158,7 @@ impl Halo {
     }
 
     pub fn peer(&self, peers: impl IntoIterator<Item = Seat>) {
-        self.peering().peer(peers);
+        self.peers.peer(peers);
     }
 
     pub fn peering(&self) -> Peering {

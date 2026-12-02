@@ -435,6 +435,25 @@ impl Links {
 
     pub fn seated(self: &Arc<Self>, changed: Vec<PublicKey>) {
         let moved = !changed.is_empty();
+        self.keeps(changed);
+        if moved {
+            self.relearn.notify_one();
+        }
+    }
+
+    pub fn peered(self: &Arc<Self>, changed: Vec<PublicKey>) {
+        self.keeps(changed);
+    }
+
+    pub fn unpeered(&self, gone: Vec<PublicKey>) {
+        for key in gone {
+            if let Some(peer) = self.known(&key) {
+                peer.changed.send_replace(());
+            }
+        }
+    }
+
+    fn keeps(self: &Arc<Self>, changed: Vec<PublicKey>) {
         for key in changed {
             if key == self.me {
                 continue;
@@ -446,17 +465,6 @@ impl Links {
             }
             peer.changed.send_replace(());
             peer.posted.send_replace(());
-        }
-        if moved {
-            self.relearn.notify_one();
-        }
-    }
-
-    pub fn peered(&self, changed: Vec<PublicKey>) {
-        for key in changed {
-            if let Some(peer) = self.known(&key) {
-                peer.posted.send_replace(());
-            }
         }
     }
 
@@ -861,7 +869,7 @@ impl Links {
         if let Some(connection) = connection {
             peer.forget(connection);
         }
-        let gone = !self.members.seated(key) && peer.live().is_none();
+        let gone = !self.members.dialable(key) && peer.live().is_none();
         if gone {
             peers.remove(key);
         }
@@ -885,8 +893,8 @@ impl Links {
         let Some(peer) = self.known(key) else {
             return Next::Wait;
         };
-        let seated = self.members.seated(key);
-        if !seated {
+        let dialable = self.members.dialable(key);
+        if !dialable {
             peer.unseat();
             for (_, carrying) in self.all() {
                 carrying.post(|outbox| outbox.forget(key));
@@ -1275,7 +1283,7 @@ mod tests {
             let there = started(&context, 2, vec![seat(far.clone(), 1)]);
             let here_at = here.udp().unwrap().port();
             let there_at = there.udp().unwrap().port();
-            here.peered(here.members.peer([seat(far.clone(), there_at)]));
+            here.peered(here.members.peer(1, [seat(far.clone(), there_at)]));
             there.served(vec![("ducktape/crosspond".into(), 7)]);
             let asked = here.lane_of(&far, "ducktape/crosspond");
             let peering = async {
@@ -1286,7 +1294,7 @@ mod tests {
                         lanes: vec![("ducktape/crosspond".into(), 5)],
                     },
                 );
-                there.peered(there.members.peer([seat(near.clone(), here_at)]));
+                there.peered(there.members.peer(1, [seat(near.clone(), here_at)]));
             };
             let (asked, ()) = futures::join!(asked, peering);
             assert_eq!(asked.unwrap(), 7);
@@ -1423,6 +1431,36 @@ mod tests {
             }
             let kept = node.peers.lock().unwrap().contains_key(&stranger_key);
             assert!(!kept, "the stranger is forgotten with its last link");
+        });
+    }
+
+    #[test]
+    fn a_peers_link_that_drops_is_dialed_again() {
+        runtime::Runner::default().start(|context| async move {
+            let near = PrivateKey::from_seed(1).public_key();
+            let far = PrivateKey::from_seed(2).public_key();
+            let here = started(&context.child("here"), 1, vec![seat(near.clone(), 1)]);
+            let there = started(&context.child("there"), 2, vec![seat(far.clone(), 1)]);
+            let there_at = there.udp().unwrap().port();
+            let holder = here.members.holder();
+            here.peered(here.members.peer(holder, [seat(far.clone(), there_at)]));
+            here.linked(&far).await;
+            let first = here.known(&far).unwrap().live().unwrap().stable_id();
+            there.linked(&near).await;
+            there.unlink(&near);
+            here.reached(&far, |peer| {
+                peer.live()
+                    .is_some_and(|link| link.stable_id() != first)
+            })
+            .await;
+            let mut changed = here.known(&far).unwrap().changed.subscribe();
+            here.unpeered(here.members.let_go(holder));
+            while here.known(&far).is_some() {
+                if changed.changed().await.is_err() {
+                    break;
+                }
+            }
+            assert!(here.known(&far).is_none() && !here.members.dialable(&far));
         });
     }
 
