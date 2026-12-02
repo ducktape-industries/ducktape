@@ -54,8 +54,8 @@ pub enum Op {
     Taken {
         blobs: Vec<BlobId>,
     },
-    /// Ends the sender's own bundles' custody, over bundles `from` up to `to`, of every blob of `kind` they name.
-    /// Those bundles name it no more.
+    /// Ends the sender's own bundles' custody, over the bundles recorded from `from` up to `to`, of every blob of
+    /// `kind` they name, a bounded page of them a frame; it answers [`Released`]. Those bundles name it no more.
     Release {
         from: u64,
         to: u64,
@@ -109,6 +109,12 @@ pub struct Holding {
     pub len: u64,
     pub kind: String,
     pub since: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+pub struct Released {
+    pub released: u64,
+    pub next: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
