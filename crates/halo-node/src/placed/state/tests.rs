@@ -2,7 +2,11 @@ use abi::role::HALO;
 use abi::{Roles, Root};
 use node_client::wire::Pushed;
 
-use super::{Entries, ROLES, held, moved_at, roles_told};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use tokio::sync::watch;
+
+use super::{Entries, Failed, ROLES, asked, failed, held, moved_at, roles_told};
 
 fn roles(halo: &str) -> Roles {
     Roles::declared([(HALO, halo)]).unwrap()
@@ -62,4 +66,88 @@ fn placements_move_at_their_seed_and_at_each_block_that_writes_under_them_only()
     assert_eq!(moved_at(&Pushed::Seeded { height: 7 }), Some(7));
     assert_eq!(moved_at(&block(8, vec![(b"p/k".to_vec(), None)])), Some(8));
     assert_eq!(moved_at(&block(9, Vec::new())), None);
+}
+
+fn the_node_failed(status: u16) -> node_client::Error {
+    node_client::Error::Failed {
+        status,
+        sentence: "the node stopped".to_owned(),
+    }
+}
+
+fn cut() -> node_client::Error {
+    node_client::Error::Io(std::io::ErrorKind::ConnectionRefused.into())
+}
+
+#[tokio::test]
+async fn a_node_away_is_asked_again_only_at_its_next_head_and_followed_once_back() {
+    let (newest, mut heads) = watch::channel(Some(1u64));
+    let times = AtomicUsize::new(0);
+    let ask = || {
+        let time = times.fetch_add(1, Ordering::SeqCst);
+        async move {
+            match time {
+                0 => Err(the_node_failed(500)),
+                1 => Err(cut()),
+                _ => Ok("following"),
+            }
+        }
+    };
+    let mut asking = Box::pin(asked(ask, &mut heads, "roles"));
+    assert!(futures::poll!(&mut asking).is_pending());
+    assert_eq!(times.load(Ordering::SeqCst), 1);
+    newest.send_replace(Some(2));
+    assert!(futures::poll!(&mut asking).is_pending());
+    assert_eq!(times.load(Ordering::SeqCst), 2);
+    newest.send_replace(Some(3));
+    assert_eq!(asking.await, Ok("following"));
+    assert_eq!(times.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn a_halo_starting_while_its_node_is_away_waits_for_the_first_head() {
+    let (newest, mut heads) = watch::channel(None::<u64>);
+    let times = AtomicUsize::new(0);
+    let ask = || {
+        let time = times.fetch_add(1, Ordering::SeqCst);
+        async move {
+            match time {
+                0 => Err(cut()),
+                _ => Ok(vec!["follow".to_owned()]),
+            }
+        }
+    };
+    let mut asking = Box::pin(asked(ask, &mut heads, "capabilities"));
+    assert!(futures::poll!(&mut asking).is_pending());
+    newest.send_replace(Some(1));
+    assert_eq!(asking.await, Ok(vec!["follow".to_owned()]));
+    assert_eq!(times.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn a_node_that_refuses_what_the_halo_asks_ends_it_at_once() {
+    let (_newest, mut heads) = watch::channel(Some(1u64));
+    let ask = || async { Err::<(), _>(the_node_failed(404)) };
+    let ended = asked(ask, &mut heads, "roles").await;
+    assert!(ended.is_err_and(|why| why.contains("404")));
+}
+
+#[tokio::test]
+async fn a_halo_that_stops_hearing_heads_while_its_node_is_away_ends() {
+    let (newest, mut heads) = watch::channel(Some(1u64));
+    drop(newest);
+    let ended = asked(|| async { Err::<(), _>(cut()) }, &mut heads, "roles").await;
+    assert_eq!(ended, Err("the halo stopped hearing heads".to_owned()));
+}
+
+#[test]
+fn a_node_that_fails_is_busy_or_does_not_answer_is_away_and_one_that_refuses_is_not() {
+    assert!(matches!(failed(&the_node_failed(500)), Failed::NodeAway));
+    assert!(matches!(failed(&the_node_failed(503)), Failed::NodeAway));
+    assert!(matches!(failed(&the_node_failed(429)), Failed::NodeAway));
+    assert!(matches!(failed(&cut()), Failed::NodeAway));
+    assert!(matches!(failed(&node_client::Error::Closed), Failed::NodeAway));
+    assert!(matches!(failed(&the_node_failed(404)), Failed::Refused));
+    let unread = node_client::Error::Setup("unread".to_owned());
+    assert!(matches!(failed(&unread), Failed::Refused));
 }

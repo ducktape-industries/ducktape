@@ -114,3 +114,81 @@ fn a_linked_peer_at_a_web_address_is_relayed_and_at_any_other_is_dialed() {
     assert_eq!(udp.halo.as_deref(), Some("198.51.100.7:9002"));
     assert_eq!(udp.https, None);
 }
+
+#[test]
+fn away_at_start_the_halo_waits_for_the_members_its_light_node_trusts_and_never_itself() {
+    let seats = vec![
+        seat(1, Some("198.51.100.1:9100"), None),
+        seat(2, None, Some("wss://b.example.org")),
+        seat(3, Some("198.51.100.3:9100"), None),
+    ];
+    let trusted = vec![key(1).as_ref().to_vec(), key(2).as_ref().to_vec()];
+    assert_eq!(relays_awaited(&seats, Some(&trusted), &key(2)), vec![key(1)]);
+    assert_eq!(
+        relays_awaited(&seats, None, &key(9)),
+        vec![key(1), key(2), key(3)]
+    );
+    assert!(relays_awaited(&[], Some(&trusted), &key(9)).is_empty());
+}
+
+#[tokio::test]
+async fn starting_away_the_halo_goes_on_through_the_first_member_whose_link_opens() {
+    let (open_1, opened_1) = tokio::sync::oneshot::channel::<()>();
+    let (open_2, opened_2) = tokio::sync::oneshot::channel::<()>();
+    let opened = std::sync::Mutex::new(HashMap::from([(key(1), opened_1), (key(2), opened_2)]));
+    let linked = |member: PublicKey| {
+        let link = opened.lock().unwrap().remove(&member).unwrap();
+        async move {
+            let _ = link.await;
+        }
+    };
+    let mut waiting = Box::pin(first_linked(vec![key(1), key(2)], linked));
+    assert!(futures::poll!(&mut waiting).is_pending());
+    open_2.send(()).unwrap();
+    assert_eq!(waiting.await, Some(key(2)));
+    drop(open_1);
+}
+
+#[tokio::test]
+async fn a_halo_with_no_member_to_wait_for_is_unreached_not_away() {
+    assert_eq!(first_linked(Vec::new(), |_| async {}).await, None);
+}
+
+#[test]
+fn a_member_that_answered_at_loopback_is_awaited_there_after_the_halo_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut book = Book::open(dir.path());
+    book.add([seat_answered_at(key(1), "127.0.0.1:50206")]);
+    book.answered_on_this_host(&key(1), "127.0.0.1:50206");
+    book.add([seat(1, Some("192.168.0.7:50206"), None)]);
+    book.add([seat(2, Some("198.51.100.7:9100"), None)]);
+    let restarted = Book::open(dir.path());
+    let dialed = seats_dialed_from_this_host(restarted.seats(), &restarted.on_this_host());
+    let at = |seed: u64| {
+        let seat = dialed.iter().find(|seat| seat.key == key(seed));
+        seat.and_then(|seat| seat.halo.clone())
+    };
+    assert_eq!(at(1).as_deref(), Some("127.0.0.1:50206"));
+    assert_eq!(at(2).as_deref(), Some("198.51.100.7:9100"));
+    let trusted = vec![key(1).as_ref().to_vec()];
+    assert_eq!(relays_awaited(&dialed, Some(&trusted), &key(9)), vec![key(1)]);
+}
+
+#[test]
+fn a_member_that_answered_at_loopback_and_then_moved_is_dialed_at_its_new_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut book = Book::open(dir.path());
+    book.add([seat(1, Some("192.168.0.7:50206"), None)]);
+    book.add([seat_answered_at(key(1), "127.0.0.1:50206")]);
+    book.answered_on_this_host(&key(1), "127.0.0.1:50206");
+    book.add([seat(1, Some("192.168.0.7:50206"), None)]);
+    assert_eq!(
+        book.on_this_host().get(&key(1)).map(String::as_str),
+        Some("127.0.0.1:50206")
+    );
+    book.add([seat(1, Some("203.0.113.9:9100"), None)]);
+    let restarted = Book::open(dir.path());
+    let dialed = seats_dialed_from_this_host(restarted.seats(), &restarted.on_this_host());
+    assert_eq!(dialed[0].halo.as_deref(), Some("203.0.113.9:9100"));
+    assert!(restarted.on_this_host().is_empty());
+}

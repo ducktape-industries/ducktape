@@ -1,5 +1,6 @@
 //! The halo's peer book: every relay it has known, kept on disk and only ever added to, so no
 //! chain row and no restart takes away a relay it could reach, with the last lanes table read.
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -19,6 +20,7 @@ struct Peer {
     https: Option<String>,
     validator: bool,
     served_ms: u64,
+    on_this_host: Option<String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -98,6 +100,12 @@ impl Book {
             peer.https = seat.https;
         }
         peer.validator = seat.validator;
+        let halo_moved = before.halo.is_some() && peer.halo != before.halo;
+        let https_moved = before.https.is_some() && peer.https != before.https;
+        let the_member_moved = halo_moved || https_moved;
+        if the_member_moved {
+            peer.on_this_host = None;
+        }
         known.is_none() || *peer != before
     }
 
@@ -113,6 +121,24 @@ impl Book {
                     validator: peer.validator,
                 })
             })
+            .collect()
+    }
+
+    pub(crate) fn answered_on_this_host(&mut self, key: &PublicKey, at: &str) {
+        let key = hex::encode(key.as_ref());
+        let Some(peer) = self.kept.peers.iter_mut().find(|peer| peer.key == key) else {
+            return;
+        };
+        let moved = peer.on_this_host.as_deref() != Some(at);
+        if moved {
+            peer.on_this_host = Some(at.to_owned());
+            self.save();
+        }
+    }
+
+    pub(crate) fn on_this_host(&self) -> HashMap<PublicKey, String> {
+        (self.kept.peers.iter())
+            .filter_map(|peer| Some((key_of(peer)?, peer.on_this_host.clone()?)))
             .collect()
     }
 

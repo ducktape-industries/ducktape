@@ -32,7 +32,6 @@ pub(crate) struct Mesh {
     dialing: watch::Sender<Vec<PublicKey>>,
     through: watch::Receiver<Option<PublicKey>>,
     chain: Option<Vec<halo::Lane>>,
-    on_this_host: HashMap<PublicKey, String>,
 }
 
 impl Mesh {
@@ -72,9 +71,11 @@ impl Mesh {
             dialing,
             through,
             chain: None,
-            on_this_host: HashMap::new(),
         };
-        let relay = mesh.first_peer().await?;
+        let relay = match mesh.first_peer().await {
+            Ok(relay) => relay,
+            Err(unreached) => mesh.network_back(unreached).await?,
+        };
         mesh.halo.seat(mesh.seats());
         let lanes = match (told_lanes(&mesh.halo, &relay).await, mesh.book.lanes()) {
             (Ok(told), kept) => serving(&told, kept.as_deref()),
@@ -189,7 +190,7 @@ impl Mesh {
     }
 
     fn seats(&self) -> Vec<Seat> {
-        seats_dialed_from_this_host(self.book.seats(), &self.on_this_host)
+        seats_dialed_from_this_host(self.book.seats(), &self.book.on_this_host())
     }
 
     async fn proven_members(&self, seated: &[PublicKey]) -> Result<Option<Vec<Vec<u8>>>> {
@@ -212,6 +213,39 @@ impl Mesh {
             ),
         }
         Ok(Some(proven))
+    }
+
+    async fn network_back(&self, unreached: Error) -> Result<PublicKey> {
+        let trusted = match &self.light {
+            Some(light) => Some(light.trusted().map_err(Error::Setup)?.validators),
+            None => None,
+        };
+        let seats = self.seats();
+        let awaited = relays_awaited(&seats, trusted.as_deref(), self.halo.me());
+        let nothing_to_wait_for = awaited.is_empty();
+        if nothing_to_wait_for {
+            return Err(unreached);
+        }
+        tracing::info!(
+            target: TARGET,
+            event = "halo_network_away",
+            why = %unreached,
+            members = awaited.len(),
+            "the halo reached none of its peers; it keeps links to the members its book trusts and goes on through the first that opens"
+        );
+        self.halo.seat(seats);
+        let halo = &self.halo;
+        let linked = |member: PublicKey| async move { halo.linked(&member).await };
+        let Some(relay) = first_linked(awaited, linked).await else {
+            return Err(unreached);
+        };
+        tracing::info!(
+            target: TARGET,
+            event = "halo_network_back",
+            %relay,
+            "a link to a member the halo trusts opened; it goes on through it"
+        );
+        Ok(relay)
     }
 
     async fn first_peer(&mut self) -> Result<PublicKey> {
@@ -242,10 +276,10 @@ impl Mesh {
         while let Some((peer, answered)) = introductions.next().await {
             match answered {
                 Ok(key) => {
-                    if is_loopback(peer) {
-                        self.on_this_host.insert(key.clone(), peer.clone());
-                    }
                     self.book.add([seat_answered_at(key.clone(), peer)]);
+                    if is_loopback(peer) {
+                        self.book.answered_on_this_host(&key, peer);
+                    }
                     return Ok(key);
                 }
                 Err(why) => unreached.push(format!("{peer}: {why}")),
@@ -321,6 +355,41 @@ async fn introduced(
             hex::encode(key.as_ref())
         )),
     }
+}
+
+fn relays_awaited(seats: &[Seat], trusted: Option<&[Vec<u8>]>, me: &PublicKey) -> Vec<PublicKey> {
+    let is_trusted = |key: &PublicKey| match trusted {
+        None => true,
+        Some(validators) => validators
+            .iter()
+            .any(|validator| validator.as_slice() == key.as_ref()),
+    };
+    seats
+        .iter()
+        .map(|seat| seat.key.clone())
+        .filter(|key| key != me)
+        .filter(is_trusted)
+        .collect()
+}
+
+async fn first_linked<F>(
+    awaited: Vec<PublicKey>,
+    linked: impl Fn(PublicKey) -> F,
+) -> Option<PublicKey>
+where
+    F: std::future::Future<Output = ()>,
+{
+    let mut links: futures::stream::FuturesUnordered<_> = awaited
+        .into_iter()
+        .map(|member| {
+            let link = linked(member.clone());
+            async move {
+                link.await;
+                member
+            }
+        })
+        .collect();
+    links.next().await
 }
 
 async fn ways_back(

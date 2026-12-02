@@ -1,13 +1,14 @@
 //! What a halo follows of the chain for itself: the network's roles, held once proven when it
-//! verifies, and its own placements under the halo program, whose every move it is told so it
-//! reconciles then; a node that serves no follow, or roles that do not read, end the halo.
+//! verifies, and its own placements, whose every move it is told so it reconciles then. A node
+//! that does not serve is away until its next head; one that refuses a follow ends the halo.
+use std::future::Future;
 use std::sync::Arc;
 
 use abi::Roles;
 use abi::role::halo::{CODES, SLOTS};
 use futures::StreamExt as _;
 use node_client::wire::{Pushed, capabilities};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::AbortHandle;
 
 use super::TARGET;
@@ -33,28 +34,38 @@ impl Drop for Following {
     }
 }
 
+/// How the node failed what the halo asked of it.
+enum Failed {
+    /// The node did not answer, or answered that it failed or is busy: it is away.
+    NodeAway,
+    /// The node answered and refused: the halo cannot go on with it.
+    Refused,
+}
+
 pub(crate) async fn followed(
     served: Arc<Served>,
     me: Vec<u8>,
     moved: mpsc::UnboundedSender<u64>,
 ) -> String {
-    let named = match served.client.capabilities().await {
+    let mut heads = served.newest.subscribe();
+    let client = &served.client;
+    let named = match asked(|| client.capabilities(), &mut heads, "capabilities").await {
         Ok(named) => named,
-        Err(error) => return format!("the node named no capabilities: {error}"),
+        Err(why) => return format!("the node named no capabilities: {why}"),
     };
     let serves_follow = named.iter().any(|name| name == capabilities::FOLLOW);
     if !serves_follow {
         return "the node serves no follow, so nothing tells the halo of its state".to_owned();
     }
     let (ended, mut unfollowed) = mpsc::unbounded_channel::<String>();
-    let mut heads = served.newest.subscribe();
+    let roles_prefixes = [ROLES.to_vec()];
     let mut placements: Option<Following> = None;
     let mut owed: Option<Roles> = None;
     loop {
-        let client = served.client.clone().patient();
-        let mut stream = match client.follow(light::NETWORK, &[ROLES.to_vec()]).await {
+        let follow = || client.follow(light::NETWORK, &roles_prefixes);
+        let mut stream = match asked(follow, &mut heads, "roles").await {
             Ok(stream) => stream,
-            Err(error) => return format!("the node refused to follow the roles: {error}"),
+            Err(why) => return format!("the node refused to follow the roles: {why}"),
         };
         let mut seed = Vec::new();
         loop {
@@ -93,6 +104,111 @@ pub(crate) async fn followed(
             served.roles.send_replace(Some(told));
             placements = following(&served, &me, &moved, &ended, placements, halo);
         }
+    }
+}
+
+async fn asked<T, F, H>(
+    ask: impl Fn() -> F,
+    heads: &mut watch::Receiver<H>,
+    asking: &str,
+) -> Result<T, String>
+where
+    F: Future<Output = node_client::Result<T>>,
+{
+    let mut away: u64 = 0;
+    loop {
+        let error = match ask().await {
+            Ok(answer) => {
+                node_back(asking, away);
+                return Ok(answer);
+            }
+            Err(error) => error,
+        };
+        match failed(&error) {
+            Failed::NodeAway => away += 1,
+            Failed::Refused => return Err(error.to_string()),
+        }
+        node_away(asking, away, &error);
+        heads.borrow_and_update();
+        if heads.changed().await.is_err() {
+            return Err("the halo stopped hearing heads".to_owned());
+        }
+    }
+}
+
+fn node_away(asking: &str, away: u64, error: &node_client::Error) {
+    if away.is_power_of_two() {
+        tracing::info!(
+            target: TARGET,
+            event = "halo_node_away",
+            asking,
+            attempts = away,
+            %error,
+            "the node did not serve what the halo asked; the halo keeps what it runs and asks again at the node's next head"
+        );
+    }
+}
+
+fn node_back(asking: &str, away: u64) {
+    let was_away = away > 0;
+    if was_away {
+        tracing::info!(
+            target: TARGET,
+            event = "halo_node_back",
+            asking,
+            attempts = away,
+            "the node serves what the halo asked again"
+        );
+    }
+}
+
+fn failed(error: &node_client::Error) -> Failed {
+    use node_client::Error;
+    match error {
+        Error::Io(_) | Error::Closed | Error::Short | Error::Cut => Failed::NodeAway,
+        Error::Failed { status, .. } => failed_with(*status),
+        Error::Http(error) => http_failed(error),
+        Error::Ws(error) => ws_failed(error),
+        Error::Decode(_)
+        | Error::Refused(_)
+        | Error::Unlanded
+        | Error::Unheld { .. }
+        | Error::Setup(_)
+        | Error::Missing(_)
+        | Error::Misnamed(_) => Failed::Refused,
+    }
+}
+
+fn failed_with(status: u16) -> Failed {
+    let the_node_failed = status >= 500;
+    let the_node_is_busy = status == 429;
+    let away = the_node_failed || the_node_is_busy;
+    match away {
+        true => Failed::NodeAway,
+        false => Failed::Refused,
+    }
+}
+
+fn http_failed(error: &reqwest::Error) -> Failed {
+    if let Some(status) = error.status() {
+        return failed_with(status.as_u16());
+    }
+    let unanswered =
+        error.is_connect() || error.is_request() || error.is_body() || error.is_timeout();
+    match unanswered {
+        true => Failed::NodeAway,
+        false => Failed::Refused,
+    }
+}
+
+fn ws_failed(error: &tokio_tungstenite::tungstenite::Error) -> Failed {
+    use tokio_tungstenite::tungstenite::Error as Ws;
+    match error {
+        Ws::Http(response) => failed_with(response.status().as_u16()),
+        Ws::Io(_) | Ws::ConnectionClosed | Ws::AlreadyClosed | Ws::Protocol(_) => {
+            Failed::NodeAway
+        }
+        _ => Failed::Refused,
     }
 }
 
@@ -167,13 +283,13 @@ async fn placed(
     prefixes: Vec<Vec<u8>>,
     moved: mpsc::UnboundedSender<u64>,
 ) -> String {
+    let mut heads = served.newest.subscribe();
+    let client = &served.client;
     loop {
-        let client = served.client.clone().patient();
-        let mut stream = match client.follow(&halo, &prefixes).await {
+        let follow = || client.follow(&halo, &prefixes);
+        let mut stream = match asked(follow, &mut heads, "placements").await {
             Ok(stream) => stream,
-            Err(error) => {
-                return format!("the node refused to follow {halo}'s placements: {error}");
-            }
+            Err(why) => return format!("the node refused to follow {halo}'s placements: {why}"),
         };
         while let Some(Ok(pushed)) = stream.next().await {
             let Some(height) = moved_at(&pushed) else {
