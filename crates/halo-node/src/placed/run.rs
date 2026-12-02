@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use abi::chain::{ANCHOR_WINDOW, Layer, Preconfirm, Tip};
+use abi::chain::{ANCHOR_WINDOW, Layer, Preconfirm, SubmissionId, Tip};
 use abi::kernel::awaits::Ticket;
 use abi::role::halo::{
     Arrived, BLOBS, BLOBS_READ, BlobsAsk, BlobsRead, Capability, Event, FOLLOW, FollowAsk, HOLD,
@@ -523,6 +523,7 @@ pub(crate) fn spawn(served: &Arc<Served>, placed: &Arc<Placed>, event: Event, he
 }
 
 async fn logged(served: Arc<Served>, placed: Arc<Placed>, event: Event, head: Head) {
+    started(&placed.placement, &event, head.height);
     let left = left(&event, head.height);
     let Err(why) = run(&served, &placed, event, head).await else {
         return;
@@ -537,6 +538,74 @@ async fn logged(served: Arc<Served>, placed: Arc<Placed>, event: Event, head: He
     );
     if let Some(left) = left {
         placed.handing.leave(left.with(why));
+    }
+}
+
+struct Handed {
+    kind: &'static str,
+    since: Option<u64>,
+    height: Option<u64>,
+    lifecycle: bool,
+}
+
+fn handed(event: &Event) -> Handed {
+    let windowed = |kind, since: &u64, height: &u64, lifecycle| Handed {
+        kind,
+        since: Some(*since),
+        height: Some(*height),
+        lifecycle,
+    };
+    let bare = |kind, lifecycle| Handed {
+        kind,
+        since: None,
+        height: None,
+        lifecycle,
+    };
+    match event {
+        Event::Placed { .. } => bare("placed", true),
+        Event::Head { height, since } => windowed("head", since, height, false),
+        Event::Lane {
+            arrived: Arrived::Opened { .. },
+            ..
+        } => bare("lane_opened", true),
+        Event::Lane {
+            arrived: Arrived::Datagrams { .. },
+            ..
+        } => bare("lane_datagrams", false),
+        Event::Unfinished { since, height, .. } => windowed("unfinished", since, height, true),
+        Event::Seeded { since, height, .. } => windowed("seeded", since, height, true),
+        Event::Changed { since, height, .. } => windowed("changed", since, height, false),
+        Event::Cut { .. } => bare("cut", true),
+        Event::Unanswered { since, height, .. } => windowed("unanswered", since, height, true),
+    }
+}
+
+fn started(placement: &Placement, event: &Event, at: u64) {
+    let handed = handed(event);
+    let (kind, since, height) = (handed.kind, handed.since, handed.height);
+    match handed.lifecycle {
+        true => tracing::info!(
+            target: TARGET,
+            event = "placed_run",
+            id = placement.id,
+            program = %placement.program,
+            handed = kind,
+            since,
+            height,
+            at,
+            "a placed program's run started"
+        ),
+        false => tracing::debug!(
+            target: TARGET,
+            event = "placed_run",
+            id = placement.id,
+            program = %placement.program,
+            handed = kind,
+            since,
+            height,
+            at,
+            "a placed program's run started"
+        ),
     }
 }
 
@@ -659,7 +728,7 @@ async fn answered(
             let node = secrets::NodeKey::new(&served.key, &placed.placement.program);
             secrets::asked(placed.folder.clone(), node, payload).await
         }
-        SUBMIT => submitted(served, payload).await,
+        SUBMIT => submitted(served, placed, payload).await,
         LAND => landed(served, payload).await,
         BLOBS => blobs_put(served, placed, payload).await,
         LANE => lane_asked(own.lanes, payload).await,
@@ -789,9 +858,34 @@ async fn blobs_put(served: &Served, placed: &Placed, payload: &[u8]) -> Result<V
     Ok(abi::encode(&ids))
 }
 
-async fn submitted(served: &Served, payload: &[u8]) -> Result<Vec<u8>, Refusal> {
+async fn submitted(served: &Served, placed: &Placed, payload: &[u8]) -> Result<Vec<u8>, Refusal> {
     let (program, op): (String, Vec<u8>) = abi::decode(payload)?;
-    served.submit(&program, op).await.map(|()| Vec::new())
+    let variant = op.first().copied();
+    let submitted = served.submit(&program, op).await;
+    let placement = &placed.placement;
+    match &submitted {
+        Ok(frame) => tracing::debug!(
+            target: TARGET,
+            event = "placed_submit_landed",
+            id = placement.id,
+            program = %placement.program,
+            to = %program,
+            variant,
+            frame = %hex::encode(frame),
+            "a placed program's op landed"
+        ),
+        Err(refusal) => tracing::debug!(
+            target: TARGET,
+            event = "placed_submit_refused",
+            id = placement.id,
+            program = %placement.program,
+            to = %program,
+            variant,
+            why = %refusal.sentence,
+            "a placed program's op was refused"
+        ),
+    }
+    submitted.map(|_| Vec::new())
 }
 
 async fn landed(served: &Served, payload: &[u8]) -> Result<Vec<u8>, Refusal> {
@@ -830,19 +924,19 @@ async fn newer_than(
 }
 
 impl Served {
-    pub(crate) async fn submit(&self, program: &str, op: Vec<u8>) -> Result<(), Refusal> {
+    pub(crate) async fn submit(&self, program: &str, op: Vec<u8>) -> Result<SubmissionId, Refusal> {
         let client = self.client.clone().patient();
         let mut newest = self.newest.subscribe();
         loop {
             let head = signable(&mut newest)?;
             let frame = self.signed(head, program, op.clone());
             match sent(client.submit(frame.encode(), Preconfirm::Off).await) {
-                Sent::Landed => return Ok(()),
+                Sent::Landed => return Ok(frame.body.submission().id()),
                 Sent::Refused(refusal) => return Err(refusal),
                 Sent::AgedOut => {}
             }
             if carried(&client, &frame).await?.is_some() {
-                return Ok(());
+                return Ok(frame.body.submission().id());
             }
             newer_than(&mut newest, head.height).await?;
         }
