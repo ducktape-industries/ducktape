@@ -33,19 +33,23 @@ pub enum Eviction {
 
 impl Eviction {
     pub fn opened(evicts: bool) -> Eviction {
-        if !evicts {
-            return Eviction::Off;
+        Eviction::chosen(cfg!(target_os = "linux"), evicts, own)
+    }
+
+    fn chosen(
+        linux: bool,
+        evicts: bool,
+        own: impl FnOnce() -> Result<PathBuf, String>,
+    ) -> Eviction {
+        match (linux, evicts) {
+            (false, _) => Eviction::Refused(
+                "confined runs need Linux, where each run's folder is private, its process group \
+                 dies with the halo and its memory stalls are read from a cgroup of its own"
+                    .to_owned(),
+            ),
+            (true, false) => Eviction::Off,
+            (true, true) => Eviction::under(own()),
         }
-        let eviction = Eviction::under(own());
-        if let Eviction::Refused(why) = &eviction {
-            tracing::warn!(
-                target: super::TARGET,
-                event = "runs_cgroup_refused",
-                why = %why,
-                "this computer refuses every confined run: its runs have no cgroup of their own"
-            );
-        }
-        eviction
     }
 
     fn under(own: Result<PathBuf, String>) -> Eviction {
@@ -54,15 +58,15 @@ impl Eviction {
             Err(why) => Eviction::Refused(format!(
                 "it evicts runs on their own memory stalls, read from a cgroup of their own it \
                  could not make: {why}; delegate the halo's cgroup to its user on a kernel with \
-                 PSI, or set evict = false in halo-node.toml"
+                 PSI"
             )),
         }
     }
 
-    pub fn admits(&self) -> bool {
+    pub fn refused(&self) -> Option<&str> {
         match self {
-            Eviction::Off | Eviction::On(_) => true,
-            Eviction::Refused(_) => false,
+            Eviction::Off | Eviction::On(_) => None,
+            Eviction::Refused(why) => Some(why),
         }
     }
 
@@ -251,14 +255,28 @@ mod tests {
 
     #[test]
     fn eviction_off_places_runs_ungrouped_and_a_refused_group_refuses_them_saying_why() {
-        assert!(matches!(Eviction::opened(false).placing(), Ok(None)));
+        assert!(matches!(
+            Eviction::chosen(true, false, own).placing(),
+            Ok(None)
+        ));
         let refused = Eviction::under(Err("no PSI here".to_owned()));
         let why = refused.placing().unwrap_err();
         assert!(why.contains("no PSI here"), "{why}");
-        assert!(why.contains("evict = false"), "{why}");
+        assert!(!why.contains("evict = false"), "{why}");
         let own = tempfile::tempdir().unwrap();
         own_cgroup(own.path());
         let on = Eviction::under(Ok(own.path().to_path_buf()));
         assert!(matches!(on.placing(), Ok(Some(_))));
+    }
+
+    #[test]
+    fn a_computer_off_linux_refuses_confined_runs_whatever_evict_says() {
+        let unread = || -> Result<PathBuf, String> { panic!("off Linux no cgroup is read") };
+        for evicts in [false, true] {
+            let why = Eviction::chosen(false, evicts, unread)
+                .placing()
+                .unwrap_err();
+            assert!(why.contains("need Linux"), "{why}");
+        }
     }
 }

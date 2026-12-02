@@ -240,7 +240,7 @@ async fn finished(
         Err(why) => return errored(format!("the run does not read: {why}")),
     };
     let machine = machine_of(confined, group.clone());
-    if let Some(why) = backend::refuses(&workload, &machine.toolchains, backend::clones()) {
+    if let Some(why) = backend::refuses(&workload, &machine.toolchains) {
         return errored(why);
     }
     if let Err(error) = super::group::private_root(root) {

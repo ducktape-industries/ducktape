@@ -1071,8 +1071,9 @@ folder the host holds), the TCP ports a run may `connect` to and its
 workdir, keep, labels); a placed node whose offer covers the run's labels claims
 it when its host admits it. On each head the guest asks the host `process`
 `Admit` with the covered queued runs and its claimed runs not started yet, and
-the host answers which it takes now by what the computer has free: an idle core
-for each, available memory at the largest peak a run on it reached (an evicted
+the host answers which it takes now by what the computer has free: idle cores
+for each at the most a run on it kept busy (one before it measured any; a run
+it runs holds what it may still take of that), available memory at the largest peak a run on it reached (an evicted
 run at its own peak) while memory pressure (`/proc/pressure/memory` `some
 avg10`) is 0, free disk at the largest work tree a run left, and no more new
 runs than it runs measured now, at least one; a computer that measures none of
@@ -1084,12 +1085,16 @@ cgroup, so the runs' memory stalls are counted apart from the rest of the
 computer's. When the `full` total of that child's `memory.pressure` grew since
 the last beat, the host stops the newest `Evictable` run (never its oldest) and
 answers `Evicted` with its peak and log tail, and compute puts it back in its
-queue under the same id; it looks again once that run is reaped. A halo whose
-user cannot write its own cgroup, or whose kernel keeps no pressure (PSI),
-cannot make `runs`: it admits no run, and refuses any confined run asked of it
-with the reason. Its one setting
-is `evict = false` in `halo-node.toml`, which turns eviction off on that
-computer: its runs then start in the halo's own cgroup and are never evicted.
+queue under the same id; it looks again once that run is reaped. A halo reads
+once, as it starts, whether its computer runs confined work: Linux; `bwrap` on
+its `PATH` that gives a run its own `/proc` (it runs `true` in the run's
+namespaces); `git` and `git-remote-duck` on its `PATH`; and, while it evicts,
+`runs` (its user can write its own cgroup and its kernel keeps pressure, PSI).
+Until every one holds, it does not accept the `process` grant: it tells halo
+so and logs each that is missing, halo places no compute code on it, and it
+runs none placed before, so it claims no run. Its one setting is `evict = false` in `halo-node.toml`, which
+turns eviction off on a Linux computer: its runs then start in the halo's own
+cgroup and are never evicted.
 
 The host runs each run in a work tree of its own under the placement's folder,
 with its inputs at their paths: `{path, forge: {repo, commit, depth?}}`,

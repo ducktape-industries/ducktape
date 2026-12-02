@@ -266,29 +266,16 @@ fn blobs_of(value: &Value) -> Result<Vec<BlobId>, String> {
     }
 }
 
-pub fn refuses(
-    workload: &Workload,
-    toolchains: &BTreeMap<String, PathBuf>,
-    git: bool,
-) -> Option<String> {
-    let lacking = workload
+pub fn refuses(workload: &Workload, toolchains: &BTreeMap<String, PathBuf>) -> Option<String> {
+    let named = workload
         .toolchain
         .as_ref()
-        .filter(|named| !toolchains.contains_key(*named));
-    if let Some(named) = lacking {
-        let held: Vec<&str> = toolchains.keys().map(String::as_str).collect();
-        return Some(format!(
-            "this machine holds no toolchain {named}; it holds [{}]",
-            held.join(", ")
-        ));
-    }
-    let forges = workload
-        .inputs
-        .iter()
-        .any(|input| matches!(input, Input::Forge { .. }));
-    let unclonable = forges && !git;
-    unclonable
-        .then(|| format!("{GIT_REMOTE} is not on this machine's PATH, so it clones no forge input"))
+        .filter(|named| !toolchains.contains_key(*named))?;
+    let held: Vec<&str> = toolchains.keys().map(String::as_str).collect();
+    Some(format!(
+        "this machine holds no toolchain {named}; it holds [{}]",
+        held.join(", ")
+    ))
 }
 
 fn repo_name(text: &str) -> bool {
@@ -1333,14 +1320,13 @@ pub(super) mod tests {
             "rust-1.91".to_owned(),
             PathBuf::from("/opt/toolchains/rust-1.91"),
         );
-        let refused = refuses(&read, &held, true).unwrap();
+        let refused = refuses(&read, &held).unwrap();
         assert!(refused.contains("no toolchain rust-1.92"), "{refused}");
         held.insert(
             "rust-1.92".to_owned(),
             PathBuf::from("/opt/toolchains/rust-1.92"),
         );
-        assert_eq!(refuses(&read, &held, true), None);
-        assert!(refuses(&read, &held, false).unwrap().contains(GIT_REMOTE));
+        assert_eq!(refuses(&read, &held), None);
     }
 
     #[test]

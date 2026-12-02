@@ -125,6 +125,15 @@ const ROOT_NS_QUERY: [u8; 19] = [
     0, 17, 0x6a, 0x63, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1,
 ];
 
+pub fn proc_probe(bwrap: &Path) -> Command {
+    let mut command = Command::new(bwrap);
+    command
+        .args(["--ro-bind", "/", "/"])
+        .args(UNSHARED)
+        .arg("true");
+    command
+}
+
 fn bwrapped(bwrap: &Path, pasta: Option<&Path>) -> Command {
     let Some(pasta) = pasta else {
         return Command::new(bwrap);

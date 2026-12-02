@@ -4,6 +4,8 @@ mod compute;
 mod follow;
 mod state;
 
+pub(crate) use compute::cgroup::Eviction;
+pub(crate) use compute::ready::checked;
 pub use compute::wrap::confine;
 mod http;
 mod lane;
@@ -126,11 +128,12 @@ impl Host {
         owner: AccountNumber,
         home: PathBuf,
         halo: &halo::Halo,
-        evicts: bool,
+        eviction: Eviction,
         listed: tokio::sync::watch::Sender<bool>,
         accepts: Vec<Capability>,
     ) -> Host {
         let me = key.public_key().as_ref().to_vec();
+        let accepts = grants_served(accepts, &eviction);
         let served = Served {
             client: api.client,
             reachable_base: api.reachable_base,
@@ -140,7 +143,7 @@ impl Host {
                 fuel: None,
                 memory_bytes: None,
             }),
-            processes: process::Processes::new(compute::cgroup::Eviction::opened(evicts)),
+            processes: process::Processes::new(eviction),
             logs: home.join(LOGS),
             plane: halo.plane().clone(),
             peering: halo.peering(),
@@ -462,6 +465,26 @@ impl Host {
     }
 }
 
+fn grants_served(
+    accepts: Vec<Capability>,
+    eviction: &compute::cgroup::Eviction,
+) -> Vec<Capability> {
+    let Some(why) = eviction.refused() else {
+        return accepts;
+    };
+    if accepts.contains(&Capability::Process) {
+        tracing::warn!(
+            target: TARGET,
+            event = "process_unaccepted",
+            %why,
+            "this computer runs no confined work, so it does not accept the process grant"
+        );
+    }
+    (accepts.into_iter())
+        .filter(|grant| *grant != Capability::Process)
+        .collect()
+}
+
 fn unaccepted(accepts: &[Capability], placement: &Placement) -> Vec<Capability> {
     (placement.grants.iter())
         .filter(|grant| !accepts.contains(grant))
@@ -696,5 +719,19 @@ mod current_tests {
             vec![Capability::Shell]
         );
         assert_eq!(unaccepted(&[], &placement), code.grants);
+    }
+
+    #[test]
+    fn a_computer_that_confines_no_run_accepts_every_grant_but_process() {
+        let all = vec![Capability::Process, Capability::Shell, Capability::Submit];
+        let refused = compute::cgroup::Eviction::Refused("no PSI here".to_owned());
+        assert_eq!(
+            grants_served(all.clone(), &refused),
+            [Capability::Shell, Capability::Submit]
+        );
+        assert_eq!(
+            grants_served(all.clone(), &compute::cgroup::Eviction::Off),
+            all
+        );
     }
 }

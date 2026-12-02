@@ -324,10 +324,6 @@ impl Processes {
     }
 
     fn admitted(&self, dir: &Path, admit: &Admit) -> Vec<u64> {
-        let refused = !self.0.eviction.admits();
-        if refused {
-            return Vec::new();
-        }
         let now = load::cpu_times();
         let before = {
             let mut cpu = self.0.cpu.lock().unwrap_or_else(PoisonError::into_inner);
@@ -564,17 +560,6 @@ mod tests {
             tracked: Arc::new(Tracked::kept_to_its_end()),
         };
         (Arc::new(run), stopped)
-    }
-
-    #[test]
-    fn a_halo_whose_runs_cgroup_was_refused_admits_no_run() {
-        let processes = Processes::new(Eviction::Refused("no PSI here".into()));
-        let admit = Admit {
-            unstarted: Vec::new(),
-            queued: vec![abi::role::halo::Candidate { id: 1, peak: None }],
-        };
-        let dir = tempfile::tempdir().unwrap();
-        assert!(processes.admitted(dir.path(), &admit).is_empty());
     }
 
     #[test]
