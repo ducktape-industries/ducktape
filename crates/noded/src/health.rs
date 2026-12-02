@@ -1,5 +1,5 @@
 // `/v1/health`: whether the chain is slow and why, in one JSON answer: the tip, the block rate up to
-// now, the blocks the writer took longer than a block time to apply, the build, members and roles.
+// now, the slow blocks, the build, members, roles and the blob store's live and dead bytes.
 
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
@@ -131,6 +131,32 @@ pub(crate) struct Health {
     members: Vec<Member>,
     halo: Vec<HaloLinked>,
     roles: BTreeMap<String, String>,
+    blob_store: BlobStore,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+struct BlobStore {
+    segments: u64,
+    segment_bytes: u64,
+    live_bytes: u64,
+    dead_bytes: u64,
+    records: u64,
+    framed_files: u64,
+    framed_bytes: u64,
+}
+
+impl From<blob::Usage> for BlobStore {
+    fn from(usage: blob::Usage) -> BlobStore {
+        BlobStore {
+            segments: usage.segments,
+            segment_bytes: usage.segment_bytes,
+            live_bytes: usage.live_bytes,
+            dead_bytes: usage.dead_bytes,
+            records: usage.records,
+            framed_files: usage.framed_files,
+            framed_bytes: usage.framed_bytes,
+        }
+    }
 }
 
 pub(crate) fn commit() -> Option<&'static str> {
@@ -248,6 +274,8 @@ impl<E: Context> Daemon<E> {
             .filter(|slow| slow.height >= since)
             .map(|slow| (**slow).clone())
             .collect();
+        let store = self.blobs.store().clone();
+        let usage = crate::offload(move || store.usage()).await??;
         Ok(Ok(Health {
             network: self.descriptor.network.clone(),
             contract: NODE_CONTRACT,
@@ -271,6 +299,7 @@ impl<E: Context> Daemon<E> {
             members,
             halo: self.halo.connected().into_iter().map(halo_linked).collect(),
             roles,
+            blob_store: usage.into(),
         }))
     }
 }
@@ -372,6 +401,31 @@ fn json(status: StatusCode, body: Vec<u8>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_blob_store_answers_its_segments_live_and_dead_bytes_and_framed_files() {
+        let usage = blob::Usage {
+            segments: 2,
+            segment_bytes: 32,
+            live_bytes: 10,
+            dead_bytes: 20,
+            records: 3,
+            framed_files: 1,
+            framed_bytes: 7,
+        };
+        assert_eq!(
+            serde_json::to_value(BlobStore::from(usage)).unwrap(),
+            serde_json::json!({
+                "segments": 2,
+                "segment_bytes": 32,
+                "live_bytes": 10,
+                "dead_bytes": 20,
+                "records": 3,
+                "framed_files": 1,
+                "framed_bytes": 7,
+            })
+        );
+    }
 
     fn slow(height: u64, slowest: Option<(&str, u64)>) -> Slow {
         Slow {

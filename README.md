@@ -1570,9 +1570,13 @@ every slow block the node still remembers by slowest program: the node keeps,
 in memory since its start, as many slow blocks as its log ring holds lines.
 It also names the build's commit (`DUCKTAPE_COMMIT` at compile time, which
 the node image sets from its `COMMIT`), when the node started and at which
-height, every member with the newest height it signed, and the roles. Agents
+height, every member with the newest height it signed, the roles, and the
+blob store (`blob_store`: its segments and their bytes, the live and dead bytes
+in them, its records, and the large blobs kept as files of their own with their
+bytes); a segment is rewritten once its dead bytes reach its live bytes. Agents
 read it through the egress service that fronts the node's own HTTP. Every
-fact in it is public on other routes already.
+fact in it but the blob store's counters, which are this node's own disk, is
+public on other routes already.
 
 `/v1/watch/<program>[?keys][&flushed]` is a WebSocket that carries what
 `/v1/changes/<program>[?keys]` carries, plus standing queries. The client
