@@ -2574,6 +2574,7 @@ name = "halo"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "axum",
  "borsh",
  "bytes",
  "commonware-codec",
