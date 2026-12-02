@@ -305,6 +305,57 @@ fn a_held_send_is_landed_an_aged_anchor_is_signed_again_and_any_other_refusal_en
     assert_eq!(ended.reason, reason::WRONG_STATE);
 }
 
+fn the_node_stopped() -> node_client::Error {
+    node_client::Error::Failed {
+        status: 500,
+        sentence: "the node stopped".to_owned(),
+    }
+}
+
+#[tokio::test]
+async fn a_send_the_stopping_node_failed_waits_for_its_next_head_and_lands_without_refusing_the_run()
+{
+    let (newest, mut heads) = watch::channel(Some(1u64));
+    let sends = AtomicU64::new(0);
+    let send = || {
+        let send = sends.fetch_add(1, Ordering::SeqCst);
+        async move {
+            match send {
+                0 => Err(the_node_stopped()),
+                _ => Ok(()),
+            }
+        }
+    };
+    let mut sending = Box::pin(state::asked(send, &mut heads, "submit"));
+    assert!(futures::poll!(&mut sending).is_pending());
+    assert_eq!(sends.load(Ordering::SeqCst), 1, "nothing is sent again before a head");
+    newest.send_replace(Some(2));
+    assert!(matches!(sent(sending.await), Sent::Landed));
+    assert_eq!(sends.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn a_landing_the_stopping_node_failed_is_answered_at_its_next_head_by_the_blocks_outcome() {
+    let (newest, mut heads) = watch::channel(Some(1u64));
+    let lands = AtomicU64::new(0);
+    let land = || {
+        let land = lands.fetch_add(1, Ordering::SeqCst);
+        async move {
+            match land {
+                0 => Err(the_node_stopped()),
+                _ => receipt(Outcome::Applied { output: vec![7] }),
+            }
+        }
+    };
+    let mut landing_at = Box::pin(state::asked(land, &mut heads, "land"));
+    assert!(futures::poll!(&mut landing_at).is_pending());
+    newest.send_replace(Some(2));
+    let Landing::Answered(answer) = landing(landing_at.await) else {
+        panic!("a landing asked again once the node is back is answered");
+    };
+    assert_eq!(answer, Ok(vec![7]));
+}
+
 fn receipt(outcome: Outcome) -> node_client::Result<(u64, Receipt)> {
     let receipt = Receipt {
         program: "crosspond".into(),

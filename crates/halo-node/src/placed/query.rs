@@ -15,7 +15,6 @@ use abi::{
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
 use futures::future::BoxFuture;
-use node_client::Client;
 use runtime::{Code, Host, Ran};
 
 use super::run::{Served, fetched, proven_rows, unserved};
@@ -71,7 +70,6 @@ fn read<'a>(
         let mut reading = Reading {
             served,
             at,
-            client: served.client.clone().patient(),
             me: env.me.clone(),
             stack,
             response: Vec::new(),
@@ -118,8 +116,10 @@ async fn code_of(served: &Served, program: &str, head: u64) -> Result<Code, Refu
     if let Some(code) = held {
         return Ok(code);
     }
-    let framed = (served.client.blobs(&[id]).await).map_err(|error| unread(error.to_string()))?;
-    let module = joined(&[id], framed).map_err(unread)?;
+    let ids = [id];
+    let framed = (served.asked("blobs", || served.client.blobs(&ids)).await)
+        .map_err(|error| unread(error.to_string()))?;
+    let module = joined(&ids, framed).map_err(unread)?;
     let code = (served.runtime.load(&module)).map_err(|fault| unread(fault.to_string()))?;
     compiled(served).insert(id, code.clone());
     Ok(code)
@@ -128,7 +128,6 @@ async fn code_of(served: &Served, program: &str, head: u64) -> Result<Code, Refu
 struct Reading<'a> {
     served: &'a Served,
     at: &'a Env,
-    client: Client,
     me: ProgramId,
     stack: Vec<ProgramId>,
     response: Vec<u8>,
@@ -149,7 +148,8 @@ impl Reading<'_> {
 
     async fn scanned(&self, scan: Scan) -> Result<Vec<Entry>, Refusal> {
         let unread = |why: String| Refusal::new(reason::WRONG_STATE, why);
-        let entries = (self.client.scan(Layer::Confirmed, &self.me, &scan).await)
+        let read = || self.served.client.scan(Layer::Confirmed, &self.me, &scan);
+        let entries = (self.served.asked("scan", read).await)
             .map_err(|error| unread(error.to_string()))?;
         let limit = scan.limit.map_or(usize::MAX, |limit| limit as usize);
         let rows: Vec<Row> = (entries.into_iter())
@@ -220,12 +220,12 @@ impl Host for Reading<'_> {
             HostOp::Resource { program, key } => {
                 HostReply::Query(self.nested(program, ProgramCall::Resource(key)).await)
             }
-            HostOp::BlobGet(id) => replied(fetched(&self.client, id).await, HostReply::Blob),
-            HostOp::BlobStat(id) => replied(fetched(&self.client, id).await, |blob| {
+            HostOp::BlobGet(id) => replied(fetched(self.served, id).await, HostReply::Blob),
+            HostOp::BlobStat(id) => replied(fetched(self.served, id).await, |blob| {
                 HostReply::BlobHeader(header(blob))
             }),
             HostOp::BlobRead { id, offset, len } => {
-                replied(fetched(&self.client, id).await, |blob| {
+                replied(fetched(self.served, id).await, |blob| {
                     HostReply::Value(sliced(blob, offset, len))
                 })
             }

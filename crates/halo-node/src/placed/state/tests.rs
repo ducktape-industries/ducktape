@@ -100,7 +100,7 @@ async fn a_node_away_is_asked_again_only_at_its_next_head_and_followed_once_back
     assert!(futures::poll!(&mut asking).is_pending());
     assert_eq!(times.load(Ordering::SeqCst), 2);
     newest.send_replace(Some(3));
-    assert_eq!(asking.await, Ok("following"));
+    assert!(matches!(asking.await, Ok("following")));
     assert_eq!(times.load(Ordering::SeqCst), 3);
 }
 
@@ -120,7 +120,7 @@ async fn a_halo_starting_while_its_node_is_away_waits_for_the_first_head() {
     let mut asking = Box::pin(asked(ask, &mut heads, "capabilities"));
     assert!(futures::poll!(&mut asking).is_pending());
     newest.send_replace(Some(1));
-    assert_eq!(asking.await, Ok(vec!["follow".to_owned()]));
+    assert!(asking.await.is_ok_and(|named| named == vec!["follow".to_owned()]));
     assert_eq!(times.load(Ordering::SeqCst), 2);
 }
 
@@ -129,15 +129,15 @@ async fn a_node_that_refuses_what_the_halo_asks_ends_it_at_once() {
     let (_newest, mut heads) = watch::channel(Some(1u64));
     let ask = || async { Err::<(), _>(the_node_failed(404)) };
     let ended = asked(ask, &mut heads, "roles").await;
-    assert!(ended.is_err_and(|why| why.contains("404")));
+    assert!(ended.is_err_and(|why| why.to_string().contains("404")));
 }
 
 #[tokio::test]
-async fn a_halo_that_stops_hearing_heads_while_its_node_is_away_ends() {
+async fn a_halo_that_stops_hearing_heads_while_its_node_is_away_ends_with_the_nodes_last_failure() {
     let (newest, mut heads) = watch::channel(Some(1u64));
     drop(newest);
     let ended = asked(|| async { Err::<(), _>(cut()) }, &mut heads, "roles").await;
-    assert_eq!(ended, Err("the halo stopped hearing heads".to_owned()));
+    assert!(matches!(ended, Err(node_client::Error::Io(_))));
 }
 
 #[test]

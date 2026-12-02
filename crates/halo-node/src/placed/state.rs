@@ -107,11 +107,11 @@ pub(crate) async fn followed(
     }
 }
 
-async fn asked<T, F, H>(
+pub(crate) async fn asked<T, F, H>(
     ask: impl Fn() -> F,
     heads: &mut watch::Receiver<H>,
     asking: &str,
-) -> Result<T, String>
+) -> node_client::Result<T>
 where
     F: Future<Output = node_client::Result<T>>,
 {
@@ -126,12 +126,12 @@ where
         };
         match failed(&error) {
             Failed::NodeAway => away += 1,
-            Failed::Refused => return Err(error.to_string()),
+            Failed::Refused => return Err(error),
         }
         node_away(asking, away, &error);
         heads.borrow_and_update();
         if heads.changed().await.is_err() {
-            return Err("the halo stopped hearing heads".to_owned());
+            return Err(error);
         }
     }
 }

@@ -2,7 +2,13 @@ use abi::Root;
 use abi::role::halo::{Event, Seeding};
 use node_client::wire::Pushed;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use futures::StreamExt as _;
+use tokio::sync::watch;
+
 use super::{Entries, handed_height, told};
+use crate::placed::state::asked;
 
 fn block(height: u64, writes: Vec<(Vec<u8>, Option<Vec<u8>>)>) -> Pushed {
     Pushed::Block {
@@ -71,4 +77,47 @@ fn a_block_that_wrote_under_the_prefixes_is_one_changed_event_and_a_quiet_one_is
         told(block(13, Vec::new()), 2, 12, Seeding::Cut, &mut entries),
         None
     );
+}
+
+fn the_node_failed(status: u16) -> node_client::Error {
+    node_client::Error::Failed {
+        status,
+        sentence: "the node stopped".to_owned(),
+    }
+}
+
+#[tokio::test]
+async fn a_follow_the_stopping_node_failed_opens_at_its_next_head_and_one_it_refuses_ends() {
+    let (newest, mut heads) = watch::channel(Some(1u64));
+    let opens = AtomicUsize::new(0);
+    let open = || {
+        let open = opens.fetch_add(1, Ordering::SeqCst);
+        async move {
+            let seeded = Ok::<Pushed, node_client::Error>(Pushed::Seeded { height: 2 });
+            match open {
+                0 => Err(the_node_failed(500)),
+                _ => Ok(futures::stream::iter(vec![seeded])),
+            }
+        }
+    };
+    let mut opening = Box::pin(asked(open, &mut heads, "follow"));
+    assert!(futures::poll!(&mut opening).is_pending());
+    assert_eq!(opens.load(Ordering::SeqCst), 1, "nothing is opened again before a head");
+    newest.send_replace(Some(2));
+    let Ok(mut stream) = opening.await else {
+        panic!("the follow opens once the node is back");
+    };
+    let pushed = stream.next().await.unwrap().unwrap();
+    let mut entries = Entries::new();
+    let seeded = Event::Seeded {
+        id: 0,
+        since: 1,
+        height: 2,
+        entries: Vec::new(),
+        after: Seeding::Load,
+    };
+    assert_eq!(told(pushed, 0, 1, Seeding::Load, &mut entries), Some(seeded));
+    let refuse = || async { Err::<(), _>(the_node_failed(404)) };
+    let refused = asked(refuse, &mut heads, "follow").await;
+    assert!(refused.is_err_and(|why| why.to_string().contains("404")));
 }

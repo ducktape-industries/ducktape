@@ -1,6 +1,6 @@
-//! A placement's follows: the writes under a program's key prefixes, seeded first, handed to it in
-//! block order, each block once, over the window since the last one it was handed; a cut stream is
-//! handed as Cut and opened again, and an open the node refuses ends the follow.
+//! A placement's follows: the writes under a program's key prefixes, seeded first, handed in block
+//! order, each block once, over the window since the last one handed; a cut stream is handed as Cut
+//! and opened again, at the node's next head while it is away, and an open it refuses ends it.
 use std::sync::Arc;
 
 use abi::role::halo::{Event, FollowAsk, Seeding};
@@ -18,9 +18,8 @@ pub(crate) async fn followed(served: Arc<Served>, placed: Arc<Placed>, ask: Foll
     let mut since = placed.handing.loaded();
     let mut after = Seeding::Load;
     loop {
-        let client = served.client.clone().patient();
-        let opened = client.follow(&ask.program, &ask.prefixes).await;
-        let stream = match opened {
+        let open = || served.client.follow(&ask.program, &ask.prefixes);
+        let stream = match served.asked("follow", open).await {
             Ok(stream) => stream,
             Err(error) => {
                 let why = format!("the node refused the follow: {error}");

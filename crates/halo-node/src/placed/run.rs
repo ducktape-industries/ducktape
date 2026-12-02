@@ -1,6 +1,6 @@
 //! One run of a placed program: the event it is handed, its host calls served for what its
-//! placement grants, and every call it awaits in flight at once, each answer resuming it as it
-//! lands; a run asks its node until it answers and re-signs a frame whose anchor aged out.
+//! placement grants and in flight at once, each answer resuming it as it lands; an ask of its
+//! node waits through the node's away state to its next head, and an aged frame is signed again.
 #[cfg(test)]
 mod tests;
 
@@ -34,7 +34,7 @@ use tokio::task::{AbortHandle, JoinSet};
 
 use super::lane::{Held, Lanes};
 use super::workdir::Reach;
-use super::{TARGET, http, process, secrets, workdir};
+use super::{TARGET, http, process, secrets, state, workdir};
 use crate::mesh::vouched;
 use crate::{LightNode, Patience, Seek, Sought};
 
@@ -291,7 +291,7 @@ struct Own<'a, 'h> {
 
 struct Hosted<'a> {
     grants: &'a [Capability],
-    client: &'a Client,
+    served: &'a Served,
     light: &'a LightNode,
     head: u64,
     awaited: VecDeque<(Ticket, String, Vec<u8>)>,
@@ -440,10 +440,8 @@ impl Hosted<'_> {
     async fn query(&self, program: &ProgramId, request: Vec<u8>) -> Result<Vec<u8>, Refusal> {
         let unread = |why: String| Refusal::new(reason::WRONG_STATE, why);
         let scan = paged(abi::decode(&request)?);
-        let entries = self
-            .client
-            .scan(Layer::Confirmed, program, &scan)
-            .await
+        let read = || self.served.client.scan(Layer::Confirmed, program, &scan);
+        let entries = (self.served.asked("scan", read).await)
             .map_err(|error| unread(error.to_string()))?;
         let (rows, next) = page(&scan, entries);
         let rows = proven_rows(self.light, program, rows, self.head)
@@ -453,19 +451,18 @@ impl Hosted<'_> {
     }
 
     async fn blob(&self, id: BlobId) -> Result<Option<Blob>, Refusal> {
-        fetched(self.client, id).await
+        fetched(self.served, id).await
     }
 }
 
-pub(super) async fn fetched(client: &Client, id: BlobId) -> Result<Option<Blob>, Refusal> {
-    let mut read = fetched_all(client, &[id]).await?;
+pub(super) async fn fetched(served: &Served, id: BlobId) -> Result<Option<Blob>, Refusal> {
+    let mut read = fetched_all(served, &[id]).await?;
     Ok(read.pop().flatten())
 }
 
-async fn fetched_all(client: &Client, ids: &[BlobId]) -> Result<Vec<Option<Blob>>, Refusal> {
-    let framed = client
-        .blobs(ids)
-        .await
+async fn fetched_all(served: &Served, ids: &[BlobId]) -> Result<Vec<Option<Blob>>, Refusal> {
+    let read = || served.client.blobs(ids);
+    let framed = (served.asked("blobs", read).await)
         .map_err(|error| Refusal::new(reason::WRONG_STATE, error.to_string()))?;
     read_framed(ids, framed)
 }
@@ -644,10 +641,9 @@ async fn run(
         roles,
         cause: Cause::Direct,
     };
-    let patient = served.client.clone().patient();
     let mut hosted = Hosted {
         grants: &placement.grants,
-        client: &patient,
+        served: served.as_ref(),
         light: &served.light,
         head: head.height,
         awaited: VecDeque::new(),
@@ -895,7 +891,7 @@ async fn landed(served: &Served, payload: &[u8]) -> Result<Vec<u8>, Refusal> {
 
 async fn blobs_read(served: &Served, payload: &[u8]) -> Result<Vec<u8>, Refusal> {
     let ask: BlobsRead = abi::decode(payload)?;
-    let read = fetched_all(&served.client, &ask.ids).await?;
+    let read = fetched_all(served, &ask.ids).await?;
     Ok(abi::encode(&read))
 }
 
@@ -925,17 +921,17 @@ async fn newer_than(
 
 impl Served {
     pub(crate) async fn submit(&self, program: &str, op: Vec<u8>) -> Result<SubmissionId, Refusal> {
-        let client = self.client.clone().patient();
         let mut newest = self.newest.subscribe();
         loop {
             let head = signable(&mut newest)?;
             let frame = self.signed(head, program, op.clone());
-            match sent(client.submit(frame.encode(), Preconfirm::Off).await) {
+            let send = || self.client.submit(frame.encode(), Preconfirm::Off);
+            match sent(self.asked("submit", send).await) {
                 Sent::Landed => return Ok(frame.body.submission().id()),
                 Sent::Refused(refusal) => return Err(refusal),
                 Sent::AgedOut => {}
             }
-            if carried(&client, &frame).await?.is_some() {
+            if carried(self, &frame).await?.is_some() {
                 return Ok(frame.body.submission().id());
             }
             newer_than(&mut newest, head.height).await?;
@@ -943,19 +939,31 @@ impl Served {
     }
 
     pub(crate) async fn land(&self, program: &str, op: Vec<u8>) -> Result<Vec<u8>, Refusal> {
-        let client = self.client.clone().patient();
         let mut newest = self.newest.subscribe();
         loop {
             let head = signable(&mut newest)?;
             let frame = self.signed(head, program, op.clone());
-            if let Landing::Answered(answer) = landing(client.land(&frame).await) {
+            let land = || self.client.land(&frame);
+            if let Landing::Answered(answer) = landing(self.asked("land", land).await) {
                 return answer;
             }
             newer_than(&mut newest, head.height + ANCHOR_WINDOW).await?;
-            if let Some(located) = carried(&client, &frame).await? {
+            if let Some(located) = carried(self, &frame).await? {
                 return verdict(located);
             }
         }
+    }
+
+    pub(crate) async fn asked<T, F>(
+        &self,
+        asking: &str,
+        ask: impl Fn() -> F,
+    ) -> node_client::Result<T>
+    where
+        F: std::future::Future<Output = node_client::Result<T>>,
+    {
+        let mut heads = self.newest.subscribe();
+        state::asked(ask, &mut heads, asking).await
     }
 
     fn signed(&self, head: Head, program: &str, op: Vec<u8>) -> Frame {
@@ -1031,11 +1039,11 @@ fn verdict(located: Located) -> Result<Vec<u8>, Refusal> {
     }
 }
 
-async fn carried(client: &Client, frame: &Frame) -> Result<Option<Located>, Refusal> {
+async fn carried(served: &Served, frame: &Frame) -> Result<Option<Located>, Refusal> {
     let ask = TxAsk {
         tx: TxRef::Hash(frame.body.submission().id()),
         most: 0,
     };
-    let located = client.tx(ask).await;
+    let located = served.asked("tx", || served.client.tx(ask.clone())).await;
     located.map_err(|error| Refusal::new(reason::WRONG_STATE, error.to_string()))
 }
