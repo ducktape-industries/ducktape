@@ -13,7 +13,6 @@ channel = "ci"
 [[jobs]]
 id = "programs"
 runs-on = ["pods", "trusted"]
-timeout-minutes = 180
 runners = [38]
 image = "rust-1.96.1"
 steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.sh programs \"$OUT\""]
@@ -29,7 +28,6 @@ GIT_CONFIG_VALUE_0 = "https://duckpond.ducktape.industries"
 [[jobs]]
 id = "web"
 runs-on = ["pods", "trusted"]
-timeout-minutes = 75
 runners = [38]
 image = "rust-1.96.1"
 steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.sh web \"$OUT\""]
@@ -45,7 +43,6 @@ GIT_CONFIG_VALUE_0 = "https://duckpond.ducktape.industries"
 [[jobs]]
 id = "linux-x86_64"
 runs-on = ["pods", "trusted"]
-timeout-minutes = 45
 runners = [38]
 needs = ["web"]
 image = "rust-1.96.1"
@@ -60,7 +57,6 @@ GIT_CONFIG_VALUE_0 = "https://duckpond.ducktape.industries"
 [[jobs]]
 id = "linux-aarch64"
 runs-on = ["pods", "trusted"]
-timeout-minutes = 45
 runners = [38]
 needs = ["web"]
 image = "rust-1.96.1"
@@ -75,7 +71,6 @@ GIT_CONFIG_VALUE_0 = "https://duckpond.ducktape.industries"
 [[jobs]]
 id = "macos-aarch64"
 runs-on = ["mac"]
-timeout-minutes = 45
 runners = [44]
 needs = ["web"]
 steps = ["ops/release-ducktape.sh aarch64-apple-darwin \"$OUT\""]
