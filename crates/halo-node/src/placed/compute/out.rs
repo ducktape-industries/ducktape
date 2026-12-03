@@ -259,15 +259,15 @@ pub async fn put_bytes(
     talk: &Talk,
     dir: &Path,
     items: Vec<(String, Vec<u8>)>,
-) -> Result<Vec<abi::BlobId>, Unsaid> {
+) -> Result<(Option<u64>, Vec<abi::BlobId>), Unsaid> {
     let dir = dir.to_path_buf();
     let (entries, uploads, ids) = blocking(move || written_items(&dir, items))
         .await
         .map_err(Unsaid::Refused)?;
     let paths: Vec<PathBuf> = uploads.iter().map(|upload| upload.path.clone()).collect();
     let put = match entries.is_empty() {
-        true => Ok(()),
-        false => put(talk, entries, uploads).await,
+        true => Ok(None),
+        false => put(talk, entries, uploads).await.map(Some),
     };
     let _ = blocking(move || {
         paths
@@ -276,7 +276,7 @@ pub async fn put_bytes(
         Ok(())
     })
     .await;
-    put.map(|()| ids)
+    put.map(|bundle| (bundle, ids))
 }
 
 type Written = (Vec<blob::contract::Entry>, Vec<Upload>, Vec<abi::BlobId>);
@@ -308,7 +308,7 @@ pub async fn put(
     talk: &Talk,
     entries: Vec<blob::contract::Entry>,
     uploads: Vec<Upload>,
-) -> Result<(), Unsaid> {
+) -> Result<u64, Unsaid> {
     let status = talk.client.status().await.map_err(Unsaid::of)?;
     let program = status
         .roles
@@ -341,7 +341,7 @@ pub async fn put(
     loop {
         let held = held(talk, bundle).await?;
         if let Some(kept) = decide::custody(bundle, held, height, put_at) {
-            return kept.map_err(Unsaid::Refused);
+            return kept.map(|()| bundle).map_err(Unsaid::Refused);
         }
         height = match blocks.next().await {
             Some(Ok(change)) => change.height,

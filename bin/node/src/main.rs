@@ -1914,7 +1914,7 @@ fn run_halo_node(
     http: Option<std::net::TcpListener>,
 ) -> Result<(), String> {
     let bootstrap = halo_node::process::Bootstrap::default();
-    halo_node::process::run(workspace, page, flags, &bootstrap, http, None)
+    halo_node::process::run(workspace, page, flags, &bootstrap, http, None, None)
 }
 
 struct Ink {

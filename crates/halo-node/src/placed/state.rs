@@ -5,7 +5,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use abi::Roles;
-use abi::role::halo::{CODES, SLOTS};
+use abi::role::halo::{CODES, OPTIONAL, SLOTS};
 use futures::StreamExt as _;
 use node_client::wire::{Pushed, capabilities};
 use tokio::sync::{mpsc, watch};
@@ -264,8 +264,7 @@ fn following(
     }
     drop(held);
     let halo = halo?;
-    let prefixes = vec![keyed(SLOTS.as_bytes(), me), CODES.as_bytes().to_vec()];
-    let placed = placed(served.clone(), halo.clone(), prefixes, moved.clone());
+    let placed = placed(served.clone(), halo.clone(), halo_prefixes(me), moved.clone());
     let ended = ended.clone();
     let task = tokio::spawn(async move {
         let why = placed.await;
@@ -275,6 +274,14 @@ fn following(
         halo,
         task: task.abort_handle(),
     })
+}
+
+fn halo_prefixes(me: &[u8]) -> Vec<Vec<u8>> {
+    vec![
+        keyed(SLOTS.as_bytes(), me),
+        CODES.as_bytes().to_vec(),
+        OPTIONAL.as_bytes().to_vec(),
+    ]
 }
 
 async fn placed(

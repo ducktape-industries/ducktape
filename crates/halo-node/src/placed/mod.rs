@@ -7,6 +7,8 @@ mod state;
 pub(crate) use compute::cgroup::Eviction;
 pub(crate) use compute::ready::checked;
 pub use compute::wrap::confine;
+pub use desktop::Desktop;
+mod desktop;
 mod http;
 mod lane;
 mod process;
@@ -28,7 +30,9 @@ use abi::carrier::{
     halo::{Listed, Running},
 };
 use abi::chain::Layer;
-use abi::role::halo::{CODES, Capability, Event, MAX_PAGE, Placement, PlacementId, SLOTS};
+use abi::role::halo::{
+    CODES, Capability, Event, MAX_PAGE, OPTIONAL, Placement, PlacementId, SLOTS,
+};
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
 use futures::StreamExt as _;
@@ -131,9 +135,10 @@ impl Host {
         eviction: Eviction,
         listed: tokio::sync::watch::Sender<bool>,
         accepts: Vec<Capability>,
+        desktop: desktop::Shown,
     ) -> Host {
         let me = key.public_key().as_ref().to_vec();
-        let accepts = grants_served(accepts, &eviction);
+        let accepts = grants_served(accepts, &eviction, &desktop);
         let served = Served {
             client: api.client,
             reachable_base: api.reachable_base,
@@ -151,6 +156,7 @@ impl Host {
             newest: tokio::sync::watch::channel(None).0,
             roles: tokio::sync::watch::channel(None).0,
             compiled: Default::default(),
+            desktop,
         };
         Host {
             served: Arc::new(served),
@@ -409,8 +415,12 @@ impl Host {
                     "a placement listed on this halo is not proven yet; the halo keeps what it runs and reads again on the next head"
                 );
             }
+            let optional = self.optional(&halo, &proven).await?;
             for running in proven {
-                let placement = running.slot.running(&running.code);
+                let offered = optional.get(&running.slot.program);
+                let offered = offered.map_or(&[][..], Vec::as_slice);
+                let grants = running.code.granted(offered, &self.accepts);
+                let placement = running.slot.running(&running.code, grants);
                 listed.insert(placement.program.clone(), placement);
             }
             match next {
@@ -418,6 +428,29 @@ impl Host {
                 None => return Ok((listed, reconciled)),
             }
         }
+    }
+
+    async fn optional(
+        &self,
+        halo: &str,
+        running: &[Running],
+    ) -> std::result::Result<BTreeMap<String, Vec<Capability>>, String> {
+        if running.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let programs: Vec<String> = (running.iter())
+            .map(|running| running.slot.program.clone())
+            .collect();
+        let sought: Vec<Seek> = (programs.iter())
+            .map(|program| Seek {
+                key: optional_key(program),
+                value: None,
+            })
+            .collect();
+        let found = self.served.light.seek(halo, &sought, 0, Patience::Fails).await?;
+        (programs.into_iter().zip(found))
+            .map(|(program, found)| offered(found).map(|grants| (program, grants)))
+            .collect()
     }
 
     async fn halo(&self) -> std::result::Result<String, String> {
@@ -468,20 +501,37 @@ impl Host {
 fn grants_served(
     accepts: Vec<Capability>,
     eviction: &compute::cgroup::Eviction,
+    desktop: &desktop::Shown,
 ) -> Vec<Capability> {
-    let Some(why) = eviction.refused() else {
-        return accepts;
+    let confined = match eviction.refused() {
+        None => true,
+        Some(why) => {
+            if accepts.contains(&Capability::Process) {
+                tracing::warn!(
+                    target: TARGET,
+                    event = "process_unaccepted",
+                    %why,
+                    "this computer runs no confined work, so it does not accept the process grant"
+                );
+            }
+            false
+        }
     };
-    if accepts.contains(&Capability::Process) {
+    let displayed = desktop.is_some();
+    let shown = |grant: &Capability| matches!(grant, Capability::Screen | Capability::Input);
+    if !displayed && accepts.iter().any(shown) {
         tracing::warn!(
             target: TARGET,
-            event = "process_unaccepted",
-            %why,
-            "this computer runs no confined work, so it does not accept the process grant"
+            event = "desktop_unaccepted",
+            "this halo was handed no display, so it does not accept the screen and input grants"
         );
     }
     (accepts.into_iter())
-        .filter(|grant| *grant != Capability::Process)
+        .filter(|grant| match grant {
+            Capability::Process => confined,
+            Capability::Screen | Capability::Input => displayed,
+            _ => true,
+        })
         .collect()
 }
 
@@ -641,9 +691,31 @@ fn code_key(program: &str) -> Vec<u8> {
     keyed(CODES.as_bytes(), program.as_bytes())
 }
 
+fn optional_key(program: &str) -> Vec<u8> {
+    keyed(OPTIONAL.as_bytes(), program.as_bytes())
+}
+
+fn offered(found: Sought) -> std::result::Result<Vec<Capability>, String> {
+    match found {
+        Sought::Written(bytes) => {
+            let told: Vec<u8> = abi::decode(&bytes).map_err(|refusal| refusal.sentence)?;
+            let known = told.iter().filter_map(|byte| abi::decode::<Capability>(&[*byte]).ok());
+            Ok(known.collect())
+        }
+        Sought::Missing => Ok(Vec::new()),
+    }
+}
+
 #[cfg(test)]
 mod current_tests {
     use super::*;
+
+    #[test]
+    fn an_optional_grant_this_build_cannot_name_is_not_offered() {
+        let row = abi::encode(&vec![8u8, 7, 9, 42]);
+        let offered = offered(Sought::Written(row));
+        assert_eq!(offered, Ok(vec![Capability::Screen, Capability::Input]));
+    }
 
     #[test]
     fn a_row_is_proven_only_as_the_chain_holds_it_now() {
@@ -691,9 +763,10 @@ mod current_tests {
             len: 1,
             grants: vec![Capability::Process],
         };
-        let held = slot.clone().running(&code(1));
-        assert!(taking_over(Some(&held), &slot.clone().running(&code(1)), 5).is_none());
-        assert!(taking_over(Some(&held), &slot.running(&code(2)), 5).is_some());
+        let running = |code: abi::role::halo::Code| slot.clone().running(&code, code.grants.clone());
+        let held = running(code(1));
+        assert!(taking_over(Some(&held), &running(code(1)), 5).is_none());
+        assert!(taking_over(Some(&held), &running(code(2)), 5).is_some());
     }
 
     #[test]
@@ -711,7 +784,7 @@ mod current_tests {
             len: 1,
             grants: vec![Capability::Process, Capability::Shell],
         };
-        let placement = slot.running(&code);
+        let placement = slot.running(&code, code.grants.clone());
         let all = [Capability::Process, Capability::Shell];
         assert!(unaccepted(&all, &placement).is_empty());
         assert_eq!(
@@ -722,16 +795,80 @@ mod current_tests {
     }
 
     #[test]
+    fn an_optional_grant_is_handed_only_where_this_computer_accepts_it() {
+        let code = abi::role::halo::Code {
+            code: abi::BlobId::Sha256([1; 32]),
+            len: 1,
+            grants: vec![Capability::Shell, Capability::Process],
+        };
+        let optional = [Capability::Screen, Capability::Input];
+        let desktop = [
+            Capability::Process,
+            Capability::Shell,
+            Capability::Screen,
+        ];
+        assert_eq!(
+            code.granted(&optional, &desktop),
+            [Capability::Process, Capability::Shell, Capability::Screen]
+        );
+        assert_eq!(
+            code.granted(&optional, &Capability::BY_DEFAULT),
+            [Capability::Process, Capability::Shell]
+        );
+        let placement = abi::role::halo::Slot {
+            id: 66,
+            node: vec![7],
+            program: "workspace".to_owned(),
+            folder: None,
+            by: 2,
+            since: 9,
+        }
+        .running(&code, code.granted(&optional, &Capability::BY_DEFAULT));
+        assert!(unaccepted(&Capability::BY_DEFAULT, &placement).is_empty());
+    }
+
+    #[test]
+    fn an_optional_row_the_halo_program_never_wrote_offers_nothing() {
+        assert_eq!(offered(Sought::Missing), Ok(Vec::new()));
+        let written = abi::encode(&vec![Capability::Screen]);
+        assert_eq!(offered(Sought::Written(written)), Ok(vec![Capability::Screen]));
+    }
+
+    #[test]
     fn a_computer_that_confines_no_run_accepts_every_grant_but_process() {
         let all = vec![Capability::Process, Capability::Shell, Capability::Submit];
         let refused = compute::cgroup::Eviction::Refused("no PSI here".to_owned());
         assert_eq!(
-            grants_served(all.clone(), &refused),
+            grants_served(all.clone(), &refused, &None),
             [Capability::Shell, Capability::Submit]
         );
         assert_eq!(
-            grants_served(all.clone(), &compute::cgroup::Eviction::Off),
+            grants_served(all.clone(), &compute::cgroup::Eviction::Off, &None),
             all
         );
+    }
+
+    struct Dark;
+
+    impl Desktop for Dark {
+        fn shot(
+            &self,
+            _: abi::role::halo::ScreenAsk,
+        ) -> std::result::Result<abi::role::halo::Shot, String> {
+            Err("dark".to_owned())
+        }
+
+        fn input(&self, _: abi::role::halo::InputAsk) -> std::result::Result<(), String> {
+            Err("dark".to_owned())
+        }
+    }
+
+    #[test]
+    fn a_halo_handed_no_desktop_accepts_every_grant_but_screen_and_input() {
+        let all = vec![Capability::Screen, Capability::Input, Capability::Shell];
+        let off = compute::cgroup::Eviction::Off;
+        assert_eq!(grants_served(all.clone(), &off, &None), [Capability::Shell]);
+        let shown: desktop::Shown = Some(Arc::new(Dark));
+        assert_eq!(grants_served(all.clone(), &off, &shown), all);
     }
 }

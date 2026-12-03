@@ -84,6 +84,14 @@ fn every_placement_reads_blobs() {
     assert_eq!(needed(BLOBS_READ, &[]).unwrap(), Needs::Every);
 }
 
+#[test]
+fn a_put_answered_with_its_bundle_is_asked_under_the_submit_grant() {
+    assert_eq!(
+        needed(BLOBS_PUT, &[]).unwrap(),
+        Needs::AnyOf(&[Capability::Submit])
+    );
+}
+
 fn framed(body: &[u8]) -> (BlobId, Vec<u8>) {
     let framed = blob::frame("part", body).unwrap();
     let id = blob::id_of(abi::HashKind::Sha256, &framed).unwrap();

@@ -768,22 +768,38 @@ pub mod role {
             BorshDeserialize,
             BorshSchema,
         )]
+        #[borsh(use_discriminant = true)]
+        #[repr(u8)]
         pub enum Capability {
-            Http,
-            Secrets,
+            Http = 0,
+            Secrets = 1,
             /// Runs sandboxed in the placement's folder (`ProcessAsk::Confined`).
-            Process,
+            Process = 2,
             /// Reads and writes files inside the placement's folder, its secrets left out.
-            Workdir,
-            Submit,
-            Lane,
+            Workdir = 3,
+            Submit = 4,
+            Lane = 5,
             /// Runs commands unconfined on the computer (`ProcessAsk::Run`, `Start`), and lets
             /// Workdir reach paths outside the placement's folder.
-            Shell,
+            Shell = 6,
+            Screen = 8,
+            Input = 9,
         }
 
         impl Capability {
-            pub const ALL: [Capability; 7] = [
+            pub const ALL: [Capability; 9] = [
+                Capability::Http,
+                Capability::Secrets,
+                Capability::Process,
+                Capability::Workdir,
+                Capability::Submit,
+                Capability::Lane,
+                Capability::Shell,
+                Capability::Screen,
+                Capability::Input,
+            ];
+
+            pub const BY_DEFAULT: [Capability; 7] = [
                 Capability::Http,
                 Capability::Secrets,
                 Capability::Process,
@@ -802,6 +818,8 @@ pub mod role {
                     Capability::Submit => "submit",
                     Capability::Lane => "lane",
                     Capability::Shell => "shell",
+                    Capability::Screen => "screen",
+                    Capability::Input => "input",
                 }
             }
         }
@@ -840,14 +858,24 @@ pub mod role {
             pub grants: Vec<Capability>,
         }
 
+        impl Code {
+            pub fn granted(&self, optional: &[Capability], accepts: &[Capability]) -> Vec<Capability> {
+                let accepted = optional.iter().filter(|grant| accepts.contains(grant));
+                let mut grants: Vec<Capability> = self.grants.iter().chain(accepted).copied().collect();
+                grants.sort();
+                grants.dedup();
+                grants
+            }
+        }
+
         impl Slot {
-            pub fn running(self, code: &Code) -> Placement {
+            pub fn running(self, code: &Code, grants: Vec<Capability>) -> Placement {
                 Placement {
                     id: self.id,
                     node: self.node,
                     program: self.program,
                     code: code.code,
-                    grants: code.grants.clone(),
+                    grants,
                     folder: self.folder,
                     by: self.by,
                     since: self.since,
@@ -894,8 +922,77 @@ pub mod role {
         /// `since` covering every height between; granted to every placement.
         pub const HOLD: &str = "hold";
         pub const BLOBS: &str = "blobs";
+        pub const BLOBS_PUT: &str = "blobs.put";
         pub const BLOBS_READ: &str = "blobs.read";
         pub const FOLLOW: &str = "follow";
+        pub const SCREEN: &str = "screen";
+        pub const INPUT: &str = "input";
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+        pub struct ScreenAsk {
+            pub longest: Option<u32>,
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+        pub struct Shot {
+            pub png: Vec<u8>,
+            pub width: u32,
+            pub height: u32,
+            pub display: String,
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+        pub struct Pixel {
+            pub x: u32,
+            pub y: u32,
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+        pub struct Seen {
+            pub width: u32,
+            pub height: u32,
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+        pub enum Button {
+            Left,
+            Right,
+            Middle,
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+        pub enum InputAsk {
+            Move { at: Pixel, seen: Seen },
+            Click { at: Pixel, seen: Seen, button: Button, count: u8 },
+            Drag { from: Pixel, to: Pixel, seen: Seen, button: Button },
+            Scroll { at: Pixel, seen: Seen, dx: i32, dy: i32 },
+            Type { text: String },
+            Key { keys: Vec<Key> },
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+        pub enum Key {
+            Char(String),
+            Enter,
+            Tab,
+            Escape,
+            Backspace,
+            Delete,
+            Space,
+            Up,
+            Down,
+            Left,
+            Right,
+            Home,
+            End,
+            PageUp,
+            PageDown,
+            Function(u8),
+            Shift,
+            Control,
+            Alt,
+            Meta,
+        }
 
         /// A `QUERY` ask, answered with `program`'s reply bytes over rows proven at the run's head.
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -908,6 +1005,12 @@ pub mod role {
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
         pub struct BlobsAsk {
             pub blobs: Vec<(String, Vec<u8>)>,
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        pub struct BlobsPut {
+            pub bundle: Option<u64>,
+            pub blobs: Vec<crate::BlobId>,
         }
 
         /// A `BLOBS_READ` ask of blob ids, answered with each one's `Option<Blob>` in order.
@@ -935,6 +1038,7 @@ pub mod role {
         pub const SLOTS: &str = "s/";
         /// The state prefix of each program's approved halo code, keyed by its name.
         pub const CODES: &str = "c/";
+        pub const OPTIONAL: &str = "x/";
 
         /// What one run of a placed program is handed.
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -1671,6 +1775,14 @@ pub fn decode<T: BorshDeserialize>(bytes: &[u8]) -> Result<T, Refusal> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_retired_listen_byte_reads_as_no_capability() {
+        use crate::role::halo::Capability;
+        let bytes: Vec<u8> = Capability::ALL.iter().map(|grant| borsh::to_vec(grant).unwrap()[0]).collect();
+        assert_eq!(bytes, vec![0, 1, 2, 3, 4, 5, 6, 8, 9]);
+        assert!(borsh::from_slice::<Capability>(&[7]).is_err());
+    }
 
     #[test]
     fn a_registered_halo_address_names_a_host_other_members_dial() {

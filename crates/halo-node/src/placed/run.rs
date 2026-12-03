@@ -13,9 +13,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use abi::chain::{ANCHOR_WINDOW, Layer, Preconfirm, SubmissionId, Tip};
 use abi::kernel::awaits::Ticket;
 use abi::role::halo::{
-    Arrived, BLOBS, BLOBS_READ, BlobsAsk, BlobsRead, Capability, Event, FOLLOW, FollowAsk, HOLD,
+    Arrived, BLOBS, BLOBS_PUT, BLOBS_READ, BlobsAsk, BlobsPut, BlobsRead, Capability, Event, FOLLOW, FollowAsk, HOLD,
     HTTP, HTTP_NEXT, HTTP_OPEN, LAND, LANE, MAX_PAGE, PLACEMENT, PROCESS, PROVE, Placement,
-    ProcessAsk, QUERY, Row, Rows, SECRETS, SUBMIT, StreamId, WORKDIR,
+    INPUT, ProcessAsk, QUERY, Row, Rows, SCREEN, SECRETS, SUBMIT, StreamId, WORKDIR,
 };
 use abi::{
     Blob, BlobId, Cause, Entry, Env, HostOp, HostReply, Invocation, Origin, Outcome, ProgramCall,
@@ -52,6 +52,7 @@ pub(crate) struct Served {
     pub(crate) newest: watch::Sender<Option<Head>>,
     pub(crate) roles: watch::Sender<Option<abi::Roles>>,
     pub(crate) compiled: super::query::Compiled,
+    pub(crate) desktop: super::desktop::Shown,
 }
 
 pub(crate) struct Placed {
@@ -311,8 +312,10 @@ fn needed(target: &str, payload: &[u8]) -> Result<Needs, Refusal> {
         SECRETS => Needs::AnyOf(&[Capability::Secrets]),
         PROCESS => process_needs(&abi::decode(payload)?),
         WORKDIR => Needs::AnyOf(&[Capability::Workdir]),
-        SUBMIT | LAND | BLOBS => Needs::AnyOf(&[Capability::Submit]),
+        SUBMIT | LAND | BLOBS | BLOBS_PUT => Needs::AnyOf(&[Capability::Submit]),
         LANE => Needs::AnyOf(&[Capability::Lane]),
+        SCREEN => Needs::AnyOf(&[Capability::Screen]),
+        INPUT => Needs::AnyOf(&[Capability::Input]),
         other => {
             return Err(Refusal::new(
                 reason::UNSUPPORTED,
@@ -726,7 +729,9 @@ async fn answered(
         }
         SUBMIT => submitted(served, placed, payload).await,
         LAND => landed(served, payload).await,
-        BLOBS => blobs_put(served, placed, payload).await,
+        BLOBS => (blobs_put(served, placed, payload).await).map(|(_, ids)| abi::encode(&ids)),
+        BLOBS_PUT => (blobs_put(served, placed, payload).await)
+            .map(|(bundle, blobs)| abi::encode(&BlobsPut { bundle, blobs })),
         LANE => lane_asked(own.lanes, payload).await,
         HOLD => {
             placed.handing.held(own.holding).await;
@@ -734,6 +739,8 @@ async fn answered(
         }
         PROVE => proved(served, payload).await,
         BLOBS_READ => blobs_read(served, payload).await,
+        SCREEN => super::desktop::shot(&served.desktop, payload).await,
+        INPUT => super::desktop::input(&served.desktop, payload).await,
         PLACEMENT => Ok(abi::encode(&placed.placement)),
         FOLLOW => {
             let ask: FollowAsk = abi::decode(payload)?;
@@ -841,7 +848,11 @@ async fn workdir_asked(placed: &Placed, payload: &[u8]) -> Result<Vec<u8>, Refus
     workdir::asked(placed.folder.clone(), reach, placed.placement.id, ask).await
 }
 
-async fn blobs_put(served: &Served, placed: &Placed, payload: &[u8]) -> Result<Vec<u8>, Refusal> {
+async fn blobs_put(
+    served: &Served,
+    placed: &Placed,
+    payload: &[u8],
+) -> Result<(Option<u64>, Vec<BlobId>), Refusal> {
     let BlobsAsk { blobs: items } = abi::decode(payload)?;
     let talk = super::compute::Talk {
         client: served.client.clone(),
@@ -850,8 +861,7 @@ async fn blobs_put(served: &Served, placed: &Placed, payload: &[u8]) -> Result<V
     };
     let blobs = placed.folder.join("blobs");
     let put = super::compute::out::put_bytes(&talk, &blobs, items).await;
-    let ids = put.map_err(|unsaid| Refusal::new(reason::WRONG_STATE, unsaid.why()))?;
-    Ok(abi::encode(&ids))
+    put.map_err(|unsaid| Refusal::new(reason::WRONG_STATE, unsaid.why()))
 }
 
 async fn submitted(served: &Served, placed: &Placed, payload: &[u8]) -> Result<Vec<u8>, Refusal> {

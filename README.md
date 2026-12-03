@@ -717,7 +717,13 @@ the program's own view statement, the bytes a view's `key.sign` makes for it),
 frame signed with the halo's key at its newest head, and `blobs`: bytes put as
 blobs the network holds, answered by their ids, for a frame that names them, and
 `land`: such a frame answered once a block applied it, with its output, or with
-its refusal),
+its refusal, and `blobs.put`: the same put answered with the bundle that holds
+them as well, for its putter to `Release`),
+`screen` and `input` (served by a halo handed a display: `screen` answers one
+display as a png, scaled down so its longest side is at most the one asked, with
+its pixel size and the display's name; `input` moves, clicks, drags or scrolls at
+a pixel of a shot of the size it names, which the display maps onto itself, its
+scroll counted in wheel lines, or types text or a chord of named keys),
 `lane` (streams and
 datagrams on a halo lane its program registered; a run's streams go when it
 ends, and a placement runs at most as many lane runs at once as the computer

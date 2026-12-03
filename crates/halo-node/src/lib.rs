@@ -20,7 +20,7 @@ pub use join::joined;
 pub use light::{LightNode, Patience, Seek, Sought};
 
 pub const LISTED: &str = node_client::wire::route::LISTED;
-pub use placed::confine;
+pub use placed::{Desktop, confine};
 pub use tunnel::Tunnel;
 
 #[derive(Debug, thiserror::Error)]
@@ -47,7 +47,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 fn accepted(named: Option<&[String]>) -> Result<Vec<Capability>> {
     let Some(named) = named else {
-        return Ok(Capability::ALL.to_vec());
+        return Ok(Capability::BY_DEFAULT.to_vec());
     };
     let grant = |name: &String| {
         let found = Capability::ALL
@@ -72,6 +72,7 @@ pub async fn serve<E: commonware_runtime::Metrics>(
     udp: std::net::UdpSocket,
     listed: tokio::sync::watch::Sender<bool>,
     _hold: node_home::Hold,
+    desktop: Option<Arc<dyn Desktop>>,
 ) -> Result<()> {
     let key = workspace.identity()?;
     let reachable_base = reachable_base(http.local_addr()?);
@@ -139,6 +140,7 @@ pub async fn serve<E: commonware_runtime::Metrics>(
             eviction,
             listed,
             accepts,
+            desktop,
         )
     });
     let lost = mesh.halo.endpoint_lost();

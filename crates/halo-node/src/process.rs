@@ -1,6 +1,7 @@
 //! The halo as a process, `halo run`: its workspace's key and halo-node.toml, the node API on its
 //! HTTP port, until a signal stops it, and why it ended in a sentence.
 use std::net::{SocketAddr, TcpListener, UdpSocket};
+use std::sync::Arc;
 
 use commonware_runtime::Runner as _;
 use commonware_runtime::tokio::{Config, Runner};
@@ -68,6 +69,7 @@ pub fn run(
     bootstrap: &Bootstrap,
     http: Option<TcpListener>,
     relay: Option<SocketAddr>,
+    desktop: Option<Arc<dyn crate::Desktop>>,
 ) -> Result<(), String> {
     let hold = workspace.hold().map_err(said)?;
     let halo_node = bootstrap.over(workspace.halo_node().map_err(said)?)?;
@@ -105,6 +107,7 @@ pub fn run(
             udp,
             tokio::sync::watch::Sender::new(false),
             hold,
+            desktop,
         );
         tokio::select! {
             ran = running => ran.map_err(said),

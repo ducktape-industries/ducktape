@@ -184,6 +184,7 @@ fn execute(cli: Cli) -> Result<(), String> {
                 &bootstrap,
                 http,
                 cli.relay,
+                None,
             )
         }
     }

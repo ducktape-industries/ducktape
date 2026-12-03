@@ -151,3 +151,17 @@ fn a_node_that_fails_is_busy_or_does_not_answer_is_away_and_one_that_refuses_is_
     let unread = node_client::Error::Setup("unread".to_owned());
     assert!(matches!(failed(&unread), Failed::Refused));
 }
+
+#[test]
+fn the_halo_follows_every_row_its_placements_are_read_from() {
+    let me = [7u8; 32];
+    let followed = super::halo_prefixes(&me);
+    let rows = [
+        super::super::slot_key(&me, 3),
+        super::super::code_key("workspace"),
+        super::super::optional_key("workspace"),
+    ];
+    for row in rows {
+        assert!(followed.iter().any(|prefix| row.starts_with(prefix)));
+    }
+}
