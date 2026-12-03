@@ -23,7 +23,9 @@ use super::compute::backend::log_end;
 use super::compute::cache::Cache;
 use super::compute::cgroup::Eviction;
 use super::compute::decide::{Ending, last_line};
-use super::compute::load::{self, Evictable, Free, Pressure, Running, Seen, Stall, Tracked};
+use super::compute::load::{
+    self, Admission, Evictable, Free, Occupant, Pressure, Running, Seen, Stall, Tracked, Verdict,
+};
 use super::compute::run::{self as confined_run, Asked, Heard};
 
 struct Run {
@@ -56,7 +58,8 @@ struct Table {
     confined: Mutex<BTreeMap<Key, Arc<Confining>>>,
     caches: Mutex<BTreeMap<String, Arc<Cache>>>,
     count: AtomicU64,
-    cpu: Mutex<Option<load::CpuTimes>>,
+    window: Mutex<Option<load::Window>>,
+    told: Mutex<Option<Verdict>>,
     stall: Mutex<Stall>,
     seen: Arc<Seen>,
     eviction: Eviction,
@@ -139,7 +142,8 @@ impl Processes {
             confined: Mutex::default(),
             caches: Mutex::default(),
             count: AtomicU64::new(0),
-            cpu: Mutex::default(),
+            window: Mutex::default(),
+            told: Mutex::default(),
             stall: Mutex::default(),
             seen: Arc::default(),
             eviction,
@@ -324,44 +328,74 @@ impl Processes {
     }
 
     fn admitted(&self, dir: &Path, admit: &Admit) -> Vec<u64> {
-        let now = load::cpu_times();
-        let before = {
-            let mut cpu = self.0.cpu.lock().unwrap_or_else(PoisonError::into_inner);
-            std::mem::replace(&mut *cpu, now)
-        };
-        let idle_cores = before
-            .zip(now)
-            .and_then(|(before, now)| load::idle_cores(before, now));
+        let largest = self.0.seen.largest();
+        let (occupants, started) = self.occupants();
+        let (idle_cores, settling) = self.windowed(started);
         let free = Free {
             idle_cores,
             memory: load::memory_available(),
             memory_stalled: self.looked_at_stall(),
             disk: load::disk_free(dir),
         };
-        let largest = self.0.seen.largest();
-        load::admitted(
-            &free,
-            largest,
-            self.running(),
-            &admit.unstarted,
-            &admit.queued,
-        )
+        let running = Running {
+            settling,
+            ..load::running(largest, &occupants)
+        };
+        let admission = load::admitted(&free, largest, running, &admit.unstarted, &admit.queued);
+        self.told(&free, running, &admission);
+        admission.taken
     }
 
-    fn running(&self) -> Running {
-        let mut running = Running::default();
-        for run in self.confining().values() {
+    fn windowed(&self, started: Vec<u64>) -> (Option<u64>, bool) {
+        let Some(now) = load::cpu_times() else {
+            return (None, false);
+        };
+        let runs = !started.is_empty();
+        let mut window = self.0.window.lock().unwrap_or_else(PoisonError::into_inner);
+        let (next, idle_cores) = load::windowed(window.take(), now, started);
+        *window = Some(next);
+        (idle_cores, runs && idle_cores.is_none())
+    }
+
+    fn occupants(&self) -> (Vec<Occupant>, Vec<u64>) {
+        let mut occupants = Vec::new();
+        let mut started = Vec::new();
+        for ((_, id), run) in &*self.confining() {
             let tracked = &run.tracked;
-            let measured = tracked.running() && tracked.peak() > 0;
-            running.runs += u64::from(tracked.running());
-            running.measured += u64::from(measured);
-            running.starting += u64::from(tracked.starting());
-            let confined = tracked.running() || tracked.starting();
-            if confined {
-                running.busy.push(tracked.cores());
+            if tracked.running() {
+                started.push(*id);
+            }
+            if tracked.running() || tracked.starting() {
+                occupants.push(Occupant {
+                    started: tracked.running(),
+                    resident: tracked.resident(),
+                });
             }
         }
-        running
+        (occupants, started)
+    }
+
+    fn told(&self, free: &Free, running: Running, admission: &Admission) {
+        let mut told = self.0.told.lock().unwrap_or_else(PoisonError::into_inner);
+        let same = *told == Some(admission.verdict) && admission.taken.is_empty();
+        if same {
+            return;
+        }
+        *told = Some(admission.verdict);
+        tracing::info!(
+            target: super::compute::TARGET,
+            event = "placed_admit",
+            verdict = ?admission.verdict,
+            taken = ?admission.taken,
+            idle_cores = ?free.idle_cores,
+            memory = ?free.memory,
+            disk = ?free.disk,
+            held_memory = running.memory,
+            held_disk = running.disk,
+            runs = running.runs,
+            starting = running.starting,
+            "what this computer takes from compute's queue now, and why"
+        );
     }
 
     fn beat(&self, run: &Confining) {
@@ -375,11 +409,6 @@ impl Processes {
         if let Some(bytes) = load::tree_resident(group) {
             run.tracked.sampled(bytes);
             self.0.seen.peaked(bytes);
-        }
-        let ticks = load::tree_ticks(group);
-        let cores = ticks.and_then(|ticks| run.tracked.ran(ticks, Instant::now()));
-        if let Some(cores) = cores {
-            self.0.seen.used(cores);
         }
     }
 

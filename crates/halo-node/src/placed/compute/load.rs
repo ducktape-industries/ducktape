@@ -1,8 +1,8 @@
-//! What this computer has free for confined runs and which of them it takes or evicts: idle cores,
-//! the cores each run keeps busy, available memory and its pressure, free disk, and the largest run.
+//! What this computer has free for confined runs and which of them it takes or evicts: its idle
+//! cores between two admit asks, available memory and free disk less what its runs still hold, and the largest run.
 use std::path::Path;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use abi::role::halo::Candidate;
@@ -26,14 +26,12 @@ pub struct Free {
 pub struct Largest {
     pub peak: u64,
     pub tree: u64,
-    pub cores: u64,
 }
 
 #[derive(Debug, Default)]
 pub struct Seen {
     peak: AtomicU64,
     tree: AtomicU64,
-    cores: AtomicU64,
 }
 
 impl Seen {
@@ -45,23 +43,12 @@ impl Seen {
         self.tree.fetch_max(bytes, Ordering::Relaxed);
     }
 
-    pub fn used(&self, cores: u64) {
-        self.cores.fetch_max(cores, Ordering::Relaxed);
-    }
-
     pub fn largest(&self) -> Largest {
         Largest {
             peak: self.peak.load(Ordering::Relaxed),
             tree: self.tree.load(Ordering::Relaxed),
-            cores: self.cores.load(Ordering::Relaxed),
         }
     }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Sample {
-    at: Instant,
-    ticks: u64,
 }
 
 #[derive(Debug)]
@@ -69,8 +56,7 @@ pub struct Tracked {
     started: OnceLock<Option<u32>>,
     waited: OnceLock<()>,
     peak: AtomicU64,
-    sample: Mutex<Option<Sample>>,
-    cores: AtomicU64,
+    resident: AtomicU64,
     pub evictable: bool,
 }
 
@@ -88,8 +74,7 @@ impl Tracked {
             started: OnceLock::new(),
             waited: OnceLock::new(),
             peak: AtomicU64::new(0),
-            sample: Mutex::new(None),
-            cores: AtomicU64::new(0),
+            resident: AtomicU64::new(0),
             evictable,
         }
     }
@@ -116,32 +101,60 @@ impl Tracked {
 
     pub fn sampled(&self, bytes: u64) {
         self.peak.fetch_max(bytes, Ordering::Relaxed);
+        self.resident.store(bytes, Ordering::Relaxed);
     }
 
     pub fn peak(&self) -> u64 {
         self.peak.load(Ordering::Relaxed)
     }
 
-    pub fn ran(&self, ticks: u64, at: Instant) -> Option<u64> {
-        let now = Sample { at, ticks };
-        let mut sample = self.sample.lock().unwrap_or_else(PoisonError::into_inner);
-        let before = sample.replace(now)?;
-        let cores = cores_used(before, now, clock_ticks())?;
-        self.cores.store(cores, Ordering::Relaxed);
-        Some(cores)
-    }
-
-    pub fn cores(&self) -> u64 {
-        self.cores.load(Ordering::Relaxed)
+    pub fn resident(&self) -> u64 {
+        self.resident.load(Ordering::Relaxed)
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Running {
     pub runs: u64,
-    pub measured: u64,
     pub starting: u64,
-    pub busy: Vec<u64>,
+    pub settling: bool,
+    pub memory: u64,
+    pub disk: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Occupant {
+    pub started: bool,
+    pub resident: u64,
+}
+
+pub fn running(largest: Largest, occupants: &[Occupant]) -> Running {
+    let mut running = Running::default();
+    for occupant in occupants {
+        running.runs += u64::from(occupant.started);
+        running.starting += u64::from(!occupant.started);
+        let short = largest.peak.saturating_sub(occupant.resident);
+        running.memory = running.memory.saturating_add(short);
+        running.disk = running.disk.saturating_add(largest.tree);
+    }
+    running
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Took,
+    Blind,
+    Stalled,
+    Starting,
+    Settling,
+    Saturated,
+    Short,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Admission {
+    pub taken: Vec<u64>,
+    pub verdict: Verdict,
 }
 
 pub fn admitted(
@@ -150,59 +163,51 @@ pub fn admitted(
     running: Running,
     unstarted: &[Candidate],
     queued: &[Candidate],
-) -> Vec<u64> {
+) -> Admission {
     let held = unstarted.len() as u64 + running.starting;
     let runs_none = running.runs == 0 && held == 0;
-    let unmeasured = free.idle_cores.is_none() && free.memory.is_none();
-    if unmeasured {
-        let first = queued.first().filter(|_| runs_none);
-        return first.map(|first| vec![first.id]).unwrap_or_default();
+    if let Some(verdict) = shut(free, running, held, runs_none) {
+        return Admission {
+            taken: Vec::new(),
+            verdict,
+        };
+    }
+    let need = |candidate: &Candidate| largest.peak.max(candidate.peak.unwrap_or(0));
+    let memory = less(free.memory, running.memory);
+    let disk = less(free.disk, running.disk);
+    let fits = |candidate: &&Candidate| {
+        let memory_covers = memory.is_none_or(|memory| memory >= need(candidate));
+        let disk_covers = disk.is_none_or(|disk| disk >= largest.tree);
+        runs_none || (memory_covers && disk_covers)
+    };
+    let taken = Vec::from_iter(queued.iter().find(fits).map(|candidate| candidate.id));
+    let verdict = match taken.is_empty() {
+        true => Verdict::Short,
+        false => Verdict::Took,
+    };
+    Admission { taken, verdict }
+}
+
+fn less(free: Option<u64>, held: u64) -> Option<u64> {
+    free.map(|bytes| bytes.saturating_sub(held))
+}
+
+fn shut(free: &Free, running: Running, held: u64, runs_none: bool) -> Option<Verdict> {
+    let blind = free.idle_cores.is_none() && free.memory.is_none();
+    if blind {
+        return (!runs_none).then_some(Verdict::Blind);
     }
     if free.memory_stalled {
-        return Vec::new();
+        return Some(Verdict::Stalled);
     }
-    let ramp = running.measured.max(1).saturating_sub(held);
-    let run_cores = largest.cores.max(1);
-    let unstarted_cores = run_cores.saturating_mul(unstarted.len() as u64);
-    let short = |busy: &u64| run_cores.saturating_sub(*busy);
-    let confined_cores: u64 = running.busy.iter().map(short).sum();
-    let held_cores = unstarted_cores.saturating_add(confined_cores);
-    let mut cores = free
-        .idle_cores
-        .map(|cores| cores.saturating_sub(held_cores));
-    let need = |candidate: &Candidate| largest.peak.max(candidate.peak.unwrap_or(0));
-    let starting_need = largest.peak.saturating_mul(running.starting);
-    let unstarted_need: u64 = unstarted.iter().map(need).sum();
-    let mut memory = free
-        .memory
-        .map(|memory| memory.saturating_sub(unstarted_need.saturating_add(starting_need)));
-    let mut disk = free
-        .disk
-        .map(|disk| disk.saturating_sub(largest.tree.saturating_mul(held)));
-    let mut taken = Vec::new();
-    for candidate in queued {
-        if taken.len() as u64 >= ramp {
-            break;
-        }
-        let wanted = need(candidate);
-        let alone = runs_none && taken.is_empty();
-        let a_core_idle = cores.is_none_or(|cores| cores >= 1);
-        let cores_cover = cores.is_none_or(|cores| cores >= run_cores);
-        let memory_covers = memory.is_none_or(|memory| memory >= wanted);
-        let disk_covers = disk.is_none_or(|disk| disk >= largest.tree);
-        let fits = match alone {
-            true => a_core_idle,
-            false => cores_cover && memory_covers && disk_covers,
-        };
-        if !fits {
-            continue;
-        }
-        cores = cores.map(|cores| cores.saturating_sub(run_cores));
-        memory = memory.map(|memory| memory.saturating_sub(wanted));
-        disk = disk.map(|disk| disk.saturating_sub(largest.tree));
-        taken.push(candidate.id);
+    if held > 0 {
+        return Some(Verdict::Starting);
     }
-    taken
+    if running.settling {
+        return Some(Verdict::Settling);
+    }
+    let a_core_idle = free.idle_cores.is_none_or(|cores| cores >= 1);
+    (!a_core_idle).then_some(Verdict::Saturated)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -322,20 +327,16 @@ pub fn idle_cores(before: CpuTimes, now: CpuTimes) -> Option<u64> {
     Some(idle.saturating_mul(now.cores) / total)
 }
 
-fn cores_used(before: Sample, now: Sample, hz: u64) -> Option<u64> {
-    let elapsed = now.at.saturating_duration_since(before.at);
-    let millis = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
-    let window = millis.saturating_mul(hz) / 1000;
-    let unmeasured = window == 0;
-    if unmeasured {
-        return None;
-    }
-    let busy = now.ticks.saturating_sub(before.ticks);
-    Some(busy.div_ceil(window))
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Window {
+    cpu: CpuTimes,
+    started: Vec<u64>,
 }
 
-fn clock_ticks() -> u64 {
-    rustix::param::clock_ticks_per_second()
+pub fn windowed(open: Option<Window>, now: CpuTimes, started: Vec<u64>) -> (Window, Option<u64>) {
+    let same = open.filter(|open| open.started == started);
+    let idle = same.and_then(|open| idle_cores(open.cpu, now));
+    (Window { cpu: now, started }, idle)
 }
 
 pub fn memory_available() -> Option<u64> {
@@ -380,26 +381,6 @@ pub fn tree_resident(group: u32) -> Option<u64> {
         seen += usize::from(resident.is_some());
     }
     (seen > 0).then_some(pages.saturating_mul(page))
-}
-
-const UTIME: usize = 11;
-const CSTIME: usize = 14;
-
-pub fn tree_ticks(group: u32) -> Option<u64> {
-    let read: Vec<u64> = tree(group)
-        .into_iter()
-        .filter_map(|pid| std::fs::read_to_string(format!("/proc/{pid}/stat")).ok())
-        .filter_map(|stat| stat_ticks(&stat))
-        .collect();
-    let any_read = !read.is_empty();
-    any_read.then(|| read.iter().sum())
-}
-
-fn stat_ticks(stat: &str) -> Option<u64> {
-    let (_, fields) = stat.rsplit_once(") ")?;
-    let fields: Vec<&str> = fields.split_whitespace().collect();
-    let spent = fields.get(UTIME..=CSTIME)?;
-    spent.iter().map(|ticks| ticks.parse::<u64>().ok()).sum()
 }
 
 fn tree(group: u32) -> Vec<u32> {

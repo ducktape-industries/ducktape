@@ -3,7 +3,6 @@ use std::time::Duration;
 use super::*;
 
 const GIB: u64 = 1 << 30;
-const EVERY_CORE: u64 = 64;
 
 fn queued(ids: &[u64]) -> Vec<Candidate> {
     ids.iter()
@@ -23,61 +22,62 @@ fn free(cores: u64, memory: u64) -> Free {
     }
 }
 
-fn running(runs: u64, measured: u64, starting: u64) -> Running {
-    let busy = std::iter::repeat_n(EVERY_CORE, runs as usize)
-        .chain(std::iter::repeat_n(0, starting as usize))
-        .collect();
+fn runs(runs: u64, starting: u64) -> Running {
     Running {
         runs,
-        measured,
         starting,
-        busy,
+        settling: false,
+        memory: 0,
+        disk: 0,
+    }
+}
+
+fn took(taken: &[u64]) -> Admission {
+    Admission {
+        taken: taken.to_vec(),
+        verdict: Verdict::Took,
+    }
+}
+
+fn shut(verdict: Verdict) -> Admission {
+    Admission {
+        taken: Vec::new(),
+        verdict,
     }
 }
 
 #[test]
-fn a_cold_node_with_a_deep_queue_takes_one_run_and_then_as_many_as_it_runs_measured() {
-    let deep = queued(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
-    let cold = admitted(
-        &free(64, 100 * GIB),
-        Largest::default(),
-        running(0, 0, 0),
-        &[],
-        &deep,
+fn a_node_takes_one_run_an_ask_once_its_started_runs_were_measured_and_a_core_stayed_idle() {
+    let deep = queued(&[1, 2, 3, 4]);
+    let none = Largest::default();
+    let cold = admitted(&free(64, 100 * GIB), none, runs(0, 0), &[], &deep);
+    assert_eq!(cold, took(&[1]));
+    let claimed = admitted(&free(64, 100 * GIB), none, runs(0, 0), &queued(&[1]), &deep);
+    assert_eq!(
+        claimed,
+        shut(Verdict::Starting),
+        "a claimed run not started holds the next"
     );
-    assert_eq!(cold, [1]);
-    let one_starting = admitted(
-        &free(64, 100 * GIB),
-        Largest::default(),
-        running(0, 0, 1),
-        &[],
-        &deep,
-    );
-    assert!(
-        one_starting.is_empty(),
-        "a run still starting holds the ramp"
-    );
-    let warm = Largest {
-        peak: GIB,
-        tree: GIB,
-        cores: 0,
+    let starting = admitted(&free(64, 100 * GIB), none, runs(0, 1), &[], &deep);
+    assert_eq!(starting, shut(Verdict::Starting));
+    let measuring = Running {
+        settling: true,
+        ..runs(4, 0)
     };
-    let four = admitted(&free(64, 100 * GIB), warm, running(4, 4, 0), &[], &deep);
-    assert_eq!(four, [1, 2, 3, 4]);
-}
-
-#[test]
-fn idle_cores_less_the_runs_not_started_bound_what_it_takes() {
-    let deep = queued(&[1, 2, 3, 4, 5, 6, 7, 8]);
-    let unstarted = queued(&[90, 91]);
-    let taken = admitted(
-        &free(5, 100 * GIB),
-        Largest::default(),
-        running(8, 8, 0),
-        &unstarted,
-        &deep,
+    let settling = admitted(&free(64, 100 * GIB), none, measuring, &[], &deep);
+    assert_eq!(
+        settling,
+        shut(Verdict::Settling),
+        "the ask after a run started or ended measures, and takes nothing"
     );
-    assert_eq!(taken, [1, 2, 3], "five idle cores less two unstarted runs");
+    let idle = admitted(&free(41, 100 * GIB), none, runs(4, 0), &[], &deep);
+    assert_eq!(
+        idle,
+        took(&[1]),
+        "one run an ask, however many cores are idle"
+    );
+    let full = admitted(&free(0, 100 * GIB), none, runs(4, 0), &[], &deep);
+    assert_eq!(full, shut(Verdict::Saturated));
 }
 
 #[test]
@@ -86,26 +86,65 @@ fn memory_under_pressure_takes_nothing() {
         memory_stalled: true,
         ..free(64, 100 * GIB)
     };
-    let taken = admitted(
-        &stalled,
-        Largest::default(),
-        running(0, 0, 0),
-        &[],
-        &queued(&[1]),
-    );
-    assert!(taken.is_empty());
+    let deep = queued(&[1]);
+    let taken = admitted(&stalled, Largest::default(), runs(0, 0), &[], &deep);
+    assert_eq!(taken, shut(Verdict::Stalled));
 }
 
 #[test]
-fn available_memory_covers_each_run_at_the_largest_peak_and_an_evicted_run_at_its_own() {
+fn each_confined_run_holds_the_largest_peak_less_its_resident_memory_and_the_largest_tree() {
+    let largest = Largest {
+        peak: 10 * GIB,
+        tree: 3 * GIB,
+    };
+    let occupants = [
+        Occupant {
+            started: true,
+            resident: 4 * GIB,
+        },
+        Occupant {
+            started: true,
+            resident: 12 * GIB,
+        },
+        Occupant {
+            started: false,
+            resident: 0,
+        },
+    ];
+    let held = Running {
+        runs: 2,
+        starting: 1,
+        settling: false,
+        memory: 16 * GIB,
+        disk: 9 * GIB,
+    };
+    assert_eq!(running(largest, &occupants), held);
+}
+
+#[test]
+fn available_memory_less_what_the_runs_may_still_grow_into_covers_the_largest_peak() {
     let largest = Largest {
         peak: 10 * GIB,
         tree: GIB,
-        cores: 0,
     };
-    let deep = queued(&[1, 2, 3, 4]);
-    let taken = admitted(&free(64, 35 * GIB), largest, running(4, 4, 0), &[], &deep);
-    assert_eq!(taken, [1, 2, 3]);
+    let deep = queued(&[1, 2]);
+    let at = |resident: u64| {
+        let run = Occupant {
+            started: true,
+            resident,
+        };
+        running(largest, &[run; 4])
+    };
+    let ramping = admitted(&free(64, 35 * GIB), largest, at(2 * GIB), &[], &deep);
+    assert_eq!(
+        ramping,
+        shut(Verdict::Short),
+        "four runs at 2 GiB on their way to 10 GiB still hold 32 GiB"
+    );
+    let peaked = admitted(&free(64, 35 * GIB), largest, at(10 * GIB), &[], &deep);
+    assert_eq!(peaked, took(&[1]));
+    let tight = admitted(&free(64, 5 * GIB), largest, at(10 * GIB), &[], &deep);
+    assert_eq!(tight, shut(Verdict::Short));
     let big = vec![
         Candidate {
             id: 1,
@@ -113,39 +152,41 @@ fn available_memory_covers_each_run_at_the_largest_peak_and_an_evicted_run_at_it
         },
         Candidate { id: 2, peak: None },
     ];
-    let taken = admitted(&free(64, 35 * GIB), largest, running(4, 4, 0), &[], &big);
+    let taken = admitted(&free(64, 35 * GIB), largest, at(10 * GIB), &[], &big);
     assert_eq!(
         taken,
-        [2],
+        took(&[2]),
         "the evicted run waits for memory its peak needs"
     );
-    let alone = admitted(&free(64, 35 * GIB), largest, running(0, 0, 0), &[], &big);
+    let alone = admitted(&free(64, 35 * GIB), largest, runs(0, 0), &[], &big);
     assert_eq!(
         alone,
-        [1],
+        took(&[1]),
         "a node that runs nothing takes it whatever its peak"
     );
 }
 
 #[test]
-fn free_disk_covers_each_run_at_the_largest_work_tree() {
+fn free_disk_less_the_runs_holds_covers_the_largest_work_tree() {
     let largest = Largest {
         peak: 0,
         tree: 100 * GIB,
-        cores: 0,
     };
-    let tight = Free {
-        disk: Some(250 * GIB),
+    let disk = |bytes: u64| Free {
+        disk: Some(bytes),
         ..free(64, 100 * GIB)
     };
-    let taken = admitted(
-        &tight,
-        largest,
-        running(4, 4, 0),
-        &[],
-        &queued(&[1, 2, 3, 4]),
-    );
-    assert_eq!(taken, [1, 2]);
+    let holding = |bytes: u64| Running {
+        disk: bytes,
+        ..runs(1, 0)
+    };
+    let deep = queued(&[1, 2]);
+    let tight = admitted(&disk(50 * GIB), largest, holding(0), &[], &deep);
+    assert_eq!(tight, shut(Verdict::Short));
+    let roomy = admitted(&disk(250 * GIB), largest, holding(100 * GIB), &[], &deep);
+    assert_eq!(roomy, took(&[1]));
+    let held = admitted(&disk(250 * GIB), largest, holding(200 * GIB), &[], &deep);
+    assert_eq!(held, shut(Verdict::Short));
 }
 
 #[test]
@@ -153,10 +194,61 @@ fn a_computer_that_measures_nothing_takes_one_run_only_when_it_runs_none() {
     let blind = Free::default();
     let deep = queued(&[1, 2]);
     assert_eq!(
-        admitted(&blind, Largest::default(), running(0, 0, 0), &[], &deep),
-        [1]
+        admitted(&blind, Largest::default(), runs(0, 0), &[], &deep),
+        took(&[1])
     );
-    assert!(admitted(&blind, Largest::default(), running(1, 0, 0), &[], &deep).is_empty());
+    assert_eq!(
+        admitted(&blind, Largest::default(), runs(1, 0), &[], &deep),
+        shut(Verdict::Blind)
+    );
+}
+
+#[test]
+fn a_node_that_runs_nothing_takes_one_run_while_a_core_is_idle() {
+    let deep = queued(&[1, 2]);
+    let none = Largest::default();
+    let idle = admitted(&free(50, 100 * GIB), none, runs(0, 0), &[], &deep);
+    assert_eq!(idle, took(&[1]));
+    let full = admitted(&free(0, 100 * GIB), none, runs(0, 0), &[], &deep);
+    assert_eq!(full, shut(Verdict::Saturated));
+}
+
+#[test]
+fn a_window_reads_idle_cores_between_two_asks_and_opens_anew_when_the_started_runs_change() {
+    let opened = CpuTimes {
+        idle: 1000,
+        total: 2000,
+        cores: 8,
+    };
+    let later = CpuTimes {
+        idle: 1500,
+        total: 3000,
+        cores: 8,
+    };
+    let window = |cpu: CpuTimes, started: &[u64]| Window {
+        cpu,
+        started: started.to_vec(),
+    };
+    let (open, idle) = windowed(None, opened, vec![1]);
+    assert_eq!((open.clone(), idle), (window(opened, &[1]), None));
+    let (next, idle) = windowed(Some(open.clone()), later, vec![1]);
+    assert_eq!(
+        (next, idle),
+        (window(later, &[1]), Some(4)),
+        "the same started runs: the idle cores since the last ask"
+    );
+    let (swapped, idle) = windowed(Some(open.clone()), later, vec![2]);
+    assert_eq!(
+        (swapped, idle),
+        (window(later, &[2]), None),
+        "a run that ended as another started opens it anew"
+    );
+    let (joined, idle) = windowed(Some(open), later, vec![1, 2]);
+    assert_eq!(
+        (joined, idle),
+        (window(later, &[1, 2]), None),
+        "a run that started opens it anew"
+    );
 }
 
 #[test]
@@ -272,87 +364,4 @@ fn a_full_total_reads_from_the_full_line_of_a_pressure_file_alone() {
         full_total("some avg10=0.00 avg60=0.00 avg300=0.00 total=1\n"),
         None
     );
-}
-
-#[test]
-fn each_run_holds_the_busiest_runs_cores_so_a_node_takes_only_what_its_idle_cores_serve() {
-    let busy = Largest {
-        peak: GIB,
-        tree: GIB,
-        cores: 27,
-    };
-    let deep = queued(&[1, 2, 3, 4]);
-    let taken = admitted(&free(64, 100 * GIB), busy, running(4, 4, 0), &[], &deep);
-    assert_eq!(taken, [1, 2], "64 idle cores serve two runs of 27");
-    let unstarted = queued(&[90]);
-    let taken = admitted(
-        &free(64, 100 * GIB),
-        busy,
-        running(4, 4, 0),
-        &unstarted,
-        &deep,
-    );
-    assert_eq!(taken, [1], "a run not started yet holds its 27 cores");
-    let saturated = admitted(&free(20, 100 * GIB), busy, running(3, 3, 0), &[], &deep);
-    assert!(saturated.is_empty(), "20 idle cores serve no run of 27");
-}
-
-#[test]
-fn a_node_that_runs_nothing_takes_one_run_while_a_core_is_idle() {
-    let busy = Largest {
-        peak: GIB,
-        tree: GIB,
-        cores: 56,
-    };
-    let deep = queued(&[1, 2]);
-    let idle = admitted(&free(50, 100 * GIB), busy, running(0, 0, 0), &[], &deep);
-    assert_eq!(idle, [1]);
-    let full = admitted(&free(0, 100 * GIB), busy, running(0, 0, 0), &[], &deep);
-    assert!(full.is_empty());
-}
-
-#[test]
-fn a_run_that_spawned_holds_the_cores_it_has_not_yet_shown_busy() {
-    let busy = Largest {
-        peak: GIB,
-        tree: GIB,
-        cores: 56,
-    };
-    let deep = queued(&[1, 2]);
-    let spawned = Running {
-        runs: 1,
-        measured: 1,
-        starting: 0,
-        busy: vec![0],
-    };
-    let taken = admitted(&free(60, 100 * GIB), busy, spawned, &[], &deep);
-    assert!(taken.is_empty(), "60 idle cores less the 56 it holds");
-    let linking = Running {
-        runs: 1,
-        measured: 1,
-        starting: 0,
-        busy: vec![1],
-    };
-    let wide = Largest { cores: 27, ..busy };
-    let taken = admitted(&free(63, 100 * GIB), wide, linking, &[], &deep);
-    assert_eq!(taken, [1], "63 idle cores less the 26 a one-core run holds");
-}
-
-#[test]
-fn a_run_keeps_as_many_cores_busy_as_its_tree_ticked_over_the_beat() {
-    let at = Instant::now();
-    let before = Sample { at, ticks: 1000 };
-    let now = Sample {
-        at: at + Duration::from_secs(2),
-        ticks: 1430,
-    };
-    assert_eq!(cores_used(before, now, 100), Some(3), "430 ticks over 200");
-    assert_eq!(cores_used(before, before, 100), None);
-}
-
-#[test]
-fn a_process_counts_its_own_ticks_and_those_of_the_children_it_reaped() {
-    let stat = "4242 (rustc (x) y) R 1 4242 4242 0 -1 4194560 100 0 0 0 1500 250 7 3 20 0 56 0 987654 1000 200";
-    assert_eq!(stat_ticks(stat), Some(1760));
-    assert_eq!(stat_ticks("4242 (gone"), None);
 }

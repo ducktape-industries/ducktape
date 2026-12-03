@@ -1079,12 +1079,22 @@ folder the host holds), the TCP ports a run may `connect` to and its
 workdir, keep, labels); a placed node whose offer covers the run's labels claims
 it when its host admits it. On each head the guest asks the host `process`
 `Admit` with the covered queued runs and its claimed runs not started yet, and
-the host answers which it takes now by what the computer has free: idle cores
-for each at the most a run on it kept busy (one before it measured any; a run
-it runs holds what it may still take of that), available memory at the largest peak a run on it reached (an evicted
-run at its own peak) while the runs' memory is not stalled (below), free disk at the largest work tree a run left, and no more new
-runs than it runs measured now, at least one; a computer that measures none of
-this takes one run when it runs none. The guest hands each claimed run to the
+the host answers which it takes now by what the computer has free. Cores are
+measured, not held: the host reads the computer's idle cores between two
+`Admit` asks, and the ask right after the set of started runs changes takes
+nothing (settling), so the next one measures the computer with that set
+running. It takes at most one run an ask, and only while none it claimed is
+still starting and the last interval showed a core idle. Memory and disk are
+held: each confined run holds what it may still grow into, the largest peak a
+run on this computer reached less its resident memory now and the largest work
+tree a run left, and a run is taken only while available memory less those
+holds covers the largest peak (an evicted run's own peak when larger) and the
+runs' memory is not stalled (below), and free disk less those holds covers the
+largest work tree. A computer that runs nothing takes one run while a core is
+idle, and one that measures none of this takes one run when it runs none. The
+host logs `placed_admit` with what it took, its idle cores, memory, disk and
+the runs' holds each time its verdict (took, blind, stalled, starting,
+settling, saturated, short) changes. The guest hands each claimed run to the
 host as one `process` `Evictable` ask (`Confined` for a run evicted once, which
 is never evicted) that carries the run and the offer's confinement. The host
 starts every confined run in `runs`, a cgroup v2 child of the halo's own
