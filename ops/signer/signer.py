@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# The signer: an actions account runner whose labels are signing capabilities (sign:<identity>). It claims a check, checks from the network alone that its commit is on an allowed branch and its inputs are what a trusted builder's passed check put, runs its own pinned tool for the operation the check names, and reports the signed outputs with a signature record.
+# The signer: an actions account runner whose labels are signing capabilities (sign:<identity>). It claims a check, checks from the network alone that its commit is on an allowed branch and its inputs are what a trusted builder's passed check put, runs its own pinned tool for the operation the check names, and reports the signed outputs with a signature record. Once actions or files holds what it put, Taken ends its bundles' custody.
 # The keys stay with the tools on the machine it runs on (a keychain); it never runs a check's commands or its commit's code. signer-test.py tests it; README.md says how to install it.
 import base64
 import hashlib
@@ -20,6 +20,7 @@ from pathlib import Path
 ACTIONS = "actions"
 FORGE = "forge"
 FILES = "files"
+BLOBS = "blobs"
 IDENTITY = "identity"
 CHUNK = "chunk"
 CHUNK_SIZE = 1 << 20
@@ -99,6 +100,18 @@ def actions_report(check, state, summary):
 
 def actions_outputs(check, files):
     return u8(7) + u64(check) + borsh_vec([borsh_text(path) + blob_id(blob) + u64(size) for path, blob, size in files])
+
+
+def outputs_blobs(payload):
+    reader = Reader(payload)
+    if reader.u8() != 7:
+        return []
+    reader.u64()
+    return [blob for _, blob, _ in reader.vec(lambda: (reader.text(), reader.blob(), reader.u64()))]
+
+
+def blobs_taken(blobs):
+    return u8(2) + borsh_vec([blob_id(blob) for blob in blobs])
 
 
 def actions_check(check):
@@ -413,11 +426,16 @@ class Signer:
 
     def sent(self, program, payload):
         outcome, reason, sentence = receipt(self.network.submit(program, payload))
-        if outcome == "failed":
-            return sentence
         if outcome == "rejected":
             say("signer_refused", program=program, reason=reason, detail=json.dumps(sentence))
-        return None
+        return outcome, sentence
+
+    def taken(self, blobs):
+        if not blobs:
+            return
+        outcome, reason, sentence = receipt(self.network.submit(BLOBS, blobs_taken(blobs)))
+        if outcome != "applied":
+            say("signer_untaken", blobs=len(blobs), reason=reason or outcome, detail=json.dumps(sentence))
 
     def written(self, path, text):
         self.home.mkdir(parents=True, exist_ok=True)
@@ -440,9 +458,12 @@ class Signer:
             if left:
                 left.append(payload)
                 continue
-            why = self.sent(ACTIONS, bytes.fromhex(payload))
-            if why is not None:
+            data = bytes.fromhex(payload)
+            outcome, why = self.sent(ACTIONS, data)
+            if outcome == "failed":
                 left.append(payload)
+            elif outcome == "applied":
+                self.taken(outputs_blobs(data))
         self.owe(left)
         if left:
             self.unsent += 1
@@ -475,8 +496,8 @@ class Signer:
             self.claimed.unlink(missing_ok=True)
 
     def register(self):
-        unsent = self.sent(ACTIONS, actions_register(self.labels))
-        say("signer_registered", labels=",".join(self.labels), unsent=json.dumps(unsent))
+        outcome, sentence = self.sent(ACTIONS, actions_register(self.labels))
+        say("signer_registered", labels=",".join(self.labels), unsent=json.dumps(sentence if outcome == "failed" else None))
 
     def follow(self):
         unheard = 0
@@ -818,6 +839,7 @@ class Signer:
                 continue
             outcome, reason, sentence = receipt(submitted)
             if outcome == "applied":
+                self.taken([blob for blobs in chunks.values() for blob in blobs])
                 return [{"path": path, "sha256": hashlib.sha256(data).hexdigest()} for path, data in placed]
             moved = reason == "stale" or (reason == "not_found" and "minted no snapshot" in sentence)
             if outcome == "rejected" and moved:

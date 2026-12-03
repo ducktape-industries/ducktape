@@ -102,6 +102,8 @@ class Fake:
         self.uncountable = set()
         self.misanswered = False
         self.forge_asked = []
+        self.blobs_taken = []
+        self.take_answers = []
 
     def key(self):
         return KEY
@@ -169,6 +171,9 @@ class Fake:
         raise AssertionError(f"a query this fake does not answer: {request.hex()}")
 
     def submit(self, program, payload):
+        if program == signer.BLOBS:
+            self.blobs_taken.append(payload)
+            return self.take_answers.pop(0) if self.take_answers else ran(b"preconfirmed applied 0a")
         self.submits.append((program, payload))
         if program == signer.FILES:
             self.commits.append(payload)
@@ -530,6 +535,40 @@ class Signing(unittest.TestCase):
         self.signer.pull()
         said = [(event, fields) for event, fields in SAID if event in ("signer_unsent", "signer_sent")]
         self.assertEqual(said, [("signer_unsent", {"owed": 2, "detail": json.dumps("the node was not reached")}), ("signer_sent", {"attempts": 5})])
+
+    def test_what_files_and_actions_hold_is_taken_from_the_signers_bundles_once_they_hold_it(self):
+        self.asks(5, steps=("release-manifest",), env=(("CHANNEL", "stable"), ("PUBLISH", "release/stable/1792000000")))
+        self.signer.pull()
+        self.assertEqual(self.ended(5)[0], "passed")
+        chunks = [blob_of(data) for kind, files in self.fake.puts if kind == signer.CHUNK for _, data in files]
+        outputs = [blob_of(data) for kind, files in self.fake.puts if kind == signer.OUTPUT for _, data in files]
+        self.assertTrue(chunks and outputs)
+        self.assertEqual(self.fake.blobs_taken, [signer.blobs_taken(chunks), signer.blobs_taken(outputs)], "the commit's chunks once files took it, then the outputs once actions recorded them")
+
+    def test_outputs_are_taken_only_once_actions_records_them(self):
+        self.asks(5)
+        self.fake.failing = [ran(code=1, err="the node was not reached")]
+        self.signer.pull()
+        self.assertEqual(self.fake.blobs_taken, [], "nothing is taken while its outputs are owed")
+        self.signer.pull()
+        [(_, files)] = self.fake.puts
+        self.assertEqual(self.fake.blobs_taken, [signer.blobs_taken([blob_of(data) for _, data in files])], "taken once the owed outputs applied")
+        self.asks(6)
+        self.fake.failing = [ran(b"preconfirmed rejected unauthorized: this account did not claim check 6")]
+        self.signer.pull()
+        self.assertEqual(self.ended(6)[0], "passed")
+        self.assertEqual(len(self.fake.blobs_taken), 1, "outputs actions refused are not taken")
+
+    def test_a_taken_that_does_not_apply_is_said_and_left_to_release(self):
+        self.asks(5)
+        self.fake.take_answers = [ran(b"preconfirmed rejected not_found: no bundle of this account names the blob")]
+        self.signer.pull()
+        self.assertEqual(self.ended(5)[0], "passed")
+        self.assertEqual(len(self.fake.blobs_taken), 1, "sent once, never again")
+        [(event, fields)] = [(event, fields) for event, fields in SAID if event == "signer_untaken"]
+        [(_, files)] = self.fake.puts
+        self.assertEqual((fields["reason"], fields["blobs"]), ("not_found", len(files)))
+        self.assertEqual(self.signer.owed(), [])
 
     def test_a_report_that_was_not_sent_is_sent_before_any_other_check_is_claimed(self):
         self.asks(5)

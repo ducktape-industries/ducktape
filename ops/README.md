@@ -752,7 +752,12 @@ up; `BOOT_BOUND` (seconds) bounds a boot that hangs. On a compute machine:
   check (its commit, its committer time, its inputs), never the clock, so
   a rerun after a lost receipt makes the same tag. `publish.json` is not
   an output; what was published (each file's path and sha256, the tag's
-  name and oid) is in `signed.json`'s `published`. An Outputs or Report that did not send
+  name and oid) is in `signed.json`'s `published`. Once its files commit
+  applies and once actions `Outputs` applies (when it is first sent or when
+  it is sent from `pending.json`), the signer sends blobs `Taken` for that
+  commit's chunks and for those outputs, as the account that put them, so
+  their bundles let go; a `Taken` that does not apply is logged as
+  `signer_untaken` and left to the account's `Release`. An Outputs or Report that did not send
   is kept in `pending.json` and sent before anything else is claimed; its
   first failure is logged with its reason, and its sending with the
   attempts it took. The check it is about to claim is in `claimed.json`
