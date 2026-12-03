@@ -666,31 +666,6 @@ class Mac(unittest.TestCase):
         self.until(lambda: self.service.mac["connected"])
 
 
-class Halting(unittest.TestCase):
-    def test_a_job_the_relay_stops_past_its_time_limit_ends_failed_and_delivers_its_out(self):
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        folder = pathlib.Path(temp.name) / "check-3"
-        folder.mkdir()
-        delivered, removed = [], []
-        host = mac.Mac.__new__(mac.Mac)
-        host.lock, host.kept, host.jobs = threading.Lock(), threading.Condition(), {}
-        host.deliver, host.remove = delivered.append, removed.append
-        job = mac.Job(host, folder, {"run": {"id": "check-3"}, "job": {"steps": ["make app"]}})
-        host.jobs["check-3"] = job
-        reason = "it ran past the job's time limit (timeout-minutes = 45)"
-
-        def steps():
-            host.halt("check-3", reason)
-            job.check()
-
-        job.steps = steps
-        job.work()
-        self.assertEqual((delivered, removed), ([folder], []))
-        record = json.loads((folder / "state.json").read_text())
-        self.assertEqual((record["state"], record["reason"], record.get("exit")), ("failed", reason, None))
-
-
 class LaunchAgent(unittest.TestCase):
     def test_rust_comes_first_and_only_the_phone_checks_and_the_release_builds_run(self):
         agent = plistlib.loads((HERE / "com.ducktape.mac.plist").read_bytes())

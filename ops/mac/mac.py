@@ -561,7 +561,6 @@ class Job:
         self.name = record["run"]["id"]
         self.out = folder / "out"
         self.stopped = False
-        self.halted = None
         self.processes = set()
         self.lock = threading.Lock()
 
@@ -595,10 +594,6 @@ class Job:
             if mac.holder == self.name:
                 mac.holder = None
                 mac.kept.notify_all()
-
-    def halt(self, reason):
-        self.halted = reason
-        self.stop()
 
     def stop(self):
         self.stopped = True
@@ -789,9 +784,7 @@ class Job:
             ending = ("failed", f"the Mac's side failed: {error!r}")
         with self.mac.lock:
             self.mac.jobs.pop(self.name, None)
-        if self.halted is not None:
-            ending, exit_code = ("failed", self.halted), None
-        elif ending is None or self.stopped:
+        if ending is None or self.stopped:
             self.mac.remove(self.name)
             return
         self.save(state=ending[0], reason=ending[1], exit=exit_code, step=None, reported=False)
@@ -889,8 +882,6 @@ class Mac:
                         self.take(data)
                     case "forget":
                         self.forget(data["id"])
-                    case "stop":
-                        self.halt(data["id"], data["reason"])
         except OSError as error:
             say("mac_stream_ended", detail=json.dumps(str(error)))
         finally:
@@ -913,12 +904,6 @@ class Mac:
             self.jobs[name] = job
         self.tell(name, {"state": "accepted"})
         threading.Thread(target=job.work, daemon=True).start()
-
-    def halt(self, name, reason):
-        with self.lock:
-            job = self.jobs.get(name)
-        if job is not None:
-            job.halt(reason)
 
     def forget(self, name):
         with self.lock:

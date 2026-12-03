@@ -8,7 +8,6 @@ import os
 import re
 import shlex
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
@@ -128,10 +127,6 @@ def actions_needs(check):
 
 def actions_outputs_of(check):
     return u8(7) + u64(check)
-
-
-def actions_time_limit(check):
-    return u8(9) + u64(check)
 
 
 def identity_of_key(key):
@@ -296,18 +291,9 @@ class Ran:
         self.code, self.out, self.err = code, out, err
 
 
-def run(argv, stdin=None, env=None, limit=None):
-    if limit is None:
-        done = subprocess.run(argv, input=stdin, capture_output=True, env=env)
-        return Ran(done.returncode, done.stdout, done.stderr.decode(errors="replace").strip())
-    process = subprocess.Popen(argv, stdin=None if stdin is None else subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, start_new_session=True)
-    try:
-        out, err = process.communicate(stdin, timeout=limit)
-    except subprocess.TimeoutExpired:
-        os.killpg(process.pid, signal.SIGKILL)
-        out, err = process.communicate()
-        return Ran(None, out, err.decode(errors="replace").strip())
-    return Ran(process.returncode, out, err.decode(errors="replace").strip())
+def run(argv, stdin=None, env=None):
+    done = subprocess.run(argv, input=stdin, capture_output=True, env=env)
+    return Ran(done.returncode, done.stdout, done.stderr.decode(errors="replace").strip())
 
 
 def failed(ran):
@@ -396,7 +382,6 @@ class Signer:
         self.logs = home / "logs"
         self.wake = threading.Event()
         self.pause = time.sleep
-        self.minute = 60
         self.unsent = 0
         self.unpulled = 0
         self.unnamed = set()
@@ -682,10 +667,6 @@ class Signer:
                 taken.append({"job": job, "check": met, "path": path, "blob": blob, "sha256": hashlib.sha256(data).hexdigest()})
         return taken
 
-    def time_limit(self, check):
-        reader = self.asked(ACTIONS, actions_time_limit(check), "TimeLimit", 9)
-        return reader.option(reader.u64)
-
     def sign(self, check):
         work = self.home / "work" / str(check["id"])
         shutil.rmtree(work, ignore_errors=True)
@@ -693,7 +674,6 @@ class Signer:
             operation, branches = self.operation(check)
             branch = self.reachable(check, branches)
             inputs = self.inputs(check, work / "inputs")
-            limit = self.time_limit(check["id"])
         except Refused as refusal:
             say("signer_refused_check", check=check["id"], detail=json.dumps(refusal.sentence))
             self.report(check["id"], "errored", refusal.sentence)
@@ -706,13 +686,9 @@ class Signer:
         (work / "inputs.json").write_text(json.dumps(inputs, indent=2) + "\n")
         env.update(SIGNER_REPO=check["repo"], SIGNER_COMMIT=check["commit"], SIGNER_BRANCH=branch, SIGNER_CHECK=str(check["id"]))
         env.update(SIGNER_INPUTS=str(work / "inputs.json"))
-        tool = run([*self.tools[operation], str(work / "inputs"), str(out)], env=env, limit=None if limit is None else limit * self.minute)
+        tool = run([*self.tools[operation], str(work / "inputs"), str(out)], env=env)
         self.logs.mkdir(parents=True, exist_ok=True)
         (self.logs / f"{check['id']}.log").write_bytes(tool.out + tool.err.encode())
-        if tool.code is None:
-            self.report(check["id"], "failed", f"{operation} ran past the job's time limit (timeout-minutes = {limit}); what it said is in the signer's own log")
-            shutil.rmtree(work, ignore_errors=True)
-            return
         if tool.code != 0:
             self.report(check["id"], "failed", f"{operation} exited {tool.code}; what it said is in the signer's own log")
             shutil.rmtree(work, ignore_errors=True)

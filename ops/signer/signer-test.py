@@ -28,9 +28,6 @@ CAPACITY = "query or operation exceeds its configured work/byte bound"
 TOOL = """
 import json, os, pathlib, sys
 inputs, out = map(pathlib.Path, sys.argv[1:])
-if os.environ.get("SIGNER_ENV_HANG"):
-    import time
-    time.sleep(60)
 if os.environ.get("SIGNER_ENV_FAIL"):
     print("security unlock-keychain -p hunter2", file=sys.stderr)
     sys.exit(3)
@@ -79,7 +76,6 @@ class Fake:
         self.rows = {}
         self.needs = {}
         self.outputs = {}
-        self.limits = {}
         self.blobs = {}
         self.on = {"main": {COMMIT}}
         self.submits = []
@@ -166,8 +162,6 @@ class Fake:
                 by, files = row
                 listed = [text(path) + signer.blob_id(blob) + signer.u64(size) for path, blob, size in files]
                 return ran(signer.u8(7) + b"\x01" + signer.u64(by) + signer.borsh_vec(listed))
-            case 9:
-                return ran(signer.u8(9) + signer.borsh_option(self.limits.get(check), signer.u64))
         raise AssertionError(f"a query this fake does not answer: {request.hex()}")
 
     def submit(self, program, payload):
@@ -481,15 +475,6 @@ class Signing(unittest.TestCase):
         self.assertNotIn(b"hunter2", b"".join(payload for _, payload in self.fake.submits))
         log = pathlib.Path(self.temp.name) / "home" / "logs" / "5.log"
         self.assertIn("hunter2", log.read_text())
-
-    def test_a_tool_that_runs_past_its_time_limit_is_stopped_and_fails_the_check(self):
-        self.fake.limits[5] = 1
-        self.signer.minute = 0.2
-        self.asks(5, env=(("HANG", "1"),))
-        self.signer.pull()
-        why = "developer-id ran past the job's time limit (timeout-minutes = 1); what it said is in the signer's own log"
-        self.assertEqual(self.ended(5), ("failed", why))
-        self.assertEqual(self.fake.puts, [])
 
     def test_a_signer_that_breaks_or_stops_holding_a_check_errs_it_and_clears_its_work(self):
         home = pathlib.Path(self.temp.name) / "home"

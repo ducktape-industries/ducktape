@@ -474,7 +474,6 @@ class ActionsSigner(Signer):
         self.blobs = {}
         self.follows = []
         self.unnamed = set()
-        self.limits = {}
 
     def query(self, program, request):
         if program != relay.ACTIONS:
@@ -497,8 +496,6 @@ class ActionsSigner(Signer):
                     return ran(relay.u8(7) + b"\x00")
                 listed = [text(path) + relay.blob_id(blob) + relay.u64(size) for path, blob, size in files]
                 return ran(relay.u8(7) + b"\x01" + relay.u64(1) + relay.borsh_vec(listed))
-            case 9:
-                return ran(relay.u8(9) + relay.borsh_option(self.limits.get(check), relay.u64))
         raise AssertionError(f"an actions query this fake does not answer: {request.hex()}")
 
     def submit(self, program, payload):
@@ -586,44 +583,18 @@ class Checks(unittest.TestCase):
         self.assertEqual([int.from_bytes(claim[1:9], "little") for claim in self.actions(3)], [3, 4])
         connection.close()
 
-    def test_a_check_past_its_time_limit_is_stopped_on_the_mac_and_reported_failed_with_its_log(self):
-        deadlines = []
-        self.service.after = lambda seconds, job: deadlines.append((seconds, job))
+    def test_a_check_whose_mac_is_away_keeps_running_and_asks_actions_for_no_limit(self):
         self.signer.queue = [(3, {})]
-        self.signer.limits[3] = 45
         connection, answer = self.work()
         self.assertEqual(self.event(answer)[1]["run"]["id"], "check-3")
-        [(seconds, overran)] = deadlines
-        self.assertEqual(seconds, 45 * 60)
-        overran()
-        why = "it ran past the job's time limit (timeout-minutes = 45)"
-        self.assertEqual(self.event(answer), ("stop", {"id": "check-3", "reason": why}))
-        self.assertEqual(self.actions(4), [], "the check waits for the Mac to end it and hand over its log")
-        self.assertEqual(self.mac("PUT", "/v1/mac/runs/check-3/outputs/log", b"$ make app\n")[0], 200)
-        self.mac("POST", "/v1/mac/runs/check-3/state", {"state": "failed", "reason": why})
-        log = f"/shared/actions/app/{COMMIT}/release/macos-1/log"
-        [report] = self.actions(4)
-        self.assertEqual(report, relay.actions_report(3, "failed", why, log))
-        connection.close()
-
-    def test_a_check_past_its_time_limit_while_the_mac_is_away_is_reported_and_stopped_when_it_connects(self):
-        deadlines = []
-        self.service.after = lambda seconds, job: deadlines.append((seconds, job))
-        self.signer.queue = [(3, {})]
-        self.signer.limits[3] = 45
-        connection, answer = self.work()
-        self.event(answer)
         self.assertEqual(self.mac("POST", "/v1/mac/bye")[0], 200)
         connection.close()
-        [(_, overran)] = deadlines
-        overran()
-        why = "it ran past the job's time limit (timeout-minutes = 45)"
-        [report] = self.actions(4)
-        self.assertEqual(report, relay.actions_report(3, "failed", why, None))
+        self.assertEqual(self.actions(4), [], "no clock ends a check the Mac still holds")
+        self.assertNotIn(9, [request[0] for _, request in self.signer.queries])
         connection, answer = self.work(runs=["check-3"])
-        self.assertEqual(self.event(answer), ("stop", {"id": "check-3", "reason": why}), "the stop is still owed to the Mac")
-        self.assertEqual(self.mac("POST", "/v1/mac/runs/check-3/state", {"state": "failed", "reason": why})[0], 409)
-        self.assertNotIn("stop", self.service.runs["check-3"], "the Mac ended it, so nothing more is owed")
+        record = self.service.runs["check-3"]
+        self.assertNotIn(record["state"], relay.ENDED)
+        self.assertNotIn("ending", record)
         connection.close()
 
     def test_a_step_that_fails_fails_the_check_and_a_broken_run_errs_it(self):

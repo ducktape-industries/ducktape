@@ -2,7 +2,6 @@
 # The mac service's relay, the egress service `mac`: agents' runs (a phone build of a forge commit, then a UI script in the iOS simulator) held on the cluster for a Mac that dials out to it, pulls them and sends back their states and outputs.
 # A run's script and media are read from files when it is asked for, its source is bundled from forge for the Mac, its outputs go into files in one commit, and one post says it ended. With MAC_LABELS it is also an actions runner for the Mac: it claims the checks those labels cover while the Mac is idle and reports them. Once files or actions holds what it put, Taken ends its upload bundles' custody.
 # ops/k8s/mac/mac.yaml runs it, relay-test.py tests it, and ops/mac/mac.py is the Mac's side.
-import calendar
 import hmac
 import json
 import os
@@ -145,16 +144,6 @@ def now():
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
-def seconds_of(stamp):
-    return calendar.timegm(time.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ"))
-
-
-def deadline(seconds, job):
-    timer = threading.Timer(seconds, job)
-    timer.daemon = True
-    timer.start()
-
-
 def failed(ran):
     if ran.code == 0:
         return None
@@ -255,10 +244,6 @@ def actions_needs(check):
 
 def actions_outputs_of(check):
     return u8(7) + u64(check)
-
-
-def actions_time_limit(check):
-    return u8(9) + u64(check)
 
 
 def unframed(framed):
@@ -748,14 +733,11 @@ class Service:
         self.finishing = set()
         self.keep = kept_alive
         self.spawn = lambda job: threading.Thread(target=job, daemon=True).start()
-        self.after = deadline
 
     def resume(self):
         unwritten = [name for name, record in self.runs.items() if "ending" in record]
         for name in unwritten:
             self.spawn(lambda name=name: self.finish(name))
-        for name, record in list(self.runs.items()):
-            self.limited(name, record)
         if self.labels:
             outcome, reason, sentence = receipt(self.signer.submit(ACTIONS, actions_register(self.labels)))
             say("mac_registered", labels=",".join(self.labels), outcome=outcome, detail=json.dumps(f"{reason}: {sentence}"))
@@ -863,9 +845,8 @@ class Service:
         name = f"check-{check['id']}"
         try:
             inputs = self.needed(check["id"])
-            limit = self.time_limit(check["id"])
         except Refused as refusal:
-            inputs, unstarted, limit = [], refusal.sentence, None
+            inputs, unstarted = [], refusal.sentence
         else:
             unstarted = None
         with self.changed:
@@ -896,7 +877,6 @@ class Service:
                 "script": None,
                 "inputs": [input_name for input_name, _ in inputs],
                 "check": check["id"],
-                "limit": limit,
                 "job": {"steps": check["job"]["steps"], "env": check["job"]["env"]},
             }
             if unstarted is not None:
@@ -904,37 +884,8 @@ class Service:
             self.runs[name] = record
             if unstarted is None:
                 self.offer(record)
-                self.limited(name, record)
             self.saved()
         if unstarted is not None:
-            self.finish(name)
-
-    def time_limit(self, check):
-        reader = self.asked_actions(actions_time_limit(check), "TimeLimit")
-        reader.u8()
-        return reader.option(reader.u64)
-
-    def limited(self, name, record):
-        if not record.get("check") or record.get("limit") is None or record["state"] in ENDED or "ending" in record:
-            return
-        ran = seconds_of(self.clock()) - seconds_of(record["created"])
-        self.after(max(record["limit"] * 60 - ran, 0), lambda: self.overran(name))
-
-    def overran(self, name):
-        with self.changed:
-            record = self.runs.get(name)
-            if record is None or record["state"] in ENDED or "ending" in record:
-                return
-            reason = f"it ran past the job's time limit (timeout-minutes = {record['limit']})"
-            record["past_its_limit"], record["stop"] = True, reason
-            away = self.work is None
-            if away:
-                record["ending"] = {"state": "failed", "reason": reason}
-                record["state"], record["step"] = "writing", "reporting the check"
-            else:
-                self.work.send(sse("stop", {"id": name, "reason": reason}))
-            self.saved()
-        if away:
             self.finish(name)
 
     def settle_checks(self):
@@ -1167,8 +1118,6 @@ class Service:
                 vanished = record["state"] in WORKING and "ending" not in record and name not in held
                 if waiting:
                     work.send(self.handed(record))
-                if record.get("stop") and name in held:
-                    work.send(sse("stop", {"id": name, "reason": record["stop"]}))
                 if vanished:
                     record["state"] = "writing"
                     record["ending"] = {"state": "interrupted", "reason": "the Mac no longer held this run when it connected again"}
@@ -1213,8 +1162,6 @@ class Service:
             raise Refused(400, f"{state} is not a run's state; they are {', '.join(WORKING + ENDED)}")
         with self.changed:
             record = self.known(name)
-            if state in ENDED and record.pop("stop", None) is not None:
-                self.saved()
             if record["state"] in ENDED:
                 raise Refused(409, f"run {name} has ended")
             unwritten = "ending" in record
@@ -1344,7 +1291,7 @@ class Service:
                 notes.append(f"its outputs were not recorded: {reason}: {sentence}")
             else:
                 self.taken(blobs)
-        state = {"succeeded": "passed", "failed": "failed" if final.get("exit") is not None or final.get("past_its_limit") else "errored"}.get(final["state"], "errored")
+        state = {"succeeded": "passed", "failed": "failed" if final.get("exit") is not None else "errored"}.get(final["state"], "errored")
         summary = "; ".join(part for part in (final.get("reason") or "every step passed", *notes) if part)
         unreported, rejected = self.reported_now(final["check"], state, summary, log)
         if unreported is not None:
