@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Seek, Write};
 
-use abi::{BlobId, HashKind};
+use abi::{BlobId, HashKind, reason};
 use forge::{ObjectEntry, Query, Reply, StoredEntry};
 use gitcore::pack::Stored;
 use gitcore::walk::Listed;
@@ -26,6 +26,7 @@ pub enum Entry {
 #[derive(Clone, Copy)]
 struct Paged {
     walk: usize,
+    page: usize,
     max_object_size: usize,
 }
 
@@ -71,10 +72,44 @@ where
         let size = |bound: u64| usize::try_from(bound).unwrap_or(usize::MAX);
         let paged = Paged {
             walk: size(bounds.tree_walk).max(1),
+            page: size(u64::from(bounds.page_size)).max(1),
             max_object_size: size(bounds.max_object_size),
         };
         self.paged = Some(paged);
         Ok(paged)
+    }
+
+    pub fn boundaries(&mut self, ids: &[Oid]) -> Result<BTreeSet<Oid>, Failure> {
+        let mut boundaries = BTreeSet::new();
+        let page = self.paged()?.page;
+        for asked in ids.chunks(page) {
+            let query = Query::Boundaries {
+                repo: self.repo.to_owned(),
+                oids: asked.iter().map(Oid::to_hex).collect(),
+            };
+            let answer = match (self.ask)(abi::encode(&query)) {
+                Ok(answer) => answer,
+                Err(Failure::Refused(refusal)) if refusal.reason == reason::INVALID_INPUT => {
+                    return Ok(BTreeSet::new());
+                }
+                Err(failure) => return Err(failure),
+            };
+            let reply: Reply = abi::decode(&answer).map_err(Failure::Refused)?;
+            let Reply::Boundaries { boundaries: named, .. } = reply else {
+                return Err(Failure::Host(format!(
+                    "forge answered boundaries with {reply:?}"
+                )));
+            };
+            for hex in named {
+                let Some(&id) = asked.iter().find(|id| id.to_hex() == hex) else {
+                    return Err(Failure::Host(format!(
+                        "forge named {hex} a boundary, which the fetch did not ask"
+                    )));
+                };
+                boundaries.insert(id);
+            }
+        }
+        Ok(boundaries)
     }
 
     pub fn each<F>(&mut self, ids: &[Oid], mut each: F) -> Result<(), Failure>

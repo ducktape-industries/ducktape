@@ -38,8 +38,7 @@ pub fn receive_pack(
     let Some(read) = read_request(input)? else {
         return Ok(());
     };
-    let commands = without_shallow(&read);
-    let request = parse_request(commands, hash).map_err(|error| format!("git's push: {error}"))?;
+    let request = parse_request(&read, hash).map_err(|error| format!("git's push: {error}"))?;
     if request.commands.is_empty() {
         return Ok(());
     }
@@ -52,7 +51,7 @@ pub fn receive_pack(
         allow_force: repo.settings.allow_force,
         walk: usize::try_from(bounds.push_walk).unwrap_or(usize::MAX),
     }
-    .push(commands, &request, input);
+    .push(&read, &request, input);
     let report = match pushed {
         Ok(report) => report,
         Err(sentence) => {
@@ -158,7 +157,8 @@ impl Push<'_> {
             let mut taken = 0;
             for stop in stops {
                 let step = [(olds[*index], *stop, command.name.as_slice())];
-                let report = self.land_push(&commands_of(&step, b"report-status"), None)?;
+                let request_step = commands_of(&request.shallow, &step, b"report-status");
+                let report = self.land_push(&request_step, None)?;
                 if !report_lines(&report)
                     .iter()
                     .any(|line| line.starts_with("ok "))
@@ -187,7 +187,7 @@ impl Push<'_> {
                     .zip(&olds)
                     .map(|(command, old)| (*old, command.new, command.name.as_slice()))
                     .collect();
-                commands_of(&moves, &request.capabilities.join(&b' '))
+                commands_of(&request.shallow, &moves, &request.capabilities.join(&b' '))
             }
         };
         let carries_the_last_part = staged < count;
@@ -329,20 +329,11 @@ fn take(input: &mut impl BufRead) -> Result<Taken, String> {
     Ok(Taken::Spooled(dir, head.len() as u64 + rest))
 }
 
-fn without_shallow(request: &[u8]) -> &[u8] {
-    let mut reader = pktline::Reader::new(request);
-    let mut at = 0;
-    while let Some(Ok(pktline::Pkt::Data(line))) = reader.next() {
-        if !line.starts_with(b"shallow ") {
-            break;
-        }
-        at = reader.consumed();
-    }
-    &request[at..]
-}
-
-fn commands_of(moves: &[(Oid, Oid, &[u8])], capabilities: &[u8]) -> Vec<u8> {
+fn commands_of(shallow: &[Oid], moves: &[(Oid, Oid, &[u8])], capabilities: &[u8]) -> Vec<u8> {
     let mut request = Vec::new();
+    for id in shallow {
+        pktline::push(&mut request, format!("shallow {id}").as_bytes());
+    }
     for (at, (old, new, name)) in moves.iter().enumerate() {
         let mut line = format!("{old} {new} ").into_bytes();
         line.extend_from_slice(name);
@@ -483,7 +474,7 @@ mod tests {
     fn a_step_names_its_move_and_the_report_reads_back() {
         let zero = Hash::Sha1.zero();
         let one = Oid::from_hex(Hash::Sha1, "1".repeat(40)).unwrap();
-        let request = commands_of(&[(zero, one, b"refs/heads/main")], b"report-status");
+        let request = commands_of(&[], &[(zero, one, b"refs/heads/main")], b"report-status");
         let parsed = parse_request(&request, Hash::Sha1).unwrap();
         assert_eq!(parsed.commands[0].new, one);
         assert!(parsed.has_capability(b"report-status"));
@@ -492,17 +483,16 @@ mod tests {
     }
 
     #[test]
-    fn a_shallow_clones_boundary_lines_are_left_out_of_the_request() {
+    fn a_shallow_clones_boundary_lines_go_to_forge_with_every_move() {
         let zero = Hash::Sha1.zero();
         let one = Oid::from_hex(Hash::Sha1, "1".repeat(40)).unwrap();
-        let commands = commands_of(&[(zero, one, b"refs/heads/main")], b"report-status");
-        let mut request = Vec::new();
-        pktline::push(&mut request, format!("shallow {one}\n").as_bytes());
-        pktline::push(&mut request, format!("shallow {zero}\n").as_bytes());
-        request.extend_from_slice(&commands);
-        assert_eq!(without_shallow(&request), commands.as_slice());
-        assert_eq!(without_shallow(&commands), commands.as_slice());
-        let parsed = parse_request(without_shallow(&request), Hash::Sha1).unwrap();
+        let two = Oid::from_hex(Hash::Sha1, "2".repeat(40)).unwrap();
+        let moves = [(zero, one, b"refs/heads/main".as_slice())];
+        let request = commands_of(&[two], &moves, b"report-status");
+        let parsed = parse_request(&request, Hash::Sha1).unwrap();
+        assert_eq!(parsed.shallow, [two]);
         assert_eq!(parsed.commands[0].new, one);
+        let step = commands_of(&parsed.shallow, &moves, b"report-status");
+        assert_eq!(step, request);
     }
 }

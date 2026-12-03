@@ -1,6 +1,6 @@
 // A git fetch answered from forge and a node's blobs: forge lists the commits (History, else
-// Closure; Shallow for a depth) and how each object is stored (Entries); packed entries go into
-// the pack as stored, loose ones as the node's bytes arrive.
+// Closure; Shallow for a depth), which it holds without their parents (Boundaries) and how each
+// object is stored (Entries); packed entries go as stored, loose ones as the node's bytes arrive.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -96,13 +96,19 @@ where
         first = false;
     }
     let mut storage = Storage::new(repo, hash, &mut ask);
-    let listed = with_trees(
+    let (listed, shallow) = with_trees(
         &mut storage,
         listing.into_listed(),
         &BTreeSet::new(),
         &mut read,
     )?;
-    Ok(Fetched::whole(listed))
+    Ok(Fetched {
+        listed,
+        boundary: ShallowInfo {
+            shallow,
+            unshallow: Vec::new(),
+        },
+    })
 }
 
 fn shallow<A, R>(
@@ -135,7 +141,7 @@ where
         }
         first = false;
     }
-    let boundary = ShallowInfo {
+    let mut boundary = ShallowInfo {
         shallow: listing.shallow().to_vec(),
         unshallow: listing.unshallow().to_vec(),
     };
@@ -146,7 +152,8 @@ where
         .copied()
         .collect();
     let mut storage = Storage::new(repo, hash, &mut ask);
-    let listed = with_trees(&mut storage, listing.into_listed(), &cut, &mut read)?;
+    let (listed, held_shallow) = with_trees(&mut storage, listing.into_listed(), &cut, &mut read)?;
+    boundary.shallow.extend(held_shallow);
     Ok(Fetched { listed, boundary })
 }
 
@@ -245,7 +252,7 @@ fn with_trees<A, R>(
     listed: Vec<Listed>,
     cut: &BTreeSet<Oid>,
     read: &mut R,
-) -> Result<Vec<Listed>, Failure>
+) -> Result<(Vec<Listed>, Vec<Oid>), Failure>
 where
     A: FnMut(Vec<u8>) -> Result<Vec<u8>, Failure>,
     R: FnMut(&[BlobId]) -> Result<Vec<Option<Vec<u8>>>, Failure>,
@@ -258,8 +265,18 @@ where
         .map(|item| item.id)
         .collect();
     held(&mut commits, &ids, storage, read)?;
-    let mut parents = BTreeSet::new();
+    let listed_commits: BTreeSet<Oid> = ids.iter().copied().collect();
+    let mut unlisted_parents = Vec::new();
     for id in ids.iter().filter(|id| !cut.contains(id)) {
+        let parents = parsed(&commits, id)?.parents;
+        if parents.iter().any(|parent| !listed_commits.contains(parent)) {
+            unlisted_parents.push(*id);
+        }
+    }
+    let boundaries = storage.boundaries(&unlisted_parents)?;
+    let cut_here = |id: &Oid| cut.contains(id) || boundaries.contains(id);
+    let mut parents = BTreeSet::new();
+    for id in ids.iter().filter(|id| !cut_here(id)) {
         parents.extend(parsed(&commits, id)?.parents);
     }
     let outside: Vec<Oid> = parents
@@ -270,7 +287,7 @@ where
     let mut trees = Trees::default();
     for item in &listed {
         match item.kind {
-            Kind::Commit if cut.contains(&item.id) => {
+            Kind::Commit if cut_here(&item.id) => {
                 trees.commit(parsed(&commits, &item.id)?.tree, Vec::new());
             }
             Kind::Commit => {
@@ -295,7 +312,7 @@ where
     }
     let mut all = listed;
     all.extend(trees.into_listed());
-    Ok(all)
+    Ok((all, boundaries.into_iter().collect()))
 }
 
 fn parsed(store: &MemoryObjects, id: &Oid) -> Result<Commit, Failure> {
@@ -658,6 +675,21 @@ mod tests {
                         bounds: default_bounds(),
                     }));
                 }
+                Query::Boundaries { oids, .. } => {
+                    let boundaries = oids
+                        .into_iter()
+                        .filter(|hex| {
+                            let id = Oid::from_hex(Hash::Sha1, hex).unwrap();
+                            let body = store.get(&id).unwrap().unwrap().body;
+                            let commit = Commit::parse(&body, Hash::Sha1).unwrap();
+                            gitcore::walk::held_without_parents(store, &commit).unwrap()
+                        })
+                        .collect();
+                    return Ok(abi::encode(&Reply::Boundaries {
+                        height: 1,
+                        boundaries,
+                    }));
+                }
                 Query::Entries { oids, .. } => {
                     let entries = oids
                         .into_iter()
@@ -740,6 +772,63 @@ mod tests {
             );
         }
         assert!(reads > 0);
+    }
+
+    fn seeded(store: &MemoryObjects, tip: Oid) -> MemoryObjects {
+        let mut seed = MemoryObjects::new(Hash::Sha1);
+        for id in reachable(store, tip) {
+            let object = store.get(&id).unwrap().unwrap();
+            seed.put(object.kind, &object.body).unwrap();
+        }
+        seed
+    }
+
+    #[test]
+    fn a_whole_fetch_of_a_commit_held_without_its_parents_names_it_shallow() {
+        let mut store = MemoryObjects::new(Hash::Sha1);
+        let [_, _, _, merge] = history_of(&mut store);
+        let seed = seeded(&store, merge);
+        let framed = framed_of(&seed);
+        let read = |ids: &[BlobId]| Ok(ids.iter().map(|id| framed.get(id).cloned()).collect());
+        let fetch = fetch_of(&[merge], &[], None);
+        let fetched = listed("p", HashKind::Sha1, &fetch, |r| forge(&seed, true, r), read).unwrap();
+        assert_eq!(ids(&fetched), reachable(&store, merge));
+        assert_eq!(fetched.boundary.shallow, vec![merge]);
+        let mut response = Vec::new();
+        let mut sink = |chunk: &[u8]| response.extend_from_slice(chunk);
+        let planned = stored("p", HashKind::Sha1, &fetched, |r| forge(&seed, true, r)).unwrap();
+        let arriving = planned
+            .blob_ids()
+            .into_iter()
+            .map(|id| Ok(framed.get(&id).cloned()));
+        packed(HashKind::Sha1, &fetch, &fetched, planned, arriving, &mut sink).unwrap();
+        let text = String::from_utf8_lossy(&response);
+        let info = text.find("shallow-info").expect("a shallow-info section");
+        assert!(text[info..].contains(&format!("shallow {merge}")));
+        assert!(info < text.find("packfile").expect("a packfile section"));
+    }
+
+    #[test]
+    fn a_forge_without_boundaries_holds_none_and_a_fetch_reads_on() {
+        let mut store = MemoryObjects::new(Hash::Sha1);
+        let [root, _, _, merge] = history_of(&mut store);
+        let framed = framed_of(&store);
+        let read = |ids: &[BlobId]| Ok(ids.iter().map(|id| framed.get(id).cloned()).collect());
+        let fetch = fetch_of(&[merge], &[root], None);
+        let knowing = listed("p", HashKind::Sha1, &fetch, |r| forge(&store, true, r), read).unwrap();
+        let older = |request: Vec<u8>| {
+            let boundaries = request[0] != HISTORY
+                && request[0] != SHALLOW
+                && matches!(abi::decode(&request), Ok(Query::Boundaries { .. }));
+            match boundaries {
+                true => refused(),
+                false => forge(&store, true, request),
+            }
+        };
+        let without = listed("p", HashKind::Sha1, &fetch, older, read).unwrap();
+        assert_eq!(ids(&without), ids(&knowing));
+        assert!(without.boundary.shallow.is_empty());
+        assert!(knowing.boundary.shallow.is_empty());
     }
 
     #[test]
