@@ -12,6 +12,7 @@ use serde_json::Value;
 use tokio::process::{Child, Command};
 use tokio::sync::oneshot;
 
+use super::cache::Caching;
 use super::decide::{End, Ending};
 use super::out::Packed;
 use super::wrap::{self, Overlay};
@@ -61,6 +62,7 @@ pub struct Workload {
     pub outputs: Outputs,
     pub hold: bool,
     pub label: Option<String>,
+    pub caching: Caching,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -162,7 +164,22 @@ impl Workload {
             outputs,
             hold: asked["hold"].as_bool().unwrap_or(false),
             label: optional(&asked["label"]),
+            caching: caching(&asked["cache"])?,
         })
+    }
+}
+
+fn caching(asked: &Value) -> Result<Caching, String> {
+    let named = (asked["line"].as_str()).zip(asked["writes"].as_bool());
+    match (asked, named) {
+        (Value::Null, _) => Ok(Caching::Requesters),
+        (_, Some((name, writes))) => Ok(Caching::Line {
+            name: name.to_owned(),
+            writes,
+        }),
+        (other, None) => Err(format!(
+            "cache {other} is no {{\"line\": text, \"writes\": true or false}}"
+        )),
     }
 }
 
@@ -1044,6 +1061,29 @@ pub(super) mod tests {
         assert!(kept(spaced).unwrap_err().contains("one non-empty word"));
     }
 
+    #[test]
+    fn a_run_names_its_cache_line_or_keeps_its_requesters_own() {
+        let named = serde_json::json!({
+            "command": ["true"],
+            "keep": {"to": "/shared/x"},
+            "cache": {"line": "core refs/heads/dev", "writes": false},
+        });
+        let line = Caching::Line {
+            name: "core refs/heads/dev".into(),
+            writes: false,
+        };
+        assert_eq!(Workload::read(&named).unwrap().caching, line);
+        let unnamed = serde_json::json!({"command": ["true"], "keep": {"to": "/shared/x"}});
+        let own = Workload::read(&unnamed).unwrap().caching;
+        assert_eq!(own, Caching::Requesters);
+        let unwritten = serde_json::json!({
+            "command": ["true"],
+            "keep": {"to": "/shared/x"},
+            "cache": {"line": "core refs/heads/dev"},
+        });
+        assert!(Workload::read(&unwritten).unwrap_err().contains("writes"));
+    }
+
     pub(in crate::placed::compute) fn workload(command: &[&str]) -> Workload {
         Workload {
             toolchain: None,
@@ -1055,6 +1095,7 @@ pub(super) mod tests {
             outputs: Outputs::Files,
             hold: false,
             label: None,
+            caching: Caching::Requesters,
         }
     }
 

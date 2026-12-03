@@ -1,6 +1,6 @@
-//! A machine's build cache, one line per requester: a manifest names the line's layers, each a
+//! A machine's build cache, in lines each requester names: a manifest names a line's layers, each a
 //! passed run's upper renamed in place and never changed after. A run stacks the layers it leased;
-//! a full line folds them into one by hard links apart from any run, and one past its bound empties.
+//! a full line folds them by hard links apart from any run, and past its bound the stalest lines no run holds empty.
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 
 use super::wrap::{self, Limit, Overlay};
 
@@ -25,7 +26,7 @@ const MARKS: [&str; 2] = ["user.overlay.", "trusted.overlay."];
 
 pub struct Cache {
     root: PathBuf,
-    lines: Mutex<BTreeMap<u64, Arc<Mutex<Line>>>>,
+    lines: Mutex<BTreeMap<LineKey, Arc<Mutex<Line>>>>,
     runs_leased: AtomicU64,
     bound: Option<u64>,
     limit: Limit,
@@ -35,8 +36,23 @@ struct Line {
     dir: PathBuf,
     manifest: Manifest,
     folding: bool,
+    leases: usize,
     leases_of_layer: BTreeMap<u64, usize>,
-    retired_but_leased: BTreeSet<u64>,
+    retired_but_leased: BTreeMap<u64, u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct LineKey {
+    requester: u64,
+    line: Option<String>,
+}
+
+/// Which line a run leases: its requester's own, or one its requester names, which the run only
+/// reads when `writes` is false.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Caching {
+    Requesters,
+    Line { name: String, writes: bool },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +60,10 @@ struct Manifest {
     generation: u64,
     next: u64,
     layers: Vec<Layer>,
+    #[serde(default)]
+    last_leased: u64,
+    #[serde(default)]
+    line: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,7 +73,8 @@ struct Layer {
 }
 
 pub struct Lease {
-    requester: u64,
+    line: LineKey,
+    writes: bool,
     generation: u64,
     layers: Vec<u64>,
     run: PathBuf,
@@ -78,6 +99,8 @@ pub enum Unadded {
     Reset,
     /// The line holds as many layers as a mount takes, or is folding.
     Full,
+    /// The run only read its line.
+    Read,
 }
 
 /// What a fold left in its line.
@@ -94,6 +117,8 @@ pub enum Folded {
 pub struct Ended {
     pub released: Released,
     pub fold: Option<Fold>,
+    /// How many other lines emptied to keep the machine's cache within its bound.
+    pub emptied: usize,
 }
 
 pub struct Fold {
@@ -101,7 +126,7 @@ pub struct Fold {
     layers: Vec<PathBuf>,
     number: u64,
     into: PathBuf,
-    bound: Option<u64>,
+    room: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,6 +145,17 @@ enum Take {
 enum Settle {
     Replace,
     Reset,
+}
+
+enum Upper {
+    Failed,
+    Read,
+    Measured(u64),
+}
+
+struct Room {
+    emptied: usize,
+    bytes: Option<u64>,
 }
 
 fn said(path: &Path) -> impl Fn(io::Error) -> String + '_ {
@@ -164,13 +200,14 @@ fn all_removed(paths: &[PathBuf]) -> Result<(), String> {
     paths.iter().try_for_each(|path| removed(path))
 }
 
-fn taken(line: &Line, lease: &Lease, measured: Option<u64>, open: bool) -> Take {
+fn taken(line: &Line, lease: &Lease, upper: Upper, open: bool) -> Take {
     let reset_since_leased = lease.generation != line.manifest.generation;
-    match (measured, reset_since_leased, open) {
-        (None, _, _) => Take::Skip(Unadded::Failed),
-        (Some(_), true, _) => Take::Skip(Unadded::Reset),
-        (Some(_), false, false) => Take::Skip(Unadded::Full),
-        (Some(bytes), false, true) => Take::Add(bytes),
+    match (upper, reset_since_leased, open) {
+        (Upper::Failed, _, _) => Take::Skip(Unadded::Failed),
+        (Upper::Read, _, _) => Take::Skip(Unadded::Read),
+        (Upper::Measured(_), true, _) => Take::Skip(Unadded::Reset),
+        (Upper::Measured(_), false, false) => Take::Skip(Unadded::Full),
+        (Upper::Measured(bytes), false, true) => Take::Add(bytes),
     }
 }
 
@@ -195,8 +232,9 @@ impl Line {
             dir,
             manifest: Manifest::default(),
             folding: false,
+            leases: 0,
             leases_of_layer: BTreeMap::new(),
-            retired_but_leased: BTreeSet::new(),
+            retired_but_leased: BTreeMap::new(),
         }
     }
 
@@ -209,8 +247,28 @@ impl Line {
         layers.map(|layer| self.layer(layer.number)).collect()
     }
 
-    fn bytes(&self) -> u64 {
+    fn layered_bytes(&self) -> u64 {
         self.manifest.layers.iter().map(|layer| layer.bytes).sum()
+    }
+
+    fn retired_bytes(&self) -> u64 {
+        self.retired_but_leased.values().sum()
+    }
+
+    fn leased(&mut self, order: u64) -> Result<(), String> {
+        let layers_at = self.dir.join(LAYERS);
+        fs::create_dir_all(&layers_at).map_err(said(&layers_at))?;
+        let manifest = Manifest {
+            last_leased: order,
+            ..self.manifest.clone()
+        };
+        self.written(&manifest)?;
+        self.manifest = manifest;
+        self.leases += 1;
+        for layer in &self.manifest.layers {
+            *self.leases_of_layer.entry(layer.number).or_default() += 1;
+        }
+        Ok(())
     }
 
     fn written(&self, manifest: &Manifest) -> Result<(), String> {
@@ -226,7 +284,7 @@ impl Line {
         for layer in layers {
             match self.leases_of_layer.contains_key(&layer.number) {
                 true => {
-                    self.retired_but_leased.insert(layer.number);
+                    self.retired_but_leased.insert(layer.number, layer.bytes);
                 }
                 false => unleased.push(self.layer(layer.number)),
             }
@@ -235,6 +293,7 @@ impl Line {
     }
 
     fn unleased(&mut self, layers: &[u64]) -> Vec<PathBuf> {
+        self.leases -= 1;
         let mut retired = Vec::new();
         for number in layers {
             let Some(count) = self.leases_of_layer.get_mut(number) else {
@@ -246,7 +305,7 @@ impl Line {
                 continue;
             }
             self.leases_of_layer.remove(number);
-            if self.retired_but_leased.remove(number) {
+            if self.retired_but_leased.remove(number).is_some() {
                 retired.push(self.layer(*number));
             }
         }
@@ -294,6 +353,45 @@ impl Line {
     }
 }
 
+impl LineKey {
+    fn dir_name(&self) -> String {
+        match &self.line {
+            None => self.requester.to_string(),
+            Some(name) => {
+                let digest = hex::encode(Sha256::digest(name.as_bytes()));
+                format!("{}-{digest}", self.requester)
+            }
+        }
+    }
+
+    fn of_dir(dir: &str, manifest: &Manifest) -> Option<LineKey> {
+        let requester = dir.split_once('-').map_or(dir, |(requester, _)| requester);
+        let key = LineKey {
+            requester: requester.parse().ok()?,
+            line: manifest.line.clone(),
+        };
+        (key.dir_name() == dir).then_some(key)
+    }
+}
+
+impl Caching {
+    fn leased_as(&self, requester: u64) -> (LineKey, bool) {
+        match self {
+            Caching::Requesters => (
+                LineKey {
+                    requester,
+                    line: None,
+                },
+                true,
+            ),
+            Caching::Line { name, writes } => {
+                let line = Some(name.clone());
+                (LineKey { requester, line }, *writes)
+            }
+        }
+    }
+}
+
 impl Cache {
     pub fn open(root: &Path) -> Result<Self, String> {
         fs::create_dir_all(root).map_err(said(root))?;
@@ -307,19 +405,21 @@ impl Cache {
         let lines_at = root.join(LINES);
         fs::create_dir_all(&lines_at).map_err(said(&lines_at))?;
         let mut lines = BTreeMap::new();
+        let mut leased_before = 0;
         for entry in fs::read_dir(&lines_at).map_err(said(&lines_at))? {
             let entry = entry.map_err(said(&lines_at))?;
-            let requester: Option<u64> = entry
-                .file_name()
-                .to_str()
-                .and_then(|name| name.parse().ok());
-            let line = match requester {
-                Some(_) => Line::read(entry.path())?,
-                None => None,
+            let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+            let line = match is_dir {
+                true => Line::read(entry.path())?,
+                false => None,
             };
-            match requester.zip(line) {
-                Some((requester, line)) => {
-                    lines.insert(requester, Arc::new(Mutex::new(line)));
+            let dir = entry.file_name();
+            let key = (line.as_ref().zip(dir.to_str()))
+                .and_then(|(line, dir)| LineKey::of_dir(dir, &line.manifest));
+            match key.zip(line) {
+                Some((key, line)) => {
+                    leased_before = u64::max(leased_before, line.manifest.last_leased);
+                    lines.insert(key, Arc::new(Mutex::new(line)));
                 }
                 None => removed(&entry.path())?,
             }
@@ -327,7 +427,7 @@ impl Cache {
         Ok(Cache {
             root: root.to_path_buf(),
             lines: Mutex::new(lines),
-            runs_leased: AtomicU64::new(0),
+            runs_leased: AtomicU64::new(leased_before),
             bound: None,
             limit: Limit::of_machine(),
         })
@@ -337,12 +437,14 @@ impl Cache {
         Cache { bound, ..self }
     }
 
-    fn line(&self, requester: u64) -> Result<Arc<Mutex<Line>>, String> {
+    fn line(&self, key: &LineKey) -> Result<Arc<Mutex<Line>>, String> {
         let mut lines = self.lines.lock().map_err(poisoned)?;
-        let dir = self.root.join(LINES).join(requester.to_string());
-        let line = lines
-            .entry(requester)
-            .or_insert_with(|| Arc::new(Mutex::new(Line::empty(dir))));
+        let dir = self.root.join(LINES).join(key.dir_name());
+        let line = lines.entry(key.clone()).or_insert_with(|| {
+            let mut line = Line::empty(dir);
+            line.manifest.line = key.line.clone();
+            Arc::new(Mutex::new(line))
+        });
         Ok(line.clone())
     }
 
@@ -357,15 +459,15 @@ impl Cache {
         wrap::mountable(&self.limit, &lowers, &run.join(UPPER), &run.join(WORK))
     }
 
-    fn folds(&self, line: &Line) -> bool {
-        let over_bound = self.bound.is_some_and(|bound| line.bytes() > bound);
+    fn folds(&self, line: &Line, room: Option<u64>) -> bool {
+        let over_room = room.is_some_and(|room| line.layered_bytes() > room);
         let layered = !line.manifest.layers.is_empty();
         let stack_full = !self.takes_one_more(line);
-        !line.folding && layered && (over_bound || stack_full)
+        !line.folding && layered && (over_room || stack_full)
     }
 
-    fn fold_of(&self, line: &Arc<Mutex<Line>>, held: &mut Line) -> Option<Fold> {
-        if !self.folds(held) {
+    fn fold_of(&self, line: &Arc<Mutex<Line>>, held: &mut Line, room: Option<u64>) -> Option<Fold> {
+        if !self.folds(held, room) {
             return None;
         }
         held.folding = true;
@@ -376,23 +478,24 @@ impl Cache {
             layers: held.lowers(),
             number,
             into: held.dir.join(FOLDING).join(named(number)),
-            bound: self.bound,
+            room,
         })
     }
 
-    pub fn lease(&self, requester: u64) -> Result<Lease, String> {
-        let line = self.line(requester)?;
-        let run = self.run_dir(self.runs_leased.fetch_add(1, Ordering::Relaxed));
+    pub fn lease(&self, requester: u64, caching: &Caching) -> Result<Lease, String> {
+        let (key, writes) = caching.leased_as(requester);
+        let line = self.line(&key)?;
+        let number = self.runs_leased.fetch_add(1, Ordering::Relaxed);
+        let run = self.run_dir(number);
         removed(&run)?;
         for part in [UPPER, WORK] {
             fs::create_dir_all(run.join(part)).map_err(said(&run))?;
         }
         let mut held = line.lock().map_err(poisoned)?;
-        let layers_at = held.dir.join(LAYERS);
-        if let Err(error) = fs::create_dir_all(&layers_at) {
+        if let Err(error) = held.leased(number + 1) {
             drop(held);
             removed(&run)?;
-            return Err(said(&layers_at)(error));
+            return Err(error);
         }
         let layers: Vec<u64> = held
             .manifest
@@ -400,9 +503,6 @@ impl Cache {
             .iter()
             .map(|layer| layer.number)
             .collect();
-        for number in &layers {
-            *held.leases_of_layer.entry(*number).or_default() += 1;
-        }
         let generation = held.manifest.generation;
         let lowers = held.lowers();
         drop(held);
@@ -412,7 +512,8 @@ impl Cache {
             work: run.join(WORK),
         };
         Ok(Lease {
-            requester,
+            line: key,
+            writes,
             generation,
             layers,
             run,
@@ -421,30 +522,91 @@ impl Cache {
     }
 
     pub fn release(&self, lease: Lease, passed: bool) -> Result<Ended, String> {
-        let line = self.line(lease.requester)?;
+        let line = self.line(&lease.line)?;
         let upper = &lease.overlay.upper;
-        let measured = match passed {
-            true => size(upper, &mut BTreeSet::new())
-                .map(Some)
+        let kept = match (passed, lease.writes) {
+            (false, _) => Ok(Upper::Failed),
+            (true, false) => Ok(Upper::Read),
+            (true, true) => (size(upper, &mut BTreeSet::new()))
+                .map(Upper::Measured)
                 .map_err(said(upper)),
-            false => Ok(None),
         };
         let mut held = line.lock().map_err(poisoned)?;
         let open = !held.folding && self.takes_one_more(&held);
         let mut to_remove = Vec::new();
-        let released = match measured {
+        let released = match kept {
             Err(error) => Err(error),
-            Ok(measured) => match taken(&held, &lease, measured, open) {
+            Ok(kept) => match taken(&held, &lease, kept, open) {
                 Take::Skip(why) => Ok(Released::Unadded(why)),
                 Take::Add(bytes) => added(&mut held, upper, bytes, &mut to_remove),
             },
         };
         to_remove.extend(held.unleased(&lease.layers));
-        let fold = self.fold_of(&line, &mut held);
         drop(held);
         to_remove.push(lease.run);
+        let room = self.room_beside(&lease.line, &mut to_remove);
+        let fold = match &room {
+            Ok(room) => self.fold_of(&line, &mut *line.lock().map_err(poisoned)?, room.bytes),
+            Err(_) => None,
+        };
         all_removed(&to_remove)?;
-        released.map(|released| Ended { released, fold })
+        let emptied = room?.emptied;
+        released.map(|released| Ended {
+            released,
+            fold,
+            emptied,
+        })
+    }
+
+    fn room_beside(&self, key: &LineKey, to_remove: &mut Vec<PathBuf>) -> Result<Room, String> {
+        let Some(bound) = self.bound else {
+            return Ok(Room {
+                emptied: 0,
+                bytes: None,
+            });
+        };
+        let every_line: Vec<(LineKey, Arc<Mutex<Line>>)> = (self.lines.lock().map_err(poisoned)?)
+            .iter()
+            .map(|(key, line)| (key.clone(), line.clone()))
+            .collect();
+        let mut own = 0;
+        let mut beside: u64 = 0;
+        let mut stalest_first = Vec::new();
+        for (other, line) in every_line {
+            let held = line.lock().map_err(poisoned)?;
+            let (layered, retired) = (held.layered_bytes(), held.retired_bytes());
+            let last_leased = held.manifest.last_leased;
+            drop(held);
+            beside = beside.saturating_add(retired);
+            match other == *key {
+                true => own = layered,
+                false => {
+                    beside = beside.saturating_add(layered);
+                    stalest_first.push((last_leased, line));
+                }
+            }
+        }
+        stalest_first.sort_by_key(|(last_leased, _)| *last_leased);
+        let mut lines_emptied = 0;
+        for (_, line) in stalest_first {
+            let within_bound = own.saturating_add(beside) <= bound;
+            if within_bound {
+                break;
+            }
+            let mut held = line.lock().map_err(poisoned)?;
+            let unheld = held.leases == 0;
+            let emptiable = unheld && !held.folding && !held.manifest.layers.is_empty();
+            if !emptiable {
+                continue;
+            }
+            beside = beside.saturating_sub(held.layered_bytes());
+            emptied(&mut held, to_remove)?;
+            lines_emptied += 1;
+        }
+        Ok(Room {
+            emptied: lines_emptied,
+            bytes: Some(bound.saturating_sub(beside)),
+        })
     }
 }
 
@@ -474,7 +636,7 @@ impl Fold {
         let mut held = self.line.lock().map_err(poisoned)?;
         held.folding = false;
         let mut to_remove = vec![self.into.clone()];
-        let replaced = built.and_then(|bytes| match settled(bytes, self.bound) {
+        let replaced = built.and_then(|bytes| match settled(bytes, self.room) {
             Settle::Replace => self.replaced(&mut held, bytes, &mut to_remove).map(Some),
             Settle::Reset => Ok(None),
         });

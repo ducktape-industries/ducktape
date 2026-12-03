@@ -8,7 +8,7 @@ use abi::role::halo::{Confined, Evicted, Kept, Phase, RunOutcome};
 use tokio::sync::{oneshot, watch};
 
 use super::backend::{self, Forge, Outputs, Workload, Wrapping};
-use super::cache::{Cache, Ended, Fold, Folded, Lease, Released, Unadded};
+use super::cache::{Cache, Caching, Ended, Fold, Folded, Lease, Released, Unadded};
 use super::cgroup::Group;
 use super::decide::{self, End, Ending, Outcome, Unsaid};
 use super::load::Tracked;
@@ -102,11 +102,16 @@ fn machine_of(confined: &Confined, group: Option<Arc<Group>>, helper: PathBuf) -
     }
 }
 
-async fn leased(cache: Option<&Arc<Cache>>, requester: u64) -> Result<Option<Lease>, String> {
+async fn leased(
+    cache: Option<&Arc<Cache>>,
+    requester: u64,
+    caching: &Caching,
+) -> Result<Option<Lease>, String> {
     let Some(cache) = cache.cloned() else {
         return Ok(None);
     };
-    backend::blocking(move || cache.lease(requester))
+    let caching = caching.clone();
+    backend::blocking(move || cache.lease(requester, &caching))
         .await
         .map(Some)
 }
@@ -147,12 +152,20 @@ fn cached(released: Result<Ended, String>) -> String {
         Released::Unadded(Unadded::Reset) => {
             "the cache keeps nothing of this run: its line emptied past its bound after the run began".to_owned()
         }
+        Released::Unadded(Unadded::Read) => {
+            "the cache keeps nothing of this run: it only read its line".to_owned()
+        }
         Released::Unadded(Unadded::Full) => {
             "the cache keeps nothing of this run: its line is full and folding its layers".to_owned()
         }
     };
     folding(ended.fold);
-    said
+    match ended.emptied {
+        0 => said,
+        lines => format!(
+            "{said}; {lines} least recently leased lines emptied to keep the cache within its bound"
+        ),
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -254,7 +267,7 @@ async fn finished(
         Err(why) => return errored(format!("the node did not answer: {why}")),
     };
     let dir = root.join("runs").join(name);
-    let leased = leased(cache.as_ref(), confined.requester).await;
+    let leased = leased(cache.as_ref(), confined.requester, &workload.caching).await;
     let (bwrap, pasta) = (backend::on_path("bwrap"), backend::on_path("pasta"));
     let resolv = match pasta {
         Some(_) => Some(wrap::resolv().await),

@@ -1184,17 +1184,22 @@ over TCP: glibc does under `RES_OPTIONS=use-vc` where `connect` lists 53, and a
 musl userland resolves none. A run the kernel would not confine is never
 started.
 
-The host keeps a build cache under the placement's folder for each requester,
-which each run of that requester sees at `$CACHE`, so no run reads what another
-account's runs wrote. Each requester's cache is a line of layers its manifest
-names, each a passed run's upper, never changed after. A run stacks the line's
-layers, the newest on top, under an overlay of its own whose upper layer only it
-writes. When the run passes and a mount takes one more layer, the host renames
-that upper onto the line as its top layer; a failed run's upper is dropped. A
-line whose layers fill a mount's options, or add up past `cache_bound`, folds
-them by hard links into one layer apart from any run and adds none meanwhile;
-folded and still past the bound, it starts again empty, so the next run builds
-cold. The run's log ends with what the cache kept of it. A toolchain's `env` points a tool's cache into it, as
+The host keeps a build cache under the placement's folder in lines, each of one
+requester, which a run sees at `$CACHE`, so no run reads what another account's
+runs wrote. A run's body names its line with `cache` (`{"line": text,
+"writes": true or false}`); without one it keeps its requester's own line. A
+line is layers its manifest names, each a passed run's upper, never changed
+after. A run stacks the line's layers, the newest on top, under an overlay of
+its own whose upper layer only it writes. When the run passes, writes its line
+and a mount takes one more layer, the host renames that upper onto the line as
+its top layer; the upper of a failed run, or of one whose `writes` is false, is
+dropped. A line whose layers fill a mount's options folds them by hard links
+into one layer apart from any run and adds none meanwhile. `cache_bound` covers
+the machine's whole cache, counting the layers a run still holds after its line
+moved on: past it the least recently leased lines that no run holds empty first,
+in the lease order each line's manifest keeps across a restart, then the line
+just written folds within the room beside the others, and folded and still past
+it, starts again empty, so its next run builds cold. The run's log ends with what the cache kept of it. A toolchain's `env` points a tool's cache into it, as
 `CARGO_HOME=${CACHE}/cargo`.
 
 When a run ends the host puts its log and every file it wrote to `$OUT` as
