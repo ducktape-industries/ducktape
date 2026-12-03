@@ -88,12 +88,13 @@ def status(height):
     return data[:36] + height.to_bytes(8, "little") + data[44:]
 
 
-def account(label, status="allowed", windows=()):
-    rows = [{"name": name, "status": seen, "utilization": used} for name, seen, used in windows]
-    return {"account": label, "label": label, "status": status, "windows": rows}
+def held(name, limited=None):
+    account = {"provider": "anthropic", "name": name, "node": "07", "base": "https://api.anthropic.com", "kind": "grant", "owner": 15, "state": "ready"}
+    return {"account": account, "limited": limited}
 
 
-BUDGET = {"accounts": [account("anthropic3-eph", windows=[("5h", "allowed", "0.26"), ("7d", "allowed", "0.33"), ("Fable weekly_scoped", None, "0")])]}
+BUDGET = [held("anthropic3-eph")]
+NOW_MS = 1_796_256_000_000
 
 
 def deployment(ready, reason="MinimumReplicasAvailable"):
@@ -187,15 +188,16 @@ class FakeCli:
         if program == "identity":
             number = query["profile"]["number"]
             return {"profile": {"number": number, "name": self.names[number]} if number in self.names else None}
-        if program == "harness":
+        if program == "model":
             self.asked.append(query)
-            if isinstance(query, dict):
-                return self.harness_answer(query)
             if isinstance(self.budget, Exception):
                 raise self.budget
-            if query != "budget_facts":
-                raise watch.Unread(f"harness: Query did not decode: {query}")
-            return {"budget_facts": {"budget": self.budget, "facts": []}}
+            start = int(query["accounts"]["page"]["after"] or "0")
+            more = start + FORGE_PAGE < len(self.budget)
+            return {"accounts": {"height": 1, "items": self.budget[start : start + FORGE_PAGE], "next": str(start + FORGE_PAGE) if more else None}}
+        if program == "harness":
+            self.asked.append(query)
+            return self.harness_answer(query)
         if program == "files":
             return self.files_answer(query)
         if program == "forge" and "ref_names" in query:
@@ -332,22 +334,24 @@ class Ccs(unittest.TestCase):
 
 
 class Budget(unittest.TestCase):
-    def test_every_allowed_window_is_ok(self):
-        self.assertEqual(watch.budget_reading(BUDGET).seen, watch.OK)
+    def test_no_account_limited_now_is_ok(self):
+        accounts = [*BUDGET, held("reset", limited=NOW_MS - 1)]
+        self.assertEqual(watch.budget_reading(accounts, NOW_MS).seen, watch.OK)
 
-    def test_a_warning_names_the_account_and_the_window(self):
-        report = {"accounts": [account("ext.5", windows=[("7d", "allowed_warning", "0.91")]), account("eph", status="rejected")]}
-        reading = watch.budget_reading(report)
+    def test_a_limited_account_names_itself_and_when_its_limit_ends(self):
+        accounts = [held("ext.5", limited=NOW_MS + 90 * 60_000), held("eph", limited=watch.NO_RESET), held("free")]
+        reading = watch.budget_reading(accounts, NOW_MS)
         self.assertEqual(reading.seen, watch.BAD)
-        self.assertEqual(reading.value, "ext.5's 7d window is allowed_warning at 0.91; eph is rejected")
+        self.assertEqual(reading.value, "anthropic ext.5 is limited until 2026-12-03 01:30 UTC; anthropic eph is limited until its provider answers again")
 
-    def test_the_budget_is_read_from_harness_budget_facts(self):
-        cli = FakeCli()
-        self.assertEqual(watch.budget_read(cli).seen, watch.OK)
-        self.assertEqual(cli.asked, ["budget_facts"])
+    def test_the_budget_is_every_page_of_model_accounts(self):
+        cli = FakeCli(budget=[held("a"), held("b"), held("c", limited=watch.NO_RESET)])
+        reading = watch.budget_read(cli, NOW_MS)
+        self.assertEqual(reading.value, "anthropic c is limited until its provider answers again")
+        self.assertEqual([asked["accounts"]["page"]["after"] for asked in cli.asked], [None, "2"])
 
-    def test_harness_unanswered_is_unread(self):
-        self.assertEqual(watch.budget_read(FakeCli(budget=watch.Unread("no"))).seen, watch.UNREAD)
+    def test_model_unanswered_is_unread(self):
+        self.assertEqual(watch.budget_read(FakeCli(budget=watch.Unread("no")), NOW_MS).seen, watch.UNREAD)
 
 
 class Disks(unittest.TestCase):
@@ -429,7 +433,7 @@ class Holds(unittest.TestCase):
         node, _ = watch.status_reading("node", "node", FakeHttp({NODE + "/v1/status": (200, status(1))}), NODE)
         ccs = watch.ccs_reading(FakeHttp({CCS + "/ccs/status": (200, b"{}")}), CCS)
         self.assertEqual([held.after for held in (rate, *disks, public)], [watch.TURN_AFTER] * 5)
-        self.assertEqual([at_once.after for at_once in (node, ccs, watch.budget_reading(BUDGET))], [1, 1, 1])
+        self.assertEqual([at_once.after for at_once in (node, ccs, watch.budget_reading(BUDGET, NOW_MS))], [1, 1, 1])
 
 
 class Decide(unittest.TestCase):

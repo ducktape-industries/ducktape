@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# watch: duckpond's alarms, off the chain and read-only. Each sample reads the node's and the public /v1/status, ccs, harness's model budget, the Kubernetes API, the Deployments duckpond runs on, and judges each alert rule (a metric, its line and its channel: block rate, disks, each conversation's cache hit rate, booked wakes overdue) that WATCH_RULES and the files document WATCH_RULES_FILE declare; once a UTC day it reads what each app release channel WATCH_CHANGELOG names has published.
+# watch: duckpond's alarms, off the chain and read-only. Each sample reads the node's and the public /v1/status, ccs, model's limited accounts, the Kubernetes API, the Deployments duckpond runs on, and judges each alert rule (a metric, its line and its channel: block rate, disks, each conversation's cache hit rate, booked wakes overdue) that WATCH_RULES and the files document WATCH_RULES_FILE declare; once a UTC day it reads what each app release channel WATCH_CHANGELOG names has published.
 # It posts to chat channel `alerts`, or a rule's own channel, when a check turns bad and when it is good again, and a conversation's cache hit rate under its line once a UTC day and again each 10 points lower, never waiting on a block, and hands an alert that no block carries by the next sample to the pager command `WATCH_PAGER` names; a channel that published posts one entry of the release notes merged since its last one to the changelog's channel.
 # ops/host/install runs it as a systemd unit on the node's own box, fabrics-1; watch-test.py tests it, and `watch.py once` prints one sample.
 import json
@@ -19,7 +19,7 @@ from pathlib import Path
 SAMPLE_S = 10
 RATE_WINDOW_S = 40
 ATTEMPTS_PER_LINE = 10
-ALLOWED = "allowed"
+NO_RESET = 2**64 - 1
 GB = 10**9
 METRICS = ("block_rate", "disk_free_bytes", "disk_free_percent", "disk_used_percent", "conversation_hit_rate", "overdue_wakes")
 DISK_METRICS = ("disk_free_bytes", "disk_free_percent", "disk_used_percent")
@@ -153,23 +153,19 @@ def ccs_reading(http, base):
     return judged("ccs", label, code >= 500, f"/ccs/status answered {code}")
 
 
-def limited(status):
-    return status is not None and status != ALLOWED
+def limited_until(until):
+    if until == NO_RESET:
+        return "until its provider answers again"
+    return time.strftime("until %Y-%m-%d %H:%M UTC", time.gmtime(until / 1000))
 
 
-def budget_reading(report):
+def budget_reading(held, now_ms):
     label = "model budget"
-    found = []
-    for account in report["accounts"]:
-        name = account.get("label") or account["account"]
-        if limited(account.get("status")):
-            found.append(f"{name} is {account['status']}")
-        for window in account["windows"]:
-            if limited(window.get("status")):
-                found.append(f"{name}'s {window['name']} window is {window['status']} at {window['utilization']}")
-    if found:
+    limited_now = [row for row in held if (row["limited"] or 0) > now_ms]
+    if limited_now:
+        found = [f"{row['account']['provider']} {row['account']['name']} is limited {limited_until(row['limited'])}" for row in limited_now]
         return judged("budget", label, True, "; ".join(found))
-    return judged("budget", label, False, f"every window of {len(report['accounts'])} accounts is {ALLOWED}")
+    return judged("budget", label, False, f"none of {len(held)} model accounts is limited")
 
 
 @dataclass(frozen=True)
@@ -594,12 +590,22 @@ class Cli:
         return self.call("op", program, json.dumps(op))
 
 
-def budget_read(cli):
+def model_accounts(cli):
+    rows, after = [], None
+    while True:
+        page = cli.query("model", {"accounts": {"page": {"after": after, "limit": None}}})["accounts"]
+        rows.extend(page["items"])
+        after = page["next"]
+        if after is None:
+            return rows
+
+
+def budget_read(cli, now_ms):
     try:
-        report = cli.query("harness", "budget_facts")["budget_facts"]["budget"]
+        held = model_accounts(cli)
     except Unread as error:
-        return unread("budget", "model budget", f"harness did not answer: {error}")
-    return budget_reading(report)
+        return unread("budget", "model budget", f"model did not answer: {error}")
+    return budget_reading(held, now_ms)
 
 
 def meter_rows(cli, hour):
@@ -966,7 +972,7 @@ class Watch:
 
     def sample(self, now_ms):
         direct, height = status_reading("node", "node /v1/status", self.http, self.config.node)
-        readings = [direct, public_reading(self.http, self.config.public, direct), budget_read(self.cli)]
+        readings = [direct, public_reading(self.http, self.config.public, direct), budget_read(self.cli, now_ms)]
         self.samples, rate = block_rate(self.samples, now_ms, height)
         api = None if self.kube is None else api_reading(self.kube)
         rules, rules_seen = self.rules()
