@@ -13,12 +13,17 @@ fn queued(ids: &[u64]) -> Vec<Candidate> {
         .collect()
 }
 
+fn recorded(id: u64, peak: u64) -> Candidate {
+    Candidate {
+        id,
+        peak: Some(peak),
+    }
+}
+
 fn free(cores: u64, memory: u64) -> Free {
     Free {
         idle_cores: Some(cores),
         memory: Some(memory),
-        memory_stalled: false,
-        disk: Some(1000 * GIB),
     }
 }
 
@@ -27,8 +32,6 @@ fn runs(runs: u64, starting: u64) -> Running {
         runs,
         starting,
         settling: false,
-        memory: 0,
-        disk: 0,
     }
 }
 
@@ -49,116 +52,60 @@ fn shut(verdict: Verdict) -> Admission {
 #[test]
 fn a_node_takes_one_run_an_ask_once_its_started_runs_were_measured_and_a_core_stayed_idle() {
     let deep = queued(&[1, 2, 3, 4]);
-    let none = Largest::default();
-    let cold = admitted(&free(64, 100 * GIB), none, runs(0, 0), &[], &deep);
+    let cold = admitted(&free(64, 100 * GIB), runs(0, 0), &[], &deep);
     assert_eq!(cold, took(&[1]));
-    let claimed = admitted(&free(64, 100 * GIB), none, runs(0, 0), &queued(&[1]), &deep);
+    let claimed = admitted(&free(64, 100 * GIB), runs(0, 0), &queued(&[1]), &deep);
     assert_eq!(
         claimed,
         shut(Verdict::Starting),
         "a claimed run not started holds the next"
     );
-    let starting = admitted(&free(64, 100 * GIB), none, runs(0, 1), &[], &deep);
+    let starting = admitted(&free(64, 100 * GIB), runs(0, 1), &[], &deep);
     assert_eq!(starting, shut(Verdict::Starting));
     let measuring = Running {
         settling: true,
         ..runs(4, 0)
     };
-    let settling = admitted(&free(64, 100 * GIB), none, measuring, &[], &deep);
+    let settling = admitted(&free(64, 100 * GIB), measuring, &[], &deep);
     assert_eq!(
         settling,
         shut(Verdict::Settling),
         "the ask after a run started or ended measures, and takes nothing"
     );
-    let idle = admitted(&free(41, 100 * GIB), none, runs(4, 0), &[], &deep);
+    let idle = admitted(&free(41, 100 * GIB), runs(4, 0), &[], &deep);
     assert_eq!(
         idle,
         took(&[1]),
         "one run an ask, however many cores are idle"
     );
-    let full = admitted(&free(0, 100 * GIB), none, runs(4, 0), &[], &deep);
+    let full = admitted(&free(0, 100 * GIB), runs(4, 0), &[], &deep);
     assert_eq!(full, shut(Verdict::Saturated));
 }
 
 #[test]
-fn memory_under_pressure_takes_nothing() {
-    let stalled = Free {
-        memory_stalled: true,
-        ..free(64, 100 * GIB)
-    };
-    let deep = queued(&[1]);
-    let taken = admitted(&stalled, Largest::default(), runs(0, 0), &[], &deep);
-    assert_eq!(taken, shut(Verdict::Stalled));
-}
-
-#[test]
-fn each_confined_run_holds_the_largest_peak_less_its_resident_memory_and_the_largest_tree() {
-    let largest = Largest {
-        peak: 10 * GIB,
-        tree: 3 * GIB,
-    };
-    let occupants = [
-        Occupant {
-            started: true,
-            resident: 4 * GIB,
-        },
-        Occupant {
-            started: true,
-            resident: 12 * GIB,
-        },
-        Occupant {
-            started: false,
-            resident: 0,
-        },
-    ];
-    let held = Running {
-        runs: 2,
-        starting: 1,
-        settling: false,
-        memory: 16 * GIB,
-        disk: 9 * GIB,
-    };
-    assert_eq!(running(largest, &occupants), held);
-}
-
-#[test]
-fn available_memory_less_what_the_runs_may_still_grow_into_covers_the_largest_peak() {
-    let largest = Largest {
-        peak: 10 * GIB,
-        tree: GIB,
-    };
+fn a_node_with_a_core_idle_takes_a_run_with_no_record_however_many_it_runs_and_holds_nothing_ahead()
+{
     let deep = queued(&[1, 2]);
-    let at = |resident: u64| {
-        let run = Occupant {
-            started: true,
-            resident,
-        };
-        running(largest, &[run; 4])
-    };
-    let ramping = admitted(&free(64, 35 * GIB), largest, at(2 * GIB), &[], &deep);
-    assert_eq!(
-        ramping,
-        shut(Verdict::Short),
-        "four runs at 2 GiB on their way to 10 GiB still hold 32 GiB"
-    );
-    let peaked = admitted(&free(64, 35 * GIB), largest, at(10 * GIB), &[], &deep);
-    assert_eq!(peaked, took(&[1]));
-    let tight = admitted(&free(64, 5 * GIB), largest, at(10 * GIB), &[], &deep);
+    for running in [1, 4, 64] {
+        assert_eq!(
+            admitted(&free(1, 1), runs(running, 0), &[], &deep),
+            took(&[1]),
+            "{running} runs hold no memory of what they may grow into"
+        );
+    }
+}
+
+#[test]
+fn a_requeued_run_waits_for_available_memory_to_cover_the_peak_it_was_evicted_at() {
+    let evicted = [recorded(1, 40 * GIB), Candidate { id: 2, peak: None }];
+    let passed = admitted(&free(64, 35 * GIB), runs(4, 0), &[], &evicted);
+    assert_eq!(passed, took(&[2]), "the run behind it is taken meanwhile");
+    let covered = [recorded(3, 4 * GIB)];
+    let roomy = admitted(&free(64, 4 * GIB), runs(4, 0), &[], &covered);
+    assert_eq!(roomy, took(&[3]));
+    let tight = admitted(&free(64, 3 * GIB), runs(4, 0), &[], &covered);
     assert_eq!(tight, shut(Verdict::Short));
-    let big = vec![
-        Candidate {
-            id: 1,
-            peak: Some(40 * GIB),
-        },
-        Candidate { id: 2, peak: None },
-    ];
-    let taken = admitted(&free(64, 35 * GIB), largest, at(10 * GIB), &[], &big);
-    assert_eq!(
-        taken,
-        took(&[2]),
-        "the evicted run waits for memory its peak needs"
-    );
-    let alone = admitted(&free(64, 35 * GIB), largest, runs(0, 0), &[], &big);
+    let alone = admitted(&free(64, 35 * GIB), runs(0, 0), &[], &evicted);
     assert_eq!(
         alone,
         took(&[1]),
@@ -167,38 +114,12 @@ fn available_memory_less_what_the_runs_may_still_grow_into_covers_the_largest_pe
 }
 
 #[test]
-fn free_disk_less_the_runs_holds_covers_the_largest_work_tree() {
-    let largest = Largest {
-        peak: 0,
-        tree: 100 * GIB,
-    };
-    let disk = |bytes: u64| Free {
-        disk: Some(bytes),
-        ..free(64, 100 * GIB)
-    };
-    let holding = |bytes: u64| Running {
-        disk: bytes,
-        ..runs(1, 0)
-    };
-    let deep = queued(&[1, 2]);
-    let tight = admitted(&disk(50 * GIB), largest, holding(0), &[], &deep);
-    assert_eq!(tight, shut(Verdict::Short));
-    let roomy = admitted(&disk(250 * GIB), largest, holding(100 * GIB), &[], &deep);
-    assert_eq!(roomy, took(&[1]));
-    let held = admitted(&disk(250 * GIB), largest, holding(200 * GIB), &[], &deep);
-    assert_eq!(held, shut(Verdict::Short));
-}
-
-#[test]
 fn a_computer_that_measures_nothing_takes_one_run_only_when_it_runs_none() {
     let blind = Free::default();
     let deep = queued(&[1, 2]);
+    assert_eq!(admitted(&blind, runs(0, 0), &[], &deep), took(&[1]));
     assert_eq!(
-        admitted(&blind, Largest::default(), runs(0, 0), &[], &deep),
-        took(&[1])
-    );
-    assert_eq!(
-        admitted(&blind, Largest::default(), runs(1, 0), &[], &deep),
+        admitted(&blind, runs(1, 0), &[], &deep),
         shut(Verdict::Blind)
     );
 }
@@ -206,11 +127,19 @@ fn a_computer_that_measures_nothing_takes_one_run_only_when_it_runs_none() {
 #[test]
 fn a_node_that_runs_nothing_takes_one_run_while_a_core_is_idle() {
     let deep = queued(&[1, 2]);
-    let none = Largest::default();
-    let idle = admitted(&free(50, 100 * GIB), none, runs(0, 0), &[], &deep);
+    let idle = admitted(&free(50, 100 * GIB), runs(0, 0), &[], &deep);
     assert_eq!(idle, took(&[1]));
-    let full = admitted(&free(0, 100 * GIB), none, runs(0, 0), &[], &deep);
+    let full = admitted(&free(0, 100 * GIB), runs(0, 0), &[], &deep);
     assert_eq!(full, shut(Verdict::Saturated));
+}
+
+#[test]
+fn a_run_reports_the_largest_resident_it_was_sampled_at() {
+    let tracked = Tracked::evictable();
+    for bytes in [2 * GIB, 7 * GIB, 3 * GIB] {
+        tracked.sampled(bytes);
+    }
+    assert_eq!(tracked.peak(), 7 * GIB);
 }
 
 #[test]
@@ -269,7 +198,7 @@ fn the_newest_evictable_run_goes_and_the_oldest_never() {
 }
 
 #[test]
-fn a_full_stall_past_its_level_over_a_window_shuts_admission_and_evicts_one_run_at_a_time() {
+fn a_full_stall_past_its_level_over_a_window_evicts_one_run_at_a_time() {
     let run = |number: u64, evictable: bool| Evictable { number, evictable };
     let both = [run(1, true), run(2, true)];
     let start = Instant::now();
@@ -277,65 +206,50 @@ fn a_full_stall_past_its_level_over_a_window_shuts_admission_and_evicts_one_run_
         full,
         at: start + Duration::from_secs(secs),
     };
-    let seen = |baseline: Pressure, stalled: bool| Stall {
+    let seen = |baseline: Pressure| Stall {
         baseline: Some(baseline),
-        stalled,
         evicting: None,
     };
     let (stall, evicted) = Stall::default().looked(at(0, 100), &both);
-    assert_eq!((stall, evicted), (seen(at(0, 100), false), None));
+    assert_eq!((stall, evicted), (seen(at(0, 100)), None));
     let (stall, evicted) = stall.looked(at(5, 4_000_100), &both);
     assert_eq!(
         (stall, evicted),
-        (seen(at(0, 100), false), None),
+        (seen(at(0, 100)), None),
         "a window shorter than ten seconds keeps its baseline"
     );
     let (stall, evicted) = stall.looked(at(10, 6_000_100), &both);
     assert_eq!(
         (stall, evicted),
-        (seen(at(10, 6_000_100), false), None),
+        (seen(at(10, 6_000_100)), None),
         "sixty percent is not past the level"
     );
     let (stall, evicted) = stall.looked(at(20, 6_000_101), &both);
     assert_eq!(
         (stall, evicted),
-        (seen(at(20, 6_000_101), false), None),
+        (seen(at(20, 6_000_101)), None),
         "a microsecond's rise is no stall"
     );
     let (stall, evicted) = stall.looked(at(30, 12_000_102), &both);
     let evicting = Stall {
         baseline: Some(at(30, 12_000_102)),
-        stalled: true,
         evicting: Some(2),
     };
     assert_eq!((stall, evicted), (evicting, Some(2)));
-    assert!(stall.stalled(), "a stalled computer takes no new runs");
     let going = [run(1, true), run(2, false)];
     let (stall, evicted) = stall.looked(at(40, 22_000_102), &going);
     assert_eq!((stall, evicted), (evicting, None), "one at a time");
     let (stall, evicted) = stall.looked(at(50, 32_000_102), &[run(1, true)]);
     assert_eq!(
         (stall, evicted),
-        (seen(at(50, 32_000_102), true), None),
-        "a fresh baseline once it is gone, still stalled until a window says otherwise"
-    );
-    let (stall, evicted) = stall.looked(at(55, 33_000_102), &[run(1, true)]);
-    assert_eq!(
-        (stall, evicted),
-        (seen(at(50, 32_000_102), true), None),
-        "a short window keeps the stall it measured last"
+        (seen(at(50, 32_000_102)), None),
+        "a fresh baseline once it is gone"
     );
     let (stall, evicted) = stall.looked(at(60, 42_000_102), &[run(1, true)]);
     assert_eq!(
         (stall, evicted),
-        (seen(at(60, 42_000_102), true), None),
+        (seen(at(60, 42_000_102)), None),
         "the oldest run is never evicted"
-    );
-    let (stall, evicted) = stall.looked(at(70, 43_000_102), &[]);
-    assert_eq!(
-        (stall, evicted),
-        (seen(at(70, 43_000_102), false), None),
-        "a window under the level opens admission again"
     );
 }
 

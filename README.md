@@ -1084,28 +1084,24 @@ measured, not held: the host reads the computer's idle cores between two
 `Admit` asks, and the ask right after the set of started runs changes takes
 nothing (settling), so the next one measures the computer with that set
 running. It takes at most one run an ask, and only while none it claimed is
-still starting and the last interval showed a core idle. Memory and disk are
-held: each confined run holds what it may still grow into, the largest peak a
-run on this computer reached less its resident memory now and the largest work
-tree a run left, and a run is taken only while available memory less those
-holds covers the largest peak (an evicted run's own peak when larger) and the
-runs' memory is not stalled (below), and free disk less those holds covers the
-largest work tree. A computer that runs nothing takes one run while a core is
-idle, and one that measures none of this takes one run when it runs none. The
-host logs `placed_admit` with what it took, its idle cores, memory, disk and
-the runs' holds each time its verdict (took, blind, stalled, starting,
-settling, saturated, short) changes. The guest hands each claimed run to the
+still starting and the last interval showed a core idle. Nothing is held up
+front: a run with no record is taken on that alone, and a run compute queued
+again after an eviction is taken only while available memory covers the peak
+it was evicted at. Overload is met by eviction (below), never by refusing in
+advance. A computer that runs nothing takes one run while a core is idle,
+whatever its peak, and one that measures none of this takes one run when it
+runs none. The host logs `placed_admit` with what it took, its idle cores and
+memory each time its verdict (took, blind, starting, settling, saturated,
+short) changes. The guest hands each claimed run to the
 host as one `process` `Evictable` ask (`Confined` for a run evicted once, which
 is never evicted) that carries the run and the offer's confinement. The host
 starts every confined run in `runs`, a cgroup v2 child of the halo's own
 cgroup, so the runs' memory stalls are counted apart from the rest of the
-computer's. The host keeps one memory stall, read from the `full` total of that
-child's `memory.pressure` (of `/proc/pressure/memory` on a computer that does
-not evict) at each beat and each admission: it is stalled when that total grew
-by more than 60% of a window of at least 10 seconds since its baseline
-(systemd-oomd's default limit over PSI's 10-second window), and stays so until
-a window measures under that level. A stalled computer takes no new runs, and
-one that evicts stops the newest `Evictable` run (never its oldest) and answers
+computer's. The host reads that child's `memory.pressure` `full` total at each
+beat: its runs are stalled when that total grew by more than 60% of a window
+of at least 10 seconds since its baseline (systemd-oomd's default limit over
+PSI's 10-second window). A stall shuts no admission: the host stops the newest
+`Evictable` run (never its oldest) and answers
 `Evicted` with its peak and log tail, and compute puts it back in its queue
 under the same id; it takes a fresh baseline once that run is reaped. A halo reads
 once, as it starts, whether its computer runs confined work: Linux; `bwrap` on

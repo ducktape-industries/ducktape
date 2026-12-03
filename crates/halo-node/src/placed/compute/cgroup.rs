@@ -73,8 +73,7 @@ impl Eviction {
     pub fn full_total(&self) -> Option<u64> {
         match self {
             Eviction::On(group) => group.full_total().ok(),
-            Eviction::Off => load::host_full_total(),
-            Eviction::Refused(_) => None,
+            Eviction::Off | Eviction::Refused(_) => None,
         }
     }
 

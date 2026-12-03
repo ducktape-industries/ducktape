@@ -11,7 +11,7 @@ use super::backend::{self, Forge, Outputs, Workload, Wrapping};
 use super::cache::{Cache, Ended, Fold, Folded, Lease, Released, Unadded};
 use super::cgroup::Group;
 use super::decide::{self, End, Ending, Outcome, Unsaid};
-use super::load::{self, Seen, Tracked};
+use super::load::Tracked;
 use super::wrap::{self, Overlay};
 use super::{Machine, Talk, out};
 
@@ -30,7 +30,6 @@ pub(crate) struct Asked {
     pub(crate) confined: Confined,
     pub(crate) group: Option<Arc<Group>>,
     pub(crate) tracked: Arc<Tracked>,
-    pub(crate) seen: Arc<Seen>,
 }
 
 pub(crate) async fn driven(
@@ -232,7 +231,6 @@ async fn finished(
         confined,
         group,
         tracked,
-        seen,
     } = asked;
     let name = &confined.name;
     let read = serde_json::from_slice(&confined.workload).map_err(|error| error.to_string());
@@ -333,9 +331,6 @@ async fn finished(
     })
     .await
     .unwrap_or_else(|error| format!("the log's last lines were not read: {error}"));
-    let measured = dir.clone();
-    let tree = backend::blocking(move || Ok(load::tree_bytes(&measured))).await;
-    seen.left(tree.unwrap_or_default());
     let with_out = workload.outputs == Outputs::Files;
     match out::written(talk, &dir, &workload.keep, &confined.packs, packs, with_out).await {
         Ok((changes, refused)) => {

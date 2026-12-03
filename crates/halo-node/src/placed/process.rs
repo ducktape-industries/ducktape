@@ -24,7 +24,7 @@ use super::compute::cache::Cache;
 use super::compute::cgroup::Eviction;
 use super::compute::decide::{Ending, last_line};
 use super::compute::load::{
-    self, Admission, Evictable, Free, Occupant, Pressure, Running, Seen, Stall, Tracked, Verdict,
+    self, Admission, Evictable, Free, Pressure, Running, Stall, Tracked, Verdict,
 };
 use super::compute::run::{self as confined_run, Asked, Heard};
 
@@ -61,7 +61,6 @@ struct Table {
     window: Mutex<Option<load::Window>>,
     told: Mutex<Option<Verdict>>,
     stall: Mutex<Stall>,
-    seen: Arc<Seen>,
     eviction: Eviction,
 }
 
@@ -145,7 +144,6 @@ impl Processes {
             window: Mutex::default(),
             told: Mutex::default(),
             stall: Mutex::default(),
-            seen: Arc::default(),
             eviction,
         }))
     }
@@ -207,7 +205,7 @@ impl Processes {
                 let started = self.confined(service, placement, dir, talk, confined, evictable)?;
                 Ok(abi::encode(&started))
             }
-            ProcessAsk::Admit(admit) => Ok(abi::encode(&self.admitted(dir, &admit))),
+            ProcessAsk::Admit(admit) => Ok(abi::encode(&self.admitted(&admit))),
             ProcessAsk::Next { id, every_ms } => {
                 let key = (service.to_owned(), id);
                 let confining = self.confining().get(&key).cloned();
@@ -266,7 +264,6 @@ impl Processes {
             confined,
             group,
             tracked: tracked.clone(),
-            seen: self.0.seen.clone(),
         };
         tokio::spawn(confined_run::driven(asked, said, stopped));
         let run = Confining {
@@ -327,21 +324,20 @@ impl Processes {
         }
     }
 
-    fn admitted(&self, dir: &Path, admit: &Admit) -> Vec<u64> {
-        let largest = self.0.seen.largest();
-        let (occupants, started) = self.occupants();
+    fn admitted(&self, admit: &Admit) -> Vec<u64> {
+        let (starting, started) = self.occupied();
+        let runs = started.len() as u64;
         let (idle_cores, settling) = self.windowed(started);
         let free = Free {
             idle_cores,
             memory: load::memory_available(),
-            memory_stalled: self.looked_at_stall(),
-            disk: load::disk_free(dir),
         };
         let running = Running {
+            runs,
+            starting,
             settling,
-            ..load::running(largest, &occupants)
         };
-        let admission = load::admitted(&free, largest, running, &admit.unstarted, &admit.queued);
+        let admission = load::admitted(&free, running, &admit.unstarted, &admit.queued);
         self.told(&free, running, &admission);
         admission.taken
     }
@@ -357,22 +353,16 @@ impl Processes {
         (idle_cores, runs && idle_cores.is_none())
     }
 
-    fn occupants(&self) -> (Vec<Occupant>, Vec<u64>) {
-        let mut occupants = Vec::new();
+    fn occupied(&self) -> (u64, Vec<u64>) {
+        let mut starting = 0;
         let mut started = Vec::new();
         for ((_, id), run) in &*self.confining() {
-            let tracked = &run.tracked;
-            if tracked.running() {
+            starting += u64::from(run.tracked.starting());
+            if run.tracked.running() {
                 started.push(*id);
             }
-            if tracked.running() || tracked.starting() {
-                occupants.push(Occupant {
-                    started: tracked.running(),
-                    resident: tracked.resident(),
-                });
-            }
         }
-        (occupants, started)
+        (starting, started)
     }
 
     fn told(&self, free: &Free, running: Running, admission: &Admission) {
@@ -389,9 +379,6 @@ impl Processes {
             taken = ?admission.taken,
             idle_cores = ?free.idle_cores,
             memory = ?free.memory,
-            disk = ?free.disk,
-            held_memory = running.memory,
-            held_disk = running.disk,
             runs = running.runs,
             starting = running.starting,
             "what this computer takes from compute's queue now, and why"
@@ -408,19 +395,15 @@ impl Processes {
     fn measure(&self, run: &Confining, group: u32) {
         if let Some(bytes) = load::tree_resident(group) {
             run.tracked.sampled(bytes);
-            self.0.seen.peaked(bytes);
         }
     }
 
-    fn looked_at_stall(&self) -> bool {
+    fn looked_at_stall(&self) {
         let Some(full) = self.0.eviction.full_total() else {
-            return false;
+            return;
         };
-        let running = match &self.0.eviction {
-            Eviction::On(_) => self.evictables(),
-            Eviction::Off | Eviction::Refused(_) => Vec::new(),
-        };
-        let (stalled, evicted) = {
+        let running = self.evictables();
+        let evicted = {
             let mut stall = self.0.stall.lock().unwrap_or_else(PoisonError::into_inner);
             let now = Pressure {
                 full,
@@ -428,12 +411,11 @@ impl Processes {
             };
             let (next, evicted) = stall.looked(now, &running);
             *stall = next;
-            (next.stalled(), evicted)
+            evicted
         };
         if let Some(number) = evicted {
             self.evict(number);
         }
-        stalled
     }
 
     fn evictables(&self) -> Vec<Evictable> {

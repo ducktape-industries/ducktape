@@ -1,6 +1,6 @@
-//! What this computer has free for confined runs and which of them it takes or evicts: its idle
-//! cores between two admit asks, available memory and free disk less what its runs still hold, and the largest run.
-use std::path::Path;
+//! What this computer has free for confined runs and which of them it takes or evicts: a queued
+//! run is taken while a core stayed idle and available memory covers its recorded peak, if any,
+//! and a memory stall evicts the newest evictable run once.
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -18,37 +18,6 @@ pub struct CpuTimes {
 pub struct Free {
     pub idle_cores: Option<u64>,
     pub memory: Option<u64>,
-    pub memory_stalled: bool,
-    pub disk: Option<u64>,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Largest {
-    pub peak: u64,
-    pub tree: u64,
-}
-
-#[derive(Debug, Default)]
-pub struct Seen {
-    peak: AtomicU64,
-    tree: AtomicU64,
-}
-
-impl Seen {
-    pub fn peaked(&self, bytes: u64) {
-        self.peak.fetch_max(bytes, Ordering::Relaxed);
-    }
-
-    pub fn left(&self, bytes: u64) {
-        self.tree.fetch_max(bytes, Ordering::Relaxed);
-    }
-
-    pub fn largest(&self) -> Largest {
-        Largest {
-            peak: self.peak.load(Ordering::Relaxed),
-            tree: self.tree.load(Ordering::Relaxed),
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -56,7 +25,6 @@ pub struct Tracked {
     started: OnceLock<Option<u32>>,
     waited: OnceLock<()>,
     peak: AtomicU64,
-    resident: AtomicU64,
     pub evictable: bool,
 }
 
@@ -74,7 +42,6 @@ impl Tracked {
             started: OnceLock::new(),
             waited: OnceLock::new(),
             peak: AtomicU64::new(0),
-            resident: AtomicU64::new(0),
             evictable,
         }
     }
@@ -101,15 +68,10 @@ impl Tracked {
 
     pub fn sampled(&self, bytes: u64) {
         self.peak.fetch_max(bytes, Ordering::Relaxed);
-        self.resident.store(bytes, Ordering::Relaxed);
     }
 
     pub fn peak(&self) -> u64 {
         self.peak.load(Ordering::Relaxed)
-    }
-
-    pub fn resident(&self) -> u64 {
-        self.resident.load(Ordering::Relaxed)
     }
 }
 
@@ -118,33 +80,12 @@ pub struct Running {
     pub runs: u64,
     pub starting: u64,
     pub settling: bool,
-    pub memory: u64,
-    pub disk: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Occupant {
-    pub started: bool,
-    pub resident: u64,
-}
-
-pub fn running(largest: Largest, occupants: &[Occupant]) -> Running {
-    let mut running = Running::default();
-    for occupant in occupants {
-        running.runs += u64::from(occupant.started);
-        running.starting += u64::from(!occupant.started);
-        let short = largest.peak.saturating_sub(occupant.resident);
-        running.memory = running.memory.saturating_add(short);
-        running.disk = running.disk.saturating_add(largest.tree);
-    }
-    running
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
     Took,
     Blind,
-    Stalled,
     Starting,
     Settling,
     Saturated,
@@ -159,7 +100,6 @@ pub struct Admission {
 
 pub fn admitted(
     free: &Free,
-    largest: Largest,
     running: Running,
     unstarted: &[Candidate],
     queued: &[Candidate],
@@ -172,15 +112,11 @@ pub fn admitted(
             verdict,
         };
     }
-    let need = |candidate: &Candidate| largest.peak.max(candidate.peak.unwrap_or(0));
-    let memory = less(free.memory, running.memory);
-    let disk = less(free.disk, running.disk);
-    let fits = |candidate: &&Candidate| {
-        let memory_covers = memory.is_none_or(|memory| memory >= need(candidate));
-        let disk_covers = disk.is_none_or(|disk| disk >= largest.tree);
-        runs_none || (memory_covers && disk_covers)
+    let covers = |candidate: &&Candidate| match (candidate.peak, free.memory) {
+        (Some(peak), Some(memory)) => runs_none || memory >= peak,
+        _ => true,
     };
-    let taken = Vec::from_iter(queued.iter().find(fits).map(|candidate| candidate.id));
+    let taken = Vec::from_iter(queued.iter().find(covers).map(|candidate| candidate.id));
     let verdict = match taken.is_empty() {
         true => Verdict::Short,
         false => Verdict::Took,
@@ -188,17 +124,10 @@ pub fn admitted(
     Admission { taken, verdict }
 }
 
-fn less(free: Option<u64>, held: u64) -> Option<u64> {
-    free.map(|bytes| bytes.saturating_sub(held))
-}
-
 fn shut(free: &Free, running: Running, held: u64, runs_none: bool) -> Option<Verdict> {
     let blind = free.idle_cores.is_none() && free.memory.is_none();
     if blind {
         return (!runs_none).then_some(Verdict::Blind);
-    }
-    if free.memory_stalled {
-        return Some(Verdict::Stalled);
     }
     if held > 0 {
         return Some(Verdict::Starting);
@@ -237,28 +166,22 @@ pub struct Pressure {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stall {
     baseline: Option<Pressure>,
-    stalled: bool,
     evicting: Option<u64>,
 }
 
 impl Stall {
-    pub fn stalled(&self) -> bool {
-        self.stalled
-    }
-
     pub fn looked(self, now: Pressure, running: &[Evictable]) -> (Stall, Option<u64>) {
         match (self.evicting, self.baseline) {
             (Some(number), _) => still_evicting(self, number, now, running),
-            (None, None) => (self.based(now), None),
-            (None, Some(before)) => stalled_since(self, before, now, running),
+            (None, None) => (Stall::based(now), None),
+            (None, Some(before)) => stalled_since(before, now, running),
         }
     }
 
-    fn based(self, now: Pressure) -> Stall {
+    fn based(now: Pressure) -> Stall {
         Stall {
             baseline: Some(now),
             evicting: None,
-            ..self
         }
     }
 }
@@ -272,27 +195,25 @@ fn still_evicting(
     let open = running.iter().any(|run| run.number == number);
     match open {
         true => (stall, None),
-        false => (stall.based(now), None),
+        false => (Stall::based(now), None),
     }
 }
 
-fn stalled_since(
-    stall: Stall,
-    before: Pressure,
-    now: Pressure,
-    running: &[Evictable],
-) -> (Stall, Option<u64>) {
+fn stalled_since(before: Pressure, now: Pressure, running: &[Evictable]) -> (Stall, Option<u64>) {
     let window = now.at.saturating_duration_since(before.at);
     let measured = window >= STALL_WINDOW;
     if !measured {
-        return (stall, None);
+        let kept = Stall {
+            baseline: Some(before),
+            evicting: None,
+        };
+        return (kept, None);
     }
     let full = u128::from(now.full.saturating_sub(before.full));
     let stalled = full.saturating_mul(100) > window.as_micros().saturating_mul(STALL_PERCENT);
     let evicting = victim(running).filter(|_| stalled);
     let next = Stall {
         baseline: Some(now),
-        stalled,
         evicting,
     };
     (next, evicting)
@@ -353,19 +274,9 @@ fn field<'a>(line: &'a str, name: &str) -> Option<&'a str> {
         .find_map(|part| part.strip_prefix(name)?.strip_prefix('='))
 }
 
-pub fn host_full_total() -> Option<u64> {
-    let pressure = std::fs::read_to_string("/proc/pressure/memory").ok()?;
-    full_total(&pressure)
-}
-
 pub fn full_total(text: &str) -> Option<u64> {
     let full = text.lines().find_map(|line| line.strip_prefix("full "))?;
     field(full, "total")?.parse().ok()
-}
-
-pub fn disk_free(root: &Path) -> Option<u64> {
-    let stat = rustix::fs::statvfs(root).ok()?;
-    Some(stat.f_bavail.saturating_mul(stat.f_frsize))
 }
 
 pub fn tree_resident(group: u32) -> Option<u64> {
@@ -407,27 +318,6 @@ fn children(pid: u32) -> Vec<u32> {
         );
     }
     children
-}
-
-pub fn tree_bytes(dir: &Path) -> u64 {
-    let mut bytes = 0u64;
-    let mut next = vec![dir.to_path_buf()];
-    while let Some(at) = next.pop() {
-        let Ok(entries) = std::fs::read_dir(&at) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(meta) = entry.metadata() else {
-                continue;
-            };
-            if meta.is_dir() {
-                next.push(entry.path());
-                continue;
-            }
-            bytes = bytes.saturating_add(meta.len());
-        }
-    }
-    bytes
 }
 
 #[cfg(test)]
