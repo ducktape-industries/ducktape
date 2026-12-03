@@ -1083,16 +1083,16 @@ the host answers which it takes now by what the computer has free. Cores are
 measured, not held: the host reads the computer's idle cores between two
 `Admit` asks, and the ask right after the set of started runs changes takes
 nothing (settling), so the next one measures the computer with that set
-running. It takes at most one run an ask, and only while none it claimed is
-still starting and the last interval showed a core idle. Nothing is held up
+running. It takes at most one run an ask while the last interval showed a
+core idle, whether or not a run it claimed is still starting. Nothing is held up
 front: a run with no record is taken on that alone, and a run compute queued
 again after an eviction is taken only while available memory covers the peak
 it was evicted at. Overload is met by eviction (below), never by refusing in
 advance. A computer that runs nothing takes one run while a core is idle,
 whatever its peak, and one that measures none of this takes one run when it
 runs none. The host logs `placed_admit` with what it took, its idle cores and
-memory each time its verdict (took, blind, starting, settling, saturated,
-short) changes. The guest hands each claimed run to the
+memory each time its verdict (took, blind, settling, saturated, short)
+changes. The guest hands each claimed run to the
 host as one `process` `Evictable` ask (`Confined` for a run evicted once, which
 is never evicted) that carries the run and the offer's confinement. The host
 starts every confined run in `runs`, a cgroup v2 child of the halo's own

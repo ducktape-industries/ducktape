@@ -57,11 +57,22 @@ fn a_node_takes_one_run_an_ask_once_its_started_runs_were_measured_and_a_core_st
     let claimed = admitted(&free(64, 100 * GIB), runs(0, 0), &queued(&[1]), &deep);
     assert_eq!(
         claimed,
-        shut(Verdict::Starting),
-        "a claimed run not started holds the next"
+        took(&[1]),
+        "a claimed run not started yet holds nothing back"
     );
-    let starting = admitted(&free(64, 100 * GIB), runs(0, 1), &[], &deep);
-    assert_eq!(starting, shut(Verdict::Starting));
+    let starting = admitted(&free(64, 100 * GIB), runs(2, 3), &[], &deep);
+    assert_eq!(
+        starting,
+        took(&[1]),
+        "runs placing their inputs hold nothing back"
+    );
+    let big = [recorded(5, 40 * GIB)];
+    let behind_a_claim = admitted(&free(64, 35 * GIB), runs(0, 1), &[], &big);
+    assert_eq!(
+        behind_a_claim,
+        shut(Verdict::Short),
+        "a node with a run starting does not run nothing"
+    );
     let measuring = Running {
         settling: true,
         ..runs(4, 0)

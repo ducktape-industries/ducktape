@@ -86,7 +86,6 @@ pub struct Running {
 pub enum Verdict {
     Took,
     Blind,
-    Starting,
     Settling,
     Saturated,
     Short,
@@ -104,9 +103,9 @@ pub fn admitted(
     unstarted: &[Candidate],
     queued: &[Candidate],
 ) -> Admission {
-    let held = unstarted.len() as u64 + running.starting;
-    let runs_none = running.runs == 0 && held == 0;
-    if let Some(verdict) = shut(free, running, held, runs_none) {
+    let claimed = unstarted.len() as u64 + running.starting;
+    let runs_none = running.runs == 0 && claimed == 0;
+    if let Some(verdict) = shut(free, running, runs_none) {
         return Admission {
             taken: Vec::new(),
             verdict,
@@ -124,13 +123,10 @@ pub fn admitted(
     Admission { taken, verdict }
 }
 
-fn shut(free: &Free, running: Running, held: u64, runs_none: bool) -> Option<Verdict> {
+fn shut(free: &Free, running: Running, runs_none: bool) -> Option<Verdict> {
     let blind = free.idle_cores.is_none() && free.memory.is_none();
     if blind {
         return (!runs_none).then_some(Verdict::Blind);
-    }
-    if held > 0 {
-        return Some(Verdict::Starting);
     }
     if running.settling {
         return Some(Verdict::Settling);
