@@ -12,9 +12,11 @@ use commonware_cryptography::ed25519::PrivateKey;
 use commonware_runtime::{Runner as _, Supervisor as _, tokio as runtime};
 use halo::{Class, Halo, Lane, Queues, Seat};
 
+use tokio::io::AsyncWriteExt as _;
+
 use super::{
-    Config, Due, Kept, Parted, Service, Source, TransferFailure, Turn, answer, generation_path,
-    seed,
+    Answer, Ask, Config, Due, Kept, Parted, Service, Source, TransferFailure, Turn, answer,
+    generation_path, seed, write_answer,
 };
 use crate::contract::{Bundle, Custody, Entry, LANE, bundle_key};
 use crate::{Blobs, frame, id_of};
@@ -233,7 +235,7 @@ fn a_late_seed_takes_only_older_files_and_never_one_a_newer_owner_writes() {
 }
 
 #[test]
-fn a_seek_no_member_answers_ends_after_one_round_and_the_service_gathers_the_blob_after() {
+fn a_seek_every_member_lacks_rests_until_a_member_relays_its_put_then_gathers_it() {
     runtime::Runner::default().start(|context| async move {
         let (holder, holder_seat) = member(&context.child("holder"), 1);
         let (asker, asker_seat) = member(&context.child("asker"), 2);
@@ -272,10 +274,15 @@ fn a_seek_no_member_answers_ends_after_one_round_and_the_service_gathers_the_blo
         );
         assert!(!service.store().has(&id));
         assert!(
+            service.inner.state().wanted.next().is_none(),
+            "every member lacks the blob: its want rests and no gatherer asks for it"
+        );
+        assert!(
             !service.seek(id).await,
             "a blob the node already wants is answered at once"
         );
         store.write(&id, &framed).unwrap();
+        service.sent([id], &holder_seat.key, u64::MAX);
         let inbound = lane.accept().await.unwrap();
         assert_eq!(inbound.class, Class::Member);
         answer(&store, inbound).await.unwrap();
@@ -1093,5 +1100,54 @@ fn a_readopted_state_without_a_bundle_ends_the_wants_it_held_open() {
         assert_eq!(wanted(), BTreeSet::from([put[0].id, put[1].id]));
         service.readopted(5, vec![(2, recorded(2, put[1..].to_vec()))]);
         assert_eq!(wanted(), BTreeSet::from([put[1].id]));
+    });
+}
+
+#[test]
+fn a_stream_cut_after_some_bytes_resumes_from_them_in_the_same_round_and_lands() {
+    runtime::Runner::default().start(|context| async move {
+        let (holder, holder_seat) = member(&context.child("holder"), 1);
+        let (asker, asker_seat) = member(&context.child("asker"), 2);
+        for halo in [&holder, &asker] {
+            halo.seat(vec![holder_seat.clone(), asker_seat.clone()]);
+        }
+        let held = tempfile::tempdir().unwrap();
+        let store = Blobs::open(held.path()).unwrap();
+        let framed = frame("part", &[7u8; 4096]).unwrap();
+        let id = id_of(abi::HashKind::Sha256, &framed).unwrap();
+        store.write(&id, &framed).unwrap();
+        let lane = holder
+            .plane()
+            .streams(LANE, Config::default().backlog.get())
+            .unwrap();
+        let fetched = tempfile::tempdir().unwrap();
+        let service = Service::start(
+            asker,
+            Blobs::open(fetched.path()).unwrap(),
+            Vec::new(),
+            Config::default(),
+        )
+        .unwrap();
+        let half = framed.len() / 2;
+        let served = async {
+            let mut stream = lane.accept().await.unwrap().stream;
+            let len = framed.len() as u64;
+            write_answer(&mut stream, &Answer::Have { len }).await.unwrap();
+            stream.write_all(&framed[..half]).await.unwrap();
+            stream.shutdown().await.unwrap();
+            let resumed = lane.accept().await.unwrap();
+            let ask: Ask = abi::decode(&resumed.meta).unwrap();
+            assert_eq!(
+                ask.offset, half as u64,
+                "the second ask resumes from the bytes the first gave"
+            );
+            answer(&store, resumed).await.unwrap();
+        };
+        let (sought, ()) = tokio::join!(service.seek(id), served);
+        assert!(
+            sought,
+            "a member that answered Have and was cut is asked again within the round"
+        );
+        assert_eq!(service.store().framed(&id).unwrap(), Some(framed));
     });
 }

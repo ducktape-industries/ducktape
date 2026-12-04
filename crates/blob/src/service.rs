@@ -15,8 +15,7 @@ use commonware_cryptography::ed25519::PublicKey;
 use halo::{Class, Halo, Inbound, Links, Paced, Streams};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::{Notify, Semaphore, watch};
-use tokio::task::AbortHandle;
-use tokio::time::Instant;
+use tokio::task::{AbortHandle, JoinSet};
 
 use crate::contract::{Bundle, Entry, bundle_of};
 use crate::{Blobs, Error, names, size_of};
@@ -24,8 +23,10 @@ use crate::{Blobs, Error, names, size_of};
 mod bundles;
 mod filling;
 mod transfers;
+mod wants;
 use filling::{Filled, Filling, misnamed};
 use transfers::{Outcome, TransferFailure, TransferLog};
+use wants::{Missed, Wake, Wants};
 pub use transfers::{TransferCounts, Transfers};
 
 const BACKLOG: NonZeroUsize = NonZeroUsize::new(64).expect("nonzero");
@@ -34,10 +35,6 @@ const GATHERERS: NonZeroUsize = NonZeroUsize::new(4).expect("nonzero");
 const PAUSE: Duration = Duration::from_secs(1);
 const PAUSE_MOST: Duration = Duration::from_secs(60);
 const CHUNK: usize = 64 << 10;
-/// This node's own lane table does not serve the blobs lane, so it asks no member.
-const NO_LANE: &str = "no_lane";
-const NO_MEMBER_GAVE_IT: &str = "no_member_gave_it";
-const UNADOPTED: &str = "unadopted";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Config {
@@ -93,14 +90,6 @@ struct SentBy {
     carried_until: u64,
 }
 
-struct Wanted {
-    id: BlobId,
-    declared: Option<Entry>,
-    due: Instant,
-    rounds: u32,
-    pulling: bool,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Wanting {
     /// No open bundle wants the blob.
@@ -111,12 +100,6 @@ enum Wanting {
     Pulling,
 }
 
-enum Next {
-    Pull(BlobId, Option<Entry>),
-    Until(Instant),
-    Idle,
-}
-
 #[derive(Default)]
 struct State {
     open: BTreeMap<u64, Open>,
@@ -124,7 +107,7 @@ struct State {
     awaiting: HashMap<BlobId, BTreeSet<u64>>,
     /// Blobs that landed since the block before, for due to look at.
     arrived: BTreeSet<BlobId>,
-    wanted: BTreeMap<BlobId, Wanted>,
+    wanted: Wants,
     senders: HashMap<BlobId, SentBy>,
 }
 
@@ -170,6 +153,48 @@ enum Turn {
 enum Pulled {
     Landed,
     Superseded,
+}
+
+/// Where one pull from a member stands after a transfer.
+enum Step {
+    /// The blob landed.
+    Landed,
+    /// Another pull took the blob over.
+    Superseded,
+    /// The transfer failed after the partial grew: the next ask resumes from it.
+    Grew,
+    /// The transfer failed and the pull removed the partial: the next ask starts from offset 0.
+    Cleared(&'static str),
+}
+
+impl From<Pulled> for Step {
+    fn from(pulled: Pulled) -> Step {
+        match pulled {
+            Pulled::Landed => Step::Landed,
+            Pulled::Superseded => Step::Superseded,
+        }
+    }
+}
+
+/// Why a member did not give a blob in one pull.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Miss {
+    /// The member answered, and what it answered does not land the blob here.
+    Refused(&'static str),
+    /// The member gave no answer: its stream did not open or its answer did not arrive.
+    Unasked(&'static str),
+    /// This node could not read or write its own files.
+    Unstored(&'static str),
+}
+
+impl Miss {
+    fn reason(self) -> &'static str {
+        match self {
+            Miss::Refused(reason) => reason,
+            Miss::Unasked(reason) => reason,
+            Miss::Unstored(reason) => reason,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -264,7 +289,11 @@ impl Service {
         }
         let tally = inner.state().tally();
         tracing::info!(target: "ducktape::blob", event = "blob_bundles_open", open = tally.open, lacking = tally.lacking, unheld_lacking = tally.unheld, blobs_lacking = tally.blobs, "the bundles this node still gathers or receipts as it starts");
-        let mut tasks = vec![tokio::spawn(serving(inner.clone(), config.serving)).abort_handle()];
+        let heard = heard(&inner);
+        let mut tasks = vec![
+            tokio::spawn(serving(inner.clone(), config.serving)).abort_handle(),
+            tokio::spawn(waking(inner.clone(), heard)).abort_handle(),
+        ];
         for _ in 0..config.gatherers.get() {
             tasks.push(tokio::spawn(gathering(inner.clone())).abort_handle());
         }
@@ -315,13 +344,19 @@ impl Service {
         from: &PublicKey,
         carried_until: u64,
     ) {
+        let ids: Vec<BlobId> = ids.into_iter().collect();
         let mut state = self.inner.state();
-        for id in ids {
+        for id in &ids {
             let sender = SentBy {
                 key: from.clone(),
                 carried_until,
             };
-            state.senders.insert(id, sender);
+            state.senders.insert(*id, sender);
+        }
+        let due = state.wanted.named(&ids);
+        drop(state);
+        if due {
+            self.inner.work.notify_waiters();
         }
     }
 
@@ -340,7 +375,7 @@ impl Service {
     }
 
     pub fn wanted(&self) -> Vec<BlobId> {
-        let wanted: Vec<BlobId> = self.inner.state().wanted.keys().copied().collect();
+        let wanted: Vec<BlobId> = self.inner.state().wanted.ids().copied().collect();
         wanted
             .into_iter()
             .filter(|id| !self.inner.store.has(id))
@@ -1069,19 +1104,13 @@ impl Inner {
         };
         self.unstage_held(&held);
         let absent_ids: Vec<BlobId> = absent.iter().map(|entry| entry.id).collect();
+        let named: Vec<BlobId> = bundle.blobs.iter().map(|entry| entry.id).collect();
         let mut state = self.state();
-        let now = Instant::now();
         for entry in absent {
-            let want = state.wanted.entry(entry.id).or_insert(Wanted {
-                id: entry.id,
-                declared: None,
-                due: now,
-                rounds: 0,
-                pulling: false,
-            });
-            want.declared = Some(entry);
+            state.wanted.want(entry.id, entry);
         }
         state.track(n, bundle, missing);
+        state.wanted.named(&named);
         drop(state);
         for id in self.staged_among(&absent_ids) {
             self.adopt_for_its_want(id);
@@ -1108,15 +1137,7 @@ impl Inner {
     }
 
     fn take_want(&self, id: &BlobId) -> Wanting {
-        let mut state = self.state();
-        let Some(want) = state.wanted.get_mut(id) else {
-            return Wanting::Unwanted;
-        };
-        if want.pulling {
-            return Wanting::Pulling;
-        }
-        want.pulling = true;
-        Wanting::Adopting
+        self.state().wanted.adopt(id)
     }
 
     fn adopt_wanted(&self, id: &BlobId, wanting: Wanting) {
@@ -1133,7 +1154,9 @@ impl Inner {
 
     fn unadopted(&self, id: &BlobId, wanting: Wanting) {
         match wanting {
-            Wanting::Adopting => self.gathered(id, Err(UNADOPTED)),
+            Wanting::Adopting => {
+                self.state().wanted.unadopted(id);
+            }
             Wanting::Pulling => {}
             Wanting::Unwanted => {}
         }
@@ -1144,7 +1167,7 @@ impl Inner {
         let State {
             wanted, senders, ..
         } = &mut *state;
-        senders.retain(|id, sender| wanted.contains_key(id) || height < sender.carried_until);
+        senders.retain(|id, sender| wanted.contains(id) || height < sender.carried_until);
     }
 
     fn due(&self) -> Vec<Due> {
@@ -1190,17 +1213,10 @@ impl Inner {
             return due;
         }
         let mut state = self.state();
-        let now = Instant::now();
         for (n, entry, local) in gone {
             state.lacks(n, entry.id);
             if local == Local::Absent {
-                state.wanted.entry(entry.id).or_insert(Wanted {
-                    id: entry.id,
-                    declared: Some(entry),
-                    due: now,
-                    rounds: 0,
-                    pulling: false,
-                });
+                state.wanted.want(entry.id, entry);
             }
         }
         drop(state);
@@ -1208,27 +1224,14 @@ impl Inner {
         due
     }
 
-    fn next(&self) -> Next {
-        let now = Instant::now();
-        let mut state = self.state();
-        let mut earliest: Option<Instant> = None;
-        for want in state.wanted.values_mut() {
-            if want.pulling {
-                continue;
-            }
-            if want.due <= now {
-                want.pulling = true;
-                return Next::Pull(want.id, want.declared.clone());
-            }
-            earliest = Some(earliest.map_or(want.due, |at| at.min(want.due)));
-        }
-        match earliest {
-            Some(at) => Next::Until(at),
-            None => Next::Idle,
+    fn wake(&self, wake: &Wake) {
+        let due = self.state().wanted.wake(wake);
+        if due {
+            self.work.notify_waiters();
         }
     }
 
-    fn gathered(&self, id: &BlobId, round: Result<(), &'static str>) {
+    fn gathered(&self, id: &BlobId, round: Result<(), Missed>) {
         let mut state = self.state();
         let Err(missed) = round else {
             state.wanted.remove(id);
@@ -1236,16 +1239,19 @@ impl Inner {
             state.arrived(*id);
             return;
         };
-        let Some(want) = state.wanted.get_mut(id) else {
+        let rests = state.wanted.missed(id, missed);
+        drop(state);
+        let Some(missed) = rests else {
+            self.work.notify_waiters();
             return;
         };
-        want.pulling = false;
-        want.rounds += 1;
-        want.due = Instant::now() + pause(want.rounds);
-        let rounds = want.rounds;
-        let worth_a_line = rounds == 1 || rounds.is_multiple_of(10);
-        if worth_a_line {
-            tracing::warn!(target: "ducktape::blob", event = "blob_ungathered", ?id, attempts = rounds, reason = missed, "no member gave a blob this node wants; the node asks again");
+        match missed {
+            Missed::Unstored => {
+                tracing::error!(target: "ducktape::blob", event = "blob_ungathered", ?id, reason = missed.reason(), "{}", missed.awaits());
+            }
+            Missed::Unlaned | Missed::Unheld | Missed::Unreached(_) => {
+                tracing::warn!(target: "ducktape::blob", event = "blob_ungathered", ?id, reason = missed.reason(), "{}", missed.awaits());
+            }
         }
     }
 
@@ -1277,33 +1283,37 @@ impl Inner {
         id: &BlobId,
         declared: Option<&Entry>,
         class: Class,
-    ) -> Result<(), &'static str> {
-        // The lane is this node's own table: unserved, no member is asked and the round names
-        // the table, not the members.
+    ) -> Result<(), Missed> {
         if !self.lane.served() {
-            return Err(NO_LANE);
+            return Err(Missed::Unlaned);
         }
         let me = self.halo.me();
         let sender = self.sender(id);
         let receipting = self.halo.members().validator(me) && class != Class::Critical;
         let sender_first = receipting && self.unheld(id);
-        let mut missed = NO_MEMBER_GAVE_IT;
+        let mut unreached = BTreeMap::new();
         for peer in self
             .halo
             .members()
             .candidates(me, sender.as_ref(), sender_first)
         {
-            let pulled = self.pull(&peer, id, declared, class).await;
-            let Err(reason) = pulled else {
+            let offer_seen = self.state().wanted.offer_seen(&peer);
+            let Err(miss) = self.pull(&peer, id, declared, class).await else {
                 return Ok(());
             };
-            tracing::debug!(target: "ducktape::blob", ?id, %peer, reason, "a member did not give a blob");
-            match reason {
-                "lacks" => {}
-                failed => missed = failed,
+            tracing::debug!(target: "ducktape::blob", ?id, %peer, reason = miss.reason(), "a member did not give a blob");
+            match miss {
+                Miss::Refused(_) => {}
+                Miss::Unasked(_) => {
+                    unreached.insert(peer, offer_seen);
+                }
+                Miss::Unstored(_) => return Err(Missed::Unstored),
             }
         }
-        Err(missed)
+        match unreached.is_empty() {
+            true => Err(Missed::Unheld),
+            false => Err(Missed::Unreached(unreached)),
+        }
     }
 
     async fn fetch(
@@ -1323,10 +1333,11 @@ impl Inner {
             let Err(missed) = self.round(&id, declared.as_ref(), class).await else {
                 return Fetched::Landed;
             };
+            let every_member_asked = matches!(missed, Missed::Unheld | Missed::Unreached(_));
+            let missed = missed.reason();
             rounds += 1;
             let worth_a_line = rounds == 1 || rounds.is_multiple_of(10);
             if let Some(source) = source {
-                let every_member_asked = missed != NO_LANE;
                 let unsourced = match self.sourced(id, class, source).await {
                     Ok(Some(Kept::Landed)) => {
                         tracing::error!(target: "ducktape::blob", event = "blob_from_source", ?id, attempts = rounds, reason = missed, "no member gave a blob this node needs over halo, so it took the blob from its source: halo does not reach the members");
@@ -1371,34 +1382,34 @@ impl Inner {
         if self.store.has(&id) {
             return true;
         }
-        let wanted = self.state().wanted.contains_key(&id);
-        if wanted {
+        let declared = self.declared(&id);
+        let fresh = self.state().wanted.sought(id, declared.clone());
+        if !fresh {
             return false;
         }
-        let declared = self.declared(&id);
-        let Err(missed) = self.round(&id, declared.as_ref(), Class::Client).await else {
-            return true;
+        let round = self.round(&id, declared.as_ref(), Class::Client).await;
+        let landed = round.is_ok();
+        self.gathered(&id, round);
+        landed
+    }
+
+    async fn adopt_asked(self: &Arc<Self>, meta: &[u8]) {
+        let Ok(ask) = abi::decode::<Ask>(meta) else {
+            return;
         };
-        let mut state = self.state();
-        let fresh = match state.wanted.entry(id) {
-            std::collections::btree_map::Entry::Vacant(vacant) => {
-                vacant.insert(Wanted {
-                    id,
-                    declared,
-                    due: Instant::now() + pause(1),
-                    rounds: 1,
-                    pulling: false,
-                });
-                true
-            }
-            std::collections::btree_map::Entry::Occupied(_) => false,
-        };
-        drop(state);
-        if fresh {
-            tracing::warn!(target: "ducktape::blob", event = "blob_ungathered", ?id, attempts = 1, reason = missed, "no member gave a blob this node wants; the node asks again");
+        let staged_here = self.staged_uploads().contains_key(&ask.id);
+        if !staged_here {
+            return;
         }
-        self.work.notify_waiters();
-        false
+        let adopter = self.clone();
+        let adopting = tokio::task::spawn_blocking(move || {
+            let held = adopter.adopt_staged(&ask.id) && adopter.store.has(&ask.id);
+            if held {
+                adopter.landed.send_modify(|landed| *landed += 1);
+                adopter.gathered(&ask.id, Ok(()));
+            }
+        });
+        let _ = adopting.await;
     }
 
     fn pulls(&self) -> MutexGuard<'_, Pulls> {
@@ -1443,11 +1454,13 @@ impl Inner {
         peer: &PublicKey,
         class: Class,
         ask: &Ask,
-    ) -> Result<(Answer, Paced<halo::Carried>), &'static str> {
+    ) -> Result<(Answer, Paced<halo::Carried>), TransferFailure> {
         let Ok(mut stream) = self.lane.open(peer, class, &abi::encode(ask)).await else {
-            return Err("unopened");
+            return Err(TransferFailure::Unanswered("unopened"));
         };
-        let answer = read_answer(&mut stream).await?;
+        let answer = read_answer(&mut stream)
+            .await
+            .map_err(TransferFailure::Unanswered)?;
         Ok((answer, stream))
     }
 
@@ -1457,7 +1470,8 @@ impl Inner {
         id: &BlobId,
         declared: Option<&Entry>,
         class: Class,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), Miss> {
+        let mut started_over = false;
         loop {
             let owning = match self.turn(id, class) {
                 Turn::Mine(owning) => owning,
@@ -1478,9 +1492,17 @@ impl Inner {
                 let declared = declared.cloned();
                 async move { inner.owned(owning, &peer, declared.as_ref(), class).await }
             });
-            match work.await.map_err(|_| "unwritten")?? {
-                Pulled::Landed => return Ok(()),
-                Pulled::Superseded => {}
+            match work.await.map_err(|_| Miss::Unstored("unwritten"))?? {
+                Step::Landed => return Ok(()),
+                Step::Superseded => {}
+                Step::Grew => {}
+                Step::Cleared(reason) => {
+                    let cleared_after_starting_over = started_over;
+                    if cleared_after_starting_over {
+                        return Err(Miss::Refused(reason));
+                    }
+                    started_over = true;
+                }
             }
         }
     }
@@ -1491,12 +1513,15 @@ impl Inner {
         peer: &PublicKey,
         declared: Option<&Entry>,
         class: Class,
-    ) -> Result<Pulled, &'static str> {
+    ) -> Result<Step, Miss> {
         let id = owning.id;
-        let file = self.seeded(&id, owning.generation).await?;
+        let file = self
+            .seeded(&id, owning.generation)
+            .await
+            .map_err(Miss::Unstored)?;
         let pulled = self.pulled(peer, &id, declared, class, &file, &mut owning.superseded);
         let pulled = pulled.await?;
-        if let Pulled::Superseded = pulled {
+        if let Step::Superseded = pulled {
             let _ = tokio::fs::remove_file(&file).await;
         }
         Ok(pulled)
@@ -1510,15 +1535,17 @@ impl Inner {
         class: Class,
         partial: &Path,
         superseded: &mut watch::Receiver<()>,
-    ) -> Result<Pulled, &'static str> {
+    ) -> Result<Step, Miss> {
         if self.store.has(id) {
-            return Ok(Pulled::Landed);
+            return Ok(Step::Landed);
         }
-        let offset = size_of(partial).map_err(|_| "unread")?.unwrap_or(0);
+        let offset = size_of(partial)
+            .map_err(|_| Miss::Unstored("unread"))?
+            .unwrap_or(0);
         let overrun = declared.is_some_and(|entry| offset > entry.len);
         if overrun {
             let _ = tokio::fs::remove_file(partial).await;
-            return Err("overrun");
+            return Ok(Step::Cleared("overrun"));
         }
         let ask = Ask { id: *id, offset };
         let attempt = self.transfers.fetching();
@@ -1531,7 +1558,21 @@ impl Inner {
             Err(error) => error.outcome(),
         };
         attempt.finish(outcome);
-        result.map_err(TransferFailure::reason)
+        let miss = match result {
+            Ok(pulled) => return Ok(pulled.into()),
+            Err(failure) => failure.miss(),
+        };
+        let Miss::Refused(reason) = miss else {
+            return Err(miss);
+        };
+        let held = size_of(partial)
+            .map_err(|_| Miss::Unstored("unread"))?
+            .unwrap_or(0);
+        match held.cmp(&offset) {
+            std::cmp::Ordering::Greater => Ok(Step::Grew),
+            std::cmp::Ordering::Less => Ok(Step::Cleared(reason)),
+            std::cmp::Ordering::Equal => Err(miss),
+        }
     }
 
     async fn transferred(
@@ -1565,12 +1606,12 @@ impl Inner {
             .append(true)
             .open(partial)
             .await
-            .map_err(|_| "unwritten")?;
+            .map_err(|_| TransferFailure::Unstored("unwritten"))?;
         let streamed = streamed(&mut file, &mut stream, len - offset, superseded).await;
         let flushed = file.flush().await;
         drop(file);
         let whole = streamed?;
-        flushed.map_err(|_| "unwritten")?;
+        flushed.map_err(|_| TransferFailure::Unstored("unwritten"))?;
         if !whole {
             return Ok(Pulled::Superseded);
         }
@@ -1583,7 +1624,9 @@ impl Inner {
             let _ = tokio::fs::remove_file(partial).await;
             return Err(reason.into());
         }
-        adopted(&self.store, id, partial).await?;
+        adopted(&self.store, id, partial)
+            .await
+            .map_err(TransferFailure::Unstored)?;
         self.state().arrived(*id);
         self.landed.send_modify(|landed| *landed += 1);
         Ok(Pulled::Landed)
@@ -1810,7 +1853,7 @@ async fn streamed(
     stream: &mut (impl AsyncRead + Unpin),
     mut left: u64,
     superseded: &mut watch::Receiver<()>,
-) -> Result<bool, &'static str> {
+) -> Result<bool, TransferFailure> {
     let mut chunk = vec![0u8; CHUNK];
     while left > 0 {
         let want = left.min(CHUNK as u64) as usize;
@@ -1818,13 +1861,13 @@ async fn streamed(
         let Some(read) = unless_superseded(superseded, reading).await else {
             return Ok(false);
         };
-        let read = read.map_err(|_| "broken")?;
+        let read = read.map_err(|_| TransferFailure::Failed("broken"))?;
         if read == 0 {
-            return Err("cut");
+            return Err(TransferFailure::Failed("cut"));
         }
         file.write_all(&chunk[..read])
             .await
-            .map_err(|_| "unwritten")?;
+            .map_err(|_| TransferFailure::Unstored("unwritten"))?;
         left -= read as u64;
     }
     Ok(true)
@@ -1871,33 +1914,75 @@ async fn gathering(inner: Arc<Inner>) {
         let notified = inner.work.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        match inner.next() {
-            Next::Pull(id, declared) => {
-                // An upload staged here is adopted now, off the block thread: the copy, hash
-                // and sync of a large put never run inside a block. One whose adopt fails is
-                // tried again each round until it lands or can land no more. A blob that
-                // landed by a path the service does not see ends its want here too; either
-                // way its bundles hear of it at the next block.
-                let adopter = inner.clone();
-                let adopted = tokio::task::spawn_blocking(move || adopter.adopt_staged(&id)).await;
-                let held = adopted.unwrap_or(false) && inner.store.has(&id);
-                if held {
-                    inner.landed.send_modify(|landed| *landed += 1);
-                }
-                let round = match held {
-                    true => Ok(()),
-                    false => inner.round(&id, declared.as_ref(), Class::Member).await,
-                };
-                inner.gathered(&id, round);
-            }
-            Next::Until(at) => {
-                tokio::select! {
-                    _ = notified => {}
-                    _ = tokio::time::sleep_until(at) => {}
-                }
-            }
-            Next::Idle => notified.await,
+        let next = inner.state().wanted.next();
+        let Some((id, declared)) = next else {
+            notified.await;
+            continue;
+        };
+        let adopter = inner.clone();
+        let adopted = tokio::task::spawn_blocking(move || adopter.adopt_staged(&id)).await;
+        let held = adopted.unwrap_or(false) && inner.store.has(&id);
+        if held {
+            inner.landed.send_modify(|landed| *landed += 1);
         }
+        let round = match held {
+            true => Ok(()),
+            false => inner.round(&id, declared.as_ref(), Class::Member).await,
+        };
+        inner.gathered(&id, round);
+    }
+}
+
+struct Heard {
+    members: watch::Receiver<()>,
+    served: watch::Receiver<()>,
+    offers: JoinSet<()>,
+}
+
+fn heard(inner: &Arc<Inner>) -> Heard {
+    Heard {
+        members: inner.halo.membership_changed(),
+        served: inner.lane.served_changed(),
+        offers: hearing_offers(inner),
+    }
+}
+
+fn hearing_offers(inner: &Arc<Inner>) -> JoinSet<()> {
+    let mut offers = JoinSet::new();
+    for member in inner.halo.members().candidates(inner.halo.me(), None, false) {
+        let mut link = inner.halo.link_changes(&member);
+        let mut lanes = inner.halo.told_lanes(&member);
+        let inner = inner.clone();
+        offers.spawn(async move {
+            loop {
+                let changed = tokio::select! {
+                    linked = link.changed() => linked,
+                    told = lanes.changed() => told,
+                };
+                if changed.is_err() {
+                    return;
+                }
+                inner.wake(&Wake::Member(&member));
+            }
+        });
+    }
+    offers
+}
+
+async fn waking(inner: Arc<Inner>, mut heard: Heard) {
+    loop {
+        let wake = tokio::select! {
+            seated = heard.members.changed() => seated.map(|()| Wake::Members),
+            served = heard.served.changed() => served.map(|()| Wake::Served),
+        };
+        let Ok(wake) = wake else {
+            return;
+        };
+        match &wake {
+            Wake::Members => heard.offers = hearing_offers(&inner),
+            Wake::Served | Wake::Member(_) => {}
+        }
+        inner.wake(&wake);
     }
 }
 
@@ -1912,8 +1997,10 @@ async fn serving(inner: Arc<Inner>, serving: NonZeroUsize) {
         };
         let store = inner.store.clone();
         let attempt = inner.transfers.serving();
+        let adopter = inner.clone();
         tokio::spawn(async move {
             let from = inbound.from.clone();
+            adopter.adopt_asked(&inbound.meta).await;
             let answered = answer(&store, inbound).await;
             let outcome = match &answered {
                 Ok(()) => Outcome::Completed,

@@ -78,7 +78,7 @@ fn an_explicit_lacks_after_a_reset_does_not_erase_the_failed_answer() {
         service.inner.state().senders.insert(
             id,
             super::super::SentBy {
-                key: reset_seat.key,
+                key: reset_seat.key.clone(),
                 carried_until: 0,
             },
         );
@@ -91,6 +91,10 @@ fn an_explicit_lacks_after_a_reset_does_not_erase_the_failed_answer() {
             );
         };
         let (round, ()) = tokio::join!(service.inner.round(&id, None, Class::Critical), served);
-        assert_ne!(round, Err(super::super::NO_MEMBER_GAVE_IT));
+        let unreached = match round {
+            Err(super::super::Missed::Unreached(unreached)) => unreached,
+            other => panic!("a member that reset may still hold the blob: {other:?}"),
+        };
+        assert_eq!(unreached.into_keys().collect::<Vec<_>>(), vec![reset_seat.key]);
     });
 }

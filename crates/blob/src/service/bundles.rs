@@ -96,6 +96,7 @@ impl State {
 
     /// Notes that blob id landed, for the next block to look at.
     pub(super) fn arrived(&mut self, id: BlobId) {
+        self.wanted.remove(&id);
         self.arrived.insert(id);
     }
 

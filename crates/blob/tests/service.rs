@@ -516,3 +516,27 @@ fn a_fetch_takes_a_blob_no_bundle_names_from_a_member_that_holds_it() {
         assert_eq!(asker.service.store().framed(&id).unwrap(), Some(framed));
     });
 }
+
+#[test]
+fn a_member_asked_for_a_blob_it_has_staged_adopts_it_and_gives_it_before_its_own_block() {
+    runtime::Runner::default().start(|context| async move {
+        let (taker, taker_halo) = node(&context.child("taker"), 1, true);
+        let (resident, resident_halo) = node(&context.child("resident"), 2, false);
+        seat_all(&[&taker_halo, &resident_halo], &[&taker, &resident]);
+        let (entry, framed) = page(b"staged, its block not applied");
+        let mut body = framed.as_slice();
+        taker
+            .service
+            .stage(std::slice::from_ref(&entry), &mut body, UNTIL)
+            .await
+            .unwrap();
+        let put = bundle(vec![entry.clone()], Custody::Receipted(Vec::new()));
+        let mut landed = resident.service.landed();
+        resident.service.applied(1, &writes(0, &put));
+        landed.wait_for(|landed| *landed == 1).await.unwrap();
+        assert_eq!(
+            resident.service.store().framed(&entry.id).unwrap(),
+            Some(framed)
+        );
+    });
+}

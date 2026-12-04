@@ -2,6 +2,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use super::Miss;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TransferCounts {
     pub started: u64,
@@ -145,6 +147,10 @@ pub(super) enum TransferFailure {
     OffsetPastEnd,
     #[error("{0}")]
     Failed(&'static str),
+    #[error("{0}")]
+    Unanswered(&'static str),
+    #[error("{0}")]
+    Unstored(&'static str),
 }
 
 impl From<&'static str> for TransferFailure {
@@ -159,13 +165,23 @@ impl TransferFailure {
             Self::Unserved => "lacks",
             Self::OffsetPastEnd => "offset_past_end",
             Self::Failed(reason) => reason,
+            Self::Unanswered(reason) => reason,
+            Self::Unstored(reason) => reason,
         }
     }
 
     pub(super) fn outcome(self) -> Outcome {
         match self {
             Self::Unserved | Self::OffsetPastEnd => Outcome::Unserved,
-            Self::Failed(_) => Outcome::Failed,
+            Self::Failed(_) | Self::Unanswered(_) | Self::Unstored(_) => Outcome::Failed,
+        }
+    }
+
+    pub(super) fn miss(self) -> Miss {
+        match self {
+            Self::Unserved | Self::OffsetPastEnd | Self::Failed(_) => Miss::Refused(self.reason()),
+            Self::Unanswered(reason) => Miss::Unasked(reason),
+            Self::Unstored(reason) => Miss::Unstored(reason),
         }
     }
 }

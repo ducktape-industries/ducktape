@@ -1,9 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Mutex;
-use tokio::time::Instant;
 
-use super::super::{Adopting, Due, Local, State, Wanted, adopt_unlocked, held_here, unlandable};
+use super::super::{Adopting, Due, Local, State, adopt_unlocked, held_here, unlandable};
 use super::Tally;
 use crate::contract::{Bundle, Custody, Entry};
 use crate::{Blobs, frame};
@@ -120,19 +119,12 @@ fn ids(entries: &[Entry]) -> BTreeSet<abi::BlobId> {
 
 fn wanted(state: &mut State, entries: &[Entry]) {
     for entry in entries {
-        let want = Wanted {
-            id: entry.id,
-            declared: Some(entry.clone()),
-            due: Instant::now(),
-            rounds: 0,
-            pulling: false,
-        };
-        state.wanted.insert(entry.id, want);
+        state.wanted.want(entry.id, entry.clone());
     }
 }
 
 fn wants(state: &State) -> BTreeSet<abi::BlobId> {
-    state.wanted.keys().copied().collect()
+    state.wanted.ids().copied().collect()
 }
 
 #[test]
@@ -156,7 +148,7 @@ fn a_blob_no_open_bundle_names_any_more_is_wanted_no_more() {
     );
     assert_eq!(state.awaiting[&blobs[2].id], BTreeSet::from([2]));
     state.forget(2);
-    assert!(state.wanted.is_empty() && state.awaiting.is_empty() && state.open.is_empty());
+    assert!(wants(&state).is_empty() && state.awaiting.is_empty() && state.open.is_empty());
 }
 
 #[test]
