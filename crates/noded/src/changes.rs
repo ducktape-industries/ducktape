@@ -1,7 +1,6 @@
 // The `/v1/changes`, `/v1/heads` and `/v1/watch` fan-out: one task owns every socket's subscriber.
-// A changes or heads socket gets each block's word in its own queue; a watch socket pulls what moved
-// since its last pull, merged into one: each block, or on the flushed layer each predicted frame
-// that flushes and each block once the pool has rebuilt the layer over it.
+// A changes or heads socket gets each block's word in its own queue. A confirmed watch opens on
+// the newest confirmed view and pulls the blocks since, merged; a flushed one, frames and rebuilds.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -144,8 +143,8 @@ pub(crate) enum Event<E: Context> {
     Take(Take<E>),
     HangUp(oneshot::Sender<()>),
     Unasked,
-    Opened(Head),
-    Cut(Option<Head>, oneshot::Sender<()>),
+    Opened(Head, Option<Arc<View<E>>>),
+    Cut(Option<Head>, Option<Arc<View<E>>>, oneshot::Sender<()>),
     Shown(Shown<E>),
 }
 
@@ -173,6 +172,7 @@ pub(crate) struct Fanout<E: Context> {
     inbox: mpsc::UnboundedReceiver<Event<E>>,
     network: Network,
     head: Option<Head>,
+    confirmed: Option<Arc<View<E>>>,
     subscribers: BTreeMap<u64, Subscriber<E>>,
     showing: Showing<Arc<Speculative<E>>>,
     places: Arc<host::Places>,
@@ -185,6 +185,7 @@ impl<E: Context> Changes<E> {
             inbox: events,
             network,
             head: None,
+            confirmed: None,
             subscribers: BTreeMap::new(),
             showing: Showing::default(),
             places: Arc::default(),
@@ -196,8 +197,8 @@ impl<E: Context> Changes<E> {
         (changes, fanout)
     }
 
-    pub(crate) fn opened(&self, head: Head) {
-        let _ = self.inbox.send(Event::Opened(head));
+    pub(crate) fn opened(&self, head: Head, confirmed: Option<Arc<View<E>>>) {
+        let _ = self.inbox.send(Event::Opened(head, confirmed));
     }
 
     pub(crate) fn subscribe(&self, follows: Follows) -> Subscription {
@@ -272,9 +273,9 @@ impl<E: Context> Changes<E> {
         }
     }
 
-    pub(crate) async fn cut(&self, head: Option<Head>) {
+    pub(crate) async fn cut(&self, head: Option<Head>, confirmed: Option<Arc<View<E>>>) {
         let (reply, cut) = oneshot::channel();
-        if self.inbox.send(Event::Cut(head, reply)).is_ok() {
+        if self.inbox.send(Event::Cut(head, confirmed, reply)).is_ok() {
             let _ = cut.await;
         }
     }
@@ -308,8 +309,8 @@ pub(crate) async fn fan<E: Context>(mut fanout: Fanout<E>) {
             Event::Take(take) => taken(&mut fanout, take),
             Event::HangUp(reply) => Flow::HangingUp(reply),
             Event::Unasked => Flow::Closed,
-            Event::Opened(head) => opened(&mut fanout, head),
-            Event::Cut(head, reply) => cut_every(&mut fanout, head, reply),
+            Event::Opened(head, confirmed) => opened(&mut fanout, head, confirmed),
+            Event::Cut(head, confirmed, reply) => cut_every(&mut fanout, head, confirmed, reply),
             Event::Shown(shown) => showed(&mut fanout, shown),
         };
         match flow {
@@ -320,26 +321,39 @@ pub(crate) async fn fan<E: Context>(mut fanout: Fanout<E>) {
     }
 }
 
-fn subscribed<E: Context>(fanout: &mut Fanout<E>, subscriber: Subscriber<E>) -> Flow {
-    if let Delivery::Queued {
-        follows: Follows::Heads,
-        sender,
-    } = &subscriber.delivery
-        && let Some(head) = fanout.head
-        && sender.unbounded_send(Published::Head(head)).is_err()
-    {
-        return Flow::Fanning;
+fn subscribed<E: Context>(fanout: &mut Fanout<E>, mut subscriber: Subscriber<E>) -> Flow {
+    let kept = match &mut subscriber.delivery {
+        Delivery::Queued {
+            follows: Follows::Heads,
+            sender,
+        } => opens_on_head(sender, fanout.head),
+        Delivery::Queued {
+            follows: Follows::Program { .. },
+            ..
+        } => true,
+        Delivery::Pulled(pulled) => pulled.seat(fanout.confirmed.as_ref()),
+    };
+    if kept {
+        fanout.subscribers.insert(subscriber.socket, subscriber);
     }
-    fanout.subscribers.insert(subscriber.socket, subscriber);
     Flow::Fanning
+}
+
+fn opens_on_head(sender: &queue::UnboundedSender<Published>, head: Option<Head>) -> bool {
+    let Some(head) = head else {
+        return true;
+    };
+    sender.unbounded_send(Published::Head(head)).is_ok()
 }
 
 fn cut_every<E: Context>(
     fanout: &mut Fanout<E>,
     head: Option<Head>,
+    confirmed: Option<Arc<View<E>>>,
     reply: oneshot::Sender<()>,
 ) -> Flow {
     fanout.head = head;
+    fanout.confirmed = confirmed;
     for subscriber in std::mem::take(&mut fanout.subscribers).into_values() {
         let _ = subscriber.cut.send(());
     }
@@ -347,14 +361,20 @@ fn cut_every<E: Context>(
     Flow::Fanning
 }
 
-fn opened<E: Context>(fanout: &mut Fanout<E>, head: Head) -> Flow {
-    fanout.head.get_or_insert(head);
+fn opened<E: Context>(fanout: &mut Fanout<E>, head: Head, confirmed: Option<Arc<View<E>>>) -> Flow {
+    let newer_known = fanout.head.is_some();
+    if newer_known {
+        return Flow::Fanning;
+    }
+    fanout.head = Some(head);
+    fanout.confirmed = confirmed;
     Flow::Fanning
 }
 
 fn written<E: Context>(fanout: &mut Fanout<E>, wrote: Wrote<E>) -> Flow {
     let height = wrote.head.height;
     fanout.head = Some(wrote.head);
+    fanout.confirmed = wrote.view.clone();
     let closes = fanout.network.closes_an_epoch(height);
     let last = height
         .checked_sub(fanout.network.epoch_length)
@@ -460,6 +480,15 @@ fn shown(keys: bool, value: &Option<Vec<u8>>) -> Option<Vec<u8>> {
 }
 
 impl<E: Context> Pulled<E> {
+    fn seat(&mut self, confirmed: Option<&Arc<View<E>>>) -> bool {
+        let watches_confirmed = self.watched == Watched::Confirmed;
+        let Some(view) = confirmed.filter(|_| watches_confirmed) else {
+            return true;
+        };
+        self.merged = Some(Box::new(Merged::seated(view)));
+        true
+    }
+
     fn add(&mut self, wrote: &Wrote<E>, closes: bool) -> bool {
         let flushed = self.watched == Watched::Flushed;
         if flushed {
@@ -508,6 +537,19 @@ impl<E: Context> Pulled<E> {
 }
 
 impl<E: Context> Merged<E> {
+    fn seated(view: &Arc<View<E>>) -> Merged<E> {
+        let height = view.tip().height;
+        Merged {
+            height,
+            told: Told::Block { root: view.root() },
+            step: height,
+            reading: Some(Reading::Confirmed(view.clone())),
+            writes: BTreeMap::new(),
+            written: host::Written::new(),
+            closes: false,
+        }
+    }
+
     fn at(wrote: &Wrote<E>) -> Merged<E> {
         Merged {
             height: wrote.head.height,

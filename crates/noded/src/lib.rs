@@ -348,25 +348,30 @@ impl<E: Context> Daemon<E> {
         self.changes.hang_up().await;
     }
 
-    pub(crate) async fn readopted(&self, head: Option<wire::Head>) {
+    pub(crate) async fn readopted(&self, head: Option<wire::Head>, height: u64) {
         self.live.readopted();
-        self.changes.cut(head).await;
+        self.changes.cut(head, self.confirmed_at(height)).await;
     }
 
     pub fn publish(&self, applied: &Applied, head: Head) {
         self.live.invalidate(&applied.writes);
-        let view = self
-            .current
-            .view()
-            .ok()
-            .filter(|view| view.tip().height == applied.height);
         self.changes.wrote(Wrote {
             head,
             root: applied.root,
             writes: Arc::new(applied.writes.clone()),
             places: applied.places.clone(),
-            view,
+            view: self.confirmed_at(applied.height),
         });
+    }
+
+    pub(crate) fn opened(&self, head: Head) {
+        self.changes.opened(head, self.confirmed_at(head.height));
+    }
+
+    fn confirmed_at(&self, height: u64) -> Option<Arc<View<E>>> {
+        let view = self.current.view().ok()?;
+        let pinned_at_height = view.tip().height == height;
+        pinned_at_height.then_some(view)
     }
 }
 

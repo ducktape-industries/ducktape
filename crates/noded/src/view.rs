@@ -23,6 +23,7 @@ use crate::{Context, Result};
 pub struct View<E: Context> {
     snapshot: Snapshot<E>,
     tip: Tip,
+    root: abi::Root,
     status: Bytes,
     programs: OnceLock<Bytes>,
     read_lists: OnceLock<Arc<crate::readers::Lists>>,
@@ -46,6 +47,7 @@ impl<E: Context> View<E> {
         let snapshot = node.snapshot()?;
         let source = snapshot.source();
         let tip = source.tip()?;
+        let root = source.root()?;
         let status = Status {
             network: facts.descriptor.network.clone(),
             time: facts.descriptor.time,
@@ -53,7 +55,7 @@ impl<E: Context> View<E> {
             epoch_length: facts.network.epoch_length,
             height: tip.height,
             tip: tip.id,
-            root: source.root()?,
+            root,
             epoch: facts.network.epoch_after(tip.height),
             identity: facts.identity.to_vec(),
             contract: NODE_CONTRACT,
@@ -63,6 +65,7 @@ impl<E: Context> View<E> {
         Ok(View {
             snapshot,
             tip,
+            root,
             status: Bytes::from(abi::encode(&status)),
             programs: OnceLock::new(),
             read_lists: OnceLock::new(),
@@ -81,6 +84,10 @@ impl<E: Context> View<E> {
 
     pub fn tip(&self) -> Tip {
         self.tip
+    }
+
+    pub(crate) fn root(&self) -> abi::Root {
+        self.root
     }
 
     pub(crate) fn sync(&self) -> &Arc<statesync::Published<E>> {

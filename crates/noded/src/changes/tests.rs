@@ -45,8 +45,8 @@ fn step(fanout: &mut Fanout<E>) {
             Event::Wrote(wrote) => written(fanout, wrote),
             Event::Take(take) => taken(fanout, take),
             Event::HangUp(_) | Event::Unasked => Flow::Closed,
-            Event::Opened(head) => opened(fanout, head),
-            Event::Cut(head, reply) => cut_every(fanout, head, reply),
+            Event::Opened(head, confirmed) => opened(fanout, head, confirmed),
+            Event::Cut(head, confirmed, reply) => cut_every(fanout, head, confirmed, reply),
             Event::Shown(shown) => showed(fanout, shown),
         };
     }
@@ -73,12 +73,12 @@ fn heard(subscription: &mut Subscription) -> Vec<String> {
 #[test]
 fn a_heads_socket_on_a_node_that_applied_nothing_since_it_started_opens_on_its_tip() {
     let (changes, mut fanout) = Changes::<E>::new(network());
-    changes.opened(head(7));
+    changes.opened(head(7), None);
     let mut heads = changes.subscribe(Follows::Heads);
     step(&mut fanout);
     assert_eq!(heard(&mut heads), ["head 7"]);
     changes.wrote(wrote(8, None));
-    changes.opened(head(7));
+    changes.opened(head(7), None);
     let mut later = changes.subscribe(Follows::Heads);
     step(&mut fanout);
     assert_eq!(heard(&mut heads), ["head 8"]);
@@ -277,7 +277,7 @@ fn a_cut_ends_every_socket_and_the_fanout_goes_on_for_the_next() {
     step(&mut fanout);
     assert_eq!(heard(&mut heads), ["head 8"]);
     assert_eq!(heard(&mut program), ["ping 8"]);
-    let cutting = changes.cut(Some(head(12)));
+    let cutting = changes.cut(Some(head(12)), None);
     futures::pin_mut!(cutting);
     assert!(cutting.as_mut().now_or_never().is_none());
     step(&mut fanout);
@@ -296,7 +296,7 @@ fn a_cut_ends_every_socket_and_the_fanout_goes_on_for_the_next() {
     changes.wrote(wrote(13, None));
     step(&mut fanout);
     assert_eq!(heard(&mut later), ["head 13"]);
-    let unheaded = changes.cut(None);
+    let unheaded = changes.cut(None, None);
     futures::pin_mut!(unheaded);
     assert!(unheaded.as_mut().now_or_never().is_none());
     step(&mut fanout);
@@ -307,4 +307,75 @@ fn a_cut_ends_every_socket_and_the_fanout_goes_on_for_the_next() {
         heard(&mut last).is_empty(),
         "a cut with no head leaves no stale one to greet with"
     );
+}
+
+#[test]
+fn a_confirmed_watch_opens_at_once_on_the_view_the_node_started_on_and_merges_each_block_after() {
+    crate::view::tests::founded(|founded| async move {
+        let (changes, mut fanout) = Changes::<E>::new(network());
+        let started = founded.first.tip().height;
+        changes.opened(head(started), Some(founded.first.clone()));
+        let confirmed = changes.pull("probe".into(), false, Watched::Confirmed);
+        let flushed = changes.pull("probe".into(), false, Watched::Flushed);
+        let opening = confirmed.next();
+        let mut unflushed = flushed.next();
+        step(&mut fanout);
+        let merged = opening
+            .now_or_never()
+            .expect("a confirmed watch is answered with no block applied")
+            .unwrap();
+        assert_eq!(merged.height, started);
+        let on_the_started_view = matches!(
+            &merged.reading,
+            Some(Reading::Confirmed(view)) if Arc::ptr_eq(view, &founded.first)
+        );
+        assert!(on_the_started_view, "read at the view the node started on");
+        assert!(merged.writes.is_empty());
+        let flushed_waits = (&mut unflushed).now_or_never().is_none();
+        assert!(flushed_waits, "a flushed watch waits for the pool");
+        let after = founded.next.tip().height;
+        let next = confirmed.next();
+        changes.wrote(Wrote {
+            view: Some(founded.next.clone()),
+            ..wrote_keys(after, &[("probe", "a")])
+        });
+        step(&mut fanout);
+        let merged = next
+            .now_or_never()
+            .expect("the next block answers")
+            .unwrap();
+        assert_eq!(merged.height, after);
+        let written = Some(after.to_le_bytes().to_vec());
+        assert_eq!(merged.writes, BTreeMap::from([(b"a".to_vec(), written)]));
+    });
+}
+
+#[test]
+fn a_watch_waits_where_no_view_is_pinned_at_the_head_and_opens_at_once_after_a_cut() {
+    crate::view::tests::founded(|founded| async move {
+        let (changes, mut fanout) = Changes::<E>::new(network());
+        changes.wrote(wrote(founded.first.tip().height, None));
+        let unpinned = changes.pull("probe".into(), false, Watched::Confirmed);
+        let mut waiting = unpinned.next();
+        step(&mut fanout);
+        let unanswered = (&mut waiting).now_or_never().is_none();
+        assert!(
+            unanswered,
+            "no view is pinned at the head, so the watch waits"
+        );
+        let readopted = founded.next.tip().height;
+        let cutting = changes.cut(Some(head(readopted)), Some(founded.next.clone()));
+        futures::pin_mut!(cutting);
+        assert!(cutting.as_mut().now_or_never().is_none());
+        step(&mut fanout);
+        assert_eq!(cutting.now_or_never(), Some(()));
+        let reseated = changes.pull("probe".into(), false, Watched::Confirmed);
+        let opening = reseated.next();
+        step(&mut fanout);
+        let merged = opening
+            .now_or_never()
+            .expect("a watch after the cut opens on the cut's view")
+            .unwrap();
+        assert_eq!(merged.height, readopted);
+    });
 }

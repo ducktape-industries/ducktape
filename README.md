@@ -1651,11 +1651,15 @@ Pings and the epoch cut are as on `/v1/changes`, and a frame that is not a
 `&prefix=<hex>` (any number of them) narrows a watch's `writes` to the keys
 under those prefixes, and the socket's reader is judged by the read lists again
 at every block, closing the socket with the refusal once it may no longer read
-the program. `&seed`, given with a prefix, sends first the entries under every
-prefix as `Pushed::Seed { height, entries }` pages, read at the view of the
-first block the socket takes, then `Pushed::Seeded { height }`; that block's
-writes are in the seed, and every later block comes as before. A node that
-serves this names `follow` in `/v1/capabilities`.
+the program. A confirmed watch opens on the newest confirmed view the node
+holds: the socket takes it at once, before any later block, so a watch opened
+on an idle node is pinged at that height and does not wait for the chain to
+move. `&seed`, given with a prefix, sends first the entries under every prefix
+as `Pushed::Seed { height, entries }` pages, read at the view of the first
+block the socket takes (on the confirmed layer, the view it opened on), then
+`Pushed::Seeded { height }`; that block's writes are in the seed, and every
+later block comes as before. A node that serves this names `follow` in
+`/v1/capabilities`.
 
 `/v1/capabilities` answers, as borsh `Vec<String>`, the names of what the node
 serves beyond its contract, all kept in `crates/node-client/src/wire/capabilities.rs`.

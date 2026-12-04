@@ -921,7 +921,7 @@ async fn start<E: Context>(
     };
     published(&node, &daemon, anchor);
     if let Some(head) = daemon.head(tip.height).await? {
-        daemon.changes.opened(head);
+        daemon.opened(head);
     }
 
     let source = workspace.source()?.map(Client::new);
@@ -1994,7 +1994,7 @@ async fn readopted<E: Context>(
         root: node.host().root()?.0,
     });
     daemon.tips.send_replace(tip.height);
-    daemon.readopted(head).await;
+    daemon.readopted(head, tip.height).await;
     daemon.blobs.readopted(tip.height, bundles(node)?);
     let Some(consensus) = consensus.as_mut() else {
         daemon.pool.offer(Offer::Every);
