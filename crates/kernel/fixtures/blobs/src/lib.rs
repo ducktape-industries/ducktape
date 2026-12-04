@@ -166,6 +166,11 @@ mod program {
         Ok(())
     }
 
+    fn indexed(ctx: &mut Execute) -> Result<(), Refusal> {
+        ctx.output(abi::encode(&true));
+        Ok(())
+    }
+
     fn unname(ctx: &mut Execute, n: u64, ended: impl Fn(&Entry) -> bool) -> Result<(), Refusal> {
         let Some(mut put) = bundle(ctx, n)? else {
             return Ok(());
@@ -214,6 +219,7 @@ mod program {
                 Op::Receipt { bundle } => receipt(ctx, env, bundle),
                 Op::Taken { blobs } => taken(ctx, env, blobs),
                 Op::Release { from, to, kind } => release(ctx, env, from, to, kind),
+                Op::Index { .. } => indexed(ctx),
             }
         }
 

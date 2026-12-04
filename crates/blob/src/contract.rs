@@ -61,6 +61,11 @@ pub enum Op {
         to: u64,
         kind: String,
     },
+    /// Indexes by putter, `limit` a frame, the bundles recorded before blobs indexed each one as
+    /// it was put; it answers whether the walk reached the last bundle.
+    Index {
+        limit: u64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]

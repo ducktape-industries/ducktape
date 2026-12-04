@@ -1215,9 +1215,10 @@ fn put_entries(
         blob::contract::Op::Put { blobs } => Ok(blobs),
         blob::contract::Op::Receipt { .. }
         | blob::contract::Op::Taken { .. }
-        | blob::contract::Op::Release { .. } => Err(Refusal::new(
+        | blob::contract::Op::Release { .. }
+        | blob::contract::Op::Index { .. } => Err(Refusal::new(
             reason::INVALID_INPUT,
-            "an upload carries a put, not a receipt, a Taken or a Release",
+            "an upload carries a put, not a receipt, a Taken, a Release or an Index",
         )),
     }
 }
