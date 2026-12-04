@@ -143,22 +143,25 @@ pub async fn serve<E: commonware_runtime::Metrics>(
             desktop,
         )
     });
-    let lost = mesh.halo.endpoint_lost();
-    let relaying = mesh.halo.relaying();
-    tokio::select! {
-        () = lost => {
-            tracing::error!(
-                target: mesh::TARGET,
-                event = "halo_endpoint_lost",
-                "the halo's QUIC endpoint stopped taking links; the halo exits so its unit starts it afresh"
-            );
-            Err(Error::EndpointLost)
+    Box::pin(async move {
+        let lost = mesh.halo.endpoint_lost();
+        let relaying = mesh.halo.relaying();
+        tokio::select! {
+            () = lost => {
+                tracing::error!(
+                    target: mesh::TARGET,
+                    event = "halo_endpoint_lost",
+                    "the halo's QUIC endpoint stopped taking links; the halo exits so its unit starts it afresh"
+                );
+                Err(Error::EndpointLost)
+            }
+            served = serving => served.map_err(Error::from),
+            relayed = relayed(relay, relaying) => relayed,
+            kept = mesh.keep(client) => kept,
+            hosted = placed::hosted(host) => hosted,
         }
-        served = serving => served.map_err(Error::from),
-        relayed = relayed(relay, relaying) => relayed,
-        kept = mesh.keep(client) => kept,
-        hosted = placed::hosted(host) => hosted,
-    }
+    })
+    .await
 }
 
 async fn relayed(relay: Option<std::net::TcpListener>, relaying: halo::Relaying) -> Result<()> {
