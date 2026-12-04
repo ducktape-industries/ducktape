@@ -28,7 +28,7 @@ pub(crate) async fn shot(desktop: &Shown, payload: &[u8]) -> Result<Vec<u8>, Ref
     let desktop = displayed(desktop)?;
     let longest = ask.longest;
     let captured = joined(tokio::task::spawn_blocking(move || desktop.shot(longest)).await)?;
-    let sealed = sealed(&to, ask.opener, captured.png)?;
+    let sealed = sealed(&to, ask.opener, ask.bound, captured.png)?;
     Ok(abi::encode(&Shot {
         sealed,
         width: captured.width,
@@ -66,12 +66,17 @@ fn recipients(nodes: &[[u8; delivery::KEY]]) -> Result<Vec<Recipient>, Refusal> 
     nodes.iter().map(recipient).collect()
 }
 
-fn sealed(to: &[Recipient], opener: ProgramId, png: Vec<u8>) -> Result<Vec<u8>, Refusal> {
+fn sealed(
+    to: &[Recipient],
+    opener: ProgramId,
+    bound: Vec<u8>,
+    png: Vec<u8>,
+) -> Result<Vec<u8>, Refusal> {
     let mut file_key = [0; delivery::FILE_KEY];
     let mut nonce = [0; delivery::PAYLOAD_NONCE];
     OsRng.fill_bytes(&mut file_key);
     OsRng.fill_bytes(&mut nonce);
-    let plain = abi::encode(&(opener, png));
+    let plain = abi::encode(&(opener, abi::encode(&(bound, png))));
     delivery::age::seal(to, &file_key, &nonce, &plain).map_err(|refused| {
         Refusal::new(
             reason::WRONG_STATE,
@@ -140,11 +145,12 @@ mod tests {
             longest,
             to,
             opener: "model".to_owned(),
+            bound: b"harness 7 node".to_vec(),
         })
     }
 
     #[tokio::test]
-    async fn a_shot_opens_for_each_node_it_names_and_the_program_named_and_for_no_other() {
+    async fn a_shot_opens_for_each_node_it_names_to_the_program_and_bound_named_and_for_no_other() {
         let fake = Arc::new(Fake::default());
         let shown: Shown = Some(fake.clone());
         let (first, second, other) = (node(1), node(2), node(3));
@@ -153,7 +159,8 @@ mod tests {
         assert_eq!((shot.width, shot.height), (2, 1));
         assert_eq!(shot.display, "main");
         assert_eq!(*fake.shots.lock().unwrap(), [Some(2)]);
-        let opened = ("model".to_owned(), vec![1u8, 2, 3]);
+        let taken = abi::encode(&(b"harness 7 node".to_vec(), vec![1u8, 2, 3]));
+        let opened = ("model".to_owned(), taken);
         for (seed, _) in [first, second] {
             let plain = delivery::open_as_node(&seed, &shot.sealed).unwrap();
             assert_eq!(abi::decode::<(ProgramId, Vec<u8>)>(&plain).unwrap(), opened);

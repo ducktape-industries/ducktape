@@ -933,6 +933,7 @@ pub mod role {
             pub longest: Option<u32>,
             pub to: Vec<[u8; 32]>,
             pub opener: crate::ProgramId,
+            pub bound: Vec<u8>,
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
