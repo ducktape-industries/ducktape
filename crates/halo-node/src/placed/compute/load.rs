@@ -1,22 +1,19 @@
-//! What this computer has free for confined runs and which of them it takes or evicts: a queued
-//! run is taken while a core stayed idle and available memory covers its recorded peak, if any,
-//! and a memory stall evicts the newest evictable run once.
+//! Which queued runs this computer takes and which it evicts: runs are taken in queue order while
+//! the next one's cores are free and available memory covers its recorded peak, if any, and a
+//! memory stall evicts the newest evictable run once.
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use abi::role::halo::Candidate;
+use abi::role::halo::Wanting;
 
+use super::cores;
+
+/// The computer as an ask weighs it: its cores, the cores its runs hold and its available memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CpuTimes {
-    pub idle: u64,
-    pub total: u64,
-    pub cores: u64,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Free {
-    pub idle_cores: Option<u64>,
+pub struct Computer {
+    pub cores: usize,
+    pub held: usize,
     pub memory: Option<u64>,
 }
 
@@ -54,10 +51,6 @@ impl Tracked {
         let _ = self.waited.set(());
     }
 
-    pub fn starting(&self) -> bool {
-        self.started.get().is_none() && self.waited.get().is_none()
-    }
-
     pub fn running(&self) -> bool {
         self.started.get().is_some() && self.waited.get().is_none()
     }
@@ -75,20 +68,17 @@ impl Tracked {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Running {
-    pub runs: u64,
-    pub starting: u64,
-    pub settling: bool,
-}
-
+/// Why an ask took what it took.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
+    /// It reached the queue's end having taken the runs it names.
     Took,
-    Blind,
-    Settling,
-    Saturated,
+    /// It stopped at a run that holds more cores than are free.
+    Full,
+    /// It reached the queue's end taking none, each run waiting for memory to cover its peak.
     Short,
+    /// It knows none of the computer's cores, so it takes nothing.
+    Blind,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -97,42 +87,68 @@ pub struct Admission {
     pub verdict: Verdict,
 }
 
-pub fn admitted(
-    free: &Free,
-    running: Running,
-    unstarted: &[Candidate],
-    queued: &[Candidate],
-) -> Admission {
-    let claimed = unstarted.len() as u64 + running.starting;
-    let runs_none = running.runs == 0 && claimed == 0;
-    if let Some(verdict) = shut(free, running, runs_none) {
-        return Admission {
+impl Admission {
+    pub fn blind() -> Admission {
+        Admission {
             taken: Vec::new(),
-            verdict,
-        };
+            verdict: Verdict::Blind,
+        }
     }
-    let covers = |candidate: &&Candidate| match (candidate.peak, free.memory) {
-        (Some(peak), Some(memory)) => runs_none || memory >= peak,
-        _ => true,
+}
+
+struct Room {
+    cores: usize,
+    memory: Option<u64>,
+    holds_nothing: bool,
+}
+
+impl Room {
+    fn covers(&self, peak: Option<u64>) -> bool {
+        match (peak, self.memory) {
+            (Some(peak), Some(memory)) => self.holds_nothing || memory >= peak,
+            _ => true,
+        }
+    }
+
+    fn after(self, cores: usize, peak: Option<u64>) -> Room {
+        let taken_memory = peak.unwrap_or(0);
+        Room {
+            cores: self.cores.saturating_sub(cores),
+            memory: self
+                .memory
+                .map(|memory| memory.saturating_sub(taken_memory)),
+            holds_nothing: false,
+        }
+    }
+}
+
+pub fn admitted(computer: Computer, unstarted: &[Wanting], queued: &[Wanting]) -> Admission {
+    let holds = |wanting: &Wanting| cores::held_by(wanting.cores, computer.cores);
+    let claimed = computer.held + unstarted.iter().map(holds).sum::<usize>();
+    let mut room = Room {
+        cores: computer.cores.saturating_sub(claimed),
+        memory: computer.memory,
+        holds_nothing: claimed == 0,
     };
-    let taken = Vec::from_iter(queued.iter().find(covers).map(|candidate| candidate.id));
+    let mut taken = Vec::new();
+    for wanting in queued {
+        let cores = holds(wanting);
+        let its_cores_are_free = cores <= room.cores;
+        if !its_cores_are_free {
+            let verdict = Verdict::Full;
+            return Admission { taken, verdict };
+        }
+        if !room.covers(wanting.peak) {
+            continue;
+        }
+        taken.push(wanting.id);
+        room = room.after(cores, wanting.peak);
+    }
     let verdict = match taken.is_empty() {
         true => Verdict::Short,
         false => Verdict::Took,
     };
     Admission { taken, verdict }
-}
-
-fn shut(free: &Free, running: Running, runs_none: bool) -> Option<Verdict> {
-    let blind = free.idle_cores.is_none() && free.memory.is_none();
-    if blind {
-        return (!runs_none).then_some(Verdict::Blind);
-    }
-    if running.settling {
-        return Some(Verdict::Settling);
-    }
-    let a_core_idle = free.idle_cores.is_none_or(|cores| cores >= 1);
-    (!a_core_idle).then_some(Verdict::Saturated)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -213,47 +229,6 @@ fn stalled_since(before: Pressure, now: Pressure, running: &[Evictable]) -> (Sta
         evicting,
     };
     (next, evicting)
-}
-
-pub fn cpu_times() -> Option<CpuTimes> {
-    let stat = std::fs::read_to_string("/proc/stat").ok()?;
-    let mut lines = stat.lines();
-    let first = lines.next()?.strip_prefix("cpu ")?;
-    let ticks: Vec<u64> = first
-        .split_whitespace()
-        .take(8)
-        .map(str::parse)
-        .collect::<Result<_, _>>()
-        .ok()?;
-    let idle = ticks.get(3)? + ticks.get(4)?;
-    let total = ticks.iter().sum();
-    let is_core = |line: &&str| {
-        line.strip_prefix("cpu")
-            .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
-    };
-    let cores = lines.filter(is_core).count() as u64;
-    Some(CpuTimes { idle, total, cores })
-}
-
-pub fn idle_cores(before: CpuTimes, now: CpuTimes) -> Option<u64> {
-    let total = now
-        .total
-        .checked_sub(before.total)
-        .filter(|total| *total > 0)?;
-    let idle = now.idle.checked_sub(before.idle)?;
-    Some(idle.saturating_mul(now.cores) / total)
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Window {
-    cpu: CpuTimes,
-    started: Vec<u64>,
-}
-
-pub fn windowed(open: Option<Window>, now: CpuTimes, started: Vec<u64>) -> (Window, Option<u64>) {
-    let same = open.filter(|open| open.started == started);
-    let idle = same.and_then(|open| idle_cores(open.cpu, now));
-    (Window { cpu: now, started }, idle)
 }
 
 pub fn memory_available() -> Option<u64> {

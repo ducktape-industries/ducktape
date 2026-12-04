@@ -1267,11 +1267,15 @@ pub mod role {
                 id: u64,
             } = 3,
             Confined(Confined) = 4,
-            /// Which of `queued` this computer takes now beside `unstarted`; answered with their ids.
+            /// Which of `queued` this computer takes now beside `unstarted`, each holding every core
+            /// of the computer; answered with their ids.
             Admit(Admit) = 5,
             /// A confined run this computer may evict once under memory stall, answering
             /// `Waited::Evicted`; a plain `Confined` run is never evicted.
             Evictable(Confined) = 6,
+            /// Which of `queued` this computer takes now beside `unstarted`, each holding the cores
+            /// its `Wanting` names; answered with their ids.
+            AdmitCores(AdmitCores) = 7,
         }
 
         /// The runs an `Admit` weighs.
@@ -1285,6 +1289,22 @@ pub mod role {
         #[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
         pub struct Candidate {
             pub id: u64,
+            pub peak: Option<u64>,
+        }
+
+        /// The runs an `AdmitCores` weighs.
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        pub struct AdmitCores {
+            pub unstarted: Vec<Wanting>,
+            pub queued: Vec<Wanting>,
+        }
+
+        /// A run by its id, the cores it holds while it runs (none: every core of the computer) and
+        /// the peak resident bytes it reached when it was evicted.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        pub struct Wanting {
+            pub id: u64,
+            pub cores: Option<u32>,
             pub peak: Option<u64>,
         }
 

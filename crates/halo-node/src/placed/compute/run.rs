@@ -10,6 +10,7 @@ use tokio::sync::{oneshot, watch};
 use super::backend::{self, Forge, Outputs, Workload, Wrapping};
 use super::cache::{Cache, Caching, Ended, Fold, Folded, Lease, Released, Unadded};
 use super::cgroup::Group;
+use super::cores::Holding;
 use super::decide::{self, End, Ending, Outcome, Unsaid};
 use super::load::Tracked;
 use super::wrap::{self, Overlay};
@@ -34,10 +35,12 @@ pub(crate) struct Asked {
 
 pub(crate) async fn driven(
     asked: Asked,
+    holding: Holding,
     heard: watch::Sender<Heard>,
     stop: oneshot::Receiver<Ending>,
 ) {
-    let finished = finished(&asked, &heard, stop).await;
+    let finished = finished(&asked, holding, &heard, stop).await;
+    asked.tracked.waited();
     let _ = heard.send(finished);
 }
 
@@ -60,6 +63,21 @@ fn errored(line: String) -> Heard {
         outputs: Vec::new(),
         unpacked: Vec::new(),
     })
+}
+
+fn stopped_waiting(stopped: Result<Ending, oneshot::error::RecvError>) -> Heard {
+    match stopped {
+        Ok(Ending::Dropped) | Err(_) => Heard::LetGo,
+        Ok(Ending::Running | Ending::Stopped | Ending::Evicted) => Heard::Kept(Kept {
+            outcome: RunOutcome::Cancelled,
+            exit_code: None,
+            line: "stopped while it waited for its cores".to_owned(),
+            tail: String::new(),
+            changes: Vec::new(),
+            outputs: Vec::new(),
+            unpacked: Vec::new(),
+        }),
+    }
 }
 
 fn unpacked_summary(summary: String, unpacked: &[String]) -> String {
@@ -90,7 +108,12 @@ async fn forge(talk: &Talk) -> Result<Forge, String> {
     })
 }
 
-fn machine_of(confined: &Confined, group: Option<Arc<Group>>, helper: PathBuf) -> Machine {
+fn machine_of(
+    confined: &Confined,
+    group: Option<Arc<Group>>,
+    helper: PathBuf,
+    cores: Vec<usize>,
+) -> Machine {
     Machine {
         read: confined.read.iter().map(PathBuf::from).collect(),
         connect: confined.connect.clone(),
@@ -99,6 +122,7 @@ fn machine_of(confined: &Confined, group: Option<Arc<Group>>, helper: PathBuf) -
             .collect(),
         group,
         helper,
+        cores,
     }
 }
 
@@ -234,8 +258,9 @@ async fn evicted(
 
 async fn finished(
     asked: &Asked,
+    holding: Holding,
     heard: &watch::Sender<Heard>,
-    stop: oneshot::Receiver<Ending>,
+    mut stop: oneshot::Receiver<Ending>,
 ) -> Heard {
     let Asked {
         talk,
@@ -258,7 +283,14 @@ async fn finished(
         Ok(helper) => helper,
         Err(why) => return errored(format!("the node keeps no git-remote-duck: {why}")),
     };
-    let machine = machine_of(confined, group.clone(), helper);
+    let held = tokio::select! {
+        given = holding.given() => given,
+        stopped = &mut stop => return stopped_waiting(stopped),
+    };
+    let Ok(held) = held else {
+        return errored("the computer's cores were let go before this run held them".into());
+    };
+    let machine = machine_of(confined, group.clone(), helper, held.cores().to_vec());
     if let Some(why) = backend::refuses(&workload, &machine.toolchains) {
         return errored(why);
     }
@@ -303,6 +335,7 @@ async fn finished(
             (End::Unwaited(why), decide::unstarted(stop.try_recv()))
         }
     };
+    drop(held);
     tracked.waited();
     match ending {
         Ending::Evicted => return evicted(&dir, leased, cache.clone(), tracked).await,

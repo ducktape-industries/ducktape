@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use abi::role::halo::{
-    Admit, Confined, Ended, Phase, PlacementId, ProcessAsk, Started, Stopped, Waited,
+    Candidate, Confined, Ended, Phase, PlacementId, ProcessAsk, Started, Stopped, Waited, Wanting,
 };
 use abi::{Refusal, reason};
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -22,9 +22,10 @@ use super::compute::Talk;
 use super::compute::backend::log_end;
 use super::compute::cache::Cache;
 use super::compute::cgroup::Eviction;
+use super::compute::cores;
 use super::compute::decide::{Ending, last_line};
 use super::compute::load::{
-    self, Admission, Evictable, Free, Pressure, Running, Stall, Tracked, Verdict,
+    self, Admission, Computer, Evictable, Pressure, Stall, Tracked, Verdict,
 };
 use super::compute::run::{self as confined_run, Asked, Heard};
 
@@ -58,7 +59,7 @@ struct Table {
     confined: Mutex<BTreeMap<Key, Arc<Confining>>>,
     caches: Mutex<BTreeMap<String, Arc<Cache>>>,
     count: AtomicU64,
-    window: Mutex<Option<load::Window>>,
+    cores: Result<Arc<cores::Pool>, String>,
     told: Mutex<Option<Verdict>>,
     stall: Mutex<Stall>,
     eviction: Eviction,
@@ -141,7 +142,7 @@ impl Processes {
             confined: Mutex::default(),
             caches: Mutex::default(),
             count: AtomicU64::new(0),
-            window: Mutex::default(),
+            cores: cores::Pool::opened(),
             told: Mutex::default(),
             stall: Mutex::default(),
             eviction,
@@ -205,7 +206,14 @@ impl Processes {
                 let started = self.confined(service, placement, dir, talk, confined, evictable)?;
                 Ok(abi::encode(&started))
             }
-            ProcessAsk::Admit(admit) => Ok(abi::encode(&self.admitted(&admit))),
+            ProcessAsk::Admit(admit) => {
+                let unstarted = Vec::from_iter(admit.unstarted.iter().map(every_core));
+                let queued = Vec::from_iter(admit.queued.iter().map(every_core));
+                Ok(abi::encode(&self.admitted(&unstarted, &queued)))
+            }
+            ProcessAsk::AdmitCores(admit) => {
+                Ok(abi::encode(&self.admitted(&admit.unstarted, &admit.queued)))
+            }
             ProcessAsk::Next { id, every_ms } => {
                 let key = (service.to_owned(), id);
                 let confining = self.confining().get(&key).cloned();
@@ -247,11 +255,17 @@ impl Processes {
         tracked: Tracked,
     ) -> Result<Started, Refusal> {
         let group = self.0.eviction.placing().map_err(failed)?;
+        let pool = (self.0.cores.as_ref())
+            .map_err(|why| failed(format!("this computer runs no confined work: {why}")))?;
+        let wanted = cores::wanted(&confined.workload)
+            .map_err(|why| Refusal::new(reason::INVALID_INPUT, why))?;
+        let count = cores::held_by(wanted, pool.cores());
         let tracked = Arc::new(tracked);
         let root = dir.join("compute");
         super::compute::group::private_root(&root)
             .map_err(|error| failed(format!("the runs' folder is not private: {error}")))?;
         let cache = self.cache_of(service, &root, confined.cache_bound)?;
+        let holding = pool.ask(count);
         let id = self.numbered();
         let log = root.join("runs").join(&confined.name).join("log");
         let (said, mut heard) = watch::channel(Heard::Phase(Phase::Placing));
@@ -265,7 +279,7 @@ impl Processes {
             group,
             tracked: tracked.clone(),
         };
-        tokio::spawn(confined_run::driven(asked, said, stopped));
+        tokio::spawn(confined_run::driven(asked, holding, said, stopped));
         let run = Confining {
             placement,
             heard: tokio::sync::Mutex::new(heard),
@@ -324,48 +338,24 @@ impl Processes {
         }
     }
 
-    fn admitted(&self, admit: &Admit) -> Vec<u64> {
-        let (starting, started) = self.occupied();
-        let runs = started.len() as u64;
-        let (idle_cores, settling) = self.windowed(started);
-        let free = Free {
-            idle_cores,
-            memory: load::memory_available(),
+    fn admitted(&self, unstarted: &[Wanting], queued: &[Wanting]) -> Vec<u64> {
+        let computer = match &self.0.cores {
+            Ok(pool) => Some(Computer {
+                cores: pool.cores(),
+                held: pool.held(),
+                memory: load::memory_available(),
+            }),
+            Err(_) => None,
         };
-        let running = Running {
-            runs,
-            starting,
-            settling,
+        let admission = match computer {
+            Some(computer) => load::admitted(computer, unstarted, queued),
+            None => Admission::blind(),
         };
-        let admission = load::admitted(&free, running, &admit.unstarted, &admit.queued);
-        self.told(&free, running, &admission);
+        self.told(computer, &admission);
         admission.taken
     }
 
-    fn windowed(&self, started: Vec<u64>) -> (Option<u64>, bool) {
-        let Some(now) = load::cpu_times() else {
-            return (None, false);
-        };
-        let runs = !started.is_empty();
-        let mut window = self.0.window.lock().unwrap_or_else(PoisonError::into_inner);
-        let (next, idle_cores) = load::windowed(window.take(), now, started);
-        *window = Some(next);
-        (idle_cores, runs && idle_cores.is_none())
-    }
-
-    fn occupied(&self) -> (u64, Vec<u64>) {
-        let mut starting = 0;
-        let mut started = Vec::new();
-        for ((_, id), run) in &*self.confining() {
-            starting += u64::from(run.tracked.starting());
-            if run.tracked.running() {
-                started.push(*id);
-            }
-        }
-        (starting, started)
-    }
-
-    fn told(&self, free: &Free, running: Running, admission: &Admission) {
+    fn told(&self, computer: Option<Computer>, admission: &Admission) {
         let mut told = self.0.told.lock().unwrap_or_else(PoisonError::into_inner);
         let same = *told == Some(admission.verdict) && admission.taken.is_empty();
         if same {
@@ -377,10 +367,7 @@ impl Processes {
             event = "placed_admit",
             verdict = ?admission.verdict,
             taken = ?admission.taken,
-            idle_cores = ?free.idle_cores,
-            memory = ?free.memory,
-            runs = running.runs,
-            starting = running.starting,
+            computer = ?computer,
             "what this computer takes from compute's queue now, and why"
         );
     }
@@ -537,6 +524,14 @@ impl Processes {
             exit_code: said.exit_code,
             signal: said.signal,
         })
+    }
+}
+
+fn every_core(candidate: &Candidate) -> Wanting {
+    Wanting {
+        id: candidate.id,
+        cores: None,
+        peak: candidate.peak,
     }
 }
 

@@ -1086,23 +1086,26 @@ sends compute `Offer` for it: its `labels`, whether it is
 `reserved`, the host folders a run may `read`, its `toolchains` (a name and a
 folder the host holds), the TCP ports a run may `connect` to and its
 `cache_bound`. A run is a compute row (toolchain, command, env, inputs,
-workdir, keep, labels); a placed node whose offer covers the run's labels claims
+workdir, cores, keep, labels); a placed node whose offer covers the run's labels claims
 it when its host admits it. On each head the guest asks the host `process`
-`Admit` with the covered queued runs and its claimed runs not started yet, and
-the host answers which it takes now by what the computer has free. Cores are
-measured, not held: the host reads the computer's idle cores between two
-`Admit` asks, and the ask right after the set of started runs changes takes
-nothing (settling), so the next one measures the computer with that set
-running. It takes at most one run an ask while the last interval showed a
-core idle, whether or not a run it claimed is still starting. Nothing is held up
-front: a run with no record is taken on that alone, and a run compute queued
-again after an eviction is taken only while available memory covers the peak
-it was evicted at. Overload is met by eviction (below), never by refusing in
-advance. A computer that runs nothing takes one run while a core is idle,
-whatever its peak, and one that measures none of this takes one run when it
-runs none. The host logs `placed_admit` with what it took, its idle cores and
-memory each time its verdict (took, blind, settling, saturated, short)
-changes. The guest hands each claimed run to the
+`AdmitCores` (or `Admit`, where every run holds every core) with the covered
+queued runs and its claimed runs not started yet, each with the count of cores
+its body's `cores` names, and the host answers which it takes now. Cores are
+held, not measured: the computer's cores are those the halo may run on, a run
+that names no count or more than the computer has holds every core, a claimed
+run not started yet holds its count, and a run asked to start (`Evictable` or
+`Confined`) takes specific cores in ask order, waiting as it places until a
+holder's command ends and frees enough, and holds them until its own command
+ends; a waiting run's count is held too. The host takes
+queued runs in queue order while the next one's cores are free and stops at the
+first whose are not, so no run behind it passes it. A run compute queued again
+after an eviction is passed over while available memory does not cover the peak
+it was evicted at, unless the computer holds no core. A started run runs on its
+cores alone, with `CARGO_BUILD_JOBS` and `RUST_TEST_THREADS` set to their count
+unless its env names them, and a workload whose `cores` is not a count above
+zero is refused. The host logs `placed_admit` with what it took and the
+computer it weighed (its cores, the cores held and its available memory) each
+time its verdict (took, full, short, blind) changes. The guest hands each claimed run to the
 host as one `process` `Evictable` ask (`Confined` for a run evicted once, which
 is never evicted) that carries the run and the offer's confinement. The host
 starts every confined run in `runs`, a cgroup v2 child of the halo's own
