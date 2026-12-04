@@ -19,6 +19,12 @@ pub struct Seating {
     pub lanes: Vec<Lane>,
 }
 
+pub fn roles_the_seating_reads() -> [&'static str; 2] {
+    let members = carrier::Read::Valset(valset::Read::Members);
+    let lanes = carrier::Read::Halo(carrier::halo::Read::Lanes);
+    [members.role(), lanes.role()]
+}
+
 pub async fn seating(client: &Client, key: &PrivateKey, status: &Status) -> Result<Seating> {
     let ask = |program: &str, query: Vec<u8>| {
         Frame::sign_query(

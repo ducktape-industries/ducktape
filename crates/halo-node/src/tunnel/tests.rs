@@ -139,3 +139,37 @@ async fn a_member_that_refuses_the_stream_answers_and_the_connection_closes() {
     assert_eq!(asker.read_to_end(&mut heard).await.unwrap(), 0);
     assert_eq!(*through.borrow(), None);
 }
+
+#[tokio::test]
+async fn a_second_connection_through_the_same_member_tells_no_new_way_through() {
+    let member = PrivateKey::from_seed(1).public_key();
+    let (_order, dialing) = watch::channel(vec![member.clone()]);
+    let (_way, back) = watch::channel(0u64);
+    let (passing, mut through) = watch::channel(None);
+    let ways = Ways {
+        dialing,
+        back,
+        passing: Arc::new(passing),
+    };
+    let (_first_near, first_far) = tokio::io::duplex(64);
+    let (mut second_near, second_far) = tokio::io::duplex(64);
+    let fars = Arc::new(std::sync::Mutex::new(vec![second_far, first_far]));
+    let open = move |_: PublicKey| {
+        let fars = fars.clone();
+        async move { Ok::<_, halo::transport::Error>(fars.lock().unwrap().pop().unwrap()) }
+    };
+    let (_first_asker, first_local) = UnixStream::pair().unwrap();
+    tokio::spawn(piped(first_local, open.clone(), ways.clone()));
+    through.changed().await.unwrap();
+    assert_eq!(*through.borrow_and_update(), Some(member.clone()));
+    let (mut second_asker, second_local) = UnixStream::pair().unwrap();
+    tokio::spawn(piped(second_local, open, ways));
+    second_asker.write_all(b"asked").await.unwrap();
+    let mut heard = [0u8; 5];
+    second_near.read_exact(&mut heard).await.unwrap();
+    assert_eq!(&heard, b"asked");
+    assert!(
+        !through.has_changed().unwrap(),
+        "the way through is the same member, so nothing waiting on it wakes"
+    );
+}

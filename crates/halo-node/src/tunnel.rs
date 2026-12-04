@@ -111,6 +111,14 @@ fn no_way(error: &halo::transport::Error) -> bool {
     matches!(error, Error::Unreachable(_) | Error::Io(_))
 }
 
+fn passes_through(passing: &mut Option<PublicKey>, member: &PublicKey) -> bool {
+    let another_member = passing.as_ref() != Some(member);
+    if another_member {
+        *passing = Some(member.clone());
+    }
+    another_member
+}
+
 async fn piped<O, F, S>(mut local: UnixStream, open: O, mut ways: Ways)
 where
     O: Fn(PublicKey) -> F,
@@ -139,7 +147,7 @@ where
                     continue;
                 }
             };
-            ways.passing.send_replace(Some(member.clone()));
+            ways.passing.send_if_modified(|passing| passes_through(passing, &member));
             tracing::debug!(
                 target: TARGET,
                 event = "egress_tunnel_opened",

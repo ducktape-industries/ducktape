@@ -192,3 +192,65 @@ fn a_member_that_answered_at_loopback_and_then_moved_is_dialed_at_its_new_addres
     assert_eq!(dialed[0].halo.as_deref(), Some("203.0.113.9:9100"));
     assert!(restarted.on_this_host().is_empty());
 }
+
+#[tokio::test]
+async fn a_settled_round_waits_for_a_block_that_writes_a_program_the_seating_reads() {
+    use axum::extract::ws::{Message, WebSocketUpgrade};
+    use axum::routing::get;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let node = format!("http://{}", listener.local_addr().unwrap());
+    let (write, wrote) = tokio::sync::oneshot::channel::<()>();
+    let wrote = Arc::new(std::sync::Mutex::new(Some(wrote)));
+    let validators = get(move |upgrade: WebSocketUpgrade| {
+        let wrote = wrote.lock().unwrap().take();
+        async move {
+            upgrade.on_upgrade(move |mut socket| async move {
+                let Some(wrote) = wrote else {
+                    return;
+                };
+                let _ = wrote.await;
+                let change = Change {
+                    height: 7,
+                    root: abi::Root([0; 32]),
+                    writes: vec![(b"m/".to_vec(), None)],
+                };
+                let _ = socket
+                    .send(Message::Binary(abi::encode(&change).into()))
+                    .await;
+                std::future::pending::<()>().await;
+            })
+        }
+    });
+    let halo = get(|upgrade: WebSocketUpgrade| async move {
+        upgrade.on_upgrade(|socket| async move {
+            let _held = socket;
+            std::future::pending::<()>().await;
+        })
+    });
+    let app = axum::Router::new()
+        .route("/v1/changes/valset", validators)
+        .route("/v1/changes/halo", halo);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let client = Client::new(node);
+    let bound = [(abi::role::VALIDATORS, "valset"), (abi::role::HALO, "halo")];
+    let roles = Roles::declared(bound).unwrap();
+    let mut written = seating_written(&client, &roles).await.unwrap();
+    let mut next = std::pin::pin!(next_round(&client, Some(&mut written), 0));
+    assert!(
+        futures::poll!(next.as_mut()).is_pending(),
+        "no block wrote what the seating reads, so no round comes"
+    );
+    write.send(()).unwrap();
+    next.await;
+}
+
+#[tokio::test]
+async fn a_network_that_binds_no_program_the_seating_reads_fails_the_round() {
+    let path = std::env::temp_dir().join(format!("halo-mesh-{}-unbound.sock", std::process::id()));
+    let client = Client::over_unix(path).unwrap();
+    let unbound = seating_written(&client, &Roles::default()).await;
+    assert!(matches!(unbound, Err(Error::Unrelayed(_))));
+}

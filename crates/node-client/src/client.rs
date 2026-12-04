@@ -797,7 +797,7 @@ impl Client {
     pub async fn changes(
         &self,
         program: &str,
-    ) -> Result<impl Stream<Item = Result<Change>> + Unpin> {
+    ) -> Result<impl Stream<Item = Result<Change>> + Unpin + use<>> {
         self.socket(format!("{}/{program}", route::CHANGES)).await
     }
 

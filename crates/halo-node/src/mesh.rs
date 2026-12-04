@@ -7,14 +7,17 @@ mod tests;
 pub(crate) mod vouched;
 
 use std::collections::HashMap;
+use std::pin::Pin;
 use std::sync::Arc;
 
+use abi::Roles;
 use abi::chain::RECENT;
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
-use futures::StreamExt as _;
+use futures::{Stream, StreamExt as _};
 use halo::{Class, Halo, Seat};
 use halo_lane::LANE as HALO_LANE;
-use node_client::{Client, seating};
+use node_client::wire::Change;
+use node_client::{Client, roles_the_seating_reads, seating};
 use tokio::sync::watch;
 
 use crate::tunnel::Tunnel;
@@ -94,8 +97,11 @@ impl Mesh {
             let relay = self.through.borrow().clone();
             let mut linked = relay.as_ref().map(|relay| self.halo.link_changes(relay));
             let mut told = relay.as_ref().map(|relay| self.halo.told_lanes(relay));
-            match self.round(&client).await {
-                Ok(()) => failed_rounds = 0,
+            let mut written = match self.round(&client).await {
+                Ok(written) => {
+                    failed_rounds = 0;
+                    Some(written)
+                }
                 Err(error) => {
                     failed_rounds += 1;
                     if failed_rounds.is_power_of_two() {
@@ -108,11 +114,11 @@ impl Mesh {
                         );
                     }
                     self.rejoin().await;
+                    None
                 }
-            }
-            let waited = blocks_before_the_next_round(failed_rounds.max(1));
+            };
             tokio::select! {
-                () = blocks(&client, u64::from(waited)) => {}
+                () = next_round(&client, written.as_mut(), failed_rounds) => {}
                 _ = changed(linked.as_mut()) => {}
                 _ = told_changed(told.as_mut()) => {}
                 _ = self.through.changed() => {}
@@ -121,20 +127,25 @@ impl Mesh {
         }
     }
 
-    async fn round(&mut self, client: &Client) -> Result<()> {
+    async fn round(&mut self, client: &Client) -> Result<Written> {
         let status = client.status().await?;
-        match seating(client, &self.key, &status).await {
+        let written = seating_written(client, &status.roles).await?;
+        let unread = match seating(client, &self.key, &status).await {
             Ok(seating) => {
                 self.book.add(seating.seats);
                 self.chain = Some(seating.lanes);
+                None
             }
-            Err(error) => tracing::debug!(
-                target: TARGET,
-                event = "halo_seating_unread",
-                %error,
-                "the halo could not read the chain's members or lanes; it dials the relays it knows"
-            ),
-        }
+            Err(error) => {
+                tracing::debug!(
+                    target: TARGET,
+                    event = "halo_seating_unread",
+                    %error,
+                    "the halo could not read the chain's members or lanes; it dials the relays it knows"
+                );
+                Some(error)
+            }
+        };
         let seats = self.seats();
         let seated: Vec<PublicKey> = seats.iter().map(|seat| seat.key.clone()).collect();
         let proven = self.proven_members(&seated).await?;
@@ -158,7 +169,10 @@ impl Mesh {
         if let Some(relay) = self.through.borrow().clone() {
             self.book.served(&relay);
         }
-        Ok(())
+        match unread {
+            Some(error) => Err(error.into()),
+            None => Ok(written),
+        }
     }
 
     fn serve(&mut self) {
@@ -432,6 +446,39 @@ async fn ways_back(
                 }
                 back.send_modify(|way| *way += 1);
             }
+        }
+    }
+}
+
+type Writes = Pin<Box<dyn Stream<Item = node_client::Result<Change>> + Send>>;
+
+type Written = [Writes; 2];
+
+async fn seating_written(client: &Client, roles: &Roles) -> Result<Written> {
+    let [validators, halo] = roles_the_seating_reads();
+    let validators = writes(client, roles, validators).await?;
+    let halo = writes(client, roles, halo).await?;
+    Ok([validators, halo])
+}
+
+async fn writes(client: &Client, roles: &Roles, role: &str) -> Result<Writes> {
+    let Some(program) = roles.get(role) else {
+        return Err(Error::Unrelayed(format!(
+            "the network binds no program to the {role} role the seating reads"
+        )));
+    };
+    let writes: Writes = Box::pin(client.changes(program).await?);
+    Ok(writes)
+}
+
+async fn next_round(client: &Client, written: Option<&mut Written>, failed_rounds: u64) {
+    match written {
+        Some([validators, halo]) => {
+            let _ = futures::future::select(validators.next(), halo.next()).await;
+        }
+        None => {
+            let waited = blocks_before_the_next_round(failed_rounds);
+            blocks(client, u64::from(waited)).await;
         }
     }
 }
