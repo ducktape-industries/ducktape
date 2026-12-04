@@ -921,6 +921,10 @@ pub mod role {
         /// until it ends, and meanwhile the halo hands the placement no `Head`, the next one's
         /// `since` covering every height between; granted to every placement.
         pub const HOLD: &str = "hold";
+        /// Answers a borsh `LockAsk` at once, never waiting: a lock named within the caller's
+        /// placement, kept in the halo's memory and given back when the run that took it ends;
+        /// it hands nothing differently; granted to every placement.
+        pub const LOCK: &str = "lock";
         pub const BLOBS: &str = "blobs";
         pub const BLOBS_PUT: &str = "blobs.put";
         pub const BLOBS_READ: &str = "blobs.read";
@@ -1220,6 +1224,28 @@ pub mod role {
                 purpose: String,
                 message: Vec<u8>,
             } = 6,
+        }
+
+        /// A lock of the caller's placement, by a name of its own, taken or given back at once.
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        #[borsh(use_discriminant = true)]
+        #[repr(u8)]
+        pub enum LockAsk {
+            /// Takes the lock `name` unless a run holds it; answered with a `Lock`.
+            Take { name: Vec<u8> } = 0,
+            /// Gives back the lock `name` this run took; answered with `()`.
+            Release { name: Vec<u8> } = 1,
+        }
+
+        /// How a `LockAsk::Take` ended.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        #[borsh(use_discriminant = true)]
+        #[repr(u8)]
+        pub enum Lock {
+            /// This run holds the lock until it gives it back or ends.
+            Taken = 0,
+            /// A run holds it already, this one included; nothing waits for it.
+            Busy = 1,
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]

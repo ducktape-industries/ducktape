@@ -14,7 +14,7 @@ use abi::chain::{ANCHOR_WINDOW, Layer, Preconfirm, SubmissionId, Tip};
 use abi::kernel::awaits::Ticket;
 use abi::role::halo::{
     Arrived, BLOBS, BLOBS_PUT, BLOBS_READ, BlobsAsk, BlobsPut, BlobsRead, Capability, Event, FOLLOW, FollowAsk, HOLD,
-    HTTP, HTTP_NEXT, HTTP_OPEN, LAND, LANE, MAX_PAGE, PLACEMENT, PROCESS, PROVE, Placement,
+    HTTP, HTTP_NEXT, HTTP_OPEN, LAND, LANE, LOCK, MAX_PAGE, PLACEMENT, PROCESS, PROVE, Placement,
     INPUT, ProcessAsk, QUERY, Row, Rows, SCREEN, SECRETS, SUBMIT, StreamId, WORKDIR,
 };
 use abi::{
@@ -34,7 +34,7 @@ use tokio::task::{AbortHandle, JoinSet};
 
 use super::lane::{Held, Lanes};
 use super::workdir::Reach;
-use super::{TARGET, http, process, secrets, state, workdir};
+use super::{TARGET, http, locks, process, secrets, state, workdir};
 use crate::mesh::vouched;
 use crate::{LightNode, Patience, Seek, Sought};
 
@@ -61,6 +61,7 @@ pub(crate) struct Placed {
     folder: PathBuf,
     pub(crate) handing: Arc<Handing>,
     lanes: Option<Lanes<Arc<Links>>>,
+    locks: locks::Locks,
     runs: Runs,
     follows: std::sync::Mutex<BTreeMap<u32, (FollowAsk, AbortHandle)>>,
 }
@@ -79,6 +80,7 @@ impl Placed {
             folder,
             handing,
             lanes,
+            locks: locks::Locks::default(),
             runs: Runs::default(),
             follows: std::sync::Mutex::default(),
         }
@@ -288,6 +290,7 @@ struct Own<'a, 'h> {
     lanes: Option<&'a Held<'h, Arc<Links>>>,
     streams: &'a http::Streams,
     holding: &'a Holding,
+    taken: &'a locks::Taken<'a>,
 }
 
 struct Hosted<'a> {
@@ -307,7 +310,7 @@ enum Needs {
 
 fn needed(target: &str, payload: &[u8]) -> Result<Needs, Refusal> {
     let needs = match target {
-        PLACEMENT | PROVE | QUERY | HOLD | BLOBS_READ | FOLLOW => Needs::Every,
+        PLACEMENT | PROVE | QUERY | HOLD | LOCK | BLOBS_READ | FOLLOW => Needs::Every,
         HTTP | HTTP_OPEN | HTTP_NEXT => Needs::AnyOf(&[Capability::Http]),
         SECRETS => Needs::AnyOf(&[Capability::Secrets]),
         PROCESS => process_needs(&abi::decode(payload)?),
@@ -667,10 +670,12 @@ async fn run(
         .start(&placed.code, asked, &mut hosted, &mut fuel)
         .await;
     let holding = Holding::default();
+    let taken = placed.locks.taken();
     let own = Own {
         lanes: held.as_ref(),
         streams: &streams,
         holding: &holding,
+        taken: &taken,
     };
     let (own, at) = (&own, &env);
     let mut flying = FuturesUnordered::new();
@@ -737,6 +742,7 @@ async fn answered(
             placed.handing.held(own.holding).await;
             Ok(abi::encode(&()))
         }
+        LOCK => own.taken.asked(payload),
         PROVE => proved(served, payload).await,
         BLOBS_READ => blobs_read(served, payload).await,
         SCREEN => super::desktop::shot(&served.desktop, payload).await,

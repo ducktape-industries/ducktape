@@ -11,6 +11,7 @@ pub use desktop::{Captured, Desktop};
 mod desktop;
 mod http;
 mod lane;
+mod locks;
 mod process;
 mod query;
 mod run;

@@ -123,6 +123,7 @@ fn every_placement_reads_its_placement_and_proves() {
     assert_eq!(needed(PLACEMENT, &[]).unwrap(), Needs::Every);
     assert_eq!(needed(PROVE, &[]).unwrap(), Needs::Every);
     assert_eq!(needed(HOLD, &[]).unwrap(), Needs::Every);
+    assert_eq!(needed(LOCK, &[]).unwrap(), Needs::Every);
 }
 
 fn head(height: u64, since: u64) -> Option<Event> {
