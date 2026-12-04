@@ -720,7 +720,10 @@ blobs the network holds, answered by their ids, for a frame that names them, and
 its refusal, and `blobs.put`: the same put answered with the bundle that holds
 them as well, for its putter to `Release`),
 `screen` and `input` (served by a halo handed a display: `screen` answers one
-display as a png, scaled down so its longest side is at most the one asked, with
+display as a png, scaled down so its longest side is at most the one asked and
+sealed before it leaves the halo: one age file with a stanza for each node key
+the ask names (read as X25519), holding the program the ask names with the png,
+so only that program's placement on those nodes opens it (`secrets` Open), with
 its pixel size and the display's name; `input` moves, clicks, drags or scrolls at
 a pixel of a shot of the size it names, which the display maps onto itself, its
 scroll counted in wheel lines, or types text or a chord of named keys),

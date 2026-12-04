@@ -7,7 +7,7 @@ mod state;
 pub(crate) use compute::cgroup::Eviction;
 pub(crate) use compute::ready::checked;
 pub use compute::wrap::confine;
-pub use desktop::Desktop;
+pub use desktop::{Captured, Desktop};
 mod desktop;
 mod http;
 mod lane;
@@ -851,10 +851,7 @@ mod current_tests {
     struct Dark;
 
     impl Desktop for Dark {
-        fn shot(
-            &self,
-            _: abi::role::halo::ScreenAsk,
-        ) -> std::result::Result<abi::role::halo::Shot, String> {
+        fn shot(&self, _: Option<u32>) -> std::result::Result<Captured, String> {
             Err("dark".to_owned())
         }
 

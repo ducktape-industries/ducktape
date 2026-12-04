@@ -928,14 +928,16 @@ pub mod role {
         pub const SCREEN: &str = "screen";
         pub const INPUT: &str = "input";
 
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
         pub struct ScreenAsk {
             pub longest: Option<u32>,
+            pub to: Vec<[u8; 32]>,
+            pub opener: crate::ProgramId,
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
         pub struct Shot {
-            pub png: Vec<u8>,
+            pub sealed: Vec<u8>,
             pub width: u32,
             pub height: u32,
             pub display: String,

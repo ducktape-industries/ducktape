@@ -20,7 +20,7 @@ pub use join::joined;
 pub use light::{LightNode, Patience, Seek, Sought};
 
 pub const LISTED: &str = node_client::wire::route::LISTED;
-pub use placed::{Desktop, confine};
+pub use placed::{Captured, Desktop, confine};
 pub use tunnel::Tunnel;
 
 #[derive(Debug, thiserror::Error)]
