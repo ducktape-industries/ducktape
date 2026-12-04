@@ -345,6 +345,7 @@ impl Host {
             let id = placement.id;
             if let Some(replaced) = self.running.remove(&program) {
                 replaced.end().await;
+                self.served.processes.let_go_of(replaced.placement.id);
             }
             let (placed, arrivals) = match self.load(placement, handing).await {
                 Ok((placed, arrivals)) => (Arc::new(placed), arrivals),

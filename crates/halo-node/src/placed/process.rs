@@ -501,6 +501,10 @@ impl Processes {
             .retain(|_, run| running.contains(&run.placement));
     }
 
+    pub fn let_go_of(&self, replaced: PlacementId) {
+        self.confining().retain(|_, run| run.placement != replaced);
+    }
+
     async fn stopped(&self, service: &str, id: u64) -> Option<Stopped> {
         let key = (service.to_owned(), id);
         let confining = self.confining().get(&key).cloned();
@@ -584,6 +588,23 @@ mod tests {
         let dropped = gone_stop.try_recv();
         assert!(matches!(dropped, Err(oneshot::error::TryRecvError::Closed)));
         let waiting = kept_stop.try_recv();
+        assert!(matches!(waiting, Err(oneshot::error::TryRecvError::Empty)));
+        let left: Vec<u64> = processes.confining().keys().map(|(_, id)| *id).collect();
+        assert_eq!(left, [2]);
+    }
+
+    #[test]
+    fn replacing_a_placements_code_drops_the_confined_runs_its_old_code_started() {
+        let processes = Processes::new(Eviction::Off);
+        let (old, mut old_stop) = confining(1);
+        let (other, mut other_stop) = confining(2);
+        processes.confining().insert(("compute".into(), 1), old);
+        processes.confining().insert(("compute".into(), 2), other);
+        processes.let_go_of(1);
+        processes.let_go(&BTreeSet::from([1, 2]));
+        let dropped = old_stop.try_recv();
+        assert!(matches!(dropped, Err(oneshot::error::TryRecvError::Closed)));
+        let waiting = other_stop.try_recv();
         assert!(matches!(waiting, Err(oneshot::error::TryRecvError::Empty)));
         let left: Vec<u64> = processes.confining().keys().map(|(_, id)| *id).collect();
         assert_eq!(left, [2]);
