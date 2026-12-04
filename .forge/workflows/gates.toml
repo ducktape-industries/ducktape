@@ -13,6 +13,7 @@ channel = "ci"
 id = "live"
 runs-on = ["pods"]
 image = "rust-1.96.1"
+cpu = "2"
 steps = ["""
 hits=$(git grep -nI -e 'duckpond[.]ducktape[.]industries' -- '*tests/*' '*tests.rs' '*_test.rs' '*/e2e/*' '*test*.sh' '*test*.py' '*.test.*' '*.spec.*' || true)
 if [ -n "$hits" ]; then printf '%s\\n' "$hits"; echo 'a test names the live node: tests found a local network and never run on duckpond'; exit 1; fi
@@ -22,4 +23,5 @@ if [ -n "$hits" ]; then printf '%s\\n' "$hits"; echo 'a test names the live node
 id = "locked"
 runs-on = ["pods"]
 image = "rust-1.96.1"
+cpu = "2"
 steps = ["cargo metadata --format-version 1 --locked > /dev/null"]
