@@ -7,7 +7,7 @@ use std::sync::Arc;
 use rustix::fs::{Access, Mode, OFlags};
 use tokio::process::Command;
 
-use super::load;
+use super::{System, load};
 
 const RUNS: &str = "runs";
 
@@ -33,22 +33,23 @@ pub enum Eviction {
 
 impl Eviction {
     pub fn opened(evicts: bool) -> Eviction {
-        Eviction::chosen(cfg!(target_os = "linux"), evicts, own)
+        Eviction::chosen(System::THIS, evicts, own)
     }
 
     fn chosen(
-        linux: bool,
+        system: System,
         evicts: bool,
         own: impl FnOnce() -> Result<PathBuf, String>,
     ) -> Eviction {
-        match (linux, evicts) {
-            (false, _) => Eviction::Refused(
-                "confined runs need Linux, where each run's folder is private, its process group \
-                 dies with the halo and its memory stalls are read from a cgroup of its own"
+        match (system, evicts) {
+            (System::Other, _) => Eviction::Refused(
+                "confined runs need Linux or macOS, where each run's folder is private and its \
+                 process group dies with the halo"
                     .to_owned(),
             ),
-            (true, false) => Eviction::Off,
-            (true, true) => Eviction::under(own()),
+            (System::Mac, _) => Eviction::Off,
+            (System::Linux, false) => Eviction::Off,
+            (System::Linux, true) => Eviction::under(own()),
         }
     }
 
@@ -263,7 +264,7 @@ mod tests {
     #[test]
     fn eviction_off_places_runs_ungrouped_and_a_refused_group_refuses_them_saying_why() {
         assert!(matches!(
-            Eviction::chosen(true, false, own).placing(),
+            Eviction::chosen(System::Linux, false, own).placing(),
             Ok(None)
         ));
         let refused = Eviction::under(Err("no PSI here".to_owned()));
@@ -277,13 +278,15 @@ mod tests {
     }
 
     #[test]
-    fn a_computer_off_linux_refuses_confined_runs_whatever_evict_says() {
+    fn a_mac_places_runs_unevicted_and_a_computer_off_both_refuses_them_whatever_evict_says() {
         let unread = || -> Result<PathBuf, String> { panic!("off Linux no cgroup is read") };
         for evicts in [false, true] {
-            let why = Eviction::chosen(false, evicts, unread)
+            let placed = Eviction::chosen(System::Mac, evicts, unread).placing();
+            assert!(matches!(placed, Ok(None)));
+            let why = Eviction::chosen(System::Other, evicts, unread)
                 .placing()
                 .unwrap_err();
-            assert!(why.contains("need Linux"), "{why}");
+            assert!(why.contains("need Linux or macOS"), "{why}");
         }
     }
 }

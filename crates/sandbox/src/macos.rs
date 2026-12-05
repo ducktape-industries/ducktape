@@ -45,12 +45,22 @@ mod tests {
     const EPERM: i32 = 1;
 
     fn system() -> Vec<PathBuf> {
-        let mut read: Vec<PathBuf> = ["/bin", "/usr", "/System", "/Library"]
-            .iter()
-            .map(PathBuf::from)
-            .collect();
-        read.push(std::env::current_exe().unwrap());
-        read
+        vec![std::env::current_exe().unwrap()]
+    }
+
+    fn developer() -> PathBuf {
+        let found = std::process::Command::new("/usr/bin/xcode-select")
+            .arg("-p")
+            .output()
+            .unwrap();
+        let said = String::from_utf8(found.stdout).unwrap();
+        let selected = std::fs::canonicalize(said.trim()).unwrap();
+        let bundle = selected.ancestors().find(|folder| {
+            folder
+                .extension()
+                .is_some_and(|extension| extension == "app")
+        });
+        bundle.unwrap_or(&selected).to_path_buf()
     }
 
     fn refusal<T>(made: std::io::Result<T>) -> Option<i32> {
@@ -58,7 +68,7 @@ mod tests {
     }
 
     #[test]
-    fn a_confined_command_reads_writes_connects_and_signals_only_where_its_rules_say() {
+    fn a_confined_command_keeps_to_its_rules_and_reaches_only_its_ports() {
         let root = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(root.path()).unwrap();
         let (readable, writable, hidden) = (root.join("r"), root.join("w"), root.join("h"));
@@ -75,12 +85,13 @@ mod tests {
             write: vec![writable.clone(), PathBuf::from("/dev/null")],
             net: Net::Ports {
                 connect: vec![allowed.local_addr().unwrap().port()],
+                peers: Vec::new(),
                 listen: false,
             },
         };
         let script = "cat \"$R/file\"; echo \" $?\"; echo x 2>/dev/null > \"$R/file\"; echo $?; \
                       echo made > \"$W/made\"; echo $?; cat \"$H/file\" 2>/dev/null; echo $?; \
-                      nc -z 127.0.0.1 \"$A\"; echo $?; nc -z 127.0.0.1 \"$B\" 2>/dev/null; echo $?; \
+                      nc -z 127.0.0.1 \"$A\" 2>/dev/null; echo $?; nc -z 127.0.0.1 \"$B\" 2>/dev/null; echo $?; \
                       kill -0 \"$OUTSIDE\" 2>/dev/null; echo $?";
         let confined = rules.confined().unwrap();
         let ran = confined
@@ -104,6 +115,42 @@ mod tests {
             std::fs::read_to_string(writable.join("made")).unwrap(),
             "made\n"
         );
+    }
+
+    #[test]
+    fn a_confined_build_compiles_links_and_runs_with_the_developer_tools_it_reads() {
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let tmp = root.join("tmp");
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(
+            root.join("hello.c"),
+            "#include <stdio.h>\nint main(void) { puts(\"built\"); return 0; }\n",
+        )
+        .unwrap();
+        let mut read = system();
+        read.push(developer());
+        let rules = Rules {
+            read,
+            write: vec![root.clone(), PathBuf::from("/dev/null")],
+            net: Net::default(),
+        };
+        let script = "xcrun --find clang >/dev/null && xcrun clang -c hello.c -o hello.o && \
+                      xcrun clang hello.o -o hello && ./hello";
+        let ran = rules
+            .confined()
+            .unwrap()
+            .command("/bin/sh")
+            .args(["-c", script])
+            .current_dir(&root)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &tmp)
+            .env("TMPDIR", &tmp)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&ran.stdout);
+        assert_eq!(said, "built\n", "{ran:?}");
     }
 
     #[test]

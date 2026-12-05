@@ -1,5 +1,5 @@
-//! Each confined run in a process group of its own, killed with the halo that started it, under a
-//! folder this user alone may enter.
+//! Each confined run in a process group of its own, killed with the halo that started it (on Linux
+//! by the parent's death signal, on macOS by a keeper), under a folder this user alone may enter.
 use tokio::process::Command;
 
 #[cfg(target_os = "linux")]
@@ -30,15 +30,47 @@ fn orphaned(
     Err(rustix::io::Errno::SRCH.into())
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(target_os = "macos")]
+pub fn own_group(command: &mut Command) {
+    use rustix::fs::Mode;
+    command.process_group(0);
+    unsafe {
+        command.pre_exec(|| {
+            rustix::process::umask(Mode::from_raw_mode(0o077));
+            Ok(())
+        });
+    }
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 pub fn own_group(command: &mut Command) {
     command.process_group(0);
+}
+
+#[cfg(target_os = "macos")]
+pub fn kept(confined: std::process::Command) -> Result<std::process::Command, String> {
+    let exe = std::env::current_exe()
+        .map_err(|error| format!("the machine's own program is not found: {error}"))?;
+    let mut keeper = std::process::Command::new(exe);
+    keeper
+        .arg("keep")
+        .arg("--parent")
+        .arg(std::process::id().to_string())
+        .arg("--")
+        .arg(confined.get_program())
+        .args(confined.get_args());
+    Ok(keeper)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn kept(confined: std::process::Command) -> Result<std::process::Command, String> {
+    Ok(confined)
 }
 
 #[cfg(not(unix))]
 pub fn own_group(_: &mut Command) {}
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn private_root(root: &std::path::Path) -> std::io::Result<()> {
     use rustix::fs::{Mode, OFlags};
     use std::os::unix::fs::DirBuilderExt as _;
@@ -65,16 +97,16 @@ pub fn private_root(root: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(unix))]
 pub fn private_root(_: &std::path::Path) -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
-        "a machine runs work only on Linux, where it keeps each run's folder private and its \
-         files under umask 077",
+        "a machine runs work only on Linux or macOS, where it keeps each run's folder private \
+         and its files under umask 077",
     ))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn kill_group(pid: u32) -> std::io::Result<()> {
     use rustix::process::{Signal, kill_process_group};
     let pid = i32::try_from(pid)
@@ -84,11 +116,11 @@ pub fn kill_group(pid: u32) -> std::io::Result<()> {
     Ok(kill_process_group(pid, Signal::KILL)?)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(unix))]
 pub fn kill_group(_: u32) -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
-        "a process group is stopped only on Linux",
+        "a process group is stopped only on Linux or macOS",
     ))
 }
 
@@ -96,7 +128,7 @@ pub fn kill_group(_: u32) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
     fn a_work_root_is_made_private_even_when_made_open_first_and_a_symlink_is_refused() {
         use std::os::unix::fs::PermissionsExt as _;

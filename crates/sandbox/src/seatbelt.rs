@@ -1,23 +1,61 @@
-//! The Seatbelt profile for `Rules`: deny everything, then read and execute beneath `read`, all
-//! of it beneath `write`, outbound TCP to each port in `connect`, and signals inside the sandbox.
+//! The Seatbelt profile for `Rules`: deny everything, then what any macOS process and its build
+//! tools read and ask of the system to start, read and execute beneath `read`, all of it beneath
+//! `write`, outbound TCP to each port in `connect` off this computer, and signals inside the sandbox.
 use std::path::Path;
 
 use crate::{Net, Refused, Rules};
 
 const NAME_SERVER_PORT: u16 = 53;
 const NAME_SERVER_SOCKET: &str = "/private/var/run/mDNSResponder";
-const BASE: [&str; 7] = [
+const BASE: [&str; 13] = [
     "(version 1)",
     "(deny default)",
     "(allow process-fork)",
     "(allow signal (target same-sandbox))",
+    "(allow process-info* (target same-sandbox))",
     "(allow sysctl-read)",
+    "(allow user-preference-read)",
     "(allow file-read-metadata)",
     "(allow file-read-data (literal \"/\"))",
+    "(allow ipc-posix-shm-read-data (ipc-posix-name \"apple.shm.notification_center\"))",
+    "(allow file-read* file-write-data file-ioctl (literal \"/dev/dtracehelper\"))",
+    "(allow file-read* (literal \"/dev/autofs_nowait\"))",
+    "(allow ipc-posix-shm-read-data (ipc-posix-name-prefix \"apple.cfprefs.\"))",
+];
+const SYSTEM_FOLDERS: [&str; 11] = [
+    "/bin",
+    "/sbin",
+    "/usr/bin",
+    "/usr/sbin",
+    "/usr/lib",
+    "/usr/libexec",
+    "/usr/share",
+    "/System",
+    "/private/etc",
+    "/private/var/db/dyld",
+    "/private/var/select",
+];
+const SYSTEM_FILES: [&str; 2] = [
+    "/private/var/db/xcode_select_link",
+    "/Library/Preferences/com.apple.dt.Xcode.plist",
+];
+const SERVICES: [&str; 11] = [
+    "com.apple.system.opendirectoryd.libinfo",
+    "com.apple.system.opendirectoryd.membership",
+    "com.apple.bsd.dirhelper",
+    "com.apple.system.notification_center",
+    "com.apple.system.logger",
+    "com.apple.logd",
+    "com.apple.diagnosticd",
+    "com.apple.cfprefsd.daemon",
+    "com.apple.cfprefsd.agent",
+    "com.apple.trustd",
+    "com.apple.trustd.agent",
 ];
 
 pub fn profile(rules: &Rules) -> Result<String, Refused> {
     let mut lines: Vec<String> = BASE.iter().map(|line| (*line).to_owned()).collect();
+    lines.extend(system());
     for path in &rules.read {
         let at = beneath(path)?;
         lines.push(format!(
@@ -32,6 +70,22 @@ pub fn profile(rules: &Rules) -> Result<String, Refused> {
     }
     lines.extend(network(&rules.net)?);
     Ok(lines.join("\n"))
+}
+
+fn system() -> Vec<String> {
+    let folders = SYSTEM_FOLDERS
+        .iter()
+        .map(|folder| format!("(subpath \"{folder}\")"));
+    let files = SYSTEM_FILES
+        .iter()
+        .map(|file| format!("(literal \"{file}\")"));
+    let read = folders
+        .chain(files)
+        .map(|at| format!("(allow file-read* file-map-executable process-exec {at})"));
+    let services = SERVICES
+        .iter()
+        .map(|service| format!("(allow mach-lookup (global-name \"{service}\"))"));
+    read.chain(services).collect()
 }
 
 fn network(net: &Net) -> Result<Vec<String>, Refused> {
@@ -87,7 +141,7 @@ mod tests {
     }
 
     #[test]
-    fn a_profile_denies_everything_first_and_opens_only_the_ports_its_rules_name() {
+    fn a_profile_denies_everything_first_and_opens_only_its_ports() {
         let root = tempfile::tempdir().unwrap();
         let rules = Rules {
             read: vec![root.path().to_path_buf()],
@@ -113,6 +167,31 @@ mod tests {
             .filter(|line| line.contains("signal"))
             .collect();
         assert_eq!(signals, ["(allow signal (target same-sandbox))"]);
+    }
+
+    #[test]
+    fn a_profile_opens_no_service_that_starts_a_process_or_answers_keys_outside_it() {
+        let made = profile(&Rules::default()).unwrap();
+        let services: Vec<&str> = made
+            .lines()
+            .filter(|line| line.contains("mach-lookup"))
+            .collect();
+        assert!(!services.is_empty(), "{made}");
+        let outside = [
+            "launchservicesd",
+            "lsd",
+            "CoreSimulator",
+            "launchd",
+            "xpc.smd",
+            "SecurityServer",
+            "securityd",
+        ];
+        for line in services {
+            let reaches = outside.iter().any(|service| line.contains(service));
+            assert!(!reaches, "{line}");
+        }
+        let writes_outside = made.lines().any(|line| line.starts_with("(allow file* "));
+        assert!(!writes_outside, "{made}");
     }
 
     #[test]

@@ -1,10 +1,13 @@
 //! A placed program's confined runs (`process` Confined): each in its own work tree under its
-//! placement's folder, wrapped in bubblewrap with Landlock and seccomp inside, its log and out kept.
+//! placement's folder, on Linux wrapped in bubblewrap with Landlock and seccomp inside, on macOS
+//! under Seatbelt behind a keeper, its log and out kept.
 pub(crate) mod backend;
 pub(crate) mod cache;
 pub(crate) mod cgroup;
 pub(crate) mod decide;
 pub(crate) mod group;
+#[cfg(target_os = "macos")]
+pub(crate) mod keep;
 pub(crate) mod load;
 pub(crate) mod out;
 pub(crate) mod ready;
@@ -12,6 +15,25 @@ pub(crate) mod run;
 pub(crate) mod wrap;
 
 pub(crate) const TARGET: &str = "halo::compute";
+
+/// The system a halo confines its runs on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum System {
+    /// Linux: bubblewrap, Landlock and seccomp, and a cgroup that keeps each run's memory stalls.
+    Linux,
+    /// macOS: Seatbelt, with no cgroup and so no eviction.
+    Mac,
+    /// Anywhere else: no run is confined.
+    Other,
+}
+
+impl System {
+    pub(crate) const THIS: System = match (cfg!(target_os = "linux"), cfg!(target_os = "macos")) {
+        (true, _) => System::Linux,
+        (false, true) => System::Mac,
+        (false, false) => System::Other,
+    };
+}
 
 pub(crate) struct Machine {
     pub(crate) read: Vec<std::path::PathBuf>,

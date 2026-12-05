@@ -579,3 +579,44 @@ fn a_line_of_any_name_length_leases_and_opens_again() {
     let other = cache.lease(7, &writing("core refs/heads/dev")).unwrap();
     assert!(other.overlay.lowers.is_empty());
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_mac_run_starts_from_a_clone_of_its_lines_layer_and_a_passed_run_replaces_it() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = Cache::open(root.path()).unwrap();
+    let first = cache.lease(7, &Caching::Requesters).unwrap();
+    assert!(first.overlay.lowers.is_empty());
+    put(&first.overlay.upper.join("registry/crate"), "bytes");
+    let ended = cache.release(first, true).unwrap();
+    assert_eq!(ended.released, Released::Added(0));
+    let second = cache.lease(7, &Caching::Requesters).unwrap();
+    assert!(second.overlay.lowers.is_empty());
+    let crate_at = second.overlay.upper.join("registry/crate");
+    assert_eq!(text(&crate_at).as_deref(), Some("bytes"));
+    put(&crate_at, "changed");
+    put(&second.overlay.upper.join("registry/other"), "more");
+    let ended = cache.release(second, true).unwrap();
+    assert_eq!(ended.released, Released::Added(1));
+    let third = cache.lease(7, &Caching::Requesters).unwrap();
+    let upper = &third.overlay.upper;
+    assert_eq!(
+        text(&upper.join("registry/crate")).as_deref(),
+        Some("changed")
+    );
+    assert_eq!(text(&upper.join("registry/other")).as_deref(), Some("more"));
+    let key = LineKey {
+        requester: 7,
+        line: None,
+    };
+    let line = cache.line(&key).unwrap();
+    let held = line.lock().unwrap();
+    let numbers: Vec<u64> = held
+        .manifest
+        .layers
+        .iter()
+        .map(|layer| layer.number)
+        .collect();
+    assert_eq!(numbers, [1]);
+    assert!(!held.layer(0).exists());
+}

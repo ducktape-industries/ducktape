@@ -1,6 +1,7 @@
 //! A machine's build cache, in lines each requester names: a manifest names a line's layers, each a
-//! passed run's upper renamed in place and never changed after. A run stacks the layers it leased;
-//! a full line folds them by hard links apart from any run, and past its bound the stalest lines no run holds empty.
+//! passed run's upper renamed in place and never changed after. A run stacks the layers it leased
+//! (on macOS its upper is an APFS clone of the line's one layer, which it replaces); a full line
+//! folds them by hard links apart from any run, and past its bound the stalest lines no run holds empty.
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
@@ -26,6 +27,7 @@ const MARKS: [&str; 2] = ["user.overlay.", "trusted.overlay."];
 
 pub struct Cache {
     root: PathBuf,
+    stacking: Stacking,
     lines: Mutex<BTreeMap<LineKey, Arc<Mutex<Line>>>>,
     runs_leased: AtomicU64,
     bound: Option<u64>,
@@ -45,6 +47,22 @@ struct Line {
 pub struct LineKey {
     requester: u64,
     line: Option<String>,
+}
+
+/// How a run sees its line's layers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stacking {
+    /// Under an overlay of every layer, its changes kept in an upper of its own (Linux).
+    Overlay,
+    /// In an upper cloned copy-on-write from the line's one layer, which a passed run replaces (macOS).
+    Clone,
+}
+
+impl Stacking {
+    const THIS: Stacking = match cfg!(target_os = "macos") {
+        true => Stacking::Clone,
+        false => Stacking::Overlay,
+    };
 }
 
 /// Which line a run leases: its requester's own, or one its requester names, which the run only
@@ -426,6 +444,7 @@ impl Cache {
         }
         Ok(Cache {
             root: root.to_path_buf(),
+            stacking: Stacking::THIS,
             lines: Mutex::new(lines),
             runs_leased: AtomicU64::new(leased_before),
             bound: None,
@@ -453,6 +472,9 @@ impl Cache {
     }
 
     fn takes_one_more(&self, line: &Line) -> bool {
+        if self.stacking == Stacking::Clone {
+            return true;
+        }
         let mut lowers = line.lowers();
         lowers.push(line.layer(line.manifest.next));
         let run = self.run_dir(0);
@@ -488,9 +510,7 @@ impl Cache {
         let number = self.runs_leased.fetch_add(1, Ordering::Relaxed);
         let run = self.run_dir(number);
         removed(&run)?;
-        for part in [UPPER, WORK] {
-            fs::create_dir_all(run.join(part)).map_err(said(&run))?;
-        }
+        fs::create_dir_all(run.join(WORK)).map_err(said(&run))?;
         let mut held = line.lock().map_err(poisoned)?;
         if let Err(error) = held.leased(number + 1) {
             drop(held);
@@ -506,9 +526,20 @@ impl Cache {
         let generation = held.manifest.generation;
         let lowers = held.lowers();
         drop(held);
+        let upper = run.join(UPPER);
+        let (lowers, laid) = match self.stacking {
+            Stacking::Overlay => (lowers, fs::create_dir(&upper).map_err(said(&upper))),
+            Stacking::Clone => (Vec::new(), cloned(lowers.last(), &upper)),
+        };
+        if let Err(error) = laid {
+            let retired = line.lock().map_err(poisoned)?.unleased(&layers);
+            all_removed(&retired)?;
+            removed(&run)?;
+            return Err(error);
+        }
         let overlay = Overlay {
             lowers,
-            upper: run.join(UPPER),
+            upper,
             work: run.join(WORK),
         };
         Ok(Lease {
@@ -538,7 +569,7 @@ impl Cache {
             Err(error) => Err(error),
             Ok(kept) => match taken(&held, &lease, kept, open) {
                 Take::Skip(why) => Ok(Released::Unadded(why)),
-                Take::Add(bytes) => added(&mut held, upper, bytes, &mut to_remove),
+                Take::Add(bytes) => added(&mut held, upper, bytes, self.stacking, &mut to_remove),
             },
         };
         to_remove.extend(held.unleased(&lease.layers));
@@ -614,6 +645,7 @@ fn added(
     held: &mut Line,
     upper: &Path,
     bytes: u64,
+    stacking: Stacking,
     to_remove: &mut Vec<PathBuf>,
 ) -> Result<Released, String> {
     let number = held.manifest.next;
@@ -621,13 +653,48 @@ fn added(
     fs::rename(upper, &layer).map_err(said(&layer))?;
     let mut manifest = held.manifest.clone();
     manifest.next = number + 1;
-    manifest.layers.push(Layer { number, bytes });
+    let added = Layer { number, bytes };
+    let replaced = match stacking {
+        Stacking::Overlay => {
+            manifest.layers.push(added);
+            Vec::new()
+        }
+        Stacking::Clone => std::mem::replace(&mut manifest.layers, vec![added]),
+    };
     if let Err(error) = held.written(&manifest) {
         to_remove.push(layer);
         return Err(error);
     }
     held.manifest = manifest;
+    to_remove.extend(held.retired(&replaced));
     Ok(Released::Added(number))
+}
+
+fn cloned(top: Option<&PathBuf>, upper: &Path) -> Result<(), String> {
+    match top {
+        Some(top) => clonefile(top, upper).map_err(said(upper)),
+        None => fs::create_dir(upper).map_err(said(upper)),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn clonefile(from: &Path, into: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let from = std::ffi::CString::new(from.as_os_str().as_bytes())?;
+    let into = std::ffi::CString::new(into.as_os_str().as_bytes())?;
+    let made = unsafe { libc::clonefile(from.as_ptr(), into.as_ptr(), 0) };
+    match made {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn clonefile(_: &Path, _: &Path) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "only macOS clones a folder copy-on-write",
+    ))
 }
 
 impl Fold {

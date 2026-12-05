@@ -190,8 +190,9 @@ fn wrapping<'a>(
     overlay: Option<&'a Overlay>,
     net: Option<(&'a Path, &'a str)>,
 ) -> Result<Wrapping<'a>, String> {
-    let _ = (bwrap, overlay, net);
-    Ok(Wrapping::Bare)
+    let _ = (bwrap, net);
+    let cache = overlay.map(|overlay| overlay.upper.as_path());
+    Ok(Wrapping::Bare { cache })
 }
 
 async fn cleared(dir: &Path, leased: Result<Option<Lease>, String>, cache: Option<Arc<Cache>>) {

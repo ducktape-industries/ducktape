@@ -6,6 +6,8 @@ mod state;
 
 pub(crate) use compute::cgroup::Eviction;
 pub(crate) use compute::ready::checked;
+#[cfg(target_os = "macos")]
+pub use compute::keep::keep;
 pub use compute::wrap::confine;
 pub use desktop::{Captured, Desktop};
 mod desktop;

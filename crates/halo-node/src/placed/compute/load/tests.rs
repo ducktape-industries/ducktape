@@ -156,3 +156,11 @@ fn a_full_total_reads_from_the_full_line_of_a_pressure_file_alone() {
         None
     );
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_mac_reads_the_resident_memory_of_a_process_group() {
+    let group = unsafe { libc::getpgrp() };
+    let bytes = tree_resident(u32::try_from(group).unwrap()).unwrap();
+    assert!(bytes > 0);
+}

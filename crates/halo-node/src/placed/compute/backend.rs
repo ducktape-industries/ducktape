@@ -1,6 +1,6 @@
 //! Where a run's work happens: its folder (the work tree, its inputs, `out` and the log) and the
-//! process that runs it: a shell command in its own process group, wrapped in bubblewrap and confined
-//! by `sandbox` inside, with the toolchain folder it names first on its PATH, and how it is stopped.
+//! process that runs it: a shell command in its own process group, confined by `sandbox` (inside
+//! bubblewrap on Linux), with the toolchain folder it names first on its PATH, and how it is stopped.
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::{Component, Path, PathBuf};
@@ -824,14 +824,22 @@ pub enum Wrapping<'a> {
         net: Option<(&'a Path, &'a str)>,
     },
     #[cfg_attr(all(target_os = "linux", not(test)), expect(dead_code))]
-    Bare,
+    Bare { cache: Option<&'a Path> },
 }
 
 impl Wrapping<'_> {
     fn seen_at(&self, dir: &Path) -> PathBuf {
         match self {
             Wrapping::Bubblewrap { .. } => dir.with_file_name(SEEN),
-            Wrapping::Bare => dir.to_path_buf(),
+            Wrapping::Bare { .. } => dir.to_path_buf(),
+        }
+    }
+
+    fn cache_at(&self, dir: &Path) -> PathBuf {
+        match self {
+            Wrapping::Bubblewrap { .. } => self.seen_at(dir).join("cache"),
+            Wrapping::Bare { cache: Some(cache) } => cache.to_path_buf(),
+            Wrapping::Bare { cache: None } => dir.join("cache"),
         }
     }
 }
@@ -863,7 +871,8 @@ pub fn launch(
     wrapping: Wrapping<'_>,
 ) -> Result<(Child, Kill), String> {
     let at = wrapping.seen_at(dir);
-    let prepared = prepared(machine, dir, &at, workload)?;
+    let cache = wrapping.cache_at(dir);
+    let prepared = prepared(machine, dir, &at, &cache, workload)?;
     let Prepared {
         rules,
         program,
@@ -901,8 +910,8 @@ pub fn launch(
             };
             wrap::wrapped(bwrap, &rules, &mounts, &cwd, &env_file, &program, &args)?
         }
-        Wrapping::Bare => {
-            let mut command = wrap::inner(&rules, &program, &args)?;
+        Wrapping::Bare { .. } => {
+            let mut command = super::group::kept(wrap::inner(&rules, &program, &args)?)?;
             command.current_dir(&cwd).env_clear().envs(env);
             command
         }
@@ -929,6 +938,7 @@ fn prepared(
     machine: &Machine,
     dir: &Path,
     at: &Path,
+    cache: &Path,
     workload: &Workload,
 ) -> Result<Prepared, String> {
     let worked = |root: &Path| match &workload.workdir {
@@ -961,9 +971,9 @@ fn prepared(
     env.extend(asked.map(|(name, value)| (name.clone(), value.into())));
     env.push(("OUT".into(), at.join("out").into_os_string()));
     env.push(("WORK".into(), at.join("work").into_os_string()));
-    env.push(("CACHE".into(), at.join("cache").into_os_string()));
+    env.push(("CACHE".into(), cache.as_os_str().to_owned()));
     Ok(Prepared {
-        rules: rules(at, machine, toolchain.as_deref()),
+        rules: rules(at, cache, machine, toolchain.as_deref()),
         program: resolved(program, toolchain.as_deref()),
         args: args.to_vec(),
         env,
@@ -971,15 +981,17 @@ fn prepared(
     })
 }
 
-fn rules(dir: &Path, machine: &Machine, toolchain: Option<&Path>) -> sandbox::Rules {
+fn rules(dir: &Path, cache: &Path, machine: &Machine, toolchain: Option<&Path>) -> sandbox::Rules {
     let mut read = machine.read.clone();
     read.extend(toolchain.map(Path::to_path_buf));
     read.push(machine.helper.clone());
     read.extend(std::fs::canonicalize(&machine.helper).ok());
     read.extend(READ_DEVICES.iter().map(PathBuf::from));
-    let parts = ["work", "out", "tmp", "cache"];
+    let parts = ["work", "out", "tmp"];
     let mut write: Vec<PathBuf> = parts.iter().map(|part| dir.join(part)).collect();
-    write.extend(WRITE_DEVICES.iter().map(PathBuf::from));
+    write.push(cache.to_path_buf());
+    let devices = WRITE_DEVICES.iter().map(PathBuf::from);
+    write.extend(devices.filter(|device| device.exists()));
     let connect = machine.connect.clone().unwrap_or_default();
     sandbox::Rules {
         read,
@@ -1149,7 +1161,8 @@ pub(super) mod tests {
             .map(|name| {
                 let dir = root.path().join("m").join(name);
                 let at = wrapping.seen_at(&dir);
-                let made = prepared(&shell_machine(), &dir, &at, &shell).unwrap();
+                let cache = wrapping.cache_at(&dir);
+                let made = prepared(&shell_machine(), &dir, &at, &cache, &shell).unwrap();
                 assert!(dir.join("work/app").is_dir() && dir.join("tmp").is_dir());
                 (made.cwd, made.env, made.rules.write)
             })
@@ -1177,7 +1190,13 @@ pub(super) mod tests {
         let log = opened(&dir);
         homed(&dir, &forge, &[443]).unwrap();
         let asked = workload(&["git", "config", "--get", "duck.pond-0a1b2c3d.node"]);
-        let launched = launch(&shell_machine(), &dir, &asked, &log, Wrapping::Bare);
+        let launched = launch(
+            &shell_machine(),
+            &dir,
+            &asked,
+            &log,
+            Wrapping::Bare { cache: None },
+        );
         let Some((child, kill)) = started(launched) else {
             return;
         };
@@ -1198,7 +1217,13 @@ pub(super) mod tests {
         let script = "echo \"$GREETING\"; echo \"home=$HOME cargo=$CARGO_MANIFEST_DIR\"; \
                       echo made > \"$OUT/x\"; exit 3";
         let shell = workload(&["sh", "-c", script]);
-        let launched = launch(&shell_machine(), &dir, &shell, &log, Wrapping::Bare);
+        let launched = launch(
+            &shell_machine(),
+            &dir,
+            &shell,
+            &log,
+            Wrapping::Bare { cache: None },
+        );
         let Some((child, kill)) = started(launched) else {
             return;
         };
@@ -1233,7 +1258,13 @@ pub(super) mod tests {
         let log = opened(&dir);
         let script = "tail -f /dev/null & wait";
         let shell = workload(&["sh", "-c", script]);
-        let launched = launch(&shell_machine(), &dir, &shell, &log, Wrapping::Bare);
+        let launched = launch(
+            &shell_machine(),
+            &dir,
+            &shell,
+            &log,
+            Wrapping::Bare { cache: None },
+        );
         let Some((child, kill)) = started(launched) else {
             return;
         };
@@ -1250,7 +1281,13 @@ pub(super) mod tests {
         let dir = root.path().join("3-1");
         let log = opened(&dir);
         let shell = workload(&["sh", "-c", "tail -f /dev/null & wait"]);
-        let launched = launch(&shell_machine(), &dir, &shell, &log, Wrapping::Bare);
+        let launched = launch(
+            &shell_machine(),
+            &dir,
+            &shell,
+            &log,
+            Wrapping::Bare { cache: None },
+        );
         let Some((child, kill)) = started(launched) else {
             return;
         };
@@ -1282,7 +1319,13 @@ pub(super) mod tests {
             ("THEIRS".into(), other.display().to_string()),
             ("MACHINE".into(), std::process::id().to_string()),
         ];
-        let launched = launch(&shell_machine(), &dir, &shell, &log, Wrapping::Bare);
+        let launched = launch(
+            &shell_machine(),
+            &dir,
+            &shell,
+            &log,
+            Wrapping::Bare { cache: None },
+        );
         let Some((child, kill)) = started(launched) else {
             return;
         };
@@ -1468,7 +1511,7 @@ pub(super) mod tests {
             helper: remote.clone(),
             ..shell_machine()
         };
-        let read = rules(dir, &machine, Some(&folder)).read;
+        let read = rules(dir, &dir.join("cache"), &machine, Some(&folder)).read;
         assert!(read.contains(&remote), "{read:?}");
         assert!(
             !read.contains(&home),

@@ -186,6 +186,7 @@ pub fn full_total(text: &str) -> Option<u64> {
     field(full, "total")?.parse().ok()
 }
 
+#[cfg(not(target_os = "macos"))]
 pub fn tree_resident(group: u32) -> Option<u64> {
     let page = rustix::param::page_size() as u64;
     let mut pages = 0u64;
@@ -201,6 +202,7 @@ pub fn tree_resident(group: u32) -> Option<u64> {
     (seen > 0).then_some(pages.saturating_mul(page))
 }
 
+#[cfg(not(target_os = "macos"))]
 fn tree(group: u32) -> Vec<u32> {
     let mut pids = Vec::new();
     let mut next = vec![group];
@@ -211,6 +213,7 @@ fn tree(group: u32) -> Vec<u32> {
     pids
 }
 
+#[cfg(not(target_os = "macos"))]
 fn children(pid: u32) -> Vec<u32> {
     let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
         return Vec::new();
@@ -225,6 +228,40 @@ fn children(pid: u32) -> Vec<u32> {
         );
     }
     children
+}
+
+#[cfg(target_os = "macos")]
+const PROC_PGRP_ONLY: u32 = 2;
+
+#[cfg(target_os = "macos")]
+pub fn tree_resident(group: u32) -> Option<u64> {
+    let none = std::ptr::null_mut();
+    let room = unsafe { libc::proc_listpids(PROC_PGRP_ONLY, group, none, 0) };
+    let slots = usize::try_from(room).ok()? / std::mem::size_of::<libc::pid_t>();
+    let mut pids: Vec<libc::pid_t> = vec![0; slots + 1];
+    let bytes = libc::c_int::try_from(pids.len() * std::mem::size_of::<libc::pid_t>()).ok()?;
+    let listed =
+        unsafe { libc::proc_listpids(PROC_PGRP_ONLY, group, pids.as_mut_ptr().cast(), bytes) };
+    let listed = usize::try_from(listed).ok()? / std::mem::size_of::<libc::pid_t>();
+    let resident: Vec<u64> = (pids.iter().take(listed))
+        .filter(|pid| **pid > 0)
+        .filter_map(|pid| task_resident(*pid))
+        .collect();
+    (!resident.is_empty()).then(|| {
+        resident
+            .iter()
+            .fold(0u64, |sum, bytes| sum.saturating_add(*bytes))
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn task_resident(pid: libc::pid_t) -> Option<u64> {
+    // SAFETY: proc_taskinfo is plain data, and all zeros is a valid one to be filled.
+    let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+    let size = libc::c_int::try_from(std::mem::size_of::<libc::proc_taskinfo>()).ok()?;
+    let into = (&mut info as *mut libc::proc_taskinfo).cast();
+    let filled = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTASKINFO, 0, into, size) };
+    (filled == size).then_some(info.pti_resident_size)
 }
 
 #[cfg(test)]

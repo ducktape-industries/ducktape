@@ -1,7 +1,7 @@
 //! `halo`: the light end of a ducktape network, holding no consensus and no state: it reaches the
 //! network through a member, serves its computer's programs the node API, and runs what its owner
 //! placed on it.
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -113,28 +113,26 @@ struct Confine {
     command: Vec<OsString>,
 }
 
+#[cfg(target_os = "macos")]
+#[derive(Parser)]
+#[command(name = "halo keep")]
+struct Keep {
+    #[arg(long)]
+    parent: u32,
+    #[arg(last = true, required = true)]
+    command: Vec<OsString>,
+}
+
 fn main() -> ExitCode {
     if let Some(code) = git_remote_duck::helped() {
         return code;
     }
-    let confining = std::env::args_os()
-        .nth(1)
-        .is_some_and(|verb| verb == "confine");
-    let done = match confining {
-        true => {
-            let asked = Confine::parse_from(std::env::args_os().skip(1));
-            let Confine {
-                read,
-                write,
-                connect,
-                listen,
-                own_net,
-                env,
-                command,
-            } = asked;
-            halo_node::confine(read, write, connect, listen, own_net, env, command)
-        }
-        false => execute(Cli::parse()),
+    let verb = std::env::args_os().nth(1);
+    let done = match verb.as_deref().and_then(OsStr::to_str) {
+        Some("confine") => confined(Confine::parse_from(std::env::args_os().skip(1))),
+        #[cfg(target_os = "macos")]
+        Some("keep") => kept(Keep::parse_from(std::env::args_os().skip(1))),
+        _ => execute(Cli::parse()),
     };
     match done {
         Ok(()) => ExitCode::SUCCESS,
@@ -143,6 +141,25 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn confined(asked: Confine) -> Result<(), String> {
+    let Confine {
+        read,
+        write,
+        connect,
+        listen,
+        own_net,
+        env,
+        command,
+    } = asked;
+    halo_node::confine(read, write, connect, listen, own_net, env, command)
+}
+
+#[cfg(target_os = "macos")]
+fn kept(asked: Keep) -> Result<(), String> {
+    let Keep { parent, command } = asked;
+    halo_node::keep(parent, command).map(|never| match never {})
 }
 
 fn execute(cli: Cli) -> Result<(), String> {
