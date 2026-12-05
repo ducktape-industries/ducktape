@@ -1,0 +1,195 @@
+//! What a node and the founding.wasm a pack ships say to each other: the node hands each answer to
+//! the wasm's NEXT export and takes back the next request with the founding's progress.
+
+use crate::{BlobId, BorshDeserialize, BorshSchema, BorshSerialize, Outcome, Refusal};
+
+/// The file a pack's founding folder holds the procedure in.
+pub const FILE: &str = "founding.wasm";
+/// The contract this module defines. A node runs a founding.wasm whose LEVEL is at most its own and
+/// refuses a higher one before the first request; each new variant raises it by one.
+pub const LEVEL: u32 = 1;
+/// `founding_level() -> u32`: the LEVEL the wasm was built against.
+pub const LEVEL_EXPORT: &str = "founding_level";
+/// `founding_alloc(len: u32) -> u32`: a buffer of len bytes in MEMORY, owned by the wasm, which the
+/// node fills with one borsh Answer and passes to NEXT.
+pub const ALLOC: &str = "founding_alloc";
+/// `founding_next(ptr: u32, len: u32) -> u64`: takes back and frees the Answer buffer and answers
+/// `(ptr << 32) | len` of one borsh Next in MEMORY, owned by the wasm and valid until the next call.
+pub const NEXT: &str = "founding_next";
+/// The wasm's exported linear memory.
+pub const MEMORY: &str = "memory";
+
+/// What the node knows as it starts a founding.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+pub struct Start {
+    pub node: Vec<u8>,
+    pub halo: Vec<String>,
+    pub founded: Option<Founded>,
+}
+
+/// A network this node founded already: its name, when, and the founder's key.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+pub struct Founded {
+    pub network: String,
+    pub founded: u64,
+    pub founder: Vec<u8>,
+}
+
+/// What the node hands the wasm: how the founding starts, or the answer to its last request.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+pub enum Answer {
+    /// The founding starts.
+    Start(Start),
+    /// The chain's answer to a Query.
+    Queried(Result<Vec<u8>, Refusal>),
+    /// What a Send's op did on the chain.
+    Sent(Outcome),
+    /// The person's answer to an Ask.
+    Answered(Reply),
+    /// The founding time the node chose and the founder's public key for it.
+    Keyed(Key),
+    /// What Found did.
+    Genesis(Result<Genesis, String>),
+    /// The blobs a Put made, in the order of its paths.
+    Put(Result<Vec<BlobId>, String>),
+    /// The node key's consent to an account.
+    Consented(Result<Consent, String>),
+}
+
+/// The founding time and the founder's public key bound to it.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+pub struct Key {
+    pub founded: u64,
+    pub founder: Vec<u8>,
+}
+
+/// A founded network's node key, halo key and what the founder's node reads.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+pub struct Genesis {
+    pub node: Vec<u8>,
+    pub halo: Vec<u8>,
+    pub read: Vec<String>,
+}
+
+/// The node key and its proof that it consents to the account.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+pub struct Consent {
+    pub key: Vec<u8>,
+    pub proof: Vec<u8>,
+}
+
+/// What the wasm gives back: the founding's progress and what it needs next.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+pub struct Next {
+    pub progress: Vec<Step>,
+    pub request: Request,
+}
+
+/// One step of the founding as a person sees it.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+pub struct Step {
+    pub title: String,
+    pub caption: String,
+    pub progress: Progress,
+}
+
+/// Where a step stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+pub enum Progress {
+    /// Not started.
+    Waiting,
+    /// Under way.
+    Running,
+    /// Done.
+    Done,
+    /// Stopped.
+    Failed,
+}
+
+/// What the wasm needs next.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+pub enum Request {
+    /// Ask a program a query, in its own encoding.
+    Query { program: String, query: Vec<u8> },
+    /// Send a program an op as the founder, signed on the founder's device.
+    Send { program: String, op: Vec<u8> },
+    /// Ask the person.
+    Ask(Input),
+    /// Choose the founding time and have the founder's device make its key for it.
+    FounderKey { network: String },
+    /// Make the genesis.
+    Found(Found),
+    /// Make blobs of the pack's files.
+    Put { kind: String, paths: Vec<String> },
+    /// The node key's consent to be added to the account.
+    NodeConsent {
+        account: u64,
+        generation: u64,
+        expires_at: u64,
+    },
+    /// The founding is done.
+    Done,
+    /// The founding stopped; the sentence says why.
+    Failed(String),
+}
+
+/// The genesis to make: the network, its founder and the params the pack's procedure built,
+/// by program.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+pub struct Found {
+    pub network: String,
+    pub founded: u64,
+    pub founder: Vec<u8>,
+    pub halo: String,
+    pub picked: Vec<String>,
+    pub params: Vec<(String, Vec<u8>)>,
+}
+
+/// One thing to ask the person.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+pub struct Input {
+    pub title: String,
+    pub caption: String,
+    pub kind: InputKind,
+}
+
+/// What kind of answer an Input takes.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+pub enum InputKind {
+    /// A line of text.
+    Text { default: String },
+    /// One choice, or several.
+    Choose { choices: Vec<Choice>, many: bool },
+    /// A model account the device signs in to and seals to this node key.
+    ModelAccount { node: Vec<u8> },
+}
+
+/// One choice an Input offers.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+pub struct Choice {
+    pub id: String,
+    pub title: String,
+    pub caption: String,
+    pub chosen: bool,
+}
+
+/// The person's answer to an Input.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+pub enum Reply {
+    /// The text written.
+    Text(String),
+    /// The ids chosen.
+    Chosen(Vec<String>),
+    /// The model account made, sealed to the node key asked for.
+    ModelAccount(ModelAccount),
+}
+
+/// A model account sealed to a node.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+pub struct ModelAccount {
+    pub provider: String,
+    pub name: String,
+    pub base: String,
+    pub kind: String,
+    pub sealed: Vec<u8>,
+}

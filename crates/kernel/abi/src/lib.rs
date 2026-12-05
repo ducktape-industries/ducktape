@@ -4,6 +4,7 @@ use borsh::{BorshDeserialize, BorshSchema, BorshSerialize};
 
 pub mod carrier;
 pub mod chain;
+pub mod founding;
 pub mod kernel;
 pub mod prove;
 pub mod session;
