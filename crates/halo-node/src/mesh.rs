@@ -13,7 +13,7 @@ use std::sync::Arc;
 use abi::Roles;
 use abi::chain::RECENT;
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
-use futures::{Stream, StreamExt as _};
+use futures::{Stream, StreamExt};
 use halo::{Class, Halo, Seat};
 use halo_lane::LANE as HALO_LANE;
 use node_client::wire::Change;
@@ -98,9 +98,13 @@ impl Mesh {
             let mut linked = relay.as_ref().map(|relay| self.halo.link_changes(relay));
             let mut told = relay.as_ref().map(|relay| self.halo.told_lanes(relay));
             let mut written = match self.round(&client).await {
-                Ok(written) => {
+                Ok(Round::Seated(written)) => {
                     failed_rounds = 0;
                     Some(written)
+                }
+                Ok(Round::Unread) => {
+                    failed_rounds = 0;
+                    None
                 }
                 Err(error) => {
                     failed_rounds += 1;
@@ -127,14 +131,14 @@ impl Mesh {
         }
     }
 
-    async fn round(&mut self, client: &Client) -> Result<Written> {
+    async fn round(&mut self, client: &Client) -> Result<Round> {
         let status = client.status().await?;
         let written = seating_written(client, &status.roles).await?;
-        let unread = match seating(client, &self.key, &status).await {
+        let round = match seating(client, &self.key, &status).await {
             Ok(seating) => {
                 self.book.add(seating.seats);
                 self.chain = Some(seating.lanes);
-                None
+                Round::Seated(written)
             }
             Err(error) => {
                 tracing::debug!(
@@ -143,7 +147,7 @@ impl Mesh {
                     %error,
                     "the halo could not read the chain's members or lanes; it dials the relays it knows"
                 );
-                Some(error)
+                Round::Unread
             }
         };
         let seats = self.seats();
@@ -169,10 +173,7 @@ impl Mesh {
         if let Some(relay) = self.through.borrow().clone() {
             self.book.served(&relay);
         }
-        match unread {
-            Some(error) => Err(error.into()),
-            None => Ok(written),
-        }
+        Ok(round)
     }
 
     fn serve(&mut self) {
@@ -452,13 +453,19 @@ async fn ways_back(
 
 type Writes = Pin<Box<dyn Stream<Item = node_client::Result<Change>> + Send>>;
 
-type Written = [Writes; 2];
+type Written = [Writes; 3];
+
+enum Round {
+    Seated(Written),
+    Unread,
+}
 
 async fn seating_written(client: &Client, roles: &Roles) -> Result<Written> {
     let [validators, halo] = roles_the_seating_reads();
+    let bindings = writes(client, roles, abi::role::PROGRAMS).await?;
     let validators = writes(client, roles, validators).await?;
     let halo = writes(client, roles, halo).await?;
-    Ok([validators, halo])
+    Ok([bindings, validators, halo])
 }
 
 async fn writes(client: &Client, roles: &Roles, role: &str) -> Result<Writes> {
@@ -473,8 +480,8 @@ async fn writes(client: &Client, roles: &Roles, role: &str) -> Result<Writes> {
 
 async fn next_round(client: &Client, written: Option<&mut Written>, failed_rounds: u64) {
     match written {
-        Some([validators, halo]) => {
-            let _ = futures::future::select(validators.next(), halo.next()).await;
+        Some(written) => {
+            let _ = futures::future::select_all(written.iter_mut().map(StreamExt::next)).await;
         }
         None => {
             let waited = blocks_before_the_next_round(failed_rounds);
