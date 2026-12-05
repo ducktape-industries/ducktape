@@ -20,12 +20,8 @@ fn recorded(id: u64, peak: u64) -> Wanting {
     }
 }
 
-fn computer(held: usize) -> Computer {
-    Computer {
-        cores: 56,
-        held,
-        memory: Some(100 * GIB),
-    }
+fn computer(runs: usize) -> Computer {
+    Computer { runs }
 }
 
 fn admission(taken: &[u64], verdict: Verdict) -> Admission {
@@ -36,102 +32,35 @@ fn admission(taken: &[u64], verdict: Verdict) -> Admission {
 }
 
 #[test]
-fn a_node_takes_queued_runs_in_order_while_the_next_ones_cores_are_free() {
-    let queued = [
-        wanting(1, Some(16)),
-        wanting(2, Some(32)),
-        wanting(3, Some(16)),
-        wanting(4, Some(1)),
-    ];
+fn a_node_holding_no_run_takes_the_queues_first_alone() {
+    let queued: Vec<Wanting> = (1..=3).map(|id| wanting(id, None)).collect();
     assert_eq!(
         admitted(computer(0), &[], &queued),
-        admission(&[1, 2], Verdict::Full),
-        "the third would hold 64 of 56 cores, and the one behind it does not pass it"
-    );
-    assert_eq!(
-        admitted(computer(8), &[], &queued),
-        admission(&[1, 2], Verdict::Full)
-    );
-    assert_eq!(
-        admitted(computer(9), &[], &queued),
-        admission(&[1], Verdict::Full)
-    );
-    let small = [wanting(5, Some(4)), wanting(6, Some(4))];
-    assert_eq!(
-        admitted(computer(0), &[], &small),
-        admission(&[5, 6], Verdict::Took)
-    );
-}
-
-#[test]
-fn a_run_that_names_no_cores_or_more_than_the_computer_has_holds_every_core() {
-    let whole = [wanting(1, None), wanting(2, Some(1))];
-    assert_eq!(
-        admitted(computer(0), &[], &whole),
-        admission(&[1], Verdict::Full)
-    );
-    assert_eq!(
-        admitted(computer(1), &[], &whole),
-        admission(&[], Verdict::Full)
-    );
-    let more = [wanting(3, Some(500))];
-    assert_eq!(
-        admitted(computer(0), &[], &more),
-        admission(&[3], Verdict::Took)
-    );
-    assert_eq!(
-        admitted(computer(1), &[], &more),
-        admission(&[], Verdict::Full)
-    );
-}
-
-#[test]
-fn claimed_runs_not_started_yet_hold_their_cores_as_started_runs_do() {
-    let queued = [wanting(1, Some(8))];
-    let claimed = [wanting(9, Some(48))];
-    assert_eq!(
-        admitted(computer(0), &claimed, &queued),
         admission(&[1], Verdict::Took)
     );
+}
+
+#[test]
+fn a_node_holding_a_run_takes_none() {
+    let queued = [wanting(1, None)];
     assert_eq!(
-        admitted(computer(1), &claimed, &queued),
-        admission(&[], Verdict::Full)
+        admitted(computer(1), &[], &queued),
+        admission(&[], Verdict::Holding)
     );
-    let whole = [wanting(9, None)];
+    let claimed = [wanting(9, None)];
     assert_eq!(
-        admitted(computer(0), &whole, &queued),
-        admission(&[], Verdict::Full)
+        admitted(computer(0), &claimed, &queued),
+        admission(&[], Verdict::Holding),
+        "a claimed run not started yet is held"
     );
 }
 
 #[test]
-fn a_requeued_run_waits_for_available_memory_to_cover_the_peak_it_was_evicted_at() {
-    let tight = Computer {
-        memory: Some(35 * GIB),
-        ..computer(4)
-    };
-    let evicted = [recorded(1, 40 * GIB), wanting(2, Some(1))];
+fn the_cores_and_peak_a_run_names_are_not_read() {
+    let named = [recorded(1, 1000 * GIB), wanting(2, Some(500))];
     assert_eq!(
-        admitted(tight, &[], &evicted),
-        admission(&[2], Verdict::Took),
-        "the run behind it is taken meanwhile"
-    );
-    let two = [recorded(3, 20 * GIB), recorded(4, 20 * GIB)];
-    assert_eq!(
-        admitted(tight, &[], &two),
-        admission(&[3], Verdict::Took),
-        "each taken peak comes off the memory the next is weighed against"
-    );
-    let lone = [recorded(5, 40 * GIB)];
-    assert_eq!(admitted(tight, &[], &lone), admission(&[], Verdict::Short));
-    let holding_nothing = Computer {
-        memory: Some(35 * GIB),
-        ..computer(0)
-    };
-    assert_eq!(
-        admitted(holding_nothing, &[], &evicted),
-        admission(&[1, 2], Verdict::Took),
-        "a computer that holds nothing takes it whatever its peak"
+        admitted(computer(0), &[], &named),
+        admission(&[1], Verdict::Took)
     );
 }
 

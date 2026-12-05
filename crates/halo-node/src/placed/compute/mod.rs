@@ -3,7 +3,6 @@
 pub(crate) mod backend;
 pub(crate) mod cache;
 pub(crate) mod cgroup;
-pub(crate) mod cores;
 pub(crate) mod decide;
 pub(crate) mod group;
 pub(crate) mod load;
@@ -20,7 +19,6 @@ pub(crate) struct Machine {
     pub(crate) toolchains: std::collections::BTreeMap<String, std::path::PathBuf>,
     pub(crate) group: Option<std::sync::Arc<cgroup::Group>>,
     pub(crate) helper: std::path::PathBuf,
-    pub(crate) cores: Vec<usize>,
 }
 
 pub(crate) fn blob_text(id: &abi::BlobId) -> String {

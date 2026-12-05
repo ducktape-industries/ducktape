@@ -22,7 +22,6 @@ use super::compute::Talk;
 use super::compute::backend::log_end;
 use super::compute::cache::Cache;
 use super::compute::cgroup::Eviction;
-use super::compute::cores;
 use super::compute::decide::{Ending, last_line};
 use super::compute::load::{
     self, Admission, Computer, Evictable, Pressure, Stall, Tracked, Verdict,
@@ -59,7 +58,6 @@ struct Table {
     confined: Mutex<BTreeMap<Key, Arc<Confining>>>,
     caches: Mutex<BTreeMap<String, Arc<Cache>>>,
     count: AtomicU64,
-    cores: Result<Arc<cores::Pool>, String>,
     told: Mutex<Option<Verdict>>,
     stall: Mutex<Stall>,
     eviction: Eviction,
@@ -142,7 +140,6 @@ impl Processes {
             confined: Mutex::default(),
             caches: Mutex::default(),
             count: AtomicU64::new(0),
-            cores: cores::Pool::opened(),
             told: Mutex::default(),
             stall: Mutex::default(),
             eviction,
@@ -255,17 +252,11 @@ impl Processes {
         tracked: Tracked,
     ) -> Result<Started, Refusal> {
         let group = self.0.eviction.placing().map_err(failed)?;
-        let pool = (self.0.cores.as_ref())
-            .map_err(|why| failed(format!("this computer runs no confined work: {why}")))?;
-        let wanted = cores::wanted(&confined.workload)
-            .map_err(|why| Refusal::new(reason::INVALID_INPUT, why))?;
-        let count = cores::held_by(wanted, pool.cores());
         let tracked = Arc::new(tracked);
         let root = dir.join("compute");
         super::compute::group::private_root(&root)
             .map_err(|error| failed(format!("the runs' folder is not private: {error}")))?;
         let cache = self.cache_of(service, &root, confined.cache_bound)?;
-        let holding = pool.ask(count);
         let id = self.numbered();
         let log = root.join("runs").join(&confined.name).join("log");
         let (said, mut heard) = watch::channel(Heard::Phase(Phase::Placing));
@@ -279,7 +270,7 @@ impl Processes {
             group,
             tracked: tracked.clone(),
         };
-        tokio::spawn(confined_run::driven(asked, holding, said, stopped));
+        tokio::spawn(confined_run::driven(asked, said, stopped));
         let run = Confining {
             placement,
             heard: tokio::sync::Mutex::new(heard),
@@ -339,23 +330,20 @@ impl Processes {
     }
 
     fn admitted(&self, unstarted: &[Wanting], queued: &[Wanting]) -> Vec<u64> {
-        let computer = match &self.0.cores {
-            Ok(pool) => Some(Computer {
-                cores: pool.cores(),
-                held: pool.held(),
-                memory: load::memory_available(),
-            }),
-            Err(_) => None,
+        let computer = Computer {
+            runs: self.held_runs(),
         };
-        let admission = match computer {
-            Some(computer) => load::admitted(computer, unstarted, queued),
-            None => Admission::blind(),
-        };
+        let admission = load::admitted(computer, unstarted, queued);
         self.told(computer, &admission);
         admission.taken
     }
 
-    fn told(&self, computer: Option<Computer>, admission: &Admission) {
+    fn held_runs(&self) -> usize {
+        let confining = self.confining();
+        confining.values().filter(|run| run.tracked.holds()).count()
+    }
+
+    fn told(&self, computer: Computer, admission: &Admission) {
         let mut told = self.0.told.lock().unwrap_or_else(PoisonError::into_inner);
         let same = *told == Some(admission.verdict) && admission.taken.is_empty();
         if same {

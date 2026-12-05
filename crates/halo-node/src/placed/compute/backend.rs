@@ -13,7 +13,6 @@ use tokio::process::{Child, Command};
 use tokio::sync::oneshot;
 
 use super::cache::Caching;
-use super::cores;
 use super::decide::{End, Ending};
 use super::out::Packed;
 use super::wrap::{self, Overlay};
@@ -919,7 +918,6 @@ pub fn launch(
     if let Some(group) = &machine.group {
         group.join(&mut command);
     }
-    cores::pin(&mut command, &machine.cores);
     let child = command
         .spawn()
         .map_err(|error| format!("{started} does not start: {error}"))?;
@@ -959,7 +957,6 @@ fn prepared(
     env.push(("HOME".into(), tmp.clone().into_os_string()));
     env.push(("TMPDIR".into(), tmp.into_os_string()));
     env.push(("RES_OPTIONS".into(), "use-vc".into()));
-    env.extend(cores::env(machine.cores.len()));
     let asked = workload.env.iter();
     env.extend(asked.map(|(name, value)| (name.clone(), value.into())));
     env.push(("OUT".into(), at.join("out").into_os_string()));
@@ -1120,7 +1117,6 @@ pub(super) mod tests {
             toolchains: BTreeMap::new(),
             group: None,
             helper: PathBuf::from("/usr/local/bin/git-remote-duck"),
-            cores: cores::computer().unwrap(),
         }
     }
 
@@ -1227,34 +1223,6 @@ pub(super) mod tests {
                 .permissions()
                 .mode();
             assert_eq!(mode & 0o077, 0, "a run writes under umask 077");
-        }
-    }
-
-    #[tokio::test]
-    async fn a_run_runs_on_the_cores_it_holds_with_as_many_cargo_jobs_and_test_threads() {
-        let root = tempfile::tempdir().unwrap();
-        let dir = root.path().join("1-1");
-        let log = opened(&dir);
-        let script = "echo \"$CARGO_BUILD_JOBS $RUST_TEST_THREADS\"; nproc";
-        let mut shell = workload(&["sh", "-c", script]);
-        shell.env.push(("RUST_TEST_THREADS".into(), "7".into()));
-        let machine = Machine {
-            cores: cores::computer().unwrap()[..1].to_vec(),
-            ..shell_machine()
-        };
-        let launched = launch(&machine, &dir, &shell, &log, Wrapping::Bare);
-        let Some((child, kill)) = started(launched) else {
-            return;
-        };
-        let (_kept, stop) = oneshot::channel();
-        let (end, _) = wait(child, kill, stop).await;
-        let logged = std::fs::read_to_string(dir.join("log")).unwrap();
-        assert_eq!(end, End::Exited(0), "{logged}");
-        let lines: Vec<&str> = logged.lines().collect();
-        assert_eq!(lines[0], "1 7", "the run's own env names its test threads");
-        #[cfg(target_os = "linux")]
-        {
-            assert_eq!(lines[1], "1", "it runs on the one core it holds");
         }
     }
 

@@ -1,20 +1,14 @@
-//! Which queued runs this computer takes and which it evicts: runs are taken in queue order while
-//! the next one's cores are free and available memory covers its recorded peak, if any, and a
-//! memory stall evicts the newest evictable run once.
+//! Which queued run this computer takes and which it evicts: the queue's first covered run, only
+//! while it holds none, and a memory stall evicts the newest evictable run once.
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use abi::role::halo::Wanting;
 
-use super::cores;
-
-/// The computer as an ask weighs it: its cores, the cores its runs hold and its available memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Computer {
-    pub cores: usize,
-    pub held: usize,
-    pub memory: Option<u64>,
+    pub runs: usize,
 }
 
 #[derive(Debug)]
@@ -55,6 +49,10 @@ impl Tracked {
         self.started.get().is_some() && self.waited.get().is_none()
     }
 
+    pub fn holds(&self) -> bool {
+        self.waited.get().is_none()
+    }
+
     pub fn group(&self) -> Option<u32> {
         self.started.get().copied().flatten()
     }
@@ -71,14 +69,10 @@ impl Tracked {
 /// Why an ask took what it took.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
-    /// It reached the queue's end having taken the runs it names.
+    /// It held no run and took the queue's first.
     Took,
-    /// It stopped at a run that holds more cores than are free.
-    Full,
-    /// It reached the queue's end taking none, each run waiting for memory to cover its peak.
-    Short,
-    /// It knows none of the computer's cores, so it takes nothing.
-    Blind,
+    /// It holds a run, so it takes none.
+    Holding,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,68 +81,19 @@ pub struct Admission {
     pub verdict: Verdict,
 }
 
-impl Admission {
-    pub fn blind() -> Admission {
-        Admission {
-            taken: Vec::new(),
-            verdict: Verdict::Blind,
-        }
-    }
-}
-
-struct Room {
-    cores: usize,
-    memory: Option<u64>,
-    holds_nothing: bool,
-}
-
-impl Room {
-    fn covers(&self, peak: Option<u64>) -> bool {
-        match (peak, self.memory) {
-            (Some(peak), Some(memory)) => self.holds_nothing || memory >= peak,
-            _ => true,
-        }
-    }
-
-    fn after(self, cores: usize, peak: Option<u64>) -> Room {
-        let taken_memory = peak.unwrap_or(0);
-        Room {
-            cores: self.cores.saturating_sub(cores),
-            memory: self
-                .memory
-                .map(|memory| memory.saturating_sub(taken_memory)),
-            holds_nothing: false,
-        }
-    }
-}
-
 pub fn admitted(computer: Computer, unstarted: &[Wanting], queued: &[Wanting]) -> Admission {
-    let holds = |wanting: &Wanting| cores::held_by(wanting.cores, computer.cores);
-    let claimed = computer.held + unstarted.iter().map(holds).sum::<usize>();
-    let mut room = Room {
-        cores: computer.cores.saturating_sub(claimed),
-        memory: computer.memory,
-        holds_nothing: claimed == 0,
-    };
-    let mut taken = Vec::new();
-    for wanting in queued {
-        let cores = holds(wanting);
-        let its_cores_are_free = cores <= room.cores;
-        if !its_cores_are_free {
-            let verdict = Verdict::Full;
-            return Admission { taken, verdict };
-        }
-        if !room.covers(wanting.peak) {
-            continue;
-        }
-        taken.push(wanting.id);
-        room = room.after(cores, wanting.peak);
+    let holds_none = computer.runs == 0 && unstarted.is_empty();
+    let first = queued.first().map(|wanting| wanting.id);
+    match first.filter(|_| holds_none) {
+        Some(id) => Admission {
+            taken: vec![id],
+            verdict: Verdict::Took,
+        },
+        None => Admission {
+            taken: Vec::new(),
+            verdict: Verdict::Holding,
+        },
     }
-    let verdict = match taken.is_empty() {
-        true => Verdict::Short,
-        false => Verdict::Took,
-    };
-    Admission { taken, verdict }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -229,15 +174,6 @@ fn stalled_since(before: Pressure, now: Pressure, running: &[Evictable]) -> (Sta
         evicting,
     };
     (next, evicting)
-}
-
-pub fn memory_available() -> Option<u64> {
-    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let line = meminfo
-        .lines()
-        .find_map(|line| line.strip_prefix("MemAvailable:"))?;
-    let kib: u64 = line.split_whitespace().next()?.parse().ok()?;
-    Some(kib.saturating_mul(1024))
 }
 
 fn field<'a>(line: &'a str, name: &str) -> Option<&'a str> {
