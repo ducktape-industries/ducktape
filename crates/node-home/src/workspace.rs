@@ -22,6 +22,7 @@ const HALO_NODE: &str = "halo-node.toml";
 const OPERATOR: &str = "operator";
 const NODE: &str = "node.toml";
 const STAMP: &str = "contract";
+const FOUNDING: &str = "open-founding";
 const APPLIED_FILES: [&str; 3] = [ANCHOR, HTTP, STAMP];
 const UNSTAMPED: Stamp = Stamp {
     contract: 9,
@@ -199,6 +200,27 @@ impl Workspace {
         let text = std::fs::read_to_string(&path)?;
         node_seal::SetupCode::parse(text.trim())
             .map_err(|_| Error::Corrupt(format!("{SETUP_CODE} holds no setup code")))
+    }
+
+    pub fn write_founding(&self, record: &[u8]) -> Result<()> {
+        write_private(&self.dir.join(FOUNDING), record)?;
+        Ok(())
+    }
+
+    pub fn founding(&self) -> Result<Option<Vec<u8>>> {
+        match std::fs::read(self.dir.join(FOUNDING)) {
+            Ok(record) => Ok(Some(record)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub fn forget_founding(&self) -> Result<()> {
+        let removed = std::fs::remove_file(self.dir.join(FOUNDING));
+        match removed {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+            Err(_) | Ok(()) => Ok(()),
+        }
     }
 
     pub fn forget_setup_code(&self) -> Result<()> {

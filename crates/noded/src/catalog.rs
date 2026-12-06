@@ -20,18 +20,6 @@ mod shape;
 const FILE: &str = "catalog.toml";
 const GUEST: &str = ".halo.wasm";
 const MANIFESTS: [&str; 2] = ["agent-ready.toml", "founding.toml"];
-const SYSTEM: [&str; 10] = [
-    "programs",
-    "validators",
-    "identity",
-    "blobs",
-    "awaits",
-    "halo",
-    "scheduler",
-    "access",
-    "ownership",
-    "egress",
-];
 
 #[derive(Debug, Deserialize)]
 pub struct Catalog {
@@ -59,7 +47,7 @@ impl Entry {
     fn required(&self) -> bool {
         self.roles
             .iter()
-            .any(|role| SYSTEM.contains(&role.as_str()))
+            .any(|role| abi::role::REQUIRED.contains(&role.as_str()))
     }
 }
 
@@ -151,7 +139,14 @@ impl Shelf {
         &self,
         asked: &[blob::contract::Entry],
     ) -> std::result::Result<Vec<u8>, Refusal> {
-        let mut body = Vec::new();
+        Ok(self.framed_each(asked)?.concat())
+    }
+
+    pub fn framed_each(
+        &self,
+        asked: &[blob::contract::Entry],
+    ) -> std::result::Result<Vec<Vec<u8>>, Refusal> {
+        let mut framed = Vec::new();
         for wanted in asked {
             let Some((_, path)) = self.codes.iter().find(|(entry, _)| entry == wanted) else {
                 return Err(Refusal::new(
@@ -165,9 +160,9 @@ impl Shelf {
                     format!("{}: {error}", path.display()),
                 )
             })?;
-            body.extend(blob::frame(host::CODE_KIND, &code)?);
+            framed.push(blob::frame(host::CODE_KIND, &code)?);
         }
-        Ok(body)
+        Ok(framed)
     }
 }
 

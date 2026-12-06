@@ -238,6 +238,10 @@ fn router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
         .merge(blob_reads)
         .merge(chain_reads)
         .fallback_service(node_home::page_service(&daemon.dir));
+    let routes = match &daemon.founding {
+        Some(open) => routes.merge(open.route()),
+        None => routes,
+    };
     let routes = match daemon.forked() {
         true => routes
             .route(route::FORK_AS, post(fork_as::<E>))

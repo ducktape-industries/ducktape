@@ -1890,7 +1890,10 @@ fn set_up_first(
         match ended {
             Some(set_up) => {
                 let set_up = set_up.sentence()?;
-                workspace.forget_setup_code().sentence()?;
+                let founding_goes_on = workspace.founding().sentence()?.is_some();
+                if !founding_goes_on {
+                    workspace.forget_setup_code().sentence()?;
+                }
                 print!("{}", set_up_here(&ink, &set_up));
                 Ok::<Option<noded::SetUp>, String>(Some(set_up))
             }

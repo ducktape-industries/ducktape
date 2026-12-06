@@ -1,12 +1,14 @@
 //! A workspace that has neither founded nor joined a network: the node prints a setup code and
-//! answers only setup asks, each sealed under that code, until an app founds a network with its
-//! key as the founder, or joins one with this node as a halo node and its key as the operator.
+//! answers only setup asks, each sealed under that code, until a founding makes the genesis with an
+//! app's key as the founder, or an app joins this node to a network as a halo node.
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener as Bound, UdpSocket};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 
 use abi::Refusal;
+use abi::founding::{Founded, Start};
 
 use axum::Router;
 use axum::body::Bytes;
@@ -20,6 +22,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::catalog::Shelf;
 use crate::catalog::online::Online;
+use crate::founder::{Ended, Founder, Node};
 use crate::founding::{Founding, Validator};
 use crate::wire::{Found, Join, SetupAnswer, SetupAsk, route};
 use crate::{Context, Error, Result};
@@ -44,10 +47,20 @@ pub enum SetUp {
 
 type Asked = (SetupAsk, oneshot::Sender<SetupAnswer>);
 
+type Running<'a> = Pin<Box<dyn Future<Output = Founded> + 'a>>;
+
 #[derive(Clone)]
 struct Channel {
     code: SetupCode,
     asks: mpsc::Sender<Asked>,
+}
+
+/// What the setup loop heard next.
+enum Heard {
+    /// An ask an app sent.
+    Asked(Asked),
+    /// The founding made its genesis.
+    Founded(Founded),
 }
 
 pub async fn set_up<E: Context>(
@@ -86,8 +99,28 @@ pub async fn set_up<E: Context>(
         crate::catalog::online::published(),
         workspace.dir(),
     ));
+    workspace.forget_founding()?;
+    let founder = Arc::new(Founder::new(context.next_u64()));
+    let mut founding: Option<Running<'_>> = None;
     let mut set_up = None;
-    while let Some((ask, reply)) = asked.recv().await {
+    loop {
+        let heard = tokio::select! {
+            asked = asked.recv() => match asked {
+                Some(asked) => Heard::Asked(asked),
+                None => break,
+            },
+            founded = founded(&mut founding) => Heard::Founded(founded),
+        };
+        let (ask, reply) = match heard {
+            Heard::Asked(asked) => asked,
+            Heard::Founded(founded) => {
+                set_up = Some(SetUp::Founded {
+                    network: founded.found.network,
+                    halo: founded.found.halo,
+                });
+                break;
+            }
+        };
         let answer = match ask {
             SetupAsk::Facts => facts.clone(),
             SetupAsk::Found(asked) => {
@@ -95,7 +128,7 @@ pub async fn set_up<E: Context>(
                     network: asked.network.clone(),
                     halo: asked.halo.clone(),
                 };
-                match founded(&context, workspace, programs, &online, &node, asked).await {
+                match founded_as_asked(&context, workspace, programs, &online, &node, asked).await {
                     Ok(answer) => {
                         set_up = Some(named);
                         answer
@@ -135,6 +168,31 @@ pub async fn set_up<E: Context>(
                 });
                 continue;
             }
+            SetupAsk::Watch(_)
+            | SetupAsk::Answer(_)
+            | SetupAsk::Keyed(_)
+            | SetupAsk::Signed(_)
+            | SetupAsk::Restart => {
+                if founding.is_none() {
+                    let started = run_founding(
+                        &founder,
+                        &context,
+                        workspace,
+                        programs,
+                        &online,
+                        identity.clone(),
+                        candidates(halo),
+                    );
+                    founding = Some(Box::pin(started));
+                }
+                let founder = founder.clone();
+                tokio::spawn(async move {
+                    let answer = founder.answer(ask).await;
+                    let refused = || SetupAnswer::Refused("this ask is not a founder's".to_owned());
+                    reply.send(answer.unwrap_or_else(refused)).ok();
+                });
+                continue;
+            }
         };
         let done = matches!(
             answer,
@@ -145,6 +203,8 @@ pub async fn set_up<E: Context>(
             break;
         }
     }
+    founder.close();
+    drop(founding);
     stop.send(()).ok();
     let served = serving
         .await
@@ -153,6 +213,50 @@ pub async fn set_up<E: Context>(
     set_up.ok_or_else(|| {
         Error::Setup("setup ended before a network was founded or joined".to_owned())
     })
+}
+
+async fn founded(founding: &mut Option<Running<'_>>) -> Founded {
+    match founding.as_mut() {
+        Some(founding) => founding.await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn run_founding<E: Context>(
+    founder: &Founder,
+    context: &E,
+    workspace: &Workspace,
+    programs: &Programs,
+    online: &Online,
+    key: PrivateKey,
+    halo: Vec<String>,
+) -> Founded {
+    let start = Start {
+        halo,
+        founded: None,
+    };
+    loop {
+        let ran = match fetched(programs, online.listed()).await {
+            Ok(folder) => {
+                let node = Node::before(
+                    context.child("founding"),
+                    workspace.clone(),
+                    &folder,
+                    key.clone(),
+                );
+                match node {
+                    Ok(node) => crate::founder::run(founder, &node, start.clone()).await,
+                    Err(why) => Err(why),
+                }
+            }
+            Err(error) => Err(error.to_string()),
+        };
+        match ran {
+            Ok(Ended::Found(founded)) => return founded,
+            Ok(Ended::Done) => std::future::pending::<()>().await,
+            Err(why) => founder.restarted(why).await,
+        }
+    }
 }
 
 async fn answer(State(channel): State<Channel>, body: Bytes) -> (StatusCode, Vec<u8>) {
@@ -196,7 +300,7 @@ fn candidates(halo: SocketAddr) -> Vec<String> {
     seen.iter().map(SocketAddr::to_string).collect()
 }
 
-async fn founded<E: Context>(
+async fn founded_as_asked<E: Context>(
     context: &E,
     workspace: &Workspace,
     programs: &Programs,
@@ -204,34 +308,62 @@ async fn founded<E: Context>(
     node: &[u8],
     asked: Found,
 ) -> Result<SetupAnswer> {
-    let founder_key = asked.founder.len() == 32;
+    let folder = std::fs::canonicalize(fetched(programs, online.listed()).await?)?;
+    let (founding, base) = founding_of(
+        &folder,
+        asked.network,
+        asked.time,
+        &asked.founder,
+        &asked.picked,
+        node,
+    )?;
+    let founding_context = context.child("found");
+    crate::run::founded(founding_context, workspace, founding, &base, &asked.halo).await?;
+    let (halo, read) = seated(context, workspace, &asked.founder)?;
+    Ok(SetupAnswer::Founded {
+        node: node.to_vec(),
+        halo,
+        read,
+    })
+}
+
+pub(crate) fn founding_of(
+    folder: &Path,
+    network: String,
+    time: u64,
+    founder: &[u8],
+    picked: &[String],
+    node: &[u8],
+) -> Result<(Founding, PathBuf)> {
+    let founder_key = founder.len() == 32;
     if !founder_key {
         return Err(Error::Setup(
             "the founder is an ed25519 public key, 32 bytes".to_owned(),
         ));
     }
-    let folder = std::fs::canonicalize(fetched(programs, online.listed()).await?)?;
-    let (mut founding, base) = Founding::read(&crate::catalog::manifest(&folder)?)?;
-    crate::catalog::Catalog::read(&folder)?.pick(&mut founding, &asked.picked)?;
-    founding.founder = Some(hex::encode(&asked.founder));
-    founding.network = asked.network;
-    founding.time = asked.time;
+    let (mut founding, base) = Founding::read(&crate::catalog::manifest(folder)?)?;
+    crate::catalog::Catalog::read(folder)?.pick(&mut founding, picked)?;
+    founding.founder = Some(hex::encode(founder));
+    founding.network = network;
+    founding.time = time;
     founding.validators = vec![Validator {
         key: hex::encode(node),
         address: None,
         halo: None,
     }];
-    let founding_context = context.child("found");
-    crate::run::founded(founding_context, workspace, founding, &base, &asked.halo).await?;
-    workspace.set_operator(&asked.founder)?;
+    Ok((founding, base))
+}
+
+pub(crate) fn seated<E: Context>(
+    context: &E,
+    workspace: &Workspace,
+    founder: &[u8],
+) -> Result<(Vec<u8>, Vec<String>)> {
+    workspace.set_operator(founder)?;
     let halo = workspace
         .founder_halo()
         .identity_or_create(context.child("halo"))?;
-    Ok(SetupAnswer::Founded {
-        node: node.to_vec(),
-        halo: halo.public_key().as_ref().to_vec(),
-        read: host_read(workspace)?,
-    })
+    Ok((halo.public_key().as_ref().to_vec(), host_read(workspace)?))
 }
 
 fn host_read(workspace: &Workspace) -> Result<Vec<String>> {

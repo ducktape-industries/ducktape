@@ -492,6 +492,24 @@ runs the node on the same http socket, so an app that connects as soon as it
 hears `Founded` waits in the socket's backlog rather than being refused. A `Found` that fails answers why and the node waits for the
 next.
 
+A pack whose founding folder holds `founding.wasm` owns the founding procedure instead, and an
+app only shows it and answers it. The first `Watch(seen)` starts it: the node runs the wasm off
+chain in wasmtime with no imports (`abi::founding`; one whose level is above the node's is
+refused before its first request) and does what is its own: the founding time, the genesis with
+the params the procedure built, queries, blobs, the node key's consent, waits on a program's
+writes and reads of the founding folder. `Watch(seen)` answers `State` once the founding has moved
+past `seen`: its steps and what it waits on, which is a question (`Answer`), the founder's public
+key for the network and time shown (`Keyed`), the founder's signature of a frame body (`Signed`,
+the body built over the node's tip when it is shown and shown again over a fresh tip when its
+anchor ages out), `Done`, or why it stopped (`Restart` runs it again from its start; work done
+already is read back from the chain). `State` names the founding it counts in, a number the node
+picks afresh each time it starts showing a founding, so a watch counted in another one answers at
+once; leaving setup ends every watch open there. The node records the founding in the workspace's
+`open-founding` before it makes the genesis (a setup that starts again forgets a record whose
+genesis never landed), and the genesis ends setup with the founding still open: the node keeps the
+setup code, serves `POST /v1/setup` beside its API and runs the procedure again from a start that
+names the founding, until it says `Done`, which forgets the record and the code. A pack with no `founding.wasm` refuses as too old.
+
 `Join { node, owner }` sets the node up as a halo node of a network that runs
 already, so a member serves models and compute from their own computer: it reads the
 network's status and seating from `node` (a running node's URL), keeps `halo-node.toml`

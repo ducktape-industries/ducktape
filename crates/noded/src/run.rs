@@ -808,6 +808,10 @@ async fn start<E: Context>(
         }
         false => (None, None),
     };
+    let founding_open = {
+        let mut founding = context.child("founding");
+        crate::founder::Open::read(workspace, rand_core::Rng::next_u64(&mut founding))?
+    };
     let crosspond = crate::crosspond::Closes::load(history.clone(), load.proven_closes)?;
     crosspond.hold_reopened(&node);
     let daemon = Arc::new(Daemon {
@@ -856,6 +860,7 @@ async fn start<E: Context>(
             crate::catalog::online::published(),
             workspace.dir(),
         ),
+        founding: founding_open.as_ref().map(|(open, _)| open.clone()),
         mesh: transport::loopback(p2p),
         halo_self,
         founder_halo,
@@ -985,6 +990,12 @@ async fn start<E: Context>(
         move |_| crate::founder_halo::running(daemon, founder_halo_start, node)
     });
     let mut tasks = vec![pump, relayed, reading, leading, dialing, founding_halo];
+    if let Some((open, record)) = founding_open {
+        let base = halo_node::reachable_base(http);
+        let network = descriptor.network.clone();
+        let founding = context.child("founding");
+        tokio::spawn(open.run(founding, workspace.clone(), record, base, network));
+    }
     if let Some(driving) = driving {
         let driven = context
             .child("solo")

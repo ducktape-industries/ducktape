@@ -34,6 +34,8 @@ pub struct Founding {
     pub namespaces: Vec<String>,
     #[serde(default)]
     pub founder: Option<String>,
+    #[serde(skip)]
+    pub params: Vec<(String, Vec<u8>)>,
 }
 
 fn default_member_cap() -> u32 {
@@ -153,17 +155,19 @@ impl Founding {
             .programs
             .iter()
             .map(|program| {
-                let params = match (founded(holder.as_deref(), program), &program.params) {
-                    (Some(_), Some(path)) => {
+                let given = self.params.iter().find(|(id, _)| *id == program.id);
+                let params = match (given, founded(holder.as_deref(), program), &program.params) {
+                    (Some((_, given)), _, _) => given.clone(),
+                    (None, Some(_), Some(path)) => {
                         return Err(Error::Address(format!(
                             "program {} fills identity, whose params name the founder, and also names params {}",
                             program.id,
                             path.display()
                         )));
                     }
-                    (Some(params), None) => params,
-                    (None, Some(path)) => std::fs::read(base.join(path))?,
-                    (None, None) => Vec::new(),
+                    (None, Some(params), None) => params,
+                    (None, None, Some(path)) => std::fs::read(base.join(path))?,
+                    (None, None, None) => Vec::new(),
                 };
                 Ok(FoundingProgram {
                     program: program.id.clone(),

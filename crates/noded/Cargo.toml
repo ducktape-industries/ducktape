@@ -68,6 +68,8 @@ node-seal = { path = "../networking/node-seal" }
 # a pack program's interface, as its code's schema section declares it, for setup's Shapes
 programs-sdk = { workspace = true }
 wasmparser = { workspace = true }
+# a pack's founding.wasm, run off chain
+wasmtime = { workspace = true }
 zstd = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]

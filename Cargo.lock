@@ -4133,6 +4133,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "wasmparser 0.251.0",
+ "wasmtime",
  "zstd",
 ]
 

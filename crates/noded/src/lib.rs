@@ -14,6 +14,7 @@ pub use exchange::{Synced, streamed_blobs};
 pub use snapshot::fetch as fetch_snapshot;
 mod fill;
 mod fork;
+mod founder;
 mod founder_halo;
 mod founding;
 mod halo;
@@ -210,6 +211,7 @@ pub struct Daemon<E: Context> {
     queried: tokio::sync::mpsc::UnboundedSender<census::Queried>,
     key: commonware_cryptography::ed25519::PrivateKey,
     catalog: catalog::online::Online,
+    founding: Option<Arc<founder::Open>>,
     mesh: std::net::SocketAddr,
     /// Each validator's newest finalize vote, as a height (`network.rs`).
     votes: Votes,

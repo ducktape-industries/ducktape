@@ -243,6 +243,41 @@ pub enum SetupAsk {
     Catalog,
     Onboarding(OnboardingAsk),
     Shapes(ShapesAsk),
+    Watch(Watching),
+    Answer(abi::founding::Reply),
+    Keyed(Vec<u8>),
+    Signed(Signed),
+    Restart,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct Watching {
+    pub founding: u64,
+    pub seen: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct Signed {
+    pub body: Vec<u8>,
+    pub proof: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct Setup {
+    pub founding: u64,
+    pub seen: u64,
+    pub progress: Vec<abi::founding::Step>,
+    pub waiting: Waiting,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub enum Waiting {
+    Working,
+    Input(abi::founding::Input),
+    Key { network: String, founded: u64 },
+    Sign { body: Vec<u8> },
+    Done,
+    Failed(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -263,6 +298,7 @@ pub enum SetupAnswer {
     Catalog(Vec<Offered>),
     Onboarding(OnboardingPage),
     Shapes(Vec<Shape>),
+    State(Setup),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
