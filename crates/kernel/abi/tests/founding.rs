@@ -1,6 +1,6 @@
 use abi::founding::{
-    Answer, Choice, Consent, Found, Founded, Genesis, Input, InputKind, Key, ModelAccount, Next,
-    Progress, Reply, Request, Start, Step,
+    Answer, Blob, Choice, Consent, Found, Founded, Genesis, Input, InputKind, Key, ModelAccount,
+    Next, Progress, Reply, Request, Start, Step,
 };
 use abi::{BlobId, Outcome, Refusal};
 
@@ -33,21 +33,24 @@ fn some(fields: &[&[u8]]) -> Vec<u8> {
 fn every_answer_keeps_its_tag_and_bytes() {
     let refusal = Refusal::new("r", "s");
     let refusal_bytes = [text("r"), text("s")].concat();
-    let founded = Founded {
-        network: "n".into(),
-        founded: 5,
-        founder: vec![7],
-    };
-    let founded_bytes = [text("n"), number(5).to_vec(), framed(&[7])].concat();
-    let start = Start {
+    let genesis = Genesis {
         node: vec![1],
+        halo: vec![2],
+        read: vec!["r".into()],
+    };
+    let genesis_bytes = [framed(&[1]), framed(&[2]), count(1).to_vec(), text("r")].concat();
+    let (found, found_bytes) = found();
+    let founded = Founded {
+        found,
+        genesis: genesis.clone(),
+    };
+    let start = Start {
         halo: vec!["h".into()],
         founded: Some(founded),
     };
     let start_bytes = [
-        framed(&[1]),
         [count(1).to_vec(), text("h")].concat(),
-        some(&[&founded_bytes]),
+        some(&[&found_bytes, &genesis_bytes]),
     ]
     .concat();
     let account = ModelAccount {
@@ -58,12 +61,6 @@ fn every_answer_keeps_its_tag_and_bytes() {
         sealed: vec![9],
     };
     let account_bytes = [text("p"), text("a"), text("b"), text("k"), framed(&[9])].concat();
-    let genesis = Genesis {
-        node: vec![1],
-        halo: vec![2],
-        read: vec!["r".into()],
-    };
-    let genesis_bytes = [framed(&[1]), framed(&[2]), count(1).to_vec(), text("r")].concat();
     let blob = BlobId::Sha256([3; 32]);
     let blob_bytes = [&[0u8][..], &[3; 32]].concat();
     let cases: Vec<(Answer, Vec<u8>)> = vec![
@@ -129,6 +126,27 @@ fn every_answer_keeps_its_tag_and_bytes() {
     }
 }
 
+fn found() -> (Found, Vec<u8>) {
+    let found = Found {
+        network: "n".into(),
+        founded: 5,
+        founder: vec![7],
+        halo: "h".into(),
+        picked: vec!["p".into()],
+        params: vec![("identity".into(), vec![8])],
+    };
+    let bytes = [
+        text("n"),
+        number(5).to_vec(),
+        framed(&[7]),
+        text("h"),
+        [count(1).to_vec(), text("p")].concat(),
+        [count(1).to_vec(), text("identity"), framed(&[8])].concat(),
+    ]
+    .concat();
+    (found, bytes)
+}
+
 #[test]
 fn every_request_keeps_its_tag_and_bytes() {
     let input = Input {
@@ -151,23 +169,7 @@ fn every_request_keeps_its_tag_and_bytes() {
         tagged(1, &[&count(1), &choice_bytes, &[0]]),
     ]
     .concat();
-    let found = Found {
-        network: "n".into(),
-        founded: 5,
-        founder: vec![7],
-        halo: "h".into(),
-        picked: vec!["p".into()],
-        params: vec![("identity".into(), vec![8])],
-    };
-    let found_bytes = [
-        text("n"),
-        number(5).to_vec(),
-        framed(&[7]),
-        text("h"),
-        [count(1).to_vec(), text("p")].concat(),
-        [count(1).to_vec(), text("identity"), framed(&[8])].concat(),
-    ]
-    .concat();
+    let (found, found_bytes) = found();
     let cases: Vec<(Request, Vec<u8>)> = vec![
         (
             Request::Query {
@@ -194,9 +196,17 @@ fn every_request_keeps_its_tag_and_bytes() {
         (
             Request::Put {
                 kind: "chunk".into(),
-                paths: vec!["a".into()],
+                blobs: vec![Blob::Pack("a".into()), Blob::Bytes(vec![2])],
             },
-            tagged(5, &[&text("chunk"), &count(1), &text("a")]),
+            tagged(
+                5,
+                &[
+                    &text("chunk"),
+                    &count(2),
+                    &tagged(0, &[&text("a")]),
+                    &tagged(1, &[&framed(&[2])]),
+                ],
+            ),
         ),
         (
             Request::NodeConsent {

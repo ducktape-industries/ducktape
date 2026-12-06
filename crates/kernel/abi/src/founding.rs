@@ -22,17 +22,15 @@ pub const MEMORY: &str = "memory";
 /// What the node knows as it starts a founding.
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
 pub struct Start {
-    pub node: Vec<u8>,
     pub halo: Vec<String>,
     pub founded: Option<Founded>,
 }
 
-/// A network this node founded already: its name, when, and the founder's key.
+/// A network this node founded already: the Found it made and what that made.
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
 pub struct Founded {
-    pub network: String,
-    pub founded: u64,
-    pub founder: Vec<u8>,
+    pub found: Found,
+    pub genesis: Genesis,
 }
 
 /// What the node hands the wasm: how the founding starts, or the answer to its last request.
@@ -119,8 +117,8 @@ pub enum Request {
     FounderKey { network: String },
     /// Make the genesis.
     Found(Found),
-    /// Make blobs of the pack's files.
-    Put { kind: String, paths: Vec<String> },
+    /// Make blobs the network holds, each of the kind named.
+    Put { kind: String, blobs: Vec<Blob> },
     /// The node key's consent to be added to the account.
     NodeConsent {
         account: u64,
@@ -131,6 +129,15 @@ pub enum Request {
     Done,
     /// The founding stopped; the sentence says why.
     Failed(String),
+}
+
+/// One blob a Put makes.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+pub enum Blob {
+    /// A file of the pack's founding folder, by its path there.
+    Pack(String),
+    /// Bytes the wasm made.
+    Bytes(Vec<u8>),
 }
 
 /// The genesis to make: the network, its founder and the params the pack's procedure built,
