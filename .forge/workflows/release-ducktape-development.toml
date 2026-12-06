@@ -13,7 +13,6 @@ channel = "ci"
 [[jobs]]
 id = "programs"
 runs-on = ["pods", "trusted"]
-runners = [38]
 image = "rust-1.96.1"
 steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.sh released-programs \"$OUT\""]
 
@@ -23,7 +22,6 @@ PROGRAMS_CHANNEL = "https://dl.ducktape.industries/ducktape/development"
 [[jobs]]
 id = "web"
 runs-on = ["pods", "trusted"]
-runners = [38]
 image = "rust-1.96.1"
 steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.sh web \"$OUT\""]
 
@@ -38,7 +36,6 @@ GIT_CONFIG_VALUE_0 = "https://duckpond.ducktape.industries"
 [[jobs]]
 id = "linux-x86_64"
 runs-on = ["pods", "trusted"]
-runners = [38]
 needs = ["web"]
 image = "rust-1.96.1"
 steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.sh x86_64-unknown-linux-gnu \"$OUT\""]
@@ -52,7 +49,6 @@ GIT_CONFIG_VALUE_0 = "https://duckpond.ducktape.industries"
 [[jobs]]
 id = "linux-aarch64"
 runs-on = ["pods", "trusted"]
-runners = [38]
 needs = ["web"]
 image = "rust-1.96.1"
 steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.sh aarch64-unknown-linux-gnu \"$OUT\""]
