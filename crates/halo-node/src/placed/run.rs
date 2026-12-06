@@ -1,8 +1,11 @@
 //! One run of a placed program: the event it is handed, its host calls served for what its
 //! placement grants and in flight at once, each answer resuming it as it lands; an ask of its
 //! node waits through the node's away state to its next head, and an aged frame is signed again.
+mod carry;
 #[cfg(test)]
 mod tests;
+
+pub(crate) use carry::carry_taken;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::num::NonZeroUsize;
@@ -50,6 +53,8 @@ pub(crate) struct Served {
     pub(crate) peering: halo::Peering,
     pub(crate) light: Arc<LightNode>,
     pub(crate) newest: watch::Sender<Option<Head>>,
+    pub(crate) rejoined: watch::Sender<u64>,
+    pub(crate) carrying: carry::Carrying,
     pub(crate) roles: watch::Sender<Option<abi::Roles>>,
     pub(crate) compiled: super::query::Compiled,
     pub(crate) desktop: super::desktop::Shown,
@@ -944,7 +949,7 @@ impl Served {
             let frame = self.signed(head, program, op.clone());
             let send = || self.client.submit(frame.encode(), Preconfirm::Off);
             match sent(self.asked("submit", send).await) {
-                Sent::Landed => return Ok(frame.body.submission().id()),
+                Sent::Landed => return Ok(self.carried_from(frame, program, op)),
                 Sent::Refused(refusal) => return Err(refusal),
                 Sent::AgedOut => {}
             }
@@ -981,6 +986,13 @@ impl Served {
     {
         let mut heads = self.newest.subscribe();
         state::asked(ask, &mut heads, asking).await
+    }
+
+    fn carried_from(&self, frame: Frame, program: &str, op: Vec<u8>) -> SubmissionId {
+        let id = frame.body.submission().id();
+        let program = program.to_owned();
+        self.carrying.take(carry::Carried { frame, program, op });
+        id
     }
 
     fn signed(&self, head: Head, program: &str, op: Vec<u8>) -> Frame {

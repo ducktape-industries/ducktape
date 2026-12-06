@@ -157,6 +157,8 @@ impl Host {
             peering: halo.peering(),
             light,
             newest: tokio::sync::watch::channel(None).0,
+            rejoined: tokio::sync::watch::channel(0).0,
+            carrying: Default::default(),
             roles: tokio::sync::watch::channel(None).0,
             compiled: Default::default(),
             desktop,
@@ -181,7 +183,8 @@ impl Host {
         let (moved, mut placements) = mpsc::unbounded_channel();
         let state = state::followed(served.clone(), self.me.clone(), moved);
         tokio::select! {
-            ended = follow(|| served.client.heads(), &served.newest) => ended,
+            ended = follow(|| served.client.heads(), &served.newest, &served.rejoined) => ended,
+            () = run::carry_taken(&served) => Err(Error::Client(node_client::Error::Closed)),
             why = state => Err(Error::Setup(why)),
             ended = self.track(&mut newest, &mut placements) => ended,
         }
@@ -586,14 +589,18 @@ struct Dropped {
     why: node_client::Error,
 }
 
-async fn follow<S, F>(subscribe: impl Fn() -> F, newest: &watch::Sender<Option<Head>>) -> Result<()>
+async fn follow<S, F>(
+    subscribe: impl Fn() -> F,
+    newest: &watch::Sender<Option<Head>>,
+    rejoined: &watch::Sender<u64>,
+) -> Result<()>
 where
     F: std::future::Future<Output = node_client::Result<S>>,
     S: futures::Stream<Item = node_client::Result<Head>> + Unpin,
 {
     let mut drops: u64 = 0;
     loop {
-        let dropped = heard(subscribe().await, newest).await;
+        let dropped = heard(subscribe().await, newest, rejoined).await;
         drops += 1;
         if drops.is_power_of_two() {
             tracing::info!(
@@ -614,6 +621,7 @@ where
 async fn heard<S>(
     subscribed: node_client::Result<S>,
     newest: &watch::Sender<Option<Head>>,
+    rejoined: &watch::Sender<u64>,
 ) -> Dropped
 where
     S: futures::Stream<Item = node_client::Result<Head>> + Unpin,
@@ -627,6 +635,10 @@ where
         match head {
             Ok(head) => {
                 newest.send_replace(Some(head));
+                let first_head_of_this_stream = !heard;
+                if first_head_of_this_stream {
+                    rejoined.send_modify(|streams| *streams += 1);
+                }
                 heard = true;
             }
             Err(why) => return Dropped { heard, why },

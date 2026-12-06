@@ -97,8 +97,9 @@ async fn the_newest_head_is_the_last_heard_however_far_its_reader_lags() {
         feed.unbounded_send(Ok(head(height))).unwrap();
     }
     let (subscribe, _) = subscriptions(vec![Ok(heads)]);
+    let (rejoined, _) = watch::channel(0);
     tokio::select! {
-        _ = follow(subscribe, &newest) => unreachable!("following never ends"),
+        _ = follow(subscribe, &newest, &rejoined) => unreachable!("following never ends"),
         held = read.wait_for(|held| *held == Some(head(300))) => { held.unwrap(); }
     }
     drop(feed);
@@ -115,10 +116,12 @@ async fn a_broken_head_stream_is_subscribed_again_at_once_and_its_heads_keep_com
         .unwrap();
     second.unbounded_send(Ok(head(8))).unwrap();
     let (subscribe, asked) = subscriptions(vec![Ok(first_heads), Ok(second_heads)]);
+    let (rejoined, _) = watch::channel(0);
     tokio::select! {
-        _ = follow(subscribe, &newest) => unreachable!("following never ends"),
+        _ = follow(subscribe, &newest, &rejoined) => unreachable!("following never ends"),
         held = read.wait_for(|held| *held == Some(head(8))) => { held.unwrap(); }
     }
+    assert_eq!(*rejoined.borrow(), 2, "each stream that hears a head counts once");
     let asked = asked.lock().unwrap().clone();
     assert_eq!(asked.len(), 2);
     assert!(asked[1] - asked[0] < halo::quic::IDLE);
@@ -135,8 +138,9 @@ async fn a_subscription_that_hears_nothing_is_asked_again_only_after_a_links_idl
         Err(node_client::Error::Closed),
         Ok(heads),
     ]);
+    let (rejoined, _) = watch::channel(0);
     tokio::select! {
-        _ = follow(subscribe, &newest) => unreachable!("following never ends"),
+        _ = follow(subscribe, &newest, &rejoined) => unreachable!("following never ends"),
         held = read.wait_for(|held| *held == Some(head(1))) => { held.unwrap(); }
     }
     let asked = asked.lock().unwrap().clone();
@@ -160,8 +164,9 @@ async fn a_wake_carries_the_head_and_holding_it_lets_the_next_head_land() {
         let second = watching.wait_for(|held| *held == Some(head(2))).await;
         (first, second.map(|held| *held))
     };
+    let (rejoined, _) = watch::channel(0);
     tokio::select! {
-        _ = follow(subscribe, &newest) => unreachable!("following never ends"),
+        _ = follow(subscribe, &newest, &rejoined) => unreachable!("following never ends"),
         (first, second) = handled => {
             assert!(matches!(first, Woke::Head(Some(held)) if held == head(1)));
             assert_eq!(second.unwrap(), Some(head(2)));
