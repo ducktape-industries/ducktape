@@ -1207,6 +1207,15 @@ written folds within the room left, and folded and still short, starts again
 empty, so its next run builds cold. A run that adds nothing empties nothing. The run's log ends with what the cache kept of it. A toolchain's `env` points a tool's cache into it, as
 `CARGO_HOME=${CACHE}/cargo`.
 
+A run's log is written through one pipe: its inputs' git, its command's stdout
+and stderr, and the host's own lines (why it did not start, what the cache
+kept) all go into it, and the host writes each line to the log's file
+beginning with the UTC time its first byte arrived, as
+`2026-12-06T09:21:07.123Z `. A carriage return ends no line, so a progress
+line is stamped once, as it begins. The log is kept once every process that
+writes to it has ended; a write the disk refuses still drains the pipe, and
+the run's summary then says its log was cut short.
+
 When a run ends the host puts its log and every file it wrote to `$OUT` as
 chunk blobs and answers the guest `Kept`: the outcome (exit 0 is `passed`, any
 other exit or a signal `failed`, a run it was told to stop `cancelled`, one it

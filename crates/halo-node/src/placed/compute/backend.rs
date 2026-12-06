@@ -14,6 +14,7 @@ use tokio::sync::oneshot;
 
 use super::cache::Caching;
 use super::decide::{End, Ending};
+use super::log::Log;
 use super::out::Packed;
 use super::wrap::{self, Overlay};
 use super::{Machine, Sentence as _, Talk};
@@ -584,17 +585,21 @@ pub async fn start(
     workload: &Workload,
     talk: &Talk,
     forge: &Forge,
+    log: &Log,
     wrapping: Wrapping<'_>,
 ) -> Result<(Child, Kill), String> {
-    let made = dir.to_path_buf();
-    blocking(move || fresh(&made)).await?;
     homed(dir, forge, machine.connect.as_deref().unwrap_or_default())?;
-    let log = File::create(dir.join("log")).sentence()?;
     for input in &workload.inputs {
         let at = inside(&dir.join("work"), input.path())?;
-        place(input, &at, talk, (forge, &machine.helper), &log).await?;
+        place(input, &at, talk, (forge, &machine.helper), log).await?;
     }
-    launch(machine, dir, workload, &log, wrapping)
+    launch(machine, dir, workload, log, wrapping)
+}
+
+pub async fn opened(dir: &Path) -> Result<Log, String> {
+    let made = dir.to_path_buf();
+    blocking(move || fresh(&made)).await?;
+    Log::create(&dir.join("log")).sentence()
 }
 
 async fn place(
@@ -602,7 +607,7 @@ async fn place(
     at: &Path,
     talk: &Talk,
     (forge, helper): (&Forge, &Path),
-    log: &File,
+    log: &Log,
 ) -> Result<(), String> {
     match input {
         Input::Forge {
@@ -629,7 +634,7 @@ async fn clone(
     pack: &[BlobId],
     (forge, helper): (&Forge, &Path),
     talk: &Talk,
-    log: &File,
+    log: &Log,
 ) -> Result<(), String> {
     let url = format!("duck://{}/forge/{repo}", forge.chain);
     let node = format!("duck.{}.node={}", forge.chain, forge.node);
@@ -657,7 +662,7 @@ async fn cloned(
     at: &Path,
     (url, node, path): (&str, &str, &std::ffi::OsStr),
     (commit, depth): (&str, Option<u32>),
-    log: &File,
+    log: &Log,
     repo: &str,
 ) -> Result<Cloned, String> {
     let mut init = Command::new("git");
@@ -689,7 +694,7 @@ async fn fetched(
     (node, path): (&str, &std::ffi::OsStr),
     wanted: &str,
     depth: Option<u32>,
-    log: &File,
+    log: &Log,
     repo: &str,
 ) -> Result<(), String> {
     let mut pause = CUT_FIRST;
@@ -703,10 +708,10 @@ async fn fetched(
             .args(["origin", wanted])
             .env("PATH", path)
             .stdin(Stdio::null())
-            .stdout(log.try_clone().sentence()?)
+            .stdout(log.output().sentence()?)
             .stderr(Stdio::piped());
         let ran = fetch.output().await.sentence()?;
-        std::io::Write::write_all(&mut &*log, &ran.stderr).sentence()?;
+        log.write(&ran.stderr).sentence()?;
         if ran.status.success() {
             return Ok(());
         }
@@ -747,7 +752,7 @@ fn checkout(at: &Path, commit: &str) -> Command {
     checkout
 }
 
-async fn filled(at: &Path, pack: &Path, log: &File, repo: &str) -> Result<(), String> {
+async fn filled(at: &Path, pack: &Path, log: &Log, repo: &str) -> Result<(), String> {
     let mut index = Command::new("git");
     index
         .arg("-C")
@@ -757,10 +762,10 @@ async fn filled(at: &Path, pack: &Path, log: &File, repo: &str) -> Result<(), St
     git(index, log, repo).await
 }
 
-async fn git(mut command: Command, log: &File, repo: &str) -> Result<(), String> {
+async fn git(mut command: Command, log: &Log, repo: &str) -> Result<(), String> {
     command
-        .stdout(log.try_clone().sentence()?)
-        .stderr(log.try_clone().sentence()?);
+        .stdout(log.output().sentence()?)
+        .stderr(log.output().sentence()?);
     let status = command.status().await.sentence()?;
     if status.success() {
         return Ok(());
@@ -867,7 +872,7 @@ pub fn launch(
     machine: &Machine,
     dir: &Path,
     workload: &Workload,
-    log: &File,
+    log: &Log,
     wrapping: Wrapping<'_>,
 ) -> Result<(Child, Kill), String> {
     let at = wrapping.seen_at(dir);
@@ -920,8 +925,8 @@ pub fn launch(
     let mut command = Command::from(command);
     command
         .stdin(Stdio::null())
-        .stdout(log.try_clone().sentence()?)
-        .stderr(log.try_clone().sentence()?)
+        .stdout(log.output().sentence()?)
+        .stderr(log.output().sentence()?)
         .kill_on_drop(true);
     super::group::own_group(&mut command);
     if let Some(group) = &machine.group {
@@ -1048,6 +1053,7 @@ pub(super) mod tests {
     use super::super::out;
     use super::*;
     use crate::placed::compute::decide::{Outcome, ended};
+    use crate::placed::compute::log::unstamped;
     use serde_json::json;
 
     #[test]
@@ -1111,9 +1117,9 @@ pub(super) mod tests {
         }
     }
 
-    fn opened(dir: &Path) -> File {
+    fn opened(dir: &Path) -> Log {
         fresh(dir).unwrap();
-        File::create(dir.join("log")).unwrap()
+        Log::create(&dir.join("log")).unwrap()
     }
 
     fn shell_machine() -> Machine {
@@ -1202,7 +1208,8 @@ pub(super) mod tests {
         };
         let (_kept, stop) = oneshot::channel();
         let (end, _) = wait(child, kill, stop).await;
-        let logged = std::fs::read_to_string(dir.join("log")).unwrap();
+        log.closed().await.unwrap();
+        let logged = unstamped(&std::fs::read_to_string(dir.join("log")).unwrap());
         assert_eq!(
             (end, logged.as_str()),
             (End::Exited(0), "https://pond.test:443\n")
@@ -1231,7 +1238,8 @@ pub(super) mod tests {
         let (end, ending) = wait(child, kill, stop).await;
         assert_eq!((end.clone(), ending), (End::Exited(3), Ending::Running));
         assert_eq!(ended(&end, ending).0, Outcome::Failed);
-        let logged = std::fs::read_to_string(dir.join("log")).unwrap();
+        log.closed().await.unwrap();
+        let logged = unstamped(&std::fs::read_to_string(dir.join("log")).unwrap());
         let lines: Vec<&str> = logged.lines().collect();
         assert_eq!(lines[0], "hi");
         let home = format!("home={} cargo=", dir.join("tmp").display());
@@ -1331,7 +1339,8 @@ pub(super) mod tests {
         };
         let (_kept, stop) = oneshot::channel();
         let (end, _) = wait(child, kill, stop).await;
-        let logged = std::fs::read_to_string(dir.join("log")).unwrap();
+        log.closed().await.unwrap();
+        let logged = unstamped(&std::fs::read_to_string(dir.join("log")).unwrap());
         assert!(!logged.contains("the machine's key"), "{logged}");
         assert!(!logged.contains("another run's output"), "{logged}");
         assert_eq!(logged.matches("Permission denied").count(), 3, "{logged}");
@@ -1599,7 +1608,7 @@ pub(super) mod tests {
         out::packed(&made.join(".git"), &commit, &pack).unwrap();
         out::tests::git_in(root.path(), &["clone", "--quiet", "origin", "fresh"]);
         let fresh = root.path().join("fresh");
-        let log = File::create(root.path().join("log")).unwrap();
+        let log = Log::create(&root.path().join("log")).unwrap();
         assert!(git(checkout(&fresh, &commit), &log, "core").await.is_err());
         filled(&fresh, &pack, &log, "core").await.unwrap();
         git(checkout(&fresh, &commit), &log, "core").await.unwrap();
@@ -1637,7 +1646,7 @@ pub(super) mod tests {
         let commit = out::tests::git_in(&origin, &["rev-parse", "HEAD"]);
         let url = format!("file://{}", origin.display());
         let node = "duck.test.node=http://localhost";
-        let log = File::create(root.path().join("log")).unwrap();
+        let log = Log::create(&root.path().join("log")).unwrap();
         let path = helped(&root.path().join("bin").join(GIT_REMOTE));
         let cases = [("whole", None, "2", 1), ("shallow", Some(1), "1", 0)];
         for (name, depth, commits, heads) in cases {

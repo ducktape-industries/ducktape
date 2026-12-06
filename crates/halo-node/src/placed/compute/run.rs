@@ -1,6 +1,5 @@
 //! One confined run from its ask to what it kept: its inputs placed, its command wrapped and
 //! waited on, its cache upper added as a layer or cleared, and its log, out and packs put as chunks.
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -12,6 +11,7 @@ use super::cache::{Cache, Caching, Ended, Fold, Folded, Lease, Released, Unadded
 use super::cgroup::Group;
 use super::decide::{self, End, Ending, Outcome, Unsaid};
 use super::load::Tracked;
+use super::log::Log;
 use super::wrap::{self, Overlay};
 use super::{Machine, Talk, out};
 
@@ -206,19 +206,23 @@ async fn cleared(dir: &Path, leased: Result<Option<Lease>, String>, cache: Optio
 
 async fn let_go(
     dir: &Path,
+    log: Log,
     leased: Result<Option<Lease>, String>,
     cache: Option<Arc<Cache>>,
 ) -> Heard {
+    let _ = log.closed().await;
     cleared(dir, leased, cache).await;
     Heard::LetGo
 }
 
 async fn evicted(
     dir: &Path,
+    log: Log,
     leased: Result<Option<Lease>, String>,
     cache: Option<Arc<Cache>>,
     tracked: &Tracked,
 ) -> Heard {
+    let _ = log.closed().await;
     let log = dir.join("log");
     let tail = backend::blocking(move || {
         backend::log_end(&log)
@@ -269,6 +273,10 @@ async fn finished(
         Err(why) => return errored(format!("the node did not answer: {why}")),
     };
     let dir = root.join("runs").join(name);
+    let log = match backend::opened(&dir).await {
+        Ok(log) => log,
+        Err(why) => return errored(format!("the run's log was not opened: {why}")),
+    };
     let leased = leased(cache.as_ref(), confined.requester, &workload.caching).await;
     let (bwrap, pasta) = (backend::on_path("bwrap"), backend::on_path("pasta"));
     let resolv = match pasta {
@@ -281,7 +289,7 @@ async fn finished(
             let net = pasta.as_deref().zip(resolv.as_deref());
             match wrapping(bwrap.as_deref(), overlay, net) {
                 Ok(wrapping) => {
-                    backend::start(&machine, &dir, &workload, talk, &forge, wrapping).await
+                    backend::start(&machine, &dir, &workload, talk, &forge, &log, wrapping).await
                 }
                 Err(why) => Err(why),
             }
@@ -298,17 +306,14 @@ async fn finished(
         Err(error) => {
             let mut stop = stop;
             let why = format!("the run did not start: {error}");
-            let log = std::fs::OpenOptions::new()
-                .append(true)
-                .open(dir.join("log"));
-            let _ = log.and_then(|mut log| writeln!(log, "{why}"));
+            let _ = log.line(&why);
             (End::Unwaited(why), decide::unstarted(stop.try_recv()))
         }
     };
     tracked.waited();
     match ending {
-        Ending::Evicted => return evicted(&dir, leased, cache.clone(), tracked).await,
-        Ending::Dropped => return let_go(&dir, leased, cache.clone()).await,
+        Ending::Evicted => return evicted(&dir, log, leased, cache.clone(), tracked).await,
+        Ending::Dropped => return let_go(&dir, log, leased, cache.clone()).await,
         Ending::Running | Ending::Stopped => {}
     }
     let _ = heard.send(Heard::Phase(Phase::Keeping));
@@ -317,11 +322,12 @@ async fn finished(
         let passed = outcome == Outcome::Passed;
         let released = backend::blocking(move || cache.release(lease, passed)).await;
         let said = cached(released);
-        let log = std::fs::OpenOptions::new()
-            .append(true)
-            .open(dir.join("log"));
-        let _ = log.and_then(|mut log| writeln!(log, "{said}"));
+        let _ = log.line(&said);
     }
+    let line = match log.closed().await {
+        Ok(()) => line,
+        Err(why) => format!("{line}; {why}"),
+    };
     let listed = dir.clone();
     let (packs, mut unpacked) = backend::blocking(move || Ok(backend::packs(&listed)))
         .await

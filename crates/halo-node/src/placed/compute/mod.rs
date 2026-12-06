@@ -9,6 +9,7 @@ pub(crate) mod group;
 #[cfg(target_os = "macos")]
 pub(crate) mod keep;
 pub(crate) mod load;
+pub(crate) mod log;
 pub(crate) mod out;
 pub(crate) mod ready;
 pub(crate) mod run;
