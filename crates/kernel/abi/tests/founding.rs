@@ -119,6 +119,15 @@ fn every_answer_keeps_its_tag_and_bytes() {
             })),
             tagged(7, &[&[1], &framed(&[1]), &framed(&[2])]),
         ),
+        (
+            Answer::Read(Ok(Some(vec![4]))),
+            tagged(8, &[&[1], &[1], &framed(&[4])]),
+        ),
+        (Answer::Read(Ok(None)), tagged(8, &[&[1], &[0]])),
+        (
+            Answer::Read(Err("e".into())),
+            tagged(8, &[&[0], &text("e")]),
+        ),
     ];
     for (answer, bytes) in cases {
         assert_eq!(abi::encode(&answer), bytes, "{answer:?}");
@@ -218,6 +227,14 @@ fn every_request_keeps_its_tag_and_bytes() {
         ),
         (Request::Done, vec![7]),
         (Request::Failed("w".into()), tagged(8, &[&text("w")])),
+        (
+            Request::Read {
+                path: "seed/seed.toml".into(),
+                offset: 1,
+                len: 2,
+            },
+            tagged(9, &[&text("seed/seed.toml"), &number(1), &number(2)]),
+        ),
     ];
     for (request, bytes) in cases {
         assert_eq!(abi::encode(&request), bytes, "{request:?}");
@@ -265,7 +282,7 @@ fn a_next_is_its_progress_then_its_request() {
 
 #[test]
 fn the_contract_names_its_level_and_exports() {
-    assert_eq!(abi::founding::LEVEL, 1);
+    assert_eq!(abi::founding::LEVEL, 2);
     assert_eq!(abi::founding::FILE, "founding.wasm");
     assert_eq!(abi::founding::LEVEL_EXPORT, "founding_level");
     assert_eq!(abi::founding::ALLOC, "founding_alloc");

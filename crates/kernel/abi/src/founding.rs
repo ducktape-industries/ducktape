@@ -7,7 +7,7 @@ use crate::{BlobId, BorshDeserialize, BorshSchema, BorshSerialize, Outcome, Refu
 pub const FILE: &str = "founding.wasm";
 /// The contract this module defines. A node runs a founding.wasm whose LEVEL is at most its own and
 /// refuses a higher one before the first request; each new variant raises it by one.
-pub const LEVEL: u32 = 1;
+pub const LEVEL: u32 = 2;
 /// `founding_level() -> u32`: the LEVEL the wasm was built against.
 pub const LEVEL_EXPORT: &str = "founding_level";
 /// `founding_alloc(len: u32) -> u32`: a buffer of len bytes in MEMORY, owned by the wasm, which the
@@ -52,6 +52,8 @@ pub enum Answer {
     Put(Result<Vec<BlobId>, String>),
     /// The node key's consent to an account.
     Consented(Result<Consent, String>),
+    /// The bytes a Read asked for, at most its len; none for a file the folder does not hold.
+    Read(Result<Option<Vec<u8>>, String>),
 }
 
 /// The founding time and the founder's public key bound to it.
@@ -129,6 +131,8 @@ pub enum Request {
     Done,
     /// The founding stopped; the sentence says why.
     Failed(String),
+    /// Read at most len bytes from offset of a file of the pack's founding folder.
+    Read { path: String, offset: u64, len: u64 },
 }
 
 /// One blob a Put makes.
