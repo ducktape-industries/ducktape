@@ -1084,8 +1084,8 @@ Compute is the extension program `compute` (programs
 placement of compute's halo code with the `process` grant, and the node's owner
 sends compute `Offer` for it: its `labels`, whether it is
 `reserved`, the host folders a run may `read`, its `toolchains` (a name and a
-folder the host holds), the TCP ports a run may `connect` to and its
-`cache_bound`. A run is a compute row (toolchain, command, env, inputs,
+folder the host holds), the TCP ports a run may `connect` to and a
+`cache_bound` the host does not read. A run is a compute row (toolchain, command, env, inputs,
 workdir, keep, labels); a placed node whose offer covers the run's labels claims
 it when its host admits it. On each head the guest asks the host `process`
 `AdmitCores` (or `Admit`) with the covered queued runs and its claimed runs not
@@ -1117,8 +1117,9 @@ runs none placed before, so it claims no run. Its one setting is `evict = false`
 turns eviction off on a Linux computer: its runs then start in the halo's own
 cgroup and are never evicted.
 
-The host runs each run in a work tree of its own under the placement's folder,
-with its inputs at their paths: `{path, forge: {repo, commit, depth?}}`,
+The host runs each run in a work tree of its own under the placement's folder
+(`compute/runs`, which it clears before the first run it starts, so a tree a
+killed halo left is gone), with its inputs at their paths: `{path, forge: {repo, commit, depth?}}`,
 `{path, files: {path, snapshot}}` or `{path, blob}`. A forge input is a
 repository whose `origin` is the forge repository, checked out at the commit
 it names over `git-remote-duck`: with `depth` (a count above 0), that commit
@@ -1197,12 +1198,13 @@ its own whose upper layer only it writes. When the run passes, writes its line
 and a mount takes one more layer, the host renames that upper onto the line as
 its top layer; the upper of a failed run, or of one whose `writes` is false, is
 dropped. A line whose layers fill a mount's options folds them by hard links
-into one layer apart from any run and adds none meanwhile. `cache_bound` covers
-the machine's whole cache, counting the layers a run still holds after its line
-moved on: past it the least recently leased lines that no run holds empty first,
-in the lease order each line's manifest keeps across a restart, then the line
-just written folds within the room beside the others, and folded and still past
-it, starts again empty, so its next run builds cold. The run's log ends with what the cache kept of it. A toolchain's `env` points a tool's cache into it, as
+into one layer apart from any run and adds none meanwhile. A run that adds a layer
+leaves the disk room to run again: with its tree still on disk, the free space
+of the cache's filesystem (statvfs) must stay at least the bytes it added.
+Short of that the least recently leased lines that no run holds empty first, in
+the lease order each line's manifest keeps across a restart, then the line just
+written folds within the room left, and folded and still short, starts again
+empty, so its next run builds cold. A run that adds nothing empties nothing. The run's log ends with what the cache kept of it. A toolchain's `env` points a tool's cache into it, as
 `CARGO_HOME=${CACHE}/cargo`.
 
 When a run ends the host puts its log and every file it wrote to `$OUT` as

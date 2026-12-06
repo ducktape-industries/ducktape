@@ -213,13 +213,12 @@ fn a_failed_fold_empties_its_line_so_the_next_passed_run_adds_again() {
     assert_eq!(added, Released::Added(2));
     let late = cache.release(stale, true).unwrap().released;
     assert_eq!(late, Released::Unadded(Unadded::Reset));
-    assert!(matches!(settled(10, Some(5)), Settle::Reset));
-    assert!(matches!(settled(5, Some(5)), Settle::Replace));
-    assert!(matches!(settled(10, None), Settle::Replace));
+    assert!(matches!(settled(10, 5), Settle::Reset));
+    assert!(matches!(settled(5, 5), Settle::Replace));
 }
 
 #[test]
-fn a_line_past_its_bound_folds_first_and_empties_only_when_still_past_it() {
+fn a_line_that_leaves_too_little_room_folds_first_and_empties_only_when_still_short() {
     let root = tempfile::tempdir().unwrap();
     let cache = Cache::open(root.path()).unwrap();
     for seed in [1, 2] {
@@ -233,24 +232,27 @@ fn a_line_past_its_bound_folds_first_and_empties_only_when_still_past_it() {
     let layers = manifest_of(&cache, 7).layers;
     let one = layers[1].bytes;
     assert!(one > 0);
-    let cache = cache.bounded(Some(one + one / 2));
+    let free = one / 2;
     let stale = cache.lease(7, &Caching::Requesters).unwrap();
-    let empty = cache.lease(7, &Caching::Requesters).unwrap();
-    let ended = cache.release(empty, true).unwrap();
+    let again = cache.lease(7, &Caching::Requesters).unwrap();
+    put_bytes(&again.overlay.upper.join("target/a"), 1 << 16, 3);
+    let ended = cache.released(again, true, Ok(free)).unwrap();
     let fold = ended
         .fold
-        .expect("two copies of one file are past a bound one copy is under");
+        .expect("three copies of one file leave less free than the copy just added");
     assert!(matches!(fold.run().unwrap(), Folded::Replaced(_)));
     let manifest = manifest_of(&cache, 7);
     assert_eq!(
         manifest.generation, 0,
-        "folded, the line is under its bound"
+        "folded, the line leaves room to run again"
     );
     assert_eq!(manifest.layers.len(), 1);
     let grown = cache.lease(7, &Caching::Requesters).unwrap();
     put_bytes(&grown.overlay.upper.join("target/b"), 1 << 16, 3);
-    let ended = cache.release(grown, true).unwrap();
-    let fold = ended.fold.expect("two different files are past the bound");
+    let ended = cache.released(grown, true, Ok(free)).unwrap();
+    let fold = ended
+        .fold
+        .expect("two different files leave too little room");
     assert_eq!(fold.run().unwrap(), Folded::Reset);
     let manifest = manifest_of(&cache, 7);
     assert_eq!(manifest.generation, 1);
@@ -484,6 +486,12 @@ fn written_into(cache: &Cache, name: &str, seed: u64) -> Ended {
     cache.release(run, true).unwrap()
 }
 
+fn written_with(cache: &Cache, name: &str, seed: u64, free: u64) -> Ended {
+    let run = cache.lease(7, &writing(name)).unwrap();
+    put_bytes(&run.overlay.upper.join("target/a"), 1 << 16, seed);
+    cache.released(run, true, Ok(free)).unwrap()
+}
+
 fn read_from(cache: &Cache, name: &str) {
     let reading = Caching::Line {
         name: name.to_owned(),
@@ -505,19 +513,18 @@ fn one_layer(cache: &Cache, name: &str) -> u64 {
 }
 
 #[test]
-fn past_its_bound_the_cache_empties_its_least_recently_leased_lines_first() {
+fn short_of_room_to_run_again_the_cache_empties_its_least_recently_leased_lines_first() {
     let root = tempfile::tempdir().unwrap();
     let cache = Cache::open(root.path()).unwrap();
     written_into(&cache, "a", 1);
     let one = one_layer(&cache, "a");
-    let cache = cache.bounded(Some(2 * one + one / 2));
-    assert_eq!(written_into(&cache, "b", 2).emptied, 0);
+    assert_eq!(written_with(&cache, "b", 2, one).emptied, 0);
     read_from(&cache, "a");
-    let ended = written_into(&cache, "c", 3);
+    let ended = written_with(&cache, "c", 3, one / 2);
     assert_eq!(ended.emptied, 1);
     assert!(
         ended.fold.is_none(),
-        "line c fits the room beside the others"
+        "line c leaves room to run again once b is gone"
     );
     assert_eq!(layers_of(&cache, "b"), 0, "b was leased before a was read");
     for name in ["a", "c"] {
@@ -534,10 +541,8 @@ fn the_lease_order_holds_across_a_reopen() {
     read_from(&cache, "a");
     let one = one_layer(&cache, "a");
     drop(cache);
-    let cache = Cache::open(root.path())
-        .unwrap()
-        .bounded(Some(2 * one + one / 2));
-    let ended = written_into(&cache, "c", 3);
+    let cache = Cache::open(root.path()).unwrap();
+    let ended = written_with(&cache, "c", 3, one / 2);
     assert_eq!(ended.emptied, 1);
     assert_eq!(layers_of(&cache, "b"), 0, "b was leased before a was read");
     for name in ["a", "c"] {
@@ -553,8 +558,7 @@ fn a_line_a_run_still_holds_never_empties_and_its_run_still_adds() {
     let one = one_layer(&cache, "a");
     let long = cache.lease(7, &writing("a")).unwrap();
     written_into(&cache, "b", 2);
-    let cache = cache.bounded(Some(2 * one + one / 2));
-    let ended = written_into(&cache, "c", 3);
+    let ended = written_with(&cache, "c", 3, one / 2);
     assert_eq!(ended.emptied, 1);
     assert_eq!(layers_of(&cache, "a"), 1, "a run still holds line a");
     assert_eq!(layers_of(&cache, "b"), 0);
@@ -578,6 +582,45 @@ fn a_line_of_any_name_length_leases_and_opens_again() {
     assert_eq!(again.overlay.lowers.len(), 1);
     let other = cache.lease(7, &writing("core refs/heads/dev")).unwrap();
     assert!(other.overlay.lowers.is_empty());
+}
+
+#[test]
+fn a_cloned_run_needs_to_run_again_only_what_the_disk_lost_while_it_ran() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = Cache {
+        stacking: Stacking::Clone,
+        ..Cache::open(root.path()).unwrap()
+    };
+    written_into(&cache, "a", 1);
+    let one = one_layer(&cache, "a");
+    let mut run = cache.lease(7, &writing("b")).unwrap();
+    run.need = Need::FreeSince(Ok(one));
+    put_bytes(&run.overlay.upper.join("target/a"), 1 << 16, 2);
+    let ended = cache.released(run, true, Ok(one / 2)).unwrap();
+    assert_eq!(ended.emptied, 0, "half of what was free is left");
+    let mut run = cache.lease(7, &writing("c")).unwrap();
+    run.need = Need::FreeSince(Ok(one));
+    put_bytes(&run.overlay.upper.join("target/a"), 1 << 16, 3);
+    let ended = cache.released(run, true, Ok(one / 4)).unwrap();
+    assert_eq!(ended.emptied, 1);
+    assert_eq!(layers_of(&cache, "a"), 0, "a was leased before b");
+    for name in ["b", "c"] {
+        assert_eq!(layers_of(&cache, name), 1, "line {name}");
+    }
+}
+
+#[test]
+fn a_run_that_adds_nothing_empties_nothing_however_little_the_disk_has_free() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = Cache::open(root.path()).unwrap();
+    written_into(&cache, "a", 1);
+    let run = cache.lease(7, &writing("b")).unwrap();
+    put_bytes(&run.overlay.upper.join("target/a"), 1 << 16, 2);
+    let ended = cache.released(run, false, Ok(0)).unwrap();
+    assert_eq!(ended.released, Released::Unadded(Unadded::Failed));
+    assert_eq!(ended.emptied, 0);
+    assert!(ended.fold.is_none());
+    assert_eq!(layers_of(&cache, "a"), 1);
 }
 
 #[cfg(target_os = "macos")]

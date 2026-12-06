@@ -224,20 +224,21 @@ impl Processes {
         }
     }
 
-    fn cache_of(
+    fn cache_with_lost_runs_cleared(
         &self,
         service: &str,
         root: &Path,
-        bound: Option<u64>,
     ) -> Result<Arc<Cache>, Refusal> {
         let mut caches = self.0.caches.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(cache) = caches.get(service) {
             return Ok(cache.clone());
         }
+        let lost = |why: String| failed(format!("the lost runs' trees were not cleared: {why}"));
+        super::compute::cache::removed(&root.join("runs")).map_err(lost)?;
         let at = root.join("cache");
         let unopened = |why: String| failed(format!("the runs' cache did not open: {why}"));
         std::fs::create_dir_all(&at).map_err(|error| unopened(error.to_string()))?;
-        let cache = Arc::new(Cache::open(&at).map_err(unopened)?.bounded(bound));
+        let cache = Arc::new(Cache::open(&at).map_err(unopened)?);
         caches.insert(service.to_owned(), cache.clone());
         Ok(cache)
     }
@@ -256,7 +257,7 @@ impl Processes {
         let root = dir.join("compute");
         super::compute::group::private_root(&root)
             .map_err(|error| failed(format!("the runs' folder is not private: {error}")))?;
-        let cache = self.cache_of(service, &root, confined.cache_bound)?;
+        let cache = self.cache_with_lost_runs_cleared(service, &root)?;
         let id = self.numbered();
         let log = root.join("runs").join(&confined.name).join("log");
         let (said, mut heard) = watch::channel(Heard::Phase(Phase::Placing));
@@ -596,5 +597,21 @@ mod tests {
         assert!(matches!(waiting, Err(oneshot::error::TryRecvError::Empty)));
         let left: Vec<u64> = processes.confining().keys().map(|(_, id)| *id).collect();
         assert_eq!(left, [2]);
+    }
+
+    #[test]
+    fn a_process_first_run_clears_the_trees_of_runs_it_lost_and_later_runs_keep_theirs() {
+        let processes = Processes::new(Eviction::Off);
+        let root = tempfile::tempdir().unwrap();
+        let lost = root.path().join("runs").join("7-1");
+        std::fs::create_dir_all(lost.join("work")).unwrap();
+        let opened = processes.cache_with_lost_runs_cleared("compute", root.path());
+        assert!(opened.is_ok());
+        assert!(!lost.exists());
+        let held = root.path().join("runs").join("8-1");
+        std::fs::create_dir_all(&held).unwrap();
+        let reopened = processes.cache_with_lost_runs_cleared("compute", root.path());
+        assert!(reopened.is_ok());
+        assert!(held.exists(), "a run started since keeps its tree");
     }
 }

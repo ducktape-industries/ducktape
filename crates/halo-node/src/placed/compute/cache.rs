@@ -1,14 +1,14 @@
 //! A machine's build cache, in lines each requester names: a manifest names a line's layers, each a
 //! passed run's upper renamed in place and never changed after. A run stacks the layers it leased
 //! (on macOS its upper is an APFS clone of the line's one layer, which it replaces); a full line
-//! folds them by hard links apart from any run, and past its bound the stalest lines no run holds empty.
+//! folds them by hard links apart from any run, and a run that adds a layer leaves the disk room to run again.
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -30,7 +30,6 @@ pub struct Cache {
     stacking: Stacking,
     lines: Mutex<BTreeMap<LineKey, Arc<Mutex<Line>>>>,
     runs_leased: AtomicU64,
-    bound: Option<u64>,
     limit: Limit,
 }
 
@@ -40,7 +39,7 @@ struct Line {
     folding: bool,
     leases: usize,
     leases_of_layer: BTreeMap<u64, usize>,
-    retired_but_leased: BTreeMap<u64, u64>,
+    retired_but_leased: BTreeSet<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -96,7 +95,13 @@ pub struct Lease {
     generation: u64,
     layers: Vec<u64>,
     run: PathBuf,
+    need: Need,
     pub overlay: Overlay,
+}
+
+enum Need {
+    Upper,
+    FreeSince(Result<u64, String>),
 }
 
 /// What a run's end left in its requester's line.
@@ -113,7 +118,7 @@ pub enum Released {
 pub enum Unadded {
     /// The run did not pass.
     Failed,
-    /// The line emptied past its bound after the run leased it.
+    /// The line emptied after the run leased it.
     Reset,
     /// The line holds as many layers as a mount takes, or is folding.
     Full,
@@ -126,7 +131,7 @@ pub enum Unadded {
 pub enum Folded {
     /// The folded layer, by this number, replaced every layer it was made from.
     Replaced(u64),
-    /// Folded, the line was still past its bound, so it emptied.
+    /// Folded, the line still left the disk too little room, so it emptied.
     Reset,
     /// The fold failed for this reason, so the line emptied.
     Failed(String),
@@ -135,7 +140,7 @@ pub enum Folded {
 pub struct Ended {
     pub released: Released,
     pub fold: Option<Fold>,
-    /// How many other lines emptied to keep the machine's cache within its bound.
+    /// How many other lines emptied so the disk keeps room for the run to run again.
     pub emptied: usize,
 }
 
@@ -144,7 +149,7 @@ pub struct Fold {
     layers: Vec<PathBuf>,
     number: u64,
     into: PathBuf,
-    room: Option<u64>,
+    room: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -173,22 +178,34 @@ enum Upper {
 
 struct Room {
     emptied: usize,
-    bytes: Option<u64>,
+    bytes: u64,
 }
 
 fn said(path: &Path) -> impl Fn(io::Error) -> String + '_ {
     move |error| format!("{}: {error}", path.display())
 }
 
+fn taken_since(laid: &Result<u64, String>, now: &Result<u64, String>) -> Result<u64, String> {
+    Ok(laid.clone()?.saturating_sub(now.clone()?))
+}
+
 fn poisoned<T>(_: T) -> String {
     "the machine's cache is poisoned".into()
+}
+
+fn unbusy(line: &Mutex<Line>) -> Result<Option<MutexGuard<'_, Line>>, String> {
+    match line.try_lock() {
+        Ok(held) => Ok(Some(held)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Poisoned(error)) => Err(poisoned(error)),
+    }
 }
 
 fn named(number: u64) -> String {
     format!("{number:016x}")
 }
 
-fn removed(path: &Path) -> Result<(), String> {
+pub(crate) fn removed(path: &Path) -> Result<(), String> {
     let gone = match fs::symlink_metadata(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => Err(error),
@@ -218,6 +235,11 @@ fn all_removed(paths: &[PathBuf]) -> Result<(), String> {
     paths.iter().try_for_each(|path| removed(path))
 }
 
+fn free_on_disk(root: &Path) -> Result<u64, String> {
+    let disk = rustix::fs::statvfs(root).map_err(|errno| said(root)(errno.into()))?;
+    Ok(disk.f_bavail.saturating_mul(disk.f_frsize))
+}
+
 fn taken(line: &Line, lease: &Lease, upper: Upper, open: bool) -> Take {
     let reset_since_leased = lease.generation != line.manifest.generation;
     match (upper, reset_since_leased, open) {
@@ -229,8 +251,8 @@ fn taken(line: &Line, lease: &Lease, upper: Upper, open: bool) -> Take {
     }
 }
 
-fn settled(bytes: u64, bound: Option<u64>) -> Settle {
-    let still_over = bound.is_some_and(|bound| bytes > bound);
+fn settled(bytes: u64, room: u64) -> Settle {
+    let still_over = bytes > room;
     match still_over {
         true => Settle::Reset,
         false => Settle::Replace,
@@ -252,7 +274,7 @@ impl Line {
             folding: false,
             leases: 0,
             leases_of_layer: BTreeMap::new(),
-            retired_but_leased: BTreeMap::new(),
+            retired_but_leased: BTreeSet::new(),
         }
     }
 
@@ -267,10 +289,6 @@ impl Line {
 
     fn layered_bytes(&self) -> u64 {
         self.manifest.layers.iter().map(|layer| layer.bytes).sum()
-    }
-
-    fn retired_bytes(&self) -> u64 {
-        self.retired_but_leased.values().sum()
     }
 
     fn leased(&mut self, order: u64) -> Result<(), String> {
@@ -302,7 +320,7 @@ impl Line {
         for layer in layers {
             match self.leases_of_layer.contains_key(&layer.number) {
                 true => {
-                    self.retired_but_leased.insert(layer.number, layer.bytes);
+                    self.retired_but_leased.insert(layer.number);
                 }
                 false => unleased.push(self.layer(layer.number)),
             }
@@ -323,7 +341,7 @@ impl Line {
                 continue;
             }
             self.leases_of_layer.remove(number);
-            if self.retired_but_leased.remove(number).is_some() {
+            if self.retired_but_leased.remove(number) {
                 retired.push(self.layer(*number));
             }
         }
@@ -447,13 +465,8 @@ impl Cache {
             stacking: Stacking::THIS,
             lines: Mutex::new(lines),
             runs_leased: AtomicU64::new(leased_before),
-            bound: None,
             limit: Limit::of_machine(),
         })
-    }
-
-    pub fn bounded(self, bound: Option<u64>) -> Self {
-        Cache { bound, ..self }
     }
 
     fn line(&self, key: &LineKey) -> Result<Arc<Mutex<Line>>, String> {
@@ -481,14 +494,14 @@ impl Cache {
         wrap::mountable(&self.limit, &lowers, &run.join(UPPER), &run.join(WORK))
     }
 
-    fn folds(&self, line: &Line, room: Option<u64>) -> bool {
-        let over_room = room.is_some_and(|room| line.layered_bytes() > room);
+    fn folds(&self, line: &Line, room: u64) -> bool {
+        let over_room = line.layered_bytes() > room;
         let layered = !line.manifest.layers.is_empty();
         let stack_full = !self.takes_one_more(line);
         !line.folding && layered && (over_room || stack_full)
     }
 
-    fn fold_of(&self, line: &Arc<Mutex<Line>>, held: &mut Line, room: Option<u64>) -> Option<Fold> {
+    fn fold_of(&self, line: &Arc<Mutex<Line>>, held: &mut Line, room: u64) -> Option<Fold> {
         if !self.folds(held, room) {
             return None;
         }
@@ -537,6 +550,10 @@ impl Cache {
             removed(&run)?;
             return Err(error);
         }
+        let need = match self.stacking {
+            Stacking::Overlay => Need::Upper,
+            Stacking::Clone => Need::FreeSince(free_on_disk(&self.root)),
+        };
         let overlay = Overlay {
             lowers,
             upper,
@@ -548,11 +565,22 @@ impl Cache {
             generation,
             layers,
             run,
+            need,
             overlay,
         })
     }
 
     pub fn release(&self, lease: Lease, passed: bool) -> Result<Ended, String> {
+        let free = free_on_disk(&self.root);
+        self.released(lease, passed, free)
+    }
+
+    fn released(
+        &self,
+        lease: Lease,
+        passed: bool,
+        free: Result<u64, String>,
+    ) -> Result<Ended, String> {
         let line = self.line(&lease.line)?;
         let upper = &lease.overlay.upper;
         let kept = match (passed, lease.writes) {
@@ -568,75 +596,87 @@ impl Cache {
         let released = match kept {
             Err(error) => Err(error),
             Ok(kept) => match taken(&held, &lease, kept, open) {
-                Take::Skip(why) => Ok(Released::Unadded(why)),
-                Take::Add(bytes) => added(&mut held, upper, bytes, self.stacking, &mut to_remove),
+                Take::Skip(why) => Ok((Released::Unadded(why), 0)),
+                Take::Add(bytes) => added(&mut held, upper, bytes, self.stacking, &mut to_remove)
+                    .map(|number| (Released::Added(number), bytes)),
             },
+        };
+        let added = released.as_ref().map_or(0, |(_, bytes)| *bytes);
+        let room_to_run_again = match (&lease.need, added) {
+            (_, 0) => Ok(0),
+            (Need::Upper, bytes) => Ok(bytes),
+            (Need::FreeSince(laid), _) => taken_since(laid, &free),
         };
         to_remove.extend(held.unleased(&lease.layers));
         drop(held);
         to_remove.push(lease.run);
-        let room = self.room_beside(&lease.line, &mut to_remove);
+        let room = self.room_beside(&lease.line, room_to_run_again, free, &mut to_remove);
         let fold = match &room {
             Ok(room) => self.fold_of(&line, &mut *line.lock().map_err(poisoned)?, room.bytes),
             Err(_) => None,
         };
         all_removed(&to_remove)?;
         let emptied = room?.emptied;
-        released.map(|released| Ended {
+        released.map(|(released, _)| Ended {
             released,
             fold,
             emptied,
         })
     }
 
-    fn room_beside(&self, key: &LineKey, to_remove: &mut Vec<PathBuf>) -> Result<Room, String> {
-        let Some(bound) = self.bound else {
-            return Ok(Room {
-                emptied: 0,
-                bytes: None,
-            });
-        };
+    fn room_beside(
+        &self,
+        key: &LineKey,
+        need: Result<u64, String>,
+        free: Result<u64, String>,
+        to_remove: &mut Vec<PathBuf>,
+    ) -> Result<Room, String> {
+        let mut free = free?;
+        let need = need?;
         let every_line: Vec<(LineKey, Arc<Mutex<Line>>)> = (self.lines.lock().map_err(poisoned)?)
             .iter()
             .map(|(key, line)| (key.clone(), line.clone()))
             .collect();
         let mut own = 0;
-        let mut beside: u64 = 0;
         let mut stalest_first = Vec::new();
         for (other, line) in every_line {
-            let held = line.lock().map_err(poisoned)?;
-            let (layered, retired) = (held.layered_bytes(), held.retired_bytes());
-            let last_leased = held.manifest.last_leased;
-            drop(held);
-            beside = beside.saturating_add(retired);
+            let weighed = {
+                let held = match other == *key {
+                    true => Some(line.lock().map_err(poisoned)?),
+                    false => unbusy(&line)?,
+                };
+                held.map(|held| (held.layered_bytes(), held.manifest.last_leased))
+            };
+            let Some((layered, last_leased)) = weighed else {
+                continue;
+            };
             match other == *key {
                 true => own = layered,
-                false => {
-                    beside = beside.saturating_add(layered);
-                    stalest_first.push((last_leased, line));
-                }
+                false => stalest_first.push((last_leased, line)),
             }
         }
         stalest_first.sort_by_key(|(last_leased, _)| *last_leased);
         let mut lines_emptied = 0;
         for (_, line) in stalest_first {
-            let within_bound = own.saturating_add(beside) <= bound;
-            if within_bound {
+            let runs_again = free >= need;
+            if runs_again {
                 break;
             }
-            let mut held = line.lock().map_err(poisoned)?;
+            let Some(mut held) = unbusy(&line)? else {
+                continue;
+            };
             let unheld = held.leases == 0;
             let emptiable = unheld && !held.folding && !held.manifest.layers.is_empty();
             if !emptiable {
                 continue;
             }
-            beside = beside.saturating_sub(held.layered_bytes());
+            free = free.saturating_add(held.layered_bytes());
             emptied(&mut held, to_remove)?;
             lines_emptied += 1;
         }
         Ok(Room {
             emptied: lines_emptied,
-            bytes: Some(bound.saturating_sub(beside)),
+            bytes: own.saturating_add(free).saturating_sub(need),
         })
     }
 }
@@ -647,7 +687,7 @@ fn added(
     bytes: u64,
     stacking: Stacking,
     to_remove: &mut Vec<PathBuf>,
-) -> Result<Released, String> {
+) -> Result<u64, String> {
     let number = held.manifest.next;
     let layer = held.layer(number);
     fs::rename(upper, &layer).map_err(said(&layer))?;
@@ -667,7 +707,7 @@ fn added(
     }
     held.manifest = manifest;
     to_remove.extend(held.retired(&replaced));
-    Ok(Released::Added(number))
+    Ok(number)
 }
 
 fn cloned(top: Option<&PathBuf>, upper: &Path) -> Result<(), String> {
