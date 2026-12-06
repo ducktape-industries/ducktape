@@ -807,6 +807,25 @@ up; `BOOT_BOUND` (seconds) bounds a boot that hangs. On a compute machine:
   `signer/signer-test.py` covers it against a fake network and a real tool
   process.
 
+## Mac CI runners
+
+- `mac-ci/mac-cargo/mac-cargo.py` is forge's CI runner of account 130, in the
+  gh-runner VM on mac-byeongsu. It reads forge `Queued` for its own account
+  (the checks whose job names 130 among its `runners`), claims the first with
+  `Claim`, runs each step with `sh -c` as the non-admin user `builder` in a
+  worktree of the check's commit (`OUT` and `NEEDS` set), puts the log in files
+  at `/shared/actions/<repo>/<commit>/<workflow>/<job>-<attempt>/log` and
+  sends `Report`. While a step runs it reads `Check` every minute and stops
+  the step once the check is no longer running. A check that needs another
+  job's outputs reports errored: this runner does not fetch them. Its key and
+  password stay in `~/mac-cargo`, which `builder` cannot read. It runs from a
+  LaunchDaemon as the VM's admin user with `DUCKTAPE_CLI` naming the ducktape
+  CLI it calls (`query forge --raw`, `submit forge --preconfirm`, `op files
+  --land`, `blob put`). A file `~/mac-cargo/hold` touched in the last ten
+  minutes holds it from claiming. `selftest.py` runs its pieces once without
+  claiming; `report-one.py CHECK STATE SUMMARY` reports a check it ran but
+  did not report.
+
 ## Forge
 
 - dev and main of ducktape, programs and app, and fluent31's master, are held
