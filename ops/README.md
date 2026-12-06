@@ -26,10 +26,13 @@ with `DUCKTAPE_PUBLISHED` (`https://dl.ducktape.industries/ducktape`) naming the
 channel it founds from. The `web` check packs the web app as a zstd tar named by
 its sha256, `web-<sha256>.tar.zst`, and each build names it in `DUCKTAPE_WEB_URL`
 and `DUCKTAPE_WEB_SHA256`. `ops/release-ducktape.sh` is each step. It points
-`CARGO_HOME`, `CARGO_TARGET_DIR` and `ZIG_GLOBAL_CACHE_DIR` at a mktemp of its
-own before any step runs, so every release build is cold and rests on nothing
-another check left in the compute machine's build cache, which keeps one line
-per requester.
+`CARGO_TARGET_DIR` and `ZIG_GLOBAL_CACHE_DIR` at a mktemp of its own before any
+step runs, so every release compiles cold and rests on no build another check
+left in the compute machine's build cache, which keeps one line per requester.
+cargo's git sources and registry stay in `CARGO_HOME`, which the compute
+toolchain points at that cache: they are kept by commit and checksum, so a warm
+one saves the fetch (about 6 minutes of a `programs` check, task 1242) without
+changing what is built.
 
 | check | runs on | output |
 |---|---|---|
@@ -56,8 +59,8 @@ It fetches programs at `PROGRAMS_REV` (`dev`) and runs that checkout's
 commits programs' `tools/release-pack.pins` names (the catalog's `packed`
 programs), builds the founding (`make -j"$(nproc)" wasm-founding PACKED=`) and
 packs that folder's contents as a zstd tar named by its sha256,
-`programs-<sha256>.tar.zst`. It builds cold in a mktemp of its own, cargo's
-sources included. `APP_REV` is
+`programs-<sha256>.tar.zst`. It compiles cold in a mktemp of its own and takes
+cargo's sources from `CARGO_HOME`. `APP_REV` is
 `origin/dev` and `DUCKTAPE_PUBLISHED`
 `https://dl.ducktape.industries/ducktape/nightly`, so each nightly binary founds
 from the newest pack published there. Its `mirror` runs with `CHANNEL`

@@ -9,7 +9,7 @@ mkdir -p "$out"
 PATH="$PATH:${CARGO_HOME:-$HOME/.cargo}/bin"
 export PATH
 built=$(mktemp -d)
-export CARGO_HOME="$built/cargo" CARGO_TARGET_DIR="$built/target" ZIG_GLOBAL_CACHE_DIR="$built/zig"
+export CARGO_TARGET_DIR="$built/target" ZIG_GLOBAL_CACHE_DIR="$built/zig"
 digest() {
   if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi
 }
