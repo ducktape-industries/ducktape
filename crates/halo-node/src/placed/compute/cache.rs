@@ -1,7 +1,6 @@
-//! A machine's build cache, in lines each requester names: a manifest names a line's layers, each a
-//! passed run's upper renamed in place and never changed after. A run stacks the layers it leased
-//! (on macOS its upper is an APFS clone of the line's one layer, which it replaces); a full line
-//! folds them by hard links apart from any run, and a run that adds a layer leaves the disk room to run again.
+//! A machine's build cache in lines: a manifest names a line's layers, each a passed run's upper,
+//! never changed (on macOS an APFS clone of the line's one layer); a full line folds by hard links,
+//! and a run leaves room to run again, as a line's first run starts with the most any run took.
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
@@ -81,6 +80,8 @@ struct Manifest {
     last_leased: u64,
     #[serde(default)]
     line: Option<String>,
+    #[serde(default)]
+    room_a_first_run_took: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -518,6 +519,15 @@ impl Cache {
     }
 
     pub fn lease(&self, requester: u64, caching: &Caching) -> Result<Lease, String> {
+        self.leased_with(requester, caching, || free_on_disk(&self.root))
+    }
+
+    fn leased_with(
+        &self,
+        requester: u64,
+        caching: &Caching,
+        free: impl FnOnce() -> Result<u64, String>,
+    ) -> Result<Lease, String> {
         let (key, writes) = caching.leased_as(requester);
         let line = self.line(&key)?;
         let number = self.runs_leased.fetch_add(1, Ordering::Relaxed);
@@ -539,6 +549,16 @@ impl Cache {
         let generation = held.manifest.generation;
         let lowers = held.lowers();
         drop(held);
+        let first_run = match layers.is_empty() {
+            true => self.room_for_a_first_run(&key, free),
+            false => Ok(()),
+        };
+        if let Err(error) = first_run {
+            let retired = line.lock().map_err(poisoned)?.unleased(&layers);
+            all_removed(&retired)?;
+            removed(&run)?;
+            return Err(error);
+        }
         let upper = run.join(UPPER);
         let (lowers, laid) = match self.stacking {
             Stacking::Overlay => (lowers, fs::create_dir(&upper).map_err(said(&upper))),
@@ -596,16 +616,29 @@ impl Cache {
         let released = match kept {
             Err(error) => Err(error),
             Ok(kept) => match taken(&held, &lease, kept, open) {
-                Take::Skip(why) => Ok((Released::Unadded(why), 0)),
-                Take::Add(bytes) => added(&mut held, upper, bytes, self.stacking, &mut to_remove)
-                    .map(|number| (Released::Added(number), bytes)),
+                Take::Skip(why) => Ok((Released::Unadded(why), Ok(0))),
+                Take::Add(bytes) => {
+                    let room = room_to_run_again(&lease.need, bytes, &free);
+                    let recorded = room
+                        .as_ref()
+                        .ok()
+                        .copied()
+                        .filter(|_| lease.layers.is_empty());
+                    added(
+                        &mut held,
+                        upper,
+                        bytes,
+                        recorded,
+                        self.stacking,
+                        &mut to_remove,
+                    )
+                    .map(|number| (Released::Added(number), room))
+                }
             },
         };
-        let added = released.as_ref().map_or(0, |(_, bytes)| *bytes);
-        let room_to_run_again = match (&lease.need, added) {
-            (_, 0) => Ok(0),
-            (Need::Upper, bytes) => Ok(bytes),
-            (Need::FreeSince(laid), _) => taken_since(laid, &free),
+        let room_to_run_again = match &released {
+            Ok((_, room)) => room.clone(),
+            Err(_) => Ok(0),
         };
         to_remove.extend(held.unleased(&lease.layers));
         drop(held);
@@ -622,6 +655,32 @@ impl Cache {
             fold,
             emptied,
         })
+    }
+
+    fn room_for_a_first_run(
+        &self,
+        key: &LineKey,
+        free: impl FnOnce() -> Result<u64, String>,
+    ) -> Result<(), String> {
+        let mut to_remove = Vec::new();
+        let need = self.most_room_a_first_run_took();
+        let room = self.room_beside(key, need, free(), &mut to_remove);
+        all_removed(&to_remove)?;
+        room.map(drop)
+    }
+
+    fn most_room_a_first_run_took(&self) -> Result<u64, String> {
+        let every_line: Vec<Arc<Mutex<Line>>> = (self.lines.lock().map_err(poisoned)?)
+            .values()
+            .cloned()
+            .collect();
+        let mut most = 0;
+        for line in every_line {
+            if let Some(held) = unbusy(&line)? {
+                most = most.max(held.manifest.room_a_first_run_took);
+            }
+        }
+        Ok(most)
     }
 
     fn room_beside(
@@ -681,10 +740,19 @@ impl Cache {
     }
 }
 
+fn room_to_run_again(need: &Need, added: u64, free: &Result<u64, String>) -> Result<u64, String> {
+    match (need, added) {
+        (_, 0) => Ok(0),
+        (Need::Upper, bytes) => Ok(bytes),
+        (Need::FreeSince(laid), _) => taken_since(laid, free),
+    }
+}
+
 fn added(
     held: &mut Line,
     upper: &Path,
     bytes: u64,
+    room_a_first_run_took: Option<u64>,
     stacking: Stacking,
     to_remove: &mut Vec<PathBuf>,
 ) -> Result<u64, String> {
@@ -693,6 +761,9 @@ fn added(
     fs::rename(upper, &layer).map_err(said(&layer))?;
     let mut manifest = held.manifest.clone();
     manifest.next = number + 1;
+    if let Some(room) = room_a_first_run_took {
+        manifest.room_a_first_run_took = room;
+    }
     let added = Layer { number, bytes };
     let replaced = match stacking {
         Stacking::Overlay => {

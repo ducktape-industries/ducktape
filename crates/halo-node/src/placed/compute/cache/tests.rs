@@ -533,6 +533,54 @@ fn short_of_room_to_run_again_the_cache_empties_its_least_recently_leased_lines_
 }
 
 #[test]
+fn a_lines_first_run_empties_the_stalest_lines_until_the_most_a_first_run_took_is_free() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = Cache::open(root.path()).unwrap();
+    written_into(&cache, "a", 1);
+    written_into(&cache, "b", 2);
+    let one = one_layer(&cache, "a");
+    let roomy = cache.leased_with(7, &writing("c"), || Ok(one)).unwrap();
+    let kept = (layers_of(&cache, "a"), layers_of(&cache, "b"));
+    assert_eq!(kept, (1, 1), "the disk already has the room a run took");
+    cache.release(roomy, false).unwrap();
+    let short = cache.leased_with(7, &writing("d"), || Ok(one / 2)).unwrap();
+    assert_eq!(layers_of(&cache, "a"), 0, "a was leased before b");
+    assert_eq!(layers_of(&cache, "b"), 1);
+    put_bytes(&short.overlay.upper.join("target/a"), 1 << 16, 4);
+    cache.release(short, true).unwrap();
+    let again = cache.leased_with(7, &writing("d"), || Ok(0)).unwrap();
+    assert_eq!(
+        layers_of(&cache, "b"),
+        1,
+        "a line that has run makes its room when released, not when it starts"
+    );
+    cache.release(again, false).unwrap();
+}
+
+#[test]
+fn only_a_run_built_from_empty_sets_the_room_a_first_run_waits_for() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = Cache::open(root.path()).unwrap();
+    written_into(&cache, "a", 1);
+    let one = one_layer(&cache, "a");
+    let run = cache.lease(7, &writing("a")).unwrap();
+    put_bytes(&run.overlay.upper.join("target/b"), 1 << 10, 2);
+    cache.release(run, true).unwrap();
+    let recorded = manifest_of_line(&cache, &line_of(7, "a")).room_a_first_run_took;
+    assert_eq!(
+        recorded, one,
+        "a's second run added less than its first took"
+    );
+    let first = cache.leased_with(7, &writing("c"), || Ok(one / 2)).unwrap();
+    assert_eq!(
+        layers_of(&cache, "a"),
+        0,
+        "c waits for what a's first run took"
+    );
+    cache.release(first, false).unwrap();
+}
+
+#[test]
 fn the_lease_order_holds_across_a_reopen() {
     let root = tempfile::tempdir().unwrap();
     let cache = Cache::open(root.path()).unwrap();

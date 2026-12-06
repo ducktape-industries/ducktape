@@ -1204,7 +1204,11 @@ of the cache's filesystem (statvfs) must stay at least the bytes it added.
 Short of that the least recently leased lines that no run holds empty first, in
 the lease order each line's manifest keeps across a restart, then the line just
 written folds within the room left, and folded and still short, starts again
-empty, so its next run builds cold. A run that adds nothing empties nothing. The run's log ends with what the cache kept of it. A toolchain's `env` points a tool's cache into it, as
+empty, so its next run builds cold. A run that adds nothing empties nothing. Each
+line's manifest records the room the run that built it from empty took, and a
+line's first run, with no layers to stand on, starts only after the stalest lines no run holds
+empty until the free space covers the largest such record on the machine; a
+machine with no record empties nothing. The run's log ends with what the cache kept of it. A toolchain's `env` points a tool's cache into it, as
 `CARGO_HOME=${CACHE}/cargo`.
 
 A run's log is written through one pipe: its inputs' git, its command's stdout
