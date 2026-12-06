@@ -828,6 +828,23 @@ up; `BOOT_BOUND` (seconds) bounds a boot that hangs. On a compute machine:
   minutes holds it from claiming. `selftest.py` runs its pieces once without
   claiming; `report-one.py CHECK STATE SUMMARY` reports a check it ran but
   did not report.
+- `mac-ci/mac-gui/mac-gui.py` is forge's CI runner of account 138, in the
+  gh-runner VM on the test Mac, for checks that open the real app's windows.
+  It reads forge `Queued` for its own account and, for each check, forge
+  `Run` for the account that started the check's run: any account may push,
+  and the pusher writes the steps, so it runs only checks of runs that 17, 18
+  or 21 started. Any other check, a merge-line run naming no one included,
+  it reports errored without claiming it. A check it runs it claims with
+  `Claim`, and runs each step with `sh -c` as the non-admin user `gui`, joined
+  to the console session (`launchctl asuser`) so the app can draw, in a
+  worktree of the check's commit (`OUT`, `NEEDS` and `TEST_MAC_KEY` set). The
+  log and every file the steps left in `$OUT` go to files at the check's
+  folder, and `Report` names `out/` when there is one. When the check ends it
+  kills the processes `gui` runs from under `/Users/gui`, leaving the console
+  session logged in. Its key and password stay in `~/mac-gui`, which `gui`
+  cannot read. It runs from a LaunchDaemon as the VM's admin user with
+  `DUCKTAPE_CLI` set, and `~/mac-gui/hold` holds it as mac-cargo's does.
+  `mac-gui-test.py` covers it against a fake forge.
 
 ## Forge
 
