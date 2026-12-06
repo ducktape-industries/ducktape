@@ -128,6 +128,7 @@ fn every_answer_keeps_its_tag_and_bytes() {
             Answer::Read(Err("e".into())),
             tagged(8, &[&[0], &text("e")]),
         ),
+        (Answer::Written(5), tagged(9, &[&number(5)])),
     ];
     for (answer, bytes) in cases {
         assert_eq!(abi::encode(&answer), bytes, "{answer:?}");
@@ -235,6 +236,13 @@ fn every_request_keeps_its_tag_and_bytes() {
             },
             tagged(9, &[&text("seed/seed.toml"), &number(1), &number(2)]),
         ),
+        (
+            Request::Written {
+                program: "model".into(),
+                after: 4,
+            },
+            tagged(10, &[&text("model"), &number(4)]),
+        ),
     ];
     for (request, bytes) in cases {
         assert_eq!(abi::encode(&request), bytes, "{request:?}");
@@ -282,7 +290,7 @@ fn a_next_is_its_progress_then_its_request() {
 
 #[test]
 fn the_contract_names_its_level_and_exports() {
-    assert_eq!(abi::founding::LEVEL, 2);
+    assert_eq!(abi::founding::LEVEL, 3);
     assert_eq!(abi::founding::FILE, "founding.wasm");
     assert_eq!(abi::founding::LEVEL_EXPORT, "founding_level");
     assert_eq!(abi::founding::ALLOC, "founding_alloc");
