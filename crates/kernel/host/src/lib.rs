@@ -608,6 +608,7 @@ where
             renamed_from,
             carrier_from,
             kernel_from,
+            follows_from,
         } = namespace::Activations::of(&genesis.network, None);
         let mut host = Host {
             store,
@@ -616,7 +617,7 @@ where
             network: genesis.network,
             parent: None,
             roles: roles.clone(),
-            loaded: Loaded::new(genesis.limits, None, counted_depth_from),
+            loaded: Loaded::new(genesis.limits, None, counted_depth_from, follows_from),
             clock: Clock::default(),
             hook_streaks: BTreeMap::new(),
             scheduler_streak: 0,
@@ -716,6 +717,7 @@ where
             renamed_from,
             carrier_from,
             kernel_from,
+            follows_from,
         } = namespace::Activations::of(network.as_bytes(), Some(parent.as_slice()));
         host.layout_from = layout_from;
         host.reads_from = reads_from;
@@ -726,6 +728,7 @@ where
         host.carrier_from = carrier_from;
         host.kernel_from = kernel_from;
         host.loaded.count_depth_from(counted_depth_from);
+        host.loaded.follow_from(follows_from);
         host.network = network.as_bytes().to_vec();
         host.parent = Some(parent);
         host.commit(
@@ -812,6 +815,7 @@ where
             renamed_from,
             carrier_from,
             kernel_from,
+            follows_from,
         } = namespace::Activations::of(&network, parent.as_deref());
         let tidier = tidier_of(&store, &blobs)?;
         let mut host = Host {
@@ -821,7 +825,7 @@ where
             network,
             parent,
             roles,
-            loaded: Loaded::new(limits, None, counted_depth_from),
+            loaded: Loaded::new(limits, None, counted_depth_from, follows_from),
             clock: Clock::default(),
             hook_streaks: BTreeMap::new(),
             scheduler_streak: 0,
@@ -1376,11 +1380,12 @@ where
             }
             return Ok(Submitted::Carried { receipt, account });
         }
+        let target = self.loaded.current(&submission.target, height).to_owned();
         let env = Env {
             network: self.network.to_vec(),
             height,
             time,
-            me: submission.target.clone(),
+            me: target.clone(),
             origin: Origin::External(submission.signer),
             // a key that holds no account still runs (identity's own
             // create is such a frame); it acts as no one
@@ -1391,7 +1396,7 @@ where
         let receipt = self
             .run_from(
                 submission.client,
-                &submission.target,
+                &target,
                 ProgramCall::Execute(submission.payload),
                 env,
                 overlay,
@@ -2111,7 +2116,8 @@ where
                 Err(refusal) => Run::finished(rejected(&message.target, refusal)),
                 Ok(sender) => {
                     let cause = Cause::Message(item.clone());
-                    let env = self.env(&message.target, program, sender, cause, height, time);
+                    let target = self.loaded.current(&message.target, height).to_owned();
+                    let env = self.env(&target, program, sender, cause, height, time);
                     let call = ProgramCall::Execute(message.payload);
                     let waiter = match message.reply {
                         true => Waiter::Reply {
@@ -2121,7 +2127,7 @@ where
                         false => Waiter::Nobody,
                     };
                     Box::pin(self.run_frame(
-                        &message.target,
+                        &target,
                         call,
                         env,
                         waiter,
@@ -2255,6 +2261,27 @@ where
         overlay: &mut Overlay,
         stage: &mut Stage,
     ) -> Result<Vec<Receipt>> {
+        let asked = self.renames(height, time, overlay, stage).await?;
+        let receipts = self
+            .refresh_roster(asked.clone(), height, time, overlay, stage)
+            .await?;
+        let running = programs_of(&View::new(self.store.storage(), vec![&*overlay]))?;
+        let followed = asked
+            .into_iter()
+            .filter(|(from, to)| !running.contains_key(from) && running.contains_key(to))
+            .collect();
+        self.loaded.set_renamed(followed);
+        Ok(receipts)
+    }
+
+    async fn refresh_roster(
+        &mut self,
+        asked: Vec<(ProgramId, ProgramId)>,
+        height: u64,
+        time: u64,
+        overlay: &mut Overlay,
+        stage: &mut Stage,
+    ) -> Result<Vec<Receipt>> {
         let reply = unit::kernel_read(
             self.world(height, time),
             vec![&*overlay],
@@ -2284,7 +2311,6 @@ where
         let mut receipts = Vec::new();
         let mut wanted = BTreeSet::new();
         let mut changed = Vec::new();
-        let asked = self.renames(height, time, overlay, stage).await?;
         let mut held = BTreeSet::new();
         let mut accepted = Vec::new();
         for (from, to) in renaming(asked, &running, &entries) {
@@ -3220,7 +3246,14 @@ pub(crate) fn sync_code(loaded: &mut Loaded, view: &View<'_>, blobs: &Blobs) -> 
     let limits = limits_of(view)?;
     let limits_changed = loaded.limits() != limits;
     if limits_changed {
-        *loaded = Loaded::new(limits, loaded.query_fuel(), loaded.counted_depth_from());
+        let renamed = loaded.renamed().clone();
+        *loaded = Loaded::new(
+            limits,
+            loaded.query_fuel(),
+            loaded.counted_depth_from(),
+            loaded.follows_from(),
+        );
+        loaded.set_renamed(renamed);
     }
     let wanted = programs_of(view)?;
     loaded.set_places(places_of(view)?);

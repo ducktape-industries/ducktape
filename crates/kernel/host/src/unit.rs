@@ -28,6 +28,8 @@ pub struct Loaded {
     query_fuel: Option<u64>,
     programs: BTreeMap<ProgramId, Slot>,
     places: Places,
+    follows_from: u64,
+    renamed: BTreeMap<ProgramId, ProgramId>,
     prepared: Prepared,
 }
 
@@ -97,7 +99,12 @@ enum Slot {
 type Compiled = Arc<OnceLock<std::result::Result<Code, Fault>>>;
 
 impl Loaded {
-    pub fn new(limits: Limits, query_fuel: Option<u64>, counted_depth_from: u64) -> Loaded {
+    pub fn new(
+        limits: Limits,
+        query_fuel: Option<u64>,
+        counted_depth_from: u64,
+        follows_from: u64,
+    ) -> Loaded {
         let metered = Limits {
             fuel: Some(u64::MAX),
             ..limits
@@ -110,6 +117,8 @@ impl Loaded {
             query_fuel,
             programs: BTreeMap::new(),
             places: Places::default(),
+            follows_from,
+            renamed: BTreeMap::new(),
             prepared: Prepared::default(),
         }
     }
@@ -315,6 +324,30 @@ impl Loaded {
 
     pub fn set_places(&mut self, places: Places) {
         self.places = places;
+    }
+
+    pub fn follows_from(&self) -> u64 {
+        self.follows_from
+    }
+
+    pub fn follow_from(&mut self, height: u64) {
+        self.follows_from = height;
+    }
+
+    pub fn renamed(&self) -> &BTreeMap<ProgramId, ProgramId> {
+        &self.renamed
+    }
+
+    pub fn set_renamed(&mut self, renamed: BTreeMap<ProgramId, ProgramId>) {
+        self.renamed = renamed;
+    }
+
+    pub fn current<'p>(&'p self, program: &'p str, height: u64) -> &'p str {
+        let follows = height >= self.follows_from && !self.programs.contains_key(program);
+        match follows {
+            true => self.renamed.get(program).map_or(program, String::as_str),
+            false => program,
+        }
     }
 
     pub fn rename(&mut self, from: &str, to: ProgramId, place: String) {
@@ -852,6 +885,7 @@ async fn ask<'a, E>(
 where
     E: Context + Spawner,
 {
+    let program = world.loaded.current(&program, world.height).to_owned();
     let cycles = stack.contains(&program);
     if cycles {
         return Ok(Err(Refusal::new(
@@ -1685,7 +1719,7 @@ mod tests {
     fn a_scheduled_code_is_compiled_ahead_and_its_admission_runs_what_was_compiled() {
         let dir = tempfile::tempdir().unwrap();
         let (blobs, code) = held(&dir);
-        let mut loaded = Loaded::new(Limits::default(), None, 0);
+        let mut loaded = Loaded::new(Limits::default(), None, 0, 0);
         loaded.prepare(&BTreeSet::from([code]), &blobs);
         let prepared = loaded.prepared.cells(&code);
         let unstaged = Stage::default();
@@ -1707,7 +1741,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (blobs, code) = held(&dir);
         let missing = abi::BlobId::Sha256([7; 32]);
-        let loaded = Loaded::new(Limits::default(), None, 0);
+        let loaded = Loaded::new(Limits::default(), None, 0, 0);
         loaded.prepare(&BTreeSet::from([code, missing]), &blobs);
         assert_eq!(
             loaded.prepared.lock().keys().copied().collect::<Vec<_>>(),
@@ -1721,7 +1755,7 @@ mod tests {
     fn a_node_that_starts_compiles_every_running_programs_counted_module_before_its_first_block() {
         let dir = tempfile::tempdir().unwrap();
         let (blobs, code) = held(&dir);
-        let mut loaded = Loaded::new(Limits::default(), None, 0);
+        let mut loaded = Loaded::new(Limits::default(), None, 0, 0);
         let wanted = BTreeMap::from([("a".to_owned(), code), ("b".to_owned(), code)]);
         loaded.sync(&wanted, &blobs).unwrap();
         assert!(counted(&loaded, "a").get().is_some());
@@ -1732,7 +1766,7 @@ mod tests {
     fn a_network_that_never_counts_depth_compiles_no_counted_module() {
         let dir = tempfile::tempdir().unwrap();
         let (blobs, code) = held(&dir);
-        let mut loaded = Loaded::new(Limits::default(), None, u64::MAX);
+        let mut loaded = Loaded::new(Limits::default(), None, u64::MAX, 0);
         loaded
             .sync(&BTreeMap::from([("a".to_owned(), code)]), &blobs)
             .unwrap();
@@ -1741,7 +1775,7 @@ mod tests {
 
     #[test]
     fn a_frame_below_the_activation_runs_on_the_native_runtime_and_one_at_it_on_the_counted() {
-        let loaded = Loaded::new(Limits::default(), None, 10);
+        let loaded = Loaded::new(Limits::default(), None, 10, 0);
         assert!(std::ptr::eq(loaded.runtime(9), &loaded.runtime));
         assert!(std::ptr::eq(loaded.runtime(10), &loaded.counted));
         assert!(std::ptr::eq(loaded.runtime(u64::MAX), &loaded.counted));

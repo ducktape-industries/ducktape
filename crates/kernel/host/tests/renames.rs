@@ -225,8 +225,8 @@ fn a_renamed_program_answers_under_its_new_id_over_the_same_state_and_account() 
             Some(b"v".to_vec())
         );
         assert_eq!(
-            ask(&host, "probe", vec![get(b"k")]).await,
-            Err(reason::UNKNOWN_PROGRAM.to_owned())
+            value(&ask(&host, "probe", vec![get(b"k")]).await.unwrap()),
+            Some(b"v".to_vec())
         );
         assert_eq!(account(&host, RENAMED).await, number);
         assert_eq!(account(&host, "probe").await, None);
@@ -382,5 +382,27 @@ fn a_follower_refusing_holds_the_rename_with_identity_unchanged_until_it_follows
         assert!(host.programs().unwrap().contains_key(RENAMED));
         assert_eq!(account(&host, RENAMED).await, number);
         assert_eq!(account(&host, "probe").await, None);
+    });
+}
+
+#[test]
+fn a_frame_and_a_query_to_the_old_id_reach_the_renamed_program() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context.child("found"), dir.path()).await;
+        host.apply(block(1, vec![rename()])).await.unwrap();
+        host.apply(block(2, Vec::new())).await.unwrap();
+
+        let write = ("probe", abi::encode(&vec![set(b"k2", b"w")]));
+        host.apply(block(3, vec![write])).await.unwrap();
+
+        assert_eq!(
+            value(&ask(&host, RENAMED, vec![get(b"k2")]).await.unwrap()),
+            Some(b"w".to_vec())
+        );
+        assert_eq!(
+            value(&ask(&host, "probe", vec![get(b"k2")]).await.unwrap()),
+            Some(b"w".to_vec())
+        );
     });
 }

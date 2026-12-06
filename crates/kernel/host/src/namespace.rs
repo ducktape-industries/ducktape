@@ -48,6 +48,8 @@ const CARRIER_FROM: [(&[u8], Option<u64>); 2] =
     [(b"duckpond", Some(2640000)), (b"sealpond", UNANNOUNCED)];
 const KERNEL_FROM: [(&[u8], Option<u64>); 2] =
     [(b"duckpond", Some(2640000)), (b"sealpond", UNANNOUNCED)];
+const FOLLOWS_FROM: [(&[u8], Option<u64>); 2] =
+    [(b"duckpond", Some(4280000)), (b"sealpond", UNANNOUNCED)];
 const DUCKPOND_RESPONDER: &[u8] = &[
     0x75, 0xbf, 0x26, 0x5d, 0x1e, 0x35, 0x10, 0x36, 0x77, 0xd0, 0x09, 0xf4, 0xfb, 0xba, 0x04, 0x01,
     0x99, 0x6c, 0x43, 0x7f, 0x56, 0xe0, 0x48, 0x1b, 0x3a, 0x9f, 0x9c, 0x1e, 0x53, 0xaf, 0xe3, 0x7d,
@@ -73,6 +75,7 @@ pub struct Activations {
     pub renamed_from: u64,
     pub carrier_from: u64,
     pub kernel_from: u64,
+    pub follows_from: u64,
 }
 
 impl Activations {
@@ -100,6 +103,7 @@ impl Activations {
             renamed_from: announced(&RENAMED_FROM, lineage),
             carrier_from: announced(&CARRIER_FROM, lineage),
             kernel_from: announced(&KERNEL_FROM, lineage),
+            follows_from: announced(&FOLLOWS_FROM, lineage),
         }
     }
 }

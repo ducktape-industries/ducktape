@@ -162,14 +162,15 @@ where
             Err(refusal) => return Ok(rejected(&entry.target, refusal)),
         };
         let cause = Cause::Scheduled { entry: entry.id };
+        let target = self.loaded.current(&entry.target, height).to_owned();
         let env = self
             .source()
-            .env(&entry.target, &entry.scheduler, sender, cause, height, time);
+            .env(&target, &entry.scheduler, sender, cause, height, time);
         let checkpoint = overlay.checkpoint();
         let call = ProgramCall::Execute(entry.payload.clone());
         let receipt = self
             .source()
-            .run(&entry.target, call, env, overlay, stage)
+            .run(&target, call, env, overlay, stage)
             .await?;
         if let Outcome::Rejected(_) = receipt.outcome {
             overlay.restore(checkpoint);

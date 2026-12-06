@@ -79,3 +79,10 @@ fn kernel_entries_and_the_carrier_start_at_2640000_on_duckpond_and_are_unannounc
     let independent = Activations::of(b"independent", None);
     assert_eq!((independent.kernel_from, independent.carrier_from), (0, 0));
 }
+
+#[test]
+fn renamed_ids_are_followed_where_announced() {
+    assert_eq!(Activations::of(b"duckpond", None).follows_from, 4280000);
+    assert_eq!(Activations::of(b"sealpond", None).follows_from, u64::MAX);
+    assert_eq!(Activations::of(b"independent", None).follows_from, 0);
+}

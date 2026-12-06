@@ -544,7 +544,7 @@ where
             let gone = Refusal::new(reason::NOT_FOUND, format!("frame {id} is not parked"));
             return Ok(rejected(self.role(role::AWAITS)?, gone));
         };
-        let program = record.program.clone();
+        let program = self.loaded.current(&record.program, height).to_owned();
         let env = Env {
             network: self.network.to_vec(),
             height,
