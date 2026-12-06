@@ -231,8 +231,6 @@ class Signer:
             return relay.Ran(0, relay.u8(7) + relay.u8(1) + relay.u64(21), "")
         if request[0] == 0:
             return relay.Ran(0, relay.u8(0) + relay.u8(1) + relay.u8(0) + b"\xab" * 32, "")
-        if program == relay.ACTIONS and request[0] == 9:
-            return relay.Ran(0, relay.u8(9) + relay.u8(0), "")
         reader = relay.Reader(request)
         reader.u8()
         data = self.files[reader.bytes().decode()]
@@ -405,7 +403,7 @@ class Mac(unittest.TestCase):
         self.assertEqual(run["state"], "succeeded")
         self.assertEqual(len([call for call in self.calls() if call[0] == "make"]), 2)
 
-    def test_the_relay_follows_actions_again_at_the_macs_own_pause(self):
+    def test_the_relay_follows_forge_again_at_the_macs_own_pause(self):
         self.assertEqual(relay.FOLLOW_PAUSE, mac.RELAY_DOWN_PAUSE)
 
     def a_check(self, steps):
@@ -418,9 +416,9 @@ class Mac(unittest.TestCase):
         self.service.checked(self.a_check(steps))
         self.until(lambda: "check-7" not in self.service.runs)
         self.assertIn([b"made\n"], self.signer.puts)
-        actions = [payload for program, payload in self.signer.submits if program == relay.ACTIONS]
-        self.assertEqual([payload[0] for payload in actions], [7, 4])
-        self.assertEqual(actions[1][9], relay.CHECK_STATES.index("passed"))
+        sent = [payload for program, payload in self.signer.submits if program == relay.FORGE_PROGRAM]
+        self.assertEqual([payload[0] for payload in sent], [42, 41])
+        self.assertEqual(sent[1][9], relay.CHECK_STATES.index("passed"))
 
     def test_a_check_whose_step_fails_says_which_and_with_what_exit_code(self):
         self.service.needed = lambda check: []
@@ -428,8 +426,8 @@ class Mac(unittest.TestCase):
         self.service.checked(self.a_check(["true", "echo nope; exit 3", "echo never"]))
         run = self.ended("check-7")
         self.assertEqual((run["state"], run["reason"]), ("failed", "step 2 (echo nope; exit 3) exited 3: nope"))
-        report = [payload for program, payload in self.signer.submits if program == relay.ACTIONS][-1]
-        self.assertEqual((report[0], report[9]), (4, relay.CHECK_STATES.index("failed")))
+        report = [payload for program, payload in self.signer.submits if program == relay.FORGE_PROGRAM][-1]
+        self.assertEqual((report[0], report[9]), (41, relay.CHECK_STATES.index("failed")))
         log = [piece for pieces in self.signer.puts for piece in pieces if b"$ sh -c" in piece][0]
         self.assertNotIn(b"never", log)
 

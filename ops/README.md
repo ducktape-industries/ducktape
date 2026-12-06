@@ -14,7 +14,7 @@ scripts back a `make` target; see the repository `Makefile`.
 
 ## A ducktape release
 
-`.forge/workflows/release-ducktape.toml` runs on an actions `Trigger` at a
+`.forge/workflows/release-ducktape.toml` runs on a forge `Trigger` at a
 core commit. A node release builds only the node: no build names a programs
 pack, and a setup-mode founding takes the pack its release channel's
 `release.json` names at that time, by its sha256 (README § Run a node). Its
@@ -33,14 +33,14 @@ per requester.
 
 | check | runs on | output |
 |---|---|---|
-| `programs` | a compute machine (actions-pods, toolchain `rust-1.96.1`) | `programs-<sha256>.tar.zst`, `programs.sha256`, `release.json` (this core commit and its time, and the programs, lab and board commits and pack name of the nightly's record) |
+| `programs` | a compute machine (forge's CI, toolchain `rust-1.96.1`) | `programs-<sha256>.tar.zst`, `programs.sha256`, `release.json` (this core commit and its time, and the programs, lab and board commits and pack name of the nightly's record) |
 | `web` | a compute machine, with the host's `brotli` | `web-<sha256>.tar.zst` (app `ops/web/build.sh` at the workflow's `APP_REV`), `web.sha256` |
 | `linux-x86_64` | a compute machine, built with `cargo zigbuild` against glibc 2.28 (`x86_64-unknown-linux-gnu.2.28`; zig and cargo-zigbuild from the toolchain, `toolchain/install`), so it runs on any glibc from 2.28 on | `ducktape-linux-x86_64` and `halo-linux-x86_64` (the halo binary, `halo-bin`), each with its `.sha256`; either runs as git-remote-duck when called by that name |
 | `linux-aarch64` | a compute machine, built the same way against glibc 2.28 (`aarch64-unknown-linux-gnu.2.28`) | `ducktape-linux-aarch64` and `halo-linux-aarch64`, each with its `.sha256` |
 | `macos-aarch64` | the mac relay (44), once it lists the step | `ducktape-macos-aarch64` and `halo-macos-aarch64`, each with its `.sha256` |
 | `mirror` | the signer (63), app `ops/signer/ducktape-mirror.sh` | uploads to R2 under `ducktape/`: both packs, each binary and its `.sha256`, then `release.json` |
 
-The four compute-machine checks run on `trusted` besides `pods`: actions-pods asks compute for a run on that label with `wants` naming the providers duckpond trusts (ownership policy 150), so it lands only on their offers. Any member may offer compute, so what validators and every downloader run is built only where the release names.
+The four compute-machine checks run on `trusted`: forge asks compute for a run that wants that label, which only the compute slots the placement ACL or the validators' vote ruled trusted carry, so it lands only on duckpond's own machines. Any member may offer compute, so what validators and every downloader run is built only where the release names.
 
 A compute run reads none of its machine user's home, so a host's `git duck login` is invisible to it. Each of those four checks names duckpond's node in its own env instead (`GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_0` `duck.duckpond-725bcad1.node`, `GIT_CONFIG_VALUE_0` `https://duckpond.ducktape.industries`), which git-remote-duck reads for the script's clones and cargo's `duck://` dependencies alike, so any trusted machine builds a release with no git config of its own.
 
@@ -570,21 +570,21 @@ up; `BOOT_BOUND` (seconds) bounds a boot that hangs. On a compute machine:
   `mac-key` (files `key` and `password`). Its state (`runs.json`, each
   run's inputs and outputs until written, mirrors of the repositories the
   Mac builds) is on the claim `state`. `relay-test.py` covers it.
-- With `MAC_LABELS` (mac.yaml: `mac macos-aarch64`), the relay is also an
-  actions runner for the Mac, as account `mac`: it registers those labels,
-  follows `ducktape changes actions`, and while the Mac is connected and
-  holds no run claims the oldest queued check whose `runs-on` they cover
-  (passing over one another runner took, or whose job's `runners` does not
-  name `mac`: that refusal is final for the check, so the relay asks once,
-  logs it once, and forgets the id when actions no longer queues it).
+- With `MAC_LABELS` (mac.yaml: `mac macos-aarch64`), the relay is also a
+  forge CI runner for the Mac, as account `mac`: it reads its account from
+  identity by its key (`OfKey`), follows `ducktape changes forge`, and while
+  the Mac is connected and holds no run claims the oldest check forge queues
+  for that account (`Query::Queued`: the checks whose job names it among its
+  `runners`) whose `runs-on` the labels cover, passing over one another
+  runner took.
   The check becomes a run `check-<id>`: the Mac runs the job's steps with
   `sh -c` in a worktree of its commit, with `OUT` (what it keeps) and
   `NEEDS` (what the jobs it needs produced, at `NEEDS/<job>/<path>`, read
-  from actions `Query::Needs` and `Query::Outputs` and handed as inputs).
+  from forge `Query::Needs` and `Query::CheckOutputs` and handed as inputs).
   When it ends, `log` goes into files at
   `/shared/actions/<repo>/<commit>/<workflow>/<job>-<attempt>/log`, every
   other output is put as a blob of kind `output` in one bundle and recorded
-  with actions `Outputs` (once files holds the log's chunks and actions the
+  with forge `Outputs` (once files holds the log's chunks and forge the
   outputs, the relay sends blobs `Taken` for them as the account that put
   them, so their bundle lets go), and the check is reported: passed, failed when a
   step exited non-zero, errored otherwise. No clock ends a check: one whose Mac
@@ -596,7 +596,7 @@ up; `BOOT_BOUND` (seconds) bounds a boot that hangs. On a compute machine:
   ends elsewhere (superseded) is forgotten on the Mac; deleting its run errs it. The Mac
   holds no key and the relay signs nothing but what `mac` already did, so
   any commit builds; signing is the separate signer's (J-074). The relay
-  reads actions once per height `ducktape changes` prints (its first
+  reads forge once per height `ducktape changes` prints (its first
   word), and follows again at once when the follow ends after hearing
   something, else after `FOLLOW_PAUSE` (5 s, as the Mac's
   `RELAY_DOWN_PAUSE`, chief's ruling; `mac-test.py` holds the two equal),
@@ -683,18 +683,16 @@ up; `BOOT_BOUND` (seconds) bounds a boot that hangs. On a compute machine:
 
 ## Signing on a Mac
 
-- `signer/signer.py` is the signer: an actions runner of its own account
+- `signer/signer.py` is the signer: a forge CI runner of its own account
   (`signer-eddy` on eddy's Mac) whose labels are signing capabilities,
   `sign:<identity>` (`sign:dev.ducktape.app`). Build and sign are separate
   (eddy, #engineering 1230/1232): the keys stay in that Mac's keychain with
   the signer's own tools, and the signer never runs a check's commands or
-  its commit's code. It registers its labels, follows `ducktape changes
-  actions` as the mac relay does (once per height it prints, again at once
-  after a follow that heard something, else after `FOLLOW_PAUSE`), and
-  claims the oldest queued check its labels cover, passing over one whose
-  job's `runners` does not name it: that refusal is final for the check,
-  so it asks once, logs it once, and forgets the id when actions no longer
-  queues it. No clock ends a check: a signer that stops while it holds one
+  its commit's code. It follows `ducktape changes forge` (once per height
+  it prints, again at once after a follow that heard something, else after
+  `FOLLOW_PAUSE`), reads forge `Query::Queued` for its own account (the
+  checks whose job names it among its `runners`), and claims the oldest
+  one its labels cover. No clock ends a check: a signer that stops while it holds one
   reports it errored when it starts again. A node that answers 5xx or cannot be reached while the
   signer reads, puts blobs, commits files or pushes the tag is waited out,
   asked again after `FOLLOW_PAUSE` and logged once (`signer_unsteady`), as
@@ -712,8 +710,10 @@ up; `BOOT_BOUND` (seconds) bounds a boot that hangs. On a compute machine:
   `CHANNEL` names: stable from `main`, nightly from `main` or `dev`, chief's
   ruling), that every job it needs (`Query::Needs`) was met by a passed
   check of the same run and commit reported by a builder the config
-  trusts (`mac`, account 44, and `actions-pods`, 38) or by the signer's
-  own account, whose `Outputs` that builder recorded, and that each blob it fetches hashes to its id and
+  trusts (`mac`, account 44, and forge, which reports the checks it ran
+  on compute as its own account: 9 on duckpond, identity
+  `OfProgram { program: "forge" }`) or by the signer's own account, whose
+  outputs (`Query::CheckOutputs`) that builder recorded, and that each blob it fetches hashes to its id and
   holds the size its row says. Anything else errs the check, saying which,
   and signs nothing.
 - The tool runs as `<tool…> <inputs> <out>`: the needed outputs at
@@ -748,7 +748,7 @@ up; `BOOT_BOUND` (seconds) bounds a boot that hangs. On a compute machine:
   a rerun after a lost receipt makes the same tag. `publish.json` is not
   an output; what was published (each file's path and sha256, the tag's
   name and oid) is in `signed.json`'s `published`. Once its files commit
-  applies and once actions `Outputs` applies (when it is first sent or when
+  applies and once forge `Outputs` applies (when it is first sent or when
   it is sent from `pending.json`), the signer sends blobs `Taken` for that
   commit's chunks and for those outputs, as the account that put them, so
   their bundles let go; a `Taken` that does not apply is logged as
@@ -763,7 +763,7 @@ up; `BOOT_BOUND` (seconds) bounds a boot that hangs. On a compute machine:
   with the signer's `account` as claimant (a reboot mid-tool, a claim that
   landed after all) is reported errored, and anything else is let go. It pulls once each time a
   follow starts, so a check queued while the Mac slept is claimed when it
-  wakes. A follow that keeps failing, and pulls that cannot read actions,
+  wakes. A follow that keeps failing, and pulls that cannot read forge,
   are each logged once, and their recovery with the attempts it took. `signer-test.py` holds `FOLLOW_PAUSE` equal
   to the Mac's `RELAY_DOWN_PAUSE`.
 - Its home (`SIGNER_HOME`, by default `~/Library/Application
@@ -778,7 +778,7 @@ up; `BOOT_BOUND` (seconds) bounds a boot that hangs. On a compute machine:
 
   ```json
   {"labels": ["sign:dev.ducktape.app"],
-   "builders": [44, 38],
+   "builders": [44, 9],
    "repos": {"app": {"developer-id": ["main", "dev"], "testflight": ["main", "dev"],
                      "release-manifest": {"stable": ["main"], "nightly": ["main", "dev"]},
                      "r2-mirror": {"stable": ["main"], "nightly": ["main", "dev"]}}},

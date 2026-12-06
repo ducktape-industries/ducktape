@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# The signer: an actions account runner whose labels are signing capabilities (sign:<identity>). It claims a check, checks from the network alone that its commit is on an allowed branch and its inputs are what a trusted builder's passed check put, runs its own pinned tool for the operation the check names, and reports the signed outputs with a signature record. Once actions or files holds what it put, Taken ends its bundles' custody.
+# The signer: a forge CI runner of its own account whose labels are signing capabilities (sign:<identity>). It claims a check forge queues for it, checks from the network alone that its commit is on an allowed branch and its inputs are what a trusted builder's passed check put, runs its own pinned tool for the operation the check names, and reports the signed outputs with a signature record. Once forge or files holds what it put, Taken ends its bundles' custody.
 # The keys stay with the tools on the machine it runs on (a keychain); it never runs a check's commands or its commit's code. signer-test.py tests it; README.md says how to install it.
 import base64
 import hashlib
@@ -16,7 +16,6 @@ import time
 import zlib
 from pathlib import Path
 
-ACTIONS = "actions"
 FORGE = "forge"
 FILES = "files"
 BLOBS = "blobs"
@@ -85,25 +84,21 @@ def blob_id(text):
     return u8(known[0]) + bytes.fromhex(digest)
 
 
-def actions_register(labels):
-    return u8(2) + borsh_vec([borsh_text(label) for label in labels]) + borsh_bytes(b"")
+def forge_claim(check):
+    return u8(40) + u64(check)
 
 
-def actions_claim(check):
-    return u8(3) + u64(check)
+def forge_report(check, state, summary):
+    return u8(41) + u64(check) + u8(CHECK_STATES.index(state)) + borsh_text(summary) + b"\x00"
 
 
-def actions_report(check, state, summary):
-    return u8(4) + u64(check) + u8(CHECK_STATES.index(state)) + borsh_text(summary) + b"\x00"
-
-
-def actions_outputs(check, files):
-    return u8(7) + u64(check) + borsh_vec([borsh_text(path) + blob_id(blob) + u64(size) for path, blob, size in files])
+def forge_outputs(check, files):
+    return u8(42) + u64(check) + borsh_vec([borsh_text(path) + blob_id(blob) + u64(size) for path, blob, size in files])
 
 
 def outputs_blobs(payload):
     reader = Reader(payload)
-    if reader.u8() != 7:
+    if reader.u8() != 42:
         return []
     reader.u64()
     return [blob for _, blob, _ in reader.vec(lambda: (reader.text(), reader.blob(), reader.u64()))]
@@ -113,20 +108,20 @@ def blobs_taken(blobs):
     return u8(2) + borsh_vec([blob_id(blob) for blob in blobs])
 
 
-def actions_check(check):
-    return u8(0) + u64(check)
+def forge_check(check):
+    return u8(42) + u64(check)
 
 
-def actions_queued(after):
-    return u8(2) + borsh_option(after, borsh_bytes) + b"\x00"
+def forge_queued(account, after):
+    return u8(45) + u64(account) + borsh_option(after, borsh_bytes) + b"\x00"
 
 
-def actions_needs(check):
-    return u8(6) + u64(check)
+def forge_needs(check):
+    return u8(46) + u64(check)
 
 
-def actions_outputs_of(check):
-    return u8(7) + u64(check)
+def forge_check_outputs(check):
+    return u8(47) + u64(check)
 
 
 def identity_of_key(key):
@@ -257,14 +252,24 @@ class Reader:
         row = {"id": self.u64(), "run": self.u64(), "repo": self.text(), "commit": self.text(), "workflow": self.text(), "attempt": self.u32()}
         job = {"id": self.text(), "runs_on": self.vec(self.text), "image": self.text(), "steps": self.vec(self.text)}
         job["env"] = dict(self.vec(lambda: (self.text(), self.text())))
-        self.vec(lambda: (self.text(), self.text()))
+        self.vec(lambda: (self.text(), self.text())), self.vec(self.text)
+        job["runners"] = self.vec(self.u64)
         state = self.u8()
         row["job"] = job
         row["state"] = CHECK_STATES[state] if state < len(CHECK_STATES) else f"state {state}"
         row["claimant"] = self.option(self.u64)
-        row["reporter"] = self.option(self.u64)
-        self.u64(), self.option(self.u64), self.option(self.u64), self.text(), self.option(self.text)
+        row["reporter"] = self.option(self.principal)
+        self.u64(), self.option(self.u64), self.option(self.u64), self.text(), self.option(self.text), self.option(self.text)
         return row
+
+    def principal(self):
+        match self.u8():
+            case 0:
+                return self.u64()
+            case 1:
+                return "root"
+            case tag:
+                raise Refused(f"a reply names principal {tag}")
 
     def page(self, read):
         self.u64()
@@ -384,7 +389,6 @@ class Signer:
         self.pause = time.sleep
         self.unsent = 0
         self.unpulled = 0
-        self.unnamed = set()
 
     def steadily(self, doing, call):
         unsteady = 0
@@ -444,7 +448,7 @@ class Signer:
                 left.append(payload)
                 continue
             data = bytes.fromhex(payload)
-            outcome, why = self.sent(ACTIONS, data)
+            outcome, why = self.sent(FORGE, data)
             if outcome == "failed":
                 left.append(payload)
             elif outcome == "applied":
@@ -470,7 +474,8 @@ class Signer:
             check = json.loads(self.claimed.read_text())
         except FileNotFoundError:
             return
-        reader = self.asked(ACTIONS, actions_check(check), "Check", 0, steady=False)
+        reader = self.asked(FORGE, forge_check(check), "Check", 39, steady=False)
+        reader.u64()
         row = reader.option(reader.check)
         shutil.rmtree(self.home / "work" / str(check), ignore_errors=True)
         held = row is not None and row["state"] == "running" and row["claimant"] == self.account
@@ -480,14 +485,10 @@ class Signer:
         else:
             self.claimed.unlink(missing_ok=True)
 
-    def register(self):
-        outcome, sentence = self.sent(ACTIONS, actions_register(self.labels))
-        say("signer_registered", labels=",".join(self.labels), unsent=json.dumps(sentence if outcome == "failed" else None))
-
     def follow(self):
         unheard = 0
         while True:
-            following = self.network.follow(ACTIONS)
+            following = self.network.follow(FORGE)
             self.wake.set()
             heard, height = False, None
             for line in following:
@@ -531,7 +532,6 @@ class Signer:
     def serve(self):
         if not self.identify():
             return
-        self.register()
         self.resume()
         threading.Thread(target=self.follow, daemon=True).start()
         while True:
@@ -542,7 +542,8 @@ class Signer:
     def queued(self):
         checks, after = [], None
         while True:
-            reader = self.asked(ACTIONS, actions_queued(after), "Queued", 2, steady=False)
+            reader = self.asked(FORGE, forge_queued(self.account, after), "Queued", 42, steady=False)
+            reader.u64()
             items, after = reader.page(reader.check)
             checks.extend(items)
             if after is None:
@@ -557,11 +558,10 @@ class Signer:
             if self.unpulled:
                 say("signer_pulled", attempts=self.unpulled + 1)
                 self.unpulled = 0
-            self.unnamed &= {check["id"] for check in queued}
-            covered = [check for check in queued if set(check["job"]["runs_on"]) <= set(self.labels) and check["id"] not in self.unnamed]
+            covered = [check for check in queued if set(check["job"]["runs_on"]) <= set(self.labels)]
             for check in sorted(covered, key=lambda check: check["id"]):
                 self.written(self.claimed, json.dumps(check["id"]))
-                outcome, reason, sentence = receipt(self.network.submit(ACTIONS, actions_claim(check["id"])))
+                outcome, reason, sentence = receipt(self.network.submit(FORGE, forge_claim(check["id"])))
                 if outcome == "applied":
                     self.signed(check)
                     if self.owed():
@@ -571,10 +571,7 @@ class Signer:
                     say("signer_unclaimed", check=check["id"], reason=outcome, detail=json.dumps(sentence))
                     return
                 self.claimed.unlink(missing_ok=True)
-                if reason == "unauthorized":
-                    self.unnamed.add(check["id"])
-                    say("signer_unnamed", check=check["id"], detail=json.dumps(sentence))
-                if reason not in ("wrong_state", "unauthorized"):
+                if reason != "wrong_state":
                     say("signer_unclaimed", check=check["id"], reason=reason or outcome, detail=json.dumps(sentence))
                     return
         except Refused as refusal:
@@ -593,8 +590,8 @@ class Signer:
     def report(self, check, state, summary, files=()):
         payloads = []
         if files:
-            payloads.append(actions_outputs(check, list(files)).hex())
-        payloads.append(actions_report(check, state, summary).hex())
+            payloads.append(forge_outputs(check, list(files)).hex())
+        payloads.append(forge_report(check, state, summary).hex())
         self.owe(self.owed() + payloads)
         self.claimed.unlink(missing_ok=True)
         self.send_owed()
@@ -629,7 +626,8 @@ class Signer:
         raise Refused("; ".join([f"commit {check['commit']} is on none of {check['repo']}'s {', '.join(branches)}", *refusals]))
 
     def inputs(self, check, root):
-        reader = self.asked(ACTIONS, actions_needs(check["id"]), "Needs", 6)
+        reader = self.asked(FORGE, forge_needs(check["id"]), "Needs", 43)
+        reader.u64()
         needs = reader.vec(lambda: (reader.text(), reader.option(reader.u64)))
         if not needs:
             raise Refused("a signing check needs the check that built what it signs")
@@ -637,7 +635,8 @@ class Signer:
         for job, met in needs:
             if met is None:
                 raise Refused(f"needs `{job}`, which no passed check met")
-            reader = self.asked(ACTIONS, actions_check(met), "Check", 0)
+            reader = self.asked(FORGE, forge_check(met), "Check", 39)
+            reader.u64()
             built = reader.option(reader.check)
             same = built is not None and (built["commit"], built["run"]) == (check["commit"], check["run"])
             if not same or built["state"] != "passed":
@@ -645,8 +644,9 @@ class Signer:
             trusted = self.builders | {self.account}
             if built["reporter"] not in trusted:
                 raise Refused(f"`{job}`'s check {met} was reported by account {built['reporter']}, no builder this signer trusts")
-            reader = self.asked(ACTIONS, actions_outputs_of(met), "Outputs", 7)
-            row = reader.option(lambda: (reader.u64(), reader.vec(lambda: (reader.text(), reader.blob(), reader.u64()))))
+            reader = self.asked(FORGE, forge_check_outputs(met), "CheckOutputs", 44)
+            reader.u64()
+            row = reader.option(lambda: (reader.principal(), reader.vec(lambda: (reader.text(), reader.blob(), reader.u64()))))
             if row is None or row[0] not in trusted:
                 raise Refused(f"`{job}`'s check {met} has no outputs a trusted builder recorded")
             for path, blob, size in row[1]:

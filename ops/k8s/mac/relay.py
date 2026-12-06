@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # The mac service's relay, the egress service `mac`: agents' runs (a phone build of a forge commit, then a UI script in the iOS simulator) held on the cluster for a Mac that dials out to it, pulls them and sends back their states and outputs.
-# A run's script and media are read from files when it is asked for, its source is bundled from forge for the Mac, its outputs go into files in one commit, and one post says it ended. With MAC_LABELS it is also an actions runner for the Mac: it claims the checks those labels cover while the Mac is idle and reports them. Once files or actions holds what it put, Taken ends its upload bundles' custody.
+# A run's script and media are read from files when it is asked for, its source is bundled from forge for the Mac, its outputs go into files in one commit, and one post says it ended. With MAC_LABELS it is also a forge CI runner for the Mac: it claims the checks forge queues for its account that those labels cover while the Mac is idle, and reports them. Once files or forge holds what it put, Taken ends its upload bundles' custody.
 # ops/k8s/mac/mac.yaml runs it, relay-test.py tests it, and ops/mac/mac.py is the Mac's side.
+import base64
 import hmac
 import json
 import os
@@ -97,7 +98,11 @@ CHUNK = "chunk"
 CHUNK_SIZE = 1 << 20
 KEEPALIVE = (10, 5, 3)
 HASHES = {"sha256": (0, 32), "sha1": (1, 20)}
-ACTIONS = "actions"
+FORGE_PROGRAM = "forge"
+IDENTITY_PROGRAM = "identity"
+USER_KEY = "ducktape-user-key-v1:"
+USER_KEY_LEN = 16 + 12 + 24 + 32 + 32 + 16
+PUBKEY_AT = 16 + 12 + 24
 BLOBS = "blobs"
 OUTPUT = "output"
 LOG = "log"
@@ -210,40 +215,49 @@ def u32(value):
     return value.to_bytes(4, "little")
 
 
-def actions_register(labels):
-    return u8(2) + borsh_vec([borsh_text(label) for label in labels]) + borsh_bytes(b"")
+def forge_claim(check):
+    return u8(40) + u64(check)
 
 
-def actions_claim(check):
-    return u8(3) + u64(check)
+def forge_report(check, state, summary, log):
+    return u8(41) + u64(check) + u8(CHECK_STATES.index(state)) + borsh_text(summary) + borsh_option(log, borsh_text)
 
 
-def actions_report(check, state, summary, log):
-    return u8(4) + u64(check) + u8(CHECK_STATES.index(state)) + borsh_text(summary) + borsh_option(log, borsh_text)
+def forge_outputs(check, files):
+    return u8(42) + u64(check) + borsh_vec([borsh_text(path) + blob_id(blob) + u64(size) for path, blob, size in files])
 
 
-def actions_outputs(check, files):
-    return u8(7) + u64(check) + borsh_vec([borsh_text(path) + blob_id(blob) + u64(size) for path, blob, size in files])
-
-
-def actions_check(check):
-    return u8(0) + u64(check)
+def forge_check(check):
+    return u8(42) + u64(check)
 
 
 def blobs_taken(blobs):
     return u8(2) + borsh_vec([blob_id(blob) for blob in blobs])
 
 
-def actions_queued(after):
-    return u8(2) + borsh_option(after, borsh_bytes) + borsh_option(None, u64)
+def forge_queued(account, after):
+    return u8(45) + u64(account) + borsh_option(after, borsh_bytes) + borsh_option(None, u64)
 
 
-def actions_needs(check):
-    return u8(6) + u64(check)
+def forge_needs(check):
+    return u8(46) + u64(check)
 
 
-def actions_outputs_of(check):
-    return u8(7) + u64(check)
+def forge_check_outputs(check):
+    return u8(47) + u64(check)
+
+
+def identity_of_key(key):
+    return u8(0) + borsh_bytes(key)
+
+
+def public_key(line):
+    text = line.strip()
+    body = text.removeprefix(USER_KEY)
+    blob = base64.b64decode(body + "=" * (-len(body) % 4), altchars=b"-_", validate=True) if text.startswith(USER_KEY) else b""
+    if len(blob) != USER_KEY_LEN:
+        raise ValueError(f"the key is not a {USER_KEY} key")
+    return blob[PUBKEY_AT : PUBKEY_AT + 32]
 
 
 def unframed(framed):
@@ -309,11 +323,14 @@ class Reader:
         row = {"id": self.u64(), "run": self.u64(), "repo": self.text(), "commit": self.text(), "workflow": self.text(), "attempt": self.u32()}
         job = {"id": self.text(), "runs_on": self.vec(self.text), "image": self.text(), "steps": self.vec(self.text)}
         job["env"] = dict(self.vec(lambda: (self.text(), self.text())))
-        self.vec(lambda: (self.text(), self.text()))
+        self.vec(lambda: (self.text(), self.text())), self.vec(self.text), self.vec(self.u64)
         state = self.u8()
         row.update(job=job, state=CHECK_STATES[state] if state < len(CHECK_STATES) else f"state {state}")
-        self.option(self.u64), self.option(self.u64), self.u64(), self.option(self.u64), self.option(self.u64), self.text(), self.option(self.text)
+        self.option(self.u64), self.option(self.principal), self.u64(), self.option(self.u64), self.option(self.u64), self.text(), self.option(self.text), self.option(self.text)
         return row
+
+    def principal(self):
+        return self.u64() if self.u8() == 0 else None
 
     def page(self, read):
         self.u64()
@@ -595,6 +612,9 @@ class Signer:
     def follow(self, program):
         return Following([*self.ducktape, "changes", program], self.env())
 
+    def key(self):
+        return public_key((self.keys / "key").read_text())
+
 
 class Following:
     def __init__(self, argv, env):
@@ -721,7 +741,7 @@ class Service:
         self.pause = time.sleep
         self.following = False
         self.pulling = False
-        self.unnamed = set()
+        self.account = None
         self.store = store
         self.forge = forge
         self.token = token
@@ -739,9 +759,24 @@ class Service:
         for name in unwritten:
             self.spawn(lambda name=name: self.finish(name))
         if self.labels:
-            outcome, reason, sentence = receipt(self.signer.submit(ACTIONS, actions_register(self.labels)))
-            say("mac_registered", labels=",".join(self.labels), outcome=outcome, detail=json.dumps(f"{reason}: {sentence}"))
             self.follow()
+
+    def identify(self):
+        try:
+            key = self.signer.key()
+        except (OSError, ValueError) as error:
+            say("mac_unkeyed", detail=json.dumps(f"keys/key is not a key this relay reads: {error}"))
+            return None
+        while True:
+            ran = self.signer.query(IDENTITY_PROGRAM, identity_of_key(key))
+            if ran.code == 0:
+                reader = Reader(ran.out)
+                reader.u8()
+                account = reader.option(reader.u64)
+                say("mac_identified", account=account)
+                return account
+            say("mac_unidentified", detail=json.dumps(failed(ran)))
+            self.pause(FOLLOW_PAUSE)
 
     def follow(self):
         with self.changed:
@@ -752,8 +787,11 @@ class Service:
 
     def followed(self):
         try:
+            self.account = self.identify()
+            if self.account is None:
+                return
             while True:
-                following = self.signer.follow(ACTIONS)
+                following = self.signer.follow(FORGE_PROGRAM)
                 heard, height = False, None
                 for line in following:
                     heard = True
@@ -769,38 +807,36 @@ class Service:
             with self.changed:
                 self.following = False
 
-    def asked_actions(self, request, what):
-        ran = self.signer.query(ACTIONS, request)
+    def asked_forge(self, request, what):
+        ran = self.signer.query(FORGE_PROGRAM, request)
         if ran.code != 0:
-            raise Refused(502, f"actions did not answer {what}: {failed(ran)}")
-        return Reader(ran.out)
+            raise Refused(502, f"forge did not answer {what}: {failed(ran)}")
+        reader = Reader(ran.out)
+        reader.u8(), reader.u64()
+        return reader
 
     def queued(self):
         checks, after = [], None
         while True:
-            reader = self.asked_actions(actions_queued(after), "Queued")
-            reader.u8()
+            reader = self.asked_forge(forge_queued(self.account, after), "Queued")
             items, after = reader.page(reader.check)
             checks.extend(items)
             if after is None:
                 return checks
 
     def check_of(self, check):
-        reader = self.asked_actions(actions_check(check), "Check")
-        reader.u8()
+        reader = self.asked_forge(forge_check(check), "Check")
         return reader.option(reader.check)
 
     def needed(self, check):
-        reader = self.asked_actions(actions_needs(check), "Needs")
-        reader.u8()
+        reader = self.asked_forge(forge_needs(check), "Needs")
         needs = reader.vec(lambda: (reader.text(), reader.option(reader.u64)))
         inputs = []
         for job, met in needs:
             if met is None:
                 raise Refused(422, f"needs `{job}`, which no passed check met")
-            reader = self.asked_actions(actions_outputs_of(met), "Outputs")
-            reader.u8()
-            row = reader.option(lambda: (reader.u64(), reader.vec(lambda: (reader.text(), reader.blob(), reader.u64()))))
+            reader = self.asked_forge(forge_check_outputs(met), "CheckOutputs")
+            row = reader.option(lambda: (reader.principal(), reader.vec(lambda: (reader.text(), reader.blob(), reader.u64()))))
             for path, blob, _ in row[1] if row else []:
                 name = placed(job, path)
                 got = self.signer.blob(blob)
@@ -817,23 +853,20 @@ class Service:
             unreported = [name for name, record in self.runs.items() if record.get("check") and "ending" in record]
         self.again(unreported)
         with self.changed:
-            if not self.labels or self.pulling or not self.idle():
+            if not self.labels or self.account is None or self.pulling or not self.idle():
                 return
             self.pulling = True
         try:
             queued = self.queued()
-            self.unnamed &= {check["id"] for check in queued}
             only = self.mac["facts"].get("only")
-            covered = [check for check in queued if set(check["job"]["runs_on"]) <= set(self.labels) and check["id"] not in self.unnamed and (only is None or set(check["job"]["steps"]) <= set(only))]
+            covered = [check for check in queued if set(check["job"]["runs_on"]) <= set(self.labels) and (only is None or set(check["job"]["steps"]) <= set(only))]
             for check in sorted(covered, key=lambda check: check["id"]):
-                outcome, reason, sentence = receipt(self.signer.submit(ACTIONS, actions_claim(check["id"])))
+                outcome, reason, sentence = receipt(self.signer.submit(FORGE_PROGRAM, forge_claim(check["id"])))
                 if outcome == "applied":
                     self.checked(check)
                     return
                 say("mac_unclaimed", check=check["id"], reason=reason or outcome, detail=json.dumps(sentence))
-                if reason == "unauthorized":
-                    self.unnamed.add(check["id"])
-                if reason not in ("wrong_state", "unauthorized"):
+                if reason != "wrong_state":
                     return
         except Refused as refusal:
             say("mac_unpulled", detail=json.dumps(refusal.sentence))
@@ -909,7 +942,7 @@ class Service:
             say("mac_dropped", check=check, state=row["state"] if row else "gone")
 
     def reported_now(self, check, state, summary, log):
-        outcome, reason, sentence = receipt(self.signer.submit(ACTIONS, actions_report(check, state, summary, log)))
+        outcome, reason, sentence = receipt(self.signer.submit(FORGE_PROGRAM, forge_report(check, state, summary, log)))
         if outcome == "failed":
             return sentence, False
         if outcome == "rejected":
@@ -1284,7 +1317,7 @@ class Service:
                 return self.unsent(name, f"the outputs were not put: {failed(put)}")
             blobs = put_answer(put.out.decode(), len(others))
             files = [(path.relative_to(root).as_posix(), blob, path.stat().st_size) for path, blob in zip(others, blobs)]
-            outcome, reason, sentence = receipt(self.signer.submit(ACTIONS, actions_outputs(final["check"], files)))
+            outcome, reason, sentence = receipt(self.signer.submit(FORGE_PROGRAM, forge_outputs(final["check"], files)))
             if outcome == "failed":
                 return self.unsent(name, sentence)
             if outcome == "rejected":

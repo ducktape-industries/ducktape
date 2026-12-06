@@ -1,4 +1,4 @@
-"""Exercise the signer against a fake network (actions, forge and blobs as the ducktape CLI answers them) and real tool processes; run by `make test`."""
+"""Exercise the signer against a fake network (forge, files, identity and blobs as the ducktape CLI answers them) and real tool processes; run by `make test`."""
 import hashlib
 import importlib.util
 import json
@@ -21,7 +21,9 @@ mac_spec.loader.exec_module(mac)
 
 COMMIT = "c0ffee" + "0" * 34
 MAC = 41
-PODS = 42
+FORGE_ACCOUNT = 42
+CLAIM, REPORT, OUTPUTS = 40, 41, 42
+CI_QUERIES = {42, 45, 46, 47}
 STRANGER = 43
 KEY = bytes(range(32))
 CAPACITY = "query or operation exceeds its configured work/byte bound"
@@ -62,12 +64,17 @@ def blob_of(data):
     return f"sha256:{hashlib.sha256(framed(data)).hexdigest()}"
 
 
-def check_row(check, run=1, commit=COMMIT, runs_on=("sign:dev.ducktape.app",), steps=("developer-id",), env=(), state="queued", reporter=None, job="sign", claimant=None):
+def principal(account):
+    return signer.u8(0) + signer.u64(account)
+
+
+def check_row(check, run=1, commit=COMMIT, runs_on=("sign:dev.ducktape.app",), steps=("developer-id",), env=(), state="queued", reporter=None, job="sign", claimant=None, runners=(60,)):
     body = text(job) + signer.borsh_vec([text(label) for label in runs_on]) + text("") + signer.borsh_vec([text(step) for step in steps])
-    body += signer.borsh_vec([text(name) + text(value) for name, value in env]) + signer.borsh_vec([])
+    body += signer.borsh_vec([text(name) + text(value) for name, value in env]) + signer.borsh_vec([]) + signer.borsh_vec([])
+    body += signer.borsh_vec([signer.u64(account) for account in runners])
     row = signer.u64(check) + signer.u64(run) + text("app") + text(commit) + text("release.toml") + signer.u32(1) + body
-    row += signer.u8(signer.CHECK_STATES.index(state)) + signer.borsh_option(claimant, signer.u64) + signer.borsh_option(reporter, signer.u64)
-    return row + signer.u64(1) + b"\x00\x00" + text("") + b"\x00"
+    row += signer.u8(signer.CHECK_STATES.index(state)) + signer.borsh_option(claimant, signer.u64) + signer.borsh_option(reporter, principal)
+    return row + signer.u64(1) + b"\x00\x00" + text("") + b"\x00\x00"
 
 
 class Fake:
@@ -82,7 +89,6 @@ class Fake:
         self.puts = []
         self.failing = []
         self.taken = set()
-        self.unnamed = set()
         self.lost = set()
         self.down = False
         self.accounts = {KEY: 60}
@@ -109,7 +115,7 @@ class Fake:
             return ran(code=1, err="ducktape: IO error: the node is not reachable")
         if self.query_answers.get((program, request[0])):
             return self.query_answers[(program, request[0])].pop(0)
-        if program == signer.FORGE:
+        if program == signer.FORGE and request[0] not in CI_QUERIES:
             self.forge_asked.append(request[0])
         if program == signer.IDENTITY:
             reader = signer.Reader(request)
@@ -144,24 +150,24 @@ class Fake:
             return ran(signer.u8(14) + signer.u64(9) + signer.u64(9) + signer.borsh_vec(items) + b"\x00")
         tag, check = request[0], int.from_bytes(request[1:9], "little")
         match tag:
-            case 2:
-                rows = [check_row(id, **fields) for id, fields in self.queue if id not in self.taken]
-                return ran(signer.u8(2) + signer.u64(1) + signer.borsh_vec(rows) + b"\x00")
-            case 0:
+            case 45:
+                rows = [check_row(id, **fields) for id, fields in self.queue if id not in self.taken and check in fields.get("runners", (60,))]
+                return ran(signer.u8(42) + signer.u64(1) + signer.u64(1) + signer.borsh_vec(rows) + b"\x00")
+            case 42:
                 fields = self.rows.get(check)
                 if fields is None and check in self.taken:
                     fields = {"state": "running", "claimant": 60}
-                return ran(signer.u8(0) + (b"\x00" if fields is None else b"\x01" + check_row(check, **fields)))
-            case 6:
+                return ran(signer.u8(39) + signer.u64(1) + (b"\x00" if fields is None else b"\x01" + check_row(check, **fields)))
+            case 46:
                 needs = [text(job) + signer.borsh_option(met, signer.u64) for job, met in self.needs.get(check, [])]
-                return ran(signer.u8(6) + signer.borsh_vec(needs))
-            case 7:
+                return ran(signer.u8(43) + signer.u64(1) + signer.borsh_vec(needs))
+            case 47:
                 row = self.outputs.get(check)
                 if row is None:
-                    return ran(signer.u8(7) + b"\x00")
+                    return ran(signer.u8(44) + signer.u64(1) + b"\x00")
                 by, files = row
                 listed = [text(path) + signer.blob_id(blob) + signer.u64(size) for path, blob, size in files]
-                return ran(signer.u8(7) + b"\x01" + signer.u64(by) + signer.borsh_vec(listed))
+                return ran(signer.u8(44) + signer.u64(1) + b"\x01" + principal(by) + signer.borsh_vec(listed))
         raise AssertionError(f"a query this fake does not answer: {request.hex()}")
 
     def submit(self, program, payload):
@@ -172,7 +178,7 @@ class Fake:
         if program == signer.FILES:
             self.commits.append(payload)
             return self.files_answers.pop(0) if self.files_answers else ran(b"preconfirmed applied 0a")
-        if program == signer.FORGE:
+        if program == signer.FORGE and payload[0] == 4:
             reader = signer.Reader(payload)
             assert reader.u8() == 4 and reader.text() == "app"
             request = reader.bytes()
@@ -184,14 +190,12 @@ class Fake:
                 self.refs[ref] = oid
             self.pushed = (oid, ref, self.packs[pack])
             return ran(b"preconfirmed applied 0a")
-        if self.failing and payload[0] != 3:
+        if self.failing and payload[0] != CLAIM:
             return self.failing.pop(0)
-        if payload[0] == 3:
+        if payload[0] == CLAIM:
             check = int.from_bytes(payload[1:9], "little")
             if check in self.taken:
                 return ran(b"preconfirmed rejected wrong_state: check is running, not queued")
-            if check in self.unnamed:
-                return ran(b"preconfirmed rejected unauthorized: check's job names its runners in its workflow, and this account is not one")
             self.taken.add(check)
             if check in self.lost:
                 return ran(code=1, err="ducktape: the connection closed before the receipt")
@@ -220,7 +224,7 @@ class Signing(unittest.TestCase):
         SAID.clear()
         self.config = {
             "labels": ["sign:dev.ducktape.app"],
-            "builders": [MAC, PODS],
+            "builders": [MAC, FORGE_ACCOUNT],
             "repos": {"app": {"developer-id": ["main", "dev"], "release-manifest": {"stable": ["main"], "nightly": ["main", "dev"]}}},
             "tools": {"developer-id": tool, "release-manifest": tool, "testflight": tool},
             "publish": {"app": {"release-manifest": {"files": "/shared/releases/app/", "tags": "release/"}}},
@@ -246,10 +250,10 @@ class Signing(unittest.TestCase):
         self.fake.needs.setdefault(check, [("build", 9)])
 
     def sent(self, tag):
-        return [payload for program, payload in self.fake.submits if program == signer.ACTIONS and payload[0] == tag]
+        return [payload for program, payload in self.fake.submits if program == signer.FORGE and payload[0] == tag]
 
     def ended(self, check):
-        reports = [payload for payload in self.sent(4) if int.from_bytes(payload[1:9], "little") == check]
+        reports = [payload for payload in self.sent(REPORT) if int.from_bytes(payload[1:9], "little") == check]
         self.assertEqual(len(set(reports)), 1, "one report, however often it was sent")
         reader = signer.Reader(reports[-1])
         reader.take(9)
@@ -257,17 +261,10 @@ class Signing(unittest.TestCase):
 
     def test_a_check_built_by_a_trusted_builder_on_main_is_signed_and_reported_with_its_record(self):
         self.asks(3, runs_on=("linux",))
-        self.asks(4)
-        self.fake.unnamed.add(4)
+        self.asks(4, runners=(61,))
         self.asks(5, env=(("MODE", "dist"), ("bad-name", "x")))
         self.signer.pull()
-        self.assertEqual([int.from_bytes(claim[1:9], "little") for claim in self.sent(3)], [4, 5], "only the checks its labels cover, past one whose job names other runners")
-        self.signer.pull()
-        self.assertEqual([int.from_bytes(claim[1:9], "little") for claim in self.sent(3)], [4, 5], "a check whose job names other runners is asked once")
-        self.assertEqual([event for event, _ in SAID].count("signer_unnamed"), 1)
-        self.fake.queue = [(id, fields) for id, fields in self.fake.queue if id != 4]
-        self.signer.pull()
-        self.assertEqual(self.signer.unnamed, set(), "forgotten once actions no longer queues it")
+        self.assertEqual([int.from_bytes(claim[1:9], "little") for claim in self.sent(CLAIM)], [5], "only the checks forge queues for its account that its labels cover")
         self.assertEqual(self.ended(5), ("passed", f"developer-id for app at {COMMIT} (main)"))
         [(kind, files)] = self.fake.puts
         self.assertEqual(kind, "output")
@@ -281,9 +278,9 @@ class Signing(unittest.TestCase):
         self.assertEqual(record["inputs"][0]["blob"], self.fake.outputs[9][1][0][1])
         self.assertEqual(record["inputs"][0]["sha256"], hashlib.sha256(b"\xcf\xfa\xed\xfeapp").hexdigest())
         self.assertIn({"path": "ducktape.app.signed", "sha256": hashlib.sha256(named["ducktape.app.signed"]).hexdigest()}, record["outputs"])
-        [outputs] = self.sent(7)
+        [outputs] = self.sent(OUTPUTS)
         listed = [(name, blob_of(data), len(data)) for name, data in files]
-        self.assertEqual(outputs, signer.actions_outputs(5, listed))
+        self.assertEqual(outputs, signer.forge_outputs(5, listed))
         self.assertEqual(self.signer.owed(), [])
         self.assertFalse((pathlib.Path(self.temp.name) / "home" / "work" / "5").exists(), "nothing it was handed is kept")
 
@@ -415,7 +412,7 @@ class Signing(unittest.TestCase):
 
     def test_a_node_that_fails_while_a_needed_checks_outputs_are_read_and_fetched_is_waited_out(self):
         down = ran(code=1, err="ducktape: the node failed (502): error code: 502")
-        self.fake.query_answers[(signer.ACTIONS, 7)] = [down]
+        self.fake.query_answers[(signer.FORGE, 47)] = [down]
         self.fake.blob_answers = [down]
         pauses = []
         self.signer.pause = pauses.append
@@ -496,7 +493,7 @@ class Signing(unittest.TestCase):
             self.fake.rows[8] = {"state": state, "claimant": claimant}
             self.signer.resume()
             self.assertFalse((home / "claimed.json").exists(), f"a {state} check held by {claimant} is not this signer's")
-        self.assertEqual([payload for payload in self.sent(4) if payload[1] == 8], [], "a check it never held is not reported")
+        self.assertEqual([payload for payload in self.sent(REPORT) if payload[1] == 8], [], "a check it never held is not reported")
 
     def test_a_claim_whose_receipt_was_lost_is_read_back_and_errs_if_it_landed(self):
         home = pathlib.Path(self.temp.name) / "home"
@@ -505,7 +502,7 @@ class Signing(unittest.TestCase):
         self.fake.lost = {5}
         self.signer.pull()
         self.assertEqual(json.loads((home / "claimed.json").read_text()), 5, "kept: the claim may have landed")
-        self.assertEqual([int.from_bytes(claim[1:9], "little") for claim in self.sent(3)], [5], "and nothing more is claimed")
+        self.assertEqual([int.from_bytes(claim[1:9], "little") for claim in self.sent(CLAIM)], [5], "and nothing more is claimed")
         self.fake.lost = set()
         self.signer.pull()
         self.assertEqual(self.ended(5), ("errored", signer.STOPPED))
@@ -521,16 +518,16 @@ class Signing(unittest.TestCase):
         said = [(event, fields) for event, fields in SAID if event in ("signer_unsent", "signer_sent")]
         self.assertEqual(said, [("signer_unsent", {"owed": 2, "detail": json.dumps("the node was not reached")}), ("signer_sent", {"attempts": 5})])
 
-    def test_what_files_and_actions_hold_is_taken_from_the_signers_bundles_once_they_hold_it(self):
+    def test_what_files_and_forge_hold_is_taken_from_the_signers_bundles_once_they_hold_it(self):
         self.asks(5, steps=("release-manifest",), env=(("CHANNEL", "stable"), ("PUBLISH", "release/stable/1792000000")))
         self.signer.pull()
         self.assertEqual(self.ended(5)[0], "passed")
         chunks = [blob_of(data) for kind, files in self.fake.puts if kind == signer.CHUNK for _, data in files]
         outputs = [blob_of(data) for kind, files in self.fake.puts if kind == signer.OUTPUT for _, data in files]
         self.assertTrue(chunks and outputs)
-        self.assertEqual(self.fake.blobs_taken, [signer.blobs_taken(chunks), signer.blobs_taken(outputs)], "the commit's chunks once files took it, then the outputs once actions recorded them")
+        self.assertEqual(self.fake.blobs_taken, [signer.blobs_taken(chunks), signer.blobs_taken(outputs)], "the commit's chunks once files took it, then the outputs once forge recorded them")
 
-    def test_outputs_are_taken_only_once_actions_records_them(self):
+    def test_outputs_are_taken_only_once_forge_records_them(self):
         self.asks(5)
         self.fake.failing = [ran(code=1, err="the node was not reached")]
         self.signer.pull()
@@ -542,7 +539,7 @@ class Signing(unittest.TestCase):
         self.fake.failing = [ran(b"preconfirmed rejected unauthorized: this account did not claim check 6")]
         self.signer.pull()
         self.assertEqual(self.ended(6)[0], "passed")
-        self.assertEqual(len(self.fake.blobs_taken), 1, "outputs actions refused are not taken")
+        self.assertEqual(len(self.fake.blobs_taken), 1, "outputs forge refused are not taken")
 
     def test_a_taken_that_does_not_apply_is_said_and_left_to_release(self):
         self.asks(5)
@@ -563,11 +560,11 @@ class Signing(unittest.TestCase):
         self.assertEqual(len(self.signer.owed()), 2, "its outputs and report are owed")
         self.fake.failing = [ran(code=1, err="the node was not reached")]
         self.signer.pull()
-        self.assertEqual([int.from_bytes(claim[1:9], "little") for claim in self.sent(3)], [5], "nothing is claimed while a report is owed")
+        self.assertEqual([int.from_bytes(claim[1:9], "little") for claim in self.sent(CLAIM)], [5], "nothing is claimed while a report is owed")
         self.signer.pull()
         self.assertEqual(self.signer.owed(), [])
         self.assertEqual([self.ended(check)[0] for check in (5, 6)], ["passed", "passed"])
-        self.assertEqual([payload[0] for _, payload in self.fake.submits if payload[1] == 5], [3, 7, 7, 7, 4], "its outputs, sent until taken, then its report")
+        self.assertEqual([payload[0] for _, payload in self.fake.submits if payload[1] == 5], [CLAIM, OUTPUTS, OUTPUTS, OUTPUTS, REPORT], "its outputs, sent until taken, then its report")
 
     def test_the_follower_wakes_the_signer_once_a_height_and_follows_again_after_its_pause(self):
         class Stopped(Exception):
@@ -603,7 +600,7 @@ class Signing(unittest.TestCase):
         said = [(event, fields.get("heard", fields.get("attempts"))) for event, fields in SAID]
         self.assertEqual(said, [("signer_unfollowed", True), ("signer_unfollowed", False), ("signer_followed", 3), ("signer_unfollowed", True)])
 
-    def test_pulls_that_cannot_read_actions_are_said_once_and_their_recovery_with_its_attempts(self):
+    def test_pulls_that_cannot_read_forge_are_said_once_and_their_recovery_with_its_attempts(self):
         self.asks(5)
         self.fake.down = True
         for _ in range(3):
@@ -611,7 +608,7 @@ class Signing(unittest.TestCase):
         self.fake.down = False
         self.signer.pull()
         said = [(event, fields) for event, fields in SAID if event in ("signer_unpulled", "signer_pulled")]
-        why = json.dumps("actions did not answer Queued: ducktape: IO error: the node is not reachable")
+        why = json.dumps("forge did not answer Queued: ducktape: IO error: the node is not reachable")
         self.assertEqual(said, [("signer_unpulled", {"detail": why}), ("signer_pulled", {"attempts": 4})])
         self.assertEqual(self.ended(5)[0], "passed")
 

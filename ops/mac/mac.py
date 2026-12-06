@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# The mac service's Mac side: dials out to the relay (ops/k8s/mac/relay.py), pulls agents' runs and actions checks, builds each forge commit with the app's phone/Makefile or runs a check's steps in it, runs a UI script in the iOS simulator (the app's AX door, simctl and the XCUITest driver) and sends back states and outputs.
+# The mac service's Mac side: dials out to the relay (ops/k8s/mac/relay.py), pulls agents' runs and forge CI checks, builds each forge commit with the app's phone/Makefile or runs a check's steps in it, runs a UI script in the iOS simulator (the app's AX door, simctl and the XCUITest driver) and sends back states and outputs.
 # A LaunchAgent (com.ducktape.mac.plist) keeps it running; power.swift tells it when macOS sleeps, wakes and changes network. mac-test.py tests it on Linux against the real relay, git, and a fake xcrun, make and xcodebuild.
 import http.client
 import json

@@ -21,6 +21,9 @@ ASKED = {"ducktape-chain": "duckpond", "ducktape-program": "harness", "ducktape-
 TOKEN = "s3cret"
 COMMIT = "c0ffee" + "0" * 34
 HEAD = "sha256:" + "ab" * 32
+KEY = bytes(range(32))
+MAC = 44
+CLAIM, REPORT, OUTPUTS = 40, 41, 42
 SNAPSHOT = "cd" * 32
 TO = "/shared/jobs/J-089/runs"
 SCRIPT = {"steps": [{"launch": {}}, {"screenshot": "home"}]}
@@ -408,7 +411,7 @@ class Relay(unittest.TestCase):
         self.assertEqual((body["run"]["state"], body["run"]["reason"]), ("failed", "relay died"))
         self.assertFalse(body["mac"]["connected"])
 
-    def test_a_relay_with_no_labels_reads_no_actions_and_keeps_the_runs_shapes(self):
+    def test_a_relay_with_no_labels_reads_no_ci_and_keeps_the_runs_shapes(self):
         self.agent("POST", "/v1/runs", BUILD)
         connection, answer = self.work()
         kind, handed = self.event(answer)
@@ -420,7 +423,7 @@ class Relay(unittest.TestCase):
         self.assertNotIn("exit", self.store.load()["duckpond-41"])
         written = [piece for kind, pieces in self.signer.puts for piece in pieces if b'"state": "succeeded"' in piece]
         self.assertEqual(sorted(json.loads(written[0])), sorted(relay.VIEWED))
-        self.assertEqual([program for program, _ in self.signer.queries + self.signer.submits if program == relay.ACTIONS], [])
+        self.assertEqual([program for program, _ in self.signer.queries + self.signer.submits if program in (relay.FORGE_PROGRAM, relay.IDENTITY_PROGRAM)], [])
         connection.close()
 
     def test_the_mac_is_sent_a_commit_as_a_bundle_of_what_it_lacks(self):
@@ -455,15 +458,16 @@ def text(value):
     return relay.borsh_text(value)
 
 
-def check_row(check, runs_on=("mac",), steps=("make app",), state="queued", env=(("MODE", "dist"),)):
+def check_row(check, runs_on=("mac",), steps=("make app",), state="queued", env=(("MODE", "dist"),), runners=(MAC,)):
     job = text("macos") + relay.borsh_vec([text(label) for label in runs_on]) + text("") + relay.borsh_vec([text(step) for step in steps])
-    job += relay.borsh_vec([text(name) + text(value) for name, value in env]) + relay.borsh_vec([])
+    job += relay.borsh_vec([text(name) + text(value) for name, value in env]) + relay.borsh_vec([]) + relay.borsh_vec([])
+    job += relay.borsh_vec([relay.u64(account) for account in runners])
     row = relay.u64(check) + relay.u64(1) + text("app") + text(COMMIT) + text("release.toml") + relay.u32(1) + job
-    row += relay.u8(relay.CHECK_STATES.index(state)) + b"\x00\x00" + relay.u64(1) + b"\x00\x00" + text("") + b"\x00"
+    row += relay.u8(relay.CHECK_STATES.index(state)) + b"\x00\x00" + relay.u64(1) + b"\x00\x00" + text("") + b"\x00\x00"
     return row
 
 
-class ActionsSigner(Signer):
+class ForgeSigner(Signer):
     def __init__(self):
         super().__init__()
         self.queue = []
@@ -473,39 +477,45 @@ class ActionsSigner(Signer):
         self.outputs = {}
         self.blobs = {}
         self.follows = []
-        self.unnamed = set()
+        self.accounts = {KEY: MAC}
+
+    def key(self):
+        return KEY
 
     def query(self, program, request):
-        if program != relay.ACTIONS:
+        if program == relay.IDENTITY_PROGRAM:
+            self.queries.append((program, request))
+            reader = relay.Reader(request)
+            assert reader.u8() == 0
+            return ran(relay.u8(0) + relay.borsh_option(self.accounts.get(reader.bytes()), relay.u64))
+        if program != relay.FORGE_PROGRAM:
             return super().query(program, request)
         self.queries.append((program, request))
-        tag, check = request[0], int.from_bytes(request[1:9], "little")
+        tag, at = request[0], int.from_bytes(request[1:9], "little")
         match tag:
-            case 2:
-                rows = [check_row(id, **fields) for id, fields in self.queue if id not in self.taken]
-                return ran(relay.u8(2) + relay.u64(1) + relay.borsh_vec(rows) + b"\x00")
-            case 0:
-                state = self.states.get(check, "running")
-                return ran(relay.u8(0) + b"\x01" + check_row(check, state=state))
-            case 6:
-                needs = [text(job) + relay.borsh_option(met, relay.u64) for job, met in self.needs.get(check, [])]
-                return ran(relay.u8(6) + relay.borsh_vec(needs))
-            case 7:
-                files = self.outputs.get(check)
+            case 45:
+                rows = [check_row(id, **fields) for id, fields in self.queue if id not in self.taken and at in fields.get("runners", (MAC,))]
+                return ran(relay.u8(42) + relay.u64(1) + relay.u64(1) + relay.borsh_vec(rows) + b"\x00")
+            case 42:
+                state = self.states.get(at, "running")
+                return ran(relay.u8(39) + relay.u64(1) + b"\x01" + check_row(at, state=state))
+            case 46:
+                needs = [text(job) + relay.borsh_option(met, relay.u64) for job, met in self.needs.get(at, [])]
+                return ran(relay.u8(43) + relay.u64(1) + relay.borsh_vec(needs))
+            case 47:
+                files = self.outputs.get(at)
                 if files is None:
-                    return ran(relay.u8(7) + b"\x00")
+                    return ran(relay.u8(44) + relay.u64(1) + b"\x00")
                 listed = [text(path) + relay.blob_id(blob) + relay.u64(size) for path, blob, size in files]
-                return ran(relay.u8(7) + b"\x01" + relay.u64(1) + relay.borsh_vec(listed))
-        raise AssertionError(f"an actions query this fake does not answer: {request.hex()}")
+                return ran(relay.u8(44) + relay.u64(1) + b"\x01" + relay.u8(0) + relay.u64(1) + relay.borsh_vec(listed))
+        raise AssertionError(f"a forge query this fake does not answer: {request.hex()}")
 
     def submit(self, program, payload):
-        if program == relay.ACTIONS and payload[0] == 3:
+        if program == relay.FORGE_PROGRAM and payload[0] == CLAIM:
             check = int.from_bytes(payload[1:9], "little")
             self.submits.append((program, payload))
             if check in self.taken:
                 return ran(b"preconfirmed rejected wrong_state: check is running, not queued")
-            if check in self.unnamed:
-                return ran(b"preconfirmed rejected unauthorized: check's job names its runners in its workflow, and this account is not one")
             self.taken.add(check)
             return ran(b"preconfirmed applied 0a")
         return super().submit(program, payload)
@@ -543,15 +553,37 @@ class Checks(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         root = pathlib.Path(self.temp.name)
         (root / "token").write_text(TOKEN + "\n")
-        self.signer = ActionsSigner()
+        self.signer = ForgeSigner()
         self.store = relay.Store(root / "state")
         forge = relay.Forge(root / "state" / "repos", f"file://{root}/forge", "https://node.example")
         clock = lambda: "2026-10-19T12:00:00Z"
         self.service = self.serve(relay.Service(self.signer, self.store, root / "token", forge, clock=clock, labels=("mac", "macos-aarch64")))
         self.service.follow = lambda: None
+        self.service.account = MAC
 
-    def actions(self, tag):
-        return [payload for program, payload in self.signer.submits if program == relay.ACTIONS and payload[0] == tag]
+    def sent(self, tag):
+        return [payload for program, payload in self.signer.submits if program == relay.FORGE_PROGRAM and payload[0] == tag]
+
+    def test_a_labelled_relay_claims_as_the_account_its_key_acts_as(self):
+        def pause(seconds):
+            raise Stopped()
+
+        self.service.pause = pause
+        self.service.account = None
+        with self.assertRaises(Stopped):
+            self.service.followed()
+        self.assertEqual(self.service.account, MAC)
+        self.signer.accounts = {}
+        self.service.followed()
+        self.assertIsNone(self.service.account, "a key that is no account follows and claims nothing")
+        self.assertFalse(self.service.following)
+
+    def test_a_relay_serves_before_identity_answers(self):
+        asked = []
+        self.service.follow = lambda: asked.append("follow")
+        self.signer.query = lambda program, request: asked.append(program)
+        self.service.resume()
+        self.assertEqual(asked, ["follow"], "resume asks identity nothing; the follow thread does")
 
     def test_an_idle_mac_claims_the_oldest_check_it_covers_and_its_end_is_reported_with_its_outputs(self):
         self.signer.queue = [(5, {"runs_on": ("linux",)}), (3, {}), (4, {})]
@@ -569,27 +601,27 @@ class Checks(unittest.TestCase):
         self.assertEqual(len(files), 1)
         self.assertIn(log.encode(), files[0])
         self.assertIn(("output", [b"tar"]), self.signer.puts)
-        [outputs] = self.actions(7)
-        self.assertEqual(outputs, relay.actions_outputs(3, [("dist/app.tar.gz", f"sha256:{0:064x}", 3)]))
-        [report] = self.actions(4)
-        self.assertEqual(report, relay.actions_report(3, "passed", "every step passed", log))
+        [outputs] = self.sent(OUTPUTS)
+        self.assertEqual(outputs, relay.forge_outputs(3, [("dist/app.tar.gz", f"sha256:{0:064x}", 3)]))
+        [report] = self.sent(REPORT)
+        self.assertEqual(report, relay.forge_report(3, "passed", "every step passed", log))
         taken = [payload for program, payload in self.signer.submits if program == relay.BLOBS]
-        self.assertEqual(taken, [relay.blobs_taken([f"sha256:{0:064x}"])] * 2, "the log's chunk once files holds it, the output once actions does")
+        self.assertEqual(taken, [relay.blobs_taken([f"sha256:{0:064x}"])] * 2, "the log's chunk once files holds it, the output once forge does")
         self.assertEqual(self.event(answer), ("forget", {"id": "check-3"}), "a passed check's outputs are delivered, so the Mac lets its folder go")
         self.assertNotIn("check-3", self.service.runs)
         self.assertFalse(self.service.store.run_dir("check-3").exists())
         kind, handed = self.event(answer)
         self.assertEqual((kind, handed["run"]["id"]), ("run", "check-4"), "the next check once the Mac is idle")
-        self.assertEqual([int.from_bytes(claim[1:9], "little") for claim in self.actions(3)], [3, 4])
+        self.assertEqual([int.from_bytes(claim[1:9], "little") for claim in self.sent(CLAIM)], [3, 4])
         connection.close()
 
-    def test_a_check_whose_mac_is_away_keeps_running_and_asks_actions_for_no_limit(self):
+    def test_a_check_whose_mac_is_away_keeps_running_and_asks_forge_for_no_limit(self):
         self.signer.queue = [(3, {})]
         connection, answer = self.work()
         self.assertEqual(self.event(answer)[1]["run"]["id"], "check-3")
         self.assertEqual(self.mac("POST", "/v1/mac/bye")[0], 200)
         connection.close()
-        self.assertEqual(self.actions(4), [], "no clock ends a check the Mac still holds")
+        self.assertEqual(self.sent(REPORT), [], "no clock ends a check the Mac still holds")
         self.assertNotIn(9, [request[0] for _, request in self.signer.queries])
         connection, answer = self.work(runs=["check-3"])
         record = self.service.runs["check-3"]
@@ -602,11 +634,11 @@ class Checks(unittest.TestCase):
         connection, answer = self.work()
         self.event(answer)
         self.mac("POST", "/v1/mac/runs/check-3/state", {"state": "failed", "reason": "step 1 (make app) exited 2: no rule", "exit": 2})
-        self.assertEqual(self.actions(4)[0], relay.actions_report(3, "failed", "step 1 (make app) exited 2: no rule", None))
+        self.assertEqual(self.sent(REPORT)[0], relay.forge_report(3, "failed", "step 1 (make app) exited 2: no rule", None))
         self.assertEqual(self.event(answer)[1]["run"]["id"], "check-4", "a failed check is kept on the Mac, not forgotten")
         self.assertEqual(self.service.runs["check-3"]["state"], "failed")
         self.mac("POST", "/v1/mac/runs/check-4/state", {"state": "failed", "reason": "the Mac's side failed: OSError()"})
-        self.assertEqual(self.actions(4)[1], relay.actions_report(4, "errored", "the Mac's side failed: OSError()", None))
+        self.assertEqual(self.sent(REPORT)[1], relay.forge_report(4, "errored", "the Mac's side failed: OSError()", None))
         connection.close()
 
     def test_what_a_check_needs_is_handed_to_the_mac_and_a_path_out_of_its_folder_errs_it(self):
@@ -621,8 +653,8 @@ class Checks(unittest.TestCase):
         status, data = self.mac("GET", "/v1/mac/runs/check-3/inputs/0")
         self.assertEqual((status, data), (200, b"tar"))
         self.mac("POST", "/v1/mac/runs/check-3/state", {"state": "succeeded"})
-        errored = relay.actions_report(4, "errored", "check output '../../etc/passwd' of `build` would land outside its needs folder", None)
-        self.assertIn(errored, self.actions(4))
+        errored = relay.forge_report(4, "errored", "check output '../../etc/passwd' of `build` would land outside its needs folder", None)
+        self.assertIn(errored, self.sent(REPORT))
         self.assertEqual(self.service.runs["check-4"]["state"], "failed", "a check that errs before it starts never reaches the Mac")
         connection.close()
 
@@ -634,7 +666,7 @@ class Checks(unittest.TestCase):
         self.service.settle_checks()
         self.assertEqual(self.event(answer), ("forget", {"id": "check-3"}))
         self.assertNotIn("check-3", self.service.runs)
-        self.assertEqual(self.actions(4), [], "a superseded check is not reported")
+        self.assertEqual(self.sent(REPORT), [], "a superseded check is not reported")
         self.service.pull()
         self.assertEqual(self.event(answer)[1]["run"]["id"], "check-4")
         self.mac("PUT", "/v1/mac/runs/check-4/outputs/log", b"$ make app\n")
@@ -643,24 +675,15 @@ class Checks(unittest.TestCase):
         self.assertEqual(self.service.runs["check-4"]["state"], "writing", "its log did not send")
         self.agent("DELETE", "/v1/runs/check-4")
         self.assertEqual(self.event(answer), ("forget", {"id": "check-4"}))
-        self.assertEqual(self.actions(4), [relay.actions_report(4, "errored", "its run was deleted on the mac relay", None)])
+        self.assertEqual(self.sent(REPORT), [relay.forge_report(4, "errored", "its run was deleted on the mac relay", None)])
         self.assertNotIn("check-4", self.service.runs)
         connection.close()
 
-    def test_a_check_whose_job_names_other_runners_is_passed_over_for_the_next(self):
-        self.signer.queue = [(3, {})]
-        self.signer.unnamed = {3}
+    def test_a_check_whose_job_names_another_account_is_not_asked_for(self):
+        self.signer.queue = [(3, {"runners": (130,)}), (4, {})]
         connection, answer = self.work()
-        self.service.pull()
-        self.assertEqual([int.from_bytes(claim[1:9], "little") for claim in self.actions(3)], [3], "a check whose job names other runners is asked once")
-        self.signer.queue.append((4, {}))
-        self.service.pull()
         self.assertEqual(self.event(answer)[1]["run"]["id"], "check-4")
-        self.assertEqual([int.from_bytes(claim[1:9], "little") for claim in self.actions(3)], [3, 4])
-        self.mac("POST", "/v1/mac/runs/check-4/state", {"state": "succeeded"})
-        self.signer.queue = []
-        self.service.pull()
-        self.assertEqual(self.service.unnamed, set(), "forgotten once actions no longer queues it")
+        self.assertEqual([int.from_bytes(claim[1:9], "little") for claim in self.sent(CLAIM)], [4], "forge queues for this account only what its jobs name it to run")
         connection.close()
 
     def test_a_check_with_a_step_the_macs_only_list_lacks_is_never_claimed(self):
@@ -668,7 +691,7 @@ class Checks(unittest.TestCase):
         connection, answer = self.work(only=["make -C phone ios-check"])
         self.service.pull()
         self.assertEqual(self.event(answer)[1]["run"]["id"], "check-4")
-        self.assertEqual([int.from_bytes(claim[1:9], "little") for claim in self.actions(3)], [4])
+        self.assertEqual([int.from_bytes(claim[1:9], "little") for claim in self.sent(CLAIM)], [4])
         connection.close()
 
     def test_deleting_the_run_that_held_the_mac_takes_the_next_check(self):
@@ -676,7 +699,7 @@ class Checks(unittest.TestCase):
         self.agent("POST", "/v1/runs", BUILD)
         connection, answer = self.work()
         self.assertEqual(self.event(answer)[1]["run"]["id"], "duckpond-41")
-        self.assertEqual(self.actions(3), [], "the Mac holds an agent's run")
+        self.assertEqual(self.sent(CLAIM), [], "the Mac holds an agent's run")
         self.agent("DELETE", "/v1/runs/duckpond-41")
         self.assertEqual(self.event(answer), ("forget", {"id": "duckpond-41"}))
         self.assertEqual(self.event(answer)[1]["run"]["id"], "check-3")
@@ -690,11 +713,11 @@ class Checks(unittest.TestCase):
         self.signer.answers = [ran(code=1, err="the node was not reached")]
         connection, answer = self.work()
         self.assertEqual(self.service.runs["check-3"]["state"], "writing")
-        self.assertEqual(len(self.actions(4)), 1)
-        self.assertEqual([int.from_bytes(claim[1:9], "little") for claim in self.actions(3)], [3], "a Mac with a report owed is not idle")
+        self.assertEqual(len(self.sent(REPORT)), 1)
+        self.assertEqual([int.from_bytes(claim[1:9], "little") for claim in self.sent(CLAIM)], [3], "a Mac with a report owed is not idle")
         self.service.pull()
-        errored = relay.actions_report(3, "errored", "check output '../x' of `build` would land outside its needs folder", None)
-        self.assertEqual(self.actions(4), [errored, errored])
+        errored = relay.forge_report(3, "errored", "check output '../x' of `build` would land outside its needs folder", None)
+        self.assertEqual(self.sent(REPORT), [errored, errored])
         self.assertEqual(self.service.runs["check-3"]["state"], "failed")
         self.assertEqual(self.event(answer)[1]["run"]["id"], "check-4")
         connection.close()
@@ -705,7 +728,7 @@ class Checks(unittest.TestCase):
         self.event(answer)
         self.signer.answers = [ran(b"preconfirmed rejected invalid_input: no such check")]
         self.mac("POST", "/v1/mac/runs/check-3/state", {"state": "succeeded"})
-        self.assertEqual(self.actions(4), [relay.actions_report(3, "passed", "every step passed", None)])
+        self.assertEqual(self.sent(REPORT), [relay.forge_report(3, "passed", "every step passed", None)])
         self.assertEqual(self.service.runs["check-3"]["state"], "succeeded", "a refused report is kept")
         self.assertEqual(self.event(answer)[1]["run"]["id"], "check-4", "and not forgotten on the Mac")
         self.mac("PUT", "/v1/mac/runs/check-4/outputs/dist/app.tar.gz", b"tar")
@@ -716,7 +739,7 @@ class Checks(unittest.TestCase):
         self.assertTrue(self.service.store.run_dir("check-4").exists())
         connection.close()
 
-    def test_the_follower_reads_actions_once_a_height_and_follows_again_after_its_pause(self):
+    def test_the_follower_reads_forge_once_a_height_and_follows_again_after_its_pause(self):
         pulls, paused = [], []
         self.service.pull = lambda: pulls.append(1)
         self.service.settle_checks = lambda: None
