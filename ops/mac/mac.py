@@ -915,12 +915,25 @@ class Mac:
 
     def remove(self, name):
         folder = self.folder(name)
-        record = loaded(folder) or {}
+        self.drop_source(folder, loaded(folder) or {})
+        shutil.rmtree(folder, ignore_errors=True)
+        say("mac_forgot", run=name)
+
+    def clear(self, folder, record):
+        self.drop_source(folder, record)
+        for path in folder.iterdir():
+            if path.name == "state.json":
+                continue
+            if path.is_dir() and not path.is_symlink():
+                shutil.rmtree(path, ignore_errors=True)
+            else:
+                path.unlink(missing_ok=True)
+        say("mac_cleared", run=folder.name)
+
+    def drop_source(self, folder, record):
         own = folder / "src"
         if own.exists() and record.get("repo"):
             self.sources.drop(record["repo"], own)
-        shutil.rmtree(folder, ignore_errors=True)
-        say("mac_forgot", run=name)
 
     def tell(self, name, body):
         sent = {field: value for field, value in body.items() if value is not None}
@@ -958,6 +971,8 @@ class Mac:
                     return
                 record["reported"] = True
                 written(folder / "state.json", json.dumps(record).encode())
+                if record.get("job"):
+                    self.clear(folder, record)
             case 404:
                 self.remove(folder.name)
             case _:

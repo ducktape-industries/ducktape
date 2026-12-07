@@ -430,6 +430,12 @@ class Mac(unittest.TestCase):
         self.assertEqual((report[0], report[9]), (41, relay.CHECK_STATES.index("failed")))
         log = [piece for pieces in self.signer.puts for piece in pieces if b"$ sh -c" in piece][0]
         self.assertNotIn(b"never", log)
+        with HEARD:
+            HEARD.wait_for(lambda: ("mac_cleared", {"run": "check-7"}) in SAID)
+        folder = self.root / "mac" / "runs" / "check-7"
+        self.assertEqual([path.name for path in folder.iterdir()], ["state.json"])
+        worktrees = subprocess.run(["git", "-C", str(self.root / "mac" / "repos" / "app.git"), "worktree", "list"], capture_output=True).stdout.decode()
+        self.assertNotIn("check-7", worktrees)
 
     def test_a_check_with_a_step_the_mac_does_not_list_runs_none_of_its_steps(self):
         self.service.needed = lambda check: []
