@@ -1104,23 +1104,22 @@ sends compute `Offer` for it: its `labels`, whether it is
 `reserved`, the host folders a run may `read`, its `toolchains` (a name and a
 folder the host holds), the TCP ports a run may `connect` to and a
 `cache_bound` the host does not read. A run is a compute row (toolchain, command, env, inputs,
-workdir, keep, labels); a placed node whose offer covers the run's labels claims
-it when its host admits it. On each head the guest asks the host `process`
-`AdmitCores` (or `Admit`) with the covered queued runs and its claimed runs not
-started yet, and the host answers which it takes now. Nothing counts cores or memory: a
-run asks for none, and the host takes every covered queued run it is asked
-about, beside the runs it already holds, so its runs share the computer; a
-`cores` or `peak` a run's body or `Wanting` names is not read. A run the
-computer cannot hold fails on its own, as its log says. The host logs
-`placed_admit` with the runs it takes each time it takes some. The guest hands
-each claimed run to the host as one `process` `Evictable` or `Confined` ask that
-carries the run and the offer's confinement; the host runs both alike and
-evicts no run, so it never answers `Evicted`. A halo reads once, as it starts,
+workdir, keep, labels); compute hands each run, one at a time, to the next
+offering node in turn whose slot's terms take its labels and whose offer holds
+the toolchain it names, and it waits queued while none does. The guest follows
+the runs compute hands its node and its slot's terms row in halo; each time it
+reads those terms (as the slot loads, and as they change) it sends compute
+`HandOut`, which hands out what still waits. Nothing counts cores or memory: a
+run asks for none, and the host runs every run it is handed, beside the runs
+it already holds, so its runs share the computer. A run the computer cannot
+hold fails on its own, as its log says. The guest hands each run to the host
+as one `process` `Confined` ask that carries the run and the offer's
+confinement; the host evicts no run, so it never answers `Evicted`. A halo reads once, as it starts,
 whether its computer runs confined work: Linux; `bwrap` on its `PATH` that
 gives a run its own `/proc` (it runs `true` in the run's namespaces); `git` and
 `git-remote-duck` on its `PATH`. Until every one holds, it does not accept the
 `process` grant: it tells halo so and logs each that is missing, halo places no
-compute code on it, and it runs none placed before, so it claims no run.
+compute code on it, and it runs none placed before, so it is handed no run.
 
 The host runs each run in a work tree of its own under the placement's folder
 (`compute/runs`, which it clears before the first run it starts, so a tree a
