@@ -330,6 +330,16 @@ impl<T: Transport> Plane<T> {
         })
     }
 
+    pub async fn open(
+        &self,
+        name: &str,
+        to: &PublicKey,
+        class: Class,
+        meta: &[u8],
+    ) -> Result<Paced<T::Stream>, Error> {
+        opened(&self.shared, name, to, class, meta, false).await
+    }
+
     /// Opens a stream on the lane `name` for another's request, carrying none of this node's
     /// authority: the far end sees it relayed, and only a binding that takes relayed streams takes it.
     pub async fn open_relayed(

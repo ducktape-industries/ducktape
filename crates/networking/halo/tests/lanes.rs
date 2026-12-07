@@ -125,6 +125,32 @@ async fn a_stream_its_lane_has_no_room_for_is_refused_at_its_open_and_the_next_i
 }
 
 #[tokio::test]
+async fn a_node_that_only_opens_on_a_lane_queues_nothing_there_and_refuses_each_stream_as_unbound()
+{
+    let pair = pair();
+    let asker = PrivateKey::from_seed(2).public_key();
+    pair.asking.lanes(served(0));
+    pair.serving.lanes(served(0));
+    let bound = pair.asking.streams(LANE, 4).unwrap();
+    let _asked = pair
+        .serving
+        .open(LANE, &asker, Class::Member, b"asked")
+        .await
+        .unwrap();
+    assert_eq!(bound.accept().await.unwrap().meta, b"asked");
+    let first = pair
+        .asking
+        .open(LANE, &pair.server, Class::Member, b"first")
+        .await;
+    assert_eq!(refused(first), Some(Refusal::Unbound));
+    let second = pair
+        .asking
+        .open(LANE, &pair.server, Class::Member, b"second")
+        .await;
+    assert_eq!(refused(second), Some(Refusal::Unbound));
+}
+
+#[tokio::test]
 async fn a_paused_lane_refuses_an_open_and_lets_go_what_arrives() {
     let pair = pair();
     let paused = vec![lane(LANE, 0, Class::Critical, false)];

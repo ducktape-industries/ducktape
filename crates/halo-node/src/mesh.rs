@@ -15,7 +15,6 @@ use abi::chain::RECENT;
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use futures::{Stream, StreamExt};
 use halo::{Class, Halo, Seat};
-use halo_lane::LANE as HALO_LANE;
 use node_client::wire::Change;
 use node_client::{Client, roles_the_seating_reads, seating};
 use tokio::sync::watch;
@@ -58,13 +57,12 @@ impl Mesh {
         };
         let halo = Halo::start(context, key.clone(), config)
             .map_err(|error| node_home::Error::Address(format!("--halo: {error}")))?;
-        let streams = Arc::new(halo.plane().streams(HALO_LANE, 0)?);
         let (dialing, dial_order) = watch::channel(Vec::new());
         let (back, way_back) = watch::channel(0);
         tokio::spawn(ways_back(halo.peering(), dial_order.clone(), back));
         let [member, attached] = tunnels;
-        let through = member.serve(streams.clone(), dial_order.clone(), way_back.clone())?;
-        attached.serve(streams, dial_order, way_back)?;
+        let through = member.serve(halo.plane().clone(), dial_order.clone(), way_back.clone())?;
+        attached.serve(halo.plane().clone(), dial_order, way_back)?;
         let mut mesh = Mesh {
             halo,
             light,

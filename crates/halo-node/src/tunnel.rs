@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use commonware_cryptography::ed25519::PublicKey;
-use halo::{Class, Links, Streams};
+use halo::{Class, Links, Plane};
+use halo_lane::LANE as HALO_LANE;
 use node_client::Client;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{UnixListener, UnixStream};
@@ -46,7 +47,7 @@ impl Tunnel {
 
     pub(crate) fn serve(
         self,
-        streams: Arc<Streams<Arc<Links>>>,
+        plane: Plane<Arc<Links>>,
         dialing: watch::Receiver<Vec<PublicKey>>,
         back: watch::Receiver<u64>,
     ) -> std::io::Result<watch::Receiver<Option<PublicKey>>> {
@@ -54,7 +55,7 @@ impl Tunnel {
         let (passing, through) = watch::channel(None);
         tokio::spawn(accepting(
             listener,
-            streams,
+            plane,
             self.class,
             Ways {
                 dialing,
@@ -73,12 +74,7 @@ struct Ways {
     passing: Arc<watch::Sender<Option<PublicKey>>>,
 }
 
-async fn accepting(
-    listener: UnixListener,
-    streams: Arc<Streams<Arc<Links>>>,
-    class: Class,
-    ways: Ways,
-) {
+async fn accepting(listener: UnixListener, plane: Plane<Arc<Links>>, class: Class, ways: Ways) {
     let mut failed: u64 = 0;
     loop {
         let local = match listener.accept().await {
@@ -97,10 +93,10 @@ async fn accepting(
                 continue;
             }
         };
-        let streams = streams.clone();
+        let plane = plane.clone();
         let open = move |member: PublicKey| {
-            let streams = streams.clone();
-            async move { streams.open(&member, class, &[]).await }
+            let plane = plane.clone();
+            async move { plane.open(HALO_LANE, &member, class, &[]).await }
         };
         tokio::spawn(piped(local, open, ways.clone()));
     }
@@ -147,7 +143,8 @@ where
                     continue;
                 }
             };
-            ways.passing.send_if_modified(|passing| passes_through(passing, &member));
+            ways.passing
+                .send_if_modified(|passing| passes_through(passing, &member));
             tracing::debug!(
                 target: TARGET,
                 event = "egress_tunnel_opened",
