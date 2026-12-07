@@ -30,7 +30,7 @@ use futures::StreamExt as _;
 use futures::stream::FuturesUnordered;
 use halo::{Links, Plane};
 use node_client::Client;
-use node_client::wire::{Head, Located, TxAsk, TxRef};
+use node_client::wire::{FactsAsk, Head, Located, TxAsk, TxRef};
 use runtime::{Code, Host, Ran, Runtime};
 use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore, mpsc, watch};
 use tokio::task::{AbortHandle, JoinSet};
@@ -953,8 +953,10 @@ impl Served {
                 Sent::Refused(refusal) => return Err(refusal),
                 Sent::AgedOut => {}
             }
-            if carried(self, &frame).await?.is_some() {
-                return Ok(frame.body.submission().id());
+            match looked_up(self, &frame).await? {
+                Lookup::In(_) => return Ok(frame.body.submission().id()),
+                Lookup::InNoBlock => {}
+                Lookup::Unknown => return Err(unknown_landing(&frame)),
             }
             newer_than(&mut newest, head.height).await?;
         }
@@ -970,8 +972,10 @@ impl Served {
                 return answer;
             }
             newer_than(&mut newest, head.height + ANCHOR_WINDOW).await?;
-            if let Some(located) = carried(self, &frame).await? {
-                return verdict(located);
+            match looked_up(self, &frame).await? {
+                Lookup::In(located) => return verdict(*located),
+                Lookup::InNoBlock => {}
+                Lookup::Unknown => return Err(unknown_landing(&frame)),
             }
         }
     }
@@ -1068,11 +1072,60 @@ fn verdict(located: Located) -> Result<Vec<u8>, Refusal> {
     }
 }
 
-async fn carried(served: &Served, frame: &Frame) -> Result<Option<Located>, Refusal> {
+/// Where a frame sits once no block can carry it any more, as its node can tell.
+enum Lookup {
+    /// The block at this place holds it.
+    In(Box<Located>),
+    /// Its node lists every block that could hold it, and none does.
+    InNoBlock,
+    /// Its node no longer lists the first block that could hold it.
+    Unknown,
+}
+
+async fn looked_up(served: &Served, frame: &Frame) -> Result<Lookup, Refusal> {
+    let submission = frame.body.submission();
     let ask = TxAsk {
-        tx: TxRef::Hash(frame.body.submission().id()),
+        tx: TxRef::Hash(submission.id()),
         most: 0,
     };
     let located = served.asked("tx", || served.client.tx(ask.clone())).await;
-    located.map_err(|error| Refusal::new(reason::WRONG_STATE, error.to_string()))
+    if let Some(located) = located.map_err(unanswered)? {
+        return Ok(Lookup::In(Box::new(located)));
+    }
+    let lowest_listed = FactsAsk {
+        before: None,
+        limit: 0,
+    };
+    let facts = served
+        .asked("block_facts", || {
+            served.client.block_facts(lowest_listed.clone())
+        })
+        .await;
+    Ok(looked_over(
+        facts.map_err(unanswered)?.listed_from,
+        submission.anchor.height,
+    ))
+}
+
+fn looked_over(lowest_listed: Option<u64>, anchored: u64) -> Lookup {
+    let lists_the_first_block_that_could_hold_it =
+        lowest_listed.is_some_and(|lowest| lowest <= anchored + 1);
+    match lists_the_first_block_that_could_hold_it {
+        true => Lookup::InNoBlock,
+        false => Lookup::Unknown,
+    }
+}
+
+fn unknown_landing(frame: &Frame) -> Refusal {
+    let first = frame.body.submission().anchor.height + 1;
+    Refusal::new(
+        reason::WRONG_STATE,
+        format!(
+            "the node no longer lists block {first}, the first that could hold this frame, so whether it applied is unknown"
+        ),
+    )
+}
+
+fn unanswered(error: node_client::Error) -> Refusal {
+    Refusal::new(reason::WRONG_STATE, error.to_string())
 }

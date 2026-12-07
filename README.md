@@ -1248,7 +1248,13 @@ A halo's placed runs ask their node the same way, the light reads a run makes
 included, so a run whose call a dropped link cut finishes once the link is back.
 A frame it sends again that the node already holds counts as sent; one refused
 because its anchor aged out counts as sent if the chain carried it, and is
-signed again at a newer head if not. The halo's own housekeeping (listing its
+signed again at a newer head if not. A frame the node took is carried until a
+block holds it: as heads arrive the halo lists the frames of each block its
+node has recorded (`/v1/txs`), lets go of every frame a block holds, and signs
+again only a frame whose whole anchor window it read without finding it. A
+frame whose window reaches below the lowest block the node still lists is never
+signed again: whether it applied is unknown, so the halo lets it go
+(`placed_submit_unknown`), and a call that waited on it answers that. The halo's own housekeeping (listing its
 placements, its head stream, compute's talk) and its mesh rounds ask once and
 try again on the next head or round, so a round whose relay is gone fails and
 the halo rejoins through another peer.

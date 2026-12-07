@@ -449,3 +449,11 @@ async fn an_ended_placement_stops_its_runs_and_starts_none_after() {
     assert!(stopped.await.is_err());
     assert!(runs.start(async {}).is_none());
 }
+
+#[test]
+fn an_unfound_frame_is_in_no_block_only_while_its_node_lists_the_first_block_that_could_hold_it() {
+    assert!(matches!(looked_over(Some(1), 500), Lookup::InNoBlock));
+    assert!(matches!(looked_over(Some(501), 500), Lookup::InNoBlock));
+    assert!(matches!(looked_over(Some(502), 500), Lookup::Unknown));
+    assert!(matches!(looked_over(None, 500), Lookup::Unknown));
+}
