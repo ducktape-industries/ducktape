@@ -16,9 +16,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use abi::chain::{ANCHOR_WINDOW, Layer, Preconfirm, SubmissionId, Tip};
 use abi::kernel::awaits::Ticket;
 use abi::role::halo::{
-    Arrived, BLOBS, BLOBS_PUT, BLOBS_READ, BlobsAsk, BlobsPut, BlobsRead, Capability, Event, FOLLOW, FollowAsk, HOLD,
-    HTTP, HTTP_NEXT, HTTP_OPEN, LAND, LANE, LOCK, MAX_PAGE, PLACEMENT, PROCESS, PROVE, Placement,
-    INPUT, ProcessAsk, QUERY, Row, Rows, SCREEN, SECRETS, SUBMIT, StreamId, WORKDIR,
+    Arrived, BLOBS, BLOBS_PUT, BLOBS_READ, BlobsAsk, BlobsPut, BlobsRead, Capability, Event,
+    FOLLOW, FollowAsk, HOLD, HTTP, HTTP_NEXT, HTTP_OPEN, INPUT, LAND, LANE, LOCK, MAX_PAGE,
+    PLACEMENT, PROCESS, PROVE, Placement, ProcessAsk, QUERY, Row, Rows, SCREEN, SECRETS, SUBMIT,
+    StreamId, WORKDIR,
 };
 use abi::{
     Blob, BlobId, Cause, Entry, Env, HostOp, HostReply, Invocation, Origin, Outcome, ProgramCall,
@@ -336,10 +337,7 @@ fn needed(target: &str, payload: &[u8]) -> Result<Needs, Refusal> {
 
 fn process_needs(ask: &ProcessAsk) -> Needs {
     match ask {
-        ProcessAsk::Confined(_)
-        | ProcessAsk::Evictable(_)
-        | ProcessAsk::Admit(_)
-        | ProcessAsk::AdmitCores(_) => Needs::AnyOf(&[Capability::Process]),
+        ProcessAsk::Confined(_) => Needs::AnyOf(&[Capability::Process]),
         ProcessAsk::Run { .. } | ProcessAsk::Start { .. } => Needs::AnyOf(&[Capability::Shell]),
         ProcessAsk::Next { .. } | ProcessAsk::Stop { .. } => {
             Needs::AnyOf(&[Capability::Process, Capability::Shell])
@@ -453,8 +451,8 @@ impl Hosted<'_> {
         let unread = |why: String| Refusal::new(reason::WRONG_STATE, why);
         let scan = paged(abi::decode(&request)?);
         let read = || self.served.client.scan(Layer::Confirmed, program, &scan);
-        let entries = (self.served.asked("scan", read).await)
-            .map_err(|error| unread(error.to_string()))?;
+        let entries =
+            (self.served.asked("scan", read).await).map_err(|error| unread(error.to_string()))?;
         let (rows, next) = page(&scan, entries);
         let rows = proven_rows(self.light, program, rows, self.head)
             .await

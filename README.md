@@ -1114,7 +1114,7 @@ run asks for none, and the host runs every run it is handed, beside the runs
 it already holds, so its runs share the computer. A run the computer cannot
 hold fails on its own, as its log says. The guest hands each run to the host
 as one `process` `Confined` ask that carries the run and the offer's
-confinement; the host evicts no run, so it never answers `Evicted`. A halo reads once, as it starts,
+confinement; the host evicts no run. A halo reads once, as it starts,
 whether its computer runs confined work: Linux; `bwrap` on its `PATH` that
 gives a run its own `/proc` (it runs `true` in the run's namespaces); `git` and
 `git-remote-duck` on its `PATH`. Until every one holds, it does not accept the

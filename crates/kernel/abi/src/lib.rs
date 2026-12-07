@@ -860,9 +860,14 @@ pub mod role {
         }
 
         impl Code {
-            pub fn granted(&self, optional: &[Capability], accepts: &[Capability]) -> Vec<Capability> {
+            pub fn granted(
+                &self,
+                optional: &[Capability],
+                accepts: &[Capability],
+            ) -> Vec<Capability> {
                 let accepted = optional.iter().filter(|grant| accepts.contains(grant));
-                let mut grants: Vec<Capability> = self.grants.iter().chain(accepted).copied().collect();
+                let mut grants: Vec<Capability> =
+                    self.grants.iter().chain(accepted).copied().collect();
                 grants.sort();
                 grants.dedup();
                 grants
@@ -888,16 +893,23 @@ pub mod role {
             }
         }
 
-        #[derive(Clone, Debug, Default, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+        #[derive(
+            Clone, Debug, Default, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema,
+        )]
         pub struct Grants {
             pub grants: Vec<Capability>,
             pub targets: Vec<String>,
         }
 
         impl Grants {
-            pub fn granted(&self, optional: &[Capability], accepts: &[Capability]) -> Vec<Capability> {
+            pub fn granted(
+                &self,
+                optional: &[Capability],
+                accepts: &[Capability],
+            ) -> Vec<Capability> {
                 let accepted = optional.iter().filter(|grant| accepts.contains(grant));
-                let mut grants: Vec<Capability> = self.grants.iter().chain(accepted).copied().collect();
+                let mut grants: Vec<Capability> =
+                    self.grants.iter().chain(accepted).copied().collect();
                 grants.sort();
                 grants.dedup();
                 grants
@@ -973,19 +985,25 @@ pub mod role {
             pub display: String,
         }
 
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+        #[derive(
+            Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema,
+        )]
         pub struct Pixel {
             pub x: u32,
             pub y: u32,
         }
 
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+        #[derive(
+            Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema,
+        )]
         pub struct Seen {
             pub width: u32,
             pub height: u32,
         }
 
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+        #[derive(
+            Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema,
+        )]
         pub enum Button {
             Left,
             Right,
@@ -994,12 +1012,34 @@ pub mod role {
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
         pub enum InputAsk {
-            Move { at: Pixel, seen: Seen },
-            Click { at: Pixel, seen: Seen, button: Button, count: u8 },
-            Drag { from: Pixel, to: Pixel, seen: Seen, button: Button },
-            Scroll { at: Pixel, seen: Seen, dx: i32, dy: i32 },
-            Type { text: String },
-            Key { keys: Vec<Key> },
+            Move {
+                at: Pixel,
+                seen: Seen,
+            },
+            Click {
+                at: Pixel,
+                seen: Seen,
+                button: Button,
+                count: u8,
+            },
+            Drag {
+                from: Pixel,
+                to: Pixel,
+                seen: Seen,
+                button: Button,
+            },
+            Scroll {
+                at: Pixel,
+                seen: Seen,
+                dx: i32,
+                dy: i32,
+            },
+            Type {
+                text: String,
+            },
+            Key {
+                keys: Vec<Key>,
+            },
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -1274,61 +1314,16 @@ pub mod role {
             Busy = 1,
         }
 
+        /// Tags 5, 6 and 7 (Admit, Evictable, AdmitCores) are retired and never reused.
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
         #[borsh(use_discriminant = true)]
         #[repr(u8)]
         pub enum ProcessAsk {
-            Run {
-                argv: Vec<String>,
-            } = 0,
-            Start {
-                argv: Vec<String>,
-                background: bool,
-            } = 1,
-            Next {
-                id: u64,
-                every_ms: Option<u64>,
-            } = 2,
-            Stop {
-                id: u64,
-            } = 3,
+            Run { argv: Vec<String> } = 0,
+            Start { argv: Vec<String>, background: bool } = 1,
+            Next { id: u64, every_ms: Option<u64> } = 2,
+            Stop { id: u64 } = 3,
             Confined(Confined) = 4,
-            /// The runs of `queued` this computer takes now beside `unstarted`, by their ids.
-            Admit(Admit) = 5,
-            /// A confined run, run as `Confined` is: a host evicts no run.
-            Evictable(Confined) = 6,
-            /// The runs of `queued` this computer takes now beside `unstarted`, by their ids.
-            AdmitCores(AdmitCores) = 7,
-        }
-
-        /// The runs an `Admit` weighs.
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-        pub struct Admit {
-            pub unstarted: Vec<Candidate>,
-            pub queued: Vec<Candidate>,
-        }
-
-        /// A run by its id, with the peak resident bytes it reached when it was evicted.
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-        pub struct Candidate {
-            pub id: u64,
-            pub peak: Option<u64>,
-        }
-
-        /// The runs an `AdmitCores` weighs.
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-        pub struct AdmitCores {
-            pub unstarted: Vec<Wanting>,
-            pub queued: Vec<Wanting>,
-        }
-
-        /// A run by its id, the cores it holds while it runs (none: every core of the computer) and
-        /// the peak resident bytes it reached when it was evicted.
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-        pub struct Wanting {
-            pub id: u64,
-            pub cores: Option<u32>,
-            pub peak: Option<u64>,
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -1398,6 +1393,7 @@ pub mod role {
             pub log: Option<String>,
         }
 
+        /// Tag 5 (Evicted) is retired and never reused.
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
         #[borsh(use_discriminant = true)]
         #[repr(u8)]
@@ -1406,19 +1402,7 @@ pub mod role {
             Ended(Ended) = 1,
             Phase(Phase) = 2,
             Kept(Kept) = 3,
-            Logged {
-                bytes: u64,
-                line: String,
-            } = 4,
-            /// The computer stopped the run and did not keep it; a host answers it no more.
-            Evicted(Evicted) = 5,
-        }
-
-        /// An evicted run's peak resident bytes and its log's last lines.
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-        pub struct Evicted {
-            pub peak: u64,
-            pub tail: String,
+            Logged { bytes: u64, line: String } = 4,
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -1851,9 +1835,22 @@ mod tests {
     #[test]
     fn the_retired_listen_byte_reads_as_no_capability() {
         use crate::role::halo::Capability;
-        let bytes: Vec<u8> = Capability::ALL.iter().map(|grant| borsh::to_vec(grant).unwrap()[0]).collect();
+        let bytes: Vec<u8> = Capability::ALL
+            .iter()
+            .map(|grant| borsh::to_vec(grant).unwrap()[0])
+            .collect();
         assert_eq!(bytes, vec![0, 1, 2, 3, 4, 5, 6, 8, 9]);
         assert!(borsh::from_slice::<Capability>(&[7]).is_err());
+    }
+
+    #[test]
+    fn the_retired_admit_evictable_and_evicted_tags_read_as_nothing() {
+        use crate::role::halo::{ProcessAsk, Waited};
+        for retired in [5u8, 6, 7] {
+            assert!(borsh::from_slice::<ProcessAsk>(&[retired]).is_err());
+        }
+        assert!(borsh::from_slice::<Waited>(&[5]).is_err());
+        assert_eq!(borsh::to_vec(&Waited::Beat).unwrap(), [0]);
     }
 
     #[test]

@@ -183,19 +183,11 @@ impl Processes {
                 let started = self.started(service, dir, logs, &argv, background)?;
                 Ok(abi::encode(&started))
             }
-            ProcessAsk::Confined(confined) | ProcessAsk::Evictable(confined) => {
+            ProcessAsk::Confined(confined) => {
                 let started = self
                     .confined(service, placement, dir, talk, confined)
                     .await?;
                 Ok(abi::encode(&started))
-            }
-            ProcessAsk::Admit(admit) => {
-                let queued = admit.queued.iter().map(|run| run.id);
-                Ok(abi::encode(&admitted(queued)))
-            }
-            ProcessAsk::AdmitCores(admit) => {
-                let queued = admit.queued.iter().map(|run| run.id);
-                Ok(abi::encode(&admitted(queued)))
             }
             ProcessAsk::Next { id, every_ms } => {
                 let key = (service.to_owned(), id);
@@ -414,20 +406,6 @@ fn lost_runs_cleared_and_opened(root: &Path) -> Result<Cache, String> {
     Cache::open(&at).map_err(unopened)
 }
 
-fn admitted(queued: impl Iterator<Item = u64>) -> Vec<u64> {
-    let taken = Vec::from_iter(queued);
-    if taken.is_empty() {
-        return taken;
-    }
-    tracing::info!(
-        target: super::compute::TARGET,
-        event = "placed_admit",
-        taken = ?taken,
-        "this computer takes every covered queued run beside the runs it holds"
-    );
-    taken
-}
-
 fn confined_stop(run: &Confining) -> Stopped {
     let stop = run
         .stop
@@ -445,8 +423,6 @@ fn confined_stop(run: &Confining) -> Stopped {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
-
-    use abi::role::halo::{AdmitCores, Wanting};
 
     use super::*;
 
@@ -578,16 +554,5 @@ mod tests {
         }
         assert!(caches.iter().all(|cache| Arc::ptr_eq(cache, &caches[0])));
         assert_eq!(gate.opens.load(Ordering::Relaxed), 1);
-    }
-
-    #[test]
-    fn a_computer_takes_every_covered_queued_run_whatever_it_holds_or_they_name() {
-        let wanting = |id, cores, peak| Wanting { id, cores, peak };
-        let admit = AdmitCores {
-            unstarted: vec![wanting(9, None, None)],
-            queued: vec![wanting(3, Some(500), Some(1 << 40)), wanting(4, None, None)],
-        };
-        assert_eq!(admitted(admit.queued.iter().map(|run| run.id)), [3, 4]);
-        assert_eq!(admitted(std::iter::empty()), Vec::<u64>::new());
     }
 }
