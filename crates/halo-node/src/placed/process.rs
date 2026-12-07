@@ -17,7 +17,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::{oneshot, watch};
 
 use super::compute::Talk;
-use super::compute::backend::log_end;
+use super::compute::backend::{blocking, log_end};
 use super::compute::cache::Cache;
 use super::compute::decide::{Ending, last_line};
 use super::compute::ready::Readiness;
@@ -50,7 +50,7 @@ type Key = (String, u64);
 struct Table {
     runs: Mutex<BTreeMap<Key, Arc<Run>>>,
     confined: Mutex<BTreeMap<Key, Arc<Confining>>>,
-    caches: Mutex<BTreeMap<String, Arc<Cache>>>,
+    caches: tokio::sync::Mutex<BTreeMap<String, Arc<Cache>>>,
     count: AtomicU64,
     ready: Readiness,
 }
@@ -130,7 +130,7 @@ impl Processes {
         Processes(Arc::new(Table {
             runs: Mutex::default(),
             confined: Mutex::default(),
-            caches: Mutex::default(),
+            caches: tokio::sync::Mutex::default(),
             count: AtomicU64::new(0),
             ready,
         }))
@@ -184,7 +184,9 @@ impl Processes {
                 Ok(abi::encode(&started))
             }
             ProcessAsk::Confined(confined) | ProcessAsk::Evictable(confined) => {
-                let started = self.confined(service, placement, dir, talk, confined)?;
+                let started = self
+                    .confined(service, placement, dir, talk, confined)
+                    .await?;
                 Ok(abi::encode(&started))
             }
             ProcessAsk::Admit(admit) => {
@@ -208,26 +210,31 @@ impl Processes {
         }
     }
 
-    fn cache_with_lost_runs_cleared(
+    async fn cache_with_lost_runs_cleared(
         &self,
         service: &str,
         root: &Path,
     ) -> Result<Arc<Cache>, Refusal> {
-        let mut caches = self.0.caches.lock().unwrap_or_else(PoisonError::into_inner);
+        let root = root.to_path_buf();
+        self.cache(service, move || lost_runs_cleared_and_opened(&root))
+            .await
+    }
+
+    async fn cache(
+        &self,
+        service: &str,
+        open: impl FnOnce() -> Result<Cache, String> + Send + 'static,
+    ) -> Result<Arc<Cache>, Refusal> {
+        let mut caches = self.0.caches.lock().await;
         if let Some(cache) = caches.get(service) {
             return Ok(cache.clone());
         }
-        let lost = |why: String| failed(format!("the lost runs' trees were not cleared: {why}"));
-        super::compute::cache::removed(&root.join("runs")).map_err(lost)?;
-        let at = root.join("cache");
-        let unopened = |why: String| failed(format!("the runs' cache did not open: {why}"));
-        std::fs::create_dir_all(&at).map_err(|error| unopened(error.to_string()))?;
-        let cache = Arc::new(Cache::open(&at).map_err(unopened)?);
+        let cache = Arc::new(blocking(open).await.map_err(failed)?);
         caches.insert(service.to_owned(), cache.clone());
         Ok(cache)
     }
 
-    fn confined(
+    async fn confined(
         &self,
         service: &str,
         placement: PlacementId,
@@ -243,7 +250,7 @@ impl Processes {
         let root = dir.join("compute");
         super::compute::group::private_root(&root)
             .map_err(|error| failed(format!("the runs' folder is not private: {error}")))?;
-        let cache = self.cache_with_lost_runs_cleared(service, &root)?;
+        let cache = self.cache_with_lost_runs_cleared(service, &root).await?;
         let id = self.numbered();
         let log = root.join("runs").join(&confined.name).join("log");
         let (said, mut heard) = watch::channel(Heard::Phase(Phase::Placing));
@@ -398,6 +405,15 @@ impl Processes {
     }
 }
 
+fn lost_runs_cleared_and_opened(root: &Path) -> Result<Cache, String> {
+    let lost = |why: String| format!("the lost runs' trees were not cleared: {why}");
+    super::compute::cache::removed(&root.join("runs")).map_err(lost)?;
+    let at = root.join("cache");
+    let unopened = |why: String| format!("the runs' cache did not open: {why}");
+    std::fs::create_dir_all(&at).map_err(|error| unopened(error.to_string()))?;
+    Cache::open(&at).map_err(unopened)
+}
+
 fn admitted(queued: impl Iterator<Item = u64>) -> Vec<u64> {
     let taken = Vec::from_iter(queued);
     if taken.is_empty() {
@@ -479,20 +495,89 @@ mod tests {
         assert_eq!(left, [2]);
     }
 
-    #[test]
-    fn a_process_first_run_clears_the_trees_of_runs_it_lost_and_later_runs_keep_theirs() {
+    #[tokio::test]
+    async fn a_process_first_run_clears_the_trees_of_runs_it_lost_and_later_runs_keep_theirs() {
         let processes = Processes::new(Readiness::Ready);
         let root = tempfile::tempdir().unwrap();
         let lost = root.path().join("runs").join("7-1");
         std::fs::create_dir_all(lost.join("work")).unwrap();
-        let opened = processes.cache_with_lost_runs_cleared("compute", root.path());
+        let opened = processes
+            .cache_with_lost_runs_cleared("compute", root.path())
+            .await;
         assert!(opened.is_ok());
         assert!(!lost.exists());
         let held = root.path().join("runs").join("8-1");
         std::fs::create_dir_all(&held).unwrap();
-        let reopened = processes.cache_with_lost_runs_cleared("compute", root.path());
+        let reopened = processes
+            .cache_with_lost_runs_cleared("compute", root.path())
+            .await;
         assert!(reopened.is_ok());
         assert!(held.exists(), "a run started since keeps its tree");
+    }
+
+    #[derive(Clone)]
+    struct Gate {
+        at: PathBuf,
+        opens: Arc<AtomicU64>,
+        entered: tokio::sync::mpsc::UnboundedSender<()>,
+        released: Arc<Mutex<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl Gate {
+        fn opener(&self) -> impl FnOnce() -> Result<Cache, String> + Send + 'static {
+            let gate = self.clone();
+            move || {
+                gate.opens.fetch_add(1, Ordering::Relaxed);
+                let _ = gate.entered.send(());
+                let released = gate.released.lock().unwrap_or_else(PoisonError::into_inner);
+                let _ = released.recv();
+                Cache::open(&gate.at)
+            }
+        }
+    }
+
+    async fn status_answered() -> String {
+        use std::future::IntoFuture as _;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let answered = axum::routing::get(|| async { "ok" });
+        let status = axum::Router::new().route("/v1/status", answered);
+        tokio::spawn(axum::serve(listener, status).into_future());
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://{at}/v1/status");
+        let answer = client.get(url).send().await.unwrap();
+        answer.text().await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn status_answers_while_a_burst_of_runs_waits_on_the_cache_one_of_them_opens() {
+        let processes = Processes::new(Readiness::Ready);
+        let root = tempfile::tempdir().unwrap();
+        let (entered, mut opening) = tokio::sync::mpsc::unbounded_channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let gate = Gate {
+            at: root.path().join("cache"),
+            opens: Arc::new(AtomicU64::new(0)),
+            entered,
+            released: Arc::new(Mutex::new(released)),
+        };
+        let burst: Vec<_> = (0..8)
+            .map(|_| {
+                let processes = processes.clone();
+                let open = gate.opener();
+                tokio::spawn(async move { processes.cache("compute", open).await })
+            })
+            .collect();
+        opening.recv().await.unwrap();
+        assert_eq!(status_answered().await, "ok");
+        assert!(burst.iter().all(|run| !run.is_finished()));
+        release.send(()).unwrap();
+        let mut caches = Vec::new();
+        for run in burst {
+            caches.push(run.await.unwrap().unwrap());
+        }
+        assert!(caches.iter().all(|cache| Arc::ptr_eq(cache, &caches[0])));
+        assert_eq!(gate.opens.load(Ordering::Relaxed), 1);
     }
 
     #[test]
