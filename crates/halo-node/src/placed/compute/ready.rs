@@ -1,9 +1,8 @@
 //! Whether this computer runs confined work, read once as its halo starts: on Linux bwrap that
-//! gives a run its own /proc and the runs cgroup while it evicts, on macOS Seatbelt's sandbox-exec,
-//! and on both git to clone inputs (the node is its own git-remote-duck).
+//! gives a run its own /proc, on macOS Seatbelt's sandbox-exec, and on both git to clone inputs
+//! (the node is its own git-remote-duck).
 use std::path::Path;
 
-use super::cgroup::Eviction;
 use super::{System, backend, wrap};
 
 pub struct Found {
@@ -11,18 +10,34 @@ pub struct Found {
     pub git: bool,
 }
 
-pub async fn checked(evicts: bool) -> Eviction {
-    let eviction = Eviction::opened(evicts);
+pub enum Readiness {
+    Ready,
+    Refused(String),
+}
+
+impl Readiness {
+    pub fn refused(&self) -> Option<&str> {
+        match self {
+            Readiness::Ready => None,
+            Readiness::Refused(why) => Some(why),
+        }
+    }
+}
+
+const UNCONFINED: &str = "confined runs need Linux or macOS, where each run's folder is private and \
+                          its process group dies with the halo";
+
+pub async fn checked() -> Readiness {
     let confiner = match System::THIS {
         System::Linux => bubblewrap().await,
         System::Mac => seatbelt(),
-        System::Other => return eviction,
+        System::Other => return Readiness::Refused(UNCONFINED.to_owned()),
     };
     let found = Found {
         confiner,
         git: backend::on_path("git").is_some(),
     };
-    verdict(found, eviction)
+    verdict(found)
 }
 
 async fn bubblewrap() -> Result<(), String> {
@@ -49,7 +64,7 @@ async fn mounts_proc(bwrap: &Path) -> Result<(), String> {
     Err(line.map_or_else(|| ran.status.to_string(), str::to_owned))
 }
 
-pub fn verdict(found: Found, eviction: Eviction) -> Eviction {
+pub fn verdict(found: Found) -> Readiness {
     let mut missing = Vec::new();
     if let Err(why) = found.confiner {
         missing.push(why);
@@ -57,12 +72,9 @@ pub fn verdict(found: Found, eviction: Eviction) -> Eviction {
     if !found.git {
         missing.push("git is not on this computer's PATH".to_owned());
     }
-    if let Some(why) = eviction.refused() {
-        missing.push(why.to_owned());
-    }
     match missing.is_empty() {
-        true => eviction,
-        false => Eviction::Refused(missing.join("; ")),
+        true => Readiness::Ready,
+        false => Readiness::Refused(missing.join("; ")),
     }
 }
 
@@ -79,21 +91,21 @@ mod tests {
 
     #[test]
     fn a_computer_missing_anything_a_run_needs_runs_none_and_names_each_missing() {
-        assert!(matches!(verdict(ready(), Eviction::Off), Eviction::Off));
+        assert!(matches!(verdict(ready()), Readiness::Ready));
         let lacking = Found {
             confiner: Err("bwrap is not on this computer's PATH".to_owned()),
             git: false,
         };
-        let refused = verdict(lacking, Eviction::Refused("no PSI here".to_owned()));
+        let refused = verdict(lacking);
         let why = refused.refused().unwrap();
-        for named in ["bwrap is not", "git is not", "no PSI here"] {
+        for named in ["bwrap is not", "git is not"] {
             assert!(why.contains(named), "{why}");
         }
         let unconfined = Found {
             confiner: Err("this macOS offers no /usr/bin/sandbox-exec".to_owned()),
             ..ready()
         };
-        let refused = verdict(unconfined, Eviction::Off);
+        let refused = verdict(unconfined);
         let why = refused.refused().unwrap();
         assert!(why.contains("sandbox-exec"), "{why}");
     }

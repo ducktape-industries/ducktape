@@ -3,12 +3,10 @@
 //! under Seatbelt behind a keeper, its log and out kept.
 pub(crate) mod backend;
 pub(crate) mod cache;
-pub(crate) mod cgroup;
 pub(crate) mod decide;
 pub(crate) mod group;
 #[cfg(target_os = "macos")]
 pub(crate) mod keep;
-pub(crate) mod load;
 pub(crate) mod log;
 pub(crate) mod out;
 pub(crate) mod ready;
@@ -20,9 +18,9 @@ pub(crate) const TARGET: &str = "halo::compute";
 /// The system a halo confines its runs on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum System {
-    /// Linux: bubblewrap, Landlock and seccomp, and a cgroup that keeps each run's memory stalls.
+    /// Linux: bubblewrap, Landlock and seccomp.
     Linux,
-    /// macOS: Seatbelt, with no cgroup and so no eviction.
+    /// macOS: Seatbelt.
     Mac,
     /// Anywhere else: no run is confined.
     Other,
@@ -40,7 +38,6 @@ pub(crate) struct Machine {
     pub(crate) read: Vec<std::path::PathBuf>,
     pub(crate) connect: Option<Vec<u16>>,
     pub(crate) toolchains: std::collections::BTreeMap<String, std::path::PathBuf>,
-    pub(crate) group: Option<std::sync::Arc<cgroup::Group>>,
     pub(crate) helper: std::path::PathBuf,
 }
 

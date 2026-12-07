@@ -1107,33 +1107,20 @@ folder the host holds), the TCP ports a run may `connect` to and a
 workdir, keep, labels); a placed node whose offer covers the run's labels claims
 it when its host admits it. On each head the guest asks the host `process`
 `AdmitCores` (or `Admit`) with the covered queued runs and its claimed runs not
-started yet, and the host answers which it takes now. Nothing counts cores: a
-run asks for none, and the host takes the first covered queued run only while it
-holds no run (a claimed run not started yet counts as held), so each run has the
-whole computer; a `cores` or `peak` a run's body or `Wanting` names is not read.
-The host logs `placed_admit` with what it took and the
-computer it weighed (the runs it holds) each
-time its verdict (took, holding) changes. The guest hands each claimed run to the
-host as one `process` `Evictable` ask (`Confined` for a run evicted once, which
-is never evicted) that carries the run and the offer's confinement. The host
-starts every confined run in `runs`, a cgroup v2 child of the halo's own
-cgroup, so the runs' memory stalls are counted apart from the rest of the
-computer's. The host reads that child's `memory.pressure` `full` total at each
-beat: its runs are stalled when that total grew by more than 60% of a window
-of at least 10 seconds since its baseline (systemd-oomd's default limit over
-PSI's 10-second window). A stall shuts no admission: the host stops the newest
-`Evictable` run (never its oldest) and answers
-`Evicted` with its peak and log tail, and compute puts it back in its queue
-under the same id; it takes a fresh baseline once that run is reaped. A halo reads
-once, as it starts, whether its computer runs confined work: Linux; `bwrap` on
-its `PATH` that gives a run its own `/proc` (it runs `true` in the run's
-namespaces); `git` and `git-remote-duck` on its `PATH`; and, while it evicts,
-`runs` (its user can write its own cgroup and its kernel keeps pressure, PSI).
-Until every one holds, it does not accept the `process` grant: it tells halo
-so and logs each that is missing, halo places no compute code on it, and it
-runs none placed before, so it claims no run. Its one setting is `evict = false` in `halo-node.toml`, which
-turns eviction off on a Linux computer: its runs then start in the halo's own
-cgroup and are never evicted.
+started yet, and the host answers which it takes now. Nothing counts cores or memory: a
+run asks for none, and the host takes every covered queued run it is asked
+about, beside the runs it already holds, so its runs share the computer; a
+`cores` or `peak` a run's body or `Wanting` names is not read. A run the
+computer cannot hold fails on its own, as its log says. The host logs
+`placed_admit` with the runs it takes each time it takes some. The guest hands
+each claimed run to the host as one `process` `Evictable` or `Confined` ask that
+carries the run and the offer's confinement; the host runs both alike and
+evicts no run, so it never answers `Evicted`. A halo reads once, as it starts,
+whether its computer runs confined work: Linux; `bwrap` on its `PATH` that
+gives a run its own `/proc` (it runs `true` in the run's namespaces); `git` and
+`git-remote-duck` on its `PATH`. Until every one holds, it does not accept the
+`process` grant: it tells halo so and logs each that is missing, halo places no
+compute code on it, and it runs none placed before, so it claims no run.
 
 The host runs each run in a work tree of its own under the placement's folder
 (`compute/runs`, which it clears before the first run it starts, so a tree a

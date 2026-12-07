@@ -4,10 +4,9 @@ mod compute;
 mod follow;
 mod state;
 
-pub(crate) use compute::cgroup::Eviction;
-pub(crate) use compute::ready::checked;
 #[cfg(target_os = "macos")]
 pub use compute::keep::keep;
+pub(crate) use compute::ready::checked;
 pub use compute::wrap::confine;
 pub use desktop::{Captured, Desktop};
 mod desktop;
@@ -135,13 +134,13 @@ impl Host {
         owner: AccountNumber,
         home: PathBuf,
         halo: &halo::Halo,
-        eviction: Eviction,
+        ready: compute::ready::Readiness,
         listed: tokio::sync::watch::Sender<bool>,
         accepts: Vec<Capability>,
         desktop: desktop::Shown,
     ) -> Host {
         let me = key.public_key().as_ref().to_vec();
-        let accepts = grants_served(accepts, &eviction, &desktop);
+        let accepts = grants_served(accepts, &ready, &desktop);
         let served = Served {
             client: api.client,
             reachable_base: api.reachable_base,
@@ -151,7 +150,7 @@ impl Host {
                 fuel: None,
                 memory_bytes: None,
             }),
-            processes: process::Processes::new(eviction),
+            processes: process::Processes::new(ready),
             logs: home.join(LOGS),
             plane: halo.plane().clone(),
             peering: halo.peering(),
@@ -507,10 +506,10 @@ impl Host {
 
 fn grants_served(
     accepts: Vec<Capability>,
-    eviction: &compute::cgroup::Eviction,
+    ready: &compute::ready::Readiness,
     desktop: &desktop::Shown,
 ) -> Vec<Capability> {
-    let confined = match eviction.refused() {
+    let confined = match ready.refused() {
         None => true,
         Some(why) => {
             if accepts.contains(&Capability::Process) {
@@ -853,13 +852,13 @@ mod current_tests {
     #[test]
     fn a_computer_that_confines_no_run_accepts_every_grant_but_process() {
         let all = vec![Capability::Process, Capability::Shell, Capability::Submit];
-        let refused = compute::cgroup::Eviction::Refused("no PSI here".to_owned());
+        let refused = compute::ready::Readiness::Refused("no bwrap here".to_owned());
         assert_eq!(
             grants_served(all.clone(), &refused, &None),
             [Capability::Shell, Capability::Submit]
         );
         assert_eq!(
-            grants_served(all.clone(), &compute::cgroup::Eviction::Off, &None),
+            grants_served(all.clone(), &compute::ready::Readiness::Ready, &None),
             all
         );
     }
@@ -879,9 +878,12 @@ mod current_tests {
     #[test]
     fn a_halo_handed_no_desktop_accepts_every_grant_but_screen_and_input() {
         let all = vec![Capability::Screen, Capability::Input, Capability::Shell];
-        let off = compute::cgroup::Eviction::Off;
-        assert_eq!(grants_served(all.clone(), &off, &None), [Capability::Shell]);
+        let ready = compute::ready::Readiness::Ready;
+        assert_eq!(
+            grants_served(all.clone(), &ready, &None),
+            [Capability::Shell]
+        );
         let shown: desktop::Shown = Some(Arc::new(Dark));
-        assert_eq!(grants_served(all.clone(), &off, &shown), all);
+        assert_eq!(grants_served(all.clone(), &ready, &shown), all);
     }
 }

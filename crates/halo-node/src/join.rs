@@ -53,7 +53,6 @@ pub async fn joined(
         chain_id: status.network,
         peers,
         owner,
-        evict: true,
         accepts: None,
     };
     workspace.set_up_light(&light)?;

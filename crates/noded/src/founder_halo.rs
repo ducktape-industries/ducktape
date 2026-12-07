@@ -264,7 +264,6 @@ mod tests {
             chain_id: "founded".to_owned(),
             peers: vec!["127.0.0.1:9100".to_owned()],
             owner: 7,
-            evict: true,
             accepts: None,
         }
     }

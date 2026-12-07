@@ -65,14 +65,8 @@ pub struct HaloNode {
     pub chain_id: String,
     pub peers: Vec<String>,
     pub owner: u64,
-    #[serde(default = "evicting")]
-    pub evict: bool,
     #[serde(default)]
     pub accepts: Option<Vec<String>>,
-}
-
-fn evicting() -> bool {
-    true
 }
 
 impl HaloNode {
@@ -91,11 +85,10 @@ impl HaloNode {
             None => String::new(),
         };
         format!(
-            "chain_id = {}\npeers = {}\nowner = {}\nevict = {}\n{accepts}",
+            "chain_id = {}\npeers = {}\nowner = {}\n{accepts}",
             toml::Value::String(self.chain_id.clone()),
             toml::Value::Array(peers),
             self.owner,
-            self.evict,
         )
     }
 }
@@ -476,12 +469,20 @@ mod tests {
             chain_id: "duckpond".to_owned(),
             peers: vec!["duckpond.ducktape.industries:9100".to_owned()],
             owner: 15,
-            evict: false,
             accepts: Some(vec!["http".to_owned(), "submit".to_owned()]),
         };
         workspace.join_as_halo_node(&written).unwrap();
         assert!(dir.path().join(HALO_NODE).exists());
         assert_eq!(workspace.halo_node().unwrap(), Some(written));
+    }
+
+    #[test]
+    fn a_halo_node_toml_written_before_evict_left_still_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = "chain_id = \"duckpond\"\npeers = []\nowner = 15\nevict = true\n";
+        std::fs::write(dir.path().join(HALO_NODE), text).unwrap();
+        let read = Workspace::at(dir.path()).halo_node().unwrap().unwrap();
+        assert_eq!(read.owner, 15);
     }
 
     #[test]

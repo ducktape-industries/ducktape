@@ -929,9 +929,6 @@ pub fn launch(
         .stderr(log.output().sentence()?)
         .kill_on_drop(true);
     super::group::own_group(&mut command);
-    if let Some(group) = &machine.group {
-        group.join(&mut command);
-    }
     let child = command
         .spawn()
         .map_err(|error| format!("{started} does not start: {error}"))?;
@@ -1133,7 +1130,6 @@ pub(super) mod tests {
             read,
             connect: None,
             toolchains: BTreeMap::new(),
-            group: None,
             helper: PathBuf::from("/usr/local/bin/git-remote-duck"),
         }
     }

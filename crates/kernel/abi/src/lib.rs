@@ -1268,14 +1268,11 @@ pub mod role {
                 id: u64,
             } = 3,
             Confined(Confined) = 4,
-            /// Which of `queued` this computer takes now beside `unstarted`, each holding every core
-            /// of the computer; answered with their ids.
+            /// The runs of `queued` this computer takes now beside `unstarted`, by their ids.
             Admit(Admit) = 5,
-            /// A confined run this computer may evict once under memory stall, answering
-            /// `Waited::Evicted`; a plain `Confined` run is never evicted.
+            /// A confined run, run as `Confined` is: a host evicts no run.
             Evictable(Confined) = 6,
-            /// Which of `queued` this computer takes now beside `unstarted`, each holding the cores
-            /// its `Wanting` names; answered with their ids.
+            /// The runs of `queued` this computer takes now beside `unstarted`, by their ids.
             AdmitCores(AdmitCores) = 7,
         }
 
@@ -1388,7 +1385,7 @@ pub mod role {
                 bytes: u64,
                 line: String,
             } = 4,
-            /// The computer stopped the run under memory stall; it was not kept.
+            /// The computer stopped the run and did not keep it; a host answers it no more.
             Evicted(Evicted) = 5,
         }
 

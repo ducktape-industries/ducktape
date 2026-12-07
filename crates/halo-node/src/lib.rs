@@ -126,7 +126,7 @@ pub async fn serve<E: commonware_runtime::Metrics>(
         .layer(node_home::cors());
     let serving = axum::serve(listener, app).into_future();
     let accepts = accepted(halo_node.accepts.as_deref())?;
-    let eviction = placed::checked(halo_node.evict).await;
+    let ready = placed::checked().await;
     let host = light.map(|light| {
         placed::Host::new(
             placed::NodeApi {
@@ -139,7 +139,7 @@ pub async fn serve<E: commonware_runtime::Metrics>(
             halo_node.owner,
             workspace.dir().to_path_buf(),
             &mesh.halo,
-            eviction,
+            ready,
             listed,
             accepts,
             desktop,

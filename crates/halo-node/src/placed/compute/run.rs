@@ -3,14 +3,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use abi::role::halo::{Confined, Evicted, Kept, Phase, RunOutcome};
+use abi::role::halo::{Confined, Kept, Phase, RunOutcome};
 use tokio::sync::{oneshot, watch};
 
 use super::backend::{self, Forge, Outputs, Workload, Wrapping};
 use super::cache::{Cache, Caching, Ended, Fold, Folded, Lease, Released, Unadded};
-use super::cgroup::Group;
 use super::decide::{self, End, Ending, Outcome, Unsaid};
-use super::load::Tracked;
 use super::log::Log;
 use super::wrap::{self, Overlay};
 use super::{Machine, Talk, out};
@@ -19,7 +17,6 @@ use super::{Machine, Talk, out};
 pub(crate) enum Heard {
     Phase(Phase),
     Kept(Kept),
-    Evicted(Evicted),
     LetGo,
 }
 
@@ -28,8 +25,6 @@ pub(crate) struct Asked {
     pub(crate) root: PathBuf,
     pub(crate) cache: Option<Arc<Cache>>,
     pub(crate) confined: Confined,
-    pub(crate) group: Option<Arc<Group>>,
-    pub(crate) tracked: Arc<Tracked>,
 }
 
 pub(crate) async fn driven(
@@ -38,7 +33,6 @@ pub(crate) async fn driven(
     stop: oneshot::Receiver<Ending>,
 ) {
     let finished = finished(&asked, &heard, stop).await;
-    asked.tracked.waited();
     let _ = heard.send(finished);
 }
 
@@ -91,14 +85,13 @@ async fn forge(talk: &Talk) -> Result<Forge, String> {
     })
 }
 
-fn machine_of(confined: &Confined, group: Option<Arc<Group>>, helper: PathBuf) -> Machine {
+fn machine_of(confined: &Confined, helper: PathBuf) -> Machine {
     Machine {
         read: confined.read.iter().map(PathBuf::from).collect(),
         connect: confined.connect.clone(),
         toolchains: (confined.toolchains.iter())
             .map(|(name, path)| (name.clone(), PathBuf::from(path)))
             .collect(),
-        group,
         helper,
     }
 }
@@ -215,29 +208,6 @@ async fn let_go(
     Heard::LetGo
 }
 
-async fn evicted(
-    dir: &Path,
-    log: Log,
-    leased: Result<Option<Lease>, String>,
-    cache: Option<Arc<Cache>>,
-    tracked: &Tracked,
-) -> Heard {
-    let _ = log.closed().await;
-    let log = dir.join("log");
-    let tail = backend::blocking(move || {
-        backend::log_end(&log)
-            .map(|(_, end)| decide::tail(&end))
-            .map_err(|error| error.to_string())
-    })
-    .await
-    .unwrap_or_else(|error| format!("the log's last lines were not read: {error}"));
-    cleared(dir, leased, cache).await;
-    Heard::Evicted(Evicted {
-        peak: tracked.peak(),
-        tail,
-    })
-}
-
 async fn finished(
     asked: &Asked,
     heard: &watch::Sender<Heard>,
@@ -248,8 +218,6 @@ async fn finished(
         root,
         cache,
         confined,
-        group,
-        tracked,
     } = asked;
     let name = &confined.name;
     let read = serde_json::from_slice(&confined.workload).map_err(|error| error.to_string());
@@ -264,7 +232,7 @@ async fn finished(
         Ok(helper) => helper,
         Err(why) => return errored(format!("the node keeps no git-remote-duck: {why}")),
     };
-    let machine = machine_of(confined, group.clone(), helper);
+    let machine = machine_of(confined, helper);
     if let Some(why) = backend::refuses(&workload, &machine.toolchains) {
         return errored(why);
     }
@@ -299,8 +267,6 @@ async fn finished(
     let (end, ending) = match started {
         Ok((child, kill)) => {
             let _ = heard.send(Heard::Phase(Phase::Running));
-            let backend::Kill::Group(group) = &kill;
-            tracked.started(*group);
             backend::wait(child, kill, stop).await
         }
         Err(error) => {
@@ -310,9 +276,7 @@ async fn finished(
             (End::Unwaited(why), decide::unstarted(stop.try_recv()))
         }
     };
-    tracked.waited();
     match ending {
-        Ending::Evicted => return evicted(&dir, log, leased, cache.clone(), tracked).await,
         Ending::Dropped => return let_go(&dir, log, leased, cache.clone()).await,
         Ending::Running | Ending::Stopped => {}
     }
