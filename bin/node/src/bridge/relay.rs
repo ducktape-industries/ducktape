@@ -95,6 +95,10 @@ impl<N: Network> Network for Relayed<'_, N> {
         self.network.running(only).await
     }
 
+    async fn guide(&self, program: &str) -> Result<Option<Vec<u8>>, String> {
+        self.network.guide(program).await
+    }
+
     async fn query(&self, program: &str, request: Vec<u8>) -> Result<Vec<u8>, String> {
         self.network.query(program, request).await
     }

@@ -93,6 +93,7 @@ pub(crate) trait Network {
         &self,
         only: Option<&str>,
     ) -> Result<Vec<(String, Result<Code, String>)>, String>;
+    async fn guide(&self, program: &str) -> Result<Option<Vec<u8>>, String>;
     async fn query(&self, program: &str, request: Vec<u8>) -> Result<Vec<u8>, String>;
     async fn send(&self, program: &str, payload: Vec<u8>) -> Result<Landed, String>;
     async fn egress(&self) -> Result<Option<String>, String>;
@@ -319,16 +320,33 @@ struct SchemaArgs {
     op: Option<String>,
     query: Option<String>,
     whole: Option<bool>,
+    guide: Option<bool>,
+    heading: Option<String>,
 }
 
 async fn schema<N: Network>(network: &N, arguments: Value) -> Result<Value, String> {
     let asked: SchemaArgs = args(discover::SCHEMA, arguments)?;
-    match Ask::of(asked.program, asked.op, asked.query, asked.whole)? {
+    match Ask::of(
+        asked.program,
+        asked.op,
+        asked.query,
+        asked.whole,
+        asked.guide,
+        asked.heading,
+    )? {
         Ask::Roster => roster(network).await,
         Ask::Index(program) => index(network, &program).await,
         Ask::Whole(program) => whole(network, &program).await,
         Ask::Op(program, op) => unfolded(network, &program, Side::Op, &op).await,
         Ask::Query(program, query) => unfolded(network, &program, Side::Query, &query).await,
+        Ask::Guide(program) => {
+            let guide = network.guide(&program).await?;
+            discover::guide_headings(&program, guide.as_deref()).map_err(declined)
+        }
+        Ask::Heading(program, heading) => {
+            let guide = network.guide(&program).await?;
+            discover::guide_section(&program, guide.as_deref(), &heading).map_err(declined)
+        }
     }
 }
 

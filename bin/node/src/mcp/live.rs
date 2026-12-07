@@ -156,6 +156,10 @@ impl Network for Live<'_> {
         json::codes(self.workspace, self.client, chosen).await
     }
 
+    async fn guide(&self, program: &str) -> Result<Option<Vec<u8>>, String> {
+        json::guide(self.client, program).await
+    }
+
     async fn query(&self, program: &str, request: Vec<u8>) -> Result<Vec<u8>, String> {
         let status = self.client.status().await.sentence()?;
         json::ask(

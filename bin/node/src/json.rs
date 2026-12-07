@@ -43,12 +43,28 @@ pub async fn interface(
     Ok(interface)
 }
 
-async fn fetched(client: &Client, program: &str, code: &BlobId) -> Result<Vec<u8>, String> {
-    let framed = client
+pub async fn guide(client: &Client, program: &str) -> Result<Option<Vec<u8>>, String> {
+    let programs = client.programs().await.sentence()?;
+    let code = programs
+        .get(program)
+        .ok_or_else(|| format!("no program named {program} runs on this network"))?;
+    let framed = held(client, program, code).await?;
+    let (_, module) = blob::parse(&framed).ok_or_else(|| absent(program, code))?;
+    Ok(section(module, programs_sdk::tools::GUIDE_SECTION)
+        .sentence()?
+        .map(<[u8]>::to_vec))
+}
+
+async fn held(client: &Client, program: &str, code: &BlobId) -> Result<Vec<u8>, String> {
+    client
         .blob(*code)
         .await
         .sentence()?
-        .ok_or_else(|| absent(program, code))?;
+        .ok_or_else(|| absent(program, code))
+}
+
+async fn fetched(client: &Client, program: &str, code: &BlobId) -> Result<Vec<u8>, String> {
+    let framed = held(client, program, code).await?;
     let (_, module) = blob::parse(&framed).ok_or_else(|| absent(program, code))?;
     match section(module, borsh_json::SECTION).sentence()? {
         Some(section) => Ok(section.to_vec()),

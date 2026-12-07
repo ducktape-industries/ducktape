@@ -47,6 +47,7 @@ struct Returns {
 const WHOM: &str = "You act as account 7.";
 const COUNTER: &str = "counts what it is told";
 const COUNT: &str = "add by to the count";
+const GUIDE: &str = "# counter\n\nCounts what it is told.\n\n## Counting\n\nSend count with by.\n\n## Resetting\n\nOnly its owner resets it.\n";
 
 fn code() -> Code {
     let schema = borsh::schema::BorshSchemaContainer::for_type::<Roots>();
@@ -117,6 +118,14 @@ impl Network for Fake {
             .into_iter()
             .filter(|(program, _)| only.is_none_or(|only| program.as_str() == only))
             .collect())
+    }
+
+    async fn guide(&self, program: &str) -> Result<Option<Vec<u8>>, String> {
+        match program {
+            "counter" => Ok(Some(GUIDE.as_bytes().to_vec())),
+            "broken" => Ok(None),
+            other => Err(format!("no program named {other} runs on this network")),
+        }
     }
 
     async fn query(&self, program: &str, request: Vec<u8>) -> Result<Vec<u8>, String> {
@@ -290,6 +299,57 @@ fn a_session_initializes_lists_its_tools_and_answers_each_network_tool() {
         vec![("counter".to_owned(), abi::encode(&Op::Count { by: 2 }))]
     );
     assert_eq!(answer(&answers, 7)["result"], json!({}));
+}
+
+#[test]
+fn a_programs_guide_answers_its_headings_and_one_section_and_a_missing_one_is_refused() {
+    let fake = Fake::default();
+    let answers = session(
+        &fake,
+        &[
+            calling(
+                1,
+                "network_schema",
+                json!({ "program": "counter", "guide": true }),
+            ),
+            calling(
+                2,
+                "network_schema",
+                json!({ "program": "counter", "heading": "## Counting" }),
+            ),
+            calling(
+                3,
+                "network_schema",
+                json!({ "program": "broken", "guide": true }),
+            ),
+            calling(
+                4,
+                "network_schema",
+                json!({ "program": "counter", "heading": "## Shouting" }),
+            ),
+            calling(
+                5,
+                "network_schema",
+                json!({ "program": "nobody", "guide": true }),
+            ),
+        ],
+    );
+    assert_eq!(
+        told(&answers, 1),
+        json!({ "program": "counter", "headings": ["# counter", "## Counting", "## Resetting"] })
+    );
+    assert_eq!(
+        told(&answers, 2),
+        json!({ "program": "counter", "heading": "## Counting", "text": "## Counting\n\nSend count with by." })
+    );
+    let none = refused(&answers, 3);
+    assert!(none.contains("guide"), "{none}");
+    let unheaded = refused(&answers, 4);
+    assert!(unheaded.contains("## Shouting"), "{unheaded}");
+    assert_eq!(
+        refused(&answers, 5),
+        "no program named nobody runs on this network"
+    );
 }
 
 #[test]
