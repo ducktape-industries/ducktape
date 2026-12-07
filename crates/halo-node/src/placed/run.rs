@@ -953,12 +953,12 @@ impl Served {
                 Sent::Refused(refusal) => return Err(refusal),
                 Sent::AgedOut => {}
             }
+            newer_than(&mut newest, head.height + ANCHOR_WINDOW).await?;
             match looked_up(self, &frame).await? {
                 Lookup::In(_) => return Ok(frame.body.submission().id()),
                 Lookup::InNoBlock => {}
                 Lookup::Unknown => return Err(unknown_landing(&frame)),
             }
-            newer_than(&mut newest, head.height).await?;
         }
     }
 
