@@ -871,16 +871,40 @@ pub mod role {
 
         impl Slot {
             pub fn running(self, code: &Code, grants: Vec<Capability>) -> Placement {
+                self.placed(code.code, grants)
+            }
+
+            pub fn placed(self, code: BlobId, grants: Vec<Capability>) -> Placement {
                 Placement {
                     id: self.id,
                     node: self.node,
                     program: self.program,
-                    code: code.code,
+                    code,
                     grants,
                     folder: self.folder,
                     by: self.by,
                     since: self.since,
                 }
+            }
+        }
+
+        #[derive(Clone, Debug, Default, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+        pub struct Grants {
+            pub grants: Vec<Capability>,
+            pub targets: Vec<String>,
+        }
+
+        impl Grants {
+            pub fn granted(&self, optional: &[Capability], accepts: &[Capability]) -> Vec<Capability> {
+                let accepted = optional.iter().filter(|grant| accepts.contains(grant));
+                let mut grants: Vec<Capability> = self.grants.iter().chain(accepted).copied().collect();
+                grants.sort();
+                grants.dedup();
+                grants
+            }
+
+            pub fn reaches(&self, own: &str, target: &str) -> bool {
+                target == own || self.targets.iter().any(|named| named == target)
             }
         }
 
@@ -1047,6 +1071,7 @@ pub mod role {
         /// The state prefix of each program's approved halo code, keyed by its name.
         pub const CODES: &str = "c/";
         pub const OPTIONAL: &str = "x/";
+        pub const GRANTS: &str = "r/";
 
         /// What one run of a placed program is handed.
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]

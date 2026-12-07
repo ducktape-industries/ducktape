@@ -215,3 +215,53 @@ fn the_halo_carrier_keeps_its_tags_and_still_answers_placements_at_tag_two() {
         tagged(2, &[&1u32.to_le_bytes(), &[0]])
     );
 }
+
+#[test]
+fn the_halo_carrier_answers_slots_with_their_grants_at_tag_four() {
+    use abi::carrier::halo::{Answer, Granted, Read};
+    use abi::role::halo::{Capability, Grants, Slot};
+    let slots = Read::Slots {
+        node: vec![9],
+        after: None,
+        limit: None,
+    };
+    assert_eq!(abi::encode(&slots), tagged(4, &[&framed(&[9]), &[0], &[0]]));
+    assert_eq!(abi::decode::<Read>(&abi::encode(&slots)).unwrap(), slots);
+    let none = Answer::Slots {
+        slots: Vec::new(),
+        next: None,
+    };
+    assert_eq!(abi::encode(&none), tagged(4, &[&number(0)[..4], &[0]]));
+    let granted = Answer::Slots {
+        slots: vec![Granted {
+            slot: Slot {
+                id: 1,
+                node: vec![9],
+                program: "compute".into(),
+                folder: None,
+                by: 2,
+                since: 3,
+            },
+            grants: Grants {
+                grants: vec![Capability::Http],
+                targets: vec!["blobs".into()],
+            },
+        }],
+        next: Some(1),
+    };
+    assert_eq!(
+        abi::decode::<Answer>(&abi::encode(&granted)).unwrap(),
+        granted
+    );
+}
+
+#[test]
+fn a_grants_row_reaches_its_own_program_and_the_targets_it_names() {
+    let row = abi::role::halo::Grants {
+        grants: Vec::new(),
+        targets: vec!["blobs".into()],
+    };
+    assert!(row.reaches("compute", "compute"));
+    assert!(row.reaches("compute", "blobs"));
+    assert!(!row.reaches("compute", "model"));
+}

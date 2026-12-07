@@ -221,7 +221,9 @@ mod program {
                 carrier::halo::Read::Node { key } => {
                     carrier::halo::Answer::Node(ctx.record(node_key(&key))?)
                 }
-                carrier::halo::Read::Placements { .. } | carrier::halo::Read::Running { .. } => {
+                carrier::halo::Read::Placements { .. }
+                | carrier::halo::Read::Running { .. }
+                | carrier::halo::Read::Slots { .. } => {
                     return Err(lanes_only());
                 }
             };
