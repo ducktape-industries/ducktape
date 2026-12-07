@@ -8,11 +8,11 @@ own routes run:
 
 - **submit**: a frame to land, and the watch that tells it landed;
 - **blob put**: a blob, whole or in parts;
-- **verified read**: status, capabilities, query, prove, heads, blob get, blobs, block, tx, and the
-  changes and watch sockets. Proof is per route: `prove` answers with a proof the halo node's light client checks,
+- **verified read**: status, capabilities, query, prove, heads, blob get, blobs, block, block
+  facts, tx, txs, and the changes and watch sockets. Proof is per route: `prove` answers with a proof the halo node's light client checks,
   and a caller that needs a read proven asks for it there. The other reads answer as the member
-  serves them over its own API, and blob get, blobs, block, tx and prove are judged by the same read
-  lists there (`server::judged_blobs`, `server::judged_chain`), so a halo node reads them with a
+  serves them over its own API, and blob get, blobs, block, block facts, tx, txs and prove are
+  judged by the same read lists there (`server::judged_blobs`, `server::judged_chain`), so a halo node reads them with a
   read pass as any other reader does.
 
 Every other path answers 404, naming what the lane serves. The allowlist is

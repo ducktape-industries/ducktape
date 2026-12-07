@@ -306,7 +306,12 @@ pub(crate) fn halo_lane_router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
         .route(route::SCAN, post(scan_rows::<E>))
         .route(route::HEADS, get(heads::<E>))
         .merge(judged_blobs(&daemon, Router::new()))
-        .merge(judged_chain(&daemon, Router::new()))
+        .merge(judged_chain(
+            &daemon,
+            Router::new()
+                .route(route::BLOCK_FACTS, post(block_facts::<E>))
+                .route(route::TXS, post(txs::<E>)),
+        ))
         .route(
             &format!("{}/{{*program}}", route::CHANGES),
             get(changes::<E>),
@@ -330,8 +335,8 @@ pub(crate) fn halo_lane_router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
 async fn unrouted_on_the_lane(method: axum::http::Method, uri: axum::http::Uri) -> Response {
     let sentence = format!(
         "the halo lane serves no {method} {}: it serves a halo node only status, capabilities, \
-         query, scan, heads, blob, block and transaction reads, proofs, changes, watches, submit and \
-         blob put; ask a member's own API for the rest",
+         query, scan, heads, blob, block, block fact, transaction and transaction range reads, \
+         proofs, changes, watches, submit and blob put; ask a member's own API for the rest",
         uri.path()
     );
     (StatusCode::NOT_FOUND, sentence).into_response()
