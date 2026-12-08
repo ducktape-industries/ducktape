@@ -1102,10 +1102,9 @@ ducktape run --listen 127.0.0.1:9000 --http 127.0.0.1:8844 --halo 0.0.0.0:9100  
 Compute is the extension program `compute` (programs
 `crates/halo-extension-compute`). A halo node offers itself by holding a
 placement of compute's halo code with the `process` grant, and the node's owner
-sends compute `Offer` for it: its `labels`, whether it is
-`reserved`, the host folders a run may `read`, its `toolchains` (a name and a
-folder the host holds), the TCP ports a run may `connect` to and a
-`cache_bound` the host does not read. A run is a compute row (toolchain, command, env, inputs,
+sends compute `Offer` for it: the host folders a run may `read`, its
+`toolchains` (a name and a folder the host holds) and the TCP ports a run may
+`connect` to. A run is a compute row (toolchain, command, env, inputs,
 workdir, keep, labels); compute hands each run, one at a time, to the next
 offering node in turn whose slot's terms take its labels and whose offer holds
 the toolchain it names, and it waits queued while none does. The guest follows

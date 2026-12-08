@@ -18,21 +18,6 @@ fn a_sandboxed_run_needs_process_and_a_command_needs_shell() {
         packs: String::new(),
     });
     assert_eq!(process(&confined), Needs::AnyOf(&[Capability::Process]));
-    let with_a_cache_bound =
-        ProcessAsk::ConfinedWithCacheBound(abi::role::halo::ConfinedWithCacheBound {
-            name: "build".into(),
-            requester: 1,
-            workload: Vec::new(),
-            read: Vec::new(),
-            toolchains: Vec::new(),
-            connect: None,
-            cache_bound: Some(1),
-            packs: String::new(),
-        });
-    assert_eq!(
-        process(&with_a_cache_bound),
-        Needs::AnyOf(&[Capability::Process])
-    );
     let run = ProcessAsk::Run {
         argv: vec!["sh".into()],
     };

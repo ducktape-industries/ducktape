@@ -1314,7 +1314,7 @@ pub mod role {
             Busy = 1,
         }
 
-        /// Tags 5, 6 and 7 (Admit, Evictable, AdmitCores) are retired and never reused.
+        /// Tags 4, 5, 6 and 7 (ConfinedWithCacheBound, Admit, Evictable, AdmitCores) are retired and never reused.
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
         #[borsh(use_discriminant = true)]
         #[repr(u8)]
@@ -1333,37 +1333,8 @@ pub mod role {
             Stop {
                 id: u64,
             } = 3,
-            /// A confined run in the shape that also carried a cache bound no host reads.
-            ConfinedWithCacheBound(ConfinedWithCacheBound) = 4,
             /// A confined run in the placement's folder.
             Confined(Confined) = 8,
-        }
-
-        /// A confined run as tag 4 sent it: `Confined` and a cache bound no host reads.
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-        pub struct ConfinedWithCacheBound {
-            pub name: String,
-            pub requester: u64,
-            pub workload: Vec<u8>,
-            pub read: Vec<String>,
-            pub toolchains: Vec<(String, String)>,
-            pub connect: Option<Vec<u16>>,
-            pub cache_bound: Option<u64>,
-            pub packs: String,
-        }
-
-        impl From<ConfinedWithCacheBound> for Confined {
-            fn from(sent: ConfinedWithCacheBound) -> Self {
-                Confined {
-                    name: sent.name,
-                    requester: sent.requester,
-                    workload: sent.workload,
-                    read: sent.read,
-                    toolchains: sent.toolchains,
-                    connect: sent.connect,
-                    packs: sent.packs,
-                }
-            }
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -1883,9 +1854,9 @@ mod tests {
     }
 
     #[test]
-    fn the_retired_admit_evictable_and_evicted_tags_read_as_nothing() {
+    fn the_retired_process_asks_and_the_evicted_tag_read_as_nothing() {
         use crate::role::halo::{ProcessAsk, Waited};
-        for retired in [5u8, 6, 7] {
+        for retired in [4u8, 5, 6, 7] {
             assert!(borsh::from_slice::<ProcessAsk>(&[retired]).is_err());
         }
         assert!(borsh::from_slice::<Waited>(&[5]).is_err());
@@ -1893,25 +1864,8 @@ mod tests {
     }
 
     #[test]
-    fn a_tag_4_confined_run_reads_as_the_run_it_carries_and_a_confined_run_goes_as_tag_8() {
-        use crate::role::halo::{Confined, ConfinedWithCacheBound, ProcessAsk};
-        let sent_with_a_cache_bound = ConfinedWithCacheBound {
-            name: "r-1".into(),
-            requester: 7,
-            workload: b"{}".to_vec(),
-            read: vec!["/usr".into()],
-            toolchains: vec![("rust".into(), "/opt/rust".into())],
-            connect: Some(vec![443]),
-            cache_bound: Some(1 << 30),
-            packs: "/packs".into(),
-        };
-        let asked = ProcessAsk::ConfinedWithCacheBound(sent_with_a_cache_bound);
-        let bytes = borsh::to_vec(&asked).unwrap();
-        assert_eq!(bytes[0], 4);
-        let Ok(ProcessAsk::ConfinedWithCacheBound(read)) = borsh::from_slice::<ProcessAsk>(&bytes)
-        else {
-            panic!("a tag 4 ask reads as a confined run with a cache bound");
-        };
+    fn a_confined_run_goes_as_tag_8() {
+        use crate::role::halo::{Confined, ProcessAsk};
         let carried = Confined {
             name: "r-1".into(),
             requester: 7,
@@ -1921,7 +1875,6 @@ mod tests {
             connect: Some(vec![443]),
             packs: "/packs".into(),
         };
-        assert_eq!(Confined::from(read), carried);
         let sent_now = borsh::to_vec(&ProcessAsk::Confined(carried.clone())).unwrap();
         assert_eq!(sent_now[0], 8);
         assert_eq!(
