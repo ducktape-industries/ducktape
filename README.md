@@ -1125,7 +1125,8 @@ compute code on it, and it runs none placed before, so it is handed no run.
 
 The host runs each run in a work tree of its own under the placement's folder
 (`compute/runs`, which it clears before the first run it starts, so a tree a
-killed halo left is gone), with its inputs at their paths: `{path, forge: {repo, commit, depth?}}`,
+killed halo left is gone; a run's tree goes as its run ends, whether its log and
+out were kept or not), with its inputs at their paths: `{path, forge: {repo, commit, depth?}}`,
 `{path, files: {path, snapshot}}` or `{path, blob}`. A forge input is a
 repository whose `origin` is the forge repository, checked out at the commit
 it names over `git-remote-duck`: with `depth` (a count above 0), that commit

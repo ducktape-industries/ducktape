@@ -7,7 +7,7 @@ use abi::role::halo::{Confined, Kept, Phase, RunOutcome};
 use tokio::sync::{oneshot, watch};
 
 use super::backend::{self, Forge, Outputs, Workload, Wrapping};
-use super::cache::{Cache, Caching, Ended, Fold, Folded, Lease, Released, Unadded};
+use super::cache::{Cache, Caching, Ended, Fold, Folded, Lease, Released, Unadded, removed};
 use super::decide::{self, End, Ending, Outcome, Unsaid};
 use super::log::Log;
 use super::wrap::{self, Overlay};
@@ -33,7 +33,21 @@ pub(crate) async fn driven(
     stop: oneshot::Receiver<Ending>,
 ) {
     let finished = finished(&asked, &heard, stop).await;
+    let folder = folder(&asked);
+    let cleared = backend::blocking(move || removed(&folder)).await;
+    if let Err(error) = cleared {
+        tracing::warn!(
+            target: super::TARGET,
+            event = "run_folder_unremoved",
+            %error,
+            "a run's folder stayed after its run ended"
+        );
+    }
     let _ = heard.send(finished);
+}
+
+fn folder(asked: &Asked) -> PathBuf {
+    asked.root.join("runs").join(&asked.confined.name)
 }
 
 fn outcome_of(outcome: Outcome) -> RunOutcome {
@@ -193,23 +207,16 @@ fn wrapping<'a>(
     Ok(Wrapping::Bare { cache })
 }
 
-async fn cleared(dir: &Path, leased: Result<Option<Lease>, String>, cache: Option<Arc<Cache>>) {
-    if let (Ok(Some(lease)), Some(cache)) = (leased, cache) {
-        let released = backend::blocking(move || cache.release(lease, false)).await;
-        folding(released.ok().and_then(|ended| ended.fold));
-    }
-    let gone = dir.to_path_buf();
-    let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(gone)).await;
-}
-
 async fn let_go(
-    dir: &Path,
     log: Log,
     leased: Result<Option<Lease>, String>,
     cache: Option<Arc<Cache>>,
 ) -> Heard {
     let _ = log.closed().await;
-    cleared(dir, leased, cache).await;
+    if let (Ok(Some(lease)), Some(cache)) = (leased, cache) {
+        let released = backend::blocking(move || cache.release(lease, false)).await;
+        folding(released.ok().and_then(|ended| ended.fold));
+    }
     Heard::LetGo
 }
 
@@ -245,7 +252,7 @@ async fn finished(
         Ok(forge) => forge,
         Err(why) => return errored(format!("the node did not answer: {why}")),
     };
-    let dir = root.join("runs").join(name);
+    let dir = folder(asked);
     let log = match backend::opened(&dir).await {
         Ok(log) => log,
         Err(why) => return errored(format!("the run's log was not opened: {why}")),
@@ -282,7 +289,7 @@ async fn finished(
         }
     };
     match ending {
-        Ending::Dropped => return let_go(&dir, log, leased, cache.clone()).await,
+        Ending::Dropped => return let_go(log, leased, cache.clone()).await,
         Ending::Running | Ending::Stopped => {}
     }
     let _ = heard.send(Heard::Phase(Phase::Keeping));
@@ -325,8 +332,6 @@ async fn finished(
     match out::written(talk, &dir, &workload.keep, &confined.packs, packs, with_out).await {
         Ok((changes, refused)) => {
             unpacked.extend(refused);
-            let gone = dir.clone();
-            let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(gone)).await;
             Heard::Kept(Kept {
                 outcome: outcome_of(outcome),
                 exit_code,
@@ -341,8 +346,7 @@ async fn finished(
             outcome: outcome_of(decide::unkept(outcome)),
             exit_code,
             line: format!(
-                "{line}; its log and out were not kept and stay in {}: {}",
-                dir.display(),
+                "{line}; its log and out were not kept: {}",
                 Unsaid::why(error)
             ),
             tail,
@@ -350,5 +354,56 @@ async fn finished(
             outputs,
             unpacked,
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use commonware_cryptography::Signer as _;
+    use commonware_cryptography::ed25519::PrivateKey;
+
+    use super::*;
+
+    fn asked(root: &Path, name: &str, workload: &[u8]) -> Asked {
+        Asked {
+            talk: Talk {
+                client: node_client::Client::new("http://127.0.0.1:9"),
+                reachable_base: String::new(),
+                key: PrivateKey::from_seed(0),
+            },
+            root: root.to_path_buf(),
+            cache: None,
+            confined: Confined {
+                name: name.into(),
+                requester: 1,
+                workload: workload.to_vec(),
+                read: Vec::new(),
+                toolchains: Vec::new(),
+                connect: None,
+                packs: String::new(),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn a_run_that_ends_takes_its_folder_with_it_read_only_parts_included() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("runs").join("run");
+        let locked = folder.join("out").join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join("kept"), "kept").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let (said, heard) = watch::channel(Heard::Phase(Phase::Placing));
+        let (_stop, stopped) = oneshot::channel();
+        driven(asked(root.path(), "run", b"unread"), said, stopped).await;
+        let outcome = match &*heard.borrow() {
+            Heard::Kept(kept) => Some(kept.outcome),
+            Heard::Phase(_) | Heard::LetGo => None,
+        };
+        assert_eq!(outcome, Some(RunOutcome::Errored));
+        assert!(!folder.exists());
+        assert!(root.path().join("runs").exists());
     }
 }
