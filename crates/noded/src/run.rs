@@ -822,6 +822,7 @@ async fn start<E: Context>(
     };
     let crosspond = crate::crosspond::Closes::load(history.clone(), load.proven_closes)?;
     crosspond.hold_reopened(&node);
+    let (counting, counts) = crate::storage::Counting::new();
     let daemon = Arc::new(Daemon {
         context: context.child("daemon"),
         current,
@@ -844,7 +845,7 @@ async fn start<E: Context>(
             height: tip.height,
         },
         dir: workspace.dir().to_path_buf(),
-        counting: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+        counting,
         activity,
         logs,
         shutdown,
@@ -985,6 +986,9 @@ async fn start<E: Context>(
     }
     if let Some(handle) = rpc.handle() {
         crate::halo::spawn(daemon.clone(), handle);
+    }
+    if let Some(handle) = rpc.handle() {
+        handle.spawn(crate::storage::counting(counts));
     }
     let reading = crate::reads::spawn(daemon.clone());
     let leading = crate::sessions::spawn(daemon.clone());

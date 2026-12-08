@@ -195,7 +195,7 @@ pub struct Daemon<E: Context> {
     slowed: health::Slowed,
     started: health::Started,
     dir: std::path::PathBuf,
-    counting: std::sync::Arc<tokio::sync::Semaphore>,
+    counting: storage::Counting,
     activity: activity::Index,
     pub logs: Logs,
     pub shutdown: watch::Sender<bool>,

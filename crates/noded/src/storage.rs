@@ -1,11 +1,12 @@
 //! Node storage reads: physical bytes from the filesystem, the blob log's own accounting and
-//! logical state counted from the confirmed view, all off the executor.
+//! logical state counted from the confirmed view, all off the executor, one count at a time.
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
 use abi::{ProgramId, Refusal, Scan, reason};
 use host::Layer;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::home::STORE_DIRS;
 use crate::view::View;
@@ -14,9 +15,49 @@ use crate::wire::storage::{
     Ask, BlobLog, Disk, Holding, HoldingKey, HoldingsAsk, HoldingsPage, Namespace, NamespacePage,
     Page, WorkspaceEntry,
 };
-use crate::{Context, Daemon, Result};
+use crate::{Context, Daemon, Error, Result};
 
 const STATE_ROWS_PER_READ: u64 = 4096;
+
+pub(crate) type Count = Box<dyn FnOnce() + Send>;
+
+pub(crate) struct Counting(mpsc::UnboundedSender<Count>);
+
+impl Counting {
+    pub(crate) fn new() -> (Counting, mpsc::UnboundedReceiver<Count>) {
+        let (asks, counts) = mpsc::unbounded_channel();
+        (Counting(asks), counts)
+    }
+
+    async fn count<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let (answer, answered) = oneshot::channel();
+        let count: Count = Box::new(move || {
+            if !answer.is_closed() {
+                let _ = answer.send(work());
+            }
+        });
+        self.0.send(count).map_err(|_| Error::Stopped)?;
+        answered
+            .await
+            .map_err(|_| Error::Offloaded("the count ended without an answer".to_owned()))?
+    }
+}
+
+pub(crate) async fn counting(mut counts: mpsc::UnboundedReceiver<Count>) {
+    while let Some(count) = counts.recv().await {
+        if let Err(error) = crate::offload(count).await {
+            tracing::warn!(
+                target: "ducktape::http",
+                event = "count_failed",
+                %error,
+                "a storage count ended without its answer"
+            );
+        }
+    }
+}
 
 struct Measured {
     disk: Option<Disk>,
@@ -46,15 +87,11 @@ impl<E: Context> Daemon<E> {
         let observed_at_ms = self.now();
         let tip_height = view.tip().height;
         let counts_rows = ask.namespace_limit > 0;
-        let counting = match counts_rows {
-            true => self.counting.clone().acquire_owned().await.ok(),
-            false => None,
+        let measure = move || measured(&dir, &blobs, &view, &ask);
+        let measured = match counts_rows {
+            true => self.counting.count(measure).await?,
+            false => crate::offload(measure).await??,
         };
-        let measured = crate::offload(move || {
-            let _counting = counting;
-            measured(&dir, &blobs, &view, &ask)
-        })
-        .await??;
         Ok(Page {
             node_key,
             observed_at_ms,
@@ -83,13 +120,13 @@ impl<E: Context> Daemon<E> {
         let node_key = self.halo.me().as_ref().to_vec();
         let observed_at_ms = self.now();
         let tip_height = view.tip().height;
-        let counting = self.counting.clone().acquire_owned().await.ok();
-        let holdings = crate::offload(move || {
-            let _counting = counting;
-            let source = view.source();
-            Ok::<_, crate::Error>(host::holdings(&source.view(Layer::Confirmed), &blobs)?)
-        })
-        .await??;
+        let holdings = self
+            .counting
+            .count(move || {
+                let source = view.source();
+                Ok(host::holdings(&source.view(Layer::Confirmed), &blobs)?)
+            })
+            .await?;
         let mut page = HoldingsPage {
             node_key,
             observed_at_ms,
