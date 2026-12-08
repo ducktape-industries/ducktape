@@ -32,6 +32,8 @@
 #   bin/node           — the `ducktape` binary: the node and its CLI
 #   bin/halo           — the `halo` binary: a halo node, with no consensus and no state
 #   bin/init           — `ducktape-init`, PID 1 of a Ducktape OS image (ops/os/)
+#   bin/target-used    — the compute toolchain's record of the units a run's cargo
+#                        calls used, and its sweep of the run's target dir to them
 
 [workspace]
 resolver = "2"
@@ -67,6 +69,7 @@ members = [
     "bin/node",
     "bin/halo",
     "bin/init",
+    "bin/target-used",
 ]
 exclude = ["crates/kernel/fixtures"]
 

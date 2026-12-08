@@ -1,8 +1,9 @@
 #!/bin/sh
-# Installs a compute machine's toolchain folder DEST (a toolchain a node's compute offer names): Rust 1.96.1 with rustfmt, clippy and every target core, programs and app's rust-toolchain.toml name, binaryen 132 (wasm-opt), wasm-tools, cargo-deny, zig with cargo-zigbuild (the aarch64 Linux cross linker), and the env file a compute run takes from it.
+# Installs a compute machine's toolchain folder DEST (a toolchain a node's compute offer names): Rust 1.96.1 with rustfmt, clippy and every target core, programs and app's rust-toolchain.toml name, binaryen 132 (wasm-opt), wasm-tools, cargo-deny, zig with cargo-zigbuild (the aarch64 Linux cross linker), target-used (bin/target-used, which keeps a run's cargo target dir to the units its build used), and the env file a compute run takes from it.
 # Usage: ops/toolchain/install DEST, as the host's root, e.g. ops/toolchain/install /opt/toolchains/rust-1.96.1; it builds DEST.new, then swaps it in and keeps the folder it replaces as DEST.old.
 set -eu
 dest=${1:?usage: ops/toolchain/install DEST}
+core=$(cd "$(dirname "$0")/../.." && pwd)
 rustup_version=1.29.1
 rustup_sha256=dda7234360b7f578ca8b0ddcb80145646fa61a67c1720a5abc7051b35c9fcb71
 binaryen_version=132
@@ -34,8 +35,9 @@ mkdir -p "$new/zig"
 tar -xJf "$tmp/zig.tar.xz" -C "$new/zig" --strip-components=1
 ln -s ../zig/zig "$new/bin/zig"
 CARGO_HOME="$tmp/cargo" cargo install --locked --root "$new" cargo-zigbuild --version "$cargo_zigbuild_version"
+CARGO_HOME="$tmp/cargo" cargo install --locked --root "$new" --path "$core/bin/target-used"
 rm -f "$new/env" "$new/env.fish" "$new/env.nu"
-printf '%s\n' 'RUSTUP_HOME=${TOOLCHAIN}/rustup' 'CARGO_HOME=${CACHE}/cargo' 'CARGO_TARGET_DIR=${CACHE}/target' 'CARGO_INCREMENTAL=0' 'ZIG_GLOBAL_CACHE_DIR=${CACHE}/zig' > "$new/env"
+printf '%s\n' 'RUSTUP_HOME=${TOOLCHAIN}/rustup' 'CARGO_HOME=${CACHE}/cargo' 'CARGO_TARGET_DIR=${CACHE}/target' 'CARGO_INCREMENTAL=0' 'ZIG_GLOBAL_CACHE_DIR=${CACHE}/zig' 'TARGET_USED=${TMPDIR}/target-used' > "$new/env"
 "$new/bin/wasm-opt" --version
 "$new/bin/wasm-tools" --version
 "$new/bin/cargo" --version

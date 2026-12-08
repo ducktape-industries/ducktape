@@ -1230,7 +1230,9 @@ line's manifest records the room the run that built it from empty took, and a
 line's first run, with no layers to stand on, starts only after the stalest lines no run holds
 empty until the free space covers the largest such record on the machine; a
 machine with no record empties nothing. The run's log ends with what the cache kept of it. A toolchain's `env` points a tool's cache into it, as
-`CARGO_HOME=${CACHE}/cargo`.
+`CARGO_HOME=${CACHE}/cargo`, and the rust toolchain's `target-used` keeps a run's
+cargo target dir to exactly the units its build used (`ops/README.md`, Build
+hosts' tools).
 
 A run's log is written through one pipe: its inputs' git, its command's stdout
 and stderr, and the host's own lines (why it did not start, what the cache

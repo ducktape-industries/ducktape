@@ -247,9 +247,13 @@ A roll to a new node contract follows `node-roll/README.md`: who is told, what i
   wasm-tools 1.262.0 (which `make wasm-program` needs), cargo-deny 0.20.2,
   zig 0.17.1 with cargo-zigbuild 0.24.1 (release-ducktape's aarch64 Linux
   cross build, zig bringing its own glibc targets, so no host cross
-  compiler or sysroot), and the folder's `env`: `RUSTUP_HOME` in the folder, `CARGO_HOME` and
-  `CARGO_TARGET_DIR` and `ZIG_GLOBAL_CACHE_DIR` in the run's `$CACHE`, and `CARGO_INCREMENTAL=0`,
-  since a cache line would only gather incremental sessions. It builds `DEST.new` and swaps
+  compiler or sysroot), `target-used` (built from `bin/target-used`), and the folder's `env`:
+  `RUSTUP_HOME` in the folder, `CARGO_HOME` and `CARGO_TARGET_DIR` and `ZIG_GLOBAL_CACHE_DIR` in
+  the run's `$CACHE`, `CARGO_INCREMENTAL=0`, since a cache line would only gather incremental
+  sessions, and `TARGET_USED` in the run's `$TMPDIR`. A run's build calls each cargo build as
+  `target-used cargo …`, which keeps the units cargo reports the call used, and ends with
+  `target-used sweep`, which removes from the target dir every unit no kept call used, so a
+  passed run leaves its cache line exactly the units its build used. It builds `DEST.new` and swaps
   it in, keeping the folder it replaced as `DEST.old`, so a run already
   started keeps its own. lat1 and zk2 hold it at
   `/opt/toolchains/rust-1.96.1`. A run can't install a package, so the
