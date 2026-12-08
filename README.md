@@ -1144,7 +1144,9 @@ Each run starts inside bubblewrap (`bwrap` found on the host's `PATH`; 0.10 or
 later, for `--overlay`), started from `/` with no environment at all: in user,
 pid, ipc and uts namespaces of its own and a mount namespace that binds only
 the offer's `read` paths, the halo's own program and the run's `work`, `out`,
-`tmp` and `cache`, dying with the halo. Its `/proc` (of its own pid namespace)
+`tmp` and `cache`, dying with the halo. The run sees those four beneath
+`/compute` whatever its folder on the host, so a Unix socket's path beneath
+them stays well inside the length a socket's name allows. Its `/proc` (of its own pid namespace)
 and `/dev` are its own, so a `read` path beneath either is never bound over
 them. Inside it `halo confine` sets Landlock and seccomp and execs the command
 with exactly the environment below, which the host writes to the run's `env`
@@ -1153,14 +1155,16 @@ bubblewrap or `confine`, and an `env` name holding `=` or NUL, or a value
 holding NUL, is refused. A confined run starts only on Linux.
 
 Where `pasta` is on the host's `PATH`, bubblewrap starts under `pasta
---config-net --quiet --foreground --no-map-gw -t none -u none -T none -U none`,
-so each run has a network namespace of its own: its own loopback, a copy of the
-host's address with a route out through pasta, nothing forwarded in, and no
-gateway address mapped to the host's loopback. There a run may bind and listen
-on any address and bind UDP on any port, which only the run reaches. So that it
-reaches its own listeners and UDP peers, it may also connect and send UDP to the
-ephemeral ports (`ip_local_port_range`), and since Landlock holds a connect or
-a send by port alone, that range is open on every address it routes to. Its `/etc/resolv.conf` names the nameservers that
+--config-net --quiet --foreground --no-map-gw --no-udp -t none -T none`, so
+each run has a network namespace of its own: its own loopback, a copy of the
+host's address with a TCP route out through pasta, nothing forwarded in, no
+gateway address mapped to the host's loopback, and no UDP carried off it. There
+a run may bind and listen on any address, and its UDP is its own: it binds,
+connects and sends to any address and port, and a datagram reaches only the
+namespace itself, so nodes a run starts side by side reach each other at the
+host's address. So that it reaches its own TCP listeners, it may also connect
+to the ephemeral ports (`ip_local_port_range`), and since Landlock holds a
+connect by port alone, that range is open on every address it routes to. Its `/etc/resolv.conf` names the nameservers that
 answered as it started, with `options use-vc no-aaaa`, since the namespace has
 no IPv6. Where AppArmor restricts unprivileged user namespaces, pasta needs a
 profile allowing `userns`, as bubblewrap's has. Without pasta a run shares the
@@ -1181,15 +1185,16 @@ execs: it may write only its own `work`, `out` and `tmp` and `/dev/null`,
 its own `/proc`, and `/dev/random` and `/dev/urandom`; connect only to the TCP
 ports `connect` lists, on any host, and bind or listen on none unless its
 network is its own (above); signal no process, and reach no abstract unix
-socket, outside its run; and make no socket but a stream TCP one, an unnamed
-`socketpair` or, where the kernel's Landlock answers ABI 10 (Linux 7.2) or
-later, a UDP one, since a seccomp filter refuses unix, raw and every other
-socket, UDP below ABI 10, `listen` and io_uring, with EPERM. On the host's
-network Landlock refuses that UDP socket a bind, a connect and a send to any
-port with EACCES, so it answers interface ioctls, as a JDK's `NetworkInterface`
-asks, and carries no datagram; in a network of its own it binds anywhere and
-sends only to the ephemeral ports, as above, and below ABI 10 the run's log
-begins by saying it has no UDP. With no UDP a run resolves names
+socket, outside its run; reach, where the kernel's Landlock answers ABI 9 or
+later, only the Unix sockets the run made itself; and make no socket but a
+stream TCP one, an unnamed `socketpair`, a Unix one from ABI 9, a UDP one in a
+network of its own, or on the host's network a UDP one where Landlock answers
+ABI 10 (Linux 7.2) or later, since a seccomp filter refuses raw and every other
+socket, those below their ABI, `listen` outside a network of its own and
+io_uring, with EPERM. On the host's network Landlock refuses that UDP socket a
+bind, a connect and a send to any port with EACCES, so it answers interface
+ioctls, as a JDK's `NetworkInterface` asks, and carries no datagram. Below ABI
+9 the run's log begins by saying it makes no Unix socket. A run resolves names
 over TCP: glibc does under `RES_OPTIONS=use-vc` where `connect` lists 53, and a
 musl userland resolves none. A run the kernel would not confine is never
 started.

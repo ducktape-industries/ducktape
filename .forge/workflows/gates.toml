@@ -38,7 +38,7 @@ skips="$skips --skip light::tests::a_read_that_waits_is_asked_again_when_its_nod
 skips="$skips --skip light::tests::a_read_that_waits_ends_on_the_first_refusal_after_a_cut_and_one_that_fails_on_the_cut"
 skips="$skips --skip tunnel::tests::a_client_over_a_unix_socket_reaches_its_node_by_http_and_by_websocket"
 skips="$skips --skip tunnel::tests::a_tunnel_socket_replaces_a_stale_one_and_only_its_owner_may_use_it"
-skips="$skips --skip landlock::tests::a_confined_thread_makes_no_unix_socket_no_listener_and_no_io_uring_but_a_socketpair"
+skips="$skips --skip landlock::tests::a_confined_thread_reaches_only_the_unix_sockets_it_makes_and_makes_no_listener_or_io_uring"
 # task 1295: the fixture valset carries no ducktape.schema section, which ducktape vote encodes through.
 skips="$skips --skip role_votes_report_the_enacted_operations_refusal"
 skips="$skips --skip successful_role_and_membership_votes_stay_successful"

@@ -27,7 +27,7 @@ const READ_DEVICES: [&str; 2] = ["/dev/random", "/dev/urandom"];
 
 const WRITE_DEVICES: [&str; 3] = ["/dev/full", "/dev/null", "/dev/zero"];
 
-const SEEN: &str = "run";
+const SEEN: &str = "/compute";
 
 const GIT_REMOTE: &str = "git-remote-duck";
 
@@ -835,7 +835,7 @@ pub enum Wrapping<'a> {
 impl Wrapping<'_> {
     fn seen_at(&self, dir: &Path) -> PathBuf {
         match self {
-            Wrapping::Bubblewrap { .. } => dir.with_file_name(SEEN),
+            Wrapping::Bubblewrap { .. } => PathBuf::from(SEEN),
             Wrapping::Bare { .. } => dir.to_path_buf(),
         }
     }
@@ -1149,7 +1149,8 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn a_wrapped_run_sees_one_path_whatever_its_name_and_its_folders_are_made_on_the_host() {
+    fn a_wrapped_run_sees_one_short_path_whatever_its_name_or_host_and_its_folders_are_made_on_the_host()
+     {
         let root = tempfile::tempdir().unwrap();
         let wrapping = Wrapping::Bubblewrap {
             bwrap: Path::new("/usr/bin/bwrap"),
@@ -1171,11 +1172,10 @@ pub(super) mod tests {
             })
             .collect();
         assert_eq!(seen[0], seen[1]);
-        let at = root.path().join("m/run");
+        let at = Path::new(SEEN);
         assert_eq!(seen[0].0, at.join("work/app"));
         let cache = ("CACHE".to_owned(), at.join("cache").into_os_string());
         assert!(seen[0].1.contains(&cache), "{:?}", seen[0].1);
-        assert!(!at.exists(), "the seen path is the namespace's alone");
     }
 
     #[tokio::test]

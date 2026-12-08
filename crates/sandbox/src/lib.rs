@@ -1,6 +1,6 @@
 //! Confinement for a run: its command takes on rules (the folders it may read and write, its
-//! network as `Net` says, no signal outside it) before it runs, by Landlock and seccomp at `FLOOR`,
-//! or Seatbelt on macOS.
+//! network as `Net` says, Unix sockets of its own alone, no signal outside it) before it runs, by
+//! Landlock and seccomp at `FLOOR`, or Seatbelt on macOS.
 #[cfg(not(any(
     all(
         target_os = "linux",
@@ -39,6 +39,7 @@ pub use landlock::{Confined, backend};
 pub use macos::{Confined, backend};
 
 pub const FLOOR: u32 = 6;
+pub const UNIX_FROM: u32 = 9;
 pub const UDP_FROM: u32 = 10;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -50,7 +51,7 @@ pub struct Rules {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Net {
-    /// TCP to `connect`, TCP and UDP to `peers`; `listen`: the run's own network, bound anywhere.
+    /// TCP to `connect`, TCP and UDP to `peers`; `listen`: its own network, which keeps its UDP.
     Ports {
         connect: Vec<u16>,
         peers: Vec<u16>,
@@ -90,9 +91,9 @@ impl fmt::Display for Backend {
 }
 
 impl Backend {
-    pub fn udp(self) -> bool {
+    pub fn unix(self) -> bool {
         match self {
-            Backend::Landlock { abi } => abi >= UDP_FROM,
+            Backend::Landlock { abi } => abi >= UNIX_FROM,
             Backend::Seatbelt => false,
         }
     }

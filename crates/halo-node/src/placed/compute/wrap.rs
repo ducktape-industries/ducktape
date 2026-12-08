@@ -92,18 +92,15 @@ const UNSHARED: [&str; 10] = [
     "/dev",
 ];
 
-const PASTA: [&str; 12] = [
+const PASTA: [&str; 9] = [
     "--config-net",
     "--quiet",
     "--foreground",
     "--no-map-gw",
+    "--no-udp",
     "-t",
     "none",
-    "-u",
-    "none",
     "-T",
-    "none",
-    "-U",
     "none",
 ];
 
@@ -404,18 +401,16 @@ pub fn confine(
     use std::os::unix::process::CommandExt as _;
     let (program, args) = command.split_first().ok_or("confine names no command")?;
     let env = env_read(&env)?;
+    if let Some(said) = no_unix(sandbox::backend()) {
+        eprintln!("{said}");
+    }
     let net = match (own_net, listen) {
         (true, _) => sandbox::Net::Own,
-        (false, true) => {
-            if let Some(said) = no_udp(sandbox::backend()) {
-                eprintln!("{said}");
-            }
-            sandbox::Net::Ports {
-                connect,
-                peers: ephemeral()?.collect(),
-                listen,
-            }
-        }
+        (false, true) => sandbox::Net::Ports {
+            connect,
+            peers: ephemeral()?.collect(),
+            listen,
+        },
         (false, false) => sandbox::Net::Ports {
             connect,
             peers: Vec::new(),
@@ -431,11 +426,11 @@ pub fn confine(
     ))
 }
 
-fn no_udp(backend: Result<sandbox::Backend, sandbox::Refused>) -> Option<String> {
-    let backend = backend.ok().filter(|backend| !backend.udp())?;
+fn no_unix(backend: Result<sandbox::Backend, sandbox::Refused>) -> Option<String> {
+    let backend = backend.ok().filter(|backend| !backend.unix())?;
     Some(format!(
-        "this run has no UDP: this computer confines it by {backend}, and a network of its own carries UDP only from Landlock ABI {}, so every UDP socket the run opens is refused with EPERM",
-        sandbox::UDP_FROM
+        "this run makes no Unix socket but a socketpair: this computer confines it by {backend}, and Landlock keeps a run to the Unix sockets it makes itself only from ABI {}, so every other Unix socket the run opens is refused with EPERM",
+        sandbox::UNIX_FROM
     ))
 }
 
@@ -444,15 +439,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_run_whose_landlock_carries_no_udp_is_told_so_and_one_whose_landlock_does_is_not() {
-        let below = no_udp(Ok(sandbox::Backend::Landlock { abi: 6 })).unwrap();
+    fn a_run_whose_landlock_keeps_it_to_no_unix_socket_of_its_own_is_told_so_and_one_above_is_not()
+    {
+        let below = no_unix(Ok(sandbox::Backend::Landlock { abi: 6 })).unwrap();
         assert!(below.contains("Landlock ABI 6 and seccomp"), "{below}");
-        assert!(below.contains("from Landlock ABI 10"), "{below}");
+        assert!(below.contains("only from ABI 9"), "{below}");
         let at = sandbox::Backend::Landlock {
-            abi: sandbox::UDP_FROM,
+            abi: sandbox::UNIX_FROM,
         };
-        assert_eq!(no_udp(Ok(at)), None);
-        assert_eq!(no_udp(Err(sandbox::Refused::Unsupported)), None);
+        assert_eq!(no_unix(Ok(at)), None);
+        assert_eq!(no_unix(Err(sandbox::Refused::Unsupported)), None);
     }
 
     fn texts(command: &Command) -> Vec<String> {
@@ -593,7 +589,7 @@ mod tests {
     }
 
     #[test]
-    fn a_run_with_its_own_network_starts_under_pasta_with_nothing_forwarded_and_may_listen() {
+    fn a_run_with_its_own_network_starts_under_pasta_that_forwards_nothing_and_carries_no_udp() {
         let mounts = Mounts {
             dir: Path::new("/w/r-1"),
             at: Path::new("/w/run"),
@@ -622,7 +618,8 @@ mod tests {
         assert_eq!(args[..bwrap - 1], PASTA);
         assert_eq!(args[bwrap - 1], "--");
         assert!(args[..bwrap].iter().any(|arg| arg == "--no-map-gw"));
-        for closed in ["-t", "-u", "-T", "-U"] {
+        assert!(args[..bwrap].iter().any(|arg| arg == "--no-udp"));
+        for closed in ["-t", "-T"] {
             assert_eq!(after(&args[..bwrap], closed), ["none"]);
         }
         assert!(!args.iter().any(|arg| arg == "--unshare-net"));
