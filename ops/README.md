@@ -14,8 +14,15 @@ scripts back a `make` target; see the repository `Makefile`.
 
 ## A ducktape release
 
-`.forge/workflows/release-ducktape.toml` runs on a forge `Trigger` at a
-core commit. A node release builds only the node: no build names a programs
+`.forge/workflows/release-ducktape.toml` runs on a forge `Trigger` at the
+head of core's `stable` branch. `stable` is protected and takes no direct
+push: a release is cut by a forge change into `stable`, opened from a `dev`
+commit or from a port branch made from `stable`'s head. forge's merge line
+squashes the change onto `stable`, runs the statuses core requires on that
+commit and lands it once they pass. The squash is a new commit whose tree is
+the source merged onto `stable`'s head, which is the source's own tree when
+the source holds everything `stable` does, so the release is triggered at
+`stable`'s new head, not at the source commit. A node release builds only the node: no build names a programs
 pack, and a setup-mode founding takes the pack its release channel's
 `release.json` names at that time, by its sha256 (README § Run a node). Its
 `programs` check builds nothing: it takes the pack and record the nightly

@@ -1,4 +1,4 @@
-# A ducktape release, by hand (actions Trigger at a commit): the nightly's programs pack and record taken by hash, the web app a node serves packed once, and the node for each platform, which founds from the pack its channel names, each kept as its check's outputs.
+# A ducktape release, by hand (actions Trigger at the head of stable, which moves only by a change into it): the nightly's programs pack and record taken by hash, the web app a node serves packed once, and the node for each platform, which founds from the pack its channel names, each kept as its check's outputs.
 # macos needs the mac relay to list its step; mirror is the signer's ducktape-mirror, which puts them at DUCKTAPE_PUBLISHED (ops/README.md § A ducktape release).
 name = "release-ducktape"
 
