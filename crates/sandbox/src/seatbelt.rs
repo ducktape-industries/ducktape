@@ -7,7 +7,7 @@ use crate::{Net, Refused, Rules};
 
 const NAME_SERVER_PORT: u16 = 53;
 const NAME_SERVER_SOCKET: &str = "/private/var/run/mDNSResponder";
-const BASE: [&str; 13] = [
+const BASE: [&str; 14] = [
     "(version 1)",
     "(deny default)",
     "(allow process-fork)",
@@ -19,10 +19,11 @@ const BASE: [&str; 13] = [
     "(allow file-read-data (literal \"/\"))",
     "(allow ipc-posix-shm-read-data (ipc-posix-name \"apple.shm.notification_center\"))",
     "(allow file-read* file-write-data file-ioctl (literal \"/dev/dtracehelper\"))",
+    "(allow file-read* file-write-data (literal \"/dev/null\"))",
     "(allow file-read* (literal \"/dev/autofs_nowait\"))",
     "(allow ipc-posix-shm-read-data (ipc-posix-name-prefix \"apple.cfprefs.\"))",
 ];
-const SYSTEM_FOLDERS: [&str; 11] = [
+const SYSTEM_FOLDERS: [&str; 12] = [
     "/bin",
     "/sbin",
     "/usr/bin",
@@ -31,6 +32,7 @@ const SYSTEM_FOLDERS: [&str; 11] = [
     "/usr/libexec",
     "/usr/share",
     "/System",
+    "/Library/Apple/System/Library/PrivateFrameworks",
     "/private/etc",
     "/private/var/db/dyld",
     "/private/var/select",
@@ -39,7 +41,7 @@ const SYSTEM_FILES: [&str; 2] = [
     "/private/var/db/xcode_select_link",
     "/Library/Preferences/com.apple.dt.Xcode.plist",
 ];
-const SERVICES: [&str; 11] = [
+const SERVICES: [&str; 12] = [
     "com.apple.system.opendirectoryd.libinfo",
     "com.apple.system.opendirectoryd.membership",
     "com.apple.bsd.dirhelper",
@@ -51,6 +53,7 @@ const SERVICES: [&str; 11] = [
     "com.apple.cfprefsd.agent",
     "com.apple.trustd",
     "com.apple.trustd.agent",
+    "com.apple.mobileassetd.v2",
 ];
 
 pub fn profile(rules: &Rules) -> Result<String, Refused> {
@@ -192,6 +195,19 @@ mod tests {
         }
         let writes_outside = made.lines().any(|line| line.starts_with("(allow file* "));
         assert!(!writes_outside, "{made}");
+    }
+
+    #[test]
+    fn a_profile_lets_xcrun_find_and_run_the_metal_toolchain() {
+        let made = profile(&Rules::default()).unwrap();
+        let needed = [
+            "(allow file-read* file-write-data (literal \"/dev/null\"))",
+            "(allow file-read* file-map-executable process-exec (subpath \"/Library/Apple/System/Library/PrivateFrameworks\"))",
+            "(allow mach-lookup (global-name \"com.apple.mobileassetd.v2\"))",
+        ];
+        for line in needed {
+            assert!(made.lines().any(|made| made == line), "{line} in {made}");
+        }
     }
 
     #[test]
