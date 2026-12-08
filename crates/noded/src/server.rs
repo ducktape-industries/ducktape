@@ -556,12 +556,15 @@ pub enum Reply<T> {
 
 impl<T: BorshSerialize> IntoResponse for Reply<T> {
     fn into_response(self) -> Response {
-        let (status, body) = match self {
-            Reply::Answered(value) => (StatusCode::OK, abi::encode(&value)),
-            Reply::Refused(refusal) => (StatusCode::BAD_REQUEST, abi::encode(&refusal)),
-            Reply::Failed(sentence) => (StatusCode::INTERNAL_SERVER_ERROR, sentence.into_bytes()),
-        };
-        (status, body).into_response()
+        match self {
+            Reply::Answered(value) => (StatusCode::OK, abi::encode(&value)).into_response(),
+            Reply::Refused(refusal) => {
+                (StatusCode::BAD_REQUEST, abi::encode(&refusal)).into_response()
+            }
+            Reply::Failed(sentence) => {
+                (StatusCode::INTERNAL_SERVER_ERROR, sentence).into_response()
+            }
+        }
     }
 }
 
@@ -1919,6 +1922,18 @@ mod tests {
     async fn read(bytes: usize) -> Result<Capped<CAP>, Reply<()>> {
         let request = Request::new(Body::from(vec![0; bytes]));
         Capped::<CAP>::from_request(request, &()).await
+    }
+
+    #[tokio::test]
+    async fn a_failed_reply_says_its_sentence_as_plain_text() {
+        let response = Reply::<()>::Failed("the pool stopped".to_owned()).into_response();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let kind = &response.headers()[axum::http::header::CONTENT_TYPE];
+        assert!(kind.to_str().unwrap().starts_with("text/plain"), "{kind:?}");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"the pool stopped");
     }
 
     #[tokio::test]
