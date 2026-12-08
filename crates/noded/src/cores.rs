@@ -1,6 +1,6 @@
 //! The CPUs the node's threads run on: `pin_block_threads` pins the starting thread to the
 //! `block_cpus` setting before the block runtime starts, so every thread that orders, applies and
-//! stores blocks runs there, and the RPC runtime takes every other CPU the process may use.
+//! stores blocks runs there, and the node's open and the RPC runtime take every other CPU.
 
 use node_home::CpuList;
 
@@ -37,6 +37,27 @@ pub(crate) fn beside_blocks<T: Send + 'static>(
     opening.join().map_err(|_| {
         std::io::Error::other("the thread opening beside the block threads panicked")
     })?
+}
+
+pub(crate) async fn open_beside_blocks<E, F, Fut, T>(
+    context: E,
+    rpc: Vec<usize>,
+    open: F,
+) -> crate::Result<T>
+where
+    E: crate::Context,
+    F: FnOnce(E) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    let opening = context
+        .child("beside")
+        .dedicated()
+        .spawn(move |_| async move {
+            pin(&rpc)?;
+            Ok::<_, crate::Error>(open(context).await)
+        });
+    opening.await.map_err(crate::Error::Unopened)?
 }
 
 pub(crate) fn onto_the_rpc_cpus(rpc: Vec<usize>) -> impl FnOnce() + Send + 'static {
@@ -119,6 +140,53 @@ mod tests {
         .unwrap();
         assert_eq!(cpus, all[1..].to_vec());
         assert_eq!(priority, 19);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_open_and_every_thread_it_starts_run_beside_the_block_threads() {
+        use commonware_runtime::{Runner as _, Spawner as _, Supervisor as _};
+        let all = usable().unwrap();
+        if all.len() < 2 {
+            return;
+        }
+        let rest: Vec<usize> = all[1..].to_vec();
+        let block = CpuList::of(vec![all[0]]);
+        let (polled, opened, started, later) = std::thread::spawn(move || {
+            pin_block_threads(&block).unwrap();
+            commonware_runtime::tokio::Runner::default().start(|context| async move {
+                let polled = usable().unwrap();
+                let (opened, started, kept) =
+                    open_beside_blocks(context.child("open"), rest, |context| async move {
+                        let opened = usable().unwrap();
+                        let started = context
+                            .child("commitment")
+                            .dedicated()
+                            .spawn(|_| async { usable().unwrap() })
+                            .await
+                            .unwrap();
+                        (opened, started, context)
+                    })
+                    .await
+                    .unwrap();
+                let later = kept.child("later").spawn(|_| async { 1 }).await;
+                (polled, opened, started, later)
+            })
+        })
+        .join()
+        .unwrap();
+        assert_eq!(
+            polled,
+            vec![all[0]],
+            "the runtime's threads stay on the block cpus"
+        );
+        assert_eq!(opened, all[1..].to_vec());
+        assert_eq!(started, all[1..].to_vec());
+        assert_eq!(
+            later.unwrap(),
+            1,
+            "the context the open keeps still spawns once the open has returned"
+        );
     }
 
     #[cfg(target_os = "linux")]

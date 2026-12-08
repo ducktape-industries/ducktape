@@ -516,8 +516,16 @@ async fn opened<E: Context>(
     context: &E,
     workspace: &Workspace,
     descriptor: &Descriptor,
+    beside: Vec<usize>,
 ) -> Result<Node<E>> {
-    let opened = Node::open(context.child("node"), &descriptor.network, workspace.dir()).await;
+    let network = descriptor.network.clone();
+    let dir = workspace.dir().to_path_buf();
+    let opened = crate::cores::open_beside_blocks(
+        context.child("node"),
+        beside,
+        move |context| async move { Node::open(context, &network, &dir).await },
+    )
+    .await?;
     let error = match opened {
         Ok(node) => return Ok(node),
         Err(error) => error,
@@ -569,7 +577,11 @@ async fn start<E: Context>(
     descriptor.named()?;
     let identity = workspace.identity()?;
     crate::roll::resynced(&context, workspace, &descriptor).await?;
-    let mut node = opened(&context, workspace, &descriptor).await?;
+    let rpc_cpus = match &load.rpc_cpus {
+        Some(cpus) => cpus.clone(),
+        None => crate::cores::usable()?,
+    };
+    let mut node = opened(&context, workspace, &descriptor, rpc_cpus.clone()).await?;
     node.meter_queries(load.query_fuel.map(NonZeroU64::get));
     crate::roll::admits(workspace.stamp()?, node.tip()?.height)?;
     let solo = node.host().parent().is_some();
@@ -641,10 +653,6 @@ async fn start<E: Context>(
     let current = Arc::new(Current::new());
     current.views.store(Some(base.clone()));
     let seeding = base.clone();
-    let rpc_cpus = match &load.rpc_cpus {
-        Some(cpus) => cpus.clone(),
-        None => crate::cores::usable()?,
-    };
     node.place_tidy(crate::cores::onto_the_rpc_cpus(rpc_cpus.clone()));
     let indexed = workspace.dir().join(crate::activity::DIR);
     let lag = crate::activity::Lag {

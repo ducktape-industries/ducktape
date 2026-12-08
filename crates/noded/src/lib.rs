@@ -163,6 +163,8 @@ pub enum Error {
     Stopped,
     #[error("the node's reader stopped: {0}")]
     Offloaded(String),
+    #[error("the node's open stopped: {0}")]
+    Unopened(commonware_runtime::Error),
     #[error("{0}")]
     Unrolled(String),
     #[error("this node runs consensus, and only a fork makes a block by hand")]

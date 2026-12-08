@@ -109,6 +109,8 @@ pub enum Error {
     Unhooked(ProgramId),
     #[error("no network was founded here")]
     Unfounded,
+    #[error("the programs' code stopped loading: {0}")]
+    Unloaded(commonware_runtime::Error),
     #[error(
         "a network's member cap is 1 to {max}; this founding asks for {cap}",
         max = validators::MAX_MEMBERS
@@ -685,15 +687,25 @@ where
         }
         let programs = programs_in(&storage)?;
         let dropped = dropped_in(&storage)?;
-        let mut store = Store::open(context, name, storage, programs).await?;
+        let code = context.child("code").dedicated().spawn({
+            let (storage, dir) = (storage.clone(), dir.join(BLOBS_DIR));
+            move |_| async move {
+                let blobs = Blobs::open(&dir)?;
+                let loaded = loaded(&View::new(&storage, Vec::new()), &blobs)?;
+                Ok::<_, Error>((blobs, loaded))
+            }
+        });
+        let store = Store::open(context, name, storage, programs).await;
+        let code = code.await;
+        let mut store = store?;
+        let (blobs, loaded) = code.map_err(Error::Unloaded)??;
         // a node that died after the last block's writes landed and before
         // `commit` removed the programs it dropped still holds their
         // commitments and keys on disk
         for program in &dropped {
             store.remove_program(program).await?;
         }
-        let blobs = Blobs::open(&dir.join(BLOBS_DIR))?;
-        Host::assemble(store, blobs)
+        Host::assemble(store, blobs, loaded)
     }
 
     pub async fn fork(context: E, dir: &Path, network: &str) -> Result<Host<E>> {
@@ -777,7 +789,8 @@ where
     ) -> Result<Host<E>> {
         let store =
             Store::adopt_from(context, name, parts.storage, height, commitments, adoption).await?;
-        Host::assemble(store, parts.blobs)
+        let loaded = loaded(&store.view(Vec::new()), &parts.blobs)?;
+        Host::assemble(store, parts.blobs, loaded)
     }
 
     pub async fn release(&mut self) -> Result<(Parts, state::Adoption)> {
@@ -793,16 +806,12 @@ where
         Ok((parts, adoption))
     }
 
-    fn assemble(store: Store<E>, blobs: Blobs) -> Result<Host<E>> {
+    fn assemble(store: Store<E>, blobs: Blobs, loaded: Loaded) -> Result<Host<E>> {
         let founded = store.height()?.is_some();
         if !founded {
             return Err(Error::Unfounded);
         }
-        let limits = limits_of(&store.view(Vec::new()))?;
-        let network = store
-            .view(Vec::new())
-            .get(NETWORK, namespace::ID)?
-            .ok_or_else(|| Error::Corrupt("the network records no id".into()))?;
+        let network = network_of(&store.view(Vec::new()))?;
         let roles = roles_of(&store.view(Vec::new()))?;
         let parent = store.view(Vec::new()).get(NETWORK, namespace::PARENT)?;
         let namespace::Activations {
@@ -811,21 +820,21 @@ where
             preparation_responder,
             read_responder,
             measured_depth_from,
-            counted_depth_from,
+            counted_depth_from: _,
             renamed_from,
             carrier_from,
             kernel_from,
-            follows_from,
+            follows_from: _,
         } = namespace::Activations::of(&network, parent.as_deref());
         let tidier = tidier_of(&store, &blobs)?;
-        let mut host = Host {
+        let host = Host {
             store,
             blobs,
             tidier,
             network,
             parent,
             roles,
-            loaded: Loaded::new(limits, None, counted_depth_from, follows_from),
+            loaded,
             clock: Clock::default(),
             hook_streaks: BTreeMap::new(),
             scheduler_streak: 0,
@@ -841,7 +850,6 @@ where
             carrier_from,
             kernel_from,
         };
-        host.sync_code()?;
         host.index()?;
         Ok(host)
     }
@@ -3240,6 +3248,25 @@ fn tidier_of<E: Context + Spawner>(store: &Store<E>, blobs: &Blobs) -> Result<Ti
         rounds.observe(spent.as_secs_f64());
     })?;
     Ok(tidier)
+}
+
+fn network_of(view: &View<'_>) -> Result<Vec<u8>> {
+    view.get(NETWORK, namespace::ID)?
+        .ok_or_else(|| Error::Corrupt("the network records no id".into()))
+}
+
+fn loaded(view: &View<'_>, blobs: &Blobs) -> Result<Loaded> {
+    let network = network_of(view)?;
+    let parent = view.get(NETWORK, namespace::PARENT)?;
+    let activations = namespace::Activations::of(&network, parent.as_deref());
+    let mut loaded = Loaded::new(
+        limits_of(view)?,
+        None,
+        activations.counted_depth_from,
+        activations.follows_from,
+    );
+    sync_code(&mut loaded, view, blobs)?;
+    Ok(loaded)
 }
 
 pub(crate) fn sync_code(loaded: &mut Loaded, view: &View<'_>, blobs: &Blobs) -> Result<()> {
