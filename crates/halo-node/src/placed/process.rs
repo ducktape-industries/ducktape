@@ -183,6 +183,12 @@ impl Processes {
                 let started = self.started(service, dir, logs, &argv, background)?;
                 Ok(abi::encode(&started))
             }
+            ProcessAsk::ConfinedWithCacheBound(confined) => {
+                let started = self
+                    .confined(service, placement, dir, talk, confined.into())
+                    .await?;
+                Ok(abi::encode(&started))
+            }
             ProcessAsk::Confined(confined) => {
                 let started = self
                     .confined(service, placement, dir, talk, confined)

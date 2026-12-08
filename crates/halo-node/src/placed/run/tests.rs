@@ -15,10 +15,24 @@ fn a_sandboxed_run_needs_process_and_a_command_needs_shell() {
         read: Vec::new(),
         toolchains: Vec::new(),
         connect: None,
-        cache_bound: None,
         packs: String::new(),
     });
     assert_eq!(process(&confined), Needs::AnyOf(&[Capability::Process]));
+    let with_a_cache_bound =
+        ProcessAsk::ConfinedWithCacheBound(abi::role::halo::ConfinedWithCacheBound {
+            name: "build".into(),
+            requester: 1,
+            workload: Vec::new(),
+            read: Vec::new(),
+            toolchains: Vec::new(),
+            connect: None,
+            cache_bound: Some(1),
+            packs: String::new(),
+        });
+    assert_eq!(
+        process(&with_a_cache_bound),
+        Needs::AnyOf(&[Capability::Process])
+    );
     let run = ProcessAsk::Run {
         argv: vec!["sh".into()],
     };
@@ -323,7 +337,7 @@ fn the_node_stopped() -> node_client::Error {
 
 #[tokio::test]
 async fn a_send_the_stopping_node_failed_waits_for_its_next_head_and_lands_without_refusing_the_run()
-{
+ {
     let (newest, mut heads) = watch::channel(Some(1u64));
     let sends = AtomicU64::new(0);
     let send = || {
@@ -337,7 +351,11 @@ async fn a_send_the_stopping_node_failed_waits_for_its_next_head_and_lands_witho
     };
     let mut sending = Box::pin(state::asked(send, &mut heads, "submit"));
     assert!(futures::poll!(&mut sending).is_pending());
-    assert_eq!(sends.load(Ordering::SeqCst), 1, "nothing is sent again before a head");
+    assert_eq!(
+        sends.load(Ordering::SeqCst),
+        1,
+        "nothing is sent again before a head"
+    );
     newest.send_replace(Some(2));
     assert!(matches!(sent(sending.await), Sent::Landed));
     assert_eq!(sends.load(Ordering::SeqCst), 2);
