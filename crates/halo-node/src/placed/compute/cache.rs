@@ -1,6 +1,6 @@
 //! A machine's build cache in lines: a manifest names a line's layers, each a passed run's upper,
-//! never changed (on macOS an APFS clone of the line's one layer); a full line folds by hard links,
-//! and a run leaves room to run again, as a line's first run starts with the most any run took.
+//! never changed (on macOS an APFS clone of the line's one layer), folded by hard links into one as
+//! soon as another stacks on it; a run leaves room to run again, a first run the most any run took.
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
@@ -121,7 +121,7 @@ pub enum Unadded {
     Failed,
     /// The line emptied after the run leased it.
     Reset,
-    /// The line holds as many layers as a mount takes, or is folding.
+    /// The line holds as many layers as a mount takes.
     Full,
     /// The run only read its line.
     Read,
@@ -169,6 +169,15 @@ enum Take {
 enum Settle {
     Replace,
     Reset,
+}
+
+enum Keep {
+    /// A layer lies under another, so the line folds them into one.
+    Fold,
+    /// The line's one layer leaves the disk too little room, so the line empties.
+    Empty,
+    /// The line holds only what its next run starts from, or a fold of it is under way.
+    Stay,
 }
 
 enum Upper {
@@ -257,6 +266,43 @@ fn settled(bytes: u64, room: u64) -> Settle {
     match still_over {
         true => Settle::Reset,
         false => Settle::Replace,
+    }
+}
+
+fn keeping(line: &Line, room: u64) -> Keep {
+    let superseded = line.manifest.layers.len() > 1;
+    let short_of_room = line.layered_bytes() > room;
+    match (line.folding, superseded, short_of_room) {
+        (true, _, _) => Keep::Stay,
+        (false, true, _) => Keep::Fold,
+        (false, false, true) => Keep::Empty,
+        (false, false, false) => Keep::Stay,
+    }
+}
+
+fn kept_line(
+    line: &Arc<Mutex<Line>>,
+    held: &mut Line,
+    room: u64,
+    to_remove: &mut Vec<PathBuf>,
+) -> Result<Option<Fold>, String> {
+    match keeping(held, room) {
+        Keep::Fold => Ok(Some(fold_of(line, held, room))),
+        Keep::Empty => emptied(held, to_remove).map(|()| None),
+        Keep::Stay => Ok(None),
+    }
+}
+
+fn fold_of(line: &Arc<Mutex<Line>>, held: &mut Line, room: u64) -> Fold {
+    held.folding = true;
+    let number = held.manifest.next;
+    held.manifest.next += 1;
+    Fold {
+        line: line.clone(),
+        layers: held.lowers(),
+        number,
+        into: held.dir.join(FOLDING).join(named(number)),
+        room,
     }
 }
 
@@ -495,29 +541,6 @@ impl Cache {
         wrap::mountable(&self.limit, &lowers, &run.join(UPPER), &run.join(WORK))
     }
 
-    fn folds(&self, line: &Line, room: u64) -> bool {
-        let over_room = line.layered_bytes() > room;
-        let layered = !line.manifest.layers.is_empty();
-        let stack_full = !self.takes_one_more(line);
-        !line.folding && layered && (over_room || stack_full)
-    }
-
-    fn fold_of(&self, line: &Arc<Mutex<Line>>, held: &mut Line, room: u64) -> Option<Fold> {
-        if !self.folds(held, room) {
-            return None;
-        }
-        held.folding = true;
-        let number = held.manifest.next;
-        held.manifest.next += 1;
-        Some(Fold {
-            line: line.clone(),
-            layers: held.lowers(),
-            number,
-            into: held.dir.join(FOLDING).join(named(number)),
-            room,
-        })
-    }
-
     pub fn lease(&self, requester: u64, caching: &Caching) -> Result<Lease, String> {
         self.leased_with(requester, caching, || free_on_disk(&self.root))
     }
@@ -611,7 +634,7 @@ impl Cache {
                 .map_err(said(upper)),
         };
         let mut held = line.lock().map_err(poisoned)?;
-        let open = !held.folding && self.takes_one_more(&held);
+        let open = self.takes_one_more(&held);
         let mut to_remove = Vec::new();
         let released = match kept {
             Err(error) => Err(error),
@@ -645,11 +668,15 @@ impl Cache {
         to_remove.push(lease.run);
         let room = self.room_beside(&lease.line, room_to_run_again, free, &mut to_remove);
         let fold = match &room {
-            Ok(room) => self.fold_of(&line, &mut *line.lock().map_err(poisoned)?, room.bytes),
-            Err(_) => None,
+            Ok(room) => {
+                let mut held = line.lock().map_err(poisoned)?;
+                kept_line(&line, &mut held, room.bytes, &mut to_remove)
+            }
+            Err(_) => Ok(None),
         };
         all_removed(&to_remove)?;
         let emptied = room?.emptied;
+        let fold = fold?;
         released.map(|(released, _)| Ended {
             released,
             fold,
@@ -809,7 +836,7 @@ fn clonefile(_: &Path, _: &Path) -> io::Result<()> {
 }
 
 impl Fold {
-    pub fn run(self) -> Result<Folded, String> {
+    pub fn run(self) -> Result<(Folded, Option<Fold>), String> {
         let built = self.built();
         let mut held = self.line.lock().map_err(poisoned)?;
         held.folding = false;
@@ -829,9 +856,13 @@ impl Fold {
                 Err(also) => Folded::Failed(format!("{why}; {also}")),
             },
         };
+        let next = match &folded {
+            Folded::Replaced(_) => kept_line(&self.line, &mut held, self.room, &mut to_remove),
+            Folded::Reset | Folded::Failed(_) => Ok(None),
+        };
         drop(held);
         all_removed(&to_remove)?;
-        Ok(folded)
+        Ok((folded, next?))
     }
 
     fn built(&self) -> Result<u64, String> {
@@ -855,7 +886,9 @@ impl Fold {
             number: self.number,
             bytes,
         };
+        let stacked_since = manifest.layers.split_off(self.layers.len());
         let folded_from = std::mem::replace(&mut manifest.layers, vec![folded]);
+        manifest.layers.extend(stacked_since);
         if let Err(error) = held.written(&manifest) {
             to_remove.push(layer);
             return Err(error);

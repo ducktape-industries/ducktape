@@ -114,9 +114,14 @@ fn folding(fold: Option<Fold>) {
     let Some(fold) = fold else {
         return;
     };
-    tokio::task::spawn_blocking(move || match fold.run() {
-        Ok(Folded::Replaced(_) | Folded::Reset) => {}
-        Ok(Folded::Failed(error)) => tracing::warn!(
+    tokio::task::spawn_blocking(move || folded(fold));
+}
+
+fn folded(fold: Fold) {
+    match fold.run() {
+        Ok((Folded::Replaced(_), Some(next))) => folded(next),
+        Ok((Folded::Replaced(_) | Folded::Reset, _)) => {}
+        Ok((Folded::Failed(error), _)) => tracing::warn!(
             target: super::TARGET,
             event = "cache_fold_failed",
             %error,
@@ -128,7 +133,7 @@ fn folding(fold: Option<Fold>) {
             %error,
             "a cache line's fold left what it could not read or remove"
         ),
-    });
+    }
 }
 
 fn cached(released: Result<Ended, String>) -> String {
@@ -150,7 +155,7 @@ fn cached(released: Result<Ended, String>) -> String {
             "the cache keeps nothing of this run: it only read its line".to_owned()
         }
         Released::Unadded(Unadded::Full) => {
-            "the cache keeps nothing of this run: its line is full and folding its layers".to_owned()
+            "the cache keeps nothing of this run: its line holds as many layers as a mount takes".to_owned()
         }
     };
     folding(ended.fold);

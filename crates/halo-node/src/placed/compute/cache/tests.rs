@@ -107,10 +107,9 @@ fn a_passed_run_adds_its_upper_as_the_top_layer_and_a_failed_one_adds_nothing() 
     assert_eq!(failed, Released::Unadded(Unadded::Failed));
     assert!(!held_run.exists(), "a failed run's upper goes");
     assert_eq!(layers_on_disk(&cache, 7), [named(0)]);
-    assert_eq!(
-        unfolded(cache.release(next, true).unwrap()),
-        Released::Added(1)
-    );
+    let ended = cache.release(next, true).unwrap();
+    assert_eq!(ended.released, Released::Added(1));
+    assert!(ended.fold.is_some(), "a layer on another folds");
     let manifest = manifest_of(&cache, 7);
     let numbers: Vec<u64> = manifest.layers.iter().map(|layer| layer.number).collect();
     assert_eq!(numbers, [0, 1]);
@@ -118,13 +117,14 @@ fn a_passed_run_adds_its_upper_as_the_top_layer_and_a_failed_one_adds_nothing() 
         &fs::read(root.path().join(LINES).join("7").join(MANIFEST)).unwrap(),
     )
     .unwrap();
-    assert_eq!(on_disk, manifest);
+    assert_eq!(on_disk.layers, manifest.layers);
 }
 
 #[test]
-fn a_full_line_folds_its_layers_into_one_that_holds_what_the_stack_showed() {
+fn a_layer_on_another_folds_with_it_into_what_the_stack_showed_and_one_added_meanwhile_folds_next()
+{
     let root = tempfile::tempdir().unwrap();
-    let cache = stacking(Cache::open(root.path()).unwrap(), 7, 2);
+    let cache = Cache::open(root.path()).unwrap();
     let first = cache.lease(7, &Caching::Requesters).unwrap();
     let upper = &first.overlay.upper;
     put(&upper.join("f"), "one");
@@ -145,23 +145,35 @@ fn a_full_line_folds_its_layers_into_one_that_holds_what_the_stack_showed() {
     put(&upper.join("deps/new"), "new");
     let ended = cache.release(second, true).unwrap();
     assert_eq!(ended.released, Released::Added(1));
-    let fold = ended
-        .fold
-        .expect("a line that takes two layers folds at two");
+    let fold = ended.fold.expect("a layer on another folds");
     let during = cache.lease(7, &Caching::Requesters).unwrap();
     put(&during.overlay.upper.join("late"), "late");
     let late = cache.release(during, true).unwrap();
-    assert_eq!(late.released, Released::Unadded(Unadded::Full));
+    assert_eq!(late.released, Released::Added(3));
     assert!(late.fold.is_none(), "one fold at a time");
     let reader = cache.lease(7, &Caching::Requesters).unwrap();
-    assert_eq!(fold.run().unwrap(), Folded::Replaced(2));
+    let (outcome, next) = fold.run().unwrap();
+    assert_eq!(outcome, Folded::Replaced(2));
+    let numbers: Vec<u64> = (manifest_of(&cache, 7).layers.iter())
+        .map(|layer| layer.number)
+        .collect();
+    assert_eq!(
+        numbers,
+        [2, 3],
+        "a layer added during the fold stays on top"
+    );
+    let next = next.expect("a layer added during the fold folds next");
     assert_eq!(
         layers_on_disk(&cache, 7),
-        [named(0), named(1), named(2)],
+        [named(0), named(1), named(2), named(3)],
         "a leased layer stays until its lease ends"
     );
-    cache.release(reader, false).unwrap();
-    assert_eq!(layers_on_disk(&cache, 7), [named(2)]);
+    assert!(cache.release(reader, false).unwrap().fold.is_none());
+    assert_eq!(layers_on_disk(&cache, 7), [named(2), named(3)]);
+    let (outcome, after_next) = next.run().unwrap();
+    assert_eq!(outcome, Folded::Replaced(4));
+    assert!(after_next.is_none());
+    assert_eq!(layers_on_disk(&cache, 7), [named(4)]);
     let after = cache.lease(7, &Caching::Requesters).unwrap();
     let [folded] = after.overlay.lowers.as_slice() else {
         panic!("one layer after a fold: {:?}", after.overlay.lowers);
@@ -179,27 +191,28 @@ fn a_full_line_folds_its_layers_into_one_that_holds_what_the_stack_showed() {
     assert_eq!(text(&folded.join("c")).as_deref(), Some("c"));
     assert_eq!(text(&folded.join("deps/kept")).as_deref(), Some("kept"));
     assert_eq!(text(&folded.join("deps/new")).as_deref(), Some("new"));
-    assert!(!folded.join("late").exists());
+    assert_eq!(text(&folded.join("late")).as_deref(), Some("late"));
     assert_eq!(
         cache.release(after, true).unwrap().released,
-        Released::Added(3)
+        Released::Added(5)
     );
 }
 
 #[test]
 fn a_failed_fold_empties_its_line_so_the_next_passed_run_adds_again() {
     let root = tempfile::tempdir().unwrap();
-    let cache = stacking(Cache::open(root.path()).unwrap(), 7, 1);
+    let cache = Cache::open(root.path()).unwrap();
     let first = cache.lease(7, &Caching::Requesters).unwrap();
     put(&first.overlay.upper.join("a"), "a");
-    let ended = cache.release(first, true).unwrap();
-    let fold = ended
-        .fold
-        .expect("a line that takes one layer folds at one");
+    unfolded(cache.release(first, true).unwrap());
+    let second = cache.lease(7, &Caching::Requesters).unwrap();
+    put(&second.overlay.upper.join("a"), "again");
+    let ended = cache.release(second, true).unwrap();
+    let fold = ended.fold.expect("a layer on another folds");
     let stale = cache.lease(7, &Caching::Requesters).unwrap();
     removed(&stale.overlay.lowers[0]).unwrap();
     let into = fold.into.clone();
-    let Folded::Failed(_) = fold.run().unwrap() else {
+    let (Folded::Failed(_), None) = fold.run().unwrap() else {
         panic!("a fold over a missing layer fails");
     };
     assert!(!into.exists());
@@ -210,7 +223,7 @@ fn a_failed_fold_empties_its_line_so_the_next_passed_run_adds_again() {
     assert!(next.overlay.lowers.is_empty());
     put(&next.overlay.upper.join("b"), "b");
     let added = cache.release(next, true).unwrap().released;
-    assert_eq!(added, Released::Added(2));
+    assert_eq!(added, Released::Added(3));
     let late = cache.release(stale, true).unwrap().released;
     assert_eq!(late, Released::Unadded(Unadded::Reset));
     assert!(matches!(settled(10, 5), Settle::Reset));
@@ -221,26 +234,16 @@ fn a_failed_fold_empties_its_line_so_the_next_passed_run_adds_again() {
 fn a_line_that_leaves_too_little_room_folds_first_and_empties_only_when_still_short() {
     let root = tempfile::tempdir().unwrap();
     let cache = Cache::open(root.path()).unwrap();
-    for seed in [1, 2] {
-        let run = cache.lease(7, &Caching::Requesters).unwrap();
-        put_bytes(&run.overlay.upper.join("target/a"), 1 << 16, seed);
-        assert!(matches!(
-            unfolded(cache.release(run, true).unwrap()),
-            Released::Added(_)
-        ));
-    }
-    let layers = manifest_of(&cache, 7).layers;
-    let one = layers[1].bytes;
+    assert_eq!(unfolded(rewritten(&cache, 1)), Released::Added(0));
+    let one = manifest_of(&cache, 7).layers[0].bytes;
     assert!(one > 0);
     let free = one / 2;
     let stale = cache.lease(7, &Caching::Requesters).unwrap();
     let again = cache.lease(7, &Caching::Requesters).unwrap();
     put_bytes(&again.overlay.upper.join("target/a"), 1 << 16, 3);
     let ended = cache.released(again, true, Ok(free)).unwrap();
-    let fold = ended
-        .fold
-        .expect("three copies of one file leave less free than the copy just added");
-    assert!(matches!(fold.run().unwrap(), Folded::Replaced(_)));
+    let fold = ended.fold.expect("a layer on another folds");
+    assert!(matches!(fold.run().unwrap(), (Folded::Replaced(_), None)));
     let manifest = manifest_of(&cache, 7);
     assert_eq!(
         manifest.generation, 0,
@@ -250,10 +253,11 @@ fn a_line_that_leaves_too_little_room_folds_first_and_empties_only_when_still_sh
     let grown = cache.lease(7, &Caching::Requesters).unwrap();
     put_bytes(&grown.overlay.upper.join("target/b"), 1 << 16, 3);
     let ended = cache.released(grown, true, Ok(free)).unwrap();
-    let fold = ended
-        .fold
-        .expect("two different files leave too little room");
-    assert_eq!(fold.run().unwrap(), Folded::Reset);
+    let fold = ended.fold.expect("a layer on another folds");
+    assert!(
+        matches!(fold.run().unwrap(), (Folded::Reset, None)),
+        "two different files leave too little room"
+    );
     let manifest = manifest_of(&cache, 7);
     assert_eq!(manifest.generation, 1);
     assert!(manifest.layers.is_empty());
@@ -415,11 +419,86 @@ fn stacked_layers_mount_through_bwrap_top_first_and_a_fold_reads_the_same() {
     assert_eq!(stacked.overlay.lowers.len(), 2);
     assert_eq!(shell(&stacked, read), shown);
     cache.release(stacked, false).unwrap();
-    let fold = ended.fold.expect("two layers fill a line that takes two");
-    assert_eq!(fold.run().unwrap(), Folded::Replaced(2));
+    let fold = ended.fold.expect("a layer on another folds");
+    let (outcome, next) = fold.run().unwrap();
+    assert_eq!(outcome, Folded::Replaced(2));
+    assert!(next.is_none());
     let after_fold = cache.lease(7, &Caching::Requesters).unwrap();
     assert_eq!(after_fold.overlay.lowers.len(), 1);
     assert_eq!(shell(&after_fold, read), shown);
+}
+
+fn rewritten(cache: &Cache, seed: u64) -> Ended {
+    let run = cache.lease(7, &Caching::Requesters).unwrap();
+    put_bytes(&run.overlay.upper.join("target/a"), 1 << 16, seed);
+    cache.release(run, true).unwrap()
+}
+
+#[test]
+fn a_line_its_runs_keep_rewriting_stays_one_layer_the_size_of_what_they_left() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = Cache::open(root.path()).unwrap();
+    assert_eq!(unfolded(rewritten(&cache, 1)), Released::Added(0));
+    let one = manifest_of(&cache, 7).layers[0].bytes;
+    for seed in 2..=6 {
+        let fold = rewritten(&cache, seed)
+            .fold
+            .expect("a layer on another folds");
+        assert!(matches!(fold.run().unwrap(), (Folded::Replaced(_), None)));
+        let layers = manifest_of(&cache, 7).layers;
+        assert_eq!(layers.len(), 1, "run {seed}");
+        assert_eq!(layers[0].bytes, one, "run {seed}");
+        assert_eq!(layers_on_disk(&cache, 7).len(), 1, "run {seed}");
+    }
+}
+
+#[test]
+fn a_line_left_stacked_by_an_earlier_cache_folds_at_its_next_release_whatever_its_run_did() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = Cache::open(root.path()).unwrap();
+    rewritten(&cache, 1);
+    let never_run = rewritten(&cache, 2).fold.expect("a layer on another folds");
+    drop(never_run);
+    drop(cache);
+    let cache = Cache::open(root.path()).unwrap();
+    assert_eq!(manifest_of(&cache, 7).layers.len(), 2);
+    let failing = cache.lease(7, &Caching::Requesters).unwrap();
+    let fold = (cache.release(failing, false).unwrap().fold).expect("a stacked line folds");
+    assert!(matches!(fold.run().unwrap(), (Folded::Replaced(_), None)));
+    assert_eq!(layers_on_disk(&cache, 7).len(), 1);
+}
+
+#[test]
+fn a_line_whose_mount_takes_no_more_layers_adds_nothing_until_its_fold_lands() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = stacking(Cache::open(root.path()).unwrap(), 7, 2);
+    assert_eq!(unfolded(rewritten(&cache, 1)), Released::Added(0));
+    let second = cache.lease(7, &Caching::Requesters).unwrap();
+    let third = cache.lease(7, &Caching::Requesters).unwrap();
+    put(&second.overlay.upper.join("b"), "b");
+    let ended = cache.release(second, true).unwrap();
+    assert_eq!(ended.released, Released::Added(1));
+    let fold = ended.fold.expect("a layer on another folds");
+    put(&third.overlay.upper.join("c"), "c");
+    let full = cache.release(third, true).unwrap();
+    assert_eq!(full.released, Released::Unadded(Unadded::Full));
+    let (outcome, next) = fold.run().unwrap();
+    assert_eq!(outcome, Folded::Replaced(2));
+    assert!(next.is_none());
+    let after = cache.lease(7, &Caching::Requesters).unwrap();
+    assert_eq!(after.overlay.lowers.len(), 1);
+}
+
+#[test]
+fn a_lone_layer_that_leaves_too_little_room_empties_its_line_without_a_fold() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = Cache::open(root.path()).unwrap();
+    let ended = written_with(&cache, "a", 1, 0);
+    assert_eq!(ended.released, Released::Added(0));
+    assert!(ended.fold.is_none());
+    let manifest = manifest_of_line(&cache, &line_of(7, "a"));
+    assert_eq!(manifest.generation, 1);
+    assert!(manifest.layers.is_empty());
 }
 
 fn own(requester: u64) -> LineKey {
@@ -565,7 +644,8 @@ fn only_a_run_built_from_empty_sets_the_room_a_first_run_waits_for() {
     let one = one_layer(&cache, "a");
     let run = cache.lease(7, &writing("a")).unwrap();
     put_bytes(&run.overlay.upper.join("target/b"), 1 << 10, 2);
-    cache.release(run, true).unwrap();
+    let fold = (cache.release(run, true).unwrap().fold).expect("a layer on another folds");
+    assert!(matches!(fold.run().unwrap(), (Folded::Replaced(_), None)));
     let recorded = manifest_of_line(&cache, &line_of(7, "a")).room_a_first_run_took;
     assert_eq!(
         recorded, one,

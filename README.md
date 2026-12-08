@@ -1208,13 +1208,16 @@ after. A run stacks the line's layers, the newest on top, under an overlay of
 its own whose upper layer only it writes. When the run passes, writes its line
 and a mount takes one more layer, the host renames that upper onto the line as
 its top layer; the upper of a failed run, or of one whose `writes` is false, is
-dropped. A line whose layers fill a mount's options folds them by hard links
-into one layer apart from any run and adds none meanwhile. A run that adds a layer
+dropped. As soon as one layer lies on another, the host folds the line's layers
+by hard links into one, apart from any run, so what a newer layer hides or
+whites out leaves the disk and the line keeps only what its next run starts
+from; a run that passes meanwhile adds its layer on top, and the fold folds it
+next. A line whose layers fill a mount's options adds none. A run that adds a layer
 leaves the disk room to run again: with its tree still on disk, the free space
 of the cache's filesystem (statvfs) must stay at least the bytes it added.
 Short of that the least recently leased lines that no run holds empty first, in
 the lease order each line's manifest keeps across a restart, then the line just
-written folds within the room left, and folded and still short, starts again
+written, once folded, must fit the room left, and short of it starts again
 empty, so its next run builds cold. A run that adds nothing empties nothing. Each
 line's manifest records the room the run that built it from empty took, and a
 line's first run, with no layers to stand on, starts only after the stalest lines no run holds
