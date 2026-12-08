@@ -1143,10 +1143,7 @@ impl Inner {
     fn adopt_wanted(&self, id: &BlobId, wanting: Wanting) {
         let held = self.adopt_staged(id) && self.store.has(id);
         match held {
-            true => {
-                self.landed.send_modify(|landed| *landed += 1);
-                self.gathered(id, Ok(()));
-            }
+            true => self.landed_staged(id),
             false => self.unadopted(id, wanting),
         }
         self.work.notify_waiters();
@@ -1229,6 +1226,11 @@ impl Inner {
         if due {
             self.work.notify_waiters();
         }
+    }
+
+    fn landed_staged(&self, id: &BlobId) {
+        self.gathered(id, Ok(()));
+        self.landed.send_modify(|landed| *landed += 1);
     }
 
     fn gathered(&self, id: &BlobId, round: Result<(), Missed>) {
@@ -1405,8 +1407,7 @@ impl Inner {
         let adopting = tokio::task::spawn_blocking(move || {
             let held = adopter.adopt_staged(&ask.id) && adopter.store.has(&ask.id);
             if held {
-                adopter.landed.send_modify(|landed| *landed += 1);
-                adopter.gathered(&ask.id, Ok(()));
+                adopter.landed_staged(&ask.id);
             }
         });
         let _ = adopting.await;
@@ -1923,12 +1924,10 @@ async fn gathering(inner: Arc<Inner>) {
         let adopted = tokio::task::spawn_blocking(move || adopter.adopt_staged(&id)).await;
         let held = adopted.unwrap_or(false) && inner.store.has(&id);
         if held {
-            inner.landed.send_modify(|landed| *landed += 1);
+            inner.landed_staged(&id);
+            continue;
         }
-        let round = match held {
-            true => Ok(()),
-            false => inner.round(&id, declared.as_ref(), Class::Member).await,
-        };
+        let round = inner.round(&id, declared.as_ref(), Class::Member).await;
         inner.gathered(&id, round);
     }
 }

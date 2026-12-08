@@ -1119,7 +1119,7 @@ pub(super) mod tests {
         Log::create(&dir.join("log")).unwrap()
     }
 
-    fn shell_machine() -> Machine {
+    fn shell_machine(root: &Path) -> Machine {
         let system = ["/usr", "/bin", "/lib", "/lib64", "/etc"];
         let read = system
             .iter()
@@ -1130,7 +1130,7 @@ pub(super) mod tests {
             read,
             connect: None,
             toolchains: BTreeMap::new(),
-            helper: PathBuf::from("/usr/local/bin/git-remote-duck"),
+            helper: helper(root, "0-0").unwrap(),
         }
     }
 
@@ -1164,7 +1164,8 @@ pub(super) mod tests {
                 let dir = root.path().join("m").join(name);
                 let at = wrapping.seen_at(&dir);
                 let cache = wrapping.cache_at(&dir);
-                let made = prepared(&shell_machine(), &dir, &at, &cache, &shell).unwrap();
+                let made =
+                    prepared(&shell_machine(root.path()), &dir, &at, &cache, &shell).unwrap();
                 assert!(dir.join("work/app").is_dir() && dir.join("tmp").is_dir());
                 (made.cwd, made.env, made.rules.write)
             })
@@ -1193,7 +1194,7 @@ pub(super) mod tests {
         homed(&dir, &forge, &[443]).unwrap();
         let asked = workload(&["git", "config", "--get", "duck.pond-0a1b2c3d.node"]);
         let launched = launch(
-            &shell_machine(),
+            &shell_machine(root.path()),
             &dir,
             &asked,
             &log,
@@ -1221,7 +1222,7 @@ pub(super) mod tests {
                       echo made > \"$OUT/x\"; exit 3";
         let shell = workload(&["sh", "-c", script]);
         let launched = launch(
-            &shell_machine(),
+            &shell_machine(root.path()),
             &dir,
             &shell,
             &log,
@@ -1263,7 +1264,7 @@ pub(super) mod tests {
         let script = "tail -f /dev/null & wait";
         let shell = workload(&["sh", "-c", script]);
         let launched = launch(
-            &shell_machine(),
+            &shell_machine(root.path()),
             &dir,
             &shell,
             &log,
@@ -1286,7 +1287,7 @@ pub(super) mod tests {
         let log = opened(&dir);
         let shell = workload(&["sh", "-c", "tail -f /dev/null & wait"]);
         let launched = launch(
-            &shell_machine(),
+            &shell_machine(root.path()),
             &dir,
             &shell,
             &log,
@@ -1324,7 +1325,7 @@ pub(super) mod tests {
             ("MACHINE".into(), std::process::id().to_string()),
         ];
         let launched = launch(
-            &shell_machine(),
+            &shell_machine(root.path()),
             &dir,
             &shell,
             &log,
@@ -1514,7 +1515,7 @@ pub(super) mod tests {
         assert_eq!(std::env::split_paths(&env[0].1).count(), 4, "named once");
         let machine = Machine {
             helper: remote.clone(),
-            ..shell_machine()
+            ..shell_machine(root.path())
         };
         let read = rules(dir, &dir.join("cache"), &machine, Some(&folder)).read;
         assert!(read.contains(&remote), "{read:?}");
