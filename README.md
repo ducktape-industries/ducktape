@@ -1885,8 +1885,10 @@ cargo test -p host -p node -p consensus -p statesync -p noded   # the kernel and
 make test                                                       # everything the repo verifies locally
 ```
 
-The check lane reads `.forge/workflows/gates.toml` and runs unit and integration
-tests for the crates the change reaches, selected from Cargo's workspace metadata.
+`.forge/workflows/gates.toml` runs once in forge's merge line on the squash commit
+a change lands (each job a required status) and on each push to `dev` and `main`,
+never on a change's own pushes: it fails a test file that names the live node and
+checks that `Cargo.lock` resolves under `--locked`.
 The host's depth test runs the full nesting cap on Tokio's fallback stack in debug
 and on half of that stack in release.
 

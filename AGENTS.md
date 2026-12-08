@@ -167,12 +167,14 @@ under `ops/`.
 
 ## Delivery Speed (high confidence is the gate, not the calendar)
 
-- **Local gates decide the merge; CI is not waited on.** When the touched
+- **Local gates decide when to merge.** When the touched
   crates' gates are green locally and the change is understood, merge the
   forge change at once. Do not wait for a review round, do not open a
-  follow-up "verify" pass. core has no CI workflow: the local gates are
-  the check, and a break found after the merge is a new issue, not a reason
-  to have waited.
+  follow-up "verify" pass. core's CI, `.forge/workflows/gates.toml`, runs
+  once in the merge line on the squash a change lands (its jobs are required
+  statuses, so the merge lands only when they pass) and on pushes to `dev`
+  and `main`; a change's own pushes run nothing. A break found after the
+  merge is a new issue, not a reason to have waited.
 - **Gate what you touched, not the tree.** Run the per-crate clippy gate and
   the tests of the crates the diff changes. A whole-workspace run is for a
   change that spans the workspace. Never run the e2e node suites for a change

@@ -1,10 +1,11 @@
 # Push gates: a test file that names the live node fails (tests found their own local network), and
-# Cargo.lock must resolve under --locked, as every release build runs it.
+# Cargo.lock must resolve under --locked, as every release build runs it. Checked in the merge
+# line: forge's merge line runs its jobs once, on the squash commit a change lands, each a required
+# status, and a push to a change runs nothing.
 name = "gates"
 
 [on]
 push = ["dev", "main"]
-change = ["opened", "updated"]
 
 [notify]
 channel = "ci"
