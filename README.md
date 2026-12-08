@@ -1115,7 +1115,8 @@ run asks for none, and the host runs every run it is handed, beside the runs
 it already holds, so its runs share the computer. A run the computer cannot
 hold fails on its own, as its log says. The guest hands each run to the host
 as one `process` `Confined` ask that carries the run and the offer's
-confinement; the host evicts no run. A halo reads once, as it starts,
+confinement, or `ConfinedWriting` when the offer also names folders its runs
+may write; the host evicts no run. A halo reads once, as it starts,
 whether its computer runs confined work: Linux; `bwrap` on its `PATH` that
 gives a run its own `/proc` (it runs `true` in the run's namespaces); `git` and
 `git-remote-duck` on its `PATH`. Until every one holds, it does not accept the
@@ -1187,7 +1188,10 @@ such member the file is not written. A toolchain's folder joins `read`, its `bin
 (then `/usr/bin` and `/bin`), and each `NAME=VALUE` line of its `env` file is
 set with `${TOOLCHAIN}`, `${WORK}`, `${OUT}`, `${TMPDIR}` and `${CACHE}` filled
 in. It runs as the halo's user under umask 077, confined by Landlock before it
-execs: it may write only its own `work`, `out` and `tmp` and `/dev/null`,
+execs: it may write only its own `work`, `out` and `tmp`, the folders the
+offer's `write` names (a node owner's choice, such as a macOS user's temp
+folder that Xcode's tools write whatever `TMPDIR` says; on Linux each is bound
+writable at its own path, over the read binds), and `/dev/null`,
 `/dev/zero` and `/dev/full`; read and execute only beneath the `read` folders,
 its own `/proc`, and `/dev/random` and `/dev/urandom`; connect only to the TCP
 ports `connect` lists, on any host, and bind or listen on none unless its

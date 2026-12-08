@@ -1335,6 +1335,8 @@ pub mod role {
             } = 3,
             /// A confined run in the placement's folder.
             Confined(Confined) = 8,
+            /// A confined run that also writes each path `write` names.
+            ConfinedWriting(ConfinedWriting) = 9,
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -1346,6 +1348,12 @@ pub mod role {
             pub toolchains: Vec<(String, String)>,
             pub connect: Option<Vec<u16>>,
             pub packs: String,
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        pub struct ConfinedWriting {
+            pub confined: Confined,
+            pub write: Vec<String>,
         }
 
         #[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -1880,6 +1888,32 @@ mod tests {
         assert_eq!(
             borsh::from_slice::<ProcessAsk>(&sent_now).unwrap(),
             ProcessAsk::Confined(carried)
+        );
+    }
+
+    #[test]
+    fn a_confined_run_that_writes_goes_as_tag_9_and_carries_the_confined_run_whole() {
+        use crate::role::halo::{Confined, ConfinedWriting, ProcessAsk};
+        let confined = Confined {
+            name: "r-1".into(),
+            requester: 7,
+            workload: b"{}".to_vec(),
+            read: vec!["/usr".into()],
+            toolchains: Vec::new(),
+            connect: Some(vec![443]),
+            packs: "/packs".into(),
+        };
+        let carried = ConfinedWriting {
+            confined: confined.clone(),
+            write: vec!["/private/var/folders/t".into()],
+        };
+        let sent = borsh::to_vec(&ProcessAsk::ConfinedWriting(carried.clone())).unwrap();
+        assert_eq!(sent[0], 9);
+        let alone = borsh::to_vec(&ProcessAsk::Confined(confined)).unwrap();
+        assert_eq!(sent[1..alone.len()], alone[1..]);
+        assert_eq!(
+            borsh::from_slice::<ProcessAsk>(&sent).unwrap(),
+            ProcessAsk::ConfinedWriting(carried)
         );
     }
 

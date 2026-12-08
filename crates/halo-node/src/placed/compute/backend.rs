@@ -1089,6 +1089,7 @@ fn rules(dir: &Path, cache: &Path, machine: &Machine, toolchain: Option<&Path>) 
     let parts = ["work", "out", "tmp"];
     let mut write: Vec<PathBuf> = parts.iter().map(|part| dir.join(part)).collect();
     write.push(cache.to_path_buf());
+    write.extend(machine.write.iter().cloned());
     let devices = WRITE_DEVICES.iter().map(PathBuf::from);
     write.extend(devices.filter(|device| device.exists()));
     let connect = machine.connect.clone().unwrap_or_default();
@@ -1225,6 +1226,7 @@ pub(super) mod tests {
             .collect();
         Machine {
             read,
+            write: Vec::new(),
             connect: None,
             toolchains: BTreeMap::new(),
             helper: helper(root, "0-0").unwrap(),
@@ -1621,6 +1623,20 @@ pub(super) mod tests {
             !read.contains(&home),
             "the rest of that folder stays unseen"
         );
+    }
+
+    #[test]
+    fn a_path_the_offer_lets_runs_write_is_written_beside_the_runs_own_folders() {
+        let root = tempfile::tempdir().unwrap();
+        let shared = PathBuf::from("/private/var/folders/t");
+        let machine = Machine {
+            write: vec![shared.clone()],
+            ..shell_machine(root.path())
+        };
+        let dir = Path::new("/w/1-1");
+        let write = rules(dir, &dir.join("cache"), &machine, None).write;
+        assert!(write.contains(&shared), "{write:?}");
+        assert!(write.contains(&dir.join("work")), "{write:?}");
     }
 
     #[test]

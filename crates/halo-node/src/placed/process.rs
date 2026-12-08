@@ -10,7 +10,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use abi::role::halo::{Confined, Ended, Phase, PlacementId, ProcessAsk, Started, Stopped, Waited};
+use abi::role::halo::{
+    Confined, ConfinedWriting, Ended, Phase, PlacementId, ProcessAsk, Started, Stopped, Waited,
+};
 use abi::{Refusal, reason};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
@@ -185,7 +187,13 @@ impl Processes {
             }
             ProcessAsk::Confined(confined) => {
                 let started = self
-                    .confined(service, placement, dir, talk, confined)
+                    .confined(service, placement, dir, talk, confined, Vec::new())
+                    .await?;
+                Ok(abi::encode(&started))
+            }
+            ProcessAsk::ConfinedWriting(ConfinedWriting { confined, write }) => {
+                let started = self
+                    .confined(service, placement, dir, talk, confined, write)
                     .await?;
                 Ok(abi::encode(&started))
             }
@@ -233,6 +241,7 @@ impl Processes {
         dir: &Path,
         talk: Talk,
         confined: Confined,
+        write: Vec<String>,
     ) -> Result<Started, Refusal> {
         if let Some(why) = self.0.ready.refused() {
             return Err(failed(format!(
@@ -253,6 +262,7 @@ impl Processes {
             root,
             cache: Some(cache),
             confined,
+            write,
         };
         tokio::spawn(confined_run::driven(asked, said, stopped));
         let run = Confining {

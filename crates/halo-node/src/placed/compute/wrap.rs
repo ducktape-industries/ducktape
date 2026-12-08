@@ -304,6 +304,11 @@ pub fn wrapped(
     for path in rules.read.iter().filter(|path| !own_mount(path)) {
         command.arg("--ro-bind-try").arg(path).arg(path);
     }
+    let offered =
+        (rules.write.iter()).filter(|path| !own_mount(path) && !path.starts_with(mounts.at));
+    for path in offered {
+        command.arg("--bind").arg(path).arg(path);
+    }
     let mut resolv_read = None;
     if let Some(net) = &mounts.net {
         let at = resolv_at(&rules.read, linked(Path::new(RESOLV)));
@@ -561,6 +566,43 @@ mod tests {
         assert_eq!(tail, ["/usr/bin/sh", "-c", "make"]);
         let confine = args.iter().position(|arg| arg == "confine").unwrap();
         assert_eq!(args[confine - 2], "--");
+    }
+
+    #[test]
+    fn a_folder_the_offer_lets_runs_write_is_bound_writable_over_the_read_binds() {
+        let rules = sandbox::Rules {
+            read: vec!["/usr".into(), "/srv".into()],
+            write: vec![
+                "/w/run/work".into(),
+                "/srv/shared".into(),
+                "/dev/null".into(),
+            ],
+            net: sandbox::Net::default(),
+        };
+        let mounts = Mounts {
+            dir: Path::new("/w/r-1"),
+            at: Path::new("/w/run"),
+            cache: None,
+            net: None,
+        };
+        let command = wrapped(
+            Path::new("/opt/bwrap"),
+            &rules,
+            &mounts,
+            Path::new("/w/run/work"),
+            Path::new("/w/r-1/env"),
+            Path::new("/usr/bin/sh"),
+            &[],
+        )
+        .unwrap();
+        let args = texts(&command);
+        let binds = bound(&args);
+        assert_eq!(binds[0], ["/srv/shared", "/srv/shared"], "{args:?}");
+        assert!(!binds.iter().any(|bind| bind[0] == "/dev/null"), "{args:?}");
+        let read_bind = args.iter().position(|arg| arg == "/srv").unwrap();
+        let write_bind = args.iter().position(|arg| arg == "/srv/shared").unwrap();
+        assert!(read_bind < write_bind, "{args:?}");
+        assert!(after(&args, "--write").contains(&"/srv/shared"), "{args:?}");
     }
 
     #[test]
