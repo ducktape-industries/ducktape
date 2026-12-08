@@ -1155,10 +1155,13 @@ bubblewrap or `confine`, and an `env` name holding `=` or NUL, or a value
 holding NUL, is refused. A confined run starts only on Linux.
 
 Where `pasta` is on the host's `PATH`, bubblewrap starts under `pasta
---config-net --quiet --foreground --no-map-gw --no-udp -t none -T none`, so
-each run has a network namespace of its own: its own loopback, a copy of the
-host's address with a TCP route out through pasta, nothing forwarded in, no
-gateway address mapped to the host's loopback, and no UDP carried off it. There
+--config-net --quiet --foreground --no-map-gw --no-udp -t none -T none -u none
+-U none`, so each run has a network namespace of its own: its own loopback, a
+copy of the host's address with a TCP route out through pasta, nothing
+forwarded in or out, no gateway address mapped to the host's loopback, and no
+UDP carried off it. Each of `-t`, `-T`, `-u` and `-U` is named `none`, since
+pasta defaults one left out to `auto` and exits refusing UDP forwarding beside
+`--no-udp`. There
 a run may bind and listen on any address, and its UDP is its own: it binds,
 connects and sends to any address and port, and a datagram reaches only the
 namespace itself, so nodes a run starts side by side reach each other at the

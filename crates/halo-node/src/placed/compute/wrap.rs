@@ -92,7 +92,7 @@ const UNSHARED: [&str; 10] = [
     "/dev",
 ];
 
-const PASTA: [&str; 9] = [
+const PASTA: [&str; 13] = [
     "--config-net",
     "--quiet",
     "--foreground",
@@ -101,6 +101,10 @@ const PASTA: [&str; 9] = [
     "-t",
     "none",
     "-T",
+    "none",
+    "-u",
+    "none",
+    "-U",
     "none",
 ];
 
@@ -619,7 +623,7 @@ mod tests {
         assert_eq!(args[bwrap - 1], "--");
         assert!(args[..bwrap].iter().any(|arg| arg == "--no-map-gw"));
         assert!(args[..bwrap].iter().any(|arg| arg == "--no-udp"));
-        for closed in ["-t", "-T"] {
+        for closed in ["-t", "-T", "-u", "-U"] {
             assert_eq!(after(&args[..bwrap], closed), ["none"]);
         }
         assert!(!args.iter().any(|arg| arg == "--unshare-net"));
