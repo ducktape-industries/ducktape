@@ -9,7 +9,7 @@ use std::path::Path;
 use abi::{BlobHeader, BlobId};
 use borsh::{BorshDeserialize, BorshSerialize};
 
-use super::{Error, PARTIAL, Result, framed_len, gone, named, read_at, verified, window};
+use super::{Error, PARTIAL, Result, framed_len, gone, named, read_at, window};
 use crate::{Hasher, parse_header};
 
 const MAGIC: [u8; 8] = *b"dtframe1";
@@ -197,8 +197,7 @@ pub(super) fn whole(path: &Path, id: &BlobId) -> Result<Option<Vec<u8>>> {
     let Some(frames) = Frames::open(path, id)? else {
         return Ok(None);
     };
-    let framed = frames.range(0, frames.framed_len())?;
-    verified(id, framed).map(Some)
+    frames.range(0, frames.framed_len()).map(Some)
 }
 
 pub(super) fn read(path: &Path, id: &BlobId, offset: u64, want: u64) -> Result<Option<Vec<u8>>> {

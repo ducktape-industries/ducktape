@@ -1130,8 +1130,12 @@ out were kept or not), with its inputs at their paths: `{path, forge: {repo, com
 repository whose `origin` is the forge repository, checked out at the commit
 it names over `git-remote-duck`: with `depth` (a count above 0), that commit
 and the commits under it to that depth alone (`git fetch --depth`), and
-without it every branch fetched into `refs/remotes/origin/*` as a clone has
-them, then the commit. The node clones with its own executable as
+without it every branch in `refs/remotes/origin/*` as a clone has them, then
+the commit. Without `depth` the node fetches into a bare mirror it keeps per
+repository (`compute/forge/<chain>/<repo>.git`, one placement at a time), so
+the network sends only the objects the mirror lacks, and the run's repository
+is filled from the mirror by a local fetch, holding its own copy of every
+object. The node clones with its own executable as
 `git-remote-duck` (a link it keeps in the placement's `bin/`, put first on the
 run's `PATH` and readable inside it), so no host install is needed; a fetch the
 node cuts (git names an early or unexpected EOF, a reset or refused connection,
@@ -1748,8 +1752,9 @@ block's 16 MiB is a zstd record in an append-only segment file (`blobs/seg/`),
 and a release appends a tombstone; a segment whose released bytes reach its
 live ones is copied forward and deleted on the next block. A larger blob is its
 own file (`blobs/big/`) of independent zstd frames of 1 MiB with an index at
-its end, so a range read decodes only the frames it covers. A whole read is
-checked against the blob's id, and a frame against its own checksum. A node
+its end, so a range read decodes only the frames it covers. A blob's bytes are
+checked against its id once, as the node keeps them; a read checks each record's
+and frame's own checksum, and a file an older build left against its id. A node
 started on a workspace an older build left reads its one file per blob where it
 lies and moves them into segments, at most 16 MiB of them a block. Before an
 older build starts on the same workspace, `ducktape blob unpack`, run with the
@@ -1759,8 +1764,10 @@ With `DUCKTAPE_BLOB_PACK=1` the tidy thread also packs the segments, a bounded
 batch of records a round: it rewrites a record as a zstd delta against a similar
 record of the same kind already held (chosen by its lines' smallest hashes,
 never more than 10 deltas from a whole record) where that saves a tenth. A
-blob's id, kind and bytes never change, and every read rebuilds the frame and
-checks it against the id; peers and state sync get the original bytes. A
+blob's id, kind and bytes never change: a delta is written only once it rebuilds
+its record's frame exactly, and a read rebuilds the frame through its own chain;
+a program's query or op holds the frames it rebuilt only while it runs, so its
+ranges of one blob rebuild it once; peers and state sync get the original bytes. A
 removal of a blob some delta still names as its base waits, recorded in
 `blobs/seg/doomed`, until its last delta goes. The programs history packs from
 377 MB of records to 105 MB (Git's aggressive pack: 97 MB). A build without

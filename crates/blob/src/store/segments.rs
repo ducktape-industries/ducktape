@@ -237,11 +237,10 @@ pub(super) fn framed(
             "its record's checksum disagrees with the bytes on disk".into(),
         ));
     }
-    let framed = match logged.frame {
-        0 => inflated_whole(id, kind, logged, &body)?,
-        _ => inflated_frames(file, id, logged, kind, &body)?,
-    };
-    verified(id, framed)
+    match logged.frame {
+        0 => inflated_whole(id, kind, logged, &body),
+        _ => inflated_frames(file, id, logged, kind, &body),
+    }
 }
 
 pub(super) fn range(

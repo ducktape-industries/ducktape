@@ -1,6 +1,6 @@
-// The node's blob store: small blobs as zstd records in append-only segments, a blob larger than a
-// segment as its own file of zstd frames, and the one file per blob older builds kept, read where it
-// lies until a commit moves it in. Every whole read is checked against the blob's id.
+// The node's blob store: zstd records in append-only segments, a blob over a segment as its own file
+// of zstd frames, and older builds' one file per blob until a commit moves it in. Bytes are checked
+// against their id once, as they are kept or moved in; a record's read checks only its checksums.
 
 mod frames;
 mod pack;
@@ -36,6 +36,8 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("blob {0:?} is corrupt on disk: {1}")]
     Corrupt(BlobId, String),
+    #[error("the bytes given for blob {0:?} do not hash to it")]
+    Misnamed(BlobId),
     #[error(transparent)]
     Collision(#[from] Collision),
 }
@@ -137,7 +139,6 @@ struct Shared {
     log: Mutex<Log>,
     copier: Mutex<Copier>,
     moving: Mutex<Moving>,
-    bases: Mutex<pack::Bases>,
     /// Large deltas still to rewrite whole, listed by one walk of the log the first time.
     large: Mutex<Option<Vec<BlobId>>>,
     partials: AtomicU64,
@@ -258,7 +259,6 @@ impl Blobs {
             log: Mutex::new(log),
             copier: Mutex::new(copier),
             moving: Mutex::default(),
-            bases: Mutex::default(),
             large: Mutex::default(),
             partials: AtomicU64::new(0),
             held,
@@ -438,6 +438,10 @@ impl Blobs {
     }
 
     pub fn write(&self, id: &BlobId, framed: &[u8]) -> Result<()> {
+        let named = id_of(id.kind(), framed)? == *id;
+        if !named {
+            return Err(Error::Misnamed(*id));
+        }
         if self.has(id) {
             return self.log().undoom(id);
         }
@@ -831,9 +835,9 @@ impl Blobs {
                 logged,
                 kind,
                 chain,
-            } if logged.base().is_some() => self
-                .rebuilt(id, &file, &logged, &kind, &chain)
-                .map(|framed| Some(framed.to_vec())),
+            } if logged.base().is_some() => {
+                self.rebuilt(id, &file, &logged, &kind, &chain).map(Some)
+            }
             Hit::Logged {
                 file, logged, kind, ..
             } => segments::framed(&file, id, &logged, &kind, once).map(Some),
@@ -893,30 +897,53 @@ impl Blobs {
     }
 
     pub fn read(&self, id: &BlobId, offset: u64, len: u64) -> Result<Option<Vec<u8>>> {
+        self.read_in(id, offset, len, &Rebuilt::default())
+    }
+
+    pub fn read_in(
+        &self,
+        id: &BlobId,
+        offset: u64,
+        len: u64,
+        kept: &Rebuilt,
+    ) -> Result<Option<Vec<u8>>> {
         let began = Instant::now();
-        let read = self.read_found(id, offset, len);
+        let read = self.read_found(id, offset, len, kept);
         slow_read(id, "read", began);
         read
     }
 
-    fn read_found(&self, id: &BlobId, offset: u64, len: u64) -> Result<Option<Vec<u8>>> {
+    fn read_found(
+        &self,
+        id: &BlobId,
+        offset: u64,
+        len: u64,
+        kept: &Rebuilt,
+    ) -> Result<Option<Vec<u8>>> {
         match self.found(id) {
             None => Ok(None),
-            Some(Found::Held(hit)) => self.read_held(id, hit, offset, len),
+            Some(Found::Held(hit)) => self.read_held(id, hit, offset, len, kept),
             Some(Found::Legacy) => match self.read_legacy(id, offset, len)? {
                 Some(bytes) => Ok(Some(bytes)),
                 None => {
                     let hit = self.log().hit(id);
                     match hit {
                         None => Ok(None),
-                        Some(hit) => self.read_held(id, hit, offset, len),
+                        Some(hit) => self.read_held(id, hit, offset, len, kept),
                     }
                 }
             },
         }
     }
 
-    fn read_held(&self, id: &BlobId, hit: Hit, offset: u64, want: u64) -> Result<Option<Vec<u8>>> {
+    fn read_held(
+        &self,
+        id: &BlobId,
+        hit: Hit,
+        offset: u64,
+        want: u64,
+        kept: &Rebuilt,
+    ) -> Result<Option<Vec<u8>>> {
         match hit {
             Hit::Logged {
                 file,
@@ -924,7 +951,7 @@ impl Blobs {
                 kind,
                 chain,
             } if logged.base().is_some() => {
-                let framed = self.rebuilt(id, &file, &logged, &kind, &chain)?;
+                let framed = kept.frame(id, || self.rebuilt(id, &file, &logged, &kind, &chain))?;
                 let (header, body) = parse(&framed)
                     .ok_or_else(|| Error::Corrupt(*id, "the frame does not parse".into()))?;
                 let (start, end) = window(header.len, offset, want);
@@ -983,7 +1010,7 @@ impl Blobs {
                 chain,
             } if logged.base().is_some() => {
                 let framed = self.rebuilt(id, &file, &logged, &kind, &chain)?;
-                Ok(Some(Pieces::Whole(framed.to_vec())))
+                Ok(Some(Pieces::Whole(framed)))
             }
             Hit::Logged {
                 file, logged, kind, ..
@@ -998,9 +1025,6 @@ impl Blobs {
         }
     }
 
-    /// A record's frame. A delta's is rebuilt from `chain`, the bases its hit captured: the base's
-    /// frame first (from the cache, or rebuilt the same way), then the delta applied and the result
-    /// checked against `id`.
     fn rebuild(
         &self,
         id: &BlobId,
@@ -1014,20 +1038,10 @@ impl Blobs {
         };
         let body = segments::delta_body(file, id, logged)?;
         let base_framed = self.based_on(id, base, chain)?;
-        let framed = segments::undelta(id, kind, logged, &body, &base_framed)?;
-        verified(id, framed)
+        segments::undelta(id, kind, logged, &body, &base_framed)
     }
 
-    fn based_on(
-        &self,
-        id: &BlobId,
-        base: BlobId,
-        chain: &[segments::Link],
-    ) -> Result<Arc<Vec<u8>>> {
-        let cached = self.bases().get(&base);
-        if let Some(framed) = cached {
-            return Ok(framed);
-        }
+    fn based_on(&self, id: &BlobId, base: BlobId, chain: &[segments::Link]) -> Result<Vec<u8>> {
         let Some((link, rest)) = chain.split_first().filter(|(link, _)| link.id == base) else {
             return Err(Error::Corrupt(
                 *id,
@@ -1038,25 +1052,11 @@ impl Blobs {
                 ),
             ));
         };
-        let framed =
-            Arc::new(self.rebuild(&link.id, &link.file, &link.logged, &link.kind, rest)?);
-        self.bases().keep(base, framed.clone());
-        Ok(framed)
-    }
-
-    fn bases(&self) -> MutexGuard<'_, pack::Bases> {
-        self.shared
-            .bases
-            .lock()
-            .expect("the base cache is never poisoned")
+        self.rebuild(&link.id, &link.file, &link.logged, &link.kind, rest)
     }
 
     /// `id`'s frame as a pack's base: logged records only, as a pin requires.
     fn base_framed(&self, id: &BlobId) -> Result<Option<Arc<Vec<u8>>>> {
-        let cached = self.bases().get(id);
-        if let Some(framed) = cached {
-            return Ok(Some(framed));
-        }
         let hit = self.log().hit(id);
         let Some(Hit::Logged {
             file,
@@ -1067,13 +1067,10 @@ impl Blobs {
         else {
             return Ok(None);
         };
-        let framed = Arc::new(self.rebuild(id, &file, &logged, &kind, &chain)?);
-        self.bases().keep(*id, framed.clone());
-        Ok(Some(framed))
+        let framed = self.rebuild(id, &file, &logged, &kind, &chain)?;
+        Ok(Some(Arc::new(framed)))
     }
 
-    /// A delta's frame for a read: from the cache once a read rebuilt it, so reading one blob by
-    /// many ranges, as a section scan of a program's code does, rebuilds it through its chain once.
     fn rebuilt(
         &self,
         id: &BlobId,
@@ -1081,13 +1078,9 @@ impl Blobs {
         logged: &segments::Logged,
         kind: &str,
         chain: &[segments::Link],
-    ) -> Result<Arc<Vec<u8>>> {
-        let cached = self.bases().get(id);
-        if let Some(framed) = cached {
-            return Ok(framed);
-        }
+    ) -> Result<Vec<u8>> {
         let began = Instant::now();
-        let framed = Arc::new(self.rebuild(id, file, logged, kind, chain)?);
+        let framed = self.rebuild(id, file, logged, kind, chain)?;
         let spent = began.elapsed();
         if spent >= SLOW_READ {
             tracing::info!(
@@ -1101,7 +1094,6 @@ impl Blobs {
                 "a read rebuilt a delta through its chain"
             );
         }
-        self.bases().keep(*id, framed.clone());
         Ok(framed)
     }
 
@@ -1609,6 +1601,31 @@ pub fn window(len: u64, offset: u64, want: u64) -> (u64, u64) {
     (start, end)
 }
 
+/// The frames one reader rebuilt from deltas, held while it reads ranges of them.
+#[derive(Default)]
+pub struct Rebuilt {
+    frames: Mutex<BTreeMap<BlobId, Arc<Vec<u8>>>>,
+}
+
+impl Rebuilt {
+    fn frame(
+        &self,
+        id: &BlobId,
+        rebuild: impl FnOnce() -> Result<Vec<u8>>,
+    ) -> Result<Arc<Vec<u8>>> {
+        let mut frames = self
+            .frames
+            .lock()
+            .expect("a reader's rebuilt frames are never poisoned");
+        if let Some(framed) = frames.get(id) {
+            return Ok(framed.clone());
+        }
+        let framed = Arc::new(rebuild()?);
+        frames.insert(*id, framed.clone());
+        Ok(framed)
+    }
+}
+
 pub struct Layered<'a> {
     pub stage: &'a Stage,
     pub blobs: &'a Blobs,
@@ -1640,9 +1657,15 @@ impl Layered<'_> {
         Ok(Some(staged(id, framed)?.0))
     }
 
-    pub fn read(&self, id: &BlobId, offset: u64, len: u64) -> Result<Option<Vec<u8>>> {
+    pub fn read(
+        &self,
+        id: &BlobId,
+        offset: u64,
+        len: u64,
+        kept: &Rebuilt,
+    ) -> Result<Option<Vec<u8>>> {
         let Some(framed) = self.stage.get(id) else {
-            return self.blobs.read(id, offset, len);
+            return self.blobs.read_in(id, offset, len, kept);
         };
         let (header, body) = staged(id, framed)?;
         let (start, end) = window(header.len, offset, len);
@@ -1732,7 +1755,8 @@ mod tests {
             layered.framed(&id).unwrap().unwrap(),
             b"page 10\x000123456789"
         );
-        assert_eq!(layered.read(&id, 3, 4).unwrap().unwrap(), b"3456");
+        let kept = Rebuilt::default();
+        assert_eq!(layered.read(&id, 3, 4, &kept).unwrap().unwrap(), b"3456");
         assert_eq!(layered.stat(&id).unwrap().unwrap().len, 10);
         blobs.promote(stage).unwrap();
         assert!(blobs.has(&id));
@@ -1987,6 +2011,41 @@ mod tests {
         assert!(matches!(blobs.framed(&id), Err(Error::Corrupt(..))));
         assert!(matches!(blobs.framed_once(&id), Err(Error::Corrupt(..))));
         assert!(matches!(blobs.read(&id, 0, 8), Err(Error::Corrupt(..))));
+    }
+
+    #[test]
+    fn a_read_serves_the_bytes_its_store_kept_without_hashing_them_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = Blobs::open(dir.path()).unwrap();
+        let framed = frame("page", &text(7)).unwrap();
+        let named = id_of(HashKind::Sha256, &framed).unwrap();
+        let other = id_of(HashKind::Sha256, &frame("page", &text(8)).unwrap()).unwrap();
+        let record = segments::record(other, &framed, blobs.shared.sizes.frame).unwrap();
+        blobs.log().log(&record).unwrap();
+
+        assert_ne!(named, other);
+        assert_eq!(blobs.framed(&other).unwrap(), Some(framed.clone()));
+        assert_eq!(
+            blobs.read(&other, 0, 8).unwrap(),
+            Some(text(7)[..8].to_vec())
+        );
+    }
+
+    #[test]
+    fn a_write_whose_bytes_do_not_hash_to_its_id_is_refused_and_keeps_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = Blobs::open(dir.path()).unwrap();
+        let framed = frame("page", &text(7)).unwrap();
+        let other = id_of(HashKind::Sha256, &frame("page", &text(8)).unwrap()).unwrap();
+
+        let written = blobs.write(&other, &framed);
+
+        assert!(
+            matches!(written, Err(Error::Misnamed(id)) if id == other),
+            "{written:?}"
+        );
+        assert!(!blobs.has(&other));
+        assert_eq!(blobs.framed(&other).unwrap(), None);
     }
 
     #[test]

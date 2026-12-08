@@ -26,8 +26,8 @@ mod transfers;
 mod wants;
 use filling::{Filled, Filling, misnamed};
 use transfers::{Outcome, TransferFailure, TransferLog};
-use wants::{Missed, Wake, Wants};
 pub use transfers::{TransferCounts, Transfers};
+use wants::{Missed, Wake, Wants};
 
 const BACKLOG: NonZeroUsize = NonZeroUsize::new(64).expect("nonzero");
 const SERVING: NonZeroUsize = NonZeroUsize::new(64).expect("nonzero");
@@ -1894,7 +1894,9 @@ async fn checked(path: &Path, id: &BlobId, declared: Option<&Entry>) -> Checked 
         let header = match names(&path, &id) {
             Ok(Some(header)) => header,
             Err(Error::Collision(_)) => return Checked::Collision,
-            Ok(None) | Err(Error::Io(_) | Error::Corrupt(..)) => return Checked::Misnamed,
+            Ok(None) | Err(Error::Io(_) | Error::Corrupt(..) | Error::Misnamed(_)) => {
+                return Checked::Misnamed;
+            }
         };
         let Some(entry) = declared else {
             return Checked::Named;
@@ -1948,7 +1950,11 @@ fn heard(inner: &Arc<Inner>) -> Heard {
 
 fn hearing_offers(inner: &Arc<Inner>) -> JoinSet<()> {
     let mut offers = JoinSet::new();
-    for member in inner.halo.members().candidates(inner.halo.me(), None, false) {
+    for member in inner
+        .halo
+        .members()
+        .candidates(inner.halo.me(), None, false)
+    {
         let mut link = inner.halo.link_changes(&member);
         let mut lanes = inner.halo.told_lanes(&member);
         let inner = inner.clone();

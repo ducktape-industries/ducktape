@@ -99,7 +99,7 @@ async fn forge(talk: &Talk) -> Result<Forge, String> {
     })
 }
 
-fn machine_of(confined: &Confined, helper: PathBuf) -> Machine {
+fn machine_of(confined: &Confined, helper: PathBuf, root: &Path) -> Machine {
     Machine {
         read: confined.read.iter().map(PathBuf::from).collect(),
         connect: confined.connect.clone(),
@@ -107,6 +107,7 @@ fn machine_of(confined: &Confined, helper: PathBuf) -> Machine {
             .map(|(name, path)| (name.clone(), PathBuf::from(path)))
             .collect(),
         helper,
+        mirrors: backend::mirrors(root),
     }
 }
 
@@ -244,7 +245,7 @@ async fn finished(
         Ok(helper) => helper,
         Err(why) => return errored(format!("the node keeps no git-remote-duck: {why}")),
     };
-    let machine = machine_of(confined, helper);
+    let machine = machine_of(confined, helper, root);
     if let Some(why) = backend::refuses(&workload, &machine.toolchains) {
         return errored(why);
     }

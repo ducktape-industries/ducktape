@@ -601,7 +601,6 @@ fn a_read_that_found_a_delta_survives_its_bases_release() {
     for (other, _) in &versions {
         blobs.remove(other).unwrap();
     }
-    *blobs.shared.bases.lock().unwrap() = pack::Bases::default();
     let framed = blobs.whole(id, hit, false).unwrap().unwrap();
     assert_eq!(framed, frame("chunk", body).unwrap());
 }
@@ -734,9 +733,15 @@ fn a_large_blob_stays_whole_and_a_large_delta_goes_back_whole() {
         .map(|(id, _)| *id)
         .find(|id| matches!(blobs.log().hit(id), Some(Hit::Logged { logged, .. }) if logged.base().is_some()))
         .unwrap();
+    let kept = Rebuilt::default();
+    blobs.read_in(&delta, 0, 8, &kept).unwrap().unwrap();
     assert!(
-        blobs.bases().get(&delta).is_some(),
-        "a read keeps the delta it rebuilt, so the next range does not rebuild it"
+        kept.frames.lock().unwrap().contains_key(&delta),
+        "a reader keeps the delta it rebuilt, so its next range does not rebuild it"
+    );
+    assert!(
+        Rebuilt::default().frames.lock().unwrap().is_empty(),
+        "the next reader starts with nothing rebuilt"
     );
 
     let mut unpacked = 0;

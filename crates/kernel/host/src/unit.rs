@@ -9,7 +9,7 @@ use abi::{
     BlobId, Cause, Env, HostOp, HostReply, Invocation, ItemRef, Message, Origin, Outcome,
     ProgramCall, ProgramId, Receipt, Refusal, Roles, reason, role,
 };
-use blob::{Blobs, Layered, Stage};
+use blob::{Blobs, Layered, Rebuilt, Stage};
 use commonware_runtime::Spawner;
 use commonware_storage::Context;
 use runtime::{Code, Fault, Limits, Ran, Runtime, Suspended};
@@ -518,6 +518,7 @@ where
     stage: &'r Stage,
     env: &'r Env,
     stack: &'r [ProgramId],
+    kept: &'r Rebuilt,
 }
 
 impl<'r, E> Reader<'r, E>
@@ -672,8 +673,10 @@ where
                 HostReply::BlobHeader(self.blob(&id, fuel, |layered| layered.stat(&id)).await?)
             }
             HostOp::BlobRead { id, offset, len } => HostReply::Value(
-                self.blob(&id, fuel, |layered| layered.read(&id, offset, len))
-                    .await?,
+                self.blob(&id, fuel, |layered| {
+                    layered.read(&id, offset, len, self.kept)
+                })
+                .await?,
             ),
             HostOp::Root(program) => HostReply::Root(self.rooted(&program)?),
             HostOp::Query { program, request } => HostReply::Query(
@@ -738,6 +741,7 @@ where
     stack: Vec<ProgramId>,
     response: Vec<u8>,
     fault: Option<Error>,
+    kept: Rebuilt,
 }
 
 #[async_trait::async_trait]
@@ -759,6 +763,7 @@ where
                     stage: self.stage,
                     env: &self.env,
                     stack: &self.stack,
+                    kept: &self.kept,
                 };
                 reader.serve(other, fuel).await
             }
@@ -955,6 +960,7 @@ where
         stack,
         response: Vec::new(),
         fault: None,
+        kept: Rebuilt::default(),
     };
     let running = world.entered(Owner::Program(unit.env.me.clone()));
     let verdict = runtime.run(&module, invocation, &mut unit, fuel).await;
@@ -1158,6 +1164,7 @@ where
     fault: Option<Error>,
     guardian: Option<ProgramId>,
     touched: BTreeMap<Vec<u8>, Touch>,
+    kept: Rebuilt,
 }
 
 struct Touch {
@@ -1263,6 +1270,7 @@ where
             stage: &*self.stage,
             env: &self.env,
             stack: &[],
+            kept: &self.kept,
         };
         if !reader.readable(&id, fuel).await? {
             return Ok(HostReply::Refused(Refusal::new(
@@ -1474,6 +1482,7 @@ where
                     stage: &*self.stage,
                     env: &self.env,
                     stack: &[],
+                    kept: &self.kept,
                 };
                 reader.serve(other, fuel).await
             }
@@ -1544,6 +1553,7 @@ where
             fault: None,
             guardian,
             touched: BTreeMap::new(),
+            kept: Rebuilt::default(),
         };
         let runtime = world.loaded.runtime(height);
         let _running = world.entered(Owner::Program(program.to_owned()));

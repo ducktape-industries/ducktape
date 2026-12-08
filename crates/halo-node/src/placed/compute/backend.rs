@@ -33,6 +33,10 @@ const GIT_REMOTE: &str = "git-remote-duck";
 
 const ORIGIN_HEADS: &str = "+refs/heads/*:refs/remotes/origin/*";
 
+const MIRRORED_HEADS: &str = "+refs/remotes/origin/*:refs/remotes/origin/*";
+
+const MIRRORS: &str = "forge";
+
 const CUT_FIRST: std::time::Duration = std::time::Duration::from_secs(1);
 
 const CUT_LAST: std::time::Duration = std::time::Duration::from_secs(30);
@@ -450,6 +454,10 @@ pub fn helper(root: &Path, run: &str) -> Result<PathBuf, String> {
     Ok(link)
 }
 
+pub fn mirrors(root: &Path) -> PathBuf {
+    root.join(MIRRORS)
+}
+
 fn helped(helper: &Path) -> std::ffi::OsString {
     let held = std::env::var_os("PATH").unwrap_or_default();
     let folders =
@@ -591,7 +599,7 @@ pub async fn start(
     homed(dir, forge, machine.connect.as_deref().unwrap_or_default())?;
     for input in &workload.inputs {
         let at = inside(&dir.join("work"), input.path())?;
-        place(input, &at, talk, (forge, &machine.helper), log).await?;
+        place(input, &at, talk, (forge, machine), log).await?;
     }
     launch(machine, dir, workload, log, wrapping)
 }
@@ -606,7 +614,7 @@ async fn place(
     input: &Input,
     at: &Path,
     talk: &Talk,
-    (forge, helper): (&Forge, &Path),
+    (forge, machine): (&Forge, &Machine),
     log: &Log,
 ) -> Result<(), String> {
     match input {
@@ -616,7 +624,18 @@ async fn place(
             pack,
             depth,
             ..
-        } => clone(at, (repo, commit), *depth, pack, (forge, helper), talk, log).await,
+        } => {
+            clone(
+                at,
+                (repo, commit),
+                *depth,
+                pack,
+                (forge, machine),
+                talk,
+                log,
+            )
+            .await
+        }
         Input::Chunks { chunks, .. } => fetch_chunks(at, chunks, talk).await,
         Input::Blob { blob, .. } => fetch_blob(at, *blob, talk).await,
     }
@@ -632,14 +651,23 @@ async fn clone(
     (repo, commit): (&str, &str),
     depth: Option<u32>,
     pack: &[BlobId],
-    (forge, helper): (&Forge, &Path),
+    (forge, machine): (&Forge, &Machine),
     talk: &Talk,
     log: &Log,
 ) -> Result<(), String> {
     let url = format!("duck://{}/forge/{repo}", forge.chain);
     let node = format!("duck.{}.node={}", forge.chain, forge.node);
-    let path = helped(helper);
-    let outcome = cloned(at, (&url, &node, &path), (commit, depth), log, repo).await?;
+    let path = helped(&machine.helper);
+    let mirror = inside(&machine.mirrors.join(&forge.chain), &format!("{repo}.git"))?;
+    let outcome = cloned(
+        at,
+        (&url, &node, &path),
+        (commit, depth),
+        &mirror,
+        log,
+        repo,
+    )
+    .await?;
     let Cloned::Missing(missing) = outcome else {
         return Ok(());
     };
@@ -662,6 +690,7 @@ async fn cloned(
     at: &Path,
     (url, node, path): (&str, &str, &std::ffi::OsStr),
     (commit, depth): (&str, Option<u32>),
+    mirror: &Path,
     log: &Log,
     repo: &str,
 ) -> Result<Cloned, String> {
@@ -675,11 +704,11 @@ async fn cloned(
         .args(["remote", "add", "origin", url])
         .stdin(Stdio::null());
     git(origin, log, repo).await?;
-    let whole = depth.is_none();
-    if whole {
-        fetched(at, (node, path), ORIGIN_HEADS, None, log, repo).await?;
-    }
-    let checked_out = match fetched(at, (node, path), commit, depth, log, repo).await {
+    let commit_fetched = match depth {
+        None => mirrored(at, (url, node, path), commit, mirror, log, repo).await?,
+        Some(depth) => fetched(at, (node, path), commit, Some(depth), log, repo).await,
+    };
+    let checked_out = match commit_fetched {
         Ok(()) => git(checkout(at, commit), log, repo).await,
         Err(missing) => Err(missing),
     };
@@ -687,6 +716,72 @@ async fn cloned(
         Ok(()) => Cloned::CheckedOut,
         Err(missing) => Cloned::Missing(missing),
     })
+}
+
+async fn mirrored(
+    at: &Path,
+    (url, node, path): (&str, &str, &std::ffi::OsStr),
+    commit: &str,
+    mirror: &Path,
+    log: &Log,
+    repo: &str,
+) -> Result<Result<(), String>, String> {
+    let lock = locked(mirror.with_extension("lock")).await?;
+    mirror_made(mirror, url, log, repo).await?;
+    fetched(mirror, (node, path), ORIGIN_HEADS, None, log, repo).await?;
+    let local = mirror.as_os_str();
+    git(local_fetch(at, local, MIRRORED_HEADS), log, repo).await?;
+    let commit_fetched = match fetched(mirror, (node, path), commit, None, log, repo).await {
+        Ok(()) => git(local_fetch(at, local, commit), log, repo).await,
+        Err(missing) => Err(missing),
+    };
+    drop(lock);
+    Ok(commit_fetched)
+}
+
+async fn locked(lock: PathBuf) -> Result<File, String> {
+    blocking(move || {
+        if let Some(folder) = lock.parent() {
+            std::fs::create_dir_all(folder).sentence()?;
+        }
+        let file = File::create(&lock).sentence()?;
+        file.lock().sentence()?;
+        Ok(file)
+    })
+    .await
+}
+
+async fn mirror_made(mirror: &Path, url: &str, log: &Log, repo: &str) -> Result<(), String> {
+    let mut init = Command::new("git");
+    init.args(["init", "--bare", "--quiet"])
+        .arg(mirror)
+        .stdin(Stdio::null());
+    git(init, log, repo).await?;
+    let settings = [
+        ("remote.origin.url", url),
+        ("uploadpack.allowAnySHA1InWant", "true"),
+    ];
+    for (key, value) in settings {
+        let mut set = Command::new("git");
+        set.arg("-C")
+            .arg(mirror)
+            .args(["config", key, value])
+            .stdin(Stdio::null());
+        git(set, log, repo).await?;
+    }
+    Ok(())
+}
+
+fn local_fetch(at: &Path, mirror: &std::ffi::OsStr, wanted: &str) -> Command {
+    let mut fetch = Command::new("git");
+    fetch
+        .arg("-C")
+        .arg(at)
+        .args(["fetch", "--quiet", "--no-tags"])
+        .arg(mirror)
+        .arg(wanted)
+        .stdin(Stdio::null());
+    fetch
 }
 
 async fn fetched(
@@ -697,6 +792,7 @@ async fn fetched(
     log: &Log,
     repo: &str,
 ) -> Result<(), String> {
+    let mirrors_every_head = wanted == ORIGIN_HEADS;
     let mut pause = CUT_FIRST;
     loop {
         let mut fetch = Command::new("git");
@@ -705,6 +801,7 @@ async fn fetched(
             .arg(at)
             .args(["-c", node, "fetch", "--quiet", "--no-tags"])
             .args(depth.map(|depth| format!("--depth={depth}")))
+            .args(mirrors_every_head.then_some("--prune"))
             .args(["origin", wanted])
             .env("PATH", path)
             .stdin(Stdio::null())
@@ -1131,6 +1228,7 @@ pub(super) mod tests {
             connect: None,
             toolchains: BTreeMap::new(),
             helper: helper(root, "0-0").unwrap(),
+            mirrors: mirrors(root),
         }
     }
 
@@ -1598,6 +1696,69 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn a_whole_forge_input_is_fetched_into_the_machines_mirror_and_copied_from_there() {
+        let root = tempfile::tempdir().unwrap();
+        let (origin, _, _) = out::tests::made_commit(root.path());
+        let first = out::tests::git_in(&origin, &["rev-parse", "HEAD"]);
+        let mirror = root.path().join("mirrors").join("core.git");
+        let log = Log::create(&root.path().join("log")).unwrap();
+        let url = origin.to_string_lossy().into_owned();
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let node = "duck.test.node=http://127.0.0.1:9";
+        let place = |at: PathBuf, commit: String| {
+            let (url, mirror, log, path) = (url.clone(), mirror.clone(), &log, path.clone());
+            async move {
+                let fetch = (url.as_str(), node, path.as_os_str());
+                cloned(&at, fetch, (&commit, None), &mirror, log, "core").await
+            }
+        };
+
+        out::tests::git_in(&origin, &["branch", "gone"]);
+        let fresh = place(root.path().join("fresh"), first.clone())
+            .await
+            .unwrap();
+        out::tests::git_in(&origin, &["branch", "-D", "gone"]);
+        std::fs::write(origin.join("c"), "c").unwrap();
+        out::tests::git_in(&origin, &["add", "c"]);
+        out::tests::git_in(&origin, &["commit", "--quiet", "-m", "c"]);
+        let second = out::tests::git_in(&origin, &["rev-parse", "HEAD"]);
+        let again = root.path().join("again");
+        let next = place(again.clone(), second.clone()).await.unwrap();
+        let lacking = place(root.path().join("lacking"), "0".repeat(40))
+            .await
+            .unwrap();
+
+        assert!(matches!(fresh, Cloned::CheckedOut));
+        assert!(matches!(next, Cloned::CheckedOut));
+        assert!(matches!(lacking, Cloned::Missing(_)));
+        for commit in [&first, &second] {
+            out::tests::git_in(
+                &mirror,
+                &["cat-file", "-e", &format!("{commit}^{{commit}}")],
+            );
+        }
+        assert_eq!(out::tests::git_in(&again, &["rev-parse", "HEAD"]), second);
+        let main = out::tests::git_in(&again, &["rev-parse", "refs/remotes/origin/main"]);
+        assert_eq!(main, second);
+        assert_eq!(
+            out::tests::git_in(&again, &["remote", "get-url", "origin"]),
+            url
+        );
+        assert!(!again.join(".git/objects/info/alternates").exists());
+        out::tests::git_in(&again, &["fsck", "--connectivity-only"]);
+        let gone_before = (root.path().join("fresh"), "refs/remotes/origin/gone");
+        let held_before = out::tests::git_in(&gone_before.0, &["rev-parse", gone_before.1]);
+        assert_eq!(held_before, first);
+        let gone_after = out::tests::git_in(&again, &["for-each-ref", "refs/remotes/origin/gone"]);
+        assert_eq!(
+            gone_after, "",
+            "a branch forge deleted leaves the mirror and later runs"
+        );
+        let mirrored = out::tests::git_in(&mirror, &["for-each-ref", "refs/remotes/origin/gone"]);
+        assert_eq!(mirrored, "");
+    }
+
+    #[tokio::test]
     async fn a_forge_input_forge_lacks_is_filled_from_the_pack_the_machines_packer_made() {
         let root = tempfile::tempdir().unwrap();
         let (_, made, commit) = out::tests::made_commit(root.path());
@@ -1648,7 +1809,9 @@ pub(super) mod tests {
         let cases = [("whole", None, "2", 1), ("shallow", Some(1), "1", 0)];
         for (name, depth, commits, heads) in cases {
             let at = root.path().join(name);
-            let outcome = cloned(&at, (&url, node, &path), (&commit, depth), &log, "core").await;
+            let mirror = root.path().join("mirrors").join("core.git");
+            let fetch = (url.as_str(), node, path.as_os_str());
+            let outcome = cloned(&at, fetch, (&commit, depth), &mirror, &log, "core").await;
             assert!(matches!(outcome, Ok(Cloned::CheckedOut)), "{name}");
             assert_eq!(std::fs::read_to_string(at.join("c")).unwrap(), "c");
             let counted = out::tests::git_in(&at, &["rev-list", "--count", "HEAD"]);

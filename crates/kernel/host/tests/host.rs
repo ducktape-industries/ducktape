@@ -3077,7 +3077,7 @@ fn a_joiner_adopts_synced_commitments_and_installs_the_blobs_it_lacks() {
         let page = blob::id_of(HashKind::Sha256, &blob::frame("page", b"body").unwrap()).unwrap();
         assert!(matches!(
             joiner.install(page, b"page 4\0nope"),
-            Err(Error::Corrupt(_))
+            Err(Error::Blobs(blob::Error::Misnamed(_)))
         ));
         for (id, bytes) in &framed {
             joiner.install(*id, bytes).unwrap();

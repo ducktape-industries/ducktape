@@ -1,10 +1,8 @@
-// The pack pass: off the apply path, on the tidy thread, a bounded batch of records at a time is
-// read whole, fingerprinted, and rewritten as a zstd delta against a similar record already held
-// where that saves at least a tenth. A blob's id, kind and bytes never change: a delta is only how
-// this node keeps them, and every read reconstructs and checks the original frame.
+// The pack pass: off the apply path, on the tidy thread, records are read a bounded batch at a time,
+// fingerprinted, and rewritten as a zstd delta against a similar held record where that saves a
+// tenth; a delta lands only once it rebuilds the frame exactly, so a read trusts what it rebuilds.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Arc;
 use std::time::Duration;
 
 use abi::BlobId;
@@ -122,38 +120,4 @@ pub(super) fn prints(kind: &str, framed: &[u8]) -> Vec<u64> {
         .into_iter()
         .map(|hash| keyed | u64::from(hash))
         .collect()
-}
-
-/// Bytes of rebuilt base frames a store keeps, so reading many deltas on one base rebuilds that
-/// base once. An id names its bytes for good, so an entry never goes stale.
-const CACHED: usize = 64 << 20;
-
-#[derive(Default)]
-pub(super) struct Bases {
-    frames: HashMap<BlobId, Arc<Vec<u8>>>,
-    order: VecDeque<BlobId>,
-    bytes: usize,
-}
-
-impl Bases {
-    pub(super) fn get(&self, id: &BlobId) -> Option<Arc<Vec<u8>>> {
-        self.frames.get(id).cloned()
-    }
-
-    pub(super) fn keep(&mut self, id: BlobId, framed: Arc<Vec<u8>>) {
-        if framed.len() > CACHED / 4 || self.frames.contains_key(&id) {
-            return;
-        }
-        self.bytes += framed.len();
-        self.frames.insert(id, framed);
-        self.order.push_back(id);
-        while self.bytes > CACHED {
-            let Some(old) = self.order.pop_front() else {
-                break;
-            };
-            if let Some(gone) = self.frames.remove(&old) {
-                self.bytes -= gone.len();
-            }
-        }
-    }
 }

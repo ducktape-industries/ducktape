@@ -1040,14 +1040,6 @@ where
     }
 
     pub fn install(&mut self, id: BlobId, framed: &[u8]) -> Result<()> {
-        let hashed = blob::id_of(id.kind(), framed)
-            .map_err(|collision| Error::Corrupt(collision.to_string()))?;
-        let hashes_to_id = hashed == id;
-        if !hashes_to_id {
-            return Err(Error::Corrupt(format!(
-                "the bytes offered for {id:?} do not hash to it"
-            )));
-        }
         self.blobs.write(&id, framed)?;
         self.sync_code()
     }
