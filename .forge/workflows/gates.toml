@@ -39,9 +39,6 @@ skips="$skips --skip light::tests::a_read_that_waits_ends_on_the_first_refusal_a
 skips="$skips --skip tunnel::tests::a_client_over_a_unix_socket_reaches_its_node_by_http_and_by_websocket"
 skips="$skips --skip tunnel::tests::a_tunnel_socket_replaces_a_stale_one_and_only_its_owner_may_use_it"
 skips="$skips --skip landlock::tests::a_confined_thread_reaches_only_the_unix_sockets_it_makes_and_makes_no_listener_or_io_uring"
-# task 1295: the fixture valset carries no ducktape.schema section, which ducktape vote encodes through.
-skips="$skips --skip role_votes_report_the_enacted_operations_refusal"
-skips="$skips --skip successful_role_and_membership_votes_stay_successful"
 cargo test --workspace --locked --no-fail-fast --exclude noded -- $skips || failed=1
 # task 1294: these noded suites bind a seat's halo at the host's outbound address, which a run can't reach.
 apart=" daemon crosspond activity cors stop "

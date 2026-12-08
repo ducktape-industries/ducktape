@@ -70,7 +70,7 @@ impl Read {
 pub mod programs {
     use crate::{BlobId, BorshDeserialize, BorshSchema, BorshSerialize, ProgramId, Roles};
 
-    #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+    #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
     #[borsh(use_discriminant = true)]
     #[repr(u8)]
     pub enum Read {
@@ -80,7 +80,7 @@ pub mod programs {
         Renames(u64) = 12,
     }
 
-    #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+    #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
     #[borsh(use_discriminant = true)]
     #[repr(u8)]
     pub enum Reply {
@@ -461,7 +461,7 @@ pub mod access {
 pub mod validators {
     use crate::{BorshDeserialize, BorshSchema, BorshSerialize};
 
-    #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+    #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
     #[borsh(use_discriminant = true)]
     #[repr(u8)]
     pub enum Read {
@@ -469,7 +469,7 @@ pub mod validators {
         Members = 1,
     }
 
-    #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+    #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
     #[borsh(use_discriminant = true)]
     #[repr(u8)]
     pub enum Reply {

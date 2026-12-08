@@ -2605,9 +2605,11 @@ dependencies = [
 name = "fixture-wasm"
 version = "0.1.0"
 dependencies = [
+ "borsh-json",
  "serde",
  "serde_json",
  "thiserror 2.0.18",
+ "wasmparser 0.251.0",
 ]
 
 [[package]]

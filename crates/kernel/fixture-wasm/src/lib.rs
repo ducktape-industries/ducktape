@@ -1,5 +1,6 @@
-//! The kernel fixture programs as wasm32 bytes, compiled from crates/kernel/fixtures by this
-//! crate's build script whenever a test suite that loads them builds.
+//! The kernel fixture programs as wasm32 bytes, compiled from crates/kernel/fixtures and packed
+//! with the interface each declares by this crate's build script whenever a test suite that loads
+//! them builds.
 macro_rules! fixtures {
     ($($name:ident => $file:literal),* $(,)?) => {
         $(pub const $name: &[u8] = include_bytes!(concat!(env!("FIXTURE_WASM"), "/", $file, ".wasm"));)*

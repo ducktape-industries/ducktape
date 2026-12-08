@@ -8,8 +8,9 @@
 #                        consensus (simplex BFT over marshal, per-epoch
 #                        engines, catch-up), statesync (a joiner adopts a
 #                        network's state); fixtures/ is its own workspace of
-#                        wasm32 test programs, which fixture-wasm compiles for
-#                        the test suites
+#                        wasm32 test programs, which fixture-wasm compiles,
+#                        with the interfaces they declare packed, for the
+#                        test suites
 #   crates/blob/       — blobs: the content-addressed store, the blobs program's
 #                        contract, and (feature `node`) how a node gathers,
 #                        serves and receipts them over halo

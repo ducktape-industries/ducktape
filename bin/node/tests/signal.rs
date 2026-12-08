@@ -212,7 +212,10 @@ fn role_votes_report_the_enacted_operations_refusal() {
         );
         if role == "programs" {
             assert!(!output.status.success(), "{role}: {text}");
-            assert!(text.contains("Unexpected variant tag"), "{role}: {text}");
+            assert!(
+                text.contains("does not read as a programs op"),
+                "{role}: {text}"
+            );
             continue;
         }
         let height: u64 = text

@@ -52,7 +52,10 @@ under `ops/`.
 - Tests take a fixture program's bytes from `fixture-wasm`
   (`crates/kernel/fixture-wasm`), a dev-dependency only: its build script
   compiles the `crates/kernel/fixtures/` workspace for wasm32 whenever a suite
-  that loads a fixture builds, and its constants include those fresh files. No
+  that loads a fixture builds, then runs that workspace's `fixture-pack`,
+  which packs the interface a fixture declares (its `interface()`, built
+  with `program::schema`) as its `ducktape.schema` section the way a
+  founding packs a program's; its constants include those fresh files. No
   `.wasm` is committed, and no test includes a checked-in blob.
 
 ## No Invented Restrictions (an invented limit is an invented cap)

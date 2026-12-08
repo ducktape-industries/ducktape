@@ -1,7 +1,8 @@
+use ::program::schema;
 use abi::{ProgramId, kernel::programs};
-use borsh::{BorshDeserialize, BorshSerialize};
+use borsh::{BorshDeserialize, BorshSchema, BorshSerialize};
 
-#[derive(BorshSerialize, BorshDeserialize)]
+#[derive(BorshSerialize, BorshDeserialize, BorshSchema)]
 pub enum Change {
     Set(programs::Entry),
     Remove(ProgramId),
@@ -29,6 +30,10 @@ pub fn hook_key(program: &str) -> Vec<u8> {
 
 pub fn rename_key(program: &str) -> Vec<u8> {
     format!("r/{program}").into_bytes()
+}
+
+pub fn interface() -> std::io::Result<Vec<u8>> {
+    schema::interface::<Change, programs::Read, programs::Reply>(&[])
 }
 
 #[cfg(target_arch = "wasm32")]

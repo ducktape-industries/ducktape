@@ -1,6 +1,6 @@
-//! Compiles the kernel fixture programs in crates/kernel/fixtures for wasm32, into a target
-//! directory of its own under OUT_DIR, so fixture-wasm hands the test suites fresh bytes that
-//! name no path of the machine or tree they were built in.
+//! Compiles the kernel fixture programs in crates/kernel/fixtures for wasm32 into a target directory
+//! of its own under OUT_DIR, then runs that workspace's fixture-pack to pack the interface each
+//! declares, so fixture-wasm hands the test suites fresh bytes that name no path of their build.
 use std::env::{self, VarError};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -9,14 +9,18 @@ use std::process::{Command, ExitStatus, Stdio};
 use serde::Deserialize;
 
 const TARGET: &str = "wasm32-unknown-unknown";
+const PACK: &str = "fixture-pack";
 const BUILD: &[&str] = &[
     "build",
     "--workspace",
+    "--exclude",
+    PACK,
     "--release",
     "--locked",
     "--target",
     TARGET,
 ];
+const RUN_PACK: &[&str] = &["run", "--locked", "--package", PACK];
 const METADATA: &[&str] = &[
     "metadata",
     "--format-version",
@@ -92,7 +96,25 @@ fn main() -> Result<(), Error> {
     }
 
     let artifacts = target_dir.join(TARGET).join("release");
-    println!("cargo::rustc-env=FIXTURE_WASM={}", artifacts.display());
+    let packed = out.join("packed");
+    let status = nested(&cargo)
+        .args(RUN_PACK)
+        .arg("--manifest-path")
+        .arg(&manifest)
+        .arg("--target-dir")
+        .arg(out.join("native"))
+        .arg("--")
+        .arg(&artifacts)
+        .arg(&packed)
+        .stdout(Stdio::from(io::stderr()))
+        .status()?;
+    if !status.success() {
+        return Err(Error::Cargo {
+            step: "run fixture-pack",
+            status,
+        });
+    }
+    println!("cargo::rustc-env=FIXTURE_WASM={}", packed.display());
     Ok(())
 }
 

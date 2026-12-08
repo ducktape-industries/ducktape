@@ -7,11 +7,12 @@ pub const RESIDENTS: &[u8] = b"residents";
 pub const QUERIES: &[u8] = b"queries";
 pub const HALOLESS: &[u8] = b"haloless";
 
+use ::program::schema;
 use abi::carrier::valset::Invite;
-use abi::kernel::validators::QueryPolicy;
-use borsh::{BorshDeserialize, BorshSerialize};
+use abi::kernel::validators::{QueryPolicy, Read, Reply};
+use borsh::{BorshDeserialize, BorshSchema, BorshSerialize};
 
-#[derive(BorshSerialize, BorshDeserialize)]
+#[derive(BorshSerialize, BorshDeserialize, BorshSchema)]
 pub enum Op {
     Enroll {
         address: Option<String>,
@@ -26,7 +27,7 @@ pub enum Op {
     ClearHalo,
 }
 
-#[derive(BorshSerialize, BorshDeserialize)]
+#[derive(BorshSerialize, BorshDeserialize, BorshSchema)]
 pub enum Motion {
     Promote { key: Vec<u8> },
     Demote { key: Vec<u8> },
@@ -36,10 +37,14 @@ pub enum Motion {
     Queries { policy: QueryPolicy },
 }
 
-#[derive(Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+#[derive(Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
 pub enum Voted {
     Counted { votes: u64, needed: u64 },
     Enacted,
+}
+
+pub fn interface() -> std::io::Result<Vec<u8>> {
+    schema::interface::<Op, Read, Reply>(&[schema::returns::<Voted>("Vote")])
 }
 
 #[cfg(target_arch = "wasm32")]

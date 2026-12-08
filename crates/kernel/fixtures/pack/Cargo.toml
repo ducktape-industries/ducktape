@@ -1,0 +1,10 @@
+[package]
+name = "fixture-pack"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+fixture-programs = { path = "../programs" }
+fixture-valset = { path = "../valset" }
+program = { workspace = true }
+wasm-encoder = "0.262"
