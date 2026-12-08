@@ -67,7 +67,7 @@ fn call(to: &[u8], lane: &str, body: &[u8]) -> LaneCall {
 fn reversing(halo: &Halo) {
     let lane = halo
         .plane()
-        .streams(ASKED, 8)
+        .streams_taking_relayed(ASKED, 8)
         .unwrap_or_else(|_| unreachable!());
     tokio::spawn(async move {
         while let Some(inbound) = lane.accept().await {

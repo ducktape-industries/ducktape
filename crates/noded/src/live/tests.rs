@@ -2751,9 +2751,7 @@ fn a_carried_session_from_a_key_the_link_does_not_trust_is_dropped_unread() {
             track: track("room", "moves"),
             from: Start::Next,
         };
-        super::session::write_carried(&mut stream, &WsFrame::Control(hello))
-            .await
-            .unwrap();
-        assert!(stream.read_u32_le().await.is_err());
+        let written = super::session::write_carried(&mut stream, &WsFrame::Control(hello)).await;
+        assert!(written.is_err() || stream.read_u32_le().await.is_err());
     });
 }

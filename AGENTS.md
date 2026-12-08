@@ -170,7 +170,8 @@ under `ops/`.
 - **Local gates decide when to merge.** When the touched
   crates' gates are green locally and the change is understood, merge the
   forge change at once. Do not wait for a review round, do not open a
-  follow-up "verify" pass. core's CI, `.forge/workflows/gates.toml`, runs
+  follow-up "verify" pass. core's CI, `.forge/workflows/gates.toml` (the live-node grep, the locked
+  lock and the workspace's tests), runs
   once in the merge line on the squash a change lands (its jobs are required
   statuses, so the merge lands only when they pass) and again on pushes
   to `main`; a push to `dev` or to a change runs nothing. A break found after the
