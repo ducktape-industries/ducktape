@@ -80,10 +80,7 @@ halo-contract = { workspace = true }
 # the daemon setup test seals a key to the node's one-time recipient
 delivery = { path = "../networking/delivery" }
 tower = { version = "0.5", features = ["util"] }
-crosspond = { workspace = true, features = ["program"] }
 fixture-awaiter = { path = "../kernel/fixtures/awaiter" }
-fixture-crosspond = { path = "../kernel/fixtures/crosspond" }
-crosspond-contract = { workspace = true }
 egress-contract = { workspace = true }
 fixture-oracle = { path = "../kernel/fixtures/oracle" }
 fixture-programs = { path = "../kernel/fixtures/programs" }

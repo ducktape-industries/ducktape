@@ -160,6 +160,7 @@ fn a_joined_node_fills_its_blobs_from_its_source_and_keeps_none_released_on_the_
 
     runtime.block_on(async {
         served.await.unwrap();
+        let mut sent = live[1].client.changes("probe").await.unwrap();
         let mut changes = joined.client.changes("probe").await.unwrap();
         let steps = vec![
             Step::Op(HostOp::BlobRelease(released)),
@@ -171,8 +172,9 @@ fn a_joined_node_fills_its_blobs_from_its_source_and_keeps_none_released_on_the_
             .submit(release, Preconfirm::Off)
             .await
             .unwrap();
-        landed(&mut changes, &[b"released"]).await;
+        landed(&mut sent, &[b"released"]).await;
         open.send(()).unwrap();
+        landed(&mut changes, &[b"released"]).await;
         let mut blocks = joined.client.changes(host::RECENT).await.unwrap();
         while !filled(&joined.client).await {
             blocks.next().await.unwrap().unwrap();
@@ -321,7 +323,10 @@ fn a_block_whose_blob_no_member_gives_over_halo_applies_with_the_blob_from_the_j
             .into_iter()
             .filter(|line| line.contains("blob_from_source") && line.contains(&named))
             .collect();
-        assert_eq!(lines.len(), 1, "one error for the gap: {lines:?}");
+        assert!(
+            lines.is_empty(),
+            "the put's landing streamed the blob from the source, so no read waited on halo: {lines:?}"
+        );
         let asked = sourced.asked.lock().unwrap().clone();
         assert!(asked.contains(&vec![id]), "{asked:?}");
         validator.admin(&client, Admin::Shutdown).await;
@@ -458,6 +463,10 @@ fn blocks_finalize_while_dropping_unnamed_blobs_waits_for_an_rpc_blocking_thread
         let kept = daemon.blobs.keep(gone, framed).await;
         assert_eq!(kept, Ok(blob::service::Kept::Landed));
     });
+    let (mut blocks, from) = runtime.block_on(async {
+        let blocks = client.changes(host::RECENT).await.unwrap();
+        (blocks, client.status().await.unwrap().height)
+    });
     let release = Arc::new(std::sync::RwLock::new(()));
     let held = release.write().unwrap();
     let (holding, holds) = mpsc::channel();
@@ -482,8 +491,6 @@ fn blocks_finalize_while_dropping_unnamed_blobs_waits_for_an_rpc_blocking_thread
     };
     asked.recv().unwrap();
     runtime.block_on(async {
-        let mut blocks = client.changes(host::RECENT).await.unwrap();
-        let from = client.status().await.unwrap().height;
         let mut height = from;
         while height < from + EPOCH_LENGTH {
             height = blocks.next().await.unwrap().unwrap().height;

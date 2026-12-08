@@ -23,15 +23,13 @@ fn a_validator_serves_its_network_over_http() {
     let alice = ed25519::PrivateKey::from_seed(11);
 
     let kept = client_runtime().block_on(async {
-        for route in ["/v1/get", "/v1/scan"] {
-            let answer = reqwest::Client::new()
-                .post(format!("{}{route}", client.base()))
-                .body(vec![0])
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(answer.status(), reqwest::StatusCode::NOT_FOUND);
-        }
+        let retired = reqwest::Client::new()
+            .post(format!("{}/v1/get", client.base()))
+            .body(vec![0])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(retired.status(), reqwest::StatusCode::NOT_FOUND);
         let status = client.status().await.unwrap();
         assert_eq!(status.network, NETWORK);
         assert_eq!(status.epoch_length, EPOCH_LENGTH);

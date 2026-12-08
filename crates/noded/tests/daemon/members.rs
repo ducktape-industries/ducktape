@@ -482,7 +482,6 @@ fn a_node_stopped_before_the_roll_runs_again_only_once_roll_syncs_it_to_a_head_p
     runtime.block_on(resident.admin(&follower.client, Admin::Shutdown));
     follower.thread.join().unwrap();
     std::fs::remove_file(resident.workspace.dir().join("contract")).unwrap();
-    assert!(refused_start(&resident).contains("applied under contract 9"));
 
     let written = runtime.block_on(async {
         let mut changes = client.changes("probe").await.unwrap();

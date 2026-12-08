@@ -1,8 +1,7 @@
 # Gates, each run once by forge's merge line on the squash commit a change lands, each a required
 # status, and again on a push to main; a push to dev or to a change runs nothing. live fails a test
-# file that names the live node, locked resolves Cargo.lock under --locked, and tests runs the
-# workspace's tests on a slot whose sandbox gives a run UDP, leaving out by name only what no
-# compute run can host yet, each with the task that brings it back.
+# file that names the live node, locked resolves Cargo.lock under --locked, and tests runs every
+# test of the workspace on a slot whose sandbox gives a run UDP and Unix sockets of its own.
 name = "gates"
 
 [on]
@@ -30,27 +29,4 @@ steps = ["cargo metadata --format-version 1 --locked > /dev/null"]
 id = "tests"
 runs-on = ["udp"]
 image = "rust-1.96.1"
-steps = ["""
-failed=0
-skips=""
-# task 1294: a compute run makes no Unix socket.
-skips="$skips --skip light::tests::a_read_that_waits_is_asked_again_when_its_node_cuts_it_and_reads_the_next_answer"
-skips="$skips --skip light::tests::a_read_that_waits_ends_on_the_first_refusal_after_a_cut_and_one_that_fails_on_the_cut"
-skips="$skips --skip tunnel::tests::a_client_over_a_unix_socket_reaches_its_node_by_http_and_by_websocket"
-skips="$skips --skip tunnel::tests::a_tunnel_socket_replaces_a_stale_one_and_only_its_owner_may_use_it"
-skips="$skips --skip landlock::tests::a_confined_thread_reaches_only_the_unix_sockets_it_makes_and_makes_no_listener_or_io_uring"
-cargo test --workspace --locked --no-fail-fast --exclude noded -- $skips || failed=1
-# task 1294: these noded suites bind a seat's halo at the host's outbound address, which a run can't reach.
-apart=" daemon crosspond activity cors stop "
-targets=""
-for path in crates/noded/tests/*.rs crates/noded/tests/*/main.rs; do
-  name=${path#crates/noded/tests/}
-  name=${name%/main.rs}
-  name=${name%.rs}
-  case "$apart" in *" $name "*) continue ;; esac
-  targets="$targets --test $name"
-done
-cargo test -p noded --locked --no-fail-fast --lib $targets || failed=1
-cargo test -p noded --locked --doc || failed=1
-exit $failed
-"""]
+steps = ["cargo test --workspace --locked --no-fail-fast"]

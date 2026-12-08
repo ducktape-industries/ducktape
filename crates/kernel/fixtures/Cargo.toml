@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["access", "awaiter", "awaits", "oracle", "ownership", "pack", "probe", "probe-batch", "programs", "valset", "relay", "identity", "blobs", "scheduler", "halo", "crosspond", "session"]
+members = ["access", "awaiter", "awaits", "oracle", "ownership", "pack", "probe", "probe-batch", "programs", "valset", "relay", "identity", "blobs", "scheduler", "halo", "crosspond", "session", "founded-identity", "founded-halo"]
 
 [workspace.package]
 version = "0.1.0"

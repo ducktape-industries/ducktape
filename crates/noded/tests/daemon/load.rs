@@ -488,6 +488,10 @@ fn blocks_finalize_under_a_submit_flood_with_every_rpc_blocking_thread_held_then
     std::fs::write(&page, b"receipted while submits flood the pool").unwrap();
     let runtime = client_runtime();
     runtime.block_on(held_under_a_submit_flood(&client, &page));
+    let (mut blocks, from) = runtime.block_on(async {
+        let blocks = client.changes(host::RECENT).await.unwrap();
+        (blocks, client.status().await.unwrap().height)
+    });
     let release = Arc::new(std::sync::RwLock::new(()));
     let held = release.write().unwrap();
     let (holding, holds) = mpsc::channel();
@@ -503,8 +507,6 @@ fn blocks_finalize_under_a_submit_flood_with_every_rpc_blocking_thread_held_then
         holds.recv().unwrap();
     }
     runtime.block_on(async {
-        let mut blocks = client.changes(host::RECENT).await.unwrap();
-        let from = client.status().await.unwrap().height;
         let mut height = from;
         while height < from + EPOCH_LENGTH {
             let reader = client.clone();
@@ -513,6 +515,7 @@ fn blocks_finalize_under_a_submit_flood_with_every_rpc_blocking_thread_held_then
         }
     });
     drop(held);
+    drop(blocks);
     runtime.block_on(async {
         let answered = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let (stop, stopped) = ::tokio::sync::watch::channel(false);

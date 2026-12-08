@@ -14,7 +14,28 @@ fn an_unfounded_node_founds_what_its_setup_code_asks_and_keeps_the_founder_as_it
     let root = tempfile::tempdir().unwrap();
     let seat = Seat::new(root.path(), "n0");
     let manifest = founding(root.path(), &[&seat], EPOCH_LENGTH);
-    std::fs::copy(&manifest, root.path().join("founding.toml")).unwrap();
+    let founded = std::fs::read_to_string(&manifest).unwrap().replace(
+        "code = \"identity.wasm\"\nparams = \"holders.bin\"\n",
+        "code = \"identity.wasm\"\n",
+    );
+    std::fs::write(root.path().join("founding.toml"), founded).unwrap();
+    std::fs::write(
+        root.path().join("identity.wasm"),
+        fixture_wasm::FOUNDED_IDENTITY,
+    )
+    .unwrap();
+    std::fs::write(root.path().join("halo.wasm"), fixture_wasm::FOUNDED_HALO).unwrap();
+    let mut lanes = founded_lanes();
+    lanes.push(halo::Founded {
+        name: noded::HALO_LANE.to_owned(),
+        cap: halo::Class::Member,
+        pinned: false,
+    });
+    let genesis = halo::Genesis {
+        lanes,
+        codes: Vec::new(),
+    };
+    std::fs::write(root.path().join("halo.params"), abi::encode(&genesis)).unwrap();
     let code = node_seal::SetupCode::mint();
     let http = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let setup = Client::from(format!("http://{}", http.local_addr().unwrap()));

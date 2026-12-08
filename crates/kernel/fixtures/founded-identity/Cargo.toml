@@ -1,0 +1,10 @@
+[package]
+name = "fixture-founded-identity"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+identity = { git = "duck://duckpond-725bcad1/forge/programs", rev = "4af695ee601b274c0506f4d721bdb6a69384b606", features = ["program"] }

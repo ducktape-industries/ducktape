@@ -364,18 +364,7 @@ fn founding_with(
     std::fs::write(root.join("halo.wasm"), HALO).unwrap();
     std::fs::write(root.join("access.wasm"), ACCESS).unwrap();
     std::fs::write(root.join("scheduler.wasm"), SCHEDULER).unwrap();
-    let lanes = vec![
-        halo::Founded {
-            name: blob::contract::LANE.to_owned(),
-            cap: halo::Class::Critical,
-            pinned: true,
-        },
-        halo::Founded {
-            name: live_wire::LANE.to_owned(),
-            cap: halo::Class::Client,
-            pinned: false,
-        },
-    ];
+    let lanes = founded_lanes();
     std::fs::write(
         root.join("halo.params"),
         abi::encode(&halo::Genesis {
@@ -418,6 +407,21 @@ fn founding_with(
     let path = root.join("genesis.toml");
     std::fs::write(&path, text).unwrap();
     path
+}
+
+fn founded_lanes() -> Vec<halo::Founded> {
+    vec![
+        halo::Founded {
+            name: blob::contract::LANE.to_owned(),
+            cap: halo::Class::Critical,
+            pinned: true,
+        },
+        halo::Founded {
+            name: live_wire::LANE.to_owned(),
+            cap: halo::Class::Client,
+            pinned: false,
+        },
+    ]
 }
 
 fn set(key: &[u8], value: &[u8]) -> Step {

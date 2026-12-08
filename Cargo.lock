@@ -871,7 +871,7 @@ dependencies = [
  "borsh",
  "conversations",
  "crosspond",
- "crosspond-contract 0.1.0 (git+duck://duckpond-725bcad1/forge/programs?rev=4af695ee601b274c0506f4d721bdb6a69384b606)",
+ "crosspond-contract",
  "describe",
  "design",
  "ducklink",
@@ -1487,7 +1487,7 @@ dependencies = [
  "attribution",
  "borsh",
  "crosspond",
- "crosspond-contract 0.1.0 (git+duck://duckpond-725bcad1/forge/programs?rev=4af695ee601b274c0506f4d721bdb6a69384b606)",
+ "crosspond-contract",
  "describe",
  "design",
  "ducklink",
@@ -1817,25 +1817,13 @@ source = "git+duck://duckpond-725bcad1/forge/programs?rev=4af695ee601b274c0506f4
 dependencies = [
  "abi",
  "borsh",
- "commonware-codec",
- "crosspond-contract 0.1.0 (git+duck://duckpond-725bcad1/forge/programs?rev=4af695ee601b274c0506f4d721bdb6a69384b606)",
+ "crosspond-contract",
  "describe",
  "egress-contract",
  "identity-contract",
  "program 0.1.0 (git+duck://duckpond-725bcad1/forge/programs?rev=4af695ee601b274c0506f4d721bdb6a69384b606)",
- "state-proof",
  "store 0.1.0 (git+duck://duckpond-725bcad1/forge/programs?rev=4af695ee601b274c0506f4d721bdb6a69384b606)",
  "valset-contract",
-]
-
-[[package]]
-name = "crosspond-contract"
-version = "0.1.0"
-source = "git+duck://duckpond-725bcad1/forge/programs?rev=19c1ef16c0b9a2190ddaceaa9294eb3bb7562cfc#19c1ef16c0b9a2190ddaceaa9294eb3bb7562cfc"
-dependencies = [
- "abi",
- "borsh",
- "program 0.1.0 (git+duck://duckpond-725bcad1/forge/programs?rev=19c1ef16c0b9a2190ddaceaa9294eb3bb7562cfc)",
 ]
 
 [[package]]
@@ -2517,16 +2505,6 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "borsh",
- "program 0.1.0",
-]
-
-[[package]]
-name = "fixture-crosspond"
-version = "0.1.0"
-dependencies = [
- "abi",
- "borsh",
- "crosspond-contract 0.1.0 (git+duck://duckpond-725bcad1/forge/programs?rev=19c1ef16c0b9a2190ddaceaa9294eb3bb7562cfc)",
  "program 0.1.0",
 ]
 
@@ -3495,7 +3473,7 @@ dependencies = [
  "access",
  "access-contract 0.1.0 (git+duck://duckpond-725bcad1/forge/programs?rev=4af695ee601b274c0506f4d721bdb6a69384b606)",
  "borsh",
- "crosspond-contract 0.1.0 (git+duck://duckpond-725bcad1/forge/programs?rev=4af695ee601b274c0506f4d721bdb6a69384b606)",
+ "crosspond-contract",
  "describe",
  "design",
  "identity-contract",
@@ -4199,12 +4177,9 @@ dependencies = [
  "commonware-runtime",
  "commonware-utils",
  "consensus",
- "crosspond",
- "crosspond-contract 0.1.0 (git+duck://duckpond-725bcad1/forge/programs?rev=4af695ee601b274c0506f4d721bdb6a69384b606)",
  "delivery",
  "egress-contract",
  "fixture-awaiter",
- "fixture-crosspond",
  "fixture-oracle",
  "fixture-probe",
  "fixture-programs",
@@ -6113,17 +6088,6 @@ dependencies = [
  "thiserror 2.0.18",
  "tracing",
  "tracing-subscriber",
-]
-
-[[package]]
-name = "state-proof"
-version = "0.1.0"
-source = "git+duck://duckpond-725bcad1/forge/programs?rev=4af695ee601b274c0506f4d721bdb6a69384b606#4af695ee601b274c0506f4d721bdb6a69384b606"
-dependencies = [
- "abi",
- "commonware-codec",
- "commonware-cryptography",
- "commonware-storage",
 ]
 
 [[package]]
