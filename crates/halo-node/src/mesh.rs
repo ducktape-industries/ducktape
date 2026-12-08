@@ -19,7 +19,7 @@ use node_client::wire::Change;
 use node_client::{Client, roles_the_seating_reads, seating};
 use tokio::sync::watch;
 
-use crate::tunnel::Tunnel;
+use crate::tunnel::{Tunnel, Way, ways};
 use crate::{Error, LightNode, Result};
 use book::Book;
 
@@ -58,11 +58,11 @@ impl Mesh {
         let halo = Halo::start(context, key.clone(), config)
             .map_err(|error| node_home::Error::Address(format!("--halo: {error}")))?;
         let (dialing, dial_order) = watch::channel(Vec::new());
-        let (back, way_back) = watch::channel(0);
-        tokio::spawn(ways_back(halo.peering(), dial_order.clone(), back));
+        let (linking, linked) = watch::channel(Vec::new());
+        tokio::spawn(ways_linked(halo.peering(), dial_order, linking));
         let [member, attached] = tunnels;
-        let through = member.serve(halo.plane().clone(), dial_order.clone(), way_back.clone())?;
-        attached.serve(halo.plane().clone(), dial_order, way_back)?;
+        let through = member.serve(halo.plane().clone(), linked.clone())?;
+        attached.serve(halo.plane().clone(), linked)?;
         let mut mesh = Mesh {
             halo,
             light,
@@ -405,30 +405,26 @@ where
     links.next().await
 }
 
-async fn ways_back(
+async fn ways_linked(
     peering: halo::Peering,
     mut dialing: watch::Receiver<Vec<PublicKey>>,
-    back: watch::Sender<u64>,
+    linking: watch::Sender<Vec<Way>>,
 ) {
-    let mut seen = 0;
     loop {
         let members = dialing.borrow_and_update().clone();
         let mut changes: Vec<_> = members
             .iter()
             .map(|member| peering.link_changes(member))
             .collect();
-        let newest = peering
-            .connected()
-            .into_iter()
-            .filter(|link| members.contains(&link.key))
-            .map(|link| link.since_ms)
-            .max()
-            .unwrap_or(0);
-        if newest > seen {
-            seen = newest;
-            back.send_modify(|way| *way += 1);
-        }
-        let linked = async {
+        let linked = ways(&members, &peering.connected());
+        linking.send_if_modified(|held| {
+            let moved = *held != linked;
+            if moved {
+                *held = linked;
+            }
+            moved
+        });
+        let relinked = async {
             match changes.is_empty() {
                 true => std::future::pending::<()>().await,
                 false => {
@@ -438,12 +434,11 @@ async fn ways_back(
             }
         };
         tokio::select! {
-            () = linked => {}
+            () = relinked => {}
             moved = dialing.changed() => {
                 if moved.is_err() {
                     return;
                 }
-                back.send_modify(|way| *way += 1);
             }
         }
     }

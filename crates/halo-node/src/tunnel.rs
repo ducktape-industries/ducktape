@@ -1,12 +1,12 @@
 //! A halo's one way to its network: a Unix socket in its workspace whose every connection goes
-//! over halo to a member on the `ducktape/halo` lane, trying the members in the order its round set;
-//! while no member has a way to it (no link, a link that broke) it holds the connection until one comes back.
+//! over halo to a member on the `ducktape/halo` lane, trying the members that hold a link now in the
+//! order its round set; while none does, or none takes it, it holds the connection until its ways change.
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use commonware_cryptography::ed25519::PublicKey;
-use halo::{Class, Links, Plane};
+use halo::{Class, Linked, Links, Plane};
 use halo_lane::LANE as HALO_LANE;
 use node_client::Client;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -48,8 +48,7 @@ impl Tunnel {
     pub(crate) fn serve(
         self,
         plane: Plane<Arc<Links>>,
-        dialing: watch::Receiver<Vec<PublicKey>>,
-        back: watch::Receiver<u64>,
+        linked: watch::Receiver<Vec<Way>>,
     ) -> std::io::Result<watch::Receiver<Option<PublicKey>>> {
         let listener = UnixListener::from_std(self.listener)?;
         let (passing, through) = watch::channel(None);
@@ -58,8 +57,7 @@ impl Tunnel {
             plane,
             self.class,
             Ways {
-                dialing,
-                back,
+                linked,
                 passing: Arc::new(passing),
             },
         ));
@@ -67,10 +65,28 @@ impl Tunnel {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Way {
+    pub(crate) member: PublicKey,
+    pub(crate) since_ms: u64,
+}
+
+pub(crate) fn ways(dialing: &[PublicKey], connected: &[Linked]) -> Vec<Way> {
+    dialing
+        .iter()
+        .filter_map(|member| {
+            let link = connected.iter().find(|link| link.key == *member)?;
+            Some(Way {
+                member: member.clone(),
+                since_ms: link.since_ms,
+            })
+        })
+        .collect()
+}
+
 #[derive(Clone)]
 struct Ways {
-    dialing: watch::Receiver<Vec<PublicKey>>,
-    back: watch::Receiver<u64>,
+    linked: watch::Receiver<Vec<Way>>,
     passing: Arc<watch::Sender<Option<PublicKey>>>,
 }
 
@@ -122,13 +138,12 @@ where
     S: AsyncRead + AsyncWrite,
 {
     loop {
-        let mark = *ways.back.borrow_and_update();
-        let members = match ways.dialing.wait_for(|members| !members.is_empty()).await {
-            Ok(members) => members.clone(),
+        let linked = match ways.linked.wait_for(|linked| !linked.is_empty()).await {
+            Ok(linked) => linked.clone(),
             Err(_) => return,
         };
         let mut answered = false;
-        for member in members {
+        for Way { member, .. } in linked {
             let stream = match open(member.clone()).await {
                 Ok(stream) => stream,
                 Err(error) => {
@@ -170,7 +185,7 @@ where
             }
             return;
         }
-        if answered || ways.back.wait_for(|way| *way != mark).await.is_err() {
+        if answered || ways.linked.changed().await.is_err() {
             return;
         }
     }

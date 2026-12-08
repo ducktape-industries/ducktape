@@ -7,7 +7,8 @@ use axum::routing::get;
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
 use futures::StreamExt as _;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use halo::Path as LinkPath;
+use std::sync::atomic::{AtomicU32, Ordering};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio_tungstenite::tungstenite;
 
@@ -21,6 +22,35 @@ async fn pushed(upgrade: WebSocketUpgrade) -> impl IntoResponse {
     upgrade.on_upgrade(|mut socket| async move {
         let _ = socket.send(Message::Binary(vec![7u8].into())).await;
     })
+}
+
+fn member(seed: u64) -> PublicKey {
+    PrivateKey::from_seed(seed).public_key()
+}
+
+fn way(member: &PublicKey, since_ms: u64) -> Way {
+    Way {
+        member: member.clone(),
+        since_ms,
+    }
+}
+
+fn linked_since(key: &PublicKey, since_ms: u64) -> Linked {
+    Linked {
+        key: key.clone(),
+        member: true,
+        path: LinkPath::Relayed,
+        since_ms,
+    }
+}
+
+fn through_ways(linked: watch::Receiver<Vec<Way>>) -> (Ways, watch::Receiver<Option<PublicKey>>) {
+    let (passing, through) = watch::channel(None);
+    let ways = Ways {
+        linked,
+        passing: Arc::new(passing),
+    };
+    (ways, through)
 }
 
 #[test]
@@ -63,47 +93,80 @@ async fn a_client_over_a_unix_socket_reaches_its_node_by_http_and_by_websocket()
     let _ = std::fs::remove_file(&path);
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_connection_no_member_takes_is_held_until_a_way_back_opens_and_then_piped() {
+#[test]
+fn the_ways_are_the_dialed_members_that_hold_a_link_in_dial_order() {
+    let [first, unlinked, last] = [1, 2, 3].map(member);
+    let connected = [linked_since(&last, 7), linked_since(&first, 5)];
+    let dialing = [first.clone(), unlinked, last.clone()];
+    assert_eq!(
+        ways(&dialing, &connected),
+        vec![way(&first, 5), way(&last, 7)]
+    );
+    assert_eq!(ways(&dialing, &[]), Vec::new());
+}
+
+#[tokio::test]
+async fn a_held_connection_goes_through_the_member_that_links_and_never_dials_one_that_holds_none()
+{
     let (mut asker, local) = UnixStream::pair().unwrap();
-    let member = PrivateKey::from_seed(1).public_key();
-    let (_order, dialing) = watch::channel(vec![member.clone()]);
-    let (way, back) = watch::channel(0u64);
-    let (passing, through) = watch::channel(None);
+    let [unlinked, relinked] = [1, 2].map(member);
+    let (linking, linked) = watch::channel(Vec::new());
+    let (ways_through, through) = through_ways(linked);
     let (mut near, far) = tokio::io::duplex(64);
     let far = Arc::new(std::sync::Mutex::new(Some(far)));
-    let linked = Arc::new(AtomicBool::new(false));
-    let opens = Arc::new(AtomicU32::new(0));
+    let opened = Arc::new(std::sync::Mutex::new(Vec::new()));
     let open = {
-        let (far, linked, opens) = (far.clone(), linked.clone(), opens.clone());
-        move |_: PublicKey| {
-            let (far, linked, opens) = (far.clone(), linked.clone(), opens.clone());
+        let (far, opened, unlinked) = (far.clone(), opened.clone(), unlinked.clone());
+        move |to: PublicKey| {
+            let (far, opened, unlinked) = (far.clone(), opened.clone(), unlinked.clone());
             async move {
-                opens.fetch_add(1, Ordering::SeqCst);
-                match linked.load(Ordering::SeqCst) {
-                    true => Ok(far.lock().unwrap().take().unwrap()),
-                    false => Err(halo::transport::Error::Unreachable(
-                        PrivateKey::from_seed(1).public_key(),
-                    )),
+                opened.lock().unwrap().push(to.clone());
+                if to == unlinked {
+                    std::future::pending::<()>().await;
                 }
+                Ok::<_, halo::transport::Error>(far.lock().unwrap().take().unwrap())
             }
         }
     };
-    let ways = Ways {
-        dialing,
-        back,
-        passing: Arc::new(passing),
+    tokio::spawn(piped(local, open, ways_through));
+    let dialing = [unlinked, relinked.clone()];
+    linking.send_replace(ways(&dialing, &[linked_since(&relinked, 1)]));
+    asker.write_all(b"heads").await.unwrap();
+    let mut heard = [0u8; 5];
+    near.read_exact(&mut heard).await.unwrap();
+    assert_eq!(&heard, b"heads");
+    assert_eq!(*opened.lock().unwrap(), vec![relinked.clone()]);
+    assert_eq!(*through.borrow(), Some(relinked));
+}
+
+#[tokio::test]
+async fn a_way_that_fails_is_tried_again_once_its_member_links_anew() {
+    let (mut asker, local) = UnixStream::pair().unwrap();
+    let member = member(1);
+    let (linking, linked) = watch::channel(vec![way(&member, 1)]);
+    let (ways_through, through) = through_ways(linked);
+    let (mut near, far) = tokio::io::duplex(64);
+    let far = Arc::new(std::sync::Mutex::new(Some(far)));
+    let opens = Arc::new(AtomicU32::new(0));
+    let (tried, mut first_tried) = watch::channel(false);
+    let open = {
+        let (far, opens, tried) = (far.clone(), opens.clone(), Arc::new(tried));
+        move |to: PublicKey| {
+            let (far, opens, tried) = (far.clone(), opens.clone(), tried.clone());
+            async move {
+                let first = opens.fetch_add(1, Ordering::SeqCst) == 0;
+                if first {
+                    tried.send_replace(true);
+                    return Err(halo::transport::Error::Unreachable(to));
+                }
+                Ok(far.lock().unwrap().take().unwrap())
+            }
+        }
     };
-    tokio::spawn(piped(local, open, ways));
-    tokio::time::sleep(halo::quic::IDLE * 10).await;
-    assert_eq!(
-        opens.load(Ordering::SeqCst),
-        1,
-        "no way back, no second try"
-    );
+    tokio::spawn(piped(local, open, ways_through));
+    first_tried.wait_for(|tried| *tried).await.unwrap();
     assert_eq!(*through.borrow(), None);
-    linked.store(true, Ordering::SeqCst);
-    way.send_modify(|way| *way += 1);
+    linking.send_replace(vec![way(&member, 2)]);
     asker.write_all(b"ping").await.unwrap();
     let mut heard = [0u8; 4];
     near.read_exact(&mut heard).await.unwrap();
@@ -112,13 +175,12 @@ async fn a_connection_no_member_takes_is_held_until_a_way_back_opens_and_then_pi
     assert_eq!(*through.borrow(), Some(member));
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_member_that_refuses_the_stream_answers_and_the_connection_closes() {
     let (mut asker, local) = UnixStream::pair().unwrap();
-    let member = PrivateKey::from_seed(1).public_key();
-    let (_order, dialing) = watch::channel(vec![member.clone()]);
-    let (_way, back) = watch::channel(0u64);
-    let (passing, through) = watch::channel(None);
+    let member = member(1);
+    let (_linking, linked) = watch::channel(vec![way(&member, 1)]);
+    let (ways_through, through) = through_ways(linked);
     let refused = member.clone();
     let open = move |_: PublicKey| {
         let member = refused.clone();
@@ -129,12 +191,7 @@ async fn a_member_that_refuses_the_stream_answers_and_the_connection_closes() {
             })
         }
     };
-    let ways = Ways {
-        dialing,
-        back,
-        passing: Arc::new(passing),
-    };
-    piped(local, open, ways).await;
+    piped(local, open, ways_through).await;
     let mut heard = Vec::new();
     assert_eq!(asker.read_to_end(&mut heard).await.unwrap(), 0);
     assert_eq!(*through.borrow(), None);
@@ -142,15 +199,9 @@ async fn a_member_that_refuses_the_stream_answers_and_the_connection_closes() {
 
 #[tokio::test]
 async fn a_second_connection_through_the_same_member_tells_no_new_way_through() {
-    let member = PrivateKey::from_seed(1).public_key();
-    let (_order, dialing) = watch::channel(vec![member.clone()]);
-    let (_way, back) = watch::channel(0u64);
-    let (passing, mut through) = watch::channel(None);
-    let ways = Ways {
-        dialing,
-        back,
-        passing: Arc::new(passing),
-    };
+    let member = member(1);
+    let (_linking, linked) = watch::channel(vec![way(&member, 1)]);
+    let (ways_through, mut through) = through_ways(linked);
     let (_first_near, first_far) = tokio::io::duplex(64);
     let (mut second_near, second_far) = tokio::io::duplex(64);
     let fars = Arc::new(std::sync::Mutex::new(vec![second_far, first_far]));
@@ -159,11 +210,11 @@ async fn a_second_connection_through_the_same_member_tells_no_new_way_through() 
         async move { Ok::<_, halo::transport::Error>(fars.lock().unwrap().pop().unwrap()) }
     };
     let (_first_asker, first_local) = UnixStream::pair().unwrap();
-    tokio::spawn(piped(first_local, open.clone(), ways.clone()));
+    tokio::spawn(piped(first_local, open.clone(), ways_through.clone()));
     through.changed().await.unwrap();
     assert_eq!(*through.borrow_and_update(), Some(member.clone()));
     let (mut second_asker, second_local) = UnixStream::pair().unwrap();
-    tokio::spawn(piped(second_local, open, ways));
+    tokio::spawn(piped(second_local, open, ways_through));
     second_asker.write_all(b"asked").await.unwrap();
     let mut heard = [0u8; 5];
     second_near.read_exact(&mut heard).await.unwrap();
