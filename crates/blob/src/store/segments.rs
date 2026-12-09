@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use abi::{BlobHeader, BlobId};
 use borsh::{BorshDeserialize, BorshSerialize};
 
+use super::index::{Index, Slot};
 use super::{
     Error, Result, Usage, framed_len, gone, not_kept, read_at, synced_dir, verified, window,
     write_at,
@@ -511,7 +512,7 @@ struct Segment {
     tombs: u64,
     whole: u64,
     damaged: Option<u64>,
-    held: BTreeMap<u64, BlobId>,
+    held: BTreeMap<u64, Slot>,
     kept_tombs: BTreeMap<u64, Put>,
     targeted_by: HashSet<Put>,
     left_by: HashSet<BlobId>,
@@ -831,7 +832,7 @@ pub(super) struct Log {
     dir: PathBuf,
     segment_bytes: u64,
     next: Arc<AtomicU64>,
-    index: HashMap<BlobId, Held>,
+    index: Index<Held>,
     tombs: HashMap<Put, Kept>,
     left: HashMap<BlobId, Vec<u64>>,
     kinds: Vec<String>,
@@ -881,7 +882,7 @@ impl Log {
             dir: dir.to_path_buf(),
             segment_bytes,
             next: Arc::new(AtomicU64::new(next)),
-            index: HashMap::new(),
+            index: Index::default(),
             tombs: HashMap::new(),
             left: HashMap::new(),
             kinds: Vec::new(),
@@ -1282,13 +1283,16 @@ impl Log {
         segment.live += logged.size();
         segment.records += 1;
         segment.whole += u64::from(logged.unframed());
-        if let Some(Held::Logged(old)) = self.index.insert(id, Held::Logged(logged)) {
+        let (slot, old) = self.index.insert(id, Held::Logged(logged));
+        if let Some(Held::Logged(old)) = old {
             self.dropped(&old);
             if old.origin == logged.origin {
                 self.stray(id, old.origin, old.segment);
             }
         }
-        self.segment_mut(logged.segment).held.insert(logged.at, id);
+        self.segment_mut(logged.segment)
+            .held
+            .insert(logged.at, slot);
     }
 
     fn dropped(&mut self, old: &Logged) {
@@ -1407,7 +1411,7 @@ impl Log {
     }
 
     pub(super) fn ids(&self) -> Vec<BlobId> {
-        self.index.keys().copied().collect()
+        self.index.iter().map(|(id, _)| *id).collect()
     }
 
     fn chain(&self, logged: &Logged) -> Vec<Link> {
@@ -1494,11 +1498,11 @@ impl Log {
                     }
                     _ => segment.held.range(..),
                 };
-                for (at, id) in held {
+                for (at, slot) in held {
                     if page.ids.len() >= limit {
                         return page;
                     }
-                    page.ids.push(*id);
+                    page.ids.push(*self.index.entry(*slot).0);
                     *place = Some((*n, *at));
                 }
                 let reached = place.is_none_or(|(at_segment, _)| at_segment < *n);
@@ -1864,8 +1868,8 @@ impl Log {
             .segment(n)
             .held
             .values()
-            .filter_map(|id| match self.index.get(id) {
-                Some(Held::Logged(logged)) if logged.segment == n => Some((*id, *logged)),
+            .filter_map(|slot| match self.index.entry(*slot) {
+                (id, Held::Logged(logged)) if logged.segment == n => Some((*id, *logged)),
                 _ => None,
             })
             .collect();
@@ -2101,7 +2105,7 @@ impl Log {
     pub(super) fn indexed(&self) -> Indexed {
         let mut from_maps = BTreeSet::new();
         let mut from_segments = BTreeSet::new();
-        for (id, held) in &self.index {
+        for (id, held) in self.index.iter() {
             if let Held::Logged(logged) = held {
                 from_maps.insert(format!("record {} {} {id:?}", logged.segment, logged.at));
             }
@@ -2118,7 +2122,8 @@ impl Log {
             }
         }
         for (n, segment) in &self.segments {
-            for (at, id) in &segment.held {
+            for (at, slot) in &segment.held {
+                let (id, _) = self.index.entry(*slot);
                 from_segments.insert(format!("record {n} {at} {id:?}"));
             }
             for (at, put) in &segment.kept_tombs {

@@ -3,6 +3,7 @@
 // against their id once, as they are kept or moved in; a record's read checks only its checksums.
 
 mod frames;
+mod index;
 mod pack;
 #[cfg(test)]
 mod packing_tests;
