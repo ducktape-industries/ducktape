@@ -35,7 +35,9 @@ pub struct Submission {
 
 impl Submission {
     pub fn id(&self) -> SubmissionId {
-        Sha256::digest(crate::encode(self)).into()
+        let mut hasher = Sha256::new();
+        borsh::to_writer(&mut hasher, self).expect("hashing an in-memory value cannot fail");
+        hasher.finalize().into()
     }
 }
 

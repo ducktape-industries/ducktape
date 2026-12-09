@@ -207,6 +207,7 @@ fn execute(cli: Cli) -> Result<(), String> {
                 cli.relay,
                 None,
             )
+            .map_err(|ended| ended.to_string())
         }
     }
 }

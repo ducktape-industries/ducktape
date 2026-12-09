@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use abi::role::halo::{Confined, Kept, Phase, RunOutcome};
+use abi::role::halo::{Confined, KeptFiles, Phase, RunOutcome};
 use tokio::sync::{oneshot, watch};
 
 use super::backend::{self, Forge, Outputs, Workload, Wrapping};
@@ -16,7 +16,7 @@ use super::{Machine, Talk, out};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Heard {
     Phase(Phase),
-    Kept(Kept),
+    Kept(KeptFiles),
     LetGo,
 }
 
@@ -61,12 +61,12 @@ fn outcome_of(outcome: Outcome) -> RunOutcome {
 }
 
 fn errored(line: String) -> Heard {
-    Heard::Kept(Kept {
+    Heard::Kept(KeptFiles {
         outcome: RunOutcome::Errored,
         exit_code: None,
         line,
         tail: String::new(),
-        changes: Vec::new(),
+        files: Vec::new(),
         outputs: Vec::new(),
         unpacked: Vec::new(),
     })
@@ -334,19 +334,19 @@ async fn finished(
     .unwrap_or_else(|error| format!("the log's last lines were not read: {error}"));
     let with_out = workload.outputs == Outputs::Files;
     match out::written(talk, &dir, &workload.keep, &confined.packs, packs, with_out).await {
-        Ok((changes, refused)) => {
+        Ok((files, refused)) => {
             unpacked.extend(refused);
-            Heard::Kept(Kept {
+            Heard::Kept(KeptFiles {
                 outcome: outcome_of(outcome),
                 exit_code,
                 line: unpacked_summary(line, &unpacked),
                 tail,
-                changes,
+                files,
                 outputs,
                 unpacked,
             })
         }
-        Err(error) => Heard::Kept(Kept {
+        Err(error) => Heard::Kept(KeptFiles {
             outcome: outcome_of(decide::unkept(outcome)),
             exit_code,
             line: format!(
@@ -354,7 +354,7 @@ async fn finished(
                 Unsaid::why(error)
             ),
             tail,
-            changes: Vec::new(),
+            files: Vec::new(),
             outputs,
             unpacked,
         }),

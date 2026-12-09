@@ -444,7 +444,7 @@ async fn receipted<E: Context>(pool: &mut Pool<E>, receipt: Receipt) -> Flow {
         Some(frame) => {
             let reposted = Reposted::of(&own(pool, frame.clone()).await);
             if reposted == Reposted::Retaken {
-                pool.relay.send([frame.as_slice()]);
+                pool.relay.send([bytes::Bytes::from(frame)]);
             }
             reposted
         }
@@ -456,7 +456,7 @@ async fn receipted<E: Context>(pool: &mut Pool<E>, receipt: Receipt) -> Flow {
     match own(pool, fresh.clone()).await {
         Ok(Ok(Taken::New(_))) => {
             pool.posts.posted(bundle, fresh.clone());
-            pool.relay.send([fresh.as_slice()]);
+            pool.relay.send([bytes::Bytes::from(fresh)]);
         }
         Ok(Ok(Taken::Held(_))) | Err(_) => {}
         Ok(Err(refusal)) => tracing::debug!(
@@ -474,7 +474,7 @@ fn offered<E: Context>(pool: &mut Pool<E>, offer: Offer) -> Flow {
         Offer::Due => pool.based.mempool.reoffer(),
         Offer::Every => pool.based.mempool.reoffer_all(),
     };
-    pool.relay.send(frames.iter().map(Vec::as_slice));
+    pool.relay.send(frames);
     Flow::Pooling
 }
 

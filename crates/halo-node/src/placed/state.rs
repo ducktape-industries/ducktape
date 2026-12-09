@@ -5,7 +5,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use abi::Roles;
-use abi::role::halo::{CODES, OPTIONAL, SLOTS};
+use abi::role::halo::{GRANTS, OPTIONAL, SLOTS};
 use futures::StreamExt as _;
 use node_client::wire::{Pushed, capabilities};
 use tokio::sync::{mpsc, watch};
@@ -205,9 +205,7 @@ fn ws_failed(error: &tokio_tungstenite::tungstenite::Error) -> Failed {
     use tokio_tungstenite::tungstenite::Error as Ws;
     match error {
         Ws::Http(response) => failed_with(response.status().as_u16()),
-        Ws::Io(_) | Ws::ConnectionClosed | Ws::AlreadyClosed | Ws::Protocol(_) => {
-            Failed::NodeAway
-        }
+        Ws::Io(_) | Ws::ConnectionClosed | Ws::AlreadyClosed | Ws::Protocol(_) => Failed::NodeAway,
         _ => Failed::Refused,
     }
 }
@@ -264,10 +262,20 @@ fn following(
     }
     drop(held);
     let halo = halo?;
-    let placed = placed(served.clone(), halo.clone(), halo_prefixes(me), moved.clone());
+    let placed = placed(
+        served.clone(),
+        halo.clone(),
+        halo_prefixes(me),
+        moved.clone(),
+    );
+    let roster = super::query::ROSTER.to_owned();
+    let coded = self::placed(served.clone(), roster, vec![Vec::new()], moved.clone());
     let ended = ended.clone();
     let task = tokio::spawn(async move {
-        let why = placed.await;
+        let why = tokio::select! {
+            why = placed => why,
+            why = coded => why,
+        };
         let _ = ended.send(why);
     });
     Some(Following {
@@ -279,7 +287,7 @@ fn following(
 fn halo_prefixes(me: &[u8]) -> Vec<Vec<u8>> {
     vec![
         keyed(SLOTS.as_bytes(), me),
-        CODES.as_bytes().to_vec(),
+        GRANTS.as_bytes().to_vec(),
         OPTIONAL.as_bytes().to_vec(),
     ]
 }

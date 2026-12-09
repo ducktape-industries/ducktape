@@ -95,6 +95,9 @@ fn an_explicit_lacks_after_a_reset_does_not_erase_the_failed_answer() {
             Err(super::super::Missed::Unreached(unreached)) => unreached,
             other => panic!("a member that reset may still hold the blob: {other:?}"),
         };
-        assert_eq!(unreached.into_keys().collect::<Vec<_>>(), vec![reset_seat.key]);
+        assert_eq!(
+            unreached.into_keys().collect::<Vec<_>>(),
+            vec![reset_seat.key]
+        );
     });
 }

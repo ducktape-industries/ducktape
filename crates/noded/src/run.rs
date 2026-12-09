@@ -332,10 +332,12 @@ pub fn invite(identity: &PrivateKey, grant: Grant) -> Invite {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run<'a, E: Context>(
     context: E,
     workspace: &'a Workspace,
     logs: Logs,
+    web: node_home::Web,
     listen: Listen,
     halo: HaloConfig,
     load: LoadConfig,
@@ -343,22 +345,27 @@ pub fn run<'a, E: Context>(
 ) -> Boxed<'a, Result<Running<E>>> {
     Box::pin(async move {
         let listeners = listen.bind()?;
-        start(context, workspace, logs, listeners, halo, load, cadence).await
+        start(
+            context, workspace, logs, web, listeners, halo, load, cadence,
+        )
+        .await
     })
 }
 
 /// `run` on sockets the caller bound.
+#[allow(clippy::too_many_arguments)]
 pub fn run_on<'a, E: Context>(
     context: E,
     workspace: &'a Workspace,
     logs: Logs,
+    web: node_home::Web,
     listeners: Listeners,
     halo: HaloConfig,
     load: LoadConfig,
     cadence: Cadence,
 ) -> Boxed<'a, Result<Running<E>>> {
     Box::pin(start(
-        context, workspace, logs, listeners, halo, load, cadence,
+        context, workspace, logs, web, listeners, halo, load, cadence,
     ))
 }
 
@@ -562,10 +569,12 @@ async fn opened<E: Context>(
     Ok(joined.node)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn start<E: Context>(
     context: E,
     workspace: &Workspace,
     logs: Logs,
+    web: node_home::Web,
     listeners: Listeners,
     halo: HaloConfig,
     load: LoadConfig,
@@ -845,6 +854,7 @@ async fn start<E: Context>(
             height: tip.height,
         },
         dir: workspace.dir().to_path_buf(),
+        web,
         counting,
         activity,
         logs,

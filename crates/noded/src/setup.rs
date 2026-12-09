@@ -70,6 +70,7 @@ pub async fn set_up<E: Context>(
     halo: SocketAddr,
     programs: &Programs,
     code: SetupCode,
+    web: node_home::Web,
 ) -> Result<SetUp> {
     let identity = workspace.identity_or_create(&mut context)?;
     let node = identity.public_key().as_ref().to_vec();
@@ -77,11 +78,10 @@ pub async fn set_up<E: Context>(
     let listener = tokio::net::TcpListener::from_std(http)?;
     let (asks, mut asked) = mpsc::channel::<Asked>(1);
     let channel = Channel { code, asks };
-    let app = Router::new()
+    let routes = Router::new()
         .route(route::SETUP, post(answer))
-        .fallback_service(node_home::page_service(workspace.dir()))
-        .with_state(channel)
-        .layer(node_home::cors());
+        .with_state(channel);
+    let app = web.served(routes).layer(node_home::cors());
     let (stop, stopping) = oneshot::channel::<()>();
     let serving = tokio::spawn(async move {
         let stopped = async {

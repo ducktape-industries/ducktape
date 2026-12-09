@@ -4127,6 +4127,7 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "arc-swap",
+ "axum",
  "borsh",
  "bytes",
  "commonware-codec",
@@ -4134,6 +4135,7 @@ dependencies = [
  "commonware-runtime",
  "ducklink",
  "hex",
+ "node-client",
  "node-seal",
  "rand_core 0.10.1",
  "reqwest 0.12.28",
@@ -4145,6 +4147,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "toml 0.8.23",
+ "tower",
  "tower-http",
  "tracing",
  "tracing-subscriber",

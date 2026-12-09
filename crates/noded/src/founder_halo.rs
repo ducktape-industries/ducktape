@@ -157,7 +157,18 @@ async fn served<E: Context>(daemon: &Daemon<E>, ready: Ready) -> Result<()> {
     } = ready;
     let (listed, mut listing) = watch::channel(false);
     let context = daemon.context.child("founder_halo");
-    let serving = halo_node::serve(&context, home, halo_node, http, None, udp, listed, hold, None);
+    let serving = halo_node::serve(
+        &context,
+        home,
+        halo_node,
+        http,
+        None,
+        udp,
+        listed,
+        hold,
+        None,
+        node_home::Web::unnamed(),
+    );
     tokio::pin!(serving);
     let heard = tokio::select! {
         ended = &mut serving => return ended.map_err(halo_failed),

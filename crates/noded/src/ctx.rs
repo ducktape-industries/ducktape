@@ -93,7 +93,7 @@ impl<E: Context> Ctx<E> {
         frame: Vec<u8>,
         preconfirm: Preconfirm,
     ) -> Result<std::result::Result<Taken, Refusal>> {
-        let checked = match self.daemon.admit(frame.clone()).await? {
+        let checked = match self.daemon.admit(frame.into()).await? {
             Ok(checked) => checked,
             Err(refusal) => return Ok(Err(refusal)),
         };
@@ -105,9 +105,10 @@ impl<E: Context> Ctx<E> {
                 checked.submission().anchor.height,
             )
             .await?;
+        let relayed = checked.shared();
         let taken = self.daemon.take(checked, Source::Client, preconfirm).await;
         if let Ok(Ok(Taken::New(_))) = &taken {
-            self.daemon.relay.send([frame.as_slice()]);
+            self.daemon.relay.send([relayed]);
         }
         taken
     }

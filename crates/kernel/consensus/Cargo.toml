@@ -38,3 +38,8 @@ fixture-valset = { path = "../fixtures/valset" }
 fixture-wasm = { workspace = true }
 tempfile = { workspace = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[[test]]
+name = "cluster"
+path = "tests/cluster/main.rs"
+test = false

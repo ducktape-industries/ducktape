@@ -38,6 +38,9 @@ while read -r path sha256; do
   (cd "$tmp/deb" && "$new/bin/zig" ar x "$deb")
   tar -xf "$tmp/deb"/data.tar.* -C "$new/sysroot"
 done < "$core/ops/toolchain/sysroot.debs"
+find "$new/sysroot" -type l -lname '/*' | while read -r link; do
+  ln -sfn "$(realpath -sm --relative-to="${link%/*}" "$new/sysroot$(readlink "$link")")" "$link"
+done
 for arch in x86_64 aarch64; do
   for floor in $glibcs; do
     for compiler in cc c++; do

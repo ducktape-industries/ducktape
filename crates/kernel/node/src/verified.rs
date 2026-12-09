@@ -87,8 +87,8 @@ impl Verified {
     }
 }
 
-pub(crate) fn carried(
-    frames: &[Vec<u8>],
+pub(crate) fn carried<F: AsRef<[u8]> + Sync>(
+    frames: &[F],
     network: &[u8],
     verified: &Verified,
     check: &Check<'_>,
@@ -98,7 +98,11 @@ pub(crate) fn carried(
     let mut found: Vec<Option<Submission>> = Vec::with_capacity(frames.len());
     let mut missed = Vec::new();
     for (index, frame) in frames.iter().enumerate() {
-        let hit = if known { verified.get(frame) } else { None };
+        let hit = if known {
+            verified.get(frame.as_ref())
+        } else {
+            None
+        };
         if hit.is_none() {
             missed.push(index);
         }
@@ -114,15 +118,15 @@ pub(crate) fn carried(
         .collect()
 }
 
-fn checked(
-    frames: &[Vec<u8>],
+fn checked<F: AsRef<[u8]> + Sync>(
+    frames: &[F],
     missed: &[usize],
     check: &Check<'_>,
     threads: usize,
 ) -> Vec<(usize, Option<Submission>)> {
     let each = |part: &[usize]| -> Vec<(usize, Option<Submission>)> {
         part.iter()
-            .map(|&index| (index, check(&frames[index]).ok()))
+            .map(|&index| (index, check(frames[index].as_ref()).ok()))
             .collect()
     };
     let threads = threads.min(missed.len());

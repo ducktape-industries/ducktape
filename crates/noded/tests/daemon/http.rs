@@ -713,6 +713,7 @@ fn a_node_whose_live_socket_is_taken_names_it_and_does_not_start() {
             context,
             &workspace,
             logs,
+            noded::Web::unnamed(),
             listen,
             HaloConfig::default(),
             LoadConfig::default(),

@@ -95,3 +95,23 @@ tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 
 [features]
 testkit = []
+
+[[test]]
+name = "daemon"
+path = "tests/daemon/main.rs"
+test = false
+
+[[test]]
+name = "activity"
+path = "tests/activity.rs"
+test = false
+
+[[test]]
+name = "cors"
+path = "tests/cors.rs"
+test = false
+
+[[test]]
+name = "stop"
+path = "tests/stop.rs"
+test = false

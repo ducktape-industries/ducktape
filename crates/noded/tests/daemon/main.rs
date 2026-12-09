@@ -299,6 +299,7 @@ impl Seat {
                     context,
                     &workspace,
                     logs,
+                    noded::Web::unnamed(),
                     bound,
                     HaloConfig::default(),
                     load,

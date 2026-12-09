@@ -18,6 +18,7 @@ pub const MOST_LISTED: u32 = HISTORY_WINDOW as u32 + 1;
 
 pub mod route {
     pub const STATUS: &str = "/v1/status";
+    pub const ARTIFACT: &str = "/v1/artifact";
     pub const CAPABILITIES: &str = "/v1/capabilities";
     pub const TRAFFIC: &str = "/v1/traffic";
     pub const STORAGE: &str = "/v1/storage";
@@ -85,6 +86,13 @@ pub struct Status {
     /// network's name with to name the chain (`<network>#<salt>`).
     pub genesis: [u8; 32],
     pub roles: abi::Roles,
+}
+
+/// The artifact origin a node's settings name and the page origins its loader takes messages from.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct Artifact {
+    pub origin: String,
+    pub pages: Vec<String>,
 }
 
 impl Status {

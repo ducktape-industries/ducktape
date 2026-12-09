@@ -269,7 +269,10 @@ where
     let mut unlisted_parents = Vec::new();
     for id in ids.iter().filter(|id| !cut.contains(id)) {
         let parents = parsed(&commits, id)?.parents;
-        if parents.iter().any(|parent| !listed_commits.contains(parent)) {
+        if parents
+            .iter()
+            .any(|parent| !listed_commits.contains(parent))
+        {
             unlisted_parents.push(*id);
         }
     }
@@ -801,7 +804,15 @@ mod tests {
             .blob_ids()
             .into_iter()
             .map(|id| Ok(framed.get(&id).cloned()));
-        packed(HashKind::Sha1, &fetch, &fetched, planned, arriving, &mut sink).unwrap();
+        packed(
+            HashKind::Sha1,
+            &fetch,
+            &fetched,
+            planned,
+            arriving,
+            &mut sink,
+        )
+        .unwrap();
         let text = String::from_utf8_lossy(&response);
         let info = text.find("shallow-info").expect("a shallow-info section");
         assert!(text[info..].contains(&format!("shallow {merge}")));
@@ -815,7 +826,14 @@ mod tests {
         let framed = framed_of(&store);
         let read = |ids: &[BlobId]| Ok(ids.iter().map(|id| framed.get(id).cloned()).collect());
         let fetch = fetch_of(&[merge], &[root], None);
-        let knowing = listed("p", HashKind::Sha1, &fetch, |r| forge(&store, true, r), read).unwrap();
+        let knowing = listed(
+            "p",
+            HashKind::Sha1,
+            &fetch,
+            |r| forge(&store, true, r),
+            read,
+        )
+        .unwrap();
         let older = |request: Vec<u8>| {
             let boundaries = request[0] != HISTORY
                 && request[0] != SHALLOW

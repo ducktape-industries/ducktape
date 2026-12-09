@@ -1,5 +1,5 @@
 //! The halo as a process, `halo run`: its workspace's key and halo-node.toml, the node API on its
-//! HTTP port, until a signal stops it, and why it ended in a sentence.
+//! HTTP port, until a signal stops it, and how it ended.
 use std::net::{SocketAddr, TcpListener, UdpSocket};
 use std::sync::Arc;
 
@@ -44,6 +44,39 @@ impl Bootstrap {
     }
 }
 
+/// How a halo process ended short of a signal.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Ended {
+    /// Its QUIC endpoint stopped taking links, so whatever runs it starts it afresh.
+    EndpointLost,
+    /// It could not start, or stopped on an error, said in a sentence.
+    Failed(String),
+}
+
+impl std::fmt::Display for Ended {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Ended::EndpointLost => write!(f, "{}", crate::Error::EndpointLost),
+            Ended::Failed(said) => write!(f, "{said}"),
+        }
+    }
+}
+
+impl From<String> for Ended {
+    fn from(said: String) -> Ended {
+        Ended::Failed(said)
+    }
+}
+
+impl From<crate::Error> for Ended {
+    fn from(error: crate::Error) -> Ended {
+        match error {
+            crate::Error::EndpointLost => Ended::EndpointLost,
+            other => Ended::Failed(other.to_string()),
+        }
+    }
+}
+
 pub fn join(workspace: &Workspace, node: String, owner: u64) -> Result<HaloNode, String> {
     let hold = workspace.hold().map_err(said)?;
     let workspace = workspace.clone();
@@ -68,7 +101,7 @@ pub fn run(
     http: Option<TcpListener>,
     relay: Option<SocketAddr>,
     desktop: Option<Arc<dyn crate::Desktop>>,
-) -> Result<(), String> {
+) -> Result<(), Ended> {
     let hold = workspace.hold().map_err(said)?;
     let halo_node = bootstrap.over(workspace.halo_node().map_err(said)?)?;
     let (at, halo) = node_home::settle_sockets(workspace, flags).map_err(said)?;
@@ -84,17 +117,13 @@ pub fn run(
         .clone()
         .or(workspace.settings().map_err(said)?.log);
     let log = log.unwrap_or_else(|| node_home::DEFAULT_LOG.to_string());
+    let pairing = node_home::Pairing::settled(workspace, flags).map_err(said)?;
     let workspace = workspace.clone();
     let runtime = Config::new().with_storage_directory(workspace.runtime_dir());
     Runner::new(runtime).start(|context| async move {
         Logs::install(&log)?;
         let signalled = node_home::signalled().map_err(said)?;
-        if let Some(page) = page {
-            let placed = node_home::place_page(&workspace, page).await;
-            if let Err(error) = placed {
-                tracing::warn!(%error, "the web app is not placed, so the halo serves what it held");
-            }
-        }
+        let web = node_home::Web::start(&workspace, page, pairing);
         println!("http {address}");
         let running = crate::serve(
             &context,
@@ -106,10 +135,29 @@ pub fn run(
             tokio::sync::watch::Sender::new(false),
             hold,
             desktop,
+            web,
         );
         tokio::select! {
-            ran = running => ran.map_err(said),
+            ran = running => ran.map_err(Ended::from),
             () = signalled => Ok(()),
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Ended;
+
+    #[test]
+    fn a_lost_endpoint_ends_apart_from_every_other_error() {
+        assert_eq!(Ended::from(crate::Error::EndpointLost), Ended::EndpointLost);
+        let stopped = Ended::from(crate::Error::Stopped);
+        assert_eq!(stopped, Ended::Failed("the node stopped".to_owned()));
+        let refused = Ended::from("no owner".to_owned());
+        assert_eq!(refused, Ended::Failed("no owner".to_owned()));
+        assert_eq!(
+            Ended::EndpointLost.to_string(),
+            "the halo's QUIC endpoint stopped taking links"
+        );
+    }
 }

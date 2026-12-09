@@ -10,8 +10,8 @@ use crate::run::{HaloConfig, Listen, LoadConfig};
 use crate::{Descriptor, Error, Result, Workspace};
 
 pub use node_home::{
-    ConsensusSettings, CpuList, DEFAULT_HTTP, DEFAULT_LOG, LightSettings, LoadSettings, Settings,
-    permits,
+    ArtifactSettings, ConsensusSettings, CpuList, DEFAULT_HTTP, DEFAULT_LOG, LightSettings,
+    LoadSettings, Settings, permits,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]

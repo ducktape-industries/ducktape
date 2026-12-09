@@ -460,3 +460,13 @@ fn an_unfound_frame_is_in_no_block_only_while_its_node_lists_the_first_block_tha
     assert!(matches!(looked_over(Some(502), 500), Lookup::Unknown));
     assert!(matches!(looked_over(None, 500), Lookup::Unknown));
 }
+
+#[test]
+fn a_guest_signs_only_for_its_own_program_and_the_targets_its_grants_row_names() {
+    let targets = vec!["blobs".to_owned()];
+    assert_eq!(super::unreached("compute", &targets, "compute"), None);
+    assert_eq!(super::unreached("compute", &targets, "blobs"), None);
+    let refused = super::unreached("compute", &targets, "model").unwrap();
+    assert!(refused.contains("model"), "{refused}");
+    assert!(super::unreached("compute", &[], "blobs").is_some());
+}

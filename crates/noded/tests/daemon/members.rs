@@ -390,6 +390,7 @@ fn refused_start(seat: &Seat) -> String {
             context,
             &workspace,
             logs(),
+            noded::Web::unnamed(),
             listeners(),
             HaloConfig::default(),
             LoadConfig::default(),

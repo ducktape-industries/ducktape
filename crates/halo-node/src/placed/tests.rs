@@ -121,7 +121,11 @@ async fn a_broken_head_stream_is_subscribed_again_at_once_and_its_heads_keep_com
         _ = follow(subscribe, &newest, &rejoined) => unreachable!("following never ends"),
         held = read.wait_for(|held| *held == Some(head(8))) => { held.unwrap(); }
     }
-    assert_eq!(*rejoined.borrow(), 2, "each stream that hears a head counts once");
+    assert_eq!(
+        *rejoined.borrow(),
+        2,
+        "each stream that hears a head counts once"
+    );
     let asked = asked.lock().unwrap().clone();
     assert_eq!(asked.len(), 2);
     assert!(asked[1] - asked[0] < halo::quic::IDLE);

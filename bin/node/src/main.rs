@@ -23,8 +23,8 @@ use node::{Frame, Preconfirm};
 use noded::signalled;
 use noded::wire::{Admin, Submitted};
 use noded::{
-    Client, ConsensusSettings, CpuList, Endpoint, HaloConfig, LoadConfig, LoadSettings, Logs,
-    NodeConfig, Settings, Upload, Workspace,
+    ArtifactSettings, Client, ConsensusSettings, CpuList, Endpoint, HaloConfig, LoadConfig,
+    LoadSettings, Logs, NodeConfig, Settings, Upload, Workspace,
 };
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -329,10 +329,28 @@ struct RunArgs {
     programs: Option<PathBuf>,
     #[arg(
         long,
-        help = "the web app this node serves at /, a folder; left out, `web` beside this binary, \
-                else the web app archive this build names, downloaded"
+        help = "the web app this node serves under /app, a folder; left out, `web` beside this binary, \
+                else the web app archive this build names, fetched beside the node's start"
     )]
     web: Option<PathBuf>,
+    #[arg(
+        long,
+        help = setting(
+            "the origin the artifact loader answers on, such as https://artifact.example.org: a request \
+             naming its host gets the loader alone",
+            "artifact.origin"
+        )
+    )]
+    artifact_origin: Option<String>,
+    #[arg(
+        long = "artifact-page",
+        help = setting(
+            "a page origin the artifact loader takes messages from, such as https://example.org; give \
+             one for each page",
+            "artifact.pages"
+        )
+    )]
+    artifact_pages: Vec<String>,
     #[arg(long, help = setting("the socket peers reach over tcp", "listen"))]
     listen: Option<SocketAddr>,
     #[arg(
@@ -614,6 +632,10 @@ impl RunArgs {
                 timeout_retry_ms: self.timeout_retry_ms,
             },
             light: None,
+            artifact: ArtifactSettings {
+                origin: self.artifact_origin,
+                pages: self.artifact_pages,
+            },
         }
     }
 }
@@ -1042,6 +1064,7 @@ fn execute(cli: Cli) -> Result<(), String> {
                     return Ok(());
                 }
             }
+            let pairing = noded::Pairing::settled(&workspace, &flags).sentence()?;
             let mut set_up_http = activated;
             let waiting = workspace.waiting_setup_code().sentence()?;
             if let Some(code) = waiting {
@@ -1050,6 +1073,7 @@ fn execute(cli: Cli) -> Result<(), String> {
                     code,
                     programs,
                     page.as_ref(),
+                    pairing.clone(),
                     &flags,
                     set_up_http,
                 );
@@ -1070,12 +1094,13 @@ fn execute(cli: Cli) -> Result<(), String> {
             Runner::new(runtime).start(|context| async move {
                 let logs = Logs::install(&config.log)?;
                 let mut signalled = Box::pin(signalled().sentence()?);
-                served_page(&workspace, page.as_ref()).await;
+                let web = noded::Web::start(&workspace, page.as_ref(), pairing);
                 let listeners = config.listen.bind_over(set_up_http).sentence()?;
                 let starting = noded::run_on(
                     context,
                     &workspace,
                     logs,
+                    web,
                     listeners,
                     config.halo,
                     config.load,
@@ -1869,6 +1894,7 @@ fn set_up_first(
     code: noded::SetupCode,
     programs: Option<PathBuf>,
     page: Option<&noded::Page>,
+    pairing: Option<noded::Pairing>,
     flags: &Settings,
     activated: Option<std::net::TcpListener>,
 ) -> Result<SetUpEnded, String> {
@@ -1887,13 +1913,14 @@ fn set_up_first(
     let ended = Runner::new(runtime_config(workspace)).start(|context| async move {
         Logs::install(&log)?;
         let mut signalled = Box::pin(signalled().sentence()?);
-        let served = served_page(workspace, page).await;
+        let web = noded::Web::start(workspace, page, pairing);
+        let served = web.placement() != noded::Placement::Unnamed;
         let code_shown = code.to_string();
         print!(
             "{}",
             waiting_to_be_set_up(&ink, &address, &code_shown, served)
         );
-        let setting_up = noded::set_up(context, workspace, http, halo, &programs, code);
+        let setting_up = noded::set_up(context, workspace, http, halo, &programs, code, web);
         let ended = tokio::select! {
             set_up = setting_up => Some(set_up),
             () = &mut signalled => None,
@@ -1929,6 +1956,7 @@ fn run_halo_node(
 ) -> Result<(), String> {
     let bootstrap = halo_node::process::Bootstrap::default();
     halo_node::process::run(workspace, page, flags, &bootstrap, http, None, None)
+        .map_err(|ended| ended.to_string())
 }
 
 struct Ink {
@@ -1987,16 +2015,6 @@ fn waiting_to_be_set_up(ink: &Ink, address: &str, code: &str, served: bool) -> S
         ink.bold(code),
         ink.dim("Leave this running. Running it again keeps the same address."),
     )
-}
-
-async fn served_page(workspace: &Workspace, page: Option<&noded::Page>) -> bool {
-    let Some(page) = page else {
-        return noded::page_served(workspace);
-    };
-    if let Err(error) = noded::place_page(workspace, page).await {
-        tracing::warn!(%error, "the web app is not placed, so the node serves what it held");
-    }
-    noded::page_served(workspace)
 }
 
 const WEB_URL: Option<&str> = option_env!("DUCKTAPE_WEB_URL");
@@ -2242,8 +2260,8 @@ mod tests {
     use std::num::NonZeroU64;
 
     use super::{
-        Cli, ConsensusSettings, CpuList, LoadSettings, ProgramsVote, Scheme, Settings, Verb,
-        VoteVerb, WalletVerb, halo_bound,
+        ArtifactSettings, Cli, ConsensusSettings, CpuList, LoadSettings, ProgramsVote, Scheme,
+        Settings, Verb, VoteVerb, WalletVerb, halo_bound,
     };
 
     #[test]
@@ -2544,6 +2562,12 @@ mod tests {
             "2000",
             "--block-cpus",
             "0-5",
+            "--artifact-origin",
+            "https://artifact.example.org",
+            "--artifact-page",
+            "https://example.org",
+            "--artifact-page",
+            "https://pond.example.org",
         ]);
         assert_eq!(
             settings,
@@ -2580,6 +2604,13 @@ mod tests {
                     timeout_retry_ms: Some(2000),
                 },
                 light: None,
+                artifact: ArtifactSettings {
+                    origin: Some("https://artifact.example.org".into()),
+                    pages: vec![
+                        "https://example.org".into(),
+                        "https://pond.example.org".into()
+                    ],
+                },
             }
         );
     }

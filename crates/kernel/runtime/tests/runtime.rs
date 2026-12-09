@@ -6,7 +6,7 @@ use abi::{
 };
 use fixture_probe::{Reply, Step};
 use fixture_wasm::PROBE;
-use runtime::{Fault, Host, Limits, Runtime};
+use runtime::{Fault, Host, Limits, Runtime, Side};
 use sha2::{Digest as _, Sha256};
 
 #[derive(Default)]
@@ -320,6 +320,45 @@ async fn bytes_that_are_not_a_program_do_not_load() {
         )
         .await;
     assert!(matches!(verdict, Err(Fault::Load(_))), "{verdict:?}");
+}
+
+const CHAIN_ONLY: &str = r#"
+(module
+  (memory (export "memory") 1)
+  (func (export "alloc") (param i32) (result i32) i32.const 0)
+  (func (export "call") (param i32 i32) (result i64) unreachable))
+"#;
+
+#[tokio::test]
+async fn the_kernel_calls_call_and_a_node_calls_halo_call_of_the_same_code() {
+    let runtime = Runtime::new(Limits::default());
+    let module = wat::parse_str(CHAIN_ONLY).unwrap();
+    let mut bench = Bench::default();
+    let chain = runtime.load(&module).unwrap();
+    let called = runtime
+        .run(
+            &chain,
+            invocation(ProgramCall::Execute(vec![])),
+            &mut bench,
+            &mut None,
+        )
+        .await;
+    assert!(matches!(called, Err(Fault::Trap(_))), "{called:?}");
+    let placed = runtime.load_as(&module, Side::Placed).unwrap();
+    assert!(!placed.exports(Side::Placed.export()));
+    let unentered = runtime
+        .run(
+            &placed,
+            invocation(ProgramCall::Execute(vec![])),
+            &mut bench,
+            &mut None,
+        )
+        .await;
+    let missing = Fault::Load("program exports no halo_call(ptr, len) -> reply".into());
+    assert!(
+        matches!(&unentered, Err(fault) if fault.to_string().starts_with(&missing.to_string())),
+        "{unentered:?}"
+    );
 }
 
 const RECURSES: &str = r#"

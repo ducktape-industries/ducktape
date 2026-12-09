@@ -4,11 +4,13 @@ pub mod block;
 pub mod frame;
 
 use abi::{BLOCK_BYTES, Refusal, reason};
+use bytes::Bytes;
 
 use block::Block;
 use frame::{Body, Checked};
 
-pub fn admissible(frame: Vec<u8>, network: &[u8]) -> Result<Checked, Refusal> {
+pub fn admissible(frame: impl Into<Bytes>, network: &[u8]) -> Result<Checked, Refusal> {
+    let frame = frame.into();
     carried_whole(&frame)?;
     frame::check(frame, network)
 }

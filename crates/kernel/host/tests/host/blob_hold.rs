@@ -214,14 +214,20 @@ fn a_bundle_its_putter_took_once_a_program_holds_its_blob_lets_that_programs_rel
                 .is_some()
         };
         host.apply(block(4, vec![take(4)])).await.unwrap();
-        assert!(indexed(&host), "no program holds it, so its bundle keeps it");
+        assert!(
+            indexed(&host),
+            "no program holds it, so its bundle keeps it"
+        );
         assert!(host.blobs().has(&id));
         act(&mut host, 5, "probe", vec![hold(id, b"file/chunk")]).await;
         let by_another_account = Submission {
             signer: stranger.to_vec(),
             ..take(6)
         };
-        let other = host.apply(block(6, vec![by_another_account])).await.unwrap();
+        let other = host
+            .apply(block(6, vec![by_another_account]))
+            .await
+            .unwrap();
         assert!(matches!(
             other.submissions[0].outcome,
             Outcome::Applied { .. }
@@ -252,9 +258,8 @@ fn a_putters_release_of_a_kind_drops_its_bundles_claims_and_the_blobs_no_program
             }
         }
         let mut host = found(context, "net", dir.path(), founded).await;
-        let framed = |kind: &str, body: &[u8]| {
-            blobs::Entry::of(&blob::frame(kind, body).unwrap()).unwrap()
-        };
+        let framed =
+            |kind: &str, body: &[u8]| blobs::Entry::of(&blob::frame(kind, body).unwrap()).unwrap();
         let orphan = framed("chunk", b"orphan");
         let kept = framed("chunk", b"kept");
         let code = framed("program", b"code");
@@ -289,7 +294,9 @@ fn a_putters_release_of_a_kind_drops_its_bundles_claims_and_the_blobs_no_program
                 }),
             )
         };
-        host.apply(block(2, vec![receipt, receipting])).await.unwrap();
+        host.apply(block(2, vec![receipt, receipting]))
+            .await
+            .unwrap();
         act(
             &mut host,
             3,
@@ -322,22 +329,40 @@ fn a_putters_release_of_a_kind_drops_its_bundles_claims_and_the_blobs_no_program
             signer: stranger.to_vec(),
             ..release(4, 0, 2)
         };
-        let other = host.apply(block(4, vec![by_another_account])).await.unwrap();
+        let other = host
+            .apply(block(4, vec![by_another_account]))
+            .await
+            .unwrap();
         assert_eq!(abi::decode::<u64>(output(&other.submissions[0])), Ok(0));
         assert!(ids.iter().all(|id| indexed(&host, id)));
-        assert!(host.blobs().has(&orphan.id), "only its putter ends a bundle's custody");
+        assert!(
+            host.blobs().has(&orphan.id),
+            "only its putter ends a bundle's custody"
+        );
         let released = host.apply(block(5, vec![release(5, 0, 1)])).await.unwrap();
         assert_eq!(abi::decode::<u64>(output(&released.submissions[0])), Ok(2));
         assert!(!indexed(&host, &orphan.id));
         assert!(!indexed(&host, &kept.id));
         assert!(indexed(&host, &code.id), "a release names one kind");
-        assert!(host.blobs().has(&orphan.id), "a bundle still receipting names it");
+        assert!(
+            host.blobs().has(&orphan.id),
+            "a bundle still receipting names it"
+        );
         assert!(host.blobs().has(&kept.id), "a program still holds it");
         assert!(host.blobs().has(&code.id));
         let last = host.apply(block(6, vec![release(6, 1, 2)])).await.unwrap();
         assert_eq!(abi::decode::<u64>(output(&last.submissions[0])), Ok(1));
-        assert!(!host.blobs().has(&orphan.id), "its last claim went, so it goes");
-        act(&mut host, 7, "probe", vec![op(HostOp::BlobRelease(kept.id))]).await;
+        assert!(
+            !host.blobs().has(&orphan.id),
+            "its last claim went, so it goes"
+        );
+        act(
+            &mut host,
+            7,
+            "probe",
+            vec![op(HostOp::BlobRelease(kept.id))],
+        )
+        .await;
         assert!(!host.blobs().has(&kept.id));
     });
 }

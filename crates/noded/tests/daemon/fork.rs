@@ -60,6 +60,7 @@ fn start_refusal(fork: &Workspace, listeners: Listeners) -> String {
             context,
             fork,
             logs(),
+            noded::Web::unnamed(),
             listeners,
             HaloConfig::default(),
             LoadConfig::default(),

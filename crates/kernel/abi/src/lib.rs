@@ -1337,6 +1337,10 @@ pub mod role {
             Confined(Confined) = 8,
             /// A confined run that also writes each path `write` names.
             ConfinedWriting(ConfinedWriting) = 9,
+            NextFiles {
+                id: u64,
+                every_ms: Option<u64>,
+            } = 10,
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -1397,6 +1401,44 @@ pub mod role {
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        pub struct KeptFile {
+            pub path: String,
+            pub size: u64,
+            pub chunks: Vec<BlobId>,
+            pub exec: bool,
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        pub struct KeptFiles {
+            pub outcome: RunOutcome,
+            pub exit_code: Option<i32>,
+            pub line: String,
+            pub tail: String,
+            pub files: Vec<KeptFile>,
+            pub outputs: Vec<Output>,
+            pub unpacked: Vec<String>,
+        }
+
+        impl From<KeptFiles> for Kept {
+            fn from(kept: KeptFiles) -> Self {
+                let changes = kept.files.into_iter().map(|file| Chunks {
+                    path: file.path,
+                    size: file.size,
+                    chunks: file.chunks,
+                });
+                Kept {
+                    outcome: kept.outcome,
+                    exit_code: kept.exit_code,
+                    line: kept.line,
+                    tail: kept.tail,
+                    changes: changes.collect(),
+                    outputs: kept.outputs,
+                    unpacked: kept.unpacked,
+                }
+            }
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
         pub struct Ended {
             pub exit_code: Option<i32>,
             pub signal: Option<i32>,
@@ -1421,6 +1463,7 @@ pub mod role {
             Phase(Phase) = 2,
             Kept(Kept) = 3,
             Logged { bytes: u64, line: String } = 4,
+            KeptFiles(KeptFiles) = 6,
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -1859,6 +1902,47 @@ mod tests {
             .collect();
         assert_eq!(bytes, vec![0, 1, 2, 3, 4, 5, 6, 8, 9]);
         assert!(borsh::from_slice::<Capability>(&[7]).is_err());
+    }
+
+    #[test]
+    fn next_files_is_answered_with_kept_files_which_read_as_kept_without_their_modes() {
+        use crate::role::halo::{
+            Chunks, Kept, KeptFile, KeptFiles, ProcessAsk, RunOutcome, Waited,
+        };
+        let next = ProcessAsk::NextFiles {
+            id: 1,
+            every_ms: None,
+        };
+        assert_eq!(borsh::to_vec(&next).unwrap()[0], 10);
+        let script = KeptFile {
+            path: "/shared/x/out/run.sh".into(),
+            size: 3,
+            chunks: Vec::new(),
+            exec: true,
+        };
+        let kept = KeptFiles {
+            outcome: RunOutcome::Passed,
+            exit_code: Some(0),
+            line: "exit code 0".into(),
+            tail: String::new(),
+            files: vec![script],
+            outputs: Vec::new(),
+            unpacked: Vec::new(),
+        };
+        let answered = borsh::to_vec(&Waited::KeptFiles(kept.clone())).unwrap();
+        assert_eq!(answered[0], 6);
+        assert_eq!(
+            borsh::from_slice::<Waited>(&answered).unwrap(),
+            Waited::KeptFiles(kept.clone())
+        );
+        let read = Kept::from(kept);
+        let unmoded = Chunks {
+            path: "/shared/x/out/run.sh".into(),
+            size: 3,
+            chunks: Vec::new(),
+        };
+        assert_eq!(read.changes, vec![unmoded]);
+        assert_eq!(read.line, "exit code 0");
     }
 
     #[test]

@@ -65,8 +65,8 @@ use tokio::sync::watch;
 pub use ::halo_lane::LANE as HALO_LANE;
 pub use carry::{Carry, carry_history, restore_archives, restore_history};
 pub use config::{
-    ConsensusSettings, CpuList, DEFAULT_HTTP, DEFAULT_LOG, LightSettings, LoadSettings, NodeConfig,
-    Resolve, Settings, permits,
+    ArtifactSettings, ConsensusSettings, CpuList, DEFAULT_HTTP, DEFAULT_LOG, LightSettings,
+    LoadSettings, NodeConfig, Resolve, Settings, permits,
 };
 pub use cores::pin_block_threads;
 pub use endpoint::{Endpoint, Scheme};
@@ -82,7 +82,7 @@ pub use node_home::cors;
 pub use node_home::settle_sockets;
 pub use node_home::signalled;
 pub use node_home::{Descriptor, HaloNode, Stamp, Workspace};
-pub use node_home::{Page, page_served, page_service, place_page};
+pub use node_home::{Page, Pairing, Placement, Web};
 pub use node_seal::SetupCode;
 pub use published::{CLIENTS, PUBLISHER, client_record};
 pub use roll::{Rolled, roll};
@@ -196,6 +196,7 @@ pub struct Daemon<E: Context> {
     slowed: health::Slowed,
     started: health::Started,
     dir: std::path::PathBuf,
+    web: node_home::Web,
     counting: storage::Counting,
     activity: activity::Index,
     pub logs: Logs,
@@ -266,7 +267,7 @@ impl<E: Context> Daemon<E> {
         source: Source,
         preconfirm: Preconfirm,
     ) -> Result<std::result::Result<Taken, Refusal>> {
-        let checked = match self.admit(frame).await? {
+        let checked = match self.admit(frame.into()).await? {
             Ok(checked) => checked,
             Err(refusal) => return Ok(Err(refusal)),
         };
@@ -275,7 +276,7 @@ impl<E: Context> Daemon<E> {
 
     pub(crate) async fn admit(
         &self,
-        frame: Vec<u8>,
+        frame: bytes::Bytes,
     ) -> Result<std::result::Result<Checked, Refusal>> {
         let network = self.descriptor.id();
         offload(move || node::admissible(frame, &network)).await

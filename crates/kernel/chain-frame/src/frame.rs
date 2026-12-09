@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
-use abi::chain::{Submission, Tip};
+use abi::chain::{BORSH_LENGTH, Submission, Tip};
 use abi::{Refusal, reason};
 use borsh::{BorshDeserialize, BorshSerialize};
+use bytes::Bytes;
 use commonware_cryptography::{Signer as _, ed25519};
 use keyscheme::KeyScheme;
 
@@ -52,6 +53,17 @@ impl Body {
             target: self.target.clone(),
             payload: self.payload.clone(),
             client: self.client.clone(),
+        }
+    }
+
+    pub fn into_submission(self) -> Submission {
+        Submission {
+            signer: self.signer,
+            anchor: self.anchor,
+            salt: self.salt,
+            target: self.target,
+            payload: self.payload,
+            client: self.client,
         }
     }
 }
@@ -268,6 +280,11 @@ impl Frame {
     }
 
     fn verified(&self, namespace: &[u8], network: &[u8]) -> Result<Submission, Refusal> {
+        self.proven(namespace, network, &self.body.preimage())?;
+        Ok(self.body.submission())
+    }
+
+    fn proven(&self, namespace: &[u8], network: &[u8], preimage: &[u8]) -> Result<(), Refusal> {
         let on_this_network = self.body.network == network;
         if !on_this_network {
             return Err(Refusal::new(
@@ -275,44 +292,49 @@ impl Frame {
                 "the frame names another network",
             ));
         }
-        let bound = self.body.scheme.verify(
-            &self.body.signer,
-            namespace,
-            &self.body.preimage(),
-            &self.proof,
-        );
+        let bound = self
+            .body
+            .scheme
+            .verify(&self.body.signer, namespace, preimage, &self.proof);
         if !bound {
             return Err(Refusal::new(
                 reason::INVALID_INPUT,
                 "the proof does not bind the frame to its signer",
             ));
         }
-        Ok(self.body.submission())
+        Ok(())
     }
 }
 
+fn verified_bytes(bytes: &[u8], namespace: &[u8], network: &[u8]) -> Result<Submission, Refusal> {
+    let frame = Frame::decode(bytes)?;
+    let signed_body_length = bytes.len() - BORSH_LENGTH - frame.proof.len();
+    frame.proven(namespace, network, &bytes[..signed_body_length])?;
+    Ok(frame.body.into_submission())
+}
+
 pub fn verify(bytes: &[u8], network: &[u8]) -> Result<Submission, Refusal> {
-    Frame::decode(bytes)?.verify(network)
+    verified_bytes(bytes, NAMESPACE, network)
 }
 
 pub fn verify_read(bytes: &[u8], network: &[u8]) -> Result<Submission, Refusal> {
-    Frame::decode(bytes)?.verify_read(network)
+    verified_bytes(bytes, READ_NAMESPACE, network)
 }
 
 pub fn verify_query(bytes: &[u8], network: &[u8]) -> Result<Submission, Refusal> {
-    Frame::decode(bytes)?.verify_query(network)
+    verified_bytes(bytes, QUERY_NAMESPACE, network)
 }
 
 pub fn verify_forward(bytes: &[u8], network: &[u8]) -> Result<Submission, Refusal> {
-    Frame::decode(bytes)?.verify_forward(network)
+    verified_bytes(bytes, FORWARD_NAMESPACE, network)
 }
 
 pub fn verify_hold(bytes: &[u8], network: &[u8]) -> Result<Submission, Refusal> {
-    Frame::decode(bytes)?.verify_hold(network)
+    verified_bytes(bytes, HOLD_NAMESPACE, network)
 }
 
 pub fn verify_egress_read(bytes: &[u8], network: &[u8]) -> Result<Submission, Refusal> {
-    Frame::decode(bytes)?.verify_egress_read(network)
+    verified_bytes(bytes, EGRESS_READ_NAMESPACE, network)
 }
 
 #[derive(Clone, Debug)]
@@ -320,7 +342,7 @@ pub struct Checked(Arc<Verdict>);
 
 #[derive(Debug)]
 struct Verdict {
-    frame: Vec<u8>,
+    frame: Bytes,
     network: Vec<u8>,
     submission: Submission,
 }
@@ -328,6 +350,10 @@ struct Verdict {
 impl Checked {
     pub fn frame(&self) -> &[u8] {
         &self.0.frame
+    }
+
+    pub fn shared(&self) -> Bytes {
+        self.0.frame.clone()
     }
 
     pub fn network(&self) -> &[u8] {
@@ -339,7 +365,7 @@ impl Checked {
     }
 }
 
-pub(crate) fn check(frame: Vec<u8>, network: &[u8]) -> Result<Checked, Refusal> {
+pub(crate) fn check(frame: Bytes, network: &[u8]) -> Result<Checked, Refusal> {
     let submission = verify(&frame, network)?;
     let verdict = Verdict {
         frame,
@@ -358,11 +384,13 @@ pub(crate) fn unproven(body: Body, network: &[u8]) -> Result<Checked, Refusal> {
         ));
     }
     let submission = body.submission();
-    let frame = Frame {
-        body,
-        proof: Vec::new(),
-    }
-    .encode();
+    let frame = Bytes::from(
+        Frame {
+            body,
+            proof: Vec::new(),
+        }
+        .encode(),
+    );
     let verdict = Verdict {
         frame,
         network: network.to_vec(),
@@ -370,3 +398,6 @@ pub(crate) fn unproven(body: Body, network: &[u8]) -> Result<Checked, Refusal> {
     };
     Ok(Checked(Arc::new(verdict)))
 }
+
+#[cfg(test)]
+mod tests;

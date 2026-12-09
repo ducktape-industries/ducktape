@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use abi::Receipt;
+use bytes::Bytes;
 use host::{Submission, SubmissionId};
 
 use crate::frame::Checked;
@@ -25,6 +26,10 @@ pub struct Held {
 impl Held {
     pub fn frame(&self) -> &[u8] {
         self.checked.frame()
+    }
+
+    pub fn shared(&self) -> Bytes {
+        self.checked.shared()
     }
 
     pub fn submission(&self) -> &Submission {
@@ -117,15 +122,15 @@ impl Pool {
         }
     }
 
-    pub fn reoffer(&mut self, height: u64) -> Vec<Vec<u8>> {
+    pub fn reoffer(&mut self, height: u64) -> Vec<Bytes> {
         self.offer_where(height, |offer| offer.waited_out(height))
     }
 
-    pub fn reoffer_all(&mut self, height: u64) -> Vec<Vec<u8>> {
+    pub fn reoffer_all(&mut self, height: u64) -> Vec<Bytes> {
         self.offer_where(height, |_| true)
     }
 
-    fn offer_where(&mut self, height: u64, due: impl Fn(&Offer) -> bool) -> Vec<Vec<u8>> {
+    fn offer_where(&mut self, height: u64, due: impl Fn(&Offer) -> bool) -> Vec<Bytes> {
         let mut offered = Vec::new();
         for id in self.arrived.values() {
             let held = self.held.get_mut(id).expect("every arrival is held");
@@ -136,7 +141,7 @@ impl Pool {
                 at: height,
                 sends: offer.sends + 1,
             });
-            offered.push(held.frame().to_vec());
+            offered.push(held.shared());
         }
         offered
     }

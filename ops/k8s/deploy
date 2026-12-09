@@ -1,12 +1,17 @@
 #!/usr/bin/env bash
-# Builds the node image from the source of a ducktape commit, pushes it to the cluster node's registry, and applies a network's node and tunnel.
-# Usage: [CONTEXT=NAME] [HOST=IP [HTTP_PORT=8844] [HALO_PORT=9100]] [EGRESS=FILE] ops/k8s/deploy NETWORK COMMIT [--found]
+# Puts the released ducktape of a core commit in the node image, pushes it to the cluster node's registry, and applies a network's node and tunnel.
+# Usage: [CONTEXT=NAME] [CHANNEL=URL] [HOST=IP [HTTP_PORT=8844] [HALO_PORT=9100]] [EGRESS=FILE] [ARTIFACT_ORIGIN=URL ARTIFACT_PAGES="URL ..."] ops/k8s/deploy NETWORK COMMIT [--found]
 set -euo pipefail
 here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-usage="usage: [CONTEXT=NAME] [HOST=IP [HTTP_PORT=8844] [HALO_PORT=9100]] [EGRESS=FILE] ops/k8s/deploy NETWORK COMMIT [--found]"
+usage="usage: [CONTEXT=NAME] [CHANNEL=URL] [HOST=IP [HTTP_PORT=8844] [HALO_PORT=9100]] [EGRESS=FILE] [ARTIFACT_ORIGIN=URL ARTIFACT_PAGES=\"URL ...\"] ops/k8s/deploy NETWORK COMMIT [--found]"
 network=${1:?$usage}
-commit=$(git -C "$here" rev-parse --verify "${2:?$usage}^{commit}")
+commit=${2:?$usage}
 mode=${3:-}
+if [[ ! "$commit" =~ ^[0-9a-f]{40}$ ]]; then
+  echo "deploy: COMMIT is the full 40-hex core commit a release was built from, not $commit" >&2
+  exit 1
+fi
+channel=${CHANNEL:-https://dl.ducktape.industries/ducktape}
 node=${DEPLOY_NODE:-fabrics@fabrics-1}
 tunnel_port=35311
 tag=${commit:0:12}
@@ -15,6 +20,13 @@ host=${HOST:-}
 http_port=${HTTP_PORT:-8844}
 halo_port=${HALO_PORT:-9100}
 egress=${EGRESS:-}
+artifact=""
+if [ -n "${ARTIFACT_ORIGIN:-}" ]; then
+  artifact=", --artifact-origin, \"$ARTIFACT_ORIGIN\""
+fi
+for page in ${ARTIFACT_PAGES:-}; do
+  artifact="$artifact, --artifact-page, \"$page\""
+done
 if [ -n "$egress" ] && [ "$mode" != --found ]; then
   echo "deploy: EGRESS is written into the claim with --found" >&2
   exit 1
@@ -28,11 +40,28 @@ echo "deploy: $network on context $context" >&2
 stage=$(mktemp -d)
 socket="$stage.ssh"
 trap 'ssh -S "$socket" -O exit "$node" 2>/dev/null; rm -rf "$stage"' EXIT
-mkdir "$stage/src"
-git -C "$(git -C "$here" rev-parse --show-toplevel)" archive "$commit" | tar -x -C "$stage/src"
-"$here/released-ducktape" "$stage/git-remote-duck" >/dev/null
+curl -fsSL "$channel/release.json" -o "$stage/release.json"
+read -r url sha256 < <(python3 - "$stage/release.json" "$commit" "$channel" <<'PY'
+import json
+import sys
+
+record, commit, channel = sys.argv[1:]
+release = json.load(open(record))
+if release.get("commit") != commit:
+    sys.exit(f"deploy: {channel}'s release is of core {release.get('commit')}, not {commit}")
+binary = release.get("binaries", {}).get("linux-x86_64")
+if binary is None:
+    sys.exit(f"deploy: {channel}'s release names no linux-x86_64 ducktape")
+print(binary["url"], binary["sha256"])
+PY
+)
+mkdir "$stage/image"
+curl -fsSL "$url" -o "$stage/image/ducktape"
+echo "$sha256  $stage/image/ducktape" | sha256sum --check --quiet -
+chmod 755 "$stage/image/ducktape"
+echo "deploy: ducktape $sha256 of core $commit from $channel" >&2
 nice -n 19 podman build --file "$here/Containerfile" --build-arg COMMIT="$commit" \
-  --tag "localhost:$tunnel_port/ducktape:$tag" "$stage"
+  --tag "localhost:$tunnel_port/ducktape:$tag" "$stage/image"
 ssh -fN -M -S "$socket" -o ExitOnForwardFailure=yes -L "127.0.0.1:$tunnel_port:127.0.0.1:5000" "$node"
 podman push --tls-verify=false --digestfile "$stage/digest" "localhost:$tunnel_port/ducktape:$tag"
 image="localhost:5000/ducktape:$tag@$(cat "$stage/digest")"
@@ -41,7 +70,7 @@ k() {
   kubectl --context "$context" "$@"
 }
 render() {
-  sed -e "s#NETWORK#$network#g" -e "s#image: IMAGE\$#image: $image#" "$here/$1"
+  sed -e "s#NETWORK#$network#g" -e "s#image: IMAGE\$#image: $image#" -e "s#, ARTIFACT\]#$artifact]#" "$here/$1"
 }
 bind() {
   case $host in

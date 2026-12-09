@@ -513,9 +513,9 @@ struct Segment {
     whole: u64,
     damaged: Option<u64>,
     held: BTreeMap<u64, Slot>,
-    kept_tombs: BTreeMap<u64, Put>,
-    targeted_by: HashSet<Put>,
-    left_by: HashSet<BlobId>,
+    kept_tombs: BTreeMap<u64, Slot>,
+    targeted_by: HashSet<Slot>,
+    left_by: HashSet<Slot>,
 }
 
 impl Segment {
@@ -832,9 +832,9 @@ pub(super) struct Log {
     dir: PathBuf,
     segment_bytes: u64,
     next: Arc<AtomicU64>,
-    index: Index<Held>,
-    tombs: HashMap<Put, Kept>,
-    left: HashMap<BlobId, Vec<u64>>,
+    index: Index<BlobId, Held>,
+    tombs: Index<Put, Kept>,
+    left: HashMap<Slot, Vec<u64>>,
     kinds: Vec<String>,
     kind_of: HashMap<String, u32>,
     segments: BTreeMap<u64, Segment>,
@@ -883,7 +883,7 @@ impl Log {
             segment_bytes,
             next: Arc::new(AtomicU64::new(next)),
             index: Index::default(),
-            tombs: HashMap::new(),
+            tombs: Index::default(),
             left: HashMap::new(),
             kinds: Vec::new(),
             kind_of: HashMap::new(),
@@ -1192,8 +1192,8 @@ impl Log {
                     size,
                     targets: Vec::new(),
                 };
-                self.tombs.insert(put, kept);
-                self.index_tomb(put);
+                let (slot, _) = self.tombs.insert(put, kept);
+                self.index_tomb(slot);
             }
         }
         let mut live: HashMap<BlobId, Vec<Logged>> = HashMap::new();
@@ -1317,32 +1317,45 @@ impl Log {
         }
     }
 
-    fn kill(&mut self, id: &BlobId) {
-        if let Some(Held::Logged(logged)) = self.index.remove(id) {
+    fn kill(&mut self, id: &BlobId) -> Vec<u64> {
+        let Some(slot) = self.index.slot(id) else {
+            return Vec::new();
+        };
+        let left = self.left.remove(&slot).unwrap_or_default();
+        for n in &left {
+            if let Some(segment) = self.segments.get_mut(n) {
+                segment.left_by.remove(&slot);
+            }
+        }
+        if let (_, Held::Logged(logged)) = self.index.take(slot) {
             self.dropped(&logged);
         }
+        left
     }
 
     fn stray(&mut self, id: BlobId, origin: Origin, segment: u64) {
-        let held = matches!(self.index.get(&id), Some(Held::Logged(now)) if now.origin == origin);
+        let held = self.index.slot(&id).filter(
+            |slot| matches!(self.index.entry(*slot).1, Held::Logged(now) if now.origin == origin),
+        );
         match held {
-            true => {
-                let left = self.left.entry(id).or_default();
+            Some(slot) => {
+                let left = self.left.entry(slot).or_default();
                 if !left.contains(&segment) {
                     left.push(segment);
                 }
                 if let Some(stray) = self.segments.get_mut(&segment) {
-                    stray.left_by.insert(id);
+                    stray.left_by.insert(slot);
                 }
             }
-            false => self.need((id, origin), segment),
+            None => self.need((id, origin), segment),
         }
     }
 
     fn need(&mut self, put: Put, target: u64) {
-        let Some(kept) = self.tombs.get_mut(&put) else {
+        let Some(slot) = self.tombs.slot(&put) else {
             return;
         };
+        let kept = self.tombs.entry_mut(slot).1;
         let known = kept.segment == target || kept.targets.contains(&target);
         if known {
             return;
@@ -1351,7 +1364,7 @@ impl Log {
         kept.targets.push(target);
         let (segment, size) = (kept.segment, kept.size);
         if let Some(target) = self.segments.get_mut(&target) {
-            target.targeted_by.insert(put);
+            target.targeted_by.insert(slot);
         }
         if first {
             let segment = self.segment_mut(segment);
@@ -1724,14 +1737,8 @@ impl Log {
         let Some(Held::Logged(logged)) = self.index.get(id).copied() else {
             return Ok(());
         };
-        let mut targets = self.left.remove(id).unwrap_or_default();
-        for left in &targets {
-            if let Some(left) = self.segments.get_mut(left) {
-                left.left_by.remove(id);
-            }
-        }
+        let mut targets = self.kill(id);
         targets.push(logged.segment);
-        self.kill(id);
         self.entomb(*id, logged.origin, targets)
     }
 
@@ -1758,12 +1765,12 @@ impl Log {
             size,
             targets,
         };
-        let was = self.tombs.insert((id, origin), kept);
+        let (slot, was) = self.tombs.insert((id, origin), kept);
         if let Some(was) = was {
             self.unkeep(&was);
-            self.unindex_tomb((id, origin), &was);
+            self.unindex_tomb(slot, &was);
         }
-        self.index_tomb((id, origin));
+        self.index_tomb(slot);
         let segment = self.segment_mut(segment);
         match needed {
             true => {
@@ -1775,31 +1782,28 @@ impl Log {
         Ok(())
     }
 
-    fn index_tomb(&mut self, put: Put) {
-        let Some(kept) = self.tombs.get(&put) else {
-            return;
-        };
-        let (segment, at, targets) = (kept.segment, kept.at, kept.targets.clone());
-        if let Some(segment) = self.segments.get_mut(&segment) {
-            segment.kept_tombs.insert(at, put);
+    fn index_tomb(&mut self, slot: Slot) {
+        let kept = self.tombs.entry(slot).1;
+        if let Some(segment) = self.segments.get_mut(&kept.segment) {
+            segment.kept_tombs.insert(kept.at, slot);
         }
-        for target in targets {
-            if let Some(target) = self.segments.get_mut(&target) {
-                target.targeted_by.insert(put);
+        for target in &kept.targets {
+            if let Some(target) = self.segments.get_mut(target) {
+                target.targeted_by.insert(slot);
             }
         }
     }
 
-    fn unindex_tomb(&mut self, put: Put, kept: &Kept) {
+    fn unindex_tomb(&mut self, slot: Slot, kept: &Kept) {
         if let Some(segment) = self.segments.get_mut(&kept.segment) {
-            let this_tomb = segment.kept_tombs.get(&kept.at) == Some(&put);
+            let this_tomb = segment.kept_tombs.get(&kept.at) == Some(&slot);
             if this_tomb {
                 segment.kept_tombs.remove(&kept.at);
             }
         }
         for target in &kept.targets {
             if let Some(target) = self.segments.get_mut(target) {
-                target.targeted_by.remove(&put);
+                target.targeted_by.remove(&slot);
             }
         }
     }
@@ -1894,8 +1898,8 @@ impl Log {
                 .segment(n)
                 .kept_tombs
                 .values()
-                .filter_map(|put| {
-                    let kept = self.tombs.get(put)?;
+                .filter_map(|slot| {
+                    let (put, kept) = self.tombs.entry(*slot);
                     let needed_here = kept.segment == n && !kept.targets.is_empty();
                     needed_here.then_some((*put, kept.at, kept.size))
                 })
@@ -1993,27 +1997,24 @@ impl Log {
     }
 
     fn landed_tomb(&mut self, put: Put, from: (u64, u64), to: (u64, u64)) {
-        let size = match self.tombs.get(&put) {
-            Some(kept) => kept.size,
-            None => return,
+        let Some(slot) = self.tombs.slot(&put) else {
+            return;
         };
-        let moves = self
-            .tombs
-            .get(&put)
-            .is_some_and(|kept| (kept.segment, kept.at) == from && !kept.targets.is_empty());
+        let kept = self.tombs.entry(slot).1;
+        let size = kept.size;
+        let moves = (kept.segment, kept.at) == from && !kept.targets.is_empty();
         if !moves {
             self.segment_mut(to.0).dead += size;
             return;
         }
-        if let Some(was) = self.tombs.get(&put).cloned() {
-            self.unindex_tomb(put, &was);
-        }
-        let kept = self.tombs.get_mut(&put).expect("a moving tomb is kept");
+        let was = kept.clone();
+        self.unindex_tomb(slot, &was);
+        let kept = self.tombs.entry_mut(slot).1;
         kept.segment = to.0;
         kept.at = to.1;
         kept.targets.retain(|target| *target != to.0);
         let needed = !kept.targets.is_empty();
-        self.index_tomb(put);
+        self.index_tomb(slot);
         let old = self.segment_mut(from.0);
         old.live = old.live.saturating_sub(size);
         old.dead += size;
@@ -2045,30 +2046,26 @@ impl Log {
         let Some(retired) = retired else {
             return self.path(n);
         };
-        for id in &retired.left_by {
-            let emptied = self.left.get_mut(id).is_some_and(|left| {
+        for slot in &retired.left_by {
+            let emptied = self.left.get_mut(slot).is_some_and(|left| {
                 left.retain(|segment| *segment != n);
                 left.is_empty()
             });
             if emptied {
-                self.left.remove(id);
+                self.left.remove(slot);
             }
         }
-        for put in retired.kept_tombs.values() {
-            let Some(kept) = self.tombs.remove(put) else {
-                continue;
-            };
+        for slot in retired.kept_tombs.values() {
+            let (_, kept) = self.tombs.take(*slot);
             for target in &kept.targets {
                 if let Some(target) = self.segments.get_mut(target) {
-                    target.targeted_by.remove(put);
+                    target.targeted_by.remove(slot);
                 }
             }
         }
         let mut freed = Vec::new();
-        for put in &retired.targeted_by {
-            let Some(kept) = self.tombs.get_mut(put) else {
-                continue;
-            };
+        for slot in &retired.targeted_by {
+            let kept = self.tombs.entry_mut(*slot).1;
             let had = !kept.targets.is_empty();
             kept.targets.retain(|target| *target != n);
             let freed_now = had && kept.targets.is_empty();
@@ -2110,13 +2107,14 @@ impl Log {
                 from_maps.insert(format!("record {} {} {id:?}", logged.segment, logged.at));
             }
         }
-        for (put, kept) in &self.tombs {
+        for (put, kept) in self.tombs.iter() {
             from_maps.insert(format!("tomb {} {} {put:?}", kept.segment, kept.at));
             for target in &kept.targets {
                 from_maps.insert(format!("target {target} {put:?}"));
             }
         }
-        for (id, left) in &self.left {
+        for (slot, left) in &self.left {
+            let (id, _) = self.index.entry(*slot);
             for segment in left {
                 from_maps.insert(format!("left {segment} {id:?}"));
             }
@@ -2126,13 +2124,16 @@ impl Log {
                 let (id, _) = self.index.entry(*slot);
                 from_segments.insert(format!("record {n} {at} {id:?}"));
             }
-            for (at, put) in &segment.kept_tombs {
+            for (at, slot) in &segment.kept_tombs {
+                let (put, _) = self.tombs.entry(*slot);
                 from_segments.insert(format!("tomb {n} {at} {put:?}"));
             }
-            for put in &segment.targeted_by {
+            for slot in &segment.targeted_by {
+                let (put, _) = self.tombs.entry(*slot);
                 from_segments.insert(format!("target {n} {put:?}"));
             }
-            for id in &segment.left_by {
+            for slot in &segment.left_by {
+                let (id, _) = self.index.entry(*slot);
                 from_segments.insert(format!("left {n} {id:?}"));
             }
         }

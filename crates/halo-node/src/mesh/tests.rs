@@ -123,7 +123,10 @@ fn away_at_start_the_halo_waits_for_the_members_its_light_node_trusts_and_never_
         seat(3, Some("198.51.100.3:9100"), None),
     ];
     let trusted = vec![key(1).as_ref().to_vec(), key(2).as_ref().to_vec()];
-    assert_eq!(relays_awaited(&seats, Some(&trusted), &key(2)), vec![key(1)]);
+    assert_eq!(
+        relays_awaited(&seats, Some(&trusted), &key(2)),
+        vec![key(1)]
+    );
     assert_eq!(
         relays_awaited(&seats, None, &key(9)),
         vec![key(1), key(2), key(3)]
@@ -171,7 +174,10 @@ fn a_member_that_answered_at_loopback_is_awaited_there_after_the_halo_restarts()
     assert_eq!(at(1).as_deref(), Some("127.0.0.1:50206"));
     assert_eq!(at(2).as_deref(), Some("198.51.100.7:9100"));
     let trusted = vec![key(1).as_ref().to_vec()];
-    assert_eq!(relays_awaited(&dialed, Some(&trusted), &key(9)), vec![key(1)]);
+    assert_eq!(
+        relays_awaited(&dialed, Some(&trusted), &key(9)),
+        vec![key(1)]
+    );
 }
 
 #[test]

@@ -34,10 +34,14 @@ channel it founds from, and stamps `ducktape` and `halo` with `DUCKTAPE_COMMIT`,
 the core commit it builds, which their `--version` and the node's `/v1/health`
 name. The `web` check packs the web app as a zstd tar named by
 its sha256, `web-<sha256>.tar.zst`, and each build names it in `DUCKTAPE_WEB_URL`
-and `DUCKTAPE_WEB_SHA256`. `ops/release-ducktape.sh` is each step. It points
-`CARGO_TARGET_DIR` and `ZIG_GLOBAL_CACHE_DIR` at a mktemp of its own before any
-step runs, so every release compiles cold and rests on no build another check
-left in the compute machine's build cache, which keeps one line per requester.
+and `DUCKTAPE_WEB_SHA256`. `ops/release-ducktape.sh` is each step. It makes
+one mktemp folder under `TMPDIR` (named in its template: macOS's bare `mktemp -d`
+ignores `TMPDIR` for the user temp folder) before any step runs, points `CARGO_TARGET_DIR` and
+`ZIG_GLOBAL_CACHE_DIR` into it and fetches the programs and app checkouts there,
+so every release compiles cold and rests on no build another check left in the
+compute machine's build cache, which keeps one line per requester. It removes
+that folder when it exits, passed or failed, so no step leaves its build in the
+machine's `TMPDIR`; only `<out>` keeps what it made.
 cargo's git sources and registry stay in `CARGO_HOME`, which the compute
 toolchain points at that cache: they are kept by commit and checksum, so a warm
 one saves the fetch (about 6 minutes of a `programs` check, task 1242) without
@@ -46,9 +50,9 @@ changing what is built.
 | check | runs on | output |
 |---|---|---|
 | `programs` | a compute machine (forge's CI, toolchain `rust-1.96.1`) | `programs-<sha256>.tar.zst`, `programs.sha256`, `release.json` (this core commit and its time, and the programs, lab and board commits and pack name of the nightly's record) |
-| `web` | a compute machine, with the host's `brotli` | `web-<sha256>.tar.zst` (app `ops/web/build.sh` at the workflow's `APP_REV`), `web.sha256` |
-| `linux-x86_64` | a compute machine, linked by the toolchain's zig against glibc 2.28 (`bin/x86_64-linux-gnu.2.28-cc`, `toolchain/install`), so it runs on any glibc from 2.28 on | `ducktape-linux-x86_64` and `halo-linux-x86_64` (the halo binary, `halo-bin`), each with its `.sha256`; either runs as git-remote-duck when called by that name |
-| `linux-aarch64` | a compute machine, built the same way against glibc 2.28 (`bin/aarch64-linux-gnu.2.28-cc`) | `ducktape-linux-aarch64` and `halo-linux-aarch64`, each with its `.sha256` |
+| `web` | a compute machine, with the host's `brotli` | `web-<sha256>.tar.zst` (app `ops/web/build.sh` at the app commit `ops/app/APP_REV` names, the one the desktop install takes), `web.sha256` |
+| `linux-x86_64` | a compute machine, linked by the toolchain's zig against glibc 2.28 (`<toolchain>/bin/x86_64-linux-gnu.2.28-cc`, `toolchain/install`), so it runs on any glibc from 2.28 on | `ducktape-linux-x86_64` and `halo-linux-x86_64` (the halo binary, `halo-bin`), each with its `.sha256`; either runs as git-remote-duck when called by that name |
+| `linux-aarch64` | a compute machine, built the same way against glibc 2.28 (`<toolchain>/bin/aarch64-linux-gnu.2.28-cc`) | `ducktape-linux-aarch64` and `halo-linux-aarch64`, each with its `.sha256` |
 | `macos-aarch64` | the mac relay (44), once it lists the step | `ducktape-macos-aarch64` and `halo-macos-aarch64`, each with its `.sha256` |
 | `mirror` | the signer (63), app `ops/signer/ducktape-mirror.sh` | uploads to R2 under `ducktape/`: both packs, each binary and its `.sha256`, then `release.json` |
 
@@ -94,14 +98,15 @@ keeps the newer of each, so a node build never puts back an older pack.
 
 A roll to a new node contract follows `node-roll/README.md`: who is told, what is staged, and the order that keeps the app and the node on one contract.
 
-- `k8s/deploy NETWORK COMMIT [--found]` builds `k8s/Containerfile`: its
-  first stage builds ducktape from `git archive COMMIT` with Rust 1.96.1 on
-  Debian trixie, and the image runs that binary on trixie. Cargo.toml names
-  fluent31 on forge, and the build stage fetches it with a pinned ducktape
-  as git-remote-duck (`k8s/released-ducktape`). A commit from before change 569
-  names fluent31 by GitHub's URL; the build stage rewrites that URL to forge
-  (`url.duck://duckpond-725bcad1/forge/fluent31.insteadOf`), so those images
-  take fluent31 from forge too. It pushes the image to
+- `k8s/deploy NETWORK COMMIT [--found]` runs a release on the cluster: it
+  reads the `release.json` of the release channel `CHANNEL`
+  (`https://dl.ducktape.industries/ducktape` unless set), refuses unless that
+  release is of core `COMMIT`, fetches its `linux-x86_64` ducktape, checks it
+  against the sha256 the record names, and builds `k8s/Containerfile`, which
+  puts that binary on Debian trixie. The node runs exactly what every other
+  downloader of the release runs, and the web app archive its build names
+  (`DUCKTAPE_WEB_URL`) is the one it serves, so a core commit reaches the
+  cluster only once a release of it is published. It pushes the image to
   the registry on the cluster node (`DEPLOY_NODE`, default
   `fabrics@fabrics-1`, at its `127.0.0.1:5000`), and applies
   `k8s/network.yaml`: the namespace `NETWORK` and the claim `home`, whose
@@ -125,7 +130,10 @@ A roll to a new node contract follows `node-roll/README.md`: who is told, what i
 - Without it, it applies `k8s/node.yaml`, and `k8s/tunnel.yaml` when the
   namespace holds the Secret `tunnel`.
   `node.yaml` is the deployment `node`, one pod running the node on `home`,
-  and the Service `node-http` on the node's HTTP port, `8844`. The node gets
+  and the Service `node-http` on the node's HTTP port, `8844`, which serves
+  the node API, the web app under `/app` and, for the artifact origin's host,
+  the artifact loader. `ARTIFACT_ORIGIN=URL` and `ARTIFACT_PAGES="URL ..."`
+  give the node `--artifact-origin` and an `--artifact-page` for each page. The node gets
   each key of the Secret `egress`, when there is one, as an environment
   variable and as a file under `/secrets/egress/`, for `egress.toml`'s
   secrets. Its pod resolves names only through public resolvers
@@ -135,7 +143,10 @@ A roll to a new node contract follows `node-roll/README.md`: who is told, what i
   (TCP) and its halo port at `IP:HALO_PORT` (UDP) on the machine that runs
   the pod, 8844 and 9100 unless set: a network reached only on a host
   address, such as a Tailscale IP, needs no tunnel. duckpond deploys with
-  `HOST=100.65.253.102`.
+  `HOST=100.65.253.102`, `ARTIFACT_ORIGIN=https://artifact.ducktape.industries`
+  and `ARTIFACT_PAGES="https://duckpond.ducktape.industries https://ducktape.industries"`,
+  and its tunnel sends both `duckpond.ducktape.industries` and
+  `artifact.ducktape.industries` to `node-http`.
 - `tunnel.yaml`
   is the deployment `tunnel`: cloudflared, which carries `node-http`, and the
   WebSocket on it that peers dial, through a Cloudflare tunnel. The founding
@@ -250,7 +261,8 @@ A roll to a new node contract follows `node-roll/README.md`: who is told, what i
   zig 0.17.1 with cargo-zigbuild 0.24.1, a Debian bookworm sysroot (`sysroot/`:
   the Linux libraries app links, alsa, fontconfig, freetype, xcb, xkbcommon and
   glib, with every library they need and the pkg-config files they ship, and
-  pkgconf, each deb pinned by its sha256 in one snapshot.debian.org snapshot),
+  pkgconf, each deb pinned by its sha256 in one snapshot.debian.org snapshot, and
+  every absolute link the debs ship rewritten to the same path inside the sysroot),
   `target-used` (built from `bin/target-used`), and the folder's `env`:
   `RUSTUP_HOME` in the folder, `CARGO_HOME` and `CARGO_TARGET_DIR` and `ZIG_GLOBAL_CACHE_DIR` in
   the run's `$CACHE`, `CARGO_INCREMENTAL=0`, since a cache line would only gather incremental
@@ -258,11 +270,12 @@ A roll to a new node contract follows `node-roll/README.md`: who is told, what i
   compile, archive and link a run makes goes through the folder, and no build reads a
   compiler, linker, header or library from the host's /usr. The installer builds the folder's
   own tools with them too: only a first cargo-zigbuild, which the compilers call, is built with
-  the host's, and is then rebuilt with the folder's own. `bin/<arch>-linux-gnu.<glibc>-cc` and `-c++`, for x86_64 and
+  the host's, and is then rebuilt with the folder's own. `<folder>/bin/<arch>-linux-gnu.<glibc>-cc` and `-c++`, for x86_64 and
   aarch64 and for glibc 2.28 and 2.36, are zig's clang and lld for that Linux target, with
   zig's own glibc stubs and headers, libc++ and compiler-rt, and no sanitizer unless the
-  caller asks for one; `bin/cc` and `bin/c++` are the x86_64 2.36 pair. `bin/cc-wasm32` is
-  zig's clang for wasm32, `bin/ar` and `bin/ranlib` are zig's, and `bin/pkg-config` is the
+  caller asks for one; `<folder>/bin/cc` and `<folder>/bin/c++` are the x86_64 2.36 pair.
+  `<folder>/bin/cc-wasm32` is zig's clang for wasm32, `<folder>/bin/ar` and `<folder>/bin/ranlib`
+  are zig's, and `<folder>/bin/pkg-config` is the
   sysroot's pkgconf, reading only the sysroot. The `env` names the 2.36 compilers
   (bookworm's glibc, the oldest app's own calls and the sysroot's libraries allow) per
   target: `CC_`, `CXX_`, `AR_`, `CXXSTDLIB_` and `CARGO_TARGET_<TRIPLE>_LINKER` for x86_64
@@ -683,8 +696,8 @@ up; `BOOT_BOUND` (seconds) bounds a boot that hangs. On a compute machine:
   and cargo fetches them with git-remote-duck, a link to the Mac's
   `ducktape`, on the LaunchAgent's `PATH`. `MAC_ONLY` names the only commands
   the Mac runs: the phone's `ios-check` and `ios-driver`, the desktop
-  release's `ops/release-macos.sh` and TestFlight's
-  `ops/testflight-archive.sh` (app `.forge/workflows/`), and the `ducktape`
+  release's app `ops/release-macos.sh` and TestFlight's
+  app `ops/testflight-archive.sh` (app `.forge/workflows/`), and the `ducktape`
   release's `ops/release-ducktape.sh aarch64-apple-darwin` (core
   `.forge/workflows/release-ducktape.toml`). Its work
   directory (`MAC_HOME`) holds the relay's token (`token`), a bare

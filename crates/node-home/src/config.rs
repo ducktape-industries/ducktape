@@ -27,6 +27,8 @@ pub struct Settings {
     #[serde(default)]
     pub consensus: ConsensusSettings,
     pub light: Option<LightSettings>,
+    #[serde(default)]
+    pub artifact: ArtifactSettings,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -84,6 +86,15 @@ pub struct LightSettings {
     pub verify: bool,
 }
 
+/// The artifact origin whose loader the node serves and the page origins that loader takes messages from.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactSettings {
+    pub origin: Option<String>,
+    #[serde(default)]
+    pub pages: Vec<String>,
+}
+
 pub fn permits(count: NonZeroUsize) -> Result<NonZeroUsize> {
     let most = tokio::sync::Semaphore::MAX_PERMITS;
     let held = count.get() <= most;
@@ -126,6 +137,20 @@ impl Settings {
             load: self.load.over(under.load),
             consensus: self.consensus.over(under.consensus),
             light: self.light.or(under.light),
+            artifact: self.artifact.over(under.artifact),
+        }
+    }
+}
+
+impl ArtifactSettings {
+    pub(crate) fn over(self, under: ArtifactSettings) -> ArtifactSettings {
+        let pages = match self.pages.is_empty() {
+            true => under.pages,
+            false => self.pages,
+        };
+        ArtifactSettings {
+            origin: self.origin.or(under.origin),
+            pages,
         }
     }
 }

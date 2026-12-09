@@ -1,4 +1,4 @@
-//! A node's home folder without the node: its keys, settings, logs and page.
+//! A node's home folder without the node: its keys, settings, logs and web app.
 //! noded and halo-node open a home through it.
 
 pub mod archive;
@@ -6,24 +6,34 @@ mod built;
 mod config;
 mod cpus;
 mod logs;
-mod page;
 pub mod service;
 mod signal;
 mod sockets;
+mod web;
 mod workspace;
 
 use abi::Refusal;
 
 pub use built::{build_commit, build_version};
 pub use config::{
-    ConsensusSettings, DEFAULT_HTTP, DEFAULT_LOG, LightSettings, LoadSettings, Settings, permits,
+    ArtifactSettings, ConsensusSettings, DEFAULT_HTTP, DEFAULT_LOG, LightSettings, LoadSettings,
+    Settings, permits,
 };
 pub use cpus::CpuList;
 pub use logs::{Logs, RING};
-pub use page::{Page, cors, place as place_page, served as page_served, service as page_service};
 pub use signal::signalled;
 pub use sockets::settle_sockets;
+pub use web::{Page, Pairing, Placement, Web};
 pub use workspace::{Descriptor, HaloNode, Hold, RUNTIME, Stamp, Workspace};
+
+pub fn cors() -> tower_http::cors::CorsLayer {
+    use tower_http::cors::{Any, CorsLayer};
+    CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods(Any)
+        .allow_headers(Any)
+        .allow_private_network(true)
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -68,6 +78,8 @@ pub enum Error {
     Setup(String),
     #[error("another process holds {}", .0.display())]
     Held(std::path::PathBuf),
+    #[error("the artifact pairing is refused: {0}")]
+    Artifact(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

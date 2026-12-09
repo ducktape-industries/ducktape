@@ -62,10 +62,13 @@ Python 3). From cold on 24 cores it takes about 12 minutes and leaves about
 
 ## 3. Build the node image
 
-`ops/k8s/deploy NETWORK COMMIT` builds `ops/k8s/Containerfile` from
-`git archive COMMIT`, pushes the image to the cluster node's registry, then
-applies the manifests (steps 6 and 7). Run it from a core worktree at the
-node's commit, so the manifests match the image. Every `kubectl` call it
+`ops/k8s/deploy NETWORK COMMIT` puts the `linux-x86_64` ducktape of the
+release of core `COMMIT` on its channel (`CHANNEL`, the hand release at
+`https://dl.ducktape.industries/ducktape` unless set) in an image
+(`ops/k8s/Containerfile`), checked against the sha256 the release names,
+pushes it to the cluster node's registry, then applies the manifests (steps 6
+and 7). It refuses a commit the channel's release is not of. Run it from a
+core worktree at that commit, so the manifests match the image. Every `kubectl` call it
 makes names the context `CONTEXT`, the current context unless you set it, and
 it prints which. It applies the StorageClass `local-path-retain`
 (`ops/k8s/storage.yaml`), which every network's claim shares, only when the
@@ -192,13 +195,13 @@ the machine has that much left to request before you deploy:
 
 ## 8. Plan the accounts
 
-What identity allows (`crates/system/identity/src/rules.rs` in programs)
+What identity allows (programs `crates/system/identity/src/rules.rs`)
 decides the order:
 
 - A founding makes no user account. Any key makes its own with `Create`.
   Each founding program gets an account first, numbered from 1, so the first
   user account's number is one past the count of `[[programs]]` in the
-  founding file (20 for programs' `crates/sdk/founding/founding.toml`, which founds 19).
+  founding file (27 for programs `crates/sdk/founding/founding.toml`, which founds 26).
 - `ducktape invite` admits a node to the validators' set. It has nothing to
   do with accounts.
 - harness runs only a program account whose script calls harness. That

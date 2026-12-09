@@ -137,6 +137,7 @@ fn a_running_node_answers_a_browser_of_any_origin_on_every_answer() {
                     context,
                     &workspace,
                     logs,
+                    noded::Web::unnamed(),
                     bound,
                     HaloConfig::default(),
                     LoadConfig::default(),

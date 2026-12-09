@@ -1,0 +1,57 @@
+use abi::chain::Tip;
+use bytes::Bytes;
+use commonware_codec::{Decode as _, Encode as _};
+use commonware_cryptography::{Digestible as _, Hasher as _, Sha256};
+
+use super::{Block, Settled};
+
+const PARENT: Tip = Tip {
+    height: 7,
+    id: [3; 32],
+};
+
+fn sealed(frames: Vec<Vec<u8>>) -> Block {
+    let mut block = Block::next(PARENT, 11, frames);
+    block.settle(Settled {
+        height: 6,
+        root: [5; 32],
+    });
+    block
+}
+
+#[test]
+fn a_block_digest_is_the_hash_of_its_encoding() {
+    let carried = [
+        vec![],
+        vec![vec![1; 3]],
+        vec![vec![2; 200], vec![], vec![9; 70_000]],
+    ];
+    for frames in carried {
+        let block = sealed(frames);
+        assert_eq!(block.digest(), Sha256::hash(&[&block.encode()]));
+    }
+}
+
+#[test]
+fn shared_frames_encode_as_owned_frames_do() {
+    let block = sealed(vec![vec![4; 130], vec![], vec![8; 5]]);
+    let owned: Vec<Vec<u8>> = block.frames.iter().map(|frame| frame.to_vec()).collect();
+    assert_eq!(block.frames.encode(), owned.encode());
+}
+
+#[test]
+fn a_block_read_from_received_bytes_shares_them() {
+    let block = sealed(vec![vec![6; 4096]]);
+    let received = Bytes::from(block.encode().to_vec());
+    let read = Block::decode_cfg(received.clone(), &()).unwrap();
+    assert_eq!(read, block);
+    let shared = received.as_ptr_range().contains(&read.frames[0].as_ptr());
+    assert!(shared, "the frame is a slice of the received bytes");
+}
+
+#[test]
+fn a_packed_block_holds_the_frames_it_was_given() {
+    let frame = Bytes::from(vec![7; 1024]);
+    let block = Block::packed(PARENT, 12, [frame.clone()]);
+    assert_eq!(block.frames[0].as_ptr(), frame.as_ptr());
+}

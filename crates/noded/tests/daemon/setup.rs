@@ -48,9 +48,17 @@ fn an_unfounded_node_founds_what_its_setup_code_asks_and_keeps_the_founder_as_it
         );
         std::thread::spawn(move || {
             runner(&workspace.runtime_dir()).start(|context| async move {
-                noded::set_up(context, &workspace, http, halo, &folder, code)
-                    .await
-                    .unwrap()
+                noded::set_up(
+                    context,
+                    &workspace,
+                    http,
+                    halo,
+                    &folder,
+                    code,
+                    noded::Web::unnamed(),
+                )
+                .await
+                .unwrap()
             })
         })
     };

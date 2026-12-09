@@ -78,11 +78,11 @@ impl TestNode {
         !self.mempool.is_empty()
     }
 
-    fn reoffer(&mut self) -> Vec<Vec<u8>> {
+    fn reoffer(&mut self) -> Vec<bytes::Bytes> {
         self.mempool.reoffer()
     }
 
-    fn reoffer_all(&mut self) -> Vec<Vec<u8>> {
+    fn reoffer_all(&mut self) -> Vec<bytes::Bytes> {
         self.mempool.reoffer_all()
     }
 
@@ -634,7 +634,7 @@ fn a_frame_a_client_gave_is_offered_again_until_it_lands_and_a_relayed_one_never
             let empty = Block::next(tip, TIME + tip.height + 1, Vec::new());
             node.apply(&empty).await.unwrap();
             for frame in node.reoffer() {
-                offered.push((empty.height, frame));
+                offered.push((empty.height, frame.to_vec()));
             }
         }
         assert_eq!(offered, vec![(4, given.clone()), (12, given.clone())]);

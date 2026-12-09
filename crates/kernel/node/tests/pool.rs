@@ -155,7 +155,7 @@ fn an_offered_frame_comes_due_after_a_wait_that_doubles_up_to_64_blocks() {
     let due: Vec<u64> = (1..=200)
         .filter(|&height| {
             let sent = pool.reoffer(height);
-            assert!(sent.iter().all(|frame| frame.as_slice() == offered.frame()));
+            assert!(sent.iter().all(|frame| &frame[..] == offered.frame()));
             !sent.is_empty()
         })
         .collect();

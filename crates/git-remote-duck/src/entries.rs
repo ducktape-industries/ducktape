@@ -95,7 +95,10 @@ where
                 Err(failure) => return Err(failure),
             };
             let reply: Reply = abi::decode(&answer).map_err(Failure::Refused)?;
-            let Reply::Boundaries { boundaries: named, .. } = reply else {
+            let Reply::Boundaries {
+                boundaries: named, ..
+            } = reply
+            else {
                 return Err(Failure::Host(format!(
                     "forge answered boundaries with {reply:?}"
                 )));

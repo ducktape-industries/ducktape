@@ -12,7 +12,7 @@ A person with the desktop app needs none of the steps below. Put `ducktape` on t
 
 ### Install the bootstrap inputs
 
-On Linux x86_64, the archive below supplies separate `bin/ducktape`, `bin/git-remote-duck` and `founding.tar.gz` files, with checksums and provenance. It requires Python 3, tar, gzip and sha256sum. Download it into your empty installation directory from the existing public source network; this does not join that network or create an account there.
+On Linux x86_64, the archive below supplies separate `ducktape` and `git-remote-duck` binaries (in its `bin/`) and a `founding.tar.gz` file, with checksums and provenance. It requires Python 3, tar, gzip and sha256sum. Download it into your empty installation directory from the existing public source network; this does not join that network or create an account there.
 
 ```sh
 set -eu
@@ -67,7 +67,7 @@ git -c duck.duckpond-725bcad1.node=https://duckpond.ducktape.industries clone du
 
 Use matching source revisions when rebuilding, not unrelated branch tips.
 
-For a Linux source build, follow the prerequisites in core's README and programs' `docs/development.md`: the pinned Rust toolchain, native build dependencies, Make, Python 3, wasm-tools and Binaryen wasm-opt 132. The optional installer needs Python 3.11 or later.
+For a Linux source build, follow the prerequisites in core's README and in programs `docs/development.md`: the pinned Rust toolchain, native build dependencies, Make, Python 3, wasm-tools and Binaryen wasm-opt 132. The optional installer needs Python 3.11 or later.
 
 Set `CORE` and `PROGRAMS` to absolute checkout paths. Build the CLI:
 

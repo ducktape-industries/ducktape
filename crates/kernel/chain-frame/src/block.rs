@@ -1,5 +1,5 @@
 use abi::chain::Tip;
-use bytes::{Buf, BufMut};
+use bytes::{Buf, BufMut, Bytes};
 use commonware_codec::{EncodeSize, Error, RangeCfg, Read, ReadExt as _, Write, varint::UInt};
 use commonware_consensus::Heightable;
 use commonware_consensus::types::Height;
@@ -53,7 +53,7 @@ pub struct Block {
     pub height: u64,
     pub parent: Digest,
     pub time: u64,
-    pub frames: Vec<Vec<u8>>,
+    pub frames: Vec<Bytes>,
 }
 
 impl Block {
@@ -71,18 +71,14 @@ impl Block {
             height: parent.height + 1,
             parent: sha256::Digest(parent.id),
             time,
-            frames,
+            frames: frames.into_iter().map(Bytes::from).collect(),
         }
     }
 
-    pub fn packed<'a, F>(parent: Tip, time: u64, frames: impl IntoIterator<Item = &'a F>) -> Block
-    where
-        F: AsRef<[u8]> + ?Sized + 'a,
-    {
+    pub fn packed(parent: Tip, time: u64, frames: impl IntoIterator<Item = Bytes>) -> Block {
         let mut block = Block::next(parent, time, Vec::new());
         let mut size = block.encode_size();
         for frame in frames {
-            let frame = frame.as_ref().to_vec();
             let count = block.frames.len();
             let counted = (count + 1).encode_size() - count.encode_size();
             let grown = size + counted + frame.encode_size();
@@ -118,7 +114,7 @@ impl Block {
     }
 
     pub fn settle(&mut self, settled: Settled) {
-        self.frames.push(settled.frame());
+        self.frames.push(Bytes::from(settled.frame()));
     }
 
     pub fn records(&self) -> impl Iterator<Item = (usize, Settled)> + '_ {
@@ -163,7 +159,7 @@ impl Read for Block {
         let parent = Digest::read(reader)?;
         let time = UInt::read(reader)?.into();
         let unbounded = RangeCfg::from(0..=usize::MAX);
-        let frames = Vec::read_cfg(reader, &(unbounded, (unbounded, ())))?;
+        let frames = Vec::<Bytes>::read_cfg(reader, &(unbounded, unbounded))?;
         Ok(Block {
             height,
             parent,
@@ -186,7 +182,19 @@ impl Digestible for Block {
     type Digest = Digest;
 
     fn digest(&self) -> Digest {
-        Sha256::hash(&[&commonware_codec::Encode::encode(self)])
+        let mut head = Vec::new();
+        UInt(self.height).write(&mut head);
+        self.parent.write(&mut head);
+        UInt(self.time).write(&mut head);
+        self.frames.len().write(&mut head);
+        let mut hasher = Sha256::default();
+        hasher.update(&head);
+        for frame in &self.frames {
+            let mut length = Vec::new();
+            frame.len().write(&mut length);
+            hasher.update(&length).update(frame);
+        }
+        hasher.finalize().1
     }
 }
 
@@ -201,3 +209,6 @@ impl commonware_consensus::Block for Block {
         self.parent
     }
 }
+
+#[cfg(test)]
+mod tests;

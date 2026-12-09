@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
+use bytes::Bytes;
 
 use commonware_cryptography::ed25519::PublicKey;
 use commonware_p2p::authenticated::lookup::Receiver;
@@ -43,18 +44,18 @@ impl<E: Context> Relay<E> {
         changed
     }
 
-    pub fn send<'a>(&self, frames: impl IntoIterator<Item = &'a [u8]>) {
+    pub fn send(&self, frames: impl IntoIterator<Item = Bytes>) {
         let validators = self.validators.load_full();
         if validators.is_empty() {
             return;
         }
         let mut sender = self.sender.clone();
         for frame in frames {
-            let attempted =
-                sender.send(Recipients::Some(validators.to_vec()), frame.to_vec(), false);
+            let bytes = frame.len();
+            let attempted = sender.send(Recipients::Some(validators.to_vec()), frame, false);
             tracing::debug!(
                 target: "ducktape::relay",
-                bytes = frame.len(),
+                bytes,
                 validators = validators.len(),
                 attempted = attempted.len(),
                 "relayed a frame"
@@ -65,7 +66,7 @@ impl<E: Context> Relay<E> {
 
 pub async fn serve<E: Context>(daemon: Arc<Daemon<E>>, mut receiver: Receiver<PublicKey>) {
     while let Ok((peer, message)) = receiver.recv().await {
-        let frame = message.as_ref().to_vec();
+        let frame = Bytes::from(message);
         let role = match daemon.view() {
             Ok(view) => view.source().roles().get(abi::role::BLOBS).cloned(),
             Err(error) => {

@@ -90,6 +90,17 @@ under `ops/`.
   "what remains" lists. An open item is an issue on the tracker, not a paragraph.
   Every path, symbol, flag and constant a document names must exist in the
   tree; a claim that cannot be checked against the code is deleted.
+- A change that alters what a document in this repository says (a path,
+  crate, symbol, op, query, field, flag, route, thread, flow or rule) fixes
+  that document in the same change (orthory eng 14702/14704). The statement
+  is rewritten to what the code now does, or deleted when the thing is gone.
+  It is never left for a later change. The documents are every Markdown file
+  outside `vendor/`: the README, `docs/`, `ops/README.md` and each crate's
+  README. Before a change is ready, its author greps them for every name the
+  change removes, renames or gives a new meaning, and reads the README of each
+  crate the diff touches.
+- The reviewer refuses a change that leaves a document stating what the code
+  no longer does.
 - Specs and plans that planning workflows write under `docs/superpowers/` are
   local working files: the directory is gitignored and nothing under it ships
   in a commit. When the work lands the plan is done and the file is garbage, like
@@ -204,8 +215,8 @@ under `ops/`.
   workspace compiles programs' crates against `crates/kernel/abi`, so an
   abi change must keep them compiling at the programs pin.
   `crates/kernel/program` here is the small program SDK the kernel
-  fixtures build against; that repository's `crates/sdk/program`
-  is the full SDK its programs build against. They are two crates, not
+  fixtures build against; the full SDK its programs build against is
+  programs `crates/sdk/program`. They are two crates, not
   copies.
 - **Hold only what is really uncertain.** A change stays open only when the
   author can name the risk in one sentence. "Waiting for CI", "waiting for
@@ -344,3 +355,7 @@ line breaks.
 - `conditions`: No `&&` or `||` chained in an `if` or `else if` condition (let chains included).
   Name each piece first, then branch on the names (`let is_ducktape_network = …;`, then
   `if is_ducktape_network`); `&&` inside a closure or a `let` binding is fine.
+- `doc-paths`: Every path a document names must exist in the tree, so a backticked path a changed
+  `.md` file names that the tree doesn't hold fails, and so does one any `.md` file names that the
+  change deletes. Another repository's paths follow its name: `programs`, `app`, `tools`,
+  `services`, `infra`, `chief-main`, `qa`, `programs-lab`, `landing`, `auth`.

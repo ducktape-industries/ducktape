@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use abi::chain::{Layer, RECENT};
-use abi::role::halo::{Chunks, Output};
+use abi::role::halo::{KeptFile, Output};
 use abi::{Outcome, role};
 use chain_frame::frame::Frame;
 use futures::StreamExt as _;
@@ -23,7 +23,7 @@ pub const CHUNK_SIZE: u64 = 1 << 20;
 struct Chunked {
     entries: Vec<blob::contract::Entry>,
     uploads: Vec<Upload>,
-    changes: Vec<Chunks>,
+    changes: Vec<KeptFile>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,7 +44,7 @@ pub async fn written(
     packs_at: &str,
     packs: Vec<Packed>,
     with_out: bool,
-) -> Result<(Vec<Chunks>, Vec<String>), Unsaid> {
+) -> Result<(Vec<KeptFile>, Vec<String>), Unsaid> {
     let root = dir.to_path_buf();
     let into = folder.to_owned();
     let at = packs_at.to_owned();
@@ -150,7 +150,8 @@ fn chunked(files: &[(PathBuf, String)], pieces: &Path) -> Result<Chunked, String
         changes: Vec::new(),
     };
     for (path, to) in files {
-        let size = std::fs::metadata(path).sentence()?.len();
+        let metadata = std::fs::metadata(path).sentence()?;
+        let size = metadata.len();
         let parts = match size {
             0 => Vec::new(),
             1..=CHUNK_SIZE => vec![path.clone()],
@@ -169,13 +170,19 @@ fn chunked(files: &[(PathBuf, String)], pieces: &Path) -> Result<Chunked, String
                 });
             }
         }
-        chunked.changes.push(Chunks {
+        chunked.changes.push(KeptFile {
             path: to.clone(),
             size,
             chunks,
+            exec: executable_by_its_owner(&metadata),
         });
     }
     Ok(chunked)
+}
+
+fn executable_by_its_owner(metadata: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    metadata.permissions().mode() & 0o100 != 0
 }
 
 pub async fn outputs(talk: &Talk, dir: &Path, kind: &str) -> Result<Vec<Output>, Unsaid> {
@@ -451,6 +458,36 @@ pub(super) mod tests {
             .err()
             .unwrap();
         assert!(refused.contains("symlink"), "{refused}");
+    }
+
+    #[test]
+    fn a_kept_file_is_executable_where_the_run_left_its_owner_the_exec_bit() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let run = root.path().join("run");
+        std::fs::create_dir_all(run.join("out")).unwrap();
+        std::fs::write(run.join("log"), "l").unwrap();
+        let moded = |name: &str, mode| {
+            std::fs::write(run.join(name), name).unwrap();
+            std::fs::set_permissions(run.join(name), std::fs::Permissions::from_mode(mode))
+                .unwrap();
+        };
+        moded("out/notes", 0o644);
+        moded("out/others.sh", 0o611);
+        moded("out/run.sh", 0o755);
+        moded("out/yours.sh", 0o700);
+        let (chunked, _) = gathered(&run, "/shared/c/1/", PACKS_AT, &[], true).unwrap();
+        let modes: Vec<(&str, bool)> = (chunked.changes.iter())
+            .map(|file| (file.path.as_str(), file.exec))
+            .collect();
+        let expected = [
+            ("/shared/c/1/log", false),
+            ("/shared/c/1/out/notes", false),
+            ("/shared/c/1/out/others.sh", false),
+            ("/shared/c/1/out/run.sh", true),
+            ("/shared/c/1/out/yours.sh", true),
+        ];
+        assert_eq!(modes, expected);
     }
 
     #[test]

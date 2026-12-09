@@ -102,7 +102,11 @@ async fn a_follow_the_stopping_node_failed_opens_at_its_next_head_and_one_it_ref
     };
     let mut opening = Box::pin(asked(open, &mut heads, "follow"));
     assert!(futures::poll!(&mut opening).is_pending());
-    assert_eq!(opens.load(Ordering::SeqCst), 1, "nothing is opened again before a head");
+    assert_eq!(
+        opens.load(Ordering::SeqCst),
+        1,
+        "nothing is opened again before a head"
+    );
     newest.send_replace(Some(2));
     let Ok(mut stream) = opening.await else {
         panic!("the follow opens once the node is back");
@@ -116,7 +120,10 @@ async fn a_follow_the_stopping_node_failed_opens_at_its_next_head_and_one_it_ref
         entries: Vec::new(),
         after: Seeding::Load,
     };
-    assert_eq!(told(pushed, 0, 1, Seeding::Load, &mut entries), Some(seeded));
+    assert_eq!(
+        told(pushed, 0, 1, Seeding::Load, &mut entries),
+        Some(seeded)
+    );
     let refuse = || async { Err::<(), _>(the_node_failed(404)) };
     let refused = asked(refuse, &mut heads, "follow").await;
     assert!(refused.is_err_and(|why| why.to_string().contains("404")));

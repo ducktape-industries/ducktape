@@ -157,7 +157,7 @@ fn stamped(signed: Signed<'static>, height: u64, settles: u64) -> Proved {
             height,
             parent: Sha256::hash(&[b"the block before".as_slice()]),
             time: 1_000 + height,
-            frames: vec![b"a frame".to_vec()],
+            frames: vec![b"a frame".to_vec().into()],
         };
         block.settle(Sealed {
             height: settles,

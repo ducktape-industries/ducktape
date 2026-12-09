@@ -1132,7 +1132,9 @@ fn a_stream_cut_after_some_bytes_resumes_from_them_in_the_same_round_and_lands()
         let served = async {
             let mut stream = lane.accept().await.unwrap().stream;
             let len = framed.len() as u64;
-            write_answer(&mut stream, &Answer::Have { len }).await.unwrap();
+            write_answer(&mut stream, &Answer::Have { len })
+                .await
+                .unwrap();
             stream.write_all(&framed[..half]).await.unwrap();
             stream.shutdown().await.unwrap();
             let resumed = lane.accept().await.unwrap();

@@ -1,4 +1,5 @@
 use abi::kernel::validators::MAX_MEMBERS;
+use bytes::Bytes;
 use commonware_codec::EncodeSize as _;
 use commonware_codec::types::lazy::Lazy;
 use commonware_consensus::simplex::scheme::ed25519::Scheme;
@@ -44,8 +45,8 @@ fn the_largest_frame_a_block_carries_fills_it_and_one_byte_more_does_not() {
     let bytes = vec![0u8; BLOCK_BYTES];
     let largest = largest_carried(&bytes);
     assert!(!Block::carries(&bytes[..largest + 1]));
-    let frame = bytes[..largest].to_vec();
-    let mut block = Block::packed(WIDEST, u64::MAX, [&frame]);
+    let frame = Bytes::copy_from_slice(&bytes[..largest]);
+    let mut block = Block::packed(WIDEST, u64::MAX, [frame]);
     assert_eq!(block.frames.len(), 1);
     block.settle(Settled {
         height: u64::MAX,
@@ -70,12 +71,12 @@ fn a_settled_record_reads_back_and_never_runs_as_a_frame() {
 
 #[test]
 fn a_block_packs_the_waiting_frames_in_order_until_the_next_would_overflow() {
-    let half = vec![1u8; BLOCK_BYTES / 2];
-    let small = vec![2u8; 16];
-    let waiting = [&half, &half, &small];
+    let half = Bytes::from(vec![1u8; BLOCK_BYTES / 2]);
+    let small = Bytes::from(vec![2u8; 16]);
+    let waiting = [half.clone(), half.clone(), small.clone()];
     let block = Block::packed(WIDEST, u64::MAX, waiting);
     assert_eq!(block.frames, vec![half.clone()]);
-    let block = Block::packed(WIDEST, u64::MAX, [&half, &small]);
+    let block = Block::packed(WIDEST, u64::MAX, [half.clone(), small.clone()]);
     assert_eq!(block.frames, vec![half, small]);
     assert!(block.encode_size() <= BLOCK_BYTES);
 }
@@ -83,8 +84,8 @@ fn a_block_packs_the_waiting_frames_in_order_until_the_next_would_overflow() {
 #[test]
 fn the_widest_backfill_reply_fits_one_mesh_message() {
     let bytes = vec![0u8; BLOCK_BYTES];
-    let frame = bytes[..largest_carried(&bytes)].to_vec();
-    let mut block = Block::packed(WIDEST, u64::MAX, [&frame]);
+    let frame = Bytes::copy_from_slice(&bytes[..largest_carried(&bytes)]);
+    let mut block = Block::packed(WIDEST, u64::MAX, [frame]);
     block.settle(Settled {
         height: u64::MAX,
         root: [0xff; 32],
@@ -102,8 +103,8 @@ fn a_block_follows_its_parent_only_from_the_parents_time_and_within_a_block() {
     assert!(!at(999).follows(&parent));
 
     let bytes = vec![0u8; BLOCK_BYTES];
-    let largest = bytes[..largest_carried(&bytes)].to_vec();
-    let full = Block::packed(parent.tip(), 2_000, [&largest]);
+    let largest = Bytes::copy_from_slice(&bytes[..largest_carried(&bytes)]);
+    let full = Block::packed(parent.tip(), 2_000, [largest]);
     assert_eq!(full.frames.len(), 1);
     assert!(full.follows(&parent));
     let oversize = Block::next(parent.tip(), 2_000, vec![bytes]);

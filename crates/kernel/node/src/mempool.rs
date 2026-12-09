@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use abi::{Receipt, Refusal};
+use bytes::Bytes;
 use commonware_cryptography::Digestible as _;
 use commonware_runtime::Spawner;
 use commonware_storage::Context;
@@ -167,15 +168,15 @@ where
                 let recent = held.submission().anchor.anchors(height);
                 recent && !carrying.carries(&above, &held.id)
             })
-            .map(|held| held.frame());
+            .map(|held| held.shared());
         Block::packed(parent, time, frames)
     }
 
-    pub fn reoffer(&mut self) -> Vec<Vec<u8>> {
+    pub fn reoffer(&mut self) -> Vec<Bytes> {
         self.pool.reoffer(self.applied.height)
     }
 
-    pub fn reoffer_all(&mut self) -> Vec<Vec<u8>> {
+    pub fn reoffer_all(&mut self) -> Vec<Bytes> {
         self.pool.reoffer_all(self.applied.height)
     }
 
@@ -245,7 +246,7 @@ fn carried_by(block: &Block) -> HashSet<SubmissionId> {
     block
         .frames
         .iter()
-        .filter_map(|frame| Some(Frame::decode(frame).ok()?.body.submission().id()))
+        .filter_map(|frame| Some(Frame::decode(frame).ok()?.body.into_submission().id()))
         .collect()
 }
 

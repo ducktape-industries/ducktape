@@ -6,7 +6,7 @@ use crate::{Error, Result};
 
 pub const PUBLISHER: &str = "https://dl.ducktape.industries";
 
-pub const CLIENTS: [&str; 4] = ["desktop-stable", "desktop-nightly", "phone", "web"];
+pub const CLIENTS: [&str; 3] = ["desktop-stable", "desktop-nightly", "phone"];
 
 pub fn client_record(contract: u32, client: &str) -> String {
     format!("contract/{contract}/{client}.json")

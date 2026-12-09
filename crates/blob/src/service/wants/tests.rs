@@ -34,7 +34,10 @@ fn a_want_every_member_lacks_rests_until_a_bundle_or_a_relayed_put_names_it_agai
     assert!(wants.named([&blob.id]));
     pulled(&mut wants, &blob);
     assert_eq!(wants.missed(&blob.id, Missed::Unheld), Some(Missed::Unheld));
-    assert!(wants.want(blob.id, blob.clone()), "a bundle recorded again names it");
+    assert!(
+        wants.want(blob.id, blob.clone()),
+        "a bundle recorded again names it"
+    );
     pulled(&mut wants, &blob);
 }
 
@@ -83,7 +86,10 @@ fn a_member_whose_offer_changed_while_the_round_asked_makes_the_want_due_at_once
     wants.want(blob.id, blob.clone());
     pulled(&mut wants, &blob);
     let seen = BTreeMap::from([(asked.clone(), wants.offer_seen(&asked))]);
-    assert!(!wants.wake(&Wake::Member(&asked)), "the want is still pulled");
+    assert!(
+        !wants.wake(&Wake::Member(&asked)),
+        "the want is still pulled"
+    );
     assert_eq!(wants.missed(&blob.id, Missed::Unreached(seen)), None);
     pulled(&mut wants, &blob);
 }
@@ -106,7 +112,10 @@ fn an_unlaned_want_rests_until_this_nodes_lane_table_changes() {
     let mut wants = Wants::default();
     wants.want(blob.id, blob.clone());
     pulled(&mut wants, &blob);
-    assert_eq!(wants.missed(&blob.id, Missed::Unlaned), Some(Missed::Unlaned));
+    assert_eq!(
+        wants.missed(&blob.id, Missed::Unlaned),
+        Some(Missed::Unlaned)
+    );
     assert!(!wants.wake(&Wake::Member(&member(1))));
     assert!(wants.wake(&Wake::Served));
     pulled(&mut wants, &blob);
@@ -158,7 +167,10 @@ fn a_want_this_node_could_not_store_rests_until_a_fact_names_it_again() {
     let mut wants = Wants::default();
     wants.want(blob.id, blob.clone());
     pulled(&mut wants, &blob);
-    assert_eq!(wants.missed(&blob.id, Missed::Unstored), Some(Missed::Unstored));
+    assert_eq!(
+        wants.missed(&blob.id, Missed::Unstored),
+        Some(Missed::Unstored)
+    );
     assert!(!wants.wake(&Wake::Member(&member(1))));
     assert!(!wants.wake(&Wake::Served));
     assert!(wants.next().is_none());

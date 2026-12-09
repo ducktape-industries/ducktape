@@ -191,8 +191,8 @@ runs as no one (`None`). A program may send a message as another account
 the role answers with it, so a program account whose script calls a program
 acts through that program with no key held anywhere. Each role program's interface is its
 contract crate in the programs repository (`crates/system/<name>/contract`, `crates/app/<name>/contract`);
-abi keeps only what the kernel and the carrier send it (`abi::kernel`, `abi::carrier`), and the programs
-repository's `docs/roles.md` walks through them.
+abi keeps only what the kernel and the carrier send it (`abi::kernel`, `abi::carrier`), and the walk
+through them is programs `docs/roles.md`.
 
 Egress delivery can answer whole, deliver events individually, or deliver batches of
 ready events. Both streaming modes use the same node-side SSE transport; the egress
@@ -444,11 +444,25 @@ nor the file names (`listen` and `http` on 127.0.0.1, `halo` on every address,
 each on a port the system picks), prints a setup code (32 of the letters A to
 Z and digits 2 to 7, in groups of four) and the URL it answers at, and answers
 nothing but `POST /v1/setup` and its web app until it is founded. The web app
-is the workspace's `web` folder, served at `/` before and after founding with
-its brotli and gzip copies (a path no route takes reads `index.html`), and
-filled at each start from `--web DIR`, else `web` beside the binary, else the
-web app archive the build names (`DUCKTAPE_WEB_URL` and `DUCKTAPE_WEB_SHA256`,
-a zstd tar fetched as the programs are); while it serves one, the node prints
+is served under `/app/`, where `/` and `/app` send with their query, before and
+after founding, with
+its brotli and gzip copies: a path beneath `/app` that names no file reads
+`index.html`, `/app/artifact/` answers nothing, and every answer carries
+`Cache-Control: no-cache`. It is `--web DIR`, else `web` beside the binary,
+else the web app archive the build names (`DUCKTAPE_WEB_URL` and
+`DUCKTAPE_WEB_SHA256`, a zstd tar). The node listens first and fetches that
+archive beside its start into the workspace's `web-<sha256>` folder, which a
+later start finds in place; until it is placed, `/app` answers 503 with where
+it is fetched from, and once a fetch fails, 503 with why, until the next start
+fetches it again. The node never serves a folder another sha256 names, and
+removes the older ones. `--artifact-origin URL` and `--artifact-page URL`, once
+for each page (`node.toml` `[artifact]` `origin` and `pages`), pair an artifact
+origin with the pages that open artifacts: a request naming the artifact
+origin's host gets only the artifact loader, `/`, `/index.html` and `/sw.js`
+from the web app's `artifact/` under the loader's Content-Security-Policy, and
+`/pages`, the page origins as JSON, and `GET /v1/artifact` answers the pairing
+(borsh `Option<Artifact>`), which the page reads to open artifacts only where
+its own origin is paired. While a web app is named, the node prints
 `<URL>/#setup=<code>`, which opens setup in the browser. The code is kept in the
 workspace's `setup-code` (readable by its owner alone) until the node is founded or
 joined, so a restart waits under the same code. Each ask and answer there is
@@ -691,8 +705,9 @@ release). It needs no valset row. `halo` reads the chain id, the peers to reach
 the network through and its `owner` (the account that owns it and alone places
 on it) from the workspace's `halo-node.toml`, which setup's Join writes, and
 `--chain-id`, `--peers <host:port>,<host:port>` and `--owner` override them;
-`--http`, `--halo` and `--log` override the workspace's `node.toml`, and `--web`
-names a folder holding the web app it serves. `--relay <host:port>` binds a
+`--http`, `--halo` and `--log` override the workspace's `node.toml`, `--web`
+names a folder holding the web app it serves, and `node.toml`'s `[artifact]`
+pairs it with an artifact origin as `ducktape run`'s does. `--relay <host:port>` binds a
 listener of its own that serves halo's WebSocket relay (`/v1/halo`) and
 nothing else, so a tunnel carries other keys' halo links to it without reaching
 the node API on `--http`. A peer is a halo `host:port`,
@@ -711,18 +726,23 @@ key, which asks that account to claim it; the account signs `Claim { node }` to
 become the node's owner. A halo sends Register on each head whose `Node` neither
 lists it under its owner nor asks that owner, and `NodesOf { owner }` answers an
 owner's halos a page at a time.
-Placements: the node's owner, or the validators' vote, places a program's halo
-code on a node with `Place { node, program, code, grants, folder }`; its owner,
-the node itself or the vote takes one away with `Unplace`. The program also
-keeps each program's current halo code (`Code { program }`): the validators'
-vote sets it (`Op::Code`), and a network's founding seeds it from halo's
-`Genesis.codes`, which the founding pack fills with each extension's halo code
-it builds and holds. An app that places an extension reads the code to place
-from there.
+Placements: the node's owner, or the validators' vote, places a program on a
+node with `Place { node, program, code, grants, folder }`; its owner, the node
+itself or the vote takes one away with `Unplace`. A slot runs its program's
+live code in the programs roster, the same wasm the kernel runs: the kernel
+calls its `call` export and a halo its `halo_call`, so one programs Set moves
+both at one height. The program also keeps each program's grants row
+(`Grants { grants, targets }`), which only the validators' vote sets
+(`Op::Grants`) and a network's founding seeds from halo's `Genesis.grants`:
+the capabilities its slots may hold, and the programs other than its own that
+its slots may submit to. `Slots { node }` answers a node's slots, each with its
+program's grants row.
 
-A halo runs placements only as a light node: on each head it reads what is
-placed on it, proves each placement row, and runs exactly that code, read from
-the chain's blobs, one run per event, each served only what its placement
+A halo runs placements only as a light node: on each head it reads its slots,
+proves each slot row, its grants row and its program's roster entry, and runs
+exactly that code, read from the chain's blobs (a slot whose program has no
+roster entry, no grants row or no `halo_call` export is left out on its own),
+one run per event, each served only what its placement
 grants: `http` (a request through this halo, `http.open` and `http.next` for a
 body a chunk at a time), `secrets` (files of the placement's own, values
 sealed to this node for the program, `Seal`: a value sealed as an age file
@@ -732,7 +752,9 @@ on, `Random`: fresh bytes of it kept nowhere, and `Sign`: the halo's key over
 the program's own view statement, the bytes a view's `key.sign` makes for it),
 `process` (a run confined by the sandbox: landlock or seatbelt), `workdir`
 (files inside the placement's folder, its `secrets/` left out), `submit` (a
-frame signed with the halo's key at its newest head, and `blobs`: bytes put as
+frame signed with the halo's key at its newest head, addressed to the
+placement's own program or a target its grants row names, any other refused
+`unauthorized`, and `blobs`: bytes put as
 blobs the network holds, answered by their ids, for a frame that names them, and
 `land`: such a frame answered once a block applied it, with its output, or with
 its refusal, and `blobs.put`: the same put answered with the bundle that holds
@@ -794,8 +816,8 @@ sha256; later pages read the same pack. So every node, founded, joined or
 started from a genesis, offers the apps its channel publishes, and a halo
 answers them from its source, as every `/v1` read. `/v1/catalog/put` takes a
 signed blobs `Put` as `/v1/blob/put` does, without the bytes: the node stages
-each named blob from the code of the pack it last listed, each extension's halo
-code (`*.halo.wasm`) included, refusing a blob that pack does not hold, and
+each named blob from the code of the pack it last listed, refusing a blob that
+pack does not hold, and
 pools the frame. `/v1/consent` takes a frame addressed to `$consent`
 carrying a borsh `ConsentAsk { account, generation, expires_at }`, signed by the
 node's own key or the operator's (any other key refused `unauthorized`), and
@@ -1255,13 +1277,16 @@ writes to it has ended; a write the disk refuses still drains the pipe, and
 the run's summary then says its log was cut short.
 
 When a run ends the host puts its log and every file it wrote to `$OUT` as
-chunk blobs and answers the guest `Kept`: the outcome (exit 0 is `passed`, any
-other exit or a signal `failed`, a run it was told to stop `cancelled`, one it
-could not start or wait for `errored`), the exit code, a summary line, the
-log's tail, the files to commit under `keep.to` and, where `keep.outputs` is
+chunk blobs and answers the guest that asked `NextFiles` with `KeptFiles`: the
+outcome (exit 0 is `passed`, any other exit or a signal `failed`, a run it was
+told to stop `cancelled`, one it could not start or wait for `errored`), the
+exit code, a summary line, the log's tail, the files to commit under `keep.to`,
+each saying whether the run left it executable by its owner, and, where `keep.outputs` is
 `blobs` or `keep.kind` names a blob kind, each output as a held blob of that
 kind (`{path, blob, size}`), so code a run builds is held as kind `program`
-under its code id with no put of its bytes through a block. A run that made
+under its code id with no put of its bytes through a block. A guest that asks
+the older `Next` is answered `Kept`, the same answer without the files' modes.
+A run that made
 commits lists each as a line `<repo> <commit> <path>` in `$OUT/commits`; each
 is packed against the repository's remote refs into the run's files commit, and
 a line the host can't pack is named in the summary (`not packed: …`). A forge
@@ -1382,8 +1407,9 @@ A roll never cuts people off from the network: `ducktape roll R` stamps a new
 contract at R only once every client channel has published a build that speaks
 it. Before it stamps, it reads `contract/<contract>/<client>.json` at
 `--clients` (the ducktape publisher, `https://dl.ducktape.industries`, unless
-named) for each of `noded::CLIENTS`: `desktop-stable`, `desktop-nightly`,
-`phone` and `web`. Each is a JSON object whose `client` and
+named) for each of `noded::CLIENTS`: `desktop-stable`, `desktop-nightly` and
+`phone`; the web app needs no record, since each node release carries the page it
+serves. Each is a JSON object whose `client` and
 `contract` name that channel and that contract. While any of them is missing or
 names something else, the roll is refused, naming each one. A node behind R
 that syncs from a source already on the contract follows a network that rolled,
@@ -1438,6 +1464,10 @@ Large bytes travel as blobs, never in a frame. `ducktape blob put FILE…
 node together with a `Put` frame, signed by the active wallet key's account,
 that names each blob by id, length and kind. The node keeps the bytes only
 when the frame is a valid put naming exactly those blobs, then submits it.
+Over HTTP/1 the node keeps an upload's connection only when it read the upload
+to its end. Any answer given before that (a refusal, a part it already holds,
+a part a newer one superseded) says `Connection: close`: the bytes left unread
+end with the connection, and the client's next request opens a new one.
 The program in the blobs role records the put as a numbered bundle. Every
 member gathers every bundle over halo. A validator gathering a bundle not yet
 held asks the member that relayed the put first, the one node that holds it
@@ -1856,7 +1886,7 @@ once.
 | Layer | Where | What |
 | --- | --- | --- |
 | Kernel | `crates/kernel/` | `abi` (the bytes ABI), `program` (the small program SDK the fixtures compile against), `runtime` (the wasmtime embedding), `state` (the authenticated store and its commitments), `host` (the sandbox: submit, query, and the messages a frame emits, run in that frame), `node` (frames, blocks, the mempool), `consensus` (Simplex BFT over marshal, per-epoch engines, catch-up), `statesync` (a joiner adopts a network's state); `fixtures/` is its own workspace of wasm32 test programs, which `fixture-wasm` compiles from source whenever the test suites build, packing the interface a fixture declares as its `ducktape.schema` section |
-| Programs | forge `programs` (`duck://duckpond-725bcad1/forge/programs`) | The contracts a program compiles against (`crates/kernel/abi` here, which it takes by git at the core rev it pins, and `crates/sdk/program`, the full program SDK), the boot set (`crates/system/`: `programs`, `valset`, `identity`, `blobs`, `awaits` and `halo`, whose suite founds this host over their bytes) and the app programs. The system programs beyond the boot set are archived at `ducktape-industries/ducktape-system-modules-archive` |
+| Programs | forge `programs` (`duck://duckpond-725bcad1/forge/programs`) | The contracts a program compiles against (`crates/kernel/abi` here, which it takes by git at the core rev it pins, and the full program SDK, programs `crates/sdk/program`), the system programs (programs `crates/system/`: the boot set, `programs`, `valset`, `identity`, `blobs`, `awaits` and `halo`, whose suite founds this host over their bytes, and `scheduler`, `access`, `ownership` and `crosspond`) and the app programs |
 | Blobs | `crates/blob/` | `blob`: the framing a blob's id hashes and the blobs program's contract (wasm32, no features); the content-addressed store (feature `store`); and the service a node gathers, serves and receipts blobs with over halo (feature `node`) |
 | Network | `crates/networking/halo/`, `crates/networking/live-wire/` | `halo`, the network between members off consensus: QUIC on UDP at each member's registered halo address, admission of current members by node key, lanes bound by name over the halo role's table, the egress pacer and its priority classes; `live-wire`, the messages a desktop client and a node speak to publish and subscribe to live tracks, which a client links on its own |
 | Daemon | `crates/noded/`, `bin/node/` | The `/v1` HTTP and WebSocket surface, the lookup mesh, the workspace on disk, the client, and the `ducktape` binary |

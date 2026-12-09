@@ -11,7 +11,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use abi::role::halo::{
-    Confined, ConfinedWriting, Ended, Phase, PlacementId, ProcessAsk, Started, Stopped, Waited,
+    Confined, ConfinedWriting, Ended, KeptFiles, Phase, PlacementId, ProcessAsk, Started, Stopped,
+    Waited,
 };
 use abi::{Refusal, reason};
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -45,6 +46,10 @@ fn logged(log: &Path) -> Waited {
         },
         Err(_) => Waited::Beat,
     }
+}
+
+fn kept_without_modes(kept: KeptFiles) -> Waited {
+    Waited::Kept(kept.into())
 }
 
 type Key = (String, u64);
@@ -198,12 +203,15 @@ impl Processes {
                 Ok(abi::encode(&started))
             }
             ProcessAsk::Next { id, every_ms } => {
-                let key = (service.to_owned(), id);
-                let confining = self.confining().get(&key).cloned();
-                let waited = match confining {
-                    Some(run) => self.confined_next(&key, &run, every_ms).await?,
-                    None => self.next(service, id, every_ms).await?,
-                };
+                let waited = self
+                    .waited(service, id, every_ms, kept_without_modes)
+                    .await?;
+                Ok(abi::encode(&waited))
+            }
+            ProcessAsk::NextFiles { id, every_ms } => {
+                let waited = self
+                    .waited(service, id, every_ms, Waited::KeptFiles)
+                    .await?;
                 Ok(abi::encode(&waited))
             }
             ProcessAsk::Stop { id } => Ok(abi::encode(&self.stopped(service, id).await)),
@@ -280,11 +288,27 @@ impl Processes {
         })
     }
 
+    async fn waited(
+        &self,
+        service: &str,
+        id: u64,
+        every_ms: Option<u64>,
+        answered: fn(KeptFiles) -> Waited,
+    ) -> Result<Waited, Refusal> {
+        let key = (service.to_owned(), id);
+        let confining = self.confining().get(&key).cloned();
+        match confining {
+            Some(run) => self.confined_next(&key, &run, every_ms, answered).await,
+            None => self.next(service, id, every_ms).await,
+        }
+    }
+
     async fn confined_next(
         &self,
         key: &Key,
         run: &Confining,
         every_ms: Option<u64>,
+        answered: fn(KeptFiles) -> Waited,
     ) -> Result<Waited, Refusal> {
         let mut heard = run.heard.lock().await;
         let changed = heard.changed();
@@ -303,7 +327,7 @@ impl Processes {
             Heard::Phase(phase) => Ok(Waited::Phase(phase)),
             Heard::Kept(kept) => {
                 self.confining().remove(key);
-                Ok(Waited::Kept(kept))
+                Ok(answered(kept))
             }
             Heard::LetGo => {
                 self.confining().remove(key);

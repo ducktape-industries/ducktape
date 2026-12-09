@@ -1,0 +1,54 @@
+use abi::chain::Tip;
+use bytes::Bytes;
+use commonware_cryptography::{Hasher as _, Sha256, Signer as _, ed25519};
+
+use super::{Frame, check, verify};
+
+const NETWORK: &[u8] = b"net";
+const ANCHOR: Tip = Tip {
+    height: 0,
+    id: [0; 32],
+};
+
+fn key() -> ed25519::PrivateKey {
+    ed25519::PrivateKey::from_seed(1)
+}
+
+fn signed(payload: Vec<u8>) -> Frame {
+    Frame::sign(&key(), NETWORK, ANCHOR, Some(3), "probe", payload)
+}
+
+#[test]
+fn a_frame_checked_from_its_bytes_carries_what_its_decoded_check_does() {
+    let frame = signed(vec![5; 300]);
+    let carried = verify(&frame.encode(), NETWORK).unwrap();
+    assert_eq!(carried, frame.verify(NETWORK).unwrap());
+    assert_eq!(carried.signer, key().public_key().as_ref());
+}
+
+#[test]
+fn a_frame_whose_signed_bytes_changed_is_refused() {
+    let bytes = signed(vec![5; 300]).encode();
+    let middle = bytes.len() / 2;
+    let mut payload_changed = bytes.clone();
+    payload_changed[middle] ^= 1;
+    assert!(verify(&payload_changed, NETWORK).is_err());
+    let mut proof_changed = bytes;
+    let last = proof_changed.len() - 1;
+    proof_changed[last] ^= 1;
+    assert!(verify(&proof_changed, NETWORK).is_err());
+}
+
+#[test]
+fn a_checked_frame_holds_the_bytes_it_was_given() {
+    let bytes = Bytes::from(signed(vec![5; 300]).encode());
+    let checked = check(bytes.clone(), NETWORK).unwrap();
+    assert_eq!(checked.shared().as_ptr(), bytes.as_ptr());
+}
+
+#[test]
+fn a_submission_id_is_the_hash_of_its_encoding() {
+    let submission = signed(vec![5; 300]).verify(NETWORK).unwrap();
+    let encoded = abi::encode(&submission);
+    assert_eq!(submission.id(), Sha256::hash(&[&encoded]).0);
+}

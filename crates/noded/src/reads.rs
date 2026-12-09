@@ -337,7 +337,7 @@ async fn send<E: Context>(daemon: &Daemon<E>, id: u64, slot: &mut Slot) {
         .await;
     slot.frame = match taken {
         Ok(Ok(Taken::New(_))) => {
-            daemon.relay.send([frame.as_slice()]);
+            daemon.relay.send([bytes::Bytes::from(frame.clone())]);
             Some(frame)
         }
         Ok(Ok(Taken::Held(_))) => Some(frame),

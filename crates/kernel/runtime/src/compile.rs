@@ -1,10 +1,21 @@
-//! The threads wasmtime compiles a module's functions on: named, with a stack that
-//! Cranelift's recursion fits in.
+//! Compiling a module: on an engine of the compile's own, built from the loading engine's config,
+//! so the compiler state wasmtime pools per engine goes when the compile ends, and on named threads
+//! whose stack Cranelift's recursion fits in.
 use std::sync::OnceLock;
+
+use wasmtime::{Engine, Module};
 
 const COMPILE_THREAD_STACK: usize = 64 << 20;
 
-pub(crate) fn on_compile_threads<R: Send>(compile: impl FnOnce() -> R + Send) -> R {
+pub(crate) fn module(engine: &Engine, wasm: &[u8]) -> wasmtime::Result<Module> {
+    on_compile_threads(|| {
+        let compiler = Engine::new(engine.config()).expect("a fixed wasmtime configuration");
+        let image = compiler.precompile_module(wasm)?;
+        unsafe { Module::deserialize(engine, image) }
+    })
+}
+
+fn on_compile_threads<R: Send>(compile: impl FnOnce() -> R + Send) -> R {
     static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
     POOL.get_or_init(|| {
         rayon::ThreadPoolBuilder::new()
@@ -47,5 +58,22 @@ mod tests {
             assert_eq!(name, Some(format!("compile-{index}")));
             assert_eq!(usize::from(walked), 2 * DEFAULT_THREAD_STACK / FRAME);
         }
+    }
+
+    #[test]
+    fn a_compiled_module_belongs_to_the_engine_it_loads_into_not_to_the_one_that_compiled_it() {
+        let engine = Engine::default();
+        let one_empty_function = [
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+            0x03, 0x02, 0x01, 0x00, 0x0a, 0x04, 0x01, 0x02, 0x00, 0x0b,
+        ];
+        let module = module(&engine, &one_empty_function).unwrap();
+        assert!(Engine::same(module.engine(), &engine));
+    }
+
+    #[test]
+    fn bytes_that_are_not_a_module_do_not_compile() {
+        let engine = Engine::default();
+        assert!(module(&engine, b"not a module").is_err());
     }
 }

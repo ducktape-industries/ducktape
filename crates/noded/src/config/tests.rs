@@ -56,7 +56,10 @@ const EVERY_KEY: &str = "listen = \"127.0.0.1:9000\"\n\
                          [consensus]\n\
                          leader_timeout_ms = 4000\n\
                          certification_timeout_ms = 6000\n\
-                         timeout_retry_ms = 2000\n";
+                         timeout_retry_ms = 2000\n\
+                         [artifact]\n\
+                         origin = \"https://artifact.example.org\"\n\
+                         pages = [\"https://example.org\"]\n";
 
 fn every_key() -> Settings {
     Settings {
@@ -92,6 +95,10 @@ fn every_key() -> Settings {
             timeout_retry_ms: Some(2000),
         },
         light: None,
+        artifact: ArtifactSettings {
+            origin: Some("https://artifact.example.org".into()),
+            pages: vec!["https://example.org".into()],
+        },
     }
 }
 

@@ -75,6 +75,7 @@ pub async fn serve<E: commonware_runtime::Metrics>(
     listed: tokio::sync::watch::Sender<bool>,
     _hold: node_home::Hold,
     desktop: Option<Arc<dyn Desktop>>,
+    web: node_home::Web,
 ) -> Result<()> {
     let key = workspace.identity()?;
     let reachable_base = reachable_base(http.local_addr()?);
@@ -120,9 +121,8 @@ pub async fn serve<E: commonware_runtime::Metrics>(
     .await?;
     http.set_nonblocking(true)?;
     let listener = tokio::net::TcpListener::from_std(http)?;
-    let app = Router::new()
-        .merge(routes)
-        .fallback_service(node_home::page_service(workspace.dir()))
+    let app = web
+        .served(Router::new().merge(routes))
         .layer(node_home::cors());
     let serving = axum::serve(listener, app).into_future();
     let accepts = accepted(halo_node.accepts.as_deref())?;

@@ -55,11 +55,34 @@ pub trait Host {
 pub use depth::DEPTH_UNITS;
 pub use image::{Codec, Image, PACK_LEVEL, PAGE_BYTES, Packed, Page};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Chain,
+    Placed,
+}
+
+impl Side {
+    pub fn export(self) -> &'static str {
+        match self {
+            Side::Chain => "call",
+            Side::Placed => "halo_call",
+        }
+    }
+
+    fn missing(self) -> &'static str {
+        match self {
+            Side::Chain => "program exports no call(ptr, len) -> reply",
+            Side::Placed => "program exports no halo_call(ptr, len) -> reply",
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Code {
     module: Module,
     linked: Option<InstancePre<Data>>,
     fresh: Arc<OnceCell<Vec<u8>>>,
+    side: Side,
 }
 
 impl Code {
@@ -189,12 +212,16 @@ impl Runtime {
     }
 
     pub fn load(&self, bytes: &[u8]) -> Result<Code, Fault> {
+        self.load_as(bytes, Side::Chain)
+    }
+
+    pub fn load_as(&self, bytes: &[u8], side: Side) -> Result<Code, Fault> {
         let module = match self.depth {
-            Depth::Native => compile::on_compile_threads(|| Module::new(&self.engine, bytes)),
+            Depth::Native => compile::module(&self.engine, bytes),
             Depth::Counted => {
                 let counted =
                     depth::counted(bytes).map_err(|_| Fault::Load(NOT_A_MODULE.into()))?;
-                compile::on_compile_threads(|| Module::new(&self.engine, &counted))
+                compile::module(&self.engine, &counted)
             }
         }
         .map_err(load(NOT_A_MODULE))?;
@@ -205,6 +232,7 @@ impl Runtime {
             module,
             linked,
             fresh: Arc::new(OnceCell::new()),
+            side,
         })
     }
 
@@ -347,14 +375,14 @@ async fn drive(
     }
     suspended.store.data_mut().parked = false;
     let Suspended {
+        code,
         store,
         inbox,
         instance,
         memory,
-        ..
     } = suspended;
     let verdict = {
-        let mut program = Box::pin(call(store, *instance, *memory, invocation));
+        let mut program = Box::pin(call(store, *instance, *memory, code.side, invocation));
         loop {
             let request = Box::pin(inbox.recv());
             match select(program, request).await {
@@ -410,14 +438,15 @@ async fn call(
     store: &mut Store<Data>,
     instance: wasmtime::Instance,
     memory: Memory,
+    side: Side,
     invocation: Invocation,
 ) -> Result<ProgramReply, Fault> {
     let alloc = instance
         .get_typed_func::<u32, u32>(&mut *store, "alloc")
         .map_err(load("program exports no alloc(len) -> ptr"))?;
     let entry = instance
-        .get_typed_func::<(u32, u32), u64>(&mut *store, "call")
-        .map_err(load("program exports no call(ptr, len) -> reply"))?;
+        .get_typed_func::<(u32, u32), u64>(&mut *store, side.export())
+        .map_err(load(side.missing()))?;
     let request = abi::encode(&invocation);
     let ptr = alloc
         .call_async(&mut *store, request.len() as u32)

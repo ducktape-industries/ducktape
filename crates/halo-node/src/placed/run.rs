@@ -63,6 +63,7 @@ pub(crate) struct Served {
 
 pub(crate) struct Placed {
     pub(crate) placement: Placement,
+    pub(crate) targets: Vec<String>,
     code: Code,
     folder: PathBuf,
     pub(crate) handing: Arc<Handing>,
@@ -75,6 +76,7 @@ pub(crate) struct Placed {
 impl Placed {
     pub(crate) fn new(
         placement: Placement,
+        targets: Vec<String>,
         code: Code,
         folder: PathBuf,
         handing: Arc<Handing>,
@@ -82,6 +84,7 @@ impl Placed {
     ) -> Placed {
         Placed {
             placement,
+            targets,
             code,
             folder,
             handing,
@@ -89,6 +92,13 @@ impl Placed {
             locks: locks::Locks::default(),
             runs: Runs::default(),
             follows: std::sync::Mutex::default(),
+        }
+    }
+
+    fn reaches(&self, target: &str) -> Result<(), Refusal> {
+        match unreached(&self.placement.program, &self.targets, target) {
+            None => Ok(()),
+            Some(why) => Err(Refusal::new(reason::UNAUTHORIZED, why)),
         }
     }
 
@@ -341,7 +351,7 @@ fn process_needs(ask: &ProcessAsk) -> Needs {
             Needs::AnyOf(&[Capability::Process])
         }
         ProcessAsk::Run { .. } | ProcessAsk::Start { .. } => Needs::AnyOf(&[Capability::Shell]),
-        ProcessAsk::Next { .. } | ProcessAsk::Stop { .. } => {
+        ProcessAsk::Next { .. } | ProcessAsk::NextFiles { .. } | ProcessAsk::Stop { .. } => {
             Needs::AnyOf(&[Capability::Process, Capability::Shell])
         }
     }
@@ -739,7 +749,7 @@ async fn answered(
             secrets::asked(placed.folder.clone(), node, payload).await
         }
         SUBMIT => submitted(served, placed, payload).await,
-        LAND => landed(served, payload).await,
+        LAND => landed(served, placed, payload).await,
         BLOBS => (blobs_put(served, placed, payload).await).map(|(_, ids)| abi::encode(&ids)),
         BLOBS_PUT => (blobs_put(served, placed, payload).await)
             .map(|(bundle, blobs)| abi::encode(&BlobsPut { bundle, blobs })),
@@ -878,6 +888,7 @@ async fn blobs_put(
 
 async fn submitted(served: &Served, placed: &Placed, payload: &[u8]) -> Result<Vec<u8>, Refusal> {
     let (program, op): (String, Vec<u8>) = abi::decode(payload)?;
+    placed.reaches(&program)?;
     let variant = op.first().copied();
     let submitted = served.submit(&program, op).await;
     let placement = &placed.placement;
@@ -906,9 +917,17 @@ async fn submitted(served: &Served, placed: &Placed, payload: &[u8]) -> Result<V
     submitted.map(|_| Vec::new())
 }
 
-async fn landed(served: &Served, payload: &[u8]) -> Result<Vec<u8>, Refusal> {
+async fn landed(served: &Served, placed: &Placed, payload: &[u8]) -> Result<Vec<u8>, Refusal> {
     let (program, op): (String, Vec<u8>) = abi::decode(payload)?;
+    placed.reaches(&program)?;
     served.land(&program, op).await
+}
+
+fn unreached(own: &str, targets: &[String], target: &str) -> Option<String> {
+    let reached = target == own || targets.iter().any(|named| named == target);
+    (!reached).then(|| {
+        format!("{own}'s node code signs only for {own} and the programs its grants row names, and {target} is not one")
+    })
 }
 
 async fn blobs_read(served: &Served, payload: &[u8]) -> Result<Vec<u8>, Refusal> {

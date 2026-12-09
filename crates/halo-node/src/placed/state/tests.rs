@@ -120,7 +120,11 @@ async fn a_halo_starting_while_its_node_is_away_waits_for_the_first_head() {
     let mut asking = Box::pin(asked(ask, &mut heads, "capabilities"));
     assert!(futures::poll!(&mut asking).is_pending());
     newest.send_replace(Some(1));
-    assert!(asking.await.is_ok_and(|named| named == vec!["follow".to_owned()]));
+    assert!(
+        asking
+            .await
+            .is_ok_and(|named| named == vec!["follow".to_owned()])
+    );
     assert_eq!(times.load(Ordering::SeqCst), 2);
 }
 
@@ -146,7 +150,10 @@ fn a_node_that_fails_is_busy_or_does_not_answer_is_away_and_one_that_refuses_is_
     assert!(matches!(failed(&the_node_failed(503)), Failed::NodeAway));
     assert!(matches!(failed(&the_node_failed(429)), Failed::NodeAway));
     assert!(matches!(failed(&cut()), Failed::NodeAway));
-    assert!(matches!(failed(&node_client::Error::Closed), Failed::NodeAway));
+    assert!(matches!(
+        failed(&node_client::Error::Closed),
+        Failed::NodeAway
+    ));
     assert!(matches!(failed(&the_node_failed(404)), Failed::Refused));
     let unread = node_client::Error::Setup("unread".to_owned());
     assert!(matches!(failed(&unread), Failed::Refused));
@@ -158,7 +165,7 @@ fn the_halo_follows_every_row_its_placements_are_read_from() {
     let followed = super::halo_prefixes(&me);
     let rows = [
         super::super::slot_key(&me, 3),
-        super::super::code_key("workspace"),
+        super::super::grants_key("workspace"),
         super::super::optional_key("workspace"),
     ];
     for row in rows {

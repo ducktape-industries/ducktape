@@ -57,7 +57,10 @@ impl Members {
     }
 
     pub fn peer(&self, holder: u64, peers: impl IntoIterator<Item = Seat>) -> Vec<PublicKey> {
-        let mut held = self.peers.write().expect("the seats lock is never poisoned");
+        let mut held = self
+            .peers
+            .write()
+            .expect("the seats lock is never poisoned");
         peers
             .into_iter()
             .filter_map(|seat| {
@@ -75,7 +78,10 @@ impl Members {
     }
 
     pub fn let_go(&self, holder: u64) -> Vec<PublicKey> {
-        let mut held = self.peers.write().expect("the seats lock is never poisoned");
+        let mut held = self
+            .peers
+            .write()
+            .expect("the seats lock is never poisoned");
         let mut gone = Vec::new();
         held.retain(|key, peered| {
             peered.holders.remove(&holder);
@@ -286,10 +292,13 @@ mod tests {
     fn a_peer_is_dialed_at_its_addresses_but_is_no_member_and_never_a_candidate() {
         let members = Members::default();
         members.seat([seat(0, true), seat(1, false)]);
-        let changed = members.peer(members.holder(), [Seat {
-            https: Some("wss://peer.example".into()),
-            ..seat(7, false)
-        }]);
+        let changed = members.peer(
+            members.holder(),
+            [Seat {
+                https: Some("wss://peer.example".into()),
+                ..seat(7, false)
+            }],
+        );
         assert_eq!(changed, vec![key(7)]);
         assert!(members.peered(&key(7)) && members.dialable(&key(7)));
         assert!(!members.seated(&key(7)) && !members.validator(&key(7)));

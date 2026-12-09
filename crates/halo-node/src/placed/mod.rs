@@ -26,21 +26,21 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use abi::AccountNumber;
 use abi::carrier::{
     self,
-    halo::{Listed, Running},
+    halo::{Granted, Listed},
 };
 use abi::chain::Layer;
 use abi::role::halo::{
-    CODES, Capability, Event, MAX_PAGE, OPTIONAL, Placement, PlacementId, SLOTS,
+    Capability, Event, GRANTS, MAX_PAGE, OPTIONAL, Placement, PlacementId, SLOTS,
 };
+use abi::{AccountNumber, BlobId};
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
 use futures::StreamExt as _;
 use node_client::Client;
 use node_client::wire::Head;
-use runtime::{Limits, Runtime};
+use runtime::{Limits, Runtime, Side};
 use tokio::sync::{mpsc, watch};
 
 use crate::mesh::vouched::{joined, keyed};
@@ -64,6 +64,7 @@ pub(crate) struct Host {
     registration: Registration,
     home: PathBuf,
     running: BTreeMap<String, Arc<Placed>>,
+    unrunnable: BTreeMap<String, BlobId>,
     listed: tokio::sync::watch::Sender<bool>,
     reconciled: Reconciled,
     accepts: Vec<Capability>,
@@ -169,6 +170,7 @@ impl Host {
             registration: Registration::Unread,
             home,
             running: BTreeMap::new(),
+            unrunnable: BTreeMap::new(),
             listed,
             reconciled: Reconciled::Owed,
             accepts,
@@ -326,7 +328,7 @@ impl Host {
                 placed.end().await;
             }
         }
-        for (program, placement) in listed {
+        for (program, Slotted { placement, targets }) in listed {
             let missing = unaccepted(&self.accepts, &placement);
             if !missing.is_empty() {
                 if let Some(refused) = self.running.remove(&program) {
@@ -342,18 +344,23 @@ impl Host {
                 );
                 continue;
             }
-            let held = (self.running.get(&program)).map(|placed| &placed.placement);
+            if self.unrunnable.get(&program) == Some(&placement.code) {
+                continue;
+            }
+            let held = (self.running.get(&program))
+                .filter(|placed| placed.targets == targets)
+                .map(|placed| &placed.placement);
             let Some((handing, first)) = taking_over(held, &placement, head.height) else {
                 continue;
             };
-            let id = placement.id;
+            let (id, code) = (placement.id, placement.code);
             if let Some(replaced) = self.running.remove(&program) {
                 replaced.end().await;
                 self.served.processes.let_go_of(replaced.placement.id);
             }
-            let (placed, arrivals) = match self.load(placement, handing).await {
+            let (placed, arrivals) = match self.load(placement, targets, handing).await {
                 Ok((placed, arrivals)) => (Arc::new(placed), arrivals),
-                Err(why) => {
+                Err(Unloaded::Later(why)) => {
                     tracing::warn!(
                         target: TARGET,
                         event = "placement_unloaded",
@@ -362,6 +369,17 @@ impl Host {
                         "the halo could not load a placement; it tries again on the next head"
                     );
                     unloaded = true;
+                    continue;
+                }
+                Err(Unloaded::Unrunnable(why)) => {
+                    tracing::warn!(
+                        target: TARGET,
+                        event = "placement_unrunnable",
+                        id,
+                        %why,
+                        "a slot's code cannot run on this halo; it stays out until its code changes"
+                    );
+                    self.unrunnable.insert(program, code);
                     continue;
                 }
             };
@@ -381,13 +399,13 @@ impl Host {
     async fn listed(
         &self,
         height: u64,
-    ) -> std::result::Result<(BTreeMap<String, Placement>, Reconciled), String> {
+    ) -> std::result::Result<(BTreeMap<String, Slotted>, Reconciled), String> {
         let halo = self.halo().await?;
         let mut listed = BTreeMap::new();
         let mut reconciled = Reconciled::Current;
         let mut after = None;
         loop {
-            let asked = abi::encode(&carrier::Read::Halo(carrier::halo::Read::Running {
+            let asked = abi::encode(&carrier::Read::Halo(carrier::halo::Read::Slots {
                 node: self.me.clone(),
                 after,
                 limit: Some(MAX_PAGE),
@@ -398,20 +416,22 @@ impl Host {
                 .ask(Layer::Confirmed, carrier::PROGRAM, asked)
                 .await
                 .map_err(|error| error.to_string())?;
-            let carrier::Answer::Halo(carrier::halo::Answer::Running { running, next }) =
+            let carrier::Answer::Halo(carrier::halo::Answer::Slots { slots, next }) =
                 abi::decode(&answer).map_err(|refusal| refusal.sentence)?
             else {
-                return Err("halo answered Running with something else".to_owned());
+                return Err("halo answered Slots with something else".to_owned());
             };
-            let slotted = |running: &Running| {
-                let slot = &running.slot;
+            let slotted = |granted: &Granted| {
+                let slot = &granted.slot;
                 (slot_key(&slot.node, slot.id), abi::encode(slot))
             };
-            let coded =
-                |running: &Running| (code_key(&running.slot.program), abi::encode(&running.code));
-            let told = running.len();
-            let slots = proven(&self.served.light, &halo, running, slotted).await?;
-            let proven = proven(&self.served.light, &halo, slots, coded).await?;
+            let granting = |granted: &Granted| {
+                let program = &granted.slot.program;
+                (grants_key(program), abi::encode(&granted.grants))
+            };
+            let told = slots.len();
+            let slots = proven(&self.served.light, &halo, slots, slotted).await?;
+            let proven = proven(&self.served.light, &halo, slots, granting).await?;
             if proven.len() < told {
                 reconciled = Reconciled::Owed;
                 tracing::info!(
@@ -421,13 +441,28 @@ impl Host {
                     "a placement listed on this halo is not proven yet; the halo keeps what it runs and reads again on the next head"
                 );
             }
-            let optional = self.optional(&halo, &proven).await?;
-            for running in proven {
-                let offered = optional.get(&running.slot.program);
+            let programs: Vec<String> = (proven.iter())
+                .map(|granted| granted.slot.program.clone())
+                .collect();
+            let optional = self.optional(&halo, &programs).await?;
+            let codes = self.codes(&programs).await?;
+            for granted in proven {
+                let Some(code) = codes.get(&granted.slot.program).copied() else {
+                    tracing::info!(
+                        target: TARGET,
+                        event = "slot_unrostered",
+                        id = granted.slot.id,
+                        program = %granted.slot.program,
+                        "a slot's program runs no code on the chain, so the halo runs nothing in it"
+                    );
+                    continue;
+                };
+                let offered = optional.get(&granted.slot.program);
                 let offered = offered.map_or(&[][..], Vec::as_slice);
-                let grants = running.code.granted(offered, &self.accepts);
-                let placement = running.slot.running(&running.code, grants);
-                listed.insert(placement.program.clone(), placement);
+                let grants = granted.grants.granted(offered, &self.accepts);
+                let targets = granted.grants.targets;
+                let placement = granted.slot.placed(code, grants);
+                listed.insert(placement.program.clone(), Slotted { placement, targets });
             }
             match next {
                 Some(next) => after = Some(next),
@@ -439,24 +474,51 @@ impl Host {
     async fn optional(
         &self,
         halo: &str,
-        running: &[Running],
+        programs: &[String],
     ) -> std::result::Result<BTreeMap<String, Vec<Capability>>, String> {
-        if running.is_empty() {
+        if programs.is_empty() {
             return Ok(BTreeMap::new());
         }
-        let programs: Vec<String> = (running.iter())
-            .map(|running| running.slot.program.clone())
-            .collect();
         let sought: Vec<Seek> = (programs.iter())
             .map(|program| Seek {
                 key: optional_key(program),
                 value: None,
             })
             .collect();
-        let found = self.served.light.seek(halo, &sought, 0, Patience::Fails).await?;
-        (programs.into_iter().zip(found))
+        let found = self
+            .served
+            .light
+            .seek(halo, &sought, 0, Patience::Fails)
+            .await?;
+        (programs.iter().cloned().zip(found))
             .map(|(program, found)| offered(found).map(|grants| (program, grants)))
             .collect()
+    }
+
+    async fn codes(
+        &self,
+        programs: &[String],
+    ) -> std::result::Result<BTreeMap<String, BlobId>, String> {
+        if programs.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let sought: Vec<Seek> = (programs.iter())
+            .map(|program| Seek {
+                key: program.as_bytes().to_vec(),
+                value: None,
+            })
+            .collect();
+        let found = (self.served.light)
+            .seek(query::ROSTER, &sought, 0, Patience::Fails)
+            .await?;
+        let mut codes = BTreeMap::new();
+        for (program, found) in programs.iter().zip(found) {
+            if let Sought::Written(value) = found {
+                let code: BlobId = abi::decode(&value).map_err(|refusal| refusal.sentence)?;
+                codes.insert(program.clone(), code);
+            }
+        }
+        Ok(codes)
     }
 
     async fn halo(&self) -> std::result::Result<String, String> {
@@ -468,23 +530,32 @@ impl Host {
     async fn load(
         &self,
         placement: Placement,
+        targets: Vec<String>,
         handing: Arc<Handing>,
-    ) -> std::result::Result<(Placed, Option<tokio::sync::mpsc::Receiver<Event>>), String> {
+    ) -> std::result::Result<(Placed, Option<tokio::sync::mpsc::Receiver<Event>>), Unloaded> {
+        let later = |error: String| Unloaded::Later(error);
         let framed = self
             .served
             .client
             .blobs(&[placement.code])
             .await
-            .map_err(|error| error.to_string())?;
-        let module = joined(&[placement.code], framed)?;
+            .map_err(|error| later(error.to_string()))?;
+        let module = joined(&[placement.code], framed).map_err(later)?;
         let code = self
             .served
             .runtime
-            .load(&module)
-            .map_err(|fault| fault.to_string())?;
+            .load_as(&module, Side::Placed)
+            .map_err(|fault| Unloaded::Unrunnable(fault.to_string()))?;
+        if !code.exports(Side::Placed.export()) {
+            return Err(Unloaded::Unrunnable(format!(
+                "{}'s code carries no node entry ({})",
+                placement.program,
+                Side::Placed.export()
+            )));
+        }
         let folder = folder(&self.home, &placement.program, placement.folder.as_deref())
-            .map_err(|error| error.to_string())?;
-        std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
+            .map_err(|error| later(error.to_string()))?;
+        std::fs::create_dir_all(&folder).map_err(|error| later(error.to_string()))?;
         let granted_lanes = placement.grants.contains(&Capability::Lane);
         let (lanes, arrivals) = match granted_lanes {
             true => {
@@ -498,7 +569,7 @@ impl Host {
             false => (None, None),
         };
         Ok((
-            Placed::new(placement, code, folder, handing, lanes),
+            Placed::new(placement, targets, code, folder, handing, lanes),
             arrivals,
         ))
     }
@@ -702,8 +773,18 @@ fn slot_key(node: &[u8], id: PlacementId) -> Vec<u8> {
     key
 }
 
-fn code_key(program: &str) -> Vec<u8> {
-    keyed(CODES.as_bytes(), program.as_bytes())
+fn grants_key(program: &str) -> Vec<u8> {
+    keyed(GRANTS.as_bytes(), program.as_bytes())
+}
+
+struct Slotted {
+    placement: Placement,
+    targets: Vec<String>,
+}
+
+enum Unloaded {
+    Later(String),
+    Unrunnable(String),
 }
 
 fn optional_key(program: &str) -> Vec<u8> {
@@ -714,7 +795,9 @@ fn offered(found: Sought) -> std::result::Result<Vec<Capability>, String> {
     match found {
         Sought::Written(bytes) => {
             let told: Vec<u8> = abi::decode(&bytes).map_err(|refusal| refusal.sentence)?;
-            let known = told.iter().filter_map(|byte| abi::decode::<Capability>(&[*byte]).ok());
+            let known = told
+                .iter()
+                .filter_map(|byte| abi::decode::<Capability>(&[*byte]).ok());
             Ok(known.collect())
         }
         Sought::Missing => Ok(Vec::new()),
@@ -758,8 +841,8 @@ mod current_tests {
             [b"s/".as_slice(), &[7, 0, 0xFF, 0, 0], &3u64.to_be_bytes()].concat()
         );
         assert_eq!(
-            code_key("compute"),
-            [b"c/".as_slice(), b"compute", &[0, 0]].concat()
+            grants_key("compute"),
+            [b"r/".as_slice(), b"compute", &[0, 0]].concat()
         );
     }
 
@@ -778,7 +861,8 @@ mod current_tests {
             len: 1,
             grants: vec![Capability::Process],
         };
-        let running = |code: abi::role::halo::Code| slot.clone().running(&code, code.grants.clone());
+        let running =
+            |code: abi::role::halo::Code| slot.clone().running(&code, code.grants.clone());
         let held = running(code(1));
         assert!(taking_over(Some(&held), &running(code(1)), 5).is_none());
         assert!(taking_over(Some(&held), &running(code(2)), 5).is_some());
@@ -817,11 +901,7 @@ mod current_tests {
             grants: vec![Capability::Shell, Capability::Process],
         };
         let optional = [Capability::Screen, Capability::Input];
-        let desktop = [
-            Capability::Process,
-            Capability::Shell,
-            Capability::Screen,
-        ];
+        let desktop = [Capability::Process, Capability::Shell, Capability::Screen];
         assert_eq!(
             code.granted(&optional, &desktop),
             [Capability::Process, Capability::Shell, Capability::Screen]
@@ -846,7 +926,10 @@ mod current_tests {
     fn an_optional_row_the_halo_program_never_wrote_offers_nothing() {
         assert_eq!(offered(Sought::Missing), Ok(Vec::new()));
         let written = abi::encode(&vec![Capability::Screen]);
-        assert_eq!(offered(Sought::Written(written)), Ok(vec![Capability::Screen]));
+        assert_eq!(
+            offered(Sought::Written(written)),
+            Ok(vec![Capability::Screen])
+        );
     }
 
     #[test]

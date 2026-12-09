@@ -21,7 +21,7 @@ use super::run::{Served, fetched, proven_rows, unserved};
 use crate::mesh::vouched::joined;
 use crate::{Patience, Seek, Sought};
 
-const ROSTER: &str = "$programs";
+pub(crate) const ROSTER: &str = "$programs";
 
 pub(crate) type Compiled = Mutex<BTreeMap<BlobId, Code>>;
 
@@ -149,8 +149,8 @@ impl Reading<'_> {
     async fn scanned(&self, scan: Scan) -> Result<Vec<Entry>, Refusal> {
         let unread = |why: String| Refusal::new(reason::WRONG_STATE, why);
         let read = || self.served.client.scan(Layer::Confirmed, &self.me, &scan);
-        let entries = (self.served.asked("scan", read).await)
-            .map_err(|error| unread(error.to_string()))?;
+        let entries =
+            (self.served.asked("scan", read).await).map_err(|error| unread(error.to_string()))?;
         let limit = scan.limit.map_or(usize::MAX, |limit| limit as usize);
         let rows: Vec<Row> = (entries.into_iter())
             .filter(|entry| scan.admits(&entry.key))

@@ -13,7 +13,7 @@ use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_code};
 use axum::extract::{ConnectInfo, FromRequest, MatchedPath, Path, RawQuery, Request};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Version};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::serve::ListenerExt as _;
@@ -236,8 +236,7 @@ fn router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
         .route(halo::RELAY_ROUTE, get(halo_relay::<E>))
         .route(halo::SEEN_ROUTE, get(seen))
         .merge(blob_reads)
-        .merge(chain_reads)
-        .fallback_service(node_home::page_service(&daemon.dir));
+        .merge(chain_reads);
     let routes = match &daemon.founding {
         Some(open) => routes.merge(open.route()),
         None => routes,
@@ -257,13 +256,15 @@ fn router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
                 )),
         ),
     };
-    routes
+    let web = daemon.web.clone();
+    let routes = routes
         .fallback(unrouted)
         .layer(axum::middleware::from_fn_with_state(
             daemon.clone(),
             timed::<E>,
         ))
-        .with_state(daemon)
+        .with_state(daemon);
+    web.served(routes)
         .layer(node_home::cors())
         .layer(axum::middleware::from_fn_with_state(http, traffic::counted))
 }
@@ -995,8 +996,10 @@ fn encoded(read: crate::Result<Option<Vec<u8>>>) -> Vec<crate::Result<Bytes>> {
     vec![Ok(Bytes::from(head)), Ok(Bytes::from(framed))]
 }
 
-async fn blob_put<E: Context>(ctx: Ctx<E>, request: Request) -> Reply<Submitted> {
-    put(&ctx, &mut upload_body(request)).await
+async fn blob_put<E: Context>(ctx: Ctx<E>, request: Request) -> Response {
+    let mut upload = Upload::of(request);
+    let reply = put(&ctx, &mut upload.body).await;
+    upload.answer(reply)
 }
 
 pub(crate) async fn put<E: Context>(
@@ -1034,9 +1037,17 @@ async fn catalog<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<CatalogPa
     }
 }
 
-async fn catalog_put<E: Context>(ctx: Ctx<E>, request: Request) -> Reply<Submitted> {
-    let mut body = upload_body(request);
-    let put = match verified_put(&ctx, &mut body).await {
+async fn catalog_put<E: Context>(ctx: Ctx<E>, request: Request) -> Response {
+    let mut upload = Upload::of(request);
+    let reply = catalog_upload(&ctx, &mut upload.body).await;
+    upload.answer(reply)
+}
+
+async fn catalog_upload<E: Context>(
+    ctx: &Ctx<E>,
+    body: &mut (impl tokio::io::AsyncRead + Unpin),
+) -> Reply<Submitted> {
+    let put = match verified_put(ctx, body).await {
         Ok(put) => put,
         Err(unput) => return unput.reply(),
     };
@@ -1059,11 +1070,13 @@ async fn catalog_put<E: Context>(ctx: Ctx<E>, request: Request) -> Reply<Submitt
         Ok(staged) => staged,
         Err(refusal) => return Reply::Refused(refusal),
     };
-    submit_staged(&ctx, put.frame, staged).await
+    submit_staged(ctx, put.frame, staged).await
 }
 
-async fn blob_put_part<E: Context>(ctx: Ctx<E>, request: Request) -> Reply<PartPut> {
-    put_part(&ctx, &mut upload_body(request)).await
+async fn blob_put_part<E: Context>(ctx: Ctx<E>, request: Request) -> Response {
+    let mut upload = Upload::of(request);
+    let reply = put_part(&ctx, &mut upload.body).await;
+    upload.answer(reply)
 }
 
 pub(crate) async fn put_part<E: Context>(
@@ -1119,12 +1132,45 @@ fn submit_outcome(submitted: &Reply<Submitted>) -> Result<(), Refusal> {
     }
 }
 
-fn upload_body(request: Request) -> impl tokio::io::AsyncRead + Unpin {
-    let stream = request
-        .into_body()
-        .into_data_stream()
-        .map(|chunk| chunk.map_err(std::io::Error::other));
-    tokio_util::io::StreamReader::new(stream)
+type UploadChunk = fn(Result<Bytes, axum::Error>) -> std::io::Result<Bytes>;
+
+type UploadStream =
+    futures::stream::Fuse<futures::stream::Map<axum::body::BodyDataStream, UploadChunk>>;
+
+struct Upload {
+    version: Version,
+    body: tokio_util::io::StreamReader<UploadStream, Bytes>,
+}
+
+impl Upload {
+    fn of(request: Request) -> Upload {
+        let version = request.version();
+        let chunk: UploadChunk = upload_chunk;
+        let stream = request.into_body().into_data_stream().map(chunk).fuse();
+        Upload {
+            version,
+            body: tokio_util::io::StreamReader::new(stream),
+        }
+    }
+
+    fn answer<T: BorshSerialize>(self, reply: Reply<T>) -> Response {
+        use futures::stream::FusedStream as _;
+        let mut response = reply.into_response();
+        let read_to_its_end = self.body.get_ref().is_terminated();
+        let shares_its_connection = self.version < Version::HTTP_2;
+        let ends_its_connection = !read_to_its_end && shares_its_connection;
+        if ends_its_connection {
+            response.headers_mut().insert(
+                axum::http::header::CONNECTION,
+                HeaderValue::from_static("close"),
+            );
+        }
+        response
+    }
+}
+
+fn upload_chunk(chunk: Result<Bytes, axum::Error>) -> std::io::Result<Bytes> {
+    chunk.map_err(std::io::Error::other)
 }
 
 struct VerifiedPut {
@@ -1934,6 +1980,56 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(&body[..], b"the pool stopped");
+    }
+
+    #[tokio::test]
+    async fn an_upload_read_to_its_end_keeps_its_http1_connection_and_any_other_ends_it() {
+        use tokio::io::AsyncReadExt as _;
+        let upload = |version: Version| {
+            let request = Request::builder()
+                .version(version)
+                .body(Body::from(vec![1u8; 4]))
+                .unwrap();
+            Upload::of(request)
+        };
+        let closes = |response: Response| {
+            let connection = response.headers().get(axum::http::header::CONNECTION);
+            connection.map(|value| value.to_str().unwrap().to_owned())
+        };
+        let refusal = || Refusal::new(reason::ANCHOR, "the put can no longer land");
+
+        let mut whole = upload(Version::HTTP_11);
+        let mut read = Vec::new();
+        whole.body.read_to_end(&mut read).await.unwrap();
+        let refused = whole.answer(Reply::<()>::Refused(refusal()));
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(closes(refused), None, "nothing is left on the connection");
+
+        let mut part = upload(Version::HTTP_11);
+        let mut opening = [0u8; 2];
+        part.body.read_exact(&mut opening).await.unwrap();
+        let held = part.answer(Reply::Answered(Submitted::Pooled));
+        assert_eq!(held.status(), StatusCode::OK);
+        assert_eq!(closes(held).as_deref(), Some("close"));
+
+        let mut unended = upload(Version::HTTP_11);
+        let mut every_byte = [0u8; 4];
+        unended.body.read_exact(&mut every_byte).await.unwrap();
+        let answered = unended.answer(Reply::Answered(Submitted::Pooled));
+        assert_eq!(
+            closes(answered).as_deref(),
+            Some("close"),
+            "the node never saw the body end"
+        );
+
+        let old = upload(Version::HTTP_10).answer(Reply::<()>::Refused(refusal()));
+        assert_eq!(closes(old).as_deref(), Some("close"));
+        let streamed = upload(Version::HTTP_2).answer(Reply::<()>::Refused(refusal()));
+        assert_eq!(
+            closes(streamed),
+            None,
+            "HTTP/2 resets the stream, not the connection"
+        );
     }
 
     #[tokio::test]

@@ -345,7 +345,7 @@ impl Tamper {
         match self {
             Tamper::Backdate if parent.time > 0 => block.time = parent.time - 1,
             Tamper::Backdate => return false,
-            Tamper::Oversize => block.frames.push(vec![0; BLOCK_BYTES]),
+            Tamper::Oversize => block.frames.push(vec![0; BLOCK_BYTES].into()),
             Tamper::Unseal { .. } => return false,
         }
         true
@@ -659,10 +659,10 @@ impl Pump {
                     .lock()
                     .unwrap()
                     .insert(block.height, outcome.root);
-                self.carried
-                    .lock()
-                    .unwrap()
-                    .insert(block.height, block.frames.clone());
+                self.carried.lock().unwrap().insert(
+                    block.height,
+                    block.frames.iter().map(|frame| frame.to_vec()).collect(),
+                );
             }
             let opens_an_epoch = !replayed && self.network.closes_an_epoch(block.height);
             let seating = if opens_an_epoch {

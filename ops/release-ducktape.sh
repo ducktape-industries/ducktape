@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# A ducktape release's builds: `ops/release-ducktape.sh programs <out>` packs the programs a founding unpacks, `released-programs <out>` takes the pack and record PROGRAMS_CHANNEL publishes, `web <out>` packs the web app a node serves, and `<target> <out>` builds the node and halo for one target, each stamped with the core commit it builds (DUCKTAPE_COMMIT).
+# A ducktape release's builds: `ops/release-ducktape.sh programs <out>` packs the programs a founding unpacks, `released-programs <out>` takes the pack and record PROGRAMS_CHANNEL publishes, `web <out>` packs the web app a node serves from the app commit APP_REV names, else ops/app/APP_REV, and `<target> <out>` builds the node and halo for one target, each stamped with the core commit it builds (DUCKTAPE_COMMIT).
 # The release workflows run each in a check of its own; ops/README.md § A ducktape release says where the outputs are published.
 set -euo pipefail
 what=${1:?programs, released-programs, web, or the target triple to build for}
@@ -8,8 +8,9 @@ repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 mkdir -p "$out"
 PATH="$PATH:${CARGO_HOME:-$HOME/.cargo}/bin"
 export PATH
-built=$(mktemp -d)
-export CARGO_TARGET_DIR="$built/target" ZIG_GLOBAL_CACHE_DIR="$built/zig"
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/release-ducktape.XXXXXX")
+trap 'rm -rf "$scratch"' EXIT
+export CARGO_TARGET_DIR="$scratch/target" ZIG_GLOBAL_CACHE_DIR="$scratch/zig"
 digest() {
   if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi
 }
@@ -20,9 +21,8 @@ fetched() {
 }
 
 if [[ "$what" == programs ]]; then
-  work=$(mktemp -d)
-  fetched "${PROGRAMS_REPO:?the programs repository}" "${PROGRAMS_REV:?the programs commit or branch the release founds with}" "$work/programs"
-  "$work/programs/tools/release-pack.sh" "$out"
+  fetched "${PROGRAMS_REPO:?the programs repository}" "${PROGRAMS_REV:?the programs commit or branch the release founds with}" "$scratch/programs"
+  "$scratch/programs/tools/release-pack.sh" "$out"
   core=$(git -C "$repo" rev-parse HEAD)
   core_time=$(git -C "$repo" show -s --format=%ct HEAD)
   python3 - "$out/release.json" "$core" "$core_time" <<'PY'
@@ -36,11 +36,10 @@ fi
 
 if [[ "$what" == released-programs ]]; then
   channel=${PROGRAMS_CHANNEL:?the release channel whose newest programs pack this release takes}
-  work=$(mktemp -d)
-  curl -fsSL "$channel/release.json" -o "$work/channel.json"
+  curl -fsSL "$channel/release.json" -o "$scratch/channel.json"
   core=$(git -C "$repo" rev-parse HEAD)
   core_time=$(git -C "$repo" show -s --format=%ct HEAD)
-  pack=$(python3 - "$work/channel.json" "$core" "$core_time" "$out/release.json" <<'PY'
+  pack=$(python3 - "$scratch/channel.json" "$core" "$core_time" "$out/release.json" <<'PY'
 import json, re, sys
 channel, core, core_time, written = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
 held = json.load(open(channel))
@@ -68,17 +67,17 @@ PY
 fi
 
 if [[ "$what" == web ]]; then
-  work=$(mktemp -d)
-  git clone --quiet "${APP_REPO:?the app repository}" "$work/app"
-  git -C "$work/app" checkout --quiet --detach "${APP_REV:?the app commit or branch the web app is built from}"
-  "$work/app/ops/web/build.sh" "$work/page"
-  dated=$(git -C "$work/app" show -s --format=%ct HEAD)
+  git clone --quiet "${APP_REPO:?the app repository}" "$scratch/app"
+  app_rev=${APP_REV:-$(cat "$repo/ops/app/APP_REV")}
+  git -C "$scratch/app" checkout --quiet --detach "$app_rev"
+  "$scratch/app/ops/web/build.sh" "$scratch/page"
+  dated=$(git -C "$scratch/app" show -s --format=%ct HEAD)
   tar --sort=name --format=gnu --owner=0 --group=0 --numeric-owner --mtime="@$dated" \
-    -C "$work/page" -cf - . | zstd -q -19 -o "$out/web.tar.zst"
+    -C "$scratch/page" -cf - . | zstd -q -19 -o "$out/web.tar.zst"
   sha=$(digest "$out/web.tar.zst" | cut -d' ' -f1)
   mv "$out/web.tar.zst" "$out/web-$sha.tar.zst"
   printf '%s\n' "$sha" > "$out/web.sha256"
-  echo "web-$sha.tar.zst from app $(git -C "$work/app" rev-parse HEAD)"
+  echo "web-$sha.tar.zst from app $(git -C "$scratch/app" rev-parse HEAD)"
   exit 0
 fi
 

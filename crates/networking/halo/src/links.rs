@@ -1449,8 +1449,7 @@ mod tests {
             there.linked(&near).await;
             there.unlink(&near);
             here.reached(&far, |peer| {
-                peer.live()
-                    .is_some_and(|link| link.stable_id() != first)
+                peer.live().is_some_and(|link| link.stable_id() != first)
             })
             .await;
             let mut changed = here.known(&far).unwrap().changed.subscribe();
