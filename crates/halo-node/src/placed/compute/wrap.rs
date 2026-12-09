@@ -112,19 +112,7 @@ const PROC: &str = "/proc";
 
 const RESOLV: &str = "/etc/resolv.conf";
 
-const RESOLVERS: [&str; 2] = [RESOLV, "/run/systemd/resolve/resolv.conf"];
-
-const PUBLIC_RESOLVERS: [std::net::Ipv4Addr; 3] = [
-    std::net::Ipv4Addr::new(1, 1, 1, 1),
-    std::net::Ipv4Addr::new(8, 8, 8, 8),
-    std::net::Ipv4Addr::new(9, 9, 9, 9),
-];
-
-const ASKED_FOR: std::time::Duration = std::time::Duration::from_secs(2);
-
-const ROOT_NS_QUERY: [u8; 19] = [
-    0, 17, 0x6a, 0x63, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1,
-];
+const UPSTREAMS: &str = "/run/systemd/resolve/resolv.conf";
 
 pub fn proc_probe(bwrap: &Path) -> Command {
     let mut command = Command::new(bwrap);
@@ -144,72 +132,52 @@ fn bwrapped(bwrap: &Path, pasta: Option<&Path>) -> Command {
     command
 }
 
-pub async fn resolv() -> String {
-    let candidates = candidates(
-        RESOLVERS
-            .iter()
-            .filter_map(|path| std::fs::read_to_string(path).ok()),
-    );
-    let asked = candidates.iter().map(|server| answers(*server));
-    let answered = futures::future::join_all(asked).await;
-    let working: Vec<std::net::IpAddr> = candidates
-        .iter()
-        .zip(answered)
-        .filter_map(|(server, answered)| answered.then_some(*server))
-        .collect();
-    if working.is_empty() {
-        tracing::warn!(
-            target: super::TARGET,
-            event = "machine_no_nameserver",
-            candidates = ?candidates,
-            "no nameserver the host names, nor a public one, answered over TCP; the run is given them all"
-        );
-        return resolv_text(&candidates);
+pub fn resolv() -> Result<String, String> {
+    upstreams(&read(RESOLV)?, || read(UPSTREAMS)).map(|servers| resolv_text(&servers))
+}
+
+fn read(at: &str) -> Result<String, String> {
+    std::fs::read_to_string(at).map_err(|error| format!("the host's {at} is not read: {error}"))
+}
+
+pub fn unresolved(said: &str) -> String {
+    format!("# {said}\n{}", resolv_text(&[]))
+}
+
+fn upstreams(
+    named: &str,
+    stub: impl FnOnce() -> Result<String, String>,
+) -> Result<Vec<std::net::IpAddr>, String> {
+    let (servers, stubbed) = nameservers(named);
+    if !servers.is_empty() {
+        return Ok(servers);
     }
-    resolv_text(&working)
-}
-
-fn candidates(resolvs: impl Iterator<Item = String>) -> Vec<std::net::IpAddr> {
-    let mut servers: Vec<std::net::IpAddr> = Vec::new();
-    let named = resolvs.flat_map(|resolv| reachable(&resolv));
-    let public = PUBLIC_RESOLVERS
-        .iter()
-        .map(|server| std::net::IpAddr::V4(*server));
-    for server in named.chain(public) {
-        if !servers.contains(&server) {
-            servers.push(server);
-        }
+    if !stubbed {
+        return Err(format!(
+            "the host's {RESOLV} names no IPv4 nameserver outside loopback"
+        ));
     }
-    servers
+    let (servers, _) = nameservers(&stub()?);
+    if servers.is_empty() {
+        return Err(format!(
+            "the host's {RESOLV} names a loopback stub alone and {UPSTREAMS} names no IPv4 nameserver outside loopback"
+        ));
+    }
+    Ok(servers)
 }
 
-async fn answers(server: std::net::IpAddr) -> bool {
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    let asked = async {
-        let mut stream = tokio::net::TcpStream::connect((server, 53)).await.ok()?;
-        stream.write_all(&ROOT_NS_QUERY).await.ok()?;
-        let mut reply = [0u8; 6];
-        stream.read_exact(&mut reply).await.ok()?;
-        Some(reply)
-    };
-    let reply = tokio::time::timeout(ASKED_FOR, asked).await;
-    reply.ok().flatten().is_some_and(|reply| answered(&reply))
-}
-
-fn answered(reply: &[u8; 6]) -> bool {
-    let same_id = reply[2..4] == ROOT_NS_QUERY[2..4];
-    let is_reply = reply[4] & 0x80 != 0;
-    let rcode = reply[5] & 0x0f;
-    same_id && is_reply && rcode == 0
-}
-
-fn reachable(resolv: &str) -> Vec<std::net::IpAddr> {
-    resolv
+fn nameservers(named: &str) -> (Vec<std::net::IpAddr>, bool) {
+    let named: Vec<std::net::IpAddr> = named
         .lines()
         .filter_map(|line| line.trim().strip_prefix("nameserver"))
         .filter_map(|server| server.trim().parse::<std::net::IpAddr>().ok())
+        .collect();
+    let stubbed = named.iter().any(|server| server.is_loopback());
+    let servers = named
+        .into_iter()
         .filter(|server| server.is_ipv4() && !server.is_loopback())
-        .collect()
+        .collect();
+    (servers, stubbed)
 }
 
 fn resolv_text(servers: &[std::net::IpAddr]) -> String {
@@ -352,6 +320,9 @@ pub fn wrapped(
     match &rules.net {
         sandbox::Net::Own => {
             command.arg("--own-net");
+        }
+        sandbox::Net::Host => {
+            return Err("a compute run's network is its own or its ports, never the host's".into());
         }
         sandbox::Net::Ports { connect, .. } => {
             if mounts.net.is_some() {
@@ -693,37 +664,35 @@ mod tests {
     }
 
     #[test]
-    fn a_dns_reply_answers_only_with_the_querys_id_as_a_reply_with_no_error() {
-        let id = [ROOT_NS_QUERY[2], ROOT_NS_QUERY[3]];
-        assert!(answered(&[0, 40, id[0], id[1], 0x81, 0x80]));
-        assert!(!answered(&[0, 40, id[0], id[1], 0x81, 0x82]), "a SERVFAIL");
-        assert!(
-            !answered(&[0, 40, id[0], id[1], 0x01, 0x00]),
-            "a query, not a reply"
-        );
-        assert!(!answered(&[0, 40, 0, 0, 0x81, 0x80]), "another id");
+    fn a_runs_resolv_names_only_the_hosts_ipv4_upstreams_outside_loopback_and_asks_for_a_records() {
+        let unread = || Err("resolved's list is not read".to_owned());
+        let upstream = "# by resolved\nnameserver 192.168.1.1\nnameserver 2001:4860:4860::8888\n\
+                        nameserver 10.0.0.53\nsearch .\n";
+        let stub = "nameserver 127.0.0.53\noptions edns0 trust-ad\n";
         assert_eq!(
-            u16::from_be_bytes([ROOT_NS_QUERY[0], ROOT_NS_QUERY[1]]) as usize,
-            ROOT_NS_QUERY.len() - 2
+            upstreams("nameserver 10.0.0.2\n", unread).map(|servers| resolv_text(&servers)),
+            Ok("nameserver 10.0.0.2\noptions use-vc no-aaaa\n".to_owned())
         );
-    }
-
-    #[test]
-    fn a_runs_resolv_names_the_hosts_ipv4_servers_outside_loopback_and_asks_for_a_records() {
-        assert!(reachable("nameserver 127.0.0.53\noptions edns0 trust-ad\n").is_empty());
-        let upstream = "# by resolved\nnameserver 8.8.8.8\nnameserver 2001:4860:4860::8888\n\
-                        nameserver 8.8.4.4\nsearch .\n";
         assert_eq!(
-            resolv_text(&reachable(upstream)),
-            "nameserver 8.8.8.8\nnameserver 8.8.4.4\noptions use-vc no-aaaa\n"
+            upstreams(stub, || Ok(upstream.to_owned())).map(|servers| resolv_text(&servers)),
+            Ok("nameserver 192.168.1.1\nnameserver 10.0.0.53\noptions use-vc no-aaaa\n".to_owned())
         );
-        let host = "nameserver 127.0.0.53\n".to_owned();
-        let upstream = "nameserver 192.168.1.1\nnameserver 8.8.8.8\n".to_owned();
-        let named: Vec<String> = candidates([host, upstream].into_iter())
-            .iter()
-            .map(ToString::to_string)
-            .collect();
-        assert_eq!(named, ["192.168.1.1", "8.8.8.8", "1.1.1.1", "9.9.9.9"]);
+        assert_eq!(
+            upstreams(stub, || Ok("# no link dns\n".to_owned())),
+            Err("the host's /etc/resolv.conf names a loopback stub alone and /run/systemd/resolve/resolv.conf names no IPv4 nameserver outside loopback".to_owned())
+        );
+        assert_eq!(
+            upstreams(stub, unread),
+            Err("resolved's list is not read".to_owned())
+        );
+        assert_eq!(
+            upstreams("nameserver 2001:db8::1\n", || Ok(upstream.to_owned())),
+            Err("the host's /etc/resolv.conf names no IPv4 nameserver outside loopback".to_owned())
+        );
+        assert_eq!(
+            unresolved("this run has no nameserver"),
+            "# this run has no nameserver\noptions use-vc no-aaaa\n"
+        );
         assert_eq!(ports("32768\t60999\n"), Some(32768..=60999));
         assert_eq!(ports("9 3"), None);
         assert_eq!(ports(""), None);

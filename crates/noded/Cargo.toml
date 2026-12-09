@@ -77,16 +77,11 @@ rustix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
 halo-contract = { workspace = true }
-# the daemon setup test seals a key to the node's one-time recipient
 delivery = { path = "../networking/delivery" }
 tower = { version = "0.5", features = ["util"] }
 fixture-awaiter = { path = "../kernel/fixtures/awaiter" }
 egress-contract = { workspace = true }
-fixture-oracle = { path = "../kernel/fixtures/oracle" }
-fixture-programs = { path = "../kernel/fixtures/programs" }
 fixture-probe = { path = "../kernel/fixtures/probe" }
-fixture-relay = { path = "../kernel/fixtures/relay" }
-fixture-valset = { path = "../kernel/fixtures/valset" }
 fixture-wasm = { workspace = true }
 noded = { path = ".", features = ["testkit"] }
 store = { workspace = true }
@@ -95,23 +90,3 @@ tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 
 [features]
 testkit = []
-
-[[test]]
-name = "daemon"
-path = "tests/daemon/main.rs"
-test = false
-
-[[test]]
-name = "activity"
-path = "tests/activity.rs"
-test = false
-
-[[test]]
-name = "cors"
-path = "tests/cors.rs"
-test = false
-
-[[test]]
-name = "stop"
-path = "tests/stop.rs"
-test = false

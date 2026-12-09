@@ -29,7 +29,6 @@ pub(crate) trait Chain {
 
 pub(crate) struct Live<'a> {
     pub(crate) mcp: mcp::Live<'a>,
-    workspace: &'a Workspace,
     client: &'a Client,
     identity: String,
 }
@@ -49,7 +48,6 @@ impl<'a> Live<'a> {
         let mcp = mcp::Live::seat(workspace, client, key).await?;
         Ok(Live {
             mcp,
-            workspace,
             client,
             identity,
         })
@@ -66,7 +64,7 @@ impl Chain for Live<'_> {
     }
 
     async fn query(&self, program: &str, query: Value) -> Result<Value, String> {
-        let interface = json::interface(self.workspace, self.client, program).await?;
+        let interface = self.mcp.interface(program).await?;
         let request = interface
             .encode_query(&spoken(&query))
             .map_err(|fault| fault.to_string())?;
@@ -75,7 +73,7 @@ impl Chain for Live<'_> {
     }
 
     async fn send(&self, program: &str, op: Value) -> Result<Sent, String> {
-        let interface = json::interface(self.workspace, self.client, program).await?;
+        let interface = self.mcp.interface(program).await?;
         let payload = interface
             .encode_op(&spoken(&op))
             .map_err(|fault| fault.to_string())?;

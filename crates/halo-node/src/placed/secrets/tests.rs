@@ -38,6 +38,33 @@ fn a_secret_put_reads_back_whole_private_and_an_unput_one_reads_as_none() {
 }
 
 #[test]
+fn a_removed_secret_reads_as_none_and_removing_one_not_kept_is_no_error() {
+    let folder = tempfile::tempdir().unwrap();
+    let put = SecretAsk::Put {
+        name: "github".into(),
+        value: b"token".to_vec(),
+    };
+    ask(folder.path(), put).unwrap();
+    let remove = || SecretAsk::Remove {
+        name: "github".into(),
+    };
+    assert_eq!(ask(folder.path(), remove()).unwrap(), Vec::<u8>::new());
+    let get = SecretAsk::Get {
+        name: "github".into(),
+    };
+    let gone: Option<Vec<u8>> = abi::decode(&ask(folder.path(), get).unwrap()).unwrap();
+    assert_eq!(gone, None);
+    assert_eq!(ask(folder.path(), remove()).unwrap(), Vec::<u8>::new());
+    let outside = SecretAsk::Remove {
+        name: "../accounts".into(),
+    };
+    assert_eq!(
+        ask(folder.path(), outside).unwrap_err().reason,
+        abi::reason::INVALID_INPUT
+    );
+}
+
+#[test]
 fn a_name_that_could_leave_the_folder_or_hide_is_refused() {
     let folder = tempfile::tempdir().unwrap();
     for name in ["", "../key", "a/b", ".hidden", "nul\0"] {

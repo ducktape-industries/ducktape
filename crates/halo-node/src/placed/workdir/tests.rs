@@ -1,6 +1,8 @@
 // A workdir's reach: inside the placement's folder with Workdir alone, its secrets left out and no
-// link leading out of it, and anywhere once the placement grants Shell.
+// link leading out of it, anywhere once the placement grants Shell; a confined child's answers.
 use std::os::unix::fs::symlink;
+
+use abi::role::halo::Scope;
 
 use super::*;
 
@@ -83,6 +85,59 @@ fn a_walk_of_the_folder_leaves_its_secrets_out() {
     let walked: Walked = abi::decode(&answer).unwrap();
     let paths: Vec<String> = walked.files.into_iter().map(|found| found.path).collect();
     assert_eq!(paths, vec![dir.path().join("kept").display().to_string()]);
+}
+
+#[test]
+fn the_confined_child_answers_a_plain_ask_in_its_folder_and_refuses_a_scoped_one() {
+    let dir = folder();
+    let answer_of = |ask: WorkdirAsk| -> Result<Vec<u8>, Refusal> {
+        abi::decode(&child_answer(dir.path(), &abi::encode(&(1u64, ask)))).unwrap()
+    };
+    let write = WorkdirAsk::Write {
+        path: "a.txt".into(),
+        bytes: b"hi".to_vec(),
+    };
+    answer_of(write).unwrap();
+    assert_eq!(fs::read(dir.path().join("a.txt")).unwrap(), b"hi".to_vec());
+    let walk = WorkdirAsk::Walk {
+        path: None,
+        glob: None,
+        after: None,
+        limit: 10,
+    };
+    let walked: Walked = abi::decode(&answer_of(walk).unwrap()).unwrap();
+    let paths: Vec<String> = walked.files.into_iter().map(|found| found.path).collect();
+    assert_eq!(paths, vec![dir.path().join("a.txt").display().to_string()]);
+    let scoped = WorkdirAsk::ReadWithin {
+        scope: Scope {
+            folder: "21".into(),
+            opened: Vec::new(),
+        },
+        path: "a.txt".into(),
+    };
+    assert_eq!(answer_of(scoped).unwrap_err().reason, reason::INVALID_INPUT);
+    let garbled: Result<Vec<u8>, Refusal> =
+        abi::decode(&child_answer(dir.path(), b"\xff")).unwrap();
+    assert!(garbled.is_err());
+}
+
+#[test]
+fn a_scoped_ask_is_split_into_its_scope_and_the_plain_ask_its_child_answers() {
+    let scope = Scope {
+        folder: "21".into(),
+        opened: Vec::new(),
+    };
+    let within = WorkdirAsk::WriteWithin {
+        scope: scope.clone(),
+        path: "a".into(),
+        bytes: b"x".to_vec(),
+    };
+    let plain = WorkdirAsk::Write {
+        path: "a".into(),
+        bytes: b"x".to_vec(),
+    };
+    assert_eq!(unscoped(within), (Some(scope), plain.clone()));
+    assert_eq!(unscoped(plain.clone()), (None, plain));
 }
 
 #[test]

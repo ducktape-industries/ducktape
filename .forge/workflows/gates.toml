@@ -2,7 +2,7 @@
 # status, and again on a push to main; a push to dev or to a change runs nothing. live fails a test
 # file that names the live node, locked resolves Cargo.lock under --locked, and tests runs every
 # unit and boundary test of the workspace on a slot whose sandbox gives a run UDP and Unix sockets
-# of its own. A test target that starts real nodes says test = false in its crate's manifest.
+# of its own.
 name = "gates"
 
 [on]

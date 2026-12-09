@@ -437,6 +437,11 @@ impl Written {
     }
 }
 
+const NETWORK_STEP: (&str, &str) = (
+    "Your network",
+    "Started again on this node to go on with the founding",
+);
+
 /// A founding the running node goes on with: its founder's state and the setup code that seals
 /// the founder's asks.
 pub(crate) struct Open {
@@ -454,7 +459,7 @@ impl Open {
         };
         let record: Record = abi::decode(&bytes).map_err(crate::Error::Refused)?;
         let open = Open {
-            founder: Founder::new(founding),
+            founder: Founder::new(founding, NETWORK_STEP),
             code: workspace.setup_code()?,
         };
         Ok(Some((Arc::new(open), record)))
@@ -500,35 +505,32 @@ impl Open {
         base: String,
         network: String,
     ) {
-        let key = match workspace.identity() {
-            Ok(key) => key,
-            Err(error) => return self.founder.restarted(error.to_string()).await,
-        };
-        let genesis = genesis_of(&context, &workspace, &key, &record.found.founder);
-        let genesis = match genesis {
-            Ok(genesis) => genesis,
-            Err(error) => return self.founder.restarted(error.to_string()).await,
-        };
-        let start = Start {
-            halo: vec![record.found.halo.clone()],
-            founded: Some(Founded {
-                found: record.found.clone(),
-                genesis,
-            }),
-        };
         let folder = PathBuf::from(&record.folder);
         loop {
-            let running = Node::running(
-                context.child("founding"),
-                workspace.clone(),
-                &folder,
-                key.clone(),
-                base.clone(),
-                network.clone(),
-            )
-            .await;
-            let ran = match running {
-                Ok(node) => super::run(&self.founder, &node, start.clone()).await,
+            let opening = async {
+                let key = workspace.identity().map_err(|error| error.to_string())?;
+                let genesis = genesis_of(&context, &workspace, &key, &record.found.founder)
+                    .map_err(|error| error.to_string())?;
+                let start = Start {
+                    halo: vec![record.found.halo.clone()],
+                    founded: Some(Founded {
+                        found: record.found.clone(),
+                        genesis,
+                    }),
+                };
+                let node = Node::running(
+                    context.child("founding"),
+                    workspace.clone(),
+                    &folder,
+                    key,
+                    base.clone(),
+                    network.clone(),
+                )
+                .await?;
+                Ok::<_, String>((node, start))
+            };
+            let ran = match self.founder.first_step(opening).await {
+                Ok((node, start)) => super::run(&self.founder, &node, start).await,
                 Err(why) => Err(why),
             };
             match ran {

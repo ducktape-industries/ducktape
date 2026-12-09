@@ -161,6 +161,7 @@ where
         init_buffer,
         cache_size,
         any_metrics,
+        None,
     )
     .await?;
 

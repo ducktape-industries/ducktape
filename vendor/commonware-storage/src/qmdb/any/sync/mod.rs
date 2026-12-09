@@ -109,6 +109,7 @@ where
         init_buffer,
         cache_size,
         metrics,
+        None,
     )
     .await?;
 

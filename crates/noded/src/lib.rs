@@ -223,10 +223,6 @@ pub struct Daemon<E: Context> {
     founder_halo: watch::Sender<founder_halo::FounderHalo>,
     state_lane: state_lane::Lane<E>,
     solo: Option<fork::Solo>,
-    #[cfg(feature = "testkit")]
-    pub retabling: testkit::Gate,
-    #[cfg(feature = "testkit")]
-    pub reseating: testkit::Gate,
 }
 
 pub struct HeldHead {

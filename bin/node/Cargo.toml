@@ -47,15 +47,5 @@ wasmparser = { workspace = true }
 tikv-jemallocator = { workspace = true }
 
 [dev-dependencies]
-halo-contract = { workspace = true }
-valset-contract = { workspace = true }
 borsh = { workspace = true }
-fixture-wasm = { workspace = true }
-live-wire = { workspace = true }
 tempfile = { workspace = true }
-tokio-tungstenite = { workspace = true }
-
-[[test]]
-name = "signal"
-path = "tests/signal.rs"
-test = false

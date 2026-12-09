@@ -13,13 +13,14 @@ use node::{Body, Frame};
 
 use super::chain::Written;
 use super::{Ended, Founder, Host, Landed, Procedure, run};
-use crate::wire::{SetupAnswer, SetupAsk, Signed, Waiting, Watching};
+use crate::wire::{Setup, SetupAnswer, SetupAsk, Signed, Waiting, Watching};
 
 const FOUNDING: u64 = 11;
 
 struct Script {
     requests: VecDeque<Request>,
     heard: Arc<Mutex<Vec<Answer>>>,
+    silent: bool,
 }
 
 impl Procedure for Script {
@@ -31,10 +32,11 @@ impl Procedure for Script {
             caption: String::new(),
             progress: Progress::Running,
         };
-        Ok(Next {
-            progress: vec![step],
-            request,
-        })
+        let progress = match self.silent {
+            true => Vec::new(),
+            false => vec![step],
+        };
+        Ok(Next { progress, request })
     }
 }
 
@@ -46,12 +48,21 @@ struct Fake {
     landed: Mutex<Vec<(Frame, Vec<Vec<u8>>)>>,
     bodies: Mutex<u64>,
     founded: Mutex<Vec<Found>>,
+    silent: bool,
 }
 
 impl Fake {
     fn running(scripts: Vec<Vec<Request>>) -> Arc<Fake> {
         Arc::new(Fake {
             scripts: Mutex::new(scripts.into()),
+            ..Fake::default()
+        })
+    }
+
+    fn silent(scripts: Vec<Vec<Request>>) -> Arc<Fake> {
+        Arc::new(Fake {
+            scripts: Mutex::new(scripts.into()),
+            silent: true,
             ..Fake::default()
         })
     }
@@ -74,6 +85,7 @@ impl Host for Fake {
         Ok(Script {
             requests: requests.into(),
             heard: self.heard.clone(),
+            silent: self.silent,
         })
     }
 
@@ -228,7 +240,7 @@ async fn a_founding_asks_the_founder_takes_their_key_and_signs_with_it() {
         Request::Done,
     ];
     let (founder, fake) = (
-        Arc::new(Founder::new(FOUNDING)),
+        Arc::new(Founder::new(FOUNDING, FIRST)),
         Fake::running(vec![script]),
     );
     let running = started(&founder, &fake, start());
@@ -287,7 +299,7 @@ async fn a_frame_whose_anchor_aged_out_is_shown_again_over_a_fresh_anchor() {
         Request::Done,
     ];
     let (founder, fake) = (
-        Arc::new(Founder::new(FOUNDING)),
+        Arc::new(Founder::new(FOUNDING, FIRST)),
         Fake::running(vec![script]),
     );
     fake.landings.lock().unwrap().push_back(Landed::Stale);
@@ -337,7 +349,7 @@ async fn the_founder_is_refused_what_the_founding_does_not_wait_on() {
         Request::Done,
     ];
     let (founder, fake) = (
-        Arc::new(Founder::new(FOUNDING)),
+        Arc::new(Founder::new(FOUNDING, FIRST)),
         Fake::running(vec![script]),
     );
     let running = started(&founder, &fake, start());
@@ -368,7 +380,7 @@ async fn a_put_lands_the_founders_blobs_put_carrying_the_blobs_it_frames() {
         Request::Done,
     ];
     let (founder, fake) = (
-        Arc::new(Founder::new(FOUNDING)),
+        Arc::new(Founder::new(FOUNDING, FIRST)),
         Fake::running(vec![script]),
     );
     let running = started(&founder, &fake, start());
@@ -401,7 +413,10 @@ async fn a_put_lands_the_founders_blobs_put_carrying_the_blobs_it_frames() {
 #[tokio::test]
 async fn a_stopped_founding_starts_again_from_its_start_when_the_founder_restarts_it() {
     let scripts = vec![vec![Request::Failed("no".to_owned())], vec![Request::Done]];
-    let (founder, fake) = (Arc::new(Founder::new(FOUNDING)), Fake::running(scripts));
+    let (founder, fake) = (
+        Arc::new(Founder::new(FOUNDING, FIRST)),
+        Fake::running(scripts),
+    );
     let restarting = {
         let (founder, fake) = (founder.clone(), fake.clone());
         tokio::spawn(async move {
@@ -445,7 +460,7 @@ async fn a_found_for_another_founding_time_is_refused_and_the_keyed_one_is_made(
         Request::Found(found(7)),
     ];
     let (founder, fake) = (
-        Arc::new(Founder::new(FOUNDING)),
+        Arc::new(Founder::new(FOUNDING, FIRST)),
         Fake::running(vec![script]),
     );
     let running = started(&founder, &fake, start());
@@ -480,7 +495,7 @@ async fn a_written_wait_answers_the_first_write_above_its_height() {
 
 #[tokio::test]
 async fn closing_the_founding_ends_every_watch_it_holds_open() {
-    let founder = Arc::new(Founder::new(FOUNDING));
+    let founder = Arc::new(Founder::new(FOUNDING, FIRST));
     let watching = {
         let founder = founder.clone();
         let asked = Watching {
@@ -494,9 +509,204 @@ async fn closing_the_founding_ends_every_watch_it_holds_open() {
     assert!(matches!(answer, Some(SetupAnswer::State(_))));
 }
 
+async fn moved(founder: &Founder, seen: u64) -> Setup {
+    let asked = Watching {
+        founding: FOUNDING,
+        seen,
+    };
+    let Some(SetupAnswer::State(setup)) = founder.answer(SetupAsk::Watch(asked)).await else {
+        panic!("a watch answers the founding's state");
+    };
+    setup
+}
+
+const FIRST: (&str, &str) = ("This release's programs", "Downloaded");
+
+fn named(setup: &Setup) -> Vec<(String, String, Progress)> {
+    let steps = setup.progress.iter();
+    let named = steps.map(|step| (step.title.clone(), step.caption.clone(), step.progress));
+    named.collect()
+}
+
+fn first(progress: Progress) -> Vec<(String, String, Progress)> {
+    vec![(FIRST.0.to_owned(), FIRST.1.to_owned(), progress)]
+}
+
+fn names_a_step(setup: &Setup) -> bool {
+    let standing = match setup.waiting {
+        Waiting::Working | Waiting::Sign { .. } => Progress::Running,
+        Waiting::Failed(_) => Progress::Failed,
+        Waiting::Input(_) | Waiting::Key { .. } | Waiting::Done => return true,
+    };
+    setup.progress.iter().any(|step| step.progress == standing)
+}
+
+async fn heard_now(founder: &Founder) -> Setup {
+    let asked = Watching {
+        founding: FOUNDING + 1,
+        seen: 0,
+    };
+    let Some(SetupAnswer::State(setup)) = founder.answer(SetupAsk::Watch(asked)).await else {
+        panic!("a watch answers the founding's state");
+    };
+    setup
+}
+
+async fn stopped(founder: &Founder, seen: &mut u64) -> Setup {
+    loop {
+        let setup = moved(founder, *seen).await;
+        *seen = setup.seen;
+        if let Waiting::Failed(_) = setup.waiting {
+            return setup;
+        }
+    }
+}
+
+#[test]
+fn every_state_the_app_can_hear_names_a_step() {
+    let step = |progress| Step {
+        title: "Founding".to_owned(),
+        caption: String::new(),
+        progress,
+    };
+    let progresses = [
+        vec![],
+        vec![step(Progress::Waiting)],
+        vec![step(Progress::Done), step(Progress::Waiting)],
+        vec![step(Progress::Running)],
+        vec![step(Progress::Failed)],
+    ];
+    let waitings = [
+        Waiting::Working,
+        Waiting::Input(input()),
+        Waiting::Key {
+            network: "pond".to_owned(),
+            founded: 7,
+        },
+        Waiting::Sign { body: vec![1] },
+        Waiting::Done,
+        Waiting::Failed("no".to_owned()),
+    ];
+    let founder = Founder::new(FOUNDING, FIRST);
+    for progress in &progresses {
+        for waiting in &waitings {
+            let mut shared = founder.locked();
+            shared.setup.progress = progress.clone();
+            shared.setup.waiting = waiting.clone();
+            let heard = shared.shown();
+            let shapes: Vec<Progress> = progress.iter().map(|step| step.progress).collect();
+            assert!(names_a_step(&heard), "{waiting:?} over {shapes:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_founding_heard_before_its_work_starts_names_its_first_step_running() {
+    let founder = Founder::new(FOUNDING, FIRST);
+    let heard = heard_now(&founder).await;
+    assert_eq!(heard.waiting, Waiting::Working);
+    assert_eq!(named(&heard), first(Progress::Running));
+}
+
+#[tokio::test]
+async fn the_first_step_stays_running_until_the_procedure_names_a_step_of_its_own() {
+    let founder = Founder::new(FOUNDING, FIRST);
+    let worked = founder.first_step(async { Ok::<_, String>(()) }).await;
+    assert_eq!(worked, Ok(()));
+    assert_eq!(named(&heard_now(&founder).await), first(Progress::Running));
+}
+
+#[tokio::test]
+async fn a_first_step_that_fails_shows_failed_with_why_and_start_over_runs_it_again() {
+    let founder = Arc::new(Founder::new(FOUNDING, FIRST));
+    let why = "the pack did not download".to_owned();
+    let stopping = {
+        let (founder, why) = (founder.clone(), why.clone());
+        tokio::spawn(async move {
+            let worked = founder.first_step(async move { Err::<(), _>(why) }).await;
+            if let Err(why) = worked {
+                founder.restarted(why).await;
+            }
+        })
+    };
+    let mut seen = 0;
+    let failed = stopped(&founder, &mut seen).await;
+    assert_eq!(failed.waiting, Waiting::Failed(why));
+    assert_eq!(named(&failed), first(Progress::Failed));
+    let SetupAnswer::State(again) = said(&founder, SetupAsk::Restart).await else {
+        panic!("a stopped founding takes a restart");
+    };
+    assert_eq!(named(&again), first(Progress::Running));
+    stopping.await.unwrap();
+}
+
+#[tokio::test]
+async fn work_the_procedure_leaves_unnamed_is_named_by_the_node_and_fails_where_it_stopped() {
+    let script = vec![
+        Request::FounderKey {
+            network: "pond".to_owned(),
+        },
+        Request::Send {
+            program: "chat".to_owned(),
+            op: vec![1],
+        },
+        Request::Failed("no".to_owned()),
+    ];
+    let scripts = vec![script, vec![Request::Done]];
+    let (founder, fake) = (
+        Arc::new(Founder::new(FOUNDING, FIRST)),
+        Fake::silent(scripts),
+    );
+    let restarting = {
+        let (founder, fake) = (founder.clone(), fake.clone());
+        tokio::spawn(async move {
+            loop {
+                match run(&founder, &*fake, start()).await {
+                    Ok(ended) => return ended,
+                    Err(why) => founder.restarted(why).await,
+                }
+            }
+        })
+    };
+    let mut seen = 0;
+    waiting(&founder, &mut seen).await;
+    said(&founder, SetupAsk::Keyed(vec![5; 32])).await;
+    let signing = loop {
+        let setup = moved(&founder, seen).await;
+        seen = setup.seen;
+        if let Waiting::Sign { .. } = setup.waiting {
+            break setup;
+        }
+    };
+    let sending = (
+        "Sending to the network".to_owned(),
+        "An op to chat".to_owned(),
+        Progress::Running,
+    );
+    assert_eq!(named(&signing), vec![sending]);
+    let (shown, _) = body_of(&signing.waiting);
+    let signed = Signed {
+        body: shown,
+        proof: vec![6],
+    };
+    said(&founder, SetupAsk::Signed(signed)).await;
+    let failed = stopped(&founder, &mut seen).await;
+    let stopping = (
+        "The founding's procedure".to_owned(),
+        "It stopped the founding".to_owned(),
+        Progress::Failed,
+    );
+    assert_eq!(named(&failed), vec![stopping]);
+    let SetupAnswer::State(again) = said(&founder, SetupAsk::Restart).await else {
+        panic!("a stopped founding takes a restart");
+    };
+    assert_eq!(named(&again), first(Progress::Running));
+    assert!(matches!(restarting.await.unwrap(), Ended::Done));
+}
+
 #[tokio::test]
 async fn a_watch_counted_in_another_founding_answers_at_once() {
-    let founder = Founder::new(FOUNDING);
+    let founder = Founder::new(FOUNDING, FIRST);
     let asked = Watching {
         founding: FOUNDING + 1,
         seen: 0,

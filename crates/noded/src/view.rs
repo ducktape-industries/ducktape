@@ -260,17 +260,6 @@ impl<E: Context> Current<E> {
     }
 }
 
-#[cfg(feature = "testkit")]
-impl<E: Context> crate::Daemon<E> {
-    pub fn checking_anchors(&self) -> &crate::testkit::Gate {
-        &self.current.checking_anchors
-    }
-
-    pub fn finalized_blocks(&self) -> watch::Receiver<u64> {
-        self.finalized.clone()
-    }
-}
-
 #[derive(Clone)]
 pub struct Views<E: Context> {
     published: Arc<Current<E>>,

@@ -289,6 +289,13 @@ identity or by any of them undoes the whole step, and the rename is tried
 again at the next block. The calls start at the network's `renamed_from`
 activation height.
 
+From the network's `follows_from` activation height, a frame, a message, a
+scheduled run, a parked frame's resume or a query that names the old id of a
+rename the programs role still holds reaches the program under its new id. The
+node's JSON layer (`ducktape op` and `ducktape query`, `ducktape mcp` and the
+bridge) finds such a program's schema the same way, through the programs
+role's `renames` query, and sends under the name it was given.
+
 A hook is a program the kernel tells of every frame a block carries, after
 the frame has run: at each block it asks the programs role `Hooks(height)` and
 tells every hook it named of each frame with an `abi::hook::Record` (the
@@ -511,7 +518,14 @@ app only shows it and answers it. The first `Watch(seen)` starts it: the node ru
 chain in wasmtime with no imports (`abi::founding`; one whose level is above the node's is
 refused before its first request) and does what is its own: the founding time, the genesis with
 the params the procedure built, queries, blobs, the node key's consent, waits on a program's
-writes and reads of the founding folder. `Watch(seen)` answers `State` once the founding has moved
+writes and reads of the founding folder. Every state a watch hears names a step. What the node does
+before the procedure's first request is its first step: the programs pack fetched (setup), or the
+network started again (a running node going on with an open founding), which reads the node key
+and the genesis too. While the node works and no step of the procedure runs, the node names what
+it does as a running step (a query, an op it sends, blobs it holds, the genesis, a wait on a
+program's writes, the founder's answer taken), and a stopped founding with no failed step of its
+own shows that step failed. Start over runs the founding again from its first step.
+`Watch(seen)` answers `State` once the founding has moved
 past `seen`: its steps and what it waits on, which is a question (`Answer`), the founder's public
 key for the network and time shown (`Keyed`), the founder's signature of a frame body (`Signed`,
 the body built over the node's tip when it is shown and shown again over a fresh tip when its
@@ -772,7 +786,11 @@ scroll counted in wheel lines, or types text or a chord of named keys),
 datagrams on a halo lane its program registered; a run's streams go when it
 ends, and a placement runs at most as many lane runs at once as the computer
 has CPUs) and `shell` (commands outside the sandbox, and workdir paths
-anywhere). Every placement may read its own `Placement` and ask its light node
+anywhere; or, for an ask that names a `Scope`, commands the sandbox confines to
+the scope's own folder under the placement's, which they write, the computer's
+system folders and each path the scope opens, read-only or writable, on the
+computer's own network (Seatbelt included); its workdir asks answered by a child of the halo's own program under the same
+rules, and a run it starts read and stopped only within that scope). Every placement may read its own `Placement` and ask its light node
 for a proof (`prove`), read blobs by id in one ask of its node (`blobs.read`,
 each answered as its kind and bytes, or none where its node holds none), and
 ask any program a query (`query`), run on the halo
@@ -1204,9 +1222,15 @@ connects and sends to any address and port, and a datagram reaches only the
 namespace itself, so nodes a run starts side by side reach each other at the
 host's address. So that it reaches its own TCP listeners, it may also connect
 to the ephemeral ports (`ip_local_port_range`), and since Landlock holds a
-connect by port alone, that range is open on every address it routes to. Its `/etc/resolv.conf` names the nameservers that
-answered as it started, with `options use-vc no-aaaa`, since the namespace has
-no IPv6. Where AppArmor restricts unprivileged user namespaces, pasta needs a
+connect by port alone, that range is open on every address it routes to. Its `/etc/resolv.conf` names the host's upstream
+nameservers as the host's resolver names them: the IPv4 ones outside loopback of
+the host's `/etc/resolv.conf`, or, where that names a loopback stub alone, of the
+stub's own list in `/run/systemd/resolve/resolv.conf`, with
+`options use-vc no-aaaa`, since the namespace has no IPv6; no other server is
+added and none is asked first. A host whose resolver names no such upstream
+gives the run a `resolv.conf` with no
+nameserver, and the run's log begins by saying it resolves no name and why, so
+a lookup in it fails while the rest of the run goes on. Where AppArmor restricts unprivileged user namespaces, pasta needs a
 profile allowing `userns`, as bubblewrap's has. Without pasta a run shares the
 host's network and binds nothing.
 
@@ -1607,14 +1631,19 @@ blob it is asked for, including one of a bundle put but not yet held, holds that
 answer until the blob lands, for as long as some blob the stream lists lands within
 a block time of the last, after which the rest of that stream answers at once, so
 a follower's stream carries the bytes as they reach its source. A block that reads a blob
-the node still lacks fetches it as before and, beside that, asks the source in one
+the node still lacks asks the source in one
 stream for it, every other blob of the open bundle that names it, and every blob
 the node still wants from the bundles it applied and does not hold
 (`cause=block_missed`); a blob already in a stream is not asked again. The block
-then applies again once every blob of that bundle still in a stream has been
-answered, or once none has been for a block time (`bundle_stalled`), so a block
-that reads a whole bundle waits once for the bytes still in flight, not a round
-trip per blob, and a stalled source costs one block time, not the chain. A hold the source failed to answer is asked
+then waits until every blob of that bundle still in a stream has been answered,
+so a block that reads a whole bundle waits once for the bytes still in flight, not
+a round trip per blob, and a blob a stream already carries is never fetched a
+second time; the source's own hold ends each stream. Only a blob that answer
+leaves unheld (the source did not serve it, the stream failed or the blob did not
+install) is then fetched over halo and from the source, as a node with no source
+fetches every blob. The node's connection to its source has OS TCP keepalive on
+(45 s idle, 45 s between probes), so a source that dies without closing fails its
+stream and the block goes on to halo. A hold the source failed to answer is asked
 again every block time.
 It writes as many blobs at once as the machine has threads, each through the same per-blob owner a fetch over halo takes, so it leaves a
 blob another fetch is pulling to that fetch, and a block that needs a blob
@@ -1782,7 +1811,11 @@ block's summary, where each transaction first landed and the payload of each
 transaction a block ran) in a store of its own under `history/` in the
 workspace: keeping a block lets go of the one 1025 below it, so `/v1/blocks`
 and `/v1/blocks/facts` list from the window's bottom (`listed_from`), `/v1/txs`
-reads nothing below it, and `/v1/block` and `/v1/tx` answer not found below it. The same store keeps crosspond's epoch-close and
+reads nothing below it, and `/v1/block` and `/v1/tx` answer not found below it. A node keeps a
+block it applies in that history before its status, tips or change streams announce the block's
+height, so every height it announces for a block it applied is one its `/v1/block` answers. A node
+that re-adopts a state from another source announces that state's head without keeping the head's
+block or the blocks it skipped, and `/v1/block` answers not found for those heights. The same store keeps crosspond's epoch-close and
 epoch-opening records, which the window does not drop: the block writer deletes
 the ones a node with no linked network no longer needs, and the crosspond relay
 deletes the ones no linked network needs. The block read routes read it from

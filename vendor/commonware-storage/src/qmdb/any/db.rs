@@ -181,6 +181,11 @@ where
         self.root
     }
 
+    /// Return the snapshot index, mapping each active key to the location of its current update.
+    pub const fn snapshot(&self) -> &I {
+        &self.snapshot
+    }
+
     /// The [`Commitment`] for the database's current state.
     pub(crate) fn commitment(&self) -> Commitment<F, H::Digest> {
         Commitment::new(self.last_commit_loc + 1, self.root)
@@ -744,6 +749,7 @@ where
         init_buffer: NonZeroUsize,
         cache_size: Option<NonZeroUsize>,
         metrics: Metrics<E>,
+        kept: Option<crate::qmdb::any::Restore<'_, F, I, H::Digest>>,
     ) -> Result<Self, crate::qmdb::Error<F>>
     where
         E: Spawner,
@@ -753,7 +759,7 @@ where
         // Share the log so the snapshot build can hand each parallel worker its own reader. Sole
         // ownership is recovered (`Arc::into_inner`) once the build has dropped every worker clone.
         let log = Arc::new(log);
-        let (last_commit_loc, inactivity_floor_loc, active_keys, bitmap) = {
+        let (last_commit_loc, inactivity_floor_loc, active_keys, bitmap, root) = {
             let bounds = log.bounds();
             let last_commit_loc = Location::new(
                 bounds
@@ -765,17 +771,35 @@ where
                 crate::qmdb::find_inactivity_floor_at::<F, _>(&*log, Location::new(bounds.end))
                     .await?;
 
-            // Build the snapshot, collecting each replayed location's activity status.
-            let (active_keys, activity) = index
-                .build_snapshot(
-                    context,
-                    inactivity_floor_loc,
-                    &log,
-                    init_concurrency,
-                    init_buffer,
-                    cache_size,
-                )
-                .await?;
+            // Put back a snapshot kept at this log's size, floor and root; build any other by
+            // replaying the log, collecting each replayed location's activity status. The replay
+            // caches at most one key per replayed location.
+            let inactive_peaks = F::inactive_peaks(log.merkle.leaves(), inactivity_floor_loc);
+            let root = log.root(inactive_peaks)?;
+            let current = kept.filter(|kept| {
+                kept.kept.size == bounds.end
+                    && kept.kept.floor == inactivity_floor_loc
+                    && kept.kept.root == root
+            });
+            let (active_keys, activity) = match current {
+                Some(kept) => (kept.restore)(&mut index, inactivity_floor_loc, last_commit_loc),
+                None => {
+                    let span = usize::try_from(bounds.end - *inactivity_floor_loc)
+                        .ok()
+                        .and_then(NonZeroUsize::new);
+                    let cache_size = cache_size.zip(span).map(|(size, span)| size.min(span));
+                    index
+                        .build_snapshot(
+                            context,
+                            inactivity_floor_loc,
+                            &log,
+                            init_concurrency,
+                            init_buffer,
+                            cache_size,
+                        )
+                        .await?
+                }
+            };
 
             // Seed the bitmap so its pruned prefix matches the retained log boundary. Bits in
             // [pruned_bits, bounds.start) correspond to pruned operations and remain 0.
@@ -805,7 +829,7 @@ where
                 }
             }
 
-            (last_commit_loc, inactivity_floor_loc, active_keys, bitmap)
+            (last_commit_loc, inactivity_floor_loc, active_keys, bitmap, root)
         };
 
         // The build has returned, so every worker clone of the log is dropped. Reclaim it.
@@ -817,9 +841,6 @@ where
                 "bitmap length diverged from log size during init",
             ));
         }
-
-        let inactive_peaks = F::inactive_peaks(log.merkle.leaves(), inactivity_floor_loc);
-        let root = log.root(inactive_peaks)?;
 
         let db = Self {
             log,

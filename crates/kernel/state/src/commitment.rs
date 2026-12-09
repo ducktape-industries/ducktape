@@ -31,6 +31,8 @@ use sha2::Digest as _;
 
 use crate::{Error, Result, Slot, SyncFailure};
 
+mod kept;
+
 pub type Family = merkle::mmr::Family;
 pub type Db<E> = Qmdb<Family, E, Digest, Vec<u8>, Sha256, EightCap, Sequential>;
 pub type Op = Operation<Family, Digest, Vec<u8>>;
@@ -308,7 +310,7 @@ pub fn partition_prefix(name: &str) -> String {
     format!("commitment-{name}-")
 }
 
-pub fn config<E: Context>(context: &E, name: &str, live_keys: usize) -> Config {
+pub fn config<E: Context>(context: &E, name: &str) -> Config {
     let tuning = Tuning::default();
     let prefix = partition_prefix(name);
     let page_cache = CacheRef::from_pooler(context, tuning.page_size, tuning.page_cache_pages);
@@ -332,9 +334,26 @@ pub fn config<E: Context>(context: &E, name: &str, live_keys: usize) -> Config {
             page_cache,
         },
         translator: EightCap,
-        init_cache_size: NonZeroUsize::new(live_keys),
+        init_cache_size: Some(NonZeroUsize::MAX),
         init_buffer: tuning.replay_buffer,
         init_concurrency: (),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reopened {
+    Kept,
+    Replayed,
+    Stale,
+}
+
+impl Reopened {
+    pub fn name(self) -> &'static str {
+        match self {
+            Reopened::Kept => "kept",
+            Reopened::Replayed => "replayed",
+            Reopened::Stale => "stale",
+        }
     }
 }
 
@@ -385,11 +404,30 @@ where
     E: Context + Spawner,
 {
     /// Reopens the commitment `name` as it was left.
-    pub async fn open(context: E, name: &str, live_keys: usize) -> Result<Commitment<E>> {
-        let config = config(&context, name, live_keys);
-        let db = Db::<E>::init(context, config).await?;
+    pub async fn open(context: E, name: &str) -> Result<Commitment<E>> {
+        Ok(Self::reopen(context, name).await?.0)
+    }
+
+    pub async fn reopen(context: E, name: &str) -> Result<(Commitment<E>, Reopened)> {
+        let config = config(&context, name);
+        let (db, reopened) = match kept::take(&context, name).await? {
+            Some(kept::Taken { kept, chains }) => {
+                let (db, filled) =
+                    qmdb::any::init_kept(context, config, kept, |index| chains.fill(index)).await?;
+                let reopened = match filled {
+                    true => Reopened::Kept,
+                    false => Reopened::Stale,
+                };
+                (db, reopened)
+            }
+            None => (Db::<E>::init(context, config).await?, Reopened::Replayed),
+        };
         let (db, serving) = served(db).await?;
-        Ok(Self::made(name.to_owned(), db, serving))
+        Ok((Self::made(name.to_owned(), db, serving), reopened))
+    }
+
+    pub async fn keep(&self, context: &E) -> Result<()> {
+        Ok(kept::keep(context, &self.name, self.db()?).await?)
     }
 
     fn made(name: String, db: Db<E>, serving: Arc<Serving<E>>) -> Self {
@@ -430,7 +468,7 @@ where
     /// holding: its op log and merkle open apart, because a log a sync left
     /// short of its target does not replay into a database.
     pub(crate) async fn destroy(context: E, name: &str) -> Result<()> {
-        let config = config(&context, name, 0);
+        let config = config(&context, name);
         let log = async {
             journal::contiguous::variable::Journal::<E, Op>::init(
                 context.child("log"),
@@ -730,7 +768,7 @@ where
     S: SourceFor<Db<E>>,
 {
     let tuning = Tuning::default();
-    let db_config = config(&context, name, 0);
+    let db_config = config(&context, name);
     sync::sync(SyncConfig {
         context,
         source,

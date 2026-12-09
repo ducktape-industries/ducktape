@@ -100,7 +100,7 @@ pub async fn set_up<E: Context>(
         workspace.dir(),
     ));
     workspace.forget_founding()?;
-    let founder = Arc::new(Founder::new(context.next_u64()));
+    let founder = Arc::new(Founder::new(context.next_u64(), PROGRAMS_STEP));
     let mut founding: Option<Running<'_>> = None;
     let mut set_up = None;
     loop {
@@ -222,6 +222,11 @@ async fn founded(founding: &mut Option<Running<'_>>) -> Founded {
     }
 }
 
+const PROGRAMS_STEP: (&str, &str) = (
+    "This release's programs",
+    "Downloaded once and checked against their published sha256",
+);
+
 async fn run_founding<E: Context>(
     founder: &Founder,
     context: &E,
@@ -236,7 +241,12 @@ async fn run_founding<E: Context>(
         founded: None,
     };
     loop {
-        let ran = match fetched(programs, online.listed()).await {
+        let fetching = async {
+            fetched(programs, online.listed())
+                .await
+                .map_err(|error| error.to_string())
+        };
+        let ran = match founder.first_step(fetching).await {
             Ok(folder) => {
                 let node = Node::before(
                     context.child("founding"),
@@ -249,7 +259,7 @@ async fn run_founding<E: Context>(
                     Err(why) => Err(why),
                 }
             }
-            Err(error) => Err(error.to_string()),
+            Err(why) => Err(why),
         };
         match ran {
             Ok(Ended::Found(founded)) => return founded,

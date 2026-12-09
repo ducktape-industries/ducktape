@@ -60,7 +60,7 @@ fn pair(context: &runtime::Context) -> (Peer, Source, Arc<Streams<Arc<Links>>>) 
 fn raw_ops_cross_quic_in_one_request_and_resume_at_the_next_operation() {
     runtime::Runner::default().start(|context| async move {
         let (_server, source, inbound) = pair(&context);
-        let mut commitment = state::Commitment::open(context.child("state"), "served", 0)
+        let mut commitment = state::Commitment::open(context.child("state"), "served")
             .await
             .unwrap();
         let writes = (0..24u64)
@@ -238,7 +238,7 @@ fn a_blob_request_larger_than_hello_metadata_still_uses_one_stream() {
 fn an_ask_outside_the_held_range_is_refused_on_the_stream_not_cut() {
     runtime::Runner::default().start(|context| async move {
         let (_server, source, inbound) = pair(&context);
-        let mut commitment = state::Commitment::open(context.child("state"), "served", 0)
+        let mut commitment = state::Commitment::open(context.child("state"), "served")
             .await
             .unwrap();
         let writes = (0..4u64)

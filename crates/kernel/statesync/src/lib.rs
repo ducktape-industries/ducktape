@@ -457,7 +457,6 @@ async fn opened<E: Context>(
                 .child("snapshot")
                 .with_attribute("program", program.as_str()),
             &commitment_name(name, program),
-            0,
         )
         .await
         .map_err(unopened)?;

@@ -134,6 +134,7 @@ fn main() -> ExitCode {
     let verb = std::env::args_os().nth(1);
     let done = match verb.as_deref().and_then(OsStr::to_str) {
         Some("confine") => confined(Confine::parse_from(std::env::args_os().skip(1))),
+        Some(halo_node::FILE_CHILD) => halo_node::answer_confined(),
         #[cfg(target_os = "macos")]
         Some("keep") => kept(Keep::parse_from(std::env::args_os().skip(1))),
         _ => execute(Cli::parse()),

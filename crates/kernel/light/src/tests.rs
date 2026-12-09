@@ -123,10 +123,10 @@ fn proved(signed: Signed<'static>) -> Proved {
 fn stamped(signed: Signed<'static>, height: u64, settles: u64) -> Proved {
     let seated = abi::encode(&seat_keys(signed.validators));
     deterministic::Runner::default().start(|context| async move {
-        let mut network = Commitment::open(context.child("network"), "network", 8)
+        let mut network = Commitment::open(context.child("network"), "network")
             .await
             .unwrap();
-        let mut egress = Commitment::open(context.child("egress"), "egress", 8)
+        let mut egress = Commitment::open(context.child("egress"), "egress")
             .await
             .unwrap();
         let validators_key = format!("validators/{}", signed.epoch).into_bytes();

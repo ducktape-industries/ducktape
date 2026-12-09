@@ -1,6 +1,7 @@
 //! A program spoken to in JSON: the interface its live code's `ducktape.schema` section carries and
 //! what its `ducktape.tools` section tells, read through programs' borsh-json as harness reads them
 //! and kept in the workspace by code id, and an AddKey consent signed over identity's own admission.
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use abi::{BlobId, Outcome, Receipt, Scheme, role};
@@ -25,9 +26,77 @@ pub async fn interface(
     program: &str,
 ) -> Result<Interface, String> {
     let programs = client.programs().await.sentence()?;
-    let code = programs
-        .get(program)
-        .ok_or_else(|| format!("no program named {program} runs on this network"))?;
+    let code = programs.get(program).ok_or_else(|| unknown(program))?;
+    interface_of(workspace, client, program, code).await
+}
+
+pub async fn followed(
+    workspace: &Workspace,
+    client: &Client,
+    key: &ed25519::PrivateKey,
+    program: &str,
+) -> Result<Interface, String> {
+    let code = running(workspace, client, key, program).await?;
+    interface_of(workspace, client, program, &code).await
+}
+
+pub async fn running(
+    workspace: &Workspace,
+    client: &Client,
+    key: &ed25519::PrivateKey,
+    program: &str,
+) -> Result<BlobId, String> {
+    let programs = client.programs().await.sentence()?;
+    if let Some(code) = programs.get(program) {
+        return Ok(*code);
+    }
+    let renames = renames(workspace, client, key).await?;
+    successor(&programs, &renames, program)
+        .copied()
+        .ok_or_else(|| unknown(program))
+}
+
+async fn renames(
+    workspace: &Workspace,
+    client: &Client,
+    key: &ed25519::PrivateKey,
+) -> Result<Vec<(String, String)>, String> {
+    let status = client.status().await.sentence()?;
+    let programs = status
+        .roles
+        .bound(role::PROGRAMS)
+        .map_err(|refusal| refusal.sentence)?;
+    let interface = interface(workspace, client, programs).await?;
+    let request = interface
+        .encode_query(&json!({ "renames": status.height }))
+        .sentence()?;
+    let answer = ask(client, key, &status, programs, request, Layer::Preconfirmed).await?;
+    let told = reply(&interface, programs, &answer)?;
+    serde_json::from_value(told["renames"].clone())
+        .map_err(|fault| format!("program {programs}'s renames do not read: {fault}"))
+}
+
+fn successor<'a>(
+    programs: &'a BTreeMap<String, BlobId>,
+    renames: &[(String, String)],
+    program: &str,
+) -> Option<&'a BlobId> {
+    renames
+        .iter()
+        .rfind(|(from, _)| from == program)
+        .and_then(|(_, to)| programs.get(to))
+}
+
+fn unknown(program: &str) -> String {
+    format!("no program named {program} runs on this network")
+}
+
+async fn interface_of(
+    workspace: &Workspace,
+    client: &Client,
+    program: &str,
+    code: &BlobId,
+) -> Result<Interface, String> {
     let folder = schemas(workspace.dir());
     if let Some(interface) = kept(&folder, code).and_then(|kept| Interface::read(&kept).ok()) {
         return Ok(interface);
@@ -43,11 +112,11 @@ pub async fn interface(
     Ok(interface)
 }
 
-pub async fn guide(client: &Client, program: &str) -> Result<Option<Vec<u8>>, String> {
-    let programs = client.programs().await.sentence()?;
-    let code = programs
-        .get(program)
-        .ok_or_else(|| format!("no program named {program} runs on this network"))?;
+pub async fn guide(
+    client: &Client,
+    program: &str,
+    code: &BlobId,
+) -> Result<Option<Vec<u8>>, String> {
     let framed = held(client, program, code).await?;
     let (_, module) = blob::parse(&framed).ok_or_else(|| absent(program, code))?;
     Ok(section(module, programs_sdk::tools::GUIDE_SECTION)
@@ -449,7 +518,7 @@ mod tests {
     use commonware_cryptography::{Signer as _, ed25519};
     use serde_json::{Value, json};
 
-    use super::{Sent, keep, kept, schemas, section, signed};
+    use super::{Sent, keep, kept, schemas, section, signed, successor};
 
     fn module(customs: &[(&str, &[u8])]) -> Vec<u8> {
         let mut out = b"\0asm\x01\0\0\0".to_vec();
@@ -489,6 +558,29 @@ mod tests {
     #[allow(dead_code, non_snake_case)]
     struct Returns {
         Count: u64,
+    }
+
+    #[test]
+    fn a_renamed_program_is_found_under_its_new_name_while_that_one_runs() {
+        let code = abi::BlobId::Sha256([1; 32]);
+        let programs =
+            std::collections::BTreeMap::from([("ducktape-industries/arcade".to_owned(), code)]);
+        let renames = vec![
+            ("arcade".to_owned(), "ducktape-industries/arcade".to_owned()),
+            ("board".to_owned(), "ducktape-industries/board".to_owned()),
+        ];
+        assert!(successor(&programs, &renames, "arcade") == Some(&code));
+        assert!(successor(&programs, &renames, "board").is_none());
+        assert!(successor(&programs, &renames, "chat").is_none());
+        assert!(successor(&programs, &[], "arcade").is_none());
+        let later = abi::BlobId::Sha256([2; 32]);
+        let both =
+            std::collections::BTreeMap::from([("b".to_owned(), code), ("c".to_owned(), later)]);
+        let reused = [
+            ("a".to_owned(), "b".to_owned()),
+            ("a".to_owned(), "c".to_owned()),
+        ];
+        assert!(successor(&both, &reused, "a") == Some(&later));
     }
 
     #[test]

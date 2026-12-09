@@ -1290,10 +1290,10 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
             preconfirm,
             land,
         } => {
-            let interface = json::interface(workspace, client, &program).await?;
+            let key = signer(workspace)?;
+            let interface = json::followed(workspace, client, &key, &program).await?;
             let payload = interface.encode_op(&json::parse(&op, "op")?).sentence()?;
             let status = client.status().await.sentence()?;
-            let key = signer(workspace)?;
             let frame = Frame::sign_as(
                 CLIENT,
                 &key,
@@ -1331,12 +1331,12 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
                     json::ask(client, &key, &status, &program, request, layer(confirmed)).await?;
                 return emit(&answer);
             };
-            let interface = json::interface(workspace, client, &program).await?;
+            let key = signer(workspace)?;
+            let interface = json::followed(workspace, client, &key, &program).await?;
             let request = interface
                 .encode_query(&json::parse(&query, "query")?)
                 .sentence()?;
             let status = client.status().await.sentence()?;
-            let key = signer(workspace)?;
             let answer =
                 json::ask(client, &key, &status, &program, request, layer(confirmed)).await?;
             json::print(&json::reply(&interface, &program, &answer)?);

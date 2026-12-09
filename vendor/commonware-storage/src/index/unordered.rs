@@ -118,6 +118,30 @@ impl<T: Translator, V: Send + Sync> Index<T, V> {
             }
         }
     }
+
+    /// Visit each translated key with its inline value and its overflow values (oldest first),
+    /// as [`Self::restore`] takes them back.
+    pub fn chains(&self) -> impl Iterator<Item = (T::Key, &V, &[V])> + '_ {
+        self.map.iter().map(|(key, head)| {
+            let overflow = self.overflow.get(key).map_or(&[][..], Vec::as_slice);
+            (*key, head, overflow)
+        })
+    }
+
+    /// Make room for `keys` more translated keys.
+    pub fn reserve(&mut self, keys: usize) {
+        self.map.reserve(keys);
+    }
+
+    /// Put back one translated key's values as [`Self::chains`] visited them.
+    pub fn restore(&mut self, key: T::Key, head: V, overflow: Vec<V>) {
+        self.keys.inc();
+        self.items.inc_by(1 + overflow.len() as i64);
+        self.map.insert(key, head);
+        if !overflow.is_empty() {
+            self.overflow.insert(key, overflow);
+        }
+    }
 }
 
 impl<T: Translator, V: Send + Sync> super::Factory for Index<T, V> {

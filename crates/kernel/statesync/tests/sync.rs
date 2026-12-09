@@ -2423,7 +2423,7 @@ impl statesync::Place for Snapshot {
                 .context
                 .child("discarded")
                 .with_attribute("program", program.as_str());
-            let emptied = state::Commitment::open(context, &name, 0).await.unwrap();
+            let emptied = state::Commitment::open(context, &name).await.unwrap();
             assert_eq!(emptied.height().await.unwrap(), None);
             emptied.into_db().unwrap().destroy().await.unwrap();
         }
@@ -2551,7 +2551,6 @@ fn a_join_refuses_a_snapshot_short_of_its_newest_log_section_and_syncs_the_state
         let short = state::Commitment::open(
             context.child("short"),
             &state::commitment_name("joiner", "probe"),
-            0,
         )
         .await
         .map(|commitment| commitment.target().unwrap());
@@ -2607,7 +2606,6 @@ fn a_join_refuses_a_snapshot_whose_copy_opens_cleanly_at_an_older_root_than_its_
         let opened = state::Commitment::open(
             context.child("older"),
             &state::commitment_name("joiner", "probe"),
-            0,
         )
         .await
         .expect("the copy opens cleanly")

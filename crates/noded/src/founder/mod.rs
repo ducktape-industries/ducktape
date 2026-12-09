@@ -11,7 +11,8 @@ use std::future::Future;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use abi::founding::{
-    Answer, Blob, Consent, Found, Founded, Genesis, Input, Key, Reply, Request, Start, Step,
+    Answer, Blob, Consent, Found, Founded, Genesis, Input, Key, Progress, Reply, Request, Start,
+    Step,
 };
 use abi::{BlobId, Outcome, Refusal};
 use blob::contract::{Entry, Op};
@@ -93,7 +94,48 @@ struct Moved {
 
 struct Shared {
     setup: Setup,
+    first: Doing,
+    doing: Doing,
     asked: Option<oneshot::Sender<Said>>,
+}
+
+#[derive(Clone)]
+struct Doing {
+    title: String,
+    caption: String,
+}
+
+impl Doing {
+    fn new(title: &str, caption: impl Into<String>) -> Doing {
+        Doing {
+            title: title.to_owned(),
+            caption: caption.into(),
+        }
+    }
+
+    fn step(&self, progress: Progress) -> Step {
+        Step {
+            title: self.title.clone(),
+            caption: self.caption.clone(),
+            progress,
+        }
+    }
+}
+
+impl Shared {
+    fn shown(&self) -> Setup {
+        let mut setup = self.setup.clone();
+        let standing = match setup.waiting {
+            Waiting::Working | Waiting::Sign { .. } => Progress::Running,
+            Waiting::Failed(_) => Progress::Failed,
+            Waiting::Input(_) | Waiting::Key { .. } | Waiting::Done => return setup,
+        };
+        let named = setup.progress.iter().any(|step| step.progress == standing);
+        if !named {
+            setup.progress.push(self.doing.step(standing));
+        }
+        setup
+    }
 }
 
 /// What the founder said on the setup wire.
@@ -120,7 +162,8 @@ impl Said {
 }
 
 impl Founder {
-    pub(crate) fn new(founding: u64) -> Founder {
+    pub(crate) fn new(founding: u64, (title, caption): (&str, &str)) -> Founder {
+        let first = Doing::new(title, caption);
         let setup = Setup {
             founding,
             seen: 0,
@@ -133,7 +176,12 @@ impl Founder {
         };
         Founder {
             founding,
-            shared: Mutex::new(Shared { setup, asked: None }),
+            shared: Mutex::new(Shared {
+                setup,
+                doing: first.clone(),
+                first,
+                asked: None,
+            }),
             moved: watch::channel(moved).0,
         }
     }
@@ -171,7 +219,7 @@ impl Founder {
                 .wait_for(|now| now.closed || now.seen != asked.seen)
                 .await;
         }
-        self.locked().setup.clone()
+        self.locked().shown()
     }
 
     fn heard(&self, said: Said, signing: Option<Vec<u8>>) -> Result<Setup, String> {
@@ -181,6 +229,19 @@ impl Founder {
             .asked
             .take()
             .ok_or_else(|| "this founding is not waiting on the founder now".to_owned())?;
+        let doing = match &said {
+            Said::Reply(_) => Doing::new("Your answer", "The founding goes on with it"),
+            Said::Keyed(_) => Doing::new("Your key", "The founding goes on with it"),
+            Said::Signed(_) => Doing::new(
+                "Sending to the network",
+                "Your signed op, until a block carries it",
+            ),
+            Said::Restart => {
+                shared.setup.progress = Vec::new();
+                shared.first.clone()
+            }
+        };
+        shared.doing = doing;
         asked.send(said).ok();
         shared.setup.waiting = Waiting::Working;
         Ok(self.moved(&mut shared))
@@ -190,6 +251,24 @@ impl Founder {
         let mut shared = self.locked();
         shared.setup.progress = progress;
         shared.setup.waiting = waiting;
+        shared.asked = None;
+        self.moved(&mut shared);
+    }
+
+    pub(crate) async fn first_step<T>(
+        &self,
+        work: impl Future<Output = Result<T, String>>,
+    ) -> Result<T, String> {
+        let first = self.locked().first.clone();
+        self.working(Vec::new(), first);
+        work.await
+    }
+
+    fn working(&self, progress: Vec<Step>, doing: Doing) {
+        let mut shared = self.locked();
+        shared.doing = doing;
+        shared.setup.progress = progress;
+        shared.setup.waiting = Waiting::Working;
         shared.asked = None;
         self.moved(&mut shared);
     }
@@ -210,7 +289,7 @@ impl Founder {
         shared.setup.seen += 1;
         let seen = shared.setup.seen;
         self.moved.send_modify(|moved| moved.seen = seen);
-        shared.setup.clone()
+        shared.shown()
     }
 
     fn locked(&self) -> MutexGuard<'_, Shared> {
@@ -306,6 +385,43 @@ fn key_of(founded: &Founded) -> Key {
     }
 }
 
+fn doing_of(request: &Request) -> Doing {
+    match request {
+        Request::Query { program, .. } => {
+            Doing::new("Reading the network", format!("A query to {program}"))
+        }
+        Request::Send { program, .. } => {
+            Doing::new("Sending to the network", format!("An op to {program}"))
+        }
+        Request::Put { kind, .. } => Doing::new(
+            "Holding blobs",
+            format!("The {kind} blobs this founding puts"),
+        ),
+        Request::Found(found) => Doing::new(
+            "Founding the network",
+            format!("{} at {}", found.network, found.halo),
+        ),
+        Request::Written { program, .. } => Doing::new(
+            "Waiting on the network",
+            format!("The next write of {program}"),
+        ),
+        Request::Read { path, .. } => Doing::new(
+            "Reading the founding folder",
+            format!("{path} in this release's programs"),
+        ),
+        Request::NodeConsent { .. } => Doing::new(
+            "This node's consent",
+            "Signed by this node for your account",
+        ),
+        Request::Ask(input) => Doing::new(&input.title, input.caption.clone()),
+        Request::FounderKey { network } => {
+            Doing::new("Your key", format!("The founder's key for {network}"))
+        }
+        Request::Done => Doing::new("Founding done", "The founding has no step left"),
+        Request::Failed(_) => Doing::new("The founding's procedure", "It stopped the founding"),
+    }
+}
+
 /// What one request of the procedure came to.
 enum Turn {
     /// The answer the procedure is handed next.
@@ -326,7 +442,7 @@ impl<H: Host> Run<'_, H> {
         let mut answer = Answer::Start(start);
         loop {
             let next = procedure.next(&answer)?;
-            self.founder.show(next.progress, Waiting::Working);
+            self.founder.working(next.progress, doing_of(&next.request));
             answer = match self.turn(next.request).await? {
                 Turn::Answer(answer) => answer,
                 Turn::Ended(ended) => return Ok(ended),

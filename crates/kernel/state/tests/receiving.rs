@@ -21,7 +21,7 @@ fn writes(height: u64) -> BTreeMap<Vec<u8>, Option<Vec<u8>>> {
 #[test]
 fn a_cut_resumes_at_the_next_operation_and_adopts_the_held_root() {
     deterministic::Runner::default().start(|context| async move {
-        let mut source = Commitment::open(context.child("source"), "source", 0)
+        let mut source = Commitment::open(context.child("source"), "source")
             .await
             .unwrap();
         for height in 0..128 {
@@ -104,7 +104,7 @@ fn a_cut_resumes_at_the_next_operation_and_adopts_the_held_root() {
 #[test]
 fn an_altered_operation_is_refused_instead_of_becoming_an_adoptable_commitment() {
     deterministic::Runner::default().start(|context| async move {
-        let mut source = Commitment::open(context.child("source"), "source", 0)
+        let mut source = Commitment::open(context.child("source"), "source")
             .await
             .unwrap();
         source.apply(0, &writes(0)).await.unwrap();
@@ -142,7 +142,7 @@ fn an_altered_operation_is_refused_instead_of_becoming_an_adoptable_commitment()
 #[test]
 fn a_dropped_tail_is_refused_before_building_the_database() {
     deterministic::Runner::default().start(|context| async move {
-        let mut source = Commitment::open(context.child("source"), "source", 0)
+        let mut source = Commitment::open(context.child("source"), "source")
             .await
             .unwrap();
         source.apply(0, &writes(0)).await.unwrap();
@@ -169,7 +169,7 @@ fn a_dropped_tail_is_refused_before_building_the_database() {
 #[test]
 fn an_untrusted_target_root_is_refused() {
     deterministic::Runner::default().start(|context| async move {
-        let mut source = Commitment::open(context.child("source"), "source", 0)
+        let mut source = Commitment::open(context.child("source"), "source")
             .await
             .unwrap();
         source.apply(0, &writes(0)).await.unwrap();

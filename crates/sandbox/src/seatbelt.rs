@@ -1,6 +1,7 @@
 //! The Seatbelt profile for `Rules`: deny everything, then what any macOS process and its build
 //! tools read and ask of the system to start, read and execute beneath `read`, all of it beneath
-//! `write`, outbound TCP to each port in `connect` off this computer, and signals inside the sandbox.
+//! `write`, outbound TCP to each port in `connect` off this computer or any IP socket on the host's
+//! network, and signals inside the sandbox.
 use std::path::Path;
 
 use crate::{Net, Refused, Rules};
@@ -23,7 +24,7 @@ const BASE: [&str; 14] = [
     "(allow file-read* (literal \"/dev/autofs_nowait\"))",
     "(allow ipc-posix-shm-read-data (ipc-posix-name-prefix \"apple.cfprefs.\"))",
 ];
-const SYSTEM_FOLDERS: [&str; 12] = [
+pub(crate) const SYSTEM_FOLDERS: [&str; 12] = [
     "/bin",
     "/sbin",
     "/usr/bin",
@@ -36,6 +37,11 @@ const SYSTEM_FOLDERS: [&str; 12] = [
     "/private/etc",
     "/private/var/db/dyld",
     "/private/var/select",
+];
+const HOST: [&str; 3] = [
+    "(allow network-outbound (remote ip \"*:*\"))",
+    "(allow network-bind (local ip \"*:*\"))",
+    "(allow network-inbound (local ip \"*:*\"))",
 ];
 const SYSTEM_FILES: [&str; 2] = [
     "/private/var/db/xcode_select_link",
@@ -94,6 +100,13 @@ fn system() -> Vec<String> {
 fn network(net: &Net) -> Result<Vec<String>, Refused> {
     let connect = match net {
         Net::Own => return Err(Refused::NoOwnNetwork),
+        Net::Host => {
+            let mut lines: Vec<String> = HOST.iter().map(|line| (*line).to_owned()).collect();
+            lines.push(format!(
+                "(allow network-outbound (literal \"{NAME_SERVER_SOCKET}\"))"
+            ));
+            return Ok(lines);
+        }
         Net::Ports { connect, .. } => connect,
     };
     let mut lines: Vec<String> = (connect.iter())
@@ -280,6 +293,27 @@ mod tests {
             net: Net::Own,
         };
         assert!(matches!(profile(&rules), Err(Refused::NoOwnNetwork)));
+    }
+
+    #[test]
+    fn the_hosts_network_reaches_any_ip_and_the_name_server_and_no_other_socket() {
+        let rules = Rules {
+            read: Vec::new(),
+            write: Vec::new(),
+            net: Net::Host,
+        };
+        let made = profile(&rules).unwrap();
+        let reached = [
+            "(allow network-outbound (remote ip \"*:*\"))",
+            "(allow network-bind (local ip \"*:*\"))",
+            "(allow network-inbound (local ip \"*:*\"))",
+            "(allow network-outbound (literal \"/private/var/run/mDNSResponder\"))",
+        ];
+        for line in reached {
+            assert!(made.lines().any(|made| made == line), "{line} in {made}");
+        }
+        let networked = made.lines().filter(|line| line.contains("network"));
+        assert_eq!(networked.count(), reached.len(), "{made}");
     }
 
     #[test]

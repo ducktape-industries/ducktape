@@ -1,5 +1,6 @@
 // What a placed program's host asks of its grants before it takes an awaited call: a sandboxed run
-// needs Process, an unconfined command needs Shell, and a target it serves no grant for is refused.
+// needs Process, a command or a scoped file ask Shell, a plain file ask Workdir, and a target it
+// serves no grant for is refused.
 use super::*;
 
 fn process(ask: &ProcessAsk) -> Needs {
@@ -35,6 +36,33 @@ fn a_sandboxed_run_needs_process_and_a_command_needs_shell() {
         process(&next),
         Needs::AnyOf(&[Capability::Process, Capability::Shell])
     );
+}
+
+#[test]
+fn a_scoped_command_or_file_ask_needs_shell_and_a_plain_file_ask_workdir() {
+    let scope = abi::role::halo::Scope {
+        folder: "21".into(),
+        opened: Vec::new(),
+    };
+    let run = ProcessAsk::RunWithin {
+        scope: scope.clone(),
+        argv: vec!["sh".into()],
+    };
+    assert_eq!(process(&run), Needs::AnyOf(&[Capability::Shell]));
+    let start = ProcessAsk::StartWithin {
+        scope: scope.clone(),
+        argv: vec!["sh".into()],
+        background: false,
+    };
+    assert_eq!(process(&start), Needs::AnyOf(&[Capability::Shell]));
+    let workdir = |ask: &WorkdirAsk| needed(WORKDIR, &abi::encode(ask)).unwrap();
+    let read = WorkdirAsk::Read { path: "a".into() };
+    assert_eq!(workdir(&read), Needs::AnyOf(&[Capability::Workdir]));
+    let within = WorkdirAsk::ReadWithin {
+        scope,
+        path: "a".into(),
+    };
+    assert_eq!(workdir(&within), Needs::AnyOf(&[Capability::Shell]));
 }
 
 fn entry(key: &[u8]) -> Entry {
@@ -459,6 +487,22 @@ fn an_unfound_frame_is_in_no_block_only_while_its_node_lists_the_first_block_tha
     assert!(matches!(looked_over(Some(501), 500), Lookup::InNoBlock));
     assert!(matches!(looked_over(Some(502), 500), Lookup::Unknown));
     assert!(matches!(looked_over(None, 500), Lookup::Unknown));
+}
+
+#[test]
+fn reading_or_stopping_a_scoped_run_needs_shell() {
+    let scope = abi::role::halo::Scope {
+        folder: "21".into(),
+        opened: Vec::new(),
+    };
+    let next = ProcessAsk::NextWithin {
+        scope: scope.clone(),
+        id: 1,
+        every_ms: None,
+    };
+    assert_eq!(process(&next), Needs::AnyOf(&[Capability::Shell]));
+    let stop = ProcessAsk::StopWithin { scope, id: 1 };
+    assert_eq!(process(&stop), Needs::AnyOf(&[Capability::Shell]));
 }
 
 #[test]

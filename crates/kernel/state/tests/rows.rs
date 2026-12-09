@@ -37,7 +37,7 @@ fn written(read: RowAt, root: Root, value: &[u8]) {
 #[test]
 fn the_latest_write_at_each_recorded_size_is_proven_under_that_sizes_root() {
     deterministic::Runner::default().start(|context| async move {
-        let mut commitment = Commitment::open(context.child("egress"), "rows", 8)
+        let mut commitment = Commitment::open(context.child("egress"), "rows")
             .await
             .unwrap();
         commitment.apply(1, &one(Some(FIRST))).await.unwrap();
@@ -90,7 +90,7 @@ fn the_latest_write_at_each_recorded_size_is_proven_under_that_sizes_root() {
 #[test]
 fn a_proof_of_one_value_does_not_hold_another_or_under_another_root() {
     deterministic::Runner::default().start(|context| async move {
-        let mut commitment = Commitment::open(context.child("egress"), "rows", 8)
+        let mut commitment = Commitment::open(context.child("egress"), "rows")
             .await
             .unwrap();
         commitment.apply(1, &one(Some(FIRST))).await.unwrap();
@@ -112,7 +112,7 @@ fn a_proof_of_one_value_does_not_hold_another_or_under_another_root() {
 #[test]
 fn a_size_outside_the_log_is_unheld() {
     deterministic::Runner::default().start(|context| async move {
-        let mut commitment = Commitment::open(context.child("egress"), "rows", 8)
+        let mut commitment = Commitment::open(context.child("egress"), "rows")
             .await
             .unwrap();
         commitment.apply(1, &one(Some(FIRST))).await.unwrap();
@@ -128,7 +128,7 @@ fn a_size_outside_the_log_is_unheld() {
 #[test]
 fn a_spent_page_budget_names_where_the_next_ask_goes_on_until_the_write() {
     deterministic::Runner::default().start(|context| async move {
-        let mut commitment = Commitment::open(context.child("egress"), "rows", 8)
+        let mut commitment = Commitment::open(context.child("egress"), "rows")
             .await
             .unwrap();
         commitment.apply(1, &one(Some(FIRST))).await.unwrap();
@@ -188,7 +188,7 @@ async fn deleted_and_churned(
 #[test]
 fn a_held_close_still_proves_a_row_deleted_and_pruned_past_since() {
     deterministic::Runner::default().start(|context| async move {
-        let mut held = Commitment::open(context.child("held"), "held", 8)
+        let mut held = Commitment::open(context.child("held"), "held")
             .await
             .unwrap();
         let (size, root) = deleted_and_churned(&mut held, true).await;
@@ -196,7 +196,7 @@ fn a_held_close_still_proves_a_row_deleted_and_pruned_past_since() {
         let read = serving.row_at(size, KEY, Some(FIRST), None, None);
         written(read.await.unwrap(), root, FIRST);
 
-        let mut unheld = Commitment::open(context.child("unheld"), "unheld", 8)
+        let mut unheld = Commitment::open(context.child("unheld"), "unheld")
             .await
             .unwrap();
         let (size, _) = deleted_and_churned(&mut unheld, false).await;
@@ -234,7 +234,7 @@ async fn deleted_then_closed_twice(
 fn a_row_deleted_before_a_close_still_proves_at_a_newer_close_within_the_proven_closes() {
     deterministic::Runner::default().start(|context| async move {
         let four = NonZeroUsize::new(4).unwrap();
-        let mut kept = Commitment::open(context.child("kept"), "kept", 8)
+        let mut kept = Commitment::open(context.child("kept"), "kept")
             .await
             .unwrap();
         let (size, root) = deleted_then_closed_twice(&mut kept, four).await;
@@ -242,9 +242,7 @@ fn a_row_deleted_before_a_close_still_proves_at_a_newer_close_within_the_proven_
         let read = serving.row_at(size, KEY, Some(FIRST), None, None);
         written(read.await.unwrap(), root, FIRST);
 
-        let mut one_close = Commitment::open(context.child("one"), "one", 8)
-            .await
-            .unwrap();
+        let mut one_close = Commitment::open(context.child("one"), "one").await.unwrap();
         let (size, _) = deleted_then_closed_twice(&mut one_close, NonZeroUsize::MIN).await;
         let serving = one_close.serving();
         let read = serving.row_at(size, KEY, Some(FIRST), None, None);
@@ -259,18 +257,14 @@ async fn reopened_after_a_delete(
     kept_until_held: bool,
 ) -> (Commitment<deterministic::Context>, u64, Root) {
     let four = NonZeroUsize::new(4).unwrap();
-    let mut commitment = Commitment::open(context.child(name), name, 8)
-        .await
-        .unwrap();
+    let mut commitment = Commitment::open(context.child(name), name).await.unwrap();
     commitment.apply(1, &one(Some(FIRST))).await.unwrap();
     commitment.hold(four).unwrap();
     commitment.apply(2, &one(None)).await.unwrap();
     let next = churned_from(&mut commitment, 3).await;
     commitment.sync().await.unwrap();
     drop(commitment);
-    let mut commitment = Commitment::open(context.child(name), name, 8)
-        .await
-        .unwrap();
+    let mut commitment = Commitment::open(context.child(name), name).await.unwrap();
     if kept_until_held {
         commitment.keep_until_held();
     }

@@ -1,6 +1,6 @@
-//! The commands a placed program runs through `process`: each in its own process group under its
-//! placement's folder, kept by the placement that started it until its end is answered, and
-//! killed with its group when the halo lets its placements go.
+//! The commands a placed program runs through `process`: each in its own process group, in its
+//! placement's folder or confined to the scope it names, kept by the placement that started it
+//! until its end is answered, and killed with its group when the halo lets its placements go.
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::os::unix::process::ExitStatusExt;
@@ -25,9 +25,11 @@ use super::compute::cache::Cache;
 use super::compute::decide::{Ending, last_line};
 use super::compute::ready::Readiness;
 use super::compute::run::{self as confined_run, Asked, Heard};
+use super::scope::within;
 
 struct Run {
     pid: u32,
+    folder: Option<PathBuf>,
     ended: watch::Receiver<Option<Ended>>,
 }
 
@@ -125,6 +127,14 @@ async fn reaped(mut child: Child) -> Ended {
     }
 }
 
+async fn ran(mut command: Command, argv: &[String]) -> Result<Ended, Refusal> {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let child = command
+        .spawn()
+        .map_err(|error| failed(format!("{} could not run: {error}", argv[0])))?;
+    Ok(reaped(child).await)
+}
+
 fn log_for(logs: &Path, id: u64) -> std::io::Result<(PathBuf, File)> {
     std::fs::create_dir_all(logs)?;
     let log = logs.join(format!("{id}.log"));
@@ -147,8 +157,9 @@ impl Processes {
         self.0.runs.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn run(&self, service: &str, id: u64) -> Result<Arc<Run>, Refusal> {
+    fn run(&self, service: &str, id: u64, folder: Option<&Path>) -> Result<Arc<Run>, Refusal> {
         let run = self.runs().get(&(service.to_owned(), id)).cloned();
+        let run = run.filter(|run| run.folder.as_deref() == folder);
         run.ok_or_else(|| {
             Refusal::new(
                 reason::NOT_FOUND,
@@ -179,15 +190,28 @@ impl Processes {
     ) -> Result<Vec<u8>, Refusal> {
         match ask {
             ProcessAsk::Run { argv } => {
-                let mut command = command(dir, &argv)?;
-                command.stdout(Stdio::piped()).stderr(Stdio::piped());
-                let child = command
-                    .spawn()
-                    .map_err(|error| failed(format!("{} could not run: {error}", argv[0])))?;
-                Ok(abi::encode(&reaped(child).await))
+                let ended = ran(command(dir, &argv)?, &argv).await?;
+                Ok(abi::encode(&ended))
+            }
+            ProcessAsk::RunWithin { scope, argv } => {
+                let scoped = within(dir.to_owned(), logs.to_owned(), scope).await?;
+                let ended = ran(scoped.command(&argv)?, &argv).await?;
+                Ok(abi::encode(&ended))
             }
             ProcessAsk::Start { argv, background } => {
-                let started = self.started(service, dir, logs, &argv, background)?;
+                let command = command(dir, &argv)?;
+                let started = self.started(service, command, logs, &argv, background, None)?;
+                Ok(abi::encode(&started))
+            }
+            ProcessAsk::StartWithin {
+                scope,
+                argv,
+                background,
+            } => {
+                let scoped = within(dir.to_owned(), logs.to_owned(), scope).await?;
+                let command = scoped.command(&argv)?;
+                let (logs, folder) = (scoped.logs(), Some(scoped.folder()));
+                let started = self.started(service, command, logs, &argv, background, folder)?;
                 Ok(abi::encode(&started))
             }
             ProcessAsk::Confined(confined) => {
@@ -215,6 +239,22 @@ impl Processes {
                 Ok(abi::encode(&waited))
             }
             ProcessAsk::Stop { id } => Ok(abi::encode(&self.stopped(service, id).await)),
+            ProcessAsk::NextWithin {
+                scope,
+                id,
+                every_ms,
+            } => {
+                let scoped = within(dir.to_owned(), logs.to_owned(), scope).await?;
+                let folder = Some(scoped.folder());
+                Ok(abi::encode(
+                    &self.next(service, id, every_ms, folder).await?,
+                ))
+            }
+            ProcessAsk::StopWithin { scope, id } => {
+                let scoped = within(dir.to_owned(), logs.to_owned(), scope).await?;
+                let folder = Some(scoped.folder());
+                Ok(abi::encode(&self.stop(service, id, folder).await))
+            }
         }
     }
 
@@ -299,7 +339,7 @@ impl Processes {
         let confining = self.confining().get(&key).cloned();
         match confining {
             Some(run) => self.confined_next(&key, &run, every_ms, answered).await,
-            None => self.next(service, id, every_ms).await,
+            None => self.next(service, id, every_ms, None).await,
         }
     }
 
@@ -342,14 +382,14 @@ impl Processes {
     fn started(
         &self,
         service: &str,
-        dir: &Path,
+        mut command: Command,
         logs: &Path,
         argv: &[String],
         background: bool,
+        folder: Option<&Path>,
     ) -> Result<Started, Refusal> {
         let id = self.numbered();
         let key = (service.to_owned(), id);
-        let mut command = command(dir, argv)?;
         let log = match background {
             true => {
                 let (log, file) = log_for(logs, id)
@@ -373,12 +413,20 @@ impl Processes {
         tokio::spawn(async move {
             let _ = sent.send(Some(reaped(child).await));
         });
-        self.runs().insert(key, Arc::new(Run { pid, ended }));
+        let folder = folder.map(Path::to_path_buf);
+        self.runs()
+            .insert(key, Arc::new(Run { pid, folder, ended }));
         Ok(Started { id, pid, log })
     }
 
-    async fn next(&self, service: &str, id: u64, every_ms: Option<u64>) -> Result<Waited, Refusal> {
-        let run = self.run(service, id)?;
+    async fn next(
+        &self,
+        service: &str,
+        id: u64,
+        every_ms: Option<u64>,
+        folder: Option<&Path>,
+    ) -> Result<Waited, Refusal> {
+        let run = self.run(service, id, folder)?;
         let mut ended = run.ended.clone();
         let waited = ended.wait_for(Option::is_some);
         let heard = match every_ms {
@@ -411,11 +459,11 @@ impl Processes {
         if let Some(run) = confining {
             return Some(confined_stop(&run));
         }
-        self.stop(service, id).await
+        self.stop(service, id, None).await
     }
 
-    async fn stop(&self, service: &str, id: u64) -> Option<Stopped> {
-        let run = self.run(service, id).ok()?;
+    async fn stop(&self, service: &str, id: u64, folder: Option<&Path>) -> Option<Stopped> {
+        let run = self.run(service, id, folder).ok()?;
         let running = run.ended.borrow().is_none();
         if running {
             kill(run.pid);
@@ -470,6 +518,34 @@ mod tests {
             log: PathBuf::from("log"),
         };
         (Arc::new(run), stopped)
+    }
+
+    #[tokio::test]
+    async fn a_run_started_in_a_scope_is_read_and_stopped_within_that_scope_alone() {
+        let processes = Processes::new(Readiness::Ready);
+        let (own, other) = (Path::new("/w/21"), Path::new("/w/22"));
+        let mut command = Command::new("sleep");
+        command.arg("30").process_group(0);
+        let argv = ["sleep".to_owned()];
+        let logs = PathBuf::from("logs");
+        let started = processes
+            .started("workspace", command, &logs, &argv, false, Some(own))
+            .unwrap();
+        for folder in [Some(other), None] {
+            let refused = processes
+                .next("workspace", started.id, Some(0), folder)
+                .await
+                .unwrap_err();
+            assert_eq!(refused.reason, reason::NOT_FOUND);
+            assert!(
+                processes
+                    .stop("workspace", started.id, folder)
+                    .await
+                    .is_none()
+            );
+        }
+        let stopped = processes.stop("workspace", started.id, Some(own)).await;
+        assert!(stopped.unwrap().stopped);
     }
 
     #[test]

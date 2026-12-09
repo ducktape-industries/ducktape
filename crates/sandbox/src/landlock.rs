@@ -249,7 +249,7 @@ fn network(net: &Net, kernel: Kernel) -> (u64, Vec<libc::sock_filter>) {
             (CONNECT_TCP, filtered(sockets))
         }
         Net::Ports { listen: false, .. } => hosts_network(kernel),
-        Net::Own => {
+        Net::Own | Net::Host => {
             let sockets = Sockets {
                 inet: Inet::Any,
                 listen: true,

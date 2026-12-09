@@ -89,7 +89,7 @@ fn a_commitment_copied_between_two_commits_opens_at_the_root_it_had_at_the_copy(
         let mut heights = BTreeMap::new();
         for program in programs() {
             let context = context.child("copy").with_attribute("program", &program);
-            let commitment = Commitment::open(context, &commitment_name("s", &program), 0)
+            let commitment = Commitment::open(context, &commitment_name("s", &program))
                 .await
                 .unwrap();
             heights.insert(program.clone(), commitment.height().await.unwrap());

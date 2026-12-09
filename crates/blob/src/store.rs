@@ -51,6 +51,7 @@ pub const FRAME_BYTES: u64 = 1 << 20;
 const SEGMENTS: &str = "seg";
 const FRAMED: &str = "big";
 const HELD: &str = ".held";
+const HEADS: &str = "heads";
 const STAGING: &str = ".staging";
 const PARTIAL: &str = ".partial";
 pub(crate) const HEADER_BYTES: u64 = 4 << 10;
@@ -248,7 +249,12 @@ impl Blobs {
                 format!("another process holds the blob store at {}", dir.display()),
             ),
         })?;
-        let (mut log, copier) = Log::open(&dir.join(SEGMENTS), sizes.segment, sizes.frame)?;
+        let (mut log, copier) = Log::open(
+            &dir.join(SEGMENTS),
+            &dir.join(HEADS),
+            sizes.segment,
+            sizes.frame,
+        )?;
         for (id, kind, len) in frames::held(&dir.join(FRAMED))? {
             log.hold_framed(id, &kind, len);
         }
@@ -2219,6 +2225,48 @@ mod tests {
 
     fn segment_bytes(dir: &Path) -> u64 {
         every_file(&dir.join(SEGMENTS)).values().sum()
+    }
+
+    #[test]
+    fn a_reopen_takes_a_sealed_segment_as_its_kept_heads_say_and_scans_one_whose_heads_are_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = Blobs::sized(dir.path(), SMALL).unwrap();
+        let mut ids = Vec::new();
+        for i in 0..40u64 {
+            let mut stage = Stage::default();
+            ids.push(stage.put(HashKind::Sha256, "part", &noise(300, i)).unwrap());
+            blobs.promote(stage).unwrap();
+        }
+        let held = |blobs: &Blobs| ids.iter().filter(|id| blobs.has(id)).count();
+        assert_eq!(held(&blobs), ids.len());
+        drop(blobs);
+        let blobs = Blobs::sized(dir.path(), SMALL).unwrap();
+        assert_eq!(held(&blobs), ids.len());
+        drop(blobs);
+        let heads = dir.path().join(HEADS);
+        let sealed: std::collections::BTreeSet<u64> = fs::read_dir(&heads)
+            .unwrap()
+            .map(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .to_str()
+                    .unwrap()
+                    .parse()
+                    .unwrap()
+            })
+            .collect();
+        assert!(sealed.len() > 1, "{sealed:?}");
+        let first = *sealed.first().unwrap();
+        segments::forget_heads(&heads, first);
+        let blobs = Blobs::sized(dir.path(), SMALL).unwrap();
+        let forgotten = held(&blobs);
+        assert!(0 < forgotten && forgotten < ids.len(), "{forgotten}");
+        drop(blobs);
+        fs::remove_file(heads.join(first.to_string())).unwrap();
+        let blobs = Blobs::sized(dir.path(), SMALL).unwrap();
+        assert_eq!(held(&blobs), ids.len());
+        assert!(heads.join(first.to_string()).is_file());
     }
 
     #[test]

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use abi::kernel::{identity, validators};
 use abi::role;
-use abi::{HostOp, HostReply, Origin, Outcome, Receipt, reason};
+use abi::{HostOp, HostReply, Origin, Outcome, Receipt};
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
 use fixture_probe::{RENAMED_AS, RENAMES, Reply, Step};
 use fixture_programs::Change;

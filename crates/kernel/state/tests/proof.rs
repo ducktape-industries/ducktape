@@ -54,7 +54,7 @@ fn held(root: Root, proven: &OpProof, key: &[u8], value: &[u8]) -> bool {
 #[test]
 fn a_proof_at_a_recorded_size_verifies_after_more_blocks_and_a_prune_finds_it_later() {
     deterministic::Runner::default().start(|context| async move {
-        let mut commitment = Commitment::open(context.child("crosspond"), "proof", 8)
+        let mut commitment = Commitment::open(context.child("crosspond"), "proof")
             .await
             .unwrap();
         let written = BTreeMap::from([(KEY.to_vec(), Some(VALUE.to_vec()))]);
@@ -107,7 +107,7 @@ fn a_proof_at_a_recorded_size_verifies_after_more_blocks_and_a_prune_finds_it_la
 #[test]
 fn the_state_crate_holds_a_proof_exactly_where_the_proof_verifies() {
     deterministic::Runner::default().start(|context| async move {
-        let mut commitment = Commitment::open(context.child("crosspond"), "holds", 8)
+        let mut commitment = Commitment::open(context.child("crosspond"), "holds")
             .await
             .unwrap();
         commitment.apply(1, &churn(1)).await.unwrap();

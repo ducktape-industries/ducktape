@@ -9,6 +9,7 @@ pub use compute::keep::keep;
 pub(crate) use compute::ready::checked;
 pub use compute::wrap::confine;
 pub use desktop::{Captured, Desktop};
+pub use workdir::{FILE_CHILD, answer_confined};
 mod desktop;
 mod http;
 mod lane;
@@ -16,6 +17,7 @@ mod locks;
 mod process;
 mod query;
 mod run;
+mod scope;
 mod secrets;
 mod workdir;
 

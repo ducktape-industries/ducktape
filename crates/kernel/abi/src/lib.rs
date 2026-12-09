@@ -780,8 +780,10 @@ pub mod role {
             Workdir = 3,
             Submit = 4,
             Lane = 5,
-            /// Runs commands unconfined on the computer (`ProcessAsk::Run`, `Start`), and lets
-            /// Workdir reach paths outside the placement's folder.
+            /// Runs commands on the computer, unconfined (`ProcessAsk::Run`, `Start`) or confined to
+            /// a `Scope` (`RunWithin`, `StartWithin`, then `NextWithin`, `StopWithin`), and lets
+            /// Workdir reach past the placement's folder: anywhere, or as far as a `Scope`
+            /// (`ReadWithin`, `WriteWithin`, `WalkWithin`).
             Shell = 6,
             Screen = 8,
             Input = 9,
@@ -1290,6 +1292,9 @@ pub mod role {
                 purpose: String,
                 message: Vec<u8>,
             } = 6,
+            Remove {
+                name: String,
+            } = 7,
         }
 
         /// A lock of the caller's placement, by a name of its own, taken or given back at once.
@@ -1341,6 +1346,25 @@ pub mod role {
                 id: u64,
                 every_ms: Option<u64>,
             } = 10,
+            RunWithin {
+                scope: Scope,
+                argv: Vec<String>,
+            } = 11,
+            StartWithin {
+                scope: Scope,
+                argv: Vec<String>,
+                background: bool,
+            } = 12,
+            /// A run started within the same scope; any other is not found.
+            NextWithin {
+                scope: Scope,
+                id: u64,
+                every_ms: Option<u64>,
+            } = 13,
+            StopWithin {
+                scope: Scope,
+                id: u64,
+            } = 14,
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -1358,6 +1382,18 @@ pub mod role {
         pub struct ConfinedWriting {
             pub confined: Confined,
             pub write: Vec<String>,
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        pub struct Scope {
+            pub folder: String,
+            pub opened: Vec<Opened>,
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        pub struct Opened {
+            pub path: String,
+            pub writable: bool,
         }
 
         #[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -1490,6 +1526,22 @@ pub mod role {
                 after: Option<u64>,
                 limit: u64,
             } = 2,
+            ReadWithin {
+                scope: Scope,
+                path: String,
+            } = 3,
+            WriteWithin {
+                scope: Scope,
+                path: String,
+                bytes: Vec<u8>,
+            } = 4,
+            WalkWithin {
+                scope: Scope,
+                path: Option<String>,
+                glob: Option<String>,
+                after: Option<u64>,
+                limit: u64,
+            } = 5,
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -1999,6 +2051,88 @@ mod tests {
             borsh::from_slice::<ProcessAsk>(&sent).unwrap(),
             ProcessAsk::ConfinedWriting(carried)
         );
+    }
+
+    #[test]
+    fn a_scoped_ask_goes_after_the_tags_already_live() {
+        use crate::role::halo::{Opened, ProcessAsk, Scope, WorkdirAsk};
+        let scope = Scope {
+            folder: "21".into(),
+            opened: vec![Opened {
+                path: "/home/a/.ssh".into(),
+                writable: false,
+            }],
+        };
+        let argv = vec!["ls".to_owned()];
+        let processes = [
+            (
+                ProcessAsk::RunWithin {
+                    scope: scope.clone(),
+                    argv: argv.clone(),
+                },
+                11u8,
+            ),
+            (
+                ProcessAsk::StartWithin {
+                    scope: scope.clone(),
+                    argv,
+                    background: true,
+                },
+                12,
+            ),
+            (
+                ProcessAsk::NextWithin {
+                    scope: scope.clone(),
+                    id: 1,
+                    every_ms: None,
+                },
+                13,
+            ),
+            (
+                ProcessAsk::StopWithin {
+                    scope: scope.clone(),
+                    id: 1,
+                },
+                14,
+            ),
+        ];
+        for (ask, tag) in processes {
+            let sent = borsh::to_vec(&ask).unwrap();
+            assert_eq!(sent[0], tag);
+            assert_eq!(borsh::from_slice::<ProcessAsk>(&sent).unwrap(), ask);
+        }
+        let files = [
+            (
+                WorkdirAsk::ReadWithin {
+                    scope: scope.clone(),
+                    path: "a".into(),
+                },
+                3u8,
+            ),
+            (
+                WorkdirAsk::WriteWithin {
+                    scope: scope.clone(),
+                    path: "a".into(),
+                    bytes: b"x".to_vec(),
+                },
+                4,
+            ),
+            (
+                WorkdirAsk::WalkWithin {
+                    scope,
+                    path: None,
+                    glob: None,
+                    after: None,
+                    limit: 1,
+                },
+                5,
+            ),
+        ];
+        for (ask, tag) in files {
+            let sent = borsh::to_vec(&ask).unwrap();
+            assert_eq!(sent[0], tag);
+            assert_eq!(borsh::from_slice::<WorkdirAsk>(&sent).unwrap(), ask);
+        }
     }
 
     #[test]

@@ -263,10 +263,14 @@ async fn finished(
     };
     let leased = leased(cache.as_ref(), confined.requester, &workload.caching).await;
     let (bwrap, pasta) = (backend::on_path("bwrap"), backend::on_path("pasta"));
-    let resolv = match pasta {
-        Some(_) => Some(wrap::resolv().await),
-        None => None,
-    };
+    let resolv = pasta.as_ref().map(|_| {
+        wrap::resolv().unwrap_or_else(|why| {
+            let said =
+                format!("this run resolves no name: {why}, so its resolv.conf names no nameserver");
+            let _ = log.line(&said);
+            wrap::unresolved(&said)
+        })
+    });
     let started = match &leased {
         Ok(lease) => {
             let overlay = lease.as_ref().map(|lease| &lease.overlay);

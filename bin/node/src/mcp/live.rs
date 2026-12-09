@@ -1,6 +1,7 @@
 //! The node `ducktape mcp` speaks to: each program's live code and the sections it carries, the
 //! active wallet key's signed queries and ops, and chunk blobs put through the node's upload.
 use abi::{AccountNumber, BlobId, Outcome, role};
+use borsh_json::Interface;
 use commonware_cryptography::{Signer as _, ed25519};
 use host::Layer;
 use node::Frame;
@@ -41,6 +42,14 @@ impl<'a> Live<'a> {
 impl Live<'_> {
     pub fn number(&self) -> AccountNumber {
         self.number
+    }
+
+    pub async fn interface(&self, program: &str) -> Result<Interface, String> {
+        json::followed(self.workspace, self.client, &self.key, program).await
+    }
+
+    async fn code(&self, program: &str) -> Result<BlobId, String> {
+        json::running(self.workspace, self.client, &self.key, program).await
     }
 
     fn public(&self) -> String {
@@ -148,16 +157,22 @@ impl Network for Live<'_> {
         &self,
         only: Option<&str>,
     ) -> Result<Vec<(String, Result<Code, String>)>, String> {
-        let mut programs = self.client.programs().await.sentence()?;
         let chosen: Vec<(String, BlobId)> = match only {
-            None => programs.into_iter().collect(),
-            Some(program) => programs.remove_entry(program).into_iter().collect(),
+            None => self
+                .client
+                .programs()
+                .await
+                .sentence()?
+                .into_iter()
+                .collect(),
+            Some(program) => vec![(program.to_owned(), self.code(program).await?)],
         };
         json::codes(self.workspace, self.client, chosen).await
     }
 
     async fn guide(&self, program: &str) -> Result<Option<Vec<u8>>, String> {
-        json::guide(self.client, program).await
+        let code = self.code(program).await?;
+        json::guide(self.client, program, &code).await
     }
 
     async fn query(&self, program: &str, request: Vec<u8>) -> Result<Vec<u8>, String> {

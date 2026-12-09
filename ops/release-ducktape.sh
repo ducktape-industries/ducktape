@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# A ducktape release's builds: `ops/release-ducktape.sh programs <out>` packs the programs a founding unpacks, `released-programs <out>` takes the pack and record PROGRAMS_CHANNEL publishes, `web <out>` packs the web app a node serves from the app commit APP_REV names, else ops/app/APP_REV, and `<target> <out>` builds the node and halo for one target, each stamped with the core commit it builds (DUCKTAPE_COMMIT).
+# A ducktape release's builds: `ops/release-ducktape.sh programs <out>` packs the programs a founding unpacks, `released-programs <out>` takes the pack and record PROGRAMS_CHANNEL publishes, `web <out>` packs the web app a node serves from the app commit APP_REV names, else ops/app/APP_REV, and `<target> <out>` builds the node and halo for one target, each stamped with the core commit it builds (DUCKTAPE_COMMIT), its paths neutral (ops/neutral-paths.sh) and checked in both binaries.
 # The release workflows run each in a check of its own; ops/README.md § A ducktape release says where the outputs are published.
 set -euo pipefail
 what=${1:?programs, released-programs, web, or the target triple to build for}
@@ -99,10 +99,12 @@ fi
 commit=$(git -C "$repo" rev-parse HEAD)
 export DUCKTAPE_COMMIT="$commit"
 cd "$repo"
+source "$repo/ops/neutral-paths.sh"
 cargo build --locked --release -p node-bin -p halo-bin --target "$what"
 for binary in ducktape halo; do
   name=$binary-$platform
   cp "${CARGO_TARGET_DIR:-$repo/target}/$what/release/$binary" "$out/$name"
+  neutral_paths_check "$out/$name"
   (cd "$out" && digest "$name" > "$name.sha256")
 done
 echo "ducktape-$platform and halo-$platform of core $commit, founding from $published/release.json and fetching $DUCKTAPE_WEB_URL"

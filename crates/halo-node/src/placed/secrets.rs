@@ -87,6 +87,15 @@ fn answered(dir: &Path, node: &NodeKey, ask: SecretAsk) -> Result<Vec<u8>, Refus
         SecretAsk::Make { name, len } => made(dir, &name, len),
         SecretAsk::Random { len } => Ok(abi::encode(&random(len))),
         SecretAsk::Sign { purpose, message } => Ok(node.sign(&purpose, &message)),
+        SecretAsk::Remove { name } => removed(dir, &name),
+    }
+}
+
+fn removed(dir: &Path, name: &str) -> Result<Vec<u8>, Refusal> {
+    match std::fs::remove_file(dir.join(named(name)?)) {
+        Ok(()) => Ok(Vec::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(failed(name, &error)),
     }
 }
 

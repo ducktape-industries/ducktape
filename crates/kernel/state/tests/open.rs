@@ -39,7 +39,7 @@ fn every_commitment_a_store_opens_at_once_has_the_root_a_one_by_one_open_gives_i
         roots_of(&store)
     });
     let (empty, one_by_one) = runner(dir).start(|context| async move {
-        let empty = Commitment::open(context.child("empty"), "empty", 0)
+        let empty = Commitment::open(context.child("empty"), "empty")
             .await
             .unwrap()
             .root()
@@ -49,7 +49,7 @@ fn every_commitment_a_store_opens_at_once_has_the_root_a_one_by_one_open_gives_i
             let context = context
                 .child("one_by_one")
                 .with_attribute("program", &program);
-            let commitment = Commitment::open(context, &commitment_name("s", &program), 0)
+            let commitment = Commitment::open(context, &commitment_name("s", &program))
                 .await
                 .unwrap();
             roots.insert(program, commitment.root().unwrap());

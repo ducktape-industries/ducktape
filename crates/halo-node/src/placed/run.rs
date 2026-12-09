@@ -19,7 +19,7 @@ use abi::role::halo::{
     Arrived, BLOBS, BLOBS_PUT, BLOBS_READ, BlobsAsk, BlobsPut, BlobsRead, Capability, Event,
     FOLLOW, FollowAsk, HOLD, HTTP, HTTP_NEXT, HTTP_OPEN, INPUT, LAND, LANE, LOCK, MAX_PAGE,
     PLACEMENT, PROCESS, PROVE, Placement, ProcessAsk, QUERY, Row, Rows, SCREEN, SECRETS, SUBMIT,
-    StreamId, WORKDIR,
+    StreamId, WORKDIR, WorkdirAsk,
 };
 use abi::{
     Blob, BlobId, Cause, Entry, Env, HostOp, HostReply, Invocation, Origin, Outcome, ProgramCall,
@@ -330,7 +330,7 @@ fn needed(target: &str, payload: &[u8]) -> Result<Needs, Refusal> {
         HTTP | HTTP_OPEN | HTTP_NEXT => Needs::AnyOf(&[Capability::Http]),
         SECRETS => Needs::AnyOf(&[Capability::Secrets]),
         PROCESS => process_needs(&abi::decode(payload)?),
-        WORKDIR => Needs::AnyOf(&[Capability::Workdir]),
+        WORKDIR => workdir_needs(&abi::decode(payload)?),
         SUBMIT | LAND | BLOBS | BLOBS_PUT => Needs::AnyOf(&[Capability::Submit]),
         LANE => Needs::AnyOf(&[Capability::Lane]),
         SCREEN => Needs::AnyOf(&[Capability::Screen]),
@@ -345,12 +345,28 @@ fn needed(target: &str, payload: &[u8]) -> Result<Needs, Refusal> {
     Ok(needs)
 }
 
+fn workdir_needs(ask: &WorkdirAsk) -> Needs {
+    match ask {
+        WorkdirAsk::Read { .. } | WorkdirAsk::Write { .. } | WorkdirAsk::Walk { .. } => {
+            Needs::AnyOf(&[Capability::Workdir])
+        }
+        WorkdirAsk::ReadWithin { .. }
+        | WorkdirAsk::WriteWithin { .. }
+        | WorkdirAsk::WalkWithin { .. } => Needs::AnyOf(&[Capability::Shell]),
+    }
+}
+
 fn process_needs(ask: &ProcessAsk) -> Needs {
     match ask {
         ProcessAsk::Confined(_) | ProcessAsk::ConfinedWriting(_) => {
             Needs::AnyOf(&[Capability::Process])
         }
-        ProcessAsk::Run { .. } | ProcessAsk::Start { .. } => Needs::AnyOf(&[Capability::Shell]),
+        ProcessAsk::Run { .. }
+        | ProcessAsk::Start { .. }
+        | ProcessAsk::RunWithin { .. }
+        | ProcessAsk::StartWithin { .. }
+        | ProcessAsk::NextWithin { .. }
+        | ProcessAsk::StopWithin { .. } => Needs::AnyOf(&[Capability::Shell]),
         ProcessAsk::Next { .. } | ProcessAsk::NextFiles { .. } | ProcessAsk::Stop { .. } => {
             Needs::AnyOf(&[Capability::Process, Capability::Shell])
         }
@@ -743,7 +759,7 @@ async fn answered(
         HTTP_OPEN => http::opened(payload, own.streams).await,
         HTTP_NEXT => http::next_chunk(payload, own.streams).await,
         PROCESS => process_asked(served, placed, payload).await,
-        WORKDIR => workdir_asked(placed, payload).await,
+        WORKDIR => workdir_asked(served, placed, payload).await,
         SECRETS => {
             let node = secrets::NodeKey::new(&served.key, &placed.placement.program);
             secrets::asked(placed.folder.clone(), node, payload).await
@@ -777,6 +793,10 @@ async fn answered(
     }
 }
 
+fn logs_of(served: &Served, placed: &Placed) -> PathBuf {
+    served.logs.join(placed.placement.id.to_string())
+}
+
 async fn process_asked(
     served: &Served,
     placed: &Placed,
@@ -784,7 +804,7 @@ async fn process_asked(
 ) -> Result<Vec<u8>, Refusal> {
     let ask = abi::decode(payload)?;
     let placement = &placed.placement;
-    let logs = served.logs.join(placement.id.to_string());
+    let logs = logs_of(served, placed);
     let talk = super::compute::Talk {
         client: served.client.clone(),
         reachable_base: served.reachable_base.clone(),
@@ -864,10 +884,15 @@ async fn lane_asked(
     }
 }
 
-async fn workdir_asked(placed: &Placed, payload: &[u8]) -> Result<Vec<u8>, Refusal> {
+async fn workdir_asked(
+    served: &Served,
+    placed: &Placed,
+    payload: &[u8],
+) -> Result<Vec<u8>, Refusal> {
     let ask = abi::decode(payload)?;
     let reach = Reach::of(&placed.placement.grants);
-    workdir::asked(placed.folder.clone(), reach, placed.placement.id, ask).await
+    let (dir, logs) = (placed.folder.clone(), logs_of(served, placed));
+    workdir::asked(dir, logs, reach, placed.placement.id, ask).await
 }
 
 async fn blobs_put(

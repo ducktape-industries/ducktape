@@ -42,6 +42,43 @@ pub const FLOOR: u32 = 6;
 pub const UNIX_FROM: u32 = 9;
 pub const UDP_FROM: u32 = 10;
 
+#[cfg(target_os = "linux")]
+const SYSTEM_READ: &[&str] = &[
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib32",
+    "/lib64",
+    "/etc",
+    "/opt",
+    "/proc",
+    "/run/systemd/resolve",
+    "/dev/random",
+    "/dev/urandom",
+];
+#[cfg(target_os = "macos")]
+const SYSTEM_READ: &[&str] = &seatbelt::SYSTEM_FOLDERS;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+const SYSTEM_READ: &[&str] = &[];
+const SYSTEM_WRITE: &[&str] = &["/dev/null", "/dev/zero", "/dev/full"];
+
+pub fn system() -> Rules {
+    Rules {
+        read: existing(SYSTEM_READ),
+        write: existing(SYSTEM_WRITE),
+        net: Net::default(),
+    }
+}
+
+fn existing(paths: &[&str]) -> Vec<PathBuf> {
+    paths
+        .iter()
+        .map(PathBuf::from)
+        .filter(|path| path.exists())
+        .collect()
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Rules {
     pub read: Vec<PathBuf>,
@@ -60,6 +97,7 @@ pub enum Net {
     /// The run's network is its own: any TCP or UDP socket, bound or connecting anywhere.
     /// Only Linux has one; Seatbelt refuses it.
     Own,
+    Host,
 }
 
 impl Default for Net {

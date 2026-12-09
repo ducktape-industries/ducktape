@@ -18,7 +18,7 @@ pub struct Receiving<E: Context + Spawner> {
 
 impl<E: Context + Spawner> Receiving<E> {
     pub(crate) async fn open(context: E, name: &str, target: SyncTarget) -> Result<Self> {
-        let config = crate::commitment::config(&context, name, 0);
+        let config = crate::commitment::config(&context, name);
         let log = <variable::Journal<E, Op> as qmdb::sync::Journal<Family>>::new(
             context.child("log"),
             config.journal_config,
@@ -72,7 +72,7 @@ impl<E: Context + Spawner> Receiving<E> {
         if received != end {
             return Err(Error::IncompleteSync { received, end });
         }
-        let config = crate::commitment::config(&self.context, &self.name, 0);
+        let config = crate::commitment::config(&self.context, &self.name);
         let log = self.log.sync().await.map_err(qmdb::Error::<Family>::from)?;
         let db = Db::<E>::from_sync_result(
             self.context,

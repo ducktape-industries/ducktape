@@ -19,7 +19,6 @@ use axum::routing::{get, post};
 use axum::serve::ListenerExt as _;
 use borsh::BorshSerialize;
 use futures::pin_mut;
-use futures::stream::SplitSink;
 use futures::{SinkExt as _, StreamExt as _};
 use http_body_util::{BodyExt as _, LengthLimitError, Limited};
 use node::{BLOCK_BYTES, Preconfirm, Taken};
@@ -1424,6 +1423,15 @@ enum Next {
 }
 
 async fn stream(socket: WebSocket, subscription: Subscription) {
+    let (client, frames) = socket.split();
+    streamed(client, frames, subscription).await
+}
+
+async fn streamed<C, F, Failed>(mut client: C, mut frames: F, subscription: Subscription)
+where
+    C: futures::Sink<Message> + Unpin,
+    F: futures::Stream<Item = Result<Message, Failed>> + Unpin,
+{
     let Subscription {
         mut changes,
         writing,
@@ -1431,7 +1439,6 @@ async fn stream(socket: WebSocket, subscription: Subscription) {
     } = subscription;
     // the node is stopping: what is queued still goes, then the goodbye
     let mut stopping = false;
-    let (mut client, mut frames) = socket.split();
     loop {
         let next = tokio::select! {
             dropped = &mut cut, if !stopping => match dropped {
@@ -1483,7 +1490,7 @@ async fn stream(socket: WebSocket, subscription: Subscription) {
     }
 }
 
-pub(crate) async fn goodbye(mut client: SplitSink<WebSocket, Message>) {
+pub(crate) async fn goodbye(mut client: impl futures::Sink<Message> + Unpin) {
     let stopped = CloseFrame {
         code: close_code::AWAY,
         reason: "the node stopped".into(),
@@ -1968,6 +1975,84 @@ mod tests {
     async fn read(bytes: usize) -> Result<Capped<CAP>, Reply<()>> {
         let request = Request::new(Body::from(vec![0; bytes]));
         Capped::<CAP>::from_request(request, &()).await
+    }
+
+    type E = commonware_runtime::tokio::Context;
+
+    struct Stalled(Option<tokio::sync::oneshot::Sender<()>>);
+
+    impl futures::Sink<Message> for Stalled {
+        type Error = std::convert::Infallible;
+
+        fn poll_ready(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            if let Some(began) = self.0.take() {
+                let _ = began.send(());
+            }
+            std::task::Poll::Pending
+        }
+
+        fn start_send(self: std::pin::Pin<&mut Self>, _: Message) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Pending
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    fn wrote(height: u64) -> changes::Wrote<E> {
+        changes::Wrote {
+            head: crate::wire::Head {
+                height,
+                id: [0; 32],
+                time: height,
+            },
+            root: abi::Root([0; 32]),
+            writes: Default::default(),
+            places: Default::default(),
+            view: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_changes_socket_whose_client_stops_reading_ends_at_the_epoch_close_past_its_stall() {
+        let network = consensus::Network {
+            epoch_length: 4,
+            cadence: consensus::Cadence::new(
+                std::time::Duration::from_secs(1),
+                consensus::Timeouts::default(),
+            )
+            .unwrap(),
+        };
+        let (feed, fanout) = changes::Changes::<E>::new(network);
+        let subscription = feed.subscribe(changes::Follows::Heads);
+        let (began, stalled) = tokio::sync::oneshot::channel();
+        let unread = futures::stream::pending::<Result<Message, std::convert::Infallible>>();
+        let socket = async {
+            streamed(Stalled(Some(began)), unread, subscription).await;
+            feed.hang_up().await;
+        };
+        let blocks = async {
+            feed.wrote(wrote(1));
+            stalled.await.unwrap();
+            for height in 2..=7 {
+                feed.wrote(wrote(height));
+            }
+        };
+        tokio::join!(changes::fan(fanout), socket, blocks);
     }
 
     #[tokio::test]

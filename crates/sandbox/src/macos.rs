@@ -154,7 +154,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "runs only confined, as a_confined_command_makes_no_unix_or_udp_socket_and_no_listener does"]
+    #[ignore = "runs only confined, as probed runs it"]
     fn probe_sockets() {
         let Ok(socket) = std::env::var(PROBE) else {
             return;
@@ -167,17 +167,16 @@ mod tests {
         println!("probed {unix:?} {udp:?} {listen:?}");
     }
 
-    #[test]
-    fn a_confined_command_makes_no_unix_or_udp_socket_and_no_listener() {
+    fn probed(net: Net) -> std::process::Output {
         let root = tempfile::tempdir().unwrap();
         let socket = std::fs::canonicalize(root.path()).unwrap().join("s.sock");
         let _listening = UnixListener::bind(&socket).unwrap();
         let rules = Rules {
             read: system(),
             write: vec![PathBuf::from("/dev/null")],
-            net: Net::default(),
+            net,
         };
-        let ran = rules
+        rules
             .confined()
             .unwrap()
             .command(std::env::current_exe().unwrap())
@@ -189,10 +188,23 @@ mod tests {
             ])
             .env(PROBE, &socket)
             .output()
-            .unwrap();
+            .unwrap()
+    }
+
+    #[test]
+    fn a_confined_command_makes_no_unix_or_udp_socket_and_no_listener() {
+        let ran = probed(Net::default());
         let said = String::from_utf8_lossy(&ran.stdout);
         let refused = Some(EPERM);
         let expected = format!("probed {refused:?} {refused:?} {refused:?}");
+        assert!(said.contains(&expected), "{ran:?}");
+    }
+
+    #[test]
+    fn a_command_on_the_hosts_network_makes_udp_sockets_and_listeners_but_no_unix_socket() {
+        let ran = probed(Net::Host);
+        let said = String::from_utf8_lossy(&ran.stdout);
+        let expected = format!("probed {:?} None None", Some(EPERM));
         assert!(said.contains(&expected), "{ran:?}");
     }
 }

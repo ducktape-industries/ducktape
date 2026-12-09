@@ -42,6 +42,10 @@ so every release compiles cold and rests on no build another check left in the
 compute machine's build cache, which keeps one line per requester. It removes
 that folder when it exits, passed or failed, so no step leaves its build in the
 machine's `TMPDIR`; only `<out>` keeps what it made.
+The node and halo step also sources `ops/neutral-paths.sh`, so the compilers
+write the cargo home, the checkout, the target dir and `$HOME` as `/cargo`,
+`/core`, `/target` and `/home`, and it fails when either binary still holds one
+of the build machine's own paths.
 cargo's git sources and registry stay in `CARGO_HOME`, which the compute
 toolchain points at that cache: they are kept by commit and checksum, so a warm
 one saves the fetch (about 6 minutes of a `programs` check, task 1242) without

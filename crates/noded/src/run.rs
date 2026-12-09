@@ -1,5 +1,5 @@
 use crate::DescriptorChain as _;
-use node_client::{seats, valset_answer};
+use node_client::{Keepalive, seats, valset_answer};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -53,6 +53,11 @@ use crate::{Descriptor, Founding, Workspace};
 
 type Boxed<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub(crate) type Delivery = (Arc<Block>, Exact);
+
+const SOURCE_KEEPALIVE: Keepalive = Keepalive {
+    idle: Duration::from_secs(45),
+    interval: Duration::from_secs(45),
+};
 type Seating<E> =
     Membership<E, Outbound<E>, Receiver<PublicKey>, Oracle<PublicKey>, Participant<E>>;
 
@@ -886,10 +891,6 @@ async fn start<E: Context>(
         halo_lane,
         state_lane,
         solo: solo_handle,
-        #[cfg(feature = "testkit")]
-        retabling: Default::default(),
-        #[cfg(feature = "testkit")]
-        reseating: Default::default(),
     });
     let unrecorded = steered
         .as_ref()
@@ -948,7 +949,10 @@ async fn start<E: Context>(
         daemon.opened(head);
     }
 
-    let source = workspace.source()?.map(Client::new);
+    let source = workspace
+        .source()?
+        .map(|base| Client::using(reqwest::Client::builder(), base, SOURCE_KEEPALIVE))
+        .transpose()?;
     let (following, filling) = futures::channel::oneshot::channel();
     let pump = context.child("pump").spawn({
         let writing = Writing {
@@ -1189,8 +1193,6 @@ async fn retable_halo<E: Context>(daemon: &Daemon<E>, node: &Node<E>, height: u6
             "halo keeps its lane table: the node could not read the halo program's lanes"
         ),
     }
-    #[cfg(feature = "testkit")]
-    daemon.retabling.pass(height).await;
 }
 
 /// Has halo serve `lanes`, the halo role's table at `height`, from now on, and says so.
@@ -1239,8 +1241,6 @@ async fn reseat_halo<E: Context>(daemon: &Daemon<E>, node: &Node<E>, height: u64
             "halo keeps its seating: the node could not read the validators program's members"
         ),
     }
-    #[cfg(feature = "testkit")]
-    daemon.reseating.pass(height).await;
 }
 
 /// Every recorded epoch's validator keys: the sets the roster verifies
@@ -1870,14 +1870,16 @@ async fn holding<E: Context>(writing: &mut Writing<E>, block: &Block) -> Result<
         let fetching = async {
             match &source {
                 Some(source) => {
-                    let bundle = crate::fill::batch(&daemon, &source.0, id, &streams);
-                    let fetched = daemon
-                        .blobs
-                        .fetch_or(id, halo::Class::Critical, source)
-                        .await;
-                    let pause = Duration::from_millis(daemon.descriptor.block_time_ms);
-                    streams.settled(&bundle, pause).await;
-                    fetched
+                    let read = crate::fill::batch(&daemon, &source.0, id, &streams);
+                    streams.settled(&read).await;
+                    if daemon.blobs.store().has(&id) {
+                        Fetched::Landed
+                    } else {
+                        daemon
+                            .blobs
+                            .fetch_or(id, halo::Class::Critical, source)
+                            .await
+                    }
                 }
                 None => daemon.blobs.fetch(id, halo::Class::Critical).await,
             }
@@ -2164,7 +2166,6 @@ async fn applied<E: Context>(
     if reseats {
         reseat_halo(daemon, node, block.height).await;
     }
-    published(node, daemon, anchor.clone());
     let replayed = matches!(sequenced, Sequenced::Replayed);
     let opens_an_epoch = !replayed && closes;
     let linked = node.host().role(role::CROSSPOND).is_ok();
@@ -2185,9 +2186,6 @@ async fn applied<E: Context>(
     if opening {
         serve_close(daemon, node, closed.take(), block, finalization.as_ref());
     }
-    if closes {
-        *closed = closed_state(daemon, block.height, anchor.is_some());
-    }
     let id = block.digest();
     daemon.votes.applied(id, block.height);
     let floor = daemon
@@ -2201,9 +2199,8 @@ async fn applied<E: Context>(
         },
         floor,
     );
-    daemon.tips.send_replace(block.height);
     phases.publishing = lap.lap();
-    match sequenced {
+    let wrote = match sequenced {
         Sequenced::Applied {
             mut applied,
             carried,
@@ -2224,32 +2221,41 @@ async fn applied<E: Context>(
                 records,
                 refused,
             });
-            phases.recording = lap.lap();
-            daemon.publish(
-                &applied,
-                crate::wire::Head {
-                    height: block.height,
-                    id: id.0,
-                    time: block.time,
-                },
-            );
-            let blobs = node.host().role(role::BLOBS)?;
-            let writes = applied.writes.programs.get(blobs).cloned();
-            let due = daemon
-                .blobs
-                .applied(block.height, &writes.unwrap_or_default());
-            let reseated = members_written || closes;
-            if consenting {
-                receipts_for(daemon, node, block.height, due, reseated)?;
-            }
-            phases.receipting = lap.lap();
+            Some(applied)
         }
         Sequenced::Replayed => {
             daemon
                 .record_unrecorded(node, block, id, finalization)
                 .await?;
-            phases.recording = lap.lap();
+            None
         }
+    };
+    phases.recording = lap.lap();
+    published(node, daemon, anchor.clone());
+    if closes {
+        *closed = closed_state(daemon, block.height, anchor.is_some());
+    }
+    daemon.tips.send_replace(block.height);
+    phases.publishing += lap.lap();
+    if let Some(applied) = wrote {
+        daemon.publish(
+            &applied,
+            crate::wire::Head {
+                height: block.height,
+                id: id.0,
+                time: block.time,
+            },
+        );
+        let blobs = node.host().role(role::BLOBS)?;
+        let writes = applied.writes.programs.get(blobs).cloned();
+        let due = daemon
+            .blobs
+            .applied(block.height, &writes.unwrap_or_default());
+        let reseated = members_written || closes;
+        if consenting {
+            receipts_for(daemon, node, block.height, due, reseated)?;
+        }
+        phases.receipting = lap.lap();
     }
     if !opens_an_epoch {
         daemon.pool.offer(Offer::Due);

@@ -13,8 +13,8 @@ use commonware_runtime::{Clock, Spawner};
 use commonware_storage::Context;
 
 pub use commitment::{
-    Commitment, Db, Family, Op, OpProof, Reader, RowAt, Serving, Steps, SyncTarget, Tuning,
-    codec_config, digest, holds, partition_prefix,
+    Commitment, Db, Family, Op, OpProof, Reader, Reopened, RowAt, Serving, Steps, SyncTarget,
+    Tuning, codec_config, digest, holds, partition_prefix,
 };
 pub use overlay::{Checkpoint, Entry, Overlay, Slot};
 pub use receiving::Receiving;
@@ -201,22 +201,15 @@ where
         programs: BTreeSet<ProgramId>,
         fresh: bool,
     ) -> Result<BTreeMap<ProgramId, Commitment<E>>> {
-        let scans = programs
+        let opening: Vec<_> = programs
             .into_iter()
             .map(|program| {
-                let keys = self.storage.iter(&program, b"", None, false)?;
-                Ok((program, keys))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let opening: Vec<_> = scans
-            .into_iter()
-            .map(|(program, keys)| {
                 let context = self.context(&program);
                 let name = commitment_name(&self.name, &program);
                 let id = program.clone();
                 let thread = self.context.child("opening").dedicated();
                 let task = thread.spawn(move |clock| async move {
-                    open_commitment(&clock, context, &id, &name, fresh, keys).await
+                    open_commitment(&clock, context, &id, &name, fresh).await
                 });
                 (program, task)
             })
@@ -332,15 +325,8 @@ where
             return Ok(());
         }
         let name = commitment_name(&self.name, program);
-        let commitment = open_commitment(
-            &self.context,
-            self.context(program),
-            program,
-            &name,
-            true,
-            std::iter::empty(),
-        )
-        .await?;
+        let commitment =
+            open_commitment(&self.context, self.context(program), program, &name, true).await?;
         self.commitments.insert(program.to_owned(), commitment);
         Ok(())
     }
@@ -480,7 +466,11 @@ where
         }
         self.sync().await?;
         self.storage.clear_pending()?;
-        self.storage.flush()
+        self.storage.flush()?;
+        for (program, commitment) in &self.commitments {
+            commitment.keep(&self.context(program)).await?;
+        }
+        Ok(())
     }
 
     pub async fn commit(&mut self, height: u64, writes: Writes) -> Result<Wrote> {
@@ -535,23 +525,21 @@ async fn open_commitment<E>(
     program: &str,
     name: &str,
     fresh: bool,
-    keys: impl Iterator<Item = Result<(Vec<u8>, Vec<u8>)>>,
 ) -> Result<Commitment<E>>
 where
     E: Context + Spawner,
 {
     let started = clock.current();
-    let live_keys = keys.map(|entry| entry.map(|_| 1)).sum::<Result<usize>>()?;
     if fresh {
         Commitment::destroy(context.child("fresh"), name).await?;
     }
-    let commitment = Commitment::open(context, name, live_keys).await?;
+    let (commitment, reopened) = Commitment::reopen(context, name).await?;
     let elapsed = clock.current().duration_since(started).unwrap_or_default();
     tracing::info!(
         target: "ducktape::state",
         event = "commitment_opened",
         program,
-        live_keys,
+        index = reopened.name(),
         elapsed_ms = elapsed.as_millis(),
         "the node opened a program's commitment"
     );
