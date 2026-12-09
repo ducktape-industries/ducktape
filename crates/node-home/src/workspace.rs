@@ -195,6 +195,14 @@ impl Workspace {
             .map_err(|_| Error::Corrupt(format!("{SETUP_CODE} holds no setup code")))
     }
 
+    pub fn waiting_setup_code(&self) -> Result<Option<node_seal::SetupCode>> {
+        let waits = !self.joined() && self.halo_node()?.is_none();
+        match waits {
+            true => self.setup_code().map(Some),
+            false => Ok(None),
+        }
+    }
+
     pub fn write_founding(&self, record: &[u8]) -> Result<()> {
         write_private(&self.dir.join(FOUNDING), record)?;
         Ok(())
@@ -576,6 +584,17 @@ mod tests {
         workspace.forget_setup_code().unwrap();
         assert!(!dir.path().join("setup-code").exists());
         assert!(workspace.setup_code().unwrap() != code);
+    }
+
+    #[test]
+    fn a_workspace_hands_out_the_same_setup_code_until_a_network_is_written_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::at(dir.path());
+        let code = workspace.waiting_setup_code().unwrap();
+        let again = workspace.waiting_setup_code().unwrap();
+        assert!(code.is_some() && again == code);
+        std::fs::write(dir.path().join("network"), b"").unwrap();
+        assert!(workspace.waiting_setup_code().unwrap().is_none());
     }
 
     #[test]

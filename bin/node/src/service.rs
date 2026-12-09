@@ -41,12 +41,8 @@ pub fn execute(workspace: &Workspace, verb: ServiceVerb) -> Result<(), String> {
 
 fn install(workspace: &Workspace, dir: &Path, id: String) -> Result<(), String> {
     let (http, _) = noded::settle_sockets(workspace, &Settings::default()).map_err(said)?;
-    let halo_node = workspace.halo_node().map_err(said)?.is_some();
-    let waits_to_be_set_up = !workspace.joined() && !halo_node;
-    let setup_code = match waits_to_be_set_up {
-        true => Some(workspace.setup_code().map_err(said)?.to_string()),
-        false => None,
-    };
+    let setup_code = workspace.waiting_setup_code().map_err(said)?;
+    let setup_code = setup_code.map(|code| code.to_string());
     let unit = unit_of(workspace, dir, http, id)?;
     service::keep_private(&unit.log)?;
     service::install(&unit)?;
