@@ -324,3 +324,71 @@ fn a_part_ends_at_the_last_entry_it_holds_whole_or_at_the_slice_when_an_entry_ou
     assert_eq!(part_end(&entry_ends, 2 * slice + 10, total), total);
     assert_eq!(part_end(&entry_ends, slice / 4, total), slice + 10);
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_kept_alive_client_has_the_os_probe_both_its_http_and_its_websocket_sockets() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peer = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut http, _) = listener.accept().await.unwrap();
+        let mut read = Vec::new();
+        while !read.windows(4).any(|end| end == b"\r\n\r\n") {
+            let mut chunk = [0; 1024];
+            let n = http.read(&mut chunk).await.unwrap();
+            read.extend_from_slice(&chunk[..n]);
+        }
+        http.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        let (socket, _) = listener.accept().await.unwrap();
+        let socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+        let _held = (http, socket);
+        std::future::pending::<()>().await
+    });
+    let keepalive = Keepalive {
+        idle: Duration::from_secs(41),
+        interval: Duration::from_secs(43),
+    };
+    let client = Client::using(
+        reqwest::Client::builder(),
+        format!("http://{peer}"),
+        keepalive,
+    )
+    .unwrap();
+    let answered = client
+        .http()
+        .get(format!("http://{peer}/"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answered.status(), StatusCode::OK);
+    let socket = client
+        .websocket(format!("ws://{peer}/"), None)
+        .await
+        .unwrap();
+    let probed = (true, keepalive.idle, keepalive.interval);
+    assert_eq!(keepalives_to(peer), vec![probed, probed]);
+    drop(socket);
+}
+
+#[cfg(target_os = "linux")]
+fn keepalives_to(peer: std::net::SocketAddr) -> Vec<(bool, Duration, Duration)> {
+    use std::os::fd::{BorrowedFd, RawFd};
+    std::fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<RawFd>().ok())
+        .filter_map(|fd| {
+            let fd = unsafe { BorrowedFd::borrow_raw(fd) };
+            let socket = socket2::SockRef::from(&fd);
+            let reaches = socket.peer_addr().ok()?.as_socket() == Some(peer);
+            reaches.then(|| {
+                (
+                    socket.keepalive().unwrap(),
+                    socket.tcp_keepalive_time().unwrap(),
+                    socket.tcp_keepalive_interval().unwrap(),
+                )
+            })
+        })
+        .collect()
+}

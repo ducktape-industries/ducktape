@@ -10,6 +10,9 @@ use chain_frame::frame::Frame;
 use futures::{Stream, StreamExt as _, TryStreamExt as _};
 use reqwest::StatusCode;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+use tokio_tungstenite::tungstenite::error::UrlError;
+use tokio_tungstenite::tungstenite::handshake::client::Request;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::wire::{
@@ -36,6 +39,21 @@ pub struct Client {
     asker: Option<commonware_cryptography::ed25519::PrivateKey>,
     pass: Arc<Mutex<Option<String>>>,
     anchor: Arc<Mutex<Option<Anchor>>>,
+    keepalive: Option<Keepalive>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Keepalive {
+    pub idle: Duration,
+    pub interval: Duration,
+}
+
+impl Keepalive {
+    fn tcp(self) -> socket2::TcpKeepalive {
+        socket2::TcpKeepalive::new()
+            .with_time(self.idle)
+            .with_interval(self.interval)
+    }
 }
 
 #[derive(Clone)]
@@ -54,7 +72,29 @@ impl Client {
             asker: None,
             pass: Arc::default(),
             anchor: Arc::default(),
+            keepalive: None,
         }
+    }
+
+    pub fn using(
+        http: reqwest::ClientBuilder,
+        base: impl Into<String>,
+        keepalive: Keepalive,
+    ) -> Result<Client> {
+        let http = http
+            .tcp_keepalive(keepalive.idle)
+            .tcp_keepalive_interval(keepalive.interval)
+            .build()?;
+        Ok(Client {
+            http,
+            base: base.into(),
+            unix: None,
+            patient: false,
+            asker: None,
+            pass: Arc::default(),
+            anchor: Arc::default(),
+            keepalive: Some(keepalive),
+        })
     }
 
     #[cfg(unix)]
@@ -70,6 +110,7 @@ impl Client {
             asker: None,
             pass: Arc::default(),
             anchor: Arc::default(),
+            keepalive: None,
         })
     }
 
@@ -877,8 +918,32 @@ impl Client {
                 tokio_tungstenite::client_async_with_config(url, local, config).await?;
             return Ok(Box::new(socket));
         }
-        let (socket, _) = tokio_tungstenite::connect_async_with_config(url, config, false).await?;
+        let request = url.into_client_request()?;
+        let stream = self.tcp(&request).await?;
+        let (socket, _) =
+            tokio_tungstenite::client_async_tls_with_config(request, stream, config, None).await?;
         Ok(Box::new(socket))
+    }
+
+    async fn tcp(
+        &self,
+        request: &Request,
+    ) -> std::result::Result<tokio::net::TcpStream, tokio_tungstenite::tungstenite::Error> {
+        use tokio_tungstenite::tungstenite::Error as Ws;
+        let uri = request.uri();
+        let host = uri.host().ok_or(Ws::Url(UrlError::NoHostName))?;
+        let host = host.trim_start_matches('[').trim_end_matches(']');
+        let port = match (uri.port_u16(), uri.scheme_str()) {
+            (Some(port), _) => port,
+            (None, Some("wss")) => 443,
+            (None, Some("ws")) => 80,
+            (None, _) => return Err(Ws::Url(UrlError::UnsupportedUrlScheme)),
+        };
+        let stream = tokio::net::TcpStream::connect((host, port)).await?;
+        if let Some(keepalive) = self.keepalive {
+            socket2::SockRef::from(&stream).set_tcp_keepalive(&keepalive.tcp())?;
+        }
+        Ok(stream)
     }
 
     fn url(&self, route: &str) -> String {

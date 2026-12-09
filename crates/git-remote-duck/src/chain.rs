@@ -33,11 +33,11 @@ impl Remote {
     }
 }
 
-pub async fn node_of(chain: &ChainId) -> Result<(String, node_client::wire::Status), String> {
+pub async fn node_of(chain: &ChainId) -> Result<(Client, node_client::wire::Status), String> {
     let recorded = recorded(chain)?;
     let mut silent = Vec::new();
     for (base, recorded) in known_nodes(recorded) {
-        let client = Client::new(base.clone());
+        let client = crate::node::client(base.clone())?;
         let status = match client.status().await {
             Ok(status) => status,
             Err(error) => {
@@ -49,7 +49,7 @@ pub async fn node_of(chain: &ChainId) -> Result<(String, node_client::wire::Stat
             }
         };
         if serves(&status, chain) {
-            return Ok((base, status));
+            return Ok((client, status));
         }
 
         if recorded || status.network == chain.label {

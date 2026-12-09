@@ -115,17 +115,17 @@ pub fn label() -> String {
 }
 
 pub async fn join(node: &Node, page: &str, code: &str, label: &str) -> Result<u64, String> {
-    let http = reqwest::Client::new();
+    let http = node.http();
     let request = serde_json::json!({
         "v": 1,
         "network": node.network(),
         "key": hex::encode(node.key()),
     });
-    post(&http, &slot(page, code, "request")?, &request.to_string()).await?;
+    post(http, &slot(page, code, "request")?, &request.to_string()).await?;
     let answer = slot(page, code, "consent")?;
     let deadline = tokio::time::Instant::now() + APPROVAL_WAIT;
     let json = loop {
-        if let Some(json) = take(&http, &answer).await? {
+        if let Some(json) = take(http, &answer).await? {
             break json;
         }
         if tokio::time::Instant::now() > deadline {

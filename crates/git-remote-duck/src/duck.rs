@@ -6,7 +6,6 @@ use std::process::{Command, ExitCode};
 use abi::HashKind;
 use clap::{Args, Parser, Subcommand};
 use ducklink::ChainId;
-use node_client::Client;
 
 use crate::chain::{Remote, config_key, recorded, serves};
 use crate::keys;
@@ -129,7 +128,7 @@ async fn login(
     auth_page: &str,
 ) -> Result<(), String> {
     let base = url.trim_end_matches('/');
-    let status = Client::new(base)
+    let status = crate::node::client(base)?
         .status()
         .await
         .map_err(|error| format!("{base} did not answer: {}", crate::with_causes(&error)))?;
@@ -192,7 +191,7 @@ async fn status() -> Result<(), String> {
     }
     for (chain, base) in chains {
         println!("{chain}");
-        let reached = Client::new(base.clone()).status().await;
+        let reached = crate::node::client(base.clone())?.status().await;
         match &reached {
             Ok(status) if serves(status, &chain) => {
                 println!("  node     {base} (height {})", status.height)

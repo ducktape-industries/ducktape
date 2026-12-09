@@ -4,7 +4,7 @@ pub mod wire;
 
 use abi::{BlobId, Refusal};
 
-pub use client::{Client, Heights, Leaf, Pooled, Upload, known};
+pub use client::{Client, Heights, Keepalive, Leaf, Pooled, Upload, known};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

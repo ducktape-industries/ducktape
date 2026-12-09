@@ -21,6 +21,7 @@ reqwest = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
+socket2 = "0.6"
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["fs", "net", "io-util", "rt"] }
 tokio-tungstenite = { workspace = true }
@@ -31,3 +32,6 @@ url = "2"
 [dev-dependencies]
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+socket2 = { version = "0.6", features = ["all"] }

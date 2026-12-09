@@ -3,20 +3,25 @@
 
 use std::io::Write as _;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::Duration;
 
 use crate::Failure;
 use abi::chain::{Layer, Tip};
 use abi::{BlobId, Outcome, Refusal, reason};
 use chain_frame::frame::Frame;
 use commonware_cryptography::{Signer as _, ed25519};
-use node_client::{Client, Upload};
+use node_client::{Client, Keepalive, Upload};
 
 const CLIENT: &str = concat!("git-remote-duck/", env!("CARGO_PKG_VERSION"));
+
+const KEEPALIVE: Keepalive = Keepalive {
+    idle: Duration::from_secs(45),
+    interval: Duration::from_secs(45),
+};
 
 #[derive(Clone)]
 pub struct Node {
     client: Client,
-    http: reqwest::Client,
     key: ed25519::PrivateKey,
     network: String,
 
@@ -28,7 +33,7 @@ pub struct Node {
 
 impl Node {
     pub async fn connect(url: &str, key: ed25519::PrivateKey) -> Result<Node, String> {
-        let client = Client::new(url.trim_end_matches('/'));
+        let client = client(url.trim_end_matches('/'))?;
         let status = client
             .status()
             .await
@@ -37,8 +42,8 @@ impl Node {
     }
 
     pub async fn of(chain: &ducklink::ChainId, key: ed25519::PrivateKey) -> Result<Node, String> {
-        let (base, status) = crate::chain::node_of(chain).await?;
-        Node::at(Client::new(base), status, key)
+        let (client, status) = crate::chain::node_of(chain).await?;
+        Node::at(client, status, key)
     }
 
     fn at(
@@ -53,15 +58,10 @@ impl Node {
                 .cloned()
                 .map_err(|refusal| refusal.sentence)
         };
-        let http = reqwest::Client::builder()
-            .user_agent(CLIENT)
-            .build()
-            .map_err(|error| format!("an HTTP client: {error}"))?;
         Ok(Node {
             identity: role(abi::role::IDENTITY)?,
             blobs: role(abi::role::BLOBS)?,
             client,
-            http,
             key,
             anchor: Arc::new(Mutex::new(status.anchor())),
             network: status.network,
@@ -79,6 +79,10 @@ impl Node {
 
     pub fn identity(&self) -> &str {
         &self.identity
+    }
+
+    pub fn http(&self) -> &reqwest::Client {
+        self.client.http()
     }
 
     pub fn key(&self) -> Vec<u8> {
@@ -190,7 +194,8 @@ impl Node {
 
     async fn post(&self, route: &str, body: &[u8]) -> Result<reqwest::Response, Failure> {
         let url = format!("{}{route}", self.client.base());
-        self.http
+        self.client
+            .http()
             .post(&url)
             .body(body.to_vec())
             .send()
@@ -368,6 +373,11 @@ impl Unframed {
     }
 }
 
+pub fn client(base: impl Into<String>) -> Result<Client, String> {
+    let http = reqwest::Client::builder().user_agent(CLIENT);
+    Client::using(http, base, KEEPALIVE).map_err(|error| format!("an HTTP client: {error}"))
+}
+
 fn http_failure(error: reqwest::Error) -> Failure {
     Failure::Host(crate::with_causes(&error))
 }
@@ -527,7 +537,6 @@ mod tests {
                 let (base, asked) = served(with_zstd, abi::encode(&blobs));
                 let node = Node {
                     client: Client::new(base),
-                    http: reqwest::Client::new(),
                     key: reader_key(),
                     network: "network".into(),
                     identity: "identity".into(),
