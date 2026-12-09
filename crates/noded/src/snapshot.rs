@@ -1,6 +1,6 @@
 // Epoch snapshots keep commitment files, a manifest and the tip's anchor.
 // The writer clones what changed since the last snapshot; a thread links the rest and publishes it whole.
-// A download holds a snapshot until the download ends or two newer snapshots have replaced it.
+// A download holds the snapshot it reads until its answer ends, however many newer ones land.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -63,16 +63,10 @@ pub(crate) struct Kept {
     dir: PathBuf,
     head: Head,
     released: mpsc::Sender<Removal>,
-    cut: watch::Receiver<u64>,
 }
 
 impl Kept {
-    fn open(
-        snapshots: &Path,
-        height: u64,
-        removals: &mpsc::Sender<Removal>,
-        cut: &watch::Sender<u64>,
-    ) -> io::Result<Kept> {
+    fn open(snapshots: &Path, height: u64, removals: &mpsc::Sender<Removal>) -> io::Result<Kept> {
         let dir = snapshots.join(height.to_string());
         let written = std::fs::read(dir.join(MANIFEST))?;
         let manifest: Manifest = abi::decode(&written)
@@ -98,7 +92,6 @@ impl Kept {
                 targets: manifest.targets,
             },
             released: removals.clone(),
-            cut: cut.subscribe(),
         })
     }
 }
@@ -112,7 +105,6 @@ impl Drop for Kept {
 enum Removal {
     Kept(u64),
     Released(u64),
-    Cut(u64),
     Unable,
     Stop,
     #[cfg(test)]
@@ -122,7 +114,6 @@ enum Removal {
 pub(crate) struct Removals {
     dir: PathBuf,
     sender: mpsc::Sender<Removal>,
-    cut: watch::Sender<u64>,
     served: Served,
     thread: Option<JoinHandle<()>>,
 }
@@ -130,8 +121,7 @@ pub(crate) struct Removals {
 impl Removals {
     pub(crate) fn start(dir: PathBuf) -> io::Result<Removals> {
         let (sender, heard) = mpsc::channel();
-        let (cut, _) = watch::channel(0);
-        let adopted = adopted(&dir, &sender, &cut);
+        let adopted = adopted(&dir, &sender);
         let live: BTreeSet<u64> = adopted.iter().map(|kept| kept.height).collect();
         swept(&dir, &live, true);
         let thread = std::thread::Builder::new()
@@ -143,7 +133,6 @@ impl Removals {
         Ok(Removals {
             dir,
             sender,
-            cut,
             served: Arc::new(ArcSwapOption::new(adopted.map(Arc::new))),
             thread: Some(thread),
         })
@@ -154,19 +143,8 @@ impl Removals {
     }
 
     fn publish(&self, height: u64) -> io::Result<()> {
-        let kept = Kept::open(&self.dir, height, &self.sender, &self.cut)?;
-        let Some(replaced) = self.served.swap(Some(Arc::new(kept))) else {
-            return Ok(());
-        };
-        let below = replaced.height;
-        self.cut.send_if_modified(|cut| {
-            let later = below > *cut;
-            if later {
-                *cut = below;
-            }
-            later
-        });
-        self.send(Removal::Cut(below));
+        let kept = Kept::open(&self.dir, height, &self.sender)?;
+        self.served.store(Some(Arc::new(kept)));
         Ok(())
     }
 
@@ -422,7 +400,7 @@ impl Snapshots {
     }
 }
 
-fn adopted(dir: &Path, removals: &mpsc::Sender<Removal>, cut: &watch::Sender<u64>) -> Option<Kept> {
+fn adopted(dir: &Path, removals: &mpsc::Sender<Removal>) -> Option<Kept> {
     let entries = std::fs::read_dir(dir).ok()?;
     let mut heights: Vec<u64> = entries
         .filter_map(|entry| whole(&entry.ok()?.file_name()))
@@ -430,7 +408,7 @@ fn adopted(dir: &Path, removals: &mpsc::Sender<Removal>, cut: &watch::Sender<u64
     heights.sort_unstable_by(|a, b| b.cmp(a));
     heights
         .into_iter()
-        .find_map(|height| match Kept::open(dir, height, removals, cut) {
+        .find_map(|height| match Kept::open(dir, height, removals) {
             Ok(kept) => Some(kept),
             Err(error) => {
                 unserved(height, &error);
@@ -454,7 +432,6 @@ fn removing(dir: &Path, heard: mpsc::Receiver<Removal>) {
             Removal::Released(height) => {
                 live.remove(&height);
             }
-            Removal::Cut(below) => live.retain(|height| *height >= below),
             Removal::Unable => all = true,
             Removal::Stop => return,
             #[cfg(test)]

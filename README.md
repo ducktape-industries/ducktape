@@ -345,8 +345,8 @@ program's sync target, the root and op range its copy opens at. Beside it,
 by the writer. The snapshot
 appears whole by a rename, and the node serves it from then on; a thread of
 its own, off the block CPUs, removes each older one once no download reads it,
-and the one before that even while a download reads it, so a node holds at
-most two (a stop waits for that thread).
+so a node keeps its newest snapshot and each older one an open download still
+reads (a stop waits for that thread).
 A node that already knows a later epoch's last block is finalized (it is
 catching up) skips the snapshot, since the next one replaces it; marshal's
 finalized tip reaches the writer through `Chain::finalized`.
@@ -361,13 +361,13 @@ that finalized the tip, kept beside the manifest), then each file under the
 snapshot's `runtime/` in
 the order of its path, as a length-framed `wire::snapshot::Part` (its path, its
 length and where its bytes start) followed by those bytes, then an empty
-frame. A download holds the snapshot it reads, so a newer one does not remove
-it until its answer ends; once a second newer snapshot lands, the answer is cut
-and that snapshot goes, and a resume downloads the newest. An `Ask` whose
-`resume` names the snapshot's height,
-the last file a cut download holds and that file's length is answered from
+frame. A download holds the snapshot it reads until its answer ends, however
+many newer snapshots land meanwhile, so a slow download reads the snapshot it
+started whole; the snapshot goes once no answer reads it and a newer one serves.
+An `Ask` whose `resume` names the snapshot's height,
+the last file a broken-off download holds and that file's length is answered from
 there; one naming another height gets the newest snapshot whole.
-`Client::snapshot` writes a snapshot into a directory (its `manifest` and
+`noded::fetch_snapshot` writes a snapshot into a directory (its `manifest` and
 `runtime/`), resumes from whatever that directory holds and answers the head. Nothing fsyncs a
 snapshot, so a node that restarts serves its newest one only if its manifest
 decodes and names that height and its anchor decodes (`snapshot_unserved`

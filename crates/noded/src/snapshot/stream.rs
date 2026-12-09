@@ -3,10 +3,8 @@
 // same tree and resumes from the last file it holds, at that file's length.
 
 use std::cmp::Ordering;
-use std::future::Future;
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::pin::Pin;
 use std::sync::Arc;
 
 use abi::{Refusal, reason};
@@ -16,7 +14,6 @@ use futures::stream::BoxStream;
 use futures::{Stream, StreamExt as _};
 use statesync::{Head, Manifest};
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _, AsyncWriteExt as _};
-use tokio::sync::watch;
 use tokio_util::io::ReaderStream;
 
 use super::{Kept, MANIFEST, RUNTIME};
@@ -46,40 +43,19 @@ pub(crate) fn served(
         .boxed();
     let answer = Answer {
         pieces,
-        cut: Box::pin(superseded(kept.cut.clone(), kept.height)),
         _held: kept,
     };
-    futures::stream::unfold(Some(answer), next_piece)
+    futures::stream::unfold(answer, next_piece)
 }
 
 struct Answer {
     pieces: BoxStream<'static, io::Result<Bytes>>,
-    cut: Pin<Box<dyn Future<Output = ()> + Send>>,
     _held: Arc<Kept>,
 }
 
-async fn superseded(mut cut: watch::Receiver<u64>, height: u64) {
-    let _ = cut.wait_for(|below| *below > height).await;
-}
-
-async fn next_piece(answer: Option<Answer>) -> Option<(io::Result<Bytes>, Option<Answer>)> {
-    let mut answer = answer?;
-    let next = tokio::select! {
-        biased;
-        () = &mut answer.cut => None,
-        piece = answer.pieces.next() => Some(piece),
-    };
-    match next {
-        None => Some((Err(replaced()), None)),
-        Some(Some(piece)) => Some((piece, Some(answer))),
-        Some(None) => None,
-    }
-}
-
-pub(super) fn replaced() -> io::Error {
-    io::Error::other(
-        "two newer snapshots replaced the one this answer reads; a resume downloads the newest",
-    )
+async fn next_piece(mut answer: Answer) -> Option<(io::Result<Bytes>, Answer)> {
+    let piece = answer.pieces.next().await?;
+    Some((piece, answer))
 }
 
 async fn sent(kept: Arc<Kept>, ask: Ask) -> io::Result<Vec<(Listed, u64)>> {

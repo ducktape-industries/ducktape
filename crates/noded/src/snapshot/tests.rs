@@ -516,7 +516,7 @@ async fn a_download_resumed_after_a_newer_snapshot_took_over_holds_the_newer_one
 }
 
 #[::tokio::test(crate = "::tokio")]
-async fn a_stalled_download_is_cut_once_two_newer_snapshots_land_and_its_snapshot_goes() {
+async fn a_stalled_download_keeps_its_snapshot_however_many_newer_ones_land_and_reads_it_whole() {
     let temp = tempfile::tempdir().unwrap();
     let runtime = temp.path().join("runtime");
     partition_with_a_file(&runtime);
@@ -542,48 +542,29 @@ async fn a_stalled_download_is_cut_once_two_newer_snapshots_land_and_its_snapsho
         read[2].len(),
         2 * unit + 1
     );
-    snapshots.keep(15, &prefixes(), &empty_head(15));
-    snapshots.settled();
+    for height in [15, 23, 31] {
+        snapshots.keep(height, &prefixes(), &empty_head(height));
+        snapshots.settled();
+    }
     assert_eq!(
         listed(&snapshots_dir),
-        ["15", "7"],
-        "the one before the newest stays"
+        ["31", "7"],
+        "the stalled download holds its snapshot beside the newest"
     );
-    snapshots.keep(23, &prefixes(), &empty_head(23));
-    snapshots.settled();
-    assert_eq!(
-        listed(&snapshots_dir),
-        ["23"],
-        "a stalled download holds nothing past that"
-    );
-    let rest = stalled.next().await.unwrap();
-    let error = match rest {
-        Err(error) => error,
-        Ok(bytes) => panic!(
-            "the stalled answer goes on with its open file after it was cut: {} bytes",
-            bytes.len()
-        ),
-    };
-    assert_eq!(error.to_string(), super::stream::replaced().to_string());
-    assert!(stalled.next().await.is_none(), "the cut answer ends");
     let into = temp.path().join("into");
-    let held =
-        futures::stream::iter(read.into_iter().map(Ok)).chain(futures::stream::once(async {
-            Err(crate::Error::from(error))
-        }));
-    assert!(fetched(held, &into).await.is_err());
-    let resume = resumed(&into).await.unwrap();
+    let rest = stalled.map(|piece| piece.map_err(crate::Error::from));
+    let answer = futures::stream::iter(read.into_iter().map(Ok)).chain(rest);
+    let manifest = fetched(answer, &into).await.unwrap().manifest();
+    assert_eq!(manifest, empty_manifest(7));
+    let mut whole = files();
+    whole.insert("a-big".to_owned(), vec![7u8; 2 * unit + 1]);
+    assert_eq!(tree(&into.join(RUNTIME)), whole);
+    snapshots.removals.settled();
     assert_eq!(
-        resume.as_ref().map(|resume| resume.path.as_str()),
-        Some("a-big")
+        listed(&snapshots_dir),
+        ["31"],
+        "its snapshot goes once its answer ends"
     );
-    let newest = snapshots.removals.served().load_full().unwrap();
-    let whole = answered(newest, Ask { resume }).await;
-    let manifest = fetched(pieces(&whole, whole.len()), &into)
-        .await
-        .unwrap()
-        .manifest();
-    assert_eq!(manifest, empty_manifest(23));
 }
 
 #[::tokio::test(crate = "::tokio")]
