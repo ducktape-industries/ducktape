@@ -4558,7 +4558,7 @@ fn a_blob_a_hold_keeps_is_not_dropped_as_unnamed_until_no_hold_keeps_it() {
         let ids = std::collections::BTreeSet::from([id]);
         let retention = host.blobs().retention();
         let held = retention.hold(1, u64::MAX);
-        retention.keep(id, 2).unwrap();
+        retention.keep(&[id], 2).unwrap();
         host.drop_unnamed(&ids, TIME).await.unwrap();
         assert!(
             host.blobs().has(&id),
@@ -4616,5 +4616,37 @@ fn a_blob_released_again_past_a_lapsed_release_keeps_its_bytes_for_the_newer_hol
             "the lapse of the release at 2 takes no bytes the release at 4 keeps"
         );
         drop(second);
+    });
+}
+
+#[test]
+fn a_blob_a_snapshot_names_keeps_its_bytes_until_the_snapshot_drops() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let founded = genesis(vec![founding("probe", PROBE, script(Vec::new()))]);
+        let mut host = found(context, "net", dir.path(), founded).await;
+        let run = |steps: Vec<Step>, salt: u64| Submission {
+            salt: Some(salt),
+            ..submit("probe", script(steps))
+        };
+        let body = b"read while released";
+        let id = blob_id("part", body);
+        host.apply(block(1, vec![run(vec![put_blob("part", body)], 1)]))
+            .await
+            .unwrap();
+        let reading = host.snapshot().unwrap();
+        host.apply(block(2, vec![run(vec![op(HostOp::BlobRelease(id))], 2)]))
+            .await
+            .unwrap();
+        assert!(
+            reading.source().blob(&id, TIME).await.unwrap().is_some(),
+            "the snapshot at 1 names the blob, so its bytes outlive the release at 2"
+        );
+        drop(reading);
+        host.apply(block(3, Vec::new())).await.unwrap();
+        assert!(
+            !host.blobs().has(&id),
+            "once no snapshot names it, the next block drops its bytes"
+        );
     });
 }

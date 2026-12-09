@@ -1535,7 +1535,15 @@ program holds them; once no hold is below a blob's release, it drops them on
 its next block. Nothing on chain changes: the roster, what a program reads and
 the roots are as they were. The source's list of kept blobs survives a
 restart, and since no hold does, it drops what the list names on its first
-block after. It ends every
+block after. The node's own readers hold the same way: each snapshot it reads
+at (the view a query, a blob read or a watch reads) holds the blobs released
+above its height until its last reader lets it go, so a read that began
+before a release still finds their bytes, and the node drops them on its
+first block after. A halo holds at its node through the same hold client
+(`node_client::Holder`), since it asks for rows and then for the blobs they
+name in separate requests: from its newest head, taken again as soon as the
+node ends it, each placed run and each query it answers keeping the hold it
+began under until it ends. It ends every
 `/v1/changes`, `/v1/heads` and `/v1/watch` socket then, since the blocks it
 skipped are told to none of them, so a follower subscribes again and reads at
 the new head (a heads socket opens on it, as the source names it), and the live relay re-reads every grant and key it admitted. A

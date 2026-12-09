@@ -1,6 +1,6 @@
 // What a host's reads see (`Source`), over its live store or over a `Snapshot`: committed state
-// pinned at one height with the programs and speculative layer of that moment. The node's RPC
-// and its own readers read a snapshot while the host applies the next block.
+// pinned at one height with the programs and speculative layer of that moment, holding the bytes
+// of every blob a later block releases until it drops, so its readers find each blob it names.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use abi::kernel::validators;
 use abi::{BlobId, Origin, ProgramId, Refusal, Roles, Root, Scan, reason};
-use blob::{Blobs, Stage};
+use blob::{Blobs, Retaining, Stage};
 use commonware_runtime::Spawner;
 use commonware_storage::Context;
 use state::{Committed, Overlay, Pinned, View};
@@ -424,6 +424,7 @@ pub struct Queried {
 pub struct Snapshot<E> {
     pub(crate) pinned: Pinned,
     pub(crate) blobs: Blobs,
+    pub(crate) retaining: Arc<Retaining>,
     pub(crate) loaded: Loaded,
     pub(crate) network: Vec<u8>,
     pub(crate) roles: Roles,
@@ -443,6 +444,7 @@ impl<E> Clone for Snapshot<E> {
         Snapshot {
             pinned: self.pinned.clone(),
             blobs: self.blobs.clone(),
+            retaining: self.retaining.clone(),
             loaded: self.loaded.clone(),
             network: self.network.clone(),
             roles: self.roles.clone(),

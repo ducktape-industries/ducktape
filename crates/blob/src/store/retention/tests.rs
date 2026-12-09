@@ -31,8 +31,8 @@ fn a_kept_blob_is_due_once_every_hold_below_its_release_ends() {
     let retention = opened(&dir);
     let low = retention.hold(3, u64::MAX);
     let high = retention.hold(8, u64::MAX);
-    retention.keep(id(1), 5).unwrap();
-    retention.keep(id(2), 10).unwrap();
+    retention.keep(&[id(1)], 5).unwrap();
+    retention.keep(&[id(2)], 10).unwrap();
     assert!(retention.kept(&id(1)) && retention.kept(&id(2)));
     assert!(
         retention.due(9).is_empty(),
@@ -61,8 +61,8 @@ fn kept_blobs_outlive_a_restart_and_are_all_due_since_no_hold_survives_it() {
     let dir = tempfile::tempdir().unwrap();
     let retention = opened(&dir);
     let _held = retention.hold(1, u64::MAX);
-    retention.keep(id(1), 4).unwrap();
-    retention.keep(id(2), 9).unwrap();
+    retention.keep(&[id(1)], 4).unwrap();
+    retention.keep(&[id(2)], 9).unwrap();
     let reopened = opened(&dir);
     assert!(reopened.kept(&id(1)) && reopened.kept(&id(2)));
     let mut due = reopened.due(9);
@@ -83,7 +83,7 @@ fn a_hold_never_dropped_stops_keeping_once_the_block_passes_where_it_lapses() {
     let retention = opened(&dir);
     let _never_dropped = retention.hold(3, 10);
     assert!(retention.keeps(10), "a release at its lapse block is kept");
-    retention.keep(id(1), 10).unwrap();
+    retention.keep(&[id(1)], 10).unwrap();
     assert!(retention.due(10).is_empty());
     assert!(!retention.keeps(11), "a release past it is not");
     assert_eq!(retention.due(11), vec![id(1)], "and what it kept is due");

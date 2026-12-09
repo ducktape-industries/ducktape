@@ -72,9 +72,14 @@ impl Retention {
             .is_some_and(|lowest| lowest < released)
     }
 
-    pub fn keep(&self, id: BlobId, released: u64) -> Result<()> {
+    pub fn keep(&self, ids: &[BlobId], released: u64) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
         let mut state = self.shared.state();
-        state.kept.insert(id, released);
+        for id in ids {
+            state.kept.insert(*id, released);
+        }
         self.shared.write(&state)
     }
 

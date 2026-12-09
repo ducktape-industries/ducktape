@@ -58,6 +58,7 @@ pub(crate) struct Served {
     pub(crate) carrying: carry::Carrying,
     pub(crate) roles: watch::Sender<Option<abi::Roles>>,
     pub(crate) compiled: super::query::Compiled,
+    pub(crate) retained: super::retained::Retained,
     pub(crate) desktop: super::desktop::Shown,
 }
 
@@ -667,6 +668,7 @@ async fn run(
     event: Event,
     head: Head,
 ) -> Result<(), String> {
+    let _retained = served.retained.held();
     let roles = held_roles(served).await?;
     let placement = &placed.placement;
     let env = Env {

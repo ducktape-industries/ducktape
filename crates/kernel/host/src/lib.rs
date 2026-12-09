@@ -956,9 +956,11 @@ where
     }
 
     pub fn snapshot(&self) -> Result<Snapshot<E>> {
+        let height = self.next_height()?.saturating_sub(1);
         Ok(Snapshot {
             pinned: self.store.pin()?,
             blobs: self.blobs.clone(),
+            retaining: Arc::new(self.blobs.retention().hold(height, u64::MAX)),
             loaded: self.loaded.clone(),
             network: self.network.clone(),
             roles: self.roles.clone(),
@@ -2915,15 +2917,16 @@ where
                 continue;
             }
             if retention.keeps(height) {
-                if let Err(error) = retention.keep(id, height) {
-                    kept_on_disk("retention_unwritten", Some(id), &error.to_string());
-                }
                 kept.insert(id);
                 continue;
             }
             if let Err(error) = self.blobs.remove(&id) {
                 kept_on_disk("remove_failed", Some(id), &error.to_string());
             }
+        }
+        let newly_kept: Vec<BlobId> = kept.iter().copied().collect();
+        if let Err(error) = retention.keep(&newly_kept, height) {
+            kept_on_disk("retention_unwritten", None, &error.to_string());
         }
         for id in due.iter().filter(|id| !released.contains(*id)) {
             self.unheld(id, &running);

@@ -16,6 +16,7 @@ mod lane;
 mod locks;
 mod process;
 mod query;
+mod retained;
 mod run;
 mod scope;
 mod secrets;
@@ -163,6 +164,7 @@ impl Host {
             carrying: Default::default(),
             roles: tokio::sync::watch::channel(None).0,
             compiled: Default::default(),
+            retained: Default::default(),
             desktop,
         };
         Host {
@@ -188,6 +190,7 @@ impl Host {
         tokio::select! {
             ended = follow(|| served.client.heads(), &served.newest, &served.rejoined) => ended,
             () = run::carry_taken(&served) => Err(Error::Client(node_client::Error::Closed)),
+            () = retained::retained(&served) => Err(Error::Client(node_client::Error::Closed)),
             why = state => Err(Error::Setup(why)),
             ended = self.track(&mut newest, &mut placements) => ended,
         }

@@ -30,6 +30,7 @@ pub(crate) async fn asked(served: &Served, at: &Env, payload: &[u8]) -> Result<V
         program,
         query: request,
     } = abi::decode(payload)?;
+    let _retained = served.retained.held();
     let call = ProgramCall::Query(request);
     read(served, at, Vec::new(), asker(&served.key), program, call).await
 }

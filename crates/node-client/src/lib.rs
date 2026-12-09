@@ -1,10 +1,12 @@
 //! A node's client without the node: the wire its HTTP API speaks and the client that speaks it.
 mod client;
+mod hold;
 pub mod wire;
 
 use abi::{BlobId, Refusal};
 
 pub use client::{Client, Heights, Keepalive, Leaf, Pooled, Upload, known};
+pub use hold::{HoldSource, Holder, Holding, Kept};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
