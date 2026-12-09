@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# A ducktape release's builds: `ops/release-ducktape.sh programs <out>` packs the programs a founding unpacks, `released-programs <out>` takes the pack and record PROGRAMS_CHANNEL publishes, `web <out>` packs the web app a node serves, and `<target> <out>` builds the node for one target.
+# A ducktape release's builds: `ops/release-ducktape.sh programs <out>` packs the programs a founding unpacks, `released-programs <out>` takes the pack and record PROGRAMS_CHANNEL publishes, `web <out>` packs the web app a node serves, and `<target> <out>` builds the node and halo for one target, each stamped with the core commit it builds (DUCKTAPE_COMMIT).
 # The release workflows run each in a check of its own; ops/README.md § A ducktape release says where the outputs are published.
 set -euo pipefail
 what=${1:?programs, released-programs, web, or the target triple to build for}
@@ -99,6 +99,8 @@ if [[ "$what" == *-linux-gnu ]]; then
   build=zigbuild
   target=$what.$glibc
 fi
+commit=$(git -C "$repo" rev-parse HEAD)
+export DUCKTAPE_COMMIT="$commit"
 cd "$repo"
 cargo "$build" --locked --release -p node-bin -p halo-bin --target "$target"
 for binary in ducktape halo; do
@@ -106,4 +108,4 @@ for binary in ducktape halo; do
   cp "${CARGO_TARGET_DIR:-$repo/target}/$what/release/$binary" "$out/$name"
   (cd "$out" && digest "$name" > "$name.sha256")
 done
-echo "ducktape-$platform and halo-$platform, founding from $published/release.json and fetching $DUCKTAPE_WEB_URL"
+echo "ducktape-$platform and halo-$platform of core $commit, founding from $published/release.json and fetching $DUCKTAPE_WEB_URL"

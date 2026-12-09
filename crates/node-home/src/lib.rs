@@ -2,6 +2,7 @@
 //! noded and halo-node open a home through it.
 
 pub mod archive;
+mod built;
 mod config;
 mod cpus;
 mod logs;
@@ -13,6 +14,7 @@ mod workspace;
 
 use abi::Refusal;
 
+pub use built::{build_commit, build_version};
 pub use config::{
     ConsensusSettings, DEFAULT_HTTP, DEFAULT_LOG, LightSettings, LoadSettings, Settings, permits,
 };

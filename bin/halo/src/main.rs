@@ -12,7 +12,11 @@ use node_home::service::{self, LOG, Unit};
 use node_home::{Page, Settings, Workspace};
 
 #[derive(Parser)]
-#[command(name = "halo", about = "a halo of a ducktape network", version)]
+#[command(
+    name = "halo",
+    about = "a halo of a ducktape network",
+    version = node_home::build_version()
+)]
 struct Cli {
     #[arg(long, help = "the workspace folder [default: the ducktape home]")]
     workspace: Option<PathBuf>,

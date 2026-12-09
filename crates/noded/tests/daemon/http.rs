@@ -852,7 +852,7 @@ fn a_node_says_in_one_json_answer_how_fast_its_chain_goes_and_what_slowed_it() {
         let floor = rate["floor"].as_f64().unwrap();
         assert_eq!(floor, 0.7 * 1000.0 / BLOCK_TIME_MS as f64);
         assert_eq!(rate["below_floor"], per_s < floor);
-        let commit = option_env!("DUCKTAPE_COMMIT").filter(|commit| !commit.is_empty());
+        let commit = node_home::build_commit();
         assert_eq!(health_now["build"]["commit"], serde_json::json!(commit));
         let started = &health_now["build"];
         assert!(started["started_ms"].as_u64().is_some_and(|at| at <= now));

@@ -787,7 +787,7 @@ async fn start<E: Context>(
         epoch,
         solo,
         ?standing,
-        build = ?crate::health::commit(),
+        build = ?node_home::build_commit(),
         block_time_ms = cadence.block_time_ms(),
         leader_timeout_ms = cadence.leader_timeout().as_millis() as u64,
         certification_timeout_ms = cadence.certification_timeout().as_millis() as u64,

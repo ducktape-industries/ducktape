@@ -1657,7 +1657,9 @@ id under the kernel's owner `kernel/`. It tallies
 every slow block the node still remembers by slowest program: the node keeps,
 in memory since its start, as many slow blocks as its log ring holds lines.
 It also names the build's commit (`DUCKTAPE_COMMIT` at compile time, which
-the node image sets from its `COMMIT`), when the node started and at which
+the node image sets from its `COMMIT` and `ops/release-ducktape.sh` from the
+core commit it builds; `ducktape --version` and `halo --version` name it too),
+when the node started and at which
 height, every member with the newest height it signed, the roles, and the
 blob store (`blob_store`: its segments and their bytes, the live and dead bytes
 in them, its records, and the large blobs kept as files of their own with their

@@ -34,7 +34,11 @@ static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 const CLIENT: &str = concat!("ducktape-cli/", env!("CARGO_PKG_VERSION"));
 
 #[derive(Parser)]
-#[command(name = "ducktape", about = "a ducktape node and its client", version)]
+#[command(
+    name = "ducktape",
+    about = "a ducktape node and its client",
+    version = node_home::build_version()
+)]
 struct Cli {
     #[arg(
         long,
@@ -977,7 +981,7 @@ fn execute(cli: Cli) -> Result<(), String> {
     if let Verb::Version = cli.verb {
         println!(
             "ducktape {} contract {}",
-            env!("CARGO_PKG_VERSION"),
+            node_home::build_version(),
             noded::NODE_CONTRACT
         );
         return Ok(());

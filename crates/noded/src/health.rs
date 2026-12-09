@@ -16,7 +16,6 @@ use crate::{Context, Daemon, Error, Result};
 use node_home::RING;
 
 const RATE_FLOOR_SHARE: f64 = 0.7;
-const COMMIT: Option<&str> = option_env!("DUCKTAPE_COMMIT");
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct Slowest {
@@ -159,10 +158,6 @@ impl From<blob::Usage> for BlobStore {
     }
 }
 
-pub(crate) fn commit() -> Option<&'static str> {
-    COMMIT.filter(|commit| !commit.is_empty())
-}
-
 #[derive(Serialize)]
 struct Build {
     commit: Option<&'static str>,
@@ -280,7 +275,7 @@ impl<E: Context> Daemon<E> {
             network: self.descriptor.network.clone(),
             contract: NODE_CONTRACT,
             build: Build {
-                commit: commit(),
+                commit: node_home::build_commit(),
                 started_ms: self.started.at_ms,
                 started_at: self.started.height,
             },

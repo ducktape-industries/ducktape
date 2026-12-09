@@ -30,7 +30,9 @@ publishes (`PROGRAMS_CHANNEL`, `https://dl.ducktape.industries/ducktape/nightly`
 and checks the pack against the sha256 its name holds, so this release's
 `release.json` names the nightly's pack. Each platform's check builds `ducktape`
 with `DUCKTAPE_PUBLISHED` (`https://dl.ducktape.industries/ducktape`) naming the
-channel it founds from. The `web` check packs the web app as a zstd tar named by
+channel it founds from, and stamps `ducktape` and `halo` with `DUCKTAPE_COMMIT`,
+the core commit it builds, which their `--version` and the node's `/v1/health`
+name. The `web` check packs the web app as a zstd tar named by
 its sha256, `web-<sha256>.tar.zst`, and each build names it in `DUCKTAPE_WEB_URL`
 and `DUCKTAPE_WEB_SHA256`. `ops/release-ducktape.sh` is each step. It points
 `CARGO_TARGET_DIR` and `ZIG_GLOBAL_CACHE_DIR` at a mktemp of its own before any
