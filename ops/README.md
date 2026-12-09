@@ -47,8 +47,8 @@ changing what is built.
 |---|---|---|
 | `programs` | a compute machine (forge's CI, toolchain `rust-1.96.1`) | `programs-<sha256>.tar.zst`, `programs.sha256`, `release.json` (this core commit and its time, and the programs, lab and board commits and pack name of the nightly's record) |
 | `web` | a compute machine, with the host's `brotli` | `web-<sha256>.tar.zst` (app `ops/web/build.sh` at the workflow's `APP_REV`), `web.sha256` |
-| `linux-x86_64` | a compute machine, built with `cargo zigbuild` against glibc 2.28 (`x86_64-unknown-linux-gnu.2.28`; zig and cargo-zigbuild from the toolchain, `toolchain/install`), so it runs on any glibc from 2.28 on | `ducktape-linux-x86_64` and `halo-linux-x86_64` (the halo binary, `halo-bin`), each with its `.sha256`; either runs as git-remote-duck when called by that name |
-| `linux-aarch64` | a compute machine, built the same way against glibc 2.28 (`aarch64-unknown-linux-gnu.2.28`) | `ducktape-linux-aarch64` and `halo-linux-aarch64`, each with its `.sha256` |
+| `linux-x86_64` | a compute machine, linked by the toolchain's zig against glibc 2.28 (`bin/x86_64-linux-gnu.2.28-cc`, `toolchain/install`), so it runs on any glibc from 2.28 on | `ducktape-linux-x86_64` and `halo-linux-x86_64` (the halo binary, `halo-bin`), each with its `.sha256`; either runs as git-remote-duck when called by that name |
+| `linux-aarch64` | a compute machine, built the same way against glibc 2.28 (`bin/aarch64-linux-gnu.2.28-cc`) | `ducktape-linux-aarch64` and `halo-linux-aarch64`, each with its `.sha256` |
 | `macos-aarch64` | the mac relay (44), once it lists the step | `ducktape-macos-aarch64` and `halo-macos-aarch64`, each with its `.sha256` |
 | `mirror` | the signer (63), app `ops/signer/ducktape-mirror.sh` | uploads to R2 under `ducktape/`: both packs, each binary and its `.sha256`, then `release.json` |
 
@@ -247,12 +247,28 @@ A roll to a new node contract follows `node-roll/README.md`: who is told, what i
   target core's, programs' and app's `rust-toolchain.toml` name (a run
   can't add one, since the folder is read-only to it), binaryen 132 and
   wasm-tools 1.262.0 (which `make wasm-program` needs), cargo-deny 0.20.2,
-  zig 0.17.1 with cargo-zigbuild 0.24.1 (release-ducktape's aarch64 Linux
-  cross build, zig bringing its own glibc targets, so no host cross
-  compiler or sysroot), `target-used` (built from `bin/target-used`), and the folder's `env`:
+  zig 0.17.1 with cargo-zigbuild 0.24.1, a Debian bookworm sysroot (`sysroot/`:
+  the Linux libraries app links, alsa, fontconfig, freetype, xcb, xkbcommon and
+  glib, with every library they need and the pkg-config files they ship, and
+  pkgconf, each deb pinned by its sha256 in one snapshot.debian.org snapshot),
+  `target-used` (built from `bin/target-used`), and the folder's `env`:
   `RUSTUP_HOME` in the folder, `CARGO_HOME` and `CARGO_TARGET_DIR` and `ZIG_GLOBAL_CACHE_DIR` in
   the run's `$CACHE`, `CARGO_INCREMENTAL=0`, since a cache line would only gather incremental
-  sessions, and `TARGET_USED` in the run's `$TMPDIR`. A run's build calls each cargo build as
+  sessions, `TARGET_USED` in the run's `$TMPDIR`, and the compilers below. Every C and C++
+  compile, archive and link a run makes goes through the folder, and no build reads a
+  compiler, linker, header or library from the host's /usr. The installer builds the folder's
+  own tools with them too: only a first cargo-zigbuild, which the compilers call, is built with
+  the host's, and is then rebuilt with the folder's own. `bin/<arch>-linux-gnu.<glibc>-cc` and `-c++`, for x86_64 and
+  aarch64 and for glibc 2.28 and 2.36, are zig's clang and lld for that Linux target, with
+  zig's own glibc stubs and headers, libc++ and compiler-rt, and no sanitizer unless the
+  caller asks for one; `bin/cc` and `bin/c++` are the x86_64 2.36 pair. `bin/cc-wasm32` is
+  zig's clang for wasm32, `bin/ar` and `bin/ranlib` are zig's, and `bin/pkg-config` is the
+  sysroot's pkgconf, reading only the sysroot. The `env` names the 2.36 compilers
+  (bookworm's glibc, the oldest app's own calls and the sysroot's libraries allow) per
+  target: `CC_`, `CXX_`, `AR_`, `CXXSTDLIB_` and `CARGO_TARGET_<TRIPLE>_LINKER` for x86_64
+  and aarch64 Linux, and `CC_` and `AR_wasm32_unknown_unknown`. The glibc is in the
+  compiler's name, so cargo and cc-rs rebuild when it changes; a build that needs an older
+  glibc names that compiler itself, as `release-ducktape.sh` does for its Linux targets. A run's build calls each cargo build as
   `target-used cargo …`, which keeps the units cargo reports the call used, and ends with
   `target-used sweep`, which removes from the target dir every unit no kept call used, so a
   passed run leaves its cache line exactly the units its build used. It builds `DEST.new` and swaps
@@ -260,7 +276,7 @@ A roll to a new node contract follows `node-roll/README.md`: who is told, what i
   started keeps its own. lat1 and zk2 hold it at
   `/opt/toolchains/rust-1.96.1`. A run can't install a package, so the
   host holds what release-ducktape's jobs call outside the folder:
-  `brotli` and `clang` (wasm32 C builds of the web check).
+  `brotli` (the web check).
 - `toolchain/install-node DEST`, run as root on a build host, installs a
   Node.js toolchain folder the same way: Node.js v26.13.0 (node, npm, npx)
   from nodejs.org's linux-x64 tarball, checked against its pinned sha256,

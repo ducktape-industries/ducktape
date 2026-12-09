@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installs a compute machine's toolchain folder DEST (a toolchain a node's compute offer names): Rust 1.96.1 with rustfmt, clippy and every target core, programs and app's rust-toolchain.toml name, binaryen 132 (wasm-opt), wasm-tools, cargo-deny, zig with cargo-zigbuild (the aarch64 Linux cross linker), target-used (bin/target-used, which keeps a run's cargo target dir to the units its build used), and the env file a compute run takes from it.
+# Installs a compute machine's toolchain folder DEST (a toolchain a node's compute offer names): Rust 1.96.1 with rustfmt, clippy and every target core, programs and app's rust-toolchain.toml name, binaryen 132 (wasm-opt), wasm-tools, cargo-deny, zig with cargo-zigbuild, a Debian bookworm sysroot (sysroot.debs), the C compilers, archiver and linkers every run builds with, target-used (bin/target-used, which keeps a run's cargo target dir to the units its build used), and the env file a compute run takes from it.
 # Usage: ops/toolchain/install DEST, as the host's root, e.g. ops/toolchain/install /opt/toolchains/rust-1.96.1; it builds DEST.new, then swaps it in and keeps the folder it replaces as DEST.old.
 set -eu
 dest=${1:?usage: ops/toolchain/install DEST}
@@ -13,13 +13,45 @@ cargo_deny_version=0.20.2
 zig_version=0.17.1
 zig_sha256=3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
 cargo_zigbuild_version=0.24.1
+debian=https://snapshot.debian.org/archive/debian/20261201T000000Z
+glibcs='2.28 2.36'
+glibc=2.36
 targets=wasm32-unknown-unknown,x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu,aarch64-apple-darwin,aarch64-unknown-linux-musl,aarch64-linux-android,x86_64-linux-android,aarch64-apple-ios,aarch64-apple-ios-sim
 new="$dest.new"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 rm -rf "$new"
-mkdir -p "$new"
+mkdir -p "$new/bin"
 export RUSTUP_HOME="$new/rustup" CARGO_HOME="$new" PATH="$new/bin:$PATH"
+curl -fsSL -o "$tmp/zig.tar.xz" "https://ziglang.org/download/$zig_version/zig-x86_64-linux-$zig_version.tar.xz"
+echo "$zig_sha256  $tmp/zig.tar.xz" | sha256sum --check
+mkdir -p "$new/zig"
+tar -xJf "$tmp/zig.tar.xz" -C "$new/zig" --strip-components=1
+ln -s ../zig/zig "$new/bin/zig"
+mkdir -p "$new/sysroot" "$tmp/debs"
+while read -r path sha256; do
+  deb="$tmp/debs/${path##*/}"
+  curl -fsSL -o "$deb" "$debian/$path"
+  echo "$sha256  $deb" | sha256sum --check
+  rm -rf "$tmp/deb"
+  mkdir "$tmp/deb"
+  (cd "$tmp/deb" && "$new/bin/zig" ar x "$deb")
+  tar -xf "$tmp/deb"/data.tar.* -C "$new/sysroot"
+done < "$core/ops/toolchain/sysroot.debs"
+for arch in x86_64 aarch64; do
+  for floor in $glibcs; do
+    for compiler in cc c++; do
+      printf '%s\n' '#!/bin/sh' "exec \"\${0%/*}/cargo-zigbuild\" zig $compiler -- -target $arch-linux-gnu.$floor -fno-sanitize=all \"\$@\"" > "$new/bin/$arch-linux-gnu.$floor-$compiler"
+      chmod +x "$new/bin/$arch-linux-gnu.$floor-$compiler"
+    done
+  done
+done
+printf '%s\n' '#!/bin/sh' 'for argument; do shift; case $argument in --target=*) ;; *) set -- "$@" "$argument" ;; esac; done' 'exec "${0%/*}/zig" cc -target wasm32-freestanding -fno-sanitize=all "$@"' > "$new/bin/cc-wasm32"
+printf '%s\n' '#!/bin/sh' 'exec "${0%/*}/zig" ar "$@"' > "$new/bin/ar"
+printf '%s\n' '#!/bin/sh' 'exec "${0%/*}/zig" ranlib "$@"' > "$new/bin/ranlib"
+printf '%s\n' '#!/bin/sh' 'sysroot=$(cd "${0%/*}/../sysroot" && pwd -P)' 'lib=$sysroot/usr/lib/x86_64-linux-gnu' 'PKG_CONFIG_SYSROOT_DIR=$sysroot PKG_CONFIG_LIBDIR=$lib/pkgconfig:$sysroot/usr/share/pkgconfig LD_LIBRARY_PATH=$lib exec "$sysroot/usr/bin/pkgconf" "$@"' > "$new/bin/pkg-config"
+chmod +x "$new/bin/cc-wasm32" "$new/bin/ar" "$new/bin/ranlib" "$new/bin/pkg-config"
+compilers="CC_x86_64_unknown_linux_gnu=$new/bin/x86_64-linux-gnu.$glibc-cc CXX_x86_64_unknown_linux_gnu=$new/bin/x86_64-linux-gnu.$glibc-c++ AR_x86_64_unknown_linux_gnu=$new/bin/ar CXXSTDLIB_x86_64_unknown_linux_gnu=c++ CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=$new/bin/x86_64-linux-gnu.$glibc-cc ZIG_GLOBAL_CACHE_DIR=$tmp/zig"
 curl -fsSL -o "$tmp/rustup-init" "https://static.rust-lang.org/rustup/archive/$rustup_version/x86_64-unknown-linux-gnu/rustup-init"
 echo "$rustup_sha256  $tmp/rustup-init" | sha256sum --check
 chmod +x "$tmp/rustup-init"
@@ -27,22 +59,28 @@ chmod +x "$tmp/rustup-init"
 curl -fsSL -o "$tmp/binaryen.tar.gz" "https://github.com/WebAssembly/binaryen/releases/download/version_$binaryen_version/binaryen-version_$binaryen_version-x86_64-linux.tar.gz"
 echo "$binaryen_sha256  $tmp/binaryen.tar.gz" | sha256sum --check
 tar -xzf "$tmp/binaryen.tar.gz" -C "$new" --strip-components=1
-CARGO_HOME="$tmp/cargo" cargo install --locked --root "$new" wasm-tools --version "$wasm_tools_version"
-CARGO_HOME="$tmp/cargo" cargo install --locked --root "$new" cargo-deny --version "$cargo_deny_version"
-curl -fsSL -o "$tmp/zig.tar.xz" "https://ziglang.org/download/$zig_version/zig-x86_64-linux-$zig_version.tar.xz"
-echo "$zig_sha256  $tmp/zig.tar.xz" | sha256sum --check
-mkdir -p "$new/zig"
-tar -xJf "$tmp/zig.tar.xz" -C "$new/zig" --strip-components=1
-ln -s ../zig/zig "$new/bin/zig"
-CARGO_HOME="$tmp/cargo" cargo install --locked --root "$new" cargo-zigbuild --version "$cargo_zigbuild_version"
-CARGO_HOME="$tmp/cargo" cargo install --locked --root "$new" --path "$core/bin/target-used"
+CARGO_HOME="$tmp/cargo" cargo install --locked --root "$tmp/stage" cargo-zigbuild --version "$cargo_zigbuild_version"
+ln -s "$tmp/stage/bin/cargo-zigbuild" "$new/bin/cargo-zigbuild"
+ln -s "x86_64-linux-gnu.$glibc-cc" "$new/bin/cc"
+ln -s "x86_64-linux-gnu.$glibc-c++" "$new/bin/c++"
+env $compilers CARGO_HOME="$tmp/cargo" cargo install --locked --force --root "$new" cargo-zigbuild --version "$cargo_zigbuild_version"
+env $compilers CARGO_HOME="$tmp/cargo" cargo install --locked --root "$new" wasm-tools --version "$wasm_tools_version"
+env $compilers CARGO_HOME="$tmp/cargo" cargo install --locked --root "$new" cargo-deny --version "$cargo_deny_version"
+(cd "$core" && env $compilers CARGO_HOME="$tmp/cargo" cargo install --locked --root "$new" --path bin/target-used)
 rm -f "$new/env" "$new/env.fish" "$new/env.nu"
-printf '%s\n' 'RUSTUP_HOME=${TOOLCHAIN}/rustup' 'CARGO_HOME=${CACHE}/cargo' 'CARGO_TARGET_DIR=${CACHE}/target' 'CARGO_INCREMENTAL=0' 'ZIG_GLOBAL_CACHE_DIR=${CACHE}/zig' 'TARGET_USED=${TMPDIR}/target-used' > "$new/env"
+printf '%s\n' 'RUSTUP_HOME=${TOOLCHAIN}/rustup' 'CARGO_HOME=${CACHE}/cargo' 'CARGO_TARGET_DIR=${CACHE}/target' 'CARGO_INCREMENTAL=0' 'ZIG_GLOBAL_CACHE_DIR=${CACHE}/zig' 'TARGET_USED=${TMPDIR}/target-used' \
+  "CC_x86_64_unknown_linux_gnu=\${TOOLCHAIN}/bin/x86_64-linux-gnu.$glibc-cc" "CXX_x86_64_unknown_linux_gnu=\${TOOLCHAIN}/bin/x86_64-linux-gnu.$glibc-c++" 'AR_x86_64_unknown_linux_gnu=${TOOLCHAIN}/bin/ar' 'CXXSTDLIB_x86_64_unknown_linux_gnu=c++' \
+  "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=\${TOOLCHAIN}/bin/x86_64-linux-gnu.$glibc-cc" \
+  "CC_aarch64_unknown_linux_gnu=\${TOOLCHAIN}/bin/aarch64-linux-gnu.$glibc-cc" "CXX_aarch64_unknown_linux_gnu=\${TOOLCHAIN}/bin/aarch64-linux-gnu.$glibc-c++" 'AR_aarch64_unknown_linux_gnu=${TOOLCHAIN}/bin/ar' 'CXXSTDLIB_aarch64_unknown_linux_gnu=c++' \
+  "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=\${TOOLCHAIN}/bin/aarch64-linux-gnu.$glibc-cc" \
+  'CC_wasm32_unknown_unknown=${TOOLCHAIN}/bin/cc-wasm32' 'AR_wasm32_unknown_unknown=${TOOLCHAIN}/bin/ar' > "$new/env"
 "$new/bin/wasm-opt" --version
 "$new/bin/wasm-tools" --version
 "$new/bin/cargo" --version
 "$new/bin/zig" version
 "$new/bin/cargo-zigbuild" --version
+ZIG_GLOBAL_CACHE_DIR="$tmp/zig" "$new/bin/cc" --version
+"$new/bin/pkg-config" --modversion alsa fontconfig freetype2 xcb xkbcommon xkbcommon-x11
 "$new/bin/rustup" target list --installed
 rm -rf "$dest.old"
 if [ -e "$dest" ]; then mv "$dest" "$dest.old"; fi
