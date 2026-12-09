@@ -1126,13 +1126,20 @@ compute code on it, and it runs none placed before, so it is handed no run.
 The host runs each run in a work tree of its own under the placement's folder
 (`compute/runs`, which it clears before the first run it starts, so a tree a
 killed halo left is gone; a run's tree goes as its run ends, whether its log and
-out were kept or not), with its inputs at their paths: `{path, forge: {repo, commit, depth?}}`,
+out were kept or not), with its inputs at their paths: `{path, forge: {repo, commit, depth?, target?}}`,
 `{path, files: {path, snapshot}}` or `{path, blob}`. A forge input is a
 repository whose `origin` is the forge repository, checked out at the commit
 it names over `git-remote-duck`: with `depth` (a count above 0), that commit
 and the commits under it to that depth alone (`git fetch --depth`), and
 without it every branch in `refs/remotes/origin/*` as a clone has them, then
-the commit. Without `depth` the node fetches into a bare mirror it keeps per
+the commit. A `target` (`{branch, commit, depth?}`) is fetched after the
+commit, the same way at its own `depth`, and `refs/remotes/origin/<branch>`
+then names its commit, so a check that compares against its base finds it with
+`git merge-base HEAD origin/<branch>`. The node takes only a full lowercase hex
+object id as a commit, a repository name of letters, digits, dots, underscores
+and hyphens that begins with a letter or a digit, and a branch name that
+`git check-ref-format` takes and that does not begin with a hyphen, so no text
+of a run's body reaches git's arguments as an option. Without `depth` the node fetches into a bare mirror it keeps per
 repository (`compute/forge/<chain>/<repo>.git`, one placement at a time), so
 the network sends only the objects the mirror lacks, and the run's repository
 is filled from the mirror by a local fetch, holding its own copy of every

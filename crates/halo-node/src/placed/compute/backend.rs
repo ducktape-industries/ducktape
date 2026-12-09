@@ -84,6 +84,7 @@ pub enum Input {
         commit: String,
         pack: Vec<BlobId>,
         depth: Option<u32>,
+        target: Option<Target>,
     },
     Chunks {
         path: String,
@@ -93,6 +94,13 @@ pub enum Input {
         path: String,
         blob: BlobId,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Target {
+    pub branch: String,
+    pub commit: String,
+    pub depth: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -238,6 +246,46 @@ fn depth_of(value: &Value) -> Result<Option<u32>, String> {
         .ok_or_else(|| format!("a forge input's depth {value} is no count of commits above 0"))
 }
 
+fn target_of(value: &Value) -> Result<Option<Target>, String> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(Target {
+        branch: checked(value, "branch", branch_name, "branch name git takes")?,
+        commit: checked(value, "commit", object_id, OBJECT_ID)?,
+        depth: depth_of(&value["depth"])?,
+    }))
+}
+
+const OBJECT_ID: &str = "full object id in lowercase hex";
+
+fn checked(
+    value: &Value,
+    field: &str,
+    valid: fn(&str) -> bool,
+    what: &str,
+) -> Result<String, String> {
+    let read = text(value, field)?;
+    if valid(&read) {
+        Ok(read)
+    } else {
+        Err(format!("a forge input's {field} {read:?} is no {what}"))
+    }
+}
+
+fn branch_name(text: &str) -> bool {
+    let forbidden = |byte: u8| byte.is_ascii_control() || b" ~^:?*[\\".contains(&byte);
+    let component =
+        |part: &str| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock");
+    !text.starts_with('-')
+        && text != "@"
+        && !text.ends_with('.')
+        && !text.contains("..")
+        && !text.contains("@{")
+        && !text.bytes().any(forbidden)
+        && text.split('/').all(component)
+}
+
 pub fn variant(value: &Value) -> Result<(&str, &Value), String> {
     let object = value.as_object().filter(|object| object.len() == 1);
     let named = object.and_then(|object| object.iter().next());
@@ -254,10 +302,11 @@ fn input(value: &Value) -> Result<Input, String> {
         .collect();
     match named.as_slice() {
         ["forge"] => Ok(Input::Forge {
-            repo: text(&value["forge"], "repo")?,
-            commit: text(&value["forge"], "commit")?,
+            repo: checked(&value["forge"], "repo", repo_name, "repository name")?,
+            commit: checked(&value["forge"], "commit", object_id, OBJECT_ID)?,
             pack: blobs_of(&value["forge"]["pack"])?,
             depth: depth_of(&value["forge"]["depth"])?,
+            target: target_of(&value["forge"]["target"])?,
             path,
         }),
         ["chunks"] => Ok(Input::Chunks {
@@ -623,12 +672,13 @@ async fn place(
             commit,
             pack,
             depth,
+            target,
             ..
         } => {
             clone(
                 at,
                 (repo, commit),
-                *depth,
+                (*depth, target.as_ref()),
                 pack,
                 (forge, machine),
                 talk,
@@ -649,7 +699,7 @@ enum Cloned {
 async fn clone(
     at: &Path,
     (repo, commit): (&str, &str),
-    depth: Option<u32>,
+    (depth, target): (Option<u32>, Option<&Target>),
     pack: &[BlobId],
     (forge, machine): (&Forge, &Machine),
     talk: &Talk,
@@ -663,6 +713,7 @@ async fn clone(
         at,
         (&url, &node, &path),
         (commit, depth),
+        target,
         &mirror,
         log,
         repo,
@@ -690,6 +741,7 @@ async fn cloned(
     at: &Path,
     (url, node, path): (&str, &str, &std::ffi::OsStr),
     (commit, depth): (&str, Option<u32>),
+    target: Option<&Target>,
     mirror: &Path,
     log: &Log,
     repo: &str,
@@ -704,10 +756,11 @@ async fn cloned(
         .args(["remote", "add", "origin", url])
         .stdin(Stdio::null());
     git(origin, log, repo).await?;
-    let commit_fetched = match depth {
-        None => mirrored(at, (url, node, path), commit, mirror, log, repo).await?,
-        Some(depth) => fetched(at, (node, path), commit, Some(depth), log, repo).await,
-    };
+    let fetch = (url, node, path);
+    let commit_fetched = wanted(at, fetch, (commit, depth), mirror, log, repo).await?;
+    if let Some(target) = target {
+        targeted(at, fetch, target, mirror, log, repo).await?;
+    }
     let checked_out = match commit_fetched {
         Ok(()) => git(checkout(at, commit), log, repo).await,
         Err(missing) => Err(missing),
@@ -716,6 +769,51 @@ async fn cloned(
         Ok(()) => Cloned::CheckedOut,
         Err(missing) => Cloned::Missing(missing),
     })
+}
+
+async fn wanted(
+    at: &Path,
+    (url, node, path): (&str, &str, &std::ffi::OsStr),
+    (commit, depth): (&str, Option<u32>),
+    mirror: &Path,
+    log: &Log,
+    repo: &str,
+) -> Result<Result<(), String>, String> {
+    match depth {
+        None => mirrored(at, (url, node, path), commit, mirror, log, repo).await,
+        Some(depth) => Ok(fetched(at, (node, path), commit, Some(depth), log, repo).await),
+    }
+}
+
+async fn targeted(
+    at: &Path,
+    fetch: (&str, &str, &std::ffi::OsStr),
+    target: &Target,
+    mirror: &Path,
+    log: &Log,
+    repo: &str,
+) -> Result<(), String> {
+    let wants = (target.commit.as_str(), target.depth);
+    let target_fetched = wanted(at, fetch, wants, mirror, log, repo).await?;
+    target_fetched.map_err(|missing| {
+        format!(
+            "{missing}: the commit {} its target {} names",
+            target.commit, target.branch
+        )
+    })?;
+    git(branch_at_target(at, target), log, repo).await
+}
+
+fn branch_at_target(at: &Path, target: &Target) -> Command {
+    let mut update = Command::new("git");
+    update
+        .arg("-C")
+        .arg(at)
+        .arg("update-ref")
+        .arg(format!("refs/remotes/origin/{}", target.branch))
+        .arg(&target.commit)
+        .stdin(Stdio::null());
+    update
 }
 
 async fn mirrored(
@@ -1147,6 +1245,9 @@ async fn cleared(kill: &Kill) {
 pub(super) mod tests {
     use super::super::out;
     use super::*;
+
+    const AB: &str = "abababababababababababababababababababab";
+    const CD: &str = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
     use crate::placed::compute::decide::{Outcome, ended};
     use crate::placed::compute::log::unstamped;
     use serde_json::json;
@@ -1487,7 +1588,7 @@ pub(super) mod tests {
             "command": ["cargo", "test"],
             "env": {"CARGO_TERM_COLOR": "never"},
             "inputs": [
-                {"path": "/src", "forge": {"repo": "core", "commit": "ab"}},
+                {"path": "/src", "forge": {"repo": "core", "commit": AB}},
                 {"path": "/in/a", "chunks": [{"sha256": "00".repeat(32)}]},
             ],
             "keep": {"to": "/shared/jobs/J-1/runs/r1"},
@@ -1725,7 +1826,7 @@ pub(super) mod tests {
             let (url, mirror, log, path) = (url.clone(), mirror.clone(), &log, path.clone());
             async move {
                 let fetch = (url.as_str(), node, path.as_os_str());
-                cloned(&at, fetch, (&commit, None), &mirror, log, "core").await
+                cloned(&at, fetch, (&commit, None), None, &mirror, log, "core").await
             }
         };
 
@@ -1799,13 +1900,13 @@ pub(super) mod tests {
             Input::Forge { depth, .. } => *depth,
             other => panic!("{other:?} is no forge input"),
         };
-        assert_eq!(depth(json!({"repo": "core", "commit": "ab"})), None);
+        assert_eq!(depth(json!({"repo": "core", "commit": AB})), None);
         assert_eq!(
-            depth(json!({"repo": "core", "commit": "ab", "depth": 1})),
+            depth(json!({"repo": "core", "commit": AB, "depth": 1})),
             Some(1)
         );
         for bad in [json!(0), json!("1"), json!(-1), json!(u64::MAX)] {
-            let refused = read(json!({"repo": "core", "commit": "ab", "depth": bad})).unwrap_err();
+            let refused = read(json!({"repo": "core", "commit": AB, "depth": bad})).unwrap_err();
             assert!(refused.contains("depth"), "{refused}");
         }
     }
@@ -1827,7 +1928,7 @@ pub(super) mod tests {
             let at = root.path().join(name);
             let mirror = root.path().join("mirrors").join("core.git");
             let fetch = (url.as_str(), node, path.as_os_str());
-            let outcome = cloned(&at, fetch, (&commit, depth), &mirror, &log, "core").await;
+            let outcome = cloned(&at, fetch, (&commit, depth), None, &mirror, &log, "core").await;
             assert!(matches!(outcome, Ok(Cloned::CheckedOut)), "{name}");
             assert_eq!(std::fs::read_to_string(at.join("c")).unwrap(), "c");
             let counted = out::tests::git_in(&at, &["rev-list", "--count", "HEAD"]);
@@ -1835,5 +1936,175 @@ pub(super) mod tests {
             let branches = out::tests::git_in(&at, &["for-each-ref", "refs/remotes/origin"]);
             assert_eq!(branches.lines().count(), heads, "{name}");
         }
+    }
+
+    #[test]
+    fn a_forge_inputs_target_is_a_branch_and_a_commit_with_an_optional_depth() {
+        let read = |forge: serde_json::Value| {
+            let inputs = json!([{"path": "/src", "forge": forge}]);
+            Workload::read(&json!({"command": ["x"], "keep": {"to": "/a"}, "inputs": inputs}))
+        };
+        let target = |forge| match &read(forge).unwrap().inputs[0] {
+            Input::Forge { target, .. } => target.clone(),
+            other => panic!("{other:?} is no forge input"),
+        };
+        assert_eq!(target(json!({"repo": "core", "commit": AB})), None);
+        let named = json!({"branch": "main", "commit": CD, "depth": 2});
+        let expected = Target {
+            branch: "main".to_owned(),
+            commit: CD.to_owned(),
+            depth: Some(2),
+        };
+        assert_eq!(
+            target(json!({"repo": "core", "commit": AB, "target": named})),
+            Some(expected)
+        );
+        let refused = [
+            json!({"commit": CD}),
+            json!({"branch": "main"}),
+            json!({"branch": "main", "commit": CD, "depth": 0}),
+        ];
+        for bad in refused {
+            let forge = json!({"repo": "core", "commit": AB, "target": bad});
+            assert!(read(forge).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_forge_input_takes_only_a_full_hex_commit_a_repository_name_and_a_branch_git_takes() {
+        let read = |forge: serde_json::Value| {
+            let inputs = json!([{"path": "/src", "forge": forge}]);
+            Workload::read(&json!({"command": ["x"], "keep": {"to": "/a"}, "inputs": inputs}))
+        };
+        let sha256 = "ab".repeat(32);
+        assert!(read(json!({"repo": "core", "commit": AB})).is_ok());
+        assert!(read(json!({"repo": "chief-main", "commit": sha256})).is_ok());
+        let upper = AB.to_uppercase();
+        let long = format!("{AB}0");
+        for commit in [
+            "--upload-pack=x",
+            "ab",
+            "HEAD",
+            upper.as_str(),
+            long.as_str(),
+        ] {
+            let refused = read(json!({"repo": "core", "commit": commit})).unwrap_err();
+            assert!(refused.contains("commit"), "{refused}");
+        }
+        for repo in ["--upload-pack=x", "../core", "a/b", ""] {
+            let refused = read(json!({"repo": repo, "commit": AB})).unwrap_err();
+            assert!(refused.contains("repo"), "{refused}");
+        }
+        let targeted = |branch: &str, commit: &str| {
+            let target = json!({"branch": branch, "commit": commit});
+            read(json!({"repo": "core", "commit": AB, "target": target}))
+        };
+        for branch in ["main", "t-1343/checkout-target", "release/v1.2"] {
+            assert!(targeted(branch, CD).is_ok(), "{branch}");
+        }
+        let refused_branches = [
+            "-x",
+            "--upload-pack=x",
+            "a..b",
+            "a//b",
+            "a/",
+            ".a",
+            "a/.b",
+            "a.lock",
+            "a.",
+            "a b",
+            "a~1",
+            "a^",
+            "a:b",
+            "a?",
+            "a*",
+            "a[b",
+            "a\\b",
+            "a\tb",
+            "@",
+            "a@{1}",
+            "",
+        ];
+        for branch in refused_branches {
+            let refused = targeted(branch, CD).unwrap_err();
+            assert!(refused.contains("branch"), "{branch:?}: {refused}");
+        }
+        for commit in ["--upload-pack=x", "cd"] {
+            let refused = targeted("main", commit).unwrap_err();
+            assert!(refused.contains("commit"), "{refused}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_forge_input_with_a_target_holds_it_as_its_branch_down_to_their_merge_base() {
+        let root = tempfile::tempdir().unwrap();
+        let (origin, _, _) = out::tests::made_commit(root.path());
+        out::tests::git_in(
+            &origin,
+            &["config", "uploadpack.allowAnySHA1InWant", "true"],
+        );
+        let commit_of = |file: &str| {
+            std::fs::write(origin.join(file), file).unwrap();
+            out::tests::git_in(&origin, &["add", file]);
+            out::tests::git_in(&origin, &["commit", "--quiet", "-m", file]);
+            out::tests::git_in(&origin, &["rev-parse", "HEAD"])
+        };
+        let first = out::tests::git_in(&origin, &["rev-parse", "HEAD"]);
+        let started_on = out::tests::git_in(&origin, &["rev-parse", "--abbrev-ref", "HEAD"]);
+        let base = commit_of("base");
+        out::tests::git_in(&origin, &["checkout", "--quiet", "-b", "change"]);
+        commit_of("one");
+        let change = commit_of("two");
+        out::tests::git_in(&origin, &["checkout", "--quiet", &started_on]);
+        let main = commit_of("main");
+        let url = format!("file://{}", origin.display());
+        let node = "duck.test.node=http://localhost";
+        let log = Log::create(&root.path().join("log")).unwrap();
+        let path = helped(&root.path().join("bin").join(GIT_REMOTE));
+        let mirror = root.path().join("mirrors").join("core.git");
+        let fetch = (url.as_str(), node, path.as_os_str());
+        let holds = |at: &Path, commit: &str| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(at)
+                .args(["cat-file", "-e", &format!("{commit}^{{commit}}")])
+                .status()
+                .unwrap()
+                .success()
+        };
+
+        let shallow = root.path().join("shallow");
+        let target = Target {
+            branch: "main".to_owned(),
+            commit: main.clone(),
+            depth: Some(2),
+        };
+        let wants = (change.as_str(), Some(3));
+        let outcome = cloned(&shallow, fetch, wants, Some(&target), &mirror, &log, "core").await;
+        assert!(matches!(outcome, Ok(Cloned::CheckedOut)));
+        assert_eq!(out::tests::git_in(&shallow, &["rev-parse", "HEAD"]), change);
+        let branch = out::tests::git_in(&shallow, &["rev-parse", "refs/remotes/origin/main"]);
+        assert_eq!(branch, main);
+        let merge_base = out::tests::git_in(&shallow, &["merge-base", "HEAD", "origin/main"]);
+        assert_eq!(merge_base, base);
+        assert!(!holds(&shallow, &first), "nothing below the merge base");
+
+        let whole = root.path().join("whole");
+        let previous = Target {
+            branch: "main".to_owned(),
+            commit: base.clone(),
+            depth: None,
+        };
+        let wants = (change.as_str(), None);
+        let outcome = cloned(&whole, fetch, wants, Some(&previous), &mirror, &log, "core").await;
+        assert!(matches!(outcome, Ok(Cloned::CheckedOut)));
+        let branch = out::tests::git_in(&whole, &["rev-parse", "refs/remotes/origin/main"]);
+        assert_eq!(
+            branch, base,
+            "the target names the branch, not the mirror's head"
+        );
+        let merge_base = out::tests::git_in(&whole, &["merge-base", "HEAD", "origin/main"]);
+        assert_eq!(merge_base, base);
+        assert!(holds(&whole, &first));
     }
 }
