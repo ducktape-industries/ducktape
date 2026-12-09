@@ -139,12 +139,17 @@ fn preferred(me: &PublicKey, peer: &PublicKey, side: Side) -> bool {
     }
 }
 
+struct Piped {
+    _endpoint: quinn::Endpoint,
+    session: Arc<Session>,
+}
+
 struct Link {
     connection: quinn::Connection,
     preferred: bool,
     path: Path,
     since_ms: u64,
-    _endpoint: Option<quinn::Endpoint>,
+    _piped: Option<Piped>,
 }
 
 impl Link {
@@ -547,6 +552,10 @@ impl Links {
     pub async fn relayed(self: &Arc<Self>, pipe: Pipe) -> Result<PublicKey, quic::Error> {
         let session = Session::over(pipe);
         let quic = self.quic.beside(session.clone())?;
+        let piped = Piped {
+            _endpoint: quic.endpoint().clone(),
+            session: session.clone(),
+        };
         let accepted = quic.endpoint().accept();
         let ended = session.ended();
         futures::pin_mut!(accepted, ended);
@@ -566,7 +575,7 @@ impl Links {
             connection,
             Side::Accepted,
             Path::Relayed,
-            Some(quic.endpoint().clone()),
+            Some(piped),
         );
         Ok(peer)
     }
@@ -700,15 +709,14 @@ impl Links {
 
     async fn relay(self: &Arc<Self>, key: &PublicKey, https: &str) -> Result<(), quic::Error> {
         let pipe = self.reach.relay(https).await?;
-        let quic = self.quic.beside(Session::over(pipe))?;
+        let session = Session::over(pipe);
+        let quic = self.quic.beside(session.clone())?;
         let connection = quic.dial(key, relay::THERE).await?;
-        self.carry(
-            key,
-            connection,
-            Side::Dialed,
-            Path::Relayed,
-            Some(quic.endpoint().clone()),
-        );
+        let piped = Piped {
+            _endpoint: quic.endpoint().clone(),
+            session,
+        };
+        self.carry(key, connection, Side::Dialed, Path::Relayed, Some(piped));
         Ok(())
     }
 
@@ -833,14 +841,15 @@ impl Links {
         connection: quinn::Connection,
         side: Side,
         path: Path,
-        endpoint: Option<quinn::Endpoint>,
+        piped: Option<Piped>,
     ) {
+        let session = piped.as_ref().map(|piped| piped.session.clone());
         let link = Link {
             connection: connection.clone(),
             preferred: preferred(&self.me, key, side),
             path,
             since_ms: unix_ms(),
-            _endpoint: endpoint,
+            _piped: piped,
         };
         self.peers
             .lock()
@@ -852,6 +861,7 @@ impl Links {
             Arc::downgrade(self),
             key.clone(),
             connection.clone(),
+            session,
         ));
         tokio::spawn(telling(Arc::downgrade(self), key.clone(), connection));
         let unlearned = self.mine.borrow().is_empty();
@@ -1021,7 +1031,12 @@ async fn accepting(links: Weak<Links>, endpoint: quinn::Endpoint) {
     }
 }
 
-async fn carried(links: Weak<Links>, peer: PublicKey, connection: quinn::Connection) {
+async fn carried(
+    links: Weak<Links>,
+    peer: PublicKey,
+    connection: quinn::Connection,
+    session: Option<Arc<Session>>,
+) {
     let streams = async {
         while let Ok((send, recv)) = connection.accept_bi().await {
             let Some(links) = links.upgrade() else {
@@ -1046,9 +1061,17 @@ async fn carried(links: Weak<Links>, peer: PublicKey, connection: quinn::Connect
             tokio::spawn(hearing(links.clone(), peer.clone(), recv));
         }
     };
-    futures::pin_mut!(streams, datagrams, said);
+    let piped = async {
+        match &session {
+            Some(session) => session.ended().await,
+            None => std::future::pending::<()>().await,
+        }
+        connection.close(0u32.into(), b"relay ended");
+    };
+    futures::pin_mut!(streams, datagrams, said, piped);
     let ended = futures::future::select(streams, datagrams);
-    futures::future::select(ended, said).await;
+    let ended = futures::future::select(ended, said);
+    futures::future::select(ended, piped).await;
     if let Some(links) = links.upgrade() {
         let why = connection.close_reason();
         tracing::debug!(target: "ducktape::halo", %peer, reason = ?why, "halo lost a link to a member");

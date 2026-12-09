@@ -32,6 +32,7 @@ struct Web {
     pipes: Arc<watch::Sender<usize>>,
     seeing: Arc<watch::Sender<bool>>,
     cut: Arc<watch::Sender<bool>>,
+    ends: Arc<watch::Sender<usize>>,
     relays: Arc<watch::Sender<usize>>,
 }
 
@@ -43,6 +44,7 @@ impl Web {
             pipes: Arc::new(watch::channel(0).0),
             seeing: Arc::new(watch::channel(true).0),
             cut: Arc::new(watch::channel(false).0),
+            ends: Arc::new(watch::channel(0).0),
             relays: Arc::new(watch::channel(0).0),
         }
     }
@@ -56,13 +58,19 @@ impl Drop for Open {
     }
 }
 
-fn counted(pipe: Pipe, pipes: &Arc<watch::Sender<usize>>, cut: &Arc<watch::Sender<bool>>) -> Pipe {
-    pipes.send_modify(|open| *open += 1);
-    let open = Open(pipes.clone());
-    let cut = cut.subscribe();
+fn counted(pipe: Pipe, web: &Web) -> Pipe {
+    web.pipes.send_modify(|open| *open += 1);
+    let open = Open(web.pipes.clone());
+    let cut = web.cut.subscribe();
+    let mut ends = web.ends.subscribe();
+    let end = *ends.borrow_and_update();
+    let ended = async move {
+        let _ = ends.wait_for(|ends| *ends != end).await;
+    };
     let recv = pipe
         .recv
         .filter(move |_| futures::future::ready(!*cut.borrow()))
+        .take_until(ended)
         .map(move |packet| {
             let _ = &open;
             packet
@@ -82,16 +90,15 @@ impl Reach for Caller {
     fn relay(&self, https: &str) -> Reached<Pipe> {
         let server = self.web.served.lock().unwrap().get(https).cloned();
         self.web.relays.send_modify(|attempts| *attempts += 1);
-        let pipes = self.web.pipes.clone();
-        let cut = self.web.cut.clone();
+        let web = self.web.clone();
         Box::pin(async move {
             let server = server.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
             let (near, far) = Pipe::pair();
-            let far = counted(far, &pipes, &cut);
+            let far = counted(far, &web);
             tokio::spawn(async move {
                 let _ = server.relayed(far).await;
             });
-            Ok(counted(near, &pipes, &cut))
+            Ok(counted(near, &web))
         })
     }
 
@@ -465,6 +472,33 @@ fn behind_a_symmetric_router_the_punch_is_dropped_and_the_relayed_link_carries_t
         assert_eq!(boxed.halo.path(&node.key), Some(Path::Relayed));
         assert_eq!(pulled(&boxed, &node.key).await, PULLED);
         assert_eq!(pulled(&node, &boxed.key).await, PULLED);
+        assert_eq!(boxed.halo.path(&node.key), Some(Path::Relayed));
+    });
+}
+
+#[test]
+fn a_relayed_link_whose_websocket_ends_is_lost_and_dialed_again_over_https() {
+    runtime::Runner::default().start(|context| async move {
+        let web = Web::new();
+        web.seeing.send_replace(false);
+        let node = member(
+            &context.child("node"),
+            1,
+            Kind::Cone,
+            NODE,
+            Some("wss://node.test"),
+            &web,
+        );
+        let boxed = member(&context.child("box"), 2, Kind::Cone, BOX, None, &web);
+        seat_with(&[&node, &boxed], |_| None);
+        boxed.halo.linked(&node.key).await;
+        assert_eq!(boxed.halo.path(&node.key), Some(Path::Relayed));
+        let mut relays = web.relays.subscribe();
+        let dialed = *relays.borrow_and_update();
+        web.ends.send_modify(|ends| *ends += 1);
+        relays.wait_for(|relays| *relays > dialed).await.unwrap();
+        boxed.halo.linked(&node.key).await;
+        assert_eq!(pulled(&boxed, &node.key).await, PULLED);
         assert_eq!(boxed.halo.path(&node.key), Some(Path::Relayed));
     });
 }
