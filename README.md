@@ -1161,7 +1161,10 @@ then names its commit, so a check that compares against its base finds it with
 object id as a commit, a repository name of letters, digits, dots, underscores
 and hyphens that begins with a letter or a digit, and a branch name that
 `git check-ref-format` takes and that does not begin with a hyphen, so no text
-of a run's body reaches git's arguments as an option. Without `depth` the node fetches into a bare mirror it keeps per
+of a run's body reaches git's arguments as an option. Each input holds its own part of
+the work tree: a run two of whose input paths lie in or above one another is
+refused, naming both, so no input is written through another's files or under
+its repository. Without `depth` the node fetches into a bare mirror it keeps per
 repository (`compute/forge/<chain>/<repo>.git`, one placement at a time), so
 the network sends only the objects the mirror lacks, and the run's repository
 is filled from the mirror by a local fetch, holding its own copy of every

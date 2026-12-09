@@ -159,6 +159,7 @@ impl Workload {
             Value::Array(inputs) => inputs.iter().map(input).collect::<Result<_, String>>()?,
             other => return Err(format!("inputs {other} is no list")),
         };
+        apart(&inputs)?;
         let command = texts(&asked["command"]);
         if command.is_empty() {
             return Err("the run names no command".into());
@@ -581,18 +582,42 @@ fn toolchained(
     Ok(env)
 }
 
-pub fn inside(root: &Path, path: &str) -> Result<PathBuf, String> {
-    let mut at = root.to_path_buf();
+fn parts(path: &str) -> Result<Vec<&std::ffi::OsStr>, String> {
+    let mut parts = Vec::new();
     for component in Path::new(path).components() {
         match component {
-            Component::Normal(part) => at.push(part),
+            Component::Normal(part) => parts.push(part),
             Component::RootDir | Component::CurDir => {}
             Component::ParentDir | Component::Prefix(_) => {
                 return Err(format!("{path} reaches outside the run's work tree"));
             }
         }
     }
-    Ok(at)
+    Ok(parts)
+}
+
+pub fn inside(root: &Path, path: &str) -> Result<PathBuf, String> {
+    Ok(parts(path)?
+        .into_iter()
+        .fold(root.to_path_buf(), |at, part| at.join(part)))
+}
+
+fn apart(inputs: &[Input]) -> Result<(), String> {
+    let mut held = inputs
+        .iter()
+        .map(|input| Ok((parts(input.path())?, input.path())))
+        .collect::<Result<Vec<_>, String>>()?;
+    held.sort();
+    let overlapping = held
+        .windows(2)
+        .find(|pair| pair[1].0.starts_with(&pair[0].0));
+    match overlapping {
+        Some([(_, outer), (_, inner)]) => Err(format!(
+            "inputs {outer:?} and {inner:?} overlap: each input holds its own part of the work \
+             tree, and no other input lies in or above it"
+        )),
+        _ => Ok(()),
+    }
 }
 
 pub fn fresh(dir: &Path) -> Result<(), String> {
@@ -1554,6 +1579,41 @@ pub(super) mod tests {
         assert_eq!(inside(root, "/src/a").unwrap(), Path::new("/w/src/a"));
         assert_eq!(inside(root, "out").unwrap(), Path::new("/w/out"));
         assert!(inside(root, "/src/../../key").is_err());
+    }
+
+    #[test]
+    fn inputs_whose_paths_lie_in_or_above_one_another_are_refused_naming_both_in_either_order() {
+        let blob = json!({"sha256": "ab".repeat(32)});
+        let forge = json!({"repo": "core", "commit": AB});
+        let read = |inputs: Value| {
+            Workload::read(&json!({"command": ["x"], "keep": {"to": "/a"}, "inputs": inputs}))
+        };
+        let config_under_checkout = json!([
+            {"path": "x/.git/config", "blob": blob},
+            {"path": "x", "forge": forge},
+        ]);
+        let refused = read(config_under_checkout).unwrap_err();
+        let named = refused.contains("\"x\"") && refused.contains("\"x/.git/config\"");
+        assert!(named, "{refused}");
+        let file_through_checkout = json!([
+            {"path": "/x", "forge": forge},
+            {"path": "./x/l/f", "blob": blob},
+        ]);
+        let refused = read(file_through_checkout).unwrap_err();
+        let named = refused.contains("\"/x\"") && refused.contains("\"./x/l/f\"");
+        assert!(named, "{refused}");
+        let same = json!([{"path": "x", "forge": forge}, {"path": "x/", "blob": blob}]);
+        assert!(read(same).is_err());
+        let whole = json!([{"path": "/", "forge": forge}, {"path": "y", "blob": blob}]);
+        assert!(read(whole).is_err());
+        let apart = json!([
+            {"path": "x", "forge": forge},
+            {"path": "x.pack", "blob": blob},
+            {"path": "xy/f", "blob": blob},
+            {"path": "y/f", "blob": blob},
+            {"path": "y/g", "blob": blob},
+        ]);
+        assert!(read(apart).is_ok());
     }
 
     #[test]
