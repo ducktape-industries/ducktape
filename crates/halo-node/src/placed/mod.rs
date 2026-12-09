@@ -946,7 +946,11 @@ mod current_tests {
             [Capability::Shell, Capability::Submit]
         );
         assert_eq!(
-            grants_served(all.clone(), &compute::ready::Readiness::Ready, &None),
+            grants_served(
+                all.clone(),
+                &compute::ready::Readiness::Ready { xcode: None },
+                &None
+            ),
             all
         );
     }
@@ -966,7 +970,7 @@ mod current_tests {
     #[test]
     fn a_halo_handed_no_desktop_accepts_every_grant_but_screen_and_input() {
         let all = vec![Capability::Screen, Capability::Input, Capability::Shell];
-        let ready = compute::ready::Readiness::Ready;
+        let ready = compute::ready::Readiness::Ready { xcode: None };
         assert_eq!(
             grants_served(all.clone(), &ready, &None),
             [Capability::Shell]

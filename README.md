@@ -1235,7 +1235,16 @@ profile allowing `userns`, as bubblewrap's has. Without pasta a run shares the
 host's network and binds nothing.
 
 A run's environment is only `OUT`, `WORK`, `CACHE`, `TMPDIR` and `HOME` (both
-its `tmp`), `RES_OPTIONS=use-vc`, its toolchain's and the workload's `env`. Its `HOME`
+its `tmp`), `RES_OPTIONS=use-vc`, on macOS `DEVELOPER_DIR` and `SDKROOT`, its
+toolchain's and the workload's `env`, the workload's set last. A macOS halo asks
+`xcode-select -p`, `xcrun --sdk macosx --show-sdk-path` and `xcrun --find clang`
+once as it starts, outside any run, and hands every run what they answered:
+`/usr/bin/cc`, `ld` and `ar` are `xcrun` shims, and `xcrun` keeps its lookup
+cache in the OS user's temp folder, which no environment variable moves and a
+run may not write, so a shim in a run would look Xcode up again on every call.
+A cross build still finds its own SDK, since `cc-rs` and `rustc` pass over an
+`SDKROOT` naming another platform's. A halo that finds no Xcode logs
+`xcode_unfound` and its runs get neither. Its `HOME`
 holds a `.gitconfig` naming as `duck.<network>.node` the first member whose
 chain address is a `ws://` or `wss://` one on a port `connect` lists (as
 `http://` or `https://`), so git-remote-duck in the run reaches forge and a
@@ -1243,7 +1252,8 @@ chain address is a `ws://` or `wss://` one on a port `connect` lists (as
 such member the file is not written. A toolchain's folder joins `read`, its `bin` comes first on the run's `PATH`
 (then `/usr/bin` and `/bin`), and each `NAME=VALUE` line of its `env` file is
 set with `${TOOLCHAIN}`, `${WORK}`, `${OUT}`, `${TMPDIR}` and `${CACHE}` filled
-in. It runs as the halo's user under umask 077, confined by Landlock before it
+in. On macOS the folder `clang` lies in follows the toolchain's `bin`; the
+offer's `read` decides whether the run may read it. It runs as the halo's user under umask 077, confined by Landlock before it
 execs: it may write only its own `work`, `out` and `tmp`, the folders the
 offer's `write` names (a node owner's choice, such as a macOS user's temp
 folder that Xcode's tools write whatever `TMPDIR` says; on Linux each is bound

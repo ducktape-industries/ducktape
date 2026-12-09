@@ -1,6 +1,7 @@
 //! Where a run's work happens: its folder (the work tree, its inputs, `out` and the log) and the
 //! process that runs it: a shell command in its own process group, confined by `sandbox` (inside
-//! bubblewrap on Linux), with the toolchain folder it names first on its PATH, and how it is stopped.
+//! bubblewrap on Linux), with the toolchain folder it names and the Xcode its halo found first on its
+//! PATH, and how it is stopped.
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::{Component, Path, PathBuf};
@@ -538,16 +539,14 @@ fn toolchained(
     folder: Option<&Path>,
     dir: &Path,
     remote: Option<&Path>,
+    xcode: Option<&Path>,
 ) -> Result<Vec<(String, std::ffi::OsString)>, String> {
     let Some(folder) = folder else {
         return Ok(Vec::new());
     };
-    let mut bins = vec![
-        folder.join("bin"),
-        PathBuf::from("/usr/local/bin"),
-        PathBuf::from("/usr/bin"),
-        PathBuf::from("/bin"),
-    ];
+    let mut bins = vec![folder.join("bin")];
+    bins.extend(xcode.map(Path::to_path_buf));
+    bins.extend(["/usr/local/bin", "/usr/bin", "/bin"].map(PathBuf::from));
     let held = remote.and_then(Path::parent).map(Path::to_path_buf);
     bins.extend(held.filter(|folder| !bins.contains(folder)));
     let path = std::env::join_paths(bins).unwrap_or_default();
@@ -1181,7 +1180,9 @@ fn prepared(
         ),
         None => None,
     };
-    let mut env = toolchained(toolchain.as_deref(), at, Some(&machine.helper))?;
+    let xcode = machine.xcode.as_ref();
+    let bin = xcode.map(|xcode| xcode.bin.as_path());
+    let mut env = toolchained(toolchain.as_deref(), at, Some(&machine.helper), bin)?;
     let (program, args) = workload
         .command
         .split_first()
@@ -1189,6 +1190,10 @@ fn prepared(
     env.push(("HOME".into(), tmp.clone().into_os_string()));
     env.push(("TMPDIR".into(), tmp.into_os_string()));
     env.push(("RES_OPTIONS".into(), "use-vc".into()));
+    if let Some(xcode) = xcode {
+        env.push(("DEVELOPER_DIR".into(), xcode.developer.clone().into()));
+        env.push(("SDKROOT".into(), xcode.sdk.clone().into()));
+    }
     let asked = workload.env.iter();
     env.extend(asked.map(|(name, value)| (name.clone(), value.into())));
     env.push(("OUT".into(), at.join("out").into_os_string()));
@@ -1357,6 +1362,7 @@ pub(super) mod tests {
             toolchains: BTreeMap::new(),
             helper: helper(root, "0-0").unwrap(),
             mirrors: mirrors(root),
+            xcode: None,
         }
     }
 
@@ -1701,7 +1707,7 @@ pub(super) mod tests {
             Path::new("/x/cargo")
         );
         let dir = Path::new("/w/1-1");
-        let env = toolchained(Some(root.path()), dir, None).unwrap();
+        let env = toolchained(Some(root.path()), dir, None, None).unwrap();
         let path: Vec<PathBuf> = std::env::split_paths(&env[0].1).collect();
         assert_eq!((env[0].0.as_str(), path[0].clone()), ("PATH", bin));
         assert_eq!(
@@ -1709,10 +1715,10 @@ pub(super) mod tests {
             Path::new("/usr/local/bin"),
             "what the host installs itself is found"
         );
-        assert!(toolchained(None, dir, None).unwrap().is_empty());
+        assert!(toolchained(None, dir, None, None).unwrap().is_empty());
         let lines = "# rustup\nRUSTUP_HOME=${TOOLCHAIN}/rustup\n\nCARGO_HOME=${TMPDIR}/cargo\n";
         std::fs::write(root.path().join("env"), lines).unwrap();
-        let env = toolchained(Some(root.path()), dir, None).unwrap();
+        let env = toolchained(Some(root.path()), dir, None, None).unwrap();
         let named: Vec<(&str, String)> = env[2..]
             .iter()
             .map(|(name, value)| (name.as_str(), value.to_string_lossy().into_owned()))
@@ -1726,8 +1732,57 @@ pub(super) mod tests {
             ]
         );
         std::fs::write(root.path().join("env"), "NOEQUALS\n").unwrap();
-        let refused = toolchained(Some(root.path()), dir, None).unwrap_err();
+        let refused = toolchained(Some(root.path()), dir, None, None).unwrap_err();
         assert!(refused.contains("no NAME=VALUE"), "{refused}");
+    }
+
+    #[test]
+    fn a_machine_that_found_xcode_hands_each_run_its_tools_next_and_its_sdk() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("toolchain");
+        let developer = PathBuf::from("/X/Developer");
+        let xcode = super::super::ready::Xcode {
+            sdk: developer.join("SDKs/MacOSX.sdk"),
+            bin: developer.join("usr/bin"),
+            developer,
+        };
+        let dir = Path::new("/w/1-1");
+        let env = toolchained(Some(&folder), dir, None, Some(&xcode.bin)).unwrap();
+        let path: Vec<PathBuf> = std::env::split_paths(&env[0].1).collect();
+        assert_eq!(
+            path[..3],
+            [
+                folder.join("bin"),
+                xcode.bin.clone(),
+                "/usr/local/bin".into()
+            ]
+        );
+        let machine = Machine {
+            xcode: Some(xcode.clone()),
+            ..shell_machine(root.path())
+        };
+        let dir = root.path().join("runs").join("1-1");
+        let cache = dir.join("cache");
+        let mut asked = workload(&["cc"]);
+        let ran = prepared(&machine, &dir, &dir, &cache, &asked).unwrap();
+        let named = |env: &[(String, std::ffi::OsString)], name: &str| {
+            let found = env.iter().rev().find(|(named, _)| named == name);
+            found.map(|(_, value)| PathBuf::from(value))
+        };
+        assert_eq!(
+            named(&ran.env, "DEVELOPER_DIR"),
+            Some(xcode.developer.clone())
+        );
+        assert_eq!(named(&ran.env, "SDKROOT"), Some(xcode.sdk.clone()));
+        asked.env.push(("SDKROOT".into(), "/own".into()));
+        let ran = prepared(&machine, &dir, &dir, &cache, &asked).unwrap();
+        assert_eq!(
+            named(&ran.env, "SDKROOT"),
+            Some("/own".into()),
+            "the workload's own wins"
+        );
+        let bare = prepared(&shell_machine(root.path()), &dir, &dir, &cache, &asked).unwrap();
+        assert_eq!(named(&bare.env, "DEVELOPER_DIR"), None);
     }
 
     #[test]
@@ -1764,7 +1819,7 @@ pub(super) mod tests {
         let remote = home.join(GIT_REMOTE);
         std::fs::write(&remote, "").unwrap();
         let dir = Path::new("/w/1-1");
-        let env = toolchained(Some(&folder), dir, Some(&remote)).unwrap();
+        let env = toolchained(Some(&folder), dir, Some(&remote), None).unwrap();
         let path: Vec<PathBuf> = std::env::split_paths(&env[0].1).collect();
         assert_eq!(
             path.last(),
@@ -1772,7 +1827,7 @@ pub(super) mod tests {
             "a helper in the halo's own bin is on the run's PATH"
         );
         let usual = Path::new("/usr/local/bin/git-remote-duck");
-        let env = toolchained(Some(&folder), dir, Some(usual)).unwrap();
+        let env = toolchained(Some(&folder), dir, Some(usual), None).unwrap();
         assert_eq!(std::env::split_paths(&env[0].1).count(), 4, "named once");
         let machine = Machine {
             helper: remote.clone(),

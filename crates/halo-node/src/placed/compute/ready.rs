@@ -1,24 +1,32 @@
 //! Whether this computer runs confined work, read once as its halo starts: on Linux bwrap that
-//! gives a run its own /proc, on macOS Seatbelt's sandbox-exec, and on both git to clone inputs
-//! (the node is its own git-remote-duck).
-use std::path::Path;
+//! gives a run its own /proc, on macOS Seatbelt's sandbox-exec and the Xcode its runs build with,
+//! and on both git to clone inputs (the node is its own git-remote-duck).
+use std::path::{Path, PathBuf};
 
 use super::{System, backend, wrap};
 
 pub struct Found {
     pub confiner: Result<(), String>,
     pub git: bool,
+    pub xcode: Option<Xcode>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Xcode {
+    pub developer: PathBuf,
+    pub sdk: PathBuf,
+    pub bin: PathBuf,
 }
 
 pub enum Readiness {
-    Ready,
+    Ready { xcode: Option<Xcode> },
     Refused(String),
 }
 
 impl Readiness {
     pub fn refused(&self) -> Option<&str> {
         match self {
-            Readiness::Ready => None,
+            Readiness::Ready { .. } => None,
             Readiness::Refused(why) => Some(why),
         }
     }
@@ -28,14 +36,15 @@ const UNCONFINED: &str = "confined runs need Linux or macOS, where each run's fo
                           its process group dies with the halo";
 
 pub async fn checked() -> Readiness {
-    let confiner = match System::THIS {
-        System::Linux => bubblewrap().await,
-        System::Mac => seatbelt(),
+    let (confiner, xcode) = match System::THIS {
+        System::Linux => (bubblewrap().await, None),
+        System::Mac => (seatbelt(), xcode().await),
         System::Other => return Readiness::Refused(UNCONFINED.to_owned()),
     };
     let found = Found {
         confiner,
         git: backend::on_path("git").is_some(),
+        xcode,
     };
     verdict(found)
 }
@@ -53,6 +62,61 @@ fn seatbelt() -> Result<(), String> {
         .map_err(|refused| refused.to_string())
 }
 
+async fn xcode() -> Option<Xcode> {
+    let (developer, sdk, clang) = tokio::join!(
+        answered("xcode-select", &["-p"]),
+        answered("xcrun", &["--sdk", "macosx", "--show-sdk-path"]),
+        answered("xcrun", &["--find", "clang"]),
+    );
+    match xcode_of(developer, sdk, clang) {
+        Ok(xcode) => Some(xcode),
+        Err(why) => {
+            tracing::info!(
+                target: super::TARGET,
+                event = "xcode_unfound",
+                %why,
+                "runs find Xcode's tools themselves"
+            );
+            None
+        }
+    }
+}
+
+async fn answered(program: &str, args: &[&str]) -> Result<String, String> {
+    let asked = format!("{program} {}", args.join(" "));
+    let ran = tokio::process::Command::new(program)
+        .args(args)
+        .output()
+        .await
+        .map_err(|error| format!("{asked} does not start: {error}"))?;
+    if !ran.status.success() {
+        return Err(format!("{asked} ended {}", ran.status));
+    }
+    String::from_utf8(ran.stdout).map_err(|_| format!("{asked} answered no text"))
+}
+
+pub fn xcode_of(
+    developer: Result<String, String>,
+    sdk: Result<String, String>,
+    clang: Result<String, String>,
+) -> Result<Xcode, String> {
+    let clang = absolute(clang?)?;
+    let bin = clang.parent().map(Path::to_path_buf);
+    Ok(Xcode {
+        developer: absolute(developer?)?,
+        sdk: absolute(sdk?)?,
+        bin: bin.ok_or_else(|| format!("{} lies in no folder", clang.display()))?,
+    })
+}
+
+fn absolute(said: String) -> Result<PathBuf, String> {
+    let path = PathBuf::from(said.trim());
+    match path.is_absolute() {
+        true => Ok(path),
+        false => Err(format!("{said:?} is no absolute path")),
+    }
+}
+
 async fn mounts_proc(bwrap: &Path) -> Result<(), String> {
     let mut probe = tokio::process::Command::from(wrap::proc_probe(bwrap));
     let ran = probe.output().await.map_err(|error| error.to_string())?;
@@ -65,15 +129,20 @@ async fn mounts_proc(bwrap: &Path) -> Result<(), String> {
 }
 
 pub fn verdict(found: Found) -> Readiness {
+    let Found {
+        confiner,
+        git,
+        xcode,
+    } = found;
     let mut missing = Vec::new();
-    if let Err(why) = found.confiner {
+    if let Err(why) = confiner {
         missing.push(why);
     }
-    if !found.git {
+    if !git {
         missing.push("git is not on this computer's PATH".to_owned());
     }
     match missing.is_empty() {
-        true => Readiness::Ready,
+        true => Readiness::Ready { xcode },
         false => Readiness::Refused(missing.join("; ")),
     }
 }
@@ -86,15 +155,17 @@ mod tests {
         Found {
             confiner: Ok(()),
             git: true,
+            xcode: None,
         }
     }
 
     #[test]
     fn a_computer_missing_anything_a_run_needs_runs_none_and_names_each_missing() {
-        assert!(matches!(verdict(ready()), Readiness::Ready));
+        assert!(matches!(verdict(ready()), Readiness::Ready { xcode: None }));
         let lacking = Found {
             confiner: Err("bwrap is not on this computer's PATH".to_owned()),
             git: false,
+            xcode: None,
         };
         let refused = verdict(lacking);
         let why = refused.refused().unwrap();
@@ -108,5 +179,30 @@ mod tests {
         let refused = verdict(unconfined);
         let why = refused.refused().unwrap();
         assert!(why.contains("sandbox-exec"), "{why}");
+    }
+
+    #[test]
+    fn the_xcode_a_mac_found_is_its_developer_folder_its_sdk_and_the_folder_clang_lies_in() {
+        let said = |text: &str| Ok(format!("{text}\n"));
+        let developer = "/Applications/Xcode.app/Contents/Developer";
+        let sdk = format!("{developer}/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk");
+        let bin = format!("{developer}/Toolchains/XcodeDefault.xctoolchain/usr/bin");
+        let found = xcode_of(said(developer), said(&sdk), said(&format!("{bin}/clang")));
+        let xcode = Xcode {
+            developer: developer.into(),
+            sdk: sdk.clone().into(),
+            bin: bin.clone().into(),
+        };
+        assert_eq!(found, Ok(xcode.clone()));
+        let mac = Found {
+            xcode: Some(xcode.clone()),
+            ..ready()
+        };
+        assert!(matches!(verdict(mac), Readiness::Ready { xcode: Some(kept) } if kept == xcode));
+        let unselected = Err("xcode-select -p ended exit status: 2".to_owned());
+        let why = xcode_of(unselected, said(&sdk), said(&bin)).unwrap_err();
+        assert!(why.contains("xcode-select"), "{why}");
+        let why = xcode_of(said(""), said(&sdk), said(&bin)).unwrap_err();
+        assert!(why.contains("no absolute path"), "{why}");
     }
 }

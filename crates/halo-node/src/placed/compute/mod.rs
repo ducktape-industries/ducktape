@@ -41,6 +41,7 @@ pub(crate) struct Machine {
     pub(crate) toolchains: std::collections::BTreeMap<String, std::path::PathBuf>,
     pub(crate) helper: std::path::PathBuf,
     pub(crate) mirrors: std::path::PathBuf,
+    pub(crate) xcode: Option<ready::Xcode>,
 }
 
 pub(crate) fn blob_text(id: &abi::BlobId) -> String {

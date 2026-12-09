@@ -26,6 +26,7 @@ pub(crate) struct Asked {
     pub(crate) cache: Option<Arc<Cache>>,
     pub(crate) confined: Confined,
     pub(crate) write: Vec<String>,
+    pub(crate) xcode: Option<super::ready::Xcode>,
 }
 
 pub(crate) async fn driven(
@@ -100,7 +101,14 @@ async fn forge(talk: &Talk) -> Result<Forge, String> {
     })
 }
 
-fn machine_of(confined: &Confined, write: &[String], helper: PathBuf, root: &Path) -> Machine {
+fn machine_of(asked: &Asked, helper: PathBuf) -> Machine {
+    let Asked {
+        root,
+        confined,
+        write,
+        xcode,
+        ..
+    } = asked;
     Machine {
         read: confined.read.iter().map(PathBuf::from).collect(),
         write: write.iter().map(PathBuf::from).collect(),
@@ -110,6 +118,7 @@ fn machine_of(confined: &Confined, write: &[String], helper: PathBuf, root: &Pat
             .collect(),
         helper,
         mirrors: backend::mirrors(root),
+        xcode: xcode.clone(),
     }
 }
 
@@ -233,7 +242,7 @@ async fn finished(
         root,
         cache,
         confined,
-        write,
+        ..
     } = asked;
     let name = &confined.name;
     let read = serde_json::from_slice(&confined.workload).map_err(|error| error.to_string());
@@ -248,7 +257,7 @@ async fn finished(
         Ok(helper) => helper,
         Err(why) => return errored(format!("the node keeps no git-remote-duck: {why}")),
     };
-    let machine = machine_of(confined, write, helper, root);
+    let machine = machine_of(asked, helper);
     if let Some(why) = backend::refuses(&workload, &machine.toolchains) {
         return errored(why);
     }
@@ -393,6 +402,7 @@ mod tests {
                 packs: String::new(),
             },
             write: Vec::new(),
+            xcode: None,
         }
     }
 
