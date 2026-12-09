@@ -30,11 +30,12 @@ pub(crate) struct Asked {
 }
 
 pub(crate) async fn driven(
-    asked: Asked,
+    mut asked: Asked,
     heard: watch::Sender<Heard>,
     stop: oneshot::Receiver<Ending>,
 ) {
-    let finished = finished(&asked, &heard, stop).await;
+    let placing = asked.talk.placing.take();
+    let finished = finished(&asked, &heard, stop, placing).await;
     let folder = folder(&asked);
     let cleared = backend::blocking(move || removed(&folder)).await;
     if let Err(error) = cleared {
@@ -236,6 +237,7 @@ async fn finished(
     asked: &Asked,
     heard: &watch::Sender<Heard>,
     stop: oneshot::Receiver<Ending>,
+    placing: Option<super::super::retain::Reading>,
 ) -> Heard {
     let Asked {
         talk,
@@ -293,6 +295,7 @@ async fn finished(
         }
         Err(error) => Err(error.clone()),
     };
+    drop(placing);
     let (end, ending) = match started {
         Ok((child, kill)) => {
             let _ = heard.send(Heard::Phase(Phase::Running));
@@ -389,6 +392,7 @@ mod tests {
                 client: node_client::Client::new("http://127.0.0.1:9"),
                 reachable_base: String::new(),
                 key: PrivateKey::from_seed(0),
+                placing: None,
             },
             root: root.to_path_buf(),
             cache: None,
@@ -424,5 +428,18 @@ mod tests {
         assert_eq!(outcome, Some(RunOutcome::Errored));
         assert!(!folder.exists());
         assert!(root.path().join("runs").exists());
+    }
+
+    #[tokio::test]
+    async fn a_runs_inputs_stay_held_until_its_placing_ends_and_no_longer() {
+        let root = tempfile::tempdir().unwrap();
+        let reads = Arc::new(super::super::super::retain::Reads::default());
+        let mut asked = asked(root.path(), "run", b"unread");
+        asked.talk.placing = Some(reads.begin(9));
+        assert_eq!(reads.lowest(), Some(9));
+        let (said, _heard) = watch::channel(Heard::Phase(Phase::Placing));
+        let (_stop, stopped) = oneshot::channel();
+        driven(asked, said, stopped).await;
+        assert_eq!(reads.lowest(), None);
     }
 }

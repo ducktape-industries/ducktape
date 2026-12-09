@@ -32,9 +32,9 @@ pub(crate) async fn asked(served: &Served, at: &Env, payload: &[u8]) -> Result<V
         program,
         query: request,
     } = abi::decode(payload)?;
-    let _retained = served.retained.held();
     let call = ProgramCall::Query(request);
-    read(served, at, Vec::new(), asker(&served.key), program, call).await
+    let asked = read(served, at, Vec::new(), asker(&served.key), program, call);
+    served.reading(at.height, asked).await
 }
 
 pub(crate) async fn asked_at(
@@ -50,7 +50,8 @@ pub(crate) async fn asked_at(
     let mut newest = served.newest.subscribe();
     let at = reached(&mut newest, at, height).await?;
     let call = ProgramCall::Query(query);
-    read(served, &at, Vec::new(), asker(&served.key), program, call).await
+    let asked = read(served, &at, Vec::new(), asker(&served.key), program, call);
+    served.reading(at.height, asked).await
 }
 
 async fn reached(

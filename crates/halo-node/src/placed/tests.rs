@@ -98,8 +98,9 @@ async fn the_newest_head_is_the_last_heard_however_far_its_reader_lags() {
     }
     let (subscribe, _) = subscriptions(vec![Ok(heads)]);
     let (rejoined, _) = watch::channel(0);
+    let (_moving, mut way_moves) = watch::channel(0);
     tokio::select! {
-        _ = follow(subscribe, &newest, &rejoined) => unreachable!("following never ends"),
+        _ = follow(subscribe, &newest, &rejoined, &mut way_moves) => unreachable!("following never ends"),
         held = read.wait_for(|held| *held == Some(head(300))) => { held.unwrap(); }
     }
     drop(feed);
@@ -117,8 +118,9 @@ async fn a_broken_head_stream_is_subscribed_again_at_once_and_its_heads_keep_com
     second.unbounded_send(Ok(head(8))).unwrap();
     let (subscribe, asked) = subscriptions(vec![Ok(first_heads), Ok(second_heads)]);
     let (rejoined, _) = watch::channel(0);
+    let (_moving, mut way_moves) = watch::channel(0);
     tokio::select! {
-        _ = follow(subscribe, &newest, &rejoined) => unreachable!("following never ends"),
+        _ = follow(subscribe, &newest, &rejoined, &mut way_moves) => unreachable!("following never ends"),
         held = read.wait_for(|held| *held == Some(head(8))) => { held.unwrap(); }
     }
     assert_eq!(
@@ -126,15 +128,13 @@ async fn a_broken_head_stream_is_subscribed_again_at_once_and_its_heads_keep_com
         2,
         "each stream that hears a head counts once"
     );
-    let asked = asked.lock().unwrap().clone();
-    assert_eq!(asked.len(), 2);
-    assert!(asked[1] - asked[0] < halo::quic::IDLE);
+    assert_eq!(asked.lock().unwrap().len(), 2);
     drop((first, second));
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_subscription_that_hears_nothing_is_asked_again_only_after_a_links_idle_timeout() {
-    let (newest, mut read) = watch::channel(None);
+#[tokio::test]
+async fn a_subscription_that_hears_nothing_is_asked_again_only_once_the_way_moves() {
+    let (newest, read) = watch::channel(None);
     let (feed, heads) = futures::channel::mpsc::unbounded();
     feed.unbounded_send(Ok(head(1))).unwrap();
     let (subscribe, asked) = subscriptions(vec![
@@ -142,15 +142,21 @@ async fn a_subscription_that_hears_nothing_is_asked_again_only_after_a_links_idl
         Err(node_client::Error::Closed),
         Ok(heads),
     ]);
+    let asks = || asked.lock().unwrap().len();
     let (rejoined, _) = watch::channel(0);
-    tokio::select! {
-        _ = follow(subscribe, &newest, &rejoined) => unreachable!("following never ends"),
-        held = read.wait_for(|held| *held == Some(head(1))) => { held.unwrap(); }
-    }
-    let asked = asked.lock().unwrap().clone();
-    assert_eq!(asked.len(), 3);
-    assert!(asked[1] - asked[0] >= halo::quic::IDLE);
-    assert!(asked[2] - asked[1] >= halo::quic::IDLE);
+    let (moving, mut way_moves) = watch::channel(0);
+    let following = follow(subscribe, &newest, &rejoined, &mut way_moves);
+    futures::pin_mut!(following);
+    assert!(futures::poll!(following.as_mut()).is_pending());
+    assert!(futures::poll!(following.as_mut()).is_pending());
+    assert_eq!(asks(), 1);
+    moving.send_modify(|moves| *moves += 1);
+    assert!(futures::poll!(following.as_mut()).is_pending());
+    assert_eq!(asks(), 2);
+    moving.send_modify(|moves| *moves += 1);
+    assert!(futures::poll!(following.as_mut()).is_pending());
+    assert_eq!(asks(), 3);
+    assert_eq!(*read.borrow(), Some(head(1)));
     drop(feed);
 }
 
@@ -169,8 +175,9 @@ async fn a_wake_carries_the_head_and_holding_it_lets_the_next_head_land() {
         (first, second.map(|held| *held))
     };
     let (rejoined, _) = watch::channel(0);
+    let (_moving, mut way_moves) = watch::channel(0);
     tokio::select! {
-        _ = follow(subscribe, &newest, &rejoined) => unreachable!("following never ends"),
+        _ = follow(subscribe, &newest, &rejoined, &mut way_moves) => unreachable!("following never ends"),
         (first, second) = handled => {
             assert!(matches!(first, Woke::Head(Some(held)) if held == head(1)));
             assert_eq!(second.unwrap(), Some(head(2)));

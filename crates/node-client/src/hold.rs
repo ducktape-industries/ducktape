@@ -1,17 +1,16 @@
 //! A hold of the blobs a node releases, kept for a reader of an older height: opened at the
-//! node's newest anchor from the reader's height, renewed halfway through the anchor window, taken
-//! again as soon as the node ends it, and after a refusal asked again only in the next epoch.
+//! node's newest anchor from the height the reader wants, renewed from it halfway through the
+//! anchor window, taken again as soon as the node ends it, and after a refusal asked again only in the next epoch.
 #[cfg(test)]
 mod tests;
 
 use std::future::Future;
-use std::sync::Arc;
 
 use abi::chain::ANCHOR_WINDOW;
 use chain_frame::frame::Frame;
 use commonware_cryptography::ed25519::PrivateKey;
 use futures::StreamExt as _;
-use tokio::sync::{Mutex, watch};
+use tokio::sync::watch;
 
 use crate::wire::Status;
 use crate::{Client, Error, Heights, Result};
@@ -31,15 +30,15 @@ impl HoldSource for Client {
     }
 }
 
-#[derive(Clone)]
-pub struct Kept {
-    _answer: Arc<Mutex<Heights>>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Wanted {
+    pub at: u64,
+    pub from: u64,
 }
 
 pub enum Holding<'a> {
     Held {
         from: u64,
-        kept: Kept,
     },
     Unheld {
         from: u64,
@@ -55,39 +54,36 @@ pub struct Holder<'a, S> {
 }
 
 struct Open {
-    answer: Arc<Mutex<Heights>>,
+    answer: Heights,
     renews_at: u64,
 }
 
 impl<S: HoldSource> Holder<'_, S> {
     pub async fn hold<T>(
         &self,
-        mut froms: watch::Receiver<T>,
-        from_of: impl Fn(&T) -> Option<u64>,
+        mut wants: watch::Receiver<T>,
+        wanted: impl Fn(&T) -> Option<Wanted>,
         mut told: impl FnMut(Holding<'_>),
     ) {
         let mut open: Option<Open> = None;
         let mut due = true;
         let mut asks_from = 0;
         loop {
-            let from = from_of(&*froms.borrow_and_update());
-            if let Some(from) = from {
-                let asks = due && from >= asks_from;
+            let wanting = wanted(&*wants.borrow_and_update());
+            if let Some(Wanted { at, from }) = wanting {
+                let asks = due && at >= asks_from;
                 if asks {
                     match self.opened(from).await {
                         Ok(opened) => {
-                            let kept = Kept {
-                                _answer: opened.answer.clone(),
-                            };
                             open = Some(opened);
                             due = false;
                             asks_from = 0;
-                            told(Holding::Held { from, kept });
+                            told(Holding::Held { from });
                         }
                         Err((error, epoch)) => {
                             let refused = error.transient().is_none();
                             if refused {
-                                asks_from = next_epoch(from, epoch);
+                                asks_from = next_epoch(at, epoch);
                             }
                             told(Holding::Unheld {
                                 from,
@@ -99,13 +95,13 @@ impl<S: HoldSource> Holder<'_, S> {
                 }
             }
             let ended = async {
-                match open.as_ref() {
-                    Some(open) => open.answer.lock().await.next().await,
+                match open.as_mut() {
+                    Some(open) => open.answer.next().await,
                     None => std::future::pending().await,
                 }
             };
             tokio::select! {
-                changed = froms.changed() => {
+                changed = wants.changed() => {
                     if changed.is_err() {
                         return;
                     }
@@ -128,13 +124,13 @@ impl<S: HoldSource> Holder<'_, S> {
         let frame = Frame::sign_hold(self.key, self.network, anchor, abi::encode(&from));
         let answer = (self.source.hold_blobs(&frame).await).map_err(|error| (error, epoch))?;
         Ok(Open {
-            answer: Arc::new(Mutex::new(answer)),
+            answer,
             renews_at: anchor.height + ANCHOR_WINDOW / 2,
         })
     }
 }
 
-fn next_epoch(from: u64, epoch: u64) -> u64 {
+fn next_epoch(at: u64, epoch: u64) -> u64 {
     let epoch = epoch.max(1);
-    (from / epoch + 1) * epoch
+    (at / epoch + 1) * epoch
 }

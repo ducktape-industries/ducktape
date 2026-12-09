@@ -162,16 +162,16 @@ fn a_read_behind_waits_past_its_newest_head_and_no_earlier_than_the_trusted_epoc
     assert_eq!(behind(&trusted, 4, 330).waits, 330);
 }
 
-#[tokio::test(start_paused = true)]
-async fn heads_no_source_told_are_asked_again_after_a_links_idle_timeout_and_following_goes_on() {
+#[tokio::test]
+async fn heads_no_source_told_are_asked_again_once_the_way_moves_and_following_goes_on() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = Workspace::at(dir.path());
     let first = Client::new("http://127.0.0.1:9");
     let light = LightNode::open(&workspace, &settings(Vec::new()), &first).unwrap();
-    let (asked, mut heard) = tokio::sync::watch::channel(Vec::new());
+    let asked = std::cell::Cell::new(0);
     let past = |_: u64| {
-        asked.send_modify(|at| at.push(tokio::time::Instant::now()));
-        let refused = asked.borrow().len() < 3;
+        asked.set(asked.get() + 1);
+        let refused = asked.get() < 3;
         async move {
             match refused {
                 true => Err("no source told its heads: HTTP error: 500".to_owned()),
@@ -179,14 +179,18 @@ async fn heads_no_source_told_are_asked_again_after_a_links_idle_timeout_and_fol
             }
         }
     };
-    tokio::select! {
-        ended = light.following(past) => panic!("following ended: {ended:?}"),
-        thrice = heard.wait_for(|at| at.len() == 3) => {
-            let at = thrice.unwrap().clone();
-            assert!(at[1] - at[0] >= halo::quic::IDLE);
-            assert!(at[2] - at[1] >= halo::quic::IDLE);
-        }
-    }
+    let (moving, way_moves) = tokio::sync::watch::channel(0);
+    let following = light.following(past, way_moves);
+    futures::pin_mut!(following);
+    assert!(futures::poll!(following.as_mut()).is_pending());
+    assert!(futures::poll!(following.as_mut()).is_pending());
+    assert_eq!(asked.get(), 1);
+    moving.send_modify(|moves| *moves += 1);
+    assert!(futures::poll!(following.as_mut()).is_pending());
+    assert_eq!(asked.get(), 2);
+    moving.send_modify(|moves| *moves += 1);
+    assert!(futures::poll!(following.as_mut()).is_pending());
+    assert_eq!(asked.get(), 3);
 }
 
 fn early(waits: u64, ends: u64) -> Proof {

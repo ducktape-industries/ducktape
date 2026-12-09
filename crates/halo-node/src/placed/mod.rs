@@ -16,7 +16,7 @@ mod lane;
 mod locks;
 mod process;
 mod query;
-mod retained;
+mod retain;
 mod run;
 mod scope;
 mod secrets;
@@ -72,6 +72,7 @@ pub(crate) struct Host {
     reconciled: Reconciled,
     accepts: Vec<Capability>,
     description: Description,
+    way_moves: watch::Receiver<u64>,
 }
 
 enum Woke {
@@ -142,6 +143,7 @@ impl Host {
         listed: tokio::sync::watch::Sender<bool>,
         accepts: Vec<Capability>,
         desktop: desktop::Shown,
+        way_moves: watch::Receiver<u64>,
     ) -> Host {
         let me = key.public_key().as_ref().to_vec();
         let accepts = grants_served(accepts, &ready, &desktop);
@@ -164,8 +166,8 @@ impl Host {
             carrying: Default::default(),
             roles: tokio::sync::watch::channel(None).0,
             compiled: Default::default(),
-            retained: Default::default(),
             desktop,
+            reads: Default::default(),
         };
         Host {
             served: Arc::new(served),
@@ -179,6 +181,7 @@ impl Host {
             reconciled: Reconciled::Owed,
             accepts,
             description: Description::Owed,
+            way_moves,
         }
     }
 
@@ -187,10 +190,16 @@ impl Host {
         let mut newest = served.newest.subscribe();
         let (moved, mut placements) = mpsc::unbounded_channel();
         let state = state::followed(served.clone(), self.me.clone(), moved);
+        let mut way_moves = self.way_moves.clone();
         tokio::select! {
-            ended = follow(|| served.client.heads(), &served.newest, &served.rejoined) => ended,
+            ended = follow(
+                || served.client.heads(),
+                &served.newest,
+                &served.rejoined,
+                &mut way_moves,
+            ) => ended,
             () = run::carry_taken(&served) => Err(Error::Client(node_client::Error::Closed)),
-            () = retained::retained(&served) => Err(Error::Client(node_client::Error::Closed)),
+            () = retain::held(&served) => Err(Error::Client(node_client::Error::Closed)),
             why = state => Err(Error::Setup(why)),
             ended = self.track(&mut newest, &mut placements) => ended,
         }
@@ -686,6 +695,7 @@ async fn follow<S, F>(
     subscribe: impl Fn() -> F,
     newest: &watch::Sender<Option<Head>>,
     rejoined: &watch::Sender<u64>,
+    way_moves: &mut watch::Receiver<u64>,
 ) -> Result<()>
 where
     F: std::future::Future<Output = node_client::Result<S>>,
@@ -693,6 +703,7 @@ where
 {
     let mut drops: u64 = 0;
     loop {
+        let _ = way_moves.borrow_and_update();
         let dropped = heard(subscribe().await, newest, rejoined).await;
         drops += 1;
         if drops.is_power_of_two() {
@@ -701,12 +712,12 @@ where
                 event = "halo_heads_dropped",
                 attempts = drops,
                 why = %dropped.why,
-                "the halo's head stream from its node ended; it subscribes again and keeps its placements running"
+                "the halo's head stream from its node ended; it subscribes again, once its way to the network moves if it heard no head, and keeps its placements running"
             );
         }
         let unheard = !dropped.heard;
-        if unheard {
-            tokio::time::sleep(halo::quic::IDLE).await;
+        if unheard && way_moves.changed().await.is_err() {
+            return Err(Error::Client(node_client::Error::Closed));
         }
     }
 }

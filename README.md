@@ -811,7 +811,16 @@ covers the heights between). Its own rows it reads directly: its query
 is a borsh `abi::Scan` of a program's rows, which the halo pages at
 `halo::MAX_PAGE`, asks a member's `/v1/scan` for, and answers as `halo::Rows`
 holding only the rows in the range its light node proves, with where the next
-page starts. Each extension is a program pair in programs
+page starts. While a run runs, from its start to its end (every step of it
+reads at the head it started at), while a `query` it asks is answered, and while
+a confined run it starts places its inputs, the halo holds at its node the blobs
+released past the height that read reads at
+(`POST /v1/blobs/hold` through `node_client::Holder`, signed with the halo's
+key: one hold from the lowest height a read in flight reads at, else the newest
+head, renewed from there once half the anchor window has passed and, once
+refused, asked again in the next epoch), so a blob a row it read names is still answered when it or the
+run asks for it; it logs `placed_reads_retained` when a hold opens after none was
+held and `placed_reads_unretained` when its node first takes none. Each extension is a program pair in programs
 (`crates/halo-extension-<name>/{contract,chain,halo}`): the chain side keeps its
 own queue of work and the halo side, the placed code, finds its work there.
 
@@ -1542,7 +1551,8 @@ its source replays such blocks instead, a joined node with a source holds
 there the blobs released past its own tip: `POST /v1/blobs/hold` takes a
 frame the node signs with its node key, naming the height it has applied and
 anchored to a recent block of the source. The source admits it only for a
-member of the network (a validator or a resident halo seats), refuses a stale
+member of the network (a validator or a resident halo seats) or a node the halo
+role places a slot on (its `Slots` read at the hold's anchor), refuses a stale
 anchor, and answers with its own height as it moves until that anchor leaves
 the window a submission's anchor has, or the request closes. A hold past that
 block keeps nothing, whether or not its answer is still being read. The node renews
@@ -1560,9 +1570,8 @@ above its height until its last reader lets it go, so a read that began
 before a release still finds their bytes, and the node drops them on its
 first block after. A halo holds at its node through the same hold client
 (`node_client::Holder`), since it asks for rows and then for the blobs they
-name in separate requests: from its newest head, taken again as soon as the
-node ends it, each placed run and each query it answers keeping the hold it
-began under until it ends. It ends every
+name in separate requests: from the lowest height a placed run or query still
+reads at, taken again as soon as the node ends it. It ends every
 `/v1/changes`, `/v1/heads` and `/v1/watch` socket then, since the blocks it
 skipped are told to none of them, so a follower subscribes again and reads at
 the new head (a heads socket opens on it, as the source names it), and the live relay re-reads every grant and key it admitted. A

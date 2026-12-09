@@ -8,7 +8,7 @@ use commonware_cryptography::ed25519::PrivateKey;
 use futures::StreamExt as _;
 use tokio::sync::{mpsc, watch};
 
-use super::{HoldSource, Holder, Holding, Kept};
+use super::{HoldSource, Holder, Holding, Wanted};
 use crate::wire::Status;
 use crate::{Error, Heights, Result};
 
@@ -59,14 +59,18 @@ fn refused() -> Result<Heights> {
     )))
 }
 
+fn wanted(at: u64, from: u64) -> Option<Wanted> {
+    Some(Wanted { at, from })
+}
+
 enum Told {
-    Held { from: u64, kept: Kept },
+    Held { from: u64 },
     Unheld { refused: bool },
 }
 
 async fn driven(
     answers: Vec<Result<Heights>>,
-    froms: watch::Receiver<Option<u64>>,
+    wants: watch::Receiver<Option<Wanted>>,
     script: impl std::future::Future<Output = ()>,
     told: mpsc::UnboundedSender<Told>,
 ) {
@@ -81,21 +85,21 @@ async fn driven(
     };
     let tell = |holding: Holding<'_>| {
         let told_now = match holding {
-            Holding::Held { from, kept } => Told::Held { from, kept },
+            Holding::Held { from } => Told::Held { from },
             Holding::Unheld { refused, .. } => Told::Unheld { refused },
         };
         told.send(told_now).unwrap();
     };
     tokio::select! {
         biased;
-        () = holder.hold(froms, |from| *from, tell) => panic!("the holder ended while its heights went on"),
+        () = holder.hold(wants, |wanted| *wanted, tell) => panic!("the holder ended while its heights went on"),
         () = script => {}
     }
 }
 
-fn held_from(told: Option<Told>) -> (u64, Kept) {
+fn held_from(told: Option<Told>) -> u64 {
     match told {
-        Some(Told::Held { from, kept }) => (from, kept),
+        Some(Told::Held { from }) => from,
         _ => panic!("a hold was taken"),
     }
 }
@@ -104,63 +108,65 @@ fn held_from(told: Option<Told>) -> (u64, Kept) {
 async fn a_hold_the_node_ends_is_taken_again_at_once() {
     let (first, first_heights) = answer();
     let (second, second_heights) = answer();
-    let (_froms, from) = watch::channel(Some(AT));
+    let (_wants, wants) = watch::channel(wanted(AT, AT));
     let (tell, mut told) = mpsc::unbounded_channel();
     let script = async move {
-        let (from, _) = held_from(told.recv().await);
-        assert_eq!(from, AT);
+        assert_eq!(held_from(told.recv().await), AT);
         drop(first_heights);
-        let (from, _) = held_from(told.recv().await);
-        assert_eq!(from, AT, "taken again with no new head");
+        assert_eq!(
+            held_from(told.recv().await),
+            AT,
+            "taken again with no new head"
+        );
         assert!(!second_heights.is_closed());
     };
-    driven(vec![first, second], from, script, tell).await;
+    driven(vec![first, second], wants, script, tell).await;
 }
 
 #[tokio::test]
-async fn a_renewal_keeps_the_answer_a_read_began_under_until_the_read_ends() {
+async fn a_renewal_holds_from_the_height_wanted_then_and_lets_the_old_answer_go() {
     let (first, first_heights) = answer();
     let (second, second_heights) = answer();
-    let (_froms, from) = watch::channel(Some(AT));
+    let (want, wants) = watch::channel(wanted(AT, AT - 4));
     let (tell, mut told) = mpsc::unbounded_channel();
     let script = async move {
-        let (_, reading) = held_from(told.recv().await);
+        assert_eq!(held_from(told.recv().await), AT - 4);
         let renews_at = AT + abi::chain::ANCHOR_WINDOW / 2;
         first_heights.send(Ok(renews_at - 1)).unwrap();
+        want.send(wanted(renews_at, AT - 2)).unwrap();
         first_heights.send(Ok(renews_at)).unwrap();
-        let (_, _renewed) = held_from(told.recv().await);
-        assert!(
-            !first_heights.is_closed(),
-            "a read that began under the first hold keeps its answer open"
+        assert_eq!(
+            held_from(told.recv().await),
+            AT - 2,
+            "renewed from the lowest height wanted at the renewal, not from the newest head"
         );
-        drop(reading);
         assert!(
             first_heights.is_closed(),
-            "once no read keeps it, the first answer closes"
+            "the renewal lets the first answer go"
         );
         assert!(!second_heights.is_closed(), "the renewed hold stays");
     };
-    driven(vec![first, second], from, script, tell).await;
+    driven(vec![first, second], wants, script, tell).await;
 }
 
 #[tokio::test]
-async fn a_refused_hold_is_asked_again_only_in_the_next_epoch() {
+async fn a_refused_hold_is_asked_again_only_in_the_next_epoch_of_its_holder() {
     let (later, _later_heights) = answer();
-    let (froms, from) = watch::channel(Some(AT));
+    let (want, wants) = watch::channel(wanted(AT, AT));
     let (tell, mut told) = mpsc::unbounded_channel();
     let script = async move {
         assert!(matches!(
             told.recv().await,
             Some(Told::Unheld { refused: true })
         ));
-        froms.send(Some(EPOCH - 1)).unwrap();
+        want.send(wanted(EPOCH - 1, AT + 1)).unwrap();
         tokio::task::yield_now().await;
-        froms.send(Some(EPOCH)).unwrap();
-        let (from, _) = held_from(told.recv().await);
+        want.send(wanted(EPOCH, AT + 2)).unwrap();
         assert_eq!(
-            from, EPOCH,
-            "the refused holder asked nothing more in the epoch it was refused"
+            held_from(told.recv().await),
+            AT + 2,
+            "asked again once its holder stood in the next epoch, though it holds from below it"
         );
     };
-    driven(vec![refused(), later], from, script, tell).await;
+    driven(vec![refused(), later], wants, script, tell).await;
 }

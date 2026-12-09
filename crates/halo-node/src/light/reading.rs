@@ -6,11 +6,15 @@
 use super::*;
 
 impl LightNode {
-    pub async fn follow(&self) -> Result<(), String> {
-        self.following(|height| self.past(height)).await
+    pub async fn follow(&self, way_moves: tokio::sync::watch::Receiver<u64>) -> Result<(), String> {
+        self.following(|height| self.past(height), way_moves).await
     }
 
-    pub(super) async fn following<F>(&self, past: impl Fn(u64) -> F) -> Result<(), String>
+    pub(super) async fn following<F>(
+        &self,
+        past: impl Fn(u64) -> F,
+        mut way_moves: tokio::sync::watch::Receiver<u64>,
+    ) -> Result<(), String>
     where
         F: std::future::Future<Output = Result<u64, String>>,
     {
@@ -20,6 +24,7 @@ impl LightNode {
             let trust = self.trusted()?;
             let length = trust.epoch_length;
             let next = opening(trust.epoch, length).max(opening(heard / length, length));
+            let _ = way_moves.borrow_and_update();
             heard = match past(next).await {
                 Ok(heard) => heard,
                 Err(why) => {
@@ -30,10 +35,12 @@ impl LightNode {
                             event = "light_heads_unheard",
                             attempts = unheard,
                             %why,
-                            "no source told the light node its heads; it asks again after a link's idle timeout"
+                            "no source told the light node its heads; it asks again once the halo's way to the network moves"
                         );
                     }
-                    tokio::time::sleep(halo::quic::IDLE).await;
+                    if way_moves.changed().await.is_err() {
+                        return Err("the halo's mesh stopped".to_owned());
+                    }
                     continue;
                 }
             };

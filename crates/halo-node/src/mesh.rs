@@ -34,6 +34,7 @@ pub(crate) struct Mesh {
     dialing: watch::Sender<Vec<PublicKey>>,
     through: watch::Receiver<Option<PublicKey>>,
     chain: Option<Vec<halo::Lane>>,
+    moving: Arc<watch::Sender<u64>>,
 }
 
 impl Mesh {
@@ -47,6 +48,7 @@ impl Mesh {
         chain_id: String,
         light: Option<Arc<LightNode>>,
         tunnels: [Tunnel; 2],
+        moving: watch::Sender<u64>,
     ) -> Result<Mesh> {
         let config = halo::Config {
             chain: chain_id,
@@ -59,7 +61,13 @@ impl Mesh {
             .map_err(|error| node_home::Error::Address(format!("--halo: {error}")))?;
         let (dialing, dial_order) = watch::channel(Vec::new());
         let (linking, linked) = watch::channel(Vec::new());
-        tokio::spawn(ways_linked(halo.peering(), dial_order, linking));
+        let moving = Arc::new(moving);
+        tokio::spawn(ways_linked(
+            halo.peering(),
+            dial_order,
+            linking,
+            moving.clone(),
+        ));
         let [member, attached] = tunnels;
         let through = member.serve(halo.plane().clone(), linked.clone())?;
         attached.serve(halo.plane().clone(), linked)?;
@@ -72,17 +80,14 @@ impl Mesh {
             dialing,
             through,
             chain: None,
+            moving,
         };
         let relay = match mesh.first_peer().await {
             Ok(relay) => relay,
             Err(unreached) => mesh.network_back(unreached).await?,
         };
         mesh.halo.seat(mesh.seats());
-        let lanes = match (told_lanes(&mesh.halo, &relay).await, mesh.book.lanes()) {
-            (Ok(told), kept) => serving(&told, kept.as_deref()),
-            (Err(_), Some(kept)) => kept,
-            (Err(error), None) => return Err(error),
-        };
+        let lanes = joined_lanes(mesh.halo.told_lanes(&relay), mesh.book.lanes()).await?;
         mesh.book.keep_lanes(&lanes);
         mesh.halo.plane().lanes(lanes);
         mesh.dialing.send_replace(vec![relay]);
@@ -95,7 +100,11 @@ impl Mesh {
             let relay = self.through.borrow().clone();
             let mut linked = relay.as_ref().map(|relay| self.halo.link_changes(relay));
             let mut told = relay.as_ref().map(|relay| self.halo.told_lanes(relay));
-            let mut written = match self.round(&client).await {
+            let round = self.round(&client).await;
+            if round.is_ok() && failed_rounds > 0 {
+                self.moving.send_modify(|moves| *moves += 1);
+            }
+            let mut written = match round {
                 Ok(Round::Seated(written)) => {
                     failed_rounds = 0;
                     Some(written)
@@ -409,6 +418,7 @@ async fn ways_linked(
     peering: halo::Peering,
     mut dialing: watch::Receiver<Vec<PublicKey>>,
     linking: watch::Sender<Vec<Way>>,
+    moving: Arc<watch::Sender<u64>>,
 ) {
     loop {
         let members = dialing.borrow_and_update().clone();
@@ -417,13 +427,16 @@ async fn ways_linked(
             .map(|member| peering.link_changes(member))
             .collect();
         let linked = ways(&members, &peering.connected());
-        linking.send_if_modified(|held| {
+        let moved = linking.send_if_modified(|held| {
             let moved = *held != linked;
             if moved {
                 *held = linked;
             }
             moved
         });
+        if moved {
+            moving.send_modify(|moves| *moves += 1);
+        }
         let relinked = async {
             match changes.is_empty() {
                 true => std::future::pending::<()>().await,
@@ -515,20 +528,26 @@ fn blocks_before_the_next_round(failed_rounds: u64) -> u32 {
     u32::try_from(doubled).unwrap_or(u32::MAX)
 }
 
-async fn told_lanes(halo: &Halo, relay: &PublicKey) -> Result<HashMap<String, halo::LaneId>> {
-    let mut told = halo.told_lanes(relay);
-    let waited = tokio::time::timeout(halo::quic::IDLE, told.wait_for(Option::is_some)).await;
-    let Ok(Ok(lanes)) = waited else {
-        return Err(Error::Unrelayed(format!(
-            "{relay} told no lanes within a link's idle timeout"
-        )));
-    };
-    let told = lanes
-        .iter()
-        .flatten()
-        .map(|(name, id)| (name.clone(), *id))
-        .collect();
-    Ok(told)
+async fn joined_lanes(
+    mut told: watch::Receiver<Option<HashMap<String, halo::LaneId>>>,
+    kept: Option<Vec<halo::Lane>>,
+) -> Result<Vec<halo::Lane>> {
+    let heard = told.borrow_and_update().clone();
+    match (heard, kept) {
+        (Some(told), kept) => Ok(serving(&told, kept.as_deref())),
+        (None, Some(kept)) => Ok(kept),
+        (None, None) => {
+            let telling = told.wait_for(Option::is_some).await.map_err(|_| {
+                Error::Unrelayed("the relay was let go before it told its lanes".into())
+            })?;
+            let told: HashMap<String, halo::LaneId> = telling
+                .iter()
+                .flatten()
+                .map(|(name, id)| (name.clone(), *id))
+                .collect();
+            Ok(serving(&told, None))
+        }
+    }
 }
 
 fn lanes_of(told: &HashMap<String, halo::LaneId>) -> Vec<halo::Lane> {

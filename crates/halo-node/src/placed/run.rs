@@ -38,7 +38,7 @@ use tokio::task::{AbortHandle, JoinSet};
 
 use super::lane::{Held, Lanes};
 use super::workdir::Reach;
-use super::{TARGET, http, locks, process, secrets, state, workdir};
+use super::{TARGET, http, locks, process, retain, secrets, state, workdir};
 use crate::mesh::vouched;
 use crate::{LightNode, Patience, Seek, Sought};
 
@@ -58,8 +58,8 @@ pub(crate) struct Served {
     pub(crate) carrying: carry::Carrying,
     pub(crate) roles: watch::Sender<Option<abi::Roles>>,
     pub(crate) compiled: super::query::Compiled,
-    pub(crate) retained: super::retained::Retained,
     pub(crate) desktop: super::desktop::Shown,
+    pub(crate) reads: Arc<retain::Reads>,
 }
 
 pub(crate) struct Placed {
@@ -668,7 +668,6 @@ async fn run(
     event: Event,
     head: Head,
 ) -> Result<(), String> {
-    let _retained = served.retained.held();
     let roles = held_roles(served).await?;
     let placement = &placed.placement;
     let env = Env {
@@ -699,6 +698,7 @@ async fn run(
         env: env.clone(),
         call: ProgramCall::Execute(abi::encode(&event)),
     };
+    let reading = served.began_reading(head.height);
     let mut ran = served
         .runtime
         .start(&placed.code, asked, &mut hosted, &mut fuel)
@@ -721,8 +721,9 @@ async fn run(
             Err(fault) => return Err(fault.to_string()),
         };
         for (ticket, target, payload) in hosted.awaited.drain(..) {
+            let placing = (target == PROCESS).then(|| reading.again());
             flying.push(async move {
-                let answer = answered(served, placed, at, own, &target, &payload).await;
+                let answer = answered(served, placed, at, own, &target, &payload, placing).await;
                 (ticket, answer)
             });
         }
@@ -755,12 +756,13 @@ async fn answered(
     own: &Own<'_, '_>,
     target: &str,
     payload: &[u8],
+    placing: Option<retain::Reading>,
 ) -> Result<Vec<u8>, Refusal> {
     match target {
         HTTP => http::fetched(payload).await,
         HTTP_OPEN => http::opened(payload, own.streams).await,
         HTTP_NEXT => http::next_chunk(payload, own.streams).await,
-        PROCESS => process_asked(served, placed, payload).await,
+        PROCESS => process_asked(served, placed, payload, placing).await,
         WORKDIR => workdir_asked(served, placed, payload).await,
         SECRETS => {
             let node = secrets::NodeKey::new(&served.key, &placed.placement.program);
@@ -804,14 +806,31 @@ async fn process_asked(
     served: &Served,
     placed: &Placed,
     payload: &[u8],
+    placing: Option<retain::Reading>,
 ) -> Result<Vec<u8>, Refusal> {
-    let ask = abi::decode(payload)?;
+    let ask: ProcessAsk = abi::decode(payload)?;
+    let placing = match &ask {
+        ProcessAsk::Confined(_) | ProcessAsk::ConfinedWriting(_) => placing,
+        ProcessAsk::Run { .. }
+        | ProcessAsk::Start { .. }
+        | ProcessAsk::Next { .. }
+        | ProcessAsk::NextFiles { .. }
+        | ProcessAsk::Stop { .. }
+        | ProcessAsk::RunWithin { .. }
+        | ProcessAsk::StartWithin { .. }
+        | ProcessAsk::NextWithin { .. }
+        | ProcessAsk::StopWithin { .. } => {
+            drop(placing);
+            None
+        }
+    };
     let placement = &placed.placement;
     let logs = logs_of(served, placed);
     let talk = super::compute::Talk {
         client: served.client.clone(),
         reachable_base: served.reachable_base.clone(),
         key: served.key.clone(),
+        placing,
     };
     served
         .processes
@@ -908,6 +927,7 @@ async fn blobs_put(
         client: served.client.clone(),
         reachable_base: served.reachable_base.clone(),
         key: served.key.clone(),
+        placing: None,
     };
     let blobs = placed.folder.join("blobs");
     let put = super::compute::out::put_bytes(&talk, &blobs, items).await;

@@ -91,9 +91,11 @@ pub async fn serve<E: commonware_runtime::Metrics>(
             reason,
         })?
         .map(Arc::new);
+    let (moving, way_moves) = tokio::sync::watch::channel(0);
     if let Some(light) = light.clone() {
+        let way_moves = way_moves.clone();
         tokio::spawn(async move {
-            if let Err(why) = light.follow().await {
+            if let Err(why) = light.follow(way_moves).await {
                 tracing::warn!(
                     target: mesh::TARGET,
                     event = "halo_light_stopped",
@@ -117,6 +119,7 @@ pub async fn serve<E: commonware_runtime::Metrics>(
         halo_node.chain_id,
         light.clone(),
         tunnels,
+        moving,
     )
     .await?;
     http.set_nonblocking(true)?;
@@ -143,6 +146,7 @@ pub async fn serve<E: commonware_runtime::Metrics>(
             listed,
             accepts,
             desktop,
+            way_moves,
         )
     });
     Box::pin(async move {

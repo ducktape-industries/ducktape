@@ -270,3 +270,38 @@ async fn a_network_that_binds_no_program_the_seating_reads_fails_the_round() {
     let unbound = seating_written(&client, &Roles::default()).await;
     assert!(matches!(unbound, Err(Error::Unrelayed(_))));
 }
+
+#[tokio::test]
+async fn a_relay_that_told_its_lanes_is_joined_on_them() {
+    let lanes = told(&[("bulk", 3)]);
+    let (_telling, heard) = watch::channel(Some(lanes.clone()));
+    assert_eq!(joined_lanes(heard, None).await.unwrap(), lanes_of(&lanes));
+}
+
+#[tokio::test]
+async fn a_halo_with_kept_lanes_joins_on_them_before_its_relay_tells() {
+    let kept = lanes_of(&told(&[("bulk", 3)]));
+    let (_telling, heard) = watch::channel(None);
+    assert_eq!(joined_lanes(heard, Some(kept.clone())).await.unwrap(), kept);
+}
+
+#[tokio::test]
+async fn a_halo_with_no_kept_lanes_joins_once_its_relay_tells_them() {
+    let lanes = told(&[("bulk", 3)]);
+    let (telling, heard) = watch::channel(None);
+    let joining = joined_lanes(heard, None);
+    futures::pin_mut!(joining);
+    assert!(futures::poll!(joining.as_mut()).is_pending());
+    telling.send_replace(Some(lanes.clone()));
+    let std::task::Poll::Ready(joined) = futures::poll!(joining.as_mut()) else {
+        panic!("the told lanes were not taken");
+    };
+    assert_eq!(joined.unwrap(), lanes_of(&lanes));
+}
+
+#[tokio::test]
+async fn a_relay_let_go_before_it_told_its_lanes_ends_the_join() {
+    let (telling, heard) = watch::channel(None);
+    drop(telling);
+    assert!(joined_lanes(heard, None).await.is_err());
+}

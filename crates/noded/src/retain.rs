@@ -1,16 +1,21 @@
-// A follower holds at its source the blobs released past the tip it held from, so a block it has
-// yet to apply can still read them when it falls behind. The hold is signed by the follower's node
-// key, admitted only for a member, and lapses once its anchor leaves the window; the follower renews it.
+// A follower holds at its source the blobs released past the tip it held from, and a halo node those
+// its placed reads name. A hold is signed by the node's key, admitted for a member or a node the halo
+// role places a slot on, and lapses once its anchor leaves the window; its node renews it.
+
+#[cfg(test)]
+mod tests;
 
 use std::sync::Arc;
 
-use abi::{Refusal, reason};
+use abi::carrier;
+use abi::{Origin, Refusal, reason};
 use commonware_codec::DecodeExt as _;
 use commonware_cryptography::ed25519::PublicKey;
-use host::ANCHOR_WINDOW;
+use host::{ANCHOR_WINDOW, Layer};
 
+use crate::view::View;
 use crate::{Client, Context, Daemon};
-use node_client::{Holder, Holding};
+use node_client::{Holder, Holding, Wanted};
 
 pub(crate) struct Admitted {
     pub(crate) from: u64,
@@ -30,10 +35,11 @@ impl<E: Context> Daemon<E> {
         let signer = PublicKey::decode(submission.signer.as_slice())
             .map_err(|_| Refusal::new(reason::INVALID_INPUT, "a hold is signed with a node key"))?;
         let member = self.halo.members().seated(&signer);
-        if !member {
+        let holder = member || self.placed_on(view, submission.signer.clone()).await?;
+        if !holder {
             return Err(Refusal::new(
                 reason::UNAUTHORIZED,
-                "only a member of the network holds released blobs at its source",
+                "only a member of the network or a node the halo role places a slot on holds released blobs at its source",
             ));
         }
         let from: u64 = abi::decode(&submission.payload)?;
@@ -41,6 +47,38 @@ impl<E: Context> Daemon<E> {
             from,
             lapses_past: submission.anchor.height + ANCHOR_WINDOW,
         })
+    }
+
+    async fn placed_on(&self, view: Arc<View<E>>, node: Vec<u8>) -> Result<bool, Refusal> {
+        let time = self.now();
+        let asked = abi::encode(&carrier::Read::Halo(carrier::halo::Read::Slots {
+            node,
+            after: None,
+            limit: Some(1),
+        }));
+        let answer = crate::offload(move || {
+            let source = view.source();
+            tokio::runtime::Handle::current().block_on(source.query(
+                Layer::Confirmed,
+                time,
+                Origin::System,
+                carrier::PROGRAM,
+                asked,
+            ))
+        })
+        .await
+        .map_err(unchecked)?
+        .map_err(unchecked)??;
+        placed(&answer)
+    }
+}
+
+fn placed(answer: &[u8]) -> Result<bool, Refusal> {
+    match abi::decode::<carrier::Answer>(answer).map_err(unchecked)? {
+        carrier::Answer::Halo(carrier::halo::Answer::Slots { slots, .. }) => Ok(!slots.is_empty()),
+        _ => Err(unchecked(
+            "the halo role answered Slots with another answer",
+        )),
     }
 }
 
@@ -61,7 +99,7 @@ pub(crate) async fn hold<E: Context>(daemon: Arc<Daemon<E>>, source: Client) {
     let mut unanswered: u64 = 0;
     let mut retained_once = false;
     let told = |holding: Holding<'_>| match holding {
-        Holding::Held { from, .. } => {
+        Holding::Held { from } => {
             if !retained_once {
                 retained(from);
                 retained_once = true;
@@ -83,9 +121,13 @@ pub(crate) async fn hold<E: Context>(daemon: Arc<Daemon<E>>, source: Client) {
             }
         }
     };
-    holder
-        .hold(daemon.tips.subscribe(), |tip| Some(*tip), told)
-        .await;
+    let wanted = |tip: &u64| {
+        Some(Wanted {
+            at: *tip,
+            from: *tip,
+        })
+    };
+    holder.hold(daemon.tips.subscribe(), wanted, told).await;
 }
 
 fn retained(from: u64) {

@@ -74,6 +74,7 @@ pub(crate) struct Talk {
     pub(crate) client: node_client::Client,
     pub(crate) reachable_base: String,
     pub(crate) key: commonware_cryptography::ed25519::PrivateKey,
+    pub(crate) placing: Option<super::retain::Reading>,
 }
 
 pub(crate) trait Sentence<T> {
