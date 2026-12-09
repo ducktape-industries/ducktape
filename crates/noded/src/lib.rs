@@ -83,6 +83,7 @@ pub use node_home::settle_sockets;
 pub use node_home::signalled;
 pub use node_home::{Descriptor, HaloNode, Stamp, Workspace};
 pub use node_home::{Page, page_served, page_service, place_page};
+pub use node_seal::SetupCode;
 pub use published::{CLIENTS, PUBLISHER, client_record};
 pub use roll::{Rolled, roll};
 pub use run::{

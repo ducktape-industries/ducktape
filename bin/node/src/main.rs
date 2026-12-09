@@ -1043,9 +1043,16 @@ fn execute(cli: Cli) -> Result<(), String> {
                 }
             }
             let mut set_up_http = activated;
-            let unfounded = !workspace.joined();
-            if unfounded {
-                let set_up = set_up_first(&workspace, programs, page.as_ref(), &flags, set_up_http);
+            let waiting = workspace.waiting_setup_code().sentence()?;
+            if let Some(code) = waiting {
+                let set_up = set_up_first(
+                    &workspace,
+                    code,
+                    programs,
+                    page.as_ref(),
+                    &flags,
+                    set_up_http,
+                );
                 let http = match set_up? {
                     SetUpEnded::Stopped => return Ok(()),
                     SetUpEnded::Joined(http) => {
@@ -1859,6 +1866,7 @@ fn activated_http() -> Result<Option<std::net::TcpListener>, String> {
 
 fn set_up_first(
     workspace: &Workspace,
+    code: noded::SetupCode,
     programs: Option<PathBuf>,
     page: Option<&noded::Page>,
     flags: &Settings,
@@ -1871,7 +1879,6 @@ fn set_up_first(
         None => std::net::TcpListener::bind(http).sentence()?,
     };
     let kept = http.try_clone().sentence()?;
-    let code = workspace.setup_code().sentence()?;
     let ink = Ink::of_stdout();
     let address = format!("http://{}", http.local_addr().sentence()?);
     let settings = workspace.settings().sentence()?;
