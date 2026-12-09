@@ -713,7 +713,12 @@ comes back whole.
 A halo is a key with no node of its own: the `halo` binary, holding no
 consensus and no state, which reaches the network through any member, checks
 what it is told against the chain, serves its computer's programs the node API
-(below), and runs the program code its owner placed on it. Each release
+(below), and runs the program code placed on it within the grants its owner
+allows (halo's `Allow`, the node's own `w/<node>` row, read through its light
+node; with none, all it accepts). It exits 75 (EX_TEMPFAIL) when it loses every
+endpoint to its network, the one end its runner starts it again on, and 1 on
+any other. On stdout it says `key <hex>` (its node key) and then `http <url>`
+(the address it serves), a line each, for whatever runs it. Each release
 publishes it beside `ducktape` as `halo-<platform>` (ops/README.md § A ducktape
 release). It needs no valset row. `halo` reads the chain id, the peers to reach
 the network through and its `owner` (the account that owns it and alone places
@@ -795,7 +800,11 @@ for a proof (`prove`), read blobs by id in one ask of its node (`blobs.read`,
 each answered as its kind and bytes, or none where its node holds none), and
 ask any program a query (`query`), run on the halo
 as the kernel runs it, over the roster's code and rows proven at the run's
-head and asked as the halo's key, the signer of the frames it signs, and `hold`
+head and asked as the halo's key, the signer of the frames it signs, or the
+same at a head no lower than a height it names (`query.at`, a borsh
+`halo::QueryAt`: a run whose head is below it waits on the halo's head watch
+for the first head at or past it, as a lane server answering a peer that read
+at a newer head does), and `hold`
 the placement, answered once no other run of it holds it and held until the run
 ends, while the halo hands the placement no head (the next head's `since`
 covers the heights between). Its own rows it reads directly: its query

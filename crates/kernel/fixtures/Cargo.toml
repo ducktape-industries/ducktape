@@ -12,7 +12,7 @@ program = { path = "../program" }
 blob = { path = "../../blob" }
 borsh = { version = "1", default-features = false, features = ["derive", "std", "unstable__schema"] }
 crosspond-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "19c1ef16c0b9a2190ddaceaa9294eb3bb7562cfc" }
-halo-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "43c391777fb0d297b50b88aadaa7b50fb0a3fe27" }
+halo-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "8f59f9e08f1a7e3069f80be321d525ff851f18c0" }
 access-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "19c1ef16c0b9a2190ddaceaa9294eb3bb7562cfc" }
 
 [patch."duck://duckpond-725bcad1/forge/core"]

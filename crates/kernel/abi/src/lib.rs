@@ -425,6 +425,7 @@ pub enum Scheme {
     Secp256k1,
     Secp256r1,
     Bls12381,
+    MlDsa44Ed25519,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -956,6 +957,9 @@ pub mod role {
         /// the proof, from a close the halo's light node accepted; granted to every placement.
         pub const PROVE: &str = "prove";
         pub const QUERY: &str = "query";
+        /// Answers a borsh `QueryAt` as `QUERY` answers, at a head no lower than its height;
+        /// granted to every placement.
+        pub const QUERY_AT: &str = "query.at";
         /// Answers `()` once no other run of the caller's placement holds it; this run holds it
         /// until it ends, and meanwhile the halo hands the placement no `Head`, the next one's
         /// `since` covering every height between; granted to every placement.
@@ -1075,6 +1079,15 @@ pub mod role {
             pub query: Vec<u8>,
         }
 
+        /// A `QUERY_AT` ask: a query read at the run's head, or at the first head this halo
+        /// verifies at or past `height` when the run's is below it.
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        pub struct QueryAt {
+            pub height: u64,
+            pub program: crate::ProgramId,
+            pub query: Vec<u8>,
+        }
+
         /// A `BLOBS` ask of each blob's kind and bytes, answered with their `Vec<BlobId>` in order.
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
         pub struct BlobsAsk {
@@ -1114,6 +1127,7 @@ pub mod role {
         pub const CODES: &str = "c/";
         pub const OPTIONAL: &str = "x/";
         pub const GRANTS: &str = "r/";
+        pub const OWNER_GRANTS: &str = "w/";
 
         /// What one run of a placed program is handed.
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]

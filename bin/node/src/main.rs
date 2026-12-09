@@ -12,7 +12,7 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::PathBuf;
 
 use abi::carrier::valset::{Grant, Invite};
-use abi::{BlobId, HashKind, Outcome, Receipt, Scheme, role};
+use abi::{BlobId, HashKind, Outcome, Receipt, role};
 use clap::{Args, Parser, Subcommand};
 use commonware_cryptography::{Signer as _, ed25519};
 use commonware_runtime::Runner as _;
@@ -902,8 +902,8 @@ enum WalletVerb {
             help = "sign with the node's identity.key in place of the active wallet key"
         )]
         node_key: bool,
-        #[arg(long, value_enum, default_value_t = KeyScheme::Ed25519, help = "the joining key's scheme")]
-        scheme: KeyScheme,
+        #[arg(long, value_parser = key_scheme, default_value = "ed25519", help = "the joining key's scheme")]
+        scheme: keyscheme::KeyScheme,
         #[arg(
             long,
             help = "the network it is for; refused unless the node runs it [default: the node's]"
@@ -921,21 +921,8 @@ const EXPIRES: &str = "the unix time in milliseconds past which identity refuses
                        the consent is bound to \
                        the joining key's generation, the account and the network";
 
-#[derive(Clone, Copy, clap::ValueEnum)]
-enum KeyScheme {
-    Ed25519,
-    Secp256k1,
-    Secp256r1,
-}
-
-impl From<KeyScheme> for Scheme {
-    fn from(scheme: KeyScheme) -> Scheme {
-        match scheme {
-            KeyScheme::Ed25519 => Scheme::Ed25519,
-            KeyScheme::Secp256k1 => Scheme::Secp256k1,
-            KeyScheme::Secp256r1 => Scheme::Secp256r1,
-        }
-    }
+fn key_scheme(name: &str) -> Result<keyscheme::KeyScheme, String> {
+    serde_json::from_value(serde_json::Value::String(name.to_owned())).map_err(|e| e.to_string())
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -1533,7 +1520,7 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
             let asked = json::Consenting {
                 account,
                 key,
-                scheme: scheme.into(),
+                scheme: scheme.scheme(),
                 network,
                 expires,
             };
@@ -2260,8 +2247,8 @@ mod tests {
     use std::num::NonZeroU64;
 
     use super::{
-        ArtifactSettings, Cli, ConsensusSettings, CpuList, LoadSettings, ProgramsVote, Scheme,
-        Settings, Verb, VoteVerb, WalletVerb, halo_bound,
+        ArtifactSettings, Cli, ConsensusSettings, CpuList, LoadSettings, ProgramsVote, Settings,
+        Verb, VoteVerb, WalletVerb, halo_bound,
     };
 
     #[test]
@@ -2435,7 +2422,7 @@ mod tests {
             (account, key, network, expires, node_key),
             (18, None, None, None, false)
         );
-        assert_eq!(Scheme::from(scheme), Scheme::Ed25519);
+        assert_eq!(scheme, keyscheme::KeyScheme::Ed25519);
         let passkey = [
             "ducktape",
             "wallet",
@@ -2446,6 +2433,31 @@ mod tests {
             "secp256r1",
         ];
         assert!(Cli::try_parse_from(passkey).is_ok());
+        let composite = [
+            "ducktape",
+            "wallet",
+            "consent",
+            "--account",
+            "18",
+            "--scheme",
+            "ml_dsa44_ed25519",
+        ];
+        let Verb::Wallet(WalletVerb::Consent { scheme, .. }) =
+            Cli::try_parse_from(composite).unwrap().verb
+        else {
+            panic!("not a consent");
+        };
+        assert_eq!(scheme, keyscheme::KeyScheme::MlDsa44Ed25519);
+        let unknown = [
+            "ducktape",
+            "wallet",
+            "consent",
+            "--account",
+            "18",
+            "--scheme",
+            "bls12381",
+        ];
+        assert!(Cli::try_parse_from(unknown).is_err());
         let by_node = [
             "ducktape",
             "wallet",

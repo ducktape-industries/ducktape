@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use abi::chain::Layer;
-use abi::role::halo::{QueryAsk, Row};
+use abi::role::halo::{QueryAsk, QueryAt, Row};
 use abi::{
     Blob, BlobHeader, BlobId, Cause, Entry, Env, HostOp, HostReply, Invocation, Origin,
     ProgramCall, ProgramId, Refusal, Scan, reason,
@@ -15,7 +15,9 @@ use abi::{
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
 use futures::future::BoxFuture;
+use node_client::wire::Head;
 use runtime::{Code, Host, Ran};
+use tokio::sync::watch;
 
 use super::run::{Served, fetched, proven_rows, unserved};
 use crate::mesh::vouched::joined;
@@ -33,6 +35,48 @@ pub(crate) async fn asked(served: &Served, at: &Env, payload: &[u8]) -> Result<V
     let _retained = served.retained.held();
     let call = ProgramCall::Query(request);
     read(served, at, Vec::new(), asker(&served.key), program, call).await
+}
+
+pub(crate) async fn asked_at(
+    served: &Served,
+    at: &Env,
+    payload: &[u8],
+) -> Result<Vec<u8>, Refusal> {
+    let QueryAt {
+        height,
+        program,
+        query,
+    } = abi::decode(payload)?;
+    let mut newest = served.newest.subscribe();
+    let at = reached(&mut newest, at, height).await?;
+    let call = ProgramCall::Query(query);
+    read(served, &at, Vec::new(), asker(&served.key), program, call).await
+}
+
+async fn reached(
+    newest: &mut watch::Receiver<Option<Head>>,
+    at: &Env,
+    height: u64,
+) -> Result<Env, Refusal> {
+    if at.height >= height {
+        return Ok(at.clone());
+    }
+    let past = |told: &Option<Head>| told.is_some_and(|told| told.height >= height);
+    let told = match newest.wait_for(past).await {
+        Ok(told) => *told,
+        Err(_) => None,
+    };
+    match told {
+        Some(head) => Ok(Env {
+            height: head.height,
+            time: head.time,
+            ..at.clone()
+        }),
+        None => Err(Refusal::new(
+            reason::WRONG_STATE,
+            format!("this halo hears no more heads, and none reached {height}"),
+        )),
+    }
 }
 
 fn asker(key: &PrivateKey) -> Origin {

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Puts the released ducktape of a core commit in the node image, pushes it to the cluster node's registry, and applies a network's node and tunnel.
-# Usage: [CONTEXT=NAME] [CHANNEL=URL] [HOST=IP [HTTP_PORT=8844] [HALO_PORT=9100]] [EGRESS=FILE] [ARTIFACT_ORIGIN=URL ARTIFACT_PAGES="URL ..."] ops/k8s/deploy NETWORK COMMIT [--found]
+# Usage: [CONTEXT=NAME] [CHANNEL=URL] [HOST=IP [HTTP_PORT=8844] [HALO_PORT=9100]] [EGRESS=FILE] ops/k8s/deploy NETWORK COMMIT [--found]
 set -euo pipefail
 here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-usage="usage: [CONTEXT=NAME] [CHANNEL=URL] [HOST=IP [HTTP_PORT=8844] [HALO_PORT=9100]] [EGRESS=FILE] [ARTIFACT_ORIGIN=URL ARTIFACT_PAGES=\"URL ...\"] ops/k8s/deploy NETWORK COMMIT [--found]"
+usage="usage: [CONTEXT=NAME] [CHANNEL=URL] [HOST=IP [HTTP_PORT=8844] [HALO_PORT=9100]] [EGRESS=FILE] ops/k8s/deploy NETWORK COMMIT [--found]"
 network=${1:?$usage}
 commit=${2:?$usage}
 mode=${3:-}
@@ -20,13 +20,6 @@ host=${HOST:-}
 http_port=${HTTP_PORT:-8844}
 halo_port=${HALO_PORT:-9100}
 egress=${EGRESS:-}
-artifact=""
-if [ -n "${ARTIFACT_ORIGIN:-}" ]; then
-  artifact=", --artifact-origin, \"$ARTIFACT_ORIGIN\""
-fi
-for page in ${ARTIFACT_PAGES:-}; do
-  artifact="$artifact, --artifact-page, \"$page\""
-done
 if [ -n "$egress" ] && [ "$mode" != --found ]; then
   echo "deploy: EGRESS is written into the claim with --found" >&2
   exit 1
@@ -70,7 +63,7 @@ k() {
   kubectl --context "$context" "$@"
 }
 render() {
-  sed -e "s#NETWORK#$network#g" -e "s#image: IMAGE\$#image: $image#" -e "s#, ARTIFACT\]#$artifact]#" "$here/$1"
+  sed -e "s#NETWORK#$network#g" -e "s#image: IMAGE\$#image: $image#" "$here/$1"
 }
 bind() {
   case $host in
@@ -95,7 +88,11 @@ case $mode in
       exit 1
     fi
     tunnel=$(k -n "$network" get secret tunnel --ignore-not-found -o name)
-    if [ -n "$tunnel" ]; then render tunnel.yaml | k apply -f -; fi
+    if [ -n "$tunnel" ]; then
+      ingress=$(k -n "$network" get configmap tunnel-ingress --ignore-not-found -o name)
+      if [ -z "$ingress" ]; then render tunnel-ingress.yaml | k apply -f -; fi
+      render tunnel.yaml | k apply -f -
+    fi
     render node.yaml | bind | k apply -f -
     if [ -n "$tunnel" ]; then k -n "$network" rollout status deployment/tunnel --timeout=5m; fi
     k -n "$network" rollout status deployment/node --timeout=5m

@@ -132,28 +132,37 @@ A roll to a new node contract follows `node-roll/README.md`: who is told, what i
   ```
 
 - Without it, it applies `k8s/node.yaml`, and `k8s/tunnel.yaml` when the
-  namespace holds the Secret `tunnel`.
+  namespace holds the Secret `tunnel`. It never writes a network's own
+  settings, environment or tunnel routes, so a deploy keeps them.
   `node.yaml` is the deployment `node`, one pod running the node on `home`,
   and the Service `node-http` on the node's HTTP port, `8844`, which serves
   the node API, the web app under `/app` and, for the artifact origin's host,
-  the artifact loader. `ARTIFACT_ORIGIN=URL` and `ARTIFACT_PAGES="URL ..."`
-  give the node `--artifact-origin` and an `--artifact-page` for each page. The node gets
+  the artifact loader. The network's node settings (`block_cpus`, the
+  `[artifact]` pairing and the rest `ducktape run --help` names) are its
+  home's `/data/node.toml`. The node gets
   each key of the Secret `egress`, when there is one, as an environment
   variable and as a file under `/secrets/egress/`, for `egress.toml`'s
   secrets. Its pod resolves names only through public resolvers
   (`dnsPolicy: None`), so `egress.toml` names a cluster Service by its
-  ClusterIP, never by its DNS name.
+  ClusterIP, never by its DNS name. It also gets each key of the Secret
+  `node-env`, when there is one, as an environment variable: the network's
+  own environment, such as `DUCKTAPE_BLOB_PACK`.
 - With `HOST=IP`, `deploy` binds the node's HTTP port at `IP:HTTP_PORT`
   (TCP) and its halo port at `IP:HALO_PORT` (UDP) on the machine that runs
   the pod, 8844 and 9100 unless set: a network reached only on a host
   address, such as a Tailscale IP, needs no tunnel. duckpond deploys with
-  `HOST=100.65.253.102`, `ARTIFACT_ORIGIN=https://artifact.ducktape.industries`
-  and `ARTIFACT_PAGES="https://duckpond.ducktape.industries https://ducktape.industries"`,
-  and its tunnel sends both `duckpond.ducktape.industries` and
-  `artifact.ducktape.industries` to `node-http`.
+  `HOST=100.65.253.102`; its `node.toml` holds its `block_cpus` and the
+  `[artifact]` origin `https://artifact.ducktape.industries` with the pages
+  `https://duckpond.ducktape.industries` and `https://ducktape.industries`,
+  and its `tunnel-ingress` sends both page hosts and the artifact host to
+  `node-http`.
 - `tunnel.yaml`
-  is the deployment `tunnel`: cloudflared, which carries `node-http`, and the
-  WebSocket on it that peers dial, through a Cloudflare tunnel. The founding
+  is the deployment `tunnel`: cloudflared, which carries each host through a
+  Cloudflare tunnel by the ingress rules in the ConfigMap `tunnel-ingress`
+  (key `config.yaml`). `deploy` writes `k8s/tunnel-ingress.yaml`, every host
+  to `node-http` and the WebSocket on it that peers dial, only when the
+  namespace holds no `tunnel-ingress`; after that the routes are the
+  network's own, and a deploy keeps them. The founding
   file's `address` is `wss://` and the tunnel's hostname. The node binds halo
   at `0.0.0.0:9100` and registers the host:port given to `init --halo-address`.
   A node whose registered halo address takes no inbound UDP still takes part by dialing out.

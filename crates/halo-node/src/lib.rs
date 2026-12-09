@@ -1,6 +1,6 @@
 //! The halo: a key with no node of its own that reaches the network through any member, checks
 //! what it is told against the chain, serves its computer's programs the node API, and runs the
-//! approved code the network placed on it, within the grants its computer accepts.
+//! approved code the network placed on it, within the grants its computer accepts and its owner allows.
 mod attached;
 mod join;
 mod light;

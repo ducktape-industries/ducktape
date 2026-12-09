@@ -35,7 +35,7 @@ use abi::carrier::{
 };
 use abi::chain::Layer;
 use abi::role::halo::{
-    Capability, Event, GRANTS, MAX_PAGE, OPTIONAL, Placement, PlacementId, SLOTS,
+    Capability, Event, GRANTS, MAX_PAGE, OPTIONAL, OWNER_GRANTS, Placement, PlacementId, SLOTS,
 };
 use abi::{AccountNumber, BlobId};
 use commonware_cryptography::Signer as _;
@@ -451,6 +451,7 @@ impl Host {
                 .collect();
             let optional = self.optional(&halo, &programs).await?;
             let codes = self.codes(&programs).await?;
+            let takes = self.takes(&halo).await?;
             for granted in proven {
                 let Some(code) = codes.get(&granted.slot.program).copied() else {
                     tracing::info!(
@@ -464,7 +465,7 @@ impl Host {
                 };
                 let offered = optional.get(&granted.slot.program);
                 let offered = offered.map_or(&[][..], Vec::as_slice);
-                let grants = granted.grants.granted(offered, &self.accepts);
+                let grants = granted.grants.granted(offered, &takes);
                 let targets = granted.grants.targets;
                 let placement = granted.slot.placed(code, grants);
                 listed.insert(placement.program.clone(), Slotted { placement, targets });
@@ -498,6 +499,23 @@ impl Host {
         (programs.iter().cloned().zip(found))
             .map(|(program, found)| offered(found).map(|grants| (program, grants)))
             .collect()
+    }
+
+    async fn takes(&self, halo: &str) -> std::result::Result<Vec<Capability>, String> {
+        let sought = [Seek {
+            key: keyed(OWNER_GRANTS.as_bytes(), &self.me),
+            value: None,
+        }];
+        let found = self
+            .served
+            .light
+            .seek(halo, &sought, 0, Patience::Fails)
+            .await?;
+        let allowed = match found.into_iter().next() {
+            Some(found @ Sought::Written(_)) => Some(offered(found)?),
+            _ => None,
+        };
+        Ok(taken(&self.accepts, allowed))
     }
 
     async fn codes(
@@ -809,6 +827,15 @@ fn offered(found: Sought) -> std::result::Result<Vec<Capability>, String> {
     }
 }
 
+fn taken(accepts: &[Capability], allowed: Option<Vec<Capability>>) -> Vec<Capability> {
+    match allowed {
+        Some(allowed) => (allowed.into_iter())
+            .filter(|grant| accepts.contains(grant))
+            .collect(),
+        None => accepts.to_vec(),
+    }
+}
+
 #[cfg(test)]
 mod current_tests {
     use super::*;
@@ -827,6 +854,18 @@ mod current_tests {
         assert!(!current(&now, b"placed v1"));
         assert!(!current(&now, b"placed"));
         assert!(!current(&Sought::Missing, b"placed v2"));
+    }
+
+    #[test]
+    fn the_owners_list_narrows_what_a_node_accepts_once_the_owner_rules() {
+        let accepts = [Capability::Process, Capability::Shell, Capability::Http];
+        let allowed = vec![Capability::Http, Capability::Screen, Capability::Process];
+        assert_eq!(
+            taken(&accepts, Some(allowed)),
+            vec![Capability::Http, Capability::Process]
+        );
+        assert_eq!(taken(&accepts, Some(Vec::new())), Vec::<Capability>::new());
+        assert_eq!(taken(&accepts, None), accepts.to_vec());
     }
 
     #[test]

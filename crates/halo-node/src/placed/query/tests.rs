@@ -38,3 +38,48 @@ fn a_query_reads_a_blobs_slice_cut_at_its_end() {
     assert_eq!(read(0, u64::MAX).as_deref(), Some(&b"0123456789"[..]));
     assert_eq!(super::sliced(None, 0, 4), None);
 }
+
+fn env(height: u64) -> abi::Env {
+    abi::Env {
+        network: b"network".to_vec(),
+        height,
+        time: height * 10,
+        me: "secrets".into(),
+        origin: abi::Origin::System,
+        sender: None,
+        roles: abi::Roles::default(),
+        cause: abi::Cause::Direct,
+    }
+}
+
+fn head(height: u64) -> Option<node_client::wire::Head> {
+    Some(node_client::wire::Head {
+        height,
+        id: [0; 32],
+        time: height * 10,
+    })
+}
+
+#[tokio::test]
+async fn a_query_at_a_height_the_run_reached_reads_at_the_runs_head() {
+    let (_told, mut newest) = tokio::sync::watch::channel(None);
+    let at = super::reached(&mut newest, &env(9), 7).await.unwrap();
+    assert_eq!(at, env(9));
+}
+
+#[tokio::test]
+async fn a_query_at_a_later_height_reads_at_the_first_head_reaching_it() {
+    let (told, mut newest) = tokio::sync::watch::channel(head(6));
+    let reached = tokio::spawn(async move { super::reached(&mut newest, &env(5), 7).await });
+    told.send(head(7)).unwrap();
+    let at = reached.await.unwrap().unwrap();
+    assert_eq!((at.height, at.time, at.me.as_str()), (7, 70, "secrets"));
+}
+
+#[tokio::test]
+async fn a_query_at_a_height_no_head_reaches_is_refused_once_heads_stop() {
+    let (told, mut newest) = tokio::sync::watch::channel(head(6));
+    drop(told);
+    let refused = super::reached(&mut newest, &env(5), 7).await.unwrap_err();
+    assert_eq!(refused.reason, abi::reason::WRONG_STATE);
+}

@@ -7,4 +7,4 @@ edition.workspace = true
 crate-type = ["cdylib"]
 
 [dependencies]
-identity = { git = "duck://duckpond-725bcad1/forge/programs", rev = "4af695ee601b274c0506f4d721bdb6a69384b606", features = ["program"] }
+identity = { git = "duck://duckpond-725bcad1/forge/programs", rev = "8f59f9e08f1a7e3069f80be321d525ff851f18c0", features = ["program"] }

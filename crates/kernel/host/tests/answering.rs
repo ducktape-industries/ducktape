@@ -74,6 +74,7 @@ fn genesis_with(members: &[&[u8]], limits: Limits, callers: usize) -> Genesis {
                 abi::encode(&halo::Genesis {
                     lanes: Vec::new(),
                     codes: Vec::new(),
+                    grants: Vec::new(),
                 }),
                 &[role::HALO],
             ),

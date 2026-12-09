@@ -77,6 +77,7 @@ fn genesis(probed: Vec<u8>) -> Genesis {
                 abi::encode(&halo::Genesis {
                     lanes: Vec::new(),
                     codes: Vec::new(),
+                    grants: Vec::new(),
                 }),
                 &[role::HALO],
             ),

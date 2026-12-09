@@ -1,0 +1,11 @@
+# The tunnel's routes for a network that holds none of its own: every host to the Service node-http, which serves the node API, its peers' WebSocket and the web app.
+# Applied by ops/k8s/deploy, which substitutes NETWORK, only when the namespace holds no ConfigMap tunnel-ingress; after that the network's operator edits its own.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: tunnel-ingress
+  namespace: NETWORK
+data:
+  config.yaml: |
+    ingress:
+      - service: http://node-http.NETWORK.svc.cluster.local:8844

@@ -353,3 +353,42 @@ async fn an_archive_not_reached_is_not_placed_and_says_why() {
     assert_eq!(from, url);
     assert!(reason.contains("not reached"), "{reason}");
 }
+
+#[tokio::test]
+async fn the_page_keeps_the_routes_fallback_for_every_path_and_method_it_does_not_take() {
+    let built = built_page();
+    let routes = Router::new().fallback(|| async { (StatusCode::NOT_FOUND, "unrouted") });
+    let served = Web::of(Placement::Placed(built.path().to_path_buf()), None).served(routes);
+    let root = asked(&served, "pond.example.org", "/").await;
+    assert_eq!(root.status, StatusCode::SEE_OTHER);
+    assert_eq!(root.headers[header::LOCATION], "/app/");
+    let page = asked(&served, "pond.example.org", "/app/").await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert_eq!(page.text(), "the page");
+    let unrouted = asked(&served, "pond.example.org", "/v1/nothing").await;
+    assert_eq!(unrouted.status, StatusCode::NOT_FOUND);
+    assert_eq!(unrouted.text(), "unrouted");
+    let asks = [
+        (axum::http::Method::HEAD, "/app/", StatusCode::OK),
+        (
+            axum::http::Method::POST,
+            "/v1/nothing",
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            axum::http::Method::POST,
+            "/app/",
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+    ];
+    for (method, path, status) in asks {
+        let request = Request::builder()
+            .method(method.clone())
+            .uri(path)
+            .header(header::HOST, "pond.example.org")
+            .body(Body::empty())
+            .unwrap();
+        let answer = served.clone().oneshot(request).await.unwrap();
+        assert_eq!(answer.status(), status, "{method} {path}");
+    }
+}

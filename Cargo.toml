@@ -93,6 +93,7 @@ sha3 = "0.10"
 p256 = "0.13"
 k256 = { version = "0.13", features = ["ecdsa"] }
 ed25519-dalek = "2"
+ml-dsa = { version = "0.1.2", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
@@ -192,22 +193,22 @@ halo-lane = { path = "crates/networking/halo-lane" }
 # publish and subscribe to tracks; a client links this and nothing of the node.
 live-wire = { path = "crates/networking/live-wire" }
 blob = { path = "crates/blob", default-features = false }
-borsh-json = { git = "duck://duckpond-725bcad1/forge/programs", rev = "4af695ee601b274c0506f4d721bdb6a69384b606" }
-crosspond = { git = "duck://duckpond-725bcad1/forge/programs", rev = "4af695ee601b274c0506f4d721bdb6a69384b606" }
-files = { git = "duck://duckpond-725bcad1/forge/programs", rev = "4af695ee601b274c0506f4d721bdb6a69384b606" }
-programs-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "4af695ee601b274c0506f4d721bdb6a69384b606" }
-programs-sdk = { package = "program", git = "duck://duckpond-725bcad1/forge/programs", rev = "4af695ee601b274c0506f4d721bdb6a69384b606" }
-ducklink = { git = "duck://duckpond-725bcad1/forge/programs", rev = "4af695ee601b274c0506f4d721bdb6a69384b606" }
-forge = { git = "duck://duckpond-725bcad1/forge/programs", rev = "4af695ee601b274c0506f4d721bdb6a69384b606" }
-gitcore = { git = "duck://duckpond-725bcad1/forge/programs", rev = "4af695ee601b274c0506f4d721bdb6a69384b606" }
-identity = { git = "duck://duckpond-725bcad1/forge/programs", rev = "4af695ee601b274c0506f4d721bdb6a69384b606" }
-store = { git = "duck://duckpond-725bcad1/forge/programs", rev = "4af695ee601b274c0506f4d721bdb6a69384b606" }
-identity-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "4af695ee601b274c0506f4d721bdb6a69384b606" }
-valset-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "4af695ee601b274c0506f4d721bdb6a69384b606" }
-crosspond-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "4af695ee601b274c0506f4d721bdb6a69384b606" }
-halo-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "4af695ee601b274c0506f4d721bdb6a69384b606" }
-egress-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "4af695ee601b274c0506f4d721bdb6a69384b606" }
-model-wire = { git = "duck://duckpond-725bcad1/forge/programs", rev = "4af695ee601b274c0506f4d721bdb6a69384b606" }
+borsh-json = { git = "duck://duckpond-725bcad1/forge/programs", rev = "8f59f9e08f1a7e3069f80be321d525ff851f18c0" }
+crosspond = { git = "duck://duckpond-725bcad1/forge/programs", rev = "8f59f9e08f1a7e3069f80be321d525ff851f18c0" }
+files = { git = "duck://duckpond-725bcad1/forge/programs", rev = "8f59f9e08f1a7e3069f80be321d525ff851f18c0" }
+programs-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "8f59f9e08f1a7e3069f80be321d525ff851f18c0" }
+programs-sdk = { package = "program", git = "duck://duckpond-725bcad1/forge/programs", rev = "8f59f9e08f1a7e3069f80be321d525ff851f18c0" }
+ducklink = { git = "duck://duckpond-725bcad1/forge/programs", rev = "8f59f9e08f1a7e3069f80be321d525ff851f18c0" }
+forge = { git = "duck://duckpond-725bcad1/forge/programs", rev = "8f59f9e08f1a7e3069f80be321d525ff851f18c0" }
+gitcore = { git = "duck://duckpond-725bcad1/forge/programs", rev = "8f59f9e08f1a7e3069f80be321d525ff851f18c0" }
+identity = { git = "duck://duckpond-725bcad1/forge/programs", rev = "8f59f9e08f1a7e3069f80be321d525ff851f18c0" }
+store = { git = "duck://duckpond-725bcad1/forge/programs", rev = "8f59f9e08f1a7e3069f80be321d525ff851f18c0" }
+identity-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "8f59f9e08f1a7e3069f80be321d525ff851f18c0" }
+valset-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "8f59f9e08f1a7e3069f80be321d525ff851f18c0" }
+crosspond-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "8f59f9e08f1a7e3069f80be321d525ff851f18c0" }
+halo-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "8f59f9e08f1a7e3069f80be321d525ff851f18c0" }
+egress-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "8f59f9e08f1a7e3069f80be321d525ff851f18c0" }
+model-wire = { git = "duck://duckpond-725bcad1/forge/programs", rev = "8f59f9e08f1a7e3069f80be321d525ff851f18c0" }
 
 # the rng bounds commonware-runtime 2026.9.0 depends on (a different
 # semver-major would be a different trait).

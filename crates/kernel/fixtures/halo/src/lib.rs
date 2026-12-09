@@ -170,7 +170,12 @@ mod program {
                 | Op::PlaceOn { .. }
                 | Op::Placers { .. }
                 | Op::Terms { .. }
-                | Op::Migrate { .. } => Err(lanes_only()),
+                | Op::Migrate { .. }
+                | Op::Optional { .. }
+                | Op::Grants { .. }
+                | Op::Allow { .. }
+                | Op::Attach { .. }
+                | Op::PlacersOf { .. } => Err(lanes_only()),
             }
         }
 
@@ -193,7 +198,12 @@ mod program {
                 | Ask::NodesOf { .. }
                 | Ask::Code { .. }
                 | Ask::Terms { .. }
-                | Ask::Machine { .. } => return Err(lanes_only()),
+                | Ask::Machine { .. }
+                | Ask::Codes { .. }
+                | Ask::Optional { .. }
+                | Ask::Grants { .. }
+                | Ask::Hosting { .. }
+                | Ask::PlacersOf { .. } => return Err(lanes_only()),
             };
             ctx.respond(abi::encode(&reply));
             Ok(())

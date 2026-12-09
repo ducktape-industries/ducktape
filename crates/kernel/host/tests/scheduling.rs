@@ -75,6 +75,7 @@ fn genesis(bound: bool) -> Genesis {
                 abi::encode(&halo::Genesis {
                     lanes: Vec::new(),
                     codes: Vec::new(),
+                    grants: Vec::new(),
                 }),
             ),
             founding("access", ACCESS, Vec::new()),

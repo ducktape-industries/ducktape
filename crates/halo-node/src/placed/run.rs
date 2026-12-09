@@ -18,8 +18,8 @@ use abi::kernel::awaits::Ticket;
 use abi::role::halo::{
     Arrived, BLOBS, BLOBS_PUT, BLOBS_READ, BlobsAsk, BlobsPut, BlobsRead, Capability, Event,
     FOLLOW, FollowAsk, HOLD, HTTP, HTTP_NEXT, HTTP_OPEN, INPUT, LAND, LANE, LOCK, MAX_PAGE,
-    PLACEMENT, PROCESS, PROVE, Placement, ProcessAsk, QUERY, Row, Rows, SCREEN, SECRETS, SUBMIT,
-    StreamId, WORKDIR, WorkdirAsk,
+    PLACEMENT, PROCESS, PROVE, Placement, ProcessAsk, QUERY, QUERY_AT, Row, Rows, SCREEN, SECRETS,
+    SUBMIT, StreamId, WORKDIR, WorkdirAsk,
 };
 use abi::{
     Blob, BlobId, Cause, Entry, Env, HostOp, HostReply, Invocation, Origin, Outcome, ProgramCall,
@@ -327,7 +327,7 @@ enum Needs {
 
 fn needed(target: &str, payload: &[u8]) -> Result<Needs, Refusal> {
     let needs = match target {
-        PLACEMENT | PROVE | QUERY | HOLD | LOCK | BLOBS_READ | FOLLOW => Needs::Every,
+        PLACEMENT | PROVE | QUERY | QUERY_AT | HOLD | LOCK | BLOBS_READ | FOLLOW => Needs::Every,
         HTTP | HTTP_OPEN | HTTP_NEXT => Needs::AnyOf(&[Capability::Http]),
         SECRETS => Needs::AnyOf(&[Capability::Secrets]),
         PROCESS => process_needs(&abi::decode(payload)?),
@@ -788,6 +788,7 @@ async fn answered(
             Ok(abi::encode(&()))
         }
         QUERY => super::query::asked(served, at, payload).await,
+        QUERY_AT => super::query::asked_at(served, at, payload).await,
         other => Err(Refusal::new(
             reason::UNSUPPORTED,
             format!("a placed program's host serves no {other}"),

@@ -173,3 +173,7 @@ fn assertion_parts(
         sig.to_bytes().to_vec(),
     )
 }
+
+pub fn composite_key(seed: u8) -> crate::composite::SigningKey {
+    crate::composite::SigningKey::from_bytes(&[seed; crate::composite::SECRET_LEN])
+}

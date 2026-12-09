@@ -1,8 +1,10 @@
 //! The halo as a process, `halo run`: its workspace's key and halo-node.toml, the node API on its
-//! HTTP port, until a signal stops it, and how it ended.
+//! HTTP port, until a signal stops it, and how it ended. It tells its runner its node key and its
+//! HTTP address on stdout, a line each: `key <hex>`, then `http <url>`.
 use std::net::{SocketAddr, TcpListener, UdpSocket};
 use std::sync::Arc;
 
+use commonware_cryptography::Signer as _;
 use commonware_runtime::Runner as _;
 use commonware_runtime::tokio::{Config, Runner};
 use node_home::{HaloNode, Logs, Page, Settings, Workspace};
@@ -124,6 +126,8 @@ pub fn run(
         Logs::install(&log)?;
         let signalled = node_home::signalled().map_err(said)?;
         let web = node_home::Web::start(&workspace, page, pairing);
+        let key = workspace.identity().map_err(said)?;
+        println!("key {}", abi::hex(key.public_key().as_ref()));
         println!("http {address}");
         let running = crate::serve(
             &context,

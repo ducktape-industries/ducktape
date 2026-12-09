@@ -328,6 +328,7 @@ pub(crate) mod tests {
         let lanes = halo::Genesis {
             lanes: Vec::new(),
             codes: Vec::new(),
+            grants: Vec::new(),
         };
         let validator = validators::Member {
             key: key.public_key().as_ref().to_vec(),

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use halo_node::process::Bootstrap;
+use halo_node::process::{Bootstrap, Ended};
 use node_home::service::{self, LOG, Unit};
 use node_home::{Page, Settings, Workspace};
 
@@ -133,18 +133,27 @@ fn main() -> ExitCode {
     }
     let verb = std::env::args_os().nth(1);
     let done = match verb.as_deref().and_then(OsStr::to_str) {
-        Some("confine") => confined(Confine::parse_from(std::env::args_os().skip(1))),
-        Some(halo_node::FILE_CHILD) => halo_node::answer_confined(),
+        Some("confine") => {
+            confined(Confine::parse_from(std::env::args_os().skip(1))).map_err(Ended::from)
+        }
+        Some(halo_node::FILE_CHILD) => halo_node::answer_confined().map_err(Ended::from),
         #[cfg(target_os = "macos")]
-        Some("keep") => kept(Keep::parse_from(std::env::args_os().skip(1))),
+        Some("keep") => kept(Keep::parse_from(std::env::args_os().skip(1))).map_err(Ended::from),
         _ => execute(Cli::parse()),
     };
+    if let Err(ended) = &done {
+        eprintln!("halo: {ended}");
+    }
+    ExitCode::from(exit_of(&done))
+}
+
+const ENDPOINT_LOST: u8 = 75;
+
+fn exit_of(done: &Result<(), Ended>) -> u8 {
     match done {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(said) => {
-            eprintln!("halo: {said}");
-            ExitCode::FAILURE
-        }
+        Ok(()) => 0,
+        Err(Ended::EndpointLost) => ENDPOINT_LOST,
+        Err(Ended::Failed(_)) => 1,
     }
 }
 
@@ -167,10 +176,10 @@ fn kept(asked: Keep) -> Result<(), String> {
     halo_node::keep(parent, command).map(|never| match never {})
 }
 
-fn execute(cli: Cli) -> Result<(), String> {
+fn execute(cli: Cli) -> Result<(), Ended> {
     let dir = match cli.workspace {
         Some(dir) => dir,
-        None => ducktape_home::root().map_err(|error| error.to_string())?,
+        None => ducktape_home::root().map_err(said)?,
     };
     let workspace = Workspace::at(dir);
     let flags = Settings {
@@ -188,14 +197,14 @@ fn execute(cli: Cli) -> Result<(), String> {
         joined(&workspace, node, bootstrap.owner)?;
     }
     match cli.verb {
-        Some(Verb::Service(verb)) => serviced(
+        Some(Verb::Service(verb)) => Ok(serviced(
             &workspace,
             &flags,
             &bootstrap,
             cli.web.as_deref(),
             cli.relay,
             verb,
-        ),
+        )?),
         None => {
             let page = cli.web.map(Page::Folder);
             let http = service::activated_http()?;
@@ -208,7 +217,6 @@ fn execute(cli: Cli) -> Result<(), String> {
                 cli.relay,
                 None,
             )
-            .map_err(|ended| ended.to_string())
         }
     }
 }
@@ -295,4 +303,16 @@ fn install(
 
 fn said(error: impl std::fmt::Display) -> String {
     error.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lost_endpoint_exits_apart_from_every_other_end() {
+        assert_eq!(exit_of(&Ok(())), 0);
+        assert_eq!(exit_of(&Err(Ended::EndpointLost)), ENDPOINT_LOST);
+        assert_eq!(exit_of(&Err(Ended::Failed("no owner".to_owned()))), 1);
+    }
 }
