@@ -2433,21 +2433,21 @@ mod tests {
             "secp256r1",
         ];
         assert!(Cli::try_parse_from(passkey).is_ok());
-        let composite = [
+        let mldsa = [
             "ducktape",
             "wallet",
             "consent",
             "--account",
             "18",
             "--scheme",
-            "ml_dsa44_ed25519",
+            "ml_dsa65",
         ];
         let Verb::Wallet(WalletVerb::Consent { scheme, .. }) =
-            Cli::try_parse_from(composite).unwrap().verb
+            Cli::try_parse_from(mldsa).unwrap().verb
         else {
             panic!("not a consent");
         };
-        assert_eq!(scheme, keyscheme::KeyScheme::MlDsa44Ed25519);
+        assert_eq!(scheme, keyscheme::KeyScheme::MlDsa65);
         let unknown = [
             "ducktape",
             "wallet",

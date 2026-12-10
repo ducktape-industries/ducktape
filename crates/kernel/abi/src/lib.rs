@@ -420,12 +420,13 @@ pub struct Entry {
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, Hash, BorshSerialize, BorshDeserialize, BorshSchema,
 )]
+#[borsh(use_discriminant = true)]
 pub enum Scheme {
-    Ed25519,
-    Secp256k1,
-    Secp256r1,
-    Bls12381,
-    MlDsa44Ed25519,
+    Ed25519 = 0,
+    Secp256k1 = 1,
+    Secp256r1 = 2,
+    Bls12381 = 3,
+    MlDsa65 = 5,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]

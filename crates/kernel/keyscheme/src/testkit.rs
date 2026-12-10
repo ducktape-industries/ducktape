@@ -174,6 +174,6 @@ fn assertion_parts(
     )
 }
 
-pub fn composite_key(seed: u8) -> crate::composite::SigningKey {
-    crate::composite::SigningKey::from_bytes(&[seed; crate::composite::SECRET_LEN])
+pub fn mldsa_key(seed: u8) -> crate::mldsa::SigningKey {
+    crate::mldsa::SigningKey::from_seed(&[seed; crate::mldsa::SEED_LEN])
 }

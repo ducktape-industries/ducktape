@@ -2778,9 +2778,9 @@ fn crypto_verifies_every_scheme() {
         let passkey = testkit::passkey(7);
         let p_key = testkit::passkey_pubkey(&passkey);
         let p_sig = testkit::passkey_proof(&passkey, "ducktape.test", &namespace, &message, true);
-        let composite = testkit::composite_key(7);
-        let c_key = composite.public_key();
-        let c_sig = composite.sign(&namespace, &message);
+        let mldsa = testkit::mldsa_key(7);
+        let m_key = mldsa.public_key();
+        let m_sig = mldsa.sign(&namespace, &message);
         let (b_key, b_sig) = {
             let private = Private::new(Scalar::from_u64(7));
             let public = ops::compute_public::<MinPk>(&private);
@@ -2808,9 +2808,9 @@ fn crypto_verifies_every_scheme() {
             verify(Scheme::Bls12381, &b_key, b"other", &b_sig),
             verify(Scheme::Ed25519, b"short", &message, &ed_sig),
             verify(Scheme::Bls12381, &ed_key, &message, &b_sig),
-            verify(Scheme::MlDsa44Ed25519, &c_key, &message, &c_sig),
-            verify(Scheme::MlDsa44Ed25519, &c_key, b"other", &c_sig),
-            verify(Scheme::MlDsa44Ed25519, &ed_key, &message, &ed_sig),
+            verify(Scheme::MlDsa65, &m_key, &message, &m_sig),
+            verify(Scheme::MlDsa65, &m_key, b"other", &m_sig),
+            verify(Scheme::MlDsa65, &ed_key, &message, &ed_sig),
         ];
         let verdicts = ask(&host, Layer::Confirmed, "probe", steps).await;
         let expected: Vec<Reply> = std::iter::once(HostReply::Crypto(CryptoReply::Digest(

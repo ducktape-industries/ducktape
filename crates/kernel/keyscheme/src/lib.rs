@@ -16,14 +16,14 @@
 //!   same `union_unique(ns, preimage)` bytes (see [`eth`]).
 //! - `Secp256r1`: a WebAuthn assertion envelope whose challenge is
 //!   `SHA-256(ns ‖ preimage)` (see [`webauthn`]).
-//! - `MlDsa44Ed25519`: ML-DSA-44 and Ed25519 signatures together over the same
-//!   `union_unique(ns, preimage)` bytes, both required (see [`composite`]).
+//! - `MlDsa65`: an ML-DSA-65 (FIPS 204) signature over the same
+//!   `union_unique(ns, preimage)` bytes, empty context (see [`mldsa`]).
 
 use borsh::{BorshDeserialize, BorshSerialize};
 use serde::{Deserialize, Serialize};
 
-pub mod composite;
 mod eth;
+pub mod mldsa;
 pub mod sshsig;
 #[cfg(feature = "testkit")]
 pub mod testkit;
@@ -58,7 +58,7 @@ pub enum KeyScheme {
     Secp256k1 = 1,
     /// a WebAuthn passkey. 33-byte compressed SEC1 pubkey; proof is the assertion envelope.
     Secp256r1 = 2,
-    MlDsa44Ed25519 = 4,
+    MlDsa65 = 5,
 }
 
 /// the ONE encoding a secp256k1/secp256r1 key is ever known by: compressed
@@ -79,7 +79,7 @@ impl KeyScheme {
             KeyScheme::Ed25519 => 0,
             KeyScheme::Secp256k1 => 1,
             KeyScheme::Secp256r1 => 2,
-            KeyScheme::MlDsa44Ed25519 => 4,
+            KeyScheme::MlDsa65 => 5,
         }
     }
 
@@ -89,7 +89,7 @@ impl KeyScheme {
             0 => Some(KeyScheme::Ed25519),
             1 => Some(KeyScheme::Secp256k1),
             2 => Some(KeyScheme::Secp256r1),
-            4 => Some(KeyScheme::MlDsa44Ed25519),
+            5 => Some(KeyScheme::MlDsa65),
             _ => None,
         }
     }
@@ -102,7 +102,7 @@ impl KeyScheme {
             abi::Scheme::Secp256k1 => Some(KeyScheme::Secp256k1),
             abi::Scheme::Secp256r1 => Some(KeyScheme::Secp256r1),
             abi::Scheme::Bls12381 => None,
-            abi::Scheme::MlDsa44Ed25519 => Some(KeyScheme::MlDsa44Ed25519),
+            abi::Scheme::MlDsa65 => Some(KeyScheme::MlDsa65),
         }
     }
 
@@ -111,7 +111,7 @@ impl KeyScheme {
             KeyScheme::Ed25519 => abi::Scheme::Ed25519,
             KeyScheme::Secp256k1 => abi::Scheme::Secp256k1,
             KeyScheme::Secp256r1 => abi::Scheme::Secp256r1,
-            KeyScheme::MlDsa44Ed25519 => abi::Scheme::MlDsa44Ed25519,
+            KeyScheme::MlDsa65 => abi::Scheme::MlDsa65,
         }
     }
 
@@ -129,7 +129,7 @@ impl KeyScheme {
             KeyScheme::Secp256r1 => {
                 is_canonical_sec1 && p256::ecdsa::VerifyingKey::from_sec1_bytes(pubkey).is_ok()
             }
-            KeyScheme::MlDsa44Ed25519 => composite::wellformed(pubkey),
+            KeyScheme::MlDsa65 => mldsa::wellformed(pubkey),
         }
     }
 
@@ -146,7 +146,7 @@ impl KeyScheme {
             KeyScheme::Ed25519 => verify_ed25519(pubkey, ns, preimage, proof),
             KeyScheme::Secp256k1 => eth::verify_personal_sign(pubkey, ns, preimage, proof),
             KeyScheme::Secp256r1 => webauthn::verify_assertion(pubkey, ns, preimage, proof),
-            KeyScheme::MlDsa44Ed25519 => composite::verify(pubkey, ns, preimage, proof),
+            KeyScheme::MlDsa65 => mldsa::verify(pubkey, ns, preimage, proof),
         }
     }
 }
@@ -184,7 +184,7 @@ mod tests {
         KeyScheme::Ed25519,
         KeyScheme::Secp256k1,
         KeyScheme::Secp256r1,
-        KeyScheme::MlDsa44Ed25519,
+        KeyScheme::MlDsa65,
     ];
 
     /// an SSH key is an `Ed25519` member like any other: its `ssh-keygen -Y
@@ -217,12 +217,19 @@ mod tests {
         assert_eq!(KeyScheme::Ed25519.tag(), 0);
         assert_eq!(KeyScheme::Secp256k1.tag(), 1);
         assert_eq!(KeyScheme::Secp256r1.tag(), 2);
-        assert_eq!(KeyScheme::MlDsa44Ed25519.tag(), 4);
+        assert_eq!(KeyScheme::MlDsa65.tag(), 5);
         for s in ALL {
             assert_eq!(KeyScheme::from_tag(s.tag()), Some(s));
         }
         assert_eq!(KeyScheme::from_tag(3), None);
+        assert_eq!(KeyScheme::from_tag(4), None);
         assert_eq!(KeyScheme::from_tag(255), None);
+    }
+
+    #[test]
+    fn abi_and_key_scheme_tags_coincide() {
+        assert!(borsh::from_slice::<abi::Scheme>(&[4]).is_err());
+        assert_eq!(borsh::to_vec(&abi::Scheme::MlDsa65).unwrap(), vec![5]);
     }
 
     #[test]
@@ -233,6 +240,7 @@ mod tests {
             assert_eq!(borsh::to_vec(&s).unwrap(), vec![s.tag()]);
         }
         assert!(borsh::from_slice::<KeyScheme>(&[3]).is_err());
+        assert!(borsh::from_slice::<KeyScheme>(&[4]).is_err());
     }
 
     #[test]
@@ -242,7 +250,7 @@ mod tests {
             abi::Scheme::Secp256k1,
             abi::Scheme::Secp256r1,
             abi::Scheme::Bls12381,
-            abi::Scheme::MlDsa44Ed25519,
+            abi::Scheme::MlDsa65,
         ];
         for scheme in schemes {
             let Some(key) = KeyScheme::from_scheme(scheme) else {
@@ -256,15 +264,15 @@ mod tests {
     }
 
     #[test]
-    fn composite_verifies_through_its_scheme() {
-        let signer = crate::testkit::composite_key(7);
+    fn mldsa_verifies_through_its_scheme() {
+        let signer = crate::testkit::mldsa_key(7);
         let pk = signer.public_key();
         let preimage = b"chain|scheme|newkey|gen";
         let proof = signer.sign(NS, preimage);
-        assert!(KeyScheme::MlDsa44Ed25519.pubkey_wellformed(&pk));
-        assert!(KeyScheme::MlDsa44Ed25519.verify(&pk, NS, preimage, &proof));
-        assert!(!KeyScheme::MlDsa44Ed25519.verify(&pk, OTHER_NS, preimage, &proof));
-        assert!(!KeyScheme::MlDsa44Ed25519.verify(&pk, NS, b"other", &proof));
+        assert!(KeyScheme::MlDsa65.pubkey_wellformed(&pk));
+        assert!(KeyScheme::MlDsa65.verify(&pk, NS, preimage, &proof));
+        assert!(!KeyScheme::MlDsa65.verify(&pk, OTHER_NS, preimage, &proof));
+        assert!(!KeyScheme::MlDsa65.verify(&pk, NS, b"other", &proof));
         assert!(!KeyScheme::Ed25519.verify(&pk, NS, preimage, &proof));
     }
 
@@ -282,7 +290,7 @@ mod tests {
         // wrong scheme for the same bytes is a categorical no.
         assert!(!KeyScheme::Secp256k1.verify(pk, NS, preimage, &proof));
         assert!(!KeyScheme::Secp256r1.verify(pk, NS, preimage, &proof));
-        assert!(!KeyScheme::MlDsa44Ed25519.verify(pk, NS, preimage, &proof));
+        assert!(!KeyScheme::MlDsa65.verify(pk, NS, preimage, &proof));
         // a 63-byte proof is not an ed25519 signature.
         assert!(!KeyScheme::Ed25519.verify(pk, NS, preimage, &proof[..63]));
     }
