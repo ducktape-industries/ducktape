@@ -1,6 +1,6 @@
 //! A machine's build cache in lines: a manifest names a line's layers, each a passed run's upper,
-//! never changed (on macOS an APFS clone of the line's one layer), folded by hard links into one as
-//! soon as another stacks on it; a run leaves room to run again, a first run the most any run took.
+//! never changed (on macOS one layer, cloned for one run at a time at the line's one lent path), folded
+//! by hard links into one as soon as another stacks on it; a run leaves room to run again, a first run the most any run took.
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
@@ -22,6 +22,7 @@ const MANIFEST_WRITING: &str = "manifest.new";
 const FOLDING: &str = "folding";
 const UPPER: &str = "upper";
 const WORK: &str = "work";
+const LENT: &str = "lent";
 const MARKS: [&str; 2] = ["user.overlay.", "trusted.overlay."];
 
 pub struct Cache {
@@ -97,7 +98,15 @@ pub struct Lease {
     layers: Vec<u64>,
     run: PathBuf,
     need: Need,
+    lent: Lent,
     pub overlay: Overlay,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lent {
+    Own,
+    Line,
+    Beside,
 }
 
 enum Need {
@@ -125,6 +134,7 @@ pub enum Unadded {
     Full,
     /// The run only read its line.
     Read,
+    Beside,
 }
 
 /// What a fold left in its line.
@@ -183,6 +193,7 @@ enum Keep {
 enum Upper {
     Failed,
     Read,
+    Beside,
     Measured(u64),
 }
 
@@ -255,6 +266,7 @@ fn taken(line: &Line, lease: &Lease, upper: Upper, open: bool) -> Take {
     match (upper, reset_since_leased, open) {
         (Upper::Failed, _, _) => Take::Skip(Unadded::Failed),
         (Upper::Read, _, _) => Take::Skip(Unadded::Read),
+        (Upper::Beside, _, _) => Take::Skip(Unadded::Beside),
         (Upper::Measured(_), true, _) => Take::Skip(Unadded::Reset),
         (Upper::Measured(_), false, false) => Take::Skip(Unadded::Full),
         (Upper::Measured(bytes), false, true) => Take::Add(bytes),
@@ -327,6 +339,10 @@ impl Line {
 
     fn layer(&self, number: u64) -> PathBuf {
         self.dir.join(LAYERS).join(named(number))
+    }
+
+    fn lent(&self) -> PathBuf {
+        self.dir.join(LENT)
     }
 
     fn lowers(&self) -> Vec<PathBuf> {
@@ -572,26 +588,30 @@ impl Cache {
         let generation = held.manifest.generation;
         let lowers = held.lowers();
         drop(held);
-        let first_run = match layers.is_empty() {
+        let own = run.join(UPPER);
+        let laid = match self.stacking {
+            Stacking::Overlay => match fs::create_dir(&own) {
+                Ok(()) => Ok((lowers, own, Lent::Own)),
+                Err(error) => Err(said(&own)(error)),
+            },
+            Stacking::Clone => {
+                let held = line.lock().map_err(poisoned)?;
+                let laid = lent_or_beside(lowers.last(), held.lent(), own);
+                drop(held);
+                laid.map(|(upper, lent)| (Vec::new(), upper, lent))
+            }
+        };
+        let (lowers, upper, lent) = match laid {
+            Ok(laid) => laid,
+            Err(error) => return given_up(&line, &layers, &run, None, error),
+        };
+        let first_run = match layers.is_empty() || lent == Lent::Beside {
             true => self.room_for_a_first_run(&key, free),
             false => Ok(()),
         };
         if let Err(error) = first_run {
-            let retired = line.lock().map_err(poisoned)?.unleased(&layers);
-            all_removed(&retired)?;
-            removed(&run)?;
-            return Err(error);
-        }
-        let upper = run.join(UPPER);
-        let (lowers, laid) = match self.stacking {
-            Stacking::Overlay => (lowers, fs::create_dir(&upper).map_err(said(&upper))),
-            Stacking::Clone => (Vec::new(), cloned(lowers.last(), &upper)),
-        };
-        if let Err(error) = laid {
-            let retired = line.lock().map_err(poisoned)?.unleased(&layers);
-            all_removed(&retired)?;
-            removed(&run)?;
-            return Err(error);
+            let lent_at = (lent == Lent::Line).then_some(upper.as_path());
+            return given_up(&line, &layers, &run, lent_at, error);
         }
         let need = match self.stacking {
             Stacking::Overlay => Need::Upper,
@@ -609,6 +629,7 @@ impl Cache {
             layers,
             run,
             need,
+            lent,
             overlay,
         })
     }
@@ -626,10 +647,11 @@ impl Cache {
     ) -> Result<Ended, String> {
         let line = self.line(&lease.line)?;
         let upper = &lease.overlay.upper;
-        let kept = match (passed, lease.writes) {
-            (false, _) => Ok(Upper::Failed),
-            (true, false) => Ok(Upper::Read),
-            (true, true) => (size(upper, &mut BTreeSet::new()))
+        let kept = match (passed, lease.lent, lease.writes) {
+            (false, _, _) => Ok(Upper::Failed),
+            (true, Lent::Beside, _) => Ok(Upper::Beside),
+            (true, _, false) => Ok(Upper::Read),
+            (true, _, true) => (size(upper, &mut BTreeSet::new()))
                 .map(Upper::Measured)
                 .map_err(said(upper)),
         };
@@ -663,6 +685,11 @@ impl Cache {
             Ok((_, room)) => room.clone(),
             Err(_) => Ok(0),
         };
+        let returned = match (lease.lent, &released) {
+            (Lent::Line, Ok((Released::Added(_), _))) => Ok(()),
+            (Lent::Line, _) => returned(upper, &lease.run),
+            (Lent::Own | Lent::Beside, _) => Ok(()),
+        };
         to_remove.extend(held.unleased(&lease.layers));
         drop(held);
         to_remove.push(lease.run);
@@ -675,6 +702,7 @@ impl Cache {
             Err(_) => Ok(None),
         };
         all_removed(&to_remove)?;
+        returned?;
         let emptied = room?.emptied;
         let fold = fold?;
         released.map(|(released, _)| Ended {
@@ -800,7 +828,7 @@ fn added(
         Stacking::Clone => std::mem::replace(&mut manifest.layers, vec![added]),
     };
     if let Err(error) = held.written(&manifest) {
-        to_remove.push(layer);
+        fs::rename(&layer, upper).map_err(said(&layer))?;
         return Err(error);
     }
     held.manifest = manifest;
@@ -808,11 +836,47 @@ fn added(
     Ok(number)
 }
 
-fn cloned(top: Option<&PathBuf>, upper: &Path) -> Result<(), String> {
-    match top {
-        Some(top) => clonefile(top, upper).map_err(said(upper)),
-        None => fs::create_dir(upper).map_err(said(upper)),
+fn lent_or_beside(
+    top: Option<&PathBuf>,
+    lent: PathBuf,
+    own: PathBuf,
+) -> Result<(PathBuf, Lent), String> {
+    let laid = match top {
+        Some(top) => clonefile(top, &lent),
+        None => fs::create_dir(&lent),
+    };
+    match laid {
+        Ok(()) => Ok((lent, Lent::Line)),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => match fs::create_dir(&own) {
+            Ok(()) => Ok((own, Lent::Beside)),
+            Err(error) => Err(said(&own)(error)),
+        },
+        Err(error) => {
+            removed(&lent)?;
+            Err(said(&lent)(error))
+        }
     }
+}
+
+fn returned(lent: &Path, run: &Path) -> Result<(), String> {
+    fs::rename(lent, run.join(UPPER)).map_err(said(lent))
+}
+
+fn given_up(
+    line: &Mutex<Line>,
+    layers: &[u64],
+    run: &Path,
+    lent: Option<&Path>,
+    error: String,
+) -> Result<Lease, String> {
+    let mut held = line.lock().map_err(poisoned)?;
+    let given_back = lent.map_or(Ok(()), removed);
+    let retired = held.unleased(layers);
+    drop(held);
+    given_back?;
+    all_removed(&retired)?;
+    removed(run)?;
+    Err(error)
 }
 
 #[cfg(target_os = "macos")]

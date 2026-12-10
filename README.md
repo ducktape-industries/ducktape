@@ -1380,7 +1380,14 @@ after. A run stacks the line's layers, the newest on top, under an overlay of
 its own whose upper layer only it writes. When the run passes, writes its line
 and a mount takes one more layer, the host renames that upper onto the line as
 its top layer; the upper of a failed run, or of one whose `writes` is false, is
-dropped. As soon as one layer lies on another, the host folds the line's layers
+dropped. A run sees its line at one path in every run, since a build records
+absolute paths into what it caches (clang's module cache, cargo's fingerprints):
+on Linux the overlay is mounted at the same place inside each run; on macOS, which
+has no overlay, a line keeps one layer, and a run starts from a copy-on-write
+clone of it (APFS `clonefile`) laid at the line's own `lent` folder, which a
+passed run that writes its line makes the new layer. One run of a line holds that
+folder at a time; a run of the line that starts while another holds it builds
+from nothing in a folder of its own, of which the cache keeps nothing. As soon as one layer lies on another, the host folds the line's layers
 by hard links into one, apart from any run, so what a newer layer hides or
 whites out leaves the disk and the line keeps only what its next run starts
 from; a run that passes meanwhile adds its layer on top, and the fold folds it

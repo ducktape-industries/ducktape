@@ -759,10 +759,12 @@ fn a_mac_run_starts_from_a_clone_of_its_lines_layer_and_a_passed_run_replaces_it
     let first = cache.lease(7, &Caching::Requesters).unwrap();
     assert!(first.overlay.lowers.is_empty());
     put(&first.overlay.upper.join("registry/crate"), "bytes");
+    let lent = first.overlay.upper.clone();
     let ended = cache.release(first, true).unwrap();
     assert_eq!(ended.released, Released::Added(0));
     let second = cache.lease(7, &Caching::Requesters).unwrap();
     assert!(second.overlay.lowers.is_empty());
+    assert_eq!(second.overlay.upper, lent);
     let crate_at = second.overlay.upper.join("registry/crate");
     assert_eq!(text(&crate_at).as_deref(), Some("bytes"));
     put(&crate_at, "changed");
@@ -771,6 +773,7 @@ fn a_mac_run_starts_from_a_clone_of_its_lines_layer_and_a_passed_run_replaces_it
     assert_eq!(ended.released, Released::Added(1));
     let third = cache.lease(7, &Caching::Requesters).unwrap();
     let upper = &third.overlay.upper;
+    assert_eq!(upper, &lent);
     assert_eq!(
         text(&upper.join("registry/crate")).as_deref(),
         Some("changed")
@@ -790,4 +793,77 @@ fn a_mac_run_starts_from_a_clone_of_its_lines_layer_and_a_passed_run_replaces_it
         .collect();
     assert_eq!(numbers, [1]);
     assert!(!held.layer(0).exists());
+}
+
+#[test]
+fn a_mac_line_is_lent_at_one_path_to_one_run_at_a_time_and_a_run_beside_it_keeps_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = Cache {
+        stacking: Stacking::Clone,
+        ..Cache::open(root.path()).unwrap()
+    };
+    let first = cache.lease(7, &writing("a")).unwrap();
+    let lent = first.overlay.upper.clone();
+    put(&lent.join("target/a"), "held");
+    let beside = cache.lease(7, &writing("a")).unwrap();
+    assert_ne!(beside.overlay.upper, lent);
+    assert_eq!(fs::read_dir(&beside.overlay.upper).unwrap().count(), 0);
+    put(&beside.overlay.upper.join("target/a"), "beside");
+    let ended = cache.release(beside, true).unwrap();
+    assert_eq!(ended.released, Released::Unadded(Unadded::Beside));
+    assert_eq!(layers_of(&cache, "a"), 0);
+    assert_eq!(text(&lent.join("target/a")).as_deref(), Some("held"));
+    let ended = cache.release(first, false).unwrap();
+    assert_eq!(ended.released, Released::Unadded(Unadded::Failed));
+    assert!(!lent.exists());
+    let again = cache.lease(7, &writing("a")).unwrap();
+    assert_eq!(again.overlay.upper, lent);
+    put(&again.overlay.upper.join("target/a"), "passed");
+    let ended = cache.release(again, true).unwrap();
+    assert_eq!(ended.released, Released::Added(0));
+    assert!(!lent.exists());
+    assert_eq!(layers_of(&cache, "a"), 1);
+}
+
+#[test]
+fn a_mac_line_lent_when_its_halo_stopped_is_lent_again_once_the_cache_opens() {
+    let root = tempfile::tempdir().unwrap();
+    let cloning = |cache: Cache| Cache {
+        stacking: Stacking::Clone,
+        ..cache
+    };
+    let cache = cloning(Cache::open(root.path()).unwrap());
+    let stopped = cache.lease(7, &writing("a")).unwrap();
+    let lent = stopped.overlay.upper.clone();
+    put(&lent.join("target/a"), "half");
+    drop(stopped);
+    drop(cache);
+    let cache = cloning(Cache::open(root.path()).unwrap());
+    let next = cache.lease(7, &writing("a")).unwrap();
+    assert_eq!(next.overlay.upper, lent);
+    assert!(text(&lent.join("target/a")).is_none());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_mac_run_beside_its_lines_holder_builds_from_nothing_so_it_makes_room_as_a_first_run_does() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = Cache::open(root.path()).unwrap();
+    written_into(&cache, "a", 1);
+    written_into(&cache, "b", 2);
+    (cache.line(&line_of(7, "b")).unwrap().lock().unwrap())
+        .manifest
+        .room_a_first_run_took = 1;
+    let holder = cache.lease(7, &writing("a")).unwrap();
+    assert_eq!(holder.lent, Lent::Line);
+    let beside = cache.leased_with(7, &writing("a"), || Ok(0)).unwrap();
+    assert_eq!(beside.lent, Lent::Beside);
+    assert_eq!(
+        layers_of(&cache, "b"),
+        0,
+        "b emptied for a run from nothing"
+    );
+    assert_eq!(layers_of(&cache, "a"), 1, "a is held");
+    cache.release(beside, false).unwrap();
+    cache.release(holder, false).unwrap();
 }

@@ -178,6 +178,9 @@ fn cached(released: Result<Ended, String>) -> String {
         Released::Unadded(Unadded::Read) => {
             "the cache keeps nothing of this run: it only read its line".to_owned()
         }
+        Released::Unadded(Unadded::Beside) => {
+            "the cache keeps nothing of this run: another run of its line held the line's folder, so it built from nothing beside it".to_owned()
+        }
         Released::Unadded(Unadded::Full) => {
             "the cache keeps nothing of this run: its line holds as many layers as a mount takes".to_owned()
         }
