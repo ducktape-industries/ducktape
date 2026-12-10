@@ -267,10 +267,6 @@ impl Processes {
                     .await?;
                 Ok(abi::encode(&started))
             }
-            ProcessAsk::ConfinedWriting(_) => Err(Refusal::new(
-                reason::INVALID_INPUT,
-                "a run writes only its own folders, so an offer names none for runs to write",
-            )),
             ProcessAsk::Next { id, every_ms } => {
                 let waited = self
                     .waited(service, id, every_ms, kept_without_modes)

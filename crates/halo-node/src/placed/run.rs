@@ -367,9 +367,7 @@ fn workdir_needs(ask: &WorkdirAsk) -> Needs {
 
 fn process_needs(ask: &ProcessAsk) -> Needs {
     match ask {
-        ProcessAsk::Confined(_) | ProcessAsk::ConfinedWriting(_) | ProcessAsk::Held { .. } => {
-            Needs::AnyOf(&[Capability::Process])
-        }
+        ProcessAsk::Confined(_) | ProcessAsk::Held { .. } => Needs::AnyOf(&[Capability::Process]),
         ProcessAsk::Run { .. }
         | ProcessAsk::Start { .. }
         | ProcessAsk::RunWithin { .. }
@@ -822,7 +820,7 @@ async fn process_asked(
 ) -> Result<Vec<u8>, Refusal> {
     let ask: ProcessAsk = abi::decode(payload)?;
     let placing = match &ask {
-        ProcessAsk::Confined(_) | ProcessAsk::ConfinedWriting(_) => placing,
+        ProcessAsk::Confined(_) => placing,
         ProcessAsk::Run { .. }
         | ProcessAsk::Start { .. }
         | ProcessAsk::Next { .. }
