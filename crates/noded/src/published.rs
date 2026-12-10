@@ -6,7 +6,7 @@ use crate::{Error, Result};
 
 pub const PUBLISHER: &str = "https://dl.ducktape.industries";
 
-pub const CLIENTS: [&str; 3] = ["desktop-stable", "desktop-nightly", "phone"];
+pub const CLIENTS: [&str; 2] = ["desktop-stable", "phone"];
 
 pub fn client_record(contract: u32, client: &str) -> String {
     format!("contract/{contract}/{client}.json")
@@ -110,8 +110,8 @@ mod tests {
     #[test]
     fn each_client_has_one_record_path_per_contract() {
         assert_eq!(
-            client_record(11, "desktop-nightly"),
-            "contract/11/desktop-nightly.json"
+            client_record(11, "desktop-stable"),
+            "contract/11/desktop-stable.json"
         );
     }
 }

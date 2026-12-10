@@ -1494,8 +1494,7 @@ A roll never cuts people off from the network: `ducktape roll R` stamps a new
 contract at R only once every client channel has published a build that speaks
 it. Before it stamps, it reads `contract/<contract>/<client>.json` at
 `--clients` (the ducktape publisher, `https://dl.ducktape.industries`, unless
-named) for each of `noded::CLIENTS`: `desktop-stable`, `desktop-nightly` and
-`phone`; the web app needs no record, since each node release carries the page it
+named) for each of `noded::CLIENTS`: `desktop-stable` and `phone`; the web app needs no record, since each node release carries the page it
 serves. Each is a JSON object whose `client` and
 `contract` name that channel and that contract. While any of them is missing or
 names something else, the roll is refused, naming each one. A node behind R

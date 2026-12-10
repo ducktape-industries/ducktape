@@ -14,23 +14,18 @@ scripts back a `make` target; see the repository `Makefile`.
 
 ## A ducktape release
 
-`.forge/workflows/release-ducktape.toml` runs on a forge `Trigger` at the
-head of core's `stable` branch. `stable` is protected and takes no direct
-push: a release is cut by a forge change into `stable`, opened from a `main`
-commit or from a port branch made from `stable`'s head. forge's merge line
-squashes the change onto `stable`, runs the statuses core requires on that
-commit and lands it once they pass. The squash is a new commit whose tree is
-the source merged onto `stable`'s head, which is the source's own tree when
-the source holds everything `stable` does, so the release is triggered at
-`stable`'s new head, not at the source commit. A node release builds only the node: no build names a programs
-pack, and a setup-mode founding takes the pack its release channel's
-`release.json` names at that time, by its sha256 (README § Run a node). Its
-`programs` check builds nothing: it takes the pack and record the nightly
-publishes (`PROGRAMS_CHANNEL`, `https://dl.ducktape.industries/ducktape/nightly`)
-and checks the pack against the sha256 its name holds, so this release's
-`release.json` names the nightly's pack. Each platform's check builds `ducktape`
-with `DUCKTAPE_PUBLISHED` (`https://dl.ducktape.industries/ducktape`) naming the
-channel it founds from, and stamps `ducktape` and `halo` with `DUCKTAPE_COMMIT`,
+`.forge/workflows/release-ducktape-stable.toml` runs on a forge `Dispatch` of
+`stable` at a core `main` commit, and a cut release is stable: nothing
+promotes it and nothing builds it again. A setup-mode founding takes the pack
+its release channel's `release.json` names at that time, by its sha256 (README
+§ Run a node). The `programs` check packs programs at `PROGRAMS_REV` (`main`):
+it runs that checkout's `tools/release-pack.sh`, which packs chief-main's board
+at the commit programs' `tools/release-pack.pins` names (the catalog's one
+`packed` program), builds the founding (`make -j"$(nproc)" wasm-founding
+PACKED=`) and packs that folder's contents as a zstd tar named by its sha256,
+`programs-<sha256>.tar.zst`, taking cargo's sources from `CARGO_HOME`. Each
+platform's check builds `ducktape` with `DUCKTAPE_PUBLISHED`
+(`https://dl.ducktape.industries/ducktape`) naming the channel it founds from, and stamps `ducktape` and `halo` with `DUCKTAPE_COMMIT`,
 the core commit it builds, which their `--version` and the node's `/v1/health`
 name. The `web` check packs the web app as a zstd tar named by
 its sha256, `web-<sha256>.tar.zst`, and each build names it in `DUCKTAPE_WEB_URL`
@@ -53,7 +48,7 @@ changing what is built.
 
 | check | runs on | output |
 |---|---|---|
-| `programs` | a compute machine (forge's CI, toolchain `rust-1.96.1`) | `programs-<sha256>.tar.zst`, `programs.sha256`, `release.json` (this core commit and its time, and the programs and board commits and pack name of the nightly's record) |
+| `programs` | a compute machine (forge's CI, toolchain `rust-1.96.1`) | `programs-<sha256>.tar.zst`, `programs.sha256`, `release.json` (this core commit and its time, and the programs and board commits and pack name of the pack it made) |
 | `web` | a compute machine, with the host's `brotli` | `web-<sha256>.tar.zst` (app `ops/web/build.sh` at the app commit `ops/app/APP_REV` names, the one the desktop install takes), `web.sha256` |
 | `linux-x86_64` | a compute machine, linked by the toolchain's zig against glibc 2.28 (`<toolchain>/bin/x86_64-linux-gnu.2.28-cc`, `toolchain/install`), so it runs on any glibc from 2.28 on | `ducktape-linux-x86_64` and `halo-linux-x86_64` (the halo binary, `halo-bin`), each with its `.sha256`; either runs as git-remote-duck when called by that name |
 | `linux-aarch64` | a compute machine, built the same way against glibc 2.28 (`<toolchain>/bin/aarch64-linux-gnu.2.28-cc`) | `ducktape-linux-aarch64` and `halo-linux-aarch64`, each with its `.sha256` |
@@ -68,24 +63,13 @@ A compute run reads none of its machine user's home, so a host's `git duck login
 rerun of an older commit changes nothing. `ducktape.industries/start` links
 each binary at `DUCKTAPE_PUBLISHED` by those names.
 
-The nightly is `.forge/workflows/release-ducktape-nightly.toml`: the same
-checks on chief's daily forge `Dispatch` of `nightly` at `main`, except that its
-`programs` check packs programs, beside the node builds rather than before them.
-It fetches programs at `PROGRAMS_REV` (`main`) and runs that checkout's
-`tools/release-pack.sh`, which packs chief-main's board at the commit
-programs' `tools/release-pack.pins` names (the catalog's one `packed`
-program), builds the founding (`make -j"$(nproc)" wasm-founding PACKED=`) and
-packs that folder's contents as a zstd tar named by its sha256,
-`programs-<sha256>.tar.zst`. It compiles cold in a mktemp of its own and takes
-cargo's sources from `CARGO_HOME`. `APP_REV` is
-`origin/main` and `DUCKTAPE_PUBLISHED`
-`https://dl.ducktape.industries/ducktape/nightly`, so each nightly binary founds
-from the newest pack published there. Its `mirror` runs with `CHANNEL`
-`nightly` and uploads under `ducktape/nightly/`, leaving the hand release
-under `ducktape/` as it is. Each mirror writes the binaries' urls, sha256s and
-sizes into the `release.json` it publishes, and the download page
-(`https://dl.ducktape.industries/app/index.html`) lists both releases beside
-the app's channels.
+The stable release's `mirror` runs with `CHANNEL` `stable` and uploads under
+`ducktape/`. Each mirror writes the binaries' urls, sha256s and sizes into the
+`release.json` it publishes, and the download page
+(`https://dl.ducktape.industries/app/index.html`) lists the stable and
+development releases beside the app's channels. Nothing publishes under
+`ducktape/nightly/` any more: the nightly became the stable release (spec page
+1796825384), and its last release stays there for the nodes built for it.
 
 The development channel, `ducktape/development/`, is put together from two
 workflows. programs' `release-pack-development.toml` packs programs at a `development`

@@ -1,9 +1,10 @@
-# A ducktape release, by hand (actions Trigger at the head of stable, which moves only by a change into it): the nightly's programs pack and record taken by hash, the web app a node serves packed once, and the node for each platform, which founds from the pack its channel names, each kept as its check's outputs.
-# macos-aarch64 is a compute run on the Mac release slot (mac-release); mirror is the signer's ducktape-mirror, which puts them at DUCKTAPE_PUBLISHED (ops/README.md § A ducktape release).
-name = "release-ducktape"
+# The node's stable release: a Dispatch of "stable" at core's main packs programs' and app's main and builds the node, which founds from the pack its channel names, all under DUCKTAPE_PUBLISHED's ducktape/.
+# A cut release is stable: nothing promotes it and nothing builds it again; mirror is the signer's ducktape-mirror with CHANNEL stable (ops/README.md § A ducktape release).
+name = "release-ducktape-stable"
 
 [on]
-trigger = true
+dispatch = ["stable"]
+trigger = false
 supersede = "unstarted"
 
 [notify]
@@ -13,10 +14,15 @@ channel = "ci"
 id = "programs"
 runs-on = ["pods", "trusted"]
 image = "rust-1.96.1"
-steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.sh released-programs \"$OUT\""]
+steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.sh programs \"$OUT\""]
 
 [jobs.env]
-PROGRAMS_CHANNEL = "https://dl.ducktape.industries/ducktape/nightly"
+DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape"
+PROGRAMS_REPO = "duck://duckpond-725bcad1/forge/programs"
+PROGRAMS_REV = "main"
+GIT_CONFIG_COUNT = "1"
+GIT_CONFIG_KEY_0 = "duck.duckpond-725bcad1.node"
+GIT_CONFIG_VALUE_0 = "https://duckpond.ducktape.industries"
 
 [[jobs]]
 id = "web"
@@ -27,6 +33,7 @@ steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.s
 [jobs.env]
 DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape"
 APP_REPO = "duck://duckpond-725bcad1/forge/app"
+APP_REV = "origin/main"
 GIT_CONFIG_COUNT = "1"
 GIT_CONFIG_KEY_0 = "duck.duckpond-725bcad1.node"
 GIT_CONFIG_VALUE_0 = "https://duckpond.ducktape.industries"
@@ -73,3 +80,6 @@ runs-on = ["sign:dev.ducktape.app"]
 runners = [63]
 needs = ["programs", "web", "linux-x86_64", "linux-aarch64", "macos-aarch64"]
 steps = ["ducktape-mirror"]
+
+[jobs.env]
+CHANNEL = "stable"
