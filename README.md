@@ -34,8 +34,8 @@ make install-node
 This puts the `ducktape` binary in `~/.cargo/bin`, with `git-remote-duck` and
 `git-duck` linked to it: `ducktape` and `halo` run as git's remote helper for
 `duck://` links (crates/git-remote-duck) when they are called by either name.
-`make install` also delegates the desktop installation to the pinned checkout
-of forge's `app`. The clone and that checkout need git-remote-duck on `PATH`;
+`make install` also installs the desktop app at the commit forge's `app`
+`main` names when it runs, the app commit a release's web check builds. The clone and that checkout need git-remote-duck on `PATH`;
 any link of that name to a released `ducktape` does.
 
 On Linux GNU targets, the node binary links jemalloc for Rust and native

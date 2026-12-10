@@ -6,7 +6,8 @@ scripts back a `make` target; see the repository `Makefile`.
 ## Desktop app
 
 - `app/` — `install.sh` (`make install-app`) installs the desktop app at the
-  immutable revision `app/APP_REV` names, from its own repository
+  commit forge's `app` `main` names when it runs, the app commit a release's
+  `web` check builds, from its own repository
   (forge's `app`, `duck://duckpond-725bcad1/forge/app`, with git-remote-duck
   on `PATH`);
   `install-test.sh` holds that contract.
@@ -52,7 +53,7 @@ changing what is built.
 | check | runs on | output |
 |---|---|---|
 | `programs` | a compute machine (forge's CI, toolchain `rust-1.96.1`) | `programs-<sha256>.tar.zst`, `programs.sha256`, `release.json` (this core commit and its time, and the programs commit and pack name of the pack it made) |
-| `web` | a compute machine, with the host's `brotli` | `web-<sha256>.tar.zst` (app `ops/web/build.sh` at the app commit `ops/app/APP_REV` names, the one the desktop install takes), `web.sha256`, `app.commit` (the app commit it packed, which each platform check builds `ducktape-found` from) |
+| `web` | a compute machine, with the host's `brotli` | `web-<sha256>.tar.zst` (app `ops/web/build.sh` at the app commit `APP_REV` names, `origin/main` in each release workflow), `web.sha256`, `app.commit` (the app commit it packed, which each platform check builds `ducktape-found` from) |
 | `linux-x86_64` | a compute machine, linked by the toolchain's zig against glibc 2.28 (`<toolchain>/bin/x86_64-linux-gnu.2.28-cc`, `toolchain/install`), so it runs on any glibc from 2.28 on | `ducktape-linux-x86_64` and `halo-linux-x86_64` (the halo binary, `halo-bin`), each with its `.sha256`, either of which runs as git-remote-duck when called by that name; `ducktape-found-linux-x86_64` (the founding CLI, app `crates/found`) with its `.sha256` |
 | `linux-aarch64` | a compute machine, built the same way against glibc 2.28 (`<toolchain>/bin/aarch64-linux-gnu.2.28-cc`) | `ducktape-linux-aarch64`, `halo-linux-aarch64` and `ducktape-found-linux-aarch64`, each with its `.sha256` |
 | `macos-aarch64` | the Mac release slot: a compute run wanting `mac-release`, which only the mac-ci VM's reserved slot 101 carries, confined by Seatbelt | `ducktape-macos-aarch64`, `halo-macos-aarch64` and `ducktape-found-macos-aarch64`, each with its `.sha256` |

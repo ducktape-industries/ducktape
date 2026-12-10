@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# A ducktape release's builds: `ops/release-ducktape.sh programs <out>` packs the programs a founding unpacks, `released-programs <out>` takes the pack and record PROGRAMS_CHANNEL publishes, `web <out>` packs the web app a node serves from the app commit APP_REV names, else ops/app/APP_REV, and `<target> <out>` builds the node and halo for one target, each stamped with the core commit it builds (DUCKTAPE_COMMIT), and ducktape-found, the founding CLI, from the app commit the web pack was built at (its app.commit), their paths neutral (ops/neutral-paths.sh) and checked in each binary.
+# A ducktape release's builds: `ops/release-ducktape.sh programs <out>` packs the programs a founding unpacks, `released-programs <out>` takes the pack and record PROGRAMS_CHANNEL publishes, `web <out>` packs the web app a node serves from the app commit or branch APP_REV names (origin/main in each release workflow), and `<target> <out>` builds the node and halo for one target, each stamped with the core commit it builds (DUCKTAPE_COMMIT), and ducktape-found, the founding CLI, from the app commit the web pack was built at (its app.commit), their paths neutral (ops/neutral-paths.sh) and checked in each binary.
 # The release workflows run each in a check of its own; ops/README.md § A ducktape release says where the outputs are published.
 set -euo pipefail
 what=${1:?programs, released-programs, web, or the target triple to build for}
@@ -68,7 +68,7 @@ fi
 
 if [[ "$what" == web ]]; then
   git clone --quiet "${APP_REPO:?the app repository}" "$scratch/app"
-  app_rev=${APP_REV:-$(cat "$repo/ops/app/APP_REV")}
+  app_rev=${APP_REV:?the app commit or branch the web pack is built at}
   git -C "$scratch/app" checkout --quiet --detach "$app_rev"
   "$scratch/app/ops/web/build.sh" "$scratch/page"
   dated=$(git -C "$scratch/app" show -s --format=%ct HEAD)

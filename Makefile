@@ -62,8 +62,8 @@ install-node: prereqs
 	ln -sf ducktape "$(BIN_DEST)/git-remote-duck"
 	ln -sf ducktape "$(BIN_DEST)/git-duck"
 
-## install the node and the desktop app at the immutable revision in
-## ops/app/APP_REV. The app checkout and its destination are owned by the app's
+## install the node and the desktop app at the commit forge's app `main` names
+## when it runs, the one a release's web check builds. The app checkout and its destination are owned by the app's
 ## own make install contract; ops/app/install.sh reports that output.
 install: install-node
 	@$(MAKE) --no-print-directory install-app
@@ -98,8 +98,8 @@ test:
 	  PYTHONDONTWRITEBYTECODE=1 python3 ops/host/reconcile/reconcile-test.py && \
 	  PYTHONDONTWRITEBYTECODE=1 python3 ops/signer/signer-test.py; \
 	else echo "[test] skipped the ops/ script tests — they need python 3.11 (tomllib)" >&2; fi
-# the unified install contract: `make install` delegates to the App pinned in
-# ops/app/APP_REV, and the checkout it pins lives under target/ where this
+# the unified install contract: `make install` delegates to the App at the
+# commit its `main` names, and the checkout it takes lives under target/ where this
 # script owns it.
 	bash ops/app/install-test.sh
 # `cargo test` builds the TEST target, which links dev-dependencies, so a
