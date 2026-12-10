@@ -86,3 +86,16 @@ fn renamed_ids_are_followed_where_announced() {
     assert_eq!(Activations::of(b"sealpond", None).follows_from, u64::MAX);
     assert_eq!(Activations::of(b"independent", None).follows_from, 0);
 }
+
+#[test]
+fn calls_follow_renames_from_their_own_announced_height() {
+    assert_eq!(
+        Activations::of(b"duckpond", None).calls_follow_from,
+        4800000
+    );
+    assert_eq!(
+        Activations::of(b"sealpond", None).calls_follow_from,
+        u64::MAX
+    );
+    assert_eq!(Activations::of(b"independent", None).calls_follow_from, 0);
+}

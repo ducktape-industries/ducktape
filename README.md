@@ -298,7 +298,10 @@ activation height.
 
 From the network's `follows_from` activation height, a frame, a message, a
 scheduled run, a parked frame's resume or a query that names the old id of a
-rename the programs role still holds reaches the program under its new id. The
+rename the programs role still holds reaches the program under its new id.
+From its own `calls_follow_from` activation height, a call another program
+awaits or carries follows the same way, and its ticket names the new id, so
+the renamed program resolves it. The
 node's JSON layer (`ducktape op` and `ducktape query`, `ducktape mcp` and the
 bridge) finds such a program's schema the same way, through the programs
 role's `renames` query, and sends under the name it was given. A watch or a
@@ -798,7 +801,7 @@ roster entry, no grants row or no `halo_call` export is left out on its own),
 one run per event, each served only what its placement
 grants: `http` (a request through this halo, `http.open` and `http.next` for a
 body a chunk at a time), `secrets` (files of the placement's own, values
-sealed to this node for the program, `Seal`: a value sealed as an age file
+sealed to this node for the program or a name a rename moved it from, `Seal`: a value sealed as an age file
 to a recipient the program names, with the halo's own randomness, `Make`:
 a secret of the halo's randomness made once under a name and answered from then
 on, `Random`: fresh bytes of it kept nowhere, and `Sign`: the halo's key over

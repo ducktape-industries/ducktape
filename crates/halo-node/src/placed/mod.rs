@@ -343,7 +343,15 @@ impl Host {
             }
         }
         let kept = runs_kept(&self.accepts, &listed, proven == Reconciled::Current);
-        for (program, Slotted { placement, targets }) in listed {
+        for (
+            program,
+            Slotted {
+                placement,
+                targets,
+                earlier,
+            },
+        ) in listed
+        {
             let missing = unaccepted(&self.accepts, &placement);
             if !missing.is_empty() {
                 if let Some(refused) = self.running.remove(&program) {
@@ -363,7 +371,7 @@ impl Host {
                 continue;
             }
             let held = (self.running.get(&program))
-                .filter(|placed| placed.targets == targets)
+                .filter(|placed| placed.targets == targets && placed.earlier == earlier)
                 .map(|placed| &placed.placement);
             let Some((handing, first)) = taking_over(held, &placement, head.height) else {
                 continue;
@@ -372,7 +380,7 @@ impl Host {
             if let Some(replaced) = self.running.remove(&program) {
                 replaced.end().await;
             }
-            let (placed, arrivals) = match self.load(placement, targets, handing).await {
+            let (placed, arrivals) = match self.load(placement, targets, earlier, handing).await {
                 Ok((placed, arrivals)) => (Arc::new(placed), arrivals),
                 Err(Unloaded::Later(why)) => {
                     tracing::warn!(
@@ -475,9 +483,15 @@ impl Host {
                 let offered = optional.get(&granted.slot.program);
                 let offered = offered.map_or(&[][..], Vec::as_slice);
                 let grants = granted.grants.granted(offered, &takes);
-                let targets = reachable(granted.grants.targets, &renames, &granted.slot.program);
+                let earlier = earlier_ids(&renames, &granted.slot.program);
+                let targets = granted.grants.targets;
                 let placement = granted.slot.placed(code, grants);
-                listed.insert(placement.program.clone(), Slotted { placement, targets });
+                let slotted = Slotted {
+                    placement,
+                    targets,
+                    earlier,
+                };
+                listed.insert(slotted.placement.program.clone(), slotted);
             }
             match next {
                 Some(next) => after = Some(next),
@@ -583,6 +597,7 @@ impl Host {
         &self,
         placement: Placement,
         targets: Vec<String>,
+        earlier: Vec<String>,
         handing: Arc<Handing>,
     ) -> std::result::Result<(Placed, Option<tokio::sync::mpsc::Receiver<Event>>), Unloaded> {
         let later = |error: String| Unloaded::Later(error);
@@ -621,7 +636,7 @@ impl Host {
             false => (None, None),
         };
         Ok((
-            Placed::new(placement, targets, code, folder, handing, lanes),
+            Placed::new(placement, targets, earlier, code, folder, handing, lanes),
             arrivals,
         ))
     }
@@ -668,16 +683,11 @@ fn followed(renames: Vec<(ProgramId, ProgramId)>) -> BTreeMap<ProgramId, Program
     renames.into_iter().collect()
 }
 
-fn reachable(
-    targets: Vec<String>,
-    renames: &BTreeMap<ProgramId, ProgramId>,
-    program: &str,
-) -> Vec<String> {
-    let earlier = renames
-        .iter()
+fn earlier_ids(renames: &BTreeMap<ProgramId, ProgramId>, program: &str) -> Vec<String> {
+    (renames.iter())
         .filter(|(_, to)| *to == program)
-        .map(|(from, _)| from.clone());
-    targets.into_iter().chain(earlier).collect()
+        .map(|(from, _)| from.clone())
+        .collect()
 }
 
 fn unaccepted(accepts: &[Capability], placement: &Placement) -> Vec<Capability> {
@@ -861,6 +871,7 @@ fn grants_key(program: &str) -> Vec<u8> {
 struct Slotted {
     placement: Placement,
     targets: Vec<String>,
+    earlier: Vec<String>,
 }
 
 enum Unloaded {
@@ -936,15 +947,13 @@ mod current_tests {
     }
 
     #[test]
-    fn a_renamed_programs_node_code_still_signs_under_each_name_it_had() {
+    fn a_renamed_programs_node_code_knows_each_name_it_had() {
         let renames = followed(vec![
             ("compute".to_owned(), "o/compute".to_owned()),
             ("rank".to_owned(), "o/rank".to_owned()),
         ]);
-        let renamed = reachable(vec!["blobs".to_owned()], &renames, "o/compute");
-        assert_eq!(renamed, ["blobs", "compute"]);
-        let unrenamed = reachable(vec!["blobs".to_owned()], &renames, "model");
-        assert_eq!(unrenamed, ["blobs"]);
+        assert_eq!(earlier_ids(&renames, "o/compute"), ["compute"]);
+        assert_eq!(earlier_ids(&renames, "model"), Vec::<String>::new());
     }
 
     #[test]
@@ -953,8 +962,8 @@ mod current_tests {
             ("a".to_owned(), "b".to_owned()),
             ("a".to_owned(), "c".to_owned()),
         ]);
-        assert_eq!(reachable(Vec::new(), &renames, "b"), Vec::<String>::new());
-        assert_eq!(reachable(Vec::new(), &renames, "c"), ["a"]);
+        assert_eq!(earlier_ids(&renames, "b"), Vec::<String>::new());
+        assert_eq!(earlier_ids(&renames, "c"), ["a"]);
     }
 
     #[test]
@@ -987,6 +996,7 @@ mod current_tests {
         Slotted {
             placement: slot.running(&code, grants),
             targets: Vec::new(),
+            earlier: Vec::new(),
         }
     }
 

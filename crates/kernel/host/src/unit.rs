@@ -29,6 +29,7 @@ pub struct Loaded {
     programs: BTreeMap<ProgramId, Slot>,
     places: Places,
     follows_from: u64,
+    calls_follow_from: u64,
     prepared: Prepared,
 }
 
@@ -110,6 +111,7 @@ impl Loaded {
         query_fuel: Option<u64>,
         counted_depth_from: u64,
         follows_from: u64,
+        calls_follow_from: u64,
     ) -> Loaded {
         let metered = Limits {
             fuel: Some(u64::MAX),
@@ -124,6 +126,7 @@ impl Loaded {
             programs: BTreeMap::new(),
             places: Places::default(),
             follows_from,
+            calls_follow_from,
             prepared: Prepared::default(),
         }
     }
@@ -335,8 +338,13 @@ impl Loaded {
         self.follows_from
     }
 
-    pub fn follow_from(&mut self, height: u64) {
+    pub fn calls_follow_from(&self) -> u64 {
+        self.calls_follow_from
+    }
+
+    pub fn follow_from(&mut self, height: u64, calls: u64) {
         self.follows_from = height;
+        self.calls_follow_from = calls;
     }
 
     pub fn renamed(&self) -> &BTreeMap<ProgramId, ProgramId> {
@@ -351,6 +359,13 @@ impl Loaded {
         let follows = height >= self.follows_from && !self.programs.contains_key(program);
         match follows {
             true => (self.places.followed.get(program)).map_or(program, String::as_str),
+            false => program,
+        }
+    }
+
+    pub fn called<'p>(&'p self, program: &'p str, height: u64) -> &'p str {
+        match height >= self.calls_follow_from {
+            true => self.current(program, height),
             false => program,
         }
     }
@@ -1358,6 +1373,11 @@ where
         acting: Option<AccountNumber>,
         carried: bool,
     ) -> Result<HostReply> {
+        let target = self
+            .world
+            .loaded
+            .called(&target, self.world.height)
+            .to_owned();
         let ticket = parked::take_ticket(self.world.store.reads(), self.overlay)?;
         self.effects.calls.push(Called {
             ticket,
@@ -1734,7 +1754,7 @@ mod tests {
     fn a_scheduled_code_is_compiled_ahead_and_its_admission_runs_what_was_compiled() {
         let dir = tempfile::tempdir().unwrap();
         let (blobs, code) = held(&dir);
-        let mut loaded = Loaded::new(Limits::default(), None, 0, 0);
+        let mut loaded = Loaded::new(Limits::default(), None, 0, 0, 0);
         loaded.prepare(&BTreeSet::from([code]), &blobs);
         let prepared = loaded.prepared.cells(&code);
         let unstaged = Stage::default();
@@ -1756,7 +1776,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (blobs, code) = held(&dir);
         let missing = abi::BlobId::Sha256([7; 32]);
-        let loaded = Loaded::new(Limits::default(), None, 0, 0);
+        let loaded = Loaded::new(Limits::default(), None, 0, 0, 0);
         loaded.prepare(&BTreeSet::from([code, missing]), &blobs);
         assert_eq!(
             loaded.prepared.lock().keys().copied().collect::<Vec<_>>(),
@@ -1770,7 +1790,7 @@ mod tests {
     fn a_node_that_starts_compiles_every_running_programs_counted_module_before_its_first_block() {
         let dir = tempfile::tempdir().unwrap();
         let (blobs, code) = held(&dir);
-        let mut loaded = Loaded::new(Limits::default(), None, 0, 0);
+        let mut loaded = Loaded::new(Limits::default(), None, 0, 0, 0);
         let wanted = BTreeMap::from([("a".to_owned(), code), ("b".to_owned(), code)]);
         loaded.sync(&wanted, &blobs).unwrap();
         assert!(counted(&loaded, "a").get().is_some());
@@ -1781,7 +1801,7 @@ mod tests {
     fn a_network_that_never_counts_depth_compiles_no_counted_module() {
         let dir = tempfile::tempdir().unwrap();
         let (blobs, code) = held(&dir);
-        let mut loaded = Loaded::new(Limits::default(), None, u64::MAX, 0);
+        let mut loaded = Loaded::new(Limits::default(), None, u64::MAX, 0, 0);
         loaded
             .sync(&BTreeMap::from([("a".to_owned(), code)]), &blobs)
             .unwrap();
@@ -1790,7 +1810,7 @@ mod tests {
 
     #[test]
     fn a_frame_below_the_activation_runs_on_the_native_runtime_and_one_at_it_on_the_counted() {
-        let loaded = Loaded::new(Limits::default(), None, 10, 0);
+        let loaded = Loaded::new(Limits::default(), None, 10, 0, 0);
         assert!(std::ptr::eq(loaded.runtime(9), &loaded.runtime));
         assert!(std::ptr::eq(loaded.runtime(10), &loaded.counted));
         assert!(std::ptr::eq(loaded.runtime(u64::MAX), &loaded.counted));

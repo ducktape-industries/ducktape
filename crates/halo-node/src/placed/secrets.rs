@@ -19,16 +19,18 @@ pub(crate) struct NodeKey {
     seed: [u8; delivery::KEY],
     key: PrivateKey,
     program: ProgramId,
+    earlier: Vec<ProgramId>,
 }
 
 impl NodeKey {
-    pub(crate) fn new(key: &PrivateKey, program: &str) -> NodeKey {
+    pub(crate) fn new(key: &PrivateKey, program: &str, earlier: &[ProgramId]) -> NodeKey {
         let mut seed = [0; delivery::KEY];
         seed.copy_from_slice(&key.encode());
         NodeKey {
             seed,
             key: key.clone(),
             program: program.to_owned(),
+            earlier: earlier.to_vec(),
         }
     }
 
@@ -47,7 +49,7 @@ impl NodeKey {
             )
         })?;
         let (program, value): (ProgramId, Vec<u8>) = abi::decode(&opened)?;
-        match program == self.program {
+        match program == self.program || self.earlier.contains(&program) {
             true => Ok(abi::encode(&value)),
             false => Err(Refusal::new(
                 reason::UNAUTHORIZED,

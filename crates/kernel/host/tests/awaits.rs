@@ -752,3 +752,70 @@ fn a_joiner_that_syncs_while_a_frame_waits_resumes_it_as_the_network_does() {
         assert_eq!(joiner.root().unwrap(), twin.root().unwrap());
     });
 }
+
+#[test]
+fn a_call_by_a_renamed_programs_old_id_follows_it_from_the_calls_activation() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context.child("found"), dir.path()).await;
+        host.set_calls_follow_from(5);
+        let rename = Change::Rename {
+            from: "oracle".into(),
+            to: "owner/oracle".into(),
+        };
+        apply(&mut host, 1, vec![submit("programs", abi::encode(&rename))]).await;
+        apply(&mut host, 2, Vec::new()).await;
+        assert!(host.programs().unwrap().contains_key("owner/oracle"));
+
+        let applied = apply(
+            &mut host,
+            3,
+            vec![submit(
+                "awaiter",
+                plan("oracle", vec![later()], false, false),
+            )],
+        )
+        .await;
+        let finished = finished_in(&applied.submissions[0], "awaiter");
+        assert!(
+            matches!(
+                finished.answers.as_slice(),
+                [Err(refused)] if refused.reason == reason::UNKNOWN_PROGRAM
+            ),
+            "below the activation a call by the old id is refused: {:?}",
+            finished.answers
+        );
+        assert_eq!(frames(&host), 0);
+
+        apply(&mut host, 4, Vec::new()).await;
+        let applied = apply(
+            &mut host,
+            5,
+            vec![Submission {
+                salt: Some(5),
+                ..submit("awaiter", plan("oracle", vec![later()], false, false))
+            }],
+        )
+        .await;
+        output(&applied.submissions[0]);
+        let row = ticket(&host, 1).await.expect("the call holds a ticket");
+        assert_eq!(
+            (row.caller.as_str(), row.target.as_str()),
+            ("awaiter", "owner/oracle")
+        );
+
+        let answer = Op::Answer {
+            ticket: 1,
+            answer: Ok(b"A".to_vec()),
+        };
+        let applied = apply(
+            &mut host,
+            6,
+            vec![submit("owner/oracle", abi::encode(&answer))],
+        )
+        .await;
+        let finished = finished_in(&applied.submissions[0], "awaiter");
+        assert_eq!(finished.answers, vec![Ok(b"A".to_vec())]);
+        assert_eq!(frames(&host), 0);
+    });
+}

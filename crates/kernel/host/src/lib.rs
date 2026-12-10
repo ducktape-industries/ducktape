@@ -617,6 +617,7 @@ where
             carrier_from,
             kernel_from,
             follows_from,
+            calls_follow_from,
         } = namespace::Activations::of(&genesis.network, None);
         let mut host = Host {
             store,
@@ -625,7 +626,13 @@ where
             network: genesis.network,
             parent: None,
             roles: roles.clone(),
-            loaded: Loaded::new(genesis.limits, None, counted_depth_from, follows_from),
+            loaded: Loaded::new(
+                genesis.limits,
+                None,
+                counted_depth_from,
+                follows_from,
+                calls_follow_from,
+            ),
             clock: Clock::default(),
             hook_streaks: BTreeMap::new(),
             scheduler_streak: 0,
@@ -736,6 +743,7 @@ where
             carrier_from,
             kernel_from,
             follows_from,
+            calls_follow_from,
         } = namespace::Activations::of(network.as_bytes(), Some(parent.as_slice()));
         host.layout_from = layout_from;
         host.reads_from = reads_from;
@@ -746,7 +754,7 @@ where
         host.carrier_from = carrier_from;
         host.kernel_from = kernel_from;
         host.loaded.count_depth_from(counted_depth_from);
-        host.loaded.follow_from(follows_from);
+        host.loaded.follow_from(follows_from, calls_follow_from);
         host.network = network.as_bytes().to_vec();
         host.parent = Some(parent);
         host.commit(
@@ -831,6 +839,7 @@ where
             carrier_from,
             kernel_from,
             follows_from: _,
+            calls_follow_from: _,
         } = namespace::Activations::of(&network, parent.as_deref());
         let tidier = tidier_of(&store, &blobs)?;
         let host = Host {
@@ -959,6 +968,11 @@ where
 
     pub fn set_kernel_from(&mut self, height: u64) {
         self.kernel_from = height;
+    }
+
+    pub fn set_calls_follow_from(&mut self, height: u64) {
+        let follows_from = self.loaded.follows_from();
+        self.loaded.follow_from(follows_from, height);
     }
 
     pub fn snapshot(&self) -> Result<Snapshot<E>> {
@@ -3300,6 +3314,7 @@ fn loaded(view: &View<'_>, blobs: &Blobs) -> Result<Loaded> {
         None,
         activations.counted_depth_from,
         activations.follows_from,
+        activations.calls_follow_from,
     );
     sync_code(&mut loaded, view, blobs)?;
     Ok(loaded)
@@ -3315,6 +3330,7 @@ pub(crate) fn sync_code(loaded: &mut Loaded, view: &View<'_>, blobs: &Blobs) -> 
             loaded.query_fuel(),
             loaded.counted_depth_from(),
             loaded.follows_from(),
+            loaded.calls_follow_from(),
         );
         loaded.set_renamed(renamed);
     }

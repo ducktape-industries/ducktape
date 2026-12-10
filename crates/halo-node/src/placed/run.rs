@@ -65,6 +65,7 @@ pub(crate) struct Served {
 pub(crate) struct Placed {
     pub(crate) placement: Placement,
     pub(crate) targets: Vec<String>,
+    pub(crate) earlier: Vec<String>,
     code: Code,
     folder: PathBuf,
     pub(crate) handing: Arc<Handing>,
@@ -78,6 +79,7 @@ impl Placed {
     pub(crate) fn new(
         placement: Placement,
         targets: Vec<String>,
+        earlier: Vec<String>,
         code: Code,
         folder: PathBuf,
         handing: Arc<Handing>,
@@ -86,6 +88,7 @@ impl Placed {
         Placed {
             placement,
             targets,
+            earlier,
             code,
             folder,
             handing,
@@ -97,7 +100,12 @@ impl Placed {
     }
 
     fn reaches(&self, target: &str) -> Result<(), Refusal> {
-        match unreached(&self.placement.program, &self.targets, target) {
+        match unreached(
+            &self.placement.program,
+            &self.earlier,
+            &self.targets,
+            target,
+        ) {
             None => Ok(()),
             Some(why) => Err(Refusal::new(reason::UNAUTHORIZED, why)),
         }
@@ -765,7 +773,8 @@ async fn answered(
         PROCESS => process_asked(served, placed, payload, placing).await,
         WORKDIR => workdir_asked(served, placed, payload).await,
         SECRETS => {
-            let node = secrets::NodeKey::new(&served.key, &placed.placement.program);
+            let node =
+                secrets::NodeKey::new(&served.key, &placed.placement.program, &placed.earlier);
             secrets::asked(placed.folder.clone(), node, payload).await
         }
         SUBMIT => submitted(served, placed, payload).await,
@@ -972,8 +981,8 @@ async fn landed(served: &Served, placed: &Placed, payload: &[u8]) -> Result<Vec<
     served.land(&program, op).await
 }
 
-fn unreached(own: &str, targets: &[String], target: &str) -> Option<String> {
-    let reached = target == own || targets.iter().any(|named| named == target);
+fn unreached(own: &str, earlier: &[String], targets: &[String], target: &str) -> Option<String> {
+    let reached = target == own || earlier.iter().chain(targets).any(|named| named == target);
     (!reached).then(|| {
         format!("{own}'s node code signs only for {own}, the names it had before a rename and the programs its grants row names, and {target} is not one")
     })

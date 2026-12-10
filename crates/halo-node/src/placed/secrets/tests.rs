@@ -10,7 +10,7 @@ fn node() -> PrivateKey {
 }
 
 fn ask(folder: &std::path::Path, ask: SecretAsk) -> Result<Vec<u8>, abi::Refusal> {
-    let node = super::NodeKey::new(&node(), "model");
+    let node = super::NodeKey::new(&node(), "model", &[]);
     super::answered(&folder.join(super::SECRETS), &node, ask)
 }
 
@@ -195,4 +195,32 @@ fn a_signature_is_the_halo_key_over_the_placed_programs_own_view_statement() {
     };
     assert!(signs_for("model"));
     assert!(!signs_for("files"));
+}
+
+#[test]
+fn a_value_sealed_for_a_name_the_program_had_before_a_rename_opens_for_it() {
+    let mut public = [0; delivery::KEY];
+    public.copy_from_slice(&node().public_key().encode());
+    let recipient = delivery::node_recipient(&public).unwrap();
+    let seeds = delivery::Seeds {
+        ephemeral: [1; delivery::KEY],
+        file_key: [2; delivery::FILE_KEY],
+        nonce: [3; delivery::PAYLOAD_NONCE],
+    };
+    let sealed = |program: &str| {
+        let value = abi::encode(&(program.to_owned(), b"key".to_vec()));
+        delivery::seal(recipient, &seeds, &value).unwrap()
+    };
+    let renamed = super::NodeKey::new(&node(), "o/rank", &["rank".to_owned()]);
+    for name in ["rank", "o/rank"] {
+        let opened: Vec<u8> = abi::decode(&renamed.open(&sealed(name)).unwrap()).unwrap();
+        assert_eq!(opened, b"key");
+    }
+    let theirs = renamed.open(&sealed("model")).unwrap_err();
+    assert_eq!(
+        theirs.reason,
+        abi::reason::UNAUTHORIZED,
+        "{}",
+        theirs.sentence
+    );
 }

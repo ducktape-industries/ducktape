@@ -508,9 +508,19 @@ fn reading_or_stopping_a_scoped_run_needs_shell() {
 #[test]
 fn a_guest_signs_only_for_its_own_program_and_the_targets_its_grants_row_names() {
     let targets = vec!["blobs".to_owned()];
-    assert_eq!(super::unreached("compute", &targets, "compute"), None);
-    assert_eq!(super::unreached("compute", &targets, "blobs"), None);
-    let refused = super::unreached("compute", &targets, "model").unwrap();
+    assert_eq!(super::unreached("compute", &[], &targets, "compute"), None);
+    assert_eq!(super::unreached("compute", &[], &targets, "blobs"), None);
+    let refused = super::unreached("compute", &[], &targets, "model").unwrap();
     assert!(refused.contains("model"), "{refused}");
-    assert!(super::unreached("compute", &[], "blobs").is_some());
+    assert!(super::unreached("compute", &[], &[], "blobs").is_some());
+}
+
+#[test]
+fn a_guest_signs_for_the_names_its_program_had_before_a_rename() {
+    let earlier = vec!["compute".to_owned()];
+    assert_eq!(
+        super::unreached("o/compute", &earlier, &[], "compute"),
+        None
+    );
+    assert!(super::unreached("o/compute", &earlier, &[], "model").is_some());
 }
