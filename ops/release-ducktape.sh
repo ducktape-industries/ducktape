@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# A ducktape release's builds: `ops/release-ducktape.sh programs <out>` packs the programs a founding unpacks, `released-programs <out>` takes the pack and record PROGRAMS_CHANNEL publishes, `web <out>` packs the web app a node serves from the app commit APP_REV names, else ops/app/APP_REV, and `<target> <out>` builds the node and halo for one target, each stamped with the core commit it builds (DUCKTAPE_COMMIT), its paths neutral (ops/neutral-paths.sh) and checked in both binaries.
+# A ducktape release's builds: `ops/release-ducktape.sh programs <out>` packs the programs a founding unpacks, `released-programs <out>` takes the pack and record PROGRAMS_CHANNEL publishes, `web <out>` packs the web app a node serves from the app commit APP_REV names, else ops/app/APP_REV, and `<target> <out>` builds the node and halo for one target, each stamped with the core commit it builds (DUCKTAPE_COMMIT), and ducktape-found, the founding CLI, from the app commit the web pack was built at (its app.commit), their paths neutral (ops/neutral-paths.sh) and checked in each binary.
 # The release workflows run each in a check of its own; ops/README.md § A ducktape release says where the outputs are published.
 set -euo pipefail
 what=${1:?programs, released-programs, web, or the target triple to build for}
@@ -77,7 +77,8 @@ if [[ "$what" == web ]]; then
   sha=$(digest "$out/web.tar.zst" | cut -d' ' -f1)
   mv "$out/web.tar.zst" "$out/web-$sha.tar.zst"
   printf '%s\n' "$sha" > "$out/web.sha256"
-  echo "web-$sha.tar.zst from app $(git -C "$scratch/app" rev-parse HEAD)"
+  git -C "$scratch/app" rev-parse HEAD > "$out/app.commit"
+  echo "web-$sha.tar.zst from app $(cat "$out/app.commit")"
   exit 0
 fi
 
@@ -91,6 +92,9 @@ published=${DUCKTAPE_PUBLISHED:?the release channel the node founds from and fet
 web_sha=$(cat "${NEEDS:?the outputs of the web job}/web/web.sha256")
 export DUCKTAPE_WEB_URL="$published/web-$web_sha.tar.zst"
 export DUCKTAPE_WEB_SHA256="$web_sha"
+app_commit=$(cat "$NEEDS/web/app.commit")
+git clone --quiet "${APP_REPO:?the app repository ducktape-found is built from}" "$scratch/app"
+git -C "$scratch/app" checkout --quiet --detach "$app_commit"
 if [[ "$what" == *-linux-gnu ]]; then
   compiler="${TOOLCHAIN:?the toolchain folder}/bin/${what%%-*}-linux-gnu.2.28"
   triple=${what//-/_}
@@ -100,11 +104,13 @@ commit=$(git -C "$repo" rev-parse HEAD)
 export DUCKTAPE_COMMIT="$commit"
 cd "$repo"
 source "$repo/ops/neutral-paths.sh"
+neutral_paths_map "$scratch/app" /app
 cargo build --locked --release -p node-bin -p halo-bin --target "$what"
-for binary in ducktape halo; do
+(cd "$scratch/app" && cargo build --locked --release -p ducktape-found --target "$what")
+for binary in ducktape halo ducktape-found; do
   name=$binary-$platform
   cp "${CARGO_TARGET_DIR:-$repo/target}/$what/release/$binary" "$out/$name"
   neutral_paths_check "$out/$name"
   (cd "$out" && digest "$name" > "$name.sha256")
 done
-echo "ducktape-$platform and halo-$platform of core $commit, founding from $published/release.json and fetching $DUCKTAPE_WEB_URL"
+echo "ducktape-$platform and halo-$platform of core $commit and ducktape-found-$platform of app $app_commit, founding from $published/release.json and fetching $DUCKTAPE_WEB_URL"

@@ -42,6 +42,7 @@ steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.s
 
 [jobs.env]
 DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape/development"
+APP_REPO = "duck://duckpond-725bcad1/forge/app"
 GIT_CONFIG_COUNT = "1"
 GIT_CONFIG_KEY_0 = "duck.duckpond-725bcad1.node"
 GIT_CONFIG_VALUE_0 = "https://duckpond.ducktape.industries"
@@ -55,6 +56,7 @@ steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.s
 
 [jobs.env]
 DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape/development"
+APP_REPO = "duck://duckpond-725bcad1/forge/app"
 GIT_CONFIG_COUNT = "1"
 GIT_CONFIG_KEY_0 = "duck.duckpond-725bcad1.node"
 GIT_CONFIG_VALUE_0 = "https://duckpond.ducktape.industries"
@@ -68,6 +70,7 @@ steps = ["ops/release-ducktape.sh aarch64-apple-darwin \"$OUT\""]
 
 [jobs.env]
 DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape/development"
+APP_REPO = "duck://duckpond-725bcad1/forge/app"
 
 [[jobs]]
 id = "mirror"

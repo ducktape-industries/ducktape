@@ -37,10 +37,14 @@ so every release compiles cold and rests on no build another check left in the
 compute machine's build cache, which keeps one line per requester. It removes
 that folder when it exits, passed or failed, so no step leaves its build in the
 machine's `TMPDIR`; only `<out>` keeps what it made.
-The node and halo step also sources `ops/neutral-paths.sh`, so the compilers
-write the cargo home, the checkout, the target dir and `$HOME` as `/cargo`,
-`/core`, `/target` and `/home`, and it fails when either binary still holds one
-of the build machine's own paths.
+Each platform step also clones the app (`APP_REPO` in its env) at the commit
+the `web` check wrote to its `app.commit` and builds `ducktape-found`, the
+founding CLI (app `crates/found`), from it, so the CLI and the web app a
+release carries come from one app commit. The step sources
+`ops/neutral-paths.sh` and maps the app checkout too, so the compilers write
+the cargo home, the core checkout, the app checkout, the target dir and `$HOME`
+as `/cargo`, `/core`, `/app`, `/target` and `/home`, and it fails when any of
+its three binaries still holds one of the build machine's own paths.
 cargo's git sources and registry stay in `CARGO_HOME`, which the compute
 toolchain points at that cache: they are kept by commit and checksum, so a warm
 one saves the fetch (about 6 minutes of a `programs` check, task 1242) without
@@ -49,10 +53,10 @@ changing what is built.
 | check | runs on | output |
 |---|---|---|
 | `programs` | a compute machine (forge's CI, toolchain `rust-1.96.1`) | `programs-<sha256>.tar.zst`, `programs.sha256`, `release.json` (this core commit and its time, and the programs and board commits and pack name of the pack it made) |
-| `web` | a compute machine, with the host's `brotli` | `web-<sha256>.tar.zst` (app `ops/web/build.sh` at the app commit `ops/app/APP_REV` names, the one the desktop install takes), `web.sha256` |
-| `linux-x86_64` | a compute machine, linked by the toolchain's zig against glibc 2.28 (`<toolchain>/bin/x86_64-linux-gnu.2.28-cc`, `toolchain/install`), so it runs on any glibc from 2.28 on | `ducktape-linux-x86_64` and `halo-linux-x86_64` (the halo binary, `halo-bin`), each with its `.sha256`; either runs as git-remote-duck when called by that name |
-| `linux-aarch64` | a compute machine, built the same way against glibc 2.28 (`<toolchain>/bin/aarch64-linux-gnu.2.28-cc`) | `ducktape-linux-aarch64` and `halo-linux-aarch64`, each with its `.sha256` |
-| `macos-aarch64` | the Mac release slot: a compute run wanting `mac-release`, which only the mac-ci VM's reserved slot 101 carries, confined by Seatbelt | `ducktape-macos-aarch64` and `halo-macos-aarch64`, each with its `.sha256` |
+| `web` | a compute machine, with the host's `brotli` | `web-<sha256>.tar.zst` (app `ops/web/build.sh` at the app commit `ops/app/APP_REV` names, the one the desktop install takes), `web.sha256`, `app.commit` (the app commit it packed, which each platform check builds `ducktape-found` from) |
+| `linux-x86_64` | a compute machine, linked by the toolchain's zig against glibc 2.28 (`<toolchain>/bin/x86_64-linux-gnu.2.28-cc`, `toolchain/install`), so it runs on any glibc from 2.28 on | `ducktape-linux-x86_64` and `halo-linux-x86_64` (the halo binary, `halo-bin`), each with its `.sha256`, either of which runs as git-remote-duck when called by that name; `ducktape-found-linux-x86_64` (the founding CLI, app `crates/found`) with its `.sha256` |
+| `linux-aarch64` | a compute machine, built the same way against glibc 2.28 (`<toolchain>/bin/aarch64-linux-gnu.2.28-cc`) | `ducktape-linux-aarch64`, `halo-linux-aarch64` and `ducktape-found-linux-aarch64`, each with its `.sha256` |
+| `macos-aarch64` | the Mac release slot: a compute run wanting `mac-release`, which only the mac-ci VM's reserved slot 101 carries, confined by Seatbelt | `ducktape-macos-aarch64`, `halo-macos-aarch64` and `ducktape-found-macos-aarch64`, each with its `.sha256` |
 | `mirror` | the signer (63), app `ops/signer/ducktape-mirror.sh` | uploads to R2 under `ducktape/`: both packs, each binary and its `.sha256`, then `release.json` |
 
 The four Linux checks run on `trusted`: forge asks compute for a run that wants that label, which only the compute slots the placement ACL or the validators' vote ruled trusted carry, so it lands only on duckpond's own machines. Any member may offer compute, so what validators and every downloader run is built only where the release names.
