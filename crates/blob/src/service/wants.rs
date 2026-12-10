@@ -31,23 +31,6 @@ impl Missed {
             Missed::Unstored => "unstored",
         }
     }
-
-    pub(super) fn awaits(&self) -> &'static str {
-        match self {
-            Missed::Unlaned => {
-                "this node's lane table serves no blobs lane; it asks for the blob once it does"
-            }
-            Missed::Unheld => {
-                "every member lacks a blob this node wants; it asks again once a bundle naming it is recorded, a member relays its put or the members change"
-            }
-            Missed::Unreached(_) => {
-                "members that may hold a blob this node wants could not be asked; it asks again once a link to one of them or the lanes it serves change"
-            }
-            Missed::Unstored => {
-                "this node could not read or write its own blob files; it asks again once a bundle naming the blob is recorded, a member relays its put or the members change"
-            }
-        }
-    }
 }
 
 /// An event that may change why a resting want missed.

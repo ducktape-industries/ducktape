@@ -1226,13 +1226,8 @@ impl Inner {
             self.work.notify_waiters();
             return;
         };
-        match missed {
-            Missed::Unstored => {
-                tracing::error!(target: "ducktape::blob", event = "blob_ungathered", ?id, reason = missed.reason(), "{}", missed.awaits());
-            }
-            Missed::Unlaned | Missed::Unheld | Missed::Unreached(_) => {
-                tracing::warn!(target: "ducktape::blob", event = "blob_ungathered", ?id, reason = missed.reason(), "{}", missed.awaits());
-            }
+        if missed == Missed::Unstored {
+            tracing::error!(target: "ducktape::blob", event = "blob_ungathered", ?id, reason = missed.reason(), "this node could not read or write its own blob files; it asks again once a bundle naming the blob is recorded, a member relays its put or the members change");
         }
     }
 
