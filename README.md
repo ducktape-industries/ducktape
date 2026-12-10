@@ -876,7 +876,10 @@ blobs, `/v1/changes`, `/v1/watch`, `/v1/heads`) go to its source, and writes
 each answered with the status and body the member's own HTTP gives. The halo
 reaches its relay through a tunnel it listens for on a Unix socket in its
 workspace (`halo-member.sock`, mode 0600, so no host firewall stands between
-them and no other local user rides it).
+them and no other local user rides it). A connection waits there while no
+linked member can be reached. Once a member it reaches has refused or failed
+the stream and no linked member took it, the tunnel closes the connection, so
+the call asking through it fails instead of waiting.
 
 ## Configure a node
 

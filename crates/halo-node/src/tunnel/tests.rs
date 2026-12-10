@@ -6,7 +6,7 @@ use axum::response::IntoResponse;
 use axum::routing::get;
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
-use futures::StreamExt as _;
+use futures::{FutureExt as _, StreamExt as _};
 use halo::Path as LinkPath;
 use std::sync::atomic::{AtomicU32, Ordering};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -223,4 +223,52 @@ async fn a_second_connection_through_the_same_member_tells_no_new_way_through() 
         !through.has_changed().unwrap(),
         "the way through is the same member, so nothing waiting on it wakes"
     );
+}
+
+#[tokio::test]
+async fn a_member_whose_stream_fails_answers_and_the_connection_closes_while_its_link_stays() {
+    let (mut asker, local) = UnixStream::pair().unwrap();
+    let member = member(1);
+    let (_linking, linked) = watch::channel(vec![way(&member, 1)]);
+    let (ways_through, through) = through_ways(linked);
+    let open = |_: PublicKey| async {
+        Err::<tokio::io::DuplexStream, _>(halo::transport::Error::Io(
+            std::io::ErrorKind::UnexpectedEof.into(),
+        ))
+    };
+    let ended = piped(local, open, ways_through).now_or_never();
+    assert!(
+        ended.is_some(),
+        "the member was reached and failed the stream, so the tunnel ends the connection rather than wait on a link that stays"
+    );
+    let mut heard = Vec::new();
+    assert_eq!(asker.read_to_end(&mut heard).await.unwrap(), 0);
+    assert_eq!(*through.borrow(), None);
+}
+
+#[tokio::test]
+async fn a_node_client_call_through_a_member_that_fails_its_stream_ends_failed() {
+    let path = socket_path("failed");
+    let _ = std::fs::remove_file(&path);
+    let listener = UnixListener::bind(&path).unwrap();
+    let member = member(1);
+    let (_linking, linked) = watch::channel(vec![way(&member, 1)]);
+    let (ways_through, _through) = through_ways(linked);
+    tokio::spawn(async move {
+        while let Ok((local, _)) = listener.accept().await {
+            let open = |_: PublicKey| async {
+                Err::<tokio::io::DuplexStream, _>(halo::transport::Error::Io(
+                    std::io::ErrorKind::ConnectionReset.into(),
+                ))
+            };
+            tokio::spawn(piped(local, open, ways_through.clone()));
+        }
+    });
+    let client = Client::over_unix(path.clone()).unwrap();
+    let asked = client.status().await;
+    assert!(
+        matches!(asked, Err(node_client::Error::Http(_))),
+        "the call ends failed once the tunnel closes its connection"
+    );
+    let _ = std::fs::remove_file(&path);
 }
