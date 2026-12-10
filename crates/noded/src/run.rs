@@ -2571,7 +2571,7 @@ mod tests {
             commit_parts(&phases.commit),
             "prepare_ms=2 blob_lookup_ms=0 blob_encode_ms=0 blob_large_ms=0 blob_write_ms=0 \
              blob_roll_ms=0 blob_wait_ms=0 blob_sync_ms=40 store_write_ms=5 close_ms=1 commitment_merkleize_ms=0 commitment_apply_ms=0 commitment_commit_ms=0 \
-             commitment_prune_ms=880 commitment_reader_ms=0 commitments_ms=900 keys=12 commitment=chat"
+             commitment_prune_ms=880 commitment_persist_ms=0 commitment_reader_ms=0 commitments_ms=900 keys=12 commitment=chat"
         );
         let replayed = Phases {
             total: Duration::from_millis(1100),

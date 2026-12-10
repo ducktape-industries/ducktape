@@ -15,11 +15,11 @@ use commonware_runtime::Metrics;
 /// (untranslated) key are used to determine the partition, and the translator is used by the
 /// partition-specific indices on the key after stripping this prefix. The value of `P` should be
 /// small, typically 1 or 2. Anything larger than 3 will fail to compile.
-pub struct Index<T: Translator, V: Send + Sync, const P: usize> {
+pub struct Index<T: Translator, V: Copy + Send + Sync, const P: usize> {
     partitions: Vec<UnorderedIndex<T, V>>,
 }
 
-impl<T: Translator, V: Send + Sync, const P: usize> Index<T, V, P> {
+impl<T: Translator, V: Copy + Send + Sync, const P: usize> Index<T, V, P> {
     /// Create a new [Index] with the given translator and metrics registry.
     pub fn new(ctx: impl Metrics, translator: T) -> Self {
         let partition_count = 1 << (P * 8);
@@ -51,7 +51,7 @@ impl<T: Translator, V: Send + Sync, const P: usize> Index<T, V, P> {
 }
 
 #[commonware_macros::stability(ALPHA)]
-impl<T: Translator, V: Send + Sync + 'static, const P: usize> Partitioned for Index<T, V, P> {
+impl<T: Translator, V: Copy + Send + Sync + 'static, const P: usize> Partitioned for Index<T, V, P> {
     type Range = RangeIndex<T, V, P>;
 
     fn partition_count(&self) -> usize {
@@ -86,7 +86,7 @@ impl<T: Translator, V: Send + Sync + 'static, const P: usize> Partitioned for In
 /// partition index to the worker's local slot. The other [UnorderedTrait] operations index
 /// partitions globally and are deliberately unavailable, so they cannot be miscalled on a worker.
 #[commonware_macros::stability(ALPHA)]
-pub(crate) struct RangeIndex<T: Translator, V: Send + Sync, const P: usize> {
+pub(crate) struct RangeIndex<T: Translator, V: Copy + Send + Sync, const P: usize> {
     /// The worker's partition slots, addressed by local slot (`global partition - offset`).
     partitions: Vec<UnorderedIndex<T, V>>,
 
@@ -95,7 +95,7 @@ pub(crate) struct RangeIndex<T: Translator, V: Send + Sync, const P: usize> {
 }
 
 #[commonware_macros::stability(ALPHA)]
-impl<T: Translator, V: Send + Sync, const P: usize> PartitionRange for RangeIndex<T, V, P> {
+impl<T: Translator, V: Copy + Send + Sync, const P: usize> PartitionRange for RangeIndex<T, V, P> {
     type Value = V;
     type Cursor<'a>
         = <UnorderedIndex<T, V> as UnorderedTrait>::Cursor<'a>
@@ -119,7 +119,7 @@ impl<T: Translator, V: Send + Sync, const P: usize> PartitionRange for RangeInde
     }
 }
 
-impl<T: Translator, V: Send + Sync, const P: usize> super::super::Factory for Index<T, V, P> {
+impl<T: Translator, V: Copy + Send + Sync, const P: usize> super::super::Factory for Index<T, V, P> {
     type Translator = T;
 
     fn new(ctx: impl commonware_runtime::Metrics, translator: T) -> Self {
@@ -127,14 +127,14 @@ impl<T: Translator, V: Send + Sync, const P: usize> super::super::Factory for In
     }
 }
 
-impl<T: Translator, V: Send + Sync, const P: usize> UnorderedTrait for Index<T, V, P> {
+impl<T: Translator, V: Copy + Send + Sync, const P: usize> UnorderedTrait for Index<T, V, P> {
     type Value = V;
     type Cursor<'a>
         = <UnorderedIndex<T, V> as UnorderedTrait>::Cursor<'a>
     where
         Self: 'a;
 
-    fn get<'a>(&'a self, key: &[u8]) -> impl Iterator<Item = &'a Self::Value> + 'a
+    fn get<'a>(&'a self, key: &[u8]) -> impl Iterator<Item = Self::Value> + 'a
     where
         Self::Value: 'a,
     {

@@ -358,7 +358,7 @@ where
         let iter = self.snapshot.get(key);
         let oldest = self.journal.bounds().start;
         let mut result = None;
-        for &loc in iter {
+        for loc in iter {
             if loc < oldest {
                 continue;
             }
@@ -388,7 +388,7 @@ where
         let oldest = self.journal.bounds().start;
 
         for (key_idx, key) in keys.iter().enumerate() {
-            for &loc in self.snapshot.get(key) {
+            for loc in self.snapshot.get(key) {
                 if loc < oldest {
                     continue;
                 }

@@ -163,6 +163,43 @@ impl Storage {
         Ok(self.db().flush()?)
     }
 
+    pub(crate) fn row(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        Ok(self.db().get(key)?)
+    }
+
+    pub(crate) fn write_rows(
+        &self,
+        puts: Vec<(Vec<u8>, Vec<u8>)>,
+        deletes: Vec<Vec<u8>>,
+    ) -> Result<()> {
+        let mut batch = WriteBatch::new();
+        for key in deletes {
+            batch.delete(key);
+        }
+        for (key, value) in puts {
+            batch.put(key, value);
+        }
+        Ok(self.db().write(batch)?)
+    }
+
+    pub(crate) fn rewrite_rows(
+        &self,
+        from: &[u8],
+        to: &[u8],
+        puts: Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<()> {
+        let snapshot = self.db().snapshot();
+        let mut chunks = Chunks::new(self.db());
+        for entry in self.db().iter_at(Some(from), Some(to), false, &snapshot)? {
+            let (key, _) = entry?;
+            chunks.delete(key)?;
+        }
+        for (key, value) in puts {
+            chunks.put(key, value)?;
+        }
+        chunks.write()
+    }
+
     pub fn fork_to(&self, dest: &Path, name: &str) -> Result<()> {
         let forked = self.db().fork(name)?;
         let restored = fluent31::restore_to(&forked.path, dest, Some(name));

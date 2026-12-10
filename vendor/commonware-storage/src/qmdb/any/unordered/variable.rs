@@ -37,6 +37,19 @@ pub type Db<F, E, K, V, H, T, S> = super::Db<
     S,
 >;
 
+/// A [Db] whose snapshot index keeps its chains in a store its owner provides
+/// ([crate::index::persisted]), opened with [crate::qmdb::any::init_persisted].
+pub type PersistedDb<F, E, K, V, H, T, S> = super::Db<
+    F,
+    E,
+    Journal<E, Operation<F, K, V>>,
+    crate::index::persisted::Index<F, T>,
+    H,
+    Update<K, V>,
+    { crate::qmdb::any::BITMAP_CHUNK_BYTES },
+    S,
+>;
+
 impl<
     F: Family,
     E: Context + Spawner,

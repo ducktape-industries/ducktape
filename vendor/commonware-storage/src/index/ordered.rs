@@ -27,7 +27,7 @@ use std::{
 };
 
 /// Implementation of [IndexEntry] for [BTreeOccupiedEntry].
-impl<K: Ord + Send + Sync, V: Send + Sync> IndexEntry<V> for BTreeOccupiedEntry<'_, K, V> {
+impl<K: Ord + Send + Sync, V: Copy + Send + Sync> IndexEntry<V> for BTreeOccupiedEntry<'_, K, V> {
     type Key = K;
 
     fn key(&self) -> &K {
@@ -52,7 +52,7 @@ pub type Cursor<'a, K, V, S> = CursorImpl<'a, K, V, BTreeOccupiedEntry<'a, K, V>
 /// Each translated key maps directly to its most recently inserted value. Conflicting values (from
 /// key collisions or repeated insertions) live in a separate overflow map, keeping the common
 /// (collision-free) case compact.
-pub struct Index<T: Translator, V: Send + Sync> {
+pub struct Index<T: Translator, V: Copy + Send + Sync> {
     translator: T,
     map: BTreeMap<T::Key, V>,
     overflow: Overflow<T::Key, V, T>,
@@ -62,7 +62,7 @@ pub struct Index<T: Translator, V: Send + Sync> {
     pruned: Counter,
 }
 
-impl<T: Translator, V: Send + Sync> Index<T, V> {
+impl<T: Translator, V: Copy + Send + Sync> Index<T, V> {
     /// Create a new entry in the index.
     fn create(keys: &Gauge, items: &Gauge, vacant: BTreeVacantEntry<'_, T::Key, V>, v: V) {
         keys.inc();
@@ -136,7 +136,7 @@ impl<T: Translator, V: Send + Sync> Index<T, V> {
     }
 }
 
-impl<T: Translator, V: Send + Sync> Ordered for Index<T, V> {
+impl<T: Translator, V: Copy + Send + Sync> Ordered for Index<T, V> {
     fn prev_translated_key<'a>(
         &'a self,
         key: &[u8],
@@ -178,7 +178,7 @@ impl<T: Translator, V: Send + Sync> Ordered for Index<T, V> {
     }
 }
 
-impl<T: Translator, V: Send + Sync> super::Factory for Index<T, V> {
+impl<T: Translator, V: Copy + Send + Sync> super::Factory for Index<T, V> {
     type Translator = T;
 
     fn new(ctx: impl commonware_runtime::Metrics, translator: T) -> Self {
@@ -186,10 +186,10 @@ impl<T: Translator, V: Send + Sync> super::Factory for Index<T, V> {
     }
 }
 
-impl<T: Translator, V: Send + Sync> Unordered for Index<T, V> {
+impl<T: Translator, V: Copy + Send + Sync> Unordered for Index<T, V> {
     type Value = V;
 
-    fn get_many<'a, K: AsRef<[u8]>>(&'a self, keys: &[K], mut visit: impl FnMut(usize, &'a V))
+    fn get_many<'a, K: AsRef<[u8]>>(&'a self, keys: &[K], mut visit: impl FnMut(usize, V))
     where
         V: 'a,
     {
@@ -203,7 +203,7 @@ impl<T: Translator, V: Send + Sync> Unordered for Index<T, V> {
         order.sort_unstable();
         for (translated, key_idx) in order {
             for value in self.get_translated(translated) {
-                visit(key_idx, value);
+                visit(key_idx, *value);
             }
         }
     }
@@ -212,11 +212,11 @@ impl<T: Translator, V: Send + Sync> Unordered for Index<T, V> {
     where
         Self: 'a;
 
-    fn get<'a>(&'a self, key: &[u8]) -> impl Iterator<Item = &'a V> + 'a
+    fn get<'a>(&'a self, key: &[u8]) -> impl Iterator<Item = V> + 'a
     where
         V: 'a,
     {
-        self.get_translated(self.translator.transform(key))
+        self.get_translated(self.translator.transform(key)).copied()
     }
 
     fn get_mut<'a>(&'a mut self, key: &[u8]) -> Option<Self::Cursor<'a>> {

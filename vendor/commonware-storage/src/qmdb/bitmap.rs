@@ -61,6 +61,22 @@ impl<const N: usize> Shared<N> {
         fill_from(&*self.read(), scan_from, tip, limit, out)
     }
 
+    /// Packs the bits of chunk `chunk`, bit `i` at byte `i / 8` under mask `1 << (i % 8)`, with the
+    /// bits past the bitmap's length 0.
+    pub(crate) fn packed(&self, chunk: u64) -> [u8; N] {
+        let bitmap = self.read();
+        let bits = bitmap::Prunable::<N>::CHUNK_SIZE_BITS;
+        let len = bitmap.len();
+        let mut packed = [0u8; N];
+        for bit in 0..bits {
+            let at = chunk * bits + bit;
+            if at < len && bitmap.get_bit(at) {
+                packed[(bit / 8) as usize] |= 1 << (bit % 8);
+            }
+        }
+        packed
+    }
+
     /// Return the number of pruned bits. Acquires the read lock briefly.
     #[cfg(any(test, feature = "test-traits"))]
     pub(crate) fn pruned_bits(&self) -> u64 {
@@ -72,6 +88,29 @@ impl<const N: usize> Shared<N> {
     pub(crate) fn get_bit(&self, loc: u64) -> bool {
         self.read().get_bit(loc)
     }
+}
+
+/// The bitmap of `size` bits pruned to `pruned_chunks` that `chunk` holds, each chunk as
+/// [`Shared::packed`] packed it. None when `chunk` lacks one.
+pub(crate) fn unpacked<const N: usize>(
+    pruned_chunks: u64,
+    size: u64,
+    chunk: &dyn Fn(u64) -> Option<[u8; N]>,
+) -> Option<bitmap::Prunable<N>> {
+    let bits = bitmap::Prunable::<N>::CHUNK_SIZE_BITS;
+    let mut unpacked =
+        bitmap::Prunable::<N>::new_with_pruned_chunks(pruned_chunks as usize).ok()?;
+    let mut at = pruned_chunks * bits;
+    while at < size {
+        let packed = chunk(at / bits)?;
+        let end = (at / bits + 1) * bits;
+        for location in at..end.min(size) {
+            let bit = location % bits;
+            unpacked.push(packed[(bit / 8) as usize] & (1 << (bit % 8)) != 0);
+        }
+        at = end;
+    }
+    Some(unpacked)
 }
 
 /// Core floor-raise scan over any [`bitmap::Readable`]: set bits in `[scan_from, min(len, tip))`

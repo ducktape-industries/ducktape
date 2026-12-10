@@ -225,7 +225,7 @@ impl<'a, K: Ord + Copy, V> Cursor<'a, K, V> {
     }
 }
 
-impl<K: Ord + Copy + Send + Sync, V: Send + Sync> CursorTrait for Cursor<'_, K, V> {
+impl<K: Ord + Copy + Send + Sync, V: Copy + Send + Sync> CursorTrait for Cursor<'_, K, V> {
     type Value = V;
 
     fn next(&mut self) -> Option<&V> {

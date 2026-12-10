@@ -71,7 +71,7 @@ const SPILL_THRESHOLD: usize = 512;
 /// A partitioned index storing each partition as sorted struct-of-arrays, spilling an over-full
 /// partition to a `BTreeMap` to bound its O(occupancy) insert cost (see `spilled` and the module
 /// docs).
-pub struct Index<T: Translator, V: Send + Sync, const P: usize> {
+pub struct Index<T: Translator, V: Copy + Send + Sync, const P: usize> {
     /// Translates the prefix-stripped key bytes into a partition-local key.
     translator: T,
 
@@ -105,7 +105,7 @@ pub struct Index<T: Translator, V: Send + Sync, const P: usize> {
     spills: Counter,
 }
 
-impl<T: Translator, V: Send + Sync, const P: usize> Index<T, V, P> {
+impl<T: Translator, V: Copy + Send + Sync, const P: usize> Index<T, V, P> {
     /// Create a new [Index] with the given metrics context and translator.
     pub fn new(ctx: impl Metrics, translator: T) -> Self {
         const {
@@ -340,7 +340,7 @@ impl<T: Translator, V: Send + Sync, const P: usize> Index<T, V, P> {
 }
 
 #[commonware_macros::stability(ALPHA)]
-impl<T: Translator, V: Send + Sync + 'static, const P: usize> Partitioned for Index<T, V, P> {
+impl<T: Translator, V: Copy + Send + Sync + 'static, const P: usize> Partitioned for Index<T, V, P> {
     type Range = RangeIndex<T, V, P>;
 
     fn partition_count(&self) -> usize {
@@ -408,7 +408,7 @@ impl<T: Translator, V: Send + Sync + 'static, const P: usize> Partitioned for In
 /// partition index to the worker's local slot. The other [Unordered] operations index partitions
 /// globally and are deliberately unavailable, so they cannot be miscalled on a worker.
 #[commonware_macros::stability(ALPHA)]
-pub(crate) struct RangeIndex<T: Translator, V: Send + Sync, const P: usize> {
+pub(crate) struct RangeIndex<T: Translator, V: Copy + Send + Sync, const P: usize> {
     /// The worker's partitions, addressed by local slot (`global partition - offset`).
     index: Index<T, V, P>,
 
@@ -417,7 +417,7 @@ pub(crate) struct RangeIndex<T: Translator, V: Send + Sync, const P: usize> {
 }
 
 #[commonware_macros::stability(ALPHA)]
-impl<T: Translator, V: Send + Sync, const P: usize> PartitionRange for RangeIndex<T, V, P> {
+impl<T: Translator, V: Copy + Send + Sync, const P: usize> PartitionRange for RangeIndex<T, V, P> {
     type Value = V;
     type Cursor<'a>
         = Cursor<'a, T::Key, V>
@@ -440,7 +440,7 @@ impl<T: Translator, V: Send + Sync, const P: usize> PartitionRange for RangeInde
     }
 }
 
-impl<T: Translator, V: Send + Sync, const P: usize> Factory for Index<T, V, P> {
+impl<T: Translator, V: Copy + Send + Sync, const P: usize> Factory for Index<T, V, P> {
     type Translator = T;
 
     fn new(ctx: impl Metrics, translator: T) -> Self {
@@ -448,23 +448,23 @@ impl<T: Translator, V: Send + Sync, const P: usize> Factory for Index<T, V, P> {
     }
 }
 
-impl<T: Translator, V: Send + Sync, const P: usize> Unordered for Index<T, V, P> {
+impl<T: Translator, V: Copy + Send + Sync, const P: usize> Unordered for Index<T, V, P> {
     type Value = V;
     type Cursor<'a>
         = Cursor<'a, T::Key, V>
     where
         Self: 'a;
 
-    fn get<'a>(&'a self, key: &[u8]) -> impl Iterator<Item = &'a V> + Send + 'a
+    fn get<'a>(&'a self, key: &[u8]) -> impl Iterator<Item = V> + Send + 'a
     where
         V: 'a,
     {
         let (i, sub) = partition_index_and_sub_key::<P>(key);
         let k = self.translator.transform(sub);
-        self.partition_values(i, &k).iter()
+        self.partition_values(i, &k).iter().copied()
     }
 
-    fn get_many<'a, K: AsRef<[u8]>>(&'a self, keys: &[K], mut visit: impl FnMut(usize, &'a V))
+    fn get_many<'a, K: AsRef<[u8]>>(&'a self, keys: &[K], mut visit: impl FnMut(usize, V))
     where
         V: 'a,
     {
@@ -482,7 +482,7 @@ impl<T: Translator, V: Send + Sync, const P: usize> Unordered for Index<T, V, P>
         order.sort_unstable();
         for (partition, translated, key_idx) in order {
             for value in self.partition_values(partition, &translated) {
-                visit(key_idx, value);
+                visit(key_idx, *value);
             }
         }
     }
@@ -605,7 +605,7 @@ impl<T: Translator, V: Send + Sync, const P: usize> Unordered for Index<T, V, P>
     }
 }
 
-impl<T: Translator, V: Send + Sync, const P: usize> Ordered for Index<T, V, P> {
+impl<T: Translator, V: Copy + Send + Sync, const P: usize> Ordered for Index<T, V, P> {
     fn prev_translated_key<'a>(
         &'a self,
         key: &[u8],
@@ -803,12 +803,12 @@ mod tests {
 
             // Values are served correctly from the spilled representation in append order.
             assert_eq!(
-                index.get(&[0x10, 0x01]).copied().collect::<Vec<_>>(),
+                index.get(&[0x10, 0x01]).collect::<Vec<_>>(),
                 vec![1]
             );
             index.insert(&[0x10, 0x02], 22);
             assert_eq!(
-                index.get(&[0x10, 0x02]).copied().collect::<Vec<_>>(),
+                index.get(&[0x10, 0x02]).collect::<Vec<_>>(),
                 vec![2, 22]
             );
             assert_eq!(index.items(), 4);
@@ -817,7 +817,7 @@ mod tests {
             index.insert(&[0x20, 0x05], 5);
             assert_eq!(index.spilled_count(), 1);
             assert_eq!(
-                index.get(&[0x20, 0x05]).copied().collect::<Vec<_>>(),
+                index.get(&[0x20, 0x05]).collect::<Vec<_>>(),
                 vec![5]
             );
         });
@@ -841,14 +841,14 @@ mod tests {
             // The next index mutation spills the over-full inline partition.
             index.insert(&key, 3);
             assert_eq!(index.spilled_count(), 1);
-            assert_eq!(index.get(&key).copied().collect::<Vec<_>>(), vec![1, 2, 3]);
+            assert_eq!(index.get(&key).collect::<Vec<_>>(), vec![1, 2, 3]);
 
             // Mutations that own their cursor can spill as soon as they release it.
             let other = [0x20, 0x01];
             index.insert(&other, 4);
             index.insert_and_retain(&other, 5, |_| true);
             assert_eq!(index.spilled_count(), 2);
-            assert_eq!(index.get(&other).copied().collect::<Vec<_>>(), vec![4, 5]);
+            assert_eq!(index.get(&other).collect::<Vec<_>>(), vec![4, 5]);
 
             // `get_mut` spills an over-full partition before handing out a cursor, so the cursor
             // serves the spilled representation.
@@ -868,7 +868,7 @@ mod tests {
                 assert_eq!(cursor.next(), None);
             }
             assert_eq!(index.spilled_count(), 3);
-            assert_eq!(index.get(&third).copied().collect::<Vec<_>>(), vec![6, 7]);
+            assert_eq!(index.get(&third).collect::<Vec<_>>(), vec![6, 7]);
 
             // `remove` spills an over-full partition before access, even for an absent key.
             let fourth = [0x40, 0x01];
@@ -882,7 +882,7 @@ mod tests {
             assert_eq!(index.spilled_count(), 3);
             index.remove(&[0x40, 0x02]);
             assert_eq!(index.spilled_count(), 4);
-            assert_eq!(index.get(&fourth).copied().collect::<Vec<_>>(), vec![8, 9]);
+            assert_eq!(index.get(&fourth).collect::<Vec<_>>(), vec![8, 9]);
         });
     }
 
@@ -904,7 +904,7 @@ mod tests {
             // The next replay-style update spills before returning another collision cursor.
             assert!(index.get_mut_or_insert(&key, 3).is_some());
             assert_eq!(index.spilled_count(), 1);
-            assert_eq!(index.get(&key).copied().collect::<Vec<_>>(), vec![1, 2]);
+            assert_eq!(index.get(&key).collect::<Vec<_>>(), vec![1, 2]);
         });
     }
 
@@ -969,7 +969,7 @@ mod tests {
             index.insert(&[0x10, 0x09], 9);
             assert_eq!(index.spilled_count(), 0);
             assert_eq!(
-                index.get(&[0x10, 0x09]).copied().collect::<Vec<_>>(),
+                index.get(&[0x10, 0x09]).collect::<Vec<_>>(),
                 vec![9]
             );
         });
@@ -1021,11 +1021,11 @@ mod tests {
             assert_eq!(index.spilled_count(), 1);
             assert_eq!(index.spills(), 2); // a fresh spill of the same partition counts again
             assert_eq!(
-                index.get(&[0x10, 0x03]).copied().collect::<Vec<_>>(),
+                index.get(&[0x10, 0x03]).collect::<Vec<_>>(),
                 vec![3]
             );
             assert_eq!(
-                index.get(&[0x10, 0x04]).copied().collect::<Vec<_>>(),
+                index.get(&[0x10, 0x04]).collect::<Vec<_>>(),
                 vec![4]
             );
 
@@ -1196,7 +1196,7 @@ mod tests {
             assert_eq!(index.keys(), 2);
             assert_eq!(index.items(), 2);
             assert_eq!(
-                index.get(&[0x10, 0x01]).copied().collect::<Vec<_>>(),
+                index.get(&[0x10, 0x01]).collect::<Vec<_>>(),
                 vec![1]
             );
 
@@ -1207,7 +1207,7 @@ mod tests {
             assert_eq!(index.keys(), 3);
             assert_eq!(index.items(), 3);
             assert_eq!(
-                index.get(&[0x10, 0x03]).copied().collect::<Vec<_>>(),
+                index.get(&[0x10, 0x03]).collect::<Vec<_>>(),
                 vec![3]
             );
         });
@@ -1237,7 +1237,7 @@ mod tests {
             index.insert(key, 3);
             assert_eq!(index.keys(), 1);
             assert_eq!(index.items(), 3);
-            assert_eq!(index.get(key).copied().collect::<Vec<_>>(), vec![1, 2, 3]);
+            assert_eq!(index.get(key).collect::<Vec<_>>(), vec![1, 2, 3]);
 
             {
                 let mut cursor = index.get_mut(key).unwrap();
@@ -1250,11 +1250,11 @@ mod tests {
             index.insert(key, 3);
             index.insert(key, 4);
             index.retain(key, |i| *i != 3);
-            assert_eq!(index.get(key).copied().collect::<Vec<_>>(), vec![1, 2, 4]);
+            assert_eq!(index.get(key).collect::<Vec<_>>(), vec![1, 2, 4]);
 
             index.retain(key, |_| false);
             assert_eq!(
-                index.get(key).copied().collect::<Vec<_>>(),
+                index.get(key).collect::<Vec<_>>(),
                 Vec::<u64>::new()
             );
             assert_eq!(index.keys(), 0);
@@ -1279,7 +1279,7 @@ mod tests {
                 assert!(cursor.find(|&v| v == 30));
                 cursor.update(35);
             }
-            let values: Vec<u64> = index.get(key).copied().collect();
+            let values: Vec<u64> = index.get(key).collect();
             assert!(values.contains(&35) && !values.contains(&30));
 
             {
@@ -1293,7 +1293,7 @@ mod tests {
                 assert!(cursor.find(|&v| v == 20));
                 cursor.delete();
             }
-            let values: Vec<u64> = index.get(key).copied().collect();
+            let values: Vec<u64> = index.get(key).collect();
             assert!(!values.contains(&20));
             assert_eq!(values.len(), 3);
         });
@@ -1326,11 +1326,11 @@ mod tests {
             // Keep both: new value appends to the run.
             index.insert(b"k", 1u64);
             index.insert_and_retain(b"k", 2, |_| true);
-            assert_eq!(index.get(b"k").copied().collect::<Vec<_>>(), vec![1, 2]);
+            assert_eq!(index.get(b"k").collect::<Vec<_>>(), vec![1, 2]);
 
             // Drop the new value: no-op.
             index.insert_and_retain(b"k", 9, |v| *v != 9);
-            assert_eq!(index.get(b"k").copied().collect::<Vec<_>>(), vec![1, 2]);
+            assert_eq!(index.get(b"k").collect::<Vec<_>>(), vec![1, 2]);
 
             // Drop everything.
             index.insert_and_retain(b"k", 9, |_| false);
@@ -1339,7 +1339,7 @@ mod tests {
 
             // Vacant key: insert only if retained.
             index.insert_and_retain(b"new", 7, |_| true);
-            assert_eq!(index.get(b"new").copied().collect::<Vec<_>>(), vec![7]);
+            assert_eq!(index.get(b"new").collect::<Vec<_>>(), vec![7]);
             assert_eq!(index.keys(), 1);
         });
     }
@@ -1359,7 +1359,7 @@ mod tests {
             assert_eq!(index.keys(), 1);
             assert_eq!(index.items(), 1);
             assert_eq!(index.pruned(), 2);
-            assert_eq!(index.get(b"other").copied().collect::<Vec<_>>(), vec![3]);
+            assert_eq!(index.get(b"other").collect::<Vec<_>>(), vec![3]);
 
             index.remove(b"missing"); // no-op
             assert_eq!(index.keys(), 1);

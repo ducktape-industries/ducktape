@@ -20,6 +20,7 @@ mod storage;
 
 pub mod ordered;
 pub mod partitioned;
+pub mod persisted;
 pub mod unordered;
 
 /// A mutable iterator over the values associated with a translated key, allowing in-place
@@ -115,7 +116,7 @@ pub trait Cursor: Send + Sync {
 /// to arbitrary values, with no ordering assumed over the key space.
 pub trait Unordered: Send + Sync {
     /// The type of values the index stores.
-    type Value: Send + Sync;
+    type Value: Copy + Send + Sync;
 
     /// The type of cursor returned by this index to iterate over values with conflicting keys.
     type Cursor<'a>: Cursor<Value = Self::Value>
@@ -125,7 +126,7 @@ pub trait Unordered: Send + Sync {
     /// Returns an iterator over all values associated with a translated key.
     ///
     /// The iteration order is implementation-defined.
-    fn get<'a>(&'a self, key: &[u8]) -> impl Iterator<Item = &'a Self::Value> + Send + 'a
+    fn get<'a>(&'a self, key: &[u8]) -> impl Iterator<Item = Self::Value> + Send + 'a
     where
         Self::Value: 'a;
 
@@ -133,11 +134,8 @@ pub trait Unordered: Send + Sync {
     ///
     /// Probe order is implementation-defined: implementations may reorder probes for locality,
     /// so visits are identified by `key_idx` rather than issued in input order.
-    fn get_many<'a, K: AsRef<[u8]>>(
-        &'a self,
-        keys: &[K],
-        mut visit: impl FnMut(usize, &'a Self::Value),
-    ) where
+    fn get_many<'a, K: AsRef<[u8]>>(&'a self, keys: &[K], mut visit: impl FnMut(usize, Self::Value))
+    where
         Self::Value: 'a,
     {
         for (key_idx, key) in keys.iter().enumerate() {
@@ -278,7 +276,7 @@ mod tests {
     };
 
     fn values<I: Unordered<Value = u64>>(index: &I, key: &[u8]) -> Vec<u64> {
-        index.get(key).copied().collect()
+        index.get(key).collect()
     }
 
     fn assert_values<I: Unordered<Value = u64>>(index: &I, key: &[u8], expected: &[u64]) {
@@ -318,10 +316,7 @@ mod tests {
         assert_values(index, key, &[1, 2, 4]);
         index.retain(key, |_| false);
         // Try removing all of a keys values.
-        assert_eq!(
-            index.get(key).copied().collect::<Vec<_>>(),
-            Vec::<u64>::new()
-        );
+        assert_eq!(index.get(key).collect::<Vec<_>>(), Vec::<u64>::new());
         assert_eq!(index.keys(), 0);
 
         assert!(index.get_mut(key).is_none());
@@ -612,7 +607,7 @@ mod tests {
         }
 
         // Verify the update worked
-        let values: Vec<u64> = index.get(key).copied().collect();
+        let values: Vec<u64> = index.get(key).collect();
         assert!(values.contains(&35));
         assert!(!values.contains(&30));
 
@@ -632,7 +627,7 @@ mod tests {
         }
 
         // Verify the delete worked
-        let values: Vec<u64> = index.get(key).copied().collect();
+        let values: Vec<u64> = index.get(key).collect();
         assert!(!values.contains(&20));
         assert_eq!(values.len(), 3); // 10, 35, 40
     }
@@ -761,10 +756,7 @@ mod tests {
         assert_eq!(index.items(), 3);
 
         index.retain(b"ab", |_| false);
-        assert_eq!(
-            index.get(b"ab").copied().collect::<Vec<_>>(),
-            Vec::<u64>::new()
-        );
+        assert_eq!(index.get(b"ab").collect::<Vec<_>>(), Vec::<u64>::new());
         assert_eq!(index.keys(), 1);
         assert_eq!(index.items(), 1);
         assert_values(index, b"a", &[1]);
@@ -891,18 +883,18 @@ mod tests {
         index.insert(b"\0", 1);
         index.insert(b"\0\0", 2);
 
-        let mut values = index.get(b"").copied().collect::<Vec<_>>();
+        let mut values = index.get(b"").collect::<Vec<_>>();
         values.sort();
         assert_eq!(values, vec![0, 1, 2]);
-        let mut values = index.get(b"\0").copied().collect::<Vec<_>>();
+        let mut values = index.get(b"\0").collect::<Vec<_>>();
         values.sort();
         assert_eq!(values, vec![0, 1, 2]);
-        let mut values = index.get(b"\0\0").copied().collect::<Vec<_>>();
+        let mut values = index.get(b"\0\0").collect::<Vec<_>>();
         values.sort();
         assert_eq!(values, vec![0, 1, 2]);
 
         index.retain(b"", |v| *v != 1);
-        let mut values = index.get(b"").copied().collect::<Vec<_>>();
+        let mut values = index.get(b"").collect::<Vec<_>>();
         values.sort();
         assert_eq!(values, vec![0, 2]);
     }
@@ -1128,7 +1120,7 @@ mod tests {
             assert_eq!(*cursor.next().unwrap(), 1);
             cursor.insert(3);
         }
-        assert_eq!(index.get(b"key").copied().collect::<Vec<_>>(), vec![1, 3]);
+        assert_eq!(index.get(b"key").collect::<Vec<_>>(), vec![1, 3]);
         assert_eq!(index.keys(), 1);
         assert_eq!(index.items(), 2);
         {
@@ -1188,7 +1180,7 @@ mod tests {
             assert!(cursor.next().is_none());
             cursor.insert(20);
         }
-        assert_eq!(index.get(b"key").copied().collect::<Vec<_>>(), vec![10, 20]);
+        assert_eq!(index.get(b"key").collect::<Vec<_>>(), vec![10, 20]);
     }
 
     #[test_traced]
@@ -1242,7 +1234,7 @@ mod tests {
             assert_eq!(cursor.next(), None);
             cursor.insert(5);
         }
-        assert_eq!(index.get(b"key").copied().collect::<Vec<_>>(), vec![4, 5]);
+        assert_eq!(index.get(b"key").collect::<Vec<_>>(), vec![4, 5]);
     }
 
     #[test_traced]
@@ -1286,7 +1278,7 @@ mod tests {
             cursor.delete();
         }
         index.remove(b"key");
-        assert!(index.get(b"key").copied().collect::<Vec<_>>().is_empty());
+        assert!(index.get(b"key").collect::<Vec<_>>().is_empty());
     }
 
     #[test_traced]
@@ -1324,7 +1316,7 @@ mod tests {
 
     fn run_index_insert_and_retain_vacant<I: Unordered<Value = u64>>(index: &mut I) {
         index.insert_and_retain(b"key", 1u64, |_| true);
-        assert_eq!(index.get(b"key").copied().collect::<Vec<_>>(), vec![1]);
+        assert_eq!(index.get(b"key").collect::<Vec<_>>(), vec![1]);
         assert_eq!(index.items(), 1);
         assert_eq!(index.keys(), 1);
         assert_eq!(index.pruned(), 0);
@@ -1365,10 +1357,7 @@ mod tests {
 
     fn run_index_insert_and_retain_vacant_not_retained<I: Unordered<Value = u64>>(index: &mut I) {
         index.insert_and_retain(b"key", 1u64, |_| false);
-        assert_eq!(
-            index.get(b"key").copied().collect::<Vec<_>>(),
-            Vec::<u64>::new()
-        );
+        assert_eq!(index.get(b"key").collect::<Vec<_>>(), Vec::<u64>::new());
         assert_eq!(index.items(), 0);
         assert_eq!(index.keys(), 0);
         assert_eq!(index.pruned(), 0);
@@ -1410,7 +1399,7 @@ mod tests {
     fn run_index_insert_and_retain_replace_one<I: Unordered<Value = u64>>(index: &mut I) {
         index.insert(b"key", 1u64);
         index.insert_and_retain(b"key", 2u64, |v| *v != 1);
-        assert_eq!(index.get(b"key").copied().collect::<Vec<_>>(), vec![2]);
+        assert_eq!(index.get(b"key").collect::<Vec<_>>(), vec![2]);
         assert_eq!(index.items(), 1);
         assert_eq!(index.keys(), 1);
         assert_eq!(index.pruned(), 1);
@@ -1453,10 +1442,7 @@ mod tests {
         index.insert(b"key", 10u64);
         index.insert(b"key", 20u64);
         index.insert_and_retain(b"key", 30u64, |_| false);
-        assert_eq!(
-            index.get(b"key").copied().collect::<Vec<u64>>(),
-            Vec::<u64>::new()
-        );
+        assert_eq!(index.get(b"key").collect::<Vec<u64>>(), Vec::<u64>::new());
         assert_eq!(index.items(), 0);
         assert_eq!(index.keys(), 0);
         assert_eq!(index.pruned(), 2);
@@ -1501,12 +1487,12 @@ mod tests {
         // Retain both: the new value joins the chain after the existing one.
         index.insert(b"both", 1u64);
         index.insert_and_retain(b"both", 2u64, |_| true);
-        assert_eq!(index.get(b"both").copied().collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(index.get(b"both").collect::<Vec<_>>(), vec![1, 2]);
 
         // Retain the existing value, drop the new one: a no-op.
         index.insert(b"keep", 1u64);
         index.insert_and_retain(b"keep", 2u64, |v| *v == 1);
-        assert_eq!(index.get(b"keep").copied().collect::<Vec<_>>(), vec![1]);
+        assert_eq!(index.get(b"keep").collect::<Vec<_>>(), vec![1]);
 
         // Drop both: the key is removed.
         index.insert(b"drop", 1u64);
@@ -1587,7 +1573,7 @@ mod tests {
         // Verify the update was applied (and collision retained)
         {
             let index = index.lock();
-            let values: Vec<u64> = index.get(b"test_key2").copied().collect();
+            let values: Vec<u64> = index.get(b"test_key2").collect();
             assert!(values.contains(&100));
             assert!(values.contains(&250));
             assert!(!values.contains(&200));
@@ -1957,7 +1943,7 @@ mod tests {
         assert_eq!(cursor.next(), None);
         cursor.insert(999);
         drop(cursor);
-        let mut values = index.get(b"key").copied().collect::<Vec<_>>();
+        let mut values = index.get(b"key").collect::<Vec<_>>();
         values.sort();
         assert_eq!(values, vec![123, 456, 789, 999]);
     }
@@ -2385,7 +2371,7 @@ mod tests {
         }
         assert_eq!(index.keys(), 1);
         assert_eq!(index.items(), 2);
-        assert_eq!(index.get(b"k").copied().collect::<Vec<_>>(), vec![8, 9]);
+        assert_eq!(index.get(b"k").collect::<Vec<_>>(), vec![8, 9]);
     }
 
     #[test_traced]

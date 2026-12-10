@@ -86,7 +86,6 @@ use commonware_cryptography::Hasher;
 use commonware_macros::boxed;
 use commonware_parallel::Strategy;
 use commonware_runtime::Spawner;
-use commonware_utils::bitmap::BitMap;
 use core::num::NonZeroUsize;
 use std::sync::Arc;
 use tracing::warn;
@@ -116,7 +115,7 @@ where
     single_operation_root::<F, H>(&Operation::<F, U>::CommitFloor(None, Location::new(0)))
 }
 
-pub(crate) const BITMAP_CHUNK_BYTES: usize = 64;
+pub const BITMAP_CHUNK_BYTES: usize = 64;
 
 /// Configuration for an `Any` authenticated db.
 #[derive(Clone)]
@@ -186,17 +185,18 @@ where
     S: Strategy,
     Operation<F, U>: Codec,
 {
-    init_restoring(context, cfg, bitmap, None).await
+    Ok(init_restoring(context, cfg, bitmap, None, None).await?.0)
 }
 
-/// [`init_with_bitmap`], putting back the snapshot index `kept` holds when the reopened log is
-/// still where it was kept.
+/// [`init_with_bitmap`] over `index` when one is given (a new one otherwise), going on from what it
+/// held when `persisted` was taken. Answers the db and whether it went on from there.
 async fn init_restoring<F, E, U, H, I, J, S, const N: usize>(
     context: E,
     cfg: Config<I::Translator, J::Config, S, <I as crate::qmdb::SnapshotBuild<F>>::Concurrency>,
     bitmap: Option<Arc<Shared<N>>>,
-    kept: Option<Restore<'_, F, I, H::Digest>>,
-) -> Result<db::Db<F, E, J, I, H, U, N, S>, crate::qmdb::Error<F>>
+    index: Option<I>,
+    persisted: Option<Persisted<'_, N>>,
+) -> Result<(db::Db<F, E, J, I, H, U, N, S>, bool), crate::qmdb::Error<F>>
 where
     F: Family,
     E: Context + Spawner,
@@ -223,7 +223,10 @@ where
         log = log.sync().await?;
     }
 
-    let index = I::new(context.child("index"), cfg.translator);
+    let index = match index {
+        Some(index) => index,
+        None => I::new(context.child("index"), cfg.translator),
+    };
     let snapshot_context = context.child("snapshot");
     let metrics = Metrics::new(context);
     db::Db::init_from_log(
@@ -235,43 +238,34 @@ where
         cfg.init_buffer,
         cfg.init_cache_size,
         metrics,
-        kept,
+        persisted,
     )
     .await
 }
 
-/// The size, inactivity floor and root of a db's log when its snapshot index was kept.
-pub struct Kept<F: Family, D> {
+/// What a persisted snapshot index held when its owner last took it
+/// ([`db::Db::take_persisted`]): the log size it was taken at, the active keys then, and each
+/// activity chunk by its index.
+pub struct Persisted<'a, const N: usize> {
     pub size: u64,
-    pub floor: Location<F>,
-    pub root: D,
+    pub active_keys: u64,
+    pub chunk: Box<dyn Fn(u64) -> Option<[u8; N]> + Send + 'a>,
 }
 
-/// A kept snapshot index for [`db::Db::init_from_log`]: `restore` runs only when the reopened log
-/// is still at `kept`. Given the inactivity floor and the last commit's location, it fills the
-/// empty index and answers the active keys and the activity of every location from the floor.
-pub(crate) struct Restore<'a, F: Family, I, D> {
-    pub(crate) kept: Kept<F, D>,
-    #[allow(clippy::type_complexity)]
-    pub(crate) restore:
-        Box<dyn FnOnce(&mut I, Location<F>, Location<F>) -> (usize, BitMap) + Send + 'a>,
-}
+type PersistedIndex<F, T> = crate::index::persisted::Index<F, T>;
 
-type KeptIndex<T, F> = crate::index::unordered::Index<T, Location<F>>;
-
-/// Like [`init`] for a db over an unordered index whose snapshot was kept at `kept`: when the
-/// reopened log is still there, `fill` puts the index back and no operation is replayed, and
-/// otherwise the snapshot is rebuilt from the log as [`init`] builds it. Answers the db and
-/// whether `fill` ran.
+/// Like [`init`] for a db over a persisted index: given what `index` held when `persisted` was
+/// taken, only the log past that size replays onto it, and without it the index is built whole
+/// from the log. Answers the db and whether it went on from `persisted`.
 #[allow(clippy::type_complexity)]
-pub async fn init_kept<F, E, U, H, T, J, S, P>(
+pub async fn init_persisted<F, E, U, H, T, J, S>(
     context: E,
     cfg: Config<T, J::Config, S, ()>,
-    kept: Kept<F, H::Digest>,
-    fill: P,
+    index: PersistedIndex<F, T>,
+    persisted: Option<Persisted<'_, BITMAP_CHUNK_BYTES>>,
 ) -> Result<
     (
-        db::Db<F, E, J, KeptIndex<T, F>, H, U, BITMAP_CHUNK_BYTES, S>,
+        db::Db<F, E, J, PersistedIndex<F, T>, H, U, BITMAP_CHUNK_BYTES, S>,
         bool,
     ),
     crate::qmdb::Error<F>,
@@ -281,35 +275,12 @@ where
     E: Context + Spawner,
     U: Update,
     H: Hasher,
-    T: Translator,
+    T: Translator<Key = u64>,
     J: authenticated::Backing<E, Item = Operation<F, U>> + 'static,
     S: Strategy,
     Operation<F, U>: Codec,
-    P: FnOnce(&mut KeptIndex<T, F>) + Send,
 {
-    let mut filled = false;
-    let restore = Restore {
-        kept,
-        restore: Box::new(
-            |index: &mut KeptIndex<T, F>, floor: Location<F>, last_commit: Location<F>| {
-                filled = true;
-                fill(index);
-                let mut activity = BitMap::new();
-                for _ in *floor..=*last_commit {
-                    activity.push(false);
-                }
-                let mut active_keys = 0;
-                index.for_each_value(|loc| {
-                    activity.set(**loc - *floor, true);
-                    active_keys += 1;
-                });
-                activity.set(*last_commit - *floor, true);
-                (active_keys, activity)
-            },
-        ),
-    };
-    let db = init_restoring(context, cfg, None, Some(restore)).await?;
-    Ok((db, filled))
+    init_restoring(context, cfg, None, Some(index), persisted).await
 }
 
 #[cfg(test)]

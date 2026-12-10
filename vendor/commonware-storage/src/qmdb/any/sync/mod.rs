@@ -100,7 +100,7 @@ where
     .await?;
     let snapshot_context = context.child("snapshot");
     let metrics = Metrics::new(context);
-    let db = Db::init_from_log(
+    let (db, _) = Db::init_from_log(
         snapshot_context,
         index,
         log,
@@ -115,6 +115,8 @@ where
 
     Ok(db)
 }
+
+use crate::qmdb::any::unordered::variable::PersistedDb as UnorderedVariablePersistedDb;
 
 macro_rules! impl_sync_database {
     ($db:ident, $op:ident, $update:ident,
@@ -213,6 +215,14 @@ impl_sync_database!(
     VariableConfig<T, <UnorderedVariableOp<F, K, V> as CodecRead>::Cfg, S>,
     Key, VariableValue;
     UnorderedVariableOp<F, K, V>: CodecShared
+);
+
+impl_sync_database!(
+    UnorderedVariablePersistedDb, UnorderedVariableOp, UnorderedVariableUpdate,
+    variable::Journal<E, Self::Op>,
+    VariableConfig<T, <UnorderedVariableOp<F, K, V> as CodecRead>::Cfg, S>,
+    Key, VariableValue;
+    UnorderedVariableOp<F, K, V>: CodecShared, T: Translator<Key = u64>
 );
 
 impl_sync_database!(

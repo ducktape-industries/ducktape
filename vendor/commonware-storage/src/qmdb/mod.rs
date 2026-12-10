@@ -166,10 +166,7 @@ where
 }
 
 /// Compute the inactive peak count for a historical operation count.
-pub async fn inactive_peaks_at<F, R>(
-    reader: &R,
-    op_count: Location<F>,
-) -> Result<usize, Error<F>>
+pub async fn inactive_peaks_at<F, R>(reader: &R, op_count: Location<F>) -> Result<usize, Error<F>>
 where
     F: Family,
     R: Contiguous<Item: Floored<F>>,
@@ -272,6 +269,7 @@ pub(super) async fn build_snapshot_from_log<F, C, I, Fn>(
     snapshot: &mut I,
     init_buffer: NonZeroUsize,
     cache_size: Option<NonZeroUsize>,
+    mut active_keys: usize,
     mut callback: Fn,
 ) -> Result<usize, Error<F>>
 where
@@ -292,7 +290,6 @@ where
     // log.
     let mut cache = cache_size.map(Clock::<u64, <C::Item as Operation<F>>::Key>::new);
 
-    let mut active_keys: usize = 0;
     while let Some(result) = stream.next().await {
         let (loc, op) = result?;
         if let Some(key) = op.key() {
@@ -559,6 +556,7 @@ where
         snapshot,
         init_buffer,
         cache_size,
+        0,
         |is_active, old_loc| {
             activity.push(is_active);
             if let Some(loc) = old_loc {
@@ -766,13 +764,23 @@ mod sealed {
     use crate::translator::Translator;
 
     pub trait SnapshotBuildSealed {}
-    impl<T: Translator, V: Send + Sync> SnapshotBuildSealed for crate::index::unordered::Index<T, V> {}
-    impl<T: Translator, V: Send + Sync> SnapshotBuildSealed for crate::index::ordered::Index<T, V> {}
-    impl<T: Translator, V: Send + Sync, const P: usize> SnapshotBuildSealed
+    impl<T: Translator, V: Copy + Send + Sync> SnapshotBuildSealed
+        for crate::index::unordered::Index<T, V>
+    {
+    }
+    impl<F: crate::merkle::Family, T: Translator<Key = u64>> SnapshotBuildSealed
+        for crate::index::persisted::Index<F, T>
+    {
+    }
+    impl<T: Translator, V: Copy + Send + Sync> SnapshotBuildSealed
+        for crate::index::ordered::Index<T, V>
+    {
+    }
+    impl<T: Translator, V: Copy + Send + Sync, const P: usize> SnapshotBuildSealed
         for crate::index::partitioned::unordered::Index<T, V, P>
     {
     }
-    impl<T: Translator, V: Send + Sync, const P: usize> SnapshotBuildSealed
+    impl<T: Translator, V: Copy + Send + Sync, const P: usize> SnapshotBuildSealed
         for crate::index::partitioned::ordered::Index<T, V, P>
     {
     }
@@ -782,6 +790,11 @@ impl<F: Family, T: Translator> SnapshotBuild<F> for crate::index::unordered::Ind
     type Concurrency = ();
 }
 impl<F: Family, T: Translator> SnapshotBuild<F> for crate::index::ordered::Index<T, Location<F>> {
+    type Concurrency = ();
+}
+impl<F: Family, T: crate::translator::Translator<Key = u64>> SnapshotBuild<F>
+    for crate::index::persisted::Index<F, T>
+{
     type Concurrency = ();
 }
 

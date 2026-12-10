@@ -19,7 +19,7 @@ use commonware_storage::{
             VariableConfig,
             unordered::{
                 Update,
-                variable::{Db as Qmdb, Operation},
+                variable::{Operation, PersistedDb as Qmdb},
             },
         },
         sync::{self, EngineError, Source as _, SourceFor, Target, engine::Config as SyncConfig},
@@ -31,7 +31,11 @@ use sha2::Digest as _;
 
 use crate::{Error, Result, Slot, SyncFailure};
 
-mod kept;
+mod rows;
+
+use commonware_storage::index::persisted::{Detached, Index as PersistedIndex};
+use rows::Header;
+pub use rows::Rows;
 
 pub type Family = merkle::mmr::Family;
 pub type Db<E> = Qmdb<Family, E, Digest, Vec<u8>, Sha256, EightCap, Sequential>;
@@ -342,17 +346,15 @@ pub fn config<E: Context>(context: &E, name: &str) -> Config {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reopened {
-    Kept,
-    Replayed,
-    Stale,
+    Persisted,
+    Built,
 }
 
 impl Reopened {
     pub fn name(self) -> &'static str {
         match self {
-            Reopened::Kept => "kept",
-            Reopened::Replayed => "replayed",
-            Reopened::Stale => "stale",
+            Reopened::Persisted => "persisted",
+            Reopened::Built => "built",
         }
     }
 }
@@ -363,16 +365,18 @@ pub struct Steps {
     pub applying: Duration,
     pub committing: Duration,
     pub pruning: Duration,
+    pub persisting: Duration,
     pub serving: Duration,
 }
 
 impl Steps {
-    pub fn named(&self) -> [(&'static str, Duration); 5] {
+    pub fn named(&self) -> [(&'static str, Duration); 6] {
         [
             ("commitment_merkleize", self.merkleizing),
             ("commitment_apply", self.applying),
             ("commitment_commit", self.committing),
             ("commitment_prune", self.pruning),
+            ("commitment_persist", self.persisting),
             ("commitment_reader", self.serving),
         ]
     }
@@ -397,37 +401,70 @@ where
     closes: Mutex<VecDeque<u64>>,
     held: AtomicU64,
     kept_whole: AtomicBool,
+    rows: Option<(Rows, Header)>,
 }
 
 impl<E> Commitment<E>
 where
     E: Context + Spawner,
 {
-    /// Reopens the commitment `name` as it was left.
+    /// Opens the commitment `name` as it was left, its index built from the log and held in
+    /// memory alone until [Self::attach] writes it into rows.
     pub async fn open(context: E, name: &str) -> Result<Commitment<E>> {
-        Ok(Self::reopen(context, name).await?.0)
+        let config = config(&context, name);
+        let index = PersistedIndex::new(EightCap, Box::new(Detached));
+        let (db, _) = qmdb::any::init_persisted(context, config, index, None).await?;
+        let (db, serving) = served(db).await?;
+        Ok(Self::made(name.to_owned(), db, serving))
     }
 
-    pub async fn reopen(context: E, name: &str) -> Result<(Commitment<E>, Reopened)> {
+    /// Reopens the commitment `name`: over the index `rows` hold, replaying only the log past
+    /// the size they were written at, or, when they hold none, building it from the log and
+    /// writing it whole.
+    pub async fn reopen(context: E, name: &str, rows: Rows) -> Result<(Commitment<E>, Reopened)> {
+        match context
+            .remove(&format!("{}kept", partition_prefix(name)), None)
+            .await
+        {
+            Ok(()) | Err(commonware_runtime::Error::PartitionMissing(_)) => {}
+            Err(error) => return Err(qmdb::Error::<Family>::from(error).into()),
+        }
         let config = config(&context, name);
-        let (db, reopened) = match kept::take(&context, name).await? {
-            Some(kept::Taken { kept, chains }) => {
-                let (db, filled) =
-                    qmdb::any::init_kept(context, config, kept, |index| chains.fill(index)).await?;
-                let reopened = match filled {
-                    true => Reopened::Kept,
-                    false => Reopened::Stale,
-                };
-                (db, reopened)
+        let (db, header, reopened) = match rows.header()? {
+            Some(header) => {
+                let index = PersistedIndex::new(EightCap, Box::new(rows.clone()));
+                let persisted = Some(rows.persisted(header));
+                let (db, _) = qmdb::any::init_persisted(context, config, index, persisted).await?;
+                (db, header, Reopened::Persisted)
             }
-            None => (Db::<E>::init(context, config).await?, Reopened::Replayed),
+            None => {
+                let index = PersistedIndex::new(EightCap, Box::new(Detached));
+                let (mut db, _) = qmdb::any::init_persisted(context, config, index, None).await?;
+                db.attach(Box::new(rows.clone()));
+                let header = rows.replace(db.take_persisted(None))?;
+                (db, header, Reopened::Built)
+            }
         };
         let (db, serving) = served(db).await?;
-        Ok((Self::made(name.to_owned(), db, serving), reopened))
+        let mut commitment = Self::made(name.to_owned(), db, serving);
+        commitment.rows = Some((rows, header));
+        Ok((commitment, reopened))
     }
 
-    pub async fn keep(&self, context: &E) -> Result<()> {
-        Ok(kept::keep(context, &self.name, self.db()?).await?)
+    /// Writes a commitment whose index lives in memory alone, as a sync leaves it, into `rows`,
+    /// whole, and keeps it there from then on.
+    pub fn attach(&mut self, rows: Rows) -> Result<()> {
+        if self.rows.is_some() {
+            return Ok(());
+        }
+        let db = self
+            .db
+            .as_mut()
+            .ok_or_else(|| Error::Lost(self.name.clone()))?;
+        db.attach(Box::new(rows.clone()));
+        let header = rows.replace(db.take_persisted(None))?;
+        self.rows = Some((rows, header));
+        Ok(())
     }
 
     fn made(name: String, db: Db<E>, serving: Arc<Serving<E>>) -> Self {
@@ -438,6 +475,7 @@ where
             closes: Mutex::new(VecDeque::new()),
             kept_whole: AtomicBool::new(false),
             held: AtomicU64::new(u64::MAX),
+            rows: None,
         }
     }
 
@@ -600,8 +638,12 @@ where
         let merkleized = Instant::now();
         let (db, _) = db.apply_batch(batch).await?;
         let applied = Instant::now();
-        let db = db.commit().await?;
+        let mut db = db.commit().await?;
         let committed = Instant::now();
+        if let Some((rows, last)) = &mut self.rows {
+            *last = rows.write(db.take_persisted(Some(last.size)), *last)?;
+        }
+        let persisted = Instant::now();
         let db = self.pruned(db).await?;
         let pruned = Instant::now();
         let (db, serving) = served(db).await?;
@@ -611,7 +653,8 @@ where
             merkleizing: merkleized.duration_since(began),
             applying: applied.duration_since(merkleized),
             committing: committed.duration_since(applied),
-            pruning: pruned.duration_since(committed),
+            persisting: persisted.duration_since(committed),
+            pruning: pruned.duration_since(persisted),
             serving: pruned.elapsed(),
         })
     }

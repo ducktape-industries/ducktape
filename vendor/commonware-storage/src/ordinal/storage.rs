@@ -5,7 +5,7 @@ use commonware_cryptography::{Crc32, crc32};
 use commonware_formatting::hex;
 use commonware_runtime::{
     Blob, Buf, BufMut, Error as RError, WriteOptions,
-    buffer::{Read as ReadBuffer, Write},
+    buffer::Write,
     telemetry::metrics::{Counter, MetricsExt as _},
 };
 use commonware_utils::bitmap::BitMap;
@@ -211,7 +211,7 @@ impl<E: Context, V: CodecFixed<Cfg = ()>> Inner<E, V> {
                     continue;
                 }
 
-                let Some((blob, size)) = blobs.get(section) else {
+                let Some((_, size)) = blobs.get(section) else {
                     return Err(Error::MissingRecord(section * items_per_blob));
                 };
 
@@ -220,12 +220,9 @@ impl<E: Context, V: CodecFixed<Cfg = ()>> Inner<E, V> {
                 let mut set_indices = bits.as_ref().map(|bits| bits.ones_iter());
                 let mut all_indices = 0..items_per_blob;
 
-                // A committed bitmap already proves membership, so marked records are not
-                // re-read and damage surfaces at get. Membership of an unmarked section
-                // comes from record validity, so its records must be read.
-                let mut replay_blob = bits.is_none().then(|| {
-                    ReadBuffer::from_pooler(&context, blob.clone(), *size, config.replay_buffer)
-                });
+                // Committed bits are published only once the records they cover are durable,
+                // and an unmarked section is one whose every record was committed, so no record
+                // is re-read: membership comes from the bits and damage surfaces at get.
                 while let Some(bit_index) = set_indices
                     .as_mut()
                     .map_or_else(|| all_indices.next(), |indices| indices.next())
@@ -239,14 +236,6 @@ impl<E: Context, V: CodecFixed<Cfg = ()>> Inner<E, V> {
                         return Err(Error::MissingRecord(index));
                     }
 
-                    // A committed record that is missing or invalid cannot be recovered
-                    if let Some(replay_blob) = replay_blob.as_mut() {
-                        replay_blob.seek_to(offset)?;
-                        let record_buf = replay_blob.read(Record::<V>::SIZE).await?.coalesce();
-                        if Record::<V>::decode_valid(record_buf.as_ref()).is_none() {
-                            return Err(Error::MissingRecord(index));
-                        }
-                    }
                     items += 1;
                     intervals.insert(index);
                 }

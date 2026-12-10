@@ -873,7 +873,7 @@ where
         let mut locations = Vec::with_capacity(mutations.len() * 3 / 2);
         if self.ancestors.is_empty() {
             for key in mutations.keys() {
-                locations.extend(db.snapshot.get(key).copied());
+                locations.extend(db.snapshot.get(key));
             }
         } else {
             let mut ancestors = DiffCursors::new(self.ancestors.iter().map(|a| a.diff.as_slice()));
@@ -890,13 +890,12 @@ where
                             locations.extend(
                                 db.snapshot
                                     .get(key)
-                                    .copied()
                                     .filter(move |loc| Some(*loc) != *base_old_loc),
                             );
                         }
                     }
                     None => {
-                        locations.extend(db.snapshot.get(key).copied());
+                        locations.extend(db.snapshot.get(key));
                     }
                 }
             }
@@ -1097,7 +1096,7 @@ where
                             }
                             Err(_) => resolve_in_ancestors(&self.ancestors, key).map_or_else(
                                 || {
-                                    if db.snapshot.get(key).any(|&l| l == candidate) {
+                                    if db.snapshot.get(key).any(|l| l == candidate) {
                                         FloorOutcome::MoveNew {
                                             base_old_loc: Some(candidate),
                                         }
@@ -4606,7 +4605,7 @@ mod tests {
             let (db, _) = db.apply_batch(seed).await.unwrap();
             let db = db.commit().await.unwrap();
 
-            let committed_loc = db.snapshot.get(&key_db).next().copied().unwrap();
+            let committed_loc = db.snapshot.get(&key_db).next().unwrap();
 
             // Create a parent batch with a second key (in-memory ancestor).
             let parent = db

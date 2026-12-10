@@ -13,7 +13,7 @@ use commonware_runtime::{Clock, Spawner};
 use commonware_storage::Context;
 
 pub use commitment::{
-    Commitment, Db, Family, Op, OpProof, Reader, Reopened, RowAt, Serving, Steps, SyncTarget,
+    Commitment, Db, Family, Op, OpProof, Reader, Reopened, RowAt, Rows, Serving, Steps, SyncTarget,
     Tuning, codec_config, digest, holds, partition_prefix,
 };
 pub use overlay::{Checkpoint, Entry, Overlay, Slot};
@@ -206,10 +206,11 @@ where
             .map(|program| {
                 let context = self.context(&program);
                 let name = commitment_name(&self.name, &program);
+                let rows = Rows::of(&self.storage, &name);
                 let id = program.clone();
                 let thread = self.context.child("opening").dedicated();
                 let task = thread.spawn(move |clock| async move {
-                    open_commitment(&clock, context, &id, &name, fresh).await
+                    open_commitment(&clock, context, &id, &name, rows, fresh).await
                 });
                 (program, task)
             })
@@ -293,6 +294,9 @@ where
         }
         replaced.extend(earlier.into_keys());
         let keys: usize = writes.programs.values().map(BTreeMap::len).sum();
+        for program in commitments.keys() {
+            Rows::of(&storage, &commitment_name(name, program)).forget()?;
+        }
         let installing = Instant::now();
         if first {
             storage.install(height, &writes)?;
@@ -310,6 +314,10 @@ where
             "the node wrote the synced commitments' keys into its store"
         );
         adoption.replaced = replaced;
+        let mut commitments = commitments;
+        for (program, commitment) in commitments.iter_mut() {
+            commitment.attach(Rows::of(&storage, &commitment_name(name, program)))?;
+        }
         Ok(Store {
             context,
             name: name.to_owned(),
@@ -325,8 +333,16 @@ where
             return Ok(());
         }
         let name = commitment_name(&self.name, program);
-        let commitment =
-            open_commitment(&self.context, self.context(program), program, &name, true).await?;
+        let rows = Rows::of(&self.storage, &name);
+        let commitment = open_commitment(
+            &self.context,
+            self.context(program),
+            program,
+            &name,
+            rows,
+            true,
+        )
+        .await?;
         self.commitments.insert(program.to_owned(), commitment);
         Ok(())
     }
@@ -338,6 +354,7 @@ where
     /// died between a block's commit and this call left it there.
     pub async fn remove_program(&mut self, program: &str) -> Result<()> {
         self.storage.clear(program)?;
+        Rows::of(&self.storage, &commitment_name(&self.name, program)).clear()?;
         match self.commitments.remove(program) {
             Some(commitment) => commitment.into_db()?.destroy().await?,
             None => {
@@ -467,9 +484,6 @@ where
         self.sync().await?;
         self.storage.clear_pending()?;
         self.storage.flush()?;
-        for (program, commitment) in &self.commitments {
-            commitment.keep(&self.context(program)).await?;
-        }
         Ok(())
     }
 
@@ -524,6 +538,7 @@ async fn open_commitment<E>(
     context: E,
     program: &str,
     name: &str,
+    rows: Rows,
     fresh: bool,
 ) -> Result<Commitment<E>>
 where
@@ -532,8 +547,9 @@ where
     let started = clock.current();
     if fresh {
         Commitment::destroy(context.child("fresh"), name).await?;
+        rows.clear()?;
     }
-    let (commitment, reopened) = Commitment::reopen(context, name).await?;
+    let (commitment, reopened) = Commitment::reopen(context, name, rows).await?;
     let elapsed = clock.current().duration_since(started).unwrap_or_default();
     tracing::info!(
         target: "ducktape::state",

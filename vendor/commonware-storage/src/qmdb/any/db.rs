@@ -211,7 +211,7 @@ where
         self.metrics.get_calls.inc();
         self.metrics.lookups_requested.inc();
         // Collect to avoid holding a borrow across await points (rust-lang/rust#100013).
-        let locs: Vec<Location<F>> = self.snapshot.get(key).copied().collect();
+        let locs: Vec<Location<F>> = self.snapshot.get(key).collect();
         let mut result = None;
         for loc in locs {
             let op = self.log.read(*loc).await?;
@@ -313,7 +313,7 @@ where
         // collisions.
         let mut candidates: Vec<(usize, u64)> = Vec::with_capacity(keys.len());
         self.snapshot
-            .get_many(keys, |key_idx, &loc| candidates.push((key_idx, *loc)));
+            .get_many(keys, |key_idx, loc| candidates.push((key_idx, *loc)));
 
         // Sort by position and deduplicate for the batched cache read.
         candidates.sort_unstable_by_key(|&(_, pos)| pos);
@@ -749,8 +749,8 @@ where
         init_buffer: NonZeroUsize,
         cache_size: Option<NonZeroUsize>,
         metrics: Metrics<E>,
-        kept: Option<crate::qmdb::any::Restore<'_, F, I, H::Digest>>,
-    ) -> Result<Self, crate::qmdb::Error<F>>
+        persisted: Option<crate::qmdb::any::Persisted<'_, N>>,
+    ) -> Result<(Self, bool), crate::qmdb::Error<F>>
     where
         E: Spawner,
         I: crate::qmdb::SnapshotBuild<F>,
@@ -759,7 +759,7 @@ where
         // Share the log so the snapshot build can hand each parallel worker its own reader. Sole
         // ownership is recovered (`Arc::into_inner`) once the build has dropped every worker clone.
         let log = Arc::new(log);
-        let (last_commit_loc, inactivity_floor_loc, active_keys, bitmap, root) = {
+        let (last_commit_loc, inactivity_floor_loc, active_keys, bitmap, root, restored) = {
             let bounds = log.bounds();
             let last_commit_loc = Location::new(
                 bounds
@@ -771,65 +771,83 @@ where
                 crate::qmdb::find_inactivity_floor_at::<F, _>(&*log, Location::new(bounds.end))
                     .await?;
 
-            // Put back a snapshot kept at this log's size, floor and root; build any other by
-            // replaying the log, collecting each replayed location's activity status. The replay
-            // caches at most one key per replayed location.
+            // A persisted index holds every chain as of the log size its owner took it at, so only
+            // the log past that size replays onto it, over the activity its chunks hold. Any other
+            // is built by replaying the log from the inactivity floor, collecting each replayed
+            // location's activity status. The replay caches at most one key per replayed location.
             let inactive_peaks = F::inactive_peaks(log.merkle.leaves(), inactivity_floor_loc);
             let root = log.root(inactive_peaks)?;
-            let current = kept.filter(|kept| {
-                kept.kept.size == bounds.end
-                    && kept.kept.floor == inactivity_floor_loc
-                    && kept.kept.root == root
-            });
-            let (active_keys, activity) = match current {
-                Some(kept) => (kept.restore)(&mut index, inactivity_floor_loc, last_commit_loc),
-                None => {
-                    let span = usize::try_from(bounds.end - *inactivity_floor_loc)
-                        .ok()
-                        .and_then(NonZeroUsize::new);
-                    let cache_size = cache_size.zip(span).map(|(size, span)| size.min(span));
-                    index
-                        .build_snapshot(
-                            context,
-                            inactivity_floor_loc,
-                            &log,
-                            init_concurrency,
-                            init_buffer,
-                            cache_size,
-                        )
-                        .await?
-                }
-            };
+            let span = usize::try_from(bounds.end - *inactivity_floor_loc)
+                .ok()
+                .and_then(NonZeroUsize::new);
+            let cache_size = cache_size.zip(span).map(|(size, span)| size.min(span));
+            let pruned_chunks = bounds.start / bitmap::Prunable::<N>::CHUNK_SIZE_BITS;
+            if let Some(persisted) = persisted {
+                let (active_keys, bitmap) = replay_persisted::<F, _, _, N>(
+                    &*log,
+                    &mut index,
+                    persisted,
+                    pruned_chunks,
+                    bounds.end,
+                    init_buffer,
+                    cache_size,
+                )
+                .await?;
+                (
+                    last_commit_loc,
+                    inactivity_floor_loc,
+                    active_keys,
+                    bitmap,
+                    root,
+                    true,
+                )
+            } else {
+                let (active_keys, activity) = index
+                    .build_snapshot(
+                        context,
+                        inactivity_floor_loc,
+                        &log,
+                        init_concurrency,
+                        init_buffer,
+                        cache_size,
+                    )
+                    .await?;
 
-            // Seed the bitmap so its pruned prefix matches the retained log boundary. Bits in
-            // [pruned_bits, bounds.start) correspond to pruned operations and remain 0.
-            let bitmap = shared_bitmap.unwrap_or_else(|| {
-                let pruned_chunks =
-                    (bounds.start / bitmap::Prunable::<N>::CHUNK_SIZE_BITS) as usize;
-                let bm = bitmap::Prunable::<N>::new_with_pruned_chunks(pruned_chunks)
-                    .expect("pruned chunk count fits in u64 bits");
-                Arc::new(Shared::new(bm))
-            });
+                // Seed the bitmap so its pruned prefix matches the retained log boundary. Bits in
+                // [pruned_bits, bounds.start) correspond to pruned operations and remain 0.
+                let bitmap = shared_bitmap.unwrap_or_else(|| {
+                    let bm = bitmap::Prunable::<N>::new_with_pruned_chunks(pruned_chunks as usize)
+                        .expect("pruned chunk count fits in u64 bits");
+                    Arc::new(Shared::new(bm))
+                });
 
-            // Extend the bitmap up to the inactivity floor (zero-fill), then append the replayed
-            // suffix, all under a single lock acquisition.
-            {
-                let mut guard = bitmap.write();
-                // A caller-supplied bitmap must be pruned to a chunk boundary at or below the
-                // inactivity floor. Anything past it would make `extend_to` silently leave gaps.
-                assert!(
-                    guard.pruned_bits() <= *inactivity_floor_loc,
-                    "shared_bitmap pruned_bits {} exceeds inactivity_floor_loc {}",
-                    guard.pruned_bits(),
-                    *inactivity_floor_loc,
-                );
-                guard.extend_to(*inactivity_floor_loc);
-                for is_active in activity.iter() {
-                    guard.push(is_active);
+                // Extend the bitmap up to the inactivity floor (zero-fill), then append the replayed
+                // suffix, all under a single lock acquisition.
+                {
+                    let mut guard = bitmap.write();
+                    // A caller-supplied bitmap must be pruned to a chunk boundary at or below the
+                    // inactivity floor. Anything past it would make `extend_to` silently leave gaps.
+                    assert!(
+                        guard.pruned_bits() <= *inactivity_floor_loc,
+                        "shared_bitmap pruned_bits {} exceeds inactivity_floor_loc {}",
+                        guard.pruned_bits(),
+                        *inactivity_floor_loc,
+                    );
+                    guard.extend_to(*inactivity_floor_loc);
+                    for is_active in activity.iter() {
+                        guard.push(is_active);
+                    }
                 }
+
+                (
+                    last_commit_loc,
+                    inactivity_floor_loc,
+                    active_keys,
+                    bitmap,
+                    root,
+                    false,
+                )
             }
-
-            (last_commit_loc, inactivity_floor_loc, active_keys, bitmap, root)
         };
 
         // The build has returned, so every worker clone of the log is dropped. Reclaim it.
@@ -854,7 +872,7 @@ where
             _update: core::marker::PhantomData,
         };
         db.update_metrics();
-        Ok(db)
+        Ok((db, restored))
     }
 
     /// Sync all database state to disk.
@@ -930,5 +948,110 @@ where
         // retaining the entire `self` in the future.
         let Self { log, .. } = self;
         log.destroy().await.map_err(Into::into)
+    }
+}
+
+/// Replays the log past `persisted.size` onto `index`, which holds every chain as of that size,
+/// over the activity bitmap `persisted`'s chunks hold. Answers the active keys and the bitmap.
+async fn replay_persisted<F, C, I, const N: usize>(
+    log: &C,
+    index: &mut I,
+    persisted: crate::qmdb::any::Persisted<'_, N>,
+    pruned_chunks: u64,
+    end: u64,
+    init_buffer: NonZeroUsize,
+    cache_size: Option<NonZeroUsize>,
+) -> Result<(usize, Arc<Shared<N>>), crate::qmdb::Error<F>>
+where
+    F: Family,
+    C: Contiguous<Item: crate::qmdb::operation::Operation<F>>,
+    I: UnorderedIndex<Value = Location<F>>,
+{
+    if persisted.size > end {
+        return Err(crate::qmdb::Error::DataCorrupted(
+            "a persisted index was taken past its log's end",
+        ));
+    }
+    let Some(mut activity) =
+        crate::qmdb::bitmap::unpacked::<N>(pruned_chunks, persisted.size, &*persisted.chunk)
+    else {
+        return Err(crate::qmdb::Error::DataCorrupted(
+            "a persisted index lacks an activity chunk its log holds",
+        ));
+    };
+    if persisted.size < end {
+        activity.set_bit(persisted.size - 1, false);
+    }
+    let active_keys = usize::try_from(persisted.active_keys).map_err(|_| {
+        crate::qmdb::Error::DataCorrupted("a persisted index's active keys overflow")
+    })?;
+    let active_keys = crate::qmdb::build_snapshot_from_log(
+        Location::new(persisted.size),
+        log,
+        index,
+        init_buffer,
+        cache_size,
+        active_keys,
+        |is_active, old_loc| {
+            activity.push(is_active);
+            if let Some(location) = old_loc {
+                activity.set_bit(*location, false);
+            }
+        },
+    )
+    .await?;
+    Ok((active_keys, Arc::new(Shared::new(activity))))
+}
+
+/// What the owner of a persisted snapshot index writes once a commit is durable: the log size and
+/// active keys it now stands at, the first activity chunk the log still holds, the chains changed
+/// since the last take, and each activity chunk those changes touched, by its index.
+pub struct Taking<const N: usize> {
+    pub size: u64,
+    pub active_keys: u64,
+    pub pruned_chunks: u64,
+    pub chains: Vec<(u64, Vec<u64>)>,
+    pub chunks: Vec<(u64, [u8; N])>,
+}
+
+impl<F, E, C, H, U, const N: usize, S, T>
+    Db<F, E, C, crate::index::persisted::Index<F, T>, H, U, N, S>
+where
+    F: Family,
+    E: Context,
+    C: Contiguous<Item: CodecShared>,
+    H: Hasher,
+    U: Send + Sync,
+    S: Strategy,
+    T: crate::translator::Translator<Key = u64>,
+{
+    /// Reads the index's chains not changed since the last take from `backing` from now on.
+    pub fn attach(&mut self, backing: Box<dyn crate::index::persisted::Backing>) {
+        self.snapshot.attach(backing);
+    }
+
+    /// Takes what changed since the take at log size `since`; with none, every activity chunk the
+    /// log holds.
+    pub fn take_persisted(&mut self, since: Option<u64>) -> Taking<N> {
+        let taken = self.snapshot.take();
+        let bounds = self.log.bounds();
+        let bits = bitmap::Prunable::<N>::CHUNK_SIZE_BITS;
+        let pruned_chunks = bounds.start / bits;
+        let last = bounds.end.saturating_sub(1) / bits;
+        let first = since.map_or(pruned_chunks, |since| since.saturating_sub(1) / bits);
+        let mut touched: std::collections::BTreeSet<u64> = (first..=last).collect();
+        touched.extend(taken.removed.iter().map(|location| location / bits));
+        let chunks = touched
+            .into_iter()
+            .filter(|chunk| *chunk >= pruned_chunks)
+            .map(|chunk| (chunk, self.bitmap.packed(chunk)))
+            .collect();
+        Taking {
+            size: bounds.end,
+            active_keys: self.active_keys as u64,
+            pruned_chunks,
+            chains: taken.chains,
+            chunks,
+        }
     }
 }

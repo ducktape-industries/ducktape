@@ -271,7 +271,7 @@ where
 {
     /// Get the value of `key` in the db, or None if it has no value.
     pub async fn get(&self, key: &K) -> Result<Option<V>, Error> {
-        for &loc in self.snapshot.get(key) {
+        for loc in self.snapshot.get(key) {
             let Operation::Update(Update(k, v)) = self.get_op(loc).await? else {
                 unreachable!("location ({loc}) does not reference update operation");
             };
@@ -416,6 +416,7 @@ where
                 &mut snapshot,
                 init_buffer,
                 cache_size,
+                0,
                 |_, _| {},
             )
             .await?;

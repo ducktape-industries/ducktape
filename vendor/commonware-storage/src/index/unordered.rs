@@ -19,7 +19,7 @@ use std::collections::{
 };
 
 /// Implementation of [IndexEntry] for [OccupiedEntry].
-impl<K: Send + Sync, V: Send + Sync> IndexEntry<V> for OccupiedEntry<'_, K, V> {
+impl<K: Send + Sync, V: Copy + Send + Sync> IndexEntry<V> for OccupiedEntry<'_, K, V> {
     type Key = K;
 
     fn key(&self) -> &K {
@@ -44,7 +44,7 @@ pub type Cursor<'a, K, V, S> = CursorImpl<'a, K, V, OccupiedEntry<'a, K, V>, S>;
 /// Each translated key maps directly to its most recently inserted value. Conflicting values (from
 /// key collisions or repeated insertions) live in a separate overflow map, keeping the common
 /// (collision-free) case compact.
-pub struct Index<T: Translator, V: Send + Sync> {
+pub struct Index<T: Translator, V: Copy + Send + Sync> {
     translator: T,
     map: HashMap<T::Key, V, T>,
     overflow: Overflow<T::Key, V, T>,
@@ -54,7 +54,7 @@ pub struct Index<T: Translator, V: Send + Sync> {
     pruned: Counter,
 }
 
-impl<T: Translator, V: Send + Sync> Index<T, V> {
+impl<T: Translator, V: Copy + Send + Sync> Index<T, V> {
     /// Create a new entry in the index.
     fn create(keys: &Gauge, items: &Gauge, vacant: VacantEntry<'_, T::Key, V>, v: V) {
         keys.inc();
@@ -118,33 +118,9 @@ impl<T: Translator, V: Send + Sync> Index<T, V> {
             }
         }
     }
-
-    /// Visit each translated key with its inline value and its overflow values (oldest first),
-    /// as [`Self::restore`] takes them back.
-    pub fn chains(&self) -> impl Iterator<Item = (T::Key, &V, &[V])> + '_ {
-        self.map.iter().map(|(key, head)| {
-            let overflow = self.overflow.get(key).map_or(&[][..], Vec::as_slice);
-            (*key, head, overflow)
-        })
-    }
-
-    /// Make room for `keys` more translated keys.
-    pub fn reserve(&mut self, keys: usize) {
-        self.map.reserve(keys);
-    }
-
-    /// Put back one translated key's values as [`Self::chains`] visited them.
-    pub fn restore(&mut self, key: T::Key, head: V, overflow: Vec<V>) {
-        self.keys.inc();
-        self.items.inc_by(1 + overflow.len() as i64);
-        self.map.insert(key, head);
-        if !overflow.is_empty() {
-            self.overflow.insert(key, overflow);
-        }
-    }
 }
 
-impl<T: Translator, V: Send + Sync> super::Factory for Index<T, V> {
+impl<T: Translator, V: Copy + Send + Sync> super::Factory for Index<T, V> {
     type Translator = T;
 
     fn new(ctx: impl commonware_runtime::Metrics, translator: T) -> Self {
@@ -152,19 +128,19 @@ impl<T: Translator, V: Send + Sync> super::Factory for Index<T, V> {
     }
 }
 
-impl<T: Translator, V: Send + Sync> Unordered for Index<T, V> {
+impl<T: Translator, V: Copy + Send + Sync> Unordered for Index<T, V> {
     type Value = V;
     type Cursor<'a>
         = Cursor<'a, T::Key, V, T>
     where
         Self: 'a;
 
-    fn get<'a>(&'a self, key: &[u8]) -> impl Iterator<Item = &'a V> + 'a
+    fn get<'a>(&'a self, key: &[u8]) -> impl Iterator<Item = V> + 'a
     where
         V: 'a,
     {
         let k = self.translator.transform(key);
-        Values::new(self.map.get(&k), &self.overflow, k)
+        Values::new(self.map.get(&k), &self.overflow, k).copied()
     }
 
     fn get_mut<'a>(&'a mut self, key: &[u8]) -> Option<Self::Cursor<'a>> {
