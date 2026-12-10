@@ -11,9 +11,9 @@ abi = { path = "../abi" }
 program = { path = "../program" }
 blob = { path = "../../blob" }
 borsh = { version = "1", default-features = false, features = ["derive", "std", "unstable__schema"] }
-crosspond-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "1fa94fe0ca695d36b85eeab133db68560508f147" }
-halo-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "1fa94fe0ca695d36b85eeab133db68560508f147" }
-access-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "1fa94fe0ca695d36b85eeab133db68560508f147" }
+crosspond-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "ab1684d02808756a7449d6f5f52db65632382812" }
+halo-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "ab1684d02808756a7449d6f5f52db65632382812" }
+access-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "ab1684d02808756a7449d6f5f52db65632382812" }
 
 [patch."duck://duckpond-725bcad1/forge/core"]
 abi = { path = "../abi" }
