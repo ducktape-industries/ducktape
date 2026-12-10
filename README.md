@@ -2058,7 +2058,9 @@ make test                                                       # everything the
 a change lands (each job a required status), which is the commit `main` then holds, and never
 on a push: it fails a test file that names the live node,
 checks that `Cargo.lock` resolves under `--locked`, and runs every test of the workspace on a
-compute slot labelled `udp`, whose sandbox gives a run UDP and Unix sockets of its own.
+compute slot labelled `udp`, whose sandbox gives a run UDP and Unix sockets of its own; it
+builds through `target-used cargo` and ends with `target-used sweep`, so the job's cache line
+keeps only the units that build used.
 The host's depth test runs the full nesting cap on Tokio's fallback stack in debug
 and on half of that stack in release.
 
