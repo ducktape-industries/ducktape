@@ -433,21 +433,19 @@ up; `BOOT_BOUND` (seconds) bounds a boot that hangs. On a compute machine:
     clears at 10.5 GB, twice the 0.2–0.3 GB it swings while it sits on
     the line; the other rows have none.
   - once a UTC day, each app release channel `WATCH_CHANGELOG` names: the
-    desktop nightly and stable by the `sequence` and the `display` commit
+    desktop stable by the `sequence` and the `display` commit
     of `dl.ducktape.industries/app/<channel>.json`, which the forge release
     workflows publish, and TestFlight by its newest forge tag
     `refs/tags/<prefix><build>` (`testflight/`, which the signer pushes
     for each upload): forge `RefNames` under that prefix, then a
     one-commit `Log` from the tag for the commit it names. When a
     channel has moved past the commit its last entry named (a higher
-    sequence naming the same commit, a nightly with nothing new, only
+    sequence naming the same commit, a release with nothing new, only
     moves the sequence it holds), one forge
     `Log` from the channel's branch, less that commit, gives the commits
     in between, and watch walks their first-parent chain from the
     published commit, leaving out merges that carry no `Release note:`
-    line: a stable cut (dev squashed onto `main` and merged back with dev,
-    or a merge of dev that holds its own note) brings only the cut's own
-    note, while dev's changes stay in the nightly's entries. Each one's
+    line. Each one's
     `Release note:` line (its title when it has
     none; `none` leaves it out), less any `(J-…)` job mark, goes into
     one entry in chat channel
@@ -621,7 +619,7 @@ up; `BOOT_BOUND` (seconds) bounds a boot that hangs. On a compute machine:
   with `behind` 0; a branch forge refuses to count, past its walk bound,
   proves nothing and leaves the others to prove it, and an errored check
   names each such refusal; `release-manifest` takes the branches of the channel the job's
-  `CHANNEL` names: stable and nightly from `main`, chief's
+  `CHANNEL` names: stable and development from `main`, chief's
   ruling), that every job it needs (`Query::Needs`) was met by a passed
   check of the same run and commit reported by a builder the config
   trusts (`mac`, account 44, and forge, which reports the checks it ran
@@ -693,8 +691,8 @@ up; `BOOT_BOUND` (seconds) bounds a boot that hangs. On a compute machine:
   {"labels": ["sign:dev.ducktape.app"],
    "builders": [44, 9],
    "repos": {"app": {"developer-id": ["main"], "testflight": ["main"],
-                     "release-manifest": {"stable": ["main"], "nightly": ["main"]},
-                     "r2-mirror": {"stable": ["main"], "nightly": ["main"]}}},
+                     "release-manifest": {"stable": ["main"], "development": ["main"]},
+                     "r2-mirror": {"stable": ["main"], "development": ["main"]}}},
    "tools": {"developer-id": ["<app checkout>/ops/signer/developer-id.sh"],
              "release-manifest": ["<app checkout>/ops/signer/release-manifest.sh"],
              "r2-mirror": ["<app checkout>/ops/signer/r2-mirror.sh"],
