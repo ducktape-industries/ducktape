@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Reap worktrees whose work is fully merged into origin/dev.
+# Reap worktrees whose work is fully merged into origin/main.
 #
 # A worktree's life ends when its change merges; what it leaves behind is ~20 GB of
 # Cargo target and nothing else. Twelve of them once ate 250 GB.
@@ -12,7 +12,7 @@
 #   ops/worktree-clean.sh --yes --force  # also take worktrees that have live processes
 #
 # Refuses, always, to touch a worktree that is dirty, holds no commit of its
-# own, or carries undelivered work — commits neither ancestors of origin/dev nor
+# own, or carries undelivered work — commits neither ancestors of origin/main nor
 # one squash commit on it with the same patch. Unmerged work is never this
 # script's to throw away.
 set -uo pipefail
@@ -40,7 +40,7 @@ run() { [ "$YES" = 1 ] && "$@"; }
 command -v python3 >/dev/null || { echo "python3 is required to check active caches" >&2; exit 1; }
 [ -d /proc/self/fd ] || { echo "process reference checks require /proc; nothing removed" >&2; exit 1; }
 
-git fetch -q origin dev 2>/dev/null || true
+git fetch -q origin main 2>/dev/null || true
 
 # ── does anything live in this directory? ────────────────────────────────────
 # A borrowed Cargo target can be live under another worktree's cwd. Keep
@@ -114,20 +114,20 @@ PYTHON
 
 # ── did this branch land as a squash merge? ──────────────────────────────────
 # A squash merge lands the change as ONE new commit on dev; the branch's own
-# commits never become ancestors, so ancestry (`rev-list origin/dev..`) calls
+# commits never become ancestors, so ancestry (`rev-list origin/main..`) calls
 # every squash-merged worktree unmerged forever. The patch is the proof here:
-# a commit on origin/dev since the fork whose patch-id equals that of the
+# a commit on origin/main since the fork whose patch-id equals that of the
 # worktree's whole diff from the fork to HEAD proves the content landed and
 # nothing was committed after the merge. No such commit = not proven = refuse.
 squash_merged() {
   local wt="$1" fork patch
-  fork=$(git -C "$wt" merge-base origin/dev HEAD 2>/dev/null) || return 1
+  fork=$(git -C "$wt" merge-base origin/main HEAD 2>/dev/null) || return 1
   patch=$(git -C "$wt" diff "$fork" HEAD | git patch-id --stable | cut -d' ' -f1)
   [ -n "$patch" ] || return 1
-  git -C "$wt" log -p "$fork..origin/dev" | git patch-id --stable | cut -d' ' -f1 | grep -qxF "$patch"
+  git -C "$wt" log -p "$fork..origin/main" | git patch-id --stable | cut -d' ' -f1 | grep -qxF "$patch"
 }
 
-echo "Worktrees whose work is fully in origin/dev:"
+echo "Worktrees whose work is fully in origin/main:"
 found=0
 # Process substitution, not a pipe: a piped `while` runs in a subshell, so
 # `found` would never survive the loop and the summary would always say "none".
@@ -138,7 +138,7 @@ while read -r wt; do
   [ -n "$branch" ] || continue
 
   dirty=$(git -C "$wt" status --porcelain 2>/dev/null | wc -l)
-  ahead=$(git -C "$wt" rev-list --count origin/dev..HEAD 2>/dev/null || echo 1)
+  ahead=$(git -C "$wt" rev-list --count origin/main..HEAD 2>/dev/null || echo 1)
   if ! live_pids=$(pids_under "$wt"); then
     echo "- SKIP $(basename "$wt") — process references could not be inspected"; continue
   fi

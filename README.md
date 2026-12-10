@@ -53,7 +53,7 @@ only its network, time, key, address and halo address left to fill, and a
 `catalog.toml` naming each program and view a founder may pick (setup's
 `Catalog` below). A local
 network and a hosted one both found from it. A hosted network runs it at a
-commit on forge `programs` `dev` (`AGENTS.md` § Branching and Delivery), and
+commit on forge `programs` `main` (`AGENTS.md` § Branching and Delivery), and
 [`docs/found-a-network.md`](docs/found-a-network.md) walks it through every
 step, from the founding to agents that answer. The fields:
 
@@ -2026,7 +2026,7 @@ make test                                                       # everything the
 
 `.forge/workflows/gates.toml` runs once in forge's merge line on the squash commit
 a change lands (each job a required status) and again on each push to
-`main`, never on a push to `dev` or to a change: it fails a test file that names the live node,
+`main`, never on a push to a change: it fails a test file that names the live node,
 checks that `Cargo.lock` resolves under `--locked`, and runs every test of the workspace on a
 compute slot labelled `udp`, whose sandbox gives a run UDP and Unix sockets of its own.
 The host's depth test runs the full nesting cap on Tokio's fallback stack in debug

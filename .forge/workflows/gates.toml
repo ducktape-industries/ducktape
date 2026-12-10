@@ -1,5 +1,5 @@
 # Gates, each run once by forge's merge line on the squash commit a change lands, each a required
-# status, and again on a push to main; a push to dev or to a change runs nothing. live fails a test
+# status, and again on a push to main; a push to a change runs nothing. live fails a test
 # file that names the live node, locked resolves Cargo.lock under --locked, and tests runs every
 # unit and boundary test of the workspace on a slot whose sandbox gives a run UDP and Unix sockets
 # of its own.

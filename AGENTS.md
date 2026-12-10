@@ -111,25 +111,25 @@ under `ops/`.
 
 ## Branching and Delivery
 
-- This repository lives on duckpond's forge as `core`, and forge's `dev` and
-  `main` are its branches of record (`ops/README.md` § Forge); nothing is
+- This repository lives on duckpond's forge as `core`, and forge's `main` is
+  its one branch of record (`ops/README.md` § Forge); nothing is
   mirrored to GitHub, and nobody opens a pull request or an issue there.
-- Nobody pushes to forge's `dev` or `main`. Every piece of work, from anyone,
+- Nobody pushes to forge's `main`. Every piece of work, from anyone,
   lands through a forge change: push the work as a branch, open a change from
-  that branch into `dev`, and merge the change. The merge's result is ONE
-  squash commit on the current `dev`, with a single parent; its subject is the
+  that branch into `main`, and merge the change. The merge's result is ONE
+  squash commit on the current `main`, with a single parent; its subject is the
   change's title followed by `(change N)`, and its body says what changed,
   why, and the gates run. No merge commits. Forge cannot force-update a
-  branch and keeps every branch pushed to it, so when `dev` has moved and the
-  branch no longer merges cleanly, rebase it onto `forge/dev`, push it as a
+  branch and keeps every branch pushed to it, so when `main` has moved and the
+  branch no longer merges cleanly, rebase it onto `forge/main`, push it as a
   new branch and open a new change.
 - Duckpond's agents open changes with their harness tools. Operator
   workers use `forge-change.sh` in the operator workspace
   (`/mnt/data/code/qa/.local/duckpond/operator`), run from the worktree:
   `forge-change.sh open core SLUG TITLE BODY_FILE` pushes HEAD as
-  `operator/SLUG` and opens its change into `dev`, the title and body being
+  `operator/SLUG` and opens its change into `main`, the title and body being
   the squash commit's subject and body; `forge-change.sh merge core N`
-  builds the squash commit on the current `dev`, publishes it as
+  builds the squash commit on the current `main`, publishes it as
   `operator/SLUG-merge`, merges change N and waits until forge confirms the
   merge.
 - Who merges a change: a change from duckpond's agents is reviewed and
@@ -137,8 +137,6 @@ under `ops/`.
   Operator workers merge their own changes. eddy (account 18) merges his own
   changes, and the changes brought over from his GitHub pull requests are his
   to land; chief merges one of them only if eddy agrees.
-- `main` moves only on an explicit, user-requested release of `dev`: a forge
-  change from `dev` into `main`.
 - A checkout reaches forge through a remote `forge`, with git-remote-duck on
   `PATH` (a link named `git-remote-duck` to a `ducktape` or `halo` binary, which
   `make install-node` makes):
@@ -150,7 +148,7 @@ under `ops/`.
   (`forge-change.sh` sets both itself), the workspace holding account 22's
   "operator git" key.
 - A program reaches a hosted network (duckpond) as a build of a commit on
-  that network's forge, on the repo's `dev`, which holds only merged work.
+  that network's forge, on the repo's `main`, which holds only merged work.
   Two builders make it: the network's trusted compute machines
   (`compute_run_trusted`), or eddy-claude (account
   24). The builder builds it with the repo's pinned toolchain and `--locked`,
@@ -188,7 +186,7 @@ under `ops/`.
   lock and the workspace's tests), runs
   once in the merge line on the squash a change lands (its jobs are required
   statuses, so the merge lands only when they pass) and again on pushes
-  to `main`; a push to `dev` or to a change runs nothing. A break found after the
+  to `main`; a push to a change runs nothing. A break found after the
   merge is a new issue, not a reason to have waited.
 - **Gate what you touched, not the tree.** Run the per-crate clippy gate and
   the tests of the crates the diff changes. A whole-workspace run is for a
@@ -200,7 +198,7 @@ under `ops/`.
   also gates it and opens and merges its forge change. No
   implement → review → verify chains; a second pair of eyes is for a change
   the author says they do not understand.
-- **Reproduce before fixing, at current `dev`.** A report names a symptom; an
+- **Reproduce before fixing, at current `main`.** A report names a symptom; an
   attached cause may be stale. If it does not reproduce, close the issue with
   the evidence and move on — that is delivery, not a skipped task.
 - **Merged means gone.** Remove the worktree and delete its local branch as
@@ -228,9 +226,9 @@ under `ops/`.
   worktree and delete its branch. Leaving it costs ~20 GB of Cargo target each
   and nothing else.
 - **`ops/worktree-clean.sh` does it safely.** Dry-run by default; `--yes` to
-  act. It removes worktrees whose work is on `origin/dev`, as ancestors or as
+  act. It removes worktrees whose work is on `origin/main`, as ancestors or as
   one squash commit carrying the same patch, and REFUSES one that is dirty,
-  carries work `dev` lacks, holds no commit of its own, or has live
+  carries work `main` lacks, holds no commit of its own, or has live
   processes under it (`--force` overrides only the last). Unmerged work is
   never its to throw away.
 - Never stop desktop/QA processes with `pkill -f` — a pattern match will

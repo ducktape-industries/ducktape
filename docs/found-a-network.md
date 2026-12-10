@@ -26,14 +26,14 @@ Write these down before you build anything. Two of them are fixed for good.
 
 ## 1. Pick the commits
 
-- Programs: a commit on forge `programs` `dev` at or after `8c44f3e7`, the
+- Programs: a commit on forge `programs` `main` at or after `8c44f3e7`, the
   first whose harness reads `provider` and routes; an older harness refuses
   a configuration that names one. A hosted network runs the
-  release profile's bytes of a forge `dev` commit and nothing else
+  release profile's bytes of a forge `main` commit and nothing else
   (`AGENTS.md` § Branching and Delivery). programs' release workflow,
   which published `wasm-<commit>` on GitHub, is disabled; a local founding
   (kit, qa) builds with `make wasm-founding` too.
-- Core: a commit on forge `core` `dev` whose `crates/kernel/abi` matches the
+- Core: a commit on forge `core` `main` whose `crates/kernel/abi` matches the
   core rev programs' root `Cargo.toml` pins:
 
   ```sh

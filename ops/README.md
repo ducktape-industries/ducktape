@@ -16,7 +16,7 @@ scripts back a `make` target; see the repository `Makefile`.
 
 `.forge/workflows/release-ducktape.toml` runs on a forge `Trigger` at the
 head of core's `stable` branch. `stable` is protected and takes no direct
-push: a release is cut by a forge change into `stable`, opened from a `dev`
+push: a release is cut by a forge change into `stable`, opened from a `main`
 commit or from a port branch made from `stable`'s head. forge's merge line
 squashes the change onto `stable`, runs the statuses core requires on that
 commit and lands it once they pass. The squash is a new commit whose tree is
@@ -69,16 +69,16 @@ rerun of an older commit changes nothing. `ducktape.industries/start` links
 each binary at `DUCKTAPE_PUBLISHED` by those names.
 
 The nightly is `.forge/workflows/release-ducktape-nightly.toml`: the same
-checks on chief's daily forge `Dispatch` of `nightly` at `dev`, except that its
+checks on chief's daily forge `Dispatch` of `nightly` at `main`, except that its
 `programs` check packs programs, beside the node builds rather than before them.
-It fetches programs at `PROGRAMS_REV` (`dev`) and runs that checkout's
+It fetches programs at `PROGRAMS_REV` (`main`) and runs that checkout's
 `tools/release-pack.sh`, which packs programs-lab and chief-main's board at the
 commits programs' `tools/release-pack.pins` names (the catalog's `packed`
 programs), builds the founding (`make -j"$(nproc)" wasm-founding PACKED=`) and
 packs that folder's contents as a zstd tar named by its sha256,
 `programs-<sha256>.tar.zst`. It compiles cold in a mktemp of its own and takes
 cargo's sources from `CARGO_HOME`. `APP_REV` is
-`origin/dev` and `DUCKTAPE_PUBLISHED`
+`origin/main` and `DUCKTAPE_PUBLISHED`
 `https://dl.ducktape.industries/ducktape/nightly`, so each nightly binary founds
 from the newest pack published there. Its `mirror` runs with `CHANNEL`
 `nightly` and uploads under `ducktape/nightly/`, leaving the hand release
@@ -89,8 +89,8 @@ the app's channels.
 
 The development channel, `ducktape/development/`, is put together from two
 workflows. programs' `release-pack-development.toml` packs programs at a `development`
-dispatch of a programs `dev` commit with the same script. `release-ducktape-development.toml`
-builds the node for each platform at a `development` dispatch of a core `dev` commit. It takes the pack and
+dispatch of a programs `main` commit with the same script. `release-ducktape-development.toml`
+builds the node for each platform at a `development` dispatch of a core `main` commit. It takes the pack and
 record the channel names (`released-programs` with `PROGRAMS_CHANNEL`
 `https://dl.ducktape.industries/ducktape/development`) and builds with
 `DUCKTAPE_PUBLISHED` naming that channel. Both mirror with `CHANNEL`
@@ -765,7 +765,7 @@ up; `BOOT_BOUND` (seconds) bounds a boot that hangs. On a compute machine:
   with `behind` 0; a branch forge refuses to count, past its walk bound,
   proves nothing and leaves the others to prove it, and an errored check
   names each such refusal; `release-manifest` takes the branches of the channel the job's
-  `CHANNEL` names: stable from `main`, nightly from `main` or `dev`, chief's
+  `CHANNEL` names: stable and nightly from `main`, chief's
   ruling), that every job it needs (`Query::Needs`) was met by a passed
   check of the same run and commit reported by a builder the config
   trusts (`mac`, account 44, and forge, which reports the checks it ran
@@ -837,9 +837,9 @@ up; `BOOT_BOUND` (seconds) bounds a boot that hangs. On a compute machine:
   ```json
   {"labels": ["sign:dev.ducktape.app"],
    "builders": [44, 9],
-   "repos": {"app": {"developer-id": ["main", "dev"], "testflight": ["main", "dev"],
-                     "release-manifest": {"stable": ["main"], "nightly": ["main", "dev"]},
-                     "r2-mirror": {"stable": ["main"], "nightly": ["main", "dev"]}}},
+   "repos": {"app": {"developer-id": ["main"], "testflight": ["main"],
+                     "release-manifest": {"stable": ["main"], "nightly": ["main"]},
+                     "r2-mirror": {"stable": ["main"], "nightly": ["main"]}}},
    "tools": {"developer-id": ["<app checkout>/ops/signer/developer-id.sh"],
              "release-manifest": ["<app checkout>/ops/signer/release-manifest.sh"],
              "r2-mirror": ["<app checkout>/ops/signer/r2-mirror.sh"],
@@ -911,7 +911,7 @@ up; `BOOT_BOUND` (seconds) bounds a boot that hangs. On a compute machine:
 ## Worktrees
 
 - `worktree-clean.sh` — removes task worktrees whose work is on
-  `origin/dev`, as ancestors or as one squash commit carrying the same patch;
+  `origin/main`, as ancestors or as one squash commit carrying the same patch;
   dry-run by default, `--yes` to act. It REFUSES a worktree that is dirty,
-  carries work `dev` lacks, holds no commit of its own, or has live processes
+  carries work `main` lacks, holds no commit of its own, or has live processes
   under it. `worktree-clean-test.py` covers those refusals.

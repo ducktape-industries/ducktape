@@ -55,7 +55,7 @@ The bootstrap installs the Git helper as well as the CLI. With both on `PATH`, v
 
 ```sh
 ducktape --node https://duckpond.ducktape.industries status
-git -c duck.duckpond-725bcad1.node=https://duckpond.ducktape.industries ls-remote duck://duckpond-725bcad1/forge/core refs/heads/dev
+git -c duck.duckpond-725bcad1.node=https://duckpond.ducktape.industries ls-remote duck://duckpond-725bcad1/forge/core refs/heads/main
 ```
 
 These reads need no existing network account. If using the supplied binaries and founding archive, continue at step 2; a source build is not required. Only obtain full sources when you need to rebuild:

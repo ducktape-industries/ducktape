@@ -30,7 +30,7 @@ The app people run never speaks a different contract from the node, in either di
 - Before the node stops, the operator checks that no app release run is past its `contract` job and short of its last release step: forge's release-stable and release-nightly (short of `mirror`) and testflight (short of `upload`). The gate below runs just before those steps, and nothing after it checks again.
 - The node stops at R and rolls. Residents run `ducktape roll R` with it.
 - The operator posts "node proven" from node-only checks (apply_slow, state root, history, egress, decodes) before rolling any image. PAUSED and the agents' after-roll steps wait on that word, and the image rolls come after it.
-- As soon as `/v1/status` answers contract N+1, merge the app change. Then a `testflight` and a `nightly` dispatch on dev start TestFlight and the desktop nightly, and a push to `main` starts the desktop stable.
+- As soon as `/v1/status` answers contract N+1, merge the app change. Then a `testflight` and a `nightly` dispatch on main start TestFlight and the desktop nightly; no push starts the desktop stable, which only its own dispatch cuts.
 - Post in the roll thread at R, and again once the node is proven.
 
 ## 3. The gate

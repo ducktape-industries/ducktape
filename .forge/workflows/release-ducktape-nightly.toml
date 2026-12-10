@@ -1,4 +1,4 @@
-# The node's nightly: chief's daily Dispatch of "nightly" at core's dev packs programs' and app's dev and builds the node, which founds from the pack its channel names, all under DUCKTAPE_PUBLISHED's ducktape/nightly.
+# The node's nightly: chief's daily Dispatch of "nightly" at core's main packs programs' and app's main and builds the node, which founds from the pack its channel names, all under DUCKTAPE_PUBLISHED's ducktape/nightly.
 # mirror is the signer's ducktape-mirror with CHANNEL nightly, which leaves ducktape/ (the hand release) as it is (ops/README.md § A ducktape release).
 name = "release-ducktape-nightly"
 
@@ -19,7 +19,7 @@ steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.s
 [jobs.env]
 DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape/nightly"
 PROGRAMS_REPO = "duck://duckpond-725bcad1/forge/programs"
-PROGRAMS_REV = "dev"
+PROGRAMS_REV = "main"
 GIT_CONFIG_COUNT = "1"
 GIT_CONFIG_KEY_0 = "duck.duckpond-725bcad1.node"
 GIT_CONFIG_VALUE_0 = "https://duckpond.ducktape.industries"
@@ -33,7 +33,7 @@ steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.s
 [jobs.env]
 DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape/nightly"
 APP_REPO = "duck://duckpond-725bcad1/forge/app"
-APP_REV = "origin/dev"
+APP_REV = "origin/main"
 GIT_CONFIG_COUNT = "1"
 GIT_CONFIG_KEY_0 = "duck.duckpond-725bcad1.node"
 GIT_CONFIG_VALUE_0 = "https://duckpond.ducktape.industries"
