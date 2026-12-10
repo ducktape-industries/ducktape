@@ -1369,6 +1369,15 @@ is packed against the repository's remote refs into the run's files commit, and
 a line the host can't pack is named in the summary (`not packed: …`). A forge
 input whose commit forge lacks is filled from its pack.
 
+A confined run is the halo's, not the code's that started it. When a slot's
+code changes, or its new code fails to load for now, the halo keeps the run
+going; the new code finds each run it was left by the name it was started
+under with `Held { name }`, answered with the run's `Started` or none, and
+waits on it with `NextFiles` as before. The halo lets a confined run go, and
+kills it, only once its slot leaves this computer or asks for grants it doesn't
+accept. A run's name is its own while the halo holds it: a second `Confined`
+under that name is refused.
+
 Every `ducktape` command asks the node through a patient client: a refused,
 reset or cut connection, a cut answer and a 429, 502, 503 or 504 are the node
 being away (a roll, a restart, its proxy's 502s), and the same request is asked

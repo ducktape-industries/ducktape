@@ -342,6 +342,7 @@ impl Host {
                 placed.end().await;
             }
         }
+        let kept = runs_kept(&self.accepts, &listed, proven == Reconciled::Current);
         for (program, Slotted { placement, targets }) in listed {
             let missing = unaccepted(&self.accepts, &placement);
             if !missing.is_empty() {
@@ -370,7 +371,6 @@ impl Host {
             let (id, code) = (placement.id, placement.code);
             if let Some(replaced) = self.running.remove(&program) {
                 replaced.end().await;
-                self.served.processes.let_go_of(replaced.placement.id);
             }
             let (placed, arrivals) = match self.load(placement, targets, handing).await {
                 Ok((placed, arrivals)) => (Arc::new(placed), arrivals),
@@ -403,10 +403,9 @@ impl Host {
             run::spawn(&self.served, &placed, first, *head);
             self.running.insert(program, placed);
         }
-        let running: BTreeSet<PlacementId> = (self.running.values())
-            .map(|placed| placed.placement.id)
-            .collect();
-        self.served.processes.let_go(&running);
+        if let Some(kept) = kept {
+            self.served.processes.let_go(&kept);
+        }
         Ok(settled(proven, unloaded))
     }
 
@@ -688,6 +687,17 @@ fn unaccepted(accepts: &[Capability], placement: &Placement) -> Vec<Capability> 
         .collect()
 }
 
+fn runs_kept(
+    accepts: &[Capability],
+    listed: &BTreeMap<String, Slotted>,
+    current: bool,
+) -> Option<BTreeSet<PlacementId>> {
+    let accepted = (listed.values())
+        .filter(|slotted| unaccepted(accepts, &slotted.placement).is_empty())
+        .map(|slotted| slotted.placement.id);
+    current.then(|| accepted.collect())
+}
+
 fn settled(proven: Reconciled, unloaded: bool) -> Reconciled {
     match (proven, unloaded) {
         (Reconciled::Current, false) => Reconciled::Current,
@@ -958,6 +968,45 @@ mod current_tests {
             grants_key("compute"),
             [b"r/".as_slice(), b"compute", &[0, 0]].concat()
         );
+    }
+
+    fn slotted(grants: Vec<Capability>) -> Slotted {
+        let slot = abi::role::halo::Slot {
+            id: 3,
+            node: vec![7],
+            program: "compute".to_owned(),
+            folder: None,
+            by: 2,
+            since: 9,
+        };
+        let code = abi::role::halo::Code {
+            code: abi::BlobId::Sha256([2; 32]),
+            len: 1,
+            grants: grants.clone(),
+        };
+        Slotted {
+            placement: slot.running(&code, grants),
+            targets: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_proven_list_keeps_each_accepted_slots_runs_whatever_its_code_and_its_load() {
+        let listed = BTreeMap::from([("compute".to_owned(), slotted(vec![Capability::Process]))]);
+        let kept = runs_kept(&[Capability::Process], &listed, true);
+        assert_eq!(kept, Some(BTreeSet::from([3])));
+    }
+
+    #[test]
+    fn a_slot_refused_its_grants_lets_its_runs_go() {
+        let listed = BTreeMap::from([("compute".to_owned(), slotted(vec![Capability::Process]))]);
+        assert_eq!(runs_kept(&[], &listed, true), Some(BTreeSet::new()));
+    }
+
+    #[test]
+    fn a_list_not_yet_proven_lets_no_run_go_not_even_an_unloaded_slots() {
+        let kept = runs_kept(&[Capability::Process], &BTreeMap::new(), false);
+        assert_eq!(kept, None);
     }
 
     #[test]

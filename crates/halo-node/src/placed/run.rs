@@ -359,7 +359,7 @@ fn workdir_needs(ask: &WorkdirAsk) -> Needs {
 
 fn process_needs(ask: &ProcessAsk) -> Needs {
     match ask {
-        ProcessAsk::Confined(_) | ProcessAsk::ConfinedWriting(_) => {
+        ProcessAsk::Confined(_) | ProcessAsk::ConfinedWriting(_) | ProcessAsk::Held { .. } => {
             Needs::AnyOf(&[Capability::Process])
         }
         ProcessAsk::Run { .. }
@@ -819,7 +819,8 @@ async fn process_asked(
         | ProcessAsk::RunWithin { .. }
         | ProcessAsk::StartWithin { .. }
         | ProcessAsk::NextWithin { .. }
-        | ProcessAsk::StopWithin { .. } => {
+        | ProcessAsk::StopWithin { .. }
+        | ProcessAsk::Held { .. } => {
             drop(placing);
             None
         }

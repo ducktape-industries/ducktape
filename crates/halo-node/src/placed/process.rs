@@ -1,7 +1,7 @@
 //! The commands a placed program runs through `process`: each in its own process group, in its
-//! placement's folder or confined to the scope it names, kept by the placement that started it
-//! until its end is answered, and killed with its group when the halo lets its placements go.
-use std::collections::BTreeMap;
+//! placement's folder or confined to the scope it names, kept through its code's changes until its
+//! end is answered (a confined run found again by its name), and killed once its slot leaves.
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -34,6 +34,7 @@ struct Run {
 
 struct Confining {
     placement: PlacementId,
+    name: String,
     heard: tokio::sync::Mutex<watch::Receiver<Heard>>,
     stop: Mutex<Option<oneshot::Sender<Ending>>>,
     log: PathBuf,
@@ -55,9 +56,56 @@ fn kept_without_modes(kept: KeptFiles) -> Waited {
 
 type Key = (String, u64);
 
+#[derive(Default)]
+struct Confinement {
+    runs: BTreeMap<Key, Arc<Confining>>,
+    named: BTreeMap<(String, String), u64>,
+}
+
+impl Confinement {
+    fn get(&self, key: &Key) -> Option<&Arc<Confining>> {
+        self.runs.get(key)
+    }
+
+    fn named(&self, service: &str, name: &str) -> Option<(u64, &Arc<Confining>)> {
+        let id = *self.named.get(&(service.to_owned(), name.to_owned()))?;
+        Some((id, self.runs.get(&(service.to_owned(), id))?))
+    }
+
+    fn free(&self, service: &str, name: &str) -> Result<(), Refusal> {
+        match self.named(service, name) {
+            Some(_) => Err(failed(format!(
+                "a run named {name} is confined here already"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    fn insert(&mut self, key: Key, run: Arc<Confining>) {
+        self.named.insert((key.0.clone(), run.name.clone()), key.1);
+        self.runs.insert(key, run);
+    }
+
+    fn remove(&mut self, key: &Key) {
+        if let Some(run) = self.runs.remove(key) {
+            self.named.remove(&(key.0.clone(), run.name.clone()));
+        }
+    }
+
+    fn retain(&mut self, kept: &BTreeSet<PlacementId>) {
+        let gone: Vec<Key> = (self.runs.iter())
+            .filter(|(_, run)| !kept.contains(&run.placement))
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in gone {
+            self.remove(&key);
+        }
+    }
+}
+
 struct Table {
     runs: Mutex<BTreeMap<Key, Arc<Run>>>,
-    confined: Mutex<BTreeMap<Key, Arc<Confining>>>,
+    confined: Mutex<Confinement>,
     caches: tokio::sync::Mutex<BTreeMap<String, Arc<Cache>>>,
     count: AtomicU64,
     ready: Readiness,
@@ -167,7 +215,7 @@ impl Processes {
         })
     }
 
-    fn confining(&self) -> MutexGuard<'_, BTreeMap<Key, Arc<Confining>>> {
+    fn confining(&self) -> MutexGuard<'_, Confinement> {
         self.0
             .confined
             .lock()
@@ -252,6 +300,7 @@ impl Processes {
                 let folder = Some(scoped.folder());
                 Ok(abi::encode(&self.stop(service, id, folder).await))
             }
+            ProcessAsk::Held { name } => Ok(abi::encode(&self.held(service, &name))),
         }
     }
 
@@ -299,6 +348,9 @@ impl Processes {
         super::compute::group::private_root(&root)
             .map_err(|error| failed(format!("the runs' folder is not private: {error}")))?;
         let cache = self.cache_with_lost_runs_cleared(service, &root).await?;
+        let name = confined.name.clone();
+        let mut confinement = self.confining();
+        confinement.free(service, &name)?;
         let id = self.numbered();
         let log = root.join("runs").join(&confined.name).join("log");
         let (said, mut heard) = watch::channel(Heard::Phase(Phase::Placing));
@@ -314,12 +366,12 @@ impl Processes {
         tokio::spawn(confined_run::driven(asked, said, stopped));
         let run = Confining {
             placement,
+            name,
             heard: tokio::sync::Mutex::new(heard),
             stop: Mutex::new(Some(stop)),
             log: log.clone(),
         };
-        self.confining()
-            .insert((service.to_owned(), id), Arc::new(run));
+        confinement.insert((service.to_owned(), id), Arc::new(run));
         Ok(Started {
             id,
             pid: 0,
@@ -443,13 +495,18 @@ impl Processes {
         Ok(Waited::Ended(ended))
     }
 
-    pub fn let_go(&self, running: &std::collections::BTreeSet<PlacementId>) {
-        self.confining()
-            .retain(|_, run| running.contains(&run.placement));
+    pub fn let_go(&self, kept: &BTreeSet<PlacementId>) {
+        self.confining().retain(kept);
     }
 
-    pub fn let_go_of(&self, replaced: PlacementId) {
-        self.confining().retain(|_, run| run.placement != replaced);
+    fn held(&self, service: &str, name: &str) -> Option<Started> {
+        let confinement = self.confining();
+        let (id, run) = confinement.named(service, name)?;
+        Some(Started {
+            id,
+            pid: 0,
+            log: Some(run.log.display().to_string()),
+        })
     }
 
     async fn stopped(&self, service: &str, id: u64) -> Option<Stopped> {
@@ -503,8 +560,6 @@ fn confined_stop(run: &Confining) -> Stopped {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-
     use super::*;
 
     fn confining(placement: PlacementId) -> (Arc<Confining>, oneshot::Receiver<Ending>) {
@@ -512,6 +567,7 @@ mod tests {
         let (stop, stopped) = oneshot::channel();
         let run = Confining {
             placement,
+            name: format!("run-{placement}"),
             heard: tokio::sync::Mutex::new(heard),
             stop: Mutex::new(Some(stop)),
             log: PathBuf::from("log"),
@@ -559,25 +615,52 @@ mod tests {
         assert!(matches!(dropped, Err(oneshot::error::TryRecvError::Closed)));
         let waiting = kept_stop.try_recv();
         assert!(matches!(waiting, Err(oneshot::error::TryRecvError::Empty)));
-        let left: Vec<u64> = processes.confining().keys().map(|(_, id)| *id).collect();
+        let left: Vec<u64> = processes
+            .confining()
+            .runs
+            .keys()
+            .map(|(_, id)| *id)
+            .collect();
         assert_eq!(left, [2]);
     }
 
     #[test]
-    fn replacing_a_placements_code_drops_the_confined_runs_its_old_code_started() {
+    fn a_confined_run_outlives_its_slots_code_and_is_found_again_by_its_name() {
         let processes = Processes::new(Readiness::Ready { xcode: None });
-        let (old, mut old_stop) = confining(1);
-        let (other, mut other_stop) = confining(2);
-        processes.confining().insert(("compute".into(), 1), old);
-        processes.confining().insert(("compute".into(), 2), other);
-        processes.let_go_of(1);
-        processes.let_go(&BTreeSet::from([1, 2]));
-        let dropped = old_stop.try_recv();
-        assert!(matches!(dropped, Err(oneshot::error::TryRecvError::Closed)));
-        let waiting = other_stop.try_recv();
+        let (run, mut stop) = confining(1);
+        processes.confining().insert(("compute".into(), 7), run);
+        processes.let_go(&BTreeSet::from([1]));
+        let waiting = stop.try_recv();
         assert!(matches!(waiting, Err(oneshot::error::TryRecvError::Empty)));
-        let left: Vec<u64> = processes.confining().keys().map(|(_, id)| *id).collect();
-        assert_eq!(left, [2]);
+        let held = processes.held("compute", "run-1").unwrap();
+        assert_eq!((held.id, held.log), (7, Some("log".to_owned())));
+        assert!(processes.held("compute", "run-2").is_none());
+        assert!(processes.held("files", "run-1").is_none());
+    }
+
+    #[test]
+    fn a_run_let_go_or_ended_is_held_by_its_name_no_more() {
+        let processes = Processes::new(Readiness::Ready { xcode: None });
+        let (gone, _gone_stop) = confining(1);
+        let (ended, _ended_stop) = confining(2);
+        processes.confining().insert(("compute".into(), 1), gone);
+        processes.confining().insert(("compute".into(), 2), ended);
+        processes.let_go(&BTreeSet::from([2]));
+        processes.confining().remove(&("compute".into(), 2));
+        assert!(processes.held("compute", "run-1").is_none());
+        assert!(processes.held("compute", "run-2").is_none());
+        assert!(processes.confining().named.is_empty());
+    }
+
+    #[test]
+    fn a_name_already_confined_is_refused_to_a_second_run_of_the_same_program() {
+        let processes = Processes::new(Readiness::Ready { xcode: None });
+        let (run, _stop) = confining(1);
+        processes.confining().insert(("compute".into(), 7), run);
+        let refused = processes.confining().free("compute", "run-1").unwrap_err();
+        assert_eq!(refused.reason, reason::WRONG_STATE);
+        assert!(processes.confining().free("files", "run-1").is_ok());
+        assert!(processes.confining().free("compute", "run-2").is_ok());
     }
 
     #[tokio::test]

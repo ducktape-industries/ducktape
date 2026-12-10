@@ -1380,6 +1380,9 @@ pub mod role {
                 scope: Scope,
                 id: u64,
             } = 14,
+            Held {
+                name: String,
+            } = 15,
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -2066,6 +2069,17 @@ mod tests {
             borsh::from_slice::<ProcessAsk>(&sent).unwrap(),
             ProcessAsk::ConfinedWriting(carried)
         );
+    }
+
+    #[test]
+    fn held_goes_after_the_tags_already_live() {
+        use crate::role::halo::ProcessAsk;
+        let ask = ProcessAsk::Held {
+            name: "16389-4564060".into(),
+        };
+        let sent = borsh::to_vec(&ask).unwrap();
+        assert_eq!(sent[0], 15);
+        assert_eq!(borsh::from_slice::<ProcessAsk>(&sent).unwrap(), ask);
     }
 
     #[test]
