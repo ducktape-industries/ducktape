@@ -84,10 +84,12 @@ pub fn as_own_user<K: AsRef<OsStr>, V: AsRef<OsStr>>(
     confined
 }
 
-pub fn stopping(pid: Option<u32>) -> super::backend::Kill {
+pub fn stopping(child: &mut tokio::process::Child) -> Result<super::backend::Kill, String> {
     match super::System::THIS {
-        super::System::Mac => super::backend::Kill::Stdin,
-        _ => super::backend::Kill::Group(pid),
+        super::System::Mac => (child.stdin.take())
+            .map(super::backend::Kill::Stdin)
+            .ok_or_else(|| "the run's helper has no stdin to be stopped by".to_string()),
+        _ => Ok(super::backend::Kill::Group(child.id())),
     }
 }
 
@@ -208,9 +210,20 @@ mod mac_tests {
             "(version 1)",
         ];
         assert_eq!(argv, expected);
-        assert!(matches!(
-            stopping(Some(7)),
-            super::super::backend::Kill::Stdin
-        ));
+    }
+
+    #[tokio::test]
+    async fn a_mac_runs_stop_pipe_is_held_by_its_kill_so_only_a_stop_closes_it() {
+        use super::super::decide::{End, Ending};
+        let mut command = Command::new("/bin/cat");
+        own_group(&mut command);
+        let mut child = command.spawn().unwrap();
+        let kill = stopping(&mut child).unwrap();
+        assert!(child.stdin.is_none());
+        let (stopper, stop) = tokio::sync::oneshot::channel();
+        stopper.send(Ending::Stopped).unwrap();
+        let (end, ending) = super::super::backend::wait(child, kill, stop).await;
+        assert_eq!(ending, Ending::Stopped);
+        assert_eq!(end, End::Exited(0));
     }
 }

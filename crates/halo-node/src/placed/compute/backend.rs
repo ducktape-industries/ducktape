@@ -127,10 +127,19 @@ pub struct Forge {
     pub members: Vec<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum Kill {
     Group(Option<u32>),
-    Stdin,
+    Stdin(tokio::process::ChildStdin),
+}
+
+impl Kill {
+    fn group(&self) -> Option<u32> {
+        match self {
+            Kill::Group(pid) => *pid,
+            Kill::Stdin(_) => None,
+        }
+    }
 }
 
 impl Workload {
@@ -1152,10 +1161,10 @@ pub fn launch(
         .stderr(log.output().sentence()?)
         .kill_on_drop(true);
     super::group::own_group(&mut command);
-    let child = command
+    let mut child = command
         .spawn()
         .map_err(|error| format!("{started} does not start: {error}"))?;
-    let kill = super::group::stopping(child.id());
+    let kill = super::group::stopping(&mut child)?;
     Ok((child, kill))
 }
 
@@ -1249,6 +1258,7 @@ enum Waited {
 }
 
 pub async fn wait(mut child: Child, kill: Kill, stop: oneshot::Receiver<Ending>) -> (End, Ending) {
+    let group = kill.group();
     let waited = tokio::select! {
         status = child.wait() => Waited::Exited(status),
         ending = stop => Waited::Stopped(ending.unwrap_or(Ending::Dropped)),
@@ -1256,11 +1266,11 @@ pub async fn wait(mut child: Child, kill: Kill, stop: oneshot::Receiver<Ending>)
     let (status, ending) = match waited {
         Waited::Exited(status) => (status, Ending::Running),
         Waited::Stopped(ending) => {
-            killed(&kill, &mut child).await;
+            killed(kill, &mut child).await;
             (child.wait().await, ending)
         }
     };
-    cleared(&kill).await;
+    cleared(group).await;
     let end = match status {
         Ok(status) => status.code().map_or(End::Signalled, End::Exited),
         Err(error) => End::Unwaited(error.to_string()),
@@ -1268,7 +1278,7 @@ pub async fn wait(mut child: Child, kill: Kill, stop: oneshot::Receiver<Ending>)
     (end, ending)
 }
 
-async fn killed(kill: &Kill, child: &mut Child) {
+async fn killed(kill: Kill, child: &mut Child) {
     match kill {
         Kill::Group(pid) => {
             let ended = pid.is_some_and(|pid| super::group::kill_group(pid).is_ok());
@@ -1276,13 +1286,13 @@ async fn killed(kill: &Kill, child: &mut Child) {
                 let _ = child.start_kill();
             }
         }
-        Kill::Stdin => drop(child.stdin.take()),
+        Kill::Stdin(pipe) => drop(pipe),
     }
 }
 
-async fn cleared(kill: &Kill) {
-    if let Kill::Group(Some(pid)) = kill {
-        let _ = super::group::kill_group(*pid);
+async fn cleared(group: Option<u32>) {
+    if let Some(pid) = group {
+        let _ = super::group::kill_group(pid);
     }
 }
 
