@@ -63,6 +63,28 @@ mod tests {
         bundle.unwrap_or(&selected).to_path_buf()
     }
 
+    #[test]
+    fn a_confined_shell_reads_its_own_descriptors_through_dev_fd() {
+        let rules = Rules {
+            read: system(),
+            write: Vec::new(),
+            net: Net::Ports {
+                connect: Vec::new(),
+                peers: Vec::new(),
+                listen: false,
+            },
+        };
+        let script = "grep -xF -f <(echo kept) <<<kept; echo given | cat /dev/stdin";
+        let ran = (rules.confined().unwrap())
+            .command("/bin/bash")
+            .args(["-c", script])
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&ran.stdout);
+        assert_eq!(said, "kept\ngiven\n", "{ran:?}");
+        assert!(ran.status.success(), "{ran:?}");
+    }
+
     fn refusal<T>(made: std::io::Result<T>) -> Option<i32> {
         made.err().and_then(|error| error.raw_os_error())
     }

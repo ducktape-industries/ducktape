@@ -8,7 +8,7 @@ use crate::{Net, Refused, Rules};
 
 const NAME_SERVER_PORT: u16 = 53;
 const NAME_SERVER_SOCKET: &str = "/private/var/run/mDNSResponder";
-const BASE: [&str; 14] = [
+const BASE: [&str; 15] = [
     "(version 1)",
     "(deny default)",
     "(allow process-fork)",
@@ -22,6 +22,7 @@ const BASE: [&str; 14] = [
     "(allow file-read* file-write-data file-ioctl (literal \"/dev/dtracehelper\"))",
     "(allow file-read* file-write-data (literal \"/dev/null\"))",
     "(allow file-read* (literal \"/dev/autofs_nowait\"))",
+    "(allow file-read* file-write-data (subpath \"/dev/fd\"))",
     "(allow ipc-posix-shm-read-data (ipc-posix-name-prefix \"apple.cfprefs.\"))",
 ];
 pub(crate) const SYSTEM_FOLDERS: [&str; 12] = [
