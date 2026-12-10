@@ -1263,8 +1263,9 @@ out were kept or not), with its inputs at their paths: `{path, forge: {repo, com
 repository whose `origin` is the forge repository, checked out at the commit
 it names over `git-remote-duck`: with `depth` (a count above 0), that commit
 and the commits under it to that depth alone (`git fetch --depth`), and
-without it every branch in `refs/remotes/origin/*` as a clone has them, then
-the commit. A `target` (`{branch, commit, depth?}`) is fetched after the
+without it that commit and its whole history.
+The node fetches nothing else of the repository, no other branch, tag or head, so nothing else forge holds can stop a run, and the run's repository holds no branch but its target's.
+A `target` (`{branch, commit, depth?}`) is fetched after the
 commit, the same way at its own `depth`, and `refs/remotes/origin/<branch>`
 then names its commit, so a check that compares against its base finds it with
 `git merge-base HEAD origin/<branch>`. The node takes only a full lowercase hex
@@ -1274,11 +1275,12 @@ and hyphens that begins with a letter or a digit, and a branch name that
 of a run's body reaches git's arguments as an option. Each input holds its own part of
 the work tree: a run two of whose input paths lie in or above one another is
 refused, naming both, so no input is written through another's files or under
-its repository. Without `depth` the node fetches into a bare mirror it keeps per
+its repository. Without `depth` the node fetches the commit into a bare mirror it keeps per
 repository (`compute/forge/<chain>/<repo>.git`, one placement at a time), so
 the network sends only the objects the mirror lacks, and the run's repository
-is filled from the mirror by a local fetch, holding its own copy of every
-object. The node clones with its own executable as
+is filled from the mirror by a local fetch of the commit alone, holding its own copy of every
+object.
+The mirror holds one ref, `refs/fetched/last`, at the commit it fetched last, and each fetch drops any other ref, so it tells forge the history it shares with the next commit, and what no ref reaches any more is git's to collect. The node clones with its own executable as
 `git-remote-duck` (a link it keeps in the placement's `bin/`, put first on the
 run's `PATH` and readable inside it), so no host install is needed; a fetch the
 node cuts (git names an early or unexpected EOF, a reset or refused connection,
