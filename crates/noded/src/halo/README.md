@@ -3,11 +3,14 @@
 The member's end of the `ducktape/halo` lane. A halo node reaches the network only over halo,
 through a member, and this module is what that member serves it.
 
-It accepts only three calls, each halo stream one HTTP connection to the same handlers the node's
+It accepts only four calls, each halo stream one HTTP connection to the same handlers the node's
 own routes run:
 
 - **submit**: a frame to land, and the watch that tells it landed;
 - **blob put**: a blob, whole or in parts;
+- **blob hold**: the blobs released past a height its placed reads name, kept at this member until
+  the hold lapses. The hold is signed by the halo node's key and admitted as on the member's own
+  route (`retain::admit_hold`), for a node the halo role places a slot on;
 - **verified read**: status, capabilities, query, prove, heads, blob get, blobs, block, block
   facts, tx, txs, and the changes and watch sockets. Proof is per route: `prove` answers with a proof the halo node's light client checks,
   and a caller that needs a read proven asks for it there. The other reads answer as the member

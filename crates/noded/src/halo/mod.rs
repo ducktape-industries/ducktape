@@ -1,6 +1,6 @@
 //! The halo lane: a halo node reaches the network only over halo, through a member, so this node
-//! serves it frame submit, blob put and verified reads on the `ducktape/halo` lane, each halo stream
-//! one HTTP connection to the same handlers its own routes run.
+//! serves it frame submit, blob put, blob holds and verified reads on the `ducktape/halo` lane, each
+//! halo stream one HTTP connection to the same handlers its own routes run.
 use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::Arc;

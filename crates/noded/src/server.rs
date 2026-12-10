@@ -323,6 +323,7 @@ pub(crate) fn halo_lane_router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
         .route(route::SUBMIT, post(submit::<E>))
         .route(route::BLOB_PUT, post(blob_put::<E>))
         .route(route::BLOB_PUT_PART, post(blob_put_part::<E>))
+        .route(route::BLOBS_HOLD, post(blobs_hold::<E>))
         .fallback(unrouted_on_the_lane)
         .layer(axum::middleware::from_fn_with_state(
             daemon.clone(),
@@ -336,7 +337,7 @@ async fn unrouted_on_the_lane(method: axum::http::Method, uri: axum::http::Uri) 
     let sentence = format!(
         "the halo lane serves no {method} {}: it serves a halo node only status, capabilities, \
          query, scan, heads, blob, block, block fact, transaction and transaction range reads, \
-         proofs, changes, watches, submit and blob put; ask a member's own API for the rest",
+         proofs, changes, watches, submit, blob put and blob holds; ask a member's own API for the rest",
         uri.path()
     );
     (StatusCode::NOT_FOUND, sentence).into_response()
