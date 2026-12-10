@@ -17,6 +17,8 @@ const DSCL: &str = "/usr/bin/dscl";
 const CHMOD: &str = "/bin/chmod";
 const LAUNCHCTL: &str = "/bin/launchctl";
 const GETCONF: &str = "/usr/bin/getconf";
+const SZOMB: u32 = 5;
+const PROC_UID_ONLY: u32 = 4;
 
 #[derive(Debug, PartialEq, Eq)]
 struct Asked {
@@ -306,6 +308,28 @@ fn cleaned(user: &User, halo: u32, trees: &[PathBuf], opened: Vec<PathBuf>) -> V
 }
 
 fn killed(user: &User) -> Result<(), String> {
+    loop {
+        let living = living(user)?;
+        if living.is_empty() {
+            return Ok(());
+        }
+        let queue = Queue::opened()?;
+        let watched = (living.iter())
+            .filter(|pid| {
+                let pid = **pid as libc::uintptr_t;
+                queue
+                    .watched(pid, libc::EVFILT_PROC, libc::NOTE_EXIT)
+                    .is_ok()
+            })
+            .count();
+        signalled(user)?;
+        for _ in 0..watched {
+            queue.heard()?;
+        }
+    }
+}
+
+fn signalled(user: &User) -> Result<(), String> {
     match unsafe { libc::fork() } {
         -1 => Err(format!(
             "no process forks to end {}'s: {}",
@@ -316,22 +340,66 @@ fn killed(user: &User) -> Result<(), String> {
             if libc::setgid(STAFF) != 0 || libc::setuid(user.uid) != 0 {
                 libc::_exit(2);
             }
-            while libc::kill(-1, libc::SIGKILL) == 0 {}
+            libc::kill(-1, libc::SIGKILL);
             libc::_exit(0)
         },
         killer => {
             let mut status = 0;
             let reaped = unsafe { libc::waitpid(killer, &mut status, 0) };
             let ended = ExitStatus::from_raw(status);
-            match reaped == killer && ended.success() {
+            match reaped == killer && swept(ended) {
                 true => Ok(()),
                 false => Err(format!(
-                    "{}'s processes were not all ended ({ended})",
+                    "{}'s processes were not signalled ({ended})",
                     user.name
                 )),
             }
         }
     }
+}
+
+fn swept(ended: ExitStatus) -> bool {
+    ended.success() || ended.signal() == Some(libc::SIGKILL)
+}
+
+fn living(user: &User) -> Result<Vec<libc::c_int>, String> {
+    let unread = || {
+        format!(
+            "{}'s processes are not listed: {}",
+            user.name,
+            io::Error::last_os_error()
+        )
+    };
+    let wide = std::mem::size_of::<libc::c_int>();
+    let room = unsafe { libc::proc_listpids(PROC_UID_ONLY, user.uid, std::ptr::null_mut(), 0) };
+    if room < 0 {
+        return Err(unread());
+    }
+    let mut pids: Vec<libc::c_int> = vec![0; room as usize / wide];
+    let bytes = (pids.len() * wide) as libc::c_int;
+    let filled =
+        unsafe { libc::proc_listpids(PROC_UID_ONLY, user.uid, pids.as_mut_ptr().cast(), bytes) };
+    if filled < 0 {
+        return Err(unread());
+    }
+    pids.truncate(filled as usize / wide);
+    pids.retain(|pid| *pid > 0 && alive(*pid));
+    Ok(pids)
+}
+
+fn alive(pid: libc::c_int) -> bool {
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let wide = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let read = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut info as *mut libc::proc_bsdinfo).cast(),
+            wide,
+        )
+    };
+    read == wide && info.pbi_status != SZOMB
 }
 
 fn folder_removed(user: &User) -> Result<(), String> {
@@ -560,6 +628,24 @@ mod tests {
         ] {
             assert!(user_folder(wrong).is_err(), "{wrong}");
         }
+    }
+
+    #[test]
+    fn the_sweeper_killed_by_its_own_sweep_has_swept() {
+        assert!(swept(ExitStatus::from_raw(libc::SIGKILL)));
+        assert!(swept(ExitStatus::from_raw(0)));
+        assert!(!swept(ExitStatus::from_raw(2 << 8)));
+        assert!(!swept(ExitStatus::from_raw(libc::SIGTERM)));
+    }
+
+    #[test]
+    fn a_uid_with_no_process_has_none_living() {
+        let user = User {
+            uid: u32::MAX - 1,
+            name: "nobody here".into(),
+        };
+        assert_eq!(living(&user), Ok(Vec::new()));
+        assert!(alive(std::process::id() as libc::c_int));
     }
 
     #[test]
