@@ -409,12 +409,30 @@ workspace's `service.log`. The service manager holds the node's `http` socket (t
 one `node.toml` keeps, settled first as setup does) and hands it to the node,
 so the node answers from the moment install returns. Install prints one line of
 JSON: `address`, the URL the node answers at, and `setup_code`, the code a
-workspace that founded and joined no network waits under (`null` once it has);
-the app reads it to found a network on this computer with no terminal.
+workspace that founded and joined no network waits under (`null` once it has).
 `ducktape service status` says whether the service manager runs the node,
 `ducktape service stop` stops it until the next login or install, and
 `ducktape service uninstall` stops it and removes the definition, keeping the
 workspace. Install's JSON also names `workspace`, the folder it installed.
+
+The app keeps its nodes without a service manager. `ducktape start` starts the
+workspace's node as `ducktape --workspace <workspace> run` in a session of its
+own, apart from whoever asked, so it keeps running when the asker ends, with its
+output appended to `service.log`. Start first takes the workspace from the
+service manager if `service install` registered it there, as `service uninstall`
+does, then takes the workspace's hold, binds the `http` socket `node.toml` keeps
+and hands both to the node the way systemd hands a socket: `LISTEN_PID` names
+the node, `LISTEN_FDS` counts the descriptors from 3 on and `LISTEN_FDNAMES`
+names them `http:hold`. A node takes descriptor 3 as its HTTP socket whatever
+its name, and the one named `hold` as its hold; handed none, it takes the hold
+itself. Start prints one line of JSON: `address`, `setup_code` and `workspace`
+as install does, `pid`, and `started`, false when a node already runs there.
+`ducktape stop` sends that node SIGTERM and waits until it lets the hold go, and
+`ducktape watch` waits until no process keeps the workspace. Both print how the
+node ended as one line of JSON: `ended` is `asked` when a signal or a shutdown
+stopped it, `crashed` when it went away after it began serving or lost what it
+serves on, and `failed` when it could not start or stopped on an error, which
+`said` gives; `log` is the path of `service.log`.
 
 A halo joins a network by itself and is kept running the same way:
 `halo --workspace <workspace> --join <node http> --owner <account> service
@@ -442,9 +460,13 @@ listed and answers 200, or answers 503 with why it is not: the node holds no
 founder halo key, or the halo did not start. Once that halo has served, its end
 is the node's: the node stops with the halo's reason, so its service starts both
 again, as a halo's own unit starts a halo that lost its endpoint. One process at
-a time holds a halo's home, by an exclusive lock on `hold` in it: `halo`, or a
-founded node starting its halo, on a home another process holds is refused with
-`another process holds <home>/hold` before it writes anything.
+a time holds a workspace, by an exclusive lock on `hold` in it kept for as long
+as it runs: `ducktape run`, `roll` and `restore-archives`, `halo`, or a founded
+node starting its halo, on a workspace another process holds is refused with
+`another process holds <workspace>/hold` before it writes anything. The holder
+writes `hold.toml` beside it, replaced whole at each write: who it is, its pid,
+whether it has begun serving and, when it ends on its own, how. `ducktape start`
+keeps the hold as `start` until the node it hands it to writes its own record.
 
 Or found it from the app: `ducktape run` on a workspace that founded and
 joined no network, with no `--join`, sets the node up first. It keeps in

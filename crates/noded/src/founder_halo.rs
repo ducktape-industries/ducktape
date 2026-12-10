@@ -10,7 +10,7 @@ use abi::chain::Layer;
 use axum::http::StatusCode;
 use commonware_cryptography::ed25519::PrivateKey;
 use node_client::Client;
-use node_home::{HaloNode, Hold, Settings, Workspace};
+use node_home::{HaloNode, Hold, Holder, Settings, Workspace};
 use tokio::sync::watch;
 
 use crate::{Context, Daemon, Error, Result};
@@ -105,7 +105,7 @@ pub(crate) async fn running<E: Context>(daemon: Arc<Daemon<E>>, start: Start, no
 }
 
 async fn joined(home: Workspace, founder: &[u8], node: String) -> Result<Ready> {
-    let hold = home.hold()?;
+    let hold = home.hold(Holder::Run)?;
     let key = home.identity()?;
     let client = Client::new(node.clone()).asking_as(key.clone());
     let owner = owner_of(&client, founder).await?;
@@ -116,7 +116,7 @@ async fn joined(home: Workspace, founder: &[u8], node: String) -> Result<Ready> 
 }
 
 fn held(home: Workspace, halo_node: HaloNode) -> Result<Ready> {
-    let hold = home.hold()?;
+    let hold = home.hold(Holder::Run)?;
     ready(home, halo_node, hold)
 }
 
@@ -165,7 +165,7 @@ async fn served<E: Context>(daemon: &Daemon<E>, ready: Ready) -> Result<()> {
         None,
         udp,
         listed,
-        hold,
+        &hold,
         None,
         node_home::Web::unnamed(),
     );

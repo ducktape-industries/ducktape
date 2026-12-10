@@ -4169,6 +4169,7 @@ dependencies = [
  "commonware-runtime",
  "ducklink",
  "hex",
+ "libc",
  "node-client",
  "node-seal",
  "rand_core 0.10.1",

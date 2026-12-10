@@ -174,6 +174,8 @@ pub enum Error {
     Session(String),
     #[error("setup: {0}")]
     Setup(String),
+    #[error("the founder halo ended: {0}")]
+    FounderHaloEnded(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

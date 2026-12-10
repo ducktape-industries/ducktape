@@ -9,7 +9,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use halo_node::process::{Bootstrap, Ended};
 use node_home::service::{self, LOG, Unit};
-use node_home::{Page, Settings, Workspace};
+use node_home::{End, Holder, Page, Settings, Workspace};
 
 #[derive(Parser)]
 #[command(
@@ -193,16 +193,24 @@ fn execute(cli: Cli) -> Result<(), Ended> {
         )?),
         None => {
             let page = cli.web.map(Page::Folder);
-            let http = service::activated_http()?;
-            halo_node::process::run(
+            let handed = service::handed()?;
+            let hold = match handed.hold {
+                Some(hold) => workspace.handed_hold(hold),
+                None => workspace.hold(Holder::Run),
+            }
+            .map_err(said)?;
+            let ran = halo_node::process::run(
                 &workspace,
                 page.as_ref(),
                 &flags,
                 &bootstrap,
-                http,
+                handed.http,
                 cli.relay,
                 None,
-            )
+                &hold,
+            );
+            hold.ended(end_of(&ran)).map_err(said)?;
+            ran
         }
     }
 }
@@ -285,6 +293,16 @@ fn install(
     service::install(&unit)?;
     println!("{{\"address\":\"http://{http}\"}}");
     Ok(())
+}
+
+fn end_of(ran: &Result<(), Ended>) -> End {
+    match ran {
+        Ok(()) => End::Asked,
+        Err(Ended::EndpointLost) => End::Lost {
+            said: Ended::EndpointLost.to_string(),
+        },
+        Err(Ended::Failed(said)) => End::Failed { said: said.clone() },
+    }
 }
 
 fn said(error: impl std::fmt::Display) -> String {

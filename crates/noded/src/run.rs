@@ -289,7 +289,7 @@ impl<E: Context> Running<E> {
             "the node stopped taking blocks and closed its state"
         );
         match stop {
-            Stop::FounderHaloEnded(why) => Err(Error::Setup(why)),
+            Stop::FounderHaloEnded(why) => Err(Error::FounderHaloEnded(why)),
             Stop::Asked | Stop::Signalled => Ok(()),
         }
     }

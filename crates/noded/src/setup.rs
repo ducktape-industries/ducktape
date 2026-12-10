@@ -64,6 +64,7 @@ enum Heard {
     Founded(Founded),
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn set_up<E: Context>(
     mut context: E,
     workspace: &Workspace,
@@ -72,6 +73,7 @@ pub async fn set_up<E: Context>(
     programs: &Programs,
     code: SetupCode,
     web: node_home::Web,
+    hold: &node_home::Hold,
 ) -> Result<SetUp> {
     let identity = workspace.identity_or_create(&mut context)?;
     let node = identity.public_key().as_ref().to_vec();
@@ -137,7 +139,7 @@ pub async fn set_up<E: Context>(
                     Err(error) => SetupAnswer::Refused(error.to_string()),
                 }
             }
-            SetupAsk::Join(asked) => match joined(workspace, &identity, asked).await {
+            SetupAsk::Join(asked) => match joined(workspace, &identity, asked, hold).await {
                 Ok(halo_node) => {
                     set_up = Some(SetUp::Joined(halo_node));
                     SetupAnswer::Joined { node: node.clone() }
@@ -415,9 +417,13 @@ fn host_read(workspace: &Workspace) -> Result<Vec<String>> {
     Ok(read)
 }
 
-async fn joined(workspace: &Workspace, key: &PrivateKey, asked: Join) -> Result<HaloNode> {
-    let hold = workspace.hold()?;
-    halo_node::joined(workspace, key, asked.node, asked.owner, &hold)
+async fn joined(
+    workspace: &Workspace,
+    key: &PrivateKey,
+    asked: Join,
+    hold: &node_home::Hold,
+) -> Result<HaloNode> {
+    halo_node::joined(workspace, key, asked.node, asked.owner, hold)
         .await
         .map_err(|error| Error::Setup(error.to_string()))
 }

@@ -1,6 +1,8 @@
 #[cfg(unix)]
 mod bridge;
 mod json;
+#[cfg(unix)]
+mod lifetime;
 mod lineage;
 mod mcp;
 #[cfg(unix)]
@@ -20,6 +22,7 @@ use commonware_runtime::tokio::{Config, Runner};
 use futures::StreamExt as _;
 use host::Layer;
 use node::{Frame, Preconfirm};
+use node_home::{End, Hold, Holder};
 use noded::signalled;
 use noded::wire::{Admin, Submitted};
 use noded::{
@@ -209,6 +212,27 @@ enum Verb {
                  macOS, systemd --user elsewhere), across terminals, app restarts and logins"
     )]
     Service(service::ServiceVerb),
+    #[cfg(unix)]
+    #[command(
+        about = "start this workspace's node in a session of its own, apart from whoever asks, \
+                 handed its HTTP socket and the workspace's hold, so it keeps running when the \
+                 asker ends; a workspace the service manager runs is taken from it first. Prints \
+                 JSON: address, setup_code, workspace, pid and started (false when a node \
+                 already runs there)"
+    )]
+    Start,
+    #[cfg(unix)]
+    #[command(
+        about = "stop this workspace's node, if one runs there, and wait for it to end; prints \
+                 how it ended as watch does"
+    )]
+    Stop,
+    #[cfg(unix)]
+    #[command(
+        about = "wait until no process keeps this workspace, then print how its node ended as \
+                 JSON: ended (asked, crashed or failed), said (why it failed) and log"
+    )]
+    Watch,
     #[command(subcommand, about = "the content-addressed blobs the node holds")]
     Blob(BlobVerb),
     #[command(about = "follow a program's confirmed writes, one line per key")]
@@ -1034,77 +1058,19 @@ fn execute(cli: Cli) -> Result<(), String> {
                     .sentence()
             })
         }
-        Verb::Run(mut args) => {
-            let join = std::mem::take(&mut args.join);
-            let programs = args.programs.take();
-            let page = page_of(args.web.take())?;
-            let flags = args.settings();
-            let activated = activated_http()?;
-            let halo_node = workspace.halo_node().sentence()?.is_some();
-            if halo_node {
-                return run_halo_node(&workspace, page.as_ref(), &flags, activated);
+        Verb::Run(args) => {
+            let handed = handed_sockets()?;
+            let hold = match handed.hold {
+                Some(hold) => workspace.handed_hold(hold),
+                None => workspace.hold(Holder::Run),
             }
-            let joining = join.source.clone().filter(|_| !workspace.joined());
-            if let Some(source) = joining {
-                let stopped = joined_first(&workspace, source, join, &flags)?;
-                if stopped {
-                    return Ok(());
-                }
-            }
-            let pairing = noded::Pairing::settled(&workspace, &flags).sentence()?;
-            let mut set_up_http = activated;
-            let waiting = workspace.waiting_setup_code().sentence()?;
-            if let Some(code) = waiting {
-                let set_up = set_up_first(
-                    &workspace,
-                    code,
-                    programs,
-                    page.as_ref(),
-                    pairing.clone(),
-                    &flags,
-                    set_up_http,
-                );
-                let http = match set_up? {
-                    SetUpEnded::Stopped => return Ok(()),
-                    SetUpEnded::Joined(http) => {
-                        return run_halo_node(&workspace, page.as_ref(), &flags, Some(http));
-                    }
-                    SetUpEnded::Founded(http) => http,
-                };
-                set_up_http = Some(http);
-            }
-            let mut config = NodeConfig::load(&workspace, flags).sentence()?;
-            if let Some(block) = &config.block_cpus {
-                config.load.rpc_cpus = Some(noded::pin_block_threads(block).sentence()?);
-            }
-            let runtime = runtime_config(&workspace).with_read_write_timeout(config.link_timeout());
-            Runner::new(runtime).start(|context| async move {
-                let logs = Logs::install(&config.log)?;
-                let mut signalled = Box::pin(signalled().sentence()?);
-                let web = noded::Web::start(&workspace, page.as_ref(), pairing);
-                let listeners = config.listen.bind_over(set_up_http).sentence()?;
-                let starting = noded::run_on(
-                    context,
-                    &workspace,
-                    logs,
-                    web,
-                    listeners,
-                    config.halo,
-                    config.load,
-                    config.cadence,
-                );
-                let running = tokio::select! {
-                    running = starting => running.sentence()?,
-                    () = &mut signalled => {
-                        stopped_starting();
-                        return Ok(());
-                    }
-                };
-                println!("http {}", running.http);
-                running.stopped(signalled).await.sentence()
-            })
+            .sentence()?;
+            let ran = run(&workspace, *args, handed.http, &hold);
+            hold.ended(end_of(&ran)).sentence()?;
+            ran.map_err(Stopped::said)
         }
         Verb::RestoreArchives => {
+            let _hold = workspace.hold(Holder::RestoreArchives).sentence()?;
             Runner::new(runtime_config(&workspace)).start(|context| async move {
                 let restored = noded::restore_archives(context, &workspace).await;
                 let (blocks, summaries) = restored.sentence()?;
@@ -1115,10 +1081,17 @@ fn execute(cli: Cli) -> Result<(), String> {
         #[cfg(unix)]
         Verb::Service(verb) => service::execute(&workspace, verb),
         #[cfg(unix)]
+        Verb::Start => lifetime::start(&workspace),
+        #[cfg(unix)]
+        Verb::Stop => lifetime::stop(&workspace),
+        #[cfg(unix)]
+        Verb::Watch => lifetime::watch(&workspace),
+        #[cfg(unix)]
         Verb::Bridge(BridgeVerb::Relay { socket, place }) => {
             client_runtime()?.block_on(bridge::relay(socket, place))
         }
         Verb::Roll { height, clients } => {
+            let _hold = workspace.hold(Holder::Roll).sentence()?;
             let log = workspace.settings().sentence()?.log;
             let log = log.unwrap_or_else(|| noded::DEFAULT_LOG.to_string());
             Runner::new(runtime_config(&workspace)).start(|context| async move {
@@ -1180,6 +1153,117 @@ fn execute(cli: Cli) -> Result<(), String> {
             client_runtime()?.block_on(talk(&workspace, &client, verb))
         }
     }
+}
+
+enum Stopped {
+    Failed(String),
+    Lost(String),
+}
+
+impl From<String> for Stopped {
+    fn from(said: String) -> Stopped {
+        Stopped::Failed(said)
+    }
+}
+
+impl Stopped {
+    fn of_node(error: noded::Error) -> Stopped {
+        match error {
+            noded::Error::FounderHaloEnded(why) => Stopped::Lost(why),
+            error => Stopped::Failed(error.to_string()),
+        }
+    }
+
+    fn said(self) -> String {
+        match self {
+            Stopped::Failed(said) | Stopped::Lost(said) => said,
+        }
+    }
+}
+
+fn end_of(ran: &Result<(), Stopped>) -> End {
+    match ran {
+        Ok(()) => End::Asked,
+        Err(Stopped::Failed(said)) => End::Failed { said: said.clone() },
+        Err(Stopped::Lost(said)) => End::Lost { said: said.clone() },
+    }
+}
+
+fn run(
+    workspace: &Workspace,
+    mut args: RunArgs,
+    handed_http: Option<std::net::TcpListener>,
+    hold: &Hold,
+) -> Result<(), Stopped> {
+    let join = std::mem::take(&mut args.join);
+    let programs = args.programs.take();
+    let page = page_of(args.web.take())?;
+    let flags = args.settings();
+    let halo_node = workspace.halo_node().sentence()?.is_some();
+    if halo_node {
+        return run_halo_node(workspace, page.as_ref(), &flags, handed_http, hold);
+    }
+    let joining = join.source.clone().filter(|_| !workspace.joined());
+    if let Some(source) = joining {
+        let stopped = joined_first(workspace, source, join, &flags)?;
+        if stopped {
+            return Ok(());
+        }
+    }
+    let pairing = noded::Pairing::settled(workspace, &flags).sentence()?;
+    let mut set_up_http = handed_http;
+    let waiting = workspace.waiting_setup_code().sentence()?;
+    if let Some(code) = waiting {
+        let set_up = set_up_first(
+            workspace,
+            code,
+            programs,
+            page.as_ref(),
+            pairing.clone(),
+            &flags,
+            set_up_http,
+            hold,
+        );
+        let http = match set_up? {
+            SetUpEnded::Stopped => return Ok(()),
+            SetUpEnded::Joined(http) => {
+                return run_halo_node(workspace, page.as_ref(), &flags, Some(http), hold);
+            }
+            SetUpEnded::Founded(http) => http,
+        };
+        set_up_http = Some(http);
+    }
+    let mut config = NodeConfig::load(workspace, flags).sentence()?;
+    if let Some(block) = &config.block_cpus {
+        config.load.rpc_cpus = Some(noded::pin_block_threads(block).sentence()?);
+    }
+    let runtime = runtime_config(workspace).with_read_write_timeout(config.link_timeout());
+    Runner::new(runtime).start(|context| async move {
+        let logs = Logs::install(&config.log)?;
+        let mut signalled = Box::pin(signalled().sentence()?);
+        let web = noded::Web::start(workspace, page.as_ref(), pairing);
+        let listeners = config.listen.bind_over(set_up_http).sentence()?;
+        let starting = noded::run_on(
+            context,
+            workspace,
+            logs,
+            web,
+            listeners,
+            config.halo,
+            config.load,
+            config.cadence,
+        );
+        let running = tokio::select! {
+            running = starting => running.sentence()?,
+            () = &mut signalled => {
+                stopped_starting();
+                return Ok(());
+            }
+        };
+        println!("http {}", running.http);
+        hold.serving().sentence()?;
+        running.stopped(signalled).await.map_err(Stopped::of_node)
+    })
 }
 
 fn stopped_starting() {
@@ -1396,6 +1480,10 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
         }
         #[cfg(unix)]
         Verb::Service(_) => unreachable!("handled before the client is built"),
+        #[cfg(unix)]
+        Verb::Start | Verb::Stop | Verb::Watch => {
+            unreachable!("handled before the client is built")
+        }
         Verb::Blob(BlobVerb::Get { id }) => match client.blob(blob_id(&id)?).await.sentence()? {
             Some(framed) => emit(&framed),
             None => Err("absent".into()),
@@ -1867,15 +1955,19 @@ enum SetUpEnded {
 }
 
 #[cfg(unix)]
-fn activated_http() -> Result<Option<std::net::TcpListener>, String> {
-    node_home::service::activated_http()
+fn handed_sockets() -> Result<node_home::service::Handed, String> {
+    node_home::service::handed()
 }
 
 #[cfg(not(unix))]
-fn activated_http() -> Result<Option<std::net::TcpListener>, String> {
-    Ok(None)
+fn handed_sockets() -> Result<node_home::service::Handed, String> {
+    Ok(node_home::service::Handed {
+        http: None,
+        hold: None,
+    })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn set_up_first(
     workspace: &Workspace,
     code: noded::SetupCode,
@@ -1884,6 +1976,7 @@ fn set_up_first(
     pairing: Option<noded::Pairing>,
     flags: &Settings,
     activated: Option<std::net::TcpListener>,
+    hold: &Hold,
 ) -> Result<SetUpEnded, String> {
     let programs = programs_of(programs)?;
     let (http, halo) = noded::settle_sockets(workspace, flags).sentence()?;
@@ -1907,7 +2000,8 @@ fn set_up_first(
             "{}",
             waiting_to_be_set_up(&ink, &address, &code_shown, served)
         );
-        let setting_up = noded::set_up(context, workspace, http, halo, &programs, code, web);
+        hold.serving().sentence()?;
+        let setting_up = noded::set_up(context, workspace, http, halo, &programs, code, web, hold);
         let ended = tokio::select! {
             set_up = setting_up => Some(set_up),
             () = &mut signalled => None,
@@ -1940,10 +2034,15 @@ fn run_halo_node(
     page: Option<&noded::Page>,
     flags: &Settings,
     http: Option<std::net::TcpListener>,
-) -> Result<(), String> {
+    hold: &Hold,
+) -> Result<(), Stopped> {
+    use halo_node::process::Ended;
     let bootstrap = halo_node::process::Bootstrap::default();
-    halo_node::process::run(workspace, page, flags, &bootstrap, http, None, None)
-        .map_err(|ended| ended.to_string())
+    let ran = halo_node::process::run(workspace, page, flags, &bootstrap, http, None, None, hold);
+    ran.map_err(|ended| match ended {
+        Ended::EndpointLost => Stopped::Lost(Ended::EndpointLost.to_string()),
+        Ended::Failed(said) => Stopped::Failed(said),
+    })
 }
 
 struct Ink {

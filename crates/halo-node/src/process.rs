@@ -7,7 +7,7 @@ use std::sync::Arc;
 use commonware_cryptography::Signer as _;
 use commonware_runtime::Runner as _;
 use commonware_runtime::tokio::{Config, Runner};
-use node_home::{HaloNode, Logs, Page, Settings, Workspace};
+use node_home::{HaloNode, Hold, Holder, Logs, Page, Settings, Workspace};
 
 #[derive(Clone, Debug, Default)]
 pub struct Bootstrap {
@@ -80,7 +80,7 @@ impl From<crate::Error> for Ended {
 }
 
 pub fn join(workspace: &Workspace, node: String, owner: u64) -> Result<HaloNode, String> {
-    let hold = workspace.hold().map_err(said)?;
+    let hold = workspace.hold(Holder::Join).map_err(said)?;
     let workspace = workspace.clone();
     let runtime = Config::new().with_storage_directory(workspace.runtime_dir());
     Runner::new(runtime).start(|mut context| async move {
@@ -95,6 +95,7 @@ fn said(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     workspace: &Workspace,
     page: Option<&Page>,
@@ -103,8 +104,8 @@ pub fn run(
     http: Option<TcpListener>,
     relay: Option<SocketAddr>,
     desktop: Option<Arc<dyn crate::Desktop>>,
+    hold: &Hold,
 ) -> Result<(), Ended> {
-    let hold = workspace.hold().map_err(said)?;
     let halo_node = bootstrap.over(workspace.halo_node().map_err(said)?)?;
     let (at, halo) = node_home::settle_sockets(workspace, flags).map_err(said)?;
     let http = match http {
@@ -129,6 +130,7 @@ pub fn run(
         let key = workspace.identity().map_err(said)?;
         println!("key {}", abi::hex(key.public_key().as_ref()));
         println!("http {address}");
+        hold.serving().map_err(said)?;
         let running = crate::serve(
             &context,
             workspace,

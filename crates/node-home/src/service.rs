@@ -1,8 +1,10 @@
 //! A workspace's process kept running by the OS's service manager (launchd on macOS, systemd
-//! --user elsewhere) under a name of that workspace's own, holding its HTTP socket so it answers
-//! from the moment install returns, and starting it at each login: the node's and the halo's.
+//! --user elsewhere) or started apart by `ducktape start`, either way handed its HTTP socket, and
+//! by start its hold, so it answers from the moment it starts: the node's and the halo's.
+use std::ffi::CStr;
 use std::io::ErrorKind;
 use std::net::{SocketAddr, TcpListener};
+use std::os::fd::{FromRawFd as _, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -38,12 +40,116 @@ pub fn status(id: &str) -> Result<String, String> {
     Ok(standing)
 }
 
-pub fn activated_http() -> Result<Option<TcpListener>, String> {
-    let Some(http) = manager::activated_http() else {
-        return Ok(None);
+const FIRST_HANDED: RawFd = 3;
+const FIRST_SPARE: RawFd = 10;
+const HANDED_HOLD: &str = "hold";
+
+pub struct Handed {
+    pub http: Option<TcpListener>,
+    pub hold: Option<OwnedFd>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Listened {
+    hold: Option<RawFd>,
+}
+
+pub fn handed() -> Result<Handed, String> {
+    let listened = listened(|name| std::env::var(name).ok(), std::process::id());
+    let handed = match listened {
+        Some(listened) => {
+            // SAFETY: whoever LISTEN_PID names this process for handed it these descriptors
+            let http = unsafe { TcpListener::from_raw_fd(FIRST_HANDED) };
+            // SAFETY: as above, for the descriptor LISTEN_FDNAMES names the hold
+            let hold = listened.hold.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
+            Handed {
+                http: Some(http),
+                hold,
+            }
+        }
+        None => Handed {
+            http: manager::launchd_http(),
+            hold: None,
+        },
     };
-    rustix::io::fcntl_setfd(&http, rustix::io::FdFlags::CLOEXEC).map_err(said)?;
-    Ok(Some(http))
+    if let Some(http) = &handed.http {
+        rustix::io::fcntl_setfd(http, rustix::io::FdFlags::CLOEXEC).map_err(said)?;
+    }
+    Ok(handed)
+}
+
+fn listened(env: impl Fn(&str) -> Option<String>, pid: u32) -> Option<Listened> {
+    let number = |name: &str| env(name)?.parse::<u32>().ok();
+    let for_this_process = number("LISTEN_PID") == Some(pid);
+    let count = number("LISTEN_FDS").unwrap_or(0);
+    let handed = for_this_process && count > 0;
+    if !handed {
+        return None;
+    }
+    let names = env("LISTEN_FDNAMES").unwrap_or_default();
+    let hold_at = names
+        .split(':')
+        .take(count as usize)
+        .position(|name| name == HANDED_HOLD)
+        .filter(|at| *at > 0);
+    let hold = hold_at.map(|at| FIRST_HANDED + at as RawFd);
+    Some(Listened { hold })
+}
+
+pub fn hand_over(command: &mut Command, http: &TcpListener, hold: OwnedFd) -> Result<(), String> {
+    use std::os::unix::process::CommandExt as _;
+    let http = rustix::io::fcntl_dupfd_cloexec(http, FIRST_SPARE).map_err(said)?;
+    let hold = rustix::io::fcntl_dupfd_cloexec(&hold, FIRST_SPARE).map_err(said)?;
+    // SAFETY: the closure runs in the forked child before exec, and calls only setsid, dup2,
+    // getpid and setenv, on descriptors and strings made before the fork
+    unsafe {
+        command.pre_exec(move || in_child(&http, &hold));
+    }
+    Ok(())
+}
+
+fn in_child(http: &OwnedFd, hold: &OwnedFd) -> std::io::Result<()> {
+    rustix::process::setsid()?;
+    placed(http, FIRST_HANDED)?;
+    placed(hold, FIRST_HANDED + 1)?;
+    let pid = rustix::process::getpid()
+        .as_raw_nonzero()
+        .get()
+        .unsigned_abs();
+    let mut digits = [0; 11];
+    set_env(c"LISTEN_PID", decimal(pid, &mut digits))?;
+    set_env(c"LISTEN_FDS", c"2")?;
+    set_env(c"LISTEN_FDNAMES", c"http:hold")
+}
+
+fn placed(fd: &OwnedFd, at: RawFd) -> std::io::Result<()> {
+    // SAFETY: `at` is the number the child hands this descriptor on at; the OwnedFd is never dropped
+    let mut target = std::mem::ManuallyDrop::new(unsafe { OwnedFd::from_raw_fd(at) });
+    rustix::io::dup2(fd, &mut target)?;
+    Ok(())
+}
+
+fn set_env(name: &CStr, value: &CStr) -> std::io::Result<()> {
+    // SAFETY: the forked child runs one thread, so nothing reads the environment as it changes
+    let set = unsafe { libc::setenv(name.as_ptr(), value.as_ptr(), 1) };
+    match set {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
+}
+
+fn decimal(mut number: u32, digits: &mut [u8; 11]) -> &CStr {
+    let mut at = digits.len() - 1;
+    digits[at] = 0;
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (number % 10) as u8;
+        number /= 10;
+        if number == 0 {
+            break;
+        }
+    }
+    CStr::from_bytes_with_nul(&digits[at..]).unwrap_or_default()
 }
 
 pub fn workspace_dir(dir: &Path) -> Result<PathBuf, String> {
@@ -397,7 +503,7 @@ mod manager {
         Ok(super::launchd_standing(&printed))
     }
 
-    pub fn activated_http() -> Option<TcpListener> {
+    pub fn launchd_http() -> Option<TcpListener> {
         use std::ffi::{CString, c_char, c_int, c_void};
         use std::os::fd::FromRawFd as _;
         unsafe extern "C" {
@@ -440,8 +546,6 @@ mod manager {
         Standing, Unit, home, ran, remove, systemd_service_name as service,
         systemd_socket_name as socket,
     };
-
-    const FIRST_HANDED: i32 = 3;
 
     pub fn name(id: &str) -> String {
         format!("systemd --user as {}", service(id))
@@ -523,23 +627,46 @@ mod manager {
         Ok(super::systemd_standing(&systemctl(&asked)?))
     }
 
-    pub fn activated_http() -> Option<TcpListener> {
-        use std::os::fd::FromRawFd as _;
-        let number = |name: &str| std::env::var(name).ok()?.parse::<u32>().ok();
-        let for_this_process = number("LISTEN_PID") == Some(std::process::id());
-        let handed = number("LISTEN_FDS").is_some_and(|count| count > 0);
-        let activated = for_this_process && handed;
-        if !activated {
-            return None;
-        }
-        // SAFETY: systemd hands the process LISTEN_PID names its sockets from descriptor 3 on
-        Some(unsafe { TcpListener::from_raw_fd(FIRST_HANDED) })
+    pub fn launchd_http() -> Option<TcpListener> {
+        None
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_node_takes_what_its_starter_or_systemd_hands_it_and_nothing_handed_elsewhere() {
+        let env = |pid: &'static str, count: &'static str, names: Option<&'static str>| {
+            move |name: &str| match name {
+                "LISTEN_PID" => Some(pid.to_owned()),
+                "LISTEN_FDS" => Some(count.to_owned()),
+                "LISTEN_FDNAMES" => names.map(str::to_owned),
+                _ => None,
+            }
+        };
+        let started = listened(env("40", "2", Some("http:hold")), 40);
+        assert_eq!(started, Some(Listened { hold: Some(4) }));
+        let socket_unit = listened(env("40", "1", Some("ducktape-1a2b3c4d.socket")), 40);
+        assert_eq!(socket_unit, Some(Listened { hold: None }));
+        let unnamed = listened(env("40", "1", None), 40);
+        assert_eq!(unnamed, Some(Listened { hold: None }));
+        let hold_first = listened(env("40", "2", Some("hold:http")), 40);
+        assert_eq!(hold_first, Some(Listened { hold: None }));
+        let past_the_count = listened(env("40", "1", Some("http:hold")), 40);
+        assert_eq!(past_the_count, Some(Listened { hold: None }));
+        assert_eq!(listened(env("41", "2", Some("http:hold")), 40), None);
+        assert_eq!(listened(env("40", "0", None), 40), None);
+    }
+
+    #[test]
+    fn a_pid_is_written_out_in_decimal() {
+        let mut digits = [0; 11];
+        assert_eq!(decimal(0, &mut digits), c"0");
+        assert_eq!(decimal(40, &mut digits), c"40");
+        assert_eq!(decimal(u32::MAX, &mut digits), c"4294967295");
+    }
 
     fn unit() -> Unit {
         Unit {

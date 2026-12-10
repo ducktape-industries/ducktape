@@ -1,0 +1,399 @@
+//! A workspace's hold: the lock on its `hold` file that one process keeps while it works there,
+//! and the record beside it, `hold.toml`, of who keeps it, how far a node came and how it ended.
+use std::fs::File;
+use std::os::fd::OwnedFd;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use rustix::fs::FlockOperation;
+use serde::{Deserialize, Serialize};
+
+use crate::{Error, Result, Workspace};
+
+const HOLD: &str = "hold";
+const RECORD: &str = "hold.toml";
+const RECORD_PART: &str = "hold.toml.part";
+
+/// Who keeps a workspace's hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Holder {
+    /// A node or a halo serving the workspace.
+    Run,
+    /// `ducktape start`, until the node it starts takes the hold over.
+    Start,
+    /// A halo joining a network.
+    Join,
+    /// `ducktape roll`.
+    Roll,
+    /// `ducktape restore-archives`.
+    RestoreArchives,
+}
+
+/// How far the process keeping the hold came.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Phase {
+    /// Started, and not serving yet.
+    Starting,
+    /// Serving its HTTP.
+    Serving,
+}
+
+/// How the process keeping the hold said it ended.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "as", rename_all = "kebab-case")]
+pub enum End {
+    /// A signal or a shutdown asked it to stop.
+    Asked,
+    /// It stopped on an error it said.
+    Failed { said: String },
+    /// It lost what it serves on, so whoever runs it starts it again.
+    Lost { said: String },
+}
+
+/// The record of the hold's keeper.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Record {
+    pub holder: Holder,
+    pub pid: u32,
+    pub phase: Phase,
+    pub end: Option<End>,
+}
+
+/// Whether a process keeps a workspace's hold now, with the record its last keeper left.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Keeping {
+    /// No process keeps it.
+    Free(Option<Record>),
+    /// A process keeps it.
+    Kept(Option<Record>),
+}
+
+/// How a node that ran in a workspace ended, read from the record it left.
+#[derive(Debug, PartialEq, Eq)]
+pub enum NodeEnded {
+    /// It stopped because it was asked to.
+    Asked,
+    /// It went away after it began serving, or lost what it serves on.
+    Crashed,
+    /// It could not start or stopped on an error, said here.
+    Failed(String),
+}
+
+pub struct Hold {
+    _held: File,
+    record: PathBuf,
+    holder: Holder,
+    serving: AtomicBool,
+}
+
+impl Holder {
+    pub fn name(self) -> &'static str {
+        match self {
+            Holder::Run => "run",
+            Holder::Start => "start",
+            Holder::Join => "join",
+            Holder::Roll => "roll",
+            Holder::RestoreArchives => "restore-archives",
+        }
+    }
+}
+
+impl NodeEnded {
+    pub fn of(record: Option<&Record>) -> NodeEnded {
+        let Some(record) = record else {
+            return NodeEnded::Failed("no process has kept this workspace".to_owned());
+        };
+        match record.holder {
+            Holder::Run => NodeEnded::of_node(record),
+            Holder::Start => NodeEnded::of_start(record),
+            Holder::Join | Holder::Roll | Holder::RestoreArchives => {
+                let holder = record.holder.name();
+                NodeEnded::Failed(format!("{holder} kept this workspace last"))
+            }
+        }
+    }
+
+    fn of_node(record: &Record) -> NodeEnded {
+        match (&record.end, record.phase) {
+            (Some(End::Asked), _) => NodeEnded::Asked,
+            (Some(End::Failed { said }), _) => NodeEnded::Failed(said.clone()),
+            (Some(End::Lost { .. }), _) => NodeEnded::Crashed,
+            (None, Phase::Serving) => NodeEnded::Crashed,
+            (None, Phase::Starting) => {
+                NodeEnded::Failed("it ended before it began serving; its log says why".to_owned())
+            }
+        }
+    }
+
+    fn of_start(record: &Record) -> NodeEnded {
+        match &record.end {
+            Some(End::Failed { said }) => NodeEnded::Failed(said.clone()),
+            Some(End::Asked) | Some(End::Lost { .. }) | None => NodeEnded::Failed(
+                "the node ended before it took the workspace; its log says why".to_owned(),
+            ),
+        }
+    }
+}
+
+impl Workspace {
+    pub fn hold(&self, holder: Holder) -> Result<Hold> {
+        let file = self.hold_file()?;
+        let locked = rustix::fs::flock(&file, FlockOperation::NonBlockingLockExclusive);
+        match locked {
+            Ok(()) => self.kept(file, holder),
+            Err(rustix::io::Errno::WOULDBLOCK) => Err(Error::Held(self.dir().join(HOLD))),
+            Err(errno) => Err(Error::Io(errno.into())),
+        }
+    }
+
+    pub fn handed_hold(&self, handed: OwnedFd) -> Result<Hold> {
+        rustix::io::fcntl_setfd(&handed, rustix::io::FdFlags::CLOEXEC)
+            .map_err(std::io::Error::from)?;
+        self.kept(File::from(handed), Holder::Run)
+    }
+
+    pub fn keeping(&self) -> Result<Keeping> {
+        let file = self.hold_file()?;
+        let locked = rustix::fs::flock(&file, FlockOperation::NonBlockingLockShared);
+        let record = read_record(&self.dir().join(RECORD))?;
+        match locked {
+            Ok(()) => Ok(Keeping::Free(record)),
+            Err(rustix::io::Errno::WOULDBLOCK) => Ok(Keeping::Kept(record)),
+            Err(errno) => Err(Error::Io(errno.into())),
+        }
+    }
+
+    pub fn let_go(&self) -> Result<Option<Record>> {
+        let file = self.hold_file()?;
+        rustix::fs::flock(&file, FlockOperation::LockShared).map_err(std::io::Error::from)?;
+        read_record(&self.dir().join(RECORD))
+    }
+
+    fn kept(&self, file: File, holder: Holder) -> Result<Hold> {
+        let hold = Hold {
+            _held: file,
+            record: self.dir().join(RECORD),
+            holder,
+            serving: AtomicBool::new(false),
+        };
+        hold.write(None)?;
+        Ok(hold)
+    }
+
+    fn hold_file(&self) -> Result<File> {
+        std::fs::create_dir_all(self.dir())?;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.dir().join(HOLD))?;
+        Ok(file)
+    }
+}
+
+impl Hold {
+    pub fn handed(&self) -> Result<OwnedFd> {
+        Ok(OwnedFd::from(self._held.try_clone()?))
+    }
+
+    pub fn serving(&self) -> Result<()> {
+        self.serving.store(true, Ordering::Relaxed);
+        self.write(None)
+    }
+
+    pub fn ended(&self, end: End) -> Result<()> {
+        self.write(Some(end))
+    }
+
+    fn write(&self, end: Option<End>) -> Result<()> {
+        let phase = match self.serving.load(Ordering::Relaxed) {
+            true => Phase::Serving,
+            false => Phase::Starting,
+        };
+        let record = Record {
+            holder: self.holder,
+            pid: std::process::id(),
+            phase,
+            end,
+        };
+        let text = toml::to_string(&record).map_err(std::io::Error::other)?;
+        let part = self.record.with_file_name(RECORD_PART);
+        std::fs::write(&part, text)?;
+        std::fs::rename(&part, &self.record)?;
+        Ok(())
+    }
+}
+
+fn read_record(path: &Path) -> Result<Option<Record>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let record = toml::from_str(&text)
+        .map_err(|error| Error::Corrupt(format!("{}: {error}", path.display())))?;
+    Ok(Some(record))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::fd::OwnedFd;
+
+    use super::{End, Holder, Keeping, NodeEnded, Phase, RECORD_PART, Record};
+    use crate::{Error, Workspace};
+
+    fn home() -> (tempfile::TempDir, Workspace) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Workspace::at(dir.path().join("home"));
+        (dir, home)
+    }
+
+    fn record(holder: Holder, phase: Phase, end: Option<End>) -> Record {
+        let pid = 1;
+        Record {
+            holder,
+            pid,
+            phase,
+            end,
+        }
+    }
+
+    #[test]
+    fn a_home_is_held_by_one_holder_at_a_time_and_free_once_it_lets_go() {
+        let (dir, home) = home();
+        let held = home.hold(Holder::Run).unwrap();
+        let path = dir.path().join("home").join("hold");
+        assert!(matches!(home.hold(Holder::Roll), Err(Error::Held(refused)) if refused == path));
+        drop(held);
+        home.hold(Holder::Roll).unwrap();
+    }
+
+    #[test]
+    fn each_holder_writes_the_record_afresh_and_whole_and_a_look_writes_nothing() {
+        let (dir, home) = home();
+        let held = home.hold(Holder::Run).unwrap();
+        held.serving().unwrap();
+        held.ended(End::Asked).unwrap();
+        drop(held);
+        let pid = std::process::id();
+        let asked = Record {
+            holder: Holder::Run,
+            pid,
+            phase: Phase::Serving,
+            end: Some(End::Asked),
+        };
+        assert_eq!(home.keeping().unwrap(), Keeping::Free(Some(asked.clone())));
+        assert_eq!(home.let_go().unwrap(), Some(asked));
+        let rolling = home.hold(Holder::Roll).unwrap();
+        let fresh = Record {
+            holder: Holder::Roll,
+            pid,
+            phase: Phase::Starting,
+            end: None,
+        };
+        assert_eq!(home.keeping().unwrap(), Keeping::Kept(Some(fresh)));
+        assert!(!dir.path().join("home").join(RECORD_PART).exists());
+        drop(rolling);
+    }
+
+    #[test]
+    fn a_node_taking_a_handed_hold_names_itself_where_start_named_only_start() {
+        let (_dir, home) = home();
+        let starting = home.hold(Holder::Start).unwrap();
+        let Keeping::Kept(Some(record)) = home.keeping().unwrap() else {
+            panic!("start keeps the hold and names itself");
+        };
+        assert_eq!(record.holder, Holder::Start);
+        let handed = starting.handed().unwrap();
+        drop(starting);
+        let node = home.handed_hold(handed).unwrap();
+        let Keeping::Kept(Some(record)) = home.keeping().unwrap() else {
+            panic!("the node keeps the hold and names itself");
+        };
+        assert_eq!(record.holder, Holder::Run);
+        assert_eq!(record.pid, std::process::id());
+        drop(node);
+    }
+
+    #[test]
+    fn a_watcher_hears_how_the_node_ended_once_it_lets_go() {
+        let (_dir, home) = home();
+        let held = home.hold(Holder::Run).unwrap();
+        let watching = {
+            let home = home.clone();
+            std::thread::spawn(move || home.let_go().unwrap())
+        };
+        let said = "past the roll height".to_owned();
+        held.ended(End::Failed { said: said.clone() }).unwrap();
+        drop(held);
+        let record = watching.join().unwrap();
+        assert_eq!(NodeEnded::of(record.as_ref()), NodeEnded::Failed(said));
+    }
+
+    #[test]
+    fn a_node_ends_as_its_record_says() {
+        let lost = End::Lost {
+            said: "the endpoint stopped".to_owned(),
+        };
+        let failed = End::Failed {
+            said: "refused".to_owned(),
+        };
+        let unbound = End::Failed {
+            said: "address in use".to_owned(),
+        };
+        let cases = [
+            (
+                record(Holder::Run, Phase::Serving, Some(End::Asked)),
+                NodeEnded::Asked,
+            ),
+            (
+                record(Holder::Run, Phase::Starting, Some(End::Asked)),
+                NodeEnded::Asked,
+            ),
+            (
+                record(Holder::Run, Phase::Serving, Some(lost)),
+                NodeEnded::Crashed,
+            ),
+            (
+                record(Holder::Run, Phase::Serving, None),
+                NodeEnded::Crashed,
+            ),
+            (
+                record(Holder::Run, Phase::Serving, Some(failed)),
+                NodeEnded::Failed("refused".to_owned()),
+            ),
+            (
+                record(Holder::Start, Phase::Starting, Some(unbound)),
+                NodeEnded::Failed("address in use".to_owned()),
+            ),
+        ];
+        for (record, ended) in cases {
+            assert_eq!(NodeEnded::of(Some(&record)), ended);
+        }
+        let unserved = record(Holder::Run, Phase::Starting, None);
+        assert!(matches!(
+            NodeEnded::of(Some(&unserved)),
+            NodeEnded::Failed(_)
+        ));
+        let untaken = record(Holder::Start, Phase::Starting, None);
+        assert!(matches!(
+            NodeEnded::of(Some(&untaken)),
+            NodeEnded::Failed(_)
+        ));
+        let rolled = record(Holder::Roll, Phase::Starting, Some(End::Asked));
+        assert!(matches!(NodeEnded::of(Some(&rolled)), NodeEnded::Failed(_)));
+        assert!(matches!(NodeEnded::of(None), NodeEnded::Failed(_)));
+    }
+
+    #[test]
+    fn a_handed_hold_is_not_passed_on_to_what_the_node_starts() {
+        let (_dir, home) = home();
+        let file = home.hold_file().unwrap();
+        rustix::io::fcntl_setfd(&file, rustix::io::FdFlags::empty()).unwrap();
+        let held = home.handed_hold(OwnedFd::from(file)).unwrap();
+        let flags = rustix::io::fcntl_getfd(&held._held).unwrap();
+        assert!(flags.contains(rustix::io::FdFlags::CLOEXEC));
+    }
+}

@@ -73,7 +73,7 @@ pub async fn serve<E: commonware_runtime::Metrics>(
     relay: Option<std::net::TcpListener>,
     udp: std::net::UdpSocket,
     listed: tokio::sync::watch::Sender<bool>,
-    _hold: node_home::Hold,
+    _hold: &node_home::Hold,
     desktop: Option<Arc<dyn Desktop>>,
     web: node_home::Web,
 ) -> Result<()> {

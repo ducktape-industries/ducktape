@@ -63,23 +63,25 @@ fn unit_of(
     id: String,
 ) -> Result<Unit, String> {
     let binary = std::env::current_exe().map_err(said)?;
-    let keys = service::workspace_dir(workspace.keys_dir())?;
-    let mut arguments = vec![
-        binary.display().to_string(),
-        "--workspace".to_owned(),
-        dir.display().to_string(),
-    ];
-    let keys_elsewhere = keys != dir;
-    if keys_elsewhere {
-        arguments.extend(["--node-keys".to_owned(), keys.display().to_string()]);
-    }
-    arguments.push("run".to_owned());
+    let mut arguments = vec![binary.display().to_string()];
+    arguments.extend(run_arguments(workspace, dir)?);
     Ok(Unit {
         id,
         arguments,
         http,
         log: dir.join(LOG),
     })
+}
+
+pub fn run_arguments(workspace: &Workspace, dir: &Path) -> Result<Vec<String>, String> {
+    let keys = service::workspace_dir(workspace.keys_dir())?;
+    let mut arguments = vec!["--workspace".to_owned(), dir.display().to_string()];
+    let keys_elsewhere = keys != dir;
+    if keys_elsewhere {
+        arguments.extend(["--node-keys".to_owned(), keys.display().to_string()]);
+    }
+    arguments.push("run".to_owned());
+    Ok(arguments)
 }
 
 fn said(error: impl std::fmt::Display) -> String {
