@@ -46,7 +46,7 @@ held = json.load(open(channel))
 pack = held["pack"]
 if not re.fullmatch(r"programs-[0-9a-f]{64}\.tar\.zst", pack):
     sys.exit(f"the channel names the pack {pack}, which is not programs-<sha256>.tar.zst")
-record = {"commit": core, "time": core_time, "programs": held["programs"], "lab": held["lab"], "board": held["board"], "pack": pack}
+record = {"commit": core, "time": core_time, "programs": held["programs"], "board": held["board"], "pack": pack}
 if "programs_time" in held:
     record["programs_time"] = held["programs_time"]
 open(written, "w").write(json.dumps(record) + "\n")

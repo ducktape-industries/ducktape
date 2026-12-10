@@ -53,7 +53,7 @@ changing what is built.
 
 | check | runs on | output |
 |---|---|---|
-| `programs` | a compute machine (forge's CI, toolchain `rust-1.96.1`) | `programs-<sha256>.tar.zst`, `programs.sha256`, `release.json` (this core commit and its time, and the programs, lab and board commits and pack name of the nightly's record) |
+| `programs` | a compute machine (forge's CI, toolchain `rust-1.96.1`) | `programs-<sha256>.tar.zst`, `programs.sha256`, `release.json` (this core commit and its time, and the programs and board commits and pack name of the nightly's record) |
 | `web` | a compute machine, with the host's `brotli` | `web-<sha256>.tar.zst` (app `ops/web/build.sh` at the app commit `ops/app/APP_REV` names, the one the desktop install takes), `web.sha256` |
 | `linux-x86_64` | a compute machine, linked by the toolchain's zig against glibc 2.28 (`<toolchain>/bin/x86_64-linux-gnu.2.28-cc`, `toolchain/install`), so it runs on any glibc from 2.28 on | `ducktape-linux-x86_64` and `halo-linux-x86_64` (the halo binary, `halo-bin`), each with its `.sha256`; either runs as git-remote-duck when called by that name |
 | `linux-aarch64` | a compute machine, built the same way against glibc 2.28 (`<toolchain>/bin/aarch64-linux-gnu.2.28-cc`) | `ducktape-linux-aarch64` and `halo-linux-aarch64`, each with its `.sha256` |
@@ -72,9 +72,9 @@ The nightly is `.forge/workflows/release-ducktape-nightly.toml`: the same
 checks on chief's daily forge `Dispatch` of `nightly` at `main`, except that its
 `programs` check packs programs, beside the node builds rather than before them.
 It fetches programs at `PROGRAMS_REV` (`main`) and runs that checkout's
-`tools/release-pack.sh`, which packs programs-lab and chief-main's board at the
-commits programs' `tools/release-pack.pins` names (the catalog's `packed`
-programs), builds the founding (`make -j"$(nproc)" wasm-founding PACKED=`) and
+`tools/release-pack.sh`, which packs chief-main's board at the commit
+programs' `tools/release-pack.pins` names (the catalog's one `packed`
+program), builds the founding (`make -j"$(nproc)" wasm-founding PACKED=`) and
 packs that folder's contents as a zstd tar named by its sha256,
 `programs-<sha256>.tar.zst`. It compiles cold in a mktemp of its own and takes
 cargo's sources from `CARGO_HOME`. `APP_REV` is
