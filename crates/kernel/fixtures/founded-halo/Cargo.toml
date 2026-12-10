@@ -7,4 +7,4 @@ edition.workspace = true
 crate-type = ["cdylib"]
 
 [dependencies]
-halo = { git = "duck://duckpond-725bcad1/forge/programs", rev = "8f59f9e08f1a7e3069f80be321d525ff851f18c0", features = ["program"] }
+halo = { git = "duck://duckpond-725bcad1/forge/programs", rev = "4e2f7f70c4076f28dfe5fe9baa1b9c097a25f2d2", features = ["program"] }

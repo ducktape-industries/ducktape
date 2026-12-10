@@ -33,7 +33,6 @@ fn genesis() -> Genesis {
 fn genesis_with(more: Vec<Founding>) -> Genesis {
     let halo = halo::Genesis {
         lanes: Vec::new(),
-        codes: Vec::new(),
         grants: Vec::new(),
     };
     Genesis {

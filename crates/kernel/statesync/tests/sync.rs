@@ -119,7 +119,6 @@ fn genesis(members: &[validators::Member]) -> Genesis {
                 code: HALO.to_vec(),
                 params: abi::encode(&halo::Genesis {
                     lanes: Vec::new(),
-                    codes: Vec::new(),
                     grants: Vec::new(),
                 }),
             },

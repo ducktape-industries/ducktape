@@ -94,7 +94,6 @@ fn lanes() -> Vec<u8> {
             founded("first", halo::Class::Critical, true),
             founded("second", halo::Class::Client, false),
         ],
-        codes: Vec::new(),
         grants: Vec::new(),
     })
 }

@@ -179,15 +179,7 @@ fn the_halo_carrier_keeps_its_tags_and_still_answers_placements_at_tag_two() {
         abi::encode(&Read::Node { key: vec![9] }),
         tagged(0x01, &[&framed(&[9])])
     );
-    let running = Read::Running {
-        node: vec![9],
-        after: None,
-        limit: None,
-    };
-    assert_eq!(
-        abi::encode(&running),
-        tagged(3, &[&framed(&[9]), &[0], &[0]])
-    );
+    assert!(abi::decode::<Read>(&tagged(3, &[&framed(&[9]), &[0], &[0]])).is_err());
     let placements = Read::Placements {
         node: vec![9],
         after: None,

@@ -65,7 +65,6 @@ fn genesis() -> Genesis {
                 HALO,
                 abi::encode(&halo::Genesis {
                     lanes: Vec::new(),
-                    codes: Vec::new(),
                     grants: Vec::new(),
                 }),
             ),

@@ -58,7 +58,7 @@ impl Read {
 
 pub mod halo {
     use crate::AccountNumber;
-    use crate::role::halo::{Capability, Code, Grants, Lane, Placement, PlacementId, Slot};
+    use crate::role::halo::{Capability, Grants, Lane, Placement, PlacementId, Slot};
     use crate::{BorshDeserialize, BorshSchema, BorshSerialize};
 
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -88,11 +88,6 @@ pub mod halo {
             after: Option<PlacementId>,
             limit: Option<u32>,
         } = 2,
-        Running {
-            node: Vec<u8>,
-            after: Option<PlacementId>,
-            limit: Option<u32>,
-        } = 3,
         Slots {
             node: Vec<u8>,
             after: Option<PlacementId>,
@@ -110,21 +105,10 @@ pub mod halo {
             placements: Vec<Placement>,
             next: Option<PlacementId>,
         } = 2,
-        Running {
-            running: Vec<Running>,
-            next: Option<PlacementId>,
-        } = 3,
         Slots {
             slots: Vec<Granted>,
             next: Option<PlacementId>,
         } = 4,
-    }
-
-    /// A slot on the node with the approved code its program runs there.
-    #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-    pub struct Running {
-        pub slot: Slot,
-        pub code: Code,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]

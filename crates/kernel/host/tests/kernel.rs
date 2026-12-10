@@ -28,7 +28,6 @@ fn founding(program: &str, code: &[u8], params: Vec<u8>, roles: &[&str]) -> Foun
 fn genesis() -> Genesis {
     let halo = halo::Genesis {
         lanes: Vec::new(),
-        codes: Vec::new(),
         grants: Vec::new(),
     };
     Genesis {

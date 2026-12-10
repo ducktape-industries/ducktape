@@ -81,7 +81,6 @@ fn genesis(network: &[u8]) -> Genesis {
                 HALO,
                 abi::encode(&halo::Genesis {
                     lanes: Vec::new(),
-                    codes: Vec::new(),
                     grants: Vec::new(),
                 }),
             ),

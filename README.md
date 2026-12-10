@@ -772,8 +772,9 @@ become the node's owner. A halo sends Register on each head whose `Node` neither
 lists it under its owner nor asks that owner, and `NodesOf { owner }` answers an
 owner's halos a page at a time.
 Placements: the node's owner, or the validators' vote, places a program on a
-node with `Place { node, program, code, grants, folder }`; its owner, the node
-itself or the vote takes one away with `Unplace`. A slot runs its program's
+node with `PlaceOn { node, program, folder }`, its grants taken from the
+program's grants row; its owner, the node itself or the vote takes one away
+with `Unplace`. A slot runs its program's
 live code in the programs roster, the same wasm the kernel runs: the kernel
 calls its `call` export and a halo its `halo_call`, so one programs Set moves
 both at one height. The program also keeps each program's grants row

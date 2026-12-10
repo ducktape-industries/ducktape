@@ -90,7 +90,6 @@ fn genesis(init: Vec<u8>) -> Genesis {
                 HALO,
                 abi::encode(&halo::Genesis {
                     lanes: Vec::new(),
-                    codes: Vec::new(),
                     grants: Vec::new(),
                 }),
                 &[role::HALO],

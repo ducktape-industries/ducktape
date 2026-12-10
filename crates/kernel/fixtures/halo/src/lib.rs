@@ -165,7 +165,6 @@ mod program {
                 Op::Register { .. }
                 | Op::Leave
                 | Op::Unplace { .. }
-                | Op::Code { .. }
                 | Op::Claim { .. }
                 | Op::PlaceOn { .. }
                 | Op::Placers { .. }
@@ -196,14 +195,15 @@ mod program {
                 | Ask::Placements { .. }
                 | Ask::Placement { .. }
                 | Ask::NodesOf { .. }
-                | Ask::Code { .. }
                 | Ask::Terms { .. }
                 | Ask::Machine { .. }
-                | Ask::Codes { .. }
                 | Ask::Optional { .. }
                 | Ask::Grants { .. }
                 | Ask::Hosting { .. }
-                | Ask::PlacersOf { .. } => return Err(lanes_only()),
+                | Ask::PlacersOf { .. }
+                | Ask::GrantsOf { .. }
+                | Ask::SlotsOf { .. }
+                | Ask::SlotOf { .. } => return Err(lanes_only()),
             };
             ctx.respond(abi::encode(&reply));
             Ok(())
@@ -231,9 +231,7 @@ mod program {
                 carrier::halo::Read::Node { key } => {
                     carrier::halo::Answer::Node(ctx.record(node_key(&key))?)
                 }
-                carrier::halo::Read::Placements { .. }
-                | carrier::halo::Read::Running { .. }
-                | carrier::halo::Read::Slots { .. } => {
+                carrier::halo::Read::Placements { .. } | carrier::halo::Read::Slots { .. } => {
                     return Err(lanes_only());
                 }
             };
