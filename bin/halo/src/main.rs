@@ -117,17 +117,11 @@ struct Confine {
     command: Vec<OsString>,
 }
 
-#[cfg(target_os = "macos")]
-#[derive(Parser)]
-#[command(name = "halo keep")]
-struct Keep {
-    #[arg(long)]
-    parent: u32,
-    #[arg(last = true, required = true)]
-    command: Vec<OsString>,
-}
-
 fn main() -> ExitCode {
+    #[cfg(target_os = "macos")]
+    if let Some(code) = halo_node::run_as() {
+        return code;
+    }
     if let Some(code) = git_remote_duck::helped() {
         return code;
     }
@@ -137,8 +131,6 @@ fn main() -> ExitCode {
             confined(Confine::parse_from(std::env::args_os().skip(1))).map_err(Ended::from)
         }
         Some(halo_node::FILE_CHILD) => halo_node::answer_confined().map_err(Ended::from),
-        #[cfg(target_os = "macos")]
-        Some("keep") => kept(Keep::parse_from(std::env::args_os().skip(1))).map_err(Ended::from),
         _ => execute(Cli::parse()),
     };
     if let Err(ended) = &done {
@@ -168,12 +160,6 @@ fn confined(asked: Confine) -> Result<(), String> {
         command,
     } = asked;
     halo_node::confine(read, write, connect, listen, own_net, env, command)
-}
-
-#[cfg(target_os = "macos")]
-fn kept(asked: Keep) -> Result<(), String> {
-    let Keep { parent, command } = asked;
-    halo_node::keep(parent, command).map(|never| match never {})
 }
 
 fn execute(cli: Cli) -> Result<(), Ended> {

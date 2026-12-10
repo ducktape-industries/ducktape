@@ -1,16 +1,16 @@
 //! A placed program's confined runs (`process` Confined): each in its own work tree under its
 //! placement's folder, on Linux wrapped in bubblewrap with Landlock and seccomp inside, on macOS
-//! under Seatbelt behind a keeper, its log and out kept.
+//! under Seatbelt as a macOS user of its own, its log and out kept.
 pub(crate) mod backend;
 pub(crate) mod cache;
 pub(crate) mod decide;
 pub(crate) mod group;
-#[cfg(target_os = "macos")]
-pub(crate) mod keep;
 pub(crate) mod log;
 pub(crate) mod out;
 pub(crate) mod ready;
 pub(crate) mod run;
+#[cfg(target_os = "macos")]
+pub(crate) mod run_as;
 pub(crate) mod wrap;
 
 pub(crate) const TARGET: &str = "halo::compute";
@@ -36,7 +36,6 @@ impl System {
 
 pub(crate) struct Machine {
     pub(crate) read: Vec<std::path::PathBuf>,
-    pub(crate) write: Vec<std::path::PathBuf>,
     pub(crate) connect: Option<Vec<u16>>,
     pub(crate) toolchains: std::collections::BTreeMap<String, std::path::PathBuf>,
     pub(crate) helper: std::path::PathBuf,

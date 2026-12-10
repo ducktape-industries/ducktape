@@ -1175,13 +1175,31 @@ run asks for none, and the host runs every run it is handed, beside the runs
 it already holds, so its runs share the computer. A run the computer cannot
 hold fails on its own, as its log says. The guest hands each run to the host
 as one `process` `Confined` ask that carries the run and the offer's
-confinement, or `ConfinedWriting` when the offer also names folders its runs
-may write; the host evicts no run. A halo reads once, as it starts,
+confinement; the host refuses `ConfinedWriting`, an ask naming folders beyond
+the run's own for it to write, and evicts no run. A halo reads once, as it starts,
 whether its computer runs confined work: Linux; `bwrap` on its `PATH` that
 gives a run its own `/proc` (it runs `true` in the run's namespaces); `git` and
 `git-remote-duck` on its `PATH`. Until every one holds, it does not accept the
 `process` grant: it tells halo so and logs each that is missing, halo places no
 compute code on it, and it runs none placed before, so it is handed no run.
+
+On macOS each run runs as a hidden macOS user of its own, so the temp and cache
+folders macOS keeps per user, which Xcode's tools, XcodeGen and `ibtool` write
+whatever `TMPDIR` says, are the run's alone and go with it. The halo stays
+unprivileged: it starts a run through `sudo -n /usr/local/libexec/halo-run-as`,
+a root-owned copy of the `halo` binary that, run by that name, does this and
+nothing else, and that one sudoers line lets the halo's user run
+(`<user> ALL=(root) NOPASSWD: /usr/local/libexec/halo-run-as`, the copy put
+there with `install -o root -g wheel -m 755`, again with each halo whose helper
+changed). The helper makes the user `_halorun<uid>` (the lowest free uid from
+70000, group `staff`, home `/var/empty`, hidden), hands it the run's tree and
+cache entry by entry, only entries the halo's user owns and never through a
+link, lets it search the folders above them, and runs the command as it. When
+the command ends, or the halo closes the helper's stdin (as it stops the run,
+or as the halo itself exits), the helper ends every process of that user,
+removes its folder under `/var/folders`, hands the trees back and deletes the
+user. A macOS halo is ready for compute only where `sudo -n -l` allows that
+path.
 
 The host runs each run in a work tree of its own under the placement's folder
 (`compute/runs`, which it clears before the first run it starts, so a tree a
@@ -1260,8 +1278,9 @@ toolchain's and the workload's `env`, the workload's set last. A macOS halo asks
 `xcode-select -p`, `xcrun --sdk macosx --show-sdk-path` and `xcrun --find clang`
 once as it starts, outside any run, and hands every run what they answered:
 `/usr/bin/cc`, `ld` and `ar` are `xcrun` shims, and `xcrun` keeps its lookup
-cache in the OS user's temp folder, which no environment variable moves and a
-run may not write, so a shim in a run would look Xcode up again on every call.
+cache in the OS user's temp folder, which no environment variable moves and
+which each run, a user of its own, would fill anew, so a shim in a run would
+look Xcode up again.
 A cross build still finds its own SDK, since `cc-rs` and `rustc` pass over an
 `SDKROOT` naming another platform's. A halo that finds no Xcode logs
 `xcode_unfound` and its runs get neither. Its `HOME`
@@ -1273,11 +1292,11 @@ such member the file is not written. A toolchain's folder joins `read`, its `bin
 (then `/usr/bin` and `/bin`), and each `NAME=VALUE` line of its `env` file is
 set with `${TOOLCHAIN}`, `${WORK}`, `${OUT}`, `${TMPDIR}` and `${CACHE}` filled
 in. On macOS the folder `clang` lies in follows the toolchain's `bin`; the
-offer's `read` decides whether the run may read it. It runs as the halo's user under umask 077, confined by Landlock before it
-execs: it may write only its own `work`, `out` and `tmp`, the folders the
-offer's `write` names (a node owner's choice, such as a macOS user's temp
-folder that Xcode's tools write whatever `TMPDIR` says; on Linux each is bound
-writable at its own path, over the read binds), and `/dev/null`,
+offer's `read` decides whether the run may read it. It runs under umask 077, on Linux as the
+halo's user and on macOS as a user of its own (above), confined by Landlock
+before it execs: it may write only its own `work`, `out` and `tmp`, on macOS
+`/private/var/folders`, where only its own user's folders are its to write, and
+`/dev/null`,
 `/dev/zero` and `/dev/full`; read and execute only beneath the `read` folders,
 its own `/proc`, and `/dev/random` and `/dev/urandom`; connect only to the TCP
 ports `connect` lists, on any host, and bind or listen on none unless its

@@ -1,5 +1,5 @@
 # A ducktape release, by hand (actions Trigger at the head of stable, which moves only by a change into it): the nightly's programs pack and record taken by hash, the web app a node serves packed once, and the node for each platform, which founds from the pack its channel names, each kept as its check's outputs.
-# macos needs the mac relay to list its step; mirror is the signer's ducktape-mirror, which puts them at DUCKTAPE_PUBLISHED (ops/README.md § A ducktape release).
+# macos-aarch64 is a compute run on the Mac release slot (mac-release); mirror is the signer's ducktape-mirror, which puts them at DUCKTAPE_PUBLISHED (ops/README.md § A ducktape release).
 name = "release-ducktape"
 
 [on]
@@ -59,8 +59,8 @@ GIT_CONFIG_VALUE_0 = "https://duckpond.ducktape.industries"
 
 [[jobs]]
 id = "macos-aarch64"
-runs-on = ["mac"]
-runners = [44]
+runs-on = ["mac-release"]
+image = "rust-1.96.1"
 needs = ["web"]
 steps = ["ops/release-ducktape.sh aarch64-apple-darwin \"$OUT\""]
 

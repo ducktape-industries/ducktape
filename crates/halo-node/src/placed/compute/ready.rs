@@ -1,6 +1,6 @@
 //! Whether this computer runs confined work, read once as its halo starts: on Linux bwrap that
-//! gives a run its own /proc, on macOS Seatbelt's sandbox-exec and the Xcode its runs build with,
-//! and on both git to clone inputs (the node is its own git-remote-duck).
+//! gives a run its own /proc, on macOS Seatbelt, the helper running each as a user of its own and
+//! the Xcode its runs build with, and on both git to clone inputs (the node is git-remote-duck).
 use std::path::{Path, PathBuf};
 
 use super::{System, backend, wrap};
@@ -38,7 +38,7 @@ const UNCONFINED: &str = "confined runs need Linux or macOS, where each run's fo
 pub async fn checked() -> Readiness {
     let (confiner, xcode) = match System::THIS {
         System::Linux => (bubblewrap().await, None),
-        System::Mac => (seatbelt(), xcode().await),
+        System::Mac => (seatbelt().and(own_users().await), xcode().await),
         System::Other => return Readiness::Refused(UNCONFINED.to_owned()),
     };
     let found = Found {
@@ -60,6 +60,17 @@ fn seatbelt() -> Result<(), String> {
     sandbox::backend()
         .map(|_| ())
         .map_err(|refused| refused.to_string())
+}
+
+pub(super) async fn own_users() -> Result<(), String> {
+    let helper = super::group::RUN_AS;
+    let allowed = answered("sudo", &["-n", "-l", helper]).await;
+    allowed.map(|_| ()).map_err(|why| {
+        format!(
+            "a run gets no macOS user of its own: {why}; {helper} is a root-owned copy of halo \
+             that sudoers lets this user run"
+        )
+    })
 }
 
 async fn xcode() -> Option<Xcode> {

@@ -4,9 +4,9 @@ mod compute;
 mod follow;
 mod state;
 
-#[cfg(target_os = "macos")]
-pub use compute::keep::keep;
 pub(crate) use compute::ready::checked;
+#[cfg(target_os = "macos")]
+pub use compute::run_as::helped as run_as;
 pub use compute::wrap::confine;
 pub use desktop::{Captured, Desktop};
 pub use workdir::{FILE_CHILD, answer_confined};

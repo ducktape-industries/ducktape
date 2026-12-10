@@ -15,9 +15,6 @@ signer = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(signer)
 SAID = []
 signer.say = lambda event, **fields: SAID.append((event, fields))
-mac_spec = importlib.util.spec_from_file_location("mac", HERE.parent / "mac" / "mac.py")
-mac = importlib.util.module_from_spec(mac_spec)
-mac_spec.loader.exec_module(mac)
 
 COMMIT = "c0ffee" + "0" * 34
 MAC = 41
@@ -645,9 +642,6 @@ class Signing(unittest.TestCase):
                 self.assertEqual(ended.exception.code, 1, "launchd reads a half-saved config again")
         finally:
             del __import__("os").environ["SIGNER_HOME"]
-
-    def test_the_follow_pause_is_the_macs_relay_down_pause(self):
-        self.assertEqual(signer.FOLLOW_PAUSE, mac.RELAY_DOWN_PAUSE)
 
 
 if __name__ == "__main__":

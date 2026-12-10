@@ -1,5 +1,8 @@
-//! Each confined run in a process group of its own, killed with the halo that started it (on Linux
-//! by the parent's death signal, on macOS by a keeper), under a folder this user alone may enter.
+//! Each confined run in a process group of its own, ended with the halo that started it (on Linux
+//! by the parent's death signal, on macOS as a user of its own whose root helper hears the halo
+//! go), under a folder this user alone may enter.
+use std::ffi::OsStr;
+
 use tokio::process::Command;
 
 #[cfg(target_os = "linux")]
@@ -33,7 +36,7 @@ fn orphaned(
 #[cfg(target_os = "macos")]
 pub fn own_group(command: &mut Command) {
     use rustix::fs::Mode;
-    command.process_group(0);
+    command.process_group(0).stdin(std::process::Stdio::piped());
     unsafe {
         command.pre_exec(|| {
             rustix::process::umask(Mode::from_raw_mode(0o077));
@@ -47,24 +50,45 @@ pub fn own_group(command: &mut Command) {
     command.process_group(0);
 }
 
+pub const RUN_AS: &str = "/usr/local/libexec/halo-run-as";
+
 #[cfg(target_os = "macos")]
-pub fn kept(confined: std::process::Command) -> Result<std::process::Command, String> {
-    let exe = std::env::current_exe()
-        .map_err(|error| format!("the machine's own program is not found: {error}"))?;
-    let mut keeper = std::process::Command::new(exe);
-    keeper
-        .arg("keep")
-        .arg("--parent")
-        .arg(std::process::id().to_string())
-        .arg("--")
-        .arg(confined.get_program())
-        .args(confined.get_args());
-    Ok(keeper)
+pub fn as_own_user<K: AsRef<OsStr>, V: AsRef<OsStr>>(
+    confined: std::process::Command,
+    env: impl IntoIterator<Item = (K, V)>,
+    trees: &[&std::path::Path],
+) -> std::process::Command {
+    let mut helped = std::process::Command::new("/usr/bin/sudo");
+    helped.arg("-n").arg(RUN_AS);
+    for tree in trees {
+        helped.arg("--tree").arg(tree);
+    }
+    helped.arg("--").arg("/usr/bin/env").arg("-i");
+    for (name, value) in env {
+        let mut pair = name.as_ref().to_owned();
+        pair.push("=");
+        pair.push(value);
+        helped.arg(pair);
+    }
+    helped.arg(confined.get_program()).args(confined.get_args());
+    helped
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn kept(confined: std::process::Command) -> Result<std::process::Command, String> {
-    Ok(confined)
+pub fn as_own_user<K: AsRef<OsStr>, V: AsRef<OsStr>>(
+    mut confined: std::process::Command,
+    env: impl IntoIterator<Item = (K, V)>,
+    _: &[&std::path::Path],
+) -> std::process::Command {
+    confined.env_clear().envs(env);
+    confined
+}
+
+pub fn stopping(pid: Option<u32>) -> super::backend::Kill {
+    match super::System::THIS {
+        super::System::Mac => super::backend::Kill::Stdin,
+        _ => super::backend::Kill::Group(pid),
+    }
 }
 
 #[cfg(not(unix))]
@@ -148,5 +172,45 @@ mod tests {
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&root, &link).unwrap();
         assert!(private_root(&link).is_err());
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod mac_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn a_mac_run_is_started_by_the_helper_as_a_user_of_its_own_with_its_env_on_its_command_line() {
+        let mut confined = std::process::Command::new("/usr/bin/sandbox-exec");
+        confined.arg("-p").arg("(version 1)");
+        let env = [("HOME", "/w/1/tmp"), ("PATH", "/bin")];
+        let trees = [Path::new("/w/1"), Path::new("/c/1")];
+        let helped = as_own_user(confined, env, &trees);
+        let argv: Vec<String> = (helped.get_args())
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(helped.get_program(), "/usr/bin/sudo");
+        let expected = [
+            "-n",
+            RUN_AS,
+            "--tree",
+            "/w/1",
+            "--tree",
+            "/c/1",
+            "--",
+            "/usr/bin/env",
+            "-i",
+            "HOME=/w/1/tmp",
+            "PATH=/bin",
+            "/usr/bin/sandbox-exec",
+            "-p",
+            "(version 1)",
+        ];
+        assert_eq!(argv, expected);
+        assert!(matches!(
+            stopping(Some(7)),
+            super::super::backend::Kill::Stdin
+        ));
     }
 }

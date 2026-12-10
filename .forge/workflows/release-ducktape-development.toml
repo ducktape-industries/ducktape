@@ -61,8 +61,8 @@ GIT_CONFIG_VALUE_0 = "https://duckpond.ducktape.industries"
 
 [[jobs]]
 id = "macos-aarch64"
-runs-on = ["mac"]
-runners = [44]
+runs-on = ["mac-release"]
+image = "rust-1.96.1"
 needs = ["web"]
 steps = ["ops/release-ducktape.sh aarch64-apple-darwin \"$OUT\""]
 

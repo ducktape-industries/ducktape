@@ -25,7 +25,6 @@ pub(crate) struct Asked {
     pub(crate) root: PathBuf,
     pub(crate) cache: Option<Arc<Cache>>,
     pub(crate) confined: Confined,
-    pub(crate) write: Vec<String>,
     pub(crate) xcode: Option<super::ready::Xcode>,
 }
 
@@ -106,13 +105,11 @@ fn machine_of(asked: &Asked, helper: PathBuf) -> Machine {
     let Asked {
         root,
         confined,
-        write,
         xcode,
         ..
     } = asked;
     Machine {
         read: confined.read.iter().map(PathBuf::from).collect(),
-        write: write.iter().map(PathBuf::from).collect(),
         connect: confined.connect.clone(),
         toolchains: (confined.toolchains.iter())
             .map(|(name, path)| (name.clone(), PathBuf::from(path)))
@@ -405,7 +402,6 @@ mod tests {
                 connect: None,
                 packs: String::new(),
             },
-            write: Vec::new(),
             xcode: None,
         }
     }

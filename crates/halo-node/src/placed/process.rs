@@ -11,8 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use abi::role::halo::{
-    Confined, ConfinedWriting, Ended, KeptFiles, Phase, PlacementId, ProcessAsk, Started, Stopped,
-    Waited,
+    Confined, Ended, KeptFiles, Phase, PlacementId, ProcessAsk, Started, Stopped, Waited,
 };
 use abi::{Refusal, reason};
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -216,16 +215,14 @@ impl Processes {
             }
             ProcessAsk::Confined(confined) => {
                 let started = self
-                    .confined(service, placement, dir, talk, confined, Vec::new())
+                    .confined(service, placement, dir, talk, confined)
                     .await?;
                 Ok(abi::encode(&started))
             }
-            ProcessAsk::ConfinedWriting(ConfinedWriting { confined, write }) => {
-                let started = self
-                    .confined(service, placement, dir, talk, confined, write)
-                    .await?;
-                Ok(abi::encode(&started))
-            }
+            ProcessAsk::ConfinedWriting(_) => Err(Refusal::new(
+                reason::INVALID_INPUT,
+                "a run writes only its own folders, so an offer names none for runs to write",
+            )),
             ProcessAsk::Next { id, every_ms } => {
                 let waited = self
                     .waited(service, id, every_ms, kept_without_modes)
@@ -289,7 +286,6 @@ impl Processes {
         dir: &Path,
         talk: Talk,
         confined: Confined,
-        write: Vec<String>,
     ) -> Result<Started, Refusal> {
         let xcode = match &self.0.ready {
             Readiness::Ready { xcode } => xcode.clone(),
@@ -313,7 +309,6 @@ impl Processes {
             root,
             cache: Some(cache),
             confined,
-            write,
             xcode,
         };
         tokio::spawn(confined_run::driven(asked, said, stopped));

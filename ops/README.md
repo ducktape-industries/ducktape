@@ -57,10 +57,10 @@ changing what is built.
 | `web` | a compute machine, with the host's `brotli` | `web-<sha256>.tar.zst` (app `ops/web/build.sh` at the app commit `ops/app/APP_REV` names, the one the desktop install takes), `web.sha256` |
 | `linux-x86_64` | a compute machine, linked by the toolchain's zig against glibc 2.28 (`<toolchain>/bin/x86_64-linux-gnu.2.28-cc`, `toolchain/install`), so it runs on any glibc from 2.28 on | `ducktape-linux-x86_64` and `halo-linux-x86_64` (the halo binary, `halo-bin`), each with its `.sha256`; either runs as git-remote-duck when called by that name |
 | `linux-aarch64` | a compute machine, built the same way against glibc 2.28 (`<toolchain>/bin/aarch64-linux-gnu.2.28-cc`) | `ducktape-linux-aarch64` and `halo-linux-aarch64`, each with its `.sha256` |
-| `macos-aarch64` | the mac relay (44), once it lists the step | `ducktape-macos-aarch64` and `halo-macos-aarch64`, each with its `.sha256` |
+| `macos-aarch64` | the Mac release slot: a compute run wanting `mac-release`, which only the mac-ci VM's reserved slot 101 carries, confined by Seatbelt | `ducktape-macos-aarch64` and `halo-macos-aarch64`, each with its `.sha256` |
 | `mirror` | the signer (63), app `ops/signer/ducktape-mirror.sh` | uploads to R2 under `ducktape/`: both packs, each binary and its `.sha256`, then `release.json` |
 
-The four compute-machine checks run on `trusted`: forge asks compute for a run that wants that label, which only the compute slots the placement ACL or the validators' vote ruled trusted carry, so it lands only on duckpond's own machines. Any member may offer compute, so what validators and every downloader run is built only where the release names.
+The four Linux checks run on `trusted`: forge asks compute for a run that wants that label, which only the compute slots the placement ACL or the validators' vote ruled trusted carry, so it lands only on duckpond's own machines. Any member may offer compute, so what validators and every downloader run is built only where the release names.
 
 A compute run reads none of its machine user's home, so a host's `git duck login` is invisible to it. Each of those four checks names duckpond's node in its own env instead (`GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_0` `duck.duckpond-725bcad1.node`, `GIT_CONFIG_VALUE_0` `https://duckpond.ducktape.industries`), which git-remote-duck reads for the script's clones and cargo's `duck://` dependencies alike, so any trusted machine builds a release with no git config of its own.
 
@@ -607,138 +607,6 @@ up; `BOOT_BOUND` (seconds) bounds a boot that hangs. On a compute machine:
   running `install` again. Stop it with `systemctl stop reconcile`, or
   `systemctl --user stop reconcile` where a user installed it.
 
-## Phone builds and simulator runs on a Mac
-
-- `k8s/mac/relay.py` is the egress service `mac`, the relay: Deployment
-  `mac` in namespace `mac`, at `http://10.43.80.81:8080`
-  (`[services.mac] base` in the node's `egress.toml`). It holds agents'
-  runs: a phone build of a forge commit (`make -C phone <target>` of the
-  app), then, if the run has one, a UI script in the iOS simulator. Its
-  routes, under `/v1`: `runs` (create, list), `runs/ID` (status, delete),
-  `runs/ID/wait` (an event stream of `alive` until the run's `ended`), and `mac` (whether the
-  Mac is connected, since when, and what it said of itself). Every answer
-  says whether the Mac is connected, so a call made while the laptop sleeps
-  is answered at once and its run waits in the queue. A run's script and
-  `media` files are read from files when the run is asked for, its outputs
-  go into files at `<to>/<run>/` in one commit when it ends, and one chat
-  post says it ended, mentioning the run's requester: the account egress
-  says sent the request (egress `Sender`, asked once per new run; a run
-  egress could not be asked about is refused 502 and makes nothing). A body
-  that names `requester` is refused 400. It signs as the account `mac`, with the Secret
-  `mac-key` (files `key` and `password`). Its state (`runs.json`, each
-  run's inputs and outputs until written, mirrors of the repositories the
-  Mac builds) is on the claim `state`. `relay-test.py` covers it.
-- With `MAC_LABELS` (mac.yaml: `mac macos-aarch64`), the relay is also a
-  forge CI runner for the Mac, as account `mac`: it reads its account from
-  identity by its key (`OfKey`), follows `ducktape changes forge`, and while
-  the Mac is connected and holds no run claims the oldest check forge queues
-  for that account (`Query::Queued`: the checks whose job names it among its
-  `runners`) whose `runs-on` the labels cover, passing over one another
-  runner took.
-  The check becomes a run `check-<id>`: the Mac runs the job's steps with
-  `sh -c` in a worktree of its commit, with `OUT` (what it keeps) and
-  `NEEDS` (what the jobs it needs produced, at `NEEDS/<job>/<path>`, read
-  from forge `Query::Needs` and `Query::CheckOutputs` and handed as inputs).
-  When it ends, `log` goes into files at
-  `/shared/actions/<repo>/<commit>/<workflow>/<job>-<attempt>/log`, every
-  other output is put as a blob of kind `output` in one bundle and recorded
-  with forge `Outputs` (once files holds the log's chunks and forge the
-  outputs, the relay sends blobs `Taken` for them as the account that put
-  them, so their bundle lets go), and the check is reported: passed, failed when a
-  step exited non-zero, errored otherwise. No clock ends a check: one whose Mac
-  is away keeps running until the Mac connects again, and a run the Mac no
-  longer holds then ends interrupted, so its check errs. A check reported passed,
-  its log, outputs and report all taken, is retired: the relay drops its run,
-  tells the Mac to forget it (the Mac deletes its folder) and deletes its own
-  copy. A failed or errored check is kept on both, as evidence. A check that
-  ends elsewhere (superseded) is forgotten on the Mac; deleting its run errs it. The Mac
-  holds no key and the relay signs nothing but what `mac` already did, so
-  any commit builds; signing is the separate signer's (J-074). The relay
-  reads forge once per height `ducktape changes` prints (its first
-  word), and follows again at once when the follow ends after hearing
-  something, else after `FOLLOW_PAUSE` (5 s, as the Mac's
-  `RELAY_DOWN_PAUSE`, chief's ruling; `mac-test.py` holds the two equal),
-  saying why it ended. A check whose report did not
-  send keeps its run `writing`, holds the Mac, and is reported again by the
-  next pull; deleting an unended check's run reports it errored first,
-  whatever the Mac had said of it, and a delete lets the Mac take the next
-  check. A
-  run's view carries `check`, and the Mac's run event `job`, only for a
-  check's run.
-- The Mac dials out to the relay's port 8081 at `http://100.65.253.102:8081`:
-  the pod's `hostPort` on fabrics-1's tailnet address, as the node's 8844
-  is, so the Mac's connection reaches the relay as one TCP connection end to
-  end, and keepalive on it reads the far end. Every call there carries the token in
-  the Secret `mac-token` (file `token`):
-  `kubectl -n mac create secret generic mac-token --from-file=token=TOKEN`.
-  `POST /v1/mac/work` is the Mac's event stream: it lists the runs the Mac
-  holds, and the relay sends `run` and `forget` events on it. The Mac counts
-  as connected while it is open. `POST /v1/mac/bye` ends it. Both ends of
-  the stream set TCP keepalive (`KEEPALIVE` in `relay.py` and `mac.py`,
-  and on the relay `TCP_USER_TIMEOUT` to match), so a peer gone without a
-  word (the Mac off the network, fabrics-1 down hard) is heard as gone
-  within half a minute: the relay says the Mac is away, and the Mac dials
-  again. A relay the Mac can't reach is tried again when `power.swift` says
-  the Mac woke or its network changed, and, while the relay is down with
-  the network up, every 5 s (`RELAY_DOWN_PAUSE`, orthory's ruling), never
-  doubling.
-- Nothing the relay does is tried again on a clock. A files read, a
-  forge step or a source bundle that fails answers its reason at once,
-  and the next ask tries again. Outputs files did not take (a write not
-  sent, chunks not put) stay on the claim, the run stays `writing`, and the
-  next call about the run writes them again: an agent's read of it or wait
-  on it, the Mac's report of its end, or the Mac connecting. A commit files
-  refuses because its head moved is made again onto the new head at once.
-  `POST /v1/mac/runs/ID/state`, `PUT /v1/mac/runs/ID/outputs/PATH` and
-  `GET /v1/mac/runs/ID/inputs/N` carry a run's progress, outputs and media.
-  `POST /v1/mac/source` answers a git bundle of a forge commit, less what
-  the Mac already has, so the Mac needs no way into forge of its own.
-- When the Mac connects, the relay sends it every queued run again. It marks
-  `interrupted` each run it believed the Mac held that the Mac no longer
-  lists, and tells the Mac to forget the runs deleted while it was away.
-- `k8s/mac/deploy FORGE COMMIT` builds `k8s/mac/Containerfile`
-  around the ducktape CLI built from `git archive COMMIT`, with
-  git-remote-duck a link to it, pushes it to the cluster node's registry, and applies
-  `k8s/mac/mac.yaml`. The relay's own calls (`MAC_DUCKTAPE`) and its forge reads
-  (`MAC_NODE`) go to the node inside the cluster at `http://node-http.duckpond.svc:8844`.
-- `mac/mac.py` is the Mac's side, kept running by the LaunchAgent
-  `mac/com.ducktape.mac.plist`. It needs Python 3.11 or later, Xcode with an
-  iOS simulator runtime, XcodeGen, rustup's cargo first on `PATH` (so the
-  app's `rust-toolchain.toml` holds) and Rust's iOS targets. The app pins
-  its git dependencies by forge URL (`duck://duckpond-725bcad1/forge/<repo>`)
-  and cargo fetches them with git-remote-duck, a link to the Mac's
-  `ducktape`, on the LaunchAgent's `PATH`. `MAC_ONLY` names the only commands
-  the Mac runs: the phone's `ios-check` and `ios-driver`, the desktop
-  release's app `ops/release-macos.sh` and TestFlight's
-  app `ops/testflight-archive.sh` (app `.forge/workflows/`), and the `ducktape`
-  release's `ops/release-ducktape.sh aarch64-apple-darwin` (core
-  `.forge/workflows/release-ducktape.toml`). Its work
-  directory (`MAC_HOME`) holds the relay's token (`token`), a bare
-  repository per repo filled from the relay's bundles, one cargo target dir
-  per repo, and each run's worktree, outputs and `state.json`.
-- A run's script runs against the simulator device `MAC_DEVICE`, which the
-  operator makes once and signs the app in on, or a fresh device of the
-  same type and runtime (`ducktape-run-<run>`), deleted when the run ends.
-  Steps reach the app through its inspector (`/inspect/*` on the `ax-door`
-  build's door, whose token the Mac reads from the app's container): find,
-  wait, press, type and scroll by the view's own ids, a press or typing
-  wheeling a clipped node into view first; the screen itself through
-  `changed`, which compares the simulator's frames with the last
-  screenshot until one differs and the next frame repeats it, or its
-  `deadline_ms` passes; the device through
-  `xcrun simctl`, and system UI (the photo picker, permission alerts)
-  through the app's XCUITest driver (`make -C phone ios-driver`). Runs on
-  the kept device take it in turn: a run waits, saying which run holds it,
-  until that one's script has ended. Builds and fresh devices run side by
-  side.
-- `mac/power.swift` (`swift power.swift`) says on its stdout when macOS is
-  about to sleep, and holds the sleep until `mac.py` has said goodbye to
-  the relay, then says when it woke, and `mac.py` connects again. When
-  `mac.py` starts, every run its work directory holds in a working state
-  becomes `interrupted`, and fresh devices left behind are deleted.
-  `mac/mac-test.py` covers it on Linux, against the real relay and git and
-  a fake `xcrun`, `make` and `xcodebuild`.
-
 ## Signing on a Mac
 
 - `signer/signer.py` is the signer: a forge CI runner of its own account
@@ -822,8 +690,7 @@ up; `BOOT_BOUND` (seconds) bounds a boot that hangs. On a compute machine:
   landed after all) is reported errored, and anything else is let go. It pulls once each time a
   follow starts, so a check queued while the Mac slept is claimed when it
   wakes. A follow that keeps failing, and pulls that cannot read forge,
-  are each logged once, and their recovery with the attempts it took. `signer-test.py` holds `FOLLOW_PAUSE` equal
-  to the Mac's `RELAY_DOWN_PAUSE`.
+  are each logged once, and their recovery with the attempts it took.
 - Its home (`SIGNER_HOME`, by default `~/Library/Application
   Support/ducktape-signer`) holds `keys/key` and `keys/password` (the
   account's duckpond key), `config.json` and `signer.log`. A home with no

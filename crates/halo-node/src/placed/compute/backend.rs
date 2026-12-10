@@ -130,6 +130,7 @@ pub struct Forge {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Kill {
     Group(Option<u32>),
+    Stdin,
 }
 
 impl Workload {
@@ -1135,8 +1136,10 @@ pub fn launch(
             wrap::wrapped(bwrap, &rules, &mounts, &cwd, &env_file, &program, &args)?
         }
         Wrapping::Bare { .. } => {
-            let mut command = super::group::kept(wrap::inner(&rules, &program, &args)?)?;
-            command.current_dir(&cwd).env_clear().envs(env);
+            let confined = wrap::inner(&rules, &program, &args)?;
+            let trees = [Path::new(&at), Path::new(&cache)];
+            let mut command = super::group::as_own_user(confined, env, &trees);
+            command.current_dir(&cwd);
             command
         }
     };
@@ -1151,7 +1154,7 @@ pub fn launch(
     let child = command
         .spawn()
         .map_err(|error| format!("{started} does not start: {error}"))?;
-    let kill = Kill::Group(child.id());
+    let kill = super::group::stopping(child.id());
     Ok((child, kill))
 }
 
@@ -1208,16 +1211,23 @@ fn prepared(
     })
 }
 
+const USER_FOLDERS: &str = "/private/var/folders";
+
+fn own_folders(system: super::System) -> Option<PathBuf> {
+    (system == super::System::Mac).then(|| PathBuf::from(USER_FOLDERS))
+}
+
 fn rules(dir: &Path, cache: &Path, machine: &Machine, toolchain: Option<&Path>) -> sandbox::Rules {
     let mut read = machine.read.clone();
     read.extend(toolchain.map(Path::to_path_buf));
     read.push(machine.helper.clone());
     read.extend(std::fs::canonicalize(&machine.helper).ok());
     read.extend(READ_DEVICES.iter().map(PathBuf::from));
+    read.extend(own_folders(super::System::THIS));
     let parts = ["work", "out", "tmp"];
     let mut write: Vec<PathBuf> = parts.iter().map(|part| dir.join(part)).collect();
     write.push(cache.to_path_buf());
-    write.extend(machine.write.iter().cloned());
+    write.extend(own_folders(super::System::THIS));
     let devices = WRITE_DEVICES.iter().map(PathBuf::from);
     write.extend(devices.filter(|device| device.exists()));
     let connect = machine.connect.clone().unwrap_or_default();
@@ -1258,10 +1268,14 @@ pub async fn wait(mut child: Child, kill: Kill, stop: oneshot::Receiver<Ending>)
 }
 
 async fn killed(kill: &Kill, child: &mut Child) {
-    let Kill::Group(pid) = kill;
-    let ended = pid.is_some_and(|pid| super::group::kill_group(pid).is_ok());
-    if !ended {
-        let _ = child.start_kill();
+    match kill {
+        Kill::Group(pid) => {
+            let ended = pid.is_some_and(|pid| super::group::kill_group(pid).is_ok());
+            if !ended {
+                let _ = child.start_kill();
+            }
+        }
+        Kill::Stdin => drop(child.stdin.take()),
     }
 }
 
@@ -1357,7 +1371,6 @@ pub(super) mod tests {
             .collect();
         Machine {
             read,
-            write: Vec::new(),
             connect: None,
             toolchains: BTreeMap::new(),
             helper: helper(root, "0-0").unwrap(),
@@ -1366,7 +1379,13 @@ pub(super) mod tests {
         }
     }
 
-    fn started(launched: Result<(Child, Kill), String>) -> Option<(Child, Kill)> {
+    async fn started(launched: Result<(Child, Kill), String>) -> Option<(Child, Kill)> {
+        if launched.is_err()
+            && cfg!(target_os = "macos")
+            && super::super::ready::own_users().await.is_err()
+        {
+            return None;
+        }
         match (launched, sandbox::backend()) {
             (Ok(started), Ok(_)) => Some(started),
             (Err(refused), Err(below)) => {
@@ -1432,7 +1451,7 @@ pub(super) mod tests {
             &log,
             Wrapping::Bare { cache: None },
         );
-        let Some((child, kill)) = started(launched) else {
+        let Some((child, kill)) = started(launched).await else {
             return;
         };
         let (_kept, stop) = oneshot::channel();
@@ -1460,7 +1479,7 @@ pub(super) mod tests {
             &log,
             Wrapping::Bare { cache: None },
         );
-        let Some((child, kill)) = started(launched) else {
+        let Some((child, kill)) = started(launched).await else {
             return;
         };
         let (_kept, stop) = oneshot::channel();
@@ -1502,7 +1521,7 @@ pub(super) mod tests {
             &log,
             Wrapping::Bare { cache: None },
         );
-        let Some((child, kill)) = started(launched) else {
+        let Some((child, kill)) = started(launched).await else {
             return;
         };
         let (stopper, stop) = oneshot::channel();
@@ -1525,7 +1544,7 @@ pub(super) mod tests {
             &log,
             Wrapping::Bare { cache: None },
         );
-        let Some((child, kill)) = started(launched) else {
+        let Some((child, kill)) = started(launched).await else {
             return;
         };
         let (stopper, stop) = oneshot::channel::<Ending>();
@@ -1563,7 +1582,7 @@ pub(super) mod tests {
             &log,
             Wrapping::Bare { cache: None },
         );
-        let Some((child, kill)) = started(launched) else {
+        let Some((child, kill)) = started(launched).await else {
             return;
         };
         let (_kept, stop) = oneshot::channel();
@@ -1842,17 +1861,17 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn a_path_the_offer_lets_runs_write_is_written_beside_the_runs_own_folders() {
+    fn a_run_writes_its_own_folders_and_on_a_mac_its_own_users_folders_too() {
         let root = tempfile::tempdir().unwrap();
-        let shared = PathBuf::from("/private/var/folders/t");
-        let machine = Machine {
-            write: vec![shared.clone()],
-            ..shell_machine(root.path())
-        };
         let dir = Path::new("/w/1-1");
+        let machine = shell_machine(root.path());
         let write = rules(dir, &dir.join("cache"), &machine, None).write;
-        assert!(write.contains(&shared), "{write:?}");
         assert!(write.contains(&dir.join("work")), "{write:?}");
+        let users = PathBuf::from(USER_FOLDERS);
+        assert_eq!(own_folders(super::super::System::Mac), Some(users.clone()));
+        assert_eq!(own_folders(super::super::System::Linux), None);
+        let mac = super::super::System::THIS == super::super::System::Mac;
+        assert_eq!(write.contains(&users), mac, "{write:?}");
     }
 
     #[test]
