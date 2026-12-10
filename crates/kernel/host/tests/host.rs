@@ -1384,6 +1384,86 @@ fn a_message_acts_as_an_account_only_when_identity_says_its_program_runs_it() {
 }
 
 #[test]
+fn only_the_approvals_role_sends_as_the_account_that_signed_its_frame() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let founded = genesis(vec![
+            filling(role::APPROVALS, founding("ping", RELAY, Vec::new())),
+            founding("pong", RELAY, Vec::new()),
+            founding("probe", PROBE, script(Vec::new())),
+        ]);
+        let mut host = found(context, "net", dir.path(), founded).await;
+        let as_account = |account| Message {
+            target: "probe".into(),
+            payload: script(vec![Step::Env]),
+            reply: true,
+            acting: Some(account),
+        };
+        let through_pong = Message {
+            target: "ping".into(),
+            payload: send(vec![as_account(ACCOUNT)]),
+            reply: false,
+            acting: None,
+        };
+        let applied = host
+            .apply(block(
+                1,
+                vec![
+                    submit("ping", send(vec![as_account(ACCOUNT)])),
+                    submit("ping", send(vec![as_account(ACCOUNT + 1)])),
+                    submit("pong", send(vec![as_account(ACCOUNT)])),
+                    submit("pong", send(vec![through_pong])),
+                ],
+            ))
+            .await
+            .unwrap();
+        let env = Env {
+            network: b"net".to_vec(),
+            height: 1,
+            time: TIME + 1,
+            me: "probe".into(),
+            origin: Origin::External(SIGNER.to_vec()),
+            sender: Some(Principal::Account(ACCOUNT)),
+            roles: Roles::from_iter([
+                (role::PROGRAMS, "programs"),
+                (role::VALIDATORS, "valset"),
+                (role::IDENTITY, "identity"),
+                (role::BLOBS, "blobs"),
+                (role::APPROVALS, "ping"),
+                (role::AWAITS, "awaits"),
+                (role::HALO, "halo"),
+                (role::ACCESS, "access"),
+            ]),
+            cause: Cause::Message(item("ping", 0)),
+        };
+        let [probed, replied] = applied.submissions[0].nested.as_slice() else {
+            panic!("{:?}", applied.submissions[0].nested);
+        };
+        assert_eq!(replies(probed), vec![Reply::Env(env)]);
+        assert_eq!(replied, &receipt("ping", ok(b""), vec![]));
+        let unauthorized = |by: &str| Outcome::Rejected(Refusal::new(reason::UNAUTHORIZED, by));
+        let [refused, absorbed] = applied.submissions[1].nested.as_slice() else {
+            panic!("{:?}", applied.submissions[1].nested);
+        };
+        assert_eq!(refused, &receipt("probe", unauthorized("ping"), vec![]));
+        assert_eq!(absorbed, &receipt("ping", ok(b""), vec![]));
+        let [refused, absorbed] = applied.submissions[2].nested.as_slice() else {
+            panic!("{:?}", applied.submissions[2].nested);
+        };
+        assert_eq!(refused, &receipt("probe", unauthorized("pong"), vec![]));
+        assert_eq!(absorbed, &receipt("pong", ok(b""), vec![]));
+        let [through_ping] = applied.submissions[3].nested.as_slice() else {
+            panic!("{:?}", applied.submissions[3].nested);
+        };
+        let [refused, absorbed] = through_ping.nested.as_slice() else {
+            panic!("{:?}", through_ping.nested);
+        };
+        assert_eq!(refused, &receipt("probe", unauthorized("ping"), vec![]));
+        assert_eq!(absorbed, &receipt("ping", ok(b""), vec![]));
+    });
+}
+
+#[test]
 fn a_message_emitted_from_init_carries_the_program_account() {
     deterministic::Runner::default().start(|context| async move {
         let dir = tempfile::tempdir().unwrap();

@@ -684,6 +684,7 @@ pub mod role {
     pub const OWNERSHIP: &str = "ownership";
     pub const CROSSPOND: &str = "crosspond";
     pub const SESSIONS: &str = "sessions";
+    pub const APPROVALS: &str = "approvals";
     pub const REQUIRED: &[&str] = &[PROGRAMS, VALIDATORS, IDENTITY, BLOBS, AWAITS, HALO];
 
     /// The lanes halo carries between members: each named lane's wire id, the

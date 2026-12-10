@@ -126,6 +126,12 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 type Sender = std::result::Result<Option<Principal>, Refusal>;
 
+/// Who a message runs as: the origin its target sees and the account it sends as.
+pub(crate) struct Acting {
+    origin: Origin,
+    sender: Option<Principal>,
+}
+
 pub struct Genesis {
     pub network: Vec<u8>,
     /// The validators program's founding params: the kernel writes them.
@@ -1633,21 +1639,42 @@ where
     async fn sender(
         &self,
         program: &str,
+        env: &Env,
         acting: Option<AccountNumber>,
         own: &Sender,
-        height: u64,
-        time: u64,
         overlay: &Overlay,
         stage: &Stage,
         frame: &mut Frame,
-    ) -> Result<Sender> {
-        match acting {
-            None => Ok(own.clone()),
-            Some(account) => {
-                self.run_by(program, account, height, time, overlay, stage, frame)
-                    .await
-            }
+    ) -> Result<std::result::Result<Acting, Refusal>> {
+        let as_the_program = |sender| Acting {
+            origin: Origin::Program(program.to_owned()),
+            sender,
+        };
+        let Some(account) = acting else {
+            return Ok(own.clone().map(as_the_program));
+        };
+        if let Some(origin) = self.forwarded_origin(program, env, account) {
+            let sender = Some(Principal::Account(account));
+            return Ok(Ok(Acting { origin, sender }));
         }
+        let run = self
+            .run_by(
+                program, account, env.height, env.time, overlay, stage, frame,
+            )
+            .await?;
+        Ok(run.map(as_the_program))
+    }
+
+    fn forwarded_origin(&self, program: &str, env: &Env, account: AccountNumber) -> Option<Origin> {
+        let fills_approvals = self
+            .roles
+            .get(role::APPROVALS)
+            .is_some_and(|bound| bound.as_str() == program);
+        let sent_by_the_account = env.sender == Some(Principal::Account(account));
+        let signed_to_it_directly = env.cause == Cause::Direct;
+        let signed = matches!(&env.origin, Origin::External(key) if !key.is_empty());
+        let forwards = fills_approvals && sent_by_the_account && signed_to_it_directly && signed;
+        forwards.then(|| env.origin.clone())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2103,23 +2130,22 @@ where
             Box::pin(self.own_sender(program, as_itself, height, time, overlay, stage, frame))
                 .await?;
         for Emitted { item, message } in emitted {
-            let sender = Box::pin(self.sender(
+            let acted = Box::pin(self.sender(
                 program,
+                env,
                 message.acting,
                 &emitter,
-                height,
-                time,
                 overlay,
                 stage,
                 frame,
             ))
             .await?;
-            let ran = match sender {
+            let ran = match acted {
                 Err(refusal) => Run::finished(rejected(&message.target, refusal)),
-                Ok(sender) => {
+                Ok(acted) => {
                     let cause = Cause::Message(item.clone());
                     let target = self.loaded.current(&message.target, height).to_owned();
-                    let env = self.env(&target, program, sender, cause, height, time);
+                    let env = self.acted(&target, acted, cause, height, time);
                     let call = ProgramCall::Execute(message.payload);
                     let waiter = match message.reply {
                         true => Waiter::Reply {
@@ -2216,13 +2242,28 @@ where
         height: u64,
         time: u64,
     ) -> Env {
+        let acting = Acting {
+            origin: Origin::Program(origin.to_owned()),
+            sender,
+        };
+        self.acted(me, acting, cause, height, time)
+    }
+
+    pub(crate) fn acted(
+        &self,
+        me: &str,
+        acting: Acting,
+        cause: Cause,
+        height: u64,
+        time: u64,
+    ) -> Env {
         Env {
             network: self.network.to_vec(),
             height,
             time,
             me: me.to_owned(),
-            origin: Origin::Program(origin.to_owned()),
-            sender,
+            origin: acting.origin,
+            sender: acting.sender,
             roles: self.roles.clone(),
             cause,
         }
