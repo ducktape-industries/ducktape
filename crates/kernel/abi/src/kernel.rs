@@ -78,6 +78,7 @@ pub mod programs {
         Roles = 4,
         Hooks(u64) = 5,
         Renames(u64) = 12,
+        Lands(u64) = 16,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -88,6 +89,7 @@ pub mod programs {
         Roles(Roles) = 4,
         Hooks(Vec<ProgramId>) = 5,
         Renames(Vec<(ProgramId, ProgramId)>) = 9,
+        Lands(Option<u64>) = 13,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]

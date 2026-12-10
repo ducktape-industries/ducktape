@@ -295,6 +295,36 @@ pub struct Slowest {
     pub spent: Duration,
 }
 
+#[derive(Debug)]
+enum Settled {
+    Stale,
+    Until { lands: Option<u64>, reads: ReadSet },
+}
+
+impl Settled {
+    fn due(&self, height: u64) -> bool {
+        match self {
+            Settled::Stale => true,
+            Settled::Until { lands, .. } => lands.is_some_and(|lands| lands <= height),
+        }
+    }
+
+    fn after(self, writes: &Writes) -> Settled {
+        let Settled::Until { lands, reads } = self else {
+            return Settled::Stale;
+        };
+        let written: Written = writes
+            .programs
+            .iter()
+            .map(|(program, keys)| (program.clone(), keys.keys().cloned().collect()))
+            .collect();
+        match reads.touched(&written) {
+            true => Settled::Stale,
+            false => Settled::Until { lands, reads },
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Flush {
     Held,
@@ -324,6 +354,9 @@ where
     scheduler_streak: u64,
     roster_streak: u64,
     rename_streaks: BTreeMap<ProgramId, u64>,
+    settled: Settled,
+    hooked: Vec<ProgramId>,
+    reading: Option<Recorder>,
     spent: Spent,
     clock: Clock,
     layout_from: u64,
@@ -647,6 +680,9 @@ where
             renamed_from,
             carrier_from,
             kernel_from,
+            settled: Settled::Stale,
+            hooked: Vec::new(),
+            reading: None,
         };
         let mut receipts = Vec::new();
         for entry in role_entries {
@@ -864,6 +900,9 @@ where
             renamed_from,
             carrier_from,
             kernel_from,
+            settled: Settled::Stale,
+            hooked: Vec::new(),
+            reading: None,
         };
         host.index()?;
         Ok(host)
@@ -932,6 +971,7 @@ where
             network: &self.network,
             roles: &self.roles,
             preconfirmed: None,
+            recorder: self.reading.as_ref(),
             layout_from: self.layout_from,
             reads_from: self.reads_from,
             preparation_responder: self.preparation_responder,
@@ -1195,14 +1235,15 @@ where
         self.ready()?;
         let mut overlay = Overlay::default();
         let mut stage = Stage::default();
-        let admissions = self
-            .refresh_programs(block.height, block.time, &mut overlay, &mut stage)
-            .await?;
+        let settled = std::mem::replace(&mut self.settled, Settled::Stale);
+        let (admissions, settled) = if settled.due(block.height) {
+            self.refresh_programs(block.height, block.time, &mut overlay, &mut stage)
+                .await?
+        } else {
+            (Vec::new(), settled)
+        };
         let refreshed = self.store.clock().current();
-        let mut hooks = self
-            .source()
-            .hooks(block.height, block.time, &overlay, &stage)
-            .await?;
+        let mut hooks = self.source().hooks(&self.hooked);
         let hooked = self.store.clock().current();
         let mut submissions = Vec::new();
         let mut records = Vec::new();
@@ -1321,6 +1362,7 @@ where
             slowest,
         };
         let applied = applied?;
+        self.settled = settled.after(&applied.writes);
         self.unlink(&applied.writes, block.height);
         self.tidier.wake();
         Ok(applied)
@@ -1431,35 +1473,14 @@ where
         Ok(Submitted::Carried { receipt, account })
     }
 
-    async fn hooks(
-        &self,
-        height: u64,
-        time: u64,
-        overlay: &Overlay,
-        stage: &Stage,
-    ) -> Result<Hooks> {
-        let none = || Hooks {
+    fn hooks(&self, listed: &[ProgramId]) -> Hooks {
+        let mut hooks = Hooks {
             programs: Vec::new(),
             batched: Vec::new(),
             tallies: BTreeMap::new(),
         };
-        let reply = unit::kernel_read(
-            self.world(height, time),
-            vec![overlay],
-            stage,
-            abi::kernel::Read::Programs(abi::kernel::programs::Read::Hooks(height)),
-            &mut self.loaded.limits().fuel,
-        )
-        .await?;
-        let Ok(bytes) = reply else {
-            return Ok(none());
-        };
-        let Ok(kernel::programs::Reply::Hooks(listed)) = abi::decode(&bytes) else {
-            return Ok(none());
-        };
-        let mut hooks = none();
         for program in listed {
-            let Some(code) = self.loaded.module(&program) else {
+            let Some(code) = self.loaded.module(program) else {
                 continue;
             };
             let told = if code.exports(hook::BATCH_EXPORT) {
@@ -1467,11 +1488,11 @@ where
             } else {
                 &mut hooks.programs
             };
-            if !told.contains(&program) {
-                told.push(program);
+            if !told.contains(program) {
+                told.push(program.clone());
             }
         }
-        Ok(hooks)
+        hooks
     }
 
     async fn tell(
@@ -2317,18 +2338,54 @@ where
         time: u64,
         overlay: &mut Overlay,
         stage: &mut Stage,
-    ) -> Result<Vec<Receipt>> {
+    ) -> Result<(Vec<Receipt>, Settled)> {
+        self.reading = Some(Recorder::default());
+        let reconciled = self.reconcile(height, time, overlay, stage).await;
+        let reads = self.reading.take().map(Recorder::into_reads);
+        let (receipts, lands) = reconciled?;
+        let settled = match (lands, reads) {
+            (Some(lands), Some(mut reads)) => {
+                reads.whole(PROGRAMS);
+                reads.point(NETWORK, namespace::ROLES);
+                Settled::Until { lands, reads }
+            }
+            _ => Settled::Stale,
+        };
+        Ok((receipts, settled))
+    }
+
+    async fn reconcile(
+        &mut self,
+        height: u64,
+        time: u64,
+        overlay: &mut Overlay,
+        stage: &mut Stage,
+    ) -> Result<(Vec<Receipt>, Option<Option<u64>>)> {
         let asked = self.renames(height, time, overlay, stage).await?;
-        let receipts = self
-            .refresh_roster(asked.clone(), height, time, overlay, stage)
+        let (receipts, whole) = self
+            .refresh_roster(
+                asked.clone().unwrap_or_default(),
+                height,
+                time,
+                overlay,
+                stage,
+            )
             .await?;
         let running = programs_of(&View::new(self.store.storage(), vec![&*overlay]))?;
         let followed = asked
-            .into_iter()
+            .iter()
+            .flatten()
             .filter(|(from, to)| !running.contains_key(from) && running.contains_key(to))
+            .cloned()
             .collect();
         self.loaded.set_renamed(followed);
-        Ok(receipts)
+        let hooked = self.hooks_at(height, time, overlay, stage).await?;
+        let lands = self
+            .lands(height.saturating_add(1), time, overlay, stage)
+            .await?;
+        let read_whole = whole && asked.is_some() && hooked.is_some();
+        self.hooked = hooked.unwrap_or_default();
+        Ok((receipts, lands.filter(|_| read_whole)))
     }
 
     async fn refresh_roster(
@@ -2338,7 +2395,7 @@ where
         time: u64,
         overlay: &mut Overlay,
         stage: &mut Stage,
-    ) -> Result<Vec<Receipt>> {
+    ) -> Result<(Vec<Receipt>, bool)> {
         let reply = unit::kernel_read(
             self.world(height, time),
             vec![&*overlay],
@@ -2348,10 +2405,10 @@ where
         )
         .await?;
         let Ok(bytes) = reply else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         };
         let Ok(kernel::programs::Reply::Programs(entries)) = abi::decode(&bytes) else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         };
         let roles = match self
             .roster_roles(&entries, height, time, overlay, stage)
@@ -2360,7 +2417,7 @@ where
             Ok(roles) => roles,
             Err(refusal) => {
                 self.log_roster(height, refusal);
-                return Ok(Vec::new());
+                return Ok((Vec::new(), false));
             }
         };
         self.roster_streak = 0;
@@ -2370,6 +2427,7 @@ where
         let mut changed = Vec::new();
         let mut held = BTreeSet::new();
         let mut accepted = Vec::new();
+        let mut whole = true;
         for (from, to) in renaming(asked, &running, &entries) {
             let mark = overlay.checkpoint();
             let account = self
@@ -2394,6 +2452,7 @@ where
                     self.log_rename(height, &from, &to, &refusal);
                     held.insert(from);
                     held.insert(to);
+                    whole = false;
                 }
             }
             receipts.extend(told);
@@ -2414,6 +2473,7 @@ where
                 .readable_in(&entry.code, height, time, overlay, stage)
                 .await?;
             if !readable {
+                whole = false;
                 continue;
             }
             wanted.insert(entry.program.clone());
@@ -2434,6 +2494,7 @@ where
                     let refused = matches!(registered.outcome, Outcome::Rejected(_));
                     receipts.push(registered);
                     if refused {
+                        whole = false;
                         continue;
                     }
                     let admitted = self.admit(&entry, height, time, overlay, stage).await?;
@@ -2443,6 +2504,7 @@ where
                     // rejected unit's writes are undone
                     if rejected {
                         overlay.restore(checkpoint);
+                        whole = false;
                     }
                 }
             }
@@ -2467,7 +2529,7 @@ where
                 .await?;
             receipts.extend(cancelled);
         }
-        Ok(receipts)
+        Ok((receipts, whole))
     }
 
     async fn prepare_scheduled(
@@ -2578,7 +2640,7 @@ where
         time: u64,
         overlay: &Overlay,
         stage: &Stage,
-    ) -> Result<Vec<(ProgramId, ProgramId)>> {
+    ) -> Result<Option<Vec<(ProgramId, ProgramId)>>> {
         let reply = unit::kernel_read(
             self.world(height, time),
             vec![overlay],
@@ -2589,8 +2651,52 @@ where
         .await?;
         let decoded = reply.map(|bytes| abi::decode::<kernel::programs::Reply>(&bytes));
         Ok(match decoded {
-            Ok(Ok(kernel::programs::Reply::Renames(renames))) => renames,
-            _ => Vec::new(),
+            Ok(Ok(kernel::programs::Reply::Renames(renames))) => Some(renames),
+            _ => None,
+        })
+    }
+
+    async fn hooks_at(
+        &self,
+        height: u64,
+        time: u64,
+        overlay: &Overlay,
+        stage: &Stage,
+    ) -> Result<Option<Vec<ProgramId>>> {
+        let reply = unit::kernel_read(
+            self.world(height, time),
+            vec![overlay],
+            stage,
+            abi::kernel::Read::Programs(abi::kernel::programs::Read::Hooks(height)),
+            &mut self.loaded.limits().fuel,
+        )
+        .await?;
+        let decoded = reply.map(|bytes| abi::decode::<kernel::programs::Reply>(&bytes));
+        Ok(match decoded {
+            Ok(Ok(kernel::programs::Reply::Hooks(listed))) => Some(listed),
+            _ => None,
+        })
+    }
+
+    async fn lands(
+        &self,
+        height: u64,
+        time: u64,
+        overlay: &Overlay,
+        stage: &Stage,
+    ) -> Result<Option<Option<u64>>> {
+        let reply = unit::kernel_read(
+            self.world(height, time),
+            vec![overlay],
+            stage,
+            abi::kernel::Read::Programs(abi::kernel::programs::Read::Lands(height)),
+            &mut self.loaded.limits().fuel,
+        )
+        .await?;
+        let decoded = reply.map(|bytes| abi::decode::<kernel::programs::Reply>(&bytes));
+        Ok(match decoded {
+            Ok(Ok(kernel::programs::Reply::Lands(lands))) => Some(lands),
+            _ => None,
         })
     }
 
@@ -3398,7 +3504,7 @@ mod tests {
     use abi::BlobId;
     use state::Overlay;
 
-    use super::{Asked, ReadSet, SPENT, namespace, rebuild_index};
+    use super::{Asked, ReadSet, SPENT, Settled, namespace, rebuild_index};
 
     #[test]
     fn an_asked_account_holds_until_a_program_it_read_is_written_or_its_code_changes() {
@@ -3420,6 +3526,27 @@ mod tests {
         overlay.set("identity", b"other".to_vec(), b"v".to_vec());
         overlay.restore(checkpoint);
         assert!(!asked.holds(code, &overlay));
+    }
+
+    #[test]
+    fn a_settled_roster_holds_until_its_landing_or_a_block_writes_what_its_reading_read() {
+        let mut reads = ReadSet::default();
+        reads.point("blobs", b"bundle");
+        let settled = || Settled::Until {
+            lands: Some(9),
+            reads: reads.clone(),
+        };
+        let writes = |program: &str, key: &[u8]| Writes {
+            programs: BTreeMap::from([(
+                program.to_owned(),
+                BTreeMap::from([(key.to_vec(), None)]),
+            )]),
+            local: BTreeMap::new(),
+        };
+        assert!(!settled().after(&writes("probe", b"k")).due(5));
+        assert!(settled().after(&writes("probe", b"k")).due(9));
+        assert!(settled().after(&writes("blobs", b"bundle")).due(5));
+        assert!(Settled::Stale.after(&writes("probe", b"k")).due(5));
     }
 
     #[test]

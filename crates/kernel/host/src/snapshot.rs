@@ -40,6 +40,7 @@ where
     pub(crate) measured_depth_from: u64,
     pub(crate) carrier_from: u64,
     pub(crate) kernel_from: u64,
+    pub(crate) recorder: Option<&'a Recorder>,
 }
 
 impl<'a, E> Source<'a, E>
@@ -242,10 +243,14 @@ where
         overlay: &Overlay,
         stage: &Stage,
     ) -> Result<bool> {
+        let key = namespace::blob(id);
+        if let Some(recorder) = self.recorder {
+            recorder.note(|reads| reads.point(BLOBS, &key));
+        }
         let rostered = self
             .committed
             .view(vec![overlay])
-            .get(BLOBS, &namespace::blob(id))?
+            .get(BLOBS, &key)?
             .is_some();
         if rostered {
             return Ok(true);
@@ -284,7 +289,7 @@ where
             roles: self.roles,
             height,
             time,
-            recorder: None,
+            recorder: self.recorder,
             runs: Runs::Chain,
             clock: self.clock,
             kernel_from: self.kernel_from,
@@ -474,6 +479,7 @@ where
             network: &self.network,
             roles: &self.roles,
             preconfirmed: Some(&self.preconfirmed),
+            recorder: None,
             layout_from: self.layout_from,
             reads_from: self.reads_from,
             preparation_responder: self.preparation_responder,

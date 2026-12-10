@@ -16,6 +16,11 @@ pub enum Change {
         from: ProgramId,
         to: ProgramId,
     },
+    Leave {
+        program: ProgramId,
+        height: u64,
+        told: bool,
+    },
 }
 
 pub const ROLES: &[u8] = b"roles";
@@ -32,6 +37,10 @@ pub fn rename_key(program: &str) -> Vec<u8> {
     format!("r/{program}").into_bytes()
 }
 
+pub fn leave_key(program: &str) -> Vec<u8> {
+    format!("l/{program}").into_bytes()
+}
+
 pub fn interface() -> std::io::Result<Vec<u8>> {
     schema::interface::<Change, programs::Read, programs::Reply>(&[])
 }
@@ -42,7 +51,7 @@ mod program {
     use abi::{Env, ProgramId, Refusal, Roles, Scan, kernel::programs, reason};
     use program::{Execute, Program, Query, Reads};
 
-    use crate::{Change, ROLES, hook_key, key, rename_key};
+    use crate::{Change, ROLES, hook_key, key, leave_key, rename_key};
 
     fn refill(
         ctx: &mut Execute,
@@ -58,6 +67,17 @@ mod program {
             .collect();
         ctx.put(ROLES, &roles);
         Ok(())
+    }
+
+    fn leaving(ctx: &mut Query) -> Result<Vec<(ProgramId, u64, bool)>, Refusal> {
+        ctx.scan(Scan::prefix(b"l/"))
+            .into_iter()
+            .map(|entry| {
+                let (height, told): (u64, bool) = abi::decode(&entry.value)?;
+                let program = String::from_utf8_lossy(&entry.key[2..]).into_owned();
+                Ok((program, height, told))
+            })
+            .collect()
     }
 
     struct Programs;
@@ -102,6 +122,11 @@ mod program {
                     ctx.set(key(&to), abi::encode(&entry));
                     ctx.set(rename_key(&from), to.into_bytes());
                 }
+                Change::Leave {
+                    program,
+                    height,
+                    told,
+                } => ctx.set(leave_key(&program), abi::encode(&(height, told))),
             }
             Ok(())
         }
@@ -116,11 +141,29 @@ mod program {
 
         fn query(ctx: &mut Query, _env: &Env, request: &[u8]) -> Result<(), Refusal> {
             let reply = match abi::decode(request)? {
-                programs::Read::At(_) => programs::Reply::Programs(
-                    ctx.scan(Scan::prefix(b"p/"))
+                programs::Read::At(height) => {
+                    let leaving = leaving(ctx)?;
+                    let left = |entry: &programs::Entry| {
+                        leaving
+                            .iter()
+                            .any(|(program, at, _)| *program == entry.program && *at <= height)
+                    };
+                    programs::Reply::Programs(
+                        ctx.scan(Scan::prefix(b"p/"))
+                            .into_iter()
+                            .map(|entry| abi::decode(&entry.value))
+                            .collect::<Result<Vec<programs::Entry>, Refusal>>()?
+                            .into_iter()
+                            .filter(|entry| !left(entry))
+                            .collect(),
+                    )
+                }
+                programs::Read::Lands(height) => programs::Reply::Lands(
+                    leaving(ctx)?
                         .into_iter()
-                        .map(|entry| abi::decode(&entry.value))
-                        .collect::<Result<Vec<programs::Entry>, Refusal>>()?,
+                        .filter(|(_, at, told)| *told && *at >= height)
+                        .map(|(_, at, _)| at)
+                        .min(),
                 ),
                 programs::Read::Roles => {
                     programs::Reply::Roles(ctx.record(ROLES)?.unwrap_or_default())

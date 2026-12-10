@@ -425,6 +425,32 @@ fn a_stop_between_a_last_dependents_tomb_and_its_bases_reopens() {
     assert!(!blobs.log().doomed(&base));
 }
 
+#[test]
+fn a_blob_put_after_its_doomed_bases_go_inherits_none_of_their_doom() {
+    let dir = tempfile::tempdir().unwrap();
+    let blobs = sized(dir.path());
+    let versions = put_versions(&blobs, 30);
+    packed_all(&blobs);
+    let base = a_base(&blobs, &versions);
+    blobs.remove(&versions[base].0).unwrap();
+    assert!(blobs.log().doomed(&versions[base].0));
+    for id in others(&versions, base) {
+        blobs.remove(&id).unwrap();
+    }
+    assert!(versions.iter().all(|(id, _)| !blobs.has(id)));
+    let body = version(1000);
+    let mut stage = Stage::default();
+    let fresh = stage.put(HashKind::Sha256, "chunk", &body).unwrap();
+    blobs.promote(stage).unwrap();
+    assert!(!blobs.log().doomed(&fresh));
+    assert_eq!(blobs.log().dependents(&fresh), 0);
+    blobs.remove(&fresh).unwrap();
+    assert!(
+        !blobs.has(&fresh),
+        "a blob nothing names as its base goes at once"
+    );
+}
+
 fn break_journal(dir: &Path) -> PathBuf {
     let journal = dir.join(SEGMENTS).join("doomed");
     let aside = dir.join(SEGMENTS).join("doomed.aside");

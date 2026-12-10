@@ -845,12 +845,12 @@ pub(super) struct Log {
     dirty: BTreeSet<u64>,
     made: bool,
     rolling: Duration,
-    dependents: HashMap<BlobId, u32>,
-    pins: HashMap<BlobId, u32>,
+    dependents: HashMap<Slot, u32>,
+    pins: HashMap<Slot, u32>,
     /// Each stream's segment numbers, so packing walks one stream without stepping over the other.
     applied: BTreeSet<u64>,
     copied: BTreeSet<u64>,
-    doomed: BTreeSet<BlobId>,
+    doomed: BTreeSet<Slot>,
     freed: Vec<BlobId>,
 }
 
@@ -1317,15 +1317,20 @@ impl Log {
             });
         }
         let unbased = unbased(&mut live);
+        let mut bases = Vec::new();
         for (id, mut logged) in live {
             let Some(winner) = logged.pop() else {
                 continue;
             };
-            self.held(id, winner);
+            self.hold(id, winner);
+            bases.extend(winner.base);
             for other in logged {
                 self.segment_mut(other.segment).dead += other.size();
                 self.stray(id, other.origin, other.segment);
             }
+        }
+        for base in bases {
+            self.depend(&base);
         }
         for (id, delta) in unbased {
             let kept = self.holds(&id);
@@ -1380,8 +1385,18 @@ impl Log {
 
     fn held(&mut self, id: BlobId, logged: Logged) {
         if let Some(base) = logged.base {
-            *self.dependents.entry(base).or_default() += 1;
+            self.depend(&base);
         }
+        self.hold(id, logged);
+    }
+
+    fn depend(&mut self, base: &BlobId) {
+        if let Some(slot) = self.index.slot(base) {
+            *self.dependents.entry(slot).or_default() += 1;
+        }
+    }
+
+    fn hold(&mut self, id: BlobId, logged: Logged) {
         let segment = self.segment_mut(logged.segment);
         segment.live += logged.size();
         segment.records += 1;
@@ -1408,13 +1423,16 @@ impl Log {
         let Some(base) = old.base else {
             return;
         };
-        let left = self.dependents.get_mut(&base).map(|n| {
+        let Some(slot) = self.index.slot(&base) else {
+            return;
+        };
+        let left = self.dependents.get_mut(&slot).map(|n| {
             *n = n.saturating_sub(1);
             *n
         });
         if left == Some(0) {
-            self.dependents.remove(&base);
-            if self.doomed.contains(&base) {
+            self.dependents.remove(&slot);
+            if self.doomed.contains(&slot) {
                 self.freed.push(base);
             }
         }
@@ -1430,6 +1448,8 @@ impl Log {
                 segment.left_by.remove(&slot);
             }
         }
+        self.dependents.remove(&slot);
+        self.pins.remove(&slot);
         if let (_, Held::Logged(logged)) = self.index.take(slot) {
             self.dropped(&logged);
         }
@@ -1553,11 +1573,16 @@ impl Log {
 
     /// How many deltas name `id` as their base.
     pub(super) fn dependents(&self, id: &BlobId) -> u32 {
-        self.dependents.get(id).copied().unwrap_or(0)
+        self.index
+            .slot(id)
+            .and_then(|slot| self.dependents.get(&slot).copied())
+            .unwrap_or(0)
     }
 
     pub(super) fn doomed(&self, id: &BlobId) -> bool {
-        self.doomed.contains(id)
+        self.index
+            .slot(id)
+            .is_some_and(|slot| self.doomed.contains(&slot))
     }
 
     /// How many deltas lie between `id` and a whole record, or none where `id` is not held or
@@ -1690,7 +1715,7 @@ impl Log {
     /// does: it is doomed instead, and buried once its last dependent goes.
     pub(super) fn bury(&mut self, id: &BlobId) -> Result<()> {
         if self.based(id) {
-            return self.doom(*id);
+            return self.doom(id);
         }
         self.bury_one(id)?;
         self.bury_freed()
@@ -1698,43 +1723,51 @@ impl Log {
 
     fn bury_freed(&mut self) -> Result<()> {
         while let Some(base) = self.freed.pop() {
-            if self.based(&base) || !self.doomed.contains(&base) {
+            let waits = self.based(&base) || !self.doomed(&base);
+            if waits {
                 continue;
             }
-            if let Err(error) = self.note_doomed('-', &base) {
+            if let Err(error) = self.bury_one(&base) {
                 self.freed.push(base);
                 return Err(error);
             }
-            self.doomed.remove(&base);
-            self.bury_one(&base)?;
         }
         Ok(())
     }
 
     fn based(&self, id: &BlobId) -> bool {
-        self.dependents.contains_key(id) || self.pins.contains_key(id)
+        self.index.slot(id).is_some_and(|slot| {
+            self.dependents.contains_key(&slot) || self.pins.contains_key(&slot)
+        })
     }
 
     /// Holds `base` as a pack's base until `unpin`: it must stay held from before a delta on it is
     /// written until that delta has landed, or a stop between the two leaves a delta whose base a
     /// removal took. A base not held, or doomed already, is refused.
     pub(super) fn pin(&mut self, base: &BlobId) -> bool {
-        let held = matches!(self.index.get(base), Some(Held::Logged(_)));
-        if !held || self.doomed.contains(base) {
+        let Some(slot) = self.index.slot(base) else {
+            return false;
+        };
+        let held = matches!(self.index.entry(slot).1, Held::Logged(_));
+        let refused = !held || self.doomed.contains(&slot);
+        if refused {
             return false;
         }
-        *self.pins.entry(*base).or_default() += 1;
+        *self.pins.entry(slot).or_default() += 1;
         true
     }
 
     pub(super) fn unpin(&mut self, bases: &[BlobId]) -> Result<()> {
         for base in bases {
-            let left = self.pins.get_mut(base).map(|n| {
+            let Some(slot) = self.index.slot(base) else {
+                continue;
+            };
+            let left = self.pins.get_mut(&slot).map(|n| {
                 *n -= 1;
                 *n
             });
             if left == Some(0) {
-                self.pins.remove(base);
+                self.pins.remove(&slot);
                 self.freed.push(*base);
             }
         }
@@ -1743,22 +1776,28 @@ impl Log {
 
     /// Each change to the doomed set reaches its file before memory, so a write that fails leaves
     /// memory as it was and a retry writes it again.
-    fn doom(&mut self, id: BlobId) -> Result<()> {
-        if self.doomed.contains(&id) {
+    fn doom(&mut self, id: &BlobId) -> Result<()> {
+        let Some(slot) = self.index.slot(id) else {
+            return Ok(());
+        };
+        if self.doomed.contains(&slot) {
             return Ok(());
         }
-        self.note_doomed('+', &id)?;
-        self.doomed.insert(id);
+        self.note_doomed('+', id)?;
+        self.doomed.insert(slot);
         Ok(())
     }
 
     /// `id` is put again: a removal that waited on its dependents no longer applies.
     pub(super) fn undoom(&mut self, id: &BlobId) -> Result<()> {
-        if !self.doomed.contains(id) {
+        let Some(slot) = self.index.slot(id) else {
+            return Ok(());
+        };
+        if !self.doomed.contains(&slot) {
             return Ok(());
         }
         self.note_doomed('-', id)?;
-        self.doomed.remove(id);
+        self.doomed.remove(&slot);
         Ok(())
     }
 
@@ -1773,7 +1812,9 @@ impl Log {
     /// once its base, unpinned, is removed.
     #[cfg(test)]
     pub(super) fn bury_regardless(&mut self, id: &BlobId) -> Result<()> {
-        self.dependents.remove(id);
+        if let Some(slot) = self.index.slot(id) {
+            self.dependents.remove(&slot);
+        }
         self.bury_one(id)
     }
 
@@ -1815,12 +1856,12 @@ impl Log {
             };
         }
         self.freed.clear();
-        self.doomed = doomed.into_iter().filter(|id| self.holds(id)).collect();
+        self.doomed = doomed.iter().filter_map(|id| self.index.slot(id)).collect();
         let part = self.dir.join(format!("{DOOMED}.part"));
         let lines: String = self
             .doomed
             .iter()
-            .map(|id| format!("+{}\n", crate::name_of(id)))
+            .map(|slot| format!("+{}\n", crate::name_of(self.index.entry(*slot).0)))
             .collect();
         fs::write(&part, lines)?;
         fs::File::open(&part)?.sync_data()?;
@@ -1829,17 +1870,24 @@ impl Log {
         let free: Vec<BlobId> = self
             .doomed
             .iter()
-            .filter(|id| !self.dependents.contains_key(id))
-            .copied()
+            .filter(|slot| !self.dependents.contains_key(slot))
+            .map(|slot| *self.index.entry(*slot).0)
             .collect();
         self.freed.extend(free);
         self.bury_freed()
     }
 
     fn bury_one(&mut self, id: &BlobId) -> Result<()> {
-        let Some(Held::Logged(logged)) = self.index.get(id).copied() else {
+        let Some(slot) = self.index.slot(id) else {
             return Ok(());
         };
+        let Held::Logged(logged) = *self.index.entry(slot).1 else {
+            return Ok(());
+        };
+        if self.doomed.contains(&slot) {
+            self.note_doomed('-', id)?;
+            self.doomed.remove(&slot);
+        }
         let mut targets = self.kill(id);
         targets.push(logged.segment);
         self.entomb(*id, logged.origin, targets)

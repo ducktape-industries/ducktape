@@ -129,13 +129,29 @@ from role name to program (`abi::Roles`; the names are constants in
 `abi::role`), so a new role is a new row. A program declares the roles it
 fills where it is published: `roles` on its `[[programs]]` entry at founding,
 and on the change that publishes it after. The programs role keeps the table
-and answers it (`programs::Query::Roles`); the kernel reads it each block with
-the roster and keeps it in its own state. Founding refuses a role two programs
+and answers it (`programs::Query::Roles`); the kernel reads it with the
+roster and keeps it in its own state. Founding refuses a role two programs
 declare and a table missing a role in `abi::role::REQUIRED` (programs,
 validators, identity, blobs, awaits, halo), naming the role; a roster
 whose table misses one, or names a program the roster does not run, changes
 nothing. Every frame's env carries the table (`Env.roles`); a program looks a
 role up by name and gets nothing for a role the network does not fill.
+
+The kernel reads the roster, the roles, the renames and the hooks from the
+programs role only at a block where they can have changed. While it reads,
+it records every key and range the reading reads, in any program: the
+programs role's state, the blobs role's custody of each entry's code, the
+roster rows of held code, its own program table and role table. It reads
+again at the first block a node applies after it starts, at the block after
+one whose writes touched anything that record holds, at the block after one
+whose reading left something to try again (a refused read, an entry whose
+code is not yet readable, a refused admission or rename), and at the height
+the programs role answers to `Lands(height)`, the first height at or after
+the one asked where a change it scheduled lands. Every other block would
+read the same inputs at a height where nothing lands, find the same and
+write nothing, so it keeps what the last reading found, and a replayed block
+writes what it wrote when it first ran. A programs role that refuses `Lands`
+is read at every block.
 
 Before an op runs, on a network that binds a program to the access role, the
 kernel asks its target program what the op touches (`ProgramCall::Access`, answered as `role::access::Need`s: a key in the
@@ -309,7 +325,7 @@ subscription to a program's changes by the old id is told the writes of the
 place the new id holds, so a reader keyed by either id hears the same changes.
 
 A hook is a program the kernel tells of every frame a block carries, after
-the frame has run: at each block it asks the programs role `Hooks(height)` and
+the frame has run: with the roster it asks the programs role `Hooks(height)` and
 tells every hook it named of each frame with an `abi::hook::Record` (the
 height, the frame's position in the block, its signer, the account it acted
 as, its target and whether it applied), from the `System` origin. A hook
