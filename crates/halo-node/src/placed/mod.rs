@@ -606,7 +606,11 @@ impl Host {
             .client
             .blobs(&[placement.code])
             .await
-            .map_err(|error| later(error.to_string()))?;
+            .map_err(|error| later(error.to_string()))?
+            .into_iter()
+            .map(node_client::wire::Served::held)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|refusal| later(refusal.to_string()))?;
         let module = joined(&[placement.code], framed).map_err(later)?;
         let code = self
             .served

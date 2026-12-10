@@ -34,7 +34,10 @@ pub fn streamed_blobs(
             Ok(answers) => answers.left_stream(),
             Err(error) => futures::stream::once(futures::future::ready(Err(error))).right_stream(),
         })
-        .map(|read| read.map_err(unurled))
+        .map(|read| {
+            read.map(|served| served.held().ok().flatten())
+                .map_err(unurled)
+        })
 }
 
 fn unurled(error: node_client::Error) -> Error {

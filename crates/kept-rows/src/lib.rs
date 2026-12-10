@@ -217,10 +217,14 @@ pub async fn bodies(
             ids.len()
         ));
     }
-    for (key, framed) in keys.into_iter().zip(held) {
-        match framed {
-            Some(framed) => count.saw(key, body_unread(schema, row, &framed)),
-            None => count.missing += 1,
+    for (key, served) in keys.into_iter().zip(held) {
+        match served {
+            node_client::wire::Served::Held(framed) => {
+                count.saw(key, body_unread(schema, row, &framed))
+            }
+            node_client::wire::Served::Absent | node_client::wire::Served::Failed(_) => {
+                count.missing += 1
+            }
         }
     }
     Ok(())

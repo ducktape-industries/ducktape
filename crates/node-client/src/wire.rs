@@ -11,6 +11,7 @@ pub const NODE_CONTRACT: u32 = 13;
 pub const ADMIN: &str = "$admin";
 pub const CONSENT: &str = "$consent";
 pub const HOLD_HEADER: &str = "ducktape-hold";
+pub const OUTCOMES_HEADER: &str = "ducktape-blob-outcomes";
 pub const READ_HEADER: &str = "ducktape-read";
 pub const READ_PARAM: &str = "read";
 pub const HISTORY_WINDOW: u64 = 1024;
@@ -68,6 +69,71 @@ pub mod route {
     pub const FORK_ADVANCE: &str = "/v1/fork/advance";
     pub const P2P: &str = "/v1/p2p";
     pub const METRICS: &str = "/metrics";
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub enum Served {
+    Absent,
+    Held(Vec<u8>),
+    Failed(Refusal),
+}
+
+impl Served {
+    pub fn framed(held: &[u8]) -> Result<Option<(Served, usize)>, Refusal> {
+        let Some((&tag, rest)) = held.split_first() else {
+            return Ok(None);
+        };
+        match tag {
+            1 => Ok(prefixed(rest).map(|(body, used)| (Served::Held(body.to_vec()), 1 + used))),
+            tag => Served::bare(tag, rest),
+        }
+    }
+
+    pub fn ranged(held: &[u8], len: usize) -> Result<Option<(Served, usize)>, Refusal> {
+        let Some((&tag, rest)) = held.split_first() else {
+            return Ok(None);
+        };
+        match tag {
+            1 => Ok(rest
+                .get(..len)
+                .map(|body| (Served::Held(body.to_vec()), 1 + len))),
+            tag => Served::bare(tag, rest),
+        }
+    }
+
+    pub fn held(self) -> Result<Option<Vec<u8>>, Refusal> {
+        match self {
+            Served::Absent => Ok(None),
+            Served::Held(framed) => Ok(Some(framed)),
+            Served::Failed(refusal) => Err(refusal),
+        }
+    }
+
+    fn bare(tag: u8, rest: &[u8]) -> Result<Option<(Served, usize)>, Refusal> {
+        match tag {
+            0 => Ok(Some((Served::Absent, 1))),
+            2 => {
+                let Some((_, reason)) = prefixed(rest) else {
+                    return Ok(None);
+                };
+                let Some((_, sentence)) = prefixed(&rest[reason..]) else {
+                    return Ok(None);
+                };
+                let refusal = abi::decode(&rest[..reason + sentence])?;
+                Ok(Some((Served::Failed(refusal), 1 + reason + sentence)))
+            }
+            tag => Err(Refusal::new(
+                abi::reason::PROTOCOL,
+                format!("a blob answer's record opens with {tag}, not 0, 1 or 2"),
+            )),
+        }
+    }
+}
+
+fn prefixed(held: &[u8]) -> Option<(&[u8], usize)> {
+    let len = u32::from_le_bytes(*held.first_chunk::<4>()?) as usize;
+    let body = held.get(4..)?.get(..len)?;
+    Some((body, 4 + len))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]

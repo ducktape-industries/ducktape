@@ -693,14 +693,14 @@ impl Client {
         Ok(Box::pin(heights))
     }
 
-    pub async fn blobs(&self, ids: &[BlobId]) -> Result<Vec<Option<Vec<u8>>>> {
-        self.post(route::BLOBS, &ids).await
+    pub async fn blobs(&self, ids: &[BlobId]) -> Result<Vec<crate::wire::Served>> {
+        self.blob_stream(ids.to_vec()).await?.try_collect().await
     }
 
     pub async fn blob_stream(
         &self,
         ids: Vec<BlobId>,
-    ) -> Result<impl Stream<Item = Result<Option<Vec<u8>>>> + Send + use<>> {
+    ) -> Result<impl Stream<Item = Result<crate::wire::Served>> + Send + use<>> {
         answers(
             self.clone(),
             route::BLOBS,
@@ -713,7 +713,7 @@ impl Client {
     pub async fn blob_ranges(
         &self,
         ranges: &[(BlobId, u64, u64)],
-    ) -> Result<impl Stream<Item = Result<Option<Vec<u8>>>> + Send> {
+    ) -> Result<impl Stream<Item = Result<crate::wire::Served>> + Send> {
         let answer = Answer {
             layout: Layout::Ranges(ranges.iter().map(|(_, _, len)| *len).collect()),
             ..Answer::default()
@@ -1213,7 +1213,7 @@ async fn answers(
     route: &'static str,
     body: Vec<u8>,
     answer: Answer,
-) -> Result<impl Stream<Item = Result<Option<Vec<u8>>>> + Send> {
+) -> Result<impl Stream<Item = Result<crate::wire::Served>> + Send> {
     let body = bytes::Bytes::from(body);
     let asking = &client;
     let response = asking
@@ -1221,6 +1221,7 @@ async fn answers(
             let body = body.clone();
             async move {
                 let asked = (asking.read(asking.http.post(asking.url(route)), &used)).await?;
+                let asked = asked.header(crate::wire::OUTCOMES_HEADER, "1");
                 let response = asked.body(body).send().await?;
                 let status = response.status();
                 if status != StatusCode::OK {
@@ -1243,7 +1244,9 @@ struct Reading {
     answer: Answer,
 }
 
-async fn next_blob(reading: Option<Reading>) -> Option<(Result<Option<Vec<u8>>>, Option<Reading>)> {
+async fn next_blob(
+    reading: Option<Reading>,
+) -> Option<(Result<crate::wire::Served>, Option<Reading>)> {
     let mut reading = reading?;
     loop {
         match reading.answer.take() {
@@ -1275,7 +1278,7 @@ enum Layout {
 }
 
 enum Taken {
-    Blob(Option<Vec<u8>>),
+    Blob(crate::wire::Served),
     Wanting,
     Ended,
 }
@@ -1337,53 +1340,19 @@ impl Layout {
 }
 
 fn range_item(held: &[u8], len: u64) -> Result<Option<Item>> {
-    let Some((&tag, rest)) = held.split_first() else {
-        return Ok(None);
-    };
-    match tag {
-        0 => Ok(Some((None, 1))),
-        1 => {
-            let len = usize::try_from(len).map_err(|_| {
-                Error::Decode(Refusal::new(
-                    reason::PROTOCOL,
-                    "range length does not fit this platform",
-                ))
-            })?;
-            let Some(bytes) = rest.get(..len) else {
-                return Ok(None);
-            };
-            Ok(Some((Some(bytes.to_vec()), 1 + len)))
-        }
-        tag => Err(Error::Decode(Refusal::new(
+    let len = usize::try_from(len).map_err(|_| {
+        Error::Decode(Refusal::new(
             reason::PROTOCOL,
-            format!("range answer starts with {tag}, not an option tag"),
-        ))),
-    }
+            "range length does not fit this platform",
+        ))
+    })?;
+    crate::wire::Served::ranged(held, len).map_err(Error::Decode)
 }
 
-type Item = (Option<Vec<u8>>, usize);
+type Item = (crate::wire::Served, usize);
 
 fn item(held: &[u8]) -> Result<Option<Item>> {
-    let Some((&tag, rest)) = held.split_first() else {
-        return Ok(None);
-    };
-    match tag {
-        0 => Ok(Some((None, 1))),
-        1 => {
-            let Some(len) = rest.first_chunk::<4>() else {
-                return Ok(None);
-            };
-            let len = u32::from_le_bytes(*len) as usize;
-            let Some(framed) = rest[4..].get(..len) else {
-                return Ok(None);
-            };
-            Ok(Some((Some(framed.to_vec()), 5 + len)))
-        }
-        tag => Err(Error::Decode(Refusal::new(
-            reason::PROTOCOL,
-            format!("a blob answer's item opens with {tag}, not an option's tag"),
-        ))),
-    }
+    crate::wire::Served::framed(held).map_err(Error::Decode)
 }
 
 impl Error {

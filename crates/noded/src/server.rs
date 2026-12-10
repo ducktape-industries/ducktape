@@ -4,7 +4,7 @@ pub use traffic::HttpTraffic;
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use abi::Receipt;
@@ -711,46 +711,72 @@ async fn blob_get<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<Option<V
     match served(&ctx, id).await {
         Ok(Read::Bytes(framed)) => Reply::Answered(Some(framed)),
         Ok(Read::Unnamed) => Reply::Answered(None),
-        Ok(Read::Fetching) => Reply::Refused(Refusal::new(
-            reason::NOT_FOUND,
-            format!(
-                "this node does not hold blob {} yet; no member gave it, and the node keeps asking",
-                abi::hex(id.digest())
-            ),
-        )),
+        Ok(Read::Fetching) => Reply::Refused(unheld(id)),
         Err(error) => failed(error),
     }
 }
 
-async fn blobs<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Response {
+#[derive(Clone, Copy)]
+enum Records {
+    Outcomes,
+    Options,
+}
+
+impl Records {
+    fn asked(headers: &axum::http::HeaderMap) -> Records {
+        match headers.contains_key(node_client::wire::OUTCOMES_HEADER) {
+            true => Records::Outcomes,
+            false => Records::Options,
+        }
+    }
+
+    fn of(self, served: node_client::wire::Served) -> node_client::wire::Served {
+        use node_client::wire::Served;
+        match (self, served) {
+            (Records::Options, Served::Failed(_)) => Served::Absent,
+            (_, served) => served,
+        }
+    }
+}
+
+async fn blobs<E: Context>(
+    ctx: Ctx<E>,
+    headers: axum::http::HeaderMap,
+    Whole(body): Whole,
+) -> Response {
     let ids: Vec<BlobId> = match abi::decode(&body) {
         Ok(ids) => ids,
         Err(refusal) => return Reply::<()>::Refused(refusal).into_response(),
     };
-    let answer = pieces(ctx, ids).flat_map(futures::stream::iter);
+    let answer = pieces(ctx, ids, Records::asked(&headers))
+        .flat_map(futures::stream::iter)
+        .map(Ok::<_, std::convert::Infallible>);
     (StatusCode::OK, Body::from_stream(answer)).into_response()
 }
 
-async fn blobs_ranges<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Response {
+async fn blobs_ranges<E: Context>(
+    ctx: Ctx<E>,
+    headers: axum::http::HeaderMap,
+    Whole(body): Whole,
+) -> Response {
     let ranges: Vec<(BlobId, u64, u64)> = match abi::decode(&body) {
         Ok(ranges) => ranges,
         Err(refusal) => return Reply::<()>::Refused(refusal).into_response(),
     };
+    let records = Records::asked(&headers);
     let count = Bytes::copy_from_slice(&(ranges.len() as u32).to_le_bytes());
     let reads = futures::stream::iter(ranges).then(move |(id, offset, len)| {
         let ctx = ctx.clone();
         async move {
             let read =
                 served_with(&ctx, id, move |store| body_range(&store, id, offset, len)).await;
-            match read.map(Read::bytes) {
-                Ok(Some(bytes)) => vec![Ok(Bytes::from_static(&[1])), Ok(Bytes::from(bytes))],
-                other => encoded(other),
-            }
+            ranged(records.of(outcome(id, read)))
         }
     });
-    let answer = futures::stream::once(async move { vec![Ok(count)] })
+    let answer = futures::stream::once(async move { vec![count] })
         .chain(reads)
-        .flat_map(futures::stream::iter);
+        .flat_map(futures::stream::iter)
+        .map(Ok::<_, std::convert::Infallible>);
     (StatusCode::OK, Body::from_stream(answer)).into_response()
 }
 
@@ -777,36 +803,14 @@ fn body_range(
 fn pieces<E: Context>(
     ctx: Ctx<E>,
     ids: Vec<BlobId>,
-) -> impl futures::Stream<Item = Vec<crate::Result<Bytes>>> + Send + 'static {
+    records: Records,
+) -> impl futures::Stream<Item = Vec<Bytes>> + Send + 'static {
     let count = Bytes::copy_from_slice(&(ids.len() as u32).to_le_bytes());
-    let patient = Arc::new(AtomicBool::new(true));
-    let listed: Arc<[BlobId]> = ids.clone().into();
     let reads = futures::stream::iter(ids).then(move |id| {
         let ctx = ctx.clone();
-        let patient = patient.clone();
-        let listed = listed.clone();
-        async move { encoded(awaited(&ctx, id, &listed, &patient).await.map(Read::bytes)) }
+        async move { encoded(records.of(outcome(id, served(&ctx, id).await))) }
     });
-    futures::stream::once(async move { vec![Ok(count)] }).chain(reads)
-}
-
-async fn awaited<E: Context>(
-    ctx: &Ctx<E>,
-    id: BlobId,
-    listed: &[BlobId],
-    patient: &AtomicBool,
-) -> crate::Result<Read> {
-    let read = served(ctx, id).await?;
-    let fetching = matches!(read, Read::Fetching);
-    if !fetching || !patient.load(Ordering::Relaxed) {
-        return Ok(read);
-    }
-    let arrived = ctx.blobs().arrived(&id, listed, ctx.block_time()).await;
-    if !arrived {
-        patient.store(false, Ordering::Relaxed);
-        return Ok(read);
-    }
-    served(ctx, id).await
+    futures::stream::once(async move { vec![count] }).chain(reads)
 }
 
 struct Compressor {
@@ -814,7 +818,11 @@ struct Compressor {
     room: Vec<u8>,
 }
 
-async fn blobs_zstd<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Response {
+async fn blobs_zstd<E: Context>(
+    ctx: Ctx<E>,
+    headers: axum::http::HeaderMap,
+    Whole(body): Whole,
+) -> Response {
     let ids: Vec<BlobId> = match abi::decode(&body) {
         Ok(ids) => ids,
         Err(refusal) => return Reply::<()>::Refused(refusal).into_response(),
@@ -823,12 +831,12 @@ async fn blobs_zstd<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Response {
         Ok(compressor) => compressor,
         Err(error) => return failed::<()>(error).into_response(),
     };
-    let answer = compressed(pieces(ctx, ids), compressor);
+    let answer = compressed(pieces(ctx, ids, Records::asked(&headers)), compressor);
     (StatusCode::OK, Body::from_stream(answer)).into_response()
 }
 
 fn compressed(
-    pieces: impl futures::Stream<Item = Vec<crate::Result<Bytes>>> + Send + 'static,
+    pieces: impl futures::Stream<Item = Vec<Bytes>> + Send + 'static,
     compressor: Compressor,
 ) -> impl futures::Stream<Item = crate::Result<Bytes>> + Send + 'static {
     let mut batches = compression_batches(pieces).boxed();
@@ -836,13 +844,9 @@ fn compressed(
         let first = batches.next().await;
         futures::stream::unfold(Some((batches, compressor, first)), |state| async move {
             let (mut batches, compressor, held) = state?;
-            let Some(batch) = held else {
+            let Some(plain) = held else {
                 let last = settled(offload(move || compressor.finish()).await);
                 return Some((last.map(Bytes::from), None));
-            };
-            let plain = match batch {
-                Ok(plain) => plain,
-                Err(error) => return Some((Err(error), None)),
             };
             let (done, next) =
                 futures::join!(offload(move || compressor.compress(&plain)), batches.next(),);
@@ -858,8 +862,8 @@ fn compressed(
 }
 
 fn compression_batches(
-    pieces: impl futures::Stream<Item = Vec<crate::Result<Bytes>>> + Send + 'static,
-) -> impl futures::Stream<Item = crate::Result<Vec<Bytes>>> + Send + 'static {
+    pieces: impl futures::Stream<Item = Vec<Bytes>> + Send + 'static,
+) -> impl futures::Stream<Item = Vec<Bytes>> + Send + 'static {
     let input_size = zstd::zstd_safe::CCtx::in_size();
     futures::stream::unfold(Some(pieces.boxed()), move |state| async move {
         let mut pieces = state?;
@@ -867,22 +871,18 @@ fn compression_batches(
         let mut bytes = 0usize;
         while let Some(piece) = pieces.next().await {
             for part in piece {
-                let part = match part {
-                    Ok(part) => part,
-                    Err(error) => return Some((Err(error), None)),
-                };
                 bytes = bytes.saturating_add(part.len());
                 plain.push(part);
             }
             let ready = bytes >= input_size;
             if ready {
-                return Some((Ok(plain), Some(pieces)));
+                return Some((plain, Some(pieces)));
             }
         }
         if plain.is_empty() {
             return None;
         }
-        Some((Ok(plain), None))
+        Some((plain, None))
     })
 }
 
@@ -934,15 +934,6 @@ pub(crate) enum Read {
     Fetching,
 }
 
-impl Read {
-    pub(crate) fn bytes(self) -> Option<Vec<u8>> {
-        match self {
-            Read::Bytes(framed) => Some(framed),
-            Read::Unnamed | Read::Fetching => None,
-        }
-    }
-}
-
 pub(crate) async fn served<E: Context>(ctx: &Ctx<E>, id: BlobId) -> crate::Result<Read> {
     served_with(ctx, id, move |store| Ok(store.framed_once(&id)?)).await
 }
@@ -972,28 +963,59 @@ async fn served_with<E: Context>(
     Ok(framed.map_or(Read::Unnamed, Read::Bytes))
 }
 
-fn encoded(read: crate::Result<Option<Vec<u8>>>) -> Vec<crate::Result<Bytes>> {
-    let framed = match read {
-        Ok(Some(framed)) => framed,
-        Ok(None) => return vec![Ok(Bytes::from_static(&[0]))],
-        Err(error) => {
-            tracing::warn!(
-                target: "ducktape::http",
-                event = "blobs_cut",
-                %error,
-                reason = "blob_unread",
-                "a blob answer stops mid-stream: a blob it lists could not be read"
-            );
-            return vec![Err(error)];
+pub(crate) fn outcome(id: BlobId, read: crate::Result<Read>) -> node_client::wire::Served {
+    use node_client::wire::Served;
+    match read {
+        Ok(Read::Bytes(framed)) => Served::Held(framed),
+        Ok(Read::Unnamed) => Served::Absent,
+        Ok(Read::Fetching) => Served::Failed(unheld(id)),
+        Err(crate::Error::Io(error)) if error.kind() == std::io::ErrorKind::InvalidInput => {
+            Served::Failed(Refusal::new(reason::INVALID_INPUT, error.to_string()))
         }
+        Err(error) => Served::Failed(Refusal::new(
+            reason::CORRUPT,
+            format!(
+                "this node could not read blob {}: {error}",
+                abi::hex(id.digest())
+            ),
+        )),
+    }
+}
+
+fn unheld(id: BlobId) -> Refusal {
+    Refusal::new(
+        reason::NOT_FOUND,
+        format!(
+            "this node does not hold blob {} yet; no member gave it, and the node keeps asking",
+            abi::hex(id.digest())
+        ),
+    )
+}
+
+fn encoded(served: node_client::wire::Served) -> Vec<Bytes> {
+    use node_client::wire::Served;
+    let framed = match served {
+        Served::Held(framed) => framed,
+        other => return vec![Bytes::from(abi::encode(&other))],
     };
     let Ok(len) = u32::try_from(framed.len()) else {
-        let over = std::io::Error::other("a framed blob is longer than a u32 length says");
-        return vec![Err(over.into())];
+        let over = Refusal::new(
+            reason::CAPACITY,
+            "a framed blob is longer than a u32 length says",
+        );
+        return encoded(Served::Failed(over));
     };
     let mut head = vec![1];
     head.extend_from_slice(&len.to_le_bytes());
-    vec![Ok(Bytes::from(head)), Ok(Bytes::from(framed))]
+    vec![Bytes::from(head), Bytes::from(framed)]
+}
+
+fn ranged(served: node_client::wire::Served) -> Vec<Bytes> {
+    use node_client::wire::Served;
+    match served {
+        Served::Held(bytes) => vec![Bytes::from_static(&[1]), Bytes::from(bytes)],
+        other => vec![Bytes::from(abi::encode(&other))],
+    }
 }
 
 async fn blob_put<E: Context>(ctx: Ctx<E>, request: Request) -> Response {
@@ -2258,11 +2280,15 @@ mod tests {
 
     #[test]
     fn a_streamed_blob_answer_is_the_bytes_of_the_whole_one() {
-        let page = vec![Some(b"page 1\x00a".to_vec()), None, Some(Vec::new())];
+        let page = vec![
+            node_client::wire::Served::Held(b"page 1\x00a".to_vec()),
+            node_client::wire::Served::Absent,
+            node_client::wire::Served::Held(Vec::new()),
+        ];
         let mut streamed = (page.len() as u32).to_le_bytes().to_vec();
         for read in &page {
-            for part in encoded(Ok(read.clone())) {
-                streamed.extend_from_slice(&part.unwrap());
+            for part in encoded(read.clone()) {
+                streamed.extend_from_slice(&part);
             }
         }
         assert_eq!(streamed, abi::encode(&page));

@@ -75,7 +75,7 @@ async fn read_range(client: Client, leaves: Vec<Leaf>, to: PathBuf) -> Result<Ve
     let mut missing = Vec::new();
     for leaf in leaves {
         let answer = answers.next().await.ok_or(Error::Short)??;
-        let Some(framed) = answer else {
+        let Some(framed) = answer.held().map_err(Error::Refused)? else {
             missing.push(leaf);
             continue;
         };

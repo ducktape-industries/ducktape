@@ -3,6 +3,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
+use crate::wire::Served;
+
 async fn scripted(answers: Vec<(u16, Vec<u8>)>) -> (String, Arc<AtomicUsize>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -82,16 +84,24 @@ async fn a_refused_connection_and_a_busy_answer_are_the_node_away_and_a_500_or_4
     assert!(away(&Error::Short));
 }
 
-fn ranges(lengths: &[u64], bytes: Vec<u8>) -> impl Stream<Item = Result<Option<Vec<u8>>>> {
+fn ranges(lengths: &[u64], bytes: Vec<u8>) -> impl Stream<Item = Result<Served>> {
+    let answer = Answer {
+        layout: Layout::Ranges(lengths.iter().copied().collect()),
+        ..Answer::default()
+    };
+    read_bytewise(answer, bytes)
+}
+
+fn framed(bytes: Vec<u8>) -> impl Stream<Item = Result<Served>> {
+    read_bytewise(Answer::default(), bytes)
+}
+
+fn read_bytewise(answer: Answer, bytes: Vec<u8>) -> impl Stream<Item = Result<Served>> {
     let body: Body = Box::pin(futures::stream::iter(
         bytes
             .into_iter()
             .map(|byte| Ok(bytes::Bytes::from(vec![byte]))),
     ));
-    let answer = Answer {
-        layout: Layout::Ranges(lengths.iter().copied().collect()),
-        ..Answer::default()
-    };
     futures::stream::unfold(Some(Reading { body, answer }), next_blob)
 }
 
@@ -100,7 +110,14 @@ async fn ranges_decode_split_bytes_missing_and_empty_records_in_order() {
     let mut wire = 3u32.to_le_bytes().to_vec();
     wire.extend_from_slice(&[1, b'a', b'b', b'c', 0, 1]);
     let read: Vec<_> = ranges(&[3, 5, 0], wire).try_collect().await.unwrap();
-    assert_eq!(read, vec![Some(b"abc".to_vec()), None, Some(Vec::new())]);
+    assert_eq!(
+        read,
+        vec![
+            Served::Held(b"abc".to_vec()),
+            Served::Absent,
+            Served::Held(Vec::new())
+        ]
+    );
 }
 
 #[tokio::test]
@@ -109,7 +126,10 @@ async fn a_cut_retains_completed_records_and_reports_the_unfinished_range() {
     wire.extend_from_slice(&[1, b'a', 1, b'b']);
     let read = ranges(&[1, 2], wire);
     futures::pin_mut!(read);
-    assert_eq!(read.next().await.unwrap().unwrap(), Some(b"a".to_vec()));
+    assert_eq!(
+        read.next().await.unwrap().unwrap(),
+        Served::Held(b"a".to_vec())
+    );
     assert!(matches!(read.next().await, Some(Err(Error::Short))));
     assert!(read.next().await.is_none());
 }
@@ -123,8 +143,26 @@ async fn a_range_answer_refuses_a_different_count_or_an_unknown_tag() {
             .is_err()
     );
     let mut wire = 1u32.to_le_bytes().to_vec();
-    wire.push(2);
+    wire.push(3);
     assert!(ranges(&[0], wire).try_collect::<Vec<_>>().await.is_err());
+}
+
+#[tokio::test]
+async fn a_failed_record_carries_its_refusal_and_the_answer_goes_on_past_it() {
+    let failed = Served::Failed(Refusal::new(reason::NOT_FOUND, "not held here"));
+    let records = vec![
+        Served::Held(b"blob 1\0a".to_vec()),
+        failed.clone(),
+        Served::Absent,
+        Served::Held(Vec::new()),
+    ];
+    let read: Vec<_> = framed(abi::encode(&records)).try_collect().await.unwrap();
+    assert_eq!(read, records);
+    let mut wire = 2u32.to_le_bytes().to_vec();
+    wire.extend(abi::encode(&failed));
+    wire.extend_from_slice(&[1, b'x']);
+    let read: Vec<_> = ranges(&[0, 1], wire).try_collect().await.unwrap();
+    assert_eq!(read, vec![failed, Served::Held(b"x".to_vec())]);
 }
 
 #[test]

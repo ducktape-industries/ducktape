@@ -514,14 +514,17 @@ async fn fetched_all(served: &Served, ids: &[BlobId]) -> Result<Vec<Option<Blob>
     read_framed(ids, framed)
 }
 
-fn read_framed(ids: &[BlobId], framed: Vec<Option<Vec<u8>>>) -> Result<Vec<Option<Blob>>, Refusal> {
+fn read_framed(
+    ids: &[BlobId],
+    framed: Vec<node_client::wire::Served>,
+) -> Result<Vec<Option<Blob>>, Refusal> {
     let unread = |error: String| Refusal::new(reason::WRONG_STATE, error);
     if framed.len() != ids.len() {
         let short = format!("{} blobs answered for {}", framed.len(), ids.len());
         return Err(unread(short));
     }
-    let read = ids.iter().zip(framed).map(|(id, framed)| {
-        let Some(framed) = framed else {
+    let read = ids.iter().zip(framed).map(|(id, served)| {
+        let Some(framed) = served.held()? else {
             return Ok(None);
         };
         let kind = blob::parse(&framed).map(|(header, _)| header.kind);

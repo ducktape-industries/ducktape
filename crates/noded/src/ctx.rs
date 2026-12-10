@@ -268,10 +268,6 @@ impl<E: Context> Ctx<E> {
         Ok(operator.as_deref() == Some(signer))
     }
 
-    pub(crate) fn block_time(&self) -> std::time::Duration {
-        std::time::Duration::from_millis(self.daemon.network.cadence.block_time_ms())
-    }
-
     pub(crate) async fn metrics(self) -> Result<String> {
         let daemon = self.daemon;
         crate::offload(move || daemon.context.encode()).await

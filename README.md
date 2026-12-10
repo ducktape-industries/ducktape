@@ -1662,14 +1662,23 @@ store never ends a join and is never read. A re-adoption that ends writes its an
 restart starts marshal from the adopted head, which marshal's own archive
 may not reach. A read of
 such a blob (`/v1/blob/get`, `/v1/blobs`) asks every member once, or none
-when the node already asks in the background: if none gives it, `/v1/blob/get` refuses it as not found and `/v1/blobs` answers it as
-not served and goes on to the next id, while the node keeps asking in the
-background, one fetch per blob however many read it.
+when the node already asks in the background: if none gives it, `/v1/blob/get` refuses it as not found and `/v1/blobs` answers its
+record as below and goes on to the next id, while the node keeps asking in the
+background, one fetch per blob however many read it. Each record of a `/v1/blobs` answer
+(and of `/v1/blobs/zstd`, the same answer as one zstd stream) is `0` for a blob it does not
+serve or `1`, a little-endian u32 length and the framed blob. A request that carries the
+`ducktape-blob-outcomes` header (`node_client::wire::OUTCOMES_HEADER`) reads each record as a
+borsh `node_client::wire::Served` instead: `0` only for a blob nothing names, `1` as before,
+or `2` and a `Refusal` for a blob this node does not hold yet or could not read. core's
+node-client and git-remote-duck send it; a reader without it keeps the two-record form. The
+node never ends an answer early to say a blob failed.
 `POST /v1/blobs/ranges` takes a borsh list of `(BlobId, offset, length)` in
 blob-body bytes, not framed bytes. It applies the same readable/retained and
 fetching rules as whole-blob reads. The response is a little-endian u32 count,
-then each item is `0` when unavailable or `1` followed by exactly the requested
-number of body bytes. An out-of-body or overflowing range cuts the stream;
+then each item is `0` when the node does not serve it or `1` followed by exactly the requested
+number of body bytes. With the `ducktape-blob-outcomes` header, `0` is only a blob nothing
+names, and `2` and a `Refusal` is one the node does not hold yet, could not read, or whose
+range is out of its body or overflows (`invalid_input`);
 zero bytes at the end of a body is a valid range. Disk reads run off the RPC
 executor. `Client::blob_ranges` yields each decoded record before reading the
 next, so callers can retain completed records and resume unfinished ranges

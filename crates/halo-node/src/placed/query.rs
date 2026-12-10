@@ -164,7 +164,10 @@ async fn code_of(served: &Served, program: &str, head: u64) -> Result<Code, Refu
     }
     let ids = [id];
     let framed = (served.asked("blobs", || served.client.blobs(&ids)).await)
-        .map_err(|error| unread(error.to_string()))?;
+        .map_err(|error| unread(error.to_string()))?
+        .into_iter()
+        .map(node_client::wire::Served::held)
+        .collect::<Result<Vec<_>, Refusal>>()?;
     let module = joined(&ids, framed).map_err(unread)?;
     let code = (served.runtime.load(&module)).map_err(|fault| unread(fault.to_string()))?;
     compiled(served).insert(id, code.clone());

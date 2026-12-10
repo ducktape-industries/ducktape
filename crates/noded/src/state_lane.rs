@@ -183,7 +183,10 @@ impl Exchange for Source {
                     Ok(stream) => stream,
                     Err(error) => return Some((Err(error), (None, 0))),
                 };
-                let blob: Result<Option<Vec<u8>>> = read(&mut stream).await;
+                let blob = match read::<_, Option<Vec<u8>>>(&mut stream).await {
+                    Err(Error::Refused(_)) => Ok(None),
+                    read => read,
+                };
                 let next = blob.is_ok().then_some(Ok(stream));
                 Some((blob, (next, left - 1)))
             })
@@ -378,8 +381,8 @@ async fn blobs<E: crate::Context, S: AsyncRead + AsyncWrite + Unpin>(
     let ids: Vec<BlobId> = read(&mut *stream).await?;
     let ctx = Ctx::of(daemon)?;
     for id in ids {
-        let blob = crate::server::served(&ctx, id).await?.bytes();
-        write(&mut *stream, &Ok(blob)).await?;
+        let served = crate::server::outcome(id, crate::server::served(&ctx, id).await);
+        write(&mut *stream, &served.held()).await?;
     }
     stream.shutdown().await?;
     Ok(())

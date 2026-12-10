@@ -374,8 +374,8 @@ impl Source for Synced {
             .blobs(&[id])
             .await
             .map_err(|error| error.transient().unwrap_or("source_refused"))?;
-        match answers.as_mut_slice() {
-            [answer] => Ok(answer.take()),
+        match answers.pop() {
+            Some(answer) if answers.is_empty() => answer.held().map_err(|_| "source_unserved"),
             _ => Err("source_misanswered"),
         }
     }

@@ -3,16 +3,16 @@ use super::*;
 use std::sync::atomic::AtomicUsize;
 
 use futures::TryStreamExt as _;
+use node_client::wire::Served;
 
 #[tokio::test]
 async fn tiny_pieces_share_a_compression_job_and_keep_the_tail() {
     let input_size = zstd::zstd_safe::CCtx::in_size();
-    let pieces =
-        futures::stream::iter((0..=input_size).map(|_| vec![Ok(Bytes::from_static(&[0]))]));
+    let pieces = futures::stream::iter((0..=input_size).map(|_| vec![Bytes::from_static(&[0])]));
     let mut batches = compression_batches(pieces).boxed();
-    let first = batches.next().await.unwrap().unwrap();
+    let first = batches.next().await.unwrap();
     assert_eq!(first.len(), input_size);
-    let tail = batches.next().await.unwrap().unwrap();
+    let tail = batches.next().await.unwrap();
     assert_eq!(tail, vec![Bytes::from_static(&[0])]);
     assert!(batches.next().await.is_none());
 }
@@ -22,19 +22,16 @@ async fn a_batch_keeps_large_pieces_whole_and_stops_reading_at_the_input_goal() 
     let header = Bytes::from_static(&[1]);
     let body = Bytes::from(vec![7; zstd::zstd_safe::CCtx::in_size()]);
     let tail = Bytes::from_static(&[0]);
-    let pieces = vec![
-        vec![Ok(header.clone()), Ok(body.clone())],
-        vec![Ok(tail.clone())],
-    ];
+    let pieces = vec![vec![header.clone(), body.clone()], vec![tail.clone()]];
     let read = Arc::new(AtomicUsize::new(0));
     let observed = read.clone();
     let pieces = futures::stream::iter(pieces).inspect(move |_| {
         observed.fetch_add(1, Ordering::SeqCst);
     });
     let mut batches = compression_batches(pieces).boxed();
-    assert_eq!(batches.next().await.unwrap().unwrap(), vec![header, body]);
+    assert_eq!(batches.next().await.unwrap(), vec![header, body]);
     assert_eq!(read.load(Ordering::SeqCst), 1);
-    assert_eq!(batches.next().await.unwrap().unwrap(), vec![tail]);
+    assert_eq!(batches.next().await.unwrap(), vec![tail]);
     assert!(batches.next().await.is_none());
 }
 
@@ -42,9 +39,9 @@ async fn a_batch_keeps_large_pieces_whole_and_stops_reading_at_the_input_goal() 
 async fn compression_reads_only_when_polled_and_keeps_one_batch_ahead() {
     let input_size = zstd::zstd_safe::CCtx::in_size();
     let pieces = vec![
-        vec![Ok(Bytes::from(vec![1; input_size]))],
-        vec![Ok(Bytes::from(vec![2; input_size]))],
-        vec![Ok(Bytes::from(vec![3; input_size]))],
+        vec![Bytes::from(vec![1; input_size])],
+        vec![Bytes::from(vec![2; input_size])],
+        vec![Bytes::from(vec![3; input_size])],
     ];
     let read = Arc::new(AtomicUsize::new(0));
     let observed = read.clone();
@@ -60,23 +57,25 @@ async fn compression_reads_only_when_polled_and_keeps_one_batch_ahead() {
 }
 
 #[tokio::test]
-async fn blob_records_decode_in_order_across_batches_with_missing_and_repeated_blobs() {
+async fn blob_records_decode_in_order_across_batches_with_missing_failed_and_repeated_blobs() {
     let big = blob::frame(
         "part",
         &vec![7; zstd::zstd_safe::CCtx::in_size() + zstd::zstd_safe::CCtx::out_size()],
     )
     .unwrap();
-    let records = [
-        None,
-        Some(blob::frame("part", b"").unwrap()),
-        Some(big.clone()),
-        Some(big),
-        None,
+    let records = vec![
+        Served::Absent,
+        Served::Held(blob::frame("part", b"").unwrap()),
+        Served::Held(big.clone()),
+        Served::Failed(Refusal::new(reason::NOT_FOUND, "not held here")),
+        Served::Held(big),
+        Served::Absent,
     ];
     let count = Bytes::copy_from_slice(&(records.len() as u32).to_le_bytes());
-    let mut pieces = vec![vec![Ok(count)]];
-    pieces.extend(records.into_iter().map(|record| encoded(Ok(record))));
+    let mut pieces = vec![vec![count]];
+    pieces.extend(records.iter().cloned().map(encoded));
     let plain = plain_bytes(&pieces);
+    assert_eq!(abi::decode::<Vec<Served>>(&plain).unwrap(), records);
     let packed = packed(pieces).await;
     assert_eq!(zstd::decode_all(packed.as_slice()).unwrap(), plain);
 }
@@ -84,7 +83,7 @@ async fn blob_records_decode_in_order_across_batches_with_missing_and_repeated_b
 #[tokio::test]
 async fn an_empty_stream_and_an_empty_blob_answer_both_finish() {
     let count = Bytes::copy_from_slice(&0u32.to_le_bytes());
-    for pieces in [Vec::new(), vec![vec![Ok(count)]]] {
+    for pieces in [Vec::new(), vec![vec![count]]] {
         let plain = plain_bytes(&pieces);
         let packed = packed(pieces).await;
         assert!(!packed.is_empty());
@@ -92,29 +91,73 @@ async fn an_empty_stream_and_an_empty_blob_answer_both_finish() {
     }
 }
 
-#[tokio::test]
-async fn a_read_failure_ends_compression_without_reading_or_finishing_past_it() {
-    let full = vec![Ok(Bytes::from(vec![7; zstd::zstd_safe::CCtx::in_size()]))];
-    for prefix in [Vec::new(), full] {
-        let error = std::io::Error::from(std::io::ErrorKind::BrokenPipe);
-        let failed: Vec<crate::Result<Bytes>> = vec![Err(error.into())];
-        let pieces =
-            futures::stream::iter([prefix, failed]).chain(futures::stream::poll_fn(|_| {
-                panic!("a failed blob read ends the source stream")
-            }));
-        let mut answer = compressed(pieces, Compressor::new().unwrap()).boxed();
-        let error = loop {
-            let next = answer.next().await.unwrap();
-            if let Err(error) = next {
-                break error;
-            }
-        };
-        let crate::Error::Io(error) = error else {
-            panic!("the read failure keeps its I/O error");
-        };
-        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
-        assert!(answer.next().await.is_none());
+#[test]
+fn a_blob_the_node_cannot_serve_is_a_failed_record_and_only_an_unnamed_one_is_absent() {
+    let id = blob::id_of(abi::HashKind::Sha256, b"held elsewhere").unwrap();
+    assert_eq!(outcome(id, Ok(Read::Unnamed)), Served::Absent);
+    assert_eq!(
+        outcome(id, Ok(Read::Bytes(b"framed".to_vec()))),
+        Served::Held(b"framed".to_vec())
+    );
+    assert_eq!(outcome(id, Ok(Read::Fetching)), Served::Failed(unheld(id)));
+    let broken = std::io::Error::from(std::io::ErrorKind::BrokenPipe);
+    let Served::Failed(refusal) = outcome(id, Err(broken.into())) else {
+        panic!("a blob the node could not read is a failed record");
+    };
+    assert_eq!(refusal.reason, reason::CORRUPT);
+    let outside = std::io::Error::new(std::io::ErrorKind::InvalidInput, "beyond its body");
+    let Served::Failed(refusal) = outcome(id, Err(outside.into())) else {
+        panic!("a range outside its blob is a failed record");
+    };
+    assert_eq!(refusal.reason, reason::INVALID_INPUT);
+}
+
+#[test]
+fn only_a_reader_that_asks_for_outcomes_reads_a_failed_record_and_any_other_reads_it_absent() {
+    let failed = Served::Failed(Refusal::new(reason::NOT_FOUND, "not held here"));
+    let mut asking = axum::http::HeaderMap::new();
+    asking.insert(
+        node_client::wire::OUTCOMES_HEADER,
+        axum::http::HeaderValue::from_static("1"),
+    );
+    let stated = Records::asked(&asking);
+    let options = Records::asked(&axum::http::HeaderMap::new());
+    assert_eq!(stated.of(failed.clone()), failed);
+    assert_eq!(options.of(failed.clone()), Served::Absent);
+    for served in [Served::Absent, Served::Held(b"framed".to_vec())] {
+        assert_eq!(stated.of(served.clone()), served);
+        assert_eq!(options.of(served.clone()), served);
     }
+    let record = encoded(options.of(failed));
+    let old: Option<Vec<u8>> = abi::decode(&record[0]).unwrap();
+    assert_eq!(old, None);
+}
+
+#[test]
+fn a_range_record_carries_its_bytes_bare_and_a_failure_as_its_refusal() {
+    let failed = Served::Failed(Refusal::new(reason::INVALID_INPUT, "beyond its body"));
+    let mut wire = Vec::new();
+    for served in [
+        Served::Held(b"abc".to_vec()),
+        Served::Absent,
+        failed.clone(),
+    ] {
+        for part in ranged(served) {
+            wire.extend_from_slice(&part);
+        }
+    }
+    assert_eq!(
+        Served::ranged(&wire, 3).unwrap(),
+        Some((Served::Held(b"abc".to_vec()), 4))
+    );
+    assert_eq!(
+        Served::ranged(&wire[4..], 0).unwrap(),
+        Some((Served::Absent, 1))
+    );
+    assert_eq!(
+        Served::ranged(&wire[5..], 0).unwrap(),
+        Some((failed, wire.len() - 5))
+    );
 }
 
 #[test]
@@ -142,15 +185,15 @@ fn one_output_scratch_survives_empty_small_and_full_input_batches() {
     assert_eq!(zstd::decode_all(packed.as_slice()).unwrap(), plain);
 }
 
-fn plain_bytes(pieces: &[Vec<crate::Result<Bytes>>]) -> Vec<u8> {
+fn plain_bytes(pieces: &[Vec<Bytes>]) -> Vec<u8> {
     pieces
         .iter()
         .flatten()
-        .flat_map(|part| part.as_ref().unwrap().iter().copied())
+        .flat_map(|part| part.iter().copied())
         .collect()
 }
 
-async fn packed(pieces: Vec<Vec<crate::Result<Bytes>>>) -> Vec<u8> {
+async fn packed(pieces: Vec<Vec<Bytes>>) -> Vec<u8> {
     compressed(futures::stream::iter(pieces), Compressor::new().unwrap())
         .try_collect::<Vec<_>>()
         .await

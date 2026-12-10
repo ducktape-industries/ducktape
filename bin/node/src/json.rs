@@ -242,12 +242,18 @@ pub async fn codes(
     for ((program, code), kept) in programs.into_iter().zip(kept) {
         let told = match kept {
             Some(code) => Ok(code),
-            None => sections_in(&program, &code, fetched.next().flatten())
-                .inspect(|sections| {
-                    let _ = keep(&schemas, &code, &sections.schema);
-                    let _ = keep(&tools, &code, &sections.tools);
-                })
-                .map(|sections| sections.read(&program)),
+            None => match fetched
+                .next()
+                .map_or(Ok(None), node_client::wire::Served::held)
+            {
+                Ok(framed) => sections_in(&program, &code, framed)
+                    .inspect(|sections| {
+                        let _ = keep(&schemas, &code, &sections.schema);
+                        let _ = keep(&tools, &code, &sections.tools);
+                    })
+                    .map(|sections| sections.read(&program)),
+                Err(refusal) => Err(format!("{program}'s code: {refusal}")),
+            },
         };
         read.push((program, told));
     }
