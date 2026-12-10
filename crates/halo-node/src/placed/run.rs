@@ -974,7 +974,7 @@ async fn landed(served: &Served, placed: &Placed, payload: &[u8]) -> Result<Vec<
 fn unreached(own: &str, targets: &[String], target: &str) -> Option<String> {
     let reached = target == own || targets.iter().any(|named| named == target);
     (!reached).then(|| {
-        format!("{own}'s node code signs only for {own} and the programs its grants row names, and {target} is not one")
+        format!("{own}'s node code signs only for {own}, the names it had before a rename and the programs its grants row names, and {target} is not one")
     })
 }
 

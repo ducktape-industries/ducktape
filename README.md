@@ -774,7 +774,8 @@ the program's own view statement, the bytes a view's `key.sign` makes for it),
 `process` (a run confined by the sandbox: landlock or seatbelt), `workdir`
 (files inside the placement's folder, its `secrets/` left out), `submit` (a
 frame signed with the halo's key at its newest head, addressed to the
-placement's own program or a target its grants row names, any other refused
+placement's own program, a name a rename moved it from, or a target its grants
+row names, any other refused
 `unauthorized`, and `blobs`: bytes put as
 blobs the network holds, answered by their ids, for a frame that names them, and
 `land`: such a frame answered once a block applied it, with its output, or with

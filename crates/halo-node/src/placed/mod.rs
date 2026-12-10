@@ -37,7 +37,7 @@ use abi::chain::Layer;
 use abi::role::halo::{
     Capability, Event, GRANTS, MAX_PAGE, OPTIONAL, OWNER_GRANTS, Placement, PlacementId, SLOTS,
 };
-use abi::{AccountNumber, BlobId};
+use abi::{AccountNumber, BlobId, ProgramId};
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
 use futures::StreamExt as _;
@@ -415,6 +415,7 @@ impl Host {
         height: u64,
     ) -> std::result::Result<(BTreeMap<String, Slotted>, Reconciled), String> {
         let halo = self.halo().await?;
+        let renames = self.renames(height).await?;
         let mut listed = BTreeMap::new();
         let mut reconciled = Reconciled::Current;
         let mut after = None;
@@ -475,7 +476,7 @@ impl Host {
                 let offered = optional.get(&granted.slot.program);
                 let offered = offered.map_or(&[][..], Vec::as_slice);
                 let grants = granted.grants.granted(offered, &takes);
-                let targets = granted.grants.targets;
+                let targets = reachable(granted.grants.targets, &renames, &granted.slot.program);
                 let placement = granted.slot.placed(code, grants);
                 listed.insert(placement.program.clone(), Slotted { placement, targets });
             }
@@ -557,6 +558,26 @@ impl Host {
         let roles = run::held_roles(&self.served).await?;
         let halo = roles.get(abi::role::HALO).cloned();
         halo.ok_or_else(|| "the network's roles bind no halo program".to_owned())
+    }
+
+    async fn renames(
+        &self,
+        height: u64,
+    ) -> std::result::Result<BTreeMap<ProgramId, ProgramId>, String> {
+        let roles = run::held_roles(&self.served).await?;
+        let programs = roles.get(abi::role::PROGRAMS).cloned();
+        let programs = programs.ok_or_else(|| "the roles bind no programs program".to_owned())?;
+        let asked = abi::encode(&abi::kernel::programs::Read::Renames(height));
+        let answer = (self.served.client)
+            .ask(Layer::Confirmed, &programs, asked)
+            .await
+            .map_err(|error| error.to_string())?;
+        let reply: abi::kernel::programs::Reply =
+            abi::decode(&answer).map_err(|refusal| refusal.sentence)?;
+        match reply {
+            abi::kernel::programs::Reply::Renames(renames) => Ok(followed(renames)),
+            _ => Err("the programs role answered Renames with something else".to_owned()),
+        }
     }
 
     async fn load(
@@ -642,6 +663,22 @@ fn grants_served(
             _ => true,
         })
         .collect()
+}
+
+fn followed(renames: Vec<(ProgramId, ProgramId)>) -> BTreeMap<ProgramId, ProgramId> {
+    renames.into_iter().collect()
+}
+
+fn reachable(
+    targets: Vec<String>,
+    renames: &BTreeMap<ProgramId, ProgramId>,
+    program: &str,
+) -> Vec<String> {
+    let earlier = renames
+        .iter()
+        .filter(|(_, to)| *to == program)
+        .map(|(from, _)| from.clone());
+    targets.into_iter().chain(earlier).collect()
 }
 
 fn unaccepted(accepts: &[Capability], placement: &Placement) -> Vec<Capability> {
@@ -886,6 +923,28 @@ mod current_tests {
         assert_eq!(named, Path::new("/var/halo/placed/vps1"));
         let unnamed = folder(home, "exit", None).unwrap();
         assert_eq!(unnamed, Path::new("/var/halo/placed/exit"));
+    }
+
+    #[test]
+    fn a_renamed_programs_node_code_still_signs_under_each_name_it_had() {
+        let renames = followed(vec![
+            ("compute".to_owned(), "o/compute".to_owned()),
+            ("rank".to_owned(), "o/rank".to_owned()),
+        ]);
+        let renamed = reachable(vec!["blobs".to_owned()], &renames, "o/compute");
+        assert_eq!(renamed, ["blobs", "compute"]);
+        let unrenamed = reachable(vec!["blobs".to_owned()], &renames, "model");
+        assert_eq!(unrenamed, ["blobs"]);
+    }
+
+    #[test]
+    fn an_old_name_used_again_is_signed_for_only_by_the_program_the_kernel_follows_it_to() {
+        let renames = followed(vec![
+            ("a".to_owned(), "b".to_owned()),
+            ("a".to_owned(), "c".to_owned()),
+        ]);
+        assert_eq!(reachable(Vec::new(), &renames, "b"), Vec::<String>::new());
+        assert_eq!(reachable(Vec::new(), &renames, "c"), ["a"]);
     }
 
     #[test]
