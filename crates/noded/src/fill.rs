@@ -406,6 +406,10 @@ async fn settled<E: Context>(daemon: &Arc<Daemon<E>>, landed: BTreeSet<BlobId>) 
     }
 }
 
+fn view_is_current(viewed: u64, tip: u64) -> bool {
+    viewed >= tip
+}
+
 fn unnamed_in<E: Context>(view: &View<E>, ids: &BTreeSet<BlobId>, now: u64) -> Result<Vec<BlobId>> {
     let source = view.source();
     let unnamed = tokio::runtime::Handle::current().block_on(source.unnamed(ids, now))?;
@@ -426,8 +430,8 @@ impl<E: Context> Daemon<E> {
 
     pub fn unnamed_dropped(&self, _held: &crate::Held, ids: &BTreeSet<BlobId>) -> Result<bool> {
         let view = self.view()?;
-        let behind = view.tip().height < *self.tips.borrow();
-        if behind {
+        let current = view_is_current(view.tip().height, *self.tips.borrow());
+        if !current {
             return Ok(false);
         }
         for id in unnamed_in(&view, ids, self.now())? {
@@ -446,6 +450,15 @@ mod tests {
 
     fn id(n: u8) -> BlobId {
         BlobId::Sha256([n; 32])
+    }
+
+    #[test]
+    fn unnamed_blobs_are_dropped_only_from_a_view_at_the_tip() {
+        assert!(super::view_is_current(9, 9));
+        assert!(
+            !super::view_is_current(8, 9),
+            "the newest view lags the tip"
+        );
     }
 
     #[test]

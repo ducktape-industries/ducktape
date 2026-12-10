@@ -236,16 +236,24 @@ async fn unsigned_query<E: Context>(
         Ok(policy) => policy,
         Err(refusal) => return Ok(Err(refusal)),
     };
+    Ok(unsigned_asking(policy, target, payload))
+}
+
+fn unsigned_asking(
+    policy: QueryPolicy,
+    target: ProgramId,
+    payload: Vec<u8>,
+) -> Result<Asking, Refusal> {
     match policy {
-        QueryPolicy::Open => Ok(Ok(Asking {
+        QueryPolicy::Open => Ok(Asking {
             reader: Vec::new(),
             target,
             payload,
-        })),
-        QueryPolicy::Signed => Ok(Err(Refusal::new(
+        }),
+        QueryPolicy::Signed => Err(Refusal::new(
             reason::UNAUTHORIZED,
             "this network answers only signed queries",
-        ))),
+        )),
     }
 }
 

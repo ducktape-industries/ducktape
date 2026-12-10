@@ -868,6 +868,11 @@ fn adopt_unlocked(
     adopted
 }
 
+fn staged_asked(meta: &[u8], staged: &HashMap<BlobId, BTreeMap<u64, u64>>) -> Option<BlobId> {
+    let ask = abi::decode::<Ask>(meta).ok()?;
+    staged.contains_key(&ask.id).then_some(ask.id)
+}
+
 fn unlandable(
     staged: &mut HashMap<BlobId, BTreeMap<u64, u64>>,
     height: u64,
@@ -1396,18 +1401,14 @@ impl Inner {
     }
 
     async fn adopt_asked(self: &Arc<Self>, meta: &[u8]) {
-        let Ok(ask) = abi::decode::<Ask>(meta) else {
+        let Some(id) = staged_asked(meta, &self.staged_uploads()) else {
             return;
         };
-        let staged_here = self.staged_uploads().contains_key(&ask.id);
-        if !staged_here {
-            return;
-        }
         let adopter = self.clone();
         let adopting = tokio::task::spawn_blocking(move || {
-            let held = adopter.adopt_staged(&ask.id) && adopter.store.has(&ask.id);
+            let held = adopter.adopt_staged(&id) && adopter.store.has(&id);
             if held {
-                adopter.landed_staged(&ask.id);
+                adopter.landed_staged(&id);
             }
         });
         let _ = adopting.await;

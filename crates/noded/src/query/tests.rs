@@ -192,3 +192,17 @@ fn a_signed_query_wait_ends_when_the_applied_tip_stream_closes() {
         assert!(matches!(answered, Err(crate::Error::Stopped)));
     });
 }
+
+#[test]
+fn an_unsigned_query_reads_as_no_key_and_is_answered_only_while_the_network_opens_them() {
+    let Ok(asking) = unsigned_asking(QueryPolicy::Open, "probe".into(), vec![1]) else {
+        panic!("an open network answers it");
+    };
+    assert!(asking.reader.is_empty(), "it reads as no key");
+    assert_eq!(asking.target, "probe");
+    assert_eq!(asking.payload, [1]);
+    let Err(refused) = unsigned_asking(QueryPolicy::Signed, "probe".into(), vec![1]) else {
+        panic!("a network that answers only signed queries refuses it");
+    };
+    assert_eq!(refused.reason, reason::UNAUTHORIZED);
+}

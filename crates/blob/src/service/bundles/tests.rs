@@ -2,7 +2,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Mutex;
 
-use super::super::{Adopting, Due, Local, State, adopt_unlocked, held_here, unlandable};
+use super::super::{
+    Adopting, Ask, Due, Local, State, adopt_unlocked, held_here, staged_asked, unlandable,
+};
 use super::Tally;
 use crate::contract::{Bundle, Custody, Entry};
 use crate::{Blobs, frame};
@@ -324,4 +326,14 @@ fn a_second_adopt_waits_for_the_copy_in_flight_and_answers_its_outcome() {
             "true once the blob is held"
         );
     });
+}
+
+#[test]
+fn a_member_asked_for_a_blob_it_has_staged_adopts_that_one_and_no_other() {
+    let ids: Vec<_> = entries(2).into_iter().map(|entry| entry.id).collect();
+    let staged = HashMap::from([(ids[0], BTreeMap::from([(0, 2)]))]);
+    let ask = |id| abi::encode(&Ask { id, offset: 0 });
+    assert_eq!(staged_asked(&ask(ids[0]), &staged), Some(ids[0]));
+    assert_eq!(staged_asked(&ask(ids[1]), &staged), None, "not staged here");
+    assert_eq!(staged_asked(&[0xff], &staged), None, "no ask");
 }

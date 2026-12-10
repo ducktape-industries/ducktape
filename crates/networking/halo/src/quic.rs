@@ -391,6 +391,44 @@ mod tests {
 
     use super::*;
 
+    fn admit(members: &Arc<Members>, expected: Option<u64>) -> Admit {
+        Admit {
+            members: members.clone(),
+            expected: expected.map(|seed| PrivateKey::from_seed(seed).public_key()),
+            algorithms: provider().signature_verification_algorithms,
+        }
+    }
+
+    fn cert(seed: u64) -> CertificateDer<'static> {
+        certified(&PrivateKey::from_seed(seed)).unwrap().cert
+    }
+
+    #[test]
+    fn a_dial_admits_only_the_seated_key_it_dialed_and_an_answer_any_node_key() {
+        let members = Arc::new(Members::default());
+        members.seat([crate::members::Seat {
+            key: PrivateKey::from_seed(1).public_key(),
+            halo: None,
+            https: None,
+            validator: true,
+        }]);
+        let dialing = admit(&members, Some(1));
+        assert!(dialing.admitted(&cert(1)).is_ok());
+        assert!(
+            dialing.admitted(&cert(2)).is_err(),
+            "another key than the one dialed"
+        );
+        let unseated = admit(&members, Some(3));
+        assert!(
+            unseated.admitted(&cert(3)).is_err(),
+            "a key no member holds"
+        );
+        let answering = admit(&members, None);
+        assert!(answering.admitted(&cert(4)).is_ok());
+        let keyless = CertificateDer::from(vec![1, 2, 3]);
+        assert!(answering.admitted(&keyless).is_err(), "no node key in it");
+    }
+
     #[test]
     fn a_node_key_certificate_names_its_key() {
         let identity = PrivateKey::from_seed(7);

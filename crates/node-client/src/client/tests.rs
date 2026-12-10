@@ -392,3 +392,28 @@ fn keepalives_to(peer: std::net::SocketAddr) -> Vec<(bool, Duration, Duration)> 
         })
         .collect()
 }
+
+fn landed_receipt(program: &str) -> Receipt {
+    Receipt {
+        program: program.into(),
+        outcome: abi::Outcome::Applied { output: vec![1] },
+        events: Vec::new(),
+        nested: Vec::new(),
+    }
+}
+
+#[test]
+fn a_landing_answers_the_block_that_carries_the_frame_and_ages_out_past_its_window() {
+    let last = 10;
+    assert!(matches!(landing(4, last, None), Landing::Waiting));
+    let Landing::Carried(carried) = landing(5, last, Some(landed_receipt("counter"))) else {
+        panic!("the carrying block answers");
+    };
+    assert_eq!(carried.program, "counter");
+    let at_the_edge = landing(last, last, Some(landed_receipt("counter")));
+    assert!(
+        matches!(at_the_edge, Landing::Carried(_)),
+        "its window's last block"
+    );
+    assert!(matches!(landing(last, last, None), Landing::AgedOut));
+}

@@ -55,3 +55,19 @@ fn a_packed_block_holds_the_frames_it_was_given() {
     let block = Block::packed(PARENT, 12, [frame.clone()]);
     assert_eq!(block.frames[0].as_ptr(), frame.as_ptr());
 }
+
+#[test]
+fn a_block_follows_its_parent_only_dated_no_earlier_and_within_what_a_block_carries() {
+    let parent = sealed(vec![]);
+    let child = |time, frames| Block::next(parent.tip(), time, frames);
+    assert!(child(11, vec![]).follows(&parent), "the parent's own time");
+    assert!(child(12, vec![]).follows(&parent));
+    assert!(
+        !child(10, vec![]).follows(&parent),
+        "dated before its parent"
+    );
+    let fits = child(12, vec![vec![1; super::BLOCK_BYTES - 64]]);
+    assert!(fits.follows(&parent));
+    let over = child(12, vec![vec![1; super::BLOCK_BYTES]]);
+    assert!(!over.follows(&parent), "larger than a block carries");
+}

@@ -47,7 +47,7 @@ use crate::pool::{self, Offer, Pooling};
 use crate::relay::{self, Relay};
 use crate::transport;
 use crate::view::{Current, Facts, View, Views};
-use crate::writer::{Command, Hold, Writer};
+use crate::writer::{Command, Hold, Inbox, Writer};
 use crate::{Client, Context, Daemon, Error, Logs, Result, millis};
 use crate::{Descriptor, Founding, Workspace};
 
@@ -1320,7 +1320,7 @@ impl<E: Context> Chain for Participant<E> {
 struct Writing<E: Context> {
     daemon: Arc<Daemon<E>>,
     node: Node<E>,
-    commands: mpsc::UnboundedReceiver<Command>,
+    commands: Inbox,
     consensus: Option<Consensus<E>>,
     tracker: Tracker,
     tally: Tally,
@@ -1657,10 +1657,10 @@ async fn write<E: Context>(
     }
 }
 
-async fn next<D, C>(
+async fn next<D, C, S: futures::Stream<Item = C> + Unpin>(
     filling: &mut Option<futures::channel::oneshot::Receiver<()>>,
     deliveries: &mut Option<mpsc::UnboundedReceiver<D>>,
-    commands: &mut mpsc::UnboundedReceiver<C>,
+    commands: &mut S,
 ) -> Event<D, C> {
     if let Some(waiting) = filling {
         return tokio::select! {
@@ -1749,7 +1749,6 @@ async fn asked<E: Context>(tally: &mut Tally, clock: &E, command: Option<Command
     let Some(command) = command else {
         return Flow::Unasked;
     };
-    tally.queued.dec();
     let mut lap = Lap::start(clock);
     let flow = match command {
         Command::Hold(hold) => held(hold).await,
@@ -2379,6 +2378,34 @@ mod tests {
     use std::time::Duration;
 
     use futures::channel::mpsc;
+
+    fn listen(live: Option<std::net::SocketAddr>) -> super::Listen {
+        let any = "127.0.0.1:0".parse().unwrap();
+        super::Listen {
+            p2p: any,
+            http: any,
+            tls: None,
+            halo: any,
+            live,
+        }
+    }
+
+    #[test]
+    fn a_node_whose_live_socket_is_taken_names_it_and_does_not_start() {
+        let taken = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let at = taken.local_addr().unwrap();
+        let Err(crate::Error::Address(said)) = listen(Some(at)).bind() else {
+            panic!("a taken live socket refuses the start");
+        };
+        assert!(said.starts_with(&format!("--live {at}: ")), "{said}");
+    }
+
+    #[test]
+    fn a_node_run_without_live_binds_no_live_socket() {
+        assert!(listen(None).bind().unwrap().live.is_none());
+        let live = Some("127.0.0.1:0".parse().unwrap());
+        assert!(listen(live).bind().unwrap().live.is_some());
+    }
 
     use abi::Outcome;
 

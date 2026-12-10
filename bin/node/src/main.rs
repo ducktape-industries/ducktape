@@ -1833,29 +1833,34 @@ async fn membership(
         payload.clone(),
     );
     let (height, receipt) = client.land(&frame).await.sentence()?;
-    match receipt.outcome {
-        Outcome::Applied { output } => {
-            if let (
-                Some(_),
-                Some(Receipt {
-                    program,
-                    outcome: Outcome::Rejected(refusal),
-                    ..
-                }),
-            ) = (op["vote"].get("role"), receipt.nested.first())
-            {
-                return Err(format!(
-                    "refused at block {height}: {program}: {}: {}",
-                    refusal.reason, refusal.sentence
-                ));
-            }
-            Ok((height, valset.returned(role, &payload, &output)))
+    let role_vote = op["vote"].get("role").is_some();
+    let output = vote_landed(height, role_vote, receipt)?;
+    Ok((height, valset.returned(role, &payload, &output)))
+}
+
+fn vote_landed(height: u64, role_vote: bool, receipt: Receipt) -> Result<Vec<u8>, String> {
+    let output = match receipt.outcome {
+        Outcome::Applied { output } => output,
+        Outcome::Rejected(refusal) => {
+            return Err(format!(
+                "refused at block {height}: {}: {}",
+                refusal.reason, refusal.sentence
+            ));
         }
-        Outcome::Rejected(refusal) => Err(format!(
-            "refused at block {height}: {}: {}",
-            refusal.reason, refusal.sentence
-        )),
-    }
+    };
+    let enacted = receipt.nested.into_iter().next().filter(|_| role_vote);
+    let Some(Receipt {
+        program,
+        outcome: Outcome::Rejected(refusal),
+        ..
+    }) = enacted
+    else {
+        return Ok(output);
+    };
+    Err(format!(
+        "refused at block {height}: {program}: {}: {}",
+        refusal.reason, refusal.sentence
+    ))
 }
 
 struct Motion {
@@ -2349,6 +2354,61 @@ mod tests {
         ArtifactSettings, Cli, ConsensusSettings, CpuList, LoadSettings, ProgramsVote, Settings,
         Verb, VoteVerb, WalletVerb, halo_bound,
     };
+
+    fn receipt(program: &str, outcome: abi::Outcome, nested: Vec<abi::Receipt>) -> abi::Receipt {
+        abi::Receipt {
+            program: program.into(),
+            outcome,
+            events: Vec::new(),
+            nested,
+        }
+    }
+
+    fn applied() -> abi::Outcome {
+        abi::Outcome::Applied { output: vec![7] }
+    }
+
+    fn refused() -> abi::Outcome {
+        abi::Outcome::Rejected(abi::Refusal::new("invalid_input", "the op does not read"))
+    }
+
+    #[test]
+    fn a_role_vote_whose_enacted_op_is_refused_fails_naming_its_block_program_and_refusal() {
+        let enacted = receipt(
+            "valset",
+            applied(),
+            vec![receipt("chat", refused(), vec![])],
+        );
+        assert_eq!(
+            super::vote_landed(12, true, enacted),
+            Err("refused at block 12: chat: invalid_input: the op does not read".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_vote_that_applies_answers_its_output_and_a_refused_vote_its_refusal() {
+        let carried = receipt(
+            "valset",
+            applied(),
+            vec![receipt("chat", applied(), vec![])],
+        );
+        assert_eq!(super::vote_landed(12, true, carried), Ok(vec![7]));
+        let member = receipt(
+            "valset",
+            applied(),
+            vec![receipt("chat", refused(), vec![])],
+        );
+        assert_eq!(
+            super::vote_landed(12, false, member),
+            Ok(vec![7]),
+            "a membership vote enacts no role op"
+        );
+        let refused_vote = receipt("valset", refused(), vec![]);
+        assert_eq!(
+            super::vote_landed(12, true, refused_vote),
+            Err("refused at block 12: invalid_input: the op does not read".to_owned())
+        );
+    }
 
     #[test]
     fn a_registered_halo_address_refuses_a_bind_only_host_and_run_binds_one() {

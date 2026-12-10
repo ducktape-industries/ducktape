@@ -1,5 +1,4 @@
 use abi::Root;
-use commonware_consensus::simplex::scheme::ed25519::Scheme;
 use commonware_consensus::types::Height;
 use commonware_cryptography::certificate::Scheme as _;
 use commonware_cryptography::ed25519::PublicKey;
@@ -137,17 +136,26 @@ where
         root: Root,
         validators: &[Vec<u8>],
     ) -> Result<Standing, Error> {
-        let epoch = self.network.epoch_after(tip.height);
+        let Seat {
+            epoch,
+            first,
+            settled,
+        } = seat_after(&self.network, tip, root);
         let validators = validators_of(validators).ok_or(Error::Validators { epoch })?;
         self.roster.seat(epoch, validators);
-        let opening = opening(&self.marshal, &self.network, epoch, tip, root).await;
+        let required = opened(&self.marshal, &self.network, epoch.checked_sub(1)).await;
+        let opening = Opening {
+            first,
+            settled,
+            required,
+        };
         let standing = self.engine(epoch, tip, opening).await?;
         let _ = self.seats.unbounded_send(Signal::Seated(epoch));
         Ok(standing)
     }
 
     async fn engine(&mut self, epoch: u64, tip: Tip, opening: Opening) -> Result<Standing, Error> {
-        let Some((scheme, standing)) = self.seat_in(epoch) else {
+        let Some((scheme, standing)) = self.roster.standing(epoch) else {
             self.engine = None;
             self.votes.clear();
             return Ok(Standing::Follower);
@@ -190,35 +198,26 @@ where
             .ok_or(Error::Previous { epoch })?;
         Ok(Some(previous))
     }
-
-    fn seat_in(&self, epoch: u64) -> Option<(Scheme, Standing)> {
-        if let Some(signer) = self.roster.scheme(epoch) {
-            return Some((signer, Standing::Validator));
-        }
-        let verifier = self.roster.verifier(epoch)?;
-        let seats_someone = !verifier.participants().is_empty();
-        seats_someone.then_some((verifier, Standing::Follower))
-    }
 }
 
-async fn opening(
-    marshal: &MarshalMailbox,
-    network: &Network,
+struct Seat {
     epoch: u64,
-    tip: Tip,
-    root: Root,
-) -> Opening {
+    first: u64,
+    settled: Option<Settled>,
+}
+
+fn seat_after(network: &Network, tip: Tip, root: Root) -> Seat {
+    let epoch = network.epoch_after(tip.height);
     let first = network.first(epoch);
     let floored_on_the_close = tip.height + 1 == first;
     let settled = floored_on_the_close.then_some(Settled {
         height: tip.height,
         root: root.0,
     });
-    let required = opened(marshal, network, epoch.checked_sub(1)).await;
-    Opening {
+    Seat {
+        epoch,
         first,
         settled,
-        required,
     }
 }
 
@@ -229,4 +228,47 @@ async fn opened(marshal: &MarshalMailbox, network: &Network, epoch: Option<u64>)
     let first = Height::new(network.first(epoch));
     let previous = marshal.get_block(first).await;
     required_after(previous.as_ref())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::{Cadence, Timeouts};
+
+    fn network() -> Network {
+        let cadence = Cadence::new(Duration::from_millis(1000), Timeouts::default()).unwrap();
+        Network {
+            epoch_length: 10,
+            cadence,
+        }
+    }
+
+    fn tip(height: u64) -> Tip {
+        Tip {
+            height,
+            id: [height as u8; 32],
+        }
+    }
+
+    fn seated(height: u64) -> (u64, u64, Option<Settled>) {
+        let seat = seat_after(&network(), tip(height), Root([4; 32]));
+        (seat.epoch, seat.first, seat.settled)
+    }
+
+    #[test]
+    fn a_node_restarted_mid_epoch_seats_the_epoch_its_tip_is_in_with_no_record_to_open_on() {
+        assert_eq!(seated(14), (1, 10, None));
+        assert_eq!(seated(10), (1, 10, None), "the epoch's first block");
+    }
+
+    #[test]
+    fn a_node_on_an_epochs_last_block_seats_the_next_epoch_opening_on_that_blocks_root() {
+        let settled = Settled {
+            height: 19,
+            root: [4; 32],
+        };
+        assert_eq!(seated(19), (2, 20, Some(settled)));
+    }
 }

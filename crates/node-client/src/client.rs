@@ -391,12 +391,11 @@ impl Client {
         let last = submission.anchor.height + ANCHOR_WINDOW;
         while let Some(change) = blocks.next().await {
             let height = change?.height;
-            if let Some(receipt) = self.carried(height, &id).await? {
-                return Ok((height, receipt));
-            }
-            let aged_out = height >= last;
-            if aged_out {
-                return Err(Error::Unlanded);
+            let carried = self.carried(height, &id).await?;
+            match landing(height, last, carried) {
+                Landing::Carried(receipt) => return Ok((height, receipt)),
+                Landing::AgedOut => return Err(Error::Unlanded),
+                Landing::Waiting => {}
             }
         }
         Err(Error::Closed)
@@ -1500,6 +1499,23 @@ fn built(body: &[u8]) -> Option<String> {
 
 mod read;
 pub use read::Leaf;
+
+enum Landing {
+    Carried(Receipt),
+    AgedOut,
+    Waiting,
+}
+
+fn landing(height: u64, last: u64, carried: Option<Receipt>) -> Landing {
+    if let Some(receipt) = carried {
+        return Landing::Carried(receipt);
+    }
+    let aged_out = height >= last;
+    if aged_out {
+        return Landing::AgedOut;
+    }
+    Landing::Waiting
+}
 
 #[cfg(test)]
 mod tests;

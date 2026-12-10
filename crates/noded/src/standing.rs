@@ -47,6 +47,20 @@ enum Seeded {
     Cut(Flow),
 }
 
+enum Owes<R> {
+    Writes,
+    Nothing,
+    Seed(R),
+}
+
+fn owes<R>(seed: Seed, reading: Option<R>) -> Owes<R> {
+    match (seed, reading) {
+        (Seed::Given, _) => Owes::Writes,
+        (Seed::Owed, None) => Owes::Nothing,
+        (Seed::Owed, Some(reading)) => Owes::Seed(reading),
+    }
+}
+
 impl Follow {
     fn owed(&self) -> Seed {
         match self.seeds {
@@ -275,11 +289,10 @@ impl<E: Context> Socket<E> {
     }
 
     async fn seeded(&mut self, height: u64, reading: Option<Reading<E>>) -> Seeded {
-        if self.seed == Seed::Given {
-            return Seeded::Before;
-        }
-        let Some(reading) = reading else {
-            return Seeded::Unread;
+        let reading = match owes(self.seed, reading) {
+            Owes::Writes => return Seeded::Before,
+            Owes::Nothing => return Seeded::Unread,
+            Owes::Seed(reading) => reading,
         };
         for prefix in self.follow.prefixes.clone() {
             let mut from = Some(prefix.clone());
@@ -658,8 +671,55 @@ mod tests {
     use abi::{Refusal, reason};
     use host::{ReadSet, Written};
 
-    use super::{Asked, Ran, Standing, ran_refused};
-    use crate::wire::Outcome;
+    use abi::Entry;
+    use axum::extract::ws::Message;
+
+    use super::{
+        Asked, MOST_LISTED, Next, Owes, Ran, Seed, Standing, after_page, heard, owes, past,
+        ran_refused,
+    };
+    use crate::wire::{Outcome, Watch};
+
+    type E = commonware_runtime::tokio::Context;
+
+    #[test]
+    fn a_follow_owes_nothing_before_its_first_reading_its_seed_at_it_and_each_write_after() {
+        assert!(matches!(owes::<u64>(Seed::Owed, None), Owes::Nothing));
+        assert!(matches!(owes(Seed::Owed, Some(7)), Owes::Seed(7)));
+        assert!(matches!(owes(Seed::Given, Some(8)), Owes::Writes));
+        assert!(matches!(owes::<u64>(Seed::Given, None), Owes::Writes));
+    }
+
+    #[test]
+    fn a_seed_walks_a_prefix_page_by_page_up_to_the_first_key_past_it() {
+        assert_eq!(past(b"ab"), Some(b"ac".to_vec()));
+        assert_eq!(past(&[1, 0xff]), Some(vec![2]));
+        assert_eq!(past(&[0xff, 0xff]), None, "no key is past it");
+        let entry = |key: u8| Entry {
+            key: vec![key],
+            value: Vec::new(),
+        };
+        let short: Vec<Entry> = (0..3).map(entry).collect();
+        assert_eq!(after_page(&short), None, "a short page is the last");
+        let full: Vec<Entry> = (0..MOST_LISTED).map(|key| entry(key as u8)).collect();
+        let last = full.last().unwrap().key.clone();
+        assert_eq!(after_page(&full), Some([last.as_slice(), &[0]].concat()));
+    }
+
+    #[test]
+    fn a_frame_that_is_no_watch_is_malformed_and_a_close_ends_the_socket() {
+        let binary = |bytes: Vec<u8>| Some(Ok(Message::Binary(bytes.into())));
+        assert!(matches!(heard::<E>(binary(vec![0xff])), Next::Malformed));
+        let text = Some(Ok(Message::Text("watch".into())));
+        assert!(matches!(heard::<E>(text), Next::Malformed));
+        let dropped = abi::encode(&Watch::Drop { id: 3 });
+        assert!(matches!(heard::<E>(binary(dropped)), Next::Drop(3)));
+        assert!(matches!(
+            heard::<E>(Some(Ok(Message::Close(None)))),
+            Next::Ended
+        ));
+        assert!(matches!(heard::<E>(None), Next::Ended));
+    }
 
     fn standing() -> Standing {
         Standing {
