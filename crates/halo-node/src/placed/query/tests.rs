@@ -39,19 +39,6 @@ fn a_query_reads_a_blobs_slice_cut_at_its_end() {
     assert_eq!(super::sliced(None, 0, 4), None);
 }
 
-fn env(height: u64) -> abi::Env {
-    abi::Env {
-        network: b"network".to_vec(),
-        height,
-        time: height * 10,
-        me: "secrets".into(),
-        origin: abi::Origin::System,
-        sender: None,
-        roles: abi::Roles::default(),
-        cause: abi::Cause::Direct,
-    }
-}
-
 fn head(height: u64) -> Option<node_client::wire::Head> {
     Some(node_client::wire::Head {
         height,
@@ -61,25 +48,34 @@ fn head(height: u64) -> Option<node_client::wire::Head> {
 }
 
 #[tokio::test]
-async fn a_query_at_a_height_the_run_reached_reads_at_the_runs_head() {
-    let (_told, mut newest) = tokio::sync::watch::channel(None);
-    let at = super::reached(&mut newest, &env(9), 7).await.unwrap();
-    assert_eq!(at, env(9));
+async fn a_query_at_a_height_its_first_pin_reaches_reads_at_that_pin() {
+    let (_told, mut newest) = tokio::sync::watch::channel(head(9));
+    let pinning = super::reaching(&mut newest, 7, || async { Ok(9u64) }, |at: &u64| *at);
+    assert_eq!(pinning.await.unwrap(), 9);
 }
 
 #[tokio::test]
-async fn a_query_at_a_later_height_reads_at_the_first_head_reaching_it() {
-    let (told, mut newest) = tokio::sync::watch::channel(head(6));
-    let reached = tokio::spawn(async move { super::reached(&mut newest, &env(5), 7).await });
-    told.send(head(7)).unwrap();
-    let at = reached.await.unwrap().unwrap();
-    assert_eq!((at.height, at.time, at.me.as_str()), (7, 70, "secrets"));
+async fn a_query_at_a_later_height_pins_again_at_each_head_until_a_pin_reaches_it() {
+    let (told, mut newest) = tokio::sync::watch::channel(head(5));
+    let pins = std::sync::atomic::AtomicUsize::new(0);
+    let pin = || {
+        let asked = pins.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        async move { Ok([5u64, 7][asked]) }
+    };
+    let mut reaching = Box::pin(super::reaching(&mut newest, 7, pin, |at: &u64| *at));
+    assert!(futures::poll!(&mut reaching).is_pending());
+    told.send_replace(head(7));
+    assert_eq!(reaching.await.unwrap(), 7);
+    assert_eq!(pins.into_inner(), 2);
 }
 
 #[tokio::test]
-async fn a_query_at_a_height_no_head_reaches_is_refused_once_heads_stop() {
-    let (told, mut newest) = tokio::sync::watch::channel(head(6));
+async fn a_query_at_a_height_no_pin_reaches_is_refused_once_heads_stop() {
+    let (told, mut newest) = tokio::sync::watch::channel(head(5));
+    let pinning = super::reaching(&mut newest, 7, || async { Ok(5u64) }, |at: &u64| *at);
+    let mut reaching = Box::pin(pinning);
+    assert!(futures::poll!(&mut reaching).is_pending());
     drop(told);
-    let refused = super::reached(&mut newest, &env(5), 7).await.unwrap_err();
+    let refused = reaching.await.unwrap_err();
     assert_eq!(refused.reason, abi::reason::WRONG_STATE);
 }

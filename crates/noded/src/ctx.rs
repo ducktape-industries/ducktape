@@ -143,6 +143,33 @@ impl<E: Context> Ctx<E> {
         .await
     }
 
+    pub(crate) async fn pin(
+        &self,
+    ) -> Result<std::result::Result<(crate::view::Pinning<E>, crate::wire::Head), Refusal>> {
+        let height = self.view.tip().height;
+        let Some(head) = self.daemon.head(height).await? else {
+            let unkept = format!("this node keeps no block at {height}, the height its reads see");
+            return Ok(Err(Refusal::new(abi::reason::NOT_FOUND, unkept)));
+        };
+        let pin = rand_core::Rng::next_u64(&mut self.daemon.context.child("pin"));
+        let pinning = self.daemon.current.pins.pin(pin, self.view.clone());
+        Ok(Ok((pinning, head)))
+    }
+
+    pub(crate) async fn scan_pinned(
+        &self,
+        scan: crate::wire::PinnedScan,
+    ) -> Result<std::result::Result<Vec<abi::Entry>, Refusal>> {
+        let Some(view) = self.daemon.current.pins.view(scan.pin) else {
+            let unpinned = format!(
+                "this node holds no pin {}: its reader let it go, or the node restarted",
+                scan.pin
+            );
+            return Ok(Err(Refusal::new(abi::reason::NOT_FOUND, unpinned)));
+        };
+        crate::query::scan_pinned(view, scan.query, self.network_id(), || self.now()).await
+    }
+
     pub(crate) async fn play(
         &self,
         body: node::Body,

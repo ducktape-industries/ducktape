@@ -17,8 +17,8 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::wire::{
     Ask, BlockAsk, BlockRef, Blocks, Change, FactsAsk, FactsPage, Finalized, HaloSelf, Head,
-    Located, Network, Page, PartPut, Play, Pushed, Query, READ_HEADER, READ_PARAM, Status, Submit,
-    Submitted, TxAsk, TxPage, TxRange, activity, route,
+    Located, Network, Page, PartPut, Pinned, PinnedScan, Play, Pushed, Query, READ_HEADER,
+    READ_PARAM, Status, Submit, Submitted, TxAsk, TxPage, TxRange, activity, route,
 };
 use crate::{Error, Result};
 
@@ -432,28 +432,75 @@ impl Client {
     }
 
     pub async fn ask(&self, layer: Layer, target: &str, payload: Vec<u8>) -> Result<Vec<u8>> {
-        self.signed(route::QUERY, layer, target, payload).await
+        let query = |ask| abi::encode(&Query { layer, ask });
+        self.signed(route::QUERY, target, payload, query).await
     }
 
     pub async fn scan(&self, layer: Layer, target: &str, scan: &Scan) -> Result<Vec<Entry>> {
-        self.signed(route::SCAN, layer, target, abi::encode(scan))
+        let query = |ask| abi::encode(&Query { layer, ask });
+        self.signed(route::SCAN, target, abi::encode(scan), query)
+            .await
+    }
+
+    pub async fn pin(&self) -> Result<PinnedHead> {
+        let response = self
+            .answering(move |used| async move {
+                let asked = self
+                    .read(self.http.post(self.url(route::PIN)), &used)
+                    .await?;
+                let response = asked.send().await?;
+                let status = response.status();
+                if status != StatusCode::OK {
+                    let body = response.bytes().await?;
+                    return Err(unanswered(status, &body));
+                }
+                Ok(response)
+            })
+            .await?;
+        let mut held: Body = Box::pin(response.bytes_stream());
+        let mut read = Vec::new();
+        loop {
+            if let Some(pinned) = framed_pinned(&mut read) {
+                let pinned = pinned?;
+                return Ok(PinnedHead {
+                    pinned,
+                    _held: held,
+                });
+            }
+            match held.next().await {
+                Some(Ok(bytes)) => read.extend_from_slice(&bytes),
+                Some(Err(error)) => return Err(error.into()),
+                None => return Err(Error::Closed),
+            }
+        }
+    }
+
+    pub async fn scan_pinned(&self, pin: u64, target: &str, scan: &Scan) -> Result<Vec<Entry>> {
+        let pinned = |ask| {
+            let query = Query {
+                layer: Layer::Confirmed,
+                ask,
+            };
+            abi::encode(&PinnedScan { pin, query })
+        };
+        self.signed(route::SCAN_PINNED, target, abi::encode(scan), pinned)
             .await
     }
 
     async fn signed<T: BorshDeserialize>(
         &self,
         route: &str,
-        layer: Layer,
         target: &str,
         payload: Vec<u8>,
+        body: impl Fn(Ask) -> Vec<u8>,
     ) -> Result<T> {
+        let body = &body;
         self.answering(move |used| {
             let payload = payload.clone();
             async move {
                 let ask = self.asking(target, payload, &used).await?;
-                let body = abi::encode(&Query { layer, ask });
                 let asked = self.read(self.http.post(self.url(route)), &used).await?;
-                let response = asked.body(body).send().await?;
+                let response = asked.body(body(ask)).send().await?;
                 answered(response).await
             }
         })
@@ -1190,6 +1237,20 @@ fn unanswered(status: StatusCode, body: &[u8]) -> Error {
 }
 
 pub type Heights = std::pin::Pin<Box<dyn Stream<Item = Result<u64>> + Send>>;
+
+/// A head the node pinned for this client, held until this value is dropped.
+pub struct PinnedHead {
+    pub pinned: Pinned,
+    _held: Body,
+}
+
+fn framed_pinned(read: &mut Vec<u8>) -> Option<Result<Pinned>> {
+    let len = u32::from_le_bytes(*read.first_chunk::<4>()?) as usize;
+    let pinned = read.get(4..4 + len)?;
+    let parsed = abi::decode(pinned).map_err(Error::Decode);
+    read.drain(..4 + len);
+    Some(parsed)
+}
 
 fn framed_height(read: &mut Vec<u8>) -> Option<Result<u64>> {
     let len = u32::from_le_bytes(*read.first_chunk::<4>()?) as usize;

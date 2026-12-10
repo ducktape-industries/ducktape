@@ -6,7 +6,7 @@ use crate::DescriptorChain as _;
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
-use arc_swap::ArcSwapOption;
+use arc_swap::{ArcSwap, ArcSwapOption};
 
 use abi::{BlobId, ProgramId, Refusal};
 use bytes::Bytes;
@@ -203,8 +203,70 @@ impl<E: Context> Reading<E> {
 pub(crate) struct Current<E: Context> {
     pub(crate) views: ArcSwapOption<View<E>>,
     pub(crate) speculative: ArcSwapOption<Speculative<E>>,
+    pub(crate) pins: Arc<Pins<E>>,
     #[cfg(feature = "testkit")]
     pub(crate) checking_anchors: crate::testkit::Gate,
+}
+
+/// The views readers pinned, each by its pin, held until its reader lets it go or the node
+/// withdraws its views.
+pub(crate) struct Pins<E: Context> {
+    held: ArcSwap<BTreeMap<u64, Arc<View<E>>>>,
+    withdrawn: watch::Sender<bool>,
+}
+
+/// One reader's pin: dropping it lets its view go.
+pub(crate) struct Pinning<E: Context> {
+    pins: Arc<Pins<E>>,
+    pub(crate) pin: u64,
+}
+
+impl<E: Context> Pins<E> {
+    pub(crate) fn pin(self: &Arc<Self>, pin: u64, view: Arc<View<E>>) -> Pinning<E> {
+        self.held.rcu(|held| {
+            let mut held = BTreeMap::clone(held);
+            held.insert(pin, view.clone());
+            held
+        });
+        Pinning {
+            pins: self.clone(),
+            pin,
+        }
+    }
+
+    pub(crate) fn view(&self, pin: u64) -> Option<Arc<View<E>>> {
+        self.held.load().get(&pin).cloned()
+    }
+
+    fn let_go(&self, pin: u64) {
+        self.held.rcu(|held| {
+            let mut held = BTreeMap::clone(held);
+            held.remove(&pin);
+            held
+        });
+    }
+
+    fn withdraw(&self) {
+        self.held.store(Arc::default());
+        self.withdrawn.send_replace(true);
+    }
+}
+
+impl<E: Context> Pinning<E> {
+    pub(crate) fn held(self) -> impl futures::Stream<Item = std::io::Result<Bytes>> + Send {
+        let withdrawn = self.pins.withdrawn.subscribe();
+        futures::stream::unfold((self, withdrawn), |(pinning, mut withdrawn)| async move {
+            let _ = withdrawn.wait_for(|withdrawn| *withdrawn).await;
+            drop(pinning);
+            None
+        })
+    }
+}
+
+impl<E: Context> Drop for Pinning<E> {
+    fn drop(&mut self) {
+        self.pins.let_go(self.pin);
+    }
 }
 
 impl<E: Context> Current<E> {
@@ -212,6 +274,10 @@ impl<E: Context> Current<E> {
         Current {
             views: ArcSwapOption::empty(),
             speculative: ArcSwapOption::empty(),
+            pins: Arc::new(Pins {
+                held: ArcSwap::from_pointee(BTreeMap::new()),
+                withdrawn: watch::channel(false).0,
+            }),
             #[cfg(feature = "testkit")]
             checking_anchors: Default::default(),
         }
@@ -257,6 +323,7 @@ impl<E: Context> Current<E> {
     pub(crate) fn withdraw(&self) {
         self.views.store(None);
         self.speculative.store(None);
+        self.pins.withdraw();
     }
 }
 

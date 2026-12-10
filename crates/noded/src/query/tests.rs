@@ -206,3 +206,60 @@ fn an_unsigned_query_reads_as_no_key_and_is_answered_only_while_the_network_open
     };
     assert_eq!(refused.reason, reason::UNAUTHORIZED);
 }
+
+#[test]
+fn a_pinned_read_sees_the_view_its_pin_holds_while_a_newer_one_is_published() {
+    founded(|founded| async move {
+        let current = Current::new();
+        current.views.store(Some(founded.next.clone()));
+        let asking = VerifiedAsk::Unsigned {
+            target: "probe".into(),
+            payload: Vec::new(),
+        };
+        let at = At::Pinned(founded.first.clone());
+        let (view, reading) = viewed(at, &asking, Layer::Confirmed)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(view.tip(), founded.first.tip());
+        assert_eq!(reading.height(), founded.first.tip().height);
+        assert_ne!(current.view().unwrap().tip(), founded.first.tip());
+        let at = At::Pinned(founded.first.clone());
+        let preconfirmed = viewed(at, &asking, Layer::Preconfirmed).await.unwrap();
+        let Err(refused) = preconfirmed else {
+            panic!("a pinned read of the preconfirmed layer is refused");
+        };
+        assert_eq!(refused.reason, reason::INVALID_INPUT);
+    });
+}
+
+#[test]
+fn a_pin_holds_its_view_until_its_reader_lets_it_go() {
+    founded(|founded| async move {
+        let current = Current::new();
+        current.views.store(Some(founded.next.clone()));
+        let pinning = current.pins.pin(7, founded.first.clone());
+        let held = current.pins.view(7).expect("a held pin answers its view");
+        assert_eq!(held.tip(), founded.first.tip());
+        drop(pinning);
+        assert!(current.pins.view(7).is_none(), "a pin let go holds no view");
+    });
+}
+
+#[test]
+fn withdrawing_the_nodes_views_ends_every_held_pin() {
+    use futures::StreamExt as _;
+    founded(|founded| async move {
+        let current = Current::new();
+        current.views.store(Some(founded.next.clone()));
+        let pinning = current.pins.pin(7, founded.first.clone());
+        let mut held = Box::pin(pinning.held());
+        assert!(futures::poll!(held.next()).is_pending());
+        current.withdraw();
+        assert!(
+            held.next().await.is_none(),
+            "a withdrawn node ends its pins"
+        );
+        assert!(current.pins.view(7).is_none());
+    });
+}

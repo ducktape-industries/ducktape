@@ -6,7 +6,6 @@ mod tests;
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use abi::chain::Layer;
 use abi::role::halo::{QueryAsk, QueryAt, Row};
 use abi::{
     Blob, BlobHeader, BlobId, Cause, Entry, Env, HostOp, HostReply, Invocation, Origin,
@@ -15,13 +14,14 @@ use abi::{
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
 use futures::future::BoxFuture;
-use node_client::wire::Head;
+use node_client::PinnedHead;
+use node_client::wire::{Head, Pinned};
 use runtime::{Code, Host, Ran};
 use tokio::sync::watch;
 
-use super::run::{Served, fetched, proven_rows, unserved};
+use super::run::{Served, fetched, pinned_env, proven_rows, unserved};
 use crate::mesh::vouched::joined;
-use crate::{Patience, Seek, Sought};
+use crate::{Seek, Sought};
 
 pub(crate) const ROSTER: &str = "$programs";
 
@@ -32,9 +32,9 @@ pub(crate) async fn asked(served: &Served, at: &Env, payload: &[u8]) -> Result<V
         program,
         query: request,
     } = abi::decode(payload)?;
+    let pinned = served.pinned().await?;
     let call = ProgramCall::Query(request);
-    let asked = read(served, at, Vec::new(), asker(&served.key), program, call);
-    served.reading(at.height, asked).await
+    answered(served, at, &pinned.pinned, program, call).await
 }
 
 pub(crate) async fn asked_at(
@@ -48,35 +48,48 @@ pub(crate) async fn asked_at(
         query,
     } = abi::decode(payload)?;
     let mut newest = served.newest.subscribe();
-    let at = reached(&mut newest, at, height).await?;
+    let pinned_at = |pinned: &PinnedHead| pinned.pinned.head.height;
+    let pinned = reaching(&mut newest, height, || served.pinned(), pinned_at).await?;
     let call = ProgramCall::Query(query);
-    let asked = read(served, &at, Vec::new(), asker(&served.key), program, call);
-    served.reading(at.height, asked).await
+    answered(served, at, &pinned.pinned, program, call).await
 }
 
-async fn reached(
-    newest: &mut watch::Receiver<Option<Head>>,
+async fn answered(
+    served: &Served,
     at: &Env,
+    pinned: &Pinned,
+    program: ProgramId,
+    call: ProgramCall,
+) -> Result<Vec<u8>, Refusal> {
+    let env = pinned_env(at, pinned);
+    let asker = asker(&served.key);
+    let asked = read(served, &env, pinned, Vec::new(), asker, program, call);
+    served.reading(env.height, asked).await
+}
+
+async fn reaching<T, F>(
+    newest: &mut watch::Receiver<Option<Head>>,
     height: u64,
-) -> Result<Env, Refusal> {
-    if at.height >= height {
-        return Ok(at.clone());
-    }
-    let past = |told: &Option<Head>| told.is_some_and(|told| told.height >= height);
-    let told = match newest.wait_for(past).await {
-        Ok(told) => *told,
-        Err(_) => None,
-    };
-    match told {
-        Some(head) => Ok(Env {
-            height: head.height,
-            time: head.time,
-            ..at.clone()
-        }),
-        None => Err(Refusal::new(
-            reason::WRONG_STATE,
-            format!("this halo hears no more heads, and none reached {height}"),
-        )),
+    pin: impl Fn() -> F,
+    pinned_at: impl Fn(&T) -> u64,
+) -> Result<T, Refusal>
+where
+    F: std::future::Future<Output = Result<T, Refusal>>,
+{
+    loop {
+        newest.borrow_and_update();
+        let pinned = pin().await?;
+        let reaches = pinned_at(&pinned) >= height;
+        if reaches {
+            return Ok(pinned);
+        }
+        drop(pinned);
+        if newest.changed().await.is_err() {
+            return Err(Refusal::new(
+                reason::WRONG_STATE,
+                format!("this halo hears no more heads, and no pin reached {height}"),
+            ));
+        }
     }
 }
 
@@ -87,6 +100,7 @@ fn asker(key: &PrivateKey) -> Origin {
 fn read<'a>(
     served: &'a Served,
     at: &'a Env,
+    pinned: &'a Pinned,
     stack: Vec<ProgramId>,
     origin: Origin,
     program: ProgramId,
@@ -100,7 +114,7 @@ fn read<'a>(
                 format!("{program} is already answering a query on this stack"),
             ));
         }
-        let code = code_of(served, &program, at.height).await?;
+        let code = code_of(served, pinned, &program).await?;
         let env = Env {
             network: at.network.clone(),
             height: at.height,
@@ -116,6 +130,7 @@ fn read<'a>(
         let mut reading = Reading {
             served,
             at,
+            pinned,
             me: env.me.clone(),
             stack,
             response: Vec::new(),
@@ -141,17 +156,15 @@ fn compiled(served: &Served) -> MutexGuard<'_, BTreeMap<BlobId, Code>> {
         .unwrap_or_else(PoisonError::into_inner)
 }
 
-async fn code_of(served: &Served, program: &str, head: u64) -> Result<Code, Refusal> {
+async fn code_of(served: &Served, pinned: &Pinned, program: &str) -> Result<Code, Refusal> {
     let unread = |why: String| Refusal::new(reason::WRONG_STATE, why);
     let row = Seek {
         key: program.as_bytes().to_vec(),
         value: None,
     };
-    let sought = (served.light)
-        .seek(ROSTER, &[row], head, Patience::Waits)
-        .await
-        .map_err(unread)?;
+    let sought = served.sought_at(pinned, ROSTER, &[row]).await?;
     let Some(Sought::Written(value)) = sought.first() else {
+        let head = pinned.head.height;
         return Err(Refusal::new(
             reason::NOT_FOUND,
             format!("no program {program} runs at {head}"),
@@ -177,6 +190,7 @@ async fn code_of(served: &Served, program: &str, head: u64) -> Result<Code, Refu
 struct Reading<'a> {
     served: &'a Served,
     at: &'a Env,
+    pinned: &'a Pinned,
     me: ProgramId,
     stack: Vec<ProgramId>,
     response: Vec<u8>,
@@ -185,10 +199,7 @@ struct Reading<'a> {
 impl Reading<'_> {
     async fn got(&self, key: Vec<u8>) -> Result<Option<Vec<u8>>, Refusal> {
         let row = Seek { key, value: None };
-        let sought = (self.served.light)
-            .seek(&self.me, &[row], self.at.height, Patience::Waits)
-            .await
-            .map_err(|why| Refusal::new(reason::WRONG_STATE, why))?;
+        let sought = self.served.sought_at(self.pinned, &self.me, &[row]).await?;
         Ok(match sought.into_iter().next() {
             Some(Sought::Written(value)) => Some(value),
             Some(Sought::Missing) | None => None,
@@ -197,9 +208,7 @@ impl Reading<'_> {
 
     async fn scanned(&self, scan: Scan) -> Result<Vec<Entry>, Refusal> {
         let unread = |why: String| Refusal::new(reason::WRONG_STATE, why);
-        let read = || self.served.client.scan(Layer::Confirmed, &self.me, &scan);
-        let entries =
-            (self.served.asked("scan", read).await).map_err(|error| unread(error.to_string()))?;
+        let entries = self.served.scan_at(self.pinned, &self.me, &scan).await?;
         let limit = scan.limit.map_or(usize::MAX, |limit| limit as usize);
         let rows: Vec<Row> = (entries.into_iter())
             .filter(|entry| scan.admits(&entry.key))
@@ -220,6 +229,7 @@ impl Reading<'_> {
         read(
             self.served,
             self.at,
+            self.pinned,
             self.stack.clone(),
             origin,
             program,

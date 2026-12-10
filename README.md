@@ -853,20 +853,26 @@ rules, and a run it starts read and stopped only within that scope). Every place
 for a proof (`prove`), read blobs by id in one ask of its node (`blobs.read`,
 each answered as its kind and bytes, or none where its node holds none), and
 ask any program a query (`query`), run on the halo
-as the kernel runs it, over the roster's code and rows proven at the run's
-head and asked as the halo's key, the signer of the frames it signs, or the
+as the kernel runs it, over the roster's code and rows read at a head it pins
+and asked as the halo's key, the signer of the frames it signs, or the
 same at a head no lower than a height it names (`query.at`, a borsh
-`halo::QueryAt`: a run whose head is below it waits on the halo's head watch
-for the first head at or past it, as a lane server answering a peer that read
+`halo::QueryAt`: a pin below it is let go and the halo pins again at each head
+its node tells until one reaches it, as a lane server answering a peer that read
 at a newer head does), and `hold`
 the placement, answered once no other run of it holds it and held until the run
 ends, while the halo hands the placement no head (the next head's `since`
 covers the heights between). Its own rows it reads directly: its query
 is a borsh `abi::Scan` of a program's rows, which the halo pages at
-`halo::MAX_PAGE`, asks a member's `/v1/scan` for, and answers as `halo::Rows`
+`halo::MAX_PAGE`, asks its node's `/v1/scan/pinned` for at the step's pin, and answers as `halo::Rows`
 holding only the rows in the range its light node proves, with where the next
-page starts. While a run runs, from its start to its end (every step of it
-reads at the head it started at), while a `query` it asks is answered, and while
+page starts. Before each step of a run, its start and every resume, the halo pins
+its node's head (`/v1/pin`, below) and hands the step an `Env` whose height and
+time are that block's; every row the step reads is read at the pinned head, so
+the step's env and its reads are one head, and the pin ends when the step ends.
+A `query` or `query.at` the step awaits pins a head of its own, which its
+query's env names. A node that serves no pins refuses the pin, and the run ends
+with that refusal. While a run runs, from its start to its end (every step of it
+reads at or past the head it started at), while a `query` it asks is answered, and while
 a confined run it starts places its inputs, the halo holds at its node the blobs
 released past the height that read reads at
 (`POST /v1/blobs/hold` through `node_client::Holder`, signed with the halo's
@@ -1501,8 +1507,16 @@ query's, so neither runs as the other. `/v1/query` takes a borsh
 `noded::wire::Query { layer, ask }`. `/v1/scan` takes the same `Query` whose
 payload is a borsh `abi::Scan { lo, hi, reverse, limit }`, signed, anchored
 and judged by the read lists as a query of its target is, and answers that
-program's raw entries in the range (`Vec<abi::Entry>`), at most `MOST_LISTED`;
-it is what a halo proves its placed programs' reads from. `Ask::Signed(frame)` runs as
+program's raw entries in the range (`Vec<abi::Entry>`), at most `MOST_LISTED`.
+`POST /v1/pin` pins the node's head for a reader: it answers a length-framed
+borsh `wire::Pinned { pin, head }`, the block its reads see with that block's
+height, id and time, and holds that block's state while the reader keeps the
+answer open; the pin ends when the reader lets the answer go or when the node
+withdraws its views (as it does to stop), which ends the answer, and nothing
+expires it. `/v1/scan/pinned` takes a borsh `wire::PinnedScan { pin, query }`, a
+`/v1/scan` query of the confirmed layer, and answers it from the pinned state;
+a pin the node does not hold is refused. A halo's placed reads go through
+these. `Ask::Signed(frame)` runs as
 `Origin::External` of its signer, while its anchor is one of the last
 `host::ANCHOR_WINDOW` blocks, as an op's must be, so a captured query is not
 read again later. `Ask::Unsigned { target, payload }` is

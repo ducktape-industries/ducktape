@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use abi::chain::{ANCHOR_WINDOW, Layer, Preconfirm, SubmissionId, Tip};
+use abi::chain::{ANCHOR_WINDOW, Preconfirm, SubmissionId, Tip};
 use abi::kernel::awaits::Ticket;
 use abi::role::halo::{
     Arrived, BLOBS, BLOBS_PUT, BLOBS_READ, BlobsAsk, BlobsPut, BlobsRead, Capability, Event,
@@ -30,8 +30,8 @@ use commonware_cryptography::ed25519::PrivateKey;
 use futures::StreamExt as _;
 use futures::stream::FuturesUnordered;
 use halo::{Links, Plane};
-use node_client::Client;
-use node_client::wire::{FactsAsk, Head, Located, TxAsk, TxRef};
+use node_client::wire::{FactsAsk, Head, Located, Pinned, TxAsk, TxRef};
+use node_client::{Client, PinnedHead};
 use runtime::{Code, Host, Ran, Runtime};
 use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore, mpsc, watch};
 use tokio::task::{AbortHandle, JoinSet};
@@ -322,9 +322,22 @@ struct Hosted<'a> {
     grants: &'a [Capability],
     served: &'a Served,
     light: &'a LightNode,
-    head: u64,
     awaited: VecDeque<(Ticket, String, Vec<u8>)>,
     tickets: Ticket,
+}
+
+/// One step of a run: its host, and the head its node pinned for every read the step makes.
+struct Step<'s, 'a> {
+    hosted: &'s mut Hosted<'a>,
+    pinned: Pinned,
+}
+
+pub(super) fn pinned_env(env: &Env, pinned: &Pinned) -> Env {
+    Env {
+        height: pinned.head.height,
+        time: pinned.head.time,
+        ..env.clone()
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -482,17 +495,30 @@ impl Hosted<'_> {
         }
     }
 
-    async fn query(&self, program: &ProgramId, request: Vec<u8>) -> Result<Vec<u8>, Refusal> {
+    async fn query(
+        &self,
+        pinned: &Pinned,
+        program: &ProgramId,
+        request: Vec<u8>,
+    ) -> Result<Vec<u8>, Refusal> {
         let unread = |why: String| Refusal::new(reason::WRONG_STATE, why);
         let scan = paged(abi::decode(&request)?);
-        let read = || self.served.client.scan(Layer::Confirmed, program, &scan);
-        let entries =
-            (self.served.asked("scan", read).await).map_err(|error| unread(error.to_string()))?;
+        let entries = self.served.scan_at(pinned, program, &scan).await?;
         let (rows, next) = page(&scan, entries);
-        let rows = proven_rows(self.light, program, rows, self.head)
+        let rows = proven_rows(self.light, program, rows, pinned.head.height)
             .await
             .map_err(unread)?;
         Ok(abi::encode(&Rows { rows, next }))
+    }
+
+    fn awaits(&mut self, target: String, payload: Vec<u8>) -> HostReply {
+        if let Err(refusal) = self.admitted(&target, &payload) {
+            return HostReply::Refused(refusal);
+        }
+        let ticket = self.tickets;
+        self.tickets += 1;
+        self.awaited.push_back((ticket, target, payload));
+        HostReply::Ticket(ticket)
     }
 
     async fn blob(&self, id: BlobId) -> Result<Option<Blob>, Refusal> {
@@ -533,29 +559,21 @@ fn read_framed(
 }
 
 #[async_trait::async_trait]
-impl Host for Hosted<'_> {
+impl Host for Step<'_, '_> {
     async fn call(&mut self, op: HostOp, _fuel: &mut Option<u64>) -> HostReply {
         match op {
             HostOp::Output(_) => HostReply::Done,
             HostOp::Query { program, request } => {
-                HostReply::Query(self.query(&program, request).await)
+                HostReply::Query(self.hosted.query(&self.pinned, &program, request).await)
             }
             HostOp::Crypto(op) => host::serve_crypto(op),
-            HostOp::BlobGet(id) => match self.blob(id).await {
+            HostOp::BlobGet(id) => match self.hosted.blob(id).await {
                 Ok(blob) => HostReply::Blob(blob),
                 Err(refusal) => HostReply::Refused(refusal),
             },
             HostOp::Await {
                 target, payload, ..
-            } => match self.admitted(&target, &payload) {
-                Ok(()) => {
-                    let ticket = self.tickets;
-                    self.tickets += 1;
-                    self.awaited.push_back((ticket, target, payload));
-                    HostReply::Ticket(ticket)
-                }
-                Err(refusal) => HostReply::Refused(refusal),
-            },
+            } => self.hosted.awaits(target, payload),
             other => HostReply::Refused(unserved(&other)),
         }
     }
@@ -679,7 +697,7 @@ async fn run(
 ) -> Result<(), String> {
     let roles = held_roles(served).await?;
     let placement = &placed.placement;
-    let env = Env {
+    let woken = Env {
         network: served.network.as_bytes().to_vec(),
         height: head.height,
         time: head.time,
@@ -693,7 +711,6 @@ async fn run(
         grants: &placement.grants,
         served: served.as_ref(),
         light: &served.light,
-        head: head.height,
         awaited: VecDeque::new(),
         tickets: 0,
     };
@@ -703,15 +720,21 @@ async fn run(
         .map(|lanes| lanes.held(handed_stream(&event)));
     let streams = http::Streams::default();
     let mut fuel = None;
+    let reading = served.began_reading(head.height);
+    let pinned = served.pinned().await.map_err(|refusal| refusal.sentence)?;
     let asked = Invocation {
-        env: env.clone(),
+        env: pinned_env(&woken, &pinned.pinned),
         call: ProgramCall::Execute(abi::encode(&event)),
     };
-    let reading = served.began_reading(head.height);
+    let mut step = Step {
+        hosted: &mut hosted,
+        pinned: pinned.pinned,
+    };
     let mut ran = served
         .runtime
-        .start(&placed.code, asked, &mut hosted, &mut fuel)
+        .start(&placed.code, asked, &mut step, &mut fuel)
         .await;
+    drop(pinned);
     let holding = Holding::default();
     let taken = placed.locks.taken();
     let own = Own {
@@ -720,7 +743,7 @@ async fn run(
         holding: &holding,
         taken: &taken,
     };
-    let (own, at) = (&own, &env);
+    let (own, at) = (&own, &woken);
     let mut flying = FuturesUnordered::new();
     loop {
         let suspended = match ran {
@@ -739,14 +762,20 @@ async fn run(
         let Some((ticket, answer)) = flying.next().await else {
             return Err("the program parked with nothing awaited".to_owned());
         };
+        let pinned = served.pinned().await.map_err(|refusal| refusal.sentence)?;
         let resumed = Invocation {
-            env: env.clone(),
+            env: pinned_env(&woken, &pinned.pinned),
             call: ProgramCall::Resume { ticket, answer },
+        };
+        let mut step = Step {
+            hosted: &mut hosted,
+            pinned: pinned.pinned,
         };
         ran = served
             .runtime
-            .resume(suspended, resumed, &mut hosted, &mut fuel)
+            .resume(suspended, resumed, &mut step, &mut fuel)
             .await;
+        drop(pinned);
     }
 }
 
@@ -1056,6 +1085,43 @@ impl Served {
                 Lookup::Unknown => return Err(unknown_landing(&frame)),
             }
         }
+    }
+
+    pub(crate) async fn pinned(&self) -> Result<PinnedHead, Refusal> {
+        let pin = || self.client.pin();
+        let pinned = self.asked("pin", pin).await;
+        pinned.map_err(|error| {
+            let unpinned = format!("the halo's node pinned no head for a read: {error}");
+            Refusal::new(reason::WRONG_STATE, unpinned)
+        })
+    }
+
+    pub(crate) async fn scan_at(
+        &self,
+        pinned: &Pinned,
+        program: &str,
+        scan: &Scan,
+    ) -> Result<Vec<Entry>, Refusal> {
+        let read = || self.client.scan_pinned(pinned.pin, program, scan);
+        let entries = self.asked("scan", read).await;
+        entries.map_err(|error| Refusal::new(reason::WRONG_STATE, error.to_string()))
+    }
+
+    pub(crate) async fn sought_at(
+        &self,
+        pinned: &Pinned,
+        program: &str,
+        rows: &[Seek],
+    ) -> Result<Vec<Sought>, Refusal> {
+        let scan = |scan: Scan| async move {
+            let entries = self.scan_at(pinned, program, &scan).await;
+            entries.map_err(|refusal| refusal.sentence)
+        };
+        let after = pinned.head.height;
+        let sought = (self.light)
+            .seek_through(program, rows, after, Patience::Waits, scan)
+            .await;
+        sought.map_err(|why| Refusal::new(reason::WRONG_STATE, why))
     }
 
     pub(crate) async fn asked<T, F>(

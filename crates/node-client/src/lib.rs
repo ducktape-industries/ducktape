@@ -5,7 +5,7 @@ pub mod wire;
 
 use abi::{BlobId, Refusal};
 
-pub use client::{Client, Heights, Keepalive, Leaf, Pooled, Upload, known};
+pub use client::{Client, Heights, Keepalive, Leaf, PinnedHead, Pooled, Upload, known};
 pub use hold::{HoldSource, Holder, Holding, Wanted};
 
 #[derive(Debug, thiserror::Error)]

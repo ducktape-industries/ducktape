@@ -201,7 +201,8 @@ fn router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
         .route(route::TRAFFIC, post(traffic::<E>))
         .route(route::STORAGE, post(storage::<E>))
         .route(route::STORAGE_HOLDINGS, post(storage_holdings::<E>))
-        .route(route::METRICS, get(metrics::<E>));
+        .route(route::METRICS, get(metrics::<E>))
+        .route(route::PIN, post(pin::<E>));
     let chain_reads = judged_chain(&daemon, chain_reads);
     let routes = Router::new()
         .route(route::STATUS, get(status::<E>))
@@ -218,6 +219,7 @@ fn router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
         .route(live_wire::PORT_ROUTE, get(live_port::<E>))
         .route(route::QUERY, post(query::<E>))
         .route(route::SCAN, post(scan_rows::<E>))
+        .route(route::SCAN_PINNED, post(scan_pinned::<E>))
         .route(route::SUBMIT, post(submit::<E>))
         .route(route::BLOB_PUT, post(blob_put::<E>))
         .route(route::BLOB_PUT_PART, post(blob_put_part::<E>))
@@ -304,13 +306,15 @@ pub(crate) fn halo_lane_router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
         .route(route::CAPABILITIES, get(lane_capabilities))
         .route(route::QUERY, post(query::<E>))
         .route(route::SCAN, post(scan_rows::<E>))
+        .route(route::SCAN_PINNED, post(scan_pinned::<E>))
         .route(route::HEADS, get(heads::<E>))
         .merge(judged_blobs(&daemon, Router::new()))
         .merge(judged_chain(
             &daemon,
             Router::new()
                 .route(route::BLOCK_FACTS, post(block_facts::<E>))
-                .route(route::TXS, post(txs::<E>)),
+                .route(route::TXS, post(txs::<E>))
+                .route(route::PIN, post(pin::<E>)),
         ))
         .route(
             &format!("{}/{{*program}}", route::CHANGES),
@@ -336,7 +340,7 @@ pub(crate) fn halo_lane_router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
 async fn unrouted_on_the_lane(method: axum::http::Method, uri: axum::http::Uri) -> Response {
     let sentence = format!(
         "the halo lane serves no {method} {}: it serves a halo node only status, capabilities, \
-         query, scan, heads, blob, block, block fact, transaction and transaction range reads, \
+         query, scan, head pins, pinned scans, heads, blob, block, block fact, transaction and transaction range reads, \
          proofs, changes, watches, submit, blob put and blob holds; ask a member's own API for the rest",
         uri.path()
     );
@@ -667,6 +671,34 @@ async fn query<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<Vec<u8>> {
     };
     match ctx.query(query).await {
         Ok(Ok((program, queried))) => counted(&ctx, program, queried),
+        Ok(Err(refusal)) => Reply::Refused(refusal),
+        Err(error) => failed(error),
+    }
+}
+
+async fn pin<E: Context>(ctx: Ctx<E>) -> Response {
+    let (pinning, head) = match ctx.pin().await {
+        Ok(Ok(pinned)) => pinned,
+        Ok(Err(refusal)) => return Reply::<()>::Refused(refusal).into_response(),
+        Err(error) => return failed::<()>(error).into_response(),
+    };
+    let pinned = crate::wire::Pinned {
+        pin: pinning.pin,
+        head,
+    };
+    let told = Bytes::from(length_framed(&abi::encode(&pinned)));
+    let first = futures::stream::once(async move { Ok::<_, std::io::Error>(told) });
+    let held = pinning.held();
+    (StatusCode::OK, Body::from_stream(first.chain(held))).into_response()
+}
+
+async fn scan_pinned<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<Vec<abi::Entry>> {
+    let scan: crate::wire::PinnedScan = match abi::decode(&body) {
+        Ok(scan) => scan,
+        Err(refusal) => return Reply::Refused(refusal),
+    };
+    match ctx.scan_pinned(scan).await {
+        Ok(Ok(entries)) => Reply::Answered(entries),
         Ok(Err(refusal)) => Reply::Refused(refusal),
         Err(error) => failed(error),
     }

@@ -534,3 +534,80 @@ fn a_guest_signs_for_the_names_its_program_had_before_a_rename() {
     );
     assert!(super::unreached("o/compute", &earlier, &[], "model").is_some());
 }
+
+fn pinned_at(height: u64) -> Pinned {
+    Pinned {
+        pin: 3,
+        head: Head {
+            height,
+            id: [0; 32],
+            time: height * 10,
+        },
+    }
+}
+
+fn woken() -> Env {
+    Env {
+        network: b"duckpond".to_vec(),
+        height: 2,
+        time: 20,
+        me: "forge".into(),
+        origin: Origin::System,
+        sender: None,
+        roles: abi::Roles::default(),
+        cause: Cause::Direct,
+    }
+}
+
+#[test]
+fn a_step_is_handed_the_height_and_time_of_the_head_its_reads_are_pinned_at() {
+    let env = pinned_env(&woken(), &pinned_at(9));
+    let pinned = Env {
+        height: 9,
+        time: 90,
+        ..woken()
+    };
+    assert_eq!(env, pinned);
+}
+
+#[tokio::test]
+async fn an_unverified_placement_reads_a_pinned_row_through_the_scan_it_is_given() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = node_home::Workspace::at(dir.path());
+    let settings = node_home::LightSettings {
+        network: "duckpond".to_owned(),
+        epoch_length: 64,
+        epoch: 5,
+        validators: vec![hex::encode([7; 32])],
+        sources: Vec::new(),
+        verify: false,
+    };
+    let unreachable = Client::new("http://127.0.0.1:9");
+    let light = LightNode::open(&workspace, &settings, &unreachable).unwrap();
+    let scanned = std::sync::Mutex::new(Vec::new());
+    let scan = |scan: Scan| {
+        scanned.lock().unwrap().push(scan.lo);
+        let pinned = Entry {
+            key: b"q/1".to_vec(),
+            value: b"pinned".to_vec(),
+        };
+        async move { Ok(vec![pinned]) }
+    };
+    let rows = [
+        Seek {
+            key: b"q/1".to_vec(),
+            value: None,
+        },
+        Seek {
+            key: b"q/2".to_vec(),
+            value: None,
+        },
+    ];
+    let sought = light
+        .seek_through("model", &rows, 9, Patience::Waits, scan)
+        .await;
+    let read = vec![Sought::Written(b"pinned".to_vec()), Sought::Missing];
+    assert_eq!(sought, Ok(read));
+    let asked = vec![b"q/1".to_vec(), b"q/2".to_vec()];
+    assert_eq!(scanned.into_inner().unwrap(), asked);
+}

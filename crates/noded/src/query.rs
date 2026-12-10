@@ -31,10 +31,19 @@ struct Prepared<E: Context> {
     time: u64,
 }
 
+pub(crate) enum At<'a, E: Context> {
+    Newest {
+        current: &'a Current<E>,
+        tips: watch::Receiver<u64>,
+        finalized: &'a watch::Receiver<u64>,
+    },
+    Pinned(std::sync::Arc<View<E>>),
+}
+
+type Viewed<E> = (std::sync::Arc<View<E>>, Reading<E>);
+
 async fn prepared<E: Context>(
-    current: &Current<E>,
-    tips: watch::Receiver<u64>,
-    finalized: &watch::Receiver<u64>,
+    at: At<'_, E>,
     query: Query,
     network: Vec<u8>,
     now: impl FnOnce() -> u64 + Send,
@@ -50,17 +59,9 @@ async fn prepared<E: Context>(
         }
         Ask::Unsigned { target, payload } => VerifiedAsk::Unsigned { target, payload },
     };
-    let newest = match &asking {
-        VerifiedAsk::Signed(submission) => {
-            current
-                .for_anchor(tips, finalized, submission.anchor.height)
-                .await?
-        }
-        VerifiedAsk::Unsigned { .. } => current.view()?,
-    };
-    let reading = match layer {
-        Layer::Confirmed => Reading::Confirmed(newest.clone()),
-        Layer::Preconfirmed | Layer::Flushed => current.reading(layer)?,
+    let (newest, reading) = match viewed(at, &asking, layer).await? {
+        Ok(viewed) => viewed,
+        Err(refusal) => return Ok(Err(refusal)),
     };
     Ok(Ok(Prepared {
         reading,
@@ -71,6 +72,45 @@ async fn prepared<E: Context>(
     }))
 }
 
+async fn viewed<E: Context>(
+    at: At<'_, E>,
+    asking: &VerifiedAsk,
+    layer: Layer,
+) -> crate::Result<Result<Viewed<E>, Refusal>> {
+    match at {
+        At::Newest {
+            current,
+            tips,
+            finalized,
+        } => {
+            let newest = match asking {
+                VerifiedAsk::Signed(submission) => {
+                    current
+                        .for_anchor(tips, finalized, submission.anchor.height)
+                        .await?
+                }
+                VerifiedAsk::Unsigned { .. } => current.view()?,
+            };
+            let reading = match layer {
+                Layer::Confirmed => Reading::Confirmed(newest.clone()),
+                Layer::Preconfirmed | Layer::Flushed => current.reading(layer)?,
+            };
+            Ok(Ok((newest, reading)))
+        }
+        At::Pinned(view) => Ok(pinned(view, layer)),
+    }
+}
+
+fn pinned<E: Context>(view: std::sync::Arc<View<E>>, layer: Layer) -> Result<Viewed<E>, Refusal> {
+    match layer {
+        Layer::Confirmed => Ok((view.clone(), Reading::Confirmed(view))),
+        Layer::Preconfirmed | Layer::Flushed => Err(Refusal::new(
+            reason::INVALID_INPUT,
+            "a pinned read reads the confirmed state of the head it pins",
+        )),
+    }
+}
+
 pub(crate) async fn answer<E: Context>(
     current: &Current<E>,
     tips: watch::Receiver<u64>,
@@ -79,7 +119,12 @@ pub(crate) async fn answer<E: Context>(
     network: Vec<u8>,
     now: impl FnOnce() -> u64 + Send,
 ) -> crate::Result<Result<(ProgramId, host::Queried), Refusal>> {
-    let prepared = match prepared(current, tips, finalized, query, network, now).await? {
+    let at = At::Newest {
+        current,
+        tips,
+        finalized,
+    };
+    let prepared = match prepared(at, query, network, now).await? {
         Ok(prepared) => prepared,
         Err(refusal) => return Ok(Err(refusal)),
     };
@@ -106,7 +151,30 @@ pub(crate) async fn scan<E: Context>(
     network: Vec<u8>,
     now: impl FnOnce() -> u64 + Send,
 ) -> crate::Result<Result<Vec<Entry>, Refusal>> {
-    let prepared = match prepared(current, tips, finalized, query, network, now).await? {
+    let at = At::Newest {
+        current,
+        tips,
+        finalized,
+    };
+    scan_at(at, query, network, now).await
+}
+
+pub(crate) async fn scan_pinned<E: Context>(
+    view: std::sync::Arc<View<E>>,
+    query: Query,
+    network: Vec<u8>,
+    now: impl FnOnce() -> u64 + Send,
+) -> crate::Result<Result<Vec<Entry>, Refusal>> {
+    scan_at(At::Pinned(view), query, network, now).await
+}
+
+async fn scan_at<E: Context>(
+    at: At<'_, E>,
+    query: Query,
+    network: Vec<u8>,
+    now: impl FnOnce() -> u64 + Send,
+) -> crate::Result<Result<Vec<Entry>, Refusal>> {
+    let prepared = match prepared(at, query, network, now).await? {
         Ok(prepared) => prepared,
         Err(refusal) => return Ok(Err(refusal)),
     };

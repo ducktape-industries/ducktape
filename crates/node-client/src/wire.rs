@@ -27,6 +27,8 @@ pub mod route {
     pub const SUBMIT: &str = "/v1/submit";
     pub const QUERY: &str = "/v1/query";
     pub const SCAN: &str = "/v1/scan";
+    pub const SCAN_PINNED: &str = "/v1/scan/pinned";
+    pub const PIN: &str = "/v1/pin";
     pub const BLOB_GET: &str = "/v1/blob/get";
     pub const BLOB_PUT: &str = "/v1/blob/put";
     pub const BLOB_PUT_PART: &str = "/v1/blob/put/part";
@@ -212,6 +214,20 @@ pub struct Query {
 pub enum Ask {
     Signed(Vec<u8>),
     Unsigned { target: ProgramId, payload: Vec<u8> },
+}
+
+/// A scan read from the state a pin holds: its query's layer is the confirmed one.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct PinnedScan {
+    pub pin: u64,
+    pub query: Query,
+}
+
+/// A head a node pins for a reader: every read naming the pin sees that block's state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct Pinned {
+    pub pin: u64,
+    pub head: Head,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]

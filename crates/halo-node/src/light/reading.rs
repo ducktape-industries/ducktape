@@ -74,6 +74,24 @@ impl LightNode {
         }
     }
 
+    pub async fn seek_through<S, F>(
+        &self,
+        program: &str,
+        rows: &[Seek],
+        after: u64,
+        patience: Patience,
+        scan: S,
+    ) -> Result<Vec<Sought>, String>
+    where
+        S: Fn(Scan) -> F,
+        F: std::future::Future<Output = Result<Vec<Entry>, String>>,
+    {
+        match self.verify {
+            true => self.verified(program, rows, after, patience).await,
+            false => told(rows, scan).await,
+        }
+    }
+
     async fn verified(
         &self,
         program: &str,
