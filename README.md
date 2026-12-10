@@ -1288,8 +1288,8 @@ offer does not name is refused. The host tells the guest `Placing`, `Running`
 and `Keeping` as the run moves; a stop from the guest ends the run's whole
 process group.
 
-Each run starts inside bubblewrap (`bwrap` found on the host's `PATH`; 0.10 or
-later, for `--overlay`), started from `/` with no environment at all: in user,
+Each run starts inside bubblewrap (`bwrap` found on the host's `PATH`), started
+from `/` with no environment at all: in user,
 pid, ipc and uts namespaces of its own and a mount namespace that binds only
 the offer's `read` paths, the halo's own program and the run's `work`, `out`,
 `tmp` and `cache`, dying with the halo. The run sees those four beneath
@@ -1375,33 +1375,31 @@ The host keeps a build cache under the placement's folder in lines, each of one
 requester, which a run sees at `$CACHE`, so no run reads what another account's
 runs wrote. A run's body names its line with `cache` (`{"line": text,
 "writes": true or false}`); without one it keeps its requester's own line. A
-line is layers its manifest names, each a passed run's upper, never changed
-after. A run stacks the line's layers, the newest on top, under an overlay of
-its own whose upper layer only it writes. When the run passes, writes its line
-and a mount takes one more layer, the host renames that upper onto the line as
-its top layer; the upper of a failed run, or of one whose `writes` is false, is
-dropped. A run sees its line at one path in every run, since a build records
-absolute paths into what it caches (clang's module cache, cargo's fingerprints):
-on Linux the overlay is mounted at the same place inside each run; on macOS, which
-has no overlay, a line keeps one layer, and a run starts from a copy-on-write
-clone of it (APFS `clonefile`) laid at the line's own `lent` folder, which a
-passed run that writes its line makes the new layer. One run of a line holds that
-folder at a time; a run of the line that starts while another holds it builds
-from nothing in a folder of its own, of which the cache keeps nothing. As soon as one layer lies on another, the host folds the line's layers
-by hard links into one, apart from any run, so what a newer layer hides or
-whites out leaves the disk and the line keeps only what its next run starts
-from; a run that passes meanwhile adds its layer on top, and the fold folds it
-next. A line whose layers fill a mount's options adds none. A run that adds a layer
-leaves the disk room to run again: with its tree still on disk, the free space
-of the cache's filesystem (statvfs) must stay at least the bytes it added.
-Short of that the least recently leased lines that no run holds empty first, in
-the lease order each line's manifest keeps across a restart, then the line just
-written, once folded, must fit the room left, and short of it starts again
-empty, so its next run builds cold. A run that adds nothing empties nothing. Each
-line's manifest records the room the run that built it from empty took, and a
-line's first run, with no layers to stand on, starts only after the stalest lines no run holds
-empty until the free space covers the largest such record on the machine; a
-machine with no record empties nothing. The run's log ends with what the cache kept of it. A toolchain's `env` points a tool's cache into it, as
+line keeps one layer, a passed run's folder, never changed after. A run starts
+from a copy-on-write clone of that layer (`FICLONE` on Linux, so the cache must
+lie on a filesystem with reflinks, such as btrfs or XFS; APFS `clonefile` on
+macOS; a cache whose filesystem makes no such clone does not open, and the halo
+refuses confined runs saying so): a plain folder, in which a build renames, links and records absolute
+paths as anywhere, seen at one path in every run. On Linux each run clones into
+a folder of its own that bubblewrap binds at the run's `cache`, so runs of one
+line run side by side; on macOS the clone lies at the line's own `lent` folder,
+one run of a line holds it at a time, and a run of the line that starts while
+another holds it builds from nothing in a folder of its own, of which the cache
+keeps nothing. When a run passes and writes its line, its folder becomes the
+line's layer and the one before goes; the folder of a failed run, or of one
+whose `writes` is false, is dropped, and so is one holding what a clone cannot
+carry (a socket, FIFO or device, or a file or folder its owner cannot read),
+which the run's log says. A run that adds a layer leaves the disk
+room to run again: the free space of the cache's filesystem (statvfs) must stay
+at least what the run took of it since its clone was laid. Short of that the
+least recently leased lines that no run holds empty first, in the lease order
+each line's manifest keeps across a restart, then the line just written must
+fit the room left, and short of it empties, so its next run builds cold. A run
+that adds nothing empties nothing. Each line's manifest records the room the run
+that built it from empty took, and a run that builds from nothing (its line's
+first, or one beside the line's holder) starts only after the stalest lines no
+run holds empty until the free space covers the largest such record on the
+machine; a machine with no record empties nothing. The run's log ends with what the cache kept of it. A toolchain's `env` points a tool's cache into it, as
 `CARGO_HOME=${CACHE}/cargo`, and the rust toolchain's `target-used` keeps a run's
 cargo target dir to exactly the units its build used (`ops/README.md`, Build
 hosts' tools).

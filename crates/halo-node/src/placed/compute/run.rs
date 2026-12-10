@@ -1,5 +1,5 @@
 //! One confined run from its ask to what it kept: its inputs placed, its command wrapped and
-//! waited on, its cache upper added as a layer or cleared, and its log, out and packs put as chunks.
+//! waited on, its cache folder kept as its line's layer or cleared, and its log, out and packs put as chunks.
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -7,10 +7,10 @@ use abi::role::halo::{Confined, KeptFiles, Phase, RunOutcome};
 use tokio::sync::{oneshot, watch};
 
 use super::backend::{self, Forge, Outputs, Workload, Wrapping};
-use super::cache::{Cache, Caching, Ended, Fold, Folded, Lease, Released, Unadded, removed};
+use super::cache::{Cache, Caching, Ended, Lease, Released, Unadded, removed};
 use super::decide::{self, End, Ending, Outcome, Unsaid};
 use super::log::Log;
-use super::wrap::{self, Overlay};
+use super::wrap;
 use super::{Machine, Talk, out};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -134,32 +134,6 @@ async fn leased(
         .map(Some)
 }
 
-fn folding(fold: Option<Fold>) {
-    let Some(fold) = fold else {
-        return;
-    };
-    tokio::task::spawn_blocking(move || folded(fold));
-}
-
-fn folded(fold: Fold) {
-    match fold.run() {
-        Ok((Folded::Replaced(_), Some(next))) => folded(next),
-        Ok((Folded::Replaced(_) | Folded::Reset, _)) => {}
-        Ok((Folded::Failed(error), _)) => tracing::warn!(
-            target: super::TARGET,
-            event = "cache_fold_failed",
-            %error,
-            "a cache line's fold failed, so the line emptied"
-        ),
-        Err(error) => tracing::warn!(
-            target: super::TARGET,
-            event = "cache_fold_unsettled",
-            %error,
-            "a cache line's fold left what it could not read or remove"
-        ),
-    }
-}
-
 fn cached(released: Result<Ended, String>) -> String {
     let ended = match released {
         Ok(ended) => ended,
@@ -181,11 +155,10 @@ fn cached(released: Result<Ended, String>) -> String {
         Released::Unadded(Unadded::Beside) => {
             "the cache keeps nothing of this run: another run of its line held the line's folder, so it built from nothing beside it".to_owned()
         }
-        Released::Unadded(Unadded::Full) => {
-            "the cache keeps nothing of this run: its line holds as many layers as a mount takes".to_owned()
+        Released::Unadded(Unadded::Uncloneable) => {
+            "the cache keeps nothing of this run: it left in its cache what a clone cannot carry (a socket, FIFO or device, or a file or folder its owner cannot read)".to_owned()
         }
     };
-    folding(ended.fold);
     match ended.emptied {
         0 => said,
         lines => format!(
@@ -197,26 +170,21 @@ fn cached(released: Result<Ended, String>) -> String {
 #[cfg(target_os = "linux")]
 fn wrapping<'a>(
     bwrap: Option<&'a Path>,
-    overlay: Option<&'a Overlay>,
+    cache: Option<&'a Path>,
     net: Option<(&'a Path, &'a str)>,
 ) -> Result<Wrapping<'a>, String> {
     let bwrap = bwrap
         .ok_or("bwrap is not on this computer's PATH: a confined run starts only inside it")?;
-    Ok(Wrapping::Bubblewrap {
-        bwrap,
-        overlay,
-        net,
-    })
+    Ok(Wrapping::Bubblewrap { bwrap, cache, net })
 }
 
 #[cfg(not(target_os = "linux"))]
 fn wrapping<'a>(
     bwrap: Option<&'a Path>,
-    overlay: Option<&'a Overlay>,
+    cache: Option<&'a Path>,
     net: Option<(&'a Path, &'a str)>,
 ) -> Result<Wrapping<'a>, String> {
     let _ = (bwrap, net);
-    let cache = overlay.map(|overlay| overlay.upper.as_path());
     Ok(Wrapping::Bare { cache })
 }
 
@@ -227,8 +195,7 @@ async fn let_go(
 ) -> Heard {
     let _ = log.closed().await;
     if let (Ok(Some(lease)), Some(cache)) = (leased, cache) {
-        let released = backend::blocking(move || cache.release(lease, false)).await;
-        folding(released.ok().and_then(|ended| ended.fold));
+        let _ = backend::blocking(move || cache.release(lease, false)).await;
     }
     Heard::LetGo
 }
@@ -284,9 +251,9 @@ async fn finished(
     });
     let started = match &leased {
         Ok(lease) => {
-            let overlay = lease.as_ref().map(|lease| &lease.overlay);
+            let lent = lease.as_ref().map(|lease| lease.cache.as_path());
             let net = pasta.as_deref().zip(resolv.as_deref());
-            match wrapping(bwrap.as_deref(), overlay, net) {
+            match wrapping(bwrap.as_deref(), lent, net) {
                 Ok(wrapping) => {
                     backend::start(&machine, &dir, &workload, talk, &forge, &log, wrapping).await
                 }

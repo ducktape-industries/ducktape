@@ -17,7 +17,7 @@ use super::cache::Caching;
 use super::decide::{End, Ending};
 use super::log::Log;
 use super::out::Packed;
-use super::wrap::{self, Overlay};
+use super::wrap;
 use super::{Machine, Sentence as _, Talk};
 
 pub const COMMITS: &str = "commits";
@@ -1055,7 +1055,7 @@ fn written(at: &Path, bytes: &[u8]) -> Result<(), String> {
 pub enum Wrapping<'a> {
     Bubblewrap {
         bwrap: &'a Path,
-        overlay: Option<&'a Overlay>,
+        cache: Option<&'a Path>,
         net: Option<(&'a Path, &'a str)>,
     },
     #[cfg_attr(all(target_os = "linux", not(test)), expect(dead_code))]
@@ -1118,7 +1118,7 @@ pub fn launch(
     let command = match wrapping {
         Wrapping::Bubblewrap {
             bwrap,
-            overlay,
+            cache: lent,
             net,
         } => {
             let env_file = dir.join("env");
@@ -1140,7 +1140,7 @@ pub fn launch(
             let mounts = wrap::Mounts {
                 dir,
                 at: &at,
-                cache: overlay,
+                cache: lent,
                 net,
             };
             wrap::wrapped(bwrap, &rules, &mounts, &cwd, &env_file, &program, &args)?
@@ -1416,7 +1416,7 @@ pub(super) mod tests {
         let root = tempfile::tempdir().unwrap();
         let wrapping = Wrapping::Bubblewrap {
             bwrap: Path::new("/usr/bin/bwrap"),
-            overlay: None,
+            cache: None,
             net: None,
         };
         let mut shell = workload(&["true"]);

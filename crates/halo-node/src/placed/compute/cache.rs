@@ -1,10 +1,10 @@
-//! A machine's build cache in lines: a manifest names a line's layers, each a passed run's upper,
-//! never changed (on macOS one layer, cloned for one run at a time at the line's one lent path), folded
-//! by hard links into one as soon as another stacks on it; a run leaves room to run again, a first run the most any run took.
+//! A machine's build cache in lines: each keeps one layer, a passed run's folder, that a run starts
+//! from as a copy-on-write clone (Linux FICLONE, macOS clonefile) seen at one path whatever the run;
+//! a run leaves room to run again, a first run the most any run took.
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
-use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
@@ -12,34 +12,29 @@ use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use super::wrap::{self, Limit, Overlay};
-
 const RUNS: &str = "runs";
 const LINES: &str = "lines";
 const LAYERS: &str = "layers";
 const MANIFEST: &str = "manifest";
 const MANIFEST_WRITING: &str = "manifest.new";
-const FOLDING: &str = "folding";
 const UPPER: &str = "upper";
-const WORK: &str = "work";
 const LENT: &str = "lent";
-const MARKS: [&str; 2] = ["user.overlay.", "trusted.overlay."];
+const PROBE: &str = "probe";
+
+type Cloner = fn(&Path, &Path) -> io::Result<()>;
 
 pub struct Cache {
     root: PathBuf,
-    stacking: Stacking,
+    lending: Lending,
+    cloner: Cloner,
     lines: Mutex<BTreeMap<LineKey, Arc<Mutex<Line>>>>,
     runs_leased: AtomicU64,
-    limit: Limit,
 }
 
 struct Line {
     dir: PathBuf,
     manifest: Manifest,
-    folding: bool,
     leases: usize,
-    leases_of_layer: BTreeMap<u64, usize>,
-    retired_but_leased: BTreeSet<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -48,19 +43,16 @@ pub struct LineKey {
     line: Option<String>,
 }
 
-/// How a run sees its line's layers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Stacking {
-    /// Under an overlay of every layer, its changes kept in an upper of its own (Linux).
-    Overlay,
-    /// In an upper cloned copy-on-write from the line's one layer, which a passed run replaces (macOS).
-    Clone,
+enum Lending {
+    Bound,
+    Lent,
 }
 
-impl Stacking {
-    const THIS: Stacking = match cfg!(target_os = "macos") {
-        true => Stacking::Clone,
-        false => Stacking::Overlay,
+impl Lending {
+    const THIS: Lending = match cfg!(target_os = "macos") {
+        true => Lending::Lent,
+        false => Lending::Bound,
     };
 }
 
@@ -76,7 +68,8 @@ pub enum Caching {
 struct Manifest {
     generation: u64,
     next: u64,
-    layers: Vec<Layer>,
+    #[serde(default)]
+    layer: Option<Layer>,
     #[serde(default)]
     last_leased: u64,
     #[serde(default)]
@@ -95,11 +88,11 @@ pub struct Lease {
     line: LineKey,
     writes: bool,
     generation: u64,
-    layers: Vec<u64>,
+    layer: Option<u64>,
     run: PathBuf,
-    need: Need,
+    laid_free: Result<u64, String>,
     lent: Lent,
-    pub overlay: Overlay,
+    pub cache: PathBuf,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,66 +102,32 @@ enum Lent {
     Beside,
 }
 
-enum Need {
-    Upper,
-    FreeSince(Result<u64, String>),
-}
-
 /// What a run's end left in its requester's line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Released {
-    /// The run's upper is the line's new top layer, by this number.
+    /// The run's folder is the line's layer, by this number.
     Added(u64),
-    /// The run's upper is gone, for this reason.
+    /// The run's folder is gone, for this reason.
     Unadded(Unadded),
 }
 
-/// Why a run's upper was not added.
+/// Why a run's folder was not added.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unadded {
     /// The run did not pass.
     Failed,
     /// The line emptied after the run leased it.
     Reset,
-    /// The line holds as many layers as a mount takes.
-    Full,
     /// The run only read its line.
     Read,
     Beside,
-}
-
-/// What a fold left in its line.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Folded {
-    /// The folded layer, by this number, replaced every layer it was made from.
-    Replaced(u64),
-    /// Folded, the line still left the disk too little room, so it emptied.
-    Reset,
-    /// The fold failed for this reason, so the line emptied.
-    Failed(String),
+    Uncloneable,
 }
 
 pub struct Ended {
     pub released: Released,
-    pub fold: Option<Fold>,
     /// How many other lines emptied so the disk keeps room for the run to run again.
     pub emptied: usize,
-}
-
-pub struct Fold {
-    line: Arc<Mutex<Line>>,
-    layers: Vec<PathBuf>,
-    number: u64,
-    into: PathBuf,
-    room: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mark {
-    Whiteout,
-    Opaque,
-    Dir,
-    Plain,
 }
 
 enum Take {
@@ -176,24 +135,11 @@ enum Take {
     Skip(Unadded),
 }
 
-enum Settle {
-    Replace,
-    Reset,
-}
-
-enum Keep {
-    /// A layer lies under another, so the line folds them into one.
-    Fold,
-    /// The line's one layer leaves the disk too little room, so the line empties.
-    Empty,
-    /// The line holds only what its next run starts from, or a fold of it is under way.
-    Stay,
-}
-
 enum Upper {
     Failed,
     Read,
     Beside,
+    Uncloneable,
     Measured(u64),
 }
 
@@ -261,67 +207,29 @@ fn free_on_disk(root: &Path) -> Result<u64, String> {
     Ok(disk.f_bavail.saturating_mul(disk.f_frsize))
 }
 
-fn taken(line: &Line, lease: &Lease, upper: Upper, open: bool) -> Take {
+fn taken(line: &Line, lease: &Lease, upper: Upper) -> Take {
     let reset_since_leased = lease.generation != line.manifest.generation;
-    match (upper, reset_since_leased, open) {
-        (Upper::Failed, _, _) => Take::Skip(Unadded::Failed),
-        (Upper::Read, _, _) => Take::Skip(Unadded::Read),
-        (Upper::Beside, _, _) => Take::Skip(Unadded::Beside),
-        (Upper::Measured(_), true, _) => Take::Skip(Unadded::Reset),
-        (Upper::Measured(_), false, false) => Take::Skip(Unadded::Full),
-        (Upper::Measured(bytes), false, true) => Take::Add(bytes),
+    match (upper, reset_since_leased) {
+        (Upper::Failed, _) => Take::Skip(Unadded::Failed),
+        (Upper::Read, _) => Take::Skip(Unadded::Read),
+        (Upper::Beside, _) => Take::Skip(Unadded::Beside),
+        (Upper::Uncloneable, _) => Take::Skip(Unadded::Uncloneable),
+        (Upper::Measured(_), true) => Take::Skip(Unadded::Reset),
+        (Upper::Measured(bytes), false) => Take::Add(bytes),
     }
 }
 
-fn settled(bytes: u64, room: u64) -> Settle {
-    let still_over = bytes > room;
-    match still_over {
-        true => Settle::Reset,
-        false => Settle::Replace,
-    }
-}
-
-fn keeping(line: &Line, room: u64) -> Keep {
-    let superseded = line.manifest.layers.len() > 1;
-    let short_of_room = line.layered_bytes() > room;
-    match (line.folding, superseded, short_of_room) {
-        (true, _, _) => Keep::Stay,
-        (false, true, _) => Keep::Fold,
-        (false, false, true) => Keep::Empty,
-        (false, false, false) => Keep::Stay,
-    }
-}
-
-fn kept_line(
-    line: &Arc<Mutex<Line>>,
-    held: &mut Line,
-    room: u64,
-    to_remove: &mut Vec<PathBuf>,
-) -> Result<Option<Fold>, String> {
-    match keeping(held, room) {
-        Keep::Fold => Ok(Some(fold_of(line, held, room))),
-        Keep::Empty => emptied(held, to_remove).map(|()| None),
-        Keep::Stay => Ok(None),
-    }
-}
-
-fn fold_of(line: &Arc<Mutex<Line>>, held: &mut Line, room: u64) -> Fold {
-    held.folding = true;
-    let number = held.manifest.next;
-    held.manifest.next += 1;
-    Fold {
-        line: line.clone(),
-        layers: held.lowers(),
-        number,
-        into: held.dir.join(FOLDING).join(named(number)),
-        room,
+fn kept_line(held: &mut Line, room: u64, to_remove: &mut Vec<PathBuf>) -> Result<(), String> {
+    match held.layered_bytes() > room {
+        true => emptied(held, to_remove),
+        false => Ok(()),
     }
 }
 
 fn emptied(held: &mut Line, to_remove: &mut Vec<PathBuf>) -> Result<(), String> {
-    let layers = std::mem::take(&mut held.manifest.layers);
+    let layer = held.manifest.layer.take();
     held.manifest.generation += 1;
-    to_remove.extend(held.retired(&layers));
+    to_remove.extend(layer.map(|layer| held.layer(layer.number)));
     held.written(&held.manifest)
 }
 
@@ -330,10 +238,7 @@ impl Line {
         Line {
             dir,
             manifest: Manifest::default(),
-            folding: false,
             leases: 0,
-            leases_of_layer: BTreeMap::new(),
-            retired_but_leased: BTreeSet::new(),
         }
     }
 
@@ -341,17 +246,16 @@ impl Line {
         self.dir.join(LAYERS).join(named(number))
     }
 
+    fn top(&self) -> Option<PathBuf> {
+        (self.manifest.layer).map(|layer| self.layer(layer.number))
+    }
+
     fn lent(&self) -> PathBuf {
         self.dir.join(LENT)
     }
 
-    fn lowers(&self) -> Vec<PathBuf> {
-        let layers = self.manifest.layers.iter();
-        layers.map(|layer| self.layer(layer.number)).collect()
-    }
-
     fn layered_bytes(&self) -> u64 {
-        self.manifest.layers.iter().map(|layer| layer.bytes).sum()
+        self.manifest.layer.map_or(0, |layer| layer.bytes)
     }
 
     fn leased(&mut self, order: u64) -> Result<(), String> {
@@ -364,10 +268,11 @@ impl Line {
         self.written(&manifest)?;
         self.manifest = manifest;
         self.leases += 1;
-        for layer in &self.manifest.layers {
-            *self.leases_of_layer.entry(layer.number).or_default() += 1;
-        }
         Ok(())
+    }
+
+    fn unleased(&mut self) {
+        self.leases -= 1;
     }
 
     fn written(&self, manifest: &Manifest) -> Result<(), String> {
@@ -376,39 +281,6 @@ impl Line {
         let text = serde_json::to_vec(manifest).map_err(|error| error.to_string())?;
         fs::write(&writing, text).map_err(said(&writing))?;
         fs::rename(&writing, &at).map_err(said(&at))
-    }
-
-    fn retired(&mut self, layers: &[Layer]) -> Vec<PathBuf> {
-        let mut unleased = Vec::new();
-        for layer in layers {
-            match self.leases_of_layer.contains_key(&layer.number) {
-                true => {
-                    self.retired_but_leased.insert(layer.number);
-                }
-                false => unleased.push(self.layer(layer.number)),
-            }
-        }
-        unleased
-    }
-
-    fn unleased(&mut self, layers: &[u64]) -> Vec<PathBuf> {
-        self.leases -= 1;
-        let mut retired = Vec::new();
-        for number in layers {
-            let Some(count) = self.leases_of_layer.get_mut(number) else {
-                continue;
-            };
-            *count -= 1;
-            let last_lease = *count == 0;
-            if !last_lease {
-                continue;
-            }
-            self.leases_of_layer.remove(number);
-            if self.retired_but_leased.remove(number) {
-                retired.push(self.layer(*number));
-            }
-        }
-        retired
     }
 
     fn read(dir: PathBuf) -> Result<Option<Line>, String> {
@@ -434,20 +306,17 @@ impl Line {
                 removed(&entry.path())?;
             }
         }
-        let listed: BTreeSet<String> = (line.manifest.layers.iter())
-            .map(|layer| named(layer.number))
-            .collect();
+        let listed = (line.manifest.layer).map(|layer| named(layer.number));
         let layers = line.dir.join(LAYERS);
         fs::create_dir_all(&layers).map_err(said(&layers))?;
         for entry in fs::read_dir(&layers).map_err(said(&layers))? {
             let entry = entry.map_err(said(&layers))?;
-            let name = entry.file_name();
-            let in_manifest = name.to_str().is_some_and(|name| listed.contains(name));
+            let in_manifest = entry.file_name().to_str() == listed.as_deref();
             if !in_manifest {
                 removed(&entry.path())?;
             }
         }
-        let whole = line.lowers().iter().all(|layer| layer.is_dir());
+        let whole = line.top().is_none_or(|layer| layer.is_dir());
         Ok(whole.then_some(line))
     }
 }
@@ -493,6 +362,15 @@ impl Caching {
 
 impl Cache {
     pub fn open(root: &Path) -> Result<Self, String> {
+        Cache::opened(root, Lending::THIS, clonefile)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn copying(root: &Path) -> Result<Self, String> {
+        Cache::opened(root, Lending::THIS, tests::copied)
+    }
+
+    fn opened(root: &Path, lending: Lending, cloner: Cloner) -> Result<Self, String> {
         fs::create_dir_all(root).map_err(said(root))?;
         for entry in fs::read_dir(root).map_err(said(root))? {
             let entry = entry.map_err(said(root))?;
@@ -500,6 +378,7 @@ impl Cache {
                 removed(&entry.path())?;
             }
         }
+        cloning(root, cloner)?;
         fs::create_dir_all(root.join(RUNS)).map_err(said(root))?;
         let lines_at = root.join(LINES);
         fs::create_dir_all(&lines_at).map_err(said(&lines_at))?;
@@ -525,10 +404,10 @@ impl Cache {
         }
         Ok(Cache {
             root: root.to_path_buf(),
-            stacking: Stacking::THIS,
+            lending,
+            cloner,
             lines: Mutex::new(lines),
             runs_leased: AtomicU64::new(leased_before),
-            limit: Limit::of_machine(),
         })
     }
 
@@ -547,16 +426,6 @@ impl Cache {
         self.root.join(RUNS).join(named(number))
     }
 
-    fn takes_one_more(&self, line: &Line) -> bool {
-        if self.stacking == Stacking::Clone {
-            return true;
-        }
-        let mut lowers = line.lowers();
-        lowers.push(line.layer(line.manifest.next));
-        let run = self.run_dir(0);
-        wrap::mountable(&self.limit, &lowers, &run.join(UPPER), &run.join(WORK))
-    }
-
     pub fn lease(&self, requester: u64, caching: &Caching) -> Result<Lease, String> {
         self.leased_with(requester, caching, || free_on_disk(&self.root))
     }
@@ -572,65 +441,44 @@ impl Cache {
         let number = self.runs_leased.fetch_add(1, Ordering::Relaxed);
         let run = self.run_dir(number);
         removed(&run)?;
-        fs::create_dir_all(run.join(WORK)).map_err(said(&run))?;
+        fs::create_dir_all(&run).map_err(said(&run))?;
         let mut held = line.lock().map_err(poisoned)?;
         if let Err(error) = held.leased(number + 1) {
             drop(held);
             removed(&run)?;
             return Err(error);
         }
-        let layers: Vec<u64> = held
-            .manifest
-            .layers
-            .iter()
-            .map(|layer| layer.number)
-            .collect();
+        let layer = held.manifest.layer.map(|layer| layer.number);
         let generation = held.manifest.generation;
-        let lowers = held.lowers();
+        let laid = laid(
+            self.lending,
+            self.cloner,
+            held.top().as_deref(),
+            held.lent(),
+            run.join(UPPER),
+        );
         drop(held);
-        let own = run.join(UPPER);
-        let laid = match self.stacking {
-            Stacking::Overlay => match fs::create_dir(&own) {
-                Ok(()) => Ok((lowers, own, Lent::Own)),
-                Err(error) => Err(said(&own)(error)),
-            },
-            Stacking::Clone => {
-                let held = line.lock().map_err(poisoned)?;
-                let laid = lent_or_beside(lowers.last(), held.lent(), own);
-                drop(held);
-                laid.map(|(upper, lent)| (Vec::new(), upper, lent))
-            }
-        };
-        let (lowers, upper, lent) = match laid {
+        let (cache, lent) = match laid {
             Ok(laid) => laid,
-            Err(error) => return given_up(&line, &layers, &run, None, error),
+            Err(error) => return given_up(&line, &run, None, error),
         };
-        let first_run = match layers.is_empty() || lent == Lent::Beside {
+        let first_run = match layer.is_none() || lent == Lent::Beside {
             true => self.room_for_a_first_run(&key, free),
             false => Ok(()),
         };
         if let Err(error) = first_run {
-            let lent_at = (lent == Lent::Line).then_some(upper.as_path());
-            return given_up(&line, &layers, &run, lent_at, error);
+            let lent_at = (lent == Lent::Line).then_some(cache.as_path());
+            return given_up(&line, &run, lent_at, error);
         }
-        let need = match self.stacking {
-            Stacking::Overlay => Need::Upper,
-            Stacking::Clone => Need::FreeSince(free_on_disk(&self.root)),
-        };
-        let overlay = Overlay {
-            lowers,
-            upper,
-            work: run.join(WORK),
-        };
         Ok(Lease {
             line: key,
             writes,
             generation,
-            layers,
+            layer,
             run,
-            need,
+            laid_free: free_on_disk(&self.root),
             lent,
-            overlay,
+            cache,
         })
     }
 
@@ -646,38 +494,32 @@ impl Cache {
         free: Result<u64, String>,
     ) -> Result<Ended, String> {
         let line = self.line(&lease.line)?;
-        let upper = &lease.overlay.upper;
+        let cache = &lease.cache;
         let kept = match (passed, lease.lent, lease.writes) {
             (false, _, _) => Ok(Upper::Failed),
             (true, Lent::Beside, _) => Ok(Upper::Beside),
             (true, _, false) => Ok(Upper::Read),
-            (true, _, true) => (size(upper, &mut BTreeSet::new()))
-                .map(Upper::Measured)
-                .map_err(said(upper)),
+            (true, _, true) => match measured(cache, &mut BTreeSet::new()) {
+                Ok(Some(bytes)) => Ok(Upper::Measured(bytes)),
+                Ok(None) => Ok(Upper::Uncloneable),
+                Err(error) => Err(said(cache)(error)),
+            },
         };
         let mut held = line.lock().map_err(poisoned)?;
-        let open = self.takes_one_more(&held);
         let mut to_remove = Vec::new();
         let released = match kept {
             Err(error) => Err(error),
-            Ok(kept) => match taken(&held, &lease, kept, open) {
+            Ok(kept) => match taken(&held, &lease, kept) {
                 Take::Skip(why) => Ok((Released::Unadded(why), Ok(0))),
                 Take::Add(bytes) => {
-                    let room = room_to_run_again(&lease.need, bytes, &free);
+                    let room = room_to_run_again(&lease.laid_free, bytes, &free);
                     let recorded = room
                         .as_ref()
                         .ok()
                         .copied()
-                        .filter(|_| lease.layers.is_empty());
-                    added(
-                        &mut held,
-                        upper,
-                        bytes,
-                        recorded,
-                        self.stacking,
-                        &mut to_remove,
-                    )
-                    .map(|number| (Released::Added(number), room))
+                        .filter(|_| lease.layer.is_none());
+                    added(&mut held, cache, bytes, recorded, &mut to_remove)
+                        .map(|number| (Released::Added(number), room))
                 }
             },
         };
@@ -687,29 +529,25 @@ impl Cache {
         };
         let returned = match (lease.lent, &released) {
             (Lent::Line, Ok((Released::Added(_), _))) => Ok(()),
-            (Lent::Line, _) => returned(upper, &lease.run),
+            (Lent::Line, _) => returned(cache, &lease.run),
             (Lent::Own | Lent::Beside, _) => Ok(()),
         };
-        to_remove.extend(held.unleased(&lease.layers));
+        held.unleased();
         drop(held);
         to_remove.push(lease.run);
         let room = self.room_beside(&lease.line, room_to_run_again, free, &mut to_remove);
-        let fold = match &room {
+        let settled = match &room {
             Ok(room) => {
                 let mut held = line.lock().map_err(poisoned)?;
-                kept_line(&line, &mut held, room.bytes, &mut to_remove)
+                kept_line(&mut held, room.bytes, &mut to_remove)
             }
-            Err(_) => Ok(None),
+            Err(_) => Ok(()),
         };
         all_removed(&to_remove)?;
         returned?;
         let emptied = room?.emptied;
-        let fold = fold?;
-        released.map(|(released, _)| Ended {
-            released,
-            fold,
-            emptied,
-        })
+        settled?;
+        released.map(|(released, _)| Ended { released, emptied })
     }
 
     fn room_for_a_first_run(
@@ -779,8 +617,7 @@ impl Cache {
             let Some(mut held) = unbusy(&line)? else {
                 continue;
             };
-            let unheld = held.leases == 0;
-            let emptiable = unheld && !held.folding && !held.manifest.layers.is_empty();
+            let emptiable = held.leases == 0 && held.manifest.layer.is_some();
             if !emptiable {
                 continue;
             }
@@ -795,57 +632,65 @@ impl Cache {
     }
 }
 
-fn room_to_run_again(need: &Need, added: u64, free: &Result<u64, String>) -> Result<u64, String> {
-    match (need, added) {
-        (_, 0) => Ok(0),
-        (Need::Upper, bytes) => Ok(bytes),
-        (Need::FreeSince(laid), _) => taken_since(laid, free),
+fn room_to_run_again(
+    laid: &Result<u64, String>,
+    added: u64,
+    free: &Result<u64, String>,
+) -> Result<u64, String> {
+    match added {
+        0 => Ok(0),
+        _ => taken_since(laid, free),
     }
 }
 
 fn added(
     held: &mut Line,
-    upper: &Path,
+    cache: &Path,
     bytes: u64,
     room_a_first_run_took: Option<u64>,
-    stacking: Stacking,
     to_remove: &mut Vec<PathBuf>,
 ) -> Result<u64, String> {
     let number = held.manifest.next;
     let layer = held.layer(number);
-    fs::rename(upper, &layer).map_err(said(&layer))?;
+    fs::rename(cache, &layer).map_err(said(&layer))?;
     let mut manifest = held.manifest.clone();
     manifest.next = number + 1;
     if let Some(room) = room_a_first_run_took {
         manifest.room_a_first_run_took = room;
     }
-    let added = Layer { number, bytes };
-    let replaced = match stacking {
-        Stacking::Overlay => {
-            manifest.layers.push(added);
-            Vec::new()
-        }
-        Stacking::Clone => std::mem::replace(&mut manifest.layers, vec![added]),
-    };
+    let replaced = manifest.layer.replace(Layer { number, bytes });
     if let Err(error) = held.written(&manifest) {
-        fs::rename(&layer, upper).map_err(said(&layer))?;
+        fs::rename(&layer, cache).map_err(said(&layer))?;
         return Err(error);
     }
     held.manifest = manifest;
-    to_remove.extend(held.retired(&replaced));
+    to_remove.extend(replaced.map(|layer| held.layer(layer.number)));
     Ok(number)
 }
 
-fn lent_or_beside(
-    top: Option<&PathBuf>,
+fn laid(
+    lending: Lending,
+    cloner: Cloner,
+    top: Option<&Path>,
     lent: PathBuf,
     own: PathBuf,
 ) -> Result<(PathBuf, Lent), String> {
-    let laid = match top {
-        Some(top) => clonefile(top, &lent),
-        None => fs::create_dir(&lent),
-    };
-    match laid {
+    match lending {
+        Lending::Bound => match cloned(cloner, top, &own) {
+            Ok(()) => Ok((own, Lent::Own)),
+            Err(error) => Err(said(&own)(error)),
+        },
+        Lending::Lent => lent_or_beside(cloner, top, lent, own),
+    }
+}
+
+fn lent_or_beside(
+    cloner: Cloner,
+    top: Option<&Path>,
+    lent: PathBuf,
+    own: PathBuf,
+) -> Result<(PathBuf, Lent), String> {
+    match cloned(cloner, top, &lent) {
         Ok(()) => Ok((lent, Lent::Line)),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => match fs::create_dir(&own) {
             Ok(()) => Ok((own, Lent::Beside)),
@@ -858,23 +703,43 @@ fn lent_or_beside(
     }
 }
 
+fn cloned(cloner: Cloner, top: Option<&Path>, into: &Path) -> io::Result<()> {
+    match top {
+        Some(top) => cloner(top, into),
+        None => fs::create_dir(into),
+    }
+}
+
+fn cloning(root: &Path, cloner: Cloner) -> Result<(), String> {
+    let probe = root.join(PROBE);
+    let from = probe.join("from");
+    fs::create_dir_all(&from).map_err(said(&from))?;
+    fs::write(from.join(PROBE), PROBE).map_err(said(&from))?;
+    let cloned = cloner(&from, &probe.join("into"));
+    removed(&probe)?;
+    cloned.map_err(|error| {
+        let root = root.display();
+        format!(
+            "{root} holds no build cache: its filesystem makes no copy-on-write clone ({error})"
+        )
+    })
+}
+
 fn returned(lent: &Path, run: &Path) -> Result<(), String> {
     fs::rename(lent, run.join(UPPER)).map_err(said(lent))
 }
 
 fn given_up(
     line: &Mutex<Line>,
-    layers: &[u64],
     run: &Path,
     lent: Option<&Path>,
     error: String,
 ) -> Result<Lease, String> {
     let mut held = line.lock().map_err(poisoned)?;
     let given_back = lent.map_or(Ok(()), removed);
-    let retired = held.unleased(layers);
+    held.unleased();
     drop(held);
     given_back?;
-    all_removed(&retired)?;
     removed(run)?;
     Err(error)
 }
@@ -892,177 +757,72 @@ fn clonefile(from: &Path, into: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn clonefile(_: &Path, _: &Path) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "only macOS clones a folder copy-on-write",
-    ))
-}
-
-impl Fold {
-    pub fn run(self) -> Result<(Folded, Option<Fold>), String> {
-        let built = self.built();
-        let mut held = self.line.lock().map_err(poisoned)?;
-        held.folding = false;
-        let mut to_remove = vec![self.into.clone()];
-        let replaced = built.and_then(|bytes| match settled(bytes, self.room) {
-            Settle::Replace => self.replaced(&mut held, bytes, &mut to_remove).map(Some),
-            Settle::Reset => Ok(None),
-        });
-        let folded = match replaced {
-            Ok(Some(number)) => Folded::Replaced(number),
-            Ok(None) => match emptied(&mut held, &mut to_remove) {
-                Ok(()) => Folded::Reset,
-                Err(why) => Folded::Failed(why),
-            },
-            Err(why) => match emptied(&mut held, &mut to_remove) {
-                Ok(()) => Folded::Failed(why),
-                Err(also) => Folded::Failed(format!("{why}; {also}")),
-            },
-        };
-        let next = match &folded {
-            Folded::Replaced(_) => kept_line(&self.line, &mut held, self.room, &mut to_remove),
-            Folded::Reset | Folded::Failed(_) => Ok(None),
-        };
-        drop(held);
-        all_removed(&to_remove)?;
-        Ok((folded, next?))
-    }
-
-    fn built(&self) -> Result<u64, String> {
-        removed(&self.into)?;
-        let folding = self.into.parent().unwrap_or(&self.into);
-        fs::create_dir_all(folding).map_err(said(folding))?;
-        folded(&self.layers, &self.into, &mark).map_err(said(&self.into))?;
-        size(&self.into, &mut BTreeSet::new()).map_err(said(&self.into))
-    }
-
-    fn replaced(
-        &self,
-        held: &mut Line,
-        bytes: u64,
-        to_remove: &mut Vec<PathBuf>,
-    ) -> Result<u64, String> {
-        let layer = held.layer(self.number);
-        fs::rename(&self.into, &layer).map_err(said(&layer))?;
-        let mut manifest = held.manifest.clone();
-        let folded = Layer {
-            number: self.number,
-            bytes,
-        };
-        let stacked_since = manifest.layers.split_off(self.layers.len());
-        let folded_from = std::mem::replace(&mut manifest.layers, vec![folded]);
-        manifest.layers.extend(stacked_since);
-        if let Err(error) = held.written(&manifest) {
-            to_remove.push(layer);
-            return Err(error);
-        }
-        held.manifest = manifest;
-        to_remove.extend(held.retired(&folded_from));
-        Ok(self.number)
-    }
-}
-
-fn folded(
-    layers: &[PathBuf],
-    into: &Path,
-    mark: &dyn Fn(&Path, &fs::Metadata) -> Mark,
-) -> io::Result<()> {
+fn clonefile(from: &Path, into: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(from)?;
     fs::create_dir(into)?;
-    let mut modes = BTreeMap::new();
-    for layer in layers {
-        laid(layer, into, mark, &mut modes)?;
-    }
-    for (dir, mode) in modes.into_iter().rev() {
-        let still_a_dir = fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir());
-        if still_a_dir {
-            fs::set_permissions(&dir, mode)?;
-        }
-    }
-    Ok(())
-}
-
-fn laid(
-    from: &Path,
-    into: &Path,
-    mark: &dyn Fn(&Path, &fs::Metadata) -> Mark,
-    modes: &mut BTreeMap<PathBuf, fs::Permissions>,
-) -> io::Result<()> {
     for entry in fs::read_dir(from)? {
         let entry = entry?;
         let (source, target) = (entry.path(), into.join(entry.file_name()));
-        let meta = fs::symlink_metadata(&source)?;
-        let onto_dir = fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_dir());
-        match mark(&source, &meta) {
-            Mark::Whiteout => cleared(&target)?,
-            Mark::Dir if onto_dir => {
-                modes.insert(target.clone(), meta.permissions());
-                laid(&source, &target, mark, modes)?;
-            }
-            Mark::Dir | Mark::Opaque => {
-                cleared(&target)?;
-                fs::create_dir(&target)?;
-                modes.insert(target.clone(), meta.permissions());
-                laid(&source, &target, mark, modes)?;
-            }
-            Mark::Plain => {
-                cleared(&target)?;
-                linked(&source, &target, &meta)?;
+        let kind = entry.file_type()?;
+        match (kind.is_dir(), kind.is_symlink(), kind.is_file()) {
+            (true, _, _) => clonefile(&source, &target)?,
+            (_, true, _) => std::os::unix::fs::symlink(fs::read_link(&source)?, &target)?,
+            (_, _, true) => reflinked(&source, &target)?,
+            _ => {
+                let what = format!("{} is no file, folder or link", source.display());
+                return Err(io::Error::other(what));
             }
         }
     }
-    Ok(())
+    let dir = fs::File::open(into)?;
+    dir.set_times(times_of(&meta)?)?;
+    dir.set_permissions(meta.permissions())
 }
 
-fn linked(source: &Path, target: &Path, meta: &fs::Metadata) -> io::Result<()> {
-    match meta.file_type().is_symlink() {
-        true => std::os::unix::fs::symlink(fs::read_link(source)?, target),
-        false => fs::hard_link(source, target),
-    }
+#[cfg(not(target_os = "macos"))]
+fn reflinked(from: &Path, into: &Path) -> io::Result<()> {
+    let source = fs::File::open(from)?;
+    let meta = source.metadata()?;
+    let target = fs::File::create_new(into)?;
+    rustix::fs::ioctl_ficlone(&target, &source)?;
+    target.set_times(times_of(&meta)?)?;
+    target.set_permissions(meta.permissions())
 }
 
-fn size(dir: &Path, seen: &mut BTreeSet<(u64, u64)>) -> io::Result<u64> {
+#[cfg(not(target_os = "macos"))]
+fn times_of(meta: &fs::Metadata) -> io::Result<fs::FileTimes> {
+    let times = fs::FileTimes::new().set_accessed(meta.accessed()?);
+    Ok(times.set_modified(meta.modified()?))
+}
+
+fn measured(dir: &Path, seen: &mut BTreeSet<(u64, u64)>) -> io::Result<Option<u64>> {
     let mut bytes = 0;
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
         let meta = fs::symlink_metadata(&path)?;
+        if !cloneable(&meta) {
+            return Ok(None);
+        }
         bytes += match meta.is_dir() {
-            true => size(&path, seen)?,
+            true => match measured(&path, seen)? {
+                Some(bytes) => bytes,
+                None => return Ok(None),
+            },
             false if seen.insert((meta.dev(), meta.ino())) => meta.blocks() * 512,
             false => 0,
         };
     }
-    Ok(bytes)
+    Ok(Some(bytes))
 }
 
-fn marked(path: &Path, what: &str) -> bool {
-    MARKS.iter().any(|prefix| {
-        let mut value = [0u8; 8];
-        let name = format!("{prefix}{what}");
-        let read = rustix::fs::lgetxattr(path, name.as_str(), &mut value[..]);
-        read.is_ok_and(|len| what == "whiteout" || value[..len].starts_with(b"y"))
-    })
-}
-
-pub fn mark(path: &Path, meta: &fs::Metadata) -> Mark {
+fn cloneable(meta: &fs::Metadata) -> bool {
     let kind = meta.file_type();
-    let whiteout = kind.is_char_device() && meta.rdev() == 0;
-    if whiteout || marked(path, "whiteout") {
-        return Mark::Whiteout;
-    }
-    match kind.is_dir() {
-        true if marked(path, "opaque") => Mark::Opaque,
-        true => Mark::Dir,
-        false => Mark::Plain,
-    }
-}
-
-fn cleared(path: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-        Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
-        Ok(_) => fs::remove_file(path),
+    let owner = meta.mode() & 0o700;
+    match (kind.is_symlink(), kind.is_dir(), kind.is_file()) {
+        (true, _, _) => true,
+        (_, true, _) => owner & 0o500 == 0o500,
+        (_, _, true) => owner & 0o400 == 0o400,
+        _ => false,
     }
 }
 

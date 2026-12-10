@@ -5,68 +5,10 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub struct Overlay {
-    pub lowers: Vec<PathBuf>,
-    pub upper: PathBuf,
-    pub work: PathBuf,
-}
-
-pub struct Limit {
-    pub bytes: usize,
-}
-
-impl Limit {
-    pub fn of_machine() -> Self {
-        Limit {
-            bytes: rustix::param::page_size(),
-        }
-    }
-}
-
-const OLD_ROOT: &str = "/oldroot";
-
-pub fn overlay_options(lowers: &[PathBuf], upper: &Path, work: &Path) -> OsString {
-    let mut options = OsString::from("upperdir=");
-    options.push(OLD_ROOT);
-    options.push(upper);
-    options.push(",workdir=");
-    options.push(OLD_ROOT);
-    options.push(work);
-    options.push(",lowerdir=");
-    for (place, lower) in lowers.iter().rev().enumerate() {
-        if place > 0 {
-            options.push(":");
-        }
-        options.push(OLD_ROOT);
-        options.push(lower);
-    }
-    options.push(",userxattr");
-    options
-}
-
-pub fn mountable(limit: &Limit, lowers: &[PathBuf], upper: &Path, work: &Path) -> bool {
-    overlay_options(lowers, upper, work).len() < limit.bytes
-}
-
-pub(super) fn cached(command: &mut Command, overlay: &Overlay, at: &Path) {
-    if overlay.lowers.is_empty() {
-        command.arg("--bind").arg(&overlay.upper).arg(at);
-        return;
-    }
-    for lower in &overlay.lowers {
-        command.arg("--overlay-src").arg(lower);
-    }
-    command
-        .arg("--overlay")
-        .arg(&overlay.upper)
-        .arg(&overlay.work)
-        .arg(at);
-}
-
 pub struct Mounts<'a> {
     pub dir: &'a Path,
     pub at: &'a Path,
-    pub cache: Option<&'a Overlay>,
+    pub cache: Option<&'a Path>,
     pub net: Option<Net<'a>>,
 }
 
@@ -291,16 +233,12 @@ pub fn wrapped(
             .arg(mounts.dir.join(part))
             .arg(mounts.at.join(part));
     }
-    let cache = mounts.at.join("cache");
-    match mounts.cache {
-        Some(overlay) => cached(&mut command, overlay, &cache),
-        None => {
-            command
-                .arg("--bind")
-                .arg(mounts.dir.join("cache"))
-                .arg(&cache);
-        }
-    }
+    let own = mounts.dir.join("cache");
+    let cache = mounts.cache.unwrap_or(&own);
+    command
+        .arg("--bind")
+        .arg(cache)
+        .arg(mounts.at.join("cache"));
     command.arg("--chdir").arg(cwd).arg("--").arg(&exe);
     command.arg("confine");
     let read = rules
@@ -467,15 +405,10 @@ mod tests {
                 listen: false,
             },
         };
-        let overlay = Overlay {
-            lowers: vec!["/c/l/0".into(), "/c/l/1".into()],
-            upper: "/c/runs/r/upper".into(),
-            work: "/c/runs/r/work".into(),
-        };
         let mounts = Mounts {
             dir: Path::new("/w/r-1"),
             at: Path::new("/w/run"),
-            cache: Some(&overlay),
+            cache: Some(Path::new("/c/runs/r/upper")),
             net: None,
         };
         let args = ["-c".to_owned(), "make".to_owned()];
@@ -503,23 +436,7 @@ mod tests {
                 ["/w/r-1/work", "/w/run/work"],
                 ["/w/r-1/out", "/w/run/out"],
                 ["/w/r-1/tmp", "/w/run/tmp"],
-            ]
-        );
-        assert_eq!(after(&args, "--overlay-src"), ["/c/l/0", "/c/l/1"]);
-        let overlaid: Vec<&str> = args
-            .windows(4)
-            .find(|four| four[0] == "--overlay")
-            .unwrap()
-            .iter()
-            .map(String::as_str)
-            .collect();
-        assert_eq!(
-            overlaid,
-            [
-                "--overlay",
-                "/c/runs/r/upper",
-                "/c/runs/r/work",
-                "/w/run/cache"
+                ["/c/runs/r/upper", "/w/run/cache"],
             ]
         );
         assert_eq!(after(&args, "--chdir"), ["/w/run/work"]);
@@ -699,40 +616,7 @@ mod tests {
     }
 
     #[test]
-    fn a_line_with_no_layers_binds_the_runs_upper_where_its_cache_is() {
-        let overlay = Overlay {
-            lowers: Vec::new(),
-            upper: "/c/runs/r/upper".into(),
-            work: "/c/runs/r/work".into(),
-        };
-        let mut command = Command::new("/opt/bwrap");
-        cached(&mut command, &overlay, Path::new("/w/run/cache"));
-        let args = texts(&command);
-        assert_eq!(bound(&args), [["/c/runs/r/upper", "/w/run/cache"]]);
-        assert!(after(&args, "--overlay-src").is_empty(), "{args:?}");
-    }
-
-    #[test]
-    fn overlay_options_are_the_ones_bwrap_mounts_with_the_top_layer_first() {
-        let lowers = [PathBuf::from("/c/l1"), PathBuf::from("/c/l2")];
-        let options = overlay_options(&lowers, Path::new("/c/u"), Path::new("/c/w"));
-        assert_eq!(
-            options,
-            "upperdir=/oldroot/c/u,workdir=/oldroot/c/w,lowerdir=/oldroot/c/l2:/oldroot/c/l1,userxattr"
-        );
-        let fit = Limit {
-            bytes: options.len() + 1,
-        };
-        let over = Limit {
-            bytes: options.len(),
-        };
-        let (upper, work) = (Path::new("/c/u"), Path::new("/c/w"));
-        assert!(mountable(&fit, &lowers, upper, work));
-        assert!(!mountable(&over, &lowers, upper, work));
-    }
-
-    #[test]
-    fn a_run_with_no_cache_line_sees_its_own_cache_folder_where_a_cached_run_sees_its_overlay() {
+    fn a_run_with_no_cache_line_sees_its_own_cache_folder_where_a_cached_run_sees_its_clone() {
         let rules = sandbox::Rules {
             read: Vec::new(),
             write: Vec::new(),
@@ -759,7 +643,10 @@ mod tests {
             bound(&args).contains(&["/w/r-1/cache", "/w/run/cache"]),
             "{args:?}"
         );
-        assert!(after(&args, "--overlay-src").is_empty(), "{args:?}");
+        assert!(
+            !args.iter().any(|arg| arg.starts_with("--overlay")),
+            "{args:?}"
+        );
     }
 
     #[test]
