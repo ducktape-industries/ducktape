@@ -74,7 +74,7 @@ mod tests {
                 listen: false,
             },
         };
-        let script = "grep -xF -f <(echo kept) <<<kept; echo given | cat /dev/stdin";
+        let script = "echo kept | grep -xF -f <(echo kept); echo given | cat /dev/stdin";
         let ran = (rules.confined().unwrap())
             .command("/bin/bash")
             .args(["-c", script])
