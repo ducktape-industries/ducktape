@@ -195,22 +195,22 @@ halo-lane = { path = "crates/networking/halo-lane" }
 # publish and subscribe to tracks; a client links this and nothing of the node.
 live-wire = { path = "crates/networking/live-wire" }
 blob = { path = "crates/blob", default-features = false }
-borsh-json = { git = "duck://duckpond-725bcad1/forge/programs", rev = "2fcbb97f054b78bf4589280226e7c4f00ff0b8f0" }
-crosspond = { git = "duck://duckpond-725bcad1/forge/programs", rev = "2fcbb97f054b78bf4589280226e7c4f00ff0b8f0" }
-files = { git = "duck://duckpond-725bcad1/forge/programs", rev = "2fcbb97f054b78bf4589280226e7c4f00ff0b8f0" }
-programs-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "2fcbb97f054b78bf4589280226e7c4f00ff0b8f0" }
-programs-sdk = { package = "program", git = "duck://duckpond-725bcad1/forge/programs", rev = "2fcbb97f054b78bf4589280226e7c4f00ff0b8f0" }
-ducklink = { git = "duck://duckpond-725bcad1/forge/programs", rev = "2fcbb97f054b78bf4589280226e7c4f00ff0b8f0" }
-forge = { git = "duck://duckpond-725bcad1/forge/programs", rev = "2fcbb97f054b78bf4589280226e7c4f00ff0b8f0" }
-gitcore = { git = "duck://duckpond-725bcad1/forge/programs", rev = "2fcbb97f054b78bf4589280226e7c4f00ff0b8f0" }
-identity = { git = "duck://duckpond-725bcad1/forge/programs", rev = "2fcbb97f054b78bf4589280226e7c4f00ff0b8f0" }
-store = { git = "duck://duckpond-725bcad1/forge/programs", rev = "2fcbb97f054b78bf4589280226e7c4f00ff0b8f0" }
-identity-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "2fcbb97f054b78bf4589280226e7c4f00ff0b8f0" }
-valset-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "2fcbb97f054b78bf4589280226e7c4f00ff0b8f0" }
-crosspond-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "2fcbb97f054b78bf4589280226e7c4f00ff0b8f0" }
-halo-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "2fcbb97f054b78bf4589280226e7c4f00ff0b8f0" }
-egress-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "2fcbb97f054b78bf4589280226e7c4f00ff0b8f0" }
-model-wire = { git = "duck://duckpond-725bcad1/forge/programs", rev = "2fcbb97f054b78bf4589280226e7c4f00ff0b8f0" }
+borsh-json = { git = "duck://duckpond-725bcad1/forge/programs", rev = "19d533d47872607ad0a316fa002d466d527d56f3" }
+crosspond = { git = "duck://duckpond-725bcad1/forge/programs", rev = "19d533d47872607ad0a316fa002d466d527d56f3" }
+files = { git = "duck://duckpond-725bcad1/forge/programs", rev = "19d533d47872607ad0a316fa002d466d527d56f3" }
+programs-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "19d533d47872607ad0a316fa002d466d527d56f3" }
+programs-sdk = { package = "program", git = "duck://duckpond-725bcad1/forge/programs", rev = "19d533d47872607ad0a316fa002d466d527d56f3" }
+ducklink = { git = "duck://duckpond-725bcad1/forge/programs", rev = "19d533d47872607ad0a316fa002d466d527d56f3" }
+forge = { git = "duck://duckpond-725bcad1/forge/programs", rev = "19d533d47872607ad0a316fa002d466d527d56f3" }
+gitcore = { git = "duck://duckpond-725bcad1/forge/programs", rev = "19d533d47872607ad0a316fa002d466d527d56f3" }
+identity = { git = "duck://duckpond-725bcad1/forge/programs", rev = "19d533d47872607ad0a316fa002d466d527d56f3" }
+store = { git = "duck://duckpond-725bcad1/forge/programs", rev = "19d533d47872607ad0a316fa002d466d527d56f3" }
+identity-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "19d533d47872607ad0a316fa002d466d527d56f3" }
+valset-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "19d533d47872607ad0a316fa002d466d527d56f3" }
+crosspond-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "19d533d47872607ad0a316fa002d466d527d56f3" }
+halo-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "19d533d47872607ad0a316fa002d466d527d56f3" }
+egress-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "19d533d47872607ad0a316fa002d466d527d56f3" }
+model-wire = { git = "duck://duckpond-725bcad1/forge/programs", rev = "19d533d47872607ad0a316fa002d466d527d56f3" }
 
 # the rng bounds commonware-runtime 2026.9.0 depends on (a different
 # semver-major would be a different trait).
