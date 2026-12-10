@@ -29,7 +29,6 @@ pub struct Loaded {
     programs: BTreeMap<ProgramId, Slot>,
     places: Places,
     follows_from: u64,
-    renamed: BTreeMap<ProgramId, ProgramId>,
     prepared: Prepared,
 }
 
@@ -57,15 +56,22 @@ impl Prepared {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Places(BTreeMap<ProgramId, String>);
+pub struct Places {
+    placed: BTreeMap<ProgramId, String>,
+    followed: BTreeMap<ProgramId, ProgramId>,
+}
 
 impl Places {
-    pub fn new(places: BTreeMap<ProgramId, String>) -> Places {
-        Places(places)
+    pub fn new(placed: BTreeMap<ProgramId, String>) -> Places {
+        Places {
+            placed,
+            followed: BTreeMap::new(),
+        }
     }
 
     pub fn of<'p>(&'p self, program: &'p str) -> Option<&'p str> {
-        match self.0.get(program) {
+        let program = self.followed.get(program).map_or(program, String::as_str);
+        match self.placed.get(program) {
             Some(place) => Some(place.as_str()),
             None => match self.is_place(program) {
                 true => None,
@@ -75,11 +81,11 @@ impl Places {
     }
 
     pub(crate) fn place<'p>(&'p self, program: &'p str) -> &'p str {
-        self.0.get(program).map_or(program, String::as_str)
+        self.placed.get(program).map_or(program, String::as_str)
     }
 
     fn is_place(&self, program: &str) -> bool {
-        self.0.values().any(|place| place == program)
+        self.placed.values().any(|place| place == program)
     }
 }
 
@@ -118,7 +124,6 @@ impl Loaded {
             programs: BTreeMap::new(),
             places: Places::default(),
             follows_from,
-            renamed: BTreeMap::new(),
             prepared: Prepared::default(),
         }
     }
@@ -299,7 +304,7 @@ impl Loaded {
 
     pub fn unload(&mut self, program: &str) {
         self.programs.remove(program);
-        self.places.0.remove(program);
+        self.places.placed.remove(program);
     }
 
     pub fn place<'p>(&'p self, program: &'p str) -> &'p str {
@@ -311,7 +316,7 @@ impl Loaded {
     }
 
     pub fn placed(&self, program: &str) -> bool {
-        self.places.0.contains_key(program)
+        self.places.placed.contains_key(program)
     }
 
     pub fn is_place(&self, program: &str) -> bool {
@@ -319,11 +324,11 @@ impl Loaded {
     }
 
     pub fn set_place(&mut self, program: ProgramId, place: String) {
-        self.places.0.insert(program, place);
+        self.places.placed.insert(program, place);
     }
 
     pub fn set_places(&mut self, places: Places) {
-        self.places = places;
+        self.places.placed = places.placed;
     }
 
     pub fn follows_from(&self) -> u64 {
@@ -335,17 +340,17 @@ impl Loaded {
     }
 
     pub fn renamed(&self) -> &BTreeMap<ProgramId, ProgramId> {
-        &self.renamed
+        &self.places.followed
     }
 
     pub fn set_renamed(&mut self, renamed: BTreeMap<ProgramId, ProgramId>) {
-        self.renamed = renamed;
+        self.places.followed = renamed;
     }
 
     pub fn current<'p>(&'p self, program: &'p str, height: u64) -> &'p str {
         let follows = height >= self.follows_from && !self.programs.contains_key(program);
         match follows {
-            true => self.renamed.get(program).map_or(program, String::as_str),
+            true => (self.places.followed.get(program)).map_or(program, String::as_str),
             false => program,
         }
     }
@@ -354,8 +359,8 @@ impl Loaded {
         if let Some(slot) = self.programs.remove(from) {
             self.programs.insert(to.clone(), slot);
         }
-        self.places.0.remove(from);
-        self.places.0.insert(to, place);
+        self.places.placed.remove(from);
+        self.places.placed.insert(to, place);
     }
 
     pub fn sync(&mut self, wanted: &BTreeMap<ProgramId, BlobId>, blobs: &Blobs) -> Result<()> {

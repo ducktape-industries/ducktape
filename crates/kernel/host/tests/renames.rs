@@ -333,6 +333,20 @@ fn an_old_id_another_program_now_holds_as_its_place_answers_nothing() {
 }
 
 #[test]
+fn the_old_id_of_a_followed_rename_reads_the_renamed_programs_place() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context.child("found"), dir.path()).await;
+        host.apply(block(1, vec![rename()])).await.unwrap();
+        let applied = host.apply(block(2, Vec::new())).await.unwrap();
+
+        assert_eq!(applied.places.of(RENAMED), Some("probe"));
+        assert_eq!(applied.places.of("probe"), Some("probe"));
+        assert_eq!(applied.places.of("valset"), Some("valset"));
+    });
+}
+
+#[test]
 fn a_program_that_follows_renames_is_told_in_the_rename_block() {
     deterministic::Runner::default().start(|context| async move {
         let dir = tempfile::tempdir().unwrap();

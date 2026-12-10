@@ -294,7 +294,9 @@ scheduled run, a parked frame's resume or a query that names the old id of a
 rename the programs role still holds reaches the program under its new id. The
 node's JSON layer (`ducktape op` and `ducktape query`, `ducktape mcp` and the
 bridge) finds such a program's schema the same way, through the programs
-role's `renames` query, and sends under the name it was given.
+role's `renames` query, and sends under the name it was given. A watch or a
+subscription to a program's changes by the old id is told the writes of the
+place the new id holds, so a reader keyed by either id hears the same changes.
 
 A hook is a program the kernel tells of every frame a block carries, after
 the frame has run: at each block it asks the programs role `Hooks(height)` and
