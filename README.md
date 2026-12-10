@@ -1292,7 +1292,8 @@ chain address is a `ws://` or `wss://` one on a port `connect` lists (as
 such member the file is not written. A toolchain's folder joins `read`, its `bin` comes first on the run's `PATH`
 (then `/usr/bin` and `/bin`), and each `NAME=VALUE` line of its `env` file is
 set with `${TOOLCHAIN}`, `${WORK}`, `${OUT}`, `${TMPDIR}` and `${CACHE}` filled
-in. On macOS the folder `clang` lies in follows the toolchain's `bin`; the
+in with the paths the run is handed in those variables, so on macOS, where the
+host lends a run its cache line apart from its folder, `${CACHE}` is that line. On macOS the folder `clang` lies in follows the toolchain's `bin`; the
 offer's `read` decides whether the run may read it. It runs under umask 077, on Linux as the
 halo's user and on macOS as a user of its own (above), confined by Landlock
 before it execs: it may write only its own `work`, `out` and `tmp`, on macOS

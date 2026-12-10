@@ -539,6 +539,7 @@ fn resolved(program: &str, toolchain: Option<&Path>) -> PathBuf {
 fn toolchained(
     folder: Option<&Path>,
     dir: &Path,
+    cache: &Path,
     remote: Option<&Path>,
     xcode: Option<&Path>,
 ) -> Result<Vec<(String, std::ffi::OsString)>, String> {
@@ -566,7 +567,7 @@ fn toolchained(
         ("${WORK}", dir.join("work")),
         ("${OUT}", dir.join("out")),
         ("${TMPDIR}", dir.join("tmp")),
-        ("${CACHE}", dir.join("cache")),
+        ("${CACHE}", cache.to_path_buf()),
     ];
     let lines = text.lines().map(str::trim);
     for line in lines.filter(|line| !line.is_empty() && !line.starts_with('#')) {
@@ -1185,7 +1186,7 @@ fn prepared(
     };
     let xcode = machine.xcode.as_ref();
     let bin = xcode.map(|xcode| xcode.bin.as_path());
-    let mut env = toolchained(toolchain.as_deref(), at, Some(&machine.helper), bin)?;
+    let mut env = toolchained(toolchain.as_deref(), at, cache, Some(&machine.helper), bin)?;
     let (program, args) = workload
         .command
         .split_first()
@@ -1726,7 +1727,8 @@ pub(super) mod tests {
             Path::new("/x/cargo")
         );
         let dir = Path::new("/w/1-1");
-        let env = toolchained(Some(root.path()), dir, None, None).unwrap();
+        let cache = dir.join("cache");
+        let env = toolchained(Some(root.path()), dir, &cache, None, None).unwrap();
         let path: Vec<PathBuf> = std::env::split_paths(&env[0].1).collect();
         assert_eq!((env[0].0.as_str(), path[0].clone()), ("PATH", bin));
         assert_eq!(
@@ -1734,10 +1736,14 @@ pub(super) mod tests {
             Path::new("/usr/local/bin"),
             "what the host installs itself is found"
         );
-        assert!(toolchained(None, dir, None, None).unwrap().is_empty());
+        assert!(
+            toolchained(None, dir, &cache, None, None)
+                .unwrap()
+                .is_empty()
+        );
         let lines = "# rustup\nRUSTUP_HOME=${TOOLCHAIN}/rustup\n\nCARGO_HOME=${TMPDIR}/cargo\n";
         std::fs::write(root.path().join("env"), lines).unwrap();
-        let env = toolchained(Some(root.path()), dir, None, None).unwrap();
+        let env = toolchained(Some(root.path()), dir, &cache, None, None).unwrap();
         let named: Vec<(&str, String)> = env[2..]
             .iter()
             .map(|(name, value)| (name.as_str(), value.to_string_lossy().into_owned()))
@@ -1751,8 +1757,34 @@ pub(super) mod tests {
             ]
         );
         std::fs::write(root.path().join("env"), "NOEQUALS\n").unwrap();
-        let refused = toolchained(Some(root.path()), dir, None, None).unwrap_err();
+        let refused = toolchained(Some(root.path()), dir, &cache, None, None).unwrap_err();
         assert!(refused.contains("no NAME=VALUE"), "{refused}");
+    }
+
+    #[test]
+    fn a_toolchains_env_names_the_cache_the_run_is_handed_where_the_host_lends_it_apart() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("toolchain");
+        std::fs::create_dir_all(&folder).unwrap();
+        let lines = "CARGO_HOME=${CACHE}/cargo\nCARGO_TARGET_DIR=${CACHE}/target\n";
+        std::fs::write(folder.join("env"), lines).unwrap();
+        let machine = Machine {
+            toolchains: BTreeMap::from([("rust".to_owned(), folder)]),
+            ..shell_machine(root.path())
+        };
+        let mut asked = workload(&["cargo"]);
+        asked.toolchain = Some("rust".into());
+        let dir = root.path().join("runs").join("1-1");
+        let lent = root.path().join("cache").join("1-1").join("upper");
+        let ran = prepared(&machine, &dir, &dir, &lent, &asked).unwrap();
+        let named = |name: &str| {
+            let found = ran.env.iter().rev().find(|(named, _)| named == name);
+            found.map(|(_, value)| PathBuf::from(value))
+        };
+        assert_eq!(named("CACHE"), Some(lent.clone()));
+        assert_eq!(named("CARGO_HOME"), Some(lent.join("cargo")));
+        assert_eq!(named("CARGO_TARGET_DIR"), Some(lent.join("target")));
+        assert!(ran.rules.write.contains(&lent), "{:?}", ran.rules.write);
     }
 
     #[test]
@@ -1766,7 +1798,14 @@ pub(super) mod tests {
             developer,
         };
         let dir = Path::new("/w/1-1");
-        let env = toolchained(Some(&folder), dir, None, Some(&xcode.bin)).unwrap();
+        let env = toolchained(
+            Some(&folder),
+            dir,
+            &dir.join("cache"),
+            None,
+            Some(&xcode.bin),
+        )
+        .unwrap();
         let path: Vec<PathBuf> = std::env::split_paths(&env[0].1).collect();
         assert_eq!(
             path[..3],
@@ -1838,7 +1877,7 @@ pub(super) mod tests {
         let remote = home.join(GIT_REMOTE);
         std::fs::write(&remote, "").unwrap();
         let dir = Path::new("/w/1-1");
-        let env = toolchained(Some(&folder), dir, Some(&remote), None).unwrap();
+        let env = toolchained(Some(&folder), dir, &dir.join("cache"), Some(&remote), None).unwrap();
         let path: Vec<PathBuf> = std::env::split_paths(&env[0].1).collect();
         assert_eq!(
             path.last(),
@@ -1846,7 +1885,7 @@ pub(super) mod tests {
             "a helper in the halo's own bin is on the run's PATH"
         );
         let usual = Path::new("/usr/local/bin/git-remote-duck");
-        let env = toolchained(Some(&folder), dir, Some(usual), None).unwrap();
+        let env = toolchained(Some(&folder), dir, &dir.join("cache"), Some(usual), None).unwrap();
         assert_eq!(std::env::split_paths(&env[0].1).count(), 4, "named once");
         let machine = Machine {
             helper: remote.clone(),
