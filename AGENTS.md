@@ -185,8 +185,8 @@ under `ops/`.
   follow-up "verify" pass. core's CI, `.forge/workflows/gates.toml` (the live-node grep, the locked
   lock and the workspace's tests), runs
   once in the merge line on the squash a change lands (its jobs are required
-  statuses, so the merge lands only when they pass) and again on pushes
-  to `main`; a push to a change runs nothing. A break found after the
+  statuses, so the merge lands only when they pass); that squash is the
+  commit `main` then holds, so a push runs nothing. A break found after the
   merge is a new issue, not a reason to have waited.
 - **Gate what you touched, not the tree.** Run the per-crate clippy gate and
   the tests of the crates the diff changes. A whole-workspace run is for a

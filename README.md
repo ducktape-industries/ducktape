@@ -2025,8 +2025,8 @@ make test                                                       # everything the
 ```
 
 `.forge/workflows/gates.toml` runs once in forge's merge line on the squash commit
-a change lands (each job a required status) and again on each push to
-`main`, never on a push to a change: it fails a test file that names the live node,
+a change lands (each job a required status), which is the commit `main` then holds, and never
+on a push: it fails a test file that names the live node,
 checks that `Cargo.lock` resolves under `--locked`, and runs every test of the workspace on a
 compute slot labelled `udp`, whose sandbox gives a run UDP and Unix sockets of its own.
 The host's depth test runs the full nesting cap on Tokio's fallback stack in debug
