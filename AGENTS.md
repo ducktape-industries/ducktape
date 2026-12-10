@@ -356,4 +356,4 @@ line breaks.
 - `doc-paths`: Every path a document names must exist in the tree, so a backticked path a changed
   `.md` file names that the tree doesn't hold fails, and so does one any `.md` file names that the
   change deletes. Another repository's paths follow its name: `programs`, `app`, `tools`,
-  `services`, `infra`, `chief-main`, `qa`, `programs-lab`, `landing`, `auth`.
+  `services`, `infra`, `qa`, `programs-lab`, `landing`, `auth`.

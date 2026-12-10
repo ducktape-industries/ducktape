@@ -19,10 +19,9 @@ scripts back a `make` target; see the repository `Makefile`.
 promotes it and nothing builds it again. A setup-mode founding takes the pack
 its release channel's `release.json` names at that time, by its sha256 (README
 § Run a node). The `programs` check packs programs at `PROGRAMS_REV` (`main`):
-it runs that checkout's `tools/release-pack.sh`, which packs chief-main's board
-at the commit programs' `tools/release-pack.pins` names (the catalog's one
-`packed` program), builds the founding (`make -j"$(nproc)" wasm-founding
-PACKED=`) and packs that folder's contents as a zstd tar named by its sha256,
+it runs that checkout's `tools/release-pack.sh`, which builds the founding
+(`make -j"$(nproc)" wasm-founding`) and packs that folder's contents as a zstd
+tar named by its sha256,
 `programs-<sha256>.tar.zst`, taking cargo's sources from `CARGO_HOME`. Each
 platform's check builds `ducktape` with `DUCKTAPE_PUBLISHED`
 (`https://dl.ducktape.industries/ducktape`) naming the channel it founds from, and stamps `ducktape` and `halo` with `DUCKTAPE_COMMIT`,
@@ -52,7 +51,7 @@ changing what is built.
 
 | check | runs on | output |
 |---|---|---|
-| `programs` | a compute machine (forge's CI, toolchain `rust-1.96.1`) | `programs-<sha256>.tar.zst`, `programs.sha256`, `release.json` (this core commit and its time, and the programs and board commits and pack name of the pack it made) |
+| `programs` | a compute machine (forge's CI, toolchain `rust-1.96.1`) | `programs-<sha256>.tar.zst`, `programs.sha256`, `release.json` (this core commit and its time, and the programs commit and pack name of the pack it made) |
 | `web` | a compute machine, with the host's `brotli` | `web-<sha256>.tar.zst` (app `ops/web/build.sh` at the app commit `ops/app/APP_REV` names, the one the desktop install takes), `web.sha256`, `app.commit` (the app commit it packed, which each platform check builds `ducktape-found` from) |
 | `linux-x86_64` | a compute machine, linked by the toolchain's zig against glibc 2.28 (`<toolchain>/bin/x86_64-linux-gnu.2.28-cc`, `toolchain/install`), so it runs on any glibc from 2.28 on | `ducktape-linux-x86_64` and `halo-linux-x86_64` (the halo binary, `halo-bin`), each with its `.sha256`, either of which runs as git-remote-duck when called by that name; `ducktape-found-linux-x86_64` (the founding CLI, app `crates/found`) with its `.sha256` |
 | `linux-aarch64` | a compute machine, built the same way against glibc 2.28 (`<toolchain>/bin/aarch64-linux-gnu.2.28-cc`) | `ducktape-linux-aarch64`, `halo-linux-aarch64` and `ducktape-found-linux-aarch64`, each with its `.sha256` |
