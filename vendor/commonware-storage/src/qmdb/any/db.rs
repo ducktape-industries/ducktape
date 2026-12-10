@@ -1014,6 +1014,24 @@ pub struct Taking<const N: usize> {
     pub chunks: Vec<(u64, [u8; N])>,
 }
 
+/// Where a persisted snapshot index is written whole: each activity chunk the log holds, by its
+/// index, and each translated key's chain.
+pub trait Persist<const N: usize> {
+    type Error;
+
+    fn chunk(&mut self, n: u64, chunk: [u8; N]) -> Result<(), Self::Error>;
+
+    fn chain(&mut self, key: u64, chain: &[u64]) -> Result<(), Self::Error>;
+}
+
+/// The log size, active keys and first activity chunk the log holds that a whole write of the
+/// index stands at.
+pub struct Written {
+    pub size: u64,
+    pub active_keys: u64,
+    pub pruned_chunks: u64,
+}
+
 impl<F, E, C, H, U, const N: usize, S, T>
     Db<F, E, C, crate::index::persisted::Index<F, T>, H, U, N, S>
 where
@@ -1025,20 +1043,37 @@ where
     S: Strategy,
     T: crate::translator::Translator<Key = u64>,
 {
-    /// Reads the index's chains not changed since the last take from `backing` from now on.
-    pub fn attach(&mut self, backing: Box<dyn crate::index::persisted::Backing>) {
-        self.snapshot.attach(backing);
+    /// Writes the index built in memory whole through `to`, every activity chunk the log holds
+    /// and then every chain, each as it is read, and reads the chains not changed since from
+    /// `backing` from then on.
+    pub fn persist<W: Persist<N>>(
+        &mut self,
+        backing: Box<dyn crate::index::persisted::Backing>,
+        to: &mut W,
+    ) -> Result<Written, W::Error> {
+        let bounds = self.log.bounds();
+        let bits = bitmap::Prunable::<N>::CHUNK_SIZE_BITS;
+        let pruned_chunks = bounds.start / bits;
+        for chunk in pruned_chunks..=bounds.end.saturating_sub(1) / bits {
+            to.chunk(chunk, self.bitmap.packed(chunk))?;
+        }
+        self.snapshot
+            .persist(backing, |key, chain| to.chain(key, chain))?;
+        Ok(Written {
+            size: bounds.end,
+            active_keys: self.active_keys as u64,
+            pruned_chunks,
+        })
     }
 
-    /// Takes what changed since the take at log size `since`; with none, every activity chunk the
-    /// log holds.
-    pub fn take_persisted(&mut self, since: Option<u64>) -> Taking<N> {
+    /// Takes what changed since the take or whole write at log size `since`.
+    pub fn take_persisted(&mut self, since: u64) -> Taking<N> {
         let taken = self.snapshot.take();
         let bounds = self.log.bounds();
         let bits = bitmap::Prunable::<N>::CHUNK_SIZE_BITS;
         let pruned_chunks = bounds.start / bits;
         let last = bounds.end.saturating_sub(1) / bits;
-        let first = since.map_or(pruned_chunks, |since| since.saturating_sub(1) / bits);
+        let first = since.saturating_sub(1) / bits;
         let mut touched: std::collections::BTreeSet<u64> = (first..=last).collect();
         touched.extend(taken.removed.iter().map(|location| location / bits));
         let chunks = touched

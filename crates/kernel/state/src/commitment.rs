@@ -33,7 +33,7 @@ use crate::{Error, Result, Slot, SyncFailure};
 
 mod rows;
 
-use commonware_storage::index::persisted::{Detached, Index as PersistedIndex};
+use commonware_storage::index::persisted::Backing;
 use rows::Header;
 pub use rows::Rows;
 
@@ -412,8 +412,7 @@ where
     /// memory alone until [Self::attach] writes it into rows.
     pub async fn open(context: E, name: &str) -> Result<Commitment<E>> {
         let config = config(&context, name);
-        let index = PersistedIndex::new(EightCap, Box::new(Detached));
-        let (db, _) = qmdb::any::init_persisted(context, config, index, None).await?;
+        let (db, _) = qmdb::any::init_persisted(context, config, None).await?;
         let (db, serving) = served(db).await?;
         Ok(Self::made(name.to_owned(), db, serving))
     }
@@ -432,16 +431,14 @@ where
         let config = config(&context, name);
         let (db, header, reopened) = match rows.header()? {
             Some(header) => {
-                let index = PersistedIndex::new(EightCap, Box::new(rows.clone()));
-                let persisted = Some(rows.persisted(header));
-                let (db, _) = qmdb::any::init_persisted(context, config, index, persisted).await?;
+                let backing: Box<dyn Backing> = Box::new(rows.clone());
+                let kept = Some((backing, rows.persisted(header)));
+                let (db, _) = qmdb::any::init_persisted(context, config, kept).await?;
                 (db, header, Reopened::Persisted)
             }
             None => {
-                let index = PersistedIndex::new(EightCap, Box::new(Detached));
-                let (mut db, _) = qmdb::any::init_persisted(context, config, index, None).await?;
-                db.attach(Box::new(rows.clone()));
-                let header = rows.replace(db.take_persisted(None))?;
+                let (mut db, _) = qmdb::any::init_persisted(context, config, None).await?;
+                let header = rows.replace(|filling| db.persist(Box::new(rows.clone()), filling))?;
                 (db, header, Reopened::Built)
             }
         };
@@ -461,8 +458,7 @@ where
             .db
             .as_mut()
             .ok_or_else(|| Error::Lost(self.name.clone()))?;
-        db.attach(Box::new(rows.clone()));
-        let header = rows.replace(db.take_persisted(None))?;
+        let header = rows.replace(|filling| db.persist(Box::new(rows.clone()), filling))?;
         self.rows = Some((rows, header));
         Ok(())
     }
@@ -641,7 +637,7 @@ where
         let mut db = db.commit().await?;
         let committed = Instant::now();
         if let Some((rows, last)) = &mut self.rows {
-            *last = rows.write(db.take_persisted(Some(last.size)), *last)?;
+            *last = rows.write(db.take_persisted(last.size), *last)?;
         }
         let persisted = Instant::now();
         let db = self.pruned(db).await?;

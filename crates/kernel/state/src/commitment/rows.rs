@@ -3,10 +3,13 @@
 
 use commonware_storage::{
     index::persisted::Backing,
-    qmdb::any::{BITMAP_CHUNK_BYTES, Persisted, db::Taking},
+    qmdb::any::{
+        BITMAP_CHUNK_BYTES, Persisted,
+        db::{Persist, Taking, Written},
+    },
 };
 
-use crate::{Result, Storage};
+use crate::{Error, Result, Storage, storage::Chunks};
 
 const LAYOUT: u8 = 1;
 const HEADER: u8 = b'h';
@@ -94,16 +97,26 @@ impl Rows {
         Ok(header)
     }
 
-    /// Replaces every row with `taking`, a whole index: the header goes first and comes back
-    /// last, so a write cut short leaves none and the next open builds the index again.
-    pub fn replace(&self, taking: Taking<BITMAP_CHUNK_BYTES>) -> Result<Header> {
+    /// Replaces every row with the whole index `persist` streams through a filling: the header
+    /// goes first and comes back last, so a write cut short leaves none and the next open builds
+    /// the index again.
+    pub fn replace(
+        &self,
+        persist: impl FnOnce(&mut Filling<'_>) -> Result<Written>,
+    ) -> Result<Header> {
         self.forget()?;
-        let mut puts = Vec::new();
-        let mut deletes = Vec::new();
-        self.stage(&taking, &mut puts, &mut deletes);
-        let header = header_of(&taking);
-        puts.push((self.key(HEADER, 0), encode(header)));
-        self.storage.rewrite_rows(&self.prefix, &self.end(), puts)?;
+        let mut filling = Filling {
+            rows: self,
+            chunks: self.storage.rewrite_rows(&self.prefix, &self.end())?,
+        };
+        let written = persist(&mut filling)?;
+        let header = Header {
+            size: written.size,
+            active_keys: written.active_keys,
+            pruned_chunks: written.pruned_chunks,
+        };
+        filling.chunks.put(self.key(HEADER, 0), encode(header))?;
+        filling.chunks.write()?;
         Ok(header)
     }
 
@@ -115,7 +128,8 @@ impl Rows {
     pub fn clear(&self) -> Result<()> {
         self.forget()?;
         self.storage
-            .rewrite_rows(&self.prefix, &self.end(), Vec::new())
+            .rewrite_rows(&self.prefix, &self.end())?
+            .write()
     }
 
     fn end(&self) -> Vec<u8> {
@@ -141,6 +155,25 @@ impl Rows {
         for (n, chunk) in &taking.chunks {
             puts.push((self.key(CHUNK, *n), chunk.to_vec()));
         }
+    }
+}
+
+/// A whole index on its way into a commitment's rows, put in batches as it is read.
+pub struct Filling<'a> {
+    rows: &'a Rows,
+    chunks: Chunks<'a>,
+}
+
+impl Persist<BITMAP_CHUNK_BYTES> for Filling<'_> {
+    type Error = Error;
+
+    fn chunk(&mut self, n: u64, chunk: Chunk) -> Result<()> {
+        self.chunks.put(self.rows.key(CHUNK, n), chunk.to_vec())
+    }
+
+    fn chain(&mut self, key: u64, chain: &[u64]) -> Result<()> {
+        let row = chain.iter().flat_map(|at| at.to_le_bytes()).collect();
+        self.chunks.put(self.rows.key(CHAIN, key), row)
     }
 }
 

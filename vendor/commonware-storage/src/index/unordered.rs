@@ -118,6 +118,18 @@ impl<T: Translator, V: Copy + Send + Sync> Index<T, V> {
             }
         }
     }
+
+    /// The values held under the translated key `key`, newest first.
+    pub(crate) fn chain(&self, key: T::Key) -> impl Iterator<Item = V> + '_ {
+        Values::new(self.map.get(&key), &self.overflow, key).copied()
+    }
+
+    /// Every translated key with the values held under it, newest first, in unspecified order.
+    pub(crate) fn chains(&self) -> impl Iterator<Item = (T::Key, impl Iterator<Item = V> + '_)> {
+        self.map
+            .iter()
+            .map(|(key, head)| (*key, Values::new(Some(head), &self.overflow, *key).copied()))
+    }
 }
 
 impl<T: Translator, V: Copy + Send + Sync> super::Factory for Index<T, V> {

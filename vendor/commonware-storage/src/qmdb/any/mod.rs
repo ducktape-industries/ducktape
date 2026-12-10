@@ -254,15 +254,18 @@ pub struct Persisted<'a, const N: usize> {
 
 type PersistedIndex<F, T> = crate::index::persisted::Index<F, T>;
 
-/// Like [`init`] for a db over a persisted index: given what `index` held when `persisted` was
-/// taken, only the log past that size replays onto it, and without it the index is built whole
-/// from the log. Answers the db and whether it went on from `persisted`.
+/// Like [`init`] for a db over a persisted index: given the backing that holds the index and what
+/// it held when `persisted` was taken, only the log past that size replays onto it, and without
+/// them the index is built whole from the log into memory, for [`db::Db::persist`] to write.
+/// Answers the db and whether it went on from `persisted`.
 #[allow(clippy::type_complexity)]
 pub async fn init_persisted<F, E, U, H, T, J, S>(
     context: E,
     cfg: Config<T, J::Config, S, ()>,
-    index: PersistedIndex<F, T>,
-    persisted: Option<Persisted<'_, BITMAP_CHUNK_BYTES>>,
+    kept: Option<(
+        Box<dyn crate::index::persisted::Backing>,
+        Persisted<'_, BITMAP_CHUNK_BYTES>,
+    )>,
 ) -> Result<
     (
         db::Db<F, E, J, PersistedIndex<F, T>, H, U, BITMAP_CHUNK_BYTES, S>,
@@ -280,7 +283,14 @@ where
     S: Strategy,
     Operation<F, U>: Codec,
 {
-    init_restoring(context, cfg, None, Some(index), persisted).await
+    let (index, persisted) = match kept {
+        Some((backing, persisted)) => (
+            Some(PersistedIndex::new(cfg.translator.clone(), backing)),
+            Some(persisted),
+        ),
+        None => (None, None),
+    };
+    init_restoring(context, cfg, None, index, persisted).await
 }
 
 #[cfg(test)]

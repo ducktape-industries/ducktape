@@ -2,7 +2,7 @@
 //! changed since the owner last took them, and taking them hands the owner what to write.
 
 use crate::{
-    index::{Cursor as CursorTrait, Factory, Unordered},
+    index::{Cursor as CursorTrait, Factory, Unordered, unordered::Index as Built},
     merkle::{Family, Location},
     translator::Translator,
 };
@@ -14,12 +14,19 @@ pub trait Backing: Send + Sync {
     fn chain(&self, key: u64) -> Vec<u64>;
 }
 
-/// A backing that holds nothing: every chain lives among the changes until the owner takes them.
-pub struct Detached;
+/// Where the chains not changed since the last take are read: the compact index a build from the
+/// log fills, until the owner writes it whole, and then the owner's backing.
+enum Base<F: Family, T: Translator<Key = u64>> {
+    Built(Built<T, Location<F>>),
+    Kept(Box<dyn Backing>),
+}
 
-impl Backing for Detached {
-    fn chain(&self, _: u64) -> Vec<u64> {
-        Vec::new()
+impl<F: Family, T: Translator<Key = u64>> Base<F, T> {
+    fn chain(&self, key: u64) -> Vec<u64> {
+        match self {
+            Base::Built(built) => built.chain(key).map(|location| *location).collect(),
+            Base::Kept(backing) => backing.chain(key),
+        }
     }
 }
 
@@ -37,24 +44,62 @@ pub struct Taken {
 
 pub struct Index<F: Family, T: Translator<Key = u64>> {
     translator: T,
-    backing: Box<dyn Backing>,
+    base: Base<F, T>,
     changed: HashMap<u64, Changed<F>>,
     pruned: usize,
 }
 
 impl<F: Family, T: Translator<Key = u64>> Index<F, T> {
+    /// An index over the chains `backing` holds.
     pub fn new(translator: T, backing: Box<dyn Backing>) -> Self {
         Self {
             translator,
-            backing,
+            base: Base::Kept(backing),
             changed: HashMap::new(),
             pruned: 0,
         }
     }
 
-    /// Reads the chains not changed since the last take from `backing` from now on.
-    pub fn attach(&mut self, backing: Box<dyn Backing>) {
-        self.backing = backing;
+    /// The compact index a build from the log fills, while it is the only place chains live.
+    pub(crate) fn building(&mut self) -> Option<&mut Built<T, Location<F>>> {
+        let unchanged = self.changed.is_empty();
+        match &mut self.base {
+            Base::Built(built) if unchanged => Some(built),
+            _ => None,
+        }
+    }
+
+    /// Hands `write` every chain the index holds, each once, then reads the chains not changed
+    /// since from `backing`. Only an index built in memory is written whole: one its owner keeps
+    /// is already written.
+    pub fn persist<X>(
+        &mut self,
+        backing: Box<dyn Backing>,
+        mut write: impl FnMut(u64, &[u64]) -> Result<(), X>,
+    ) -> Result<(), X> {
+        let Base::Built(built) = &self.base else {
+            panic!("an index its owner keeps is never written whole");
+        };
+        let mut chain = Vec::new();
+        for (key, values) in built.chains() {
+            if self.changed.contains_key(&key) {
+                continue;
+            }
+            chain.clear();
+            chain.extend(values.map(|location| *location));
+            write(key, &chain)?;
+        }
+        for (key, changed) in &self.changed {
+            if changed.current.is_empty() {
+                continue;
+            }
+            chain.clear();
+            chain.extend(changed.current.iter().map(|location| **location));
+            write(*key, &chain)?;
+        }
+        self.changed.clear();
+        self.base = Base::Kept(backing);
+        Ok(())
     }
 
     pub fn take(&mut self) -> Taken {
@@ -77,11 +122,11 @@ impl<F: Family, T: Translator<Key = u64>> Index<F, T> {
     }
 
     fn chain(&mut self, key: u64) -> (&mut Vec<Location<F>>, &mut usize) {
-        let backing = &self.backing;
+        let base = &self.base;
         let changed = match self.changed.entry(key) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
-                let original = backing.chain(key);
+                let original = base.chain(key);
                 let current = original.iter().copied().map(Location::new).collect();
                 entry.insert(Changed { original, current })
             }
@@ -93,8 +138,13 @@ impl<F: Family, T: Translator<Key = u64>> Index<F, T> {
 impl<F: Family, T: Translator<Key = u64>> Factory for Index<F, T> {
     type Translator = T;
 
-    fn new(_: impl commonware_runtime::Metrics, translator: T) -> Self {
-        Self::new(translator, Box::new(Detached))
+    fn new(ctx: impl commonware_runtime::Metrics, translator: T) -> Self {
+        Self {
+            translator: translator.clone(),
+            base: Base::Built(Built::new(ctx, translator)),
+            changed: HashMap::new(),
+            pruned: 0,
+        }
     }
 }
 
@@ -113,7 +163,7 @@ impl<F: Family, T: Translator<Key = u64>> Unordered for Index<F, T> {
         let chain: Vec<Location<F>> = match self.changed.get(&key) {
             Some(changed) => changed.current.clone(),
             None => self
-                .backing
+                .base
                 .chain(key)
                 .into_iter()
                 .map(Location::new)

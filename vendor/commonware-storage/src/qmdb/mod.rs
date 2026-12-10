@@ -796,6 +796,31 @@ impl<F: Family, T: crate::translator::Translator<Key = u64>> SnapshotBuild<F>
     for crate::index::persisted::Index<F, T>
 {
     type Concurrency = ();
+
+    async fn build_snapshot<E, C>(
+        &mut self,
+        _context: E,
+        inactivity_floor_loc: Location<F>,
+        log: &Arc<C>,
+        _init_concurrency: (),
+        init_buffer: NonZeroUsize,
+        cache_size: Option<NonZeroUsize>,
+    ) -> Result<(usize, BitMap), Error<F>>
+    where
+        E: Spawner,
+        C: Contiguous<Item: Operation<F>> + 'static,
+    {
+        match self.building() {
+            Some(built) => {
+                build_snapshot_serial(inactivity_floor_loc, &**log, built, init_buffer, cache_size)
+                    .await
+            }
+            None => {
+                build_snapshot_serial(inactivity_floor_loc, &**log, self, init_buffer, cache_size)
+                    .await
+            }
+        }
+    }
 }
 
 impl<F: Family, T: Translator, const P: usize> SnapshotBuild<F>

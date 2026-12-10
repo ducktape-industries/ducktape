@@ -1,10 +1,11 @@
-//! The persisted snapshot index at its boundary: what a take hands its owner reads back through a
-//! new index over the same store, and a take names the locations its chains let go.
+//! The persisted snapshot index at its boundary: what a take or a whole write hands its owner reads
+//! back through a new index over the same store, and a take names the locations its chains let go.
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use commonware_storage::index::persisted::{Backing, Detached, Index, Taken};
-use commonware_storage::index::{Cursor as _, Unordered as _};
+use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
+use commonware_storage::index::persisted::{Backing, Index, Taken};
+use commonware_storage::index::{Cursor as _, Factory, Unordered as _};
 use commonware_storage::merkle::{Location, mmr};
 use commonware_storage::translator::EightCap;
 
@@ -93,16 +94,35 @@ fn a_take_names_the_locations_its_chains_let_go_and_skips_chains_read_unchanged(
 }
 
 #[test]
-fn a_detached_index_holds_every_chain_until_attached_and_taken() {
-    let mut detached: Persisted = Index::new(EightCap, Box::new(Detached));
-    detached.insert(b"alpha", Loc::new(1));
-    detached.insert_and_retain(b"alpha", Loc::new(2), |location| **location != 1);
-    assert_eq!(values(&detached, b"alpha"), vec![2]);
+fn an_index_built_in_memory_is_written_whole_once_and_then_reads_its_store() {
+    deterministic::Runner::default().start(|context| async move {
+        let mut built: Persisted = Factory::new(context.child("index"), EightCap);
+        built.insert(b"alpha", Loc::new(1));
+        built.insert_and_retain(b"alpha", Loc::new(2), |location| **location != 1);
+        built.insert(b"beta", Loc::new(4));
+        built.remove(b"beta");
+        built.insert(b"gamma", Loc::new(6));
+        assert_eq!(values(&built, b"alpha"), vec![2]);
 
-    let store = Store::default();
-    detached.attach(Box::new(store.clone()));
-    store.write(&detached.take());
-    assert_eq!(values(&over(&store), b"alpha"), vec![2]);
+        let store = Store::default();
+        let mut written = Vec::new();
+        built
+            .persist(Box::new(store.clone()), |key, chain| {
+                written.push((key, chain.to_vec()));
+                Ok::<(), ()>(())
+            })
+            .unwrap();
+        assert_eq!(written.len(), 2);
+        store.write(&Taken {
+            chains: written,
+            removed: Vec::new(),
+        });
+
+        assert!(built.take().chains.is_empty());
+        assert_eq!(values(&built, b"alpha"), vec![2]);
+        assert_eq!(values(&built, b"beta"), Vec::<u64>::new());
+        assert_eq!(values(&over(&store), b"gamma"), vec![6]);
+    });
 }
 
 #[test]

@@ -182,22 +182,14 @@ impl Storage {
         Ok(self.db().write(batch)?)
     }
 
-    pub(crate) fn rewrite_rows(
-        &self,
-        from: &[u8],
-        to: &[u8],
-        puts: Vec<(Vec<u8>, Vec<u8>)>,
-    ) -> Result<()> {
+    pub(crate) fn rewrite_rows(&self, from: &[u8], to: &[u8]) -> Result<Chunks<'_>> {
         let snapshot = self.db().snapshot();
         let mut chunks = Chunks::new(self.db());
         for entry in self.db().iter_at(Some(from), Some(to), false, &snapshot)? {
             let (key, _) = entry?;
             chunks.delete(key)?;
         }
-        for (key, value) in puts {
-            chunks.put(key, value)?;
-        }
-        chunks.write()
+        Ok(chunks)
     }
 
     pub fn fork_to(&self, dest: &Path, name: &str) -> Result<()> {
@@ -302,7 +294,7 @@ impl Storage {
     }
 }
 
-struct Chunks<'a> {
+pub(crate) struct Chunks<'a> {
     db: &'a Db,
     batch: WriteBatch,
     estimate: u64,
@@ -317,7 +309,7 @@ impl<'a> Chunks<'a> {
         }
     }
 
-    fn put(&mut self, key: Vec<u8>, value: Vec<u8>) -> Result<()> {
+    pub(crate) fn put(&mut self, key: Vec<u8>, value: Vec<u8>) -> Result<()> {
         let cost = (key.len() + value.len()) as u64 + PUT_COST;
         self.room(cost)?;
         self.batch.put(key, value);
@@ -341,7 +333,7 @@ impl<'a> Chunks<'a> {
         Ok(())
     }
 
-    fn write(&mut self) -> Result<()> {
+    pub(crate) fn write(&mut self) -> Result<()> {
         if self.batch.is_empty() {
             return Ok(());
         }
