@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use abi::Refusal;
 use arc_swap::ArcSwapOption;
 use serde::Deserialize;
+use tokio::sync::watch;
 
 use super::Shelf;
 
@@ -16,6 +17,7 @@ const PART: &str = ".part";
 const RELEASE: &str = "release.json";
 const PACK_PREFIX: &str = "programs-";
 const PACK_SUFFIX: &str = ".tar.zst";
+const MB: u64 = 1_000_000;
 
 pub fn published() -> String {
     match option_env!("DUCKTAPE_PUBLISHED") {
@@ -34,6 +36,13 @@ struct Kept {
     shelf: Arc<Shelf>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fetch {
+    Reading,
+    Downloading { got: u64, of: Option<u64> },
+    Unpacking,
+}
+
 pub struct Online(Arc<Inner>);
 
 struct Inner {
@@ -42,6 +51,7 @@ struct Inner {
     kept: ArcSwapOption<Kept>,
     named: Mutex<Option<String>>,
     attempts: AtomicU64,
+    fetch: watch::Sender<Fetch>,
 }
 
 impl Online {
@@ -54,10 +64,16 @@ impl Online {
             kept: ArcSwapOption::empty(),
             named: Mutex::new(None),
             attempts: AtomicU64::new(0),
+            fetch: watch::channel(Fetch::Reading).0,
         }))
     }
 
+    pub fn fetch(&self) -> watch::Receiver<Fetch> {
+        self.0.fetch.subscribe()
+    }
+
     pub async fn newest(&self) -> Result<Arc<Shelf>, Refusal> {
+        self.0.told(Fetch::Reading);
         let pack = match self.0.released().await {
             Ok(pack) => pack,
             Err(unread) => return self.held(unread).await,
@@ -97,6 +113,14 @@ impl Online {
 }
 
 impl Inner {
+    fn told(&self, fetch: Fetch) {
+        self.fetch.send_if_modified(|now| {
+            let moved = *now != fetch;
+            *now = fetch;
+            moved
+        });
+    }
+
     fn kept_shelf(&self) -> Option<Arc<Shelf>> {
         self.kept.load_full().map(|kept| kept.shelf.clone())
     }
@@ -113,9 +137,15 @@ impl Inner {
             return Ok(());
         }
         let url = format!("{}/{pack}", self.published);
-        let bytes = crate::archive::fetched(FOLDER, &url, sha256)
+        self.told(Fetch::Downloading { got: 0, of: None });
+        let downloading = |got: u64, of: Option<u64>| {
+            let of = of.map(|of| of / MB);
+            self.told(Fetch::Downloading { got: got / MB, of });
+        };
+        let bytes = crate::archive::fetched(FOLDER, &url, sha256, downloading)
             .await
             .map_err(|error| refused(error.to_string()))?;
+        self.told(Fetch::Unpacking);
         let attempt = self.attempts.fetch_add(1, Ordering::Relaxed);
         let part = self.dir.join(format!("{sum}{PART}{attempt}"));
         let folder = self.dir.join(sum);

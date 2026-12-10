@@ -7,7 +7,7 @@ use axum::routing::get;
 use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 
-use super::Online;
+use super::{Fetch, Online};
 use crate::catalog::Shelf;
 use crate::wire::CatalogAsk;
 
@@ -269,4 +269,24 @@ fn parts_left_by_an_earlier_start_are_swept_as_the_catalog_opens() {
     assert!(!dir.join("abc.part3").exists());
     assert!(!dir.join("current.part4").exists());
     assert!(dir.join("abc").exists());
+}
+
+#[tokio::test]
+async fn a_fetch_tells_what_it_does_until_the_pack_is_unpacked() {
+    let served = Served::default();
+    let packed = pack("code of chat 1");
+    let stalls = named(&packed);
+    *served.stalls.lock().unwrap() = Some(stalls.clone());
+    release(&served, &stalls, packed);
+    let workspace = tempfile::tempdir().unwrap();
+    let online = Arc::new(Online::new(channel(&served).await, workspace.path()));
+    let fetch = online.fetch();
+    let stalling = online.clone();
+    let _stalled = tokio::spawn(async move { stalling.newest().await });
+    served.stalled.notified().await;
+    assert_eq!(*fetch.borrow(), Fetch::Downloading { got: 0, of: None });
+
+    *served.stalls.lock().unwrap() = None;
+    online.newest().await.unwrap();
+    assert_eq!(*fetch.borrow(), Fetch::Unpacking);
 }

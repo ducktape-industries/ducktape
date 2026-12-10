@@ -439,7 +439,7 @@ impl Written {
 
 const NETWORK_STEP: (&str, &str) = (
     "Your network",
-    "Started again on this node to go on with the founding",
+    "Starting it again on this node to go on with the founding",
 );
 
 /// A founding the running node goes on with: its founder's state and the setup code that seals

@@ -244,7 +244,7 @@ async fn fetched_and_unpacked(
     url: &str,
     sha256: &[u8; 32],
 ) -> Result<PathBuf> {
-    let bytes = archive::fetched("web app files", url, sha256).await?;
+    let bytes = archive::fetched("web app files", url, sha256, |_, _| {}).await?;
     let folder = dir.join(name);
     let part = dir.join(format!("{name}.part"));
     archive::unpacked_once(bytes, hex::encode(sha256), part, folder.clone()).await?;

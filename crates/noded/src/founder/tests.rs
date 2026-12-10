@@ -520,7 +520,35 @@ async fn moved(founder: &Founder, seen: u64) -> Setup {
     setup
 }
 
-const FIRST: (&str, &str) = ("This release's programs", "Downloaded");
+const FIRST: (&str, &str) = ("This release's programs", "Asking the release channel");
+
+#[tokio::test]
+async fn what_the_first_step_is_told_shows_as_its_caption_and_only_a_new_caption_moves() {
+    let founder = Arc::new(Founder::new(FOUNDING, FIRST));
+    let (go, went) = tokio::sync::oneshot::channel::<()>();
+    let working = {
+        let founder = founder.clone();
+        tokio::spawn(async move {
+            let work = async { went.await.map_err(|_| "dropped".to_owned()) };
+            founder.first_step(work).await
+        })
+    };
+    let running = moved(&founder, 0).await;
+    assert_eq!(named(&running), first(Progress::Running));
+    let downloading = "Downloading the pack: 3 of 9 MB";
+    founder.told(downloading.to_owned());
+    let told = moved(&founder, running.seen).await;
+    let shown = (
+        FIRST.0.to_owned(),
+        downloading.to_owned(),
+        Progress::Running,
+    );
+    assert_eq!(named(&told), vec![shown]);
+    founder.told(downloading.to_owned());
+    assert_eq!(heard_now(&founder).await.seen, told.seen);
+    go.send(()).unwrap();
+    working.await.unwrap().unwrap();
+}
 
 fn named(setup: &Setup) -> Vec<(String, String, Progress)> {
     let steps = setup.progress.iter();

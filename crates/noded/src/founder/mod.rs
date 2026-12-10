@@ -264,6 +264,15 @@ impl Founder {
         work.await
     }
 
+    pub(crate) fn told(&self, caption: String) {
+        let mut shared = self.locked();
+        let moved = shared.doing.caption != caption;
+        if moved {
+            shared.doing.caption = caption;
+            self.moved(&mut shared);
+        }
+    }
+
     fn working(&self, progress: Vec<Step>, doing: Doing) {
         let mut shared = self.locked();
         shared.doing = doing;
@@ -411,7 +420,7 @@ fn doing_of(request: &Request) -> Doing {
         ),
         Request::NodeConsent { .. } => Doing::new(
             "This node's consent",
-            "Signed by this node for your account",
+            "Signing for your account with this node's key",
         ),
         Request::Ask(input) => Doing::new(&input.title, input.caption.clone()),
         Request::FounderKey { network } => {

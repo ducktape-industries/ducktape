@@ -519,7 +519,9 @@ chain in wasmtime with no imports (`abi::founding`; one whose level is above the
 refused before its first request) and does what is its own: the founding time, the genesis with
 the params the procedure built, queries, blobs, the node key's consent, waits on a program's
 writes and reads of the founding folder. Every state a watch hears names a step. What the node does
-before the procedure's first request is its first step: the programs pack fetched (setup), or the
+before the procedure's first request is its first step: the programs pack fetched (setup, its
+caption following the fetch: the release channel asked, the megabytes downloaded of the pack's
+length, then unpacked), or the
 network started again (a running node going on with an open founding), which reads the node key
 and the genesis too. While the node works and no step of the procedure runs, the node names what
 it does as a running step (a query, an op it sends, blobs it holds, the genesis, a wait on a

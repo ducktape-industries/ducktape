@@ -1,6 +1,7 @@
 //! A workspace that has neither founded nor joined a network: the node prints a setup code and
 //! answers only setup asks, each sealed under that code, until a founding makes the genesis with an
 //! app's key as the founder, or an app joins this node to a network as a halo node.
+use std::convert::Infallible;
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener as Bound, UdpSocket};
 use std::path::{Path, PathBuf};
@@ -18,10 +19,10 @@ use axum::routing::post;
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
 use node_seal::SetupCode;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::catalog::Shelf;
-use crate::catalog::online::Online;
+use crate::catalog::online::{Fetch, Online};
 use crate::founder::{Ended, Founder, Node};
 use crate::founding::{Founding, Validator};
 use crate::wire::{Found, Join, SetupAnswer, SetupAsk, route};
@@ -224,8 +225,27 @@ async fn founded(founding: &mut Option<Running<'_>>) -> Founded {
 
 const PROGRAMS_STEP: (&str, &str) = (
     "This release's programs",
-    "Downloaded once and checked against their published sha256",
+    "Asking the release channel which pack this release runs",
 );
+
+fn told(fetch: Fetch) -> String {
+    match fetch {
+        Fetch::Reading => PROGRAMS_STEP.1.to_owned(),
+        Fetch::Downloading { got, of: Some(of) } => {
+            format!("Downloading the pack: {got} of {of} MB")
+        }
+        Fetch::Downloading { got, of: None } => format!("Downloading the pack: {got} MB"),
+        Fetch::Unpacking => "Checked against its published sha256, unpacking it".to_owned(),
+    }
+}
+
+async fn telling(founder: &Founder, mut fetch: watch::Receiver<Fetch>) -> Infallible {
+    while fetch.changed().await.is_ok() {
+        let now = *fetch.borrow_and_update();
+        founder.told(told(now));
+    }
+    std::future::pending().await
+}
 
 async fn run_founding<E: Context>(
     founder: &Founder,
@@ -245,6 +265,13 @@ async fn run_founding<E: Context>(
             fetched(programs, online.listed())
                 .await
                 .map_err(|error| error.to_string())
+        };
+        let telling = telling(founder, online.fetch());
+        let fetching = async {
+            tokio::select! {
+                fetched = fetching => fetched,
+                never = telling => match never {},
+            }
         };
         let ran = match founder.first_step(fetching).await {
             Ok(folder) => {
@@ -412,6 +439,20 @@ async fn fetched(
 
 #[cfg(test)]
 mod tests {
+    use crate::catalog::online::Fetch;
+
+    #[test]
+    fn the_programs_step_says_what_its_fetch_does() {
+        assert_eq!(super::told(Fetch::Reading), super::PROGRAMS_STEP.1);
+        let downloading = Fetch::Downloading {
+            got: 3,
+            of: Some(9),
+        };
+        assert_eq!(super::told(downloading), "Downloading the pack: 3 of 9 MB");
+        let unsized_download = Fetch::Downloading { got: 3, of: None };
+        assert_eq!(super::told(unsized_download), "Downloading the pack: 3 MB");
+    }
+
     #[test]
     fn a_founders_host_read_holds_no_folder_its_workspace_lies_in() {
         let dir = tempfile::tempdir().unwrap();

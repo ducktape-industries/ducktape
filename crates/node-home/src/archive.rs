@@ -8,20 +8,28 @@ use crate::{Error, Result};
 
 const UNPACKED_SUM: &str = ".sha256";
 
-pub async fn fetched(name: &str, url: &str, sha256: &[u8; 32]) -> Result<bytes::Bytes> {
+pub async fn fetched(
+    name: &str,
+    url: &str,
+    sha256: &[u8; 32],
+    mut told: impl FnMut(u64, Option<u64>),
+) -> Result<bytes::Bytes> {
     let failed = |what: &str, error: &dyn std::fmt::Display| {
         Error::Setup(format!("the {name} at {url}: {what}: {error}"))
     };
     let answer = reqwest::get(url)
         .await
         .map_err(|error| failed("not reached", &error))?;
-    let answer = answer
+    let mut answer = answer
         .error_for_status()
         .map_err(|error| failed("refused", &error))?;
-    let bytes = answer
-        .bytes()
-        .await
-        .map_err(|error| failed("cut short", &error))?;
+    let of = answer.content_length();
+    let mut bytes = Vec::new();
+    let cut_short = |error: reqwest::Error| failed("cut short", &error);
+    while let Some(chunk) = answer.chunk().await.map_err(cut_short)? {
+        bytes.extend_from_slice(&chunk);
+        told(bytes.len() as u64, of);
+    }
     let got: [u8; 32] = Sha256::digest(&bytes).into();
     if got != *sha256 {
         return Err(Error::Setup(format!(
@@ -30,7 +38,7 @@ pub async fn fetched(name: &str, url: &str, sha256: &[u8; 32]) -> Result<bytes::
             hex::encode(sha256)
         )));
     }
-    Ok(bytes)
+    Ok(bytes.into())
 }
 
 pub fn unpacked(dir: &Path, name: &str) -> Option<String> {
