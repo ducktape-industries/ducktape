@@ -68,8 +68,8 @@ fn code() -> Code {
     }
 }
 
-fn read_back() -> files::Contents {
-    files::Contents {
+fn read_back() -> files_contract::Contents {
+    files_contract::Contents {
         snapshot: BlobId::Sha256([3; 32]),
         size: 5,
         offset: 0,
@@ -85,14 +85,14 @@ struct Fake {
 }
 
 impl Fake {
-    fn answered(&self, query: files::Query) -> files::Reply {
+    fn answered(&self, query: files_contract::Query) -> files_contract::Reply {
         match query {
-            files::Query::Head => files::Reply::Head(None),
-            files::Query::Stat { at, .. } => files::Reply::Stat {
+            files_contract::Query::Head => files_contract::Reply::Head(None),
+            files_contract::Query::Stat { at, .. } => files_contract::Reply::Stat {
                 snapshot: at,
                 entry: None,
             },
-            files::Query::Read { .. } => files::Reply::Contents(read_back()),
+            files_contract::Query::Read { .. } => files_contract::Reply::Contents(read_back()),
             other => panic!("files was asked {other:?}"),
         }
     }
@@ -422,7 +422,7 @@ fn a_refused_encode_or_a_rejected_op_is_a_tool_error_and_a_bad_message_a_protoco
 #[test]
 fn a_file_is_written_as_its_chunks_then_one_commit_and_read_back_as_text() {
     let fake = Fake::default();
-    let big = "a".repeat(files::CHUNK_SIZE as usize + 1);
+    let big = "a".repeat(files_contract::CHUNK_SIZE as usize + 1);
     let answers = session(
         &fake,
         &[
@@ -443,14 +443,14 @@ fn a_file_is_written_as_its_chunks_then_one_commit_and_read_back_as_text() {
         *fake.put.borrow(),
         vec![("chunk".to_owned(), vec![b"hello".to_vec()])]
     );
-    let commit = files::Op::Commit {
+    let commit = files_contract::Op::Commit {
         base: None,
         message: "a note".into(),
-        changes: vec![files::Change::Put {
+        changes: vec![files_contract::Change::Put {
             path: "/shared/a.md".into(),
             exec: false,
             meta: BTreeMap::new(),
-            content: files::Content::Chunks {
+            content: files_contract::Content::Chunks {
                 size: 5,
                 chunks: vec![BlobId::Sha256([1; 32])],
             },
@@ -486,7 +486,7 @@ fn a_file_is_written_as_its_chunks_then_one_commit_and_read_back_as_text() {
     let put = fake.put.borrow();
     assert_eq!(put.len(), 1, "an empty file puts no chunk");
     let sizes: Vec<usize> = put[0].1.iter().map(Vec::len).collect();
-    assert_eq!(sizes, [files::CHUNK_SIZE as usize, 1]);
+    assert_eq!(sizes, [files_contract::CHUNK_SIZE as usize, 1]);
 }
 
 fn profile(kind: Value) -> Value {

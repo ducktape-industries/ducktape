@@ -198,6 +198,7 @@ mod program {
                     limit,
                 } => due(ctx, height, after, limit)?,
                 Ask::Entry { id } => Reply::Entry(ctx.record(entry_key(id))?),
+                other => return Err(program::kernel_unasked(&other)),
             };
             ctx.respond(abi::encode(&reply));
             Ok(())

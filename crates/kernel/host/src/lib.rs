@@ -3219,7 +3219,7 @@ fn gated(call: &ProgramCall, env: &Env) -> Option<ProgramCall> {
     let by_the_system = env.origin == Origin::System;
     match completes || by_the_system {
         true => None,
-        false => unit::started(call).map(unit::Started::access),
+        false => call.starts().map(abi::Starts::access),
     }
 }
 

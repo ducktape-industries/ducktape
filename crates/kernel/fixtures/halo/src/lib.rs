@@ -234,6 +234,7 @@ mod program {
                 carrier::halo::Read::Placements { .. } | carrier::halo::Read::Slots { .. } => {
                     return Err(lanes_only());
                 }
+                other => return Err(program::carrier_unasked(&other)),
             };
             ctx.respond(abi::encode(&carrier::Answer::Halo(answer)));
             Ok(())

@@ -1112,43 +1112,9 @@ impl Effects {
     }
 }
 
-pub(crate) enum Started<'a> {
-    Op(&'a [u8]),
-    Act(&'a abi::carrier::Act),
-}
-
-impl Started<'_> {
-    pub(crate) fn access(self) -> ProgramCall {
-        match self {
-            Started::Op(payload) => ProgramCall::Access(payload.to_vec()),
-            Started::Act(act) => ProgramCall::CarrierAccess(act.clone()),
-        }
-    }
-}
-
-pub(crate) fn started(call: &ProgramCall) -> Option<Started<'_>> {
-    match call {
-        ProgramCall::Execute(payload) => Some(Started::Op(payload)),
-        ProgramCall::Carrier(act) => Some(Started::Act(act)),
-        ProgramCall::Init(_)
-        | ProgramCall::Query(_)
-        | ProgramCall::Hook(_)
-        | ProgramCall::Resume { .. }
-        | ProgramCall::Access(_)
-        | ProgramCall::Resource(_)
-        | ProgramCall::Hooks(_)
-        | ProgramCall::Session(_)
-        | ProgramCall::Renamed { .. }
-        | ProgramCall::Read(_)
-        | ProgramCall::CarrierAccess(_)
-        | ProgramCall::Kernel(_)
-        | ProgramCall::KernelRead(_) => None,
-    }
-}
-
 pub(crate) fn runs_op(call: &ProgramCall) -> bool {
     let resumes = matches!(call, ProgramCall::Resume { .. });
-    resumes || started(call).is_some()
+    resumes || call.starts().is_some()
 }
 
 /// Whether the ownership role guards what a run writes: an op, or an op

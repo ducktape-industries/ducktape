@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, mpsc};
 
 use abi::{BlobId, HashKind, reason};
 use borsh::{BorshDeserialize, BorshSerialize};
-use forge::{Query, Reply};
+use forge_contract::{Query, Reply};
 use gitcore::walk::{Closed, Deep, Deepened, Listed, Listing, ShallowListing, Trees};
 use gitcore::wire::upload::{Fetch, ShallowInfo, respond_shallow};
 use gitcore::{Commit, Error as GitError, Hash, Kind, MemoryObjects, Objects, Oid};
@@ -29,7 +29,10 @@ const HISTORY: u8 = 24;
 
 fn history(repo: &str, walk: gitcore::walk::Walk) -> Vec<u8> {
     let mut request = vec![HISTORY];
-    request.extend(abi::encode(&(repo.to_owned(), forge::Walk::of(walk))));
+    request.extend(abi::encode(&(
+        repo.to_owned(),
+        forge_contract::Walk::of(walk),
+    )));
     request
 }
 
@@ -38,7 +41,7 @@ const SHALLOW_PAGE: u8 = 22;
 
 #[derive(BorshSerialize, BorshDeserialize)]
 struct DeepWalk {
-    walk: forge::Walk,
+    walk: forge_contract::Walk,
     deepen: Option<u32>,
     client_shallows: Vec<String>,
     depths: Vec<(String, u32)>,
@@ -48,7 +51,7 @@ struct DeepWalk {
 #[derive(BorshSerialize, BorshDeserialize)]
 struct ShallowPage {
     _height: u64,
-    listed: Vec<forge::Listed>,
+    listed: Vec<forge_contract::Listed>,
     next: DeepWalk,
     shallow: Vec<String>,
     unshallow: Vec<String>,
@@ -171,7 +174,7 @@ fn deep_walk(deep: Deep) -> DeepWalk {
             .collect()
     };
     DeepWalk {
-        walk: forge::Walk::of(deep.walk),
+        walk: forge_contract::Walk::of(deep.walk),
         deepen: deep.deepen,
         client_shallows: deep.client_shallows.iter().map(Oid::to_hex).collect(),
         depths: at(&deep.depths),
@@ -240,7 +243,7 @@ fn closure(
     while let Some(walk) = listing.pending() {
         let query = Query::Closure {
             repo: repo.to_owned(),
-            walk: forge::Walk::of(walk),
+            walk: forge_contract::Walk::of(walk),
         };
         listing.receive(closed(hash, &ask(abi::encode(&query))?)?);
     }
@@ -506,7 +509,7 @@ fn entry_of(
         )));
     };
     let blob = blob::id_of(hash, framed).map_err(|collision| Failure::Refused(collision.into()))?;
-    let hashed = blob == forge::blob_id_of(id);
+    let hashed = blob == forge_contract::blob_id_of(id);
     let parsed = blob::parse(framed).filter(|_| hashed);
     let unread = || Failure::Host(format!("the node's blob for {id} does not hash to it"));
     let (header, body) = parsed.ok_or_else(unread)?;
@@ -530,8 +533,8 @@ mod tests {
 
     use super::*;
 
-    fn default_bounds() -> forge::Bounds {
-        forge::Bounds {
+    fn default_bounds() -> forge_contract::Bounds {
+        forge_contract::Bounds {
             max_objects: 1_000_000,
             max_delta_depth: 64,
             max_object_size: 256 << 20,
@@ -621,7 +624,7 @@ mod tests {
             .map(|id| {
                 let object = store.get(id).unwrap().unwrap();
                 let framed = blob::frame(object.kind.as_str(), &object.body).unwrap();
-                (forge::blob_id_of(id), framed)
+                (forge_contract::blob_id_of(id), framed)
             })
             .collect()
     }
@@ -642,7 +645,11 @@ mod tests {
         let hexes = |ids: &[Oid]| -> Vec<String> { ids.iter().map(Oid::to_hex).collect() };
         let page = ShallowPage {
             _height: 1,
-            listed: page.listed.into_iter().map(forge::Listed::of).collect(),
+            listed: page
+                .listed
+                .into_iter()
+                .map(forge_contract::Listed::of)
+                .collect(),
             next: deep_walk(page.next),
             shallow: hexes(&page.shallow),
             unshallow: hexes(&page.unshallow),
@@ -667,7 +674,7 @@ mod tests {
             if !knows_history {
                 return refused();
             }
-            let (_, walk): (String, forge::Walk) = abi::decode(&request[1..]).unwrap();
+            let (_, walk): (String, forge_contract::Walk) = abi::decode(&request[1..]).unwrap();
             (walk, false)
         } else {
             match abi::decode(&request).unwrap() {
@@ -696,9 +703,9 @@ mod tests {
                 Query::Entries { oids, .. } => {
                     let entries = oids
                         .into_iter()
-                        .map(|oid| forge::ObjectEntry {
+                        .map(|oid| forge_contract::ObjectEntry {
                             oid,
-                            stored: forge::StoredEntry::Loose,
+                            stored: forge_contract::StoredEntry::Loose,
                         })
                         .collect();
                     return Ok(abi::encode(&Reply::Entries { height: 1, entries }));
@@ -715,8 +722,12 @@ mod tests {
         .unwrap();
         Ok(abi::encode(&Reply::Closure {
             height: 1,
-            listed: closed.listed.into_iter().map(forge::Listed::of).collect(),
-            next: forge::Walk::of(closed.next),
+            listed: closed
+                .listed
+                .into_iter()
+                .map(forge_contract::Listed::of)
+                .collect(),
+            next: forge_contract::Walk::of(closed.next),
         }))
     }
 
@@ -995,7 +1006,7 @@ mod tests {
     ) -> Result<Vec<u8>, Failure> {
         let entries = match abi::decode::<Query>(&request) {
             Ok(Query::Bounds) => {
-                let bounds = forge::Bounds {
+                let bounds = forge_contract::Bounds {
                     tree_walk: 2,
                     ..default_bounds()
                 };
@@ -1014,9 +1025,9 @@ mod tests {
         for oid in oids {
             let id = Oid::from_hex(Hash::Sha1, &oid).unwrap();
             let Some((kind, base, entry)) = packs.get(&id) else {
-                entries.push(forge::ObjectEntry {
+                entries.push(forge_contract::ObjectEntry {
                     oid,
-                    stored: forge::StoredEntry::Loose,
+                    stored: forge_contract::StoredEntry::Loose,
                 });
                 continue;
             };
@@ -1026,9 +1037,9 @@ mod tests {
             let start = from as usize;
             let end = entry.len().min(start + budget);
             budget -= end - start;
-            entries.push(forge::ObjectEntry {
+            entries.push(forge_contract::ObjectEntry {
                 oid,
-                stored: forge::StoredEntry::Packed {
+                stored: forge_contract::StoredEntry::Packed {
                     kind: (*kind).into(),
                     len: store.get(&id).unwrap().unwrap().body.len() as u64,
                     base: base.map(|base| base.to_hex()),
@@ -1161,7 +1172,11 @@ mod tests {
         ]);
         let framed: BTreeMap<BlobId, Vec<u8>> = framed_of(&store)
             .into_iter()
-            .filter(|(id, _)| !packs.keys().any(|packed| forge::blob_id_of(packed) == *id))
+            .filter(|(id, _)| {
+                !packs
+                    .keys()
+                    .any(|packed| forge_contract::blob_id_of(packed) == *id)
+            })
             .collect();
         let read = |ids: &[BlobId]| Ok(ids.iter().map(|id| framed.get(id).cloned()).collect());
         let ask = |r| packing_forge(&store, &packs, r);
@@ -1179,11 +1194,11 @@ mod tests {
         assert_eq!(ids(&fetched), ids(&loose));
         let planned = stored("p", HashKind::Sha1, &fetched, ask).unwrap();
         let asked: BTreeSet<BlobId> = planned.blob_ids().into_iter().collect();
-        assert!(asked.contains(&forge::blob_id_of(&outside)));
+        assert!(asked.contains(&forge_contract::blob_id_of(&outside)));
         assert!(
             packs
                 .keys()
-                .all(|id| !asked.contains(&forge::blob_id_of(id)))
+                .all(|id| !asked.contains(&forge_contract::blob_id_of(id)))
         );
         let arriving = planned
             .blob_ids()

@@ -183,6 +183,7 @@ mod program {
                         })
                         .collect(),
                 ),
+                other => return Err(program::kernel_unasked(&other)),
             };
             ctx.respond(abi::encode(&reply));
             Ok(())

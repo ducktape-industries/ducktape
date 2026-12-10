@@ -6,7 +6,7 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Seek, Write};
 
 use abi::{BlobId, HashKind, reason};
-use forge::{ObjectEntry, Query, Reply, StoredEntry};
+use forge_contract::{ObjectEntry, Query, Reply, StoredEntry};
 use gitcore::pack::Stored;
 use gitcore::walk::Listed;
 use gitcore::{Kind, MemoryObjects, Objects, Oid};
@@ -311,7 +311,7 @@ where
     if ids.is_empty() {
         return Ok(());
     }
-    let asked: Vec<BlobId> = ids.iter().map(forge::blob_id_of).collect();
+    let asked: Vec<BlobId> = ids.iter().map(forge_contract::blob_id_of).collect();
     let answered = read(&asked)?;
     if answered.len() != ids.len() {
         return Err(Failure::Host(format!(
@@ -345,7 +345,7 @@ impl Planned {
     pub fn blob_ids(&self) -> Vec<BlobId> {
         self.loose
             .iter()
-            .map(|(id, _)| forge::blob_id_of(id))
+            .map(|(id, _)| forge_contract::blob_id_of(id))
             .collect()
     }
 }

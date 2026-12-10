@@ -621,6 +621,7 @@ pub struct Invocation {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+#[non_exhaustive]
 pub enum ProgramCall {
     Init(Vec<u8>),
     Execute(Vec<u8>),
@@ -643,6 +644,42 @@ pub enum ProgramCall {
     CarrierAccess(carrier::Act),
     Kernel(kernel::Ask),
     KernelRead(kernel::Read),
+}
+
+pub enum Starts<'a> {
+    Op(&'a [u8]),
+    Act(&'a carrier::Act),
+}
+
+impl Starts<'_> {
+    pub fn access(self) -> ProgramCall {
+        match self {
+            Starts::Op(payload) => ProgramCall::Access(payload.to_vec()),
+            Starts::Act(act) => ProgramCall::CarrierAccess(act.clone()),
+        }
+    }
+}
+
+impl ProgramCall {
+    pub fn starts(&self) -> Option<Starts<'_>> {
+        match self {
+            ProgramCall::Execute(payload) => Some(Starts::Op(payload)),
+            ProgramCall::Carrier(act) => Some(Starts::Act(act)),
+            ProgramCall::Init(_)
+            | ProgramCall::Query(_)
+            | ProgramCall::Hook(_)
+            | ProgramCall::Resume { .. }
+            | ProgramCall::Access(_)
+            | ProgramCall::Resource(_)
+            | ProgramCall::Hooks(_)
+            | ProgramCall::Session(_)
+            | ProgramCall::Renamed { .. }
+            | ProgramCall::Read(_)
+            | ProgramCall::CarrierAccess(_)
+            | ProgramCall::Kernel(_)
+            | ProgramCall::KernelRead(_) => None,
+        }
+    }
 }
 
 pub mod hook {

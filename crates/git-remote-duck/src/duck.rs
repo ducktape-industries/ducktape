@@ -243,7 +243,7 @@ async fn logout(chain: &str, scope: &Scope, remove: bool) -> Result<(), String> 
             Ok(node) => {
                 account = link::account_of(&node, node.key()).await?;
                 if remove && let Some(number) = account {
-                    let removal = identity::Op::RemoveKey {
+                    let removal = identity_contract::Op::RemoveKey {
                         account: number,
                         key: node.key(),
                     };
@@ -404,17 +404,17 @@ fn git_config(args: &[&str]) -> Result<(), String> {
 }
 
 async fn created(node: &Node, remote: &Remote, hash: abi::HashKind) -> Result<bool, String> {
-    let query = forge::Query::Repo {
+    let query = forge_contract::Query::Repo {
         repo: remote.repo.clone(),
     };
-    match node.ask(forge::PROGRAM, abi::encode(&query)).await {
+    match node.ask(forge_contract::PROGRAM, abi::encode(&query)).await {
         Ok(_) => Ok(false),
         Err(crate::Failure::Refused(refusal)) if refusal.reason == abi::reason::NOT_FOUND => {
-            let create = forge::Op::Create {
+            let create = forge_contract::Op::Create {
                 repo: remote.repo.clone(),
                 hash,
             };
-            node.land(forge::PROGRAM, abi::encode(&create))
+            node.land(forge_contract::PROGRAM, abi::encode(&create))
                 .await
                 .map_err(|failure| format!("create {}: {failure}", remote.repo))?;
             Ok(true)

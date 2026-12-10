@@ -17,7 +17,7 @@ commonware-cryptography = { workspace = true }
 commonware-runtime = { workspace = true }
 dialoguer = { version = "0.12", default-features = false, features = ["password"] }
 ducktape-home = { workspace = true }
-files = { workspace = true }
+files-contract = { workspace = true }
 futures = { workspace = true }
 hex = "0.4"
 host = { workspace = true }

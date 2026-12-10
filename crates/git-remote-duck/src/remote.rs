@@ -5,7 +5,7 @@ use std::io::{BufRead, Write};
 
 use crate::Failure;
 use abi::reason;
-use forge::{Bounds, Query, Reply, Repo, Service};
+use forge_contract::{Bounds, Query, Reply, Repo, Service};
 use gitcore::Hash;
 use tokio::runtime::Runtime;
 
@@ -112,7 +112,7 @@ pub(crate) fn without_service_header(advertised: &[u8]) -> &[u8] {
 }
 
 pub(crate) fn ask(runtime: &Runtime, node: &Node, query: &Query) -> Result<Vec<u8>, Failure> {
-    runtime.block_on(node.ask(forge::PROGRAM, abi::encode(query)))
+    runtime.block_on(node.ask(forge_contract::PROGRAM, abi::encode(query)))
 }
 
 pub(crate) fn reply(runtime: &Runtime, node: &Node, query: &Query) -> Result<Reply, Failure> {

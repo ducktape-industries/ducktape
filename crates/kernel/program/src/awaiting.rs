@@ -210,6 +210,7 @@ fn run<P: AwaitingProgram>(invocation: Invocation) -> ProgramReply {
             "an awaiting program runs no session",
         )),
         ProgramCall::Renamed { .. } => Ok(()),
+        other => Err(crate::kernel_unasked(&other)),
     }
 }
 

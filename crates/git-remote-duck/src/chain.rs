@@ -16,7 +16,7 @@ impl Remote {
     pub fn parse(url: &str) -> Result<Remote, String> {
         let link = Link::parse(url).map_err(|refused| refused.sentence)?;
         match (link.program.as_str(), link.tail.as_slice()) {
-            ("forge", [repo]) if forge::valid_repo_name(repo) => Ok(Remote {
+            ("forge", [repo]) if forge_contract::valid_repo_name(repo) => Ok(Remote {
                 chain: link.chain,
                 repo: repo.clone(),
             }),
@@ -27,9 +27,13 @@ impl Remote {
     }
 
     pub fn link(&self) -> String {
-        Link::new(self.chain.clone(), forge::PROGRAM, vec![self.repo.clone()])
-            .expect("a parsed remote prints")
-            .to_string()
+        Link::new(
+            self.chain.clone(),
+            forge_contract::PROGRAM,
+            vec![self.repo.clone()],
+        )
+        .expect("a parsed remote prints")
+        .to_string()
     }
 }
 

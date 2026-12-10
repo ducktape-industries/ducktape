@@ -5,6 +5,7 @@
 use crate::{BorshDeserialize, BorshSerialize, role};
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+#[non_exhaustive]
 pub enum Ask {
     Identity(identity::Ask),
     Awaits(awaits::Ask),
@@ -14,6 +15,7 @@ pub enum Ask {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+#[non_exhaustive]
 pub enum Read {
     Programs(programs::Read),
     Identity(identity::Read),
@@ -73,6 +75,7 @@ pub mod programs {
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
     #[borsh(use_discriminant = true)]
     #[repr(u8)]
+    #[non_exhaustive]
     pub enum Read {
         At(u64) = 0,
         Roles = 4,
@@ -130,6 +133,7 @@ pub mod identity {
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
     #[borsh(use_discriminant = true)]
     #[repr(u8)]
+    #[non_exhaustive]
     pub enum Ask {
         RegisterProgram { program: ProgramId } = 0,
         RenameProgram { from: ProgramId, to: ProgramId } = 12,
@@ -138,6 +142,7 @@ pub mod identity {
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
     #[borsh(use_discriminant = true)]
     #[repr(u8)]
+    #[non_exhaustive]
     pub enum Read {
         Account(Vec<u8>) = 0,
         OfProgram(ProgramId) = 1,
@@ -161,6 +166,7 @@ pub mod awaits {
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
     #[borsh(use_discriminant = true)]
     #[repr(u8)]
+    #[non_exhaustive]
     pub enum Ask {
         Park {
             frame: FrameId,
@@ -179,6 +185,7 @@ pub mod awaits {
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
     #[borsh(use_discriminant = true)]
     #[repr(u8)]
+    #[non_exhaustive]
     pub enum Read {
         Ticket { ticket: Ticket } = 0,
     }
@@ -223,6 +230,7 @@ pub mod scheduler {
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
     #[borsh(use_discriminant = true)]
     #[repr(u8)]
+    #[non_exhaustive]
     pub enum Ask {
         Ran { entry: EntryId, receipt: Receipt } = 2,
     }
@@ -230,6 +238,7 @@ pub mod scheduler {
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
     #[borsh(use_discriminant = true)]
     #[repr(u8)]
+    #[non_exhaustive]
     pub enum Read {
         Due {
             height: u64,
@@ -271,6 +280,7 @@ pub mod ownership {
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
     #[borsh(use_discriminant = true)]
     #[repr(u8)]
+    #[non_exhaustive]
     pub enum Ask {
         Guard(Guard) = 0,
     }
@@ -321,6 +331,7 @@ pub mod access {
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
     #[borsh(use_discriminant = true)]
     #[repr(u8)]
+    #[non_exhaustive]
     pub enum Ask {
         Check {
             program: ProgramId,
@@ -466,6 +477,7 @@ pub mod validators {
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
     #[borsh(use_discriminant = true)]
     #[repr(u8)]
+    #[non_exhaustive]
     pub enum Read {
         Validators = 0,
         Members = 1,

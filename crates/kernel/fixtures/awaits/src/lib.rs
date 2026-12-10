@@ -125,6 +125,7 @@ mod program {
                 } => park(ctx, env, frame, program, calls),
                 Op::Resolve { ticket, answer } => resolve(ctx, env, ticket, answer),
                 Op::Close { frame } => close(ctx, env, frame),
+                other => Err(program::kernel_unasked(&other)),
             }
         }
 
@@ -137,7 +138,10 @@ mod program {
         }
 
         fn query(ctx: &mut Query, _env: &Env, request: &[u8]) -> Result<(), Refusal> {
-            let Read::Ticket { ticket } = abi::decode(request)?;
+            let read: Read = abi::decode(request)?;
+            let Read::Ticket { ticket } = read else {
+                return Err(program::kernel_unasked(&read));
+            };
             let reply = Reply::Ticket(ctx.record(ticket_key(ticket))?);
             ctx.respond(abi::encode(&reply));
             Ok(())

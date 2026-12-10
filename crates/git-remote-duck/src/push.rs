@@ -8,7 +8,7 @@ use std::process::Command;
 
 use crate::Failure;
 use abi::BlobId;
-use forge::{Op, Service};
+use forge_contract::{Op, Service};
 use gitcore::wire::pktline;
 use gitcore::wire::receive::{PushRequest, RefStatus, parse_request, report_status};
 use gitcore::wire::sideband::{self, Band};
@@ -265,11 +265,12 @@ impl Push<'_> {
     }
 
     fn put(&self, pack: &[u8]) -> Result<BlobId, Failure> {
-        self.runtime.block_on(self.node.put(forge::PACK_KIND, pack))
+        self.runtime
+            .block_on(self.node.put(forge_contract::PACK_KIND, pack))
     }
 
     fn land(&self, op: &Op) -> Result<(u64, Vec<u8>), Failure> {
-        let landed = self.node.land(forge::PROGRAM, abi::encode(op));
+        let landed = self.node.land(forge_contract::PROGRAM, abi::encode(op));
         self.runtime.block_on(landed)
     }
 

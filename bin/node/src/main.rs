@@ -1673,8 +1673,8 @@ async fn read_file(
     let Some(body) = client.blob_body(id).await.sentence()? else {
         return Err("absent".into());
     };
-    let object: files::FileObj = abi::decode(&body).map_err(|refusal| refusal.sentence)?;
-    let chunks_its_size_takes = object.size.div_ceil(files::CHUNK_SIZE);
+    let object: files_contract::FileObj = abi::decode(&body).map_err(|refusal| refusal.sentence)?;
+    let chunks_its_size_takes = object.size.div_ceil(files_contract::CHUNK_SIZE);
     let laid_as_files_lays_it = object.chunks.len() as u64 == chunks_its_size_takes;
     if !laid_as_files_lays_it {
         return Err(format!(
@@ -1689,11 +1689,14 @@ async fn read_file(
         .iter()
         .enumerate()
         .map(|(index, chunk)| {
-            let offset = index as u64 * files::CHUNK_SIZE;
+            let offset = index as u64 * files_contract::CHUNK_SIZE;
             node_client::Leaf {
                 id: *chunk,
                 offset,
-                len: object.size.saturating_sub(offset).min(files::CHUNK_SIZE),
+                len: object
+                    .size
+                    .saturating_sub(offset)
+                    .min(files_contract::CHUNK_SIZE),
             }
         })
         .collect();

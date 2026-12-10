@@ -7,6 +7,7 @@ use crate::{BorshDeserialize, BorshSchema, BorshSerialize, role};
 pub const PROGRAM: &str = "$carrier";
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+#[non_exhaustive]
 pub enum Act {
     Halo(halo::Act),
     Valset(valset::Act),
@@ -14,6 +15,7 @@ pub enum Act {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+#[non_exhaustive]
 pub enum Read {
     Halo(halo::Read),
     Valset(valset::Read),
@@ -62,6 +64,7 @@ pub mod halo {
     use crate::{BorshDeserialize, BorshSchema, BorshSerialize};
 
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+    #[non_exhaustive]
     pub enum Act {
         Register {
             owner: AccountNumber,
@@ -78,6 +81,7 @@ pub mod halo {
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
     #[borsh(use_discriminant = true)]
     #[repr(u8)]
+    #[non_exhaustive]
     pub enum Read {
         Lanes = 0,
         Node {
@@ -129,6 +133,7 @@ pub mod valset {
     use crate::{BorshDeserialize, BorshSchema, BorshSerialize};
 
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+    #[non_exhaustive]
     pub enum Act {
         Enroll {
             address: Option<String>,
@@ -138,6 +143,7 @@ pub mod valset {
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+    #[non_exhaustive]
     pub enum Read {
         Members,
         Validators,
@@ -212,6 +218,7 @@ pub mod access {
     use crate::{AccountNumber, BorshDeserialize, BorshSchema, BorshSerialize, ProgramId};
 
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+    #[non_exhaustive]
     pub enum Read {
         Readable { reader: Reader },
     }
@@ -242,6 +249,7 @@ pub mod identity {
     use crate::{BorshDeserialize, BorshSchema, BorshSerialize, ProgramId};
 
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+    #[non_exhaustive]
     pub enum Read {
         Account(Vec<u8>),
         OfProgram(ProgramId),
@@ -261,6 +269,7 @@ pub mod crosspond {
     use crate::{BorshDeserialize, BorshSchema, BorshSerialize, NetworkId};
 
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+    #[non_exhaustive]
     pub enum Read {
         Link {
             link: LinkId,
@@ -304,6 +313,7 @@ pub mod sessions {
     use crate::{BorshDeserialize, BorshSchema, BorshSerialize};
 
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+    #[non_exhaustive]
     pub enum Act {
         Claim(Session),
         Commit(Log),
@@ -317,6 +327,7 @@ pub mod sessions {
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+    #[non_exhaustive]
     pub enum Read {
         Commits {
             session: Session,

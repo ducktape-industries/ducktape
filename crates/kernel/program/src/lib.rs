@@ -7,6 +7,20 @@ pub use abi::{
     reason,
 };
 
+pub fn kernel_unasked(asked: &impl core::fmt::Debug) -> Refusal {
+    Refusal::new(
+        reason::UNSUPPORTED,
+        format!("this program answers no kernel ask {asked:?}"),
+    )
+}
+
+pub fn carrier_unasked(asked: &impl core::fmt::Debug) -> Refusal {
+    Refusal::new(
+        reason::UNSUPPORTED,
+        format!("this program answers no carrier entry {asked:?}"),
+    )
+}
+
 #[cfg(target_arch = "wasm32")]
 pub use context::{Execute, Program, Query, Reads, dispatch};
 
@@ -221,6 +235,7 @@ mod context {
                 reason::UNSUPPORTED,
                 "this program awaits nothing",
             )),
+            other => Err(crate::kernel_unasked(&other)),
         }
     }
 

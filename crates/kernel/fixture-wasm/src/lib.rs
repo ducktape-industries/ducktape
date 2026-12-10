@@ -14,8 +14,6 @@ fixtures! {
     AWAITS => "fixture_awaits",
     BLOBS => "fixture_blobs",
     CROSSPOND => "fixture_crosspond",
-    FOUNDED_HALO => "fixture_founded_halo",
-    FOUNDED_IDENTITY => "fixture_founded_identity",
     HALO => "fixture_halo",
     IDENTITY => "fixture_identity",
     ORACLE => "fixture_oracle",

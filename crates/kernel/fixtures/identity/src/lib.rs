@@ -59,6 +59,7 @@ mod program {
                 let program = match abi::decode(payload)? {
                     identity::Ask::RegisterProgram { program } => program,
                     identity::Ask::RenameProgram { from, to } => return rename(ctx, &from, &to),
+                    other => return Err(program::kernel_unasked(&other)),
                 };
                 let closed: Option<u64> = ctx.record([b"#closed/", program.as_bytes()].concat())?;
                 if closed.is_some_and(|number| number != 0) {
@@ -108,6 +109,7 @@ mod program {
                         "this identity names no one",
                     ));
                 }
+                other => return Err(program::carrier_unasked(&other)),
             };
             let account = ctx.get(&key).map(|bytes| abi::decode(&bytes)).transpose()?;
             let answer = abi::carrier::Answer::Identity(Answer::Account(account));
@@ -129,6 +131,7 @@ mod program {
                     ctx.respond(abi::encode(&identity::Reply::Account(Some(account))));
                     return Ok(());
                 }
+                other => return Err(program::kernel_unasked(&other)),
             };
             let account = ctx.get(&key).map(|bytes| abi::decode(&bytes)).transpose()?;
             ctx.respond(abi::encode(&identity::Reply::Account(account)));

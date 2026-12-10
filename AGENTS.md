@@ -211,7 +211,13 @@ under `ops/`.
   back onto these paths, so a build holds one of each (tools' `one-abi`
   gate fails a lock that lists either twice). Through that `[patch]` this
   workspace compiles programs' crates against `crates/kernel/abi`, so an
-  abi change must keep them compiling at the programs pin.
+  abi change must keep them compiling at the programs pin. Those crates
+  are contracts and the SDK, never a program: the node and
+  git-remote-duck link `files-contract`, `forge-contract` and
+  `identity-contract`. abi's kernel and carrier asks and `ProgramCall`
+  are `#[non_exhaustive]`, and every reader answers one it does not know
+  with its `kernel_unasked` or `carrier_unasked` refusal, so appending
+  one needs no programs change.
   `crates/kernel/program` here is the small program SDK the kernel
   fixtures build against; the full SDK its programs build against is
   programs `crates/sdk/program`. They are two crates, not

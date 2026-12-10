@@ -32,7 +32,7 @@ const LATEST: &str = "2025-06-18";
 const AGENTS_ONLY: &str =
     "ducktape mcp signs only as an agent account, so a model never holds a person's key";
 
-const FILES: &str = files::PROGRAM;
+const FILES: &str = files_contract::PROGRAM;
 const READ: &str = "files_read";
 const WRITE: &str = "files_write";
 
@@ -447,7 +447,10 @@ fn shown(id: &BlobId) -> Value {
     json!(abi::hex(id.digest()))
 }
 
-async fn ask<N: Network>(network: &N, query: &files::Query) -> Result<files::Reply, String> {
+async fn ask<N: Network>(
+    network: &N,
+    query: &files_contract::Query,
+) -> Result<files_contract::Reply, String> {
     let answer = network.query(FILES, abi::encode(query)).await?;
     abi::decode(&answer)
         .map_err(|refusal| format!("program {FILES} answered no reply: {}", refusal.sentence))
@@ -467,13 +470,13 @@ struct ReadArgs {
 
 async fn read<N: Network>(network: &N, arguments: Value) -> Result<Value, String> {
     let asked: ReadArgs = args(READ, arguments)?;
-    let query = files::Query::Read {
+    let query = files_contract::Query::Read {
         path: asked.path,
         at: snapshot(asked.snapshot.as_deref())?,
         offset: asked.offset.unwrap_or(0),
         len: asked.length.unwrap_or(u64::MAX),
     };
-    let files::Reply::Contents(contents) = ask(network, &query).await? else {
+    let files_contract::Reply::Contents(contents) = ask(network, &query).await? else {
         return Err(unexpected("a read"));
     };
     let mut value = json!({
@@ -507,26 +510,26 @@ async fn write<N: Network>(network: &N, arguments: Value) -> Result<Value, Strin
     let (exec, meta) = kept(network, &asked.path, base).await?;
     let bytes = asked.content.into_bytes();
     let bodies: Vec<Vec<u8>> = bytes
-        .chunks(files::CHUNK_SIZE as usize)
+        .chunks(files_contract::CHUNK_SIZE as usize)
         .map(<[u8]>::to_vec)
         .collect();
     let chunks = match bodies.is_empty() {
         true => Vec::new(),
-        false => network.put(files::CHUNK, bodies).await?,
+        false => network.put(files_contract::CHUNK, bodies).await?,
     };
     let message = asked
         .message
         .unwrap_or_else(|| format!("ducktape mcp writes {}", asked.path));
-    let put = files::Change::Put {
+    let put = files_contract::Change::Put {
         path: asked.path,
         exec: asked.executable.unwrap_or(exec),
         meta,
-        content: files::Content::Chunks {
+        content: files_contract::Content::Chunks {
             size: bytes.len() as u64,
             chunks,
         },
     };
-    let commit = files::Op::Commit {
+    let commit = files_contract::Op::Commit {
         base,
         message,
         changes: vec![put],
@@ -543,7 +546,8 @@ async fn write<N: Network>(network: &N, arguments: Value) -> Result<Value, Strin
 }
 
 async fn head<N: Network>(network: &N) -> Result<Option<BlobId>, String> {
-    let files::Reply::Head(head) = ask(network, &files::Query::Head).await? else {
+    let files_contract::Reply::Head(head) = ask(network, &files_contract::Query::Head).await?
+    else {
         return Err(unexpected("head"));
     };
     Ok(head.map(|row| row.id))
@@ -554,16 +558,16 @@ async fn kept<N: Network>(
     path: &str,
     at: Option<BlobId>,
 ) -> Result<(bool, BTreeMap<String, String>), String> {
-    let asked = files::Query::Stat {
+    let asked = files_contract::Query::Stat {
         path: path.to_owned(),
         at,
     };
-    let files::Reply::Stat { entry, .. } = ask(network, &asked).await? else {
+    let files_contract::Reply::Stat { entry, .. } = ask(network, &asked).await? else {
         return Err(unexpected("a stat"));
     };
     Ok(match entry {
-        Some(files::EntryInfo {
-            node: files::Node::File { exec, .. },
+        Some(files_contract::EntryInfo {
+            node: files_contract::Node::File { exec, .. },
             meta,
             ..
         }) => (exec, meta),

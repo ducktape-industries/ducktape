@@ -416,16 +416,23 @@ mod program {
         fn query(ctx: &mut Query, _env: &Env, request: &[u8]) -> Result<()> {
             let reply = match abi::decode(request)? {
                 Ask::Link { link } => Reply::Link(ctx.record(link_key(link))?),
-                Ask::Outbound { to, after } => {
+                Ask::Outbound { to, after, limit } => {
                     let mut prefix = commitment_key(to, 0);
                     prefix.truncate(prefix.len() - size_of::<u64>());
                     let out: Vec<(Vec<u8>, Packet)> = ctx.records(Scan::prefix(prefix))?;
-                    let packets = out
+                    let mut packets: Vec<Packet> = out
                         .into_iter()
                         .map(|(_, packet)| packet)
                         .filter(|packet| packet.seq > after)
                         .collect();
-                    Reply::Outbound(packets)
+                    let more = limit.is_some_and(|limit| packets.len() > limit as usize);
+                    if let Some(limit) = limit {
+                        packets.truncate(limit as usize);
+                    }
+                    let next = more
+                        .then(|| packets.last().map(|packet| packet.seq))
+                        .flatten();
+                    Reply::Outbound { packets, next }
                 }
                 Ask::Receipts { from, after } => {
                     let prefix = receipts_of(from);

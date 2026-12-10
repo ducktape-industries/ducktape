@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-use identity::{Consent, Op, Query, Reply};
+use identity_contract::{Consent, Op, Query, Reply};
 use sha2::{Digest as _, Sha256};
 
 use crate::node::Node;
@@ -172,7 +172,7 @@ pub async fn agent_request(
         .map_err(|error| error.to_string())?
         .as_millis() as u64
         + APPROVAL_WAIT.as_millis() as u64;
-    let admission = identity::Admission {
+    let admission = identity_contract::Admission {
         network: node.network().as_bytes().to_vec(),
         scheme: abi::Scheme::Ed25519,
         key: public.clone(),
@@ -180,7 +180,7 @@ pub async fn agent_request(
         account: agent,
         expires_at,
     };
-    let proof = key.sign(identity::CONSENT_NAMESPACE, &admission.preimage());
+    let proof = key.sign(identity_contract::CONSENT_NAMESPACE, &admission.preimage());
     let add = Op::AddKey {
         scheme: abi::Scheme::Ed25519,
         label: Some(label.into()),

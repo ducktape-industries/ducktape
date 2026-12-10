@@ -271,6 +271,7 @@ mod program {
                 Read::Members => Answer::Members([roster.validators, roster.residents].concat()),
                 Read::QueryPolicy => Answer::QueryPolicy(roster.queries),
                 Read::HaloCleared => Answer::HaloCleared(roster.haloless),
+                other => return Err(program::carrier_unasked(&other)),
             };
             ctx.respond(abi::encode(&abi::carrier::Answer::Valset(answer)));
             Ok(())
@@ -295,6 +296,7 @@ mod program {
                         .collect(),
                 ),
                 Ask::Members => Reply::Members([roster.validators, roster.residents].concat()),
+                other => return Err(program::kernel_unasked(&other)),
             };
             ctx.respond(abi::encode(&reply));
             Ok(())
