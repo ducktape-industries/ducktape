@@ -23,7 +23,6 @@ use borsh::{BorshDeserialize, BorshSerialize};
 use serde::{Deserialize, Serialize};
 
 mod eth;
-pub mod mldsa;
 pub mod sshsig;
 #[cfg(feature = "testkit")]
 pub mod testkit;

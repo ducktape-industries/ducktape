@@ -3747,7 +3747,7 @@ dependencies = [
  "ed25519-dalek",
  "k256",
  "keyscheme",
- "ml-dsa",
+ "mldsa",
  "p256 0.13.2",
  "serde",
  "serde_json",
@@ -3988,6 +3988,15 @@ dependencies = [
  "module-lattice",
  "shake",
  "signature 3.0.0",
+]
+
+[[package]]
+name = "mldsa"
+version = "0.1.0"
+dependencies = [
+ "commonware-utils",
+ "ml-dsa",
+ "mldsa",
 ]
 
 [[package]]

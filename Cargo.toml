@@ -51,6 +51,7 @@ members = [
     "crates/kernel/consensus",
     "crates/kernel/statesync",
     "crates/kernel/keyscheme",
+    "crates/kernel/mldsa",
     "crates/kernel/light",
     "crates/kernel/fixture-wasm",
     "crates/kernel/session",
@@ -160,6 +161,7 @@ imbl = "6"
 # frame's signer may use, the one verification path the node and the host
 # share.
 keyscheme = { path = "crates/kernel/keyscheme" }
+mldsa = { path = "crates/kernel/mldsa" }
 abi = { path = "crates/kernel/abi" }
 chain-frame = { path = "crates/kernel/chain-frame" }
 node-client = { path = "crates/node-client" }

@@ -8,11 +8,11 @@ pub const PROOF_LEN: usize = 3309;
 pub const SEED_LEN: usize = 32;
 const CONTEXT: &[u8] = b"";
 
-pub(crate) fn wellformed(pubkey: &[u8]) -> bool {
+pub fn wellformed(pubkey: &[u8]) -> bool {
     pubkey.len() == PUBLIC_KEY_LEN
 }
 
-pub(crate) fn verify(pubkey: &[u8], ns: &[u8], preimage: &[u8], proof: &[u8]) -> bool {
+pub fn verify(pubkey: &[u8], ns: &[u8], preimage: &[u8], proof: &[u8]) -> bool {
     let (Ok(key), Ok(signature)) = (
         EncodedVerifyingKey::<MlDsa65>::try_from(pubkey),
         EncodedSignature::<MlDsa65>::try_from(proof),

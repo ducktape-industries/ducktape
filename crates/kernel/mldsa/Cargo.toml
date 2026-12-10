@@ -1,0 +1,18 @@
+[package]
+name = "mldsa"
+edition.workspace = true
+version.workspace = true
+
+# the ML-DSA-65 account key, alone: keyscheme verifies through it and a client
+# signs through it. pure Rust, no commonware-cryptography, so an Android build
+# (which cannot compile aws-lc) links it.
+[dependencies]
+ml-dsa = { workspace = true }
+commonware-utils = { workspace = true }
+
+[features]
+# the signer, for a client that holds the key.
+signer = []
+
+[dev-dependencies]
+mldsa = { path = ".", features = ["signer"] }
