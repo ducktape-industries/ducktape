@@ -1822,7 +1822,8 @@ number of body bytes. With the `ducktape-blob-outcomes` header, `0` is only a bl
 names, and `2` and a `Refusal` is one the node does not hold yet, could not read, or whose
 range is out of its body or overflows (`invalid_input`);
 zero bytes at the end of a body is a valid range. Disk reads run off the RPC
-executor. `Client::blob_ranges` yields each decoded record before reading the
+executor, and a request decodes a blob, or a frame of a framed one, once for the
+ranges that follow each other inside it, holding only that piece. `Client::blob_ranges` yields each decoded record before reading the
 next, so callers can retain completed records and resume unfinished ranges
 after a cut. Ranges cannot be checked against a whole blob's hash: clients
 use them only when they trust the node for the returned bytes.
@@ -2112,8 +2113,9 @@ record of the same kind already held (chosen by its lines' smallest hashes,
 never more than 10 deltas from a whole record) where that saves a tenth. A
 blob's id, kind and bytes never change: a delta is written only once it rebuilds
 its record's frame exactly, and a read rebuilds the frame through its own chain;
-a program's query or op holds the frames it rebuilt only while it runs, so its
-ranges of one blob rebuild it once; peers and state sync get the original bytes. A
+a reader (a program's query or op, or one `/v1/blobs/ranges` request) holds the
+record or frame it decoded last until a range falls outside it, so its ranges in
+one piece decode it once; peers and state sync get the original bytes. A
 removal of a blob some delta still names as its base waits, recorded in
 `blobs/seg/doomed`, until its last delta goes. The programs history packs from
 377 MB of records to 105 MB (Git's aggressive pack: 97 MB). A build without

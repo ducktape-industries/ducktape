@@ -14,8 +14,8 @@ use abi::{BlobHeader, BlobId};
 use borsh::{BorshDeserialize, BorshSerialize};
 
 use super::{
-    Error, Result, Usage, framed_len, gone, not_kept, read_at, synced_dir, verified, window,
-    write_at,
+    Decoded, Error, Piece, Result, Usage, framed_len, gone, not_kept, read_at, synced_dir,
+    verified, window, write_at,
 };
 use crate::parse;
 
@@ -256,6 +256,7 @@ pub(super) fn range(
     kind: &str,
     offset: u64,
     want: u64,
+    kept: &Decoded,
 ) -> Result<Vec<u8>> {
     let whole = framed_len(kind, logged.len);
     let head = whole - logged.len;
@@ -263,7 +264,7 @@ pub(super) fn range(
     let (from, to) = (head + start, head + end);
     let unframed = logged.frame == 0;
     if unframed {
-        let framed = framed(file, id, logged, kind, false)?;
+        let framed = kept.piece(id, Piece::Whole, || framed(file, id, logged, kind, false))?;
         return Ok(framed[from as usize..to as usize].to_vec());
     }
     let frames = frames_of(file, id, logged, kind)?;
@@ -274,9 +275,15 @@ pub(super) fn range(
         let hi = (lo + logged.frame).min(whole);
         let touched = lo < to && from < hi;
         if touched {
-            let mut encoded = vec![0u8; frame.encoded as usize];
-            read_at(file, &mut encoded, at)?;
-            let decoded = inflated_frame(id, n, &encoded, hi - lo, frame.crc)?;
+            let piece = Piece::Frame {
+                size: logged.frame,
+                n: n as u64,
+            };
+            let decoded = kept.piece(id, piece, || {
+                let mut encoded = vec![0u8; frame.encoded as usize];
+                read_at(file, &mut encoded, at)?;
+                inflated_frame(id, n, &encoded, hi - lo, frame.crc)
+            })?;
             let (first, last) = (from.max(lo) - lo, to.min(hi) - lo);
             bytes.extend_from_slice(&decoded[first as usize..last as usize]);
         }

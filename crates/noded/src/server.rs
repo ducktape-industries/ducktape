@@ -808,11 +808,15 @@ async fn blobs_ranges<E: Context>(
     };
     let records = Records::asked(&headers);
     let count = Bytes::copy_from_slice(&(ranges.len() as u32).to_le_bytes());
+    let kept = Arc::new(blob::Decoded::default());
     let reads = futures::stream::iter(ranges).then(move |(id, offset, len)| {
         let ctx = ctx.clone();
+        let kept = kept.clone();
         async move {
-            let read =
-                served_with(&ctx, id, move |store| body_range(&store, id, offset, len)).await;
+            let read = served_with(&ctx, id, move |store| {
+                body_range(&store, id, offset, len, &kept)
+            })
+            .await;
             ranged(records.of(outcome(id, read)))
         }
     });
@@ -828,6 +832,7 @@ fn body_range(
     id: BlobId,
     offset: u64,
     len: u64,
+    kept: &blob::Decoded,
 ) -> crate::Result<Option<Vec<u8>>> {
     let Some(header) = store.stat(&id)? else {
         return Ok(None);
@@ -840,7 +845,7 @@ fn body_range(
         )
         .into());
     }
-    Ok(store.read(&id, offset, len)?)
+    Ok(store.read(&id, offset, len, kept)?)
 }
 
 fn pieces<E: Context>(

@@ -910,16 +910,12 @@ impl Blobs {
         }
     }
 
-    pub fn read(&self, id: &BlobId, offset: u64, len: u64) -> Result<Option<Vec<u8>>> {
-        self.read_in(id, offset, len, &Rebuilt::default())
-    }
-
-    pub fn read_in(
+    pub fn read(
         &self,
         id: &BlobId,
         offset: u64,
         len: u64,
-        kept: &Rebuilt,
+        kept: &Decoded,
     ) -> Result<Option<Vec<u8>>> {
         let began = Instant::now();
         let read = self.read_found(id, offset, len, kept);
@@ -932,7 +928,7 @@ impl Blobs {
         id: &BlobId,
         offset: u64,
         len: u64,
-        kept: &Rebuilt,
+        kept: &Decoded,
     ) -> Result<Option<Vec<u8>>> {
         match self.found(id)? {
             None => Ok(None),
@@ -956,7 +952,7 @@ impl Blobs {
         hit: Hit,
         offset: u64,
         want: u64,
-        kept: &Rebuilt,
+        kept: &Decoded,
     ) -> Result<Option<Vec<u8>>> {
         match hit {
             Hit::Logged {
@@ -965,7 +961,9 @@ impl Blobs {
                 kind,
                 chain,
             } if logged.base().is_some() => {
-                let framed = kept.frame(id, || self.rebuilt(id, &file, &logged, &kind, &chain))?;
+                let framed = kept.piece(id, Piece::Whole, || {
+                    self.rebuilt(id, &file, &logged, &kind, &chain)
+                })?;
                 let (header, body) = parse(&framed)
                     .ok_or_else(|| Error::Corrupt(*id, "the frame does not parse".into()))?;
                 let (start, end) = window(header.len, offset, want);
@@ -973,8 +971,8 @@ impl Blobs {
             }
             Hit::Logged {
                 file, logged, kind, ..
-            } => segments::range(&file, id, &logged, &kind, offset, want).map(Some),
-            Hit::Framed { .. } => frames::read(&self.framed_path(id), id, offset, want),
+            } => segments::range(&file, id, &logged, &kind, offset, want, kept).map(Some),
+            Hit::Framed { .. } => frames::read(&self.framed_path(id), id, offset, want, kept),
         }
     }
 
@@ -1625,28 +1623,51 @@ pub fn window(len: u64, offset: u64, want: u64) -> (u64, u64) {
     (start, end)
 }
 
-/// The frames one reader rebuilt from deltas, held while it reads ranges of them.
-#[derive(Default)]
-pub struct Rebuilt {
-    frames: Mutex<BTreeMap<BlobId, Arc<Vec<u8>>>>,
+/// What one reader decoded of a blob: its whole frame, or one zstd frame of `size` bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Piece {
+    Whole,
+    Frame { size: u64, n: u64 },
 }
 
-impl Rebuilt {
-    fn frame(
+/// The piece one reader decoded last, held while its next range falls in it.
+#[derive(Default)]
+pub struct Decoded {
+    last: Mutex<Option<Held>>,
+}
+
+struct Held {
+    id: BlobId,
+    piece: Piece,
+    decoded: Arc<Vec<u8>>,
+}
+
+impl Decoded {
+    fn piece(
         &self,
         id: &BlobId,
-        rebuild: impl FnOnce() -> Result<Vec<u8>>,
+        piece: Piece,
+        decode: impl FnOnce() -> Result<Vec<u8>>,
     ) -> Result<Arc<Vec<u8>>> {
-        let mut frames = self
-            .frames
+        let mut last = self
+            .last
             .lock()
-            .expect("a reader's rebuilt frames are never poisoned");
-        if let Some(framed) = frames.get(id) {
-            return Ok(framed.clone());
+            .expect("a reader's decoded piece is never poisoned");
+        let held = last
+            .as_ref()
+            .filter(|held| held.id == *id && held.piece == piece)
+            .map(|held| held.decoded.clone());
+        if let Some(decoded) = held {
+            return Ok(decoded);
         }
-        let framed = Arc::new(rebuild()?);
-        frames.insert(*id, framed.clone());
-        Ok(framed)
+        *last = None;
+        let decoded = Arc::new(decode()?);
+        *last = Some(Held {
+            id: *id,
+            piece,
+            decoded: decoded.clone(),
+        });
+        Ok(decoded)
     }
 }
 
@@ -1686,10 +1707,10 @@ impl Layered<'_> {
         id: &BlobId,
         offset: u64,
         len: u64,
-        kept: &Rebuilt,
+        kept: &Decoded,
     ) -> Result<Option<Vec<u8>>> {
         let Some(framed) = self.stage.get(id) else {
-            return self.blobs.read_in(id, offset, len, kept);
+            return self.blobs.read(id, offset, len, kept);
         };
         let (header, body) = staged(id, framed)?;
         let (start, end) = window(header.len, offset, len);
@@ -1789,7 +1810,7 @@ mod tests {
             layered.framed(&id).unwrap().unwrap(),
             b"page 10\x000123456789"
         );
-        let kept = Rebuilt::default();
+        let kept = Decoded::default();
         assert_eq!(layered.read(&id, 3, 4, &kept).unwrap().unwrap(), b"3456");
         assert_eq!(layered.stat(&id).unwrap().unwrap().len, 10);
         blobs.promote(stage).unwrap();
@@ -1808,9 +1829,24 @@ mod tests {
                 len: 10
             }
         );
-        assert_eq!(blobs.read(&id, 3, 4).unwrap().unwrap(), b"3456");
-        assert_eq!(blobs.read(&id, 8, 100).unwrap().unwrap(), b"89");
-        assert_eq!(blobs.read(&id, 100, 1).unwrap().unwrap(), b"");
+        assert_eq!(
+            blobs.read(&id, 3, 4, &Decoded::default()).unwrap().unwrap(),
+            b"3456"
+        );
+        assert_eq!(
+            blobs
+                .read(&id, 8, 100, &Decoded::default())
+                .unwrap()
+                .unwrap(),
+            b"89"
+        );
+        assert_eq!(
+            blobs
+                .read(&id, 100, 1, &Decoded::default())
+                .unwrap()
+                .unwrap(),
+            b""
+        );
         assert_eq!(blobs.framed_once(&id).unwrap(), blobs.framed(&id).unwrap());
         assert_eq!(blobs.framed_once(&BlobId::Sha1([0; 20])).unwrap(), None);
         assert_eq!(blobs.get(&BlobId::Sha1([0; 20])).unwrap(), None);
@@ -2048,7 +2084,10 @@ mod tests {
         );
         assert!(matches!(blobs.framed(&id), Err(Error::Corrupt(..))));
         assert!(matches!(blobs.framed_once(&id), Err(Error::Corrupt(..))));
-        assert!(matches!(blobs.read(&id, 0, 8), Err(Error::Corrupt(..))));
+        assert!(matches!(
+            blobs.read(&id, 0, 8, &Decoded::default()),
+            Err(Error::Corrupt(..))
+        ));
     }
 
     #[test]
@@ -2064,7 +2103,7 @@ mod tests {
         assert_ne!(named, other);
         assert_eq!(blobs.framed(&other).unwrap(), Some(framed.clone()));
         assert_eq!(
-            blobs.read(&other, 0, 8).unwrap(),
+            blobs.read(&other, 0, 8, &Decoded::default()).unwrap(),
             Some(text(7)[..8].to_vec())
         );
     }
@@ -2104,20 +2143,29 @@ mod tests {
         let frame = FRAME_BYTES as usize;
         let inside = 8 * frame + 5;
         assert_eq!(
-            blobs.read(&id, inside as u64, 4096).unwrap().unwrap(),
+            blobs
+                .read(&id, inside as u64, 4096, &Decoded::default())
+                .unwrap()
+                .unwrap(),
             body[inside..inside + 4096]
         );
         let across = 5 * frame - head - 10;
         assert_eq!(
-            blobs.read(&id, across as u64, 20).unwrap().unwrap(),
+            blobs
+                .read(&id, across as u64, 20, &Decoded::default())
+                .unwrap()
+                .unwrap(),
             body[across..across + 20]
         );
         let end = body.len() - 10;
         assert_eq!(
-            blobs.read(&id, end as u64, 100).unwrap().unwrap(),
+            blobs
+                .read(&id, end as u64, 100, &Decoded::default())
+                .unwrap()
+                .unwrap(),
             body[end..]
         );
-        let first = blobs.read(&id, 0, 200);
+        let first = blobs.read(&id, 0, 200, &Decoded::default());
         assert!(
             matches!(first, Err(Error::Corrupt(..))),
             "a range in the flipped first frame reads as corrupt: {:?}",
@@ -2159,7 +2207,10 @@ mod tests {
                     (header.kind.as_str(), header.len),
                     (*kind, body.len() as u64)
                 );
-                assert_eq!(blobs.read(id, 1, 3).unwrap().unwrap(), body[1..4]);
+                assert_eq!(
+                    blobs.read(id, 1, 3, &Decoded::default()).unwrap().unwrap(),
+                    body[1..4]
+                );
             }
         };
         let blobs = Blobs::open(dir.path()).unwrap();
@@ -2488,7 +2539,10 @@ mod tests {
             for (id, body) in ids.iter().zip(&bodies) {
                 assert_eq!(blobs.get(id).unwrap().unwrap().body, *body);
                 assert_eq!(
-                    blobs.read(id, 5000, 3).unwrap().unwrap(),
+                    blobs
+                        .read(id, 5000, 3, &Decoded::default())
+                        .unwrap()
+                        .unwrap(),
                     body.get(5000..5003).unwrap_or_default()
                 );
             }
@@ -3187,7 +3241,10 @@ mod tests {
         ];
         for (at, want, frames) in ranges {
             let before = inflated_so_far();
-            let read = blobs.read(&id, at as u64, want as u64).unwrap().unwrap();
+            let read = blobs
+                .read(&id, at as u64, want as u64, &Decoded::default())
+                .unwrap()
+                .unwrap();
             let spent = inflated_so_far() - before;
             assert_eq!(read, body[at..(at + want).min(body.len())]);
             assert!(
@@ -3195,6 +3252,129 @@ mod tests {
                 "a read of {want} bytes at {at} inflated {spent} bytes, past {frames} frames"
             );
         }
+    }
+
+    #[test]
+    fn one_reader_decodes_a_whole_record_once_for_every_range_it_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = Blobs::open(dir.path()).unwrap();
+        let body = noise(100 << 10, 9);
+        let mut stage = Stage::default();
+        let id = stage.put(HashKind::Sha256, "part", &body).unwrap();
+        blobs.promote(stage).unwrap();
+        let framed = framed_len("part", body.len() as u64);
+        let kept = Decoded::default();
+        let before = inflated_so_far();
+        for at in [0, 4096, 50_000, body.len() - 9] {
+            let read = blobs.read(&id, at as u64, 9, &kept).unwrap().unwrap();
+            assert_eq!(read, body[at..at + 9]);
+        }
+        assert_eq!(
+            inflated_so_far() - before,
+            framed,
+            "four ranges decode the record once"
+        );
+        let before = inflated_so_far();
+        blobs.read(&id, 0, 9, &Decoded::default()).unwrap().unwrap();
+        assert_eq!(
+            inflated_so_far() - before,
+            framed,
+            "the next reader decodes it anew"
+        );
+    }
+
+    #[test]
+    fn one_reader_decodes_each_frame_of_a_record_once_for_every_range_in_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = Blobs::open(dir.path()).unwrap();
+        let body = noise(3 * FRAME_BYTES + 77, 10);
+        let mut stage = Stage::default();
+        let id = stage.put(HashKind::Sha256, "part", &body).unwrap();
+        blobs.promote(stage).unwrap();
+        let frame = FRAME_BYTES as usize;
+        let kept = Decoded::default();
+        let before = inflated_so_far();
+        for at in [frame + 5, frame + 4096, frame + 70_000, 2 * frame - 100] {
+            let read = blobs.read(&id, at as u64, 9, &kept).unwrap().unwrap();
+            assert_eq!(read, body[at..at + 9]);
+        }
+        assert_eq!(
+            inflated_so_far() - before,
+            FRAME_BYTES,
+            "four ranges in one frame decode it once"
+        );
+    }
+
+    #[test]
+    fn one_reader_decodes_each_frame_of_a_big_blob_once_for_every_range_in_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = Blobs::open(dir.path()).unwrap();
+        let body = noise(SEGMENT_BYTES + 3 * FRAME_BYTES + 77, 11);
+        let mut stage = Stage::default();
+        let id = stage.put(HashKind::Sha256, "part", &body).unwrap();
+        blobs.promote(stage).unwrap();
+        assert!(
+            blobs.framed_path(&id).is_file(),
+            "a blob past a segment is its own file of frames"
+        );
+        let frame = FRAME_BYTES as usize;
+        let kept = Decoded::default();
+        let before = inflated_so_far();
+        for at in [
+            8 * frame + 5,
+            8 * frame + 4096,
+            8 * frame + 70_000,
+            9 * frame - 100,
+        ] {
+            let read = blobs.read(&id, at as u64, 9, &kept).unwrap().unwrap();
+            assert_eq!(read, body[at..at + 9]);
+        }
+        assert_eq!(
+            inflated_so_far() - before,
+            FRAME_BYTES,
+            "four ranges in one frame decode it once"
+        );
+    }
+
+    #[test]
+    fn a_reader_holds_only_the_piece_its_last_range_fell_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = Blobs::open(dir.path()).unwrap();
+        let body = noise(3 * FRAME_BYTES + 77, 12);
+        let mut stage = Stage::default();
+        let id = stage.put(HashKind::Sha256, "part", &body).unwrap();
+        blobs.promote(stage).unwrap();
+        let frame = FRAME_BYTES as usize;
+        let kept = Decoded::default();
+        for at in [frame + 5, 2 * frame + 5] {
+            let read = blobs.read(&id, at as u64, 9, &kept).unwrap().unwrap();
+            assert_eq!(read, body[at..at + 9]);
+        }
+        let held = kept
+            .last
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|held| (held.id, held.piece));
+        let second = Piece::Frame {
+            size: FRAME_BYTES,
+            n: 2,
+        };
+        assert_eq!(
+            held,
+            Some((id, second)),
+            "the reader let the first frame go"
+        );
+        let before = inflated_so_far();
+        blobs
+            .read(&id, frame as u64 + 5, 9, &kept)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            inflated_so_far() - before,
+            FRAME_BYTES,
+            "a range back in a frame the reader left decodes it again"
+        );
     }
 
     #[test]
@@ -3209,9 +3389,18 @@ mod tests {
         let (file, _, now) = grown(&before, &every_file(dir.path()));
         flip(&file, now - 1);
 
-        assert_eq!(blobs.read(&id, 5, 100).unwrap().unwrap(), body[5..105]);
+        assert_eq!(
+            blobs
+                .read(&id, 5, 100, &Decoded::default())
+                .unwrap()
+                .unwrap(),
+            body[5..105]
+        );
         let end = body.len() as u64 - 100;
-        assert!(matches!(blobs.read(&id, end, 100), Err(Error::Corrupt(..))));
+        assert!(matches!(
+            blobs.read(&id, end, 100, &Decoded::default()),
+            Err(Error::Corrupt(..))
+        ));
         assert!(matches!(blobs.get(&id), Err(Error::Corrupt(..))));
     }
 
@@ -3248,7 +3437,10 @@ mod tests {
             assert_eq!((blob.kind.as_str(), &blob.body), (*kind, body));
             let at = body.len() / 2;
             assert_eq!(
-                blobs.read(&id, at as u64, 9).unwrap().unwrap(),
+                blobs
+                    .read(&id, at as u64, 9, &Decoded::default())
+                    .unwrap()
+                    .unwrap(),
                 body[at..at + 9]
             );
         }
@@ -3264,7 +3456,10 @@ mod tests {
         let at = 2 * FRAME_BYTES as usize + 7;
         let range = |blobs: &Blobs| {
             let before = inflated_so_far();
-            let read = blobs.read(&ids[1], at as u64, 6).unwrap().unwrap();
+            let read = blobs
+                .read(&ids[1], at as u64, 6, &Decoded::default())
+                .unwrap()
+                .unwrap();
             assert_eq!(read, big[at..at + 6]);
             inflated_so_far() - before
         };
@@ -3309,7 +3504,10 @@ mod tests {
 
     fn counted(blobs: &Blobs, code: &BlobId, reads: &mut u64, offset: u64, len: u64) -> Vec<u8> {
         *reads += 1;
-        blobs.read(code, offset, len).unwrap().unwrap()
+        blobs
+            .read(code, offset, len, &Decoded::default())
+            .unwrap()
+            .unwrap()
     }
 
     fn source_of(blobs: &Blobs, code: &BlobId, reads: &mut u64) -> bool {
@@ -3392,7 +3590,9 @@ mod tests {
             "the earlier flush's commit writes the round's rows and removes what it drained"
         );
         for (id, bytes) in &kept {
-            let read = blobs.read(id, 0, bytes.len() as u64).unwrap();
+            let read = blobs
+                .read(id, 0, bytes.len() as u64, &Decoded::default())
+                .unwrap();
             assert_eq!(read.as_ref(), Some(bytes));
         }
     }
@@ -3408,7 +3608,9 @@ mod tests {
         let reopened = Blobs::sized(dir.path(), SMALL).unwrap();
         for (id, bytes) in &kept {
             assert!(reopened.has(id).unwrap());
-            let read = reopened.read(id, 0, bytes.len() as u64).unwrap();
+            let read = reopened
+                .read(id, 0, bytes.len() as u64, &Decoded::default())
+                .unwrap();
             assert_eq!(read.as_ref(), Some(bytes));
         }
     }

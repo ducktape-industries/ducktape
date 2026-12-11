@@ -5,11 +5,12 @@
 use std::fs;
 use std::io::{Read, Write as _};
 use std::path::Path;
+use std::sync::Arc;
 
 use abi::{BlobHeader, BlobId};
 use borsh::{BorshDeserialize, BorshSerialize};
 
-use super::{Error, Result, framed_len, read_at, window};
+use super::{Decoded, Error, Piece, Result, framed_len, read_at, window};
 use crate::{Hasher, parse_header};
 
 const MAGIC: [u8; 8] = *b"dtframe1";
@@ -180,13 +181,23 @@ impl Frames {
         Ok(decoded.split_off((at - n * self.index.frame) as usize))
     }
 
-    fn range(&self, from: u64, to: u64) -> Result<Vec<u8>> {
+    fn piece(&self, n: u64, kept: &Decoded) -> Result<Arc<Vec<u8>>> {
+        let piece = Piece::Frame {
+            size: self.index.frame,
+            n,
+        };
+        kept.piece(&self.index.id, piece, || self.decode(n as usize))
+    }
+
+    fn range(&self, from: u64, to: u64, kept: &Decoded) -> Result<Vec<u8>> {
         let mut bytes = Vec::with_capacity((to - from) as usize);
         let mut at = from;
         while at < to {
-            let piece = self.tail_at(at)?;
-            let take = piece.len().min((to - at) as usize);
-            bytes.extend_from_slice(&piece[..take]);
+            let n = at / self.index.frame;
+            let decoded = self.piece(n, kept)?;
+            let skip = (at - n * self.index.frame) as usize;
+            let take = (decoded.len() - skip).min((to - at) as usize);
+            bytes.extend_from_slice(&decoded[skip..skip + take]);
             at += take as u64;
         }
         Ok(bytes)
@@ -197,16 +208,26 @@ pub(super) fn whole(path: &Path, id: &BlobId) -> Result<Option<Vec<u8>>> {
     let Some(frames) = Frames::open(path, id)? else {
         return Ok(None);
     };
-    frames.range(0, frames.framed_len()).map(Some)
+    let mut framed = Vec::with_capacity(frames.framed_len() as usize);
+    for n in 0..frames.index.frames.len() {
+        framed.extend(frames.decode(n)?);
+    }
+    Ok(Some(framed))
 }
 
-pub(super) fn read(path: &Path, id: &BlobId, offset: u64, want: u64) -> Result<Option<Vec<u8>>> {
+pub(super) fn read(
+    path: &Path,
+    id: &BlobId,
+    offset: u64,
+    want: u64,
+    kept: &Decoded,
+) -> Result<Option<Vec<u8>>> {
     let Some(frames) = Frames::open(path, id)? else {
         return Ok(None);
     };
     let head = frames.framed_len() - frames.index.len;
     let (start, end) = window(frames.index.len, offset, want);
-    frames.range(head + start, head + end).map(Some)
+    frames.range(head + start, head + end, kept).map(Some)
 }
 
 pub(super) fn header(path: &Path, id: &BlobId) -> Result<Option<(String, u64)>> {

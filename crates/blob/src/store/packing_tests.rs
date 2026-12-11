@@ -60,7 +60,10 @@ fn reads(blobs: &Blobs, versions: &[(BlobId, Vec<u8>)]) {
         let blob = blobs.get(id).unwrap().expect("a packed blob is held");
         assert_eq!((blob.kind.as_str(), &blob.body), ("chunk", body));
         assert_eq!(
-            blobs.read(id, 100, 50).unwrap().unwrap(),
+            blobs
+                .read(id, 100, 50, &Decoded::default())
+                .unwrap()
+                .unwrap(),
             body[100..150].to_vec()
         );
         assert_eq!(blobs.stat(id).unwrap().unwrap().len, body.len() as u64);
@@ -764,14 +767,18 @@ fn a_large_blob_stays_whole_and_a_large_delta_goes_back_whole() {
         .map(|(id, _)| *id)
         .find(|id| matches!(blobs.log().hit(id).unwrap(), Some(Hit::Logged { logged, .. }) if logged.base().is_some()))
         .unwrap();
-    let kept = Rebuilt::default();
-    blobs.read_in(&delta, 0, 8, &kept).unwrap().unwrap();
+    let kept = Decoded::default();
+    blobs.read(&delta, 0, 8, &kept).unwrap().unwrap();
     assert!(
-        kept.frames.lock().unwrap().contains_key(&delta),
+        kept.last
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|held| held.id == delta && held.piece == Piece::Whole),
         "a reader keeps the delta it rebuilt, so its next range does not rebuild it"
     );
     assert!(
-        Rebuilt::default().frames.lock().unwrap().is_empty(),
+        Decoded::default().last.lock().unwrap().is_none(),
         "the next reader starts with nothing rebuilt"
     );
 

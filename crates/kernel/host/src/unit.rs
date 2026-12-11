@@ -10,7 +10,7 @@ use abi::{
     BlobId, Cause, Env, HostOp, HostReply, Invocation, ItemRef, Message, Origin, Outcome,
     ProgramCall, ProgramId, Receipt, Refusal, Roles, reason, role,
 };
-use blob::{Blobs, Layered, Rebuilt, Stage};
+use blob::{Blobs, Decoded, Layered, Stage};
 use commonware_runtime::Spawner;
 use commonware_storage::Context;
 use runtime::{Code, Fault, Limits, Ran, Runtime, Side, Suspended};
@@ -576,7 +576,7 @@ where
     stage: &'r Stage,
     env: &'r Env,
     stack: &'r [ProgramId],
-    kept: &'r Rebuilt,
+    kept: &'r Decoded,
 }
 
 impl<'r, E> Reader<'r, E>
@@ -799,7 +799,7 @@ where
     stack: Vec<ProgramId>,
     response: Vec<u8>,
     fault: Option<Error>,
-    kept: Rebuilt,
+    kept: Decoded,
 }
 
 #[async_trait::async_trait]
@@ -1018,7 +1018,7 @@ where
         stack,
         response: Vec::new(),
         fault: None,
-        kept: Rebuilt::default(),
+        kept: Decoded::default(),
     };
     let running = world.entered(Owner::Program(unit.env.me.clone()));
     let verdict = runtime.run(&module, invocation, &mut unit, fuel).await;
@@ -1188,7 +1188,7 @@ where
     fault: Option<Error>,
     guardian: Option<ProgramId>,
     touched: BTreeMap<Vec<u8>, Touch>,
-    kept: Rebuilt,
+    kept: Decoded,
 }
 
 struct Touch {
@@ -1582,7 +1582,7 @@ where
             fault: None,
             guardian,
             touched: BTreeMap::new(),
-            kept: Rebuilt::default(),
+            kept: Decoded::default(),
         };
         let runtime = world.loaded.runtime(height);
         let _running = world.entered(Owner::Program(program.to_owned()));
