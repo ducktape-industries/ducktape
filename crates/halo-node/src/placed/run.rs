@@ -321,7 +321,6 @@ struct Own<'a, 'h> {
 struct Hosted<'a> {
     grants: &'a [Capability],
     served: &'a Served,
-    light: &'a LightNode,
     awaited: VecDeque<(Ticket, String, Vec<u8>)>,
     tickets: Ticket,
 }
@@ -432,12 +431,17 @@ pub(super) fn unserved(op: &HostOp) -> Refusal {
     )
 }
 
-pub(super) async fn proven_rows(
+pub(super) async fn proven_rows<P, F>(
     light: &LightNode,
     program: &str,
     rows: Vec<Row>,
-    after: u64,
-) -> Result<Vec<Row>, String> {
+    at: u64,
+    prove: P,
+) -> Result<Vec<Row>, String>
+where
+    P: Fn(light::Prove) -> F,
+    F: std::future::Future<Output = Result<light::Proved, String>>,
+{
     if !light.verifies() {
         return Ok(rows);
     }
@@ -447,7 +451,7 @@ pub(super) async fn proven_rows(
             value: None,
         })
         .collect();
-    let found = light.seek(program, &sought, after, Patience::Waits).await?;
+    let found = light.pinned(program, &sought, at, prove).await?;
     Ok(held(program, rows, found))
 }
 
@@ -465,7 +469,7 @@ fn held(program: &str, rows: Vec<Row>, found: Vec<Sought>) -> Vec<Row> {
                     event = "row_unproven",
                     program,
                     key = %abi::hex(&row.key),
-                    "a relay listed a row the chain holds at no close at or after the run's head"
+                    "the node listed a row the chain does not hold at the close the step's pin names"
                 );
                 None
             }
@@ -501,13 +505,10 @@ impl Hosted<'_> {
         program: &ProgramId,
         request: Vec<u8>,
     ) -> Result<Vec<u8>, Refusal> {
-        let unread = |why: String| Refusal::new(reason::WRONG_STATE, why);
         let scan = paged(abi::decode(&request)?);
         let entries = self.served.scan_at(pinned, program, &scan).await?;
         let (rows, next) = page(&scan, entries);
-        let rows = proven_rows(self.light, program, rows, pinned.head.height)
-            .await
-            .map_err(unread)?;
+        let rows = self.served.proven_at(pinned, program, rows).await?;
         Ok(abi::encode(&Rows { rows, next }))
     }
 
@@ -710,7 +711,6 @@ async fn run(
     let mut hosted = Hosted {
         grants: &placement.grants,
         served: served.as_ref(),
-        light: &served.light,
         awaited: VecDeque::new(),
         tickets: 0,
     };
@@ -721,7 +721,11 @@ async fn run(
     let streams = http::Streams::default();
     let mut fuel = None;
     let reading = served.began_reading(head.height);
-    let pinned = served.pinned().await.map_err(|refusal| refusal.sentence)?;
+    let pinned = served
+        .pinned(head.height)
+        .await
+        .map_err(|refusal| refusal.sentence)?;
+    let mut floor = pinned.pinned.head.height;
     let asked = Invocation {
         env: pinned_env(&woken, &pinned.pinned),
         call: ProgramCall::Execute(abi::encode(&event)),
@@ -762,7 +766,11 @@ async fn run(
         let Some((ticket, answer)) = flying.next().await else {
             return Err("the program parked with nothing awaited".to_owned());
         };
-        let pinned = served.pinned().await.map_err(|refusal| refusal.sentence)?;
+        let pinned = served
+            .pinned(floor)
+            .await
+            .map_err(|refusal| refusal.sentence)?;
+        floor = pinned.pinned.head.height;
         let resumed = Invocation {
             env: pinned_env(&woken, &pinned.pinned),
             call: ProgramCall::Resume { ticket, answer },
@@ -1087,9 +1095,22 @@ impl Served {
         }
     }
 
-    pub(crate) async fn pinned(&self) -> Result<PinnedHead, Refusal> {
-        let pin = || self.client.pin();
-        let pinned = self.asked("pin", pin).await;
+    pub(crate) async fn pinned(&self, floor: u64) -> Result<PinnedHead, Refusal> {
+        let mut heads = self.newest.subscribe();
+        let head = || self.pin(Pin::Head);
+        let close = self.light.verifies().then_some(|| self.pin(Pin::Close));
+        let at = |pinned: &PinnedHead| pinned.pinned.head.height;
+        super::query::floored(&mut heads, floor, head, close, at).await
+    }
+
+    async fn pin(&self, pin: Pin) -> Result<PinnedHead, Refusal> {
+        let pinning = || async move {
+            match pin {
+                Pin::Head => self.client.pin().await,
+                Pin::Close => self.client.pin_close().await,
+            }
+        };
+        let pinned = self.asked("pin", pinning).await;
         pinned.map_err(|error| {
             let unpinned = format!("the halo's node pinned no head for a read: {error}");
             Refusal::new(reason::WRONG_STATE, unpinned)
@@ -1117,11 +1138,34 @@ impl Served {
             let entries = self.scan_at(pinned, program, &scan).await;
             entries.map_err(|refusal| refusal.sentence)
         };
-        let after = pinned.head.height;
+        let prove = |asked: light::Prove| self.proved_at(pinned, asked);
+        let at = pinned.head.height;
         let sought = (self.light)
-            .seek_through(program, rows, after, Patience::Waits, scan)
+            .seek_through(program, rows, at, scan, prove)
             .await;
         sought.map_err(|why| Refusal::new(reason::WRONG_STATE, why))
+    }
+
+    pub(crate) async fn proved_at(
+        &self,
+        pinned: &Pinned,
+        asked: light::Prove,
+    ) -> Result<light::Proved, String> {
+        let prove = || self.client.prove_pinned(pinned.pin, &asked);
+        let proved = self.asked("prove", prove).await;
+        proved.map_err(|error| error.to_string())
+    }
+
+    pub(crate) async fn proven_at(
+        &self,
+        pinned: &Pinned,
+        program: &str,
+        rows: Vec<Row>,
+    ) -> Result<Vec<Row>, Refusal> {
+        let prove = |asked: light::Prove| self.proved_at(pinned, asked);
+        let at = pinned.head.height;
+        let proven = proven_rows(&self.light, program, rows, at, prove).await;
+        proven.map_err(|why| Refusal::new(reason::WRONG_STATE, why))
     }
 
     pub(crate) async fn asked<T, F>(
@@ -1157,6 +1201,12 @@ impl Served {
             op,
         )
     }
+}
+
+#[derive(Clone, Copy)]
+enum Pin {
+    Head,
+    Close,
 }
 
 enum Sent {

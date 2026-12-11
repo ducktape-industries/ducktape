@@ -202,7 +202,8 @@ fn router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
         .route(route::STORAGE, post(storage::<E>))
         .route(route::STORAGE_HOLDINGS, post(storage_holdings::<E>))
         .route(route::METRICS, get(metrics::<E>))
-        .route(route::PIN, post(pin::<E>));
+        .route(route::PIN, post(pin::<E>))
+        .route(route::PIN_CLOSE, post(pin_close::<E>));
     let chain_reads = judged_chain(&daemon, chain_reads);
     let routes = Router::new()
         .route(route::STATUS, get(status::<E>))
@@ -292,6 +293,7 @@ fn judged_chain<E: Context>(
         .route(route::BLOCK, post(block::<E>))
         .route(route::TX, post(tx::<E>))
         .route(route::PROVE, post(prove::<E>))
+        .route(route::PROVE_PINNED, post(prove_pinned::<E>))
         .merge(more)
         .route_layer(axum::middleware::from_fn_with_state(
             daemon.clone(),
@@ -314,7 +316,8 @@ pub(crate) fn halo_lane_router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
             Router::new()
                 .route(route::BLOCK_FACTS, post(block_facts::<E>))
                 .route(route::TXS, post(txs::<E>))
-                .route(route::PIN, post(pin::<E>)),
+                .route(route::PIN, post(pin::<E>))
+                .route(route::PIN_CLOSE, post(pin_close::<E>)),
         ))
         .route(
             &format!("{}/{{*program}}", route::CHANGES),
@@ -340,8 +343,8 @@ pub(crate) fn halo_lane_router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
 async fn unrouted_on_the_lane(method: axum::http::Method, uri: axum::http::Uri) -> Response {
     let sentence = format!(
         "the halo lane serves no {method} {}: it serves a halo node only status, capabilities, \
-         query, scan, head pins, pinned scans, heads, blob, block, block fact, transaction and transaction range reads, \
-         proofs, changes, watches, submit, blob put and blob holds; ask a member's own API for the rest",
+         query, scan, head and close pins, pinned scans, heads, blob, block, block fact, transaction and transaction range reads, \
+         proofs, pinned proofs, changes, watches, submit, blob put and blob holds; ask a member's own API for the rest",
         uri.path()
     );
     (StatusCode::NOT_FOUND, sentence).into_response()
@@ -677,7 +680,15 @@ async fn query<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<Vec<u8>> {
 }
 
 async fn pin<E: Context>(ctx: Ctx<E>) -> Response {
-    let (pinning, head) = match ctx.pin().await {
+    held_pin(ctx.pin().await)
+}
+
+async fn pin_close<E: Context>(ctx: Ctx<E>) -> Response {
+    held_pin(ctx.pin_close().await)
+}
+
+fn held_pin<E: Context>(pinned: crate::ctx::PinAnswer<E>) -> Response {
+    let (pinning, head) = match pinned {
         Ok(Ok(pinned)) => pinned,
         Ok(Err(refusal)) => return Reply::<()>::Refused(refusal).into_response(),
         Err(error) => return failed::<()>(error).into_response(),
@@ -1628,15 +1639,41 @@ async fn prove<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<light::Prov
         Ok(asked) => asked,
         Err(refusal) => return Reply::Refused(refusal),
     };
-    if asked.rows.len() > crate::wire::MOST_LISTED as usize {
-        let most = crate::wire::MOST_LISTED;
-        let refusal = Refusal::new(
-            reason::CAPACITY,
-            format!("a proof holds at most {most} rows"),
-        );
+    if let Some(refusal) = overlong(&asked) {
         return Reply::Refused(refusal);
     }
-    match ctx.prove(asked).await {
+    proven(ctx.prove(asked).await)
+}
+
+async fn prove_pinned<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<light::Proved> {
+    let asked: crate::wire::PinnedProve = match abi::decode(&body) {
+        Ok(asked) => asked,
+        Err(refusal) => return Reply::Refused(refusal),
+    };
+    if let Some(refusal) = overlong(&asked.prove) {
+        return Reply::Refused(refusal);
+    }
+    match ctx.prove_pinned(asked).await {
+        Ok(proved) => proven(proved),
+        Err(refusal) => Reply::Refused(refusal),
+    }
+}
+
+fn overlong(asked: &light::Prove) -> Option<Refusal> {
+    let most = crate::wire::MOST_LISTED;
+    let over = asked.rows.len() > most as usize;
+    over.then(|| {
+        Refusal::new(
+            reason::CAPACITY,
+            format!("a proof holds at most {most} rows"),
+        )
+    })
+}
+
+fn proven(
+    proved: std::result::Result<light::Proved, crate::crosspond::Unbuilt>,
+) -> Reply<light::Proved> {
+    match proved {
         Ok(proved) => Reply::Answered(proved),
         Err(crate::crosspond::Unbuilt::State(error)) => failed(error),
         Err(unbuilt @ crate::crosspond::Unbuilt::Unopened) => {

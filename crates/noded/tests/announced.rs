@@ -14,7 +14,7 @@ fn applied() -> String {
 }
 
 const ANNOUNCEMENTS: [&str; 3] = [
-    "published(node, daemon",
+    "publish(daemon, state_view)",
     "daemon.tips.send_replace(block.height)",
     "daemon.publish(",
 ];

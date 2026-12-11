@@ -1,13 +1,13 @@
 //! What the node records at each epoch close and each height a later block stamps, with that block,
-//! and the header and row proofs it builds from them. Written where `run.rs` applies blocks; read by
-//! `/v1/prove`.
+//! the view of each close until a later height is stamped, and the proofs it builds from them.
+//! Written where `run.rs` applies blocks; read by `/v1/prove`, close pins and `/v1/prove/pinned`.
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use abi::prove::{CertificateKind, Header, StateProof};
 use abi::{ProgramId, ProgramRoot, Root};
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use borsh::{BorshDeserialize, BorshSerialize};
 use consensus::Network;
 use node::Node;
@@ -51,16 +51,24 @@ impl Closed {
     }
 }
 
-pub struct Closes {
+pub struct Close<V> {
+    pub closed: Arc<Closed>,
+    pub opened: Arc<Opened>,
+    pub view: V,
+}
+
+pub struct Closes<V> {
     recent: std::sync::Mutex<BTreeMap<u64, Closed>>,
+    viewed: std::sync::Mutex<BTreeMap<u64, V>>,
+    newest: ArcSwapOption<Close<V>>,
     closed: ArcSwap<BTreeMap<u64, Arc<Closed>>>,
     opened: ArcSwap<BTreeMap<u64, Arc<Opened>>>,
     kept: History,
     proven_closes: std::num::NonZeroUsize,
 }
 
-impl Closes {
-    pub(crate) fn load(kept: History, proven_closes: std::num::NonZeroUsize) -> Result<Closes> {
+impl<V> Closes<V> {
+    pub(crate) fn load(kept: History, proven_closes: std::num::NonZeroUsize) -> Result<Closes<V>> {
         let mut closed = BTreeMap::new();
         for record in kept.closes()? {
             let record: Closed = abi::decode(&record).map_err(|refusal| {
@@ -83,6 +91,8 @@ impl Closes {
         }
         Ok(Closes {
             recent: std::sync::Mutex::default(),
+            viewed: std::sync::Mutex::default(),
+            newest: ArcSwapOption::empty(),
             closed: ArcSwap::from_pointee(closed),
             opened: ArcSwap::from_pointee(opened),
             kept,
@@ -119,8 +129,9 @@ impl Closes {
         node: &Node<E>,
         network: &Network,
         height: u64,
+        view: Option<V>,
     ) -> Result<()> {
-        let closed = Closes::snapshot(node, network, height)?;
+        let closed = Self::snapshot(node, network, height)?;
         if network.closes_an_epoch(height) {
             for (_, commitment) in node.host().store().commitments() {
                 commitment
@@ -128,8 +139,11 @@ impl Closes {
                     .map_err(host::Error::from)?;
             }
             self.recalled().clear();
+            self.views().clear();
         }
-        self.keep(closed)
+        self.keep(closed)?;
+        self.view_at(height, view);
+        Ok(())
     }
 
     fn recalled(&self) -> std::sync::MutexGuard<'_, BTreeMap<u64, Closed>> {
@@ -138,14 +152,28 @@ impl Closes {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    fn views(&self) -> std::sync::MutexGuard<'_, BTreeMap<u64, V>> {
+        self.viewed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn view_at(&self, height: u64, view: Option<V>) {
+        if let Some(view) = view {
+            self.views().insert(height, view);
+        }
+    }
+
     pub(crate) fn remember<E: Context>(
         &self,
         node: &Node<E>,
         network: &Network,
         height: u64,
+        view: Option<V>,
     ) -> Result<()> {
-        let closed = Closes::snapshot(node, network, height)?;
+        let closed = Self::snapshot(node, network, height)?;
         self.hold_back(closed);
+        self.view_at(height, view);
         Ok(())
     }
 
@@ -211,7 +239,35 @@ impl Closes {
         if let Some(recalled) = recalled {
             self.keep(recalled)?;
         }
+        self.stamped(opened);
         Ok(true)
+    }
+
+    fn stamped(&self, opened: Arc<Opened>) {
+        let view = {
+            let mut views = self.views();
+            let view = views.remove(&opened.height);
+            *views = views.split_off(&opened.height);
+            view
+        };
+        let (Some(view), Some(closed)) = (view, self.at(opened.height)) else {
+            return;
+        };
+        let close = Close {
+            closed,
+            opened,
+            view,
+        };
+        self.newest.store(Some(Arc::new(close)));
+    }
+
+    pub(crate) fn newest(&self) -> Option<Arc<Close<V>>> {
+        self.newest.load_full()
+    }
+
+    pub(crate) fn withdraw(&self) {
+        self.views().clear();
+        self.newest.store(None);
     }
 
     pub(crate) fn opening(&self, height: u64) -> Option<Arc<Opened>> {
@@ -294,16 +350,26 @@ pub async fn header_of<E: Context>(
     })
 }
 
-pub async fn rows<E: Context>(
-    closes: &Closes,
+pub async fn rows<E: Context, V>(
+    closes: &Closes<V>,
     serving: &impl Fn(&str) -> Option<Arc<Serving<E>>>,
     place_of: &impl Fn(&str) -> Option<String>,
     asked: light::Prove,
 ) -> std::result::Result<light::Proved, Unbuilt> {
     let (closed, opened) = closes.newest_opened().ok_or(Unbuilt::Unopened)?;
+    rows_at(&closed, &opened, serving, place_of, asked).await
+}
+
+pub async fn rows_at<E: Context>(
+    closed: &Closed,
+    opened: &Opened,
+    serving: &impl Fn(&str) -> Option<Arc<Serving<E>>>,
+    place_of: &impl Fn(&str) -> Option<String>,
+    asked: light::Prove,
+) -> std::result::Result<light::Proved, Unbuilt> {
     let light::Prove { program, rows } = asked;
-    let (place, size) = logged_as(&closed, place_of, &program)?;
-    let header = header_of(serving, &closed, &opened, &place).await?;
+    let (place, size) = logged_as(closed, place_of, &program)?;
+    let header = header_of(serving, closed, opened, &place).await?;
     let log = serving(&place).ok_or_else(|| Unbuilt::Unserved(place.clone()))?;
     let pages = Some(NonZeroU64::MIN);
     let mut proven = Vec::with_capacity(rows.len());

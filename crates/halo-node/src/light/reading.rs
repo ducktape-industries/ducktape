@@ -1,8 +1,6 @@
-//! How a light node reads: unless it verifies, it takes each row as its node tells it; when it
-//! verifies, it follows each epoch close, proves a row at the first close at or after
-//! a height (a block's stamp, else an epoch's opening), paging back through the log only as far as
-//! the log's size when it last paged back for that row, and asks its sources in turn; a renamed
-//! program's rows come from its place's log, which the network's place row must bind it to.
+//! How a light node reads: as its node tells it unless it verifies; when it does, each row proven
+//! at the first close at or after a height (a pinned read: at exactly its pin's close), paging back
+//! through the log, and a renamed program's rows from the log its place row binds it to.
 use super::*;
 
 impl LightNode {
@@ -74,22 +72,62 @@ impl LightNode {
         }
     }
 
-    pub async fn seek_through<S, F>(
+    pub async fn seek_through<S, F, P, G>(
         &self,
         program: &str,
         rows: &[Seek],
-        after: u64,
-        patience: Patience,
+        at: u64,
         scan: S,
+        prove: P,
     ) -> Result<Vec<Sought>, String>
     where
         S: Fn(Scan) -> F,
         F: std::future::Future<Output = Result<Vec<Entry>, String>>,
+        P: Fn(Prove) -> G,
+        G: std::future::Future<Output = Result<Proved, String>>,
     {
         match self.verify {
-            true => self.verified(program, rows, after, patience).await,
+            true => self.pinned(program, rows, at, prove).await,
             false => told(rows, scan).await,
         }
+    }
+
+    pub async fn pinned<P, G>(
+        &self,
+        program: &str,
+        rows: &[Seek],
+        at: u64,
+        prove: P,
+    ) -> Result<Vec<Sought>, String>
+    where
+        P: Fn(Prove) -> G,
+        G: std::future::Future<Output = Result<Proved, String>>,
+    {
+        let checked = |asked: Prove| {
+            let told = prove(asked.clone());
+            async move { self.trusted_proof(&asked, told.await?) }
+        };
+        self.pinned_seeking(program, rows, at, checked).await
+    }
+
+    pub(super) async fn pinned_seeking<P, F>(
+        &self,
+        program: &str,
+        rows: &[Seek],
+        at: u64,
+        proved: P,
+    ) -> Result<Vec<Sought>, String>
+    where
+        P: Fn(Prove) -> F,
+        F: std::future::Future<Output = Result<Proof, String>>,
+    {
+        let at_the_pin = |asked: Prove| {
+            let told = proved(asked);
+            async move { at_pin(told.await?, at) }
+        };
+        let past = |height| self.past(height);
+        self.bound_seeking(program, rows, at, at_the_pin, past)
+            .await
     }
 
     async fn verified(
@@ -349,21 +387,8 @@ impl LightNode {
                     continue;
                 }
             };
-            let opened = proved
-                .header
-                .roots
-                .iter()
-                .map(|(_, root)| root.program.as_str());
-            let log = placed_at(&asked.program, opened).to_owned();
-            match trust.read(&log, &proved) {
-                Ok((moved, accepted)) => {
-                    self.behind.store(0, Ordering::Relaxed);
-                    self.moved(moved)?;
-                    if stamped(&accepted, trust.epoch_length) {
-                        self.stamps.store(true, Ordering::Relaxed);
-                    }
-                    return Ok(Proof::At(Box::new((accepted, proved))));
-                }
+            match self.accepted(&trust, asked, &proved)? {
+                Ok(accepted) => return Ok(Proof::At(Box::new((accepted, proved)))),
                 Err(Refused::Earlier { header, .. }) => proven = proven.max(Some(header)),
                 Err(refusal) => {
                     tracing::warn!(
@@ -396,6 +421,41 @@ impl LightNode {
             );
         }
         Ok(Proof::Early(early))
+    }
+
+    fn trusted_proof(&self, asked: &Prove, proved: Proved) -> Result<Proof, String> {
+        let trust = self.trusted()?;
+        match self.accepted(&trust, asked, &proved)? {
+            Ok(accepted) => Ok(Proof::At(Box::new((accepted, proved)))),
+            Err(Refused::Earlier { header, .. }) => {
+                Ok(Proof::Early(behind(&trust, header, self.tip())))
+            }
+            Err(refusal) => Err(refusal.to_string()),
+        }
+    }
+
+    fn accepted(
+        &self,
+        trust: &Trust,
+        asked: &Prove,
+        proved: &Proved,
+    ) -> Result<Result<Accepted, Refused>, String> {
+        let opened = proved
+            .header
+            .roots
+            .iter()
+            .map(|(_, root)| root.program.as_str());
+        let log = placed_at(&asked.program, opened).to_owned();
+        let (moved, accepted) = match trust.read(&log, proved) {
+            Ok(read) => read,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        self.behind.store(0, Ordering::Relaxed);
+        self.moved(moved)?;
+        if stamped(&accepted, trust.epoch_length) {
+            self.stamps.store(true, Ordering::Relaxed);
+        }
+        Ok(Ok(accepted))
     }
 
     async fn past(&self, height: u64) -> Result<u64, String> {
@@ -462,4 +522,29 @@ async fn heard_past(source: &Client, height: u64, tip: &AtomicU64) -> crate::Res
         true => Ok(None),
         false => Err(crate::Error::Client(node_client::Error::Closed)),
     }
+}
+
+fn at_pin(proof: Proof, at: u64) -> Result<Proof, String> {
+    let (accepted, proved) = match proof {
+        Proof::At(proven) => *proven,
+        Proof::Early(early) => {
+            return Err(format!(
+                "the pinned close at {at} is behind the light node's trust: {early}"
+            ));
+        }
+    };
+    if accepted.height != at {
+        return Err(format!(
+            "the node proved its pin's rows at the close at {}, not at its pin {at}",
+            accepted.height
+        ));
+    }
+    let unheld = proved.rows.iter().find(|row| row.found == Found::Unheld);
+    if let Some(row) = unheld {
+        return Err(format!(
+            "the node's log no longer holds row {} at its pin {at}",
+            abi::hex(&row.key)
+        ));
+    }
+    Ok(Proof::At(Box::new((accepted, proved))))
 }

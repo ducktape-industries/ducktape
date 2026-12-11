@@ -206,7 +206,7 @@ pub struct Daemon<E: Context> {
     halo: Arc<::halo::Halo>,
     pub live: Arc<live::Relay<E>>,
     halo_lane: Arc<::halo::Streams<Arc<::halo::Links>>>,
-    crosspond: crosspond::Closes,
+    crosspond: crosspond::Closes<std::sync::Arc<crate::view::View<E>>>,
     settling: Arc<settling::Settling>,
     http: server::HttpLog,
     answered: tokio::sync::mpsc::UnboundedSender<server::Answered>,

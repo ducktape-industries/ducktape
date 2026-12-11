@@ -289,10 +289,11 @@ fn a_pinned_scan_signed_at_a_tip_newer_than_its_pin_is_fresh_and_reads_its_pin()
 
 #[test]
 fn a_pin_holds_its_view_until_its_reader_lets_it_go() {
+    use crate::view::Held;
     founded(|founded| async move {
         let current = Current::new();
         current.views.store(Some(founded.next.clone()));
-        let pinning = current.pins.pin(7, founded.first.clone());
+        let pinning = current.pins.pin(7, Held::Head(founded.first.clone()));
         let held = current.pins.view(7).expect("a held pin answers its view");
         assert_eq!(held.tip(), founded.first.tip());
         drop(pinning);
@@ -302,11 +303,12 @@ fn a_pin_holds_its_view_until_its_reader_lets_it_go() {
 
 #[test]
 fn withdrawing_the_nodes_views_ends_every_held_pin() {
+    use crate::view::Held;
     use futures::StreamExt as _;
     founded(|founded| async move {
         let current = Current::new();
         current.views.store(Some(founded.next.clone()));
-        let pinning = current.pins.pin(7, founded.first.clone());
+        let pinning = current.pins.pin(7, Held::Head(founded.first.clone()));
         let mut held = Box::pin(pinning.held());
         assert!(futures::poll!(held.next()).is_pending());
         current.withdraw();

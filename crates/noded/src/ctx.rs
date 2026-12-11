@@ -143,16 +143,31 @@ impl<E: Context> Ctx<E> {
         .await
     }
 
-    pub(crate) async fn pin(
-        &self,
-    ) -> Result<std::result::Result<(crate::view::Pinning<E>, crate::wire::Head), Refusal>> {
+    pub(crate) async fn pin(&self) -> PinAnswer<E> {
         let height = self.view.tip().height;
+        let held = crate::view::Held::Head(self.view.clone());
+        self.pinned(height, held).await
+    }
+
+    pub(crate) async fn pin_close(&self) -> PinAnswer<E> {
+        let Some(close) = self.daemon.crosspond.newest() else {
+            let unstamped = "this node holds no close a later block stamped since it started";
+            return Ok(Err(Refusal::new(
+                abi::reason::NOT_YET,
+                unstamped.to_owned(),
+            )));
+        };
+        let height = close.closed.height;
+        self.pinned(height, crate::view::Held::Close(close)).await
+    }
+
+    async fn pinned(&self, height: u64, held: crate::view::Held<E>) -> PinAnswer<E> {
         let Some(head) = self.daemon.head(height).await? else {
             let unkept = format!("this node keeps no block at {height}, the height its reads see");
             return Ok(Err(Refusal::new(abi::reason::NOT_FOUND, unkept)));
         };
         let pin = rand_core::Rng::next_u64(&mut self.daemon.context.child("pin"));
-        let pinning = self.daemon.current.pins.pin(pin, self.view.clone());
+        let pinning = self.daemon.current.pins.pin(pin, held);
         Ok(Ok((pinning, head)))
     }
 
@@ -276,6 +291,22 @@ impl<E: Context> Ctx<E> {
         crate::crosspond::rows(&self.daemon.crosspond, &serving, &place_of, asked).await
     }
 
+    pub(crate) async fn prove_pinned(&self, asked: crate::wire::PinnedProve) -> PinnedProof {
+        let Some(close) = self.daemon.current.pins.close(asked.pin) else {
+            let unpinned = format!(
+                "this node holds no close pin {}: its reader let it go, it pins a head, or the \
+                 node restarted",
+                asked.pin
+            );
+            return Err(Refusal::new(abi::reason::NOT_FOUND, unpinned));
+        };
+        let serving = |program: &str| self.view.sync().serving(program).cloned();
+        let place_of = |program: &str| close.view.source().place_of(program);
+        let (closed, opened) = (&close.closed, &close.opened);
+        let proved = crate::crosspond::rows_at(closed, opened, &serving, &place_of, asked.prove);
+        Ok(proved.await)
+    }
+
     pub(crate) fn logs(&self) -> Vec<String> {
         self.daemon.logs.lines()
     }
@@ -373,3 +404,9 @@ impl<E: Context> Ctx<E> {
         self.daemon.founder_halo.subscribe()
     }
 }
+
+pub(crate) type PinAnswer<E> =
+    Result<std::result::Result<(crate::view::Pinning<E>, crate::wire::Head), Refusal>>;
+
+pub(crate) type PinnedProof =
+    std::result::Result<std::result::Result<light::Proved, crate::crosspond::Unbuilt>, Refusal>;

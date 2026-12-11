@@ -718,3 +718,47 @@ async fn a_read_that_waits_ends_on_the_first_refusal_after_a_cut_and_one_that_fa
     assert!(read.is_err(), "{read:?}");
     assert_eq!(asked.load(Ordering::SeqCst), 1);
 }
+
+async fn pinned_through(at: u64, answer: Proof) -> Result<Vec<Sought>, String> {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = Workspace::at(dir.path());
+    let first = Client::new("http://127.0.0.1:9");
+    let light = LightNode::open(&workspace, &settings(Vec::new()), &first).unwrap();
+    let answer = Mutex::new(Some(answer));
+    let proved = |_: Prove| {
+        let answer = answer.lock().unwrap().take();
+        async move { answer.ok_or_else(|| "asked twice".to_owned()) }
+    };
+    let rows = [Seek {
+        key: b"row".to_vec(),
+        value: None,
+    }];
+    light.pinned_seeking("halo", &rows, at, proved).await
+}
+
+#[tokio::test]
+async fn a_pinned_read_takes_the_rows_its_node_proves_at_exactly_its_pin() {
+    let sought = pinned_through(447, found(b"row", b"value")).await;
+    assert_eq!(sought.unwrap(), [Sought::Written(b"value".to_vec())]);
+}
+
+#[tokio::test]
+async fn a_pinned_read_refuses_a_proof_at_any_close_but_its_pin() {
+    let why = pinned_through(446, found(b"row", b"value"))
+        .await
+        .unwrap_err();
+    assert!(why.contains("close at 447, not at its pin 446"), "{why}");
+}
+
+#[tokio::test]
+async fn a_pinned_read_fails_when_the_light_nodes_trust_is_past_its_close() {
+    let why = pinned_through(447, early(330, 384)).await.unwrap_err();
+    assert!(why.contains("behind the light node's trust"), "{why}");
+}
+
+#[tokio::test]
+async fn a_pinned_read_fails_when_the_log_no_longer_holds_its_pin() {
+    let unheld = proof(Vec::new(), b"row", Found::Unheld);
+    let why = pinned_through(447, unheld).await.unwrap_err();
+    assert!(why.contains("no longer holds row"), "{why}");
+}

@@ -11,10 +11,11 @@ own routes run:
 - **blob hold**: the blobs released past a height its placed reads name, kept at this member until
   the hold lapses. The hold is signed by the halo node's key and admitted as on the member's own
   route (`retain::admit_hold`), for a node the halo role places a slot on;
-- **verified read**: status, capabilities, query, prove, heads, blob get, blobs, block, block
-  facts, tx, txs, and the changes and watch sockets. Proof is per route: `prove` answers with a proof the halo node's light client checks,
+- **verified read**: status, capabilities, query, scan, pinned scan (`/v1/scan/pinned`), head and
+  close pins (`/v1/pin`, `/v1/pin/close`), prove, pinned prove (`/v1/prove/pinned`), heads, blob
+  get, blobs, block, block facts, tx, txs, and the changes and watch sockets. Proof is per route: `prove` answers with a proof the halo node's light client checks,
   and a caller that needs a read proven asks for it there. The other reads answer as the member
-  serves them over its own API, and blob get, blobs, block, block facts, tx, txs and prove are
+  serves them over its own API, and blob get, blobs, block, block facts, tx, txs, the pins, prove and pinned prove are
   judged by the same read lists there (`server::judged_blobs`, `server::judged_chain`), so a halo node reads them with a
   read pass as any other reader does.
 

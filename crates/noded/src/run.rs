@@ -1754,7 +1754,7 @@ async fn closing<E: Context>(writing: Writing<E>, closer: Closer) {
         ..
     } = writing;
     daemon.hang_up().await;
-    daemon.current.withdraw();
+    withdraw_views(&daemon);
     daemon.pool.close().await;
     drop(commands);
     if let Some(consensus) = consensus {
@@ -1808,17 +1808,37 @@ fn corrupted(workspace: &Workspace) -> Result<u64> {
 }
 
 fn published<E: Context>(node: &Node<E>, daemon: &Daemon<E>, anchor: Option<Anchor>) {
+    publish(daemon, viewed(node, daemon, anchor));
+}
+
+fn publish<E: Context>(daemon: &Daemon<E>, view: Option<Arc<View<E>>>) {
+    if let Some(view) = view {
+        daemon.current.views.store(Some(view));
+    }
+}
+
+fn withdraw_views<E: Context>(daemon: &Daemon<E>) {
+    daemon.current.withdraw();
+    daemon.crosspond.withdraw();
+}
+
+fn viewed<E: Context>(
+    node: &Node<E>,
+    daemon: &Daemon<E>,
+    anchor: Option<Anchor>,
+) -> Option<Arc<View<E>>> {
     match View::of(node, &daemon.facts(), anchor) {
-        Ok(view) => {
-            daemon.current.views.store(Some(Arc::new(view)));
+        Ok(view) => Some(Arc::new(view)),
+        Err(error) => {
+            tracing::warn!(
+                target: "ducktape::node",
+                event = "view_unpublished",
+                %error,
+                reason = "view_unread",
+                "the node could not pin a view of its state; reads see the last one"
+            );
+            None
         }
-        Err(error) => tracing::warn!(
-            target: "ducktape::node",
-            event = "view_unpublished",
-            %error,
-            reason = "view_unread",
-            "the node could not pin a view of its state; reads see the last one"
-        ),
     }
 }
 
@@ -2145,11 +2165,12 @@ async fn applied<E: Context>(
     let replayed = matches!(sequenced, Sequenced::Replayed);
     let opens_an_epoch = !replayed && closes;
     let linked = node.host().role(role::CROSSPOND).is_ok();
+    let state_view = viewed(node, daemon, anchor.clone());
     if closes && linked {
-        record_close(daemon, node, block.height)?;
+        record_close(daemon, node, block.height, state_view.clone())?;
     }
     if !closes && linked {
-        remember_close(daemon, node, block.height)?;
+        remember_close(daemon, node, block.height, state_view.clone())?;
     }
     let opening = block
         .height
@@ -2207,7 +2228,7 @@ async fn applied<E: Context>(
         }
     };
     phases.recording = lap.lap();
-    published(node, daemon, anchor.clone());
+    publish(daemon, state_view);
     if closes {
         *closed = closed_state(daemon, block.height, anchor.is_some());
     }
@@ -2275,20 +2296,32 @@ async fn applied<E: Context>(
     Ok(Flow::Writing)
 }
 
-fn record_close<E: Context>(daemon: &Daemon<E>, node: &Node<E>, height: u64) -> Result<()> {
+fn record_close<E: Context>(
+    daemon: &Daemon<E>,
+    node: &Node<E>,
+    height: u64,
+    view: Option<Arc<View<E>>>,
+) -> Result<()> {
     let at_the_tip = node.tip()?.height == height;
     if !at_the_tip {
         return Ok(());
     }
-    daemon.crosspond.close(node, &daemon.network, height)
+    daemon.crosspond.close(node, &daemon.network, height, view)
 }
 
-fn remember_close<E: Context>(daemon: &Daemon<E>, node: &Node<E>, height: u64) -> Result<()> {
+fn remember_close<E: Context>(
+    daemon: &Daemon<E>,
+    node: &Node<E>,
+    height: u64,
+    view: Option<Arc<View<E>>>,
+) -> Result<()> {
     let at_the_tip = node.tip()?.height == height;
     if !at_the_tip {
         return Ok(());
     }
-    daemon.crosspond.remember(node, &daemon.network, height)
+    daemon
+        .crosspond
+        .remember(node, &daemon.network, height, view)
 }
 
 fn record_opening<E: Context>(

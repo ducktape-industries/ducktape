@@ -29,6 +29,7 @@ pub mod route {
     pub const SCAN: &str = "/v1/scan";
     pub const SCAN_PINNED: &str = "/v1/scan/pinned";
     pub const PIN: &str = "/v1/pin";
+    pub const PIN_CLOSE: &str = "/v1/pin/close";
     pub const BLOB_GET: &str = "/v1/blob/get";
     pub const BLOB_PUT: &str = "/v1/blob/put";
     pub const BLOB_PUT_PART: &str = "/v1/blob/put/part";
@@ -58,6 +59,7 @@ pub mod route {
     pub const LOGS: &str = "/v1/logs";
     pub const HEALTH: &str = "/v1/health";
     pub const PROVE: &str = light::ROUTE;
+    pub const PROVE_PINNED: &str = "/v1/prove/pinned";
     pub const ADMIN: &str = "/v1/admin";
     pub const SETUP: &str = "/v1/setup";
     pub const SYNC: &str = "/v1/sync";
@@ -228,6 +230,12 @@ pub struct PinnedScan {
 pub struct Pinned {
     pub pin: u64,
     pub head: Head,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct PinnedProve {
+    pub pin: u64,
+    pub prove: light::Prove,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]

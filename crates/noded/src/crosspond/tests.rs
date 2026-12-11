@@ -19,11 +19,11 @@ fn inside(epoch: u64, height: u64) -> Closed {
     }
 }
 
-fn opened(dir: &Path) -> Closes {
+fn opened(dir: &Path) -> Closes<u64> {
     Closes::load(History::open(dir).unwrap(), std::num::NonZeroUsize::MIN).unwrap()
 }
 
-fn closes(dir: &Path, epochs: &[u64]) -> Closes {
+fn closes(dir: &Path, epochs: &[u64]) -> Closes<u64> {
     let closes = opened(dir);
     for epoch in epochs {
         closes.keep(closed(*epoch)).unwrap();
@@ -31,7 +31,7 @@ fn closes(dir: &Path, epochs: &[u64]) -> Closes {
     closes
 }
 
-fn epochs(closes: &Closes) -> Vec<u64> {
+fn epochs(closes: &Closes<u64>) -> Vec<u64> {
     let mut epochs: Vec<u64> = closes
         .newest_first()
         .iter()
@@ -41,7 +41,7 @@ fn epochs(closes: &Closes) -> Vec<u64> {
     epochs
 }
 
-fn heights(closes: &Closes) -> Vec<u64> {
+fn heights(closes: &Closes<u64>) -> Vec<u64> {
     let mut heights: Vec<u64> = closes
         .newest_first()
         .iter()
@@ -193,4 +193,78 @@ fn a_renamed_program_is_proven_under_its_places_root_and_size() {
         logged_as(&closed, &place_of, "chat"),
         Err(Unbuilt::Unsized(15, _))
     ));
+}
+
+fn stamp(height: u64) -> Opened {
+    Opened {
+        height,
+        block: vec![height as u8],
+        certificate: Vec::new(),
+    }
+}
+
+fn viewed(closes: &Closes<u64>, heights: &[u64]) {
+    for height in heights {
+        closes.hold_back(inside(3, *height));
+        closes.view_at(*height, Some(height * 10));
+    }
+}
+
+#[test]
+fn a_stamped_close_is_the_newest_with_its_own_view_and_the_views_before_it_go() {
+    let dir = tempfile::tempdir().unwrap();
+    let closes = opened(dir.path());
+    viewed(&closes, &[17, 18, 19]);
+    assert!(closes.newest().is_none());
+    assert!(closes.open(stamp(18)).unwrap());
+    let newest = closes.newest().unwrap();
+    assert_eq!(newest.closed.height, 18);
+    assert_eq!(newest.opened.height, 18);
+    assert_eq!(newest.view, 180);
+    let waiting: Vec<u64> = closes.views().keys().copied().collect();
+    assert_eq!(waiting, [19]);
+}
+
+#[test]
+fn a_held_close_stays_whole_after_a_later_stamp_replaces_the_newest() {
+    let dir = tempfile::tempdir().unwrap();
+    let closes = opened(dir.path());
+    viewed(&closes, &[17, 18]);
+    assert!(closes.open(stamp(17)).unwrap());
+    let held = closes.newest().unwrap();
+    assert!(closes.open(stamp(18)).unwrap());
+    closes.forget_before(18).unwrap();
+    assert!(closes.at(17).is_none());
+    assert_eq!(closes.newest().unwrap().closed.height, 18);
+    let whole = (held.closed.height, held.opened.height, held.view);
+    assert_eq!(whole, (17, 17, 170));
+}
+
+#[test]
+fn a_stamp_of_a_height_the_node_took_no_view_of_leaves_the_newest_close_as_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+    let closes = opened(dir.path());
+    viewed(&closes, &[17]);
+    closes.hold_back(inside(3, 18));
+    closes.view_at(18, None);
+    assert!(closes.open(stamp(17)).unwrap());
+    assert!(closes.open(stamp(18)).unwrap());
+    assert_eq!(closes.newest().unwrap().closed.height, 17);
+}
+
+#[test]
+fn withdrawing_lets_go_of_every_view_the_closes_hold() {
+    let dir = tempfile::tempdir().unwrap();
+    let history = History::open(dir.path()).unwrap();
+    let closes: Closes<Arc<()>> = Closes::load(history, std::num::NonZeroUsize::MIN).unwrap();
+    let view = Arc::new(());
+    for height in [17, 18] {
+        closes.hold_back(inside(3, height));
+        closes.view_at(height, Some(view.clone()));
+    }
+    assert!(closes.open(stamp(17)).unwrap());
+    assert_eq!(Arc::strong_count(&view), 3);
+    closes.withdraw();
+    assert_eq!(Arc::strong_count(&view), 1);
+    assert!(closes.newest().is_none());
 }

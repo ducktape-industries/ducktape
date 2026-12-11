@@ -14,12 +14,11 @@ use abi::{
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
 use futures::future::BoxFuture;
-use node_client::PinnedHead;
 use node_client::wire::{Head, Pinned};
 use runtime::{Code, Host, Ran};
 use tokio::sync::watch;
 
-use super::run::{Served, fetched, pinned_env, proven_rows, unserved};
+use super::run::{Served, fetched, pinned_env, unserved};
 use crate::mesh::vouched::joined;
 use crate::{Seek, Sought};
 
@@ -32,7 +31,7 @@ pub(crate) async fn asked(served: &Served, at: &Env, payload: &[u8]) -> Result<V
         program,
         query: request,
     } = abi::decode(payload)?;
-    let pinned = served.pinned().await?;
+    let pinned = served.pinned(at.height).await?;
     let call = ProgramCall::Query(request);
     answered(served, at, &pinned.pinned, program, call).await
 }
@@ -47,9 +46,7 @@ pub(crate) async fn asked_at(
         program,
         query,
     } = abi::decode(payload)?;
-    let mut newest = served.newest.subscribe();
-    let pinned_at = |pinned: &PinnedHead| pinned.pinned.head.height;
-    let pinned = reaching(&mut newest, height, || served.pinned(), pinned_at).await?;
+    let pinned = served.pinned(height).await?;
     let call = ProgramCall::Query(query);
     answered(served, at, &pinned.pinned, program, call).await
 }
@@ -65,6 +62,26 @@ async fn answered(
     let asker = asker(&served.key);
     let asked = read(served, &env, pinned, Vec::new(), asker, program, call);
     served.reading(env.height, asked).await
+}
+
+pub(super) async fn floored<T, F, G>(
+    newest: &mut watch::Receiver<Option<Head>>,
+    floor: u64,
+    head: impl Fn() -> F,
+    close: Option<impl Fn() -> G>,
+    pinned_at: impl Fn(&T) -> u64 + Copy,
+) -> Result<T, Refusal>
+where
+    F: std::future::Future<Output = Result<T, Refusal>>,
+    G: std::future::Future<Output = Result<T, Refusal>>,
+{
+    let pinned = reaching(newest, floor, head, pinned_at).await?;
+    let Some(close) = close else {
+        return Ok(pinned);
+    };
+    let floor = pinned_at(&pinned);
+    drop(pinned);
+    reaching(newest, floor, close, pinned_at).await
 }
 
 async fn reaching<T, F>(
@@ -207,7 +224,6 @@ impl Reading<'_> {
     }
 
     async fn scanned(&self, scan: Scan) -> Result<Vec<Entry>, Refusal> {
-        let unread = |why: String| Refusal::new(reason::WRONG_STATE, why);
         let entries = self.served.scan_at(self.pinned, &self.me, &scan).await?;
         let limit = scan.limit.map_or(usize::MAX, |limit| limit as usize);
         let rows: Vec<Row> = (entries.into_iter())
@@ -215,9 +231,7 @@ impl Reading<'_> {
             .take(limit)
             .map(|Entry { key, value }| Row { key, value })
             .collect();
-        let rows = proven_rows(&self.served.light, &self.me, rows, self.at.height)
-            .await
-            .map_err(unread)?;
+        let rows = self.served.proven_at(self.pinned, &self.me, rows).await?;
         Ok(rows
             .into_iter()
             .map(|Row { key, value }| Entry { key, value })

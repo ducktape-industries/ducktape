@@ -79,3 +79,31 @@ async fn a_query_at_a_height_no_pin_reaches_is_refused_once_heads_stop() {
     let refused = reaching.await.unwrap_err();
     assert_eq!(refused.reason, abi::reason::WRONG_STATE);
 }
+
+#[tokio::test]
+async fn a_verified_step_pins_a_close_at_or_past_the_head_it_pinned_past_its_floor() {
+    let (told, mut newest) = tokio::sync::watch::channel(head(12));
+    let closes = std::sync::atomic::AtomicUsize::new(0);
+    let close = || {
+        let asked = closes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        async move { Ok([10u64, 12][asked]) }
+    };
+    let at = |at: &u64| *at;
+    let pinning = super::floored(&mut newest, 9, || async { Ok(12u64) }, Some(close), at);
+    let mut pinning = Box::pin(pinning);
+    assert!(futures::poll!(&mut pinning).is_pending());
+    told.send_replace(head(13));
+    assert_eq!(pinning.await.unwrap(), 12);
+    assert_eq!(closes.into_inner(), 2);
+}
+
+type Unasked = std::future::Ready<Result<u64, abi::Refusal>>;
+
+#[tokio::test]
+async fn an_unverified_step_reads_at_the_head_it_pinned_past_its_floor() {
+    let (_told, mut newest) = tokio::sync::watch::channel(head(12));
+    let unasked: Option<fn() -> Unasked> = None;
+    let at = |at: &u64| *at;
+    let pinning = super::floored(&mut newest, 9, || async { Ok(12u64) }, unasked, at);
+    assert_eq!(pinning.await.unwrap(), 12);
+}

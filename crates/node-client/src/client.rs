@@ -443,11 +443,17 @@ impl Client {
     }
 
     pub async fn pin(&self) -> Result<PinnedHead> {
+        self.pinned_by(route::PIN).await
+    }
+
+    pub async fn pin_close(&self) -> Result<PinnedHead> {
+        self.pinned_by(route::PIN_CLOSE).await
+    }
+
+    async fn pinned_by(&self, path: &'static str) -> Result<PinnedHead> {
         let response = self
             .answering(move |used| async move {
-                let asked = self
-                    .read(self.http.post(self.url(route::PIN)), &used)
-                    .await?;
+                let asked = self.read(self.http.post(self.url(path)), &used).await?;
                 let response = asked.send().await?;
                 let status = response.status();
                 if status != StatusCode::OK {
@@ -815,6 +821,14 @@ impl Client {
 
     pub async fn prove(&self, asked: &light::Prove) -> Result<light::Proved> {
         self.post(route::PROVE, asked).await
+    }
+
+    pub async fn prove_pinned(&self, pin: u64, asked: &light::Prove) -> Result<light::Proved> {
+        let pinned = crate::wire::PinnedProve {
+            pin,
+            prove: asked.clone(),
+        };
+        self.post(route::PROVE_PINNED, &pinned).await
     }
 
     pub async fn activity(&self, query: &activity::Query) -> Result<activity::Reply> {

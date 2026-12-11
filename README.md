@@ -867,9 +867,17 @@ is a borsh `abi::Scan` of a program's rows, which the halo pages at
 `halo::MAX_PAGE`, asks its node's `/v1/scan/pinned` for at the step's pin, and answers as `halo::Rows`
 holding only the rows in the range its light node proves, with where the next
 page starts. Before each step of a run, its start and every resume, the halo pins
-its node's head (`/v1/pin`, below) and hands the step an `Env` whose height and
+its node's head (`/v1/pin`, below) at or past the head that woke the run and the
+previous step's pin, pinning again at each head its node tells until one is, and
+hands the step an `Env` whose height and
 time are that block's; every row the step reads is read at the pinned head, so
 the step's env and its reads are one head, and the pin ends when the step ends.
+A halo whose light node verifies then pins the newest close a block stamped at
+or past that head (`/v1/pin/close`, below), pinning again at each head its node
+tells until one is: the step's env is that close, its rows are listed from the
+close's state and each is proven at exactly that close (`/v1/prove/pinned`), so
+its env, its list and its values are one proven close, never below a head the
+run has seen or a write it landed.
 A `query` or `query.at` the step awaits pins a head of its own, which its
 query's env names. A node that serves no pins refuses the pin, and the run ends
 with that refusal. While a run runs, from its start to its end (every step of it
@@ -899,7 +907,9 @@ the program roots, the commitments' log sizes and the validators of the epoch
 after it. It keeps that close, and the block whose record names it, its
 opening, with that block's certificate, in its block history (`history/` in the
 workspace), so they survive a restart; `POST /v1/prove` answers proofs from
-them. Carrying packets between linked networks is crosspond's placed code
+them. The node holds its view of each close until a later height is stamped, and
+keeps the newest stamped close's view for close pins; when the node stops it
+lets these go with its other views. Carrying packets between linked networks is crosspond's placed code
 (programs `crates/halo-extension-crosspond`), on a halo lane.
 
 `/v1/catalog` takes a borsh `CatalogAsk { after, limit }` and answers a
@@ -1534,7 +1544,12 @@ expires it. `/v1/scan/pinned` takes a borsh `wire::PinnedScan { pin, query }`, a
 `/v1/scan` query of the confirmed layer, judges it as `/v1/scan` does, at the
 node's newest view its anchor names, and answers it from the pinned state; a
 pin's age never bears on its reader's anchor. A pin the node does not hold is
-refused. A halo's placed reads go through
+refused. `POST /v1/pin/close` pins the newest close a later block stamped the
+same way: its `head` is that close's block and its pinned scans read that
+close's state; it is refused until the node has stamped a close since it
+started. `/v1/prove/pinned` takes a borsh `wire::PinnedProve { pin, prove }`
+and answers as `/v1/prove` does, at the close the pin holds even once a newer
+one is stamped; a head's pin is refused. A halo's placed reads go through
 these. `Ask::Signed(frame)` runs as
 `Origin::External` of its signer, while its anchor is one of the last
 `host::ANCHOR_WINDOW` blocks, as an op's must be, so a captured query is not

@@ -211,8 +211,33 @@ pub(crate) struct Current<E: Context> {
 /// The views readers pinned, each by its pin, held until its reader lets it go or the node
 /// withdraws its views.
 pub(crate) struct Pins<E: Context> {
-    held: ArcSwap<BTreeMap<u64, Arc<View<E>>>>,
+    held: ArcSwap<BTreeMap<u64, Held<E>>>,
     withdrawn: watch::Sender<bool>,
+}
+
+pub(crate) type Stamped<E> = Arc<crate::crosspond::Close<Arc<View<E>>>>;
+
+pub(crate) enum Held<E: Context> {
+    Head(Arc<View<E>>),
+    Close(Stamped<E>),
+}
+
+impl<E: Context> Clone for Held<E> {
+    fn clone(&self) -> Held<E> {
+        match self {
+            Held::Head(view) => Held::Head(view.clone()),
+            Held::Close(close) => Held::Close(close.clone()),
+        }
+    }
+}
+
+impl<E: Context> Held<E> {
+    fn view(&self) -> &Arc<View<E>> {
+        match self {
+            Held::Head(view) => view,
+            Held::Close(close) => &close.view,
+        }
+    }
 }
 
 /// One reader's pin: dropping it lets its view go.
@@ -222,10 +247,10 @@ pub(crate) struct Pinning<E: Context> {
 }
 
 impl<E: Context> Pins<E> {
-    pub(crate) fn pin(self: &Arc<Self>, pin: u64, view: Arc<View<E>>) -> Pinning<E> {
+    pub(crate) fn pin(self: &Arc<Self>, pin: u64, holding: Held<E>) -> Pinning<E> {
         self.held.rcu(|held| {
             let mut held = BTreeMap::clone(held);
-            held.insert(pin, view.clone());
+            held.insert(pin, holding.clone());
             held
         });
         Pinning {
@@ -235,7 +260,14 @@ impl<E: Context> Pins<E> {
     }
 
     pub(crate) fn view(&self, pin: u64) -> Option<Arc<View<E>>> {
-        self.held.load().get(&pin).cloned()
+        self.held.load().get(&pin).map(|held| held.view().clone())
+    }
+
+    pub(crate) fn close(&self, pin: u64) -> Option<Stamped<E>> {
+        match self.held.load().get(&pin)? {
+            Held::Close(close) => Some(close.clone()),
+            Held::Head(_) => None,
+        }
     }
 
     fn let_go(&self, pin: u64) {
