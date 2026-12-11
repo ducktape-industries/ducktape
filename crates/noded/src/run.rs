@@ -1817,6 +1817,20 @@ fn publish<E: Context>(daemon: &Daemon<E>, view: Option<Arc<View<E>>>) {
     }
 }
 
+fn announce<E: Context>(
+    daemon: &Daemon<E>,
+    in_history: crate::blocks::InHistory,
+    view: Option<Arc<View<E>>>,
+    applied: Option<&host::Applied>,
+) {
+    let head = in_history.head();
+    publish(daemon, view);
+    daemon.tips.send_replace(head.height);
+    if let Some(applied) = applied {
+        daemon.publish(applied, head);
+    }
+}
+
 fn withdraw_views<E: Context>(daemon: &Daemon<E>) {
     daemon.current.withdraw();
     daemon.crosspond.withdraw();
@@ -2197,7 +2211,7 @@ async fn applied<E: Context>(
         floor,
     );
     phases.publishing = lap.lap();
-    let wrote = match sequenced {
+    let (wrote, in_history) = match sequenced {
         Sequenced::Applied {
             mut applied,
             carried,
@@ -2218,31 +2232,22 @@ async fn applied<E: Context>(
                 records,
                 refused,
             });
-            Some(applied)
+            (Some(applied), recorded.in_history)
         }
         Sequenced::Replayed => {
-            daemon
+            let in_history = daemon
                 .record_unrecorded(node, block, id, finalization)
                 .await?;
-            None
+            (None, in_history)
         }
     };
     phases.recording = lap.lap();
-    publish(daemon, state_view);
+    announce(daemon, in_history, state_view, wrote.as_ref());
     if closes {
         *closed = closed_state(daemon, block.height, anchor.is_some());
     }
-    daemon.tips.send_replace(block.height);
     phases.publishing += lap.lap();
     if let Some(applied) = wrote {
-        daemon.publish(
-            &applied,
-            crate::wire::Head {
-                height: block.height,
-                id: id.0,
-                time: block.time,
-            },
-        );
         let blobs = node.host().role(role::BLOBS)?;
         let writes = applied.writes.programs.get(blobs).cloned();
         let due = daemon

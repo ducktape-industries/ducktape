@@ -31,6 +31,15 @@ type Ran = Vec<(u32, SubmissionId, Submission)>;
 pub(crate) struct Recorded {
     pub(crate) proposing: Duration,
     pub(crate) keeping: Duration,
+    pub(crate) in_history: InHistory,
+}
+
+pub(crate) struct InHistory(crate::wire::Head);
+
+impl InHistory {
+    pub(crate) fn head(&self) -> crate::wire::Head {
+        self.0
+    }
 }
 
 pub(crate) struct Recent {
@@ -310,6 +319,7 @@ impl<E: Context> Daemon<E> {
         Ok(Recorded {
             proposing: since(asked, proposed),
             keeping: since(proposed, stored),
+            in_history: InHistory(head_of(block, id)),
         })
     }
 
@@ -319,18 +329,25 @@ impl<E: Context> Daemon<E> {
         block: &Block,
         id: sha256::Digest,
         finalization: Option<Certificate>,
-    ) -> Result<()> {
+    ) -> Result<InHistory> {
         if self.history.has(block.height)? {
-            return Ok(());
+            return Ok(InHistory(head_of(block, id)));
         }
         let ran = node
             .carried(block)
             .into_iter()
             .map(|(frame, submission)| (frame, submission.id(), submission))
             .collect();
-        self.record(node, block, id, ran, None, finalization)
-            .await?;
-        Ok(())
+        let recording = self.record(node, block, id, ran, None, finalization);
+        Ok(recording.await?.in_history)
+    }
+}
+
+fn head_of(block: &Block, id: sha256::Digest) -> crate::wire::Head {
+    crate::wire::Head {
+        height: block.height,
+        id: id.0,
+        time: block.time,
     }
 }
 
