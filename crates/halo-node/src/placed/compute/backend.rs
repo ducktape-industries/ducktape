@@ -1102,6 +1102,7 @@ pub enum Wrapping<'a> {
         bwrap: &'a Path,
         cache: Option<&'a Path>,
         net: Option<(&'a Path, &'a str)>,
+        cgroup: &'a Path,
     },
     #[cfg_attr(all(target_os = "linux", not(test)), expect(dead_code))]
     Bare { cache: Option<&'a Path> },
@@ -1165,6 +1166,7 @@ pub fn launch(
             bwrap,
             cache: lent,
             net,
+            cgroup,
         } => {
             let env_file = dir.join("env");
             wrap::env_file(&env_file, &env)?;
@@ -1188,7 +1190,8 @@ pub fn launch(
                 cache: lent,
                 net,
             };
-            wrap::wrapped(bwrap, &rules, &mounts, &cwd, &env_file, &program, &args)?
+            let wrapped = wrap::wrapped(bwrap, &rules, &mounts, &cwd, &env_file, &program, &args)?;
+            wrap::entering(cgroup, wrapped)?
         }
         Wrapping::Bare { .. } => {
             let confined = wrap::inner(&rules, &program, &args)?;
@@ -1467,6 +1470,7 @@ pub(super) mod tests {
             bwrap: Path::new("/usr/bin/bwrap"),
             cache: None,
             net: None,
+            cgroup: Path::new("/c/runs/cgroup.procs"),
         };
         let mut shell = workload(&["true"]);
         shell.workdir = Some("app".into());

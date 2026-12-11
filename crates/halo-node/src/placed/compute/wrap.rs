@@ -1,9 +1,11 @@
-//! Each run starts inside bubblewrap, in user, mount, pid, ipc and uts namespaces of its own that
-//! see only the asked read paths and the run's work, out, tmp and cache, at one path whatever the
-//! run; `halo confine` then sets Landlock and seccomp inside and execs the command.
+//! Each run starts under `halo enter`, which puts it in its runs' cgroup, then in bubblewrap, in
+//! namespaces of its own that see only the asked read paths and its work, out, tmp and cache at
+//! one path whatever the run; `halo confine` inside sets Landlock and seccomp and execs it.
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use super::cgroup::OOM_SCORE_ADJ;
 
 pub struct Mounts<'a> {
     pub dir: &'a Path,
@@ -276,6 +278,17 @@ pub fn wrapped(
     Ok(command)
 }
 
+pub fn entering(procs: &Path, wrapped: Command) -> Result<Command, String> {
+    let exe = std::env::current_exe()
+        .map_err(|error| format!("the machine's own program is not found: {error}"))?;
+    let mut command = Command::new(exe);
+    command.env_clear().current_dir("/");
+    command.arg("enter").arg("--procs").arg(procs);
+    command.arg("--oom").arg(OOM_SCORE_ADJ).arg("--");
+    command.arg(wrapped.get_program()).args(wrapped.get_args());
+    Ok(command)
+}
+
 fn linked(path: &Path) -> Option<PathBuf> {
     let link = std::fs::symlink_metadata(path)
         .ok()?
@@ -520,6 +533,42 @@ mod tests {
         assert_eq!(after(&args, "--proc"), ["/proc"]);
         assert_eq!(after(&args, "--ro-bind-try"), ["/usr"]);
         assert_eq!(after(&args, "--read"), ["/proc", "/usr"]);
+    }
+
+    #[test]
+    fn a_wrapped_run_starts_under_enter_which_puts_it_in_the_runs_cgroup_before_bwrap() {
+        let mounts = Mounts {
+            dir: Path::new("/w/r-1"),
+            at: Path::new("/w/run"),
+            cache: None,
+            net: None,
+        };
+        let inner = wrapped(
+            Path::new("/opt/bwrap"),
+            &sandbox::Rules::default(),
+            &mounts,
+            Path::new("/w/run/work"),
+            Path::new("/w/r-1/env"),
+            Path::new("/usr/bin/true"),
+            &[],
+        )
+        .unwrap();
+        let wrapped_args = texts(&inner);
+        let command = entering(Path::new("/c/runs/cgroup.procs"), inner).unwrap();
+        assert_eq!(command.get_program(), std::env::current_exe().unwrap());
+        assert_eq!(command.get_envs().count(), 0);
+        let args = texts(&command);
+        let enter = [
+            "enter",
+            "--procs",
+            "/c/runs/cgroup.procs",
+            "--oom",
+            OOM_SCORE_ADJ,
+            "--",
+            "/opt/bwrap",
+        ];
+        assert_eq!(args[..enter.len()], enter);
+        assert_eq!(args[enter.len()..], wrapped_args[..]);
     }
 
     #[test]

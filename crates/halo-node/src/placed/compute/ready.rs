@@ -1,12 +1,12 @@
 //! Whether this computer runs confined work, read once as its halo starts: on Linux bwrap that
-//! gives a run its own /proc, on macOS Seatbelt, the helper running each as a user of its own and
-//! the Xcode its runs build with, and on both git to clone inputs (the node is git-remote-duck).
+//! gives a run its own /proc and the halo a cgroup apart from its runs', on macOS Seatbelt, the
+//! helper running each run as its own user and its Xcode, and on both git (git-remote-duck).
 use std::path::{Path, PathBuf};
 
 use super::{System, backend, wrap};
 
 pub struct Found {
-    pub confiner: Result<(), String>,
+    pub confiner: Result<Option<PathBuf>, String>,
     pub git: bool,
     pub xcode: Option<Xcode>,
 }
@@ -19,7 +19,10 @@ pub struct Xcode {
 }
 
 pub enum Readiness {
-    Ready { xcode: Option<Xcode> },
+    Ready {
+        xcode: Option<Xcode>,
+        runs: Option<PathBuf>,
+    },
     Refused(String),
 }
 
@@ -38,7 +41,10 @@ const UNCONFINED: &str = "confined runs need Linux or macOS, where each run's fo
 pub async fn checked() -> Readiness {
     let (confiner, xcode) = match System::THIS {
         System::Linux => (bubblewrap().await, None),
-        System::Mac => (seatbelt().and(own_users().await), xcode().await),
+        System::Mac => (
+            seatbelt().and(own_users().await).map(|()| None),
+            xcode().await,
+        ),
         System::Other => return Readiness::Refused(UNCONFINED.to_owned()),
     };
     let found = Found {
@@ -49,11 +55,12 @@ pub async fn checked() -> Readiness {
     verdict(found)
 }
 
-async fn bubblewrap() -> Result<(), String> {
+async fn bubblewrap() -> Result<Option<PathBuf>, String> {
     let bwrap = backend::on_path("bwrap").ok_or("bwrap is not on this computer's PATH")?;
     mounts_proc(&bwrap)
         .await
-        .map_err(|why| format!("bwrap gives a run no /proc of its own: {why}"))
+        .map_err(|why| format!("bwrap gives a run no /proc of its own: {why}"))?;
+    super::cgroup::split_here().map(Some)
 }
 
 fn seatbelt() -> Result<(), String> {
@@ -146,14 +153,15 @@ pub fn verdict(found: Found) -> Readiness {
         xcode,
     } = found;
     let mut missing = Vec::new();
-    if let Err(why) = confiner {
+    let runs = confiner.unwrap_or_else(|why| {
         missing.push(why);
-    }
+        None
+    });
     if !git {
         missing.push("git is not on this computer's PATH".to_owned());
     }
     match missing.is_empty() {
-        true => Readiness::Ready { xcode },
+        true => Readiness::Ready { xcode, runs },
         false => Readiness::Refused(missing.join("; ")),
     }
 }
@@ -164,7 +172,7 @@ mod tests {
 
     fn ready() -> Found {
         Found {
-            confiner: Ok(()),
+            confiner: Ok(None),
             git: true,
             xcode: None,
         }
@@ -172,7 +180,18 @@ mod tests {
 
     #[test]
     fn a_computer_missing_anything_a_run_needs_runs_none_and_names_each_missing() {
-        assert!(matches!(verdict(ready()), Readiness::Ready { xcode: None }));
+        let Readiness::Ready { xcode, runs } = verdict(ready()) else {
+            panic!("a computer holding all a run needs is ready");
+        };
+        assert_eq!((xcode, runs), (None, None));
+        let split = Found {
+            confiner: Ok(Some(PathBuf::from("/c/runs/cgroup.procs"))),
+            ..ready()
+        };
+        let Readiness::Ready { runs, .. } = verdict(split) else {
+            panic!("a computer whose halo split its cgroup is ready");
+        };
+        assert_eq!(runs, Some(PathBuf::from("/c/runs/cgroup.procs")));
         let lacking = Found {
             confiner: Err("bwrap is not on this computer's PATH".to_owned()),
             git: false,
@@ -209,7 +228,10 @@ mod tests {
             xcode: Some(xcode.clone()),
             ..ready()
         };
-        assert!(matches!(verdict(mac), Readiness::Ready { xcode: Some(kept) } if kept == xcode));
+        let Readiness::Ready { xcode: kept, .. } = verdict(mac) else {
+            panic!("a mac that found its xcode is ready");
+        };
+        assert_eq!(kept, Some(xcode));
         let unselected = Err("xcode-select -p ended exit status: 2".to_owned());
         let why = xcode_of(unselected, said(&sdk), said(&bin)).unwrap_err();
         assert!(why.contains("xcode-select"), "{why}");

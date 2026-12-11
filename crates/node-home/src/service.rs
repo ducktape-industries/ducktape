@@ -308,7 +308,7 @@ fn systemd_service(unit: &Unit) -> String {
     let socket = systemd_socket_name(&unit.id);
     format!(
         "[Unit]\nDescription=the ducktape node\nRequires={socket}\nAfter={socket}\n\n\
-         [Service]\nExecStart={command}\nRestart=on-failure\n\
+         [Service]\nExecStart={command}\nRestart=on-failure\nDelegate=yes\n\
          StandardOutput=append:{log}\nStandardError=append:{log}\n\n\
          [Install]\nWantedBy=default.target\n"
     )
@@ -733,6 +733,7 @@ mod tests {
             "{service}"
         );
         assert!(service.contains("StandardOutput=append:/Users/a b/.ducktape/service.log"));
+        assert!(service.contains("\nDelegate=yes\n"), "{service}");
     }
 
     #[test]

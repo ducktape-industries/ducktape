@@ -3,6 +3,7 @@
 //! under Seatbelt as a macOS user of its own, its log and out kept.
 pub(crate) mod backend;
 pub(crate) mod cache;
+pub(crate) mod cgroup;
 pub(crate) mod decide;
 pub(crate) mod group;
 pub(crate) mod log;

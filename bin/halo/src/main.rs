@@ -117,6 +117,18 @@ struct Confine {
     command: Vec<OsString>,
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Parser)]
+#[command(name = "halo enter")]
+struct Enter {
+    #[arg(long)]
+    procs: PathBuf,
+    #[arg(long)]
+    oom: PathBuf,
+    #[arg(last = true, required = true)]
+    command: Vec<OsString>,
+}
+
 fn main() -> ExitCode {
     #[cfg(target_os = "macos")]
     if let Some(code) = halo_node::run_as() {
@@ -129,6 +141,10 @@ fn main() -> ExitCode {
     let done = match verb.as_deref().and_then(OsStr::to_str) {
         Some("confine") => {
             confined(Confine::parse_from(std::env::args_os().skip(1))).map_err(Ended::from)
+        }
+        #[cfg(target_os = "linux")]
+        Some("enter") => {
+            entered(Enter::parse_from(std::env::args_os().skip(1))).map_err(Ended::from)
         }
         Some(halo_node::FILE_CHILD) => halo_node::answer_confined().map_err(Ended::from),
         _ => execute(Cli::parse()),
@@ -160,6 +176,16 @@ fn confined(asked: Confine) -> Result<(), String> {
         command,
     } = asked;
     halo_node::confine(read, write, connect, listen, own_net, env, command)
+}
+
+#[cfg(target_os = "linux")]
+fn entered(asked: Enter) -> Result<(), String> {
+    let Enter {
+        procs,
+        oom,
+        command,
+    } = asked;
+    halo_node::enter(procs, oom, command)
 }
 
 fn execute(cli: Cli) -> Result<(), Ended> {

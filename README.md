@@ -1313,6 +1313,24 @@ offer does not name is refused. The host tells the guest `Placing`, `Running`
 and `Keeping` as the run moves; a stop from the guest ends the run's whole
 process group.
 
+On Linux the halo and its runs live in sibling cgroups of the one its service
+delegates to it (`Delegate=yes`, which `halo install` writes). As the halo
+starts it makes `halo` and `runs` beneath its own cgroup, moves itself into
+`halo`, turns the memory controller on for both and writes `max` to
+`halo/memory.min`; `runs` has no limit. A cgroup's protection is bounded by
+every ancestor's `memory.min`, so `halo/memory.min` holds only where the host
+protects the unit too: a system unit with `MemoryMin=infinity` in a slice that
+also carries `MemoryMin=infinity` (every slice up to the root). There the
+kernel never reclaims what the halo uses. A `--user` unit, as `halo install`
+writes, sits under `user.slice` and `user@<uid>.service`, which only root
+protects: the halo still splits from its runs and the kernel still kills a run
+first, but reclaim under memory pressure reaches the halo as it reaches its
+runs. A computer whose service delegates the halo no cgroup runs no confined
+work, and says so. Each run starts under `halo enter`, which moves itself into
+`runs` and writes 1000, the kernel's highest, to its `oom_score_adj` before it
+execs pasta or bubblewrap, so every process of the run is in `runs` and is
+what the kernel takes first when memory runs out, never the halo.
+
 Each run starts inside bubblewrap (`bwrap` found on the host's `PATH`), started
 from `/` with no environment at all: in user,
 pid, ipc and uts namespaces of its own and a mount namespace that binds only

@@ -4,6 +4,7 @@ mod compute;
 mod follow;
 mod state;
 
+pub use compute::cgroup::enter;
 pub(crate) use compute::ready::checked;
 #[cfg(target_os = "macos")]
 pub use compute::run_as::helped as run_as;
@@ -1120,7 +1121,10 @@ mod current_tests {
         assert_eq!(
             grants_served(
                 all.clone(),
-                &compute::ready::Readiness::Ready { xcode: None },
+                &compute::ready::Readiness::Ready {
+                    xcode: None,
+                    runs: None,
+                },
                 &None
             ),
             all
@@ -1142,7 +1146,10 @@ mod current_tests {
     #[test]
     fn a_halo_handed_no_desktop_accepts_every_grant_but_screen_and_input() {
         let all = vec![Capability::Screen, Capability::Input, Capability::Shell];
-        let ready = compute::ready::Readiness::Ready { xcode: None };
+        let ready = compute::ready::Readiness::Ready {
+            xcode: None,
+            runs: None,
+        };
         assert_eq!(
             grants_served(all.clone(), &ready, &None),
             [Capability::Shell]

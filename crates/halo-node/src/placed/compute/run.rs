@@ -27,6 +27,7 @@ pub(crate) struct Asked {
     pub(crate) cache: Option<Arc<Cache>>,
     pub(crate) confined: Confined,
     pub(crate) xcode: Option<super::ready::Xcode>,
+    pub(crate) runs: Option<PathBuf>,
 }
 
 pub(crate) async fn driven(
@@ -173,10 +174,17 @@ fn wrapping<'a>(
     bwrap: Option<&'a Path>,
     cache: Option<&'a Path>,
     net: Option<(&'a Path, &'a str)>,
+    runs: Option<&'a Path>,
 ) -> Result<Wrapping<'a>, String> {
     let bwrap = bwrap
         .ok_or("bwrap is not on this computer's PATH: a confined run starts only inside it")?;
-    Ok(Wrapping::Bubblewrap { bwrap, cache, net })
+    let cgroup = runs.ok_or("the halo made no cgroup for its runs to enter")?;
+    Ok(Wrapping::Bubblewrap {
+        bwrap,
+        cache,
+        net,
+        cgroup,
+    })
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -184,8 +192,9 @@ fn wrapping<'a>(
     bwrap: Option<&'a Path>,
     cache: Option<&'a Path>,
     net: Option<(&'a Path, &'a str)>,
+    runs: Option<&'a Path>,
 ) -> Result<Wrapping<'a>, String> {
-    let _ = (bwrap, net);
+    let _ = (bwrap, net, runs);
     Ok(Wrapping::Bare { cache })
 }
 
@@ -285,7 +294,7 @@ async fn finished(
         (Ok(lease), Ok(())) => {
             let lent = lease.as_ref().map(|lease| lease.cache.as_path());
             let net = pasta.as_deref().zip(resolv.as_deref());
-            match wrapping(bwrap.as_deref(), lent, net) {
+            match wrapping(bwrap.as_deref(), lent, net, asked.runs.as_deref()) {
                 Ok(wrapping) => {
                     backend::start(&machine, &tree, &workload, talk, &forge, &log, wrapping).await
                 }
@@ -417,6 +426,7 @@ mod tests {
                 packs: String::new(),
             },
             xcode: None,
+            runs: None,
         }
     }
 
@@ -428,7 +438,8 @@ mod tests {
             let (_, tree) = seated(leased, &root.path().join("runs").join(name));
             let lent = leased.as_ref().ok().and_then(Option::as_ref);
             let lent = lent.map(|lease| lease.cache.as_path());
-            let wrapped = wrapping(Some(Path::new("/usr/bin/bwrap")), lent, None).unwrap();
+            let runs = Some(Path::new("/c/runs/cgroup.procs"));
+            let wrapped = wrapping(Some(Path::new("/usr/bin/bwrap")), lent, None, runs).unwrap();
             (wrapped.seen_at(&tree), wrapped.cache_at(&tree), tree)
         };
         let first = cache.lease(7, &Caching::Requesters).map(Some);
