@@ -346,6 +346,13 @@ async fn finished(
         backend::blocking(move || backend::made(&tree)).await
     };
     let (bwrap, pasta) = (backend::on_path("bwrap"), backend::on_path("pasta"));
+    let made = match (made, &bwrap) {
+        (Ok(()), Some(_)) => {
+            let (root, tree) = (asked.root.clone(), tree.clone());
+            backend::blocking(move || keep::imaged(&root, &tree)).await
+        }
+        (made, _) => made,
+    };
     let resolv = pasta.as_ref().map(|_| {
         wrap::resolv().unwrap_or_else(|why| {
             let said =

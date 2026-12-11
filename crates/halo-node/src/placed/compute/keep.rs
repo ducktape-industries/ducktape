@@ -22,6 +22,8 @@ use super::decide::{End, Ending};
 
 pub const VERB: &str = "keep";
 pub const IMAGE: &str = "image";
+#[cfg(target_os = "linux")]
+const IMAGES: &str = "images";
 const LOCK: &str = "keeper.lock";
 const STOP: &str = "stop";
 const END: &str = "end";
@@ -391,25 +393,54 @@ pub fn kept(
     let Handed { lock, stop } = handed;
     rustix::io::fcntl_setfd(&lock, rustix::io::FdFlags::CLOEXEC)?;
     rustix::io::fcntl_setfd(&stop, rustix::io::FdFlags::CLOEXEC)?;
-    let kept = imaged(folder)
-        .map_err(|error| format!("the keeper's own program is not shown to the run: {error}"))
-        .and_then(|()| ran(folder, keeping, run, stop, report))
-        .unwrap_or_else(Kept::Unstarted);
+    let kept = ran(folder, keeping, run, stop, report).unwrap_or_else(Kept::Unstarted);
     let written = written(folder, &kept);
     drop(lock);
     written
 }
 
 #[cfg(target_os = "linux")]
-fn imaged(folder: &Path) -> io::Result<()> {
-    let link = folder.join(IMAGE);
-    removed_if_there(&link)?;
-    std::os::unix::fs::symlink(own_image()?, link)
+pub fn imaged(root: &Path, tree: &Path) -> Result<(), String> {
+    let shown = tree.join(IMAGE);
+    let linked = removed_if_there(&shown)
+        .and_then(|()| started_image(root))
+        .and_then(|image| std::fs::hard_link(image, &shown));
+    linked.map_err(|error| format!("the halo's own program is not shown to the run: {error}"))
 }
 
 #[cfg(not(target_os = "linux"))]
-fn imaged(_: &Path) -> io::Result<()> {
+pub fn imaged(_: &Path, _: &Path) -> Result<(), String> {
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn started_image(root: &Path) -> io::Result<PathBuf> {
+    static MAKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let images = root.join(IMAGES);
+    let image = images.join(this_start()?);
+    let _making = MAKING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if image.exists() {
+        return Ok(image);
+    }
+    std::fs::create_dir_all(&images)?;
+    for entry in std::fs::read_dir(&images)? {
+        removed_if_there(&entry?.path())?;
+    }
+    let making = image.with_extension("new");
+    std::fs::copy(SELF_IMAGE, &making)?;
+    std::fs::rename(&making, &image)?;
+    Ok(image)
+}
+
+#[cfg(target_os = "linux")]
+fn this_start() -> io::Result<String> {
+    let stat = std::fs::read_to_string("/proc/self/stat")?;
+    let started = (stat.rsplit_once(')'))
+        .and_then(|(_, fields)| fields.split_whitespace().nth(19))
+        .ok_or_else(|| io::Error::other("this halo's start is not read from /proc/self/stat"))?;
+    Ok(format!("{}-{started}", std::process::id()))
 }
 
 fn ran(
@@ -759,6 +790,7 @@ mod tests {
         assert!(handed(dir.path()).is_err());
         written(dir.path(), &Kept::Unstarted("before".into())).unwrap();
         drop(first);
+        gone(&File::open(dir.path().join(LOCK)).unwrap()).unwrap();
         drop(handed(dir.path()).unwrap());
         assert!(!dir.path().join(END).exists());
     }
@@ -951,17 +983,37 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_linux_keeper_shows_the_run_its_own_running_program_whatever_the_disk_holds() {
-        let dir = tempfile::tempdir().unwrap();
-        imaged(dir.path()).unwrap();
-        let link = std::fs::read_link(dir.path().join(IMAGE)).unwrap();
-        assert_eq!(
-            link,
-            PathBuf::from(format!("/proc/{}/exe", std::process::id()))
+    fn runs_are_shown_their_halos_running_program_through_one_copy_made_for_its_start() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let root = tempfile::tempdir().unwrap();
+        let images = root.path().join(IMAGES);
+        let trees = ["runs/1", "runs/2", "runs/3"].map(|tree| root.path().join(tree));
+        for tree in &trees {
+            std::fs::create_dir_all(tree).unwrap();
+        }
+        std::fs::create_dir_all(&images).unwrap();
+        std::fs::write(images.join("1-1"), "an earlier start's").unwrap();
+        std::fs::hard_link(images.join("1-1"), trees[2].join(IMAGE)).unwrap();
+        std::os::unix::fs::symlink(SELF_IMAGE, trees[0].join(IMAGE)).unwrap();
+        imaged(root.path(), &trees[0]).unwrap();
+        imaged(root.path(), &trees[1]).unwrap();
+        let shown =
+            [&trees[0], &trees[1]].map(|tree| std::fs::symlink_metadata(tree.join(IMAGE)).unwrap());
+        assert!(shown.iter().all(|meta| meta.file_type().is_file()));
+        assert!(
+            shown
+                .iter()
+                .all(|meta| meta.permissions().mode() & 0o100 != 0)
         );
-        let shown = std::fs::metadata(dir.path().join(IMAGE)).unwrap();
-        let running = std::fs::metadata("/proc/self/exe").unwrap();
-        use std::os::unix::fs::MetadataExt as _;
-        assert_eq!((shown.dev(), shown.ino()), (running.dev(), running.ino()));
+        assert_eq!(shown[0].ino(), shown[1].ino());
+        let kept: Vec<PathBuf> = (std::fs::read_dir(&images).unwrap())
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(kept, [images.join(this_start().unwrap())]);
+        assert!(std::fs::read(trees[0].join(IMAGE)).unwrap() == std::fs::read(SELF_IMAGE).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(trees[2].join(IMAGE)).unwrap(),
+            "an earlier start's"
+        );
     }
 }
