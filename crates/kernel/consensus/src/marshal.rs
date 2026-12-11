@@ -27,6 +27,7 @@ use node::{Block, Digest};
 use crate::anchor::Anchor;
 use crate::chain::{App, Chain};
 use crate::lanes::MarshalLanes;
+use crate::lent::{Loan, lend};
 use crate::roster::Roster;
 use crate::{Context, Network};
 
@@ -102,6 +103,7 @@ pub struct Marshal {
     broadcast: Handle<()>,
     backfill: Handle<()>,
     fed: Option<Fed>,
+    closing: Option<[Loan; 2]>,
 }
 
 type Fed = (
@@ -168,6 +170,12 @@ impl Marshal {
         )
         .await
         .expect("the block archive opens");
+        let (certificates, certificates_closing) = lend(certificates, |archive| async move {
+            closed("certificates", archive.close().await)
+        });
+        let (blocks, blocks_closing) = lend(blocks, |archive| async move {
+            closed("blocks", archive.close().await)
+        });
 
         let (broadcast_engine, buffer) = buffered::Engine::new(
             context.child("broadcast"),
@@ -240,6 +248,7 @@ impl Marshal {
             broadcast,
             backfill,
             fed,
+            closing: Some([certificates_closing, blocks_closing]),
         })
     }
 
@@ -256,6 +265,11 @@ impl Marshal {
     }
 
     pub async fn stop(mut self) {
+        let closing = self
+            .closing
+            .take()
+            .expect("a running marshal holds its archives' loans");
+        let shut = futures::future::join_all(closing.iter().map(Loan::shut)).await;
         self.broadcast.abort();
         let _ = (&mut self.broadcast).await;
         self.backfill.abort();
@@ -263,6 +277,8 @@ impl Marshal {
         self.actor.abort();
         let _ = (&mut self.actor).await;
         drop(self.fed.take());
+        futures::future::join_all(closing.into_iter().map(Loan::end)).await;
+        drop(shut);
     }
 
     pub async fn processed(&self) -> Option<u64> {
@@ -286,6 +302,18 @@ impl Marshal {
 pub enum MarshalError {
     #[error("the backfill task ended before it handed back its resolver")]
     Backfill,
+}
+
+fn closed(archive: &str, result: Result<(), commonware_storage::archive::Error>) {
+    if let Err(error) = result {
+        tracing::warn!(
+            target: "ducktape::consensus",
+            event = "marshal_archive_unclosed",
+            archive,
+            %error,
+            "the marshal could not close an archive, so its next open recovers the archive's table"
+        );
+    }
 }
 
 fn page_cache_of<E: Context>(context: &E) -> CacheRef {

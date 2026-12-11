@@ -5,6 +5,7 @@ mod chain;
 mod elector;
 mod engine;
 mod lanes;
+mod lent;
 mod marshal;
 mod membership;
 mod roster;

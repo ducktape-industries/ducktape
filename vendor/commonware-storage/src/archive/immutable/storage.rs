@@ -312,6 +312,20 @@ impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
         Ok(self)
     }
 
+    /// See [Archive::close].
+    async fn close(self: Box<Self>) -> Result<(), Error> {
+        let inner = *self;
+        let (checkpoint, _) = try_join!(
+            inner.freezer.close().map_err(Error::from),
+            inner.ordinal.sync().map_err(Error::from)
+        )?;
+        inner
+            .metadata
+            .put_sync(U64::new(FREEZER_PREFIX, 0), Record::Freezer(checkpoint))
+            .await?;
+        Ok(())
+    }
+
     /// See [crate::archive::Archive::next_gap].
     fn next_gap(&self, index: u64) -> (Option<u64>, Option<u64>) {
         self.ordinal.next_gap(index)
@@ -376,6 +390,12 @@ impl<E: Context, K: Array, V: CodecShared> Archive<E, K, V> {
     /// Initialize a new [Archive] with the given [Config].
     pub async fn init(context: E, cfg: Config<V::Cfg>) -> Result<Self, Error> {
         Ok(Self(Box::new(Inner::init(context, cfg).await?)))
+    }
+
+    /// Sync and close the [Archive], leaving the freezer's record of a clean close so the next
+    /// [Archive::init] at that checkpoint skips the freezer's table recovery scan.
+    pub async fn close(self) -> Result<(), Error> {
+        self.0.close().await
     }
 }
 

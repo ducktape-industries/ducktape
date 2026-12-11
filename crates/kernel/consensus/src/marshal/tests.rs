@@ -75,4 +75,5 @@ fn retiring_an_old_epoch_cannot_unregister_its_replacement() {
     assert_eq!(reporting.report(tip()), Feedback::Closed);
 }
 
+mod close;
 mod inline;

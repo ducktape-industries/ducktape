@@ -178,6 +178,66 @@ impl FixedSize for Checkpoint {
     const SIZE: usize = u64::SIZE + u64::SIZE + u64::SIZE + u32::SIZE;
 }
 
+/// What a clean [Freezer::close] leaves past the table's last entry: the [Checkpoint] it closed at
+/// and the count of resizable entries, so an init at that checkpoint needs no table recovery scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Closed {
+    checkpoint: Checkpoint,
+    resizable: u32,
+    crc: u32,
+}
+
+impl Closed {
+    fn compute_crc(checkpoint: &Checkpoint, resizable: u32) -> u32 {
+        Crc32::hash(&[
+            &checkpoint.epoch.to_be_bytes(),
+            &checkpoint.section.to_be_bytes(),
+            &checkpoint.oversized_size.to_be_bytes(),
+            &checkpoint.table_size.to_be_bytes(),
+            &resizable.to_be_bytes(),
+        ])
+        .as_u32()
+    }
+
+    fn new(checkpoint: Checkpoint, resizable: u32) -> Self {
+        Self {
+            checkpoint,
+            resizable,
+            crc: Self::compute_crc(&checkpoint, resizable),
+        }
+    }
+
+    fn is_valid(&self) -> bool {
+        Self::compute_crc(&self.checkpoint, self.resizable) == self.crc
+    }
+}
+
+impl FixedSize for Closed {
+    const SIZE: usize = Checkpoint::SIZE + u32::SIZE + crc32::Digest::SIZE;
+}
+
+impl CodecWrite for Closed {
+    fn write(&self, buf: &mut impl BufMut) {
+        self.checkpoint.write(buf);
+        self.resizable.write(buf);
+        self.crc.write(buf);
+    }
+}
+
+impl Read for Closed {
+    type Cfg = ();
+    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, commonware_codec::Error> {
+        let checkpoint = Checkpoint::read(buf)?;
+        let resizable = u32::read(buf)?;
+        let crc = u32::read(buf)?;
+        Ok(Self {
+            checkpoint,
+            resizable,
+            crc,
+        })
+    }
+}
+
 /// Name of the table blob.
 const TABLE_BLOB_NAME: &[u8] = b"table";
 
@@ -457,6 +517,14 @@ impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
         Self::parse_entries(read_buf)
     }
 
+    /// Read what a clean close left at `offset`, if it is intact.
+    async fn read_closed(blob: &E::Blob, offset: u64) -> Result<Option<Closed>, Error> {
+        let mut read_buf = blob
+            .read_at(offset, Closed::SIZE, ReadOptions::default())
+            .await?;
+        Ok(Closed::read(&mut read_buf).ok().filter(Closed::is_valid))
+    }
+
     /// Recover a single table entry and update tracking.
     async fn recover_entry(
         blob: &E::Blob,
@@ -712,6 +780,13 @@ impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
                 if table_len < expected_table_len {
                     return Err(Error::CheckpointMismatch);
                 }
+                let closed = if table_len == expected_table_len + Closed::SIZE as u64 {
+                    Self::read_closed(&table, expected_table_len)
+                        .await?
+                        .filter(|closed| closed.checkpoint == checkpoint)
+                } else {
+                    None
+                };
                 let mut modified = if table_len != expected_table_len {
                     table.resize(expected_table_len).await?;
                     true
@@ -719,19 +794,24 @@ impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
                     false
                 };
 
-                // Validate and clean invalid entries
-                let (table_modified, _, _, resizable) = Self::recover_table(
-                    &context,
-                    &table,
-                    checkpoint.table_size,
-                    config.table_resize_frequency,
-                    Some(checkpoint.epoch),
-                    config.table_replay_buffer,
-                )
-                .await?;
-                if table_modified {
-                    modified = true;
-                }
+                // A clean close at this checkpoint vouches for every entry; otherwise validate and
+                // clean invalid entries
+                let resizable = match closed {
+                    Some(closed) => closed.resizable,
+                    None => {
+                        let (table_modified, _, _, resizable) = Self::recover_table(
+                            &context,
+                            &table,
+                            checkpoint.table_size,
+                            config.table_resize_frequency,
+                            Some(checkpoint.epoch),
+                            config.table_replay_buffer,
+                        )
+                        .await?;
+                        modified |= table_modified;
+                        resizable
+                    }
+                };
 
                 // Sync table if needed
                 if modified {
@@ -1126,7 +1206,20 @@ impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
         }
 
         // Sync any pending updates before closing
-        let (_, checkpoint) = self.sync().await?;
+        let (this, checkpoint) = self.sync().await?;
+
+        // Record the clean close past the table's last entry, unless that sync started a resize
+        if this.resize_progress.is_none() {
+            let closed = Closed::new(checkpoint, this.resizable);
+            this.table
+                .write_at(
+                    Self::table_offset(this.table_size),
+                    closed.encode_with_pool_mut(this.context.storage_buffer_pool()),
+                    WriteOptions::default(),
+                )
+                .await?;
+            this.table.sync().await?;
+        }
 
         Ok(checkpoint)
     }
