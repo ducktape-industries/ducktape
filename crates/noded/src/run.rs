@@ -954,6 +954,7 @@ async fn start<E: Context>(
         move |_| relay::serve(daemon, relay_receiver)
     });
     let http = listeners.http.local_addr()?;
+    workspace.write_http(http)?;
     let tls = match listeners.tls {
         Some(socket) => Some((transport::served(socket)?, transport::acceptor()?)),
         None => None,
@@ -1012,7 +1013,6 @@ async fn start<E: Context>(
                 .spawn(move |_| transport::inbound_tls(listener, acceptor, mesh)),
         );
     }
-    workspace.write_http(http)?;
     Ok(Running {
         http,
         p2p,

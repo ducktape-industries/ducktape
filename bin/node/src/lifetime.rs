@@ -1,13 +1,20 @@
 //! `ducktape start`, `stop` and `watch`: a workspace's node started in a session of its own, apart
 //! from whoever asks, handed its HTTP socket and the workspace's hold; stopped; watched to its end.
+use std::fmt::Display;
 use std::fs::OpenOptions;
-use std::net::TcpListener;
+use std::net::{SocketAddr, TcpListener};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
 use node_home::service::{self, LOG};
 use node_home::{End, Hold, Holder, Keeping, NodeEnded, Record};
 use noded::{Settings, Workspace};
+
+#[derive(Debug, PartialEq, Eq)]
+struct Answer {
+    address: SocketAddr,
+    setup_code: Option<String>,
+}
 
 pub fn start(workspace: &Workspace) -> Result<(), String> {
     let dir = service::workspace_dir(workspace.dir())?;
@@ -17,8 +24,8 @@ pub fn start(workspace: &Workspace) -> Result<(), String> {
         Err(node_home::Error::Held(_)) => return already_running(workspace, &dir),
         Err(error) => return Err(error.to_string()),
     };
-    let pid = match launched(workspace, &dir, &hold) {
-        Ok(pid) => pid,
+    let (answer, pid) = match launched(workspace, &dir, &hold) {
+        Ok(launched) => launched,
         Err(why) => {
             hold.ended(End::Failed { said: why.clone() })
                 .map_err(said)?;
@@ -26,7 +33,8 @@ pub fn start(workspace: &Workspace) -> Result<(), String> {
         }
     };
     drop(hold);
-    print_started(workspace, &dir, pid, true)
+    print_started(&dir, &answer, pid, true);
+    Ok(())
 }
 
 pub fn stop(workspace: &Workspace) -> Result<(), String> {
@@ -34,22 +42,26 @@ pub fn stop(workspace: &Workspace) -> Result<(), String> {
         Keeping::Free(record) => return print_ended(workspace, record.as_ref()),
         Keeping::Kept(record) => record,
     };
+    let dir = workspace.dir().display();
     let Some(record) = record else {
-        return Err("the workspace's hold is being taken and names no process yet".to_owned());
+        return Err(format!(
+            "{dir}: its hold is being taken and names no process yet"
+        ));
     };
     let kept_by_a_node = record.holder == Holder::Run;
     if !kept_by_a_node {
         let holder = record.holder.name();
-        return Err(format!("{holder} keeps this workspace, not a node"));
+        return Err(format!("{dir}: {holder} keeps this workspace, not a node"));
     }
     let node_ended = record.end.is_some();
     if node_ended {
         return print_ended(workspace, Some(&record));
     }
-    let pid = i32::try_from(record.pid).map_err(said)?;
+    let process = format!("process {}", record.pid);
+    let pid = i32::try_from(record.pid).map_err(on(&process))?;
     let pid = rustix::process::Pid::from_raw(pid)
-        .ok_or_else(|| "the workspace's hold names no process".to_owned())?;
-    rustix::process::kill_process(pid, rustix::process::Signal::TERM).map_err(said)?;
+        .ok_or_else(|| format!("{dir}: its hold names no process"))?;
+    rustix::process::kill_process(pid, rustix::process::Signal::TERM).map_err(on(&process))?;
     let record = workspace.let_go().map_err(said)?;
     print_ended(workspace, record.as_ref())
 }
@@ -59,47 +71,80 @@ pub fn watch(workspace: &Workspace) -> Result<(), String> {
     print_ended(workspace, record.as_ref())
 }
 
-fn launched(workspace: &Workspace, dir: &Path, hold: &Hold) -> Result<u32, String> {
-    let (http, _) = noded::settle_sockets(workspace, &Settings::default()).map_err(said)?;
-    let http = TcpListener::bind(http).map_err(said)?;
+fn launched(workspace: &Workspace, dir: &Path, hold: &Hold) -> Result<(Answer, u32), String> {
+    let (answer, http) = settled(workspace)?;
     let log = dir.join(LOG);
     service::keep_private(&log)?;
-    let output = OpenOptions::new().append(true).open(&log).map_err(said)?;
-    let mut command = Command::new(std::env::current_exe().map_err(said)?);
+    let output = OpenOptions::new()
+        .append(true)
+        .open(&log)
+        .map_err(on(log.display()))?;
+    let errors = output.try_clone().map_err(on(log.display()))?;
+    let program = std::env::current_exe().map_err(on("this program's own path"))?;
+    let mut command = Command::new(&program);
     command
         .args(crate::service::run_arguments(workspace, dir)?)
         .stdin(Stdio::null())
-        .stdout(output.try_clone().map_err(said)?)
-        .stderr(output);
+        .stdout(output)
+        .stderr(errors);
     service::hand_over(&mut command, &http, hold.handed().map_err(said)?)?;
-    let node = command.spawn().map_err(said)?;
-    Ok(node.id())
+    let node = command.spawn().map_err(on(program.display()))?;
+    Ok((answer, node.id()))
+}
+
+fn settled(workspace: &Workspace) -> Result<(Answer, TcpListener), String> {
+    let (address, _) = noded::settle_sockets(workspace, &Settings::default()).map_err(said)?;
+    let http = TcpListener::bind(address).map_err(on(address))?;
+    workspace
+        .write_http(address)
+        .map_err(on(workspace.dir().display()))?;
+    let setup_code = workspace.waiting_setup_code().map_err(said)?;
+    let setup_code = setup_code.map(|code| code.to_string());
+    Ok((
+        Answer {
+            address,
+            setup_code,
+        },
+        http,
+    ))
 }
 
 fn already_running(workspace: &Workspace, dir: &Path) -> Result<(), String> {
+    let shown = dir.display();
     let Keeping::Kept(Some(record)) = workspace.keeping().map_err(said)? else {
-        return Err("the workspace's hold changed hands while start read it".to_owned());
+        return Err(format!(
+            "{shown}: its hold changed hands while start read it"
+        ));
     };
     let kept_by_a_node = record.holder == Holder::Run;
     if !kept_by_a_node {
         let holder = record.holder.name();
-        return Err(format!("{holder} keeps this workspace"));
+        return Err(format!("{shown}: {holder} keeps this workspace"));
     }
-    print_started(workspace, dir, record.pid, false)
+    let answer = adopted(workspace)?;
+    print_started(dir, &answer, record.pid, false);
+    Ok(())
 }
 
-fn print_started(workspace: &Workspace, dir: &Path, pid: u32, started: bool) -> Result<(), String> {
-    let http = workspace.http().map_err(said)?;
+fn adopted(workspace: &Workspace) -> Result<Answer, String> {
+    let address = workspace.http().map_err(on(workspace.dir().display()))?;
     let setup_code = workspace.waiting_setup_code().map_err(said)?;
+    let setup_code = setup_code.map(|code| code.to_string());
+    Ok(Answer {
+        address,
+        setup_code,
+    })
+}
+
+fn print_started(dir: &Path, answer: &Answer, pid: u32, started: bool) {
     let started = serde_json::json!({
-        "address": format!("http://{http}"),
-        "setup_code": setup_code.map(|code| code.to_string()),
+        "address": format!("http://{}", answer.address),
+        "setup_code": answer.setup_code,
         "workspace": dir.display().to_string(),
         "pid": pid,
         "started": started,
     });
     println!("{started}");
-    Ok(())
 }
 
 fn print_ended(workspace: &Workspace, record: Option<&Record>) -> Result<(), String> {
@@ -119,7 +164,11 @@ fn ended(node: &NodeEnded, log: &Path) -> serde_json::Value {
     }
 }
 
-fn said(error: impl std::fmt::Display) -> String {
+fn on<E: Display>(object: impl Display) -> impl FnOnce(E) -> String {
+    move |error| format!("{object}: {error}")
+}
+
+fn said(error: impl Display) -> String {
     error.to_string()
 }
 
@@ -128,6 +177,7 @@ mod tests {
     use std::path::Path;
 
     use node_home::NodeEnded;
+    use noded::Workspace;
     use serde_json::json;
 
     #[test]
@@ -144,5 +194,25 @@ mod tests {
         let said =
             json!({ "ended": "failed", "said": "past the roll height", "log": "/w/service.log" });
         assert_eq!(failed, said);
+    }
+
+    #[test]
+    fn a_fresh_workspace_is_answered_from_what_start_settles_before_the_node_runs() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = Workspace::at(home.path());
+        let (answer, http) = super::settled(&workspace).unwrap();
+        assert_eq!(http.local_addr().unwrap(), answer.address);
+        assert!(answer.setup_code.is_some());
+        assert_eq!(workspace.http().unwrap(), answer.address);
+        assert_eq!(super::adopted(&workspace).unwrap(), answer);
+    }
+
+    #[test]
+    fn a_node_that_has_bound_no_socket_yet_is_refused_naming_its_workspace() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = Workspace::at(home.path());
+        let refused = super::adopted(&workspace).unwrap_err();
+        let dir = home.path().display().to_string();
+        assert!(refused.starts_with(&dir), "{refused}");
     }
 }
