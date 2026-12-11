@@ -80,6 +80,37 @@ fn a_member_on_this_host_is_dialed_at_the_loopback_peer_that_answered_for_it() {
 }
 
 #[test]
+fn once_the_chain_is_read_only_its_members_are_dialed_at_the_addresses_it_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut book = Book::open(dir.path());
+    book.add([
+        seat(
+            1,
+            Some("relay.example.org:9100"),
+            Some("wss://relay.example.org"),
+        ),
+        seat(2, Some("198.51.100.7:9100"), None),
+    ]);
+    let read = vec![seat(1, None, Some("wss://relay.example.org"))];
+    book.add(read.clone());
+    assert_eq!(seats_dialed(Some(read.as_slice()), &book), read);
+    let unread = seats_dialed(None, &book);
+    assert_eq!(unread.len(), 2);
+    assert_eq!(unread[0].halo.as_deref(), Some("relay.example.org:9100"));
+}
+
+#[test]
+fn a_member_the_chain_names_is_still_dialed_at_the_loopback_peer_that_answered_for_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut book = Book::open(dir.path());
+    let read = vec![seat(1, Some("192.168.0.7:50206"), None)];
+    book.add(read.clone());
+    book.answered_on_this_host(&key(1), "127.0.0.1:50206");
+    let dialed = seats_dialed(Some(read.as_slice()), &book);
+    assert_eq!(dialed[0].halo.as_deref(), Some("127.0.0.1:50206"));
+}
+
+#[test]
 fn a_loopback_peer_names_its_key_and_leaves_the_chains_address_in_the_book() {
     let dir = tempfile::tempdir().unwrap();
     let mut book = Book::open(dir.path());

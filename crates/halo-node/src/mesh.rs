@@ -1,6 +1,6 @@
 //! The halo's place in the mesh: halo started on its key, the member and attached tunnels its
-//! computer's programs reach the network through, and the relays it dials, kept in its book and
-//! proven against its light node.
+//! computer's programs reach the network through, the members it seats as the chain last named
+//! them, and the relays it has known, kept in its book and proven against its light node.
 pub(crate) mod book;
 #[cfg(test)]
 mod tests;
@@ -34,6 +34,7 @@ pub(crate) struct Mesh {
     dialing: watch::Sender<Vec<PublicKey>>,
     through: watch::Receiver<Option<PublicKey>>,
     chain: Option<Vec<halo::Lane>>,
+    seated: Option<Vec<Seat>>,
     moving: Arc<watch::Sender<u64>>,
 }
 
@@ -80,6 +81,7 @@ impl Mesh {
             dialing,
             through,
             chain: None,
+            seated: None,
             moving,
         };
         let relay = match mesh.first_peer().await {
@@ -143,7 +145,8 @@ impl Mesh {
         let written = seating_written(client, &status.roles).await?;
         let round = match seating(client, &self.key, &status).await {
             Ok(seating) => {
-                self.book.add(seating.seats);
+                self.book.add(seating.seats.clone());
+                self.seated = Some(seating.seats);
                 self.chain = Some(seating.lanes);
                 Round::Seated(written)
             }
@@ -212,7 +215,7 @@ impl Mesh {
     }
 
     fn seats(&self) -> Vec<Seat> {
-        seats_dialed_from_this_host(self.book.seats(), &self.book.on_this_host())
+        seats_dialed(self.seated.as_deref(), &self.book)
     }
 
     async fn proven_members(&self, seated: &[PublicKey]) -> Result<Option<Vec<Vec<u8>>>> {
@@ -312,6 +315,11 @@ impl Mesh {
             unreached.join("; ")
         )))
     }
+}
+
+fn seats_dialed(seated: Option<&[Seat]>, book: &Book) -> Vec<Seat> {
+    let named = seated.map_or_else(|| book.seats(), <[Seat]>::to_vec);
+    seats_dialed_from_this_host(named, &book.on_this_host())
 }
 
 fn seats_dialed_from_this_host(

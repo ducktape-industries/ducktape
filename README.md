@@ -786,7 +786,10 @@ the node API on `--http`. A peer is a halo `host:port`,
 reached over UDP, or a node's `wss://` (or `ws://`) address, reached as QUIC in
 a WebSocket, which is how a validator whose host name resolves only to a proxy
 that carries no UDP is reached. It keeps every relay it has known in
-`halo-peers.json` in its workspace and starts from the one that served last.
+`halo-peers.json` in its workspace and starts from the one that served last;
+once it reads the chain, it seats and dials only the members the chain names,
+at the halo addresses they registered, so a member the validators removed or one
+that cleared its address (`clear_halo`) is no longer dialed there.
 A halo that is a light node (`[light]`, under `POST /v1/prove` below) checks
 each row it reads against the validators it trusts; setup's Join writes
 `[light]` with the validators its source names at join, so a joined halo is one.
