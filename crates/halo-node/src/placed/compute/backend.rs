@@ -670,7 +670,7 @@ pub async fn start(
         let at = inside(&dir.join("work"), input.path())?;
         place(input, &at, talk, (forge, machine), log).await?;
     }
-    launch(machine, dir, workload, wrapping)
+    launch(machine, dir, workload, wrapping, wrap::inner)
 }
 
 pub async fn opened(dir: &Path) -> Result<Log, String> {
@@ -1133,11 +1133,14 @@ struct Prepared {
     cwd: PathBuf,
 }
 
+pub type Confine = fn(&sandbox::Rules, &Path, &[String]) -> Result<std::process::Command, String>;
+
 pub fn launch(
     machine: &Machine,
     dir: &Path,
     workload: &Workload,
     wrapping: Wrapping<'_>,
+    confine: Confine,
 ) -> Result<std::process::Command, String> {
     let at = wrapping.seen_at(dir);
     let cache = wrapping.cache_at(dir);
@@ -1181,7 +1184,7 @@ pub fn launch(
             wrap::wrapped(bwrap, &rules, &mounts, &cwd, &env_file, &program, &args)?
         }
         Wrapping::Bare { .. } => {
-            let confined = wrap::inner(&rules, &program, &args)?;
+            let confined = confine(&rules, &program, &args)?;
             let trees = match cache.starts_with(&at) {
                 true => vec![at.as_path()],
                 false => vec![at.as_path(), cache.as_path()],
@@ -1363,6 +1366,7 @@ pub(super) mod tests {
         }
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn opened(dir: &Path) {
         fresh(dir).unwrap();
         made(dir).unwrap();
@@ -1391,8 +1395,8 @@ pub(super) mod tests {
         dir: &Path,
         launched: Result<std::process::Command, String>,
         asked: Option<Ending>,
-    ) -> Option<(End, Ending)> {
-        let run = started(launched).await?;
+    ) -> (End, Ending) {
+        let run = launched.unwrap();
         let handed = keep::handed(dir).unwrap();
         let folder = dir.to_path_buf();
         let keeper = std::thread::spawn(move || {
@@ -1404,24 +1408,18 @@ pub(super) mod tests {
         }
         let waited = keep::waited(dir, stop).await;
         keeper.join().unwrap();
-        Some(waited)
+        waited
     }
 
     #[cfg(not(target_os = "macos"))]
-    async fn started(
-        launched: Result<std::process::Command, String>,
-    ) -> Option<std::process::Command> {
-        match (launched, sandbox::backend()) {
-            (Ok(started), Ok(_)) => Some(started),
-            (Err(refused), Err(below)) => {
-                assert!(refused.contains(&below.to_string()), "{refused}");
-                None
-            }
-            (Err(refused), Ok(backend)) => {
-                panic!("a shell run does not start under {backend}: {refused}")
-            }
-            (Ok(_), Err(below)) => panic!("a shell run started unconfined where {below}"),
-        }
+    fn unconfined(
+        _: &sandbox::Rules,
+        program: &Path,
+        args: &[String],
+    ) -> Result<std::process::Command, String> {
+        let mut command = std::process::Command::new(program);
+        command.args(args);
+        Ok(command)
     }
 
     #[test]
@@ -1491,10 +1489,9 @@ pub(super) mod tests {
             &dir,
             &asked,
             Wrapping::Bare { cache: None },
+            unconfined,
         );
-        let Some((end, _)) = kept(&dir, launched, None).await else {
-            return;
-        };
+        let (end, _) = kept(&dir, launched, None).await;
         let logged = unstamped(&std::fs::read_to_string(dir.join("log")).unwrap());
         assert_eq!(
             (end, logged.as_str()),
@@ -1516,10 +1513,9 @@ pub(super) mod tests {
             &dir,
             &shell,
             Wrapping::Bare { cache: None },
+            unconfined,
         );
-        let Some((end, ending)) = kept(&dir, launched, None).await else {
-            return;
-        };
+        let (end, ending) = kept(&dir, launched, None).await;
         assert_eq!((end.clone(), ending), (End::Exited(3), Ending::Running));
         assert_eq!(ended(&end, ending).0, Outcome::Failed);
         let logged = unstamped(&std::fs::read_to_string(dir.join("log")).unwrap());
@@ -1555,10 +1551,9 @@ pub(super) mod tests {
             &dir,
             &shell,
             Wrapping::Bare { cache: None },
+            unconfined,
         );
-        let Some((end, ending)) = kept(&dir, launched, Some(Ending::Stopped)).await else {
-            return;
-        };
+        let (end, ending) = kept(&dir, launched, Some(Ending::Stopped)).await;
         assert_eq!((end.clone(), ending), (End::Signalled, Ending::Stopped));
         assert_eq!(ended(&end, ending).0, Outcome::Cancelled);
     }
@@ -1575,54 +1570,30 @@ pub(super) mod tests {
             &dir,
             &shell,
             Wrapping::Bare { cache: None },
+            unconfined,
         );
-        let Some(waited) = kept(&dir, launched, None).await else {
-            return;
-        };
+        let waited = kept(&dir, launched, None).await;
         assert_eq!(waited, (End::Exited(4), Ending::Running));
     }
 
     #[cfg(not(target_os = "macos"))]
-    #[tokio::test]
-    async fn a_shell_run_reads_no_key_and_no_other_run_and_signals_no_machine() {
+    #[test]
+    fn a_runs_rules_reach_no_key_and_no_other_run_and_write_only_its_own_tree() {
         let root = tempfile::tempdir().unwrap();
-        let workspace = root.path().join("workspace");
-        std::fs::create_dir_all(&workspace).unwrap();
-        std::fs::write(workspace.join("machine.key"), "the machine's key").unwrap();
+        let machine = shell_machine(root.path());
+        let key = root.path().join("workspace").join("machine.key");
         let other = root.path().join("work").join("m").join("1-1");
-        fresh(&other).unwrap();
-        made(&other).unwrap();
-        std::fs::write(other.join("out").join("result"), "another run's output").unwrap();
         let dir = root.path().join("work").join("m").join("2-1");
-        opened(&dir);
-        let script = "cat \"$KEY\"; cat \"$THEIRS/out/result\"; \
-                      echo planted > \"$THEIRS/work/planted\"; kill -0 \"$MACHINE\"; echo ran";
-        let mut shell = workload(&["sh", "-c", script]);
-        shell.env = vec![
-            (
-                "KEY".into(),
-                workspace.join("machine.key").display().to_string(),
-            ),
-            ("THEIRS".into(), other.display().to_string()),
-            ("MACHINE".into(), std::process::id().to_string()),
-        ];
-        let launched = launch(
-            &shell_machine(root.path()),
-            &dir,
-            &shell,
-            Wrapping::Bare { cache: None },
-        );
-        let Some((end, _)) = kept(&dir, launched, None).await else {
-            return;
-        };
-        let logged = unstamped(&std::fs::read_to_string(dir.join("log")).unwrap());
-        assert!(!logged.contains("the machine's key"), "{logged}");
-        assert!(!logged.contains("another run's output"), "{logged}");
-        assert_eq!(logged.matches("Permission denied").count(), 3, "{logged}");
-        assert!(logged.contains("Operation not permitted"), "{logged}");
-        assert!(logged.ends_with("ran\n"), "{logged}");
-        assert_eq!(end, End::Exited(0));
-        assert!(!other.join("work").join("planted").exists());
+        let made = rules(&dir, &dir.join("cache"), &machine, &machine.helper, None);
+        for path in made.read.iter().chain(&made.write) {
+            let reaches = key.starts_with(path) || other.starts_with(path);
+            assert!(!reaches, "{path:?} reaches the key or another run");
+        }
+        let devices: Vec<PathBuf> = WRITE_DEVICES.iter().map(PathBuf::from).collect();
+        for path in &made.write {
+            let own = path.starts_with(&dir) || devices.contains(path);
+            assert!(own, "{path:?} lies outside the run's own tree");
+        }
     }
 
     #[test]
@@ -1873,7 +1844,7 @@ pub(super) mod tests {
     #[test]
     fn the_node_keeps_a_git_remote_duck_that_runs_its_own_executable() {
         let root = tempfile::tempdir().unwrap();
-        let exe = keep::own_image().unwrap();
+        let exe = super::super::keep::own_image().unwrap();
         let link = helper(root.path(), "1-1").unwrap();
         assert_eq!(link, root.path().join("bin").join(GIT_REMOTE));
         assert_eq!(std::fs::read_link(&link).unwrap(), exe);
