@@ -122,6 +122,25 @@ impl RMap {
         }
     }
 
+    /// Inserts every value of the inclusive range `[start, end]` at once, merging it with each
+    /// range it overlaps or touches as [Self::insert] does a value.
+    pub fn insert_range(&mut self, start: u64, end: u64) {
+        let touching: Vec<(u64, u64)> = self
+            .ranges
+            .range(..=end.saturating_add(1))
+            .rev()
+            .take_while(|&(_, &e)| e.saturating_add(1) >= start)
+            .map(|(&s, &e)| (s, e))
+            .collect();
+        let (mut start, mut end) = (start, end);
+        for (s, e) in touching {
+            self.ranges.remove(&s);
+            start = start.min(s);
+            end = end.max(e);
+        }
+        self.ranges.insert(start, end);
+    }
+
     /// Returns the range that contains the given value.
     pub fn get(&self, value: &u64) -> Option<(u64, u64)> {
         if let Some((&start, &end)) = self.ranges.range(..=value).next_back()

@@ -115,12 +115,6 @@ enum Verb {
     #[command(about = "run the node; a flag overrides the workspace's node.toml")]
     Run(Box<RunArgs>),
     #[command(
-        about = "write the block history this build keeps back into the archives an older \
-                 build reads; run it with the node stopped, before an older build starts on \
-                 this workspace"
-    )]
-    RestoreArchives,
-    #[command(
         about = "carry this stopped workspace across a contract bump that changes how blocks \
                  decode: at the announced roll height it is stamped for this binary's contract; \
                  behind it, it state-syncs from its source first; past it, it is refused. It \
@@ -1069,15 +1063,6 @@ fn execute(cli: Cli) -> Result<(), String> {
             hold.ended(end_of(&ran)).sentence()?;
             ran.map_err(Stopped::said)
         }
-        Verb::RestoreArchives => {
-            let _hold = workspace.hold(Holder::RestoreArchives).sentence()?;
-            Runner::new(runtime_config(&workspace)).start(|context| async move {
-                let restored = noded::restore_archives(context, &workspace).await;
-                let (blocks, summaries) = restored.sentence()?;
-                println!("wrote back {blocks} blocks and {summaries} summaries");
-                Ok(())
-            })
-        }
         #[cfg(unix)]
         Verb::Service(verb) => service::execute(&workspace, verb),
         #[cfg(unix)]
@@ -1642,7 +1627,6 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
         | Verb::Init { .. }
         | Verb::Enroll { .. }
         | Verb::Run(_)
-        | Verb::RestoreArchives
         | Verb::Blob(BlobVerb::Unpack)
         | Verb::Roll { .. }
         | Verb::Fork(ForkVerb::New { .. })

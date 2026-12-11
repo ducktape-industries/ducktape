@@ -40,7 +40,7 @@ use tokio::sync::watch;
 
 use crate::changes::Changes;
 use crate::endpoint::Endpoint;
-use crate::history::{Durability, History};
+use crate::history::History;
 use crate::live;
 use crate::mesh::{Mesh, Outbound, Tracker};
 use crate::pool::{self, Offer, Pooling};
@@ -608,10 +608,7 @@ async fn start<E: Context>(
         cadence,
     };
     let history_dir = workspace.dir().join(crate::history::DIR);
-    let carried =
-        crate::carry::carry_history(context.child("history"), &descriptor.network, &history_dir)
-            .await?;
-    let history = History::open(&history_dir, Durability::EachBlock)?;
+    let history = History::open(&history_dir)?;
     let seated = recorded_epochs(&node)?;
     let tip = node.tip()?;
     let root = node.host().root()?;
@@ -892,34 +889,13 @@ async fn start<E: Context>(
         state_lane,
         solo: solo_handle,
     });
-    let unrecorded = steered
-        .as_ref()
-        .map(|(marshal, _, _)| (marshal.anchor(), marshal.mailbox().clone()));
-    if let Some((first, archived)) = unrecorded {
-        let founding = tip.height == 0;
-        if let Anchor::Genesis(genesis) = first
-            && founding
-        {
-            daemon
-                .record_unrecorded(&node, genesis, genesis.digest(), None)
-                .await?;
-        }
-        let applied_unsummarized = carried
-            .unsummarized
-            .into_iter()
-            .filter(|height| *height <= tip.height);
-        for height in applied_unsummarized {
-            let asked = commonware_consensus::types::Height::new(height);
-            let block = archived.get_block(asked).await.ok_or_else(|| {
-                Error::Corrupt(format!(
-                    "block {height} is archived and marshal does not read it"
-                ))
-            })?;
-            let finalization = archived.get_finalization(asked).await;
-            daemon
-                .record_unrecorded(&node, &block, block.digest(), finalization)
-                .await?;
-        }
+    let first = steered.as_ref().map(|(marshal, _, _)| marshal.anchor());
+    if let Some(Anchor::Genesis(genesis)) = first
+        && tip.height == 0
+    {
+        daemon
+            .record_unrecorded(&node, genesis, genesis.digest(), None)
+            .await?;
     }
     let (marshal, consensus) = match steered {
         Some((marshal, membership, _)) => {

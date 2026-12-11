@@ -1,11 +1,9 @@
 mod anchor;
-mod archives;
 mod cadence;
 mod catchup;
 mod chain;
 mod elector;
 mod engine;
-mod gap;
 mod lanes;
 mod marshal;
 mod membership;
@@ -15,12 +13,10 @@ mod votes;
 use commonware_runtime::{BufferPooler, Clock, Metrics, Spawner, Storage};
 
 pub use anchor::Anchor;
-pub use archives::{Archives, ArchivesError};
 pub use cadence::{Cadence, CadenceError, Timeouts};
 pub use chain::{App, Chain, unapplied};
 pub use commonware_consensus::marshal::ancestry::Ancestry;
 pub use engine::{journals, proposer};
-pub use gap::CopyError;
 pub use lanes::{EngineChannels, EngineMux, MarshalLanes, channel};
 pub use marshal::{Certificate, Marshal, MarshalError, MarshalMailbox, Transport};
 pub use membership::{Error as MembershipError, Membership, Standing};

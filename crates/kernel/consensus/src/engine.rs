@@ -10,8 +10,9 @@ use commonware_cryptography::ed25519::PublicKey;
 use commonware_cryptography::sha256;
 use commonware_p2p::{Blocker, Receiver, Sender};
 use commonware_parallel::Sequential;
+use commonware_runtime::Handle;
 use commonware_runtime::buffer::paged::CacheRef;
-use commonware_runtime::{Handle, Storage};
+use commonware_storage::metadata::{self, Metadata};
 use commonware_utils::ordered::Set;
 use host::Tip;
 use node::Digest;
@@ -194,51 +195,90 @@ pub(crate) fn journal(partition: &str, epoch: u64) -> String {
     format!("{}{epoch}", journals(partition))
 }
 
-pub(crate) async fn sweep<E: Storage>(context: &E, partition: &str, from: u64, epoch: u64) -> u64 {
+const SWEPT: u8 = 0;
+
+pub(crate) type Swept<E> = Metadata<E, u8, u64>;
+
+pub(crate) async fn swept<E: Context>(context: E, partition: &str) -> Swept<E> {
+    Metadata::init(
+        context,
+        metadata::Config {
+            partition: format!("{partition}-votes-swept"),
+            codec_config: (),
+        },
+    )
+    .await
+    .expect("the vote journal sweep record opens")
+}
+
+pub(crate) async fn sweep<E: Context>(
+    context: &E,
+    partition: &str,
+    swept: Swept<E>,
+    epoch: u64,
+) -> Swept<E> {
+    let from = swept.get(&SWEPT).copied().unwrap_or(0);
     let kept = epoch.saturating_sub(1);
-    for number in from..kept {
-        match context.remove(&journal(partition, number), None).await {
-            Ok(()) | Err(commonware_runtime::Error::PartitionMissing(_)) => {}
+    let mut reached = from;
+    while reached < kept {
+        match context.remove(&journal(partition, reached), None).await {
+            Ok(()) | Err(commonware_runtime::Error::PartitionMissing(_)) => reached += 1,
             Err(error) => {
                 tracing::warn!(
                     target: "ducktape::consensus",
                     event = "journal_unremoved",
-                    epoch = number,
+                    epoch = reached,
                     %error,
                     reason = "store_failed",
                     "a finished epoch's vote journal was not removed"
                 );
-                return number;
+                break;
             }
         }
     }
-    kept.max(from)
+    if reached == from {
+        return swept;
+    }
+    swept
+        .put_sync(SWEPT, reached)
+        .await
+        .expect("the vote journal sweep record writes")
 }
 
 #[cfg(test)]
 mod tests {
-    use commonware_runtime::{Runner as _, Storage as _, deterministic};
+    use commonware_runtime::{Runner as _, Storage as _, Supervisor as _, deterministic};
 
-    use super::{journal, sweep};
+    use super::{SWEPT, journal, sweep, swept};
 
     async fn held(context: &deterministic::Context, epoch: u64) -> bool {
         context.scan(&journal("p", epoch)).await.is_ok()
     }
 
     #[test]
-    fn starting_an_epoch_removes_the_vote_journals_below_the_one_before_it() {
+    fn starting_an_epoch_removes_the_vote_journals_below_the_one_before_it_once() {
         deterministic::Runner::default().start(|context| async move {
             for epoch in [0, 1, 2, 4, 5, 6] {
                 let _ = context.open(&journal("p", epoch), b"j").await.unwrap();
             }
-            assert_eq!(sweep(&context, "p", 0, 6).await, 5);
+            let record = swept(context.child("first"), "p").await;
+            let record = sweep(&context, "p", record, 6).await;
             for epoch in [0, 1, 2, 4] {
                 assert!(!held(&context, epoch).await, "{epoch}");
             }
             for epoch in [5, 6] {
                 assert!(held(&context, epoch).await, "{epoch}");
             }
-            assert_eq!(sweep(&context, "p", 5, 7).await, 6);
+            drop(record);
+
+            let _ = context.open(&journal("p", 3), b"j").await.unwrap();
+            let record = swept(context.child("again"), "p").await;
+            assert_eq!(record.get(&SWEPT).copied(), Some(5));
+            let _record = sweep(&context, "p", record, 7).await;
+            assert!(
+                held(&context, 3).await,
+                "a reopened sweep starts where the last one got"
+            );
             assert!(!held(&context, 5).await);
             assert!(held(&context, 6).await);
         });

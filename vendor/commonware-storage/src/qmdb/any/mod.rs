@@ -244,12 +244,12 @@ where
 }
 
 /// What a persisted snapshot index held when its owner last took it
-/// ([`db::Db::take_persisted`]): the log size it was taken at, the active keys then, and each
-/// activity chunk by its index.
+/// ([`db::Db::take_persisted`]): the log size it was taken at, the active keys then, and every
+/// activity chunk the log holds, by its index in ascending order, read in one pass.
 pub struct Persisted<'a, const N: usize> {
     pub size: u64,
     pub active_keys: u64,
-    pub chunk: Box<dyn Fn(u64) -> Option<[u8; N]> + Send + 'a>,
+    pub chunks: Box<dyn Iterator<Item = (u64, [u8; N])> + Send + 'a>,
 }
 
 type PersistedIndex<F, T> = crate::index::persisted::Index<F, T>;

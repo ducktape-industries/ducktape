@@ -132,7 +132,7 @@
 //! The `replay` method supports fast reading of all unpruned items into memory.
 
 use super::{
-    blobs::{Blob, Blobs, Partition, Replay as BlobReplay, Writable},
+    blobs::{Blobs, Partition, Replay as BlobReplay, Writable},
     checkpoint::Checkpoint,
 };
 #[commonware_macros::stability(ALPHA)]
@@ -186,7 +186,7 @@ fn first_in_blob(pruning_boundary: u64, blob: u64, items_per_blob: u64) -> Resul
 /// The stream is split into one state per blob so replay can start at a mid-blob pruning boundary,
 /// stop at the journal's logical end, and avoid reading across blob files. `buffer` is a byte
 /// budget for each blob replay, not an item count.
-fn replay_stream<'a, B: RBlob, A: CodecFixedShared>(
+async fn replay_stream<'a, B: RBlob, A: CodecFixedShared>(
     blobs: &Blobs<'a, B>,
     bounds: Range<u64>,
     items_per_blob: NonZeroU64,
@@ -223,6 +223,7 @@ fn replay_stream<'a, B: RBlob, A: CodecFixedShared>(
                 .ok_or(Error::OffsetOverflow)?;
             let blob = blobs
                 .get(blob)
+                .await?
                 .expect("positions in bounds map to a retained blob");
 
             states.push(FixedReplayState::<B, A> {
@@ -435,10 +436,11 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
             return Self::complete_staged_clear(context, cfg, checkpoint, clear_target).await;
         }
 
-        // Open every blob in the active partition as a writer, then reconcile the pruning
-        // boundary: the checkpoint's hint and the oldest blob on disk can disagree after a
-        // crash mid-prune, and a mid-blob hint is honored only while it matches the oldest
-        // retained blob.
+        // Open the blobs from the one holding the last acknowledged item as writers: the
+        // checkpoint's watermark vouches for every blob below it, which stays closed until read.
+        // Then reconcile the pruning boundary: the checkpoint's hint and the oldest blob on disk
+        // can disagree after a crash mid-prune, and a mid-blob hint is honored only while it
+        // matches the oldest retained blob.
         let (blob_partition, names) = Partition::select(&context, &cfg.partition).await?;
         let partition = Partition::new(
             context.child("blobs"),
@@ -446,13 +448,17 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
             cfg.page_cache,
             cfg.write_buffer,
         );
-        let mut pending = partition.open_many(names).await?;
         let items_per_blob = cfg.items_per_blob.get();
-        let pruning_boundary = Self::recover_pruning_boundary(
-            checkpoint.boundary_hint(),
-            pending.keys().next().copied(),
-            items_per_blob,
-        )?;
+        let floor = checkpoint.watermark().unwrap_or(0);
+        let floor_blob = super::position_to_blob(floor, items_per_blob);
+        let open_from = super::position_to_blob(floor.saturating_sub(1), items_per_blob);
+        let (closed, mut pending) = partition.retain(names, open_from).await?;
+        let oldest = match closed.is_empty() {
+            true => pending.keys().next().copied(),
+            false => Some(closed.start),
+        };
+        let pruning_boundary =
+            Self::recover_pruning_boundary(checkpoint.boundary_hint(), oldest, items_per_blob)?;
 
         // Check the two newest blobs for interior holes before any resize. Only they can hold
         // non-durable data, and a crash during an in-flight fsync can lose an interior page while
@@ -463,8 +469,6 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
         // impossible there and any later damage surfaces lazily at read. Above the watermark,
         // first move the target below any hole and round it down to whole items so
         // `recover_bounds` sees only intact data.
-        let floor = checkpoint.watermark().unwrap_or(0);
-        let floor_blob = super::position_to_blob(floor, items_per_blob);
         let suspects: Vec<u64> = pending.keys().rev().take(2).copied().collect();
         for blob in suspects {
             if blob < floor_blob {
@@ -515,6 +519,7 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
             recovery_watermark,
             repair,
         } = Self::recover_bounds(
+            &closed,
             &pending,
             items_per_blob,
             pruning_boundary,
@@ -552,7 +557,7 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
         }
 
         // Seal every blob below the tail and assemble the blobs.
-        let blobs = Writable::recover(partition, pending, tail_blob).await?;
+        let blobs = Writable::recover(partition, closed, pending, tail_blob).await?;
 
         let metrics = Metrics::new(context);
         metrics.update(size, pruning_boundary, cfg.items_per_blob.get());
@@ -585,7 +590,7 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
             cfg.write_buffer,
         );
         let tail_blob = super::position_to_blob(clear_target, cfg.items_per_blob.get());
-        let blobs = Writable::recover(partition, BTreeMap::new(), tail_blob).await?;
+        let blobs = Writable::recover(partition, 0..0, BTreeMap::new(), tail_blob).await?;
         let checkpoint = checkpoint
             .finish_clear(cfg.items_per_blob.get(), clear_target)
             .await?;
@@ -608,13 +613,14 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
     /// that size is corruption. The caller persists the checkpoint before applying the returned
     /// repair (see comment at the call site).
     fn recover_bounds(
+        closed: &Range<u64>,
         pending: &BTreeMap<u64, Writer<E::Blob>>,
         items_per_blob: u64,
         pruning_boundary: u64,
         watermark_hint: Option<u64>,
     ) -> Result<RecoveredBounds, Error> {
         let (size, repair) =
-            Self::recover_by_walking_lengths(pending, items_per_blob, pruning_boundary)?;
+            Self::recover_by_walking_lengths(closed, pending, items_per_blob, pruning_boundary)?;
 
         let recovery_watermark = match watermark_hint {
             Some(watermark) if watermark > size => {
@@ -700,22 +706,26 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
         }
     }
 
-    /// Classify a blob's untrusted on-disk length against its capacity. A missing blob counts
-    /// as zero length, surfacing as a gap.
+    /// Classify a blob's untrusted on-disk length against its capacity. A closed blob lies below
+    /// the watermark's, which vouches that it is full. A missing blob counts as zero length,
+    /// surfacing as a gap.
     fn classify_fill(
+        closed: &Range<u64>,
         pending: &BTreeMap<u64, Writer<E::Blob>>,
         items_per_blob: u64,
         pruning_boundary: u64,
         blob: u64,
     ) -> Result<BlobFill, Error> {
-        let len = pending
-            .get(&blob)
-            .map_or(0, |writer| writer.size() / Self::CHUNK_SIZE_U64);
         // A blob's capacity is `items_per_blob`, unless the pruning boundary falls mid-blob
         // (from `init_at_size`), in which case the skipped prefix reduces it.
         let start = super::blob_first_position(blob, items_per_blob)?;
         let skipped = pruning_boundary.saturating_sub(start).min(items_per_blob);
         let capacity = items_per_blob - skipped;
+        let len = match pending.get(&blob) {
+            Some(writer) => writer.size() / Self::CHUNK_SIZE_U64,
+            None if closed.contains(&blob) => capacity,
+            None => 0,
+        };
         Ok(match len.cmp(&capacity) {
             std::cmp::Ordering::Less => BlobFill::Short { len },
             std::cmp::Ordering::Equal => BlobFill::Full { len },
@@ -730,12 +740,21 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
     /// lengths are untrusted disk state. The returned size is chunk-exact and the retained
     /// prefix is contiguous.
     fn recover_by_walking_lengths(
+        closed: &Range<u64>,
         pending: &BTreeMap<u64, Writer<E::Blob>>,
         items_per_blob: u64,
         pruning_boundary: u64,
     ) -> Result<(u64, Option<u64>), Error> {
-        let oldest = pending.keys().next().copied();
-        let newest = pending.keys().next_back().copied();
+        let (oldest, newest) = match closed.is_empty() {
+            true => (
+                pending.keys().next().copied(),
+                pending.keys().next_back().copied(),
+            ),
+            false => (
+                Some(closed.start),
+                pending.keys().next_back().copied().or(Some(closed.end - 1)),
+            ),
+        };
 
         let (Some(oldest), Some(newest)) = (oldest, newest) else {
             return Ok((pruning_boundary, None));
@@ -743,7 +762,8 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
 
         let mut size = pruning_boundary;
         for blob in oldest..=newest {
-            let fill = Self::classify_fill(pending, items_per_blob, pruning_boundary, blob)?;
+            let fill =
+                Self::classify_fill(closed, pending, items_per_blob, pruning_boundary, blob)?;
             match fill {
                 // Complete: count its items and keep walking.
                 BlobFill::Full { len } => {
@@ -1448,6 +1468,7 @@ impl<E: Context, A: CodecFixedShared> Reader<'_, E, A> {
             let blob = self
                 .blobs
                 .get(blob_num)
+                .await?
                 .expect("positions in bounds map to a retained blob");
             let (buf, rest) = remaining_buf.split_at_mut(group.len() * A::SIZE);
             remaining_buf = rest;
@@ -1475,17 +1496,13 @@ impl<E: Context, A: CodecFixedShared> Reader<'_, E, A> {
         Ok(result)
     }
 
-    /// Resolve `pos` to its blob and byte offset within the blob.
-    fn locate(&self, pos: u64) -> Result<(Blob<'_, E::Blob>, u64), Error> {
+    /// Resolve `pos` to its blob index and byte offset within the blob.
+    fn locate(&self, pos: u64) -> Result<(u64, u64), Error> {
         self.validate_readable(pos)?;
         let items_per_blob = self.items_per_blob.get();
         let blob = super::position_to_blob(pos, items_per_blob);
         let pos_in_blob = pos - first_in_blob(self.bounds.start, blob, items_per_blob)?;
         let offset = Inner::<E, A>::items_to_bytes(pos_in_blob)?;
-        let blob = self
-            .blobs
-            .get(blob)
-            .expect("position in bounds maps to a retained blob");
         Ok((blob, offset))
     }
 
@@ -1530,7 +1547,7 @@ impl<E: Context, A: CodecFixedShared> Reader<'_, E, A> {
             let Ok((blob_num, blob_offsets)) = self.locate_group(group) else {
                 continue;
             };
-            let Some(blob) = self.blobs.get(blob_num) else {
+            let Some(blob) = self.blobs.cached(blob_num) else {
                 continue;
             };
             let buf = &mut buf[..group.len() * A::SIZE];
@@ -1574,6 +1591,11 @@ impl<E: Context, A: CodecFixedShared> super::Contiguous for Reader<'_, E, A> {
 
         let _timer = self.metrics.read_timer();
         let (blob, offset) = self.locate(pos)?;
+        let blob = self
+            .blobs
+            .get(blob)
+            .await?
+            .expect("position in bounds maps to a retained blob");
         self.metrics.cache_misses.inc();
         let bufs = blob.read_at(offset, A::SIZE).await?;
         let item = A::decode(bufs.coalesce()).map_err(Error::Codec)?;
@@ -1593,7 +1615,12 @@ impl<E: Context, A: CodecFixedShared> super::Contiguous for Reader<'_, E, A> {
     fn try_read_sync(&self, pos: u64) -> Option<A> {
         let mut buf = vec![0u8; A::SIZE];
         let item = match self.locate(pos) {
-            Ok((blob, offset)) if blob.try_read_sync_into(&mut buf, offset) => {
+            Ok((blob, offset))
+                if self
+                    .blobs
+                    .cached(blob)
+                    .is_some_and(|blob| blob.try_read_sync_into(&mut buf, offset)) =>
+            {
                 A::decode(&buf[..]).ok()
             }
             _ => None,
@@ -1623,6 +1650,7 @@ impl<E: Context, A: CodecFixedShared> super::Contiguous for Reader<'_, E, A> {
             buffer,
             read_options,
         )
+        .await
     }
 }
 
@@ -1664,6 +1692,7 @@ impl<E: Context, A: CodecFixedShared> super::Contiguous for Inner<E, A> {
             buffer,
             read_options,
         )
+        .await
     }
 }
 

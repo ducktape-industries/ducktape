@@ -67,21 +67,33 @@ impl Rows {
         }))
     }
 
-    pub fn chunk(&self, n: u64) -> Option<Chunk> {
-        let row = self
-            .storage
-            .row(&self.key(CHUNK, n))
-            .expect("the store reads a commitment's activity chunk");
-        row.and_then(|row| Chunk::try_from(row.as_slice()).ok())
-    }
-
-    pub fn persisted(&self, header: Header) -> Persisted<'static, BITMAP_CHUNK_BYTES> {
-        let rows = self.clone();
-        Persisted {
+    pub fn persisted(&self, header: Header) -> Result<Persisted<'static, BITMAP_CHUNK_BYTES>> {
+        let chunks = self.chunks(header.pruned_chunks)?;
+        Ok(Persisted {
             size: header.size,
             active_keys: header.active_keys,
-            chunk: Box::new(move |n| rows.chunk(n)),
-        }
+            chunks: Box::new(chunks.into_iter()),
+        })
+    }
+
+    fn chunks(&self, from: u64) -> Result<Vec<(u64, Chunk)>> {
+        let mut end = self.prefix.clone();
+        end.push(CHUNK + 1);
+        let at = self.prefix.len() + 1;
+        self.storage
+            .rows(&self.key(CHUNK, from), &end)?
+            .map(|row| {
+                let (key, value) = row?;
+                let index = key
+                    .get(at..)
+                    .and_then(|index| <[u8; 8]>::try_from(index).ok())
+                    .map(u64::from_be_bytes);
+                let chunk = Chunk::try_from(value.as_slice()).ok();
+                index.zip(chunk).ok_or_else(|| {
+                    Error::Corrupt("a commitment's activity chunk row does not read".into())
+                })
+            })
+            .collect()
     }
 
     /// Writes what a commit changed since `last` in one batch, so the header and the rows it

@@ -90,25 +90,36 @@ impl<const N: usize> Shared<N> {
     }
 }
 
-/// The bitmap of `size` bits pruned to `pruned_chunks` that `chunk` holds, each chunk as
-/// [`Shared::packed`] packed it. None when `chunk` lacks one.
+/// The bitmap of `size` bits pruned to `pruned_chunks` that `chunks` hold in order, each by its
+/// index as [`Shared::packed`] packed it, which is the bitmap's own chunk layout: a whole chunk is
+/// pushed as it is. Chunks below `pruned_chunks`, kept before the log pruned past them, are passed
+/// over. None when `chunks` skips or lacks one.
 pub(crate) fn unpacked<const N: usize>(
     pruned_chunks: u64,
     size: u64,
-    chunk: &dyn Fn(u64) -> Option<[u8; N]>,
+    chunks: impl Iterator<Item = (u64, [u8; N])>,
 ) -> Option<bitmap::Prunable<N>> {
+    let mut chunks = chunks.skip_while(|(index, _)| *index < pruned_chunks);
     let bits = bitmap::Prunable::<N>::CHUNK_SIZE_BITS;
     let mut unpacked =
         bitmap::Prunable::<N>::new_with_pruned_chunks(pruned_chunks as usize).ok()?;
-    let mut at = pruned_chunks * bits;
-    while at < size {
-        let packed = chunk(at / bits)?;
-        let end = (at / bits + 1) * bits;
-        for location in at..end.min(size) {
-            let bit = location % bits;
-            unpacked.push(packed[(bit / 8) as usize] & (1 << (bit % 8)) != 0);
+    let whole = size / bits;
+    for expected in pruned_chunks..whole {
+        let (index, chunk) = chunks.next()?;
+        if index != expected {
+            return None;
         }
-        at = end;
+        unpacked.push_chunk(&chunk);
+    }
+    let rest = size % bits;
+    if rest > 0 && whole >= pruned_chunks {
+        let (index, chunk) = chunks.next()?;
+        if index != whole {
+            return None;
+        }
+        for bit in 0..rest {
+            unpacked.push(bitmap::Prunable::<N>::get_bit_from_chunk(&chunk, bit));
+        }
     }
     Some(unpacked)
 }

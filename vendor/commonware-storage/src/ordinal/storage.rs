@@ -1,5 +1,5 @@
 use super::{Config, Error};
-use crate::{Context, rmap::RMap};
+use crate::{Context, Opening, rmap::RMap};
 use commonware_codec::{CodecFixed, FixedSize, Read, ReadExt, Write as CodecWrite};
 use commonware_cryptography::{Crc32, crc32};
 use commonware_formatting::hex;
@@ -9,10 +9,11 @@ use commonware_runtime::{
     telemetry::metrics::{Counter, MetricsExt as _},
 };
 use commonware_utils::bitmap::BitMap;
-use futures::future::try_join_all;
+use futures::{FutureExt as _, future::try_join_all};
 use std::{
-    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    collections::{BTreeMap, BTreeSet},
     marker::PhantomData,
+    sync::{Arc, OnceLock},
 };
 use tracing::{debug, warn};
 
@@ -79,14 +80,39 @@ where
     }
 }
 
+/// A section's blob: open, or closed until a read or a write first opens it.
+struct Section<B: Blob> {
+    opening: Opening<(B, u64)>,
+    blob: OnceLock<Write<B>>,
+}
+
+impl<B: Blob> Section<B> {
+    fn opened(blob: Write<B>) -> Self {
+        Self {
+            opening: Opening::closed(),
+            blob: OnceLock::from(blob),
+        }
+    }
+
+    fn closed() -> Self {
+        Self {
+            opening: Opening::closed(),
+            blob: OnceLock::new(),
+        }
+    }
+}
+
 /// The store's state, boxed so the public [Ordinal] handle stays pointer-sized.
 struct Inner<E: Context, V: CodecFixed<Cfg = ()>> {
     // Configuration and context
     context: E,
     config: Config,
 
+    // Opens a closed section's blob, owned by the open it starts
+    opener: Arc<E>,
+
     // Index blobs for storing key records
-    blobs: BTreeMap<u64, Write<E::Blob>>,
+    blobs: BTreeMap<u64, Section<E::Blob>>,
 
     // RMap for interval tracking
     intervals: RMap,
@@ -128,13 +154,23 @@ impl<E: Context, V: CodecFixed<Cfg = ()>> Inner<E, V> {
             }
         };
 
-        // Open all blobs and check for partial records
+        // Open every blob its committed bits do not mark full and check it for partial records:
+        // a full section stays closed until a read or a write opens it
+        let mut closed = BTreeSet::new();
         for name in stored_blobs {
-            let (blob, mut len) = context.open(&config.partition, &name).await?;
-            let index = match name.try_into() {
+            let index = match name.as_slice().try_into() {
                 Ok(index) => u64::from_be_bytes(index),
-                Err(nm) => Err(Error::InvalidBlobName(hex(&nm)))?,
+                Err(_) => Err(Error::InvalidBlobName(hex(&name)))?,
             };
+            let full = bits
+                .as_ref()
+                .and_then(|bits| bits.get(&index))
+                .is_some_and(|bits| bits.is_none());
+            if full {
+                closed.insert(index);
+                continue;
+            }
+            let (blob, mut len) = context.open(&config.partition, &name).await?;
 
             // Check if blob size is aligned to record size
             if bits.is_some() && len % record_size != 0 {
@@ -211,6 +247,13 @@ impl<E: Context, V: CodecFixed<Cfg = ()>> Inner<E, V> {
                     continue;
                 }
 
+                if bits.is_none() && closed.contains(section) {
+                    let first = section * items_per_blob;
+                    intervals.insert_range(first, first + items_per_blob - 1);
+                    items += items_per_blob;
+                    continue;
+                }
+
                 let Some((_, size)) = blobs.get(section) else {
                     return Err(Error::MissingRecord(section * items_per_blob));
                 };
@@ -251,11 +294,10 @@ impl<E: Context, V: CodecFixed<Cfg = ()>> Inner<E, V> {
         let blobs = blobs
             .into_iter()
             .map(|(index, (blob, len))| {
-                (
-                    index,
-                    Write::from_pooler(&context, blob, len, config.write_buffer),
-                )
+                let blob = Write::from_pooler(&context, blob, len, config.write_buffer);
+                (index, Section::opened(blob))
             })
+            .chain(closed.into_iter().map(|index| (index, Section::closed())))
             .collect();
 
         // Initialize metrics
@@ -266,6 +308,7 @@ impl<E: Context, V: CodecFixed<Cfg = ()>> Inner<E, V> {
         let pruned = context.counter("pruned", "Number of pruned blobs");
 
         Ok(Self {
+            opener: Arc::new(context.child("opener")),
             context,
             config,
             blobs,
@@ -287,22 +330,23 @@ impl<E: Context, V: CodecFixed<Cfg = ()>> Inner<E, V> {
         // Check if blob exists
         let items_per_blob = self.config.items_per_blob.get();
         let section = index / items_per_blob;
-        if let Entry::Vacant(entry) = self.blobs.entry(section) {
+        let slot = self.blobs.entry(section).or_insert_with(Section::closed);
+        if slot.blob.get().is_none() {
             let (blob, len) = self
                 .context
                 .open(&self.config.partition, &section.to_be_bytes())
                 .await?;
-            entry.insert(Write::from_pooler(
+            let _ = slot.blob.set(Write::from_pooler(
                 &self.context,
                 blob,
                 len,
                 self.config.write_buffer,
             ));
-            debug!(section, "created blob");
+            debug!(section, "opened blob");
         }
 
         // Write the value to the blob
-        let blob = self.blobs.get_mut(&section).unwrap();
+        let blob = slot.blob.get_mut().expect("the section's blob is open");
         let offset = (index % items_per_blob) * Record::<V>::SIZE as u64;
         blob.write_at(offset, Record::encode(&value)).await?;
         self.pending.insert(section);
@@ -325,7 +369,7 @@ impl<E: Context, V: CodecFixed<Cfg = ()>> Inner<E, V> {
         // Read from disk
         let items_per_blob = self.config.items_per_blob.get();
         let section = index / items_per_blob;
-        let blob = self.blobs.get(&section).unwrap();
+        let blob = self.open(section).await?;
         let offset = (index % items_per_blob) * Record::<V>::SIZE as u64;
         let read_buf = blob.read_at(offset, Record::<V>::SIZE).await?.coalesce();
 
@@ -333,6 +377,28 @@ impl<E: Context, V: CodecFixed<Cfg = ()>> Inner<E, V> {
         let value =
             Record::<V>::decode_valid(read_buf.as_ref()).ok_or(Error::InvalidRecord(index))?;
         Ok(Some(value))
+    }
+
+    /// The section's blob, opened once by its first reader when it is closed.
+    async fn open(&self, section: u64) -> Result<&Write<E::Blob>, Error> {
+        let slot = self
+            .blobs
+            .get(&section)
+            .expect("an indexed record's section is held");
+        if let Some(blob) = slot.blob.get() {
+            return Ok(blob);
+        }
+        let (blob, len) = slot
+            .opening
+            .open(|| {
+                let opener = self.opener.clone();
+                let partition = self.config.partition.clone();
+                async move { opener.open(&partition, &section.to_be_bytes()).await }.boxed()
+            })
+            .await?;
+        Ok(slot
+            .blob
+            .get_or_init(|| Write::from_pooler(&self.context, blob, len, self.config.write_buffer)))
     }
 
     /// See [Ordinal::has].
@@ -421,7 +487,8 @@ impl<E: Context, V: CodecFixed<Cfg = ()>> Inner<E, V> {
             .blobs
             .iter_mut()
             .filter(|(section, _)| self.pending.contains(section))
-            .map(|(_, blob)| blob.sync())
+            .filter_map(|(_, slot)| slot.blob.get_mut())
+            .map(|blob| blob.sync())
             .collect();
         try_join_all(futures).await?;
 

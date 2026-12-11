@@ -13,7 +13,7 @@ use node::Settled;
 use crate::anchor::Anchor;
 use crate::catchup::{self, Signal};
 use crate::chain::{Chain, Opening, required_after};
-use crate::engine::{Engine, Epoch, floor, sweep};
+use crate::engine::{Engine, Epoch, Swept, floor, sweep, swept};
 use crate::lanes::{EngineMux, Lanes};
 use crate::marshal::{Marshal, MarshalMailbox, Reports};
 use crate::roster::{Roster, validators_of};
@@ -38,7 +38,7 @@ pub enum Standing {
     Follower,
 }
 
-pub struct Membership<E, S: Sender, R: Receiver, B, C> {
+pub struct Membership<E: Context, S: Sender, R: Receiver, B, C> {
     context: E,
     partition: String,
     network: Network,
@@ -50,12 +50,12 @@ pub struct Membership<E, S: Sender, R: Receiver, B, C> {
     chain: C,
     votes: Votes,
     engine: Option<Engine>,
-    swept: u64,
+    swept: Option<Swept<E>>,
     seats: mpsc::UnboundedSender<Signal>,
     catch_up: Handle<()>,
 }
 
-impl<E, S: Sender, R: Receiver, B, C> Drop for Membership<E, S, R, B, C> {
+impl<E: Context, S: Sender, R: Receiver, B, C> Drop for Membership<E, S, R, B, C> {
     fn drop(&mut self) {
         self.catch_up.abort();
     }
@@ -101,7 +101,7 @@ where
             chain,
             votes: Votes::default(),
             engine: None,
-            swept: 0,
+            swept: None,
             seats,
             catch_up,
         }
@@ -166,7 +166,11 @@ where
             .ok_or(Error::Floor { epoch })?;
         let lanes = self.lanes.register(epoch).await;
         self.engine = None;
-        self.swept = sweep(&self.context, &self.partition, self.swept, epoch).await;
+        let record = match self.swept.take() {
+            Some(record) => record,
+            None => swept(self.context.child("swept"), &self.partition).await,
+        };
+        self.swept = Some(sweep(&self.context, &self.partition, record, epoch).await);
         self.votes.seat(scheme.participants());
         self.engine = Some(Engine::start(
             self.context.child("engine").with_attribute("epoch", epoch),

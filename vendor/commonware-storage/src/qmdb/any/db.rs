@@ -973,7 +973,7 @@ where
         ));
     }
     let Some(mut activity) =
-        crate::qmdb::bitmap::unpacked::<N>(pruned_chunks, persisted.size, &*persisted.chunk)
+        crate::qmdb::bitmap::unpacked::<N>(pruned_chunks, persisted.size, persisted.chunks)
     else {
         return Err(crate::qmdb::Error::DataCorrupted(
             "a persisted index lacks an activity chunk its log holds",

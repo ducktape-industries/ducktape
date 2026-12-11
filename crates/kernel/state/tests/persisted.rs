@@ -17,6 +17,7 @@ use tracing_subscriber::layer::{Context, Layer, SubscriberExt as _};
 const APP: &str = "app";
 const OTHER: &str = "other";
 const BLOCKS: u64 = 40;
+const SPANNING: u64 = 600;
 
 fn keys(program: &str, height: u64) -> BTreeMap<Vec<u8>, Slot> {
     (0..16u64)
@@ -215,5 +216,36 @@ fn a_reopen_removes_the_index_dump_an_earlier_build_kept_beside_the_log() {
                 .await
                 .is_ok_and(|names| !names.is_empty())
         );
+    });
+}
+
+#[test]
+fn a_reopened_commitment_reads_what_its_oldest_log_blobs_hold() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    deterministic::Runner::default().start(|context| async move {
+        let storage = Storage::open(dir).unwrap();
+        let early = BTreeMap::from([(b"early".to_vec(), Some(b"kept".to_vec()))]);
+        let (mut commitment, _) =
+            Commitment::reopen(context.child("first"), "c", Rows::of(&storage, "c"))
+                .await
+                .unwrap();
+        commitment.keep_until_held();
+        commitment.apply(0, &early).await.unwrap();
+        for height in 1..SPANNING {
+            commitment.apply(height, &keys(APP, height)).await.unwrap();
+        }
+        let root = commitment.root().unwrap();
+        let entries = commitment.entries().await.unwrap();
+        drop(commitment);
+
+        let (commitment, reopened) =
+            Commitment::reopen(context.child("second"), "c", Rows::of(&storage, "c"))
+                .await
+                .unwrap();
+        assert_eq!(reopened, Reopened::Persisted);
+        assert_eq!(commitment.root().unwrap(), root);
+        assert_eq!(entries.get(b"early".as_slice()), Some(&b"kept".to_vec()));
+        assert_eq!(commitment.entries().await.unwrap(), entries);
     });
 }

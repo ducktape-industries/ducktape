@@ -1,6 +1,5 @@
 mod activity;
 mod blocks;
-mod carry;
 mod catalog;
 mod census;
 mod changes;
@@ -63,7 +62,6 @@ use node::{Checked, Preconfirm, Source, Taken};
 use tokio::sync::watch;
 
 pub use ::halo_lane::LANE as HALO_LANE;
-pub use carry::{Carry, carry_history, restore_archives, restore_history};
 pub use config::{
     ArtifactSettings, ConsensusSettings, CpuList, DEFAULT_HTTP, DEFAULT_LOG, LightSettings,
     LoadSettings, NodeConfig, Resolve, Settings, permits,
@@ -144,8 +142,6 @@ pub enum Error {
     Blob(#[from] blob::Error),
     #[error(transparent)]
     Sync(#[from] statesync::Error),
-    #[error(transparent)]
-    Archives(#[from] consensus::ArchivesError),
     #[error(transparent)]
     Store(#[from] fluent31::Error),
     #[error(transparent)]

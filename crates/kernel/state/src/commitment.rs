@@ -432,7 +432,7 @@ where
         let (db, header, reopened) = match rows.header()? {
             Some(header) => {
                 let backing: Box<dyn Backing> = Box::new(rows.clone());
-                let kept = Some((backing, rows.persisted(header)));
+                let kept = Some((backing, rows.persisted(header)?));
                 let (db, _) = qmdb::any::init_persisted(context, config, kept).await?;
                 (db, header, Reopened::Persisted)
             }

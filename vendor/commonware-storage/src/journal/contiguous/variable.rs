@@ -543,7 +543,7 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
     fn try_read_frame_sync(&self, position: u64, offset: u64, buf: &mut Vec<u8>) -> Option<V> {
         let blob = self
             .data
-            .get(position_to_blob(position, self.items_per_blob.get()))?;
+            .cached(position_to_blob(position, self.items_per_blob.get()))?;
         let remaining = blob.size().checked_sub(offset)?;
         let header_len = usize::try_from(remaining.min(MAX_U32_VARINT_SIZE as u64)).ok()?;
         if header_len == 0 {
@@ -625,6 +625,7 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
                 let blob_handle = self
                     .data
                     .get(blob)
+                    .await?
                     .expect("positions in bounds map to a retained blob");
                 let offset = if blob == start_blob { start_offset } else { 0 };
 
@@ -698,6 +699,7 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
             let blob_handle = self
                 .data
                 .get(blob)
+                .await?
                 .expect("positions in bounds map to a retained blob");
             // Consecutive positions are byte-adjacent frames, so each next offset gives the
             // previous frame's encoded length.
@@ -811,7 +813,7 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
             let group = &extents[group_start..group_end];
             group_start = group_end;
 
-            let Some(blob) = self.data.get(blob_num) else {
+            let Some(blob) = self.data.cached(blob_num) else {
                 continue;
             };
             let ranges: Vec<(u64, usize)> = group
@@ -989,6 +991,7 @@ impl<E: Context, V: CodecShared> super::Contiguous for Reader<'_, E, V> {
         let blob = self
             .data
             .get(position_to_blob(position, self.items_per_blob.get()))
+            .await?
             .expect("position in bounds maps to a retained blob");
         self.metrics.cache_misses.inc();
         let item = self.read_at_offset(&blob, offset).await?;
@@ -1069,12 +1072,15 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
             cfg.page_cache,
             cfg.write_buffer,
         );
-        let mut pending = partition.open_all().await?;
-
         // Acknowledged floor: every position below it was covered by a completed data fsync
-        // (the pruning boundary covers a watermark gone stale after a prune).
+        // (the pruning boundary covers a watermark gone stale after a prune). The blobs below the
+        // one holding the last acknowledged item stay closed until read.
         let floor = offsets.recovery_watermark().max(offsets.pruning_boundary());
         let floor_blob = position_to_blob(floor, items_per_blob);
+        let open_from = position_to_blob(floor.saturating_sub(1), items_per_blob);
+        let (closed, mut pending) = partition
+            .retain(partition.names().await?, open_from)
+            .await?;
 
         // Check the two newest blobs for interior holes. Only they can hold non-durable data
         // (each rollover fsyncs the just-sealed blob and awaits the previous rollover's fsync),
@@ -1125,6 +1131,7 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
         // Validate and align the offsets journal to match the data blobs.
         let (offsets, bounds) = Self::align(
             &partition,
+            &closed,
             &mut pending,
             Box::new(offsets),
             items_per_blob,
@@ -1136,7 +1143,7 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
 
         // Seal every blob below the tail and assemble the blobs.
         let tail_blob = position_to_blob(bounds.end, items_per_blob);
-        let blobs = Writable::recover(partition, pending, tail_blob).await?;
+        let blobs = Writable::recover(partition, closed, pending, tail_blob).await?;
 
         // `align` synced any repaired or adopted data before `offsets.sync()`, and
         // `Writable::recover` awaited an fsync of every blob it sealed, so init leaves no
@@ -1205,6 +1212,7 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
         );
         let blobs = Writable::recover(
             partition,
+            0..0,
             BTreeMap::new(),
             position_to_blob(size, items_per_blob),
         )
@@ -1694,6 +1702,7 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
     /// Returns the recovered bounds (`pruning_boundary..size`).
     async fn align(
         partition: &Partition<E>,
+        closed: &Range<u64>,
         pending: &mut BTreeMap<u64, Writer<E::Blob>>,
         mut offsets: Box<fixed::Inner<E, u64>>,
         items_per_blob: u64,
@@ -1731,6 +1740,15 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
             }
         }
 
+        // A closed blob lies below the one holding the last acknowledged item, so that one holds
+        // items: none does only when acknowledged data is gone.
+        if newest_blob.is_none() && !closed.is_empty() {
+            return Err(Error::Corruption(format!(
+                "no blob from {} holds an item the watermark acknowledges",
+                closed.end
+            )));
+        }
+
         // The tail blob (where the next append lands) is one past the newest full blob, the
         // newest partial blob, or the oldest blob when empty (resolved by `align_empty`). Any
         // blob above it is an empty crash artifact; the loop below removes them.
@@ -1755,7 +1773,10 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
         // Align pruning state at the blob level. After alignment, the offsets journal starts in
         // the oldest data blob; a mid-blob offsets start (from `init_at_size`) is valid within
         // the same blob.
-        let oldest_blob = *pending.keys().next().expect("pending is non-empty");
+        let oldest_blob = match closed.is_empty() {
+            true => *pending.keys().next().expect("pending is non-empty"),
+            false => closed.start,
+        };
         let data_oldest_pos = blob_first_position(oldest_blob, items_per_blob)?;
         {
             let offsets_bounds = offsets.pruning_boundary()..offsets.size();

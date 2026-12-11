@@ -167,6 +167,17 @@ impl Storage {
         Ok(self.db().get(key)?)
     }
 
+    pub(crate) fn rows(
+        &self,
+        from: &[u8],
+        to: &[u8],
+    ) -> Result<impl Iterator<Item = Result<(Vec<u8>, Vec<u8>)>> + use<>> {
+        Ok(self
+            .db()
+            .iter(Some(from), Some(to), false)?
+            .map(|row| Ok(row?)))
+    }
+
     pub(crate) fn write_rows(
         &self,
         puts: Vec<(Vec<u8>, Vec<u8>)>,

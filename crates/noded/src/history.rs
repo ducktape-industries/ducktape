@@ -30,12 +30,6 @@ pub(crate) struct Row {
     pub(crate) payloads: Vec<Vec<u8>>,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum Durability {
-    EachBlock,
-    AtClose,
-}
-
 #[derive(Clone)]
 pub(crate) struct History {
     db: Arc<Db>,
@@ -43,13 +37,9 @@ pub(crate) struct History {
 }
 
 impl History {
-    pub(crate) fn open(dir: &Path, durability: Durability) -> Result<History> {
-        let sync = match durability {
-            Durability::EachBlock => SyncMode::Always,
-            Durability::AtClose => SyncMode::Never,
-        };
+    pub(crate) fn open(dir: &Path) -> Result<History> {
         let options = Options {
-            sync,
+            sync: SyncMode::Always,
             wasm_enabled: false,
             compression: Compression::Lz4,
             max_key_size: usize::MAX,
@@ -109,24 +99,6 @@ impl History {
         let lowest = forgot.map_or(lowest, |below| lowest.max(below + 1));
         self.span.store(Some(Arc::new((lowest, newest))));
         Ok(())
-    }
-
-    pub(crate) fn forget_below(&self, floor: u64) -> Result<u64> {
-        let Some((lowest, _)) = self.span() else {
-            return Ok(0);
-        };
-        let mut forgotten = 0;
-        for height in lowest..floor {
-            let mut batch = WriteBatch::new();
-            if self.forgetting(&mut batch, height)? {
-                self.db.write(batch)?;
-                forgotten += 1;
-            }
-        }
-        if forgotten > 0 {
-            self.span.store(spanned(&self.db)?.map(Arc::new));
-        }
-        Ok(forgotten)
     }
 
     fn forgetting(&self, batch: &mut WriteBatch, height: u64) -> Result<bool> {
@@ -286,7 +258,7 @@ mod tests {
     #[test]
     fn a_kept_block_reads_back_by_height_id_tx_and_payload_and_a_tx_keeps_its_first_landing() {
         let dir = tempfile::tempdir().unwrap();
-        let history = History::open(dir.path(), Durability::EachBlock).unwrap();
+        let history = History::open(dir.path()).unwrap();
         assert_eq!(history.span(), None);
         history.keep(row(4, vec![[1; 32], [2; 32]])).unwrap();
         history.keep(row(5, vec![[2; 32], [3; 32]])).unwrap();
@@ -302,14 +274,14 @@ mod tests {
         assert!(!history.has(6).unwrap());
         history.close().unwrap();
         drop(history);
-        let reopened = History::open(dir.path(), Durability::EachBlock).unwrap();
+        let reopened = History::open(dir.path()).unwrap();
         assert_eq!(reopened.span(), Some((4, 5)));
     }
 
     #[test]
     fn the_writer_keeps_a_block_while_a_reader_holds_a_version_mid_read() {
         let dir = tempfile::tempdir().unwrap();
-        let history = History::open(dir.path(), Durability::EachBlock).unwrap();
+        let history = History::open(dir.path()).unwrap();
         history.keep(row(0, vec![[1; 32]])).unwrap();
         history.keep(row(1, vec![[2; 32]])).unwrap();
         let reader = history.clone();

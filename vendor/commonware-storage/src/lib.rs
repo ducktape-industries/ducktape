@@ -33,6 +33,9 @@ commonware_macros::stability_scope!(BETA, cfg(feature = "std") {
         futures::future::BoxFuture<'static, Result<(), commonware_runtime::Error>>,
     >;
 
+    mod opening;
+    pub(crate) use opening::Opening;
+
     pub mod archive;
     pub mod freezer;
     pub mod index;

@@ -192,7 +192,7 @@ where
         store.commitments = store
             .open_commitments(programs.into_iter().collect(), fresh)
             .await?;
-        store.reconcile().await?;
+        Box::pin(store.reconcile()).await?;
         Ok(store)
     }
 
@@ -549,7 +549,7 @@ where
         Commitment::destroy(context.child("fresh"), name).await?;
         rows.clear()?;
     }
-    let (commitment, reopened) = Commitment::reopen(context, name, rows).await?;
+    let (commitment, reopened) = Box::pin(Commitment::reopen(context, name, rows)).await?;
     let elapsed = clock.current().duration_since(started).unwrap_or_default();
     tracing::info!(
         target: "ducktape::state",

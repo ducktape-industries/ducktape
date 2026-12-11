@@ -44,7 +44,7 @@ const FREEZER_TABLE_RESIZE_FREQUENCY: u8 = 4;
 const FREEZER_TABLE_RESIZE_CHUNK_SIZE: u32 = 1 << 16;
 const FREEZER_VALUE_TARGET_SIZE: u64 = 1 << 26;
 const EPOCH_CACHE_BOUNDS: u8 = 0;
-pub(crate) const VALUE_LEVEL: u8 = zstd::DEFAULT_COMPRESSION_LEVEL as u8;
+const VALUE_LEVEL: u8 = zstd::DEFAULT_COMPRESSION_LEVEL as u8;
 
 pub type Certificate = Finalization<Scheme, Digest>;
 pub type MarshalMailbox = Mailbox<Scheme, Standard<Block>>;
@@ -288,7 +288,7 @@ pub enum MarshalError {
     Backfill,
 }
 
-pub(crate) fn page_cache_of<E: Context>(context: &E) -> CacheRef {
+fn page_cache_of<E: Context>(context: &E) -> CacheRef {
     CacheRef::from_pooler(
         context,
         NonZeroU16::new(PAGE_SIZE).expect("nonzero"),
@@ -320,7 +320,7 @@ async fn seed_epoch_cache_floor<E: Context>(context: E, prefix: &str, anchor: &A
         .expect("the epoch cache bounds write");
 }
 
-pub(crate) fn archive_config<C>(
+fn archive_config<C>(
     prefix: &str,
     page_cache: CacheRef,
     codec_config: C,

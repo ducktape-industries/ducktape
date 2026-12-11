@@ -26,7 +26,7 @@ pub enum Holder {
     Join,
     /// `ducktape roll`.
     Roll,
-    /// `ducktape restore-archives`.
+    /// `ducktape restore-archives`, a verb of older builds, whose record still reads.
     RestoreArchives,
 }
 

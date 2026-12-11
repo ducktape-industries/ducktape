@@ -516,16 +516,6 @@ pub(crate) fn ran(block: &Block, carried: &[Carried]) -> Result<Ran> {
         .collect()
 }
 
-pub(crate) fn carried_over(summary: Vec<u8>, block: &Block) -> Result<Row> {
-    let kept = decoded(&summary)?;
-    let payloads = kept
-        .frames
-        .iter()
-        .map(|frame| payload_of(block, *frame))
-        .collect::<Result<_>>()?;
-    Ok(row_of(&kept, summary, payloads))
-}
-
 pub(crate) struct Landed {
     pub(crate) id: [u8; 32],
     pub(crate) places: Vec<([u8; 32], u32)>,
@@ -611,17 +601,6 @@ fn tx_of(id: SubmissionId, submission: Submission, receipt: Option<Receipt>) -> 
         receipt,
     };
     (tx, submission.payload)
-}
-
-fn payload_of(block: &Block, frame: u32) -> Result<Vec<u8>> {
-    let height = block.height;
-    let bytes = block
-        .frames
-        .get(frame as usize)
-        .ok_or_else(|| Error::Corrupt(format!("block {height} carries no frame {frame}")))?;
-    let frame = Frame::decode(bytes)
-        .map_err(|refusal| Error::Corrupt(format!("block {height}: {}", refusal.sentence)))?;
-    Ok(frame.body.payload)
 }
 
 fn decoded(bytes: &[u8]) -> Result<Kept> {

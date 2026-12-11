@@ -1,7 +1,7 @@
 //! Blob management for a contiguous journal.
 
 use crate::{
-    Context, SyncCompletion,
+    Context, Opening, SyncCompletion,
     journal::{Error, frame::FrameReader},
 };
 use commonware_formatting::hex;
@@ -12,9 +12,9 @@ use commonware_runtime::{
 };
 use futures::{
     FutureExt as _,
-    future::{self, try_join_all},
+    future::{self, BoxFuture, try_join_all},
 };
-use std::{collections::BTreeMap, num::NonZeroUsize, sync::Arc};
+use std::{collections::BTreeMap, num::NonZeroUsize, ops::Range, sync::Arc};
 use tracing::debug;
 
 /// Metrics for a journal's blobs.
@@ -73,29 +73,48 @@ impl<E: Context> Partition<E> {
         }
     }
 
-    /// Open every blob in `names` as a [`Writer`], keyed by blob index.
-    pub(super) async fn open_many(
-        &self,
-        names: Vec<Vec<u8>>,
-    ) -> Result<BTreeMap<u64, Writer<E::Blob>>, Error> {
-        let mut blobs = BTreeMap::new();
-        for name in names {
-            let hex_name = hex(&name);
-            let bytes: [u8; 8] = name
-                .try_into()
-                .map_err(|_| Error::InvalidBlobName(hex_name.clone()))?;
-            let index = u64::from_be_bytes(bytes);
-            let writer = self.open(index).await?;
-            debug!(index, blob = hex_name, "loaded blob");
-            blobs.insert(index, writer);
-        }
-        Ok(blobs)
+    /// Scan the partition's blob names.
+    pub(super) async fn names(&self) -> Result<Vec<Vec<u8>>, Error> {
+        Self::scan_names(&self.context, &self.name).await
     }
 
-    /// Scan the partition and open every existing blob as a [`Writer`], keyed by blob index.
-    pub(super) async fn open_all(&self) -> Result<BTreeMap<u64, Writer<E::Blob>>, Error> {
-        let names = Self::scan_names(&self.context, &self.name).await?;
-        self.open_many(names).await
+    /// Open the blobs in `names` at or above `from` as [`Writer`]s, keyed by blob index, and
+    /// answer the contiguous run of blobs below `from`, which stay closed until read.
+    pub(super) async fn retain(
+        &self,
+        names: Vec<Vec<u8>>,
+        from: u64,
+    ) -> Result<(Range<u64>, BTreeMap<u64, Writer<E::Blob>>), Error> {
+        let mut indices = names
+            .into_iter()
+            .map(|name| {
+                let bytes: [u8; 8] = name
+                    .try_into()
+                    .map_err(|name: Vec<u8>| Error::InvalidBlobName(hex(&name)))?;
+                Ok(u64::from_be_bytes(bytes))
+            })
+            .collect::<Result<Vec<u64>, Error>>()?;
+        indices.sort_unstable();
+        let mut closed: Option<Range<u64>> = None;
+        let mut open = BTreeMap::new();
+        for index in indices {
+            if index >= from {
+                open.insert(index, self.open(index).await?);
+                debug!(index, "loaded blob");
+                continue;
+            }
+            closed = match closed {
+                None => Some(index..index + 1),
+                Some(run) if run.end == index => Some(run.start..index + 1),
+                Some(run) => {
+                    return Err(Error::Corruption(format!(
+                        "retained blobs must be contiguous (expected {}, got {index})",
+                        run.end
+                    )));
+                }
+            };
+        }
+        Ok((closed.unwrap_or(from..from), open))
     }
 
     /// Remove the given blob.
@@ -140,9 +159,60 @@ impl<E: Context> Partition<E> {
     }
 }
 
+/// Opens a closed sealed blob the first time it is read. Its bytes lie below the recovery
+/// watermark, so they are durable already and the open starts no sync.
+pub(super) trait Opener<B: RBlob>: Send + Sync {
+    fn open_sealed(self: Arc<Self>, blob: u64) -> BoxFuture<'static, Result<Sealed<B>, RError>>;
+}
+
+impl<E: Context> Opener<E::Blob> for Partition<E> {
+    fn open_sealed(
+        self: Arc<Self>,
+        blob: u64,
+    ) -> BoxFuture<'static, Result<Sealed<E::Blob>, RError>> {
+        async move {
+            let (blob, size) = self.context.open(&self.name, &blob.to_be_bytes()).await?;
+            let page_cache = self.page_cache.clone();
+            let mut writer = Writer::new(blob, size, self.write_buffer.get(), page_cache).await?;
+            writer.snapshot().await
+        }
+        .boxed()
+    }
+}
+
+/// A sealed blob: open, or closed until a read opens it.
+pub(super) struct Slot<B: RBlob> {
+    opening: Opening<Sealed<B>>,
+}
+
+impl<B: RBlob> Slot<B> {
+    fn opened(sealed: Sealed<B>) -> Arc<Self> {
+        Arc::new(Self {
+            opening: Opening::opened(sealed),
+        })
+    }
+
+    fn closed() -> Arc<Self> {
+        Arc::new(Self {
+            opening: Opening::closed(),
+        })
+    }
+
+    fn open(&self) -> Option<Sealed<B>> {
+        self.opening.get()
+    }
+
+    async fn sealed(&self, opener: &Arc<dyn Opener<B>>, blob: u64) -> Result<Sealed<B>, Error> {
+        Ok(self
+            .opening
+            .open(|| opener.clone().open_sealed(blob))
+            .await?)
+    }
+}
+
 /// A journal's blobs: contiguous sealed blobs ending in one writable tail.
 pub(super) struct Writable<E: Context> {
-    partition: Partition<E>,
+    partition: Arc<Partition<E>>,
     metrics: Metrics,
 
     /// The writable tail.
@@ -152,10 +222,10 @@ pub(super) struct Writable<E: Context> {
     oldest_blob_index: u64,
 
     /// Sealed historical blobs.
-    sealed: Vec<Sealed<E::Blob>>,
+    sealed: Vec<Arc<Slot<E::Blob>>>,
 
     /// Cached owned snapshot of [Self::sealed].
-    sealed_snapshot: Option<Arc<[Sealed<E::Blob>]>>,
+    sealed_snapshot: Option<Arc<[Arc<Slot<E::Blob>>]>>,
 
     /// Sync of the tail's predecessor.
     tail_predecessor_sync: Option<SyncCompletion>,
@@ -165,31 +235,41 @@ pub(super) struct Writable<E: Context> {
 }
 
 impl<E: Context> Writable<E> {
-    /// Build from recovered writers: seal every blob below `tail_blob` and install the tail,
-    /// opening an empty one if absent.
+    /// Build from recovered blobs: keep the `closed` blobs closed, seal every open blob below
+    /// `tail_blob` and install the tail, opening an empty one if absent.
     ///
     /// # Invariants
     ///
-    /// - Retained blobs must be contiguous.
+    /// - Retained blobs, closed then open, must be contiguous.
     /// - No blob may exceed `tail_blob`.
     /// - Any blobs present must end at `tail_blob`.
     pub(super) async fn recover(
         partition: Partition<E>,
+        closed: Range<u64>,
         pending: BTreeMap<u64, Writer<E::Blob>>,
         tail_blob: u64,
     ) -> Result<Self, Error> {
-        if let Some(&newest) = pending.keys().next_back()
+        let newest = match pending.keys().next_back() {
+            Some(&newest) => Some(newest),
+            None if !closed.is_empty() => Some(closed.end - 1),
+            None => None,
+        };
+        if let Some(newest) = newest
             && newest > tail_blob
         {
             return Err(Error::Corruption(format!(
                 "blobs > tail blob {tail_blob} exist (newest={newest})"
             )));
         }
-        let oldest = pending.keys().next().copied();
-        let mut sealed = Vec::with_capacity(pending.len());
+        let (oldest, mut expected) = if closed.is_empty() {
+            let oldest = pending.keys().next().copied();
+            (oldest, oldest)
+        } else {
+            (Some(closed.start), Some(closed.end))
+        };
+        let mut sealed: Vec<Arc<Slot<E::Blob>>> = closed.map(|_| Slot::closed()).collect();
         let mut syncs = Vec::with_capacity(pending.len());
         let mut tail: Option<Writer<E::Blob>> = None;
-        let mut expected = oldest;
         for (blob, writer) in pending {
             if expected != Some(blob) {
                 return Err(Error::Corruption(format!(
@@ -202,7 +282,7 @@ impl<E: Context> Writable<E> {
             } else {
                 let (sealed_blob, sync) = writer.seal().await?;
                 syncs.push(sync);
-                sealed.push(sealed_blob);
+                sealed.push(Slot::opened(sealed_blob));
             }
         }
         try_join_all(syncs).await?;
@@ -223,7 +303,7 @@ impl<E: Context> Writable<E> {
         let metrics = Metrics::new(&partition.context);
         let _ = metrics.tracked.try_set(sealed.len() + 1);
         Ok(Self {
-            partition,
+            partition: Arc::new(partition),
             metrics,
             oldest_blob_index,
             tail,
@@ -255,6 +335,7 @@ impl<E: Context> Writable<E> {
             oldest_blob_index: self.oldest_blob_index,
             sealed: SealedBlobs::Borrowed(&self.sealed),
             tail: Blob::Writer(&self.tail),
+            opener: self.partition.clone(),
         }
     }
 
@@ -263,7 +344,7 @@ impl<E: Context> Writable<E> {
         let sealed = match &self.sealed_snapshot {
             Some(sealed) => sealed.clone(),
             None => {
-                let sealed: Arc<[Sealed<E::Blob>]> = self.sealed.clone().into();
+                let sealed: Arc<[Arc<Slot<E::Blob>>]> = self.sealed.clone().into();
                 self.sealed_snapshot = Some(sealed.clone());
                 sealed
             }
@@ -272,7 +353,18 @@ impl<E: Context> Writable<E> {
             oldest_blob_index: self.oldest_blob_index,
             sealed: SealedBlobs::Owned(sealed),
             tail: Blob::Sealed(self.tail.snapshot().await?),
+            opener: self.partition.clone(),
         })
+    }
+
+    /// Remove a dropped blob's file, first opening it if a snapshot reader still holds it
+    /// closed, so that reader keeps the runtime's read-after-remove contract.
+    async fn release(&self, blob: u64, slot: Arc<Slot<E::Blob>>) -> Result<(), Error> {
+        if Arc::strong_count(&slot) > 1 {
+            let opener: Arc<dyn Opener<E::Blob>> = self.partition.clone();
+            slot.sealed(&opener, blob).await?;
+        }
+        self.partition.remove(blob).await
     }
 
     /// Seal the tail, start syncing it, and open the next blob as the new tail.
@@ -292,7 +384,7 @@ impl<E: Context> Writable<E> {
         let (sealed, handle) = old_writer.seal().await?;
         self.metrics.tracked.inc();
         self.metrics.synced.inc();
-        self.sealed.push(sealed);
+        self.sealed.push(Slot::opened(sealed));
         self.sealed_snapshot = None;
         debug_assert!(self.tail_predecessor_sync.is_none());
         debug_assert!(self.tail_sync.is_none());
@@ -314,12 +406,12 @@ impl<E: Context> Writable<E> {
 
         let drop_count = (min_blob - self.oldest_blob_index) as usize;
         let prev_oldest_blob_index = self.oldest_blob_index;
-        self.sealed.drain(..drop_count);
         self.sealed_snapshot = None;
+        let dropped: Vec<_> = self.sealed.drain(..drop_count).collect();
         self.oldest_blob_index = min_blob;
 
-        for blob in prev_oldest_blob_index..min_blob {
-            self.partition.remove(blob).await?;
+        for (blob, slot) in (prev_oldest_blob_index..min_blob).zip(dropped) {
+            self.release(blob, slot).await?;
             self.metrics.tracked.dec();
             self.metrics.pruned.inc();
         }
@@ -376,17 +468,18 @@ impl<E: Context> Writable<E> {
         // sealed blobs down to the target. Capture the old tail before truncating `sealed`
         // (which redefines `tail_blob`).
         let old_tail_blob = self.tail_blob_index();
+        self.sealed_snapshot = None;
+        let dropped = self.sealed.split_off(idx);
         self.tail = new_writer;
         self.partition.remove(old_tail_blob).await?;
         self.metrics.tracked.dec();
-        for newer in ((blob + 1)..old_tail_blob).rev() {
-            self.partition.remove(newer).await?;
+        let newer: Vec<_> = ((blob + 1)..old_tail_blob)
+            .zip(dropped.into_iter().skip(1))
+            .collect();
+        for (newer, slot) in newer.into_iter().rev() {
+            self.release(newer, slot).await?;
             self.metrics.tracked.dec();
         }
-
-        // Sealed history now ends below the target, which is the tail.
-        self.sealed.truncate(idx);
-        self.sealed_snapshot = None;
         Ok(())
     }
 
@@ -398,15 +491,17 @@ impl<E: Context> Writable<E> {
         self.drain_tail_predecessor_sync().await?;
         self.drain_tail_sync().await?;
 
-        for blob in self.oldest_blob_index..=self.tail_blob_index() {
-            self.partition.remove(blob).await?;
+        let old_tail_blob = self.tail_blob_index();
+        self.sealed_snapshot = None;
+        let dropped = std::mem::take(&mut self.sealed);
+        for (blob, slot) in (self.oldest_blob_index..old_tail_blob).zip(dropped) {
+            self.release(blob, slot).await?;
         }
+        self.partition.remove(old_tail_blob).await?;
         let _ = self.metrics.tracked.try_set(0);
         self.tail = self.partition.open(tail_blob).await?;
         self.metrics.tracked.inc();
         self.oldest_blob_index = tail_blob;
-        self.sealed.clear();
-        self.sealed_snapshot = None;
         Ok(())
     }
 
@@ -461,10 +556,13 @@ impl<E: Context> Writable<E> {
         self.drain_tail_sync().await?;
 
         let tail_blob = self.tail_blob_index();
-        drop(self.tail);
-        for blob in self.oldest_blob_index..=tail_blob {
-            self.partition.remove(blob).await?;
+        self.sealed_snapshot = None;
+        let dropped = std::mem::take(&mut self.sealed);
+        for (blob, slot) in (self.oldest_blob_index..tail_blob).zip(dropped) {
+            self.release(blob, slot).await?;
         }
+        drop(self.tail);
+        self.partition.remove(tail_blob).await?;
         Partition::remove_all(&self.partition.context, &self.partition.name).await
     }
 }
@@ -479,18 +577,20 @@ pub(super) struct Blobs<'a, B: RBlob> {
     sealed: SealedBlobs<'a, B>,
     /// Tail blob.
     tail: Blob<'a, B>,
+    /// Opens a closed sealed blob on its first read.
+    opener: Arc<dyn Opener<B>>,
 }
 
 /// Storage for the sealed history slice.
 enum SealedBlobs<'a, B: RBlob> {
     /// Borrowed sealed slice.
-    Borrowed(&'a [Sealed<B>]),
+    Borrowed(&'a [Arc<Slot<B>>]),
     /// Owned sealed slice.
-    Owned(Arc<[Sealed<B>]>),
+    Owned(Arc<[Arc<Slot<B>>]>),
 }
 
 impl<B: RBlob> SealedBlobs<'_, B> {
-    fn as_slice(&self) -> &[Sealed<B>] {
+    fn as_slice(&self) -> &[Arc<Slot<B>>] {
         match self {
             Self::Borrowed(sealed) => sealed,
             Self::Owned(sealed) => sealed,
@@ -817,16 +917,29 @@ impl<'a, B: RBlob> Blobs<'a, B> {
         self.oldest_blob_index + self.sealed.as_slice().len() as u64
     }
 
-    /// Resolve a blob, if retained.
-    pub(super) fn get(&self, blob: u64) -> Option<Blob<'a, B>> {
-        if blob == self.tail_blob_index() {
-            return Some(self.tail.clone());
-        }
+    fn slot(&self, blob: u64) -> Option<&Arc<Slot<B>>> {
         self.sealed
             .as_slice()
             .get(blob.checked_sub(self.oldest_blob_index)? as usize)
-            .cloned()
-            .map(Blob::Sealed)
+    }
+
+    /// Resolve a blob, if retained, opening it if it is closed.
+    pub(super) async fn get(&self, blob: u64) -> Result<Option<Blob<'a, B>>, Error> {
+        if blob == self.tail_blob_index() {
+            return Ok(Some(self.tail.clone()));
+        }
+        let Some(slot) = self.slot(blob) else {
+            return Ok(None);
+        };
+        Ok(Some(Blob::Sealed(slot.sealed(&self.opener, blob).await?)))
+    }
+
+    /// Resolve a blob, if retained and open: a closed blob holds nothing in the cache.
+    pub(super) fn cached(&self, blob: u64) -> Option<Blob<'a, B>> {
+        if blob == self.tail_blob_index() {
+            return Some(self.tail.clone());
+        }
+        self.slot(blob)?.open().map(Blob::Sealed)
     }
 }
 

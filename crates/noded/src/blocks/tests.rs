@@ -4,7 +4,7 @@ use std::sync::Arc;
 use host::{ANCHOR_WINDOW, Tip};
 
 use super::{Kept, Ranged, Recent, facts_of, listed_limit, row_of};
-use crate::history::{Durability, History, Row, WINDOW};
+use crate::history::{History, Row, WINDOW};
 use crate::wire::{Finalized, MOST_LISTED, Tx, TxPage, TxPlace, TxRange};
 
 fn tx(hash: u8, anchor: u64) -> Tx {
@@ -101,7 +101,7 @@ fn id_of(height: u64) -> [u8; 32] {
 #[test]
 fn history_keeps_its_window_and_lets_go_of_each_block_that_falls_below_it() {
     let dir = tempfile::tempdir().unwrap();
-    let history = History::open(dir.path(), Durability::AtClose).unwrap();
+    let history = History::open(dir.path()).unwrap();
     let newest = WINDOW + 3;
     for height in 0..=newest {
         history.keep(summarized(height)).unwrap();
@@ -121,27 +121,6 @@ fn history_keeps_its_window_and_lets_go_of_each_block_that_falls_below_it() {
         assert_eq!(history.place(landed(gone).hash).unwrap(), None, "{gone}");
         assert_eq!(history.payload(gone, 0).unwrap(), None, "{gone}");
     }
-}
-
-#[test]
-fn history_opened_over_older_blocks_lets_go_of_everything_below_the_floor_once() {
-    let dir = tempfile::tempdir().unwrap();
-    let history = History::open(dir.path(), Durability::AtClose).unwrap();
-    for height in 0..10 {
-        history.keep(summarized(height)).unwrap();
-    }
-    assert_eq!(history.forget_below(6).unwrap(), 6);
-    assert_eq!(history.span(), Some((6, 9)));
-    assert_eq!(history.summary(5).unwrap(), None);
-    assert_eq!(history.place(landed(5).hash).unwrap(), None);
-    assert_eq!(history.payload(5, 0).unwrap(), None);
-    assert!(history.summary(6).unwrap().is_some());
-    assert_eq!(history.place(landed(6).hash).unwrap(), Some((6, 0)));
-    assert_eq!(
-        history.forget_below(6).unwrap(),
-        0,
-        "a floor already reached lets go of nothing"
-    );
 }
 
 fn sent(hash: u8, target: &str) -> Tx {

@@ -487,7 +487,7 @@ founder halo key, or the halo did not start. Once that halo has served, its end
 is the node's: the node stops with the halo's reason, so its service starts both
 again, as a halo's own unit starts a halo that lost its endpoint. One process at
 a time holds a workspace, by an exclusive lock on `hold` in it kept for as long
-as it runs: `ducktape run`, `roll` and `restore-archives`, `halo`, or a founded
+as it runs: `ducktape run`, `roll`, `halo`, or a founded
 node starting its halo, on a workspace another process holds is refused with
 `another process holds <workspace>/hold` before it writes anything. The holder
 writes `hold.toml` beside it, replaced whole at each write: who it is, its pid,
@@ -1970,13 +1970,7 @@ epoch-opening records, which the window does not drop: the block writer deletes
 the ones a node with no linked network no longer needs, and the crosspond relay
 deletes the ones no linked network needs. The block read routes read it from
 snapshots, so no read can hold up a block. The
-node keeps its blocks in a compressed archive (zstd's default level). Each start copies
-into both whatever the archives of an older build hold that they lack, into
-history only inside the window, lets go of what history holds below the window,
-and refuses to start when a summary names a block the block archive lacks. Before
-an older build starts on the same workspace, `ducktape restore-archives`, run
-with the node stopped, writes the history and the blocks back into the archives
-that build reads.
+node keeps its blocks in a compressed archive (zstd's default level).
 
 A node keeps its blobs under `blobs/` in the workspace. A blob of up to a
 block's 16 MiB is a zstd record in an append-only segment file (`blobs/seg/`),
