@@ -1,5 +1,5 @@
-// Signed and unsigned queries and scans, checked against the newest applied anchor before
-// selecting a read layer, and judged by what their signer may read before they run.
+// Signed and unsigned queries and scans, judged at the newest applied view their anchor names
+// and by what their signer may read, then read from a layer of the node or a pinned view.
 
 use abi::carrier::{self, valset};
 use abi::kernel::validators::QueryPolicy;
@@ -25,19 +25,24 @@ struct Asking {
 
 struct Prepared<E: Context> {
     reading: Reading<E>,
-    newest: std::sync::Arc<View<E>>,
+    judging: std::sync::Arc<View<E>>,
     asking: VerifiedAsk,
     layer: Layer,
     time: u64,
 }
 
-pub(crate) enum At<'a, E: Context> {
-    Newest {
-        current: &'a Current<E>,
-        tips: watch::Receiver<u64>,
-        finalized: &'a watch::Receiver<u64>,
+struct Chain<'a, E: Context> {
+    current: &'a Current<E>,
+    tips: watch::Receiver<u64>,
+    finalized: &'a watch::Receiver<u64>,
+}
+
+enum At<'a, E: Context> {
+    Newest(Chain<'a, E>),
+    Pinned {
+        chain: Chain<'a, E>,
+        view: std::sync::Arc<View<E>>,
     },
-    Pinned(std::sync::Arc<View<E>>),
 }
 
 type Viewed<E> = (std::sync::Arc<View<E>>, Reading<E>);
@@ -59,13 +64,13 @@ async fn prepared<E: Context>(
         }
         Ask::Unsigned { target, payload } => VerifiedAsk::Unsigned { target, payload },
     };
-    let (newest, reading) = match viewed(at, &asking, layer).await? {
+    let (judging, reading) = match viewed(at, &asking, layer).await? {
         Ok(viewed) => viewed,
         Err(refusal) => return Ok(Err(refusal)),
     };
     Ok(Ok(Prepared {
         reading,
-        newest,
+        judging,
         asking,
         layer,
         time: now(),
@@ -78,32 +83,43 @@ async fn viewed<E: Context>(
     layer: Layer,
 ) -> crate::Result<Result<Viewed<E>, Refusal>> {
     match at {
-        At::Newest {
-            current,
-            tips,
-            finalized,
-        } => {
-            let newest = match asking {
-                VerifiedAsk::Signed(submission) => {
-                    current
-                        .for_anchor(tips, finalized, submission.anchor.height)
-                        .await?
-                }
-                VerifiedAsk::Unsigned { .. } => current.view()?,
-            };
+        At::Newest(chain) => {
+            let current = chain.current;
+            let judging = judging(chain, asking).await?;
             let reading = match layer {
-                Layer::Confirmed => Reading::Confirmed(newest.clone()),
+                Layer::Confirmed => Reading::Confirmed(judging.clone()),
                 Layer::Preconfirmed | Layer::Flushed => current.reading(layer)?,
             };
-            Ok(Ok((newest, reading)))
+            Ok(Ok((judging, reading)))
         }
-        At::Pinned(view) => Ok(pinned(view, layer)),
+        At::Pinned { chain, view } => {
+            let reading = match pinned(view, layer) {
+                Ok(reading) => reading,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            let judging = judging(chain, asking).await?;
+            Ok(Ok((judging, reading)))
+        }
     }
 }
 
-fn pinned<E: Context>(view: std::sync::Arc<View<E>>, layer: Layer) -> Result<Viewed<E>, Refusal> {
+async fn judging<E: Context>(
+    chain: Chain<'_, E>,
+    asking: &VerifiedAsk,
+) -> crate::Result<std::sync::Arc<View<E>>> {
+    match asking {
+        VerifiedAsk::Signed(submission) => {
+            (chain.current)
+                .for_anchor(chain.tips, chain.finalized, submission.anchor.height)
+                .await
+        }
+        VerifiedAsk::Unsigned { .. } => chain.current.view(),
+    }
+}
+
+fn pinned<E: Context>(view: std::sync::Arc<View<E>>, layer: Layer) -> Result<Reading<E>, Refusal> {
     match layer {
-        Layer::Confirmed => Ok((view.clone(), Reading::Confirmed(view))),
+        Layer::Confirmed => Ok(Reading::Confirmed(view)),
         Layer::Preconfirmed | Layer::Flushed => Err(Refusal::new(
             reason::INVALID_INPUT,
             "a pinned read reads the confirmed state of the head it pins",
@@ -119,25 +135,25 @@ pub(crate) async fn answer<E: Context>(
     network: Vec<u8>,
     now: impl FnOnce() -> u64 + Send,
 ) -> crate::Result<Result<(ProgramId, host::Queried), Refusal>> {
-    let at = At::Newest {
+    let chain = Chain {
         current,
         tips,
         finalized,
     };
-    let prepared = match prepared(at, query, network, now).await? {
+    let prepared = match prepared(At::Newest(chain), query, network, now).await? {
         Ok(prepared) => prepared,
         Err(refusal) => return Ok(Err(refusal)),
     };
     offload(move || {
         let Prepared {
             reading,
-            newest,
+            judging,
             asking,
             layer,
             time,
         } = prepared;
         let source = reading.source();
-        tokio::runtime::Handle::current().block_on(asked(&source, &newest, layer, asking, time))
+        tokio::runtime::Handle::current().block_on(asked(&source, &judging, layer, asking, time))
     })
     .await?
     .map_err(crate::Error::from)
@@ -151,21 +167,29 @@ pub(crate) async fn scan<E: Context>(
     network: Vec<u8>,
     now: impl FnOnce() -> u64 + Send,
 ) -> crate::Result<Result<Vec<Entry>, Refusal>> {
-    let at = At::Newest {
+    let chain = Chain {
         current,
         tips,
         finalized,
     };
-    scan_at(at, query, network, now).await
+    scan_at(At::Newest(chain), query, network, now).await
 }
 
 pub(crate) async fn scan_pinned<E: Context>(
+    current: &Current<E>,
+    tips: watch::Receiver<u64>,
+    finalized: &watch::Receiver<u64>,
     view: std::sync::Arc<View<E>>,
     query: Query,
     network: Vec<u8>,
     now: impl FnOnce() -> u64 + Send,
 ) -> crate::Result<Result<Vec<Entry>, Refusal>> {
-    scan_at(At::Pinned(view), query, network, now).await
+    let chain = Chain {
+        current,
+        tips,
+        finalized,
+    };
+    scan_at(At::Pinned { chain, view }, query, network, now).await
 }
 
 async fn scan_at<E: Context>(
@@ -181,13 +205,13 @@ async fn scan_at<E: Context>(
     offload(move || {
         let Prepared {
             reading,
-            newest,
+            judging,
             asking,
             layer,
             time,
         } = prepared;
         let source = reading.source();
-        tokio::runtime::Handle::current().block_on(scanned(&source, &newest, layer, asking, time))
+        tokio::runtime::Handle::current().block_on(scanned(&source, &judging, layer, asking, time))
     })
     .await?
     .map_err(crate::Error::from)
@@ -195,14 +219,14 @@ async fn scan_at<E: Context>(
 
 async fn admitted<E: Context>(
     source: &Source<'_, E>,
-    newest: &View<E>,
+    judging: &View<E>,
     layer: Layer,
     ask: VerifiedAsk,
     time: u64,
     reads: impl FnOnce(&Asking) -> Result<ProgramId, Refusal>,
 ) -> host::Result<Result<Asking, Refusal>> {
     let asking = match ask {
-        VerifiedAsk::Signed(submission) => signed_query(&newest.source(), submission)?,
+        VerifiedAsk::Signed(submission) => signed_query(&judging.source(), submission)?,
         VerifiedAsk::Unsigned { target, payload } => {
             unsigned_query(source, layer, time, target, payload).await?
         }
@@ -211,7 +235,7 @@ async fn admitted<E: Context>(
         Ok(asking) => asking,
         Err(refusal) => return Ok(Err(refusal)),
     };
-    let admitted = match crate::readers::judged(newest, &asking.reader, time).await? {
+    let admitted = match crate::readers::judged(judging, &asking.reader, time).await? {
         Ok(judged) => reads(&asking).and_then(|program| judged.admitted(&Read::Program(&program))),
         Err(refusal) => Err(refusal),
     };
@@ -220,7 +244,7 @@ async fn admitted<E: Context>(
 
 async fn asked<E: Context>(
     source: &Source<'_, E>,
-    newest: &View<E>,
+    judging: &View<E>,
     layer: Layer,
     ask: VerifiedAsk,
     time: u64,
@@ -229,7 +253,7 @@ async fn asked<E: Context>(
         reader,
         target,
         payload,
-    } = match admitted(source, newest, layer, ask, time, |asking| {
+    } = match admitted(source, judging, layer, ask, time, |asking| {
         let reached = source.reached(&asking.target, &asking.payload)?;
         Ok(reached.program().to_owned())
     })
@@ -247,14 +271,14 @@ async fn asked<E: Context>(
 
 async fn scanned<E: Context>(
     source: &Source<'_, E>,
-    newest: &View<E>,
+    judging: &View<E>,
     layer: Layer,
     ask: VerifiedAsk,
     time: u64,
 ) -> host::Result<Result<Vec<Entry>, Refusal>> {
     let Asking {
         target, payload, ..
-    } = match admitted(source, newest, layer, ask, time, |asking| {
+    } = match admitted(source, judging, layer, ask, time, |asking| {
         Ok(asking.target.clone())
     })
     .await?

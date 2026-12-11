@@ -1514,8 +1514,10 @@ height, id and time, and holds that block's state while the reader keeps the
 answer open; the pin ends when the reader lets the answer go or when the node
 withdraws its views (as it does to stop), which ends the answer, and nothing
 expires it. `/v1/scan/pinned` takes a borsh `wire::PinnedScan { pin, query }`, a
-`/v1/scan` query of the confirmed layer, and answers it from the pinned state;
-a pin the node does not hold is refused. A halo's placed reads go through
+`/v1/scan` query of the confirmed layer, judges it as `/v1/scan` does, at the
+node's newest view its anchor names, and answers it from the pinned state; a
+pin's age never bears on its reader's anchor. A pin the node does not hold is
+refused. A halo's placed reads go through
 these. `Ask::Signed(frame)` runs as
 `Origin::External` of its signer, while its anchor is one of the last
 `host::ANCHOR_WINDOW` blocks, as an op's must be, so a captured query is not

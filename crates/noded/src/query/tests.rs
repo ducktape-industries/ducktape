@@ -7,8 +7,21 @@ use commonware_cryptography::Signer as _;
 use fixture_probe::{Reply, Step};
 use node::Frame;
 
-use crate::view::Speculative;
 use crate::view::tests::{Founded, NETWORK, TIME, founded};
+use crate::view::{Speculative, View};
+
+fn pinned_at<'a, E: Context>(
+    current: &'a Current<E>,
+    finalized: &'a watch::Receiver<u64>,
+    view: Arc<View<E>>,
+) -> At<'a, E> {
+    let chain = Chain {
+        current,
+        tips: finalized.clone(),
+        finalized,
+    };
+    At::Pinned { chain, view }
+}
 
 fn query_at(founded: &Founded, layer: Layer, anchor: host::Tip) -> Query {
     let frame = Frame::sign_query(
@@ -208,28 +221,69 @@ fn an_unsigned_query_reads_as_no_key_and_is_answered_only_while_the_network_open
 }
 
 #[test]
-fn a_pinned_read_sees_the_view_its_pin_holds_while_a_newer_one_is_published() {
+fn a_pinned_read_reads_the_view_its_pin_holds_and_is_judged_at_the_newest_one() {
     founded(|founded| async move {
         let current = Current::new();
         current.views.store(Some(founded.next.clone()));
+        let (_finalized, known) = watch::channel(founded.next.tip().height);
         let asking = VerifiedAsk::Unsigned {
             target: "probe".into(),
             payload: Vec::new(),
         };
-        let at = At::Pinned(founded.first.clone());
-        let (view, reading) = viewed(at, &asking, Layer::Confirmed)
+        let at = pinned_at(&current, &known, founded.first.clone());
+        let (judging, reading) = viewed(at, &asking, Layer::Confirmed)
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(view.tip(), founded.first.tip());
+        assert_eq!(judging.tip(), founded.next.tip());
         assert_eq!(reading.height(), founded.first.tip().height);
-        assert_ne!(current.view().unwrap().tip(), founded.first.tip());
-        let at = At::Pinned(founded.first.clone());
+        let at = pinned_at(&current, &known, founded.first.clone());
         let preconfirmed = viewed(at, &asking, Layer::Preconfirmed).await.unwrap();
         let Err(refused) = preconfirmed else {
             panic!("a pinned read of the preconfirmed layer is refused");
         };
         assert_eq!(refused.reason, reason::INVALID_INPUT);
+    });
+}
+
+#[test]
+fn a_pinned_scan_signed_at_a_tip_newer_than_its_pin_is_fresh_and_reads_its_pin() {
+    founded(|founded| async move {
+        let current = Current::new();
+        current.views.store(Some(founded.next.clone()));
+        let anchor = founded.next.tip();
+        assert!(anchor.height > founded.first.tip().height);
+        let frame = Frame::sign_query(
+            &founded.key,
+            NETWORK,
+            anchor,
+            "probe",
+            abi::encode(&Scan::prefix(b"")),
+        );
+        let query = Query {
+            layer: Layer::Confirmed,
+            ask: Ask::Signed(frame.encode()),
+        };
+        let (_tips, tipped) = watch::channel(anchor.height);
+        let (_finalized, known) = watch::channel(anchor.height);
+        let pin = founded.first.clone();
+        let scanned = scan_pinned(
+            &current,
+            tipped,
+            &known,
+            pin,
+            query,
+            NETWORK.to_vec(),
+            || TIME,
+        )
+        .await
+        .unwrap();
+        if let Err(refused) = scanned {
+            panic!(
+                "a pin older than its reader's anchor is refused: {}",
+                refused.sentence
+            );
+        }
     });
 }
 

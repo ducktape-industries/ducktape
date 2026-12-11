@@ -167,7 +167,16 @@ impl<E: Context> Ctx<E> {
             );
             return Ok(Err(Refusal::new(abi::reason::NOT_FOUND, unpinned)));
         };
-        crate::query::scan_pinned(view, scan.query, self.network_id(), || self.now()).await
+        crate::query::scan_pinned(
+            &self.daemon.current,
+            self.tips(),
+            &self.daemon.finalized,
+            view,
+            scan.query,
+            self.network_id(),
+            || self.now(),
+        )
+        .await
     }
 
     pub(crate) async fn play(
