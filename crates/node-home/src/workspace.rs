@@ -11,7 +11,6 @@ use crate::config::Settings;
 use crate::{Error, On as _, Result};
 
 const IDENTITY: &str = "identity.key";
-const RETIRED_SEAL_KEY: &str = "seal.key";
 const SETUP_CODE: &str = "setup-code";
 const DESCRIPTOR: &str = "network";
 const ANCHOR: &str = "anchor";
@@ -215,13 +214,6 @@ impl Workspace {
                 Err(Error::io(path.display(), error))
             }
             Err(_) | Ok(()) => Ok(()),
-        }
-    }
-
-    pub fn forget_seal_key(&self) -> std::io::Result<()> {
-        match std::fs::remove_file(self.dir.join(RETIRED_SEAL_KEY)) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
-            _ => Ok(()),
         }
     }
 
