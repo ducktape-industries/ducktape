@@ -195,7 +195,8 @@ struct ByProgram {
     #[serde(serialize_with = "shown")]
     program: String,
     blocks: u64,
-    slowest_ms: u64,
+    max_ms: u64,
+    sum_ms: u64,
 }
 
 #[derive(Serialize)]
@@ -323,21 +324,23 @@ fn rate(oldest: Head, tip: u64, now_ms: u64, block_time_ms: u64) -> Rate {
 }
 
 fn tally(remembered: &[Arc<Slow>]) -> Remembered {
-    let mut programs: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
+    let mut programs: BTreeMap<&str, (u64, u64, u64)> = BTreeMap::new();
     for slowest in remembered.iter().filter_map(|slow| slow.slowest.as_ref()) {
-        let (blocks, spent) = programs.entry(slowest.program.as_str()).or_default();
+        let (blocks, max, sum) = programs.entry(slowest.program.as_str()).or_default();
         *blocks += 1;
-        *spent += slowest.ms;
+        *max = (*max).max(slowest.ms);
+        *sum += slowest.ms;
     }
     let mut by_program: Vec<ByProgram> = programs
         .into_iter()
-        .map(|(program, (blocks, slowest_ms))| ByProgram {
+        .map(|(program, (blocks, max_ms, sum_ms))| ByProgram {
             program: program.to_owned(),
             blocks,
-            slowest_ms,
+            max_ms,
+            sum_ms,
         })
         .collect();
-    by_program.sort_by_key(|row| Reverse(row.slowest_ms));
+    by_program.sort_by_key(|row| Reverse(row.sum_ms));
     Remembered {
         blocks: remembered.len(),
         from: remembered.first().map(|slow| slow.height),
@@ -533,12 +536,14 @@ mod tests {
                     ByProgram {
                         program: "harness".into(),
                         blocks: 2,
-                        slowest_ms: 500,
+                        max_ms: 400,
+                        sum_ms: 500,
                     },
                     ByProgram {
                         program: "chat".into(),
                         blocks: 2,
-                        slowest_ms: 70,
+                        max_ms: 50,
+                        sum_ms: 70,
                     },
                 ],
             }
@@ -570,8 +575,10 @@ mod tests {
         assert_eq!(answered["commit_step"]["program"], "kernel/blobs");
         let tallied = serde_json::to_value(tally(&remembered)).unwrap();
         assert_eq!(tallied["by_program"][0]["program"], "kernel/reads");
-        assert_eq!(tallied["by_program"][0]["slowest_ms"], 50);
-        assert_eq!(tallied["by_program"][1]["slowest_ms"], 40);
+        assert_eq!(tallied["by_program"][0]["max_ms"], 50);
+        assert_eq!(tallied["by_program"][0]["sum_ms"], 50);
+        assert_eq!(tallied["by_program"][1]["max_ms"], 40);
+        assert_eq!(tallied["by_program"][1]["sum_ms"], 40);
     }
 
     #[test]

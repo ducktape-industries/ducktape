@@ -1937,7 +1937,9 @@ freezing or thawing parked runs; what executing spent beyond these was charged t
 (`abi::KERNEL_NAMES`: `$reads` as `kernel/reads`, `$parked` as `kernel/async`, and so on) on the
 way out; its state key keeps the `$` name, the tally counts by it, and the programs role takes no
 id under the kernel's owner `kernel/`. It tallies
-every slow block the node still remembers by slowest program: the node keeps,
+every slow block the node still remembers by slowest program (`by_program`:
+how many slow blocks each program's frame was the slowest in, the longest of
+those frames as `max_ms` and their sum as `sum_ms`, most time first): the node keeps,
 in memory since its start, as many slow blocks as its log ring holds lines.
 It also names the build's commit (`DUCKTAPE_COMMIT` at compile time, which
 the node image sets from its `COMMIT` and `ops/release-ducktape.sh` from the
