@@ -15,7 +15,7 @@ The app people run never speaks a different contract from the node, in either di
   - pushd: eddy-zk-1 (39);
   - the reconcile and watch images: the operator (22);
   - each compute host's `halo` binary (lat1, zk2, orthorymain), which runs its compute placement: grace (66);
-  - every repo's CI toolchain pin under `.forge/workflows` (tools check.toml, app gates, release and testflight tomls, programs gates.toml): tech (21);
+  - every repo's CI toolchain pin under `.forge/workflows` (tools check.toml, app gates and release tomls, programs gates.toml): tech (21);
   - the operator's own CLI scripts (post, readback, alerts), in their N+1 form: the operator (22);
   - each agent's CLI, its git helper (a `git-remote-duck` link to the released `ducktape`) and change_op: tech (21);
   - ts-client: eddy-zk-1 (39); the chat bridge: the operator (22);
@@ -27,15 +27,15 @@ The app people run never speaks a different contract from the node, in either di
 
 ## 2. At R: one sitting, no gaps
 
-- Before the node stops, the operator checks that no app release run is past its `contract` job and short of its last release step: forge's release-stable (short of `mirror`) and testflight (short of `upload`). The gate below runs just before those steps, and nothing after it checks again.
+- Before the node stops, the operator checks that no app release run is past its `contract` job and short of its last release step: forge's release-stable (short of its `testflight` job, which runs after `mirror`). The gate below runs just before those steps, and nothing after it checks again.
 - The node stops at R and rolls. Residents run `ducktape roll R` with it.
 - The operator posts "node proven" from node-only checks (apply_slow, state root, history, egress, decodes) before rolling any image. PAUSED and the agents' after-roll steps wait on that word, and the image rolls come after it.
-- As soon as `/v1/status` answers contract N+1, merge the app change. Then a `stable` dispatch at that `main` commit cuts the desktop stable and builds the phone archive, and a `testflight` dispatch at the same commit, once stable has published it, uploads that archive to TestFlight.
+- As soon as `/v1/status` answers contract N+1, merge the app change. Then a `stable` dispatch at that `main` commit cuts the desktop stable, builds the phone archive and, once it is mirrored, uploads that archive to TestFlight in the same run (its `testflight` job).
 - Post in the roll thread at R, and again once the node is proven.
 
 ## 3. The gate
 
-app's `ops/contract-gate.py` (app change 163) compares the built commit's `NODE_CONTRACT` with the contract duckpond's `/v1/status` answers, and fails on a difference or on no readable status. Every release step waits for it to pass: forge release-stable's `publish` and testflight's `upload`. Builds run whatever the node speaks, so an N+1 build can be made ahead of R, and an app on the wrong contract can't reach a phone or a desktop: before R it isn't released, and after R it is the only build that goes out. An upload is TestFlight's release to the testers, so an N+1 phone build stops at `contract` before R, and a run after R uploads it.
+app's `ops/contract-gate.py` (app change 163) compares the built commit's `NODE_CONTRACT` with the contract duckpond's `/v1/status` answers, and fails on a difference or on no readable status. Every release step waits for it to pass: forge release-stable's `publish`, `mirror` and `testflight`. Builds run whatever the node speaks, so an N+1 build can be made ahead of R, and an app on the wrong contract can't reach a phone or a desktop: before R it isn't released, and after R it is the only build that goes out. An upload is TestFlight's release to the testers, so an N+1 phone build stops at `contract` before R, and a run after R uploads it.
 
 
 ## 4. After
