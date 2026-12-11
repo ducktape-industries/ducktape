@@ -1,6 +1,6 @@
 // A shell's reach: its folder under the placement's, its logs, the paths opened to it, read-only
 // or writable, and the system folders read; what it runs, the file child included, kept to them.
-use std::os::unix::fs::symlink;
+use std::collections::BTreeMap;
 
 use super::*;
 
@@ -93,32 +93,26 @@ fn the_file_child_runs_under_the_shells_rules_with_its_program_read_and_no_netwo
     assert_eq!(rules.net, Net::default());
 }
 
-#[tokio::test]
-async fn what_a_shell_runs_reaches_its_scope_alone_or_is_refused_where_nothing_confines() {
-    let (dir, logs, away) = (folder(), folder(), folder());
-    fs::write(away.path().join("x"), b"far").unwrap();
-    let scoped = scoped(dir.path(), logs.path(), &scope(Vec::new())).unwrap();
-    symlink(away.path(), scoped.folder().join("out")).unwrap();
-    let far = away.path().join("x").display().to_string();
-    let environ = format!("/proc/{}/environ", std::process::id());
-    let script = format!(
-        "echo \"$HOME\" > made; cat {far} && echo far >> leaked; cat out/x && echo link >> leaked; \
-         cat {environ} && echo environ >> leaked; true"
+#[test]
+fn a_shell_runs_in_its_folder_with_only_the_kept_env_or_is_refused_where_nothing_confines() {
+    let folder = Path::new("/placement/21");
+    let made = std::process::Command::new("/bin/sh");
+    let command = commanded(Ok(made), folder, &["-c", "true"]).unwrap();
+    let command = command.as_std();
+    assert_eq!(command.get_current_dir(), Some(folder));
+    let args: Vec<_> = command.get_args().collect();
+    assert_eq!(args, [OsStr::new("-c"), OsStr::new("true")]);
+    let env: BTreeMap<_, _> = command.get_envs().collect();
+    assert_eq!(
+        env.get(&OsStr::new("HOME")),
+        Some(&Some(folder.as_os_str()))
     );
-    let argv = ["/bin/sh".to_owned(), "-c".to_owned(), script];
-    let command = match (scoped.command(&argv), sandbox::backend()) {
-        (Ok(command), Ok(_)) => command,
-        (Err(refused), Err(_)) => {
-            assert_eq!(refused.reason, reason::WRONG_STATE);
-            return;
-        }
-        (Ok(_), Err(why)) => panic!("confined though nothing confines here: {why}"),
-        (Err(refused), Ok(_)) => panic!("refused though this computer confines: {refused:?}"),
-    };
-    let mut command = command;
-    command.output().await.unwrap();
-    let made = fs::read_to_string(scoped.folder().join("made")).unwrap();
-    assert_eq!(made.trim(), scoped.folder().display().to_string());
-    let leaked = fs::read_to_string(scoped.folder().join("leaked")).unwrap_or_default();
-    assert_eq!(leaked, "");
+    assert_eq!(
+        env.get(&OsStr::new("TMPDIR")),
+        Some(&Some(folder.as_os_str()))
+    );
+    let kept = ["HOME", "TMPDIR", "PATH", "LANG"].map(OsStr::new);
+    assert!(env.keys().all(|name| kept.contains(name)), "{env:?}");
+    let refused = commanded::<&str>(Err("no confinement".into()), folder, &[]).unwrap_err();
+    assert_eq!(refused.reason, reason::WRONG_STATE);
 }

@@ -127,13 +127,21 @@ fn confined<A: AsRef<OsStr>>(
     program: &Path,
     args: &[A],
 ) -> Result<Command, Refusal> {
-    let confined = rules.confined().map_err(|why| {
+    let made = rules.confined().map(|confined| confined.command(program));
+    commanded(made.map_err(|why| why.to_string()), folder, args)
+}
+
+fn commanded<A: AsRef<OsStr>>(
+    made: Result<std::process::Command, String>,
+    folder: &Path,
+    args: &[A],
+) -> Result<Command, Refusal> {
+    let mut command = made.map_err(|why| {
         Refusal::new(
             reason::WRONG_STATE,
             format!("this computer confines no shell: {why}"),
         )
     })?;
-    let mut command = confined.command(program);
     command.env_clear();
     for name in KEPT_ENV {
         if let Some(value) = std::env::var_os(name) {
