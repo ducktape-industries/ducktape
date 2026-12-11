@@ -2125,6 +2125,14 @@ engine whose configuration or wasmtime version differs names another folder and
 compiles its own. Each open removes the folders of engines it does not run and
 the modules of codes no program runs.
 
+With `DUCKTAPE_PERF_MAP=1` a node writes each function of every module it maps
+or compiles to `/tmp/perf-<pid>.map` as `<code>::<function index>`, so `perf
+report` names the program a sample ran in (`<code>~counted::<index>` for the
+depth-counted engine, whose indices are those of the instrumented module).
+Program builds strip function names, so an index is named against a build of
+the same source that keeps them. A unit run with `PrivateTmp=yes` keeps the file
+in its own `/tmp`.
+
 `POST /v1/prove` answers a light client (`crates/kernel/light`): a borsh
 `Prove { program, rows }` names one program and, for each row, its key,
 the bytes its value starts with (else its latest write, which a delete ends) and

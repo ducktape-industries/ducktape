@@ -2,6 +2,7 @@ mod compile;
 mod depth;
 mod image;
 mod kept;
+mod perf;
 mod stacks;
 
 use std::borrow::Cow;
@@ -241,9 +242,17 @@ impl Runtime {
             Err(fault) => return Ok(Err(fault)),
         };
         let module = kept::module(&self.engine, &self.engine_name, &wasm, root, code)?;
-        Ok(module
-            .map_err(load(NOT_A_MODULE))
-            .map(|module| self.code(module, side)))
+        Ok(module.map_err(load(NOT_A_MODULE)).map(|module| {
+            perf::note(&module, &self.perf_name(code));
+            self.code(module, side)
+        }))
+    }
+
+    fn perf_name(&self, code: &str) -> String {
+        match self.depth {
+            Depth::Native => code.to_owned(),
+            Depth::Counted => format!("{code}~counted"),
+        }
     }
 
     pub fn sweep_kept(
