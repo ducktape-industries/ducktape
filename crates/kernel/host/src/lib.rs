@@ -129,12 +129,6 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 type Sender = std::result::Result<Option<Principal>, Refusal>;
 
-/// Who a message runs as: the origin its target sees and the account it sends as.
-pub(crate) struct Acting {
-    origin: Origin,
-    sender: Option<Principal>,
-}
-
 pub struct Genesis {
     pub network: Vec<u8>,
     /// The validators program's founding params: the kernel writes them.
@@ -1693,36 +1687,14 @@ where
         overlay: &Overlay,
         stage: &Stage,
         frame: &mut Frame,
-    ) -> Result<std::result::Result<Acting, Refusal>> {
-        let as_the_program = |sender| Acting {
-            origin: Origin::Program(program.to_owned()),
-            sender,
-        };
+    ) -> Result<Sender> {
         let Some(account) = acting else {
-            return Ok(own.clone().map(as_the_program));
+            return Ok(own.clone());
         };
-        if let Some(origin) = self.forwarded_origin(program, env, account) {
-            let sender = Some(Principal::Account(account));
-            return Ok(Ok(Acting { origin, sender }));
-        }
-        let run = self
-            .run_by(
-                program, account, env.height, env.time, overlay, stage, frame,
-            )
-            .await?;
-        Ok(run.map(as_the_program))
-    }
-
-    fn forwarded_origin(&self, program: &str, env: &Env, account: AccountNumber) -> Option<Origin> {
-        let fills_approvals = self
-            .roles
-            .get(role::APPROVALS)
-            .is_some_and(|bound| bound.as_str() == program);
-        let sent_by_the_account = env.sender == Some(Principal::Account(account));
-        let signed_to_it_directly = env.cause == Cause::Direct;
-        let signed = matches!(&env.origin, Origin::External(key) if !key.is_empty());
-        let forwards = fills_approvals && sent_by_the_account && signed_to_it_directly && signed;
-        forwards.then(|| env.origin.clone())
+        self.run_by(
+            program, account, env.height, env.time, overlay, stage, frame,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2178,7 +2150,7 @@ where
             Box::pin(self.own_sender(program, as_itself, height, time, overlay, stage, frame))
                 .await?;
         for Emitted { item, message } in emitted {
-            let acted = Box::pin(self.sender(
+            let sent_as = Box::pin(self.sender(
                 program,
                 env,
                 message.acting,
@@ -2188,12 +2160,12 @@ where
                 frame,
             ))
             .await?;
-            let ran = match acted {
+            let ran = match sent_as {
                 Err(refusal) => Run::finished(rejected(&message.target, refusal)),
-                Ok(acted) => {
+                Ok(sender) => {
                     let cause = Cause::Message(item.clone());
                     let target = self.loaded.current(&message.target, height).to_owned();
-                    let env = self.acted(&target, acted, cause, height, time);
+                    let env = self.env(&target, program, sender, cause, height, time);
                     let call = ProgramCall::Execute(message.payload);
                     let waiter = match message.reply {
                         true => Waiter::Reply {
@@ -2290,28 +2262,13 @@ where
         height: u64,
         time: u64,
     ) -> Env {
-        let acting = Acting {
-            origin: Origin::Program(origin.to_owned()),
-            sender,
-        };
-        self.acted(me, acting, cause, height, time)
-    }
-
-    pub(crate) fn acted(
-        &self,
-        me: &str,
-        acting: Acting,
-        cause: Cause,
-        height: u64,
-        time: u64,
-    ) -> Env {
         Env {
             network: self.network.to_vec(),
             height,
             time,
             me: me.to_owned(),
-            origin: acting.origin,
-            sender: acting.sender,
+            origin: Origin::Program(origin.to_owned()),
+            sender,
             roles: self.roles.clone(),
             cause,
         }

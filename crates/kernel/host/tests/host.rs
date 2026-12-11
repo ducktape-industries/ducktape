@@ -1384,7 +1384,7 @@ fn a_message_acts_as_an_account_only_when_identity_says_its_program_runs_it() {
 }
 
 #[test]
-fn only_the_approvals_role_sends_as_the_account_that_signed_its_frame() {
+fn no_program_sends_as_the_account_that_signed_its_frame() {
     deterministic::Runner::default().start(|context| async move {
         let dir = tempfile::tempdir().unwrap();
         let founded = genesis(vec![
@@ -1417,31 +1417,12 @@ fn only_the_approvals_role_sends_as_the_account_that_signed_its_frame() {
             ))
             .await
             .unwrap();
-        let env = Env {
-            network: b"net".to_vec(),
-            height: 1,
-            time: TIME + 1,
-            me: "probe".into(),
-            origin: Origin::External(SIGNER.to_vec()),
-            sender: Some(Principal::Account(ACCOUNT)),
-            roles: Roles::from_iter([
-                (role::PROGRAMS, "programs"),
-                (role::VALIDATORS, "valset"),
-                (role::IDENTITY, "identity"),
-                (role::BLOBS, "blobs"),
-                (role::APPROVALS, "ping"),
-                (role::AWAITS, "awaits"),
-                (role::HALO, "halo"),
-                (role::ACCESS, "access"),
-            ]),
-            cause: Cause::Message(item("ping", 0)),
-        };
-        let [probed, replied] = applied.submissions[0].nested.as_slice() else {
+        let unauthorized = |by: &str| Outcome::Rejected(Refusal::new(reason::UNAUTHORIZED, by));
+        let [refused, absorbed] = applied.submissions[0].nested.as_slice() else {
             panic!("{:?}", applied.submissions[0].nested);
         };
-        assert_eq!(replies(probed), vec![Reply::Env(env)]);
-        assert_eq!(replied, &receipt("ping", ok(b""), vec![]));
-        let unauthorized = |by: &str| Outcome::Rejected(Refusal::new(reason::UNAUTHORIZED, by));
+        assert_eq!(refused, &receipt("probe", unauthorized("ping"), vec![]));
+        assert_eq!(absorbed, &receipt("ping", ok(b""), vec![]));
         let [refused, absorbed] = applied.submissions[1].nested.as_slice() else {
             panic!("{:?}", applied.submissions[1].nested);
         };

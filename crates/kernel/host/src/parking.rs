@@ -201,14 +201,15 @@ where
             let ran = if self.reads_at(&target, env.height) {
                 self.read_call(program, ticket, &payload, env.height, overlay)?
             } else {
-                let acted =
+                let sent_as =
                     Box::pin(self.sender(program, env, acting, &caller, overlay, stage, frame))
                         .await?;
-                match acted {
+                match sent_as {
                     Err(refusal) => Run::finished(rejected(&target, refusal)),
-                    Ok(acted) => {
+                    Ok(sender) => {
                         let cause = Cause::Call { ticket };
-                        let mut env = self.acted(&target, acted, cause, env.height, env.time);
+                        let mut env =
+                            self.env(&target, program, sender, cause, env.height, env.time);
                         if carried {
                             env.origin = Origin::unsigned();
                         }

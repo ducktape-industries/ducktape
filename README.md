@@ -205,12 +205,8 @@ runs as no one (`None`). A program may send a message as another account
 (`Message.acting`, the program SDK's `emit_as`): the host asks the identity role
 `Runs { program, account }` and runs the message as that account only when
 the role answers with it, so a program account whose script calls a program
-acts through that program with no key held anywhere. The program filling the
-approvals role (`abi::role::APPROVALS`) is the one exception: in a frame an
-account signed and sent straight to it (cause `Direct`, origin `External` with a
-non-empty key, `Env.sender` that account), a message it sends acting as that same
-account runs as that account with the frame's own origin, `External(key)`, and
-the host asks identity nothing. Each role program's interface is its
+acts through that program with no key held anywhere, and no program acts as a
+person's account. Each role program's interface is its
 contract crate in the programs repository (`crates/system/<name>/contract`, `crates/app/<name>/contract`);
 abi keeps only what the kernel and the carrier send it (`abi::kernel`, `abi::carrier`), and the walk
 through them is programs `docs/roles.md`.
@@ -223,9 +219,7 @@ A program can wait for another program's answer. Its `execute` is an async
 Rust function (the program SDK's `awaiting_program!`), and each
 `ctx.call(target, op).await` takes a ticket from the host. A call may act as
 an account the program runs, as a message may (`call_raw_as`), and the host
-asks the identity role `Runs` the same way, save the approvals role's call acting
-as the account that signed its frame, which runs with that frame's `External(key)`
-origin as its message would. A program may instead carry an op
+asks the identity role `Runs` the same way. A program may instead carry an op
 of an account it runs (`HostOp::Carry`, the SDK's `carry_raw_as`): the host asks
 `Runs` the same way, and the called program sees that account as its sender and
 no program as its origin (`Origin::External` with no key), as if the account
