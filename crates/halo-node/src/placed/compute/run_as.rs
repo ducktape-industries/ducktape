@@ -161,7 +161,7 @@ fn lent(user: &User, halo: u32, trees: &[PathBuf]) -> Result<Vec<PathBuf>, Strin
             .map_err(|error| format!("{} is not lent to {}: {error}", tree.display(), user.name))?;
     }
     let mut opened = Vec::new();
-    for folder in closed(trees, user.uid, STAFF) {
+    for folder in closed(trees, |folder| shut(folder, user.uid, STAFF)) {
         let mut chmod = Command::new(CHMOD);
         chmod.arg("+a").arg(searching(user)).arg(&folder);
         succeeded(chmod)?;
@@ -191,21 +191,26 @@ fn chowned(path: &Path, to: u32) -> io::Result<()> {
     std::os::unix::fs::lchown(path, Some(to), None)
 }
 
-fn closed(trees: &[PathBuf], uid: u32, gid: u32) -> Vec<PathBuf> {
+fn closed(trees: &[PathBuf], shut: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
     let mut closed: Vec<PathBuf> = Vec::new();
     let ancestors = trees.iter().flat_map(|tree| tree.ancestors().skip(1));
     for folder in ancestors {
-        let shut = std::fs::metadata(folder).is_ok_and(|meta| !searchable(&meta, uid, gid));
-        if shut && !closed.iter().any(|seen| seen == folder) {
+        if shut(folder) && !closed.iter().any(|seen| seen == folder) {
             closed.push(folder.to_path_buf());
         }
     }
     closed
 }
 
-fn searchable(meta: &std::fs::Metadata, uid: u32, gid: u32) -> bool {
-    let mode = meta.mode();
-    match (meta.uid() == uid, meta.gid() == gid) {
+fn shut(folder: &Path, uid: u32, gid: u32) -> bool {
+    let Ok(meta) = std::fs::metadata(folder) else {
+        return false;
+    };
+    !searchable(meta.mode(), (meta.uid(), meta.gid()), (uid, gid))
+}
+
+fn searchable(mode: u32, (owner, group): (u32, u32), (uid, gid): (u32, u32)) -> bool {
+    match (owner == uid, group == gid) {
         (true, _) => mode & 0o100 != 0,
         (false, true) => mode & 0o010 != 0,
         (false, false) => mode & 0o001 != 0,
@@ -594,23 +599,26 @@ mod tests {
     }
 
     #[test]
-    fn only_the_folders_above_a_tree_its_user_cannot_search_are_opened() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let root = tempfile::tempdir().unwrap();
-        let shut = root.path().join("shut");
-        let open = shut.join("open");
-        let tree = open.join("tree");
-        std::fs::create_dir_all(&tree).unwrap();
-        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o711)).unwrap();
-        let me = unsafe { libc::getuid() };
-        let other = me + 1;
-        let group = std::fs::metadata(&shut).unwrap().gid() + 1;
-        let opened = closed(std::slice::from_ref(&tree), other, group);
-        assert!(opened.contains(&shut), "{opened:?}");
-        assert!(!opened.contains(&open), "{opened:?}");
-        assert!(!opened.contains(&tree), "{opened:?}");
-        assert!(closed(&[tree], me, group).is_empty());
+    fn only_the_folders_above_a_tree_its_user_cannot_search_are_opened_each_once() {
+        let shut = [Path::new("/shut"), Path::new("/shut/open/tree")];
+        let trees = [
+            PathBuf::from("/shut/open/tree"),
+            PathBuf::from("/shut/other"),
+        ];
+        let opened = closed(&trees, |folder| shut.contains(&folder));
+        assert_eq!(opened, [PathBuf::from("/shut")]);
+        assert!(closed(&trees, |_| false).is_empty());
+    }
+
+    #[test]
+    fn a_folder_is_searchable_by_the_one_bit_that_answers_for_the_user() {
+        let (me, staff) = (501, 20);
+        assert!(searchable(0o700, (me, 1), (me, staff)));
+        assert!(!searchable(0o077, (me, staff), (me, staff)));
+        assert!(searchable(0o710, (2, staff), (me, staff)));
+        assert!(!searchable(0o701, (2, staff), (me, staff)));
+        assert!(searchable(0o711, (2, 3), (me, staff)));
+        assert!(!searchable(0o770, (2, 3), (me, staff)));
     }
 
     #[test]
