@@ -272,7 +272,7 @@ fn a_seek_every_member_lacks_rests_until_a_member_relays_its_put_then_gathers_it
             !sought,
             "no member gave the blob in the one round a seek asks"
         );
-        assert!(!service.store().has(&id));
+        assert!(!service.store().has(&id).unwrap());
         assert!(
             service.inner.state().wanted.next().is_none(),
             "every member lacks the blob: its want rests and no gatherer asks for it"
@@ -504,9 +504,9 @@ fn a_blob_names_every_other_blob_of_its_open_bundle_the_node_lacks() {
         );
         let mut absent = vec![entries[0].id, entries[1].id];
         absent.sort();
-        assert_eq!(service.bundled(&entries[1].id), absent);
+        assert_eq!(service.bundled(&entries[1].id).unwrap(), absent);
         let alone = id_of(abi::HashKind::Sha256, &frame("chunk", b"alone").unwrap()).unwrap();
-        assert!(service.bundled(&alone).is_empty());
+        assert!(service.bundled(&alone).unwrap().is_empty());
         assert!(service.opened(&entries[0].id));
         assert!(!service.opened(&alone));
     });
@@ -531,7 +531,7 @@ fn bytes_a_keep_offers_that_do_not_hash_to_the_id_are_refused_and_leave_nothing(
         let id = id_of(abi::HashKind::Sha256, &frame("part", b"named").unwrap()).unwrap();
         let offered = frame("part", b"offered").unwrap();
         assert_eq!(service.keep(id, offered).await, Err("misnamed"));
-        assert!(!service.store().has(&id));
+        assert!(!service.store().has(&id).unwrap());
         assert_eq!(partials_left(&service), 0);
     });
 }
@@ -545,7 +545,7 @@ fn a_keep_leaves_a_blob_another_pull_owns_to_that_pull() {
         let pulling = service.inner.turn(&id, Class::Client);
         assert!(matches!(pulling, Turn::Mine(_)));
         assert_eq!(service.keep(id, framed).await, Ok(Kept::Elsewhere));
-        assert!(!service.store().has(&id));
+        assert!(!service.store().has(&id).unwrap());
         assert_eq!(partials_left(&service), 0);
         drop(pulling);
     });
@@ -702,7 +702,7 @@ fn a_fetch_no_member_gives_and_its_source_does_not_serve_is_unheld_after_one_rou
         let (fetched, ()) = tokio::join!(service.fetch_or(id, Class::Critical, &source), lacked);
         assert_eq!(fetched, super::Fetched::Unheld);
         assert_eq!(*source.asked.lock().unwrap(), vec![id]);
-        assert!(!service.store().has(&id));
+        assert!(!service.store().has(&id).unwrap());
         assert_eq!(partials_left(&service), 0);
     });
 }
@@ -976,7 +976,7 @@ fn a_staged_upload_its_bundle_names_lands_and_is_owed_while_every_gatherer_is_he
             .unwrap();
         service.applied(2, &bundle_written(2, staged.clone()));
         landed.wait_for(|landed| *landed == 1).await.unwrap();
-        assert!(service.store().has(&staged[0].id));
+        assert!(service.store().has(&staged[0].id).unwrap());
         let owed = service.applied(3, &BTreeMap::new());
         let receipt = Due {
             bundle: 2,
@@ -1020,7 +1020,7 @@ fn an_upload_that_arrives_while_a_gatherer_pulls_its_want_lands_and_is_owed() {
             .await
             .unwrap();
         landed.wait_for(|landed| *landed == 1).await.unwrap();
-        assert!(service.store().has(&late[0].id));
+        assert!(service.store().has(&late[0].id).unwrap());
         let owed = service.applied(2, &BTreeMap::new());
         let receipt = Due {
             bundle: 1,
@@ -1045,7 +1045,13 @@ fn a_bundle_rewritten_without_a_blob_or_deleted_ends_the_want_it_held_open() {
         )
         .unwrap();
         let (_, put, _) = put_of(&["released", "kept"]);
-        let wanted = || service.wanted().into_iter().collect::<BTreeSet<_>>();
+        let wanted = || {
+            service
+                .wanted()
+                .unwrap()
+                .into_iter()
+                .collect::<BTreeSet<_>>()
+        };
         service.applied(1, &bundle_written(1, put.clone()));
         assert_eq!(wanted(), BTreeSet::from([put[0].id, put[1].id]));
         service.applied(2, &bundle_written(1, put[1..].to_vec()));
@@ -1069,7 +1075,13 @@ fn a_readopted_state_without_a_bundle_ends_the_wants_it_held_open() {
         )
         .unwrap();
         let (_, put, _) = put_of(&["deleted with its bundle", "kept"]);
-        let wanted = || service.wanted().into_iter().collect::<BTreeSet<_>>();
+        let wanted = || {
+            service
+                .wanted()
+                .unwrap()
+                .into_iter()
+                .collect::<BTreeSet<_>>()
+        };
         service.applied(1, &bundle_written(1, put[..1].to_vec()));
         service.applied(1, &bundle_written(2, put[1..].to_vec()));
         assert_eq!(wanted(), BTreeSet::from([put[0].id, put[1].id]));

@@ -212,7 +212,13 @@ where
             named.insert(abi::decode::<BlobId>(&entry.key).map_err(corrupt)?);
         }
         named.extend(programs_of(&view)?.into_values());
-        Ok(named.into_iter().filter(|id| !self.blobs.has(id)).collect())
+        let mut lacking = Vec::new();
+        for id in named {
+            if !self.blobs.has(&id)? {
+                lacking.push(id);
+            }
+        }
+        Ok(lacking)
     }
 
     pub async fn readable(&self, id: &BlobId, time: u64) -> Result<bool> {

@@ -4003,7 +4003,7 @@ fn a_blob_is_released_once_no_program_that_put_it_holds_it() {
             .await
             .unwrap();
         assert_eq!(holders(&host, &id), Some(vec!["probe".to_owned()]));
-        assert!(host.blobs().has(&id));
+        assert!(host.blobs().has(&id).unwrap());
 
         let applied = host
             .apply(block(2, vec![run("probe", vec![put()], 2)]))
@@ -4023,13 +4023,13 @@ fn a_blob_is_released_once_no_program_that_put_it_holds_it() {
             .await
             .unwrap();
         assert_eq!(holders(&host, &id), Some(vec!["other".to_owned()]));
-        assert!(host.blobs().has(&id));
+        assert!(host.blobs().has(&id).unwrap());
 
         host.apply(block(5, vec![run("other", vec![release(id)], 5)]))
             .await
             .unwrap();
         assert_eq!(row(&host, &id), None);
-        assert!(!host.blobs().has(&id));
+        assert!(!host.blobs().has(&id).unwrap());
         assert_eq!(host.blob(&id, TIME).await.unwrap(), None);
         assert_eq!(
             ask(&host, Layer::Confirmed, "probe", read_blob(id)).await,
@@ -4041,7 +4041,7 @@ fn a_blob_is_released_once_no_program_that_put_it_holds_it() {
             .await
             .unwrap();
         assert_eq!(row(&host, &code), Some(Vec::new()));
-        assert!(host.blobs().has(&code));
+        assert!(host.blobs().has(&code).unwrap());
 
         let fleeting = blob_id("part", b"fleeting");
         host.apply(block(
@@ -4055,7 +4055,7 @@ fn a_blob_is_released_once_no_program_that_put_it_holds_it() {
         .await
         .unwrap();
         assert_eq!(row(&host, &fleeting), None);
-        assert!(!host.blobs().has(&fleeting));
+        assert!(!host.blobs().has(&fleeting).unwrap());
 
         assert_eq!(
             ask(&host, Layer::Confirmed, "probe", vec![release(code)]).await,
@@ -4090,7 +4090,7 @@ fn a_blob_is_released_once_no_program_that_put_it_holds_it() {
             .await
             .unwrap();
         assert_eq!(row(&host, &bundled), None);
-        assert!(host.blobs().has(&bundled));
+        assert!(host.blobs().has(&bundled).unwrap());
         assert!(host.readable(&bundled, TIME).await.unwrap());
     });
 }
@@ -4115,7 +4115,7 @@ fn a_put_holds_its_blob_on_its_line_until_a_newer_put_there_lets_it_go() {
                 .get(BLOBS, &abi::encode(&id))
                 .unwrap()
                 .is_some();
-            assert_eq!(rostered, host.blobs().has(&id), "{body:?}");
+            assert_eq!(rostered, host.blobs().has(&id).unwrap(), "{body:?}");
             rostered
         };
         let keep = |body: &[u8], line: &[u8]| {
@@ -4210,7 +4210,7 @@ fn a_blob_held_for_several_reasons_stays_until_the_last_one_goes_or_a_release() 
                 .get(BLOBS, &abi::encode(&id))
                 .unwrap()
                 .is_some();
-            assert_eq!(rostered, host.blobs().has(&id), "{body:?}");
+            assert_eq!(rostered, host.blobs().has(&id).unwrap(), "{body:?}");
             rostered
         };
         let keep = |body: &[u8], line: &[u8]| {
@@ -4347,7 +4347,7 @@ fn a_release_leaves_no_line_behind_and_a_put_keeps_a_blobs_lines() {
             0,
             "a release leaves no line row or index key"
         );
-        assert!(!host.blobs().has(&id));
+        assert!(!host.blobs().has(&id).unwrap());
     });
 }
 
@@ -4371,7 +4371,7 @@ fn a_release_by_line_prefix_lets_go_of_the_callers_lines_under_it_and_no_others(
                 .get(BLOBS, &abi::encode(&id))
                 .unwrap()
                 .is_some();
-            assert_eq!(rostered, host.blobs().has(&id), "{body:?}");
+            assert_eq!(rostered, host.blobs().has(&id).unwrap(), "{body:?}");
             rostered
         };
         let keep = |body: &[u8], line: &[u8]| {
@@ -4648,14 +4648,14 @@ fn a_blob_a_hold_keeps_is_not_dropped_as_unnamed_until_no_hold_keeps_it() {
         retention.keep(&[id], 2).unwrap();
         host.drop_unnamed(&ids, TIME).await.unwrap();
         assert!(
-            host.blobs().has(&id),
+            host.blobs().has(&id).unwrap(),
             "a kept blob outlives the drop of unnamed ones"
         );
         drop(held);
         retention.forget(&[id]).unwrap();
         host.drop_unnamed(&ids, TIME).await.unwrap();
         assert!(
-            !host.blobs().has(&id),
+            !host.blobs().has(&id).unwrap(),
             "with no hold keeping it, it is unnamed"
         );
     });
@@ -4699,7 +4699,7 @@ fn a_blob_released_again_past_a_lapsed_release_keeps_its_bytes_for_the_newer_hol
             "the release at 4 is kept for the hold from 3"
         );
         assert!(
-            host.blobs().has(&id),
+            host.blobs().has(&id).unwrap(),
             "the lapse of the release at 2 takes no bytes the release at 4 keeps"
         );
         drop(second);
@@ -4732,7 +4732,7 @@ fn a_blob_a_snapshot_names_keeps_its_bytes_until_the_snapshot_drops() {
         drop(reading);
         host.apply(block(3, Vec::new())).await.unwrap();
         assert!(
-            !host.blobs().has(&id),
+            !host.blobs().has(&id).unwrap(),
             "once no snapshot names it, the next block drops its bytes"
         );
     });

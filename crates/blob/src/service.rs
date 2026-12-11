@@ -374,15 +374,18 @@ impl Service {
         self.inner.fetch(id, class, None::<&Nowhere>).await
     }
 
-    pub fn wanted(&self) -> Vec<BlobId> {
+    pub fn wanted(&self) -> Result<Vec<BlobId>, Error> {
         let wanted: Vec<BlobId> = self.inner.state().wanted.ids().copied().collect();
-        wanted
-            .into_iter()
-            .filter(|id| !self.inner.store.has(id))
-            .collect()
+        let mut lacking = Vec::new();
+        for id in wanted {
+            if !self.inner.store.has(&id)? {
+                lacking.push(id);
+            }
+        }
+        Ok(lacking)
     }
 
-    pub fn bundled(&self, id: &BlobId) -> Vec<BlobId> {
+    pub fn bundled(&self, id: &BlobId) -> Result<Vec<BlobId>, Error> {
         let named: BTreeSet<BlobId> = self
             .inner
             .state()
@@ -391,10 +394,13 @@ impl Service {
             .filter(|open| open.bundle.blobs.iter().any(|entry| entry.id == *id))
             .flat_map(|open| open.bundle.blobs.iter().map(|entry| entry.id))
             .collect();
-        named
-            .into_iter()
-            .filter(|named| !self.inner.store.has(named))
-            .collect()
+        let mut lacking = Vec::new();
+        for id in named {
+            if !self.inner.store.has(&id)? {
+                lacking.push(id);
+            }
+        }
+        Ok(lacking)
     }
 
     pub async fn fetch_or(&self, id: BlobId, class: Class, source: &impl Source) -> Fetched {
@@ -717,7 +723,7 @@ fn leftovers(store: &Blobs, partials: &Path) -> std::io::Result<u64> {
             }
             None => name,
         };
-        if store.holds_named(stem) {
+        if matches!(store.holds_named(stem), Ok(true)) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -945,7 +951,11 @@ impl Inner {
             adopting,
             id,
             &own,
-            |own| self.store.has(id) || self.store.adopt(id, own).is_ok(),
+            |own| match self.store.has(id) {
+                Ok(true) => true,
+                Ok(false) => self.store.adopt(id, own).is_ok(),
+                Err(_) => false,
+            },
         )
     }
 
@@ -1120,7 +1130,7 @@ impl Inner {
     }
 
     fn adopt_wanted(&self, id: &BlobId, wanting: Wanting) {
-        let held = self.adopt_staged(id) && self.store.has(id);
+        let held = self.adopt_staged(id) && matches!(self.store.has(id), Ok(true));
         match held {
             true => self.landed_staged(id),
             false => self.unadopted(id, wanting),
@@ -1303,7 +1313,7 @@ impl Inner {
         loop {
             let adopter = self.clone();
             let adopted = tokio::task::spawn_blocking(move || adopter.adopt_staged(&id)).await;
-            if adopted.unwrap_or(false) && self.store.has(&id) {
+            if adopted.unwrap_or(false) && matches!(self.store.has(&id), Ok(true)) {
                 return Fetched::Landed;
             }
             let Err(missed) = self.round(&id, declared.as_ref(), class).await else {
@@ -1355,8 +1365,13 @@ impl Inner {
     }
 
     async fn seek(self: &Arc<Self>, id: BlobId) -> bool {
-        if self.store.has(&id) {
-            return true;
+        match self.store.has(&id) {
+            Ok(true) => return true,
+            Ok(false) => {}
+            Err(error) => {
+                tracing::error!(target: "ducktape::blob", event = "blob_index_unread", ?id, %error, "the blob index does not read, so the node does not seek the blob");
+                return false;
+            }
         }
         let declared = self.declared(&id);
         let fresh = self.state().wanted.sought(id, declared.clone());
@@ -1375,7 +1390,7 @@ impl Inner {
         };
         let adopter = self.clone();
         let adopting = tokio::task::spawn_blocking(move || {
-            let held = adopter.adopt_staged(&id) && adopter.store.has(&id);
+            let held = adopter.adopt_staged(&id) && matches!(adopter.store.has(&id), Ok(true));
             if held {
                 adopter.landed_staged(&id);
             }
@@ -1448,13 +1463,13 @@ impl Inner {
                 Turn::Mine(owning) => owning,
                 Turn::Joined(mut pulling) => {
                     closed(&mut pulling).await;
-                    if self.store.has(id) {
+                    if self.store.has(id).map_err(|_| Miss::Unstored("unread"))? {
                         return Ok(());
                     }
                     continue;
                 }
             };
-            if self.store.has(id) {
+            if self.store.has(id).map_err(|_| Miss::Unstored("unread"))? {
                 return Ok(());
             }
             let work = tokio::spawn({
@@ -1507,7 +1522,7 @@ impl Inner {
         partial: &Path,
         superseded: &mut watch::Receiver<()>,
     ) -> Result<Step, Miss> {
-        if self.store.has(id) {
+        if self.store.has(id).map_err(|_| Miss::Unstored("unread"))? {
             return Ok(Step::Landed);
         }
         let offset = size_of(partial)
@@ -1612,7 +1627,7 @@ impl Inner {
         let Turn::Mine(mut owning) = self.turn(&id, class) else {
             return Ok(Kept::Elsewhere);
         };
-        if self.store.has(&id) {
+        if self.store.has(&id).map_err(|_| "unread")? {
             return Ok(Kept::Elsewhere);
         }
         let partial = self.store.partial(&id).map_err(|_| "unwritten")?;
@@ -1774,7 +1789,7 @@ impl Inner {
         last_landing: u64,
     ) -> Result<Option<u64>, Refusal> {
         let Filled { id, upload, temp } = filling.filled()?;
-        if self.store.has(&id) {
+        if self.store.has(&id).map_err(unstored)? {
             return Ok(None);
         }
         self.claim(id, upload, last_landing, temp)
@@ -1864,7 +1879,8 @@ async fn checked(path: &Path, id: &BlobId, declared: Option<&Entry>) -> Checked 
         let header = match names(&path, &id) {
             Ok(Some(header)) => header,
             Err(Error::Collision(_)) => return Checked::Collision,
-            Ok(None) | Err(Error::Io(_) | Error::Corrupt(..) | Error::Misnamed(_)) => {
+            Ok(None)
+            | Err(Error::Io(_) | Error::Corrupt(..) | Error::Misnamed(_) | Error::Index(_)) => {
                 return Checked::Misnamed;
             }
         };
@@ -1894,7 +1910,7 @@ async fn gathering(inner: Arc<Inner>) {
         };
         let adopter = inner.clone();
         let adopted = tokio::task::spawn_blocking(move || adopter.adopt_staged(&id)).await;
-        let held = adopted.unwrap_or(false) && inner.store.has(&id);
+        let held = adopted.unwrap_or(false) && matches!(inner.store.has(&id), Ok(true));
         if held {
             inner.landed_staged(&id);
             continue;

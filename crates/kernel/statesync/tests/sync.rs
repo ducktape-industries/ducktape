@@ -1641,12 +1641,15 @@ fn a_fill_whose_blobs_are_released_while_it_streams_goes_past_them_and_keeps_no_
         let now = joined.node.now();
         for id in &landed {
             let named = joined.node.host().readable(id, now).await.unwrap();
-            let held = joined.node.host().blobs().has(id);
+            let held = joined.node.host().blobs().has(id).unwrap();
             assert!(!named && held, "{id:?} landed after its node released it");
         }
         joined.node.host().drop_unnamed(&landed, now).await.unwrap();
         for id in &missing {
-            assert!(!joined.node.host().blobs().has(id), "{id:?} stays unnamed");
+            assert!(
+                !joined.node.host().blobs().has(id).unwrap(),
+                "{id:?} stays unnamed"
+            );
         }
     });
 }
@@ -2389,7 +2392,7 @@ fn a_release_that_lands_while_a_join_holds_its_head_leaves_the_join_on_that_head
         .unwrap();
         assert_eq!(unserved, vec![part(b"released")]);
         assert_eq!(filling.installed, vec![part(b"kept")]);
-        assert!(!joined.node.host().blobs().has(&part(b"released")));
+        assert!(!joined.node.host().blobs().has(&part(b"released")).unwrap());
     });
 }
 

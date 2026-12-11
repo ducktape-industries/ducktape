@@ -11,7 +11,7 @@ mod snapshot;
 mod unit;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -55,6 +55,7 @@ pub use unit::Places;
 
 pub const STATE_DIR: &str = "state";
 pub const BLOBS_DIR: &str = "blobs";
+pub const IMAGES_DIR: &str = "images";
 pub const CODE_KIND: &str = "program";
 pub const MAX_DEPTH: u32 = 11;
 pub const UNMEASURED_DEPTH: u32 = 8;
@@ -111,6 +112,8 @@ pub enum Error {
     Unfounded,
     #[error("the programs' code stopped loading: {0}")]
     Unloaded(commonware_runtime::Error),
+    #[error("the node's compiled modules could not be kept or read: {0}")]
+    Images(std::io::Error),
     #[error(
         "a network's member cap is 1 to {max}; this founding asks for {cap}",
         max = validators::MAX_MEMBERS
@@ -373,6 +376,7 @@ where
 pub struct Parts {
     pub storage: Storage,
     pub blobs: Blobs,
+    pub images: PathBuf,
 }
 
 impl Parts {
@@ -380,6 +384,7 @@ impl Parts {
         Ok(Parts {
             storage: Storage::open(&dir.join(STATE_DIR))?,
             blobs: Blobs::open(&dir.join(BLOBS_DIR))?,
+            images: dir.join(IMAGES_DIR),
         })
     }
 }
@@ -476,7 +481,7 @@ where
     /// Founds the network `genesis` describes as the store `name` in `dir`.
     ///
     /// A store already at a height was founded or joined, and is refused.
-    /// A refused founding removes the `state/` and `blobs/` this call made; a
+    /// A refused founding removes the `state/`, `blobs/` and `images/` this call made; a
     /// directory that was there before, or that cannot be told apart from
     /// one, is left as the refusal leaves it. The commitments it opened stay
     /// in the runtime's storage: an unfounded store opens each commitment
@@ -494,6 +499,8 @@ where
         let blobs = dir.join(BLOBS_DIR);
         let made_state = !state.try_exists().unwrap_or(true);
         let made_blobs = !blobs.try_exists().unwrap_or(true);
+        let images = dir.join(IMAGES_DIR);
+        let made_images = !images.try_exists().unwrap_or(true);
         // boxed: unboxed, a caller that awaits the founding deep in its own
         // futures nests past the compiler's layout query depth
         let founded = Box::pin(Host::found_in(context, name, dir, block, genesis)).await;
@@ -506,6 +513,9 @@ where
         }
         if made_blobs {
             let _ = std::fs::remove_dir_all(&blobs);
+        }
+        if made_images {
+            let _ = std::fs::remove_dir_all(&images);
         }
         founded
     }
@@ -665,6 +675,7 @@ where
                 counted_depth_from,
                 follows_from,
                 calls_follow_from,
+                dir.join(IMAGES_DIR),
             ),
             clock: Clock::default(),
             hook_streaks: BTreeMap::new(),
@@ -737,10 +748,11 @@ where
         let programs = programs_in(&storage)?;
         let dropped = dropped_in(&storage)?;
         let code = context.child("code").dedicated().spawn({
-            let (storage, dir) = (storage.clone(), dir.join(BLOBS_DIR));
+            let storage = storage.clone();
+            let (blobs, images) = (dir.join(BLOBS_DIR), dir.join(IMAGES_DIR));
             move |_| async move {
-                let blobs = Blobs::open(&dir)?;
-                let loaded = loaded(&View::new(&storage, Vec::new()), &blobs)?;
+                let blobs = Blobs::open(&blobs)?;
+                let loaded = loaded(&View::new(&storage, Vec::new()), &blobs, &images)?;
                 Ok::<_, Error>((blobs, loaded))
             }
         });
@@ -839,7 +851,7 @@ where
     ) -> Result<Host<E>> {
         let store =
             Store::adopt_from(context, name, parts.storage, height, commitments, adoption).await?;
-        let loaded = loaded(&store.view(Vec::new()), &parts.blobs)?;
+        let loaded = loaded(&store.view(Vec::new()), &parts.blobs, &parts.images)?;
         Host::assemble(store, parts.blobs, loaded)
     }
 
@@ -852,6 +864,7 @@ where
         let parts = Parts {
             storage,
             blobs: self.blobs.clone(),
+            images: self.loaded.images().to_path_buf(),
         };
         Ok((parts, adoption))
     }
@@ -3411,7 +3424,7 @@ fn network_of(view: &View<'_>) -> Result<Vec<u8>> {
         .ok_or_else(|| Error::Corrupt("the network records no id".into()))
 }
 
-fn loaded(view: &View<'_>, blobs: &Blobs) -> Result<Loaded> {
+fn loaded(view: &View<'_>, blobs: &Blobs, images: &Path) -> Result<Loaded> {
     let network = network_of(view)?;
     let parent = view.get(NETWORK, namespace::PARENT)?;
     let activations = namespace::Activations::of(&network, parent.as_deref());
@@ -3421,8 +3434,10 @@ fn loaded(view: &View<'_>, blobs: &Blobs) -> Result<Loaded> {
         activations.counted_depth_from,
         activations.follows_from,
         activations.calls_follow_from,
+        images.to_path_buf(),
     );
     sync_code(&mut loaded, view, blobs)?;
+    loaded.sweep_images()?;
     Ok(loaded)
 }
 
@@ -3437,6 +3452,7 @@ pub(crate) fn sync_code(loaded: &mut Loaded, view: &View<'_>, blobs: &Blobs) -> 
             loaded.counted_depth_from(),
             loaded.follows_from(),
             loaded.calls_follow_from(),
+            loaded.images().to_path_buf(),
         );
         loaded.set_renamed(renamed);
     }

@@ -126,7 +126,7 @@ fn gone(host: &Host<Ctx>, body: &[u8]) -> bool {
         .view(Layer::Confirmed)
         .get(BLOBS, &abi::encode(&id))
         .unwrap();
-    row.is_none() && !host.blobs().has(&id)
+    row.is_none() && !host.blobs().has(&id).unwrap()
 }
 
 #[derive(Clone, Default)]

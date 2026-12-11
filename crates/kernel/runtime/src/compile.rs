@@ -8,10 +8,14 @@ use wasmtime::{Engine, Module};
 const COMPILE_THREAD_STACK: usize = 64 << 20;
 
 pub(crate) fn module(engine: &Engine, wasm: &[u8]) -> wasmtime::Result<Module> {
+    let image = image(engine, wasm)?;
+    unsafe { Module::deserialize(engine, image) }
+}
+
+pub(crate) fn image(engine: &Engine, wasm: &[u8]) -> wasmtime::Result<Vec<u8>> {
     on_compile_threads(|| {
         let compiler = Engine::new(engine.config()).expect("a fixed wasmtime configuration");
-        let image = compiler.precompile_module(wasm)?;
-        unsafe { Module::deserialize(engine, image) }
+        compiler.precompile_module(wasm)
     })
 }
 

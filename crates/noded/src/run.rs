@@ -1845,9 +1845,10 @@ async fn holding<E: Context>(writing: &mut Writing<E>, block: &Block) -> Result<
         let fetching = async {
             match &source {
                 Some(source) => {
-                    let read = crate::fill::batch(&daemon, &source.0, id, &streams);
-                    streams.settled(&read).await;
-                    if daemon.blobs.store().has(&id) {
+                    if let Ok(read) = crate::fill::batch(&daemon, &source.0, id, &streams) {
+                        streams.settled(&read).await;
+                    }
+                    if matches!(daemon.blobs.store().has(&id), Ok(true)) {
                         Fetched::Landed
                     } else {
                         daemon

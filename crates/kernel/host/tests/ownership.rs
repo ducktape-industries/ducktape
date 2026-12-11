@@ -256,8 +256,8 @@ fn a_refused_replacement_keeps_the_blob_written_earlier_in_the_same_block() {
                 },
             )))],
         );
-        assert!(host.blobs().has(&original));
-        assert!(!host.blobs().has(&replacement));
+        assert!(host.blobs().has(&original).unwrap());
+        assert!(!host.blobs().has(&replacement).unwrap());
         assert!(stored(&host, host::BLOBS, &abi::encode(&original)).is_some());
         assert!(stored(&host, host::BLOBS, &abi::encode(&replacement)).is_none());
         assert!(stored(&host, "probe", b"o/root").is_none());

@@ -74,10 +74,10 @@ fn reads(blobs: &Blobs, versions: &[(BlobId, Vec<u8>)]) {
 }
 
 fn deltas(blobs: &Blobs, versions: &[(BlobId, Vec<u8>)]) -> usize {
-    let log = blobs.log();
+    let mut log = blobs.log();
     versions
         .iter()
-        .filter(|(id, _)| matches!(log.hit(id), Some(Hit::Logged { logged, .. }) if logged.base().is_some()))
+        .filter(|(id, _)| matches!(log.hit(id).unwrap(), Some(Hit::Logged { logged, .. }) if logged.base().is_some()))
         .count()
 }
 
@@ -85,7 +85,7 @@ fn a_base(blobs: &Blobs, versions: &[(BlobId, Vec<u8>)]) -> usize {
     let log = blobs.log();
     versions
         .iter()
-        .position(|(id, _)| log.dependents(id) > 0)
+        .position(|(id, _)| log.dependents(id).unwrap() > 0)
         .expect("some version is another's base")
 }
 
@@ -170,13 +170,13 @@ fn a_removed_base_keeps_its_bytes_until_its_last_delta_goes_even_across_a_reopen
         }
     }
     assert!(
-        !blobs.has(&versions[base].0),
+        !blobs.has(&versions[base].0).unwrap(),
         "the base goes with its last delta"
     );
     assert!(!blobs.log().doomed(&versions[base].0));
     drop(blobs);
     let blobs = sized(dir.path());
-    assert!(versions.iter().all(|(id, _)| !blobs.has(id)));
+    assert!(versions.iter().all(|(id, _)| !blobs.has(id).unwrap()));
 }
 
 #[test]
@@ -236,7 +236,7 @@ fn a_pack_cut_between_its_copy_and_its_landing_reopens_with_every_blob() {
     let (based, doomed) = {
         let log = blobs.log();
         (
-            log.dependents(&versions[0].0) > 0,
+            log.dependents(&versions[0].0).unwrap() > 0,
             log.doomed(&versions[0].0),
         )
     };
@@ -245,7 +245,7 @@ fn a_pack_cut_between_its_copy_and_its_landing_reopens_with_every_blob() {
         doomed,
         "a base removed mid-pack stays, doomed, while a delta names it"
     );
-    assert!(blobs.has(&versions[0].0));
+    assert!(blobs.has(&versions[0].0).unwrap());
     drop(blobs);
     let crashed = sized(crashed.path());
     reads(&crashed, &versions[1..]);
@@ -415,13 +415,16 @@ fn a_stop_between_a_last_dependents_tomb_and_its_bases_reopens() {
         }
         blobs.promote(Stage::default()).unwrap();
         assert!(
-            blobs.has(&versions[base].0),
+            blobs.has(&versions[base].0).unwrap(),
             "the stop came before the base's tomb"
         );
         versions[base].0
     };
     let blobs = sized(dir.path());
-    assert!(!blobs.has(&base), "the reopen buries the freed base");
+    assert!(
+        !blobs.has(&base).unwrap(),
+        "the reopen buries the freed base"
+    );
     assert!(!blobs.log().doomed(&base));
 }
 
@@ -437,16 +440,16 @@ fn a_blob_put_after_its_doomed_bases_go_inherits_none_of_their_doom() {
     for id in others(&versions, base) {
         blobs.remove(&id).unwrap();
     }
-    assert!(versions.iter().all(|(id, _)| !blobs.has(id)));
+    assert!(versions.iter().all(|(id, _)| !blobs.has(id).unwrap()));
     let body = version(1000);
     let mut stage = Stage::default();
     let fresh = stage.put(HashKind::Sha256, "chunk", &body).unwrap();
     blobs.promote(stage).unwrap();
     assert!(!blobs.log().doomed(&fresh));
-    assert_eq!(blobs.log().dependents(&fresh), 0);
+    assert_eq!(blobs.log().dependents(&fresh).unwrap(), 0);
     blobs.remove(&fresh).unwrap();
     assert!(
-        !blobs.has(&fresh),
+        !blobs.has(&fresh).unwrap(),
         "a blob nothing names as its base goes at once"
     );
 }
@@ -533,7 +536,7 @@ fn a_refill_takes_a_bounded_page_and_goes_on_from_its_cursor() {
     let mut cursor = segments::Cursor::default();
     let mut all = Vec::new();
     loop {
-        let page = blobs.log().packable(&mut cursor, 7);
+        let page = blobs.log().packable(&mut cursor, 7).unwrap();
         assert!(page.ids.len() <= 7 && page.examined <= 14);
         all.extend(page.ids);
         if page.ended {
@@ -545,7 +548,7 @@ fn a_refill_takes_a_bounded_page_and_goes_on_from_its_cursor() {
     all.sort();
     assert_eq!(all, held, "the pages cover the log once");
     let more = put_versions(&blobs, 32);
-    let page = blobs.log().packable(&mut cursor, 100);
+    let page = blobs.log().packable(&mut cursor, 100).unwrap();
     assert_eq!(
         page.ids,
         vec![more[30].0, more[31].0],
@@ -571,8 +574,9 @@ fn a_record_written_after_a_refill_reached_the_copied_stream_is_packed() {
     );
 }
 
-/// Review 460 (48eee062) #1: a delta whose base is no longer held when the store reopens (a failed
-/// round's durable copy, its base unpinned and removed) gives way to the blob's whole record.
+/// Review 460 (48eee062) #1: a delta whose base is no longer held when an older build's store lays
+/// its index (a failed round's durable copy, its base unpinned and removed) gives way to the blob's
+/// whole record.
 #[test]
 fn a_delta_whose_base_went_gives_way_to_its_whole_record_at_reopen() {
     let dir = tempfile::tempdir().unwrap();
@@ -587,6 +591,7 @@ fn a_delta_whose_base_went_gives_way_to_its_whole_record_at_reopen() {
         left.remove(base);
         left
     };
+    fs::remove_dir_all(dir.path().join(INDEX)).unwrap();
     let blobs = sized(dir.path());
     reads(&blobs, &versions);
 }
@@ -607,7 +612,7 @@ fn a_pack_whose_copy_fails_releases_its_pins() {
         blobs.remove(id).unwrap();
     }
     assert!(
-        versions.iter().all(|(id, _)| !blobs.has(id)),
+        versions.iter().all(|(id, _)| !blobs.has(id).unwrap()),
         "no base stays pinned after the failed round"
     );
 }
@@ -622,7 +627,7 @@ fn a_read_that_found_a_delta_survives_its_bases_release() {
     packed_all(&blobs);
     let last = versions.len() - 1;
     let (id, body) = &versions[last];
-    let hit = blobs.log().hit(id).unwrap();
+    let hit = blobs.log().hit(id).unwrap().unwrap();
     assert!(matches!(&hit, Hit::Logged { logged, .. } if logged.base().is_some()));
     for (other, _) in &versions {
         blobs.remove(other).unwrap();
@@ -659,7 +664,7 @@ fn an_idle_refill_visits_only_each_streams_newest_segment() {
     let mut cursor = segments::Cursor::default();
     let mut pages = 0;
     loop {
-        let page = blobs.log().packable(&mut cursor, 1);
+        let page = blobs.log().packable(&mut cursor, 1).unwrap();
         assert!(page.examined <= 2 && page.ids.len() <= 1, "{page:?}");
         pages += 1;
         assert!(
@@ -671,7 +676,7 @@ fn an_idle_refill_visits_only_each_streams_newest_segment() {
         }
     }
     for _ in 0..3 {
-        let page = blobs.log().packable(&mut cursor, 4);
+        let page = blobs.log().packable(&mut cursor, 4).unwrap();
         assert!(page.ids.is_empty() && page.ended);
         assert!(
             page.examined <= 2,
@@ -757,7 +762,7 @@ fn a_large_blob_stays_whole_and_a_large_delta_goes_back_whole() {
     let delta = versions
         .iter()
         .map(|(id, _)| *id)
-        .find(|id| matches!(blobs.log().hit(id), Some(Hit::Logged { logged, .. }) if logged.base().is_some()))
+        .find(|id| matches!(blobs.log().hit(id).unwrap(), Some(Hit::Logged { logged, .. }) if logged.base().is_some()))
         .unwrap();
     let kept = Rebuilt::default();
     blobs.read_in(&delta, 0, 8, &kept).unwrap().unwrap();

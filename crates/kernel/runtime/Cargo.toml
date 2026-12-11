@@ -10,6 +10,7 @@ borsh = { workspace = true }
 futures = { workspace = true }
 rayon = "1.12"
 rustix = { workspace = true, features = ["mm", "param"] }
+sha2 = { workspace = true }
 tokio = { workspace = true, features = ["sync"] }
 wasm-encoder = { version = "0.262", features = ["wasmparser"] }
 wasmparser = "0.262"
@@ -23,5 +24,5 @@ tokio = { workspace = true, features = ["macros", "rt"] }
 fixture-probe = { path = "../fixtures/probe" }
 fixture-awaiter = { path = "../fixtures/awaiter" }
 fixture-wasm = { workspace = true }
-sha2 = { workspace = true }
+tempfile = { workspace = true }
 wat = "1"

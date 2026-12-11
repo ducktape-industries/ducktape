@@ -3,11 +3,11 @@
 // against their id once, as they are kept or moved in; a record's read checks only its checksums.
 
 mod frames;
-mod index;
 mod pack;
 #[cfg(test)]
 mod packing_tests;
 mod retention;
+mod rows;
 mod segments;
 mod tidier;
 
@@ -25,7 +25,7 @@ use abi::{Blob, BlobHeader, BlobId, HashKind, Refusal, reason};
 
 use crate::contract::Entry;
 use crate::{Collision, Hasher, frame, header, id_of, is_kind, name_of, parse, parse_header};
-use segments::{Copier, Hit, Log, Plan, Round};
+use segments::{Copier, Flush, Hit, Left, Log, Plan, Round};
 
 pub use pack::{Packed, Packer};
 pub use retention::{Retaining, Retention};
@@ -41,6 +41,8 @@ pub enum Error {
     Misnamed(BlobId),
     #[error(transparent)]
     Collision(#[from] Collision),
+    #[error("blob index: {0}")]
+    Index(#[from] fluent31::Error),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -54,6 +56,8 @@ const HELD: &str = ".held";
 const HEADS: &str = "heads";
 const STAGING: &str = ".staging";
 const PARTIAL: &str = ".partial";
+const FRAMING: &str = ".framing";
+const INDEX: &str = "index";
 pub(crate) const HEADER_BYTES: u64 = 4 << 10;
 
 static OPEN: Mutex<BTreeMap<PathBuf, Weak<Shared>>> = Mutex::new(BTreeMap::new());
@@ -188,8 +192,6 @@ struct Legacy {
 
 struct Partial {
     path: PathBuf,
-    kind: String,
-    len: u64,
 }
 
 enum Moved {
@@ -249,15 +251,17 @@ impl Blobs {
                 format!("another process holds the blob store at {}", dir.display()),
             ),
         })?;
-        let (mut log, copier) = Log::open(
+        let framing = dir.join(FRAMING);
+        gone(fs::remove_dir_all(&framing))?;
+        fs::create_dir_all(&framing)?;
+        let (log, copier) = Log::open(
             &dir.join(SEGMENTS),
             &dir.join(HEADS),
+            &dir.join(FRAMED),
+            &dir.join(INDEX),
             sizes.segment,
             sizes.frame,
         )?;
-        for (id, kind, len) in frames::held(&dir.join(FRAMED))? {
-            log.hold_framed(id, &kind, len);
-        }
         let retention = Retention::open(dir.clone())?;
         let shared = Arc::new(Shared {
             dir: dir.clone(),
@@ -319,8 +323,8 @@ impl Blobs {
         for entry in fs::read_dir(from)? {
             let entry = entry?;
             let name = entry.file_name();
-            let hidden = name.to_string_lossy().starts_with('.');
-            if hidden {
+            let skipped = name.to_string_lossy().starts_with('.') || name == INDEX;
+            if skipped {
                 continue;
             }
             let path = entry.path();
@@ -386,7 +390,7 @@ impl Blobs {
         self.dir().join(FRAMED).join(name_of(id))
     }
 
-    fn found(&self, id: &BlobId) -> Option<Found> {
+    fn found(&self, id: &BlobId) -> Result<Option<Found>> {
         self.found_locking(id, || self.log())
     }
 
@@ -394,28 +398,28 @@ impl Blobs {
         &'a self,
         id: &BlobId,
         mut lock: impl FnMut() -> MutexGuard<'a, Log>,
-    ) -> Option<Found> {
-        let hit = lock().hit(id);
+    ) -> Result<Option<Found>> {
+        let hit = lock().hit(id)?;
         if let Some(hit) = hit {
-            return Some(Found::Held(hit));
+            return Ok(Some(Found::Held(hit)));
         }
         if self.legacy(id).is_file() {
-            return Some(Found::Legacy);
+            return Ok(Some(Found::Legacy));
         }
-        let hit = lock().hit(id);
-        hit.map(Found::Held)
+        let hit = lock().hit(id)?;
+        Ok(hit.map(Found::Held))
     }
 
     pub fn retention(&self) -> &Retention {
         &self.shared.retention
     }
 
-    pub fn has(&self, id: &BlobId) -> bool {
-        self.found(id).is_some()
+    pub fn has(&self, id: &BlobId) -> Result<bool> {
+        Ok(self.found(id)?.is_some())
     }
 
     pub fn usage(&self) -> Result<Usage> {
-        let mut usage = self.log().usage();
+        let mut usage = self.log().usage()?;
         let framed = match fs::read_dir(self.dir().join(FRAMED)) {
             Ok(framed) => framed,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(usage),
@@ -423,12 +427,10 @@ impl Blobs {
         };
         for entry in framed {
             let entry = entry?;
-            let held = entry
-                .file_name()
-                .to_str()
-                .and_then(named)
-                .is_some_and(|id| self.has(&id));
-            if !held {
+            let Some(id) = entry.file_name().to_str().and_then(named) else {
+                continue;
+            };
+            if self.found(&id)?.is_none() {
                 continue;
             }
             let Some(len) = size_of(&entry.path())? else {
@@ -440,8 +442,11 @@ impl Blobs {
         Ok(usage)
     }
 
-    pub fn holds_named(&self, name: &str) -> bool {
-        named(name).is_some_and(|id| self.has(&id))
+    pub fn holds_named(&self, name: &str) -> Result<bool> {
+        match named(name) {
+            Some(id) => self.has(&id),
+            None => Ok(false),
+        }
     }
 
     pub fn write(&self, id: &BlobId, framed: &[u8]) -> Result<()> {
@@ -449,7 +454,7 @@ impl Blobs {
         if !named {
             return Err(Error::Misnamed(*id));
         }
-        if self.has(id) {
+        if self.found(id)?.is_some() {
             return self.log().undoom(id);
         }
         self.keep(*id, framed)?;
@@ -468,9 +473,9 @@ impl Blobs {
 
     pub fn remove(&self, id: &BlobId) -> Result<()> {
         let mut log = self.log();
-        let framed = log.unframe(id);
+        let framed = log.unframe(id)?;
         let legacy = self.legacy(id);
-        let only_legacy = !framed && !log.holds(id) && legacy.is_file();
+        let only_legacy = !framed && !log.holds(id)? && legacy.is_file();
         log.bury(id)?;
         if only_legacy {
             log.bury_legacy(id)?;
@@ -489,7 +494,7 @@ impl Blobs {
             let waited_before = promoted.waiting;
             let looked = Instant::now();
             let held = self
-                .found_locking(&id, || self.locked(&mut promoted.waiting))
+                .found_locking(&id, || self.locked(&mut promoted.waiting))?
                 .is_some();
             let waited = promoted.waiting - waited_before;
             promoted.looking += looked.elapsed().saturating_sub(waited);
@@ -520,9 +525,9 @@ impl Blobs {
         drop(log);
         promoted.writing += began.elapsed().saturating_sub(rolled);
         promoted.rolling += rolled;
-        let dirty = self.locked(&mut promoted.waiting).dirty();
+        let flush = self.locked(&mut promoted.waiting).dirty()?;
         let began = Instant::now();
-        self.flush_dirty(dirty)?;
+        self.flush_dirty(flush)?;
         promoted.syncing += began.elapsed();
         Ok(promoted)
     }
@@ -546,8 +551,8 @@ impl Blobs {
             .lock()
             .expect("the copy stream is never poisoned");
         let (worn, (active, appending)) = {
-            let log = self.log();
-            (log.worn(), log.appending())
+            let mut log = self.log();
+            (log.worn()?, log.appending()?)
         };
         if worn.contains(&active) {
             appending.sync_data()?;
@@ -591,7 +596,7 @@ impl Blobs {
         let copied = self.copy(plans, batch, &mut copier, &mut round, &mut framed);
         let written = copier.appended();
         if let Err(error) = copied {
-            self.log().strays(round, &mut copier);
+            self.log().strays(round, &mut copier)?;
             for (_, partial) in framed {
                 let _ = fs::remove_file(&partial.path);
             }
@@ -599,37 +604,38 @@ impl Blobs {
         }
         self.copied();
         let mut log = self.log();
-        let landed = log.land(round, &mut copier);
-        let retired = landed.drained.len() as u64;
-        let mut unlink = landed.unlink;
+        let landed = log.land(round, &mut copier)?;
+        let retired = landed.retired;
+        let mut moved = landed.moved;
         let mut dropped = Vec::new();
         let mut published = Vec::new();
         for (legacy, partial) in framed {
-            let fresh = legacy.path.is_file() && !log.holds(&legacy.id);
+            let fresh = legacy.path.is_file() && !log.holds(&legacy.id)?;
             match fresh {
                 true => {
                     fs::rename(&partial.path, self.framed_path(&legacy.id))?;
-                    log.hold_framed(legacy.id, &partial.kind, partial.len);
                     published.push(legacy.path);
                 }
                 false => {
                     dropped.push(partial.path);
-                    if log.holds(&legacy.id) {
-                        unlink.push(legacy.path);
+                    if log.holds(&legacy.id)? {
+                        log.leave(&legacy.path)?;
+                        moved += 1;
                     }
                 }
             }
         }
         drop(log);
+        self.sync()?;
         drop(copier);
-        for path in landed.drained.into_iter().chain(dropped) {
+        for path in dropped {
             gone(fs::remove_file(path))?;
         }
         if !published.is_empty() {
             synced_dir(&self.dir().join(FRAMED))?;
         }
-        let moved = (unlink.len() + published.len()) as u64;
-        for path in unlink.into_iter().chain(published) {
+        let moved = moved + published.len() as u64;
+        for path in published {
             gone(fs::remove_file(path))?;
         }
         Ok(Tidied {
@@ -662,17 +668,18 @@ impl Blobs {
     }
 
     fn sync(&self) -> Result<()> {
-        let dirty = self.log().dirty();
-        self.flush_dirty(dirty)
+        let flush = self.log().dirty()?;
+        self.flush_dirty(flush)
     }
 
-    fn flush_dirty(&self, (files, made): (Vec<Arc<fs::File>>, bool)) -> Result<()> {
-        for file in &files {
-            file.sync_data()?;
+    fn flush_dirty(&self, flush: Flush) -> Result<()> {
+        let synced = synced_files(&flush.files, flush.made, &self.dir().join(SEGMENTS));
+        let left = self.log().flushed(flush, synced)?;
+        if left.is_empty() {
+            return Ok(());
         }
-        if made {
-            synced_dir(&self.dir().join(SEGMENTS))?;
-        }
+        remove_left(&left)?;
+        self.log().removed(left);
         Ok(())
     }
 
@@ -680,10 +687,10 @@ impl Blobs {
         let n = self.shared.partials.fetch_add(1, Ordering::Relaxed);
         let path = self
             .dir()
-            .join(FRAMED)
+            .join(FRAMING)
             .join(format!("{}.{n}{PARTIAL}", name_of(&id)));
         match frames::write(&path, id, source, len, self.shared.sizes.frame) {
-            Ok((kind, len)) => Ok(Partial { path, kind, len }),
+            Ok(_) => Ok(Partial { path }),
             Err(error) => {
                 let _ = fs::remove_file(&path);
                 Err(error)
@@ -692,12 +699,11 @@ impl Blobs {
     }
 
     fn publish_framed(&self, log: &mut Log, id: BlobId, partial: &Partial) -> Result<()> {
-        if log.holds(&id) {
+        if log.holds(&id)? {
             return gone(fs::remove_file(&partial.path));
         }
         fs::rename(&partial.path, self.framed_path(&id))?;
         synced_dir(&self.dir().join(FRAMED))?;
-        log.hold_framed(id, &partial.kind, partial.len);
         Ok(())
     }
 
@@ -773,7 +779,7 @@ impl Blobs {
     }
 
     pub fn unpack(self) -> Result<Unpacked> {
-        let ids = self.log().ids();
+        let ids = self.log().ids()?;
         let mut unpacked = Unpacked::default();
         for id in ids {
             let framed = match self.framed_held(&id) {
@@ -795,6 +801,7 @@ impl Blobs {
         synced_dir(self.dir())?;
         gone(fs::remove_dir_all(self.dir().join(SEGMENTS)))?;
         gone(fs::remove_dir_all(self.dir().join(FRAMED)))?;
+        gone(fs::remove_dir_all(self.dir().join(INDEX)))?;
         Ok(unpacked)
     }
 
@@ -806,7 +813,7 @@ impl Blobs {
     }
 
     fn framed_found(&self, id: &BlobId) -> Result<Option<Vec<u8>>> {
-        match self.found(id) {
+        match self.found(id)? {
             None => Ok(None),
             Some(Found::Held(hit)) => self.whole(id, hit, false),
             Some(Found::Legacy) => match legacy_framed(&self.legacy(id), id, false)? {
@@ -817,7 +824,7 @@ impl Blobs {
     }
 
     pub fn framed_once(&self, id: &BlobId) -> Result<Option<Vec<u8>>> {
-        match self.found(id) {
+        match self.found(id)? {
             None => Ok(None),
             Some(Found::Held(hit)) => self.whole(id, hit, true),
             Some(Found::Legacy) => match legacy_framed(&self.legacy(id), id, true)? {
@@ -828,7 +835,7 @@ impl Blobs {
     }
 
     fn framed_held(&self, id: &BlobId) -> Result<Option<Vec<u8>>> {
-        let hit = self.log().hit(id);
+        let hit = self.log().hit(id)?;
         match hit {
             None => Ok(None),
             Some(hit) => self.whole(id, hit, false),
@@ -893,12 +900,12 @@ impl Blobs {
     }
 
     pub fn stat(&self, id: &BlobId) -> Result<Option<BlobHeader>> {
-        match self.found(id) {
+        match self.found(id)? {
             None => Ok(None),
             Some(Found::Held(hit)) => Ok(Some(hit.header())),
             Some(Found::Legacy) => match self.open_legacy(id)? {
                 Some((_, header, _)) => Ok(Some(header)),
-                None => Ok(self.log().hit(id).map(|hit| hit.header())),
+                None => Ok(self.log().hit(id)?.map(|hit| hit.header())),
             },
         }
     }
@@ -927,13 +934,13 @@ impl Blobs {
         len: u64,
         kept: &Rebuilt,
     ) -> Result<Option<Vec<u8>>> {
-        match self.found(id) {
+        match self.found(id)? {
             None => Ok(None),
             Some(Found::Held(hit)) => self.read_held(id, hit, offset, len, kept),
             Some(Found::Legacy) => match self.read_legacy(id, offset, len)? {
                 Some(bytes) => Ok(Some(bytes)),
                 None => {
-                    let hit = self.log().hit(id);
+                    let hit = self.log().hit(id)?;
                     match hit {
                         None => Ok(None),
                         Some(hit) => self.read_held(id, hit, offset, len, kept),
@@ -988,13 +995,13 @@ impl Blobs {
     }
 
     pub fn reader(&self, id: &BlobId, offset: u64) -> Result<Option<Reader>> {
-        let pieces = match self.found(id) {
+        let pieces = match self.found(id)? {
             None => None,
             Some(Found::Held(hit)) => self.pieces(id, hit)?,
             Some(Found::Legacy) => match open_file(&self.legacy(id))? {
                 Some(file) => Some(Pieces::Legacy(file)),
                 None => {
-                    let hit = self.log().hit(id);
+                    let hit = self.log().hit(id)?;
                     match hit {
                         None => None,
                         Some(hit) => self.pieces(id, hit)?,
@@ -1064,7 +1071,7 @@ impl Blobs {
 
     /// `id`'s frame as a pack's base: logged records only, as a pin requires.
     fn base_framed(&self, id: &BlobId) -> Result<Option<Arc<Vec<u8>>>> {
-        let hit = self.log().hit(id);
+        let hit = self.log().hit(id)?;
         let Some(Hit::Logged {
             file,
             logged,
@@ -1113,7 +1120,10 @@ impl Blobs {
             .large
             .lock()
             .expect("the large deltas are never poisoned");
-        let queue = large.get_or_insert_with(|| self.log().large_deltas(pack::MAX_LEN as u64));
+        if large.is_none() {
+            *large = Some(self.log().large_deltas()?);
+        }
+        let queue = large.as_mut().expect("the queue is filled above");
         if queue.is_empty() {
             return Ok(0);
         }
@@ -1126,15 +1136,13 @@ impl Blobs {
         let mut unpacked = 0;
         let batch = self.unpack_batch(queue, &mut copier, &mut round, &mut unpacked);
         if let Err(error) = batch.and_then(|()| copier.sync()) {
-            self.log().strays(round, &mut copier);
+            self.log().strays(round, &mut copier)?;
             return Err(error);
         }
         self.copied();
-        let landed = self.log().land(round, &mut copier);
+        self.log().land(round, &mut copier)?;
+        self.sync()?;
         drop(copier);
-        for path in landed.drained.into_iter().chain(landed.unlink) {
-            gone(fs::remove_file(path))?;
-        }
         Ok(unpacked)
     }
 
@@ -1150,7 +1158,7 @@ impl Blobs {
             let Some(id) = queue.pop() else {
                 break;
             };
-            let hit = self.log().hit(&id);
+            let hit = self.log().hit(&id)?;
             let Some(Hit::Logged {
                 file,
                 logged,
@@ -1182,7 +1190,7 @@ impl Blobs {
     pub fn pack(&self, packer: &mut Packer) -> Result<Packed> {
         let mut packed = Packed::default();
         if packer.queue.is_empty() {
-            let page = self.log().packable(&mut packer.cursor, pack::REFILL);
+            let page = self.log().packable(&mut packer.cursor, pack::REFILL)?;
             packer.exhausted = page.ended;
             packer.queue = page
                 .ids
@@ -1204,21 +1212,18 @@ impl Blobs {
         let batch = self.pack_batch(packer, &mut copier, &mut round, &mut pinned, &mut packed);
         if let Err(error) = batch.and_then(|()| copier.sync()) {
             let mut log = self.log();
-            log.strays(round, &mut copier);
+            log.strays(round, &mut copier)?;
             log.unpin(&pinned)?;
             return Err(error);
         }
         self.copied();
-        let landed = {
+        {
             let mut log = self.log();
-            let landed = log.land(round, &mut copier);
+            log.land(round, &mut copier)?;
             log.unpin(&pinned)?;
-            landed
-        };
-        drop(copier);
-        for path in landed.drained.into_iter().chain(landed.unlink) {
-            gone(fs::remove_file(path))?;
         }
+        self.sync()?;
+        drop(copier);
         packed.more = !packer.queue.is_empty() || !packer.exhausted;
         Ok(packed)
     }
@@ -1242,7 +1247,7 @@ impl Blobs {
             let Some(id) = packer.queue.pop_front() else {
                 break;
             };
-            let hit = self.log().hit(&id);
+            let hit = self.log().hit(&id)?;
             let Some(Hit::Logged {
                 file,
                 logged,
@@ -1263,7 +1268,7 @@ impl Blobs {
             let whole = logged.base().is_none();
             let small = framed.len() <= packer.max_len.unwrap_or(pack::MAX_LEN);
             let wanted =
-                whole && small && framed.len() >= pack::MIN_LEN && self.log().dependents(&id) == 0;
+                whole && small && framed.len() >= pack::MIN_LEN && self.log().dependents(&id)? == 0;
             if wanted {
                 let mut best: Option<(BlobId, Vec<u8>)> = None;
                 for base in packer.candidates(&prints) {
@@ -1276,7 +1281,7 @@ impl Blobs {
                             at = *next;
                         }
                         let shallow = log
-                            .depth(&at, pack::PACK_DEPTH)
+                            .depth(&at, pack::PACK_DEPTH)?
                             .is_some_and(|depth| ahead + depth < pack::PACK_DEPTH);
                         base != id && shallow && !log.doomed(&base)
                     };
@@ -1310,7 +1315,7 @@ impl Blobs {
                     let saves = (body.len() as u64) * 10 < logged.encoded() * 9;
                     let back = segments::undelta(&id, &kind, &logged, &body, &bases[&base]);
                     let exact = back.is_ok_and(|back| back == framed);
-                    let held = saves && exact && self.log().pin(&base);
+                    let held = saves && exact && self.log().pin(&base)?;
                     if held {
                         pinned.push(base);
                         packed.written += round.delta(copier, id, &kind, logged, &body, base)?;
@@ -1353,7 +1358,7 @@ impl Blobs {
     }
 
     pub fn adopt(&self, id: &BlobId, from: &Path) -> Result<()> {
-        if self.has(id) {
+        if self.found(id)?.is_some() {
             self.log().undoom(id)?;
         } else {
             let len = fs::metadata(from)?.len();
@@ -1448,6 +1453,18 @@ fn open_file(path: &Path) -> Result<Option<fs::File>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }
+}
+
+fn remove_left(left: &[Left]) -> Result<()> {
+    let mut dirs = std::collections::BTreeSet::new();
+    for file in left {
+        gone(fs::remove_file(&file.path))?;
+        dirs.extend(file.path.parent());
+    }
+    for dir in dirs {
+        synced_dir(dir)?;
+    }
+    Ok(())
 }
 
 fn gone(removed: io::Result<()>) -> Result<()> {
@@ -1723,6 +1740,16 @@ fn inflated(bytes: usize) {
 fn inflated(_: usize) {}
 
 /// A read at least this long is logged with its blob, so a slow block names what it read.
+fn synced_files(files: &[Arc<fs::File>], made: bool, dir: &Path) -> Result<()> {
+    for file in files {
+        file.sync_data()?;
+    }
+    if made {
+        synced_dir(dir)?;
+    }
+    Ok(())
+}
+
 const SLOW_READ: Duration = Duration::from_millis(100);
 
 fn slow_read(id: &BlobId, op: &str, began: Instant) {
@@ -1753,7 +1780,7 @@ mod tests {
         let id = stage.put(HashKind::Sha256, "page", b"0123456789").unwrap();
         let again = stage.put(HashKind::Sha256, "page", b"0123456789").unwrap();
         assert_eq!(id, again);
-        assert!(!blobs.has(&id));
+        assert!(!blobs.has(&id).unwrap());
         let layered = Layered {
             stage: &stage,
             blobs: &blobs,
@@ -1766,7 +1793,7 @@ mod tests {
         assert_eq!(layered.read(&id, 3, 4, &kept).unwrap().unwrap(), b"3456");
         assert_eq!(layered.stat(&id).unwrap().unwrap().len, 10);
         blobs.promote(stage).unwrap();
-        assert!(blobs.has(&id));
+        assert!(blobs.has(&id).unwrap());
         assert_eq!(
             blobs.get(&id).unwrap().unwrap(),
             Blob {
@@ -1841,9 +1868,9 @@ mod tests {
         let mut stage = Stage::default();
         let id = stage.put(HashKind::Sha256, "part", b"gone").unwrap();
         blobs.promote(stage).unwrap();
-        assert!(blobs.has(&id));
+        assert!(blobs.has(&id).unwrap());
         blobs.remove(&id).unwrap();
-        assert!(!blobs.has(&id));
+        assert!(!blobs.has(&id).unwrap());
         blobs.remove(&id).unwrap();
     }
 
@@ -1864,8 +1891,10 @@ mod tests {
             for entry in fs::read_dir(&at).unwrap() {
                 let entry = entry.unwrap();
                 let meta = entry.metadata().unwrap();
+                let index = entry.file_name() == INDEX;
                 match meta.is_dir() {
-                    true => dirs.push(entry.path()),
+                    true if !index => dirs.push(entry.path()),
+                    true => {}
                     false => {
                         files.insert(entry.path(), meta.len());
                     }
@@ -1966,11 +1995,10 @@ mod tests {
         let object = stage.put(HashKind::Sha1, "blob", &noise(5000, 2)).unwrap();
         blobs.promote(stage).unwrap();
         let before = every_file(dir.path());
-        let mut stage = Stage::default();
-        let cut = stage
-            .put(HashKind::Sha256, "page", &noise(5000, 3))
-            .unwrap();
-        blobs.promote(stage).unwrap();
+        let framed = frame("page", &noise(5000, 3)).unwrap();
+        let cut = id_of(HashKind::Sha256, &framed).unwrap();
+        let record = segments::record(cut, &framed, blobs.shared.sizes.frame).unwrap();
+        blobs.log().log(&record).unwrap();
         let (file, was, now) = grown(&before, &every_file(dir.path()));
         drop(blobs);
         fs::OpenOptions::new()
@@ -1981,7 +2009,10 @@ mod tests {
             .unwrap();
 
         let blobs = Blobs::open(dir.path()).unwrap();
-        assert!(!blobs.has(&cut), "the blob whose write was cut is absent");
+        assert!(
+            !blobs.has(&cut).unwrap(),
+            "the blob whose write was cut is absent"
+        );
         assert_eq!(blobs.get(&cut).unwrap(), None);
         assert_eq!(blobs.get(&page).unwrap().unwrap().body, text(1));
         assert_eq!(blobs.get(&object).unwrap().unwrap().body, noise(5000, 2));
@@ -1993,7 +2024,7 @@ mod tests {
         let blobs = Blobs::open(dir.path()).unwrap();
         assert_eq!(blobs.get(&after).unwrap().unwrap().body, text(4));
         assert_eq!(blobs.get(&object).unwrap().unwrap().body, noise(5000, 2));
-        assert!(!blobs.has(&cut));
+        assert!(!blobs.has(&cut).unwrap());
     }
 
     #[test]
@@ -2051,7 +2082,7 @@ mod tests {
             matches!(written, Err(Error::Misnamed(id)) if id == other),
             "{written:?}"
         );
-        assert!(!blobs.has(&other));
+        assert!(!blobs.has(&other).unwrap());
         assert_eq!(blobs.framed(&other).unwrap(), None);
     }
 
@@ -2228,7 +2259,7 @@ mod tests {
     }
 
     #[test]
-    fn a_reopen_takes_a_sealed_segment_as_its_kept_heads_say_and_scans_one_whose_heads_are_gone() {
+    fn a_store_an_older_build_left_lays_its_index_from_kept_heads_and_scans_where_they_are_gone() {
         let dir = tempfile::tempdir().unwrap();
         let blobs = Blobs::sized(dir.path(), SMALL).unwrap();
         let mut ids = Vec::new();
@@ -2237,36 +2268,82 @@ mod tests {
             ids.push(stage.put(HashKind::Sha256, "part", &noise(300, i)).unwrap());
             blobs.promote(stage).unwrap();
         }
-        let held = |blobs: &Blobs| ids.iter().filter(|id| blobs.has(id)).count();
+        let held = |blobs: &Blobs| ids.iter().filter(|id| blobs.has(id).unwrap()).count();
         assert_eq!(held(&blobs), ids.len());
-        drop(blobs);
-        let blobs = Blobs::sized(dir.path(), SMALL).unwrap();
-        assert_eq!(held(&blobs), ids.len());
-        drop(blobs);
         let heads = dir.path().join(HEADS);
+        blobs.log().keep_heads_as_older_builds(&heads);
+        drop(blobs);
+        let laid = |dir: &Path| {
+            fs::remove_dir_all(dir.join(INDEX)).unwrap();
+            Blobs::sized(dir, SMALL).unwrap()
+        };
+        let blobs = laid(dir.path());
+        assert_eq!(held(&blobs), ids.len());
+        drop(blobs);
         let sealed: std::collections::BTreeSet<u64> = fs::read_dir(&heads)
             .unwrap()
-            .map(|entry| {
-                entry
-                    .unwrap()
-                    .file_name()
-                    .to_str()
-                    .unwrap()
-                    .parse()
-                    .unwrap()
-            })
+            .filter_map(|entry| entry.unwrap().file_name().to_str()?.parse().ok())
             .collect();
         assert!(sealed.len() > 1, "{sealed:?}");
         let first = *sealed.first().unwrap();
         segments::forget_heads(&heads, first);
-        let blobs = Blobs::sized(dir.path(), SMALL).unwrap();
+        let blobs = laid(dir.path());
         let forgotten = held(&blobs);
         assert!(0 < forgotten && forgotten < ids.len(), "{forgotten}");
         drop(blobs);
         fs::remove_file(heads.join(first.to_string())).unwrap();
-        let blobs = Blobs::sized(dir.path(), SMALL).unwrap();
+        let blobs = laid(dir.path());
         assert_eq!(held(&blobs), ids.len());
-        assert!(heads.join(first.to_string()).is_file());
+        assert!(
+            !heads.join(first.to_string()).exists(),
+            "this build writes no heads"
+        );
+        drop(blobs);
+        let blobs = Blobs::sized(dir.path(), SMALL).unwrap();
+        assert_eq!(held(&blobs), ids.len(), "the laid index reads back");
+    }
+
+    #[test]
+    fn a_store_an_older_build_opened_since_lays_its_index_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = Blobs::sized(dir.path(), SMALL).unwrap();
+        let (ids, _) = put_each(&blobs, dir.path(), 30);
+        drop(blobs);
+        let indexed = dir.path().join(HEADS).join("indexed");
+        assert!(indexed.is_file());
+        fs::remove_file(&indexed).unwrap();
+        fs::remove_file(dir.path().join(SEGMENTS).join(format!("{:020}", 1))).unwrap();
+        let blobs = Blobs::sized(dir.path(), SMALL).unwrap();
+        assert!(
+            !blobs.has(&ids[0]).unwrap(),
+            "the index is laid from the segments left, not read back"
+        );
+        assert_eq!(blobs.get(&ids[29]).unwrap().unwrap().body, noise(300, 29));
+        assert!(indexed.is_file());
+    }
+
+    #[test]
+    fn a_reopen_reads_no_byte_of_a_sealed_segment_its_index_covers() {
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = Blobs::sized(dir.path(), SMALL).unwrap();
+        let (ids, ends) = put_each(&blobs, dir.path(), 30);
+        drop(blobs);
+        let oldest = dir.path().join(SEGMENTS).join(format!("{:020}", 1));
+        assert!(
+            fs::metadata(&oldest).unwrap().len() < *ends.last().unwrap(),
+            "the first segment is sealed"
+        );
+        flip(&oldest, ends[0] + 6);
+        let blobs = Blobs::sized(dir.path(), SMALL).unwrap();
+        assert!(
+            blobs.has(&ids[1]).unwrap(),
+            "the open read none of the sealed segment"
+        );
+        assert!(
+            matches!(blobs.get(&ids[1]), Err(Error::Corrupt(..))),
+            "the read that covers the flipped byte finds it"
+        );
+        assert_eq!(blobs.get(&ids[2]).unwrap().unwrap().body, noise(300, 2));
     }
 
     #[test]
@@ -2343,7 +2420,7 @@ mod tests {
         let mut reader = blobs.reader(&id, 700).unwrap().unwrap();
         assert_eq!(reader.framed_len(), framed.len() as u64);
         blobs.remove(&id).unwrap();
-        assert!(!blobs.has(&id));
+        assert!(!blobs.has(&id).unwrap());
         assert!(blobs.reader(&id, 0).unwrap().is_none());
 
         let mut read = Vec::new();
@@ -2395,7 +2472,7 @@ mod tests {
         assert_eq!(ids[2], twice);
         let blobs = Blobs::sized(dir.path(), SMALL).unwrap();
         assert_eq!(blobs.tidy().unwrap().moved, 2);
-        assert!(!blobs.log().worn().is_empty());
+        assert!(!blobs.log().worn().unwrap().is_empty());
         drop(blobs);
         fs::write(
             dir.path().join(name_of(&ids[0])),
@@ -2429,7 +2506,7 @@ mod tests {
         let first = blobs.tidy().unwrap();
         assert!(first.copied > 0, "compaction gets the first round");
         assert_eq!(first.moved, 0);
-        let worn = blobs.log().worn();
+        let worn = blobs.log().worn().unwrap();
         assert!(!worn.is_empty(), "more compaction is pending");
         reads(&blobs);
 
@@ -2438,7 +2515,11 @@ mod tests {
         assert_eq!(second.retired, 0);
         assert_eq!(second.moved, 1, "the big file moves within two rounds");
         assert_eq!(left(), 0);
-        assert_eq!(blobs.log().worn(), worn, "compaction waits for its turn");
+        assert_eq!(
+            blobs.log().worn().unwrap(),
+            worn,
+            "compaction waits for its turn"
+        );
         reads(&blobs);
 
         let third = blobs.tidy().unwrap();
@@ -2481,6 +2562,7 @@ mod tests {
         }
         assert!(!dir.path().join(SEGMENTS).exists());
         assert!(!dir.path().join(FRAMED).exists());
+        assert!(!dir.path().join(INDEX).exists());
         let reopened = Blobs::sized(dir.path(), SMALL).unwrap();
         for (id, body) in ids.iter().zip(&bodies) {
             assert_eq!(reopened.get(id).unwrap().unwrap().body, *body);
@@ -2564,6 +2646,7 @@ mod tests {
         let mut bytes = fs::read(&oldest).unwrap();
         bytes[first as usize + 6] ^= 1;
         fs::write(&oldest, bytes).unwrap();
+        fs::remove_dir_all(dir.path().join(INDEX)).unwrap();
 
         for _ in 0..2 {
             let blobs = Blobs::sized(dir.path(), SMALL).unwrap();
@@ -2576,7 +2659,7 @@ mod tests {
             );
             assert_eq!(blobs.get(&ids[0]).unwrap().unwrap().body, noise(300, 0));
             assert!(
-                !blobs.has(&ids[1]),
+                !blobs.has(&ids[1]).unwrap(),
                 "the record whose head flipped is not indexed"
             );
             let last = ids.len() - 1;
@@ -2615,6 +2698,7 @@ mod tests {
         let len = fs::metadata(&newest).unwrap().len();
         assert_eq!(len, ends[4], "five records fit the one segment");
         flip(&newest, ends[1] + 6);
+        fs::remove_dir_all(dir.path().join(INDEX)).unwrap();
 
         let blobs = Blobs::sized(dir.path(), SMALL).unwrap();
         assert_eq!(fs::metadata(&newest).unwrap().len(), len, "nothing is cut");
@@ -2623,7 +2707,7 @@ mod tests {
             assert_eq!(body, Some(noise(300, i as u64)), "blob {i}");
         }
         assert!(
-            !blobs.has(&ids[2]),
+            !blobs.has(&ids[2]).unwrap(),
             "the record whose head flipped is not indexed"
         );
         let mut stage = Stage::default();
@@ -2661,7 +2745,7 @@ mod tests {
             oldest.is_file(),
             "a segment holding a record that does not read is kept"
         );
-        assert!(blobs.has(&ids[1]), "the record stays indexed");
+        assert!(blobs.has(&ids[1]).unwrap(), "the record stays indexed");
         let read = blobs.get(&ids[1]);
         assert!(
             matches!(read, Err(Error::Corrupt(..))),
@@ -2727,7 +2811,10 @@ mod tests {
         old.promote(stage).unwrap();
         fs::rename(&dir, root.path().join("aside")).unwrap();
         let fresh = Blobs::open(&dir).unwrap();
-        assert!(!fresh.has(&id), "a store opened at the path starts empty");
+        assert!(
+            !fresh.has(&id).unwrap(),
+            "a store opened at the path starts empty"
+        );
         assert_eq!(old.get(&id).unwrap().unwrap().body, text(8));
         drop(old);
         let aside = Blobs::open(&root.path().join("aside")).unwrap();
@@ -2834,7 +2921,7 @@ mod tests {
         for _ in 0..2 {
             let reopened = Blobs::sized(crashed.path(), SMALL).unwrap();
             assert!(
-                !reopened.has(&ids[0]),
+                !reopened.has(&ids[0]).unwrap(),
                 "a blob released while its copy waited to land is back after a crash"
             );
             reads_kept(&reopened, &ids, &[0]);
@@ -2853,9 +2940,10 @@ mod tests {
             newest(dir.path(), b"dtblobc1").is_some(),
             "a tidy round writes its copies to segments of their own"
         );
-        let mut stage = Stage::default();
-        let cut = stage.put(HashKind::Sha256, "page", &text(6)).unwrap();
-        blobs.promote(stage).unwrap();
+        let framed = frame("page", &text(6)).unwrap();
+        let cut = id_of(HashKind::Sha256, &framed).unwrap();
+        let record = segments::record(cut, &framed, blobs.shared.sizes.frame).unwrap();
+        blobs.log().log(&record).unwrap();
         let crashed = tempfile::tempdir().unwrap();
         copy_dir(dir.path(), crashed.path());
         drop(gate);
@@ -2883,7 +2971,7 @@ mod tests {
             );
         }
         assert!(
-            !reopened.has(&cut),
+            !reopened.has(&cut).unwrap(),
             "the blob whose write was cut is absent"
         );
         reads_kept(&reopened, &ids, &[]);
@@ -2897,7 +2985,7 @@ mod tests {
         let reopened = Blobs::sized(crashed.path(), SMALL).unwrap();
         reads_kept(&reopened, &ids, &[]);
         assert_eq!(reopened.get(&after).unwrap().unwrap().body, text(7));
-        assert!(!reopened.has(&cut));
+        assert!(!reopened.has(&cut).unwrap());
     }
 
     #[test]
@@ -3031,8 +3119,8 @@ mod tests {
         }
         blobs.promote(Stage::default()).unwrap();
         agrees(&blobs, "worn");
-        assert!(blobs.log().worn().contains(&tombed));
-        assert!(!blobs.log().worn().contains(&first));
+        assert!(blobs.log().worn().unwrap().contains(&tombed));
+        assert!(!blobs.log().worn().unwrap().contains(&first));
         let short = blobs.log().plan(tombed, 1, SMALL.segment).unwrap();
         assert!(
             !short.drains,
@@ -3258,6 +3346,73 @@ mod tests {
         }
     }
 
+    fn worn_store(dir: &Path) -> (Blobs, Vec<(BlobId, Vec<u8>)>) {
+        let blobs = Blobs::sized(dir, SMALL).unwrap();
+        let mut put = Vec::new();
+        for i in 0..120 {
+            let mut stage = Stage::default();
+            let bytes = noise(300, i);
+            put.push((stage.put(HashKind::Sha256, "part", &bytes).unwrap(), bytes));
+            blobs.promote(stage).unwrap();
+        }
+        let mut kept = Vec::new();
+        for (i, (id, bytes)) in put.into_iter().enumerate() {
+            match i.is_multiple_of(5) {
+                true => kept.push((id, bytes)),
+                false => {
+                    blobs.remove(&id).unwrap();
+                }
+            }
+        }
+        blobs.promote(Stage::default()).unwrap();
+        (blobs, kept)
+    }
+
+    #[test]
+    fn a_drained_segment_stays_until_the_rows_that_stop_naming_it_are_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let (blobs, kept) = worn_store(dir.path());
+        let syncing = blobs.log().dirty().unwrap();
+        let before = every_file(&dir.path().join(SEGMENTS));
+        let tidied = blobs.tidy().unwrap();
+        assert!(tidied.retired > 0, "the round drains worn segments");
+        let during = every_file(&dir.path().join(SEGMENTS));
+        assert!(
+            before.keys().all(|path| during.contains_key(path)),
+            "no drained segment goes while an earlier flush's rows are unwritten"
+        );
+        blobs.flush_dirty(syncing).unwrap();
+        let after = every_file(&dir.path().join(SEGMENTS));
+        let removed = before
+            .keys()
+            .filter(|path| !after.contains_key(*path))
+            .count() as u64;
+        assert_eq!(
+            removed, tidied.retired,
+            "the earlier flush's commit writes the round's rows and removes what it drained"
+        );
+        for (id, bytes) in &kept {
+            let read = blobs.read(id, 0, bytes.len() as u64).unwrap();
+            assert_eq!(read.as_ref(), Some(bytes));
+        }
+    }
+
+    #[test]
+    fn a_stop_before_the_rows_are_written_keeps_every_blob_a_drained_segment_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let (blobs, kept) = worn_store(dir.path());
+        let syncing = blobs.log().dirty().unwrap();
+        assert!(blobs.tidy().unwrap().retired > 0);
+        drop(syncing);
+        drop(blobs);
+        let reopened = Blobs::sized(dir.path(), SMALL).unwrap();
+        for (id, bytes) in &kept {
+            assert!(reopened.has(id).unwrap());
+            let read = reopened.read(id, 0, bytes.len() as u64).unwrap();
+            assert_eq!(read.as_ref(), Some(bytes));
+        }
+    }
+
     #[test]
     fn a_round_plans_no_segment_past_one_its_budget_leaves_records_in() {
         let dir = tempfile::tempdir().unwrap();
@@ -3274,7 +3429,7 @@ mod tests {
             }
         }
         blobs.promote(Stage::default()).unwrap();
-        let worn = blobs.log().worn();
+        let worn = blobs.log().worn().unwrap();
         assert!(worn.len() > 2, "removals wore several segments: {worn:?}");
         let first = blobs.log().plan(worn[0], 1, SMALL.segment).unwrap();
         assert!(
@@ -3288,7 +3443,7 @@ mod tests {
             .unwrap();
         assert!(whole.drains, "a whole budget drains one worn segment");
 
-        let worn = blobs.log().worn().len() as u64;
+        let worn = blobs.log().worn().unwrap().len() as u64;
         let before = every_file(&dir.path().join(SEGMENTS));
         let planned_before = planned_so_far();
         let tidied = blobs.tidy().unwrap();
@@ -3427,7 +3582,7 @@ mod tests {
             }
         }
         blobs.promote(Stage::default()).unwrap();
-        let worn = blobs.log().worn().len();
+        let worn = blobs.log().worn().unwrap().len();
         println!("bench: built {held} held blobs over {worn} worn segments");
     }
 
@@ -3440,8 +3595,8 @@ mod tests {
         let before = resident();
         let blobs = Blobs::sized(&dir, BENCH).unwrap();
         let grew = resident().saturating_sub(before);
-        let held = blobs.log().ids().len() as u64;
-        let worn = blobs.log().worn().len();
+        let held = blobs.log().ids().unwrap().len() as u64;
+        let worn = blobs.log().worn().unwrap().len();
         let tidy_cpu = bench_env("BLOB_BENCH_TIDY_CPU");
         let commit_cpu = bench_env("BLOB_BENCH_COMMIT_CPU");
         let nice = bench_env("BLOB_BENCH_TIDY_NICE").unwrap_or(0) as i32;

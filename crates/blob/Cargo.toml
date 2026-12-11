@@ -5,6 +5,7 @@ edition.workspace = true
 
 [features]
 store = [
+    "dep:fluent31",
     "dep:thiserror",
     "dep:hashbrown",
     "dep:rustix",
@@ -25,6 +26,7 @@ testkit = ["store"]
 abi = { workspace = true }
 borsh = { workspace = true }
 crc32fast = { workspace = true, optional = true }
+fluent31 = { workspace = true, optional = true }
 hashbrown = { workspace = true, optional = true }
 imbl = { workspace = true }
 sha1-checked = { workspace = true }

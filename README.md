@@ -2004,6 +2004,19 @@ lies and moves them into segments, at most 16 MiB of them a block. Before an
 older build starts on the same workspace, `ducktape blob unpack`, run with the
 node stopped, writes every blob back as one framed file.
 
+Where each blob lies, the tombstones still needed and each segment's accounting
+are rows of a database of their own (`blobs/index`), committed only after the
+segment bytes they name are synced. A file the rows stop naming, such as a
+segment a tidy drained, is removed only once those rows are written, and a row
+records it until then, so a start removes what a stop left. A start reads the rows and only the segments
+a stop can have left ahead of them, not every segment it retains. A larger blob
+is found by its own file's header, and one still being written lies in
+`blobs/.framing`, which a start removes. A workspace an older build left lays
+its rows once, from the per-segment heads that build kept under `blobs/heads`
+(read, never written) and by scanning the segments they do not cover. The laid
+rows are marked by `blobs/heads/indexed`; an older build's start removes that
+mark, so a node started again after one lays its rows anew.
+
 With `DUCKTAPE_BLOB_PACK=1` the tidy thread also packs the segments, a bounded
 batch of records a round: it rewrites a record as a zstd delta against a similar
 record of the same kind already held (chosen by its lines' smallest hashes,
@@ -2017,6 +2030,15 @@ removal of a blob some delta still names as its base waits, recorded in
 377 MB of records to 105 MB (Git's aggressive pack: 97 MB). A build without
 packing cannot read a packed record, so run `ducktape blob unpack` before
 rolling a packing node back to one.
+
+A node keeps each program's compiled module under `images/` in the workspace,
+in a folder named by the fingerprint of the wasmtime engine that compiled it
+(`Engine::precompile_compatibility_hash`), as a file named by the code's blob id
+and the sha256 of the wasm it compiled. A start maps the kept module instead of
+compiling it again, so only a code the node has not run before compiles. An
+engine whose configuration or wasmtime version differs names another folder and
+compiles its own. Each open removes the folders of engines it does not run and
+the modules of codes no program runs.
 
 `POST /v1/prove` answers a light client (`crates/kernel/light`): a borsh
 `Prove { program, rows }` names one program and, for each row, its key,

@@ -1,9 +1,14 @@
 mod compile;
 mod depth;
 mod image;
+mod kept;
 mod stacks;
 
+use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::future::Future;
+use std::io;
+use std::path::Path;
 use std::sync::Arc;
 
 use abi::{HostOp, HostReply, Invocation, ProgramReply};
@@ -114,6 +119,7 @@ impl core::fmt::Debug for Suspended {
 #[derive(Clone)]
 pub struct Runtime {
     engine: Engine,
+    engine_name: Arc<str>,
     limits: Limits,
     depth: Depth,
 }
@@ -200,8 +206,10 @@ impl Runtime {
                     .async_stack_size(COUNTED_NATIVE_STACK + HOST_HEADROOM);
             }
         }
+        let engine = Engine::new(&config).expect("a fixed wasmtime configuration");
         Runtime {
-            engine: Engine::new(&config).expect("a fixed wasmtime configuration"),
+            engine_name: kept::engine_name(&engine).into(),
+            engine,
             limits,
             depth,
         }
@@ -216,24 +224,59 @@ impl Runtime {
     }
 
     pub fn load_as(&self, bytes: &[u8], side: Side) -> Result<Code, Fault> {
-        let module = match self.depth {
-            Depth::Native => compile::module(&self.engine, bytes),
-            Depth::Counted => {
-                let counted =
-                    depth::counted(bytes).map_err(|_| Fault::Load(NOT_A_MODULE.into()))?;
-                compile::module(&self.engine, &counted)
-            }
+        let wasm = self.compiled_wasm(bytes)?;
+        let module = compile::module(&self.engine, &wasm).map_err(load(NOT_A_MODULE))?;
+        Ok(self.code(module, side))
+    }
+
+    pub fn load_kept(
+        &self,
+        bytes: &[u8],
+        side: Side,
+        root: &Path,
+        code: &str,
+    ) -> io::Result<Result<Code, Fault>> {
+        let wasm = match self.compiled_wasm(bytes) {
+            Ok(wasm) => wasm,
+            Err(fault) => return Ok(Err(fault)),
+        };
+        let module = kept::module(&self.engine, &self.engine_name, &wasm, root, code)?;
+        Ok(module
+            .map_err(load(NOT_A_MODULE))
+            .map(|module| self.code(module, side)))
+    }
+
+    pub fn sweep_kept(
+        root: &Path,
+        runtimes: &[&Runtime],
+        codes: &BTreeSet<String>,
+    ) -> io::Result<()> {
+        let engines = runtimes
+            .iter()
+            .map(|runtime| &*runtime.engine_name)
+            .collect();
+        kept::sweep(root, &engines, codes)
+    }
+
+    fn compiled_wasm<'b>(&self, bytes: &'b [u8]) -> Result<Cow<'b, [u8]>, Fault> {
+        match self.depth {
+            Depth::Native => Ok(Cow::Borrowed(bytes)),
+            Depth::Counted => depth::counted(bytes)
+                .map(Cow::Owned)
+                .map_err(|_| Fault::Load(NOT_A_MODULE.into())),
         }
-        .map_err(load(NOT_A_MODULE))?;
+    }
+
+    fn code(&self, module: Module, side: Side) -> Code {
         let linked = linker(&self.engine, self.depth)
             .ok()
             .and_then(|linker| linker.instantiate_pre(&module).ok());
-        Ok(Code {
+        Code {
             module,
             linked,
             fresh: Arc::new(OnceCell::new()),
             side,
-        })
+        }
     }
 
     /// Runs `invocation` on a budget: the run starts with `fuel` (`None`

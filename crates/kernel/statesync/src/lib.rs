@@ -671,11 +671,12 @@ impl<E: Context> Install for Joining<'_, E> {
 
 fn unheld_code<E: Context>(node: &Node<E>) -> Result<Vec<BlobId>> {
     let host = node.host();
-    let code: BTreeSet<BlobId> = host
-        .programs()?
-        .into_values()
-        .filter(|code| !host.blobs().has(code))
-        .collect();
+    let mut code = BTreeSet::new();
+    for id in host.programs()?.into_values() {
+        if !host.blobs().has(&id).map_err(host::Error::from)? {
+            code.insert(id);
+        }
+    }
     Ok(code.into_iter().collect())
 }
 

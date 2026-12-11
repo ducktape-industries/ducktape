@@ -9,7 +9,7 @@ use std::path::Path;
 use abi::{BlobHeader, BlobId};
 use borsh::{BorshDeserialize, BorshSerialize};
 
-use super::{Error, PARTIAL, Result, framed_len, gone, named, read_at, window};
+use super::{Error, Result, framed_len, read_at, window};
 use crate::{Hasher, parse_header};
 
 const MAGIC: [u8; 8] = *b"dtframe1";
@@ -209,27 +209,10 @@ pub(super) fn read(path: &Path, id: &BlobId, offset: u64, want: u64) -> Result<O
     frames.range(head + start, head + end).map(Some)
 }
 
-pub(super) fn held(dir: &Path) -> Result<Vec<(BlobId, String, u64)>> {
-    fs::create_dir_all(dir)?;
-    let mut held = Vec::new();
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        if name.ends_with(PARTIAL) {
-            gone(fs::remove_file(entry.path()))?;
-            continue;
-        }
-        let Some(id) = named(name) else {
-            continue;
-        };
-        match Frames::open(&entry.path(), &id) {
-            Ok(Some(frames)) => held.push((id, frames.index.kind, frames.index.len)),
-            Ok(None) | Err(Error::Corrupt(..)) => {}
-            Err(error) => return Err(error),
-        }
+pub(super) fn header(path: &Path, id: &BlobId) -> Result<Option<(String, u64)>> {
+    match Frames::open(path, id) {
+        Ok(Some(frames)) => Ok(Some((frames.index.kind, frames.index.len))),
+        Ok(None) | Err(Error::Corrupt(..)) => Ok(None),
+        Err(error) => Err(error),
     }
-    Ok(held)
 }

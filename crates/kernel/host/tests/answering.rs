@@ -327,7 +327,7 @@ async fn answered_and_resumed(context: Ctx, dir: &Path, asked: Entry) -> (Applie
     assert!(open_reads(&host).is_empty());
     assert!(rostered(&host, &asked.id), "the caller holds the blob");
     assert!(
-        !host.blobs().has(&asked.id),
+        !host.blobs().has(&asked.id).unwrap(),
         "no frame needed the blob's bytes"
     );
     (answering, resuming)

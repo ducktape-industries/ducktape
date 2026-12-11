@@ -211,7 +211,7 @@ fn the_block_thread_check_does_not_adopt_a_staged_upload() {
     std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
     std::fs::write(&staged, &framed).unwrap();
     assert_eq!(held_here(&store, &entry), Local::Absent);
-    assert!(!store.has(&entry.id), "the check adopted nothing");
+    assert!(!store.has(&entry.id).unwrap(), "the check adopted nothing");
     assert!(staged.is_file());
     store.adopt(&entry.id, &staged).unwrap();
     assert_eq!(held_here(&store, &entry), Local::Matches);
@@ -311,7 +311,7 @@ fn a_second_adopt_waits_for_the_copy_in_flight_and_answers_its_outcome() {
             let adopted = adopt_unlocked(&store, &uploads, &adopting, &entry.id, &second, |_| {
                 unreachable!("nothing is staged once the first adopted it")
             });
-            (adopted, store.has(&entry.id))
+            (adopted, store.has(&entry.id).unwrap())
         });
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert!(

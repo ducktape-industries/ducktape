@@ -87,7 +87,7 @@ pub(crate) fn put_by<E: Context>(daemon: &Daemon<E>, block: &node::Block) -> Vec
         })
         .flatten()
         .map(|entry| entry.id)
-        .filter(|id| !daemon.blobs.store().has(id))
+        .filter(|id| matches!(daemon.blobs.store().has(id), Ok(false)))
         .collect()
 }
 
@@ -178,22 +178,22 @@ pub(crate) fn batch<E: Context>(
     source: &Client,
     id: BlobId,
     streams: &Arc<Streams>,
-) -> Vec<BlobId> {
+) -> std::result::Result<Vec<BlobId>, blob::Error> {
     let mut named = BTreeSet::new();
     let read: Vec<BlobId> = std::iter::once(id)
-        .chain(daemon.blobs.bundled(&id))
+        .chain(daemon.blobs.bundled(&id)?)
         .filter(|read| named.insert(*read))
         .collect();
     let wanted = daemon
         .blobs
-        .wanted()
+        .wanted()?
         .into_iter()
         .filter(|wanted| named.insert(*wanted));
     let claimed = streams.claim(read.iter().copied().chain(wanted));
     if !claimed.ids.is_empty() {
         stream(daemon, source, claimed, streams, "block_missed");
     }
-    read
+    Ok(read)
 }
 
 fn stream<E: Context>(

@@ -987,7 +987,7 @@ async fn served_with<E: Context>(
     if unserved {
         return Ok(Read::Unnamed);
     }
-    let held = store.has(&id) || ctx.blobs().seek(id).await;
+    let held = store.has(&id)? || ctx.blobs().seek(id).await;
     if !held {
         return Ok(Read::Fetching);
     }

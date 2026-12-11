@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use abi::AccountNumber;
 use abi::kernel::awaits::{Answer, FrameId, Ticket};
@@ -12,7 +13,7 @@ use abi::{
 use blob::{Blobs, Layered, Rebuilt, Stage};
 use commonware_runtime::Spawner;
 use commonware_storage::Context;
-use runtime::{Code, Fault, Limits, Ran, Runtime, Suspended};
+use runtime::{Code, Fault, Limits, Ran, Runtime, Side, Suspended};
 use state::{Committed, Overlay, Reads, View};
 
 use crate::clock::{Clock, Entered, Owner, Wait};
@@ -31,6 +32,7 @@ pub struct Loaded {
     follows_from: u64,
     calls_follow_from: u64,
     prepared: Prepared,
+    images: PathBuf,
 }
 
 #[derive(Clone, Default)]
@@ -103,7 +105,7 @@ enum Slot {
     },
 }
 
-type Compiled = Arc<OnceLock<std::result::Result<Code, Fault>>>;
+type Compiled = Arc<Mutex<Option<std::result::Result<Code, Fault>>>>;
 
 impl Loaded {
     pub fn new(
@@ -112,6 +114,7 @@ impl Loaded {
         counted_depth_from: u64,
         follows_from: u64,
         calls_follow_from: u64,
+        images: PathBuf,
     ) -> Loaded {
         let metered = Limits {
             fuel: Some(u64::MAX),
@@ -128,7 +131,24 @@ impl Loaded {
             follows_from,
             calls_follow_from,
             prepared: Prepared::default(),
+            images,
         }
+    }
+
+    pub fn images(&self) -> &Path {
+        &self.images
+    }
+
+    pub fn sweep_images(&self) -> Result<()> {
+        let codes = self
+            .programs
+            .values()
+            .map(|slot| match slot {
+                Slot::Running { code, .. } | Slot::Awaiting { code } => blob::name_of(code),
+            })
+            .collect();
+        let runtimes = [&self.runtime, &self.counted, &self.queries];
+        Runtime::sweep_kept(&self.images, &runtimes, &codes).map_err(Error::Images)
     }
 
     pub fn limits(&self) -> Limits {
@@ -214,21 +234,27 @@ impl Loaded {
         blobs: &Layered<'_>,
         id: &BlobId,
     ) -> Result<Option<std::result::Result<Code, Fault>>> {
-        compiled_once(&self.runtime, &self.prepared.cells(id).native, id, blobs)
+        compiled_once(
+            &self.runtime,
+            &self.prepared.cells(id).native,
+            id,
+            blobs,
+            &self.images,
+        )
     }
 
     pub fn prepare(&self, scheduled: &BTreeSet<BlobId>, blobs: &Blobs) {
         let mut prepared = self.prepared.lock();
         prepared.retain(|code, _| scheduled.contains(code));
         for code in scheduled {
-            if prepared.contains_key(code) || !blobs.has(code) {
+            if prepared.contains_key(code) || !matches!(blobs.has(code), Ok(true)) {
                 continue;
             }
             let cells = Cells::default();
             prepared.insert(*code, cells.clone());
             let (native, counted) = (self.runtime.clone(), self.counted.clone());
             let counts = self.counts_depth();
-            let (code, blobs) = (*code, blobs.clone());
+            let (code, blobs, images) = (*code, blobs.clone(), self.images.clone());
             let compiling = std::thread::Builder::new()
                 .name("prepare-code".to_owned())
                 .spawn(move || {
@@ -237,9 +263,9 @@ impl Loaded {
                         stage: &stage,
                         blobs: &blobs,
                     };
-                    let _ = compiled_once(&native, &cells.native, &code, &layered);
+                    let _ = compiled_once(&native, &cells.native, &code, &layered, &images);
                     if counts {
-                        let _ = compiled_once(&counted, &cells.counted, &code, &layered);
+                        let _ = compiled_once(&counted, &cells.counted, &code, &layered, &images);
                     }
                 });
             if compiling.is_err() {
@@ -258,7 +284,7 @@ impl Loaded {
             return Ok(None);
         };
         let layered = Layered { stage, blobs };
-        compiled_once(&self.queries, metered, code, &layered)?
+        compiled_once(&self.queries, metered, code, &layered, &self.images)?
             .ok_or(Error::BlobUnavailable(*code))
             .map(Some)
     }
@@ -283,7 +309,7 @@ impl Loaded {
             return Ok(Some(Ok(Cow::Borrowed(module))));
         }
         let layered = Layered { stage, blobs };
-        let compiled = compiled_once(&self.counted, counted, code, &layered)?
+        let compiled = compiled_once(&self.counted, counted, code, &layered, &self.images)?
             .ok_or(Error::BlobUnavailable(*code))?;
         Ok(Some(compiled.map(Cow::Owned)))
     }
@@ -424,7 +450,7 @@ impl Loaded {
         };
         let counted = Compiled::default();
         if self.counts_depth() {
-            compiled_once(&self.counted, &counted, code, &layered)?;
+            compiled_once(&self.counted, &counted, code, &layered, &self.images)?;
         }
         Ok(Slot::Running {
             code: *code,
@@ -440,17 +466,29 @@ fn compiled_once(
     cell: &Compiled,
     id: &BlobId,
     blobs: &Layered<'_>,
+    images: &Path,
 ) -> Result<Option<std::result::Result<Code, Fault>>> {
-    if let Some(compiled) = cell.get() {
+    let mut compiled = cell.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(compiled) = &*compiled {
         return Ok(Some(compiled.clone()));
     }
+    let Some(body) = code_body(id, blobs)? else {
+        return Ok(None);
+    };
+    let loaded = runtime
+        .load_kept(&body, Side::Chain, images, &blob::name_of(id))
+        .map_err(Error::Images)?;
+    Ok(Some(compiled.insert(loaded).clone()))
+}
+
+fn code_body(id: &BlobId, blobs: &Layered<'_>) -> Result<Option<Vec<u8>>> {
     let Some(framed) = blobs.framed(id)? else {
         return Ok(None);
     };
     let (_, body) = blob::parse(&framed).ok_or_else(|| {
         Error::Blobs(blob::Error::Corrupt(*id, "the frame does not parse".into()))
     })?;
-    Ok(Some(cell.get_or_init(|| runtime.load(body)).clone()))
+    Ok(Some(body.to_vec()))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -632,7 +670,7 @@ where
             stage: self.stage,
             blobs: self.world.blobs,
         };
-        let code = match compiled_once(&runtime, &Compiled::default(), &replay.code, &layered)? {
+        let code = match code_body(&replay.code, &layered)?.map(|body| runtime.load(&body)) {
             None => return Err(Error::BlobUnavailable(replay.code)),
             Some(Err(fault)) => {
                 return Ok(HostReply::Refused(Refusal::new(
@@ -1689,6 +1727,7 @@ mod kernel_tests {
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
+    use std::path::Path;
     use std::sync::Arc;
 
     use abi::HashKind;
@@ -1709,18 +1748,35 @@ mod tests {
         (blobs, code)
     }
 
-    fn counted(loaded: &Loaded, program: &str) -> super::Compiled {
+    fn counted(loaded: &Loaded, program: &str) -> bool {
         match loaded.programs.get(program) {
-            Some(Slot::Running { counted, .. }) => counted.clone(),
+            Some(Slot::Running { counted, .. }) => counted.lock().unwrap().is_some(),
             _ => panic!("{program} is not running"),
         }
+    }
+
+    fn loaded(dir: &tempfile::TempDir, counted_depth_from: u64) -> Loaded {
+        let images = dir.path().join("images");
+        Loaded::new(Limits::default(), None, counted_depth_from, 0, 0, images)
+    }
+
+    fn kept(images: &Path) -> Vec<String> {
+        let Ok(engines) = std::fs::read_dir(images) else {
+            return Vec::new();
+        };
+        let mut kept: Vec<String> = engines
+            .flat_map(|engine| std::fs::read_dir(engine.unwrap().path()).unwrap())
+            .map(|file| file.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        kept.sort();
+        kept
     }
 
     #[test]
     fn a_scheduled_code_is_compiled_ahead_and_its_admission_runs_what_was_compiled() {
         let dir = tempfile::tempdir().unwrap();
         let (blobs, code) = held(&dir);
-        let mut loaded = Loaded::new(Limits::default(), None, 0, 0, 0);
+        let mut loaded = loaded(&dir, 0);
         loaded.prepare(&BTreeSet::from([code]), &blobs);
         let prepared = loaded.prepared.cells(&code);
         let unstaged = Stage::default();
@@ -1729,9 +1785,12 @@ mod tests {
             blobs: &blobs,
         };
         let module = loaded.load(&layered, &code).unwrap().unwrap().unwrap();
-        assert!(prepared.native.get().is_some());
+        assert!(prepared.native.lock().unwrap().is_some());
         loaded.admit("p".to_owned(), code, module);
-        assert!(Arc::ptr_eq(&counted(&loaded, "p"), &prepared.counted));
+        let Some(Slot::Running { counted, .. }) = loaded.programs.get("p") else {
+            panic!("p is not running");
+        };
+        assert!(Arc::ptr_eq(counted, &prepared.counted));
         assert!(loaded.prepared.lock().is_empty());
         let ran = loaded.module_at("p", 1, &blobs, &unstaged).unwrap();
         assert!(matches!(ran, Some(Ok(_))));
@@ -1742,7 +1801,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (blobs, code) = held(&dir);
         let missing = abi::BlobId::Sha256([7; 32]);
-        let loaded = Loaded::new(Limits::default(), None, 0, 0, 0);
+        let loaded = loaded(&dir, 0);
         loaded.prepare(&BTreeSet::from([code, missing]), &blobs);
         assert_eq!(
             loaded.prepared.lock().keys().copied().collect::<Vec<_>>(),
@@ -1756,27 +1815,59 @@ mod tests {
     fn a_node_that_starts_compiles_every_running_programs_counted_module_before_its_first_block() {
         let dir = tempfile::tempdir().unwrap();
         let (blobs, code) = held(&dir);
-        let mut loaded = Loaded::new(Limits::default(), None, 0, 0, 0);
+        let mut loaded = loaded(&dir, 0);
         let wanted = BTreeMap::from([("a".to_owned(), code), ("b".to_owned(), code)]);
         loaded.sync(&wanted, &blobs).unwrap();
-        assert!(counted(&loaded, "a").get().is_some());
-        assert!(counted(&loaded, "b").get().is_some());
+        assert!(counted(&loaded, "a"));
+        assert!(counted(&loaded, "b"));
+    }
+
+    #[test]
+    fn a_restart_reads_the_kept_modules_and_a_sweep_drops_codes_no_longer_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let (blobs, code) = held(&dir);
+        let images = dir.path().join("images");
+        let wanted = BTreeMap::from([("a".to_owned(), code)]);
+        let mut first = loaded(&dir, 0);
+        first.sync(&wanted, &blobs).unwrap();
+        let kept_first = kept(&images);
+        assert_eq!(kept_first.len(), 2);
+        let stamps: Vec<_> = std::fs::read_dir(&images)
+            .unwrap()
+            .flat_map(|engine| std::fs::read_dir(engine.unwrap().path()).unwrap())
+            .map(|file| file.unwrap().metadata().unwrap().modified().unwrap())
+            .collect();
+        let mut again = loaded(&dir, 0);
+        again.sync(&wanted, &blobs).unwrap();
+        again.sweep_images().unwrap();
+        assert_eq!(kept(&images), kept_first);
+        let restamped: Vec<_> = std::fs::read_dir(&images)
+            .unwrap()
+            .flat_map(|engine| std::fs::read_dir(engine.unwrap().path()).unwrap())
+            .map(|file| file.unwrap().metadata().unwrap().modified().unwrap())
+            .collect();
+        assert_eq!(restamped, stamps);
+        let mut emptied = loaded(&dir, 0);
+        emptied.sync(&BTreeMap::new(), &blobs).unwrap();
+        emptied.sweep_images().unwrap();
+        assert!(kept(&images).is_empty());
     }
 
     #[test]
     fn a_network_that_never_counts_depth_compiles_no_counted_module() {
         let dir = tempfile::tempdir().unwrap();
         let (blobs, code) = held(&dir);
-        let mut loaded = Loaded::new(Limits::default(), None, u64::MAX, 0, 0);
+        let mut loaded = loaded(&dir, u64::MAX);
         loaded
             .sync(&BTreeMap::from([("a".to_owned(), code)]), &blobs)
             .unwrap();
-        assert!(counted(&loaded, "a").get().is_none());
+        assert!(!counted(&loaded, "a"));
     }
 
     #[test]
     fn a_frame_below_the_activation_runs_on_the_native_runtime_and_one_at_it_on_the_counted() {
-        let loaded = Loaded::new(Limits::default(), None, 10, 0, 0);
+        let dir = tempfile::tempdir().unwrap();
+        let loaded = loaded(&dir, 10);
         assert!(std::ptr::eq(loaded.runtime(9), &loaded.runtime));
         assert!(std::ptr::eq(loaded.runtime(10), &loaded.counted));
         assert!(std::ptr::eq(loaded.runtime(u64::MAX), &loaded.counted));
