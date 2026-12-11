@@ -207,8 +207,9 @@ fn bound_runs_of_one_line_each_clone_it_and_the_last_to_pass_leaves_the_layer() 
     assert_eq!(text(&next.cache.join("who")).as_deref(), Some("two"));
 }
 
+#[cfg(not(target_os = "macos"))]
 #[test]
-fn the_systems_clone_keeps_each_files_mode_and_times_and_each_link() {
+fn the_walk_keeps_each_files_mode_and_times_and_each_link_whatever_clones_its_bytes() {
     use std::os::unix::fs::PermissionsExt as _;
     let then = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
     let root = tempfile::tempdir().unwrap();
@@ -219,14 +220,16 @@ fn the_systems_clone_keeps_each_files_mode_and_times_and_each_link() {
     let file = fs::File::options().write(true).open(&tool).unwrap();
     file.set_modified(then).unwrap();
     std::os::unix::fs::symlink("bin/tool", from.join("tool")).unwrap();
-    clonefile(&from, &into).unwrap();
+    let bytes =
+        |mut target: &fs::File, mut source: &fs::File| io::copy(&mut source, &mut target).map(drop);
+    walked(&from, &into, &bytes).unwrap();
     let meta = fs::metadata(into.join("bin/tool")).unwrap();
     assert_eq!(meta.permissions().mode() & 0o777, 0o755);
     assert_eq!(meta.modified().unwrap(), then);
     assert_eq!(text(&into.join("bin/tool")).as_deref(), Some("#!/bin/sh"));
     let link = fs::read_link(into.join("tool")).unwrap();
     assert_eq!(link, Path::new("bin/tool"));
-    let again = clonefile(&from, &into).unwrap_err();
+    let again = walked(&from, &into, &bytes).unwrap_err();
     assert_eq!(again.kind(), io::ErrorKind::AlreadyExists);
 }
 

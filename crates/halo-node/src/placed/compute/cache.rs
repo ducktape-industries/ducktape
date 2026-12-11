@@ -780,7 +780,17 @@ fn clonefile(from: &Path, into: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(target_os = "macos"))]
+type FileClone = dyn Fn(&fs::File, &fs::File) -> io::Result<()>;
+
+#[cfg(not(target_os = "macos"))]
 fn clonefile(from: &Path, into: &Path) -> io::Result<()> {
+    walked(from, into, &|target, source| {
+        rustix::fs::ioctl_ficlone(target, source).map_err(io::Error::from)
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn walked(from: &Path, into: &Path, file: &FileClone) -> io::Result<()> {
     let meta = fs::symlink_metadata(from)?;
     fs::create_dir(into)?;
     for entry in fs::read_dir(from)? {
@@ -788,9 +798,9 @@ fn clonefile(from: &Path, into: &Path) -> io::Result<()> {
         let (source, target) = (entry.path(), into.join(entry.file_name()));
         let kind = entry.file_type()?;
         match (kind.is_dir(), kind.is_symlink(), kind.is_file()) {
-            (true, _, _) => clonefile(&source, &target)?,
+            (true, _, _) => walked(&source, &target, file)?,
             (_, true, _) => std::os::unix::fs::symlink(fs::read_link(&source)?, &target)?,
-            (_, _, true) => reflinked(&source, &target)?,
+            (_, _, true) => carried(&source, &target, file)?,
             _ => {
                 let what = format!("{} is no file, folder or link", source.display());
                 return Err(io::Error::other(what));
@@ -803,11 +813,11 @@ fn clonefile(from: &Path, into: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn reflinked(from: &Path, into: &Path) -> io::Result<()> {
+fn carried(from: &Path, into: &Path, file: &FileClone) -> io::Result<()> {
     let source = fs::File::open(from)?;
     let meta = source.metadata()?;
     let target = fs::File::create_new(into)?;
-    rustix::fs::ioctl_ficlone(&target, &source)?;
+    file(&target, &source)?;
     target.set_times(times_of(&meta)?)?;
     target.set_permissions(meta.permissions())
 }

@@ -1104,8 +1104,9 @@ pub enum Wrapping<'a> {
         net: Option<(&'a Path, &'a str)>,
         cgroup: &'a Path,
     },
-    #[cfg_attr(all(target_os = "linux", not(test)), expect(dead_code))]
-    Bare { cache: Option<&'a Path> },
+    Bare {
+        cache: Option<&'a Path>,
+    },
 }
 
 impl Wrapping<'_> {

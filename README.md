@@ -2209,12 +2209,15 @@ make test                                                       # everything the
 ```
 
 `.forge/workflows/gates.toml` runs once in forge's merge line on the squash commit
-a change lands (each job a required status), which is the commit `main` then holds, and never
-on a push: it fails a test file that names the live node,
-checks that `Cargo.lock` resolves under `--locked`, and runs every test of the workspace on a
-compute slot labelled `udp`, whose sandbox gives a run UDP and Unix sockets of its own; it
-builds through `target-used cargo` and ends with `target-used sweep`, so the job's cache line
-keeps only the units that build used.
+a change lands, which is the commit `main` then holds, and never on a push; a job gates the
+merge when core's required statuses (forge `status_required`) name it. `live` fails a test file
+that names the live node, `locked` checks that `Cargo.lock` resolves under `--locked`, and
+`tests` runs every test of the workspace on a compute slot labelled `udp`, whose sandbox gives a
+run UDP and Unix sockets of its own; it builds through `target-used cargo` and ends with
+`target-used sweep`, so the job's cache line keeps only the units that build used. `macos` runs
+clippy with `-D warnings` over what the macOS release builds (`node-bin` and `halo-bin`, with
+every workspace crate under them) on the compute slot labelled `mac-check`, the one place their
+macOS-only code compiles: a cross build from Linux has no macOS SDK for their dependencies' C.
 The host's depth test runs the full nesting cap on Tokio's fallback stack in debug
 and on half of that stack in release.
 

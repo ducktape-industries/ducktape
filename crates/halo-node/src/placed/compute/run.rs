@@ -169,33 +169,27 @@ fn cached(released: Result<Ended, String>) -> String {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn wrapping<'a>(
     bwrap: Option<&'a Path>,
     cache: Option<&'a Path>,
     net: Option<(&'a Path, &'a str)>,
     runs: Option<&'a Path>,
 ) -> Result<Wrapping<'a>, String> {
-    let bwrap = bwrap
-        .ok_or("bwrap is not on this computer's PATH: a confined run starts only inside it")?;
-    let cgroup = runs.ok_or("the halo made no cgroup for its runs to enter")?;
-    Ok(Wrapping::Bubblewrap {
-        bwrap,
-        cache,
-        net,
-        cgroup,
-    })
-}
-
-#[cfg(not(target_os = "linux"))]
-fn wrapping<'a>(
-    bwrap: Option<&'a Path>,
-    cache: Option<&'a Path>,
-    net: Option<(&'a Path, &'a str)>,
-    runs: Option<&'a Path>,
-) -> Result<Wrapping<'a>, String> {
-    let _ = (bwrap, net, runs);
-    Ok(Wrapping::Bare { cache })
+    match super::System::THIS {
+        super::System::Linux => {
+            let bwrap = bwrap.ok_or(
+                "bwrap is not on this computer's PATH: a confined run starts only inside it",
+            )?;
+            let cgroup = runs.ok_or("the halo made no cgroup for its runs to enter")?;
+            Ok(Wrapping::Bubblewrap {
+                bwrap,
+                cache,
+                net,
+                cgroup,
+            })
+        }
+        super::System::Mac | super::System::Other => Ok(Wrapping::Bare { cache }),
+    }
 }
 
 fn seated(leased: &Result<Option<Lease>, String>, dir: &Path) -> (Option<PathBuf>, PathBuf) {
