@@ -11,7 +11,7 @@ const OOM_SCORE_ADJ_MAX: &str = "1000";
 const HALO: &str = "halo";
 const RUNS: &str = "runs";
 const PROCS: &str = "cgroup.procs";
-const DELEGATE: &str = "its service needs Delegate=yes";
+const DELEGATE: &str = "its service needs Delegate=yes and DelegateSubgroup=halo";
 
 pub(crate) fn own(listed: &str) -> Result<PathBuf, String> {
     let path = listed
@@ -34,27 +34,32 @@ fn written(path: &Path, text: &str) -> Result<(), String> {
     })
 }
 
-pub(crate) fn split(mount: &Path, own: &Path, pid: u32) -> Result<PathBuf, String> {
-    let delegated = at(mount, own);
-    for leaf in [HALO, RUNS] {
-        let dir = delegated.join(leaf);
-        std::fs::create_dir_all(&dir).map_err(|error| {
-            format!(
-                "the halo makes no cgroup {}: {error}; {DELEGATE}",
-                dir.display()
-            )
-        })?;
-    }
-    let halo = delegated.join(HALO);
-    written(&halo.join(PROCS), &pid.to_string())?;
+pub(crate) fn split(mount: &Path, own: &Path) -> Result<PathBuf, String> {
+    let halo = at(mount, own);
+    let delegated = match (own.file_name(), halo.parent()) {
+        (Some(name), Some(delegated)) if name == HALO => delegated.to_path_buf(),
+        _ => {
+            return Err(format!(
+                "the halo started in {}, not in its service's {HALO} leaf; {DELEGATE}",
+                own.display()
+            ));
+        }
+    };
+    let runs = delegated.join(RUNS);
+    std::fs::create_dir_all(&runs).map_err(|error| {
+        format!(
+            "the halo makes no cgroup {}: {error}; {DELEGATE}",
+            runs.display()
+        )
+    })?;
     written(&delegated.join("cgroup.subtree_control"), "+memory")?;
     written(&halo.join("memory.min"), "max")?;
-    Ok(delegated.join(RUNS).join(PROCS))
+    Ok(runs.join(PROCS))
 }
 
 pub(crate) fn split_here() -> Result<PathBuf, String> {
     let listed = std::fs::read_to_string(OWN).map_err(|error| format!("{OWN}: {error}"))?;
-    split(Path::new(MOUNT), &own(&listed)?, std::process::id())
+    split(Path::new(MOUNT), &own(&listed)?)
 }
 
 pub(crate) fn entered(procs: &Path, oom: &Path) -> Result<(), String> {
@@ -97,13 +102,13 @@ mod tests {
     }
 
     #[test]
-    fn a_split_puts_the_halo_in_its_own_protected_leaf_beside_an_unlimited_runs_leaf() {
+    fn a_halo_started_in_its_services_halo_leaf_protects_it_beside_an_unlimited_runs_leaf() {
         let mount = tempfile::tempdir().unwrap();
         let unit = mount.path().join("system.slice/halo-f2.service");
-        std::fs::create_dir_all(&unit).unwrap();
-        let own = Path::new("/system.slice/halo-f2.service");
-        let runs = split(mount.path(), own, 4242).unwrap();
-        assert_eq!(read(&unit.join("halo/cgroup.procs")), "4242");
+        std::fs::create_dir_all(unit.join(HALO)).unwrap();
+        let own = Path::new("/system.slice/halo-f2.service/halo");
+        let runs = split(mount.path(), own).unwrap();
+        assert!(!unit.join("halo/cgroup.procs").exists());
         assert_eq!(read(&unit.join("halo/memory.min")), "max");
         assert_eq!(read(&unit.join("cgroup.subtree_control")), "+memory");
         let runs_leaf = unit.join("runs");
@@ -115,10 +120,21 @@ mod tests {
     #[test]
     fn a_halo_whose_service_delegates_it_no_cgroup_is_told_so() {
         let mount = tempfile::tempdir().unwrap();
-        let own = Path::new("/system.slice/halo-f2.service");
+        let own = Path::new("/system.slice/halo-f2.service/halo");
         std::fs::write(mount.path().join("system.slice"), "").unwrap();
-        let refused = split(mount.path(), own, 4242).unwrap_err();
+        let refused = split(mount.path(), own).unwrap_err();
         assert!(refused.contains(DELEGATE), "{refused}");
+    }
+
+    #[test]
+    fn a_halo_its_service_starts_outside_the_halo_leaf_is_told_the_subgroup_it_needs() {
+        let mount = tempfile::tempdir().unwrap();
+        let unit = mount.path().join("system.slice/halo-f2.service");
+        std::fs::create_dir_all(&unit).unwrap();
+        let own = Path::new("/system.slice/halo-f2.service");
+        let refused = split(mount.path(), own).unwrap_err();
+        assert!(refused.contains(DELEGATE), "{refused}");
+        assert_eq!(std::fs::read_dir(&unit).unwrap().count(), 0);
     }
 
     #[test]

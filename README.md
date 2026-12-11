@@ -1331,10 +1331,14 @@ and `Keeping` as the run moves; a stop from the guest ends the run's whole
 process group.
 
 On Linux the halo and its runs live in sibling cgroups of the one its service
-delegates to it (`Delegate=yes`, which `halo install` writes). As the halo
-starts it makes `halo` and `runs` beneath its own cgroup, moves itself into
-`halo`, turns the memory controller on for both and writes `max` to
-`halo/memory.min`; `runs` has no limit. A cgroup's protection is bounded by
+delegates to it (`Delegate=yes`, which `halo install` writes). The service
+starts the halo in the `halo` leaf of that cgroup (`DelegateSubgroup=halo`,
+which `halo install` writes too), so its cgroup never holds a process of its
+own and a new halo always has its leaf to start in, even while the keepers of
+an earlier one still run in `runs` after a restart or a crash. As the halo
+starts it makes `runs` beside its leaf, turns the memory controller on for both
+and writes `max` to `halo/memory.min`; `runs` has no limit. A halo started
+anywhere but its service's `halo` leaf runs no confined work, and says so. A cgroup's protection is bounded by
 every ancestor's `memory.min`, so `halo/memory.min` holds only where the host
 protects the unit too: a system unit with `MemoryMin=infinity` in a slice that
 also carries `MemoryMin=infinity` (every slice up to the root). There the
