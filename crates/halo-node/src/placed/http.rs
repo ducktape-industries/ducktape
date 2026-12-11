@@ -125,13 +125,15 @@ fn method(method: http::Method) -> reqwest::Method {
     }
 }
 
+const KEEPALIVE: Duration = Duration::from_secs(45);
+
 fn client() -> Result<reqwest::Client, Refusal> {
     let builder = reqwest::Client::builder()
         .redirect(redirect::Policy::none())
         .no_proxy()
         .dns_resolver(Arc::new(PublicOnly))
-        .tcp_keepalive(None::<Duration>)
-        .tcp_keepalive_interval(None::<Duration>)
+        .tcp_keepalive(KEEPALIVE)
+        .tcp_keepalive_interval(KEEPALIVE)
         .tcp_keepalive_retries(None::<u32>);
     #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
     let builder = builder.tcp_user_timeout(None::<Duration>);

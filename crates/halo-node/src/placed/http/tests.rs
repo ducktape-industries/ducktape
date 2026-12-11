@@ -101,7 +101,7 @@ async fn a_stream_waiting_for_its_next_chunk_holds_up_no_other_stream() {
 }
 
 #[cfg(target_os = "linux")]
-fn keepalive_and_user_timeout_of_the_socket_at(local: SocketAddr) -> (bool, u32) {
+fn probing_of_the_socket_at(local: SocketAddr) -> (bool, Duration, Duration, u32) {
     use std::os::fd::FromRawFd;
     for entry in std::fs::read_dir("/proc/self/fd").unwrap() {
         let Ok(raw) = entry.unwrap().file_name().to_string_lossy().parse::<i32>() else {
@@ -112,8 +112,10 @@ fn keepalive_and_user_timeout_of_the_socket_at(local: SocketAddr) -> (bool, u32)
         let is_the_socket = socket.local_addr().ok() == Some(local);
         if is_the_socket {
             let keepalive = rustix::net::sockopt::socket_keepalive(&*socket).unwrap();
+            let idle = rustix::net::sockopt::tcp_keepidle(&*socket).unwrap();
+            let interval = rustix::net::sockopt::tcp_keepintvl(&*socket).unwrap();
             let user_timeout = rustix::net::sockopt::tcp_user_timeout(&*socket).unwrap();
-            return (keepalive, user_timeout);
+            return (keepalive, idle, interval, user_timeout);
         }
     }
     panic!("no socket of this process is bound at {local}");
@@ -121,7 +123,7 @@ fn keepalive_and_user_timeout_of_the_socket_at(local: SocketAddr) -> (bool, u32)
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn a_request_waiting_for_its_answer_keeps_no_keepalive_and_no_user_timeout() {
+async fn a_request_waiting_for_its_answer_is_probed_by_keepalive_and_keeps_no_user_timeout() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -135,8 +137,8 @@ async fn a_request_waiting_for_its_answer_keeps_no_keepalive_and_no_user_timeout
         head.push(server.read_u8().await.unwrap());
     }
     assert_eq!(
-        keepalive_and_user_timeout_of_the_socket_at(peer),
-        (false, 0)
+        probing_of_the_socket_at(peer),
+        (true, KEEPALIVE, KEEPALIVE, 0)
     );
     let answer = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
     server.write_all(answer).await.unwrap();
