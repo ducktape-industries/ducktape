@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use crate::{Error, Result};
+use crate::{Error, On as _, Result};
 
 const UNPACKED_SUM: &str = ".sha256";
 
@@ -60,8 +60,8 @@ pub async fn unpacked_once(
 
 pub fn unpack_once(archive: &[u8], sum: &str, part: &Path, folder: &Path) -> Result<()> {
     std::fs::remove_dir_all(part).ok();
-    let unpacked =
-        unpack_into(archive, sum, part).and_then(|()| Ok(std::fs::rename(part, folder)?));
+    let unpacked = unpack_into(archive, sum, part)
+        .and_then(|()| std::fs::rename(part, folder).on(folder.display()));
     std::fs::remove_dir_all(part).ok();
     let whole =
         std::fs::read_to_string(folder.join(UNPACKED_SUM)).is_ok_and(|kept| kept.trim() == sum);
@@ -73,8 +73,9 @@ pub fn unpack_once(archive: &[u8], sum: &str, part: &Path, folder: &Path) -> Res
 }
 
 fn unpack_into(archive: &[u8], sum: &str, part: &Path) -> Result<()> {
-    let decoded = zstd::stream::read::Decoder::new(archive)?;
-    tar::Archive::new(decoded).unpack(part)?;
-    std::fs::write(part.join(UNPACKED_SUM), sum)?;
-    Ok(())
+    let frame = "the archive's zstd frame";
+    let decoded = zstd::stream::read::Decoder::new(archive).on(frame)?;
+    tar::Archive::new(decoded).unpack(part).on(part.display())?;
+    let kept = part.join(UNPACKED_SUM);
+    std::fs::write(&kept, sum).on(kept.display())
 }

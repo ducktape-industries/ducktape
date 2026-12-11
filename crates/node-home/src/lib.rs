@@ -39,8 +39,8 @@ pub fn cors() -> tower_http::cors::CorsLayer {
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error(transparent)]
-    Io(#[from] std::io::Error),
+    #[error("{on}: {error}")]
+    Io { on: String, error: std::io::Error },
     #[error("{} is refused: {reason}", .path.display())]
     Settings {
         path: std::path::PathBuf,
@@ -85,6 +85,25 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+impl Error {
+    pub fn io(on: impl std::fmt::Display, error: std::io::Error) -> Error {
+        Error::Io {
+            on: on.to_string(),
+            error,
+        }
+    }
+}
+
+pub trait On<T> {
+    fn on(self, on: impl std::fmt::Display) -> Result<T>;
+}
+
+impl<T> On<T> for std::io::Result<T> {
+    fn on(self, on: impl std::fmt::Display) -> Result<T> {
+        self.map_err(|error| Error::io(on, error))
+    }
+}
 
 #[cfg(test)]
 mod tests {

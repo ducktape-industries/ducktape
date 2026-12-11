@@ -8,7 +8,7 @@ use rand_core::CryptoRng;
 use serde::Deserialize;
 
 use crate::config::Settings;
-use crate::{Error, Result};
+use crate::{Error, On as _, Result};
 
 const IDENTITY: &str = "identity.key";
 const RETIRED_SEAL_KEY: &str = "seal.key";
@@ -165,13 +165,13 @@ impl Workspace {
         let path = self.dir.join(SETUP_CODE);
         let held = path.exists();
         if !held {
-            std::fs::create_dir_all(&self.dir)?;
+            std::fs::create_dir_all(&self.dir).on(self.dir.display())?;
             let minted = node_seal::SetupCode::mint().to_string();
             write_private(&path, minted.as_bytes())?;
         }
-        let text = std::fs::read_to_string(&path)?;
+        let text = std::fs::read_to_string(&path).on(path.display())?;
         node_seal::SetupCode::parse(text.trim())
-            .map_err(|_| Error::Corrupt(format!("{SETUP_CODE} holds no setup code")))
+            .map_err(|_| Error::Corrupt(format!("{} holds no setup code", path.display())))
     }
 
     pub fn waiting_setup_code(&self) -> Result<Option<node_seal::SetupCode>> {
@@ -188,25 +188,32 @@ impl Workspace {
     }
 
     pub fn founding(&self) -> Result<Option<Vec<u8>>> {
-        match std::fs::read(self.dir.join(FOUNDING)) {
+        let path = self.dir.join(FOUNDING);
+        match std::fs::read(&path) {
             Ok(record) => Ok(Some(record)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error.into()),
+            Err(error) => Err(Error::io(path.display(), error)),
         }
     }
 
     pub fn forget_founding(&self) -> Result<()> {
-        let removed = std::fs::remove_file(self.dir.join(FOUNDING));
+        let path = self.dir.join(FOUNDING);
+        let removed = std::fs::remove_file(&path);
         match removed {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                Err(Error::io(path.display(), error))
+            }
             Err(_) | Ok(()) => Ok(()),
         }
     }
 
     pub fn forget_setup_code(&self) -> Result<()> {
-        let removed = std::fs::remove_file(self.dir.join(SETUP_CODE));
+        let path = self.dir.join(SETUP_CODE);
+        let removed = std::fs::remove_file(&path);
         match removed {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                Err(Error::io(path.display(), error))
+            }
             Err(_) | Ok(()) => Ok(()),
         }
     }
@@ -227,12 +234,14 @@ impl Workspace {
     }
 
     fn append_settings(&self, settings: &str) -> Result<()> {
-        std::fs::create_dir_all(&self.dir)?;
+        std::fs::create_dir_all(&self.dir).on(self.dir.display())?;
+        let path = self.dir.join(NODE);
         let mut node = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(self.dir.join(NODE))?;
-        std::io::Write::write_all(&mut node, settings.as_bytes())?;
+            .open(&path)
+            .on(path.display())?;
+        std::io::Write::write_all(&mut node, settings.as_bytes()).on(path.display())?;
         Ok(())
     }
 
@@ -243,7 +252,7 @@ impl Workspace {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Err(Error::NoKey(path));
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(Error::io(path.display(), error)),
         };
         let seed = hex::decode(text.trim()).map_err(|error| Error::Corrupt(error.to_string()))?;
         ed25519::PrivateKey::decode(seed.as_slice())
@@ -255,7 +264,7 @@ impl Workspace {
         if exists {
             return Ok(());
         }
-        std::fs::create_dir_all(&self.keys)?;
+        std::fs::create_dir_all(&self.keys).on(self.keys.display())?;
         let mut seed = [0u8; 32];
         rng.fill_bytes(&mut seed);
         write_private(&self.keys.join(name), hex::encode(seed).as_bytes())
@@ -269,10 +278,10 @@ impl Workspace {
         let kept = match std::fs::read_to_string(&path) {
             Ok(kept) => kept,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(Error::io(path.display(), error)),
         };
-        std::fs::create_dir_all(&self.dir)?;
-        std::fs::write(&path, format!("{lines}{kept}"))?;
+        std::fs::create_dir_all(&self.dir).on(self.dir.display())?;
+        std::fs::write(&path, format!("{lines}{kept}")).on(path.display())?;
         Ok(())
     }
 
@@ -281,10 +290,11 @@ impl Workspace {
     }
 
     pub fn halo_node(&self) -> Result<Option<HaloNode>> {
-        let text = match std::fs::read_to_string(self.dir.join(HALO_NODE)) {
+        let path = self.dir.join(HALO_NODE);
+        let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(Error::io(path.display(), error)),
         };
         toml::from_str::<HaloNode>(&text)
             .map(Some)
@@ -292,16 +302,18 @@ impl Workspace {
     }
 
     pub fn join_as_halo_node(&self, halo_node: &HaloNode) -> Result<()> {
-        std::fs::create_dir_all(&self.dir)?;
-        std::fs::write(self.dir.join(HALO_NODE), halo_node.text())?;
+        std::fs::create_dir_all(&self.dir).on(self.dir.display())?;
+        let path = self.dir.join(HALO_NODE);
+        std::fs::write(&path, halo_node.text()).on(path.display())?;
         Ok(())
     }
 
     pub fn operator(&self) -> Result<Option<Vec<u8>>> {
-        let text = match std::fs::read_to_string(self.dir.join(OPERATOR)) {
+        let path = self.dir.join(OPERATOR);
+        let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(Error::io(path.display(), error)),
         };
         hex::decode(text.trim())
             .map(Some)
@@ -309,8 +321,9 @@ impl Workspace {
     }
 
     pub fn set_operator(&self, key: &[u8]) -> Result<()> {
-        std::fs::create_dir_all(&self.dir)?;
-        std::fs::write(self.dir.join(OPERATOR), format!("{}\n", hex::encode(key)))?;
+        std::fs::create_dir_all(&self.dir).on(self.dir.display())?;
+        let path = self.dir.join(OPERATOR);
+        std::fs::write(&path, format!("{}\n", hex::encode(key))).on(path.display())?;
         Ok(())
     }
 
@@ -331,10 +344,11 @@ impl Workspace {
     }
 
     pub fn stamp(&self) -> Result<Stamp> {
-        match std::fs::read(self.dir.join(STAMP)) {
+        let path = self.dir.join(STAMP);
+        match std::fs::read(&path) {
             Ok(bytes) => abi::decode(&bytes).map_err(|refusal| Error::Corrupt(refusal.sentence)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(UNSTAMPED),
-            Err(error) => Err(error.into()),
+            Err(error) => Err(Error::io(path.display(), error)),
         }
     }
 
@@ -344,12 +358,12 @@ impl Workspace {
 
     pub fn set_aside(&self, name: &str, stores: &[&str], journals: &str) -> Result<PathBuf> {
         let aside = self.dir.join(name);
-        std::fs::create_dir(&aside)?;
+        std::fs::create_dir(&aside).on(aside.display())?;
         let applied = stores.iter().copied().chain(APPLIED_FILES);
         for applied in applied.filter(|applied| *applied != RUNTIME) {
             let path = self.dir.join(applied);
             if path.exists() {
-                std::fs::rename(path, aside.join(applied))?;
+                std::fs::rename(&path, aside.join(applied)).on(path.display())?;
             }
         }
         self.runtime_aside(&aside.join(RUNTIME), journals)?;
@@ -357,43 +371,49 @@ impl Workspace {
     }
 
     fn runtime_aside(&self, to: &Path, journals: &str) -> Result<()> {
-        let listed = match std::fs::read_dir(self.runtime_dir()) {
+        let runtime = self.runtime_dir();
+        let listed = match std::fs::read_dir(&runtime) {
             Ok(listed) => listed,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(Error::io(runtime.display(), error)),
         };
-        std::fs::create_dir(to)?;
+        std::fs::create_dir(to).on(to.display())?;
         for entry in listed {
-            let entry = entry?;
+            let entry = entry.on(runtime.display())?;
             let journal = entry.file_name().to_string_lossy().starts_with(journals);
             if !journal {
-                std::fs::rename(entry.path(), to.join(entry.file_name()))?;
+                let from = entry.path();
+                std::fs::rename(&from, to.join(entry.file_name())).on(from.display())?;
             }
         }
         Ok(())
     }
 
     pub fn http(&self) -> Result<SocketAddr> {
-        let text = std::fs::read_to_string(self.dir.join(HTTP))?;
+        let path = self.dir.join(HTTP);
+        let text = std::fs::read_to_string(&path).on(path.display())?;
         text.trim()
             .parse()
             .map_err(|error: std::net::AddrParseError| Error::Corrupt(error.to_string()))
     }
 
     pub fn write_http(&self, address: SocketAddr) -> Result<()> {
-        Ok(std::fs::write(self.dir.join(HTTP), address.to_string())?)
+        let path = self.dir.join(HTTP);
+        std::fs::write(&path, address.to_string()).on(path.display())
     }
 
     pub fn source(&self) -> Result<Option<String>> {
-        match std::fs::read_to_string(self.dir.join(SOURCE)) {
+        let path = self.dir.join(SOURCE);
+        match std::fs::read_to_string(&path) {
             Ok(text) => Ok(Some(text.trim().to_owned())),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error.into()),
+            Err(error) => Err(Error::io(path.display(), error)),
         }
     }
 
     pub fn write_source(&self, base: &str) -> Result<()> {
-        Ok(std::fs::write(self.dir.join(SOURCE), base)?)
+        let path = self.dir.join(SOURCE);
+        std::fs::write(&path, base).on(path.display())
     }
 
     pub fn settings_file(&self) -> PathBuf {
@@ -407,19 +427,21 @@ impl Workspace {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Settings::default());
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(Error::io(path.display(), error)),
         };
         Settings::parse(&text).map_err(|reason| Error::Settings { path, reason })
     }
 
     fn read_record<T: BorshDeserialize>(&self, name: &str) -> Result<T> {
-        let bytes = std::fs::read(self.dir.join(name))?;
+        let path = self.dir.join(name);
+        let bytes = std::fs::read(&path).on(path.display())?;
         abi::decode(&bytes).map_err(|refusal| Error::Corrupt(refusal.sentence))
     }
 
     fn write_record<T: BorshSerialize>(&self, name: &str, record: &T) -> Result<()> {
-        std::fs::create_dir_all(&self.dir)?;
-        Ok(std::fs::write(self.dir.join(name), abi::encode(record))?)
+        std::fs::create_dir_all(&self.dir).on(self.dir.display())?;
+        let path = self.dir.join(name);
+        std::fs::write(&path, abi::encode(record)).on(path.display())
     }
 }
 
@@ -431,13 +453,14 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(path)?;
-    Ok(file.write_all(bytes)?)
+        .open(path)
+        .on(path.display())?;
+    file.write_all(bytes).on(path.display())
 }
 
 #[cfg(not(unix))]
 fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    Ok(std::fs::write(path, bytes)?)
+    std::fs::write(path, bytes).on(path.display())
 }
 
 #[cfg(test)]
@@ -447,6 +470,14 @@ mod tests {
 
     use super::{HALO_NODE, HaloNode, Workspace};
     use crate::Error;
+
+    #[test]
+    fn a_file_that_is_not_there_is_named_in_its_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = Workspace::at(dir.path()).http().unwrap_err().to_string();
+        let named = dir.path().join("http").display().to_string();
+        assert!(missing.starts_with(&named), "{missing}");
+    }
 
     #[test]
     fn a_joined_halo_node_reads_back_as_written_with_its_owner() {

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use rustix::fs::FlockOperation;
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, Result, Workspace};
+use crate::{Error, On as _, Result, Workspace};
 
 const HOLD: &str = "hold";
 const RECORD: &str = "hold.toml";
@@ -144,13 +144,13 @@ impl Workspace {
         match locked {
             Ok(()) => self.kept(file, holder),
             Err(rustix::io::Errno::WOULDBLOCK) => Err(Error::Held(self.dir().join(HOLD))),
-            Err(errno) => Err(Error::Io(errno.into())),
+            Err(errno) => Err(Error::io(self.dir().join(HOLD).display(), errno.into())),
         }
     }
 
     pub fn handed_hold(&self, handed: OwnedFd) -> Result<Hold> {
         rustix::io::fcntl_setfd(&handed, rustix::io::FdFlags::CLOEXEC)
-            .map_err(std::io::Error::from)?;
+            .map_err(|errno| Error::io("the hold this node was handed", errno.into()))?;
         self.kept(File::from(handed), Holder::Run)
     }
 
@@ -161,13 +161,15 @@ impl Workspace {
         match locked {
             Ok(()) => Ok(Keeping::Free(record)),
             Err(rustix::io::Errno::WOULDBLOCK) => Ok(Keeping::Kept(record)),
-            Err(errno) => Err(Error::Io(errno.into())),
+            Err(errno) => Err(Error::io(self.dir().join(HOLD).display(), errno.into())),
         }
     }
 
     pub fn let_go(&self) -> Result<Option<Record>> {
         let file = self.hold_file()?;
-        rustix::fs::flock(&file, FlockOperation::LockShared).map_err(std::io::Error::from)?;
+        let path = self.dir().join(HOLD);
+        rustix::fs::flock(&file, FlockOperation::LockShared)
+            .map_err(|errno| Error::io(path.display(), errno.into()))?;
         read_record(&self.dir().join(RECORD))
     }
 
@@ -183,19 +185,22 @@ impl Workspace {
     }
 
     fn hold_file(&self) -> Result<File> {
-        std::fs::create_dir_all(self.dir())?;
-        let file = std::fs::OpenOptions::new()
+        std::fs::create_dir_all(self.dir()).on(self.dir().display())?;
+        let path = self.dir().join(HOLD);
+        std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(self.dir().join(HOLD))?;
-        Ok(file)
+            .open(&path)
+            .on(path.display())
     }
 }
 
 impl Hold {
     pub fn handed(&self) -> Result<OwnedFd> {
-        Ok(OwnedFd::from(self._held.try_clone()?))
+        let path = self.record.with_file_name(HOLD);
+        let held = self._held.try_clone().on(path.display())?;
+        Ok(OwnedFd::from(held))
     }
 
     pub fn serving(&self) -> Result<()> {
@@ -218,11 +223,11 @@ impl Hold {
             phase,
             end,
         };
-        let text = toml::to_string(&record).map_err(std::io::Error::other)?;
+        let text = toml::to_string(&record)
+            .map_err(|error| Error::io(self.record.display(), std::io::Error::other(error)))?;
         let part = self.record.with_file_name(RECORD_PART);
-        std::fs::write(&part, text)?;
-        std::fs::rename(&part, &self.record)?;
-        Ok(())
+        std::fs::write(&part, text).on(part.display())?;
+        std::fs::rename(&part, &self.record).on(self.record.display())
     }
 }
 
@@ -230,7 +235,7 @@ fn read_record(path: &Path) -> Result<Option<Record>> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
+        Err(error) => return Err(Error::io(path.display(), error)),
     };
     let record = toml::from_str(&text)
         .map_err(|error| Error::Corrupt(format!("{}: {error}", path.display())))?;
