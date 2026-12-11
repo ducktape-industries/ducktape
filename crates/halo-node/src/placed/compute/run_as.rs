@@ -32,7 +32,7 @@ struct User {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum Heard {
+pub(super) enum Heard {
     Exited,
     Closed,
 }
@@ -456,7 +456,7 @@ fn succeeded(mut command: Command) -> Result<(), String> {
     }
 }
 
-fn mirrored(status: ExitStatus) -> ExitCode {
+pub(super) fn mirrored(status: ExitStatus) -> ExitCode {
     if let Some(code) = status.code() {
         return ExitCode::from(u8::try_from(code).unwrap_or(1));
     }
@@ -468,10 +468,10 @@ fn mirrored(status: ExitStatus) -> ExitCode {
     ExitCode::from(u8::try_from(128 + signal).unwrap_or(1))
 }
 
-struct Queue(OwnedFd);
+pub(super) struct Queue(OwnedFd);
 
 impl Queue {
-    fn opened() -> Result<Queue, String> {
+    pub(super) fn opened() -> Result<Queue, String> {
         let made = unsafe { libc::kqueue() };
         if made < 0 {
             return Err(format!("no kqueue opens: {}", io::Error::last_os_error()));
@@ -479,7 +479,12 @@ impl Queue {
         Ok(Queue(unsafe { OwnedFd::from_raw_fd(made) }))
     }
 
-    fn watched(&self, ident: libc::uintptr_t, filter: i16, fflags: u32) -> Result<(), String> {
+    pub(super) fn watched(
+        &self,
+        ident: libc::uintptr_t,
+        filter: i16,
+        fflags: u32,
+    ) -> Result<(), String> {
         let change = libc::kevent {
             ident,
             filter,
@@ -500,7 +505,7 @@ impl Queue {
         }
     }
 
-    fn heard(&self) -> Result<Heard, String> {
+    pub(super) fn heard(&self) -> Result<Heard, String> {
         let mut event: libc::kevent = unsafe { std::mem::zeroed() };
         let got = unsafe {
             libc::kevent(

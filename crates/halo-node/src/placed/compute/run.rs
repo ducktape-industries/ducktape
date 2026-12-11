@@ -28,6 +28,7 @@ pub(crate) struct Asked {
     pub(crate) confined: Confined,
     pub(crate) xcode: Option<super::ready::Xcode>,
     pub(crate) runs: Option<PathBuf>,
+    pub(crate) runs_as: super::group::RunsAs,
 }
 
 pub(crate) async fn driven(
@@ -108,6 +109,7 @@ fn machine_of(asked: &Asked, helper: PathBuf) -> Machine {
         root,
         confined,
         xcode,
+        runs_as,
         ..
     } = asked;
     Machine {
@@ -119,6 +121,7 @@ fn machine_of(asked: &Asked, helper: PathBuf) -> Machine {
         helper,
         mirrors: backend::mirrors(root),
         xcode: xcode.clone(),
+        runs_as: *runs_as,
     }
 }
 
@@ -421,6 +424,7 @@ mod tests {
             },
             xcode: None,
             runs: None,
+            runs_as: crate::placed::compute::group::RunsAs::Halo,
         }
     }
 

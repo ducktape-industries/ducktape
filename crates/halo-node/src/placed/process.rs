@@ -109,6 +109,7 @@ struct Table {
     caches: tokio::sync::Mutex<BTreeMap<String, Arc<Cache>>>,
     count: AtomicU64,
     ready: Readiness,
+    owner: u64,
 }
 
 #[derive(Clone)]
@@ -190,13 +191,14 @@ fn log_for(logs: &Path, id: u64) -> std::io::Result<(PathBuf, File)> {
 }
 
 impl Processes {
-    pub fn new(ready: Readiness) -> Processes {
+    pub fn new(ready: Readiness, owner: u64) -> Processes {
         Processes(Arc::new(Table {
             runs: Mutex::default(),
             confined: Mutex::default(),
             caches: tokio::sync::Mutex::default(),
             count: AtomicU64::new(0),
             ready,
+            owner,
         }))
     }
 
@@ -333,14 +335,18 @@ impl Processes {
         talk: Talk,
         confined: Confined,
     ) -> Result<Started, Refusal> {
-        let (xcode, runs) = match &self.0.ready {
-            Readiness::Ready { xcode, runs } => (xcode.clone(), runs.clone()),
+        let (xcode, runs, users) = match &self.0.ready {
+            Readiness::Ready { xcode, runs, users } => (xcode.clone(), runs.clone(), users),
             Readiness::Refused(why) => {
                 return Err(failed(format!(
                     "this computer runs no confined work: {why}"
                 )));
             }
         };
+        let system = super::compute::System::THIS;
+        let (requester, owner) = (confined.requester, self.0.owner);
+        let runs_as =
+            super::compute::group::runs_as(system, requester, owner, users).map_err(failed)?;
         let root = dir.join("compute");
         super::compute::group::private_root(&root)
             .map_err(|error| failed(format!("the runs' folder is not private: {error}")))?;
@@ -362,6 +368,7 @@ impl Processes {
             confined,
             xcode,
             runs,
+            runs_as,
         };
         tokio::spawn(confined_run::driven(asked, said, stopped));
         let run = Confining {
@@ -565,6 +572,15 @@ fn confined_stop(run: &Confining) -> Stopped {
 mod tests {
     use super::*;
 
+    fn processes() -> Processes {
+        let ready = Readiness::Ready {
+            xcode: None,
+            runs: None,
+            users: Ok(()),
+        };
+        Processes::new(ready, 1)
+    }
+
     fn confining(placement: PlacementId) -> (Arc<Confining>, oneshot::Receiver<Ending>) {
         let (_, heard) = watch::channel(Heard::Phase(Phase::Placing));
         let (stop, stopped) = oneshot::channel();
@@ -580,10 +596,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_run_started_in_a_scope_is_read_and_stopped_within_that_scope_alone() {
-        let processes = Processes::new(Readiness::Ready {
-            xcode: None,
-            runs: None,
-        });
+        let processes = processes();
         let (own, other) = (Path::new("/w/21"), Path::new("/w/22"));
         let mut command = Command::new("sleep");
         command.arg("30").process_group(0);
@@ -611,10 +624,7 @@ mod tests {
 
     #[test]
     fn letting_a_placement_go_drops_the_confined_runs_it_started_and_keeps_the_others() {
-        let processes = Processes::new(Readiness::Ready {
-            xcode: None,
-            runs: None,
-        });
+        let processes = processes();
         let (gone, mut gone_stop) = confining(1);
         let (kept, mut kept_stop) = confining(2);
         processes.confining().insert(("compute".into(), 1), gone);
@@ -635,10 +645,7 @@ mod tests {
 
     #[test]
     fn a_confined_run_outlives_its_slots_code_and_is_found_again_by_its_name() {
-        let processes = Processes::new(Readiness::Ready {
-            xcode: None,
-            runs: None,
-        });
+        let processes = processes();
         let (run, mut stop) = confining(1);
         processes.confining().insert(("compute".into(), 7), run);
         processes.let_go(&BTreeSet::from([1]));
@@ -652,10 +659,7 @@ mod tests {
 
     #[test]
     fn a_run_let_go_or_ended_is_held_by_its_name_no_more() {
-        let processes = Processes::new(Readiness::Ready {
-            xcode: None,
-            runs: None,
-        });
+        let processes = processes();
         let (gone, _gone_stop) = confining(1);
         let (ended, _ended_stop) = confining(2);
         processes.confining().insert(("compute".into(), 1), gone);
@@ -669,10 +673,7 @@ mod tests {
 
     #[test]
     fn a_name_already_confined_is_refused_to_a_second_run_of_the_same_program() {
-        let processes = Processes::new(Readiness::Ready {
-            xcode: None,
-            runs: None,
-        });
+        let processes = processes();
         let (run, _stop) = confining(1);
         processes.confining().insert(("compute".into(), 7), run);
         let refused = processes.confining().free("compute", "run-1").unwrap_err();
@@ -683,10 +684,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_process_first_run_clears_the_trees_of_runs_it_lost_and_later_runs_keep_theirs() {
-        let processes = Processes::new(Readiness::Ready {
-            xcode: None,
-            runs: None,
-        });
+        let processes = processes();
         let root = tempfile::tempdir().unwrap();
         let lost = root.path().join("runs").join("7-1");
         std::fs::create_dir_all(lost.join("work")).unwrap();
@@ -731,10 +729,7 @@ mod tests {
 
     #[tokio::test]
     async fn status_answers_while_a_burst_of_runs_waits_on_the_cache_one_of_them_opens() {
-        let processes = Processes::new(Readiness::Ready {
-            xcode: None,
-            runs: None,
-        });
+        let processes = processes();
         let root = tempfile::tempdir().unwrap();
         let (entered, mut opening) = tokio::sync::mpsc::unbounded_channel();
         let (release, released) = std::sync::mpsc::channel();

@@ -5,9 +5,9 @@ mod follow;
 mod state;
 
 pub use compute::cgroup::enter;
-pub(crate) use compute::ready::checked;
 #[cfg(target_os = "macos")]
-pub use compute::run_as::helped as run_as;
+pub use compute::helped;
+pub(crate) use compute::ready::checked;
 pub use compute::wrap::confine;
 pub use desktop::{Captured, Desktop};
 pub use workdir::{FILE_CHILD, answer_confined};
@@ -157,7 +157,7 @@ impl Host {
                 fuel: None,
                 memory_bytes: None,
             }),
-            processes: process::Processes::new(ready),
+            processes: process::Processes::new(ready, owner),
             logs: home.join(LOGS),
             plane: halo.plane().clone(),
             peering: halo.peering(),
@@ -1124,6 +1124,7 @@ mod current_tests {
                 &compute::ready::Readiness::Ready {
                     xcode: None,
                     runs: None,
+                    users: Ok(()),
                 },
                 &None
             ),
@@ -1149,6 +1150,7 @@ mod current_tests {
         let ready = compute::ready::Readiness::Ready {
             xcode: None,
             runs: None,
+            users: Ok(()),
         };
         assert_eq!(
             grants_served(all.clone(), &ready, &None),

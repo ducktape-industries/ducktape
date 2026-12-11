@@ -1,6 +1,6 @@
 //! Whether this computer runs confined work, read once as its halo starts: on Linux bwrap that
-//! gives a run its own /proc and the halo a cgroup apart from its runs', on macOS Seatbelt, the
-//! helper running each run as its own user and its Xcode, and on both git (git-remote-duck).
+//! gives a run its own /proc and the halo a cgroup apart from its runs', on macOS Seatbelt, its
+//! Xcode and whether the helper gives another account's run a user of its own; on both git.
 use std::path::{Path, PathBuf};
 
 use super::{System, backend, wrap};
@@ -9,6 +9,7 @@ pub struct Found {
     pub confiner: Result<Option<PathBuf>, String>,
     pub git: bool,
     pub xcode: Option<Xcode>,
+    pub users: Result<(), String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,6 +23,7 @@ pub enum Readiness {
     Ready {
         xcode: Option<Xcode>,
         runs: Option<PathBuf>,
+        users: Result<(), String>,
     },
     Refused(String),
 }
@@ -39,18 +41,16 @@ const UNCONFINED: &str = "confined runs need Linux or macOS, where each run's fo
                           its process group dies with the halo";
 
 pub async fn checked() -> Readiness {
-    let (confiner, xcode) = match System::THIS {
-        System::Linux => (bubblewrap().await, None),
-        System::Mac => (
-            seatbelt().and(own_users().await).map(|()| None),
-            xcode().await,
-        ),
+    let (confiner, xcode, users) = match System::THIS {
+        System::Linux => (bubblewrap().await, None, Ok(())),
+        System::Mac => (seatbelt().map(|()| None), xcode().await, own_users().await),
         System::Other => return Readiness::Refused(UNCONFINED.to_owned()),
     };
     let found = Found {
         confiner,
         git: backend::on_path("git").is_some(),
         xcode,
+        users,
     };
     verdict(found)
 }
@@ -69,13 +69,13 @@ fn seatbelt() -> Result<(), String> {
         .map_err(|refused| refused.to_string())
 }
 
-pub(super) async fn own_users() -> Result<(), String> {
+async fn own_users() -> Result<(), String> {
     let helper = super::group::RUN_AS;
     let allowed = answered("sudo", &["-n", "-l", helper]).await;
     allowed.map(|_| ()).map_err(|why| {
         format!(
-            "a run gets no macOS user of its own: {why}; {helper} is a root-owned copy of halo \
-             that sudoers lets this user run"
+            "this Mac gives no run a user of its own: {why}; {helper} is a root-owned copy of \
+             halo that sudoers lets this user run"
         )
     })
 }
@@ -151,6 +151,7 @@ pub fn verdict(found: Found) -> Readiness {
         confiner,
         git,
         xcode,
+        users,
     } = found;
     let mut missing = Vec::new();
     let runs = confiner.unwrap_or_else(|why| {
@@ -161,7 +162,7 @@ pub fn verdict(found: Found) -> Readiness {
         missing.push("git is not on this computer's PATH".to_owned());
     }
     match missing.is_empty() {
-        true => Readiness::Ready { xcode, runs },
+        true => Readiness::Ready { xcode, runs, users },
         false => Readiness::Refused(missing.join("; ")),
     }
 }
@@ -175,15 +176,16 @@ mod tests {
             confiner: Ok(None),
             git: true,
             xcode: None,
+            users: Ok(()),
         }
     }
 
     #[test]
     fn a_computer_missing_anything_a_run_needs_runs_none_and_names_each_missing() {
-        let Readiness::Ready { xcode, runs } = verdict(ready()) else {
+        let Readiness::Ready { xcode, runs, users } = verdict(ready()) else {
             panic!("a computer holding all a run needs is ready");
         };
-        assert_eq!((xcode, runs), (None, None));
+        assert_eq!((xcode, runs, users), (None, None, Ok(())));
         let split = Found {
             confiner: Ok(Some(PathBuf::from("/c/runs/cgroup.procs"))),
             ..ready()
@@ -195,7 +197,7 @@ mod tests {
         let lacking = Found {
             confiner: Err("bwrap is not on this computer's PATH".to_owned()),
             git: false,
-            xcode: None,
+            ..ready()
         };
         let refused = verdict(lacking);
         let why = refused.refused().unwrap();
@@ -209,6 +211,17 @@ mod tests {
         let refused = verdict(unconfined);
         let why = refused.refused().unwrap();
         assert!(why.contains("sandbox-exec"), "{why}");
+    }
+
+    #[test]
+    fn a_mac_without_the_helper_still_runs_confined_work_and_carries_why_to_each_run() {
+        let unlent = Found {
+            users: Err("sudo -n -l ended exit status: 1".to_owned()),
+            ..ready()
+        };
+        let ready = verdict(unlent);
+        assert!(ready.refused().is_none());
+        assert!(matches!(ready, Readiness::Ready { users: Err(why), .. } if why.contains("sudo")));
     }
 
     #[test]

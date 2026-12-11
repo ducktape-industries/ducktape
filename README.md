@@ -1263,9 +1263,20 @@ gives a run its own `/proc` (it runs `true` in the run's namespaces); `git` and
 `process` grant: it tells halo so and logs each that is missing, halo places no
 compute code on it, and it runs none placed before, so it is handed no run.
 
-On macOS each run runs as a hidden macOS user of its own, so the temp and cache
-folders macOS keeps per user, which Xcode's tools, XcodeGen and `ibtool` write
-whatever `TMPDIR` says, are the run's alone and go with it. The halo stays
+On macOS whose run it is decides which user it runs as. Each `Confined` ask
+names the account that asked for the run (`requester`), and the halo knows its
+own `owner`. A run its owner asked for runs as the halo's own user, confined by
+Seatbelt (below), with no admin step, since the owner's account is already the
+trust boundary on the owner's Mac. The halo starts it through `halo-run-kept`,
+its own binary run by that name, which holds the run in a process group of its
+own and ends that group, with whatever the run left running, once the run ends
+or the halo closes the keeper's stdin (as it stops the run, or as the halo
+itself exits).
+
+A run any other account asked for runs as a hidden macOS user of its own, so
+the temp and cache folders macOS keeps per user, which Xcode's tools, XcodeGen
+and `ibtool` write whatever `TMPDIR` says, are the run's alone and go with it,
+and the halo's own are not its to touch. The halo stays
 unprivileged: it starts a run through `sudo -n /usr/local/libexec/halo-run-as`,
 a root-owned copy of the `halo` binary that, run by that name, does this and
 nothing else, and that one sudoers line lets the halo's user run
@@ -1278,8 +1289,11 @@ link, lets it search the folders above them, and runs the command as it. When
 the command ends, or the halo closes the helper's stdin (as it stops the run,
 or as the halo itself exits), the helper ends every process of that user,
 removes its folder under `/var/folders`, hands the trees back and deletes the
-user. A macOS halo is ready for compute only where `sudo -n -l` allows that
-path.
+user. A macOS halo reads once, as it starts, whether `sudo -n -l` allows that
+path. It offers compute and takes the `process` grant either way, and where the
+helper is missing it refuses another account's run, saying why, and runs its
+owner's. On Linux every run has namespaces of its own and runs as the halo's
+user, whoever asked for it.
 
 The host runs each run in a folder of its own under the placement's folder
 (`compute/runs`, which it clears before the first run it starts, so a folder a
@@ -1381,7 +1395,7 @@ toolchain's and the workload's `env`, the workload's set last. A macOS halo asks
 once as it starts, outside any run, and hands every run what they answered:
 `/usr/bin/cc`, `ld` and `ar` are `xcrun` shims, and `xcrun` keeps its lookup
 cache in the OS user's temp folder, which no environment variable moves and
-which each run, a user of its own, would fill anew, so a shim in a run would
+which a run that is a user of its own would fill anew, so a shim in a run would
 look Xcode up again.
 A cross build still finds its own SDK, since `cc-rs` and `rustc` pass over an
 `SDKROOT` naming another platform's. A halo that finds no Xcode logs
@@ -1396,9 +1410,10 @@ set with `${TOOLCHAIN}`, `${WORK}`, `${OUT}`, `${TMPDIR}` and `${CACHE}` filled
 in with the paths the run is handed in those variables, so on macOS, where the
 host lends a run its cache line apart from its folder, `${CACHE}` is that line. On macOS the folder `clang` lies in follows the toolchain's `bin`; the
 offer's `read` decides whether the run may read it. It runs under umask 077, on Linux as the
-halo's user and on macOS as a user of its own (above), confined by Landlock
-before it execs: it may write only its own `work`, `out` and `tmp`, on macOS
-`/private/var/folders`, where only its own user's folders are its to write, and
+halo's user and on macOS as the halo's user or a user of its own (above),
+confined by Landlock before it execs: it may write only its own `work`, `out`
+and `tmp`, on macOS `/private/var/folders`, where only the folders of the user
+it runs as are its to write, and
 `/dev/null`,
 `/dev/zero` and `/dev/full`; read and execute only beneath the `read` folders,
 its own `/proc`, and `/dev/random` and `/dev/urandom`; connect only to the TCP

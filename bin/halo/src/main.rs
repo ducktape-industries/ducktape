@@ -131,7 +131,7 @@ struct Enter {
 
 fn main() -> ExitCode {
     #[cfg(target_os = "macos")]
-    if let Some(code) = halo_node::run_as() {
+    if let Some(code) = halo_node::helped() {
         return code;
     }
     if let Some(code) = git_remote_duck::helped() {

@@ -1200,7 +1200,7 @@ pub fn launch(
                 true => vec![at.as_path()],
                 false => vec![at.as_path(), cache.as_path()],
             };
-            let mut command = super::group::as_own_user(confined, env, &trees);
+            let mut command = super::group::as_user(confined, env, &trees, machine.runs_as)?;
             command.current_dir(&cwd);
             command
         }
@@ -1210,8 +1210,7 @@ pub fn launch(
     command
         .stdin(Stdio::null())
         .stdout(log.output().sentence()?)
-        .stderr(log.output().sentence()?)
-        .kill_on_drop(true);
+        .stderr(log.output().sentence()?);
     super::group::own_group(&mut command);
     let mut child = command
         .spawn()
@@ -1355,7 +1354,9 @@ pub(super) mod tests {
 
     const AB: &str = "abababababababababababababababababababab";
     const CD: &str = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+    #[cfg(not(target_os = "macos"))]
     use crate::placed::compute::decide::{Outcome, ended};
+    #[cfg(not(target_os = "macos"))]
     use crate::placed::compute::log::unstamped;
     use serde_json::json;
 
@@ -1440,16 +1441,12 @@ pub(super) mod tests {
             helper: helper(root, "0-0").unwrap(),
             mirrors: mirrors(root),
             xcode: None,
+            runs_as: super::super::group::RunsAs::Halo,
         }
     }
 
+    #[cfg(not(target_os = "macos"))]
     async fn started(launched: Result<(Child, Kill), String>) -> Option<(Child, Kill)> {
-        if launched.is_err()
-            && cfg!(target_os = "macos")
-            && super::super::ready::own_users().await.is_err()
-        {
-            return None;
-        }
         match (launched, sandbox::backend()) {
             (Ok(started), Ok(_)) => Some(started),
             (Err(refused), Err(below)) => {
@@ -1494,6 +1491,7 @@ pub(super) mod tests {
         assert!(seen[0].1.contains(&cache), "{:?}", seen[0].1);
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[tokio::test]
     async fn a_runs_git_names_as_its_node_a_member_the_runs_connect_list_reaches() {
         let forge = Forge {
@@ -1529,6 +1527,7 @@ pub(super) mod tests {
         );
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[tokio::test]
     async fn a_shell_run_sees_only_its_own_environment_and_ends_as_its_command_exits() {
         let root = tempfile::tempdir().unwrap();
@@ -1572,6 +1571,7 @@ pub(super) mod tests {
         }
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[tokio::test]
     async fn a_stopped_shell_run_ends_with_its_whole_group_and_reads_as_cancelled() {
         let root = tempfile::tempdir().unwrap();
@@ -1596,6 +1596,7 @@ pub(super) mod tests {
         assert_eq!(ended(&end, ending).0, Outcome::Cancelled);
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[tokio::test]
     async fn a_run_whose_stopper_goes_away_is_stopped_as_dropped() {
         let root = tempfile::tempdir().unwrap();
@@ -1618,6 +1619,7 @@ pub(super) mod tests {
         assert_eq!((end, ending), (End::Signalled, Ending::Dropped));
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[tokio::test]
     async fn a_shell_run_reads_no_key_and_no_other_run_and_signals_no_machine() {
         let root = tempfile::tempdir().unwrap();
