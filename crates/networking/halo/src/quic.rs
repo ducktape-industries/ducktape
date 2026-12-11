@@ -52,6 +52,8 @@ pub enum Error {
     Unkeyed,
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
+    #[error("relay: {0}")]
+    Relay(crate::relay::Ended),
 }
 
 impl Error {

@@ -430,8 +430,10 @@ impl Links {
         let web = peer.starts_with("wss://") || peer.starts_with("ws://");
         if web {
             let pipe = self.reach.relay(peer).await.map_err(quic::Error::Io)?;
-            let quic = self.quic.beside(Session::over(pipe))?;
-            return Ok(quic.introduce(relay::THERE).await?);
+            let session = Session::over(pipe);
+            let quic = self.quic.beside(session.clone())?;
+            let introduced = quic.introduce(relay::THERE).await;
+            return Ok(introduced.map_err(|error| over_relay(&session, error))?);
         }
         let Some(at) = resolved(&self.quic, peer).await else {
             return Err(Unintroduced::Unresolved);
@@ -570,9 +572,8 @@ impl Links {
         futures::pin_mut!(accepted, ended);
         let incoming = match futures::future::select(accepted, ended).await {
             Either::Left((Some(incoming), _)) => incoming,
-            Either::Left((None, _)) | Either::Right(((), _)) => {
-                return Err(quic::Error::Io(io::ErrorKind::ConnectionAborted.into()));
-            }
+            Either::Left((None, ended)) => return Err(quic::Error::Relay(ended.await)),
+            Either::Right((ended, _)) => return Err(quic::Error::Relay(ended)),
         };
         let connection = incoming.await?;
         let Some(peer) = quic::peer_of(&connection) else {
@@ -720,7 +721,8 @@ impl Links {
         let pipe = self.reach.relay(https).await?;
         let session = Session::over(pipe);
         let quic = self.quic.beside(session.clone())?;
-        let connection = quic.dial(key, relay::THERE).await?;
+        let dialed = quic.dial(key, relay::THERE).await;
+        let connection = dialed.map_err(|error| over_relay(&session, error))?;
         let piped = Piped {
             _endpoint: quic.endpoint().clone(),
             session,
@@ -976,6 +978,10 @@ impl Drop for Links {
     }
 }
 
+fn over_relay(session: &Session, error: quic::Error) -> quic::Error {
+    session.end().map_or(error, quic::Error::Relay)
+}
+
 async fn resolved(quic: &Quic, halo: &str) -> Option<SocketAddr> {
     let mut found = tokio::net::lookup_host(halo).await.ok()?;
     found.find(|at| quic.reaches(at))
@@ -1081,7 +1087,9 @@ async fn carried(
     };
     let piped = async {
         match &session {
-            Some(session) => session.ended().await,
+            Some(session) => {
+                session.ended().await;
+            }
             None => std::future::pending::<()>().await,
         }
         connection.close(0u32.into(), b"relay ended");
@@ -1092,7 +1100,8 @@ async fn carried(
     futures::future::select(ended, piped).await;
     if let Some(links) = links.upgrade() {
         let why = connection.close_reason();
-        tracing::debug!(target: "ducktape::halo", %peer, reason = ?why, "halo lost a link to a member");
+        let relay = session.as_deref().and_then(Session::end);
+        tracing::info!(target: "ducktape::halo", %peer, reason = ?why, ?relay, "halo lost a link to a member");
         links.lost(&peer, &connection);
     }
 }
@@ -1645,5 +1654,31 @@ mod tests {
                 "the late link is closed"
             );
         });
+    }
+
+    fn piped(recv: crate::relay::Inbound) -> Arc<Session> {
+        use futures::SinkExt as _;
+
+        let drained = futures::sink::drain::<bytes::Bytes>();
+        let send = drained.sink_map_err(|never| -> io::Error { match never {} });
+        Session::over(Pipe {
+            send: Box::pin(send),
+            recv,
+        })
+    }
+
+    #[tokio::test]
+    async fn a_relayed_dial_that_fails_once_its_pipe_ended_says_how_the_pipe_ended() {
+        let closed = relay::Ended::Closed {
+            code: Some(1006),
+            reason: String::new(),
+        };
+        let ended = piped(Box::pin(futures::stream::iter([Err(closed.clone())])));
+        ended.ended().await;
+        let failed = over_relay(&ended, quic::Error::Unkeyed);
+        assert!(matches!(failed, quic::Error::Relay(end) if end == closed));
+        let live = piped(Box::pin(futures::stream::pending()));
+        let failed = over_relay(&live, quic::Error::Unkeyed);
+        assert!(matches!(failed, quic::Error::Unkeyed));
     }
 }

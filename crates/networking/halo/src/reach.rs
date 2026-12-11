@@ -19,7 +19,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::http::header::USER_AGENT;
 
-use crate::relay::Pipe;
+use crate::relay::{Ended, Pipe};
 
 pub const RELAY_ROUTE: &str = "/v1/halo";
 pub const SEEN_ROUTE: &str = "/v1/seen";
@@ -64,16 +64,7 @@ impl Reach for Https {
             let send = sink.sink_map_err(io::Error::other).with(|packet: Bytes| {
                 futures::future::ready(Ok::<Message, io::Error>(Message::Binary(packet.to_vec())))
             });
-            let recv = stream.filter_map(|message| {
-                futures::future::ready(match message {
-                    Ok(Message::Binary(packet)) => Some(Ok(Bytes::from(packet))),
-                    Ok(Message::Text(_) | Message::Close(_)) => {
-                        Some(Err(io::ErrorKind::ConnectionAborted.into()))
-                    }
-                    Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_)) => None,
-                    Err(error) => Some(Err(io::Error::other(error))),
-                })
-            });
+            let recv = stream.filter_map(|message| futures::future::ready(arrived(message)));
             Ok(Pipe {
                 send: Box::pin(send),
                 recv: Box::pin(recv),
@@ -157,6 +148,25 @@ impl ServerCertVerifier for Unverified {
     }
 }
 
+fn arrived(
+    message: Result<Message, tokio_tungstenite::tungstenite::Error>,
+) -> Option<Result<Bytes, Ended>> {
+    match message {
+        Ok(Message::Binary(packet)) => Some(Ok(Bytes::from(packet))),
+        Ok(Message::Close(Some(frame))) => Some(Err(Ended::Closed {
+            code: Some(frame.code.into()),
+            reason: frame.reason.into_owned(),
+        })),
+        Ok(Message::Close(None)) => Some(Err(Ended::Closed {
+            code: None,
+            reason: String::new(),
+        })),
+        Ok(Message::Text(_)) => Some(Err(Ended::Text)),
+        Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_)) => None,
+        Err(error) => Some(Err(Ended::Unreceived(error.to_string()))),
+    }
+}
+
 fn unverified() -> io::Result<Arc<ClientConfig>> {
     let provider: Arc<CryptoProvider> = Arc::new(rustls::crypto::ring::default_provider());
     let verifier = Unverified(provider.signature_verification_algorithms);
@@ -180,5 +190,31 @@ mod tests {
             "https://duckpond.example:443"
         );
         assert_eq!(web("ws://127.0.0.1:8080/"), "http://127.0.0.1:8080");
+    }
+
+    #[test]
+    fn a_close_from_the_far_end_keeps_its_code_and_reason() {
+        use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+        use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+        let frame = CloseFrame {
+            code: CloseCode::Away,
+            reason: "going away".into(),
+        };
+        let closed = Ended::Closed {
+            code: Some(1001),
+            reason: "going away".into(),
+        };
+        assert_eq!(arrived(Ok(Message::Close(Some(frame)))), Some(Err(closed)));
+        let bare = Ended::Closed {
+            code: None,
+            reason: String::new(),
+        };
+        assert_eq!(arrived(Ok(Message::Close(None))), Some(Err(bare)));
+        assert_eq!(
+            arrived(Ok(Message::Text("x".into()))),
+            Some(Err(Ended::Text))
+        );
+        assert_eq!(arrived(Ok(Message::Ping(Vec::new()))), None);
     }
 }
