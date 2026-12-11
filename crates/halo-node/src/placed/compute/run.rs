@@ -1,5 +1,6 @@
-//! One confined run from its ask to what it kept: its inputs placed, its command wrapped and
-//! waited on, its cache folder kept as its line's layer or cleared, and its log, out and packs put as chunks.
+//! One confined run from its ask to what it kept: its tree in its folder or its line's seat, its
+//! inputs placed, its command wrapped and waited on, its cache folder kept as its line's layer or
+//! cleared, and its log, out and packs put as chunks.
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -188,15 +189,41 @@ fn wrapping<'a>(
     Ok(Wrapping::Bare { cache })
 }
 
+fn seated(leased: &Result<Option<Lease>, String>, dir: &Path) -> (Option<PathBuf>, PathBuf) {
+    let seat = match leased {
+        Ok(Some(lease)) => lease.seat.clone(),
+        Ok(None) | Err(_) => None,
+    };
+    let tree = seat.clone().unwrap_or_else(|| dir.to_path_buf());
+    (seat, tree)
+}
+
+async fn vacated(seat: Option<PathBuf>) {
+    let Some(seat) = seat else {
+        return;
+    };
+    let cleared = backend::blocking(move || removed(&seat)).await;
+    if let Err(error) = cleared {
+        tracing::warn!(
+            target: super::TARGET,
+            event = "run_seat_unremoved",
+            %error,
+            "a run's seat stayed after its run ended, so its line's runs run beside it"
+        );
+    }
+}
+
 async fn let_go(
     log: Log,
     leased: Result<Option<Lease>, String>,
+    seat: Option<PathBuf>,
     cache: Option<Arc<Cache>>,
 ) -> Heard {
     let _ = log.closed().await;
     if let (Ok(Some(lease)), Some(cache)) = (leased, cache) {
         let _ = backend::blocking(move || cache.release(lease, false)).await;
     }
+    vacated(seat).await;
     Heard::LetGo
 }
 
@@ -240,6 +267,11 @@ async fn finished(
         Err(why) => return errored(format!("the run's log was not opened: {why}")),
     };
     let leased = leased(cache.as_ref(), confined.requester, &workload.caching).await;
+    let (seat, tree) = seated(&leased, &dir);
+    let made = {
+        let tree = tree.clone();
+        backend::blocking(move || backend::made(&tree)).await
+    };
     let (bwrap, pasta) = (backend::on_path("bwrap"), backend::on_path("pasta"));
     let resolv = pasta.as_ref().map(|_| {
         wrap::resolv().unwrap_or_else(|why| {
@@ -249,18 +281,19 @@ async fn finished(
             wrap::unresolved(&said)
         })
     });
-    let started = match &leased {
-        Ok(lease) => {
+    let started = match (&leased, made) {
+        (Ok(lease), Ok(())) => {
             let lent = lease.as_ref().map(|lease| lease.cache.as_path());
             let net = pasta.as_deref().zip(resolv.as_deref());
             match wrapping(bwrap.as_deref(), lent, net) {
                 Ok(wrapping) => {
-                    backend::start(&machine, &dir, &workload, talk, &forge, &log, wrapping).await
+                    backend::start(&machine, &tree, &workload, talk, &forge, &log, wrapping).await
                 }
                 Err(why) => Err(why),
             }
         }
-        Err(error) => Err(error.clone()),
+        (Ok(_), Err(why)) => Err(format!("the run's tree was not made: {why}")),
+        (Err(error), _) => Err(error.clone()),
     };
     drop(placing);
     let (end, ending) = match started {
@@ -276,7 +309,7 @@ async fn finished(
         }
     };
     match ending {
-        Ending::Dropped => return let_go(log, leased, cache.clone()).await,
+        Ending::Dropped => return let_go(log, leased, seat, cache.clone()).await,
         Ending::Running | Ending::Stopped => {}
     }
     let _ = heard.send(Heard::Phase(Phase::Keeping));
@@ -291,13 +324,13 @@ async fn finished(
         Ok(()) => line,
         Err(why) => format!("{line}; {why}"),
     };
-    let listed = dir.clone();
+    let listed = tree.clone();
     let (packs, mut unpacked) = backend::blocking(move || Ok(backend::packs(&listed)))
         .await
         .unwrap_or_else(|error| (Vec::new(), vec![error]));
     let outputs = match &workload.outputs {
         Outputs::Files => Vec::new(),
-        Outputs::Blobs { kind } => match out::outputs(talk, &dir, kind).await {
+        Outputs::Blobs { kind } => match out::outputs(talk, &tree, kind).await {
             Ok(named) => named,
             Err(error) => {
                 let why = Unsaid::why(error);
@@ -316,7 +349,18 @@ async fn finished(
     .await
     .unwrap_or_else(|error| format!("the log's last lines were not read: {error}"));
     let with_out = workload.outputs == Outputs::Files;
-    match out::written(talk, &dir, &workload.keep, &confined.packs, packs, with_out).await {
+    let written = out::written(
+        talk,
+        &dir,
+        &tree,
+        &workload.keep,
+        &confined.packs,
+        packs,
+        with_out,
+    )
+    .await;
+    vacated(seat).await;
+    match written {
         Ok((files, refused)) => {
             unpacked.extend(refused);
             Heard::Kept(KeptFiles {
@@ -374,6 +418,34 @@ mod tests {
             },
             xcode: None,
         }
+    }
+
+    #[test]
+    fn runs_of_one_line_see_one_tree_in_turn_and_runs_side_by_side_their_own() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = Cache::copying(&root.path().join("cache")).unwrap();
+        let seen = |leased: &Result<Option<Lease>, String>, name: &str| {
+            let (_, tree) = seated(leased, &root.path().join("runs").join(name));
+            let lent = leased.as_ref().ok().and_then(Option::as_ref);
+            let lent = lent.map(|lease| lease.cache.as_path());
+            let wrapped = wrapping(Some(Path::new("/usr/bin/bwrap")), lent, None).unwrap();
+            (wrapped.seen_at(&tree), wrapped.cache_at(&tree), tree)
+        };
+        let first = cache.lease(7, &Caching::Requesters).map(Some);
+        let beside = cache.lease(7, &Caching::Requesters).map(Some);
+        let (seen_first, cache_first, tree_first) = seen(&first, "1-1");
+        let (.., tree_beside) = seen(&beside, "2-1");
+        assert_ne!(tree_first, tree_beside, "side by side");
+        for leased in [beside, first] {
+            let (seat, _) = seated(&leased, root.path());
+            cache.release(leased.unwrap().unwrap(), true).unwrap();
+            if let Some(seat) = seat {
+                removed(&seat).unwrap();
+            }
+        }
+        let next = cache.lease(7, &Caching::Requesters).map(Some);
+        let (seen_next, cache_next, _) = seen(&next, "3-1");
+        assert_eq!((seen_next, cache_next), (seen_first, cache_first));
     }
 
     #[tokio::test]

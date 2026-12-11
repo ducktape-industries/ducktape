@@ -1,4 +1,4 @@
-//! Where a run's work happens: its folder (the work tree, its inputs, `out` and the log) and the
+//! Where a run's work happens: its tree (`work` with its inputs, `out`, `tmp`, `cache`) and the
 //! process that runs it: a shell command in its own process group, confined by `sandbox` (inside
 //! bubblewrap on Linux), with the toolchain folder it names and the Xcode its halo found first on its
 //! PATH, and how it is stopped.
@@ -635,8 +635,12 @@ pub fn fresh(dir: &Path) -> Result<(), String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.to_string()),
     }
+    std::fs::create_dir_all(dir).sentence()
+}
+
+pub fn made(tree: &Path) -> Result<(), String> {
     for part in ["work", "out", "cache"] {
-        std::fs::create_dir_all(dir.join(part)).sentence()?;
+        std::fs::create_dir_all(tree.join(part)).sentence()?;
     }
     Ok(())
 }
@@ -1104,14 +1108,14 @@ pub enum Wrapping<'a> {
 }
 
 impl Wrapping<'_> {
-    fn seen_at(&self, dir: &Path) -> PathBuf {
+    pub(super) fn seen_at(&self, dir: &Path) -> PathBuf {
         match self {
             Wrapping::Bubblewrap { .. } => PathBuf::from(SEEN),
             Wrapping::Bare { .. } => dir.to_path_buf(),
         }
     }
 
-    fn cache_at(&self, dir: &Path) -> PathBuf {
+    pub(super) fn cache_at(&self, dir: &Path) -> PathBuf {
         match self {
             Wrapping::Bubblewrap { .. } => self.seen_at(dir).join("cache"),
             Wrapping::Bare { cache: Some(cache) } => cache.to_path_buf(),
@@ -1188,7 +1192,10 @@ pub fn launch(
         }
         Wrapping::Bare { .. } => {
             let confined = wrap::inner(&rules, &program, &args)?;
-            let trees = [Path::new(&at), Path::new(&cache)];
+            let trees = match cache.starts_with(&at) {
+                true => vec![at.as_path()],
+                false => vec![at.as_path(), cache.as_path()],
+            };
             let mut command = super::group::as_own_user(confined, env, &trees);
             command.current_dir(&cwd);
             command
@@ -1411,6 +1418,7 @@ pub(super) mod tests {
 
     fn opened(dir: &Path) -> Log {
         fresh(dir).unwrap();
+        made(dir).unwrap();
         Log::create(&dir.join("log")).unwrap()
     }
 
@@ -1613,6 +1621,7 @@ pub(super) mod tests {
         std::fs::write(workspace.join("machine.key"), "the machine's key").unwrap();
         let other = root.path().join("work").join("m").join("1-1");
         fresh(&other).unwrap();
+        made(&other).unwrap();
         std::fs::write(other.join("out").join("result"), "another run's output").unwrap();
         let dir = root.path().join("work").join("m").join("2-1");
         let log = opened(&dir);

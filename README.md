@@ -1261,10 +1261,12 @@ removes its folder under `/var/folders`, hands the trees back and deletes the
 user. A macOS halo is ready for compute only where `sudo -n -l` allows that
 path.
 
-The host runs each run in a work tree of its own under the placement's folder
-(`compute/runs`, which it clears before the first run it starts, so a tree a
-killed halo left is gone; a run's tree goes as its run ends, whether its log and
-out were kept or not), with its inputs at their paths: `{path, forge: {repo, commit, depth?, target?}}`,
+The host runs each run in a folder of its own under the placement's folder
+(`compute/runs`, which it clears before the first run it starts, so a folder a
+killed halo left is gone; a run's folder and tree go as its run ends, whether its
+log and out were kept or not). The folder holds the run's log and, unless its
+cache line seats it (below), its tree: `work`, `out`, `tmp` and `cache`, with its
+inputs in `work` at their paths: `{path, forge: {repo, commit, depth?, target?}}`,
 `{path, files: {path, snapshot}}` or `{path, blob}`. A forge input is a
 repository whose `origin` is the forge repository, checked out at the commit
 it names over `git-remote-duck`: with `depth` (a count above 0), that commit
@@ -1387,12 +1389,21 @@ from a copy-on-write clone of that layer (`FICLONE` on Linux, so the cache must
 lie on a filesystem with reflinks, such as btrfs or XFS; APFS `clonefile` on
 macOS; a cache whose filesystem makes no such clone does not open, and the halo
 refuses confined runs saying so): a plain folder, in which a build renames, links and records absolute
-paths as anywhere, seen at one path in every run. On Linux each run clones into
-a folder of its own that bubblewrap binds at the run's `cache`, so runs of one
-line run side by side; on macOS the clone lies at the line's own `lent` folder,
-one run of a line holds it at a time, and a run of the line that starts while
-another holds it builds from nothing in a folder of its own, of which the cache
-keeps nothing. When a run passes and writes its line, its folder becomes the
+paths as anywhere, seen at one path in every run, and so is the rest of the
+run's tree, so a path a build records into the cache that names its `work`, its
+`out` or its `tmp` names the same place in the line's next run. On Linux each
+run clones into a folder of its own that bubblewrap binds at the run's `cache`,
+beside its `work`, `out` and `tmp` under `/compute`, so runs of one line run
+side by side. macOS gives a run no view of the filesystem of its own, so there a
+line lends one run at a time its `seat`, a folder at the line's own path in
+which that run's whole tree lies: its `work`, `out`, `tmp` and, as its `cache`,
+the clone, while its log stays in its folder under `compute/runs`. The seat goes
+as its run ends, after its out is kept, and opening the cache clears one a
+stopped halo left. A layer records whether it was laid in a seat, and opening a
+cache drops a layer laid under the other layout, so a macOS line laid before
+seats builds once from nothing. A run of the line that starts while another holds the seat
+runs in its own folder and builds from nothing there, of which the cache keeps
+nothing. When a run passes and writes its line, its folder becomes the
 line's layer and the one before goes; the folder of a failed run, or of one
 whose `writes` is false, is dropped, and so is one holding what a clone cannot
 carry (a socket, FIFO or device, or a file or folder its owner cannot read),

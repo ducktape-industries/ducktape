@@ -93,12 +93,28 @@ fn written(cache: &Cache, name: &str, seed: u64, took: u64, free: u64) -> Ended 
     put_bytes(&run.cache.join("target/a"), 1 << 16, seed);
     let laid = free.saturating_add(took);
     run.laid_free = Ok(laid);
-    cache.released(run, true, Ok(laid - took)).unwrap()
+    let seat = run.seat.clone();
+    let ended = cache.released(run, true, Ok(laid - took)).unwrap();
+    vacated(seat);
+    ended
+}
+
+fn vacated(seat: Option<PathBuf>) {
+    if let Some(seat) = seat {
+        removed(&seat).unwrap();
+    }
+}
+
+fn ended_run(cache: &Cache, run: Lease, passed: bool) -> Ended {
+    let seat = run.seat.clone();
+    let ended = cache.release(run, passed).unwrap();
+    vacated(seat);
+    ended
 }
 
 fn read_from(cache: &Cache, name: &str) {
     let run = cache.lease(7, &reading(name)).unwrap();
-    let ended = cache.release(run, true).unwrap();
+    let ended = ended_run(cache, run, true);
     assert_eq!(ended.released, Released::Unadded(Unadded::Read));
 }
 
@@ -110,7 +126,7 @@ fn a_passed_run_leaves_its_folder_as_the_lines_layer_and_the_next_starts_from_a_
         let first = cache.lease(7, &Caching::Requesters).unwrap();
         assert!(emptied_folder(&first.cache));
         put(&first.cache.join("registry/crate"), "bytes");
-        let ended = cache.release(first, true).unwrap();
+        let ended = ended_run(&cache, first, true);
         assert_eq!(ended.released, Released::Added(0), "{lending:?}");
         let layer = root
             .path()
@@ -128,7 +144,7 @@ fn a_passed_run_leaves_its_folder_as_the_lines_layer_and_the_next_starts_from_a_
             Some("bytes"),
             "a run writes its clone, never the layer"
         );
-        let ended = cache.release(next, true).unwrap();
+        let ended = ended_run(&cache, next, true);
         assert_eq!(ended.released, Released::Added(1));
         assert!(!layer.exists(), "the layer a passed run replaced goes");
         let on_disk: Manifest = serde_json::from_slice(
@@ -153,7 +169,7 @@ fn a_failed_run_and_a_reader_add_nothing_and_leave_the_layer_as_it_was() {
         let failing = cache.lease(7, &writing("a")).unwrap();
         put(&failing.cache.join("broken"), "x");
         let run = failing.run.clone();
-        let ended = cache.release(failing, false).unwrap();
+        let ended = ended_run(&cache, failing, false);
         assert_eq!(ended.released, Released::Unadded(Unadded::Failed));
         assert!(!run.exists(), "a failed run's folder goes");
         read_from(&cache, "a");
@@ -175,6 +191,7 @@ fn bound_runs_of_one_line_each_clone_it_and_the_last_to_pass_leaves_the_layer() 
     let one = cache.lease(7, &writing("a")).unwrap();
     let two = cache.lease(7, &writing("a")).unwrap();
     assert_ne!(one.cache, two.cache);
+    assert!(one.seat.is_none() && two.seat.is_none());
     put(&one.cache.join("who"), "one");
     put(&two.cache.join("who"), "two");
     assert!(one.cache.join("target/a").exists());
@@ -234,7 +251,7 @@ fn a_run_that_leaves_what_a_clone_cannot_carry_keeps_nothing_and_the_layer_stays
         let unread = run.cache.join("unread");
         put(&unread, "x");
         fs::set_permissions(&unread, fs::Permissions::from_mode(0o200)).unwrap();
-        let ended = cache.release(run, true).unwrap();
+        let ended = ended_run(&cache, run, true);
         let uncloneable = Released::Unadded(Unadded::Uncloneable);
         assert_eq!(ended.released, uncloneable, "{lending:?}");
         let next = cache.lease(7, &writing("a")).unwrap();
@@ -244,32 +261,45 @@ fn a_run_that_leaves_what_a_clone_cannot_carry_keeps_nothing_and_the_layer_stays
 }
 
 #[test]
-fn a_lent_line_is_lent_at_one_path_to_one_run_at_a_time_and_a_run_beside_it_keeps_nothing() {
+fn a_lent_line_seats_one_run_at_a_time_at_one_path_and_a_run_beside_it_keeps_nothing() {
     let root = tempfile::tempdir().unwrap();
     let cache = cache_of(root.path(), Lending::Lent);
     written(&cache, "a", 1, TOOK, u64::MAX);
+    let line = root.path().join(LINES).join(line_of(7, "a").dir_name());
+    let seat = line.join(SEAT);
+    let lent = seat.join(SEAT_CACHE);
     let first = cache.lease(7, &writing("a")).unwrap();
-    let lent = first.cache.clone();
+    assert_eq!(first.seat.as_deref(), Some(seat.as_path()));
+    assert_eq!(first.cache, lent);
     assert!(lent.join("target/a").exists());
     put(&lent.join("held"), "held");
+    let tool = seat.join("work/app/target/tool");
+    put(&tool, "tool");
     let beside = cache.lease(7, &writing("a")).unwrap();
     assert_eq!(beside.lent, Lent::Beside);
-    assert_ne!(beside.cache, lent);
+    assert_eq!(beside.seat, None);
     assert!(emptied_folder(&beside.cache));
     put(&beside.cache.join("target/a"), "beside");
-    let ended = cache.release(beside, true).unwrap();
+    let ended = ended_run(&cache, beside, true);
     assert_eq!(ended.released, Released::Unadded(Unadded::Beside));
     assert_eq!(text(&lent.join("held")).as_deref(), Some("held"));
     let ended = cache.release(first, false).unwrap();
     assert_eq!(ended.released, Released::Unadded(Unadded::Failed));
     assert!(!lent.exists());
+    assert!(tool.exists(), "a run's tree stays until its run ends");
+    let waiting = cache.lease(7, &writing("a")).unwrap();
+    assert_eq!(waiting.lent, Lent::Beside, "the seat is still held");
+    ended_run(&cache, waiting, false);
+    vacated(Some(seat.clone()));
     let again = cache.lease(7, &writing("a")).unwrap();
+    assert_eq!(again.seat.as_deref(), Some(seat.as_path()));
     assert_eq!(again.cache, lent);
     assert!(!lent.join("held").exists(), "a failed run's changes went");
+    assert!(!tool.exists(), "a tree starts anew");
     put(&again.cache.join("passed"), "passed");
-    let ended = cache.release(again, true).unwrap();
+    let ended = ended_run(&cache, again, true);
     assert_eq!(ended.released, Released::Added(1));
-    assert!(!lent.exists());
+    assert!(!seat.exists());
     let next = cache.lease(7, &writing("a")).unwrap();
     assert_eq!(next.cache, lent);
     assert_eq!(text(&lent.join("passed")).as_deref(), Some("passed"));
@@ -411,6 +441,26 @@ fn a_line_an_earlier_cache_kept_as_stacked_layers_opens_empty_and_its_layers_go(
     assert!(emptied_folder(&dir.join(LAYERS)));
     let next = cache.lease(7, &Caching::Requesters).unwrap();
     assert!(emptied_folder(&next.cache));
+}
+
+#[test]
+fn opening_drops_a_layer_laid_under_another_layout_and_keeps_one_laid_under_its_own() {
+    for lending in [Lending::Bound, Lending::Lent] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join(LINES).join("7");
+        put(&dir.join(LAYERS).join(named(0)).join("f"), "old");
+        let unmarked = r#"{"generation":1,"next":1,"layer":{"number":0,"bytes":1}}"#;
+        fs::write(dir.join(MANIFEST), unmarked).unwrap();
+        let cache = cache_of(root.path(), lending);
+        let kept = manifest_of(&cache, &own(7)).layer.is_some();
+        assert_eq!(kept, lending == Lending::Bound, "{lending:?}");
+        let next = cache.lease(7, &Caching::Requesters).unwrap();
+        assert_eq!(next.cache.join("f").exists(), lending == Lending::Bound);
+        assert_eq!(ended_run(&cache, next, true).released, Released::Added(1));
+        drop(cache);
+        let cache = cache_of(root.path(), lending);
+        assert!(manifest_of(&cache, &own(7)).layer.is_some(), "{lending:?}");
+    }
 }
 
 #[test]

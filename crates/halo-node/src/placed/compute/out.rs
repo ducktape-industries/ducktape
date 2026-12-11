@@ -40,17 +40,18 @@ pub fn pack_path(packs: &str, repo: &str, commit: &str) -> String {
 pub async fn written(
     talk: &Talk,
     dir: &Path,
+    tree: &Path,
     folder: &str,
     packs_at: &str,
     packs: Vec<Packed>,
     with_out: bool,
 ) -> Result<(Vec<KeptFile>, Vec<String>), Unsaid> {
     let root = dir.to_path_buf();
+    let tree = tree.to_path_buf();
     let into = folder.to_owned();
     let at = packs_at.to_owned();
-    let (chunked, unpacked) = blocking(move || gathered(&root, &into, &at, &packs, with_out))
-        .await
-        .map_err(Unsaid::Refused)?;
+    let gather = move || gathered(&root, &tree, &into, &at, &packs, with_out);
+    let (chunked, unpacked) = blocking(gather).await.map_err(Unsaid::Refused)?;
     if !chunked.entries.is_empty() {
         put(talk, chunked.entries, chunked.uploads).await?;
     }
@@ -63,12 +64,13 @@ pub async fn written(
 
 fn gathered(
     dir: &Path,
+    tree: &Path,
     folder: &str,
     packs_at: &str,
     packs: &[Packed],
     with_out: bool,
 ) -> Result<(Chunked, Vec<String>), String> {
-    let out = dir.join("out");
+    let out = tree.join("out");
     let linked = std::fs::symlink_metadata(&out)
         .sentence()?
         .file_type()
@@ -454,7 +456,7 @@ pub(super) mod tests {
         std::fs::create_dir_all(&run).unwrap();
         std::fs::write(run.join("log"), "").unwrap();
         std::os::unix::fs::symlink(root.path(), run.join("out")).unwrap();
-        let refused = gathered(&run, "/shared/c/1/", PACKS_AT, &[], true)
+        let refused = gathered(&run, &run, "/shared/c/1/", PACKS_AT, &[], true)
             .err()
             .unwrap();
         assert!(refused.contains("symlink"), "{refused}");
@@ -476,7 +478,7 @@ pub(super) mod tests {
         moded("out/others.sh", 0o611);
         moded("out/run.sh", 0o755);
         moded("out/yours.sh", 0o700);
-        let (chunked, _) = gathered(&run, "/shared/c/1/", PACKS_AT, &[], true).unwrap();
+        let (chunked, _) = gathered(&run, &run, "/shared/c/1/", PACKS_AT, &[], true).unwrap();
         let modes: Vec<(&str, bool)> = (chunked.changes.iter())
             .map(|file| (file.path.as_str(), file.exec))
             .collect();
@@ -520,7 +522,8 @@ pub(super) mod tests {
         std::fs::write(run.join("log"), "l").unwrap();
         std::fs::write(run.join("out/a"), "a").unwrap();
         let paths = |with_out| {
-            let (chunked, _) = gathered(&run, "/shared/c/1/", PACKS_AT, &[], with_out).unwrap();
+            let (chunked, _) =
+                gathered(&run, &run, "/shared/c/1/", PACKS_AT, &[], with_out).unwrap();
             let puts = chunked.changes.iter().map(|change| change.path.clone());
             puts.collect::<Vec<_>>()
         };
@@ -587,7 +590,7 @@ pub(super) mod tests {
             },
         ];
         let (chunked, unpacked) =
-            gathered(&run, "/shared/fleet/3/", PACKS_AT, &packs, true).unwrap();
+            gathered(&run, &run, "/shared/fleet/3/", PACKS_AT, &packs, true).unwrap();
         let paths: Vec<&str> = chunked
             .changes
             .iter()

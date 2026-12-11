@@ -1,6 +1,6 @@
 //! A machine's build cache in lines: each keeps one layer, a passed run's folder, that a run starts
-//! from as a copy-on-write clone (Linux FICLONE, macOS clonefile) seen at one path whatever the run;
-//! a run leaves room to run again, a first run the most any run took.
+//! from as a copy-on-write clone (Linux FICLONE, macOS clonefile) seen at one path whatever the run,
+//! on macOS in the seat its line lends one run at a time, where that run's whole tree lies.
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
@@ -18,7 +18,8 @@ const LAYERS: &str = "layers";
 const MANIFEST: &str = "manifest";
 const MANIFEST_WRITING: &str = "manifest.new";
 const UPPER: &str = "upper";
-const LENT: &str = "lent";
+const SEAT: &str = "seat";
+const SEAT_CACHE: &str = "cache";
 const PROBE: &str = "probe";
 
 type Cloner = fn(&Path, &Path) -> io::Result<()>;
@@ -82,6 +83,8 @@ struct Manifest {
 struct Layer {
     number: u64,
     bytes: u64,
+    #[serde(default)]
+    seated: bool,
 }
 
 pub struct Lease {
@@ -93,6 +96,7 @@ pub struct Lease {
     laid_free: Result<u64, String>,
     lent: Lent,
     pub cache: PathBuf,
+    pub seat: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -250,8 +254,8 @@ impl Line {
         (self.manifest.layer).map(|layer| self.layer(layer.number))
     }
 
-    fn lent(&self) -> PathBuf {
-        self.dir.join(LENT)
+    fn seat(&self) -> PathBuf {
+        self.dir.join(SEAT)
     }
 
     fn layered_bytes(&self) -> u64 {
@@ -283,16 +287,18 @@ impl Line {
         fs::rename(&writing, &at).map_err(said(&at))
     }
 
-    fn read(dir: PathBuf) -> Result<Option<Line>, String> {
+    fn read(dir: PathBuf, lending: Lending) -> Result<Option<Line>, String> {
         let at = dir.join(MANIFEST);
         let manifest = match fs::read(&at) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(said(&at)(error)),
             Ok(bytes) => serde_json::from_slice::<Manifest>(&bytes),
         };
-        let Ok(manifest) = manifest else {
+        let Ok(mut manifest) = manifest else {
             return Ok(None);
         };
+        let seated = lending == Lending::Lent;
+        manifest.layer = manifest.layer.filter(|layer| layer.seated == seated);
         let line = Line {
             manifest,
             ..Line::empty(dir)
@@ -388,7 +394,7 @@ impl Cache {
             let entry = entry.map_err(said(&lines_at))?;
             let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
             let line = match is_dir {
-                true => Line::read(entry.path())?,
+                true => Line::read(entry.path(), lending)?,
                 false => None,
             };
             let dir = entry.file_name();
@@ -450,11 +456,12 @@ impl Cache {
         }
         let layer = held.manifest.layer.map(|layer| layer.number);
         let generation = held.manifest.generation;
+        let seat = held.seat();
         let laid = laid(
             self.lending,
             self.cloner,
             held.top().as_deref(),
-            held.lent(),
+            &seat,
             run.join(UPPER),
         );
         drop(held);
@@ -462,13 +469,13 @@ impl Cache {
             Ok(laid) => laid,
             Err(error) => return given_up(&line, &run, None, error),
         };
+        let seat = (lent == Lent::Line).then_some(seat);
         let first_run = match layer.is_none() || lent == Lent::Beside {
             true => self.room_for_a_first_run(&key, free),
             false => Ok(()),
         };
         if let Err(error) = first_run {
-            let lent_at = (lent == Lent::Line).then_some(cache.as_path());
-            return given_up(&line, &run, lent_at, error);
+            return given_up(&line, &run, seat.as_deref(), error);
         }
         Ok(Lease {
             line: key,
@@ -479,6 +486,7 @@ impl Cache {
             laid_free: free_on_disk(&self.root),
             lent,
             cache,
+            seat,
         })
     }
 
@@ -518,7 +526,8 @@ impl Cache {
                         .ok()
                         .copied()
                         .filter(|_| lease.layer.is_none());
-                    added(&mut held, cache, bytes, recorded, &mut to_remove)
+                    let seated = lease.lent == Lent::Line;
+                    added(&mut held, cache, bytes, seated, recorded, &mut to_remove)
                         .map(|number| (Released::Added(number), room))
                 }
             },
@@ -647,6 +656,7 @@ fn added(
     held: &mut Line,
     cache: &Path,
     bytes: u64,
+    seated: bool,
     room_a_first_run_took: Option<u64>,
     to_remove: &mut Vec<PathBuf>,
 ) -> Result<u64, String> {
@@ -658,7 +668,12 @@ fn added(
     if let Some(room) = room_a_first_run_took {
         manifest.room_a_first_run_took = room;
     }
-    let replaced = manifest.layer.replace(Layer { number, bytes });
+    let laid = Layer {
+        number,
+        bytes,
+        seated,
+    };
+    let replaced = manifest.layer.replace(laid);
     if let Err(error) = held.written(&manifest) {
         fs::rename(&layer, cache).map_err(said(&layer))?;
         return Err(error);
@@ -672,7 +687,7 @@ fn laid(
     lending: Lending,
     cloner: Cloner,
     top: Option<&Path>,
-    lent: PathBuf,
+    seat: &Path,
     own: PathBuf,
 ) -> Result<(PathBuf, Lent), String> {
     match lending {
@@ -680,25 +695,33 @@ fn laid(
             Ok(()) => Ok((own, Lent::Own)),
             Err(error) => Err(said(&own)(error)),
         },
-        Lending::Lent => lent_or_beside(cloner, top, lent, own),
+        Lending::Lent => seated_or_beside(cloner, top, seat, own),
     }
 }
 
-fn lent_or_beside(
+fn seated_or_beside(
     cloner: Cloner,
     top: Option<&Path>,
-    lent: PathBuf,
+    seat: &Path,
     own: PathBuf,
 ) -> Result<(PathBuf, Lent), String> {
-    match cloned(cloner, top, &lent) {
-        Ok(()) => Ok((lent, Lent::Line)),
+    match fs::create_dir(seat) {
+        Ok(()) => seated(cloner, top, seat),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => match fs::create_dir(&own) {
             Ok(()) => Ok((own, Lent::Beside)),
             Err(error) => Err(said(&own)(error)),
         },
+        Err(error) => Err(said(seat)(error)),
+    }
+}
+
+fn seated(cloner: Cloner, top: Option<&Path>, seat: &Path) -> Result<(PathBuf, Lent), String> {
+    let cache = seat.join(SEAT_CACHE);
+    match cloned(cloner, top, &cache) {
+        Ok(()) => Ok((cache, Lent::Line)),
         Err(error) => {
-            removed(&lent)?;
-            Err(said(&lent)(error))
+            removed(seat)?;
+            Err(said(&cache)(error))
         }
     }
 }
@@ -732,11 +755,11 @@ fn returned(lent: &Path, run: &Path) -> Result<(), String> {
 fn given_up(
     line: &Mutex<Line>,
     run: &Path,
-    lent: Option<&Path>,
+    seat: Option<&Path>,
     error: String,
 ) -> Result<Lease, String> {
     let mut held = line.lock().map_err(poisoned)?;
-    let given_back = lent.map_or(Ok(()), removed);
+    let given_back = seat.map_or(Ok(()), removed);
     held.unleased();
     drop(held);
     given_back?;
