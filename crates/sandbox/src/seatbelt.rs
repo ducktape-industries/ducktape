@@ -8,7 +8,7 @@ use crate::{Net, Refused, Rules};
 
 const NAME_SERVER_PORT: u16 = 53;
 const NAME_SERVER_SOCKET: &str = "/private/var/run/mDNSResponder";
-const BASE: [&str; 15] = [
+const BASE: [&str; 18] = [
     "(version 1)",
     "(deny default)",
     "(allow process-fork)",
@@ -21,7 +21,10 @@ const BASE: [&str; 15] = [
     "(allow ipc-posix-shm-read-data (ipc-posix-name \"apple.shm.notification_center\"))",
     "(allow file-read* file-write-data file-ioctl (literal \"/dev/dtracehelper\"))",
     "(allow file-read* file-write-data (literal \"/dev/null\"))",
+    "(allow file-read* file-write-data (literal \"/dev/zero\"))",
     "(allow file-read* (literal \"/dev/autofs_nowait\"))",
+    "(allow file-read* (literal \"/dev/random\"))",
+    "(allow file-read* (literal \"/dev/urandom\"))",
     "(allow file-read* file-write-data (subpath \"/dev/fd\"))",
     "(allow ipc-posix-shm-read-data (ipc-posix-name-prefix \"apple.cfprefs.\"))",
 ];
@@ -218,6 +221,23 @@ mod tests {
             "(allow file-read* file-write-data (literal \"/dev/null\"))",
             "(allow file-read* file-map-executable process-exec (subpath \"/Library/Apple/System/Library/PrivateFrameworks\"))",
             "(allow mach-lookup (global-name \"com.apple.mobileassetd.v2\"))",
+        ];
+        for line in needed {
+            assert!(made.lines().any(|made| made == line), "{line} in {made}");
+        }
+    }
+
+    #[test]
+    fn a_profile_opens_the_special_files_every_macos_process_opens_at_start() {
+        let made = profile(&Rules::default()).unwrap();
+        let needed = [
+            "(allow file-read* (literal \"/dev/autofs_nowait\"))",
+            "(allow file-read* (literal \"/dev/random\"))",
+            "(allow file-read* (literal \"/dev/urandom\"))",
+            "(allow file-read* file-write-data (literal \"/dev/null\"))",
+            "(allow file-read* file-write-data (literal \"/dev/zero\"))",
+            "(allow file-read* file-write-data (subpath \"/dev/fd\"))",
+            "(allow file-read* file-write-data file-ioctl (literal \"/dev/dtracehelper\"))",
         ];
         for line in needed {
             assert!(made.lines().any(|made| made == line), "{line} in {made}");
