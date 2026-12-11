@@ -296,7 +296,7 @@ async fn confined_asked(
     ask: WorkdirAsk,
 ) -> Result<Vec<u8>, Refusal> {
     let scoped = within(dir, logs, scope).await?;
-    let exe = std::env::current_exe()
+    let exe = super::compute::keep::own_image()
         .map_err(|error| failed(format!("this program is not found: {error}")))?;
     let mut command = scoped.answering(&exe, FILE_CHILD)?;
     command

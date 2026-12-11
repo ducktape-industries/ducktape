@@ -20,6 +20,13 @@ impl Log {
         Ok(Log { writer, stamping })
     }
 
+    pub fn appended(at: &Path) -> io::Result<Log> {
+        let file = File::options().append(true).create(true).open(at)?;
+        let (reader, writer) = io::pipe()?;
+        let stamping = tokio::task::spawn_blocking(move || stamping(reader, file, SystemTime::now));
+        Ok(Log { writer, stamping })
+    }
+
     pub fn output(&self) -> io::Result<PipeWriter> {
         self.writer.try_clone()
     }
@@ -42,7 +49,7 @@ impl Log {
     }
 }
 
-fn stamping(
+pub(super) fn stamping(
     reader: impl Read,
     file: impl Write,
     now: impl FnMut() -> SystemTime,

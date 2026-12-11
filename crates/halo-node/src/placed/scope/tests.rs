@@ -98,7 +98,6 @@ fn a_shell_runs_in_its_folder_with_only_the_kept_env_or_is_refused_where_nothing
     let folder = Path::new("/placement/21");
     let made = std::process::Command::new("/bin/sh");
     let command = commanded(Ok(made), folder, &["-c", "true"]).unwrap();
-    let command = command.as_std();
     assert_eq!(command.get_current_dir(), Some(folder));
     let args: Vec<_> = command.get_args().collect();
     assert_eq!(args, [OsStr::new("-c"), OsStr::new("true")]);

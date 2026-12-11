@@ -47,7 +47,7 @@ fn refused(_: &Path, _: &Path) -> io::Result<()> {
 }
 
 fn cache_of(root: &Path, lending: Lending) -> Cache {
-    Cache::opened(root, lending, copied).unwrap()
+    Cache::opened(root, lending, copied, &[]).unwrap()
 }
 
 fn own(requester: u64) -> LineKey {
@@ -236,7 +236,7 @@ fn the_walk_keeps_each_files_mode_and_times_and_each_link_whatever_clones_its_by
 #[test]
 fn a_cache_on_a_filesystem_that_makes_no_clone_does_not_open() {
     let root = tempfile::tempdir().unwrap();
-    let Err(why) = Cache::opened(root.path(), Lending::Bound, refused) else {
+    let Err(why) = Cache::opened(root.path(), Lending::Bound, refused, &[]) else {
         panic!("a cache opened that cannot clone a layer");
     };
     assert!(why.contains("copy-on-write"), "{why}");
@@ -560,4 +560,30 @@ fn a_line_a_run_still_holds_never_empties() {
     assert_eq!(layers_of(&cache, "a"), 1, "a run holds a");
     cache.release(short, false).unwrap();
     cache.release(holder, false).unwrap();
+}
+
+#[test]
+fn a_reopened_cache_keeps_what_its_held_leases_name_counts_them_and_clears_the_rest() {
+    for lending in [Lending::Bound, Lending::Lent] {
+        let root = tempfile::tempdir().unwrap();
+        let cache = cache_of(root.path(), lending);
+        let held = cache.lease(1, &Caching::Requesters).unwrap();
+        let unheld = cache.lease(2, &Caching::Requesters).unwrap();
+        put(&held.cache.join("built"), "kept");
+        let carried = serde_json::to_vec(&held).unwrap();
+        let held: Lease = serde_json::from_slice(&carried).unwrap();
+        drop(cache);
+        let reopened = Cache::opened(root.path(), lending, copied, std::slice::from_ref(&held));
+        let reopened = reopened.unwrap();
+        assert!(held.run.is_dir(), "{lending:?}");
+        assert_eq!(text(&held.cache.join("built")).as_deref(), Some("kept"));
+        if let Some(seat) = &held.seat {
+            assert!(seat.is_dir(), "a held seat stays");
+        }
+        assert!(!unheld.run.exists(), "a lease no run holds is cleared");
+        let line = reopened.line(&own(1)).unwrap();
+        assert_eq!(line.lock().unwrap().leases, 1);
+        reopened.release(held, true).unwrap();
+        assert_eq!(line.lock().unwrap().leases, 0);
+    }
 }

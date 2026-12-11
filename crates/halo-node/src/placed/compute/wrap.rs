@@ -1,11 +1,9 @@
-//! Each run starts under `halo enter`, which puts it in its runs' cgroup, then in bubblewrap, in
-//! namespaces of its own that see only the asked read paths and its work, out, tmp and cache at
-//! one path whatever the run; `halo confine` inside sets Landlock and seccomp and execs it.
+//! Each run starts in bubblewrap under its keeper, which `halo enter` put in its runs' cgroup, in
+//! namespaces of its own that see only the asked read paths, its work, out, tmp and cache and its
+//! keeper's program at one path whatever the run; `halo confine` inside sets Landlock and seccomp.
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-
-use super::cgroup::OOM_SCORE_ADJ;
 
 pub struct Mounts<'a> {
     pub dir: &'a Path,
@@ -22,6 +20,10 @@ pub struct Net<'a> {
 }
 
 const BOUND: [&str; 3] = ["work", "out", "tmp"];
+
+const BIN: &str = "bin";
+
+const HALO: &str = "halo";
 
 const UNSHARED: [&str; 10] = [
     "--unshare-user",
@@ -147,6 +149,10 @@ fn ports(range: &str) -> Option<std::ops::RangeInclusive<u16>> {
     (low <= high).then_some(low..=high)
 }
 
+pub fn helper_seen(at: &Path) -> PathBuf {
+    at.join(BIN).join(super::backend::GIT_REMOTE)
+}
+
 fn own_mount(path: &Path) -> bool {
     path.starts_with("/dev") || path.starts_with(PROC)
 }
@@ -204,8 +210,8 @@ pub fn wrapped(
     program: &Path,
     args: &[String],
 ) -> Result<Command, String> {
-    let exe = std::env::current_exe()
-        .map_err(|error| format!("the machine's own program is not found: {error}"))?;
+    let shown = mounts.dir.join(super::keep::IMAGE);
+    let halo = mounts.at.join(BIN).join(HALO);
     let mut command = bwrapped(bwrap, mounts.net.as_ref().map(|net| net.pasta));
     command.env_clear().current_dir("/");
     command.args(UNSHARED);
@@ -227,7 +233,11 @@ pub fn wrapped(
         command.arg("--ro-bind").arg(net.resolv).arg(&at);
         resolv_read = Some(at);
     }
-    command.arg("--ro-bind").arg(&exe).arg(&exe);
+    command.arg("--ro-bind").arg(&shown).arg(&halo);
+    command
+        .arg("--ro-bind")
+        .arg(&shown)
+        .arg(helper_seen(mounts.at));
     command.arg("--ro-bind").arg(env).arg(env);
     for part in BOUND {
         command
@@ -241,7 +251,7 @@ pub fn wrapped(
         .arg("--bind")
         .arg(cache)
         .arg(mounts.at.join("cache"));
-    command.arg("--chdir").arg(cwd).arg("--").arg(&exe);
+    command.arg("--chdir").arg(cwd).arg("--").arg(&halo);
     command.arg("confine");
     let read = rules
         .read
@@ -275,17 +285,6 @@ pub fn wrapped(
     }
     command.arg("--env").arg(env);
     command.arg("--").arg(program).args(args);
-    Ok(command)
-}
-
-pub fn entering(procs: &Path, wrapped: Command) -> Result<Command, String> {
-    let exe = std::env::current_exe()
-        .map_err(|error| format!("the machine's own program is not found: {error}"))?;
-    let mut command = Command::new(exe);
-    command.env_clear().current_dir("/");
-    command.arg("enter").arg("--procs").arg(procs);
-    command.arg("--oom").arg(OOM_SCORE_ADJ).arg("--");
-    command.arg(wrapped.get_program()).args(wrapped.get_args());
     Ok(command)
 }
 
@@ -467,6 +466,11 @@ mod tests {
         assert_eq!(tail, ["/usr/bin/sh", "-c", "make"]);
         let confine = args.iter().position(|arg| arg == "confine").unwrap();
         assert_eq!(args[confine - 2], "--");
+        assert_eq!(args[confine - 1], "/w/run/bin/halo");
+        let shown =
+            (args.windows(3)).filter(|bind| bind[0] == "--ro-bind" && bind[1] == "/w/r-1/image");
+        let seen: Vec<&str> = shown.map(|bind| bind[2].as_str()).collect();
+        assert_eq!(seen, ["/w/run/bin/halo", "/w/run/bin/git-remote-duck"]);
     }
 
     #[test]
@@ -533,42 +537,6 @@ mod tests {
         assert_eq!(after(&args, "--proc"), ["/proc"]);
         assert_eq!(after(&args, "--ro-bind-try"), ["/usr"]);
         assert_eq!(after(&args, "--read"), ["/proc", "/usr"]);
-    }
-
-    #[test]
-    fn a_wrapped_run_starts_under_enter_which_puts_it_in_the_runs_cgroup_before_bwrap() {
-        let mounts = Mounts {
-            dir: Path::new("/w/r-1"),
-            at: Path::new("/w/run"),
-            cache: None,
-            net: None,
-        };
-        let inner = wrapped(
-            Path::new("/opt/bwrap"),
-            &sandbox::Rules::default(),
-            &mounts,
-            Path::new("/w/run/work"),
-            Path::new("/w/r-1/env"),
-            Path::new("/usr/bin/true"),
-            &[],
-        )
-        .unwrap();
-        let wrapped_args = texts(&inner);
-        let command = entering(Path::new("/c/runs/cgroup.procs"), inner).unwrap();
-        assert_eq!(command.get_program(), std::env::current_exe().unwrap());
-        assert_eq!(command.get_envs().count(), 0);
-        let args = texts(&command);
-        let enter = [
-            "enter",
-            "--procs",
-            "/c/runs/cgroup.procs",
-            "--oom",
-            OOM_SCORE_ADJ,
-            "--",
-            "/opt/bwrap",
-        ];
-        assert_eq!(args[..enter.len()], enter);
-        assert_eq!(args[enter.len()..], wrapped_args[..]);
     }
 
     #[test]

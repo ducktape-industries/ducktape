@@ -1,9 +1,9 @@
-//! Each confined run in a process group of its own, ended with the halo that started it: on Linux
-//! by the parent's death signal, on macOS by a keeper that hears the halo go and runs it as the
-//! halo's user or, on a halo that serves others' work, as a user of its own.
+//! Each confined run in a process group of its own, ended with the keeper that started it: on Linux
+//! by the parent's death signal, on macOS by its keeper, as the halo's user or, for others' work,
+//! as a user of its own whose root helper hears its keeper go; under a folder this user alone enters.
 use std::ffi::OsStr;
-
-use tokio::process::Command;
+use std::os::unix::process::CommandExt as _;
+use std::process::Command;
 
 use super::System;
 
@@ -33,17 +33,35 @@ pub fn runs_as(
 #[cfg(target_os = "linux")]
 pub fn own_group(command: &mut Command) {
     use rustix::fs::Mode;
-    use rustix::process::{Signal, getpid, getppid, set_parent_process_death_signal, umask};
-    command.process_group(0).kill_on_drop(true);
-    let parent = getpid();
+    command.process_group(0);
     unsafe {
-        command.pre_exec(move || {
-            umask(Mode::from_raw_mode(0o077));
-            set_parent_process_death_signal(Some(Signal::KILL))?;
-            orphaned(getppid(), parent)?;
+        command.pre_exec(|| {
+            rustix::process::umask(Mode::from_raw_mode(0o077));
             Ok(())
         });
     }
+    dies_with_parent(command);
+}
+
+#[cfg(target_os = "linux")]
+pub fn dies_with_parent(command: &mut Command) {
+    use rustix::process::{Signal, getpid, getppid, set_parent_process_death_signal};
+    let parent = getpid();
+    unsafe {
+        command.pre_exec(move || {
+            set_parent_process_death_signal(Some(Signal::KILL))?;
+            orphaned(getppid(), parent)
+        });
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn dies_with_parent(_: &mut Command) {}
+
+#[cfg(unix)]
+pub fn command_group(command: &mut Command) {
+    command.process_group(0);
+    dies_with_parent(command);
 }
 
 #[cfg(target_os = "linux")]
@@ -61,7 +79,7 @@ fn orphaned(
 #[cfg(target_os = "macos")]
 pub fn own_group(command: &mut Command) {
     use rustix::fs::Mode;
-    command.process_group(0).stdin(std::process::Stdio::piped());
+    command.process_group(0);
     unsafe {
         command.pre_exec(|| {
             rustix::process::umask(Mode::from_raw_mode(0o077));
@@ -72,40 +90,25 @@ pub fn own_group(command: &mut Command) {
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 pub fn own_group(command: &mut Command) {
-    command.process_group(0).kill_on_drop(true);
+    command.process_group(0);
 }
 
 pub const RUN_AS: &str = "/usr/local/libexec/halo-run-as";
 
 #[cfg(target_os = "macos")]
 pub fn as_user<K: AsRef<OsStr>, V: AsRef<OsStr>>(
-    confined: std::process::Command,
+    mut confined: std::process::Command,
     env: impl IntoIterator<Item = (K, V)>,
     trees: &[&std::path::Path],
     runs_as: RunsAs,
 ) -> Result<std::process::Command, String> {
     match runs_as {
-        RunsAs::Halo => kept(confined, env),
+        RunsAs::Halo => {
+            confined.env_clear().envs(env);
+            Ok(confined)
+        }
         RunsAs::UserOfItsOwn => Ok(helped(confined, env, trees)),
     }
-}
-
-#[cfg(target_os = "macos")]
-fn kept<K: AsRef<OsStr>, V: AsRef<OsStr>>(
-    confined: std::process::Command,
-    env: impl IntoIterator<Item = (K, V)>,
-) -> Result<std::process::Command, String> {
-    use std::os::unix::process::CommandExt as _;
-    let halo = std::env::current_exe().map_err(|error| {
-        format!("this halo's binary, which keeps the run, is not found: {error}")
-    })?;
-    let mut kept = std::process::Command::new(halo);
-    kept.arg0(super::kept::NAME)
-        .arg(confined.get_program())
-        .args(confined.get_args())
-        .env_clear()
-        .envs(env);
-    Ok(kept)
 }
 
 #[cfg(target_os = "macos")]
@@ -139,15 +142,6 @@ pub fn as_user<K: AsRef<OsStr>, V: AsRef<OsStr>>(
 ) -> Result<std::process::Command, String> {
     confined.env_clear().envs(env);
     Ok(confined)
-}
-
-pub fn stopping(child: &mut tokio::process::Child) -> Result<super::backend::Kill, String> {
-    match super::System::THIS {
-        super::System::Mac => (child.stdin.take())
-            .map(super::backend::Kill::Stdin)
-            .ok_or_else(|| "the run's keeper has no stdin to be stopped by".to_string()),
-        _ => Ok(super::backend::Kill::Group(child.id())),
-    }
 }
 
 #[cfg(not(unix))]
@@ -289,34 +283,16 @@ mod mac_tests {
     }
 
     #[test]
-    fn a_mac_run_of_the_owners_work_is_kept_by_this_binary_with_its_env_alone() {
+    fn a_mac_run_of_the_owners_work_is_its_confined_command_with_its_env_alone() {
         let mut confined = std::process::Command::new("/usr/bin/sandbox-exec");
         confined.arg("-p").arg("(version 1)");
         let env = [("HOME", "/w/1/tmp")];
-        let kept = as_user(confined, env, &[Path::new("/w/1")], RunsAs::Halo).unwrap();
-        assert_eq!(
-            Path::new(kept.get_program()),
-            std::env::current_exe().unwrap()
-        );
-        assert_eq!(argv(&kept), ["/usr/bin/sandbox-exec", "-p", "(version 1)"]);
-        let envs: Vec<(OsString, Option<OsString>)> = (kept.get_envs())
+        let run = as_user(confined, env, &[Path::new("/w/1")], RunsAs::Halo).unwrap();
+        assert_eq!(run.get_program(), "/usr/bin/sandbox-exec");
+        assert_eq!(argv(&run), ["-p", "(version 1)"]);
+        let envs: Vec<(OsString, Option<OsString>)> = (run.get_envs())
             .map(|(name, value)| (name.to_owned(), value.map(ToOwned::to_owned)))
             .collect();
         assert_eq!(envs, [("HOME".into(), Some("/w/1/tmp".into()))]);
-    }
-
-    #[tokio::test]
-    async fn a_mac_runs_stop_pipe_is_held_by_its_kill_so_only_a_stop_closes_it() {
-        use super::super::decide::{End, Ending};
-        let mut command = Command::new("/bin/cat");
-        own_group(&mut command);
-        let mut child = command.spawn().unwrap();
-        let kill = stopping(&mut child).unwrap();
-        assert!(child.stdin.is_none());
-        let (stopper, stop) = tokio::sync::oneshot::channel();
-        stopper.send(Ending::Stopped).unwrap();
-        let (end, ending) = super::super::backend::wait(child, kill, stop).await;
-        assert_eq!(ending, Ending::Stopped);
-        assert_eq!(end, End::Exited(0));
     }
 }

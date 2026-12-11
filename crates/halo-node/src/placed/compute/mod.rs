@@ -6,8 +6,7 @@ pub(crate) mod cache;
 pub(crate) mod cgroup;
 pub(crate) mod decide;
 pub(crate) mod group;
-#[cfg(target_os = "macos")]
-pub(crate) mod kept;
+pub(crate) mod keep;
 pub(crate) mod log;
 pub(crate) mod out;
 pub(crate) mod ready;
@@ -39,7 +38,7 @@ impl System {
 
 #[cfg(target_os = "macos")]
 pub fn helped() -> Option<std::process::ExitCode> {
-    run_as::helped().or_else(kept::helped)
+    run_as::helped()
 }
 
 pub(crate) struct Machine {

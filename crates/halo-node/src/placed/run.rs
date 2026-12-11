@@ -404,16 +404,18 @@ fn workdir_needs(ask: &WorkdirAsk) -> Needs {
 
 fn process_needs(ask: &ProcessAsk) -> Needs {
     match ask {
-        ProcessAsk::Confined(_) | ProcessAsk::Held { .. } => Needs::AnyOf(&[Capability::Process]),
+        ProcessAsk::Confined(_) => Needs::AnyOf(&[Capability::Process]),
         ProcessAsk::Run { .. }
         | ProcessAsk::Start { .. }
         | ProcessAsk::RunWithin { .. }
         | ProcessAsk::StartWithin { .. }
+        | ProcessAsk::StartKept { .. }
         | ProcessAsk::NextWithin { .. }
         | ProcessAsk::StopWithin { .. } => Needs::AnyOf(&[Capability::Shell]),
-        ProcessAsk::Next { .. } | ProcessAsk::NextFiles { .. } | ProcessAsk::Stop { .. } => {
-            Needs::AnyOf(&[Capability::Process, Capability::Shell])
-        }
+        ProcessAsk::Next { .. }
+        | ProcessAsk::NextFiles { .. }
+        | ProcessAsk::Stop { .. }
+        | ProcessAsk::Held { .. } => Needs::AnyOf(&[Capability::Process, Capability::Shell]),
     }
 }
 
@@ -873,7 +875,10 @@ async fn answered(
 }
 
 fn logs_of(served: &Served, placed: &Placed) -> PathBuf {
-    served.logs.join(placed.placement.id.to_string())
+    let placement = &placed.placement;
+    served
+        .logs
+        .join(placement.folder.as_deref().unwrap_or(&placement.program))
 }
 
 async fn process_asked(
@@ -894,6 +899,7 @@ async fn process_asked(
         | ProcessAsk::StartWithin { .. }
         | ProcessAsk::NextWithin { .. }
         | ProcessAsk::StopWithin { .. }
+        | ProcessAsk::StartKept { .. }
         | ProcessAsk::Held { .. } => {
             drop(placing);
             None

@@ -1,0 +1,420 @@
+use commonware_cryptography::Signer as _;
+use commonware_cryptography::ed25519::PrivateKey;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::*;
+
+fn ready() -> Readiness {
+    Readiness::Ready {
+        xcode: None,
+        runs: None,
+        users: Ok(()),
+    }
+}
+
+fn confining(placement: PlacementId) -> (Arc<Confining>, oneshot::Receiver<Ending>) {
+    let (_, heard) = watch::channel(Heard::Phase(Phase::Placing));
+    let (stop, stopped) = oneshot::channel();
+    let run = Confining {
+        placement,
+        name: format!("run-{placement}"),
+        heard: tokio::sync::Mutex::new(heard),
+        stop: Mutex::new(Some(stop)),
+        log: PathBuf::from("log"),
+    };
+    (Arc::new(run), stopped)
+}
+
+fn talk() -> Talk {
+    Talk {
+        client: node_client::Client::new("http://127.0.0.1:9"),
+        reachable_base: String::new(),
+        key: PrivateKey::from_seed(0),
+        placing: None,
+    }
+}
+
+fn run_kept_at(runs: &Path, name: &str) -> PathBuf {
+    let folder = runs.join(name);
+    std::fs::create_dir_all(&folder).unwrap();
+    let confined = Confined {
+        name: name.into(),
+        requester: 1,
+        workload: Vec::new(),
+        read: Vec::new(),
+        toolchains: Vec::new(),
+        connect: None,
+        packs: String::new(),
+    };
+    confined_run::recorded(&folder, &confined, &Ok(None)).unwrap();
+    folder
+}
+
+fn command_folder(dir: &Path, id: u64, name: Option<&str>) -> PathBuf {
+    let folder = dir.join(KEPT).join(id.to_string());
+    std::fs::create_dir_all(&folder).unwrap();
+    let record = Record {
+        id,
+        name: name.map(str::to_owned),
+        scope: None,
+        log: None,
+    };
+    recorded_as(&folder, &record).unwrap();
+    folder
+}
+
+fn command_kept(
+    dir: &Path,
+    id: u64,
+    name: Option<&str>,
+    argv: &[&str],
+) -> std::thread::JoinHandle<()> {
+    let folder = command_folder(dir, id, name);
+    let handed = keep::handed(&folder).unwrap();
+    let mut run = std::process::Command::new(argv[0]);
+    run.args(&argv[1..]);
+    std::thread::spawn(move || {
+        let _ = keep::kept(&folder, &Keeping::Answered, run, handed, None);
+    })
+}
+
+#[tokio::test]
+async fn a_command_kept_here_is_found_again_by_a_halo_started_since_and_stopped_by_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let keeper = command_kept(dir.path(), 7, Some("9-1"), &["/bin/sleep", "100000"]);
+    let processes = Processes::new(ready(), 1);
+    processes
+        .commands_found("workspace", 1, dir.path())
+        .await
+        .unwrap();
+    let held = processes.held_named("workspace", 1, dir.path(), talk(), "9-1");
+    let found = held.await.unwrap().unwrap();
+    assert_eq!((found.id, found.log), (7, None));
+    let unknown = processes.held_named("workspace", 1, dir.path(), talk(), "9-2");
+    assert!(unknown.await.unwrap().is_none());
+    let numbered = processes.numbered(dir.path()).unwrap();
+    assert!(numbered > 7, "a new command is numbered past the kept ones");
+    for scope in [Some(dir.path()), Some(Path::new("/w/22"))] {
+        let refused = processes.next("workspace", found.id, Some(0), scope);
+        assert_eq!(refused.await.unwrap_err().reason, reason::NOT_FOUND);
+        assert!(processes.stop("workspace", found.id, scope).await.is_none());
+    }
+    let stopped = processes.stop("workspace", found.id, None).await.unwrap();
+    assert!(stopped.stopped);
+    keeper.join().unwrap();
+    assert!(!dir.path().join(KEPT).join("7").exists());
+    let gone = processes.next("workspace", found.id, Some(0), None).await;
+    assert_eq!(gone.unwrap_err().reason, reason::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_command_that_ends_answers_its_output_and_errors_apart_and_leaves_no_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let speaks = ["/bin/sh", "-c", "echo out; echo err >&2; exit 3"];
+    let keeper = command_kept(dir.path(), 3, None, &speaks);
+    let processes = Processes::new(ready(), 1);
+    processes
+        .commands_found("workspace", 1, dir.path())
+        .await
+        .unwrap();
+    let waited = processes.next("workspace", 3, None, None).await.unwrap();
+    keeper.join().unwrap();
+    let ended = Ended {
+        exit_code: Some(3),
+        signal: None,
+        stdout: b"out\n".to_vec(),
+        stderr: b"err\n".to_vec(),
+    };
+    assert_eq!(waited, Waited::Ended(ended));
+    assert!(!dir.path().join(KEPT).join("3").exists());
+}
+
+#[tokio::test]
+async fn a_halo_keeps_every_running_command_and_clears_an_end_no_one_read_since_the_last_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let running = dir.path().join(KEPT).join("4");
+    let keeper = command_kept(dir.path(), 4, None, &["/bin/sleep", "100000"]);
+    std::fs::write(running.join(SEEN), []).unwrap();
+    let unread_end = command_folder(dir.path(), 5, None);
+    std::fs::write(unread_end.join(SEEN), []).unwrap();
+    let new_end = command_folder(dir.path(), 6, Some("8-1"));
+    let unread = dir.path().join(KEPT).join("8");
+    std::fs::create_dir_all(&unread).unwrap();
+    let processes = Processes::new(ready(), 1);
+    processes
+        .commands_found("workspace", 1, dir.path())
+        .await
+        .unwrap();
+    assert!(
+        running.exists(),
+        "a running command is kept however many starts saw it"
+    );
+    assert!(
+        !unread_end.exists(),
+        "an end no one read since the last start goes"
+    );
+    assert!(
+        new_end.join(SEEN).exists(),
+        "an end is kept through one start"
+    );
+    assert!(!unread.exists(), "a folder whose record does not read goes");
+    let held: Vec<u64> = (processes.commands().runs.keys())
+        .map(|(_, id)| *id)
+        .collect();
+    assert_eq!(held, [4, 6]);
+    assert_eq!(processes.numbered(dir.path()).unwrap(), 7);
+    let since = command_folder(dir.path(), 9, None);
+    processes
+        .commands_found("workspace", 1, dir.path())
+        .await
+        .unwrap();
+    assert!(
+        !since.join(SEEN).exists(),
+        "a command started since is not marked"
+    );
+    assert!(processes.stop("workspace", 4, None).await.unwrap().stopped);
+    keeper.join().unwrap();
+}
+
+#[test]
+fn a_kept_name_is_one_plain_folder_name() {
+    assert_eq!(component("16389-4564060").unwrap(), "16389-4564060");
+    for name in ["", "..", "a/b", "/a", "."] {
+        let refused = component(name).unwrap_err();
+        assert_eq!(refused.reason, reason::INVALID_INPUT, "{name}");
+    }
+}
+
+#[test]
+fn letting_a_placement_go_drops_the_confined_runs_it_started_and_keeps_the_others() {
+    let processes = Processes::new(ready(), 1);
+    let (gone, mut gone_stop) = confining(1);
+    let (kept, mut kept_stop) = confining(2);
+    processes.confining().insert(("compute".into(), 1), gone);
+    processes.confining().insert(("compute".into(), 2), kept);
+    processes.let_go(&BTreeSet::from([2]));
+    assert_eq!(gone_stop.try_recv(), Ok(Ending::Dropped));
+    let waiting = kept_stop.try_recv();
+    assert!(matches!(waiting, Err(oneshot::error::TryRecvError::Empty)));
+    let left: Vec<u64> = processes
+        .confining()
+        .runs
+        .keys()
+        .map(|(_, id)| *id)
+        .collect();
+    assert_eq!(left, [2]);
+}
+
+#[test]
+fn a_confined_run_outlives_its_slots_code_and_is_found_again_by_its_name() {
+    let processes = Processes::new(ready(), 1);
+    let (run, mut stop) = confining(1);
+    processes.confining().insert(("compute".into(), 7), run);
+    processes.let_go(&BTreeSet::from([1]));
+    let waiting = stop.try_recv();
+    assert!(matches!(waiting, Err(oneshot::error::TryRecvError::Empty)));
+    let held = processes.held("compute", "run-1").unwrap();
+    assert_eq!((held.id, held.log), (7, Some("log".to_owned())));
+    assert!(processes.held("compute", "run-2").is_none());
+    assert!(processes.held("files", "run-1").is_none());
+}
+
+#[test]
+fn a_run_let_go_or_ended_is_held_by_its_name_no_more() {
+    let processes = Processes::new(ready(), 1);
+    let (gone, _gone_stop) = confining(1);
+    let (ended, _ended_stop) = confining(2);
+    processes.confining().insert(("compute".into(), 1), gone);
+    processes.confining().insert(("compute".into(), 2), ended);
+    processes.let_go(&BTreeSet::from([2]));
+    processes.confining().remove(&("compute".into(), 2));
+    assert!(processes.held("compute", "run-1").is_none());
+    assert!(processes.held("compute", "run-2").is_none());
+    assert!(processes.confining().named.is_empty());
+}
+
+#[test]
+fn a_name_already_confined_is_refused_to_a_second_run_of_the_same_program() {
+    let processes = Processes::new(ready(), 1);
+    let (run, _stop) = confining(1);
+    processes.confining().insert(("compute".into(), 7), run);
+    let refused = processes.confining().free("compute", "run-1").unwrap_err();
+    assert_eq!(refused.reason, reason::WRONG_STATE);
+    assert!(processes.confining().free("files", "run-1").is_ok());
+    assert!(processes.confining().free("compute", "run-2").is_ok());
+}
+
+#[tokio::test]
+async fn a_halo_finds_the_runs_kept_in_their_folders_once_and_clears_what_no_one_claimed() {
+    let processes = Processes::new(ready(), 1);
+    let root = tempfile::tempdir().unwrap();
+    let runs = root.path().join("runs");
+    let kept = run_kept_at(&runs, "7-1");
+    let unclaimed = run_kept_at(&runs, "7-2");
+    std::fs::write(unclaimed.join(UNCLAIMED), []).unwrap();
+    let unread = runs.join("7-3");
+    std::fs::create_dir_all(unread.join("work")).unwrap();
+    let opened = processes
+        .cache_with_kept_runs("compute", root.path(), Cache::copying)
+        .await;
+    assert!(opened.is_ok());
+    assert!(
+        kept.join(UNCLAIMED).exists(),
+        "a run found waits for its name"
+    );
+    assert!(
+        !unclaimed.exists(),
+        "a run no one claimed since the last start goes"
+    );
+    assert!(!unread.exists(), "a folder whose ask does not read goes");
+    let since = runs.join("8-1");
+    std::fs::create_dir_all(&since).unwrap();
+    let reopened = processes
+        .cache_with_kept_runs("compute", root.path(), Cache::copying)
+        .await;
+    assert!(reopened.is_ok());
+    assert!(since.exists(), "a run started since keeps its folder");
+}
+
+#[tokio::test]
+async fn a_run_kept_in_its_folder_is_taken_up_by_its_name_once_and_held_from_then_on() {
+    let processes = Processes::new(ready(), 1);
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join(COMPUTE);
+    let folder = run_kept_at(&root.join("runs"), "7-1");
+    let opened = processes
+        .cache_with_kept_runs("compute", &root, Cache::copying)
+        .await;
+    assert!(opened.is_ok());
+    let taken = processes.taken_up("compute", 1, dir.path(), talk(), "7-1");
+    let taken = taken.await.unwrap().unwrap();
+    assert_eq!(taken.log, Some(folder.join("log").display().to_string()));
+    assert!(!folder.join(UNCLAIMED).exists());
+    let again = processes.held_named("compute", 1, dir.path(), talk(), "7-1");
+    assert_eq!(again.await.unwrap().map(|held| held.id), Some(taken.id));
+    let unknown = processes.held_named("compute", 1, dir.path(), talk(), "7-2");
+    assert!(unknown.await.unwrap().is_none());
+}
+
+#[derive(Clone)]
+struct Gate {
+    at: PathBuf,
+    opens: Arc<AtomicU64>,
+    entered: tokio::sync::mpsc::UnboundedSender<()>,
+    released: Arc<Mutex<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl Gate {
+    fn opener(&self) -> impl FnOnce() -> Result<Cache, String> + Send + 'static {
+        let gate = self.clone();
+        move || {
+            gate.opens.fetch_add(1, Ordering::Relaxed);
+            let _ = gate.entered.send(());
+            let released = gate.released.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = released.recv();
+            Cache::copying(&gate.at, &[])
+        }
+    }
+}
+
+async fn status_answered() -> String {
+    tokio::spawn(async { "ok".to_owned() }).await.unwrap()
+}
+
+#[tokio::test]
+async fn status_answers_while_a_burst_of_runs_waits_on_the_cache_one_of_them_opens() {
+    let processes = Processes::new(ready(), 1);
+    let root = tempfile::tempdir().unwrap();
+    let (entered, mut opening) = tokio::sync::mpsc::unbounded_channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let gate = Gate {
+        at: root.path().join("cache"),
+        opens: Arc::new(AtomicU64::new(0)),
+        entered,
+        released: Arc::new(Mutex::new(released)),
+    };
+    let burst: Vec<_> = (0..8)
+        .map(|_| {
+            let processes = processes.clone();
+            let open = gate.opener();
+            tokio::spawn(async move { processes.cache("compute", open).await })
+        })
+        .collect();
+    opening.recv().await.unwrap();
+    assert_eq!(status_answered().await, "ok");
+    assert!(burst.iter().all(|run| !run.is_finished()));
+    release.send(()).unwrap();
+    let mut caches = Vec::new();
+    for run in burst {
+        caches.push(run.await.unwrap().unwrap());
+    }
+    assert!(caches.iter().all(|cache| Arc::ptr_eq(cache, &caches[0])));
+    assert_eq!(gate.opens.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn ids_count_on_from_the_last_one_given_in_the_folder_whatever_halo_gave_it() {
+    let dir = tempfile::tempdir().unwrap();
+    command_folder(dir.path(), 4, None);
+    assert_eq!(Processes::new(ready(), 1).numbered(dir.path()).unwrap(), 5);
+    std::fs::remove_dir_all(dir.path().join(KEPT)).unwrap();
+    assert_eq!(Processes::new(ready(), 1).numbered(dir.path()).unwrap(), 6);
+}
+
+#[tokio::test]
+async fn letting_a_placement_go_stops_and_clears_the_commands_it_started_and_keeps_the_others() {
+    let (dir, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let gone = command_kept(dir.path(), 1, None, &["/bin/sleep", "100000"]);
+    let stays = command_kept(other.path(), 2, None, &["/bin/sleep", "100000"]);
+    let processes = Processes::new(ready(), 1);
+    processes
+        .commands_found("workspace", 1, dir.path())
+        .await
+        .unwrap();
+    processes
+        .commands_found("shell", 2, other.path())
+        .await
+        .unwrap();
+    for clearing in processes.let_go(&BTreeSet::from([2])) {
+        clearing.await.unwrap();
+    }
+    gone.join().unwrap();
+    assert!(!dir.path().join(KEPT).join("1").exists());
+    let held: Vec<Key> = processes.commands().runs.keys().cloned().collect();
+    assert_eq!(held, [("shell".to_owned(), 2)]);
+    assert!(processes.stop("shell", 2, None).await.unwrap().stopped);
+    stays.join().unwrap();
+}
+
+#[tokio::test]
+async fn a_halo_stops_and_clears_what_unplaced_folders_kept_first_then_what_leaves_since() {
+    let root = tempfile::tempdir().unwrap();
+    let (left, stays) = (root.path().join("left"), root.path().join("stays"));
+    let running = command_kept(&left, 1, None, &["/bin/sleep", "100000"]);
+    let run = run_kept_at(&left.join(COMPUTE).join("runs"), "r-1");
+    let kept = command_folder(&stays, 2, None);
+    let logs = tempfile::tempdir().unwrap();
+    let (old, own) = (logs.path().join("1796"), logs.path().join("stays"));
+    for folder in [&old, &own] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    let processes = Processes::new(ready(), 1);
+    let placed = BTreeSet::from([stays.clone()]);
+    let first = processes.unplaced_cleared(root.path(), logs.path(), placed);
+    for clearing in first.await.unwrap() {
+        clearing.await.unwrap();
+    }
+    running.join().unwrap();
+    assert!(!left.join(KEPT).join("1").exists() && !run.exists());
+    assert!(kept.exists(), "a placed folder keeps what it kept");
+    assert!(!old.exists(), "logs that name no placement's folder go");
+    assert!(own.exists(), "a placement's own logs stay");
+    let since = processes
+        .unplaced_cleared(root.path(), logs.path(), BTreeSet::new())
+        .await
+        .unwrap();
+    for clearing in since {
+        clearing.await.unwrap();
+    }
+    assert!(!kept.exists(), "a folder that leaves since is cleared");
+}

@@ -988,6 +988,10 @@ fn main() -> std::process::ExitCode {
     if let Some(code) = git_remote_duck::helped() {
         return code;
     }
+    let verb = std::env::args_os().nth(1);
+    if verb.as_deref() == Some(std::ffi::OsStr::new(halo_node::KEEP)) {
+        return halo_node::keep();
+    }
     raise_open_file_limit();
     let cli = Cli::parse();
     if let Err(error) = execute(cli) {

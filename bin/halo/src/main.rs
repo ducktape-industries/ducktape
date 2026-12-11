@@ -138,6 +138,10 @@ fn main() -> ExitCode {
         return code;
     }
     let verb = std::env::args_os().nth(1);
+    let keeps_a_run = verb.as_deref() == Some(OsStr::new(halo_node::KEEP));
+    if keeps_a_run {
+        return halo_node::keep();
+    }
     let done = match verb.as_deref().and_then(OsStr::to_str) {
         Some("confine") => {
             confined(Confine::parse_from(std::env::args_os().skip(1))).map_err(Ended::from)
@@ -338,6 +342,34 @@ fn said(error: impl std::fmt::Display) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn enter_hands_on_every_word_after_its_first_split_a_keepers_own_split_included() {
+        let line = [
+            "enter",
+            "--procs",
+            "/c/runs/cgroup.procs",
+            "--oom",
+            "/proc/self/oom_score_adj",
+            "--",
+            "/proc/self/exe",
+            "keep",
+            "/w/runs/r",
+            "run",
+            "--",
+            "/opt/bwrap",
+            "--unshare-pid",
+        ];
+        let asked = Enter::parse_from(line);
+        let words: Vec<&str> = asked
+            .command
+            .iter()
+            .filter_map(|word| word.to_str())
+            .collect();
+        assert_eq!(words, line[6..]);
+        assert_eq!(asked.procs, PathBuf::from("/c/runs/cgroup.procs"));
+    }
 
     #[test]
     fn a_lost_endpoint_exits_apart_from_every_other_end() {

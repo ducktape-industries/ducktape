@@ -22,7 +22,7 @@ pub use light::{LightNode, Patience, Seek, Sought};
 pub const LISTED: &str = node_client::wire::route::LISTED;
 #[cfg(target_os = "macos")]
 pub use placed::helped;
-pub use placed::{Captured, Desktop, FILE_CHILD, answer_confined, confine, enter};
+pub use placed::{Captured, Desktop, FILE_CHILD, KEEP, answer_confined, confine, enter, keep};
 pub use tunnel::Tunnel;
 
 #[derive(Debug, thiserror::Error)]

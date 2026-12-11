@@ -7,6 +7,7 @@ mod state;
 pub use compute::cgroup::enter;
 #[cfg(target_os = "macos")]
 pub use compute::helped;
+pub use compute::keep::{VERB as KEEP, keep};
 pub(crate) use compute::ready::checked;
 pub use compute::wrap::confine;
 pub use desktop::{Captured, Desktop};
@@ -344,6 +345,7 @@ impl Host {
             }
         }
         let kept = runs_kept(&self.accepts, &listed, proven == Reconciled::Current);
+        let placed = placed_folders(&self.home, &self.accepts, &listed);
         for (
             program,
             Slotted {
@@ -413,7 +415,23 @@ impl Host {
             self.running.insert(program, placed);
         }
         if let Some(kept) = kept {
-            self.served.processes.let_go(&kept);
+            let processes = &self.served.processes;
+            let cleared = match placed {
+                Ok((root, placed)) => (processes
+                    .unplaced_cleared(&root, &self.served.logs, placed)
+                    .await)
+                    .map(drop),
+                Err(error) => Err(error.to_string()),
+            };
+            if let Err(why) = cleared {
+                tracing::warn!(
+                    target: TARGET,
+                    event = "unplaced_uncleared",
+                    %why,
+                    "what slots no longer placed here kept was not cleared; the halo tries again on the next head"
+                );
+            }
+            let _ = processes.let_go(&kept);
         }
         Ok(settled(proven, unloaded))
     }
@@ -711,6 +729,22 @@ fn runs_kept(
         .filter(|slotted| unaccepted(accepts, &slotted.placement).is_empty())
         .map(|slotted| slotted.placement.id);
     current.then(|| accepted.collect())
+}
+
+fn placed_folders(
+    home: &Path,
+    accepts: &[Capability],
+    listed: &BTreeMap<String, Slotted>,
+) -> std::io::Result<(PathBuf, BTreeSet<PathBuf>)> {
+    let root = std::path::absolute(home.join(FOLDERS))?;
+    let placed = (listed.values())
+        .filter(|slotted| unaccepted(accepts, &slotted.placement).is_empty())
+        .map(|slotted| {
+            let placement = &slotted.placement;
+            folder(home, &placement.program, placement.folder.as_deref())
+        })
+        .collect::<std::io::Result<_>>()?;
+    Ok((root, placed))
 }
 
 fn settled(proven: Reconciled, unloaded: bool) -> Reconciled {

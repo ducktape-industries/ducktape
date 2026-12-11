@@ -1,6 +1,6 @@
 //! A shell's reach (`Scope`): its own folder under the placement's, the paths opened to it, its
 //! background logs and the computer's system folders; what it runs is confined to those rules,
-//! its commands and the child of this program that answers its file asks alike.
+//! its commands (by their keepers) and the child of this program that answers its file asks alike.
 #[cfg(test)]
 mod tests;
 
@@ -15,6 +15,7 @@ use abi::{Refusal, reason};
 use sandbox::{Net, Rules};
 use tokio::process::Command;
 
+use super::compute::keep::Within;
 use super::secrets::SECRETS;
 
 const KEPT_ENV: [&str; 2] = ["PATH", "LANG"];
@@ -128,14 +129,20 @@ fn confined<A: AsRef<OsStr>>(
     args: &[A],
 ) -> Result<Command, Refusal> {
     let made = rules.confined().map(|confined| confined.command(program));
-    commanded(made.map_err(|why| why.to_string()), folder, args)
+    let mut command = Command::from(commanded(
+        made.map_err(|why| why.to_string()),
+        folder,
+        args,
+    )?);
+    command.process_group(0);
+    Ok(command)
 }
 
 fn commanded<A: AsRef<OsStr>>(
     made: Result<std::process::Command, String>,
     folder: &Path,
     args: &[A],
-) -> Result<Command, Refusal> {
+) -> Result<std::process::Command, Refusal> {
     let mut command = made.map_err(|why| {
         Refusal::new(
             reason::WRONG_STATE,
@@ -154,8 +161,6 @@ fn commanded<A: AsRef<OsStr>>(
         .args(args)
         .current_dir(folder)
         .stdin(Stdio::null());
-    let mut command = Command::from(command);
-    command.process_group(0);
     Ok(command)
 }
 
@@ -173,6 +178,15 @@ impl Scoped {
             return Err(invalid("a command names its program first".into()));
         };
         confined(&self.rules, &self.folder, Path::new(program), args)
+    }
+
+    pub(crate) fn keeper(&self, image: &Path) -> Result<(std::process::Command, Within), Refusal> {
+        let keeper = commanded::<&str>(Ok(std::process::Command::new(image)), &self.folder, &[])?;
+        let within = Within {
+            read: self.rules.read.clone(),
+            write: self.rules.write.clone(),
+        };
+        Ok((keeper, within))
     }
 
     pub(crate) fn answering(&self, exe: &Path, verb: &str) -> Result<Command, Refusal> {

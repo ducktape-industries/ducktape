@@ -1,0 +1,967 @@
+//! A kept command's keeper: its parent in a session of its own, so the command lives on when the
+//! halo that started it goes. It holds its folder's lock for its life, writes the command's output
+//! as its keeping says, takes a stop through the folder's FIFO and leaves the command's end there.
+use std::ffi::{CString, OsStr, OsString};
+use std::fs::File;
+use std::io::{self, Read as _};
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::SystemTime;
+
+use rustix::fs::{FlockOperation, Mode, OFlags};
+use serde::{Deserialize, Serialize};
+use tokio::sync::oneshot;
+
+use super::cgroup::OOM_SCORE_ADJ;
+use super::decide::{End, Ending};
+
+pub const VERB: &str = "keep";
+pub const IMAGE: &str = "image";
+const LOCK: &str = "keeper.lock";
+const STOP: &str = "stop";
+const END: &str = "end";
+const END_WRITING: &str = "end.new";
+const LOG: &str = "log";
+const OUT: &str = "stdout";
+const ERR: &str = "stderr";
+const RUN: &str = "run";
+const LOGGED: &str = "log";
+const ANSWERED: &str = "answer";
+const HELPED: &str = "helped";
+const WITHIN: &str = "--within";
+const READ: &str = "--read";
+const WRITE: &str = "--write";
+const PID: &str = "pid";
+const SELF_IMAGE: &str = "/proc/self/exe";
+const LOCK_FD: RawFd = 3;
+const STOP_FD: RawFd = 4;
+const HANDED_ABOVE: RawFd = 10;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Kept {
+    Exited {
+        code: Option<i32>,
+        signal: Option<i32>,
+        stopped: bool,
+    },
+    Unstarted(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Keeping {
+    Run,
+    Helped,
+    Logged(PathBuf),
+    Answered,
+}
+
+impl Keeping {
+    fn args(&self) -> Vec<OsString> {
+        match self {
+            Keeping::Run => vec![RUN.into()],
+            Keeping::Helped => vec![HELPED.into()],
+            Keeping::Logged(log) => vec![LOGGED.into(), log.into()],
+            Keeping::Answered => vec![ANSWERED.into()],
+        }
+    }
+
+    fn read(args: &mut impl Iterator<Item = OsString>) -> Result<Keeping, String> {
+        let how = args.next().ok_or("the keeper is told no keeping")?;
+        match how.to_str() {
+            Some(RUN) => Ok(Keeping::Run),
+            Some(HELPED) => Ok(Keeping::Helped),
+            Some(ANSWERED) => Ok(Keeping::Answered),
+            Some(LOGGED) => (args.next().map(|log| Keeping::Logged(PathBuf::from(log))))
+                .ok_or_else(|| "the keeper is told to log nowhere".to_owned()),
+            _ => Err(format!("{} is no keeping", how.to_string_lossy())),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Within {
+    pub read: Vec<PathBuf>,
+    pub write: Vec<PathBuf>,
+}
+
+impl Within {
+    fn args(&self) -> Vec<OsString> {
+        let mut args = vec![OsString::from(WITHIN)];
+        for path in &self.read {
+            args.extend([OsString::from(READ), path.into()]);
+        }
+        for path in &self.write {
+            args.extend([OsString::from(WRITE), path.into()]);
+        }
+        args
+    }
+
+    fn command(self, program: &OsStr) -> Result<Command, String> {
+        let rules = sandbox::Rules {
+            read: self.read,
+            write: self.write,
+            net: sandbox::Net::Host,
+        };
+        let confined = (rules.confined())
+            .map_err(|refused| format!("this computer confines no shell: {refused}"))?;
+        Ok(confined.command(program))
+    }
+}
+
+pub struct Handed {
+    lock: OwnedFd,
+    stop: OwnedFd,
+}
+
+enum Stopper {
+    Group(u32),
+    Stdin(std::process::ChildStdin),
+}
+
+#[cfg(target_os = "linux")]
+pub fn own_image() -> io::Result<PathBuf> {
+    Ok(PathBuf::from(format!("/proc/{}/exe", std::process::id())))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn own_image() -> io::Result<PathBuf> {
+    std::env::current_exe()
+}
+
+pub fn handed(folder: &Path) -> io::Result<Handed> {
+    let lock =
+        (File::options().create(true).truncate(false).write(true)).open(folder.join(LOCK))?;
+    rustix::fs::flock(&lock, FlockOperation::NonBlockingLockExclusive)?;
+    removed_if_there(&folder.join(END))?;
+    removed_if_there(&folder.join(PID))?;
+    let stop = folder.join(STOP);
+    removed_if_there(&stop)?;
+    let named = CString::new(stop.as_os_str().as_bytes()).map_err(io::Error::other)?;
+    // SAFETY: named is a NUL-terminated path that outlives the call.
+    let made = unsafe { libc::mkfifo(named.as_ptr(), 0o600) };
+    if made != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let stop = rustix::fs::open(&stop, OFlags::RDWR | OFlags::CLOEXEC, Mode::empty())?;
+    Ok(Handed {
+        lock: lock.into(),
+        stop,
+    })
+}
+
+fn removed_if_there(at: &Path) -> io::Result<()> {
+    match std::fs::remove_file(at) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        done => done,
+    }
+}
+
+pub fn launched(
+    folder: &Path,
+    command: &Command,
+    keeping: &Keeping,
+    runs: Option<&Path>,
+) -> Result<(), String> {
+    let image =
+        own_image().map_err(|error| format!("this halo's own program is not found: {error}"))?;
+    let mut keeper = keeper(&image, command);
+    if let Some(procs) = runs {
+        entering(&mut keeper, procs);
+    }
+    let argv: Vec<OsString> = std::iter::once(command.get_program())
+        .chain(command.get_args())
+        .map(ToOwned::to_owned)
+        .collect();
+    let handed = handed(folder)
+        .map_err(|error| format!("the run's folder hands its keeper nothing: {error}"))?;
+    told(&mut keeper, folder, keeping, None, &argv);
+    started(keeper, &handed, keeping, None)
+        .map_err(|error| format!("the run's keeper does not start: {error}"))
+}
+
+pub fn kept_launched(
+    folder: &Path,
+    keeping: &Keeping,
+    mut keeper: Command,
+    within: Option<&Within>,
+    argv: &[OsString],
+) -> Result<u32, String> {
+    let unstarted = |error: io::Error| format!("the command's keeper does not start: {error}");
+    let handed = handed(folder)
+        .map_err(|error| format!("the command's folder hands its keeper nothing: {error}"))?;
+    told(&mut keeper, folder, keeping, within, argv);
+    let (mut heard, report) = io::pipe().map_err(unstarted)?;
+    started(keeper, &handed, keeping, Some(report)).map_err(unstarted)?;
+    drop(handed);
+    let mut said = Vec::new();
+    heard.read_to_end(&mut said).map_err(unstarted)?;
+    match pid(folder) {
+        Some(pid) => Ok(pid),
+        None => Err(match ended(folder) {
+            Ok(Kept::Unstarted(why)) => why,
+            Ok(Kept::Exited { .. }) => "the command's keeper showed no command".to_owned(),
+            Err(why) => why,
+        }),
+    }
+}
+
+pub fn entering(keeper: &mut Command, procs: &Path) {
+    keeper.arg("enter").arg("--procs").arg(procs);
+    keeper
+        .arg("--oom")
+        .arg(OOM_SCORE_ADJ)
+        .arg("--")
+        .arg(SELF_IMAGE);
+}
+
+fn keeper(image: &Path, command: &Command) -> Command {
+    let mut keeper = Command::new(image);
+    keeper.env_clear();
+    keeper.envs((command.get_envs()).filter_map(|(name, value)| Some((name, value?))));
+    if let Some(dir) = command.get_current_dir() {
+        keeper.current_dir(dir);
+    }
+    keeper
+}
+
+fn told(
+    keeper: &mut Command,
+    folder: &Path,
+    keeping: &Keeping,
+    within: Option<&Within>,
+    argv: &[OsString],
+) {
+    keeper.arg(VERB).arg(folder).args(keeping.args());
+    keeper.args(within.map(Within::args).unwrap_or_default());
+    keeper.arg("--").args(argv);
+    keeper
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+}
+
+fn started(
+    mut keeper: Command,
+    handed: &Handed,
+    keeping: &Keeping,
+    report: Option<io::PipeWriter>,
+) -> io::Result<()> {
+    if let Some(report) = report {
+        keeper.stdout(report);
+    }
+    let lock = rustix::io::fcntl_dupfd_cloexec(&handed.lock, HANDED_ABOVE)?;
+    let stop = rustix::io::fcntl_dupfd_cloexec(&handed.stop, HANDED_ABOVE)?;
+    let (lock_at, stop_at) = (lock.as_raw_fd(), stop.as_raw_fd());
+    let private = matches!(keeping, Keeping::Run | Keeping::Helped);
+    // SAFETY: the hook calls only setsid, umask and dup2, which are async-signal-safe.
+    unsafe {
+        keeper.pre_exec(move || {
+            let apart = libc::setsid() >= 0;
+            if private {
+                libc::umask(0o077);
+            }
+            let lock_handed = libc::dup2(lock_at, LOCK_FD) == LOCK_FD;
+            let stop_handed = libc::dup2(stop_at, STOP_FD) == STOP_FD;
+            let handed = apart & lock_handed & stop_handed;
+            match handed {
+                true => Ok(()),
+                false => Err(io::Error::last_os_error()),
+            }
+        });
+    }
+    let mut child = tokio::process::Command::from(keeper).spawn()?;
+    tokio::spawn(async move {
+        let _ = child.wait().await;
+    });
+    Ok(())
+}
+
+pub fn keep() -> ExitCode {
+    // SAFETY: the halo that starts a keeper hands it fds 3 and 4 and nothing else owns them here.
+    let handed = unsafe {
+        Handed {
+            lock: OwnedFd::from_raw_fd(LOCK_FD),
+            stop: OwnedFd::from_raw_fd(STOP_FD),
+        }
+    };
+    let report = reporting();
+    let Ok((folder, keeping, within, command)) = asked(std::env::args_os().skip(2)) else {
+        return ExitCode::from(2);
+    };
+    let Some((program, args)) = command.split_first() else {
+        return ExitCode::from(2);
+    };
+    let made = match within {
+        Some(within) => within.command(program),
+        None => Ok(Command::new(program)),
+    };
+    let mut run = match made {
+        Ok(run) => run,
+        Err(why) => {
+            let _ = written(&folder, &Kept::Unstarted(why));
+            drop((handed, report));
+            return ExitCode::from(1);
+        }
+    };
+    run.args(args);
+    match kept(&folder, &keeping, run, handed, report) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(_) => ExitCode::from(1),
+    }
+}
+
+type Asked = (PathBuf, Keeping, Option<Within>, Vec<OsString>);
+
+fn asked(args: impl IntoIterator<Item = OsString>) -> Result<Asked, String> {
+    let mut args = args.into_iter();
+    let folder = args.next().ok_or("the keeper names no folder")?;
+    let keeping = Keeping::read(&mut args)?;
+    let mut within: Option<Within> = None;
+    loop {
+        let arg = args.next().ok_or("the keeper names no command")?;
+        let reading = match arg.to_str() {
+            Some("--") => break,
+            Some(WITHIN) => {
+                within = Some(Within::default());
+                continue;
+            }
+            Some(READ) => true,
+            Some(WRITE) => false,
+            _ => {
+                let said = arg.to_string_lossy();
+                return Err(format!("{said} is no argument of the keeper"));
+            }
+        };
+        let path = PathBuf::from(args.next().ok_or("the keeper names a reach with no path")?);
+        let reach = within
+            .as_mut()
+            .ok_or("the keeper names a reach outside --within")?;
+        match reading {
+            true => reach.read.push(path),
+            false => reach.write.push(path),
+        }
+    }
+    let command: Vec<OsString> = args.collect();
+    match command.is_empty() {
+        true => Err("the keeper names no command".to_owned()),
+        false => Ok((PathBuf::from(folder), keeping, within, command)),
+    }
+}
+
+fn reporting() -> Option<OwnedFd> {
+    // SAFETY: fd 1 is the stdout the halo handed this keeper, and F_DUPFD_CLOEXEC only copies it.
+    let report = unsafe { libc::fcntl(libc::STDOUT_FILENO, libc::F_DUPFD_CLOEXEC, HANDED_ABOVE) };
+    let null = File::options().write(true).open("/dev/null");
+    // SAFETY: fd 1 is replaced by /dev/null, or closed, so the copy alone holds what it named.
+    unsafe {
+        match &null {
+            Ok(null) => libc::dup2(null.as_raw_fd(), libc::STDOUT_FILENO),
+            Err(_) => libc::close(libc::STDOUT_FILENO),
+        };
+    }
+    // SAFETY: report is the descriptor fcntl just made, owned by nothing else.
+    (report >= 0).then(|| unsafe { OwnedFd::from_raw_fd(report) })
+}
+
+fn shown(folder: &Path, pid: u32, report: Option<OwnedFd>) {
+    let _ = std::fs::write(folder.join(PID), pid.to_string());
+    drop(report);
+}
+
+pub fn pid(folder: &Path) -> Option<u32> {
+    std::fs::read_to_string(folder.join(PID))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+pub fn kept(
+    folder: &Path,
+    keeping: &Keeping,
+    run: Command,
+    handed: Handed,
+    report: Option<OwnedFd>,
+) -> io::Result<()> {
+    let Handed { lock, stop } = handed;
+    rustix::io::fcntl_setfd(&lock, rustix::io::FdFlags::CLOEXEC)?;
+    rustix::io::fcntl_setfd(&stop, rustix::io::FdFlags::CLOEXEC)?;
+    let kept = imaged(folder)
+        .map_err(|error| format!("the keeper's own program is not shown to the run: {error}"))
+        .and_then(|()| ran(folder, keeping, run, stop, report))
+        .unwrap_or_else(Kept::Unstarted);
+    let written = written(folder, &kept);
+    drop(lock);
+    written
+}
+
+#[cfg(target_os = "linux")]
+fn imaged(folder: &Path) -> io::Result<()> {
+    let link = folder.join(IMAGE);
+    removed_if_there(&link)?;
+    std::os::unix::fs::symlink(own_image()?, link)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn imaged(_: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+fn ran(
+    folder: &Path,
+    keeping: &Keeping,
+    mut run: Command,
+    stop: OwnedFd,
+    report: Option<OwnedFd>,
+) -> Result<Kept, String> {
+    let program = run.get_program().to_string_lossy().into_owned();
+    match keeping {
+        Keeping::Helped => run.stdin(Stdio::piped()),
+        Keeping::Run | Keeping::Logged(_) | Keeping::Answered => run.stdin(Stdio::null()),
+    };
+    let stamped = output(folder, keeping, &mut run)?;
+    match keeping {
+        Keeping::Run | Keeping::Helped => super::group::own_group(&mut run),
+        Keeping::Logged(_) | Keeping::Answered => super::group::command_group(&mut run),
+    }
+    let spawned = run.spawn();
+    drop(run);
+    let mut child = spawned.map_err(|error| format!("{program} does not start: {error}"))?;
+    shown(folder, child.id(), report);
+    let stamping = stamped.map(|(reader, log)| {
+        std::thread::spawn(move || super::log::stamping(reader, log, SystemTime::now))
+    });
+    let stopped = Arc::new(AtomicBool::new(false));
+    let stopper = stopper(keeping, &mut child);
+    let heard = stopped.clone();
+    std::thread::spawn(move || stop_heard(stop, stopper, &heard));
+    let status = child.wait();
+    let clears_group = *keeping == Keeping::Run;
+    if clears_group {
+        let _ = super::group::kill_group(child.id());
+    }
+    if let Some(stamping) = stamping {
+        let _ = stamping.join();
+    }
+    let status = status.map_err(|error| format!("the command was not waited on: {error}"))?;
+    Ok(Kept::Exited {
+        code: status.code(),
+        signal: status.signal(),
+        stopped: stopped.load(Ordering::SeqCst),
+    })
+}
+
+fn output(
+    folder: &Path,
+    keeping: &Keeping,
+    run: &mut Command,
+) -> Result<Option<(io::PipeReader, File)>, String> {
+    let unopened = |error: io::Error| format!("the command's output does not open: {error}");
+    let appended = |at: &Path| File::options().append(true).create(true).open(at);
+    match keeping {
+        Keeping::Run | Keeping::Helped => {
+            let log = appended(folder.join(LOG).as_path()).map_err(unopened)?;
+            let (reader, writer) = io::pipe().map_err(unopened)?;
+            let output = writer.try_clone().map_err(unopened)?;
+            run.stdout(output).stderr(writer);
+            Ok(Some((reader, log)))
+        }
+        Keeping::Logged(log) => {
+            let log = appended(log.as_path()).map_err(unopened)?;
+            let output = log.try_clone().map_err(unopened)?;
+            run.stdout(output).stderr(log);
+            Ok(None)
+        }
+        Keeping::Answered => {
+            let out = File::create(folder.join(OUT)).map_err(unopened)?;
+            let err = File::create(folder.join(ERR)).map_err(unopened)?;
+            run.stdout(out).stderr(err);
+            Ok(None)
+        }
+    }
+}
+
+fn stopper(keeping: &Keeping, child: &mut std::process::Child) -> Stopper {
+    match (keeping, child.stdin.take()) {
+        (Keeping::Helped, Some(stdin)) => Stopper::Stdin(stdin),
+        _ => Stopper::Group(child.id()),
+    }
+}
+
+fn stop_heard(stop: OwnedFd, stopper: Stopper, stopped: &AtomicBool) {
+    let mut asked = [0u8; 1];
+    let heard = File::from(stop).read(&mut asked).is_ok_and(|read| read > 0);
+    if !heard {
+        return;
+    }
+    stopped.store(true, Ordering::SeqCst);
+    match stopper {
+        Stopper::Group(pid) => {
+            let _ = super::group::kill_group(pid);
+        }
+        Stopper::Stdin(stdin) => drop(stdin),
+    }
+}
+
+fn written(folder: &Path, kept: &Kept) -> io::Result<()> {
+    let text = serde_json::to_vec(kept).map_err(io::Error::other)?;
+    let writing = folder.join(END_WRITING);
+    std::fs::write(&writing, text)?;
+    std::fs::rename(&writing, folder.join(END))
+}
+
+pub fn stop(folder: &Path) -> io::Result<()> {
+    let flags = OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    match rustix::fs::open(folder.join(STOP), flags, Mode::empty()) {
+        Ok(fifo) => rustix::io::write(&fifo, &[1])
+            .map(drop)
+            .map_err(io::Error::from),
+        Err(rustix::io::Errno::NXIO | rustix::io::Errno::NOENT) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub fn ended(folder: &Path) -> Result<Kept, String> {
+    let lock = File::open(folder.join(LOCK))
+        .map_err(|error| format!("the command's keeper left no lock: {error}"))?;
+    gone(&lock).map_err(|error| format!("the command's keeper was not waited on: {error}"))?;
+    match std::fs::read(folder.join(END)) {
+        Ok(text) => serde_json::from_slice(&text)
+            .map_err(|error| format!("the command's end does not read: {error}")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Err("the command's keeper ended leaving no end, so the command was lost".to_owned())
+        }
+        Err(error) => Err(format!("the command's end was not read: {error}")),
+    }
+}
+
+pub fn running(folder: &Path) -> bool {
+    let Ok(lock) = File::open(folder.join(LOCK)) else {
+        return false;
+    };
+    let tried = rustix::fs::flock(&lock, FlockOperation::NonBlockingLockShared);
+    matches!(tried, Err(rustix::io::Errno::WOULDBLOCK))
+}
+
+pub fn answered(folder: &Path) -> io::Result<(Vec<u8>, Vec<u8>)> {
+    let read = |name: &str| match std::fs::read(folder.join(name)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        read => read,
+    };
+    Ok((read(OUT)?, read(ERR)?))
+}
+
+fn gone(lock: &File) -> io::Result<()> {
+    loop {
+        match rustix::fs::flock(lock, FlockOperation::LockShared) {
+            Err(rustix::io::Errno::INTR) => continue,
+            done => return done.map_err(io::Error::from),
+        }
+    }
+}
+
+pub fn apart<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> oneshot::Receiver<T> {
+    let (said, heard) = oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = said.send(work());
+    });
+    heard
+}
+
+pub async fn waited(folder: &Path, mut asked: oneshot::Receiver<Ending>) -> (End, Ending) {
+    let at = folder.to_path_buf();
+    let mut end = apart(move || ended(&at));
+    let (kept, ending) = tokio::select! {
+        kept = &mut end => (kept, Ending::Running),
+        heard = &mut asked => match heard {
+            Ok(ending) => {
+                let _ = stop(folder);
+                (end.await, ending)
+            }
+            Err(_) => (end.await, Ending::Running),
+        },
+    };
+    read(
+        kept.map_err(|error| error.to_string())
+            .and_then(|kept| kept),
+        ending,
+    )
+}
+
+fn read(kept: Result<Kept, String>, ending: Ending) -> (End, Ending) {
+    match kept {
+        Ok(Kept::Exited {
+            code: Some(code),
+            stopped,
+            ..
+        }) => (End::Exited(code), stopped_or(ending, stopped)),
+        Ok(Kept::Exited {
+            code: None,
+            stopped,
+            ..
+        }) => (End::Signalled, stopped_or(ending, stopped)),
+        Ok(Kept::Unstarted(why)) => (
+            End::Unwaited(format!("the run did not start: {why}")),
+            ending,
+        ),
+        Err(why) => (End::Unwaited(why), ending),
+    }
+}
+
+fn stopped_or(ending: Ending, stopped: bool) -> Ending {
+    match (ending, stopped) {
+        (Ending::Running, true) => Ending::Stopped,
+        (ending, _) => ending,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kept_in_turn(
+        folder: &Path,
+        keeping: Keeping,
+        command: &[&str],
+    ) -> std::thread::JoinHandle<()> {
+        let handed = handed(folder).unwrap();
+        let folder = folder.to_path_buf();
+        let mut run = Command::new(command[0]);
+        run.args(&command[1..]);
+        std::thread::spawn(move || kept(&folder, &keeping, run, handed, None).unwrap())
+    }
+
+    const SPEAKS: &[&str] = &["/bin/sh", "-c", "echo out; echo err >&2; exit 3"];
+
+    fn exited(code: i32) -> Kept {
+        Kept::Exited {
+            code: Some(code),
+            signal: None,
+            stopped: false,
+        }
+    }
+
+    #[test]
+    fn a_kept_run_leaves_its_end_and_output_in_its_folder_and_frees_its_lock_only_then() {
+        let dir = tempfile::tempdir().unwrap();
+        let keeper = kept_in_turn(dir.path(), Keeping::Run, SPEAKS);
+        let end = ended(dir.path()).unwrap();
+        keeper.join().unwrap();
+        assert_eq!(end, exited(3));
+        let log = std::fs::read_to_string(dir.path().join(LOG)).unwrap();
+        assert!(log.contains(" out\n"), "{log}");
+        assert!(log.contains(" err\n"), "{log}");
+    }
+
+    #[test]
+    fn an_answered_command_leaves_its_output_and_errors_apart_as_they_were_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let keeper = kept_in_turn(dir.path(), Keeping::Answered, SPEAKS);
+        let end = ended(dir.path()).unwrap();
+        keeper.join().unwrap();
+        assert_eq!(end, exited(3));
+        let (out, err) = answered(dir.path()).unwrap();
+        assert_eq!(
+            (out.as_slice(), err.as_slice()),
+            (&b"out\n"[..], &b"err\n"[..])
+        );
+    }
+
+    #[test]
+    fn a_logged_command_writes_its_output_as_it_was_written_into_the_log_it_is_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("7.log");
+        let keeper = kept_in_turn(dir.path(), Keeping::Logged(log.clone()), SPEAKS);
+        let end = ended(dir.path()).unwrap();
+        keeper.join().unwrap();
+        assert_eq!(end, exited(3));
+        let mut lines: Vec<String> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        lines.sort();
+        assert_eq!(lines, ["err", "out"]);
+        assert_eq!(answered(dir.path()).unwrap(), (Vec::new(), Vec::new()));
+    }
+
+    #[test]
+    fn a_stop_through_the_folder_ends_the_run_and_its_end_says_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let waits_for_ever: &[&str] = match super::super::System::THIS {
+            super::super::System::Mac => &["/bin/cat"],
+            _ => &["/bin/sleep", "100000"],
+        };
+        let keeper = kept_in_turn(dir.path(), Keeping::Run, waits_for_ever);
+        stop(dir.path()).unwrap();
+        let end = ended(dir.path()).unwrap();
+        keeper.join().unwrap();
+        assert!(matches!(end, Kept::Exited { stopped: true, .. }), "{end:?}");
+    }
+
+    #[test]
+    fn a_stop_through_the_folder_ends_a_command_and_its_end_says_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let keeper = kept_in_turn(dir.path(), Keeping::Answered, &["/bin/sleep", "100000"]);
+        stop(dir.path()).unwrap();
+        let end = ended(dir.path()).unwrap();
+        keeper.join().unwrap();
+        assert!(matches!(end, Kept::Exited { stopped: true, .. }), "{end:?}");
+    }
+
+    #[test]
+    fn a_command_that_does_not_start_leaves_its_reason_as_its_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let keeper = kept_in_turn(dir.path(), Keeping::Run, &["/nonexistent/program"]);
+        let end = ended(dir.path()).unwrap();
+        keeper.join().unwrap();
+        assert!(
+            matches!(&end, Kept::Unstarted(why) if why.contains("does not start")),
+            "{end:?}"
+        );
+        let read = read(Ok(end), Ending::Running);
+        assert!(
+            matches!(read, (End::Unwaited(_), Ending::Running)),
+            "{read:?}"
+        );
+    }
+
+    #[test]
+    fn a_folder_is_running_while_its_keeper_holds_it_and_no_longer() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!running(dir.path()));
+        let held = handed(dir.path()).unwrap();
+        assert!(running(dir.path()));
+        drop(held);
+        gone(&File::open(dir.path().join(LOCK)).unwrap()).unwrap();
+        assert!(!running(dir.path()));
+    }
+
+    #[test]
+    fn a_keeper_gone_without_an_end_reads_as_a_lost_run_and_a_stop_to_it_is_nothing_to_do() {
+        let dir = tempfile::tempdir().unwrap();
+        stop(dir.path()).unwrap();
+        drop(handed(dir.path()).unwrap());
+        stop(dir.path()).unwrap();
+        let lost = ended(dir.path()).unwrap_err();
+        assert!(lost.contains("lost"), "{lost}");
+    }
+
+    #[test]
+    fn a_folder_handed_again_refuses_while_its_keeper_holds_it_and_forgets_the_last_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = handed(dir.path()).unwrap();
+        assert!(handed(dir.path()).is_err());
+        written(dir.path(), &Kept::Unstarted("before".into())).unwrap();
+        drop(first);
+        drop(handed(dir.path()).unwrap());
+        assert!(!dir.path().join(END).exists());
+    }
+
+    #[test]
+    fn a_keepers_command_line_names_its_folder_its_keeping_then_the_command_env_and_folder() {
+        let mut command = Command::new("/opt/bwrap");
+        command
+            .arg("--unshare-pid")
+            .env_clear()
+            .env("A", "1")
+            .current_dir("/");
+        let mut keeper = keeper(Path::new("/proc/7/exe"), &command);
+        let argv = [
+            OsString::from("/opt/bwrap"),
+            OsString::from("--unshare-pid"),
+        ];
+        told(
+            &mut keeper,
+            Path::new("/w/runs/r"),
+            &Keeping::Run,
+            None,
+            &argv,
+        );
+        let line: Vec<String> = (keeper.get_args())
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(keeper.get_program(), "/proc/7/exe");
+        assert_eq!(
+            line,
+            [VERB, "/w/runs/r", RUN, "--", "/opt/bwrap", "--unshare-pid"]
+        );
+        let envs: Vec<_> = keeper.get_envs().collect();
+        assert_eq!(
+            envs,
+            [(std::ffi::OsStr::new("A"), Some(std::ffi::OsStr::new("1")))]
+        );
+        assert_eq!(keeper.get_current_dir(), Some(Path::new("/")));
+        let asked = asked(line.iter().skip(1).map(OsString::from)).unwrap();
+        assert_eq!(asked.0, PathBuf::from("/w/runs/r"));
+        assert_eq!(asked.1, Keeping::Run);
+        assert_eq!(asked.2, None);
+        assert_eq!(asked.3, argv);
+        assert!(super::asked(["/w".into(), "-x".into()]).is_err());
+        assert!(super::asked(["/w".into(), RUN.into(), "-x".into()]).is_err());
+    }
+
+    #[test]
+    fn each_keeping_reads_back_from_the_keepers_command_line_as_it_was_told() {
+        let keepings = [
+            Keeping::Run,
+            Keeping::Helped,
+            Keeping::Answered,
+            Keeping::Logged(PathBuf::from("/l/7.log")),
+        ];
+        for keeping in keepings {
+            let mut keeper = Command::new("/proc/7/exe");
+            let ls = [OsString::from("ls")];
+            told(&mut keeper, Path::new("/k"), &keeping, None, &ls);
+            let line = keeper.get_args().skip(1).map(ToOwned::to_owned);
+            let (_, read, _, _) = asked(line).unwrap();
+            assert_eq!(read, keeping);
+        }
+        let nowhere = asked(["/k".into(), LOGGED.into()]).unwrap_err();
+        assert!(nowhere.contains("nowhere"), "{nowhere}");
+    }
+
+    #[test]
+    fn a_run_ended_by_a_stop_an_earlier_halo_sent_reads_as_stopped() {
+        let stopped = Kept::Exited {
+            code: None,
+            signal: Some(9),
+            stopped: true,
+        };
+        assert_eq!(
+            read(Ok(stopped), Ending::Running),
+            (End::Signalled, Ending::Stopped)
+        );
+        assert_eq!(
+            read(Ok(exited(0)), Ending::Running),
+            (End::Exited(0), Ending::Running)
+        );
+        assert_eq!(
+            read(Ok(exited(0)), Ending::Dropped),
+            (End::Exited(0), Ending::Dropped)
+        );
+    }
+
+    #[test]
+    fn a_keeper_shows_its_commands_pid_in_its_folder_before_it_closes_its_report() {
+        use std::io::Read as _;
+        let dir = tempfile::tempdir().unwrap();
+        let handed = handed(dir.path()).unwrap();
+        let (mut heard, report) = io::pipe().unwrap();
+        let mut run = Command::new("/bin/sh");
+        run.args(["-c", "echo $$"]);
+        let folder = dir.path().to_path_buf();
+        let report = Some(OwnedFd::from(report));
+        let keeper = std::thread::spawn(move || {
+            kept(&folder, &Keeping::Answered, run, handed, report).unwrap()
+        });
+        let mut said = Vec::new();
+        heard.read_to_end(&mut said).unwrap();
+        let shown = pid(dir.path()).expect("the pid is shown before the report closes");
+        assert_eq!(ended(dir.path()).unwrap(), exited(0));
+        keeper.join().unwrap();
+        let (out, _) = answered(dir.path()).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap().trim(), shown.to_string());
+    }
+
+    #[test]
+    fn a_runs_keeper_enters_the_runs_cgroup_then_keeps_the_run_as_the_program_it_entered() {
+        let mut keeper = Command::new("/proc/7/exe");
+        entering(&mut keeper, Path::new("/c/runs/cgroup.procs"));
+        let argv = [OsString::from("/opt/bwrap")];
+        told(
+            &mut keeper,
+            Path::new("/w/runs/r"),
+            &Keeping::Run,
+            None,
+            &argv,
+        );
+        let line: Vec<String> = (keeper.get_args())
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let entered = [
+            "enter",
+            "--procs",
+            "/c/runs/cgroup.procs",
+            "--oom",
+            OOM_SCORE_ADJ,
+            "--",
+            SELF_IMAGE,
+        ];
+        assert_eq!(line[..entered.len()], entered);
+        assert_eq!(
+            line[entered.len()..],
+            [VERB, "/w/runs/r", RUN, "--", "/opt/bwrap"]
+        );
+    }
+
+    #[test]
+    fn a_keeper_reads_back_the_reach_it_confines_its_command_to_and_none_where_told_none() {
+        let within = Within {
+            read: vec![PathBuf::from("/usr"), PathBuf::from("/l/w")],
+            write: vec![PathBuf::from("/w/21")],
+        };
+        let argv = [OsString::from("sh")];
+        let mut keeper = Command::new("/proc/7/exe");
+        told(
+            &mut keeper,
+            Path::new("/k"),
+            &Keeping::Answered,
+            Some(&within),
+            &argv,
+        );
+        let line = keeper.get_args().skip(1).map(ToOwned::to_owned);
+        let (_, _, read, command) = asked(line).unwrap();
+        assert_eq!((read, command), (Some(within), argv.to_vec()));
+        let mut bare = Command::new("/proc/7/exe");
+        told(&mut bare, Path::new("/k"), &Keeping::Answered, None, &argv);
+        let (_, _, none, _) = asked(bare.get_args().skip(1).map(ToOwned::to_owned)).unwrap();
+        assert_eq!(none, None);
+        let words = ["/k", ANSWERED, READ, "/usr", "--", "sh"];
+        let outside = asked(words.map(OsString::from)).unwrap_err();
+        assert!(outside.contains("outside"), "{outside}");
+    }
+
+    #[test]
+    fn a_runtime_that_ends_while_it_waits_on_a_keeper_lets_it_go_and_the_command_lives_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let keeper = kept_in_turn(dir.path(), Keeping::Answered, &["/bin/sleep", "100000"]);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let folder = dir.path().to_path_buf();
+        runtime.block_on(async move {
+            let (_asked, stop) = oneshot::channel();
+            let waiting = tokio::spawn(async move { waited(&folder, stop).await });
+            tokio::task::yield_now().await;
+            assert!(!waiting.is_finished());
+        });
+        drop(runtime);
+        assert!(running(dir.path()));
+        stop(dir.path()).unwrap();
+        keeper.join().unwrap();
+        let end = ended(dir.path()).unwrap();
+        assert!(matches!(end, Kept::Exited { stopped: true, .. }), "{end:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_linux_keeper_shows_the_run_its_own_running_program_whatever_the_disk_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        imaged(dir.path()).unwrap();
+        let link = std::fs::read_link(dir.path().join(IMAGE)).unwrap();
+        assert_eq!(
+            link,
+            PathBuf::from(format!("/proc/{}/exe", std::process::id()))
+        );
+        let shown = std::fs::metadata(dir.path().join(IMAGE)).unwrap();
+        let running = std::fs::metadata("/proc/self/exe").unwrap();
+        use std::os::unix::fs::MetadataExt as _;
+        assert_eq!((shown.dev(), shown.ino()), (running.dev(), running.ino()));
+    }
+}

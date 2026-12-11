@@ -1,7 +1,6 @@
 //! Where a run's work happens: its tree (`work` with its inputs, `out`, `tmp`, `cache`) and the
-//! process that runs it: a shell command in its own process group, confined by `sandbox` (inside
-//! bubblewrap on Linux), with the toolchain folder it names and the Xcode its halo found first on its
-//! PATH, and how it is stopped.
+//! command its keeper runs: a shell command confined by `sandbox` (inside bubblewrap on Linux), with
+//! the toolchain folder it names and the Xcode its halo found first on its PATH.
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::{Component, Path, PathBuf};
@@ -11,11 +10,9 @@ use abi::BlobId;
 use node_client::endpoint::{Endpoint, Scheme};
 use serde_json::Value;
 use tokio::io::AsyncWriteExt as _;
-use tokio::process::{Child, Command};
-use tokio::sync::oneshot;
+use tokio::process::Command;
 
 use super::cache::Caching;
-use super::decide::{End, Ending};
 use super::log::Log;
 use super::out::Packed;
 use super::wrap;
@@ -31,7 +28,7 @@ const WRITE_DEVICES: [&str; 3] = ["/dev/full", "/dev/null", "/dev/zero"];
 
 const SEEN: &str = "/compute";
 
-const GIT_REMOTE: &str = "git-remote-duck";
+pub(super) const GIT_REMOTE: &str = "git-remote-duck";
 
 const LAST_FETCHED: &str = "refs/fetched/last";
 
@@ -124,21 +121,6 @@ pub struct Forge {
     pub chain: String,
     pub node: String,
     pub members: Vec<String>,
-}
-
-#[derive(Debug)]
-pub enum Kill {
-    Group(Option<u32>),
-    Stdin(tokio::process::ChildStdin),
-}
-
-impl Kill {
-    fn group(&self) -> Option<u32> {
-        match self {
-            Kill::Group(pid) => *pid,
-            Kill::Stdin(_) => None,
-        }
-    }
 }
 
 impl Workload {
@@ -501,7 +483,7 @@ pub fn packs(dir: &Path) -> (Vec<Packed>, Vec<String>) {
 }
 
 pub fn helper(root: &Path, run: &str) -> Result<PathBuf, String> {
-    let exe = std::env::current_exe().sentence()?;
+    let exe = super::keep::own_image().sentence()?;
     let folder = root.join("bin");
     std::fs::create_dir_all(&folder).sentence()?;
     let link = folder.join(GIT_REMOTE);
@@ -682,13 +664,13 @@ pub async fn start(
     forge: &Forge,
     log: &Log,
     wrapping: Wrapping<'_>,
-) -> Result<(Child, Kill), String> {
+) -> Result<std::process::Command, String> {
     homed(dir, forge, machine.connect.as_deref().unwrap_or_default())?;
     for input in &workload.inputs {
         let at = inside(&dir.join("work"), input.path())?;
         place(input, &at, talk, (forge, machine), log).await?;
     }
-    launch(machine, dir, workload, log, wrapping)
+    launch(machine, dir, workload, wrapping)
 }
 
 pub async fn opened(dir: &Path) -> Result<Log, String> {
@@ -1102,7 +1084,6 @@ pub enum Wrapping<'a> {
         bwrap: &'a Path,
         cache: Option<&'a Path>,
         net: Option<(&'a Path, &'a str)>,
-        cgroup: &'a Path,
     },
     Bare {
         cache: Option<&'a Path>,
@@ -1114,6 +1095,13 @@ impl Wrapping<'_> {
         match self {
             Wrapping::Bubblewrap { .. } => PathBuf::from(SEEN),
             Wrapping::Bare { .. } => dir.to_path_buf(),
+        }
+    }
+
+    pub(super) fn helper_at(&self, at: &Path, helper: &Path) -> PathBuf {
+        match self {
+            Wrapping::Bubblewrap { .. } => wrap::helper_seen(at),
+            Wrapping::Bare { .. } => helper.to_path_buf(),
         }
     }
 
@@ -1149,12 +1137,12 @@ pub fn launch(
     machine: &Machine,
     dir: &Path,
     workload: &Workload,
-    log: &Log,
     wrapping: Wrapping<'_>,
-) -> Result<(Child, Kill), String> {
+) -> Result<std::process::Command, String> {
     let at = wrapping.seen_at(dir);
     let cache = wrapping.cache_at(dir);
-    let prepared = prepared(machine, dir, &at, &cache, workload)?;
+    let helper = wrapping.helper_at(&at, &machine.helper);
+    let prepared = prepared(machine, dir, &at, &cache, &helper, workload)?;
     let Prepared {
         rules,
         program,
@@ -1167,7 +1155,6 @@ pub fn launch(
             bwrap,
             cache: lent,
             net,
-            cgroup,
         } => {
             let env_file = dir.join("env");
             wrap::env_file(&env_file, &env)?;
@@ -1191,8 +1178,7 @@ pub fn launch(
                 cache: lent,
                 net,
             };
-            let wrapped = wrap::wrapped(bwrap, &rules, &mounts, &cwd, &env_file, &program, &args)?;
-            wrap::entering(cgroup, wrapped)?
+            wrap::wrapped(bwrap, &rules, &mounts, &cwd, &env_file, &program, &args)?
         }
         Wrapping::Bare { .. } => {
             let confined = wrap::inner(&rules, &program, &args)?;
@@ -1205,18 +1191,7 @@ pub fn launch(
             command
         }
     };
-    let started = command.get_program().to_string_lossy().into_owned();
-    let mut command = Command::from(command);
-    command
-        .stdin(Stdio::null())
-        .stdout(log.output().sentence()?)
-        .stderr(log.output().sentence()?);
-    super::group::own_group(&mut command);
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("{started} does not start: {error}"))?;
-    let kill = super::group::stopping(&mut child)?;
-    Ok((child, kill))
+    Ok(command)
 }
 
 fn prepared(
@@ -1224,6 +1199,7 @@ fn prepared(
     dir: &Path,
     at: &Path,
     cache: &Path,
+    helper: &Path,
     workload: &Workload,
 ) -> Result<Prepared, String> {
     let worked = |root: &Path| match &workload.workdir {
@@ -1246,7 +1222,7 @@ fn prepared(
     };
     let xcode = machine.xcode.as_ref();
     let bin = xcode.map(|xcode| xcode.bin.as_path());
-    let mut env = toolchained(toolchain.as_deref(), at, cache, Some(&machine.helper), bin)?;
+    let mut env = toolchained(toolchain.as_deref(), at, cache, Some(helper), bin)?;
     let (program, args) = workload
         .command
         .split_first()
@@ -1264,7 +1240,7 @@ fn prepared(
     env.push(("WORK".into(), at.join("work").into_os_string()));
     env.push(("CACHE".into(), cache.as_os_str().to_owned()));
     Ok(Prepared {
-        rules: rules(at, cache, machine, toolchain.as_deref()),
+        rules: rules(at, cache, machine, helper, toolchain.as_deref()),
         program: resolved(program, toolchain.as_deref()),
         args: args.to_vec(),
         env,
@@ -1278,11 +1254,17 @@ fn own_folders(system: super::System) -> Option<PathBuf> {
     (system == super::System::Mac).then(|| PathBuf::from(USER_FOLDERS))
 }
 
-fn rules(dir: &Path, cache: &Path, machine: &Machine, toolchain: Option<&Path>) -> sandbox::Rules {
+fn rules(
+    dir: &Path,
+    cache: &Path,
+    machine: &Machine,
+    helper: &Path,
+    toolchain: Option<&Path>,
+) -> sandbox::Rules {
     let mut read = machine.read.clone();
     read.extend(toolchain.map(Path::to_path_buf));
-    read.push(machine.helper.clone());
-    read.extend(std::fs::canonicalize(&machine.helper).ok());
+    read.push(helper.to_path_buf());
+    read.extend(std::fs::canonicalize(helper).ok());
     read.extend(READ_DEVICES.iter().map(PathBuf::from));
     read.extend(own_folders(super::System::THIS));
     let parts = ["work", "out", "tmp"];
@@ -1303,50 +1285,6 @@ fn rules(dir: &Path, cache: &Path, machine: &Machine, toolchain: Option<&Path>) 
     }
 }
 
-enum Waited {
-    Exited(std::io::Result<std::process::ExitStatus>),
-    Stopped(Ending),
-}
-
-pub async fn wait(mut child: Child, kill: Kill, stop: oneshot::Receiver<Ending>) -> (End, Ending) {
-    let group = kill.group();
-    let waited = tokio::select! {
-        status = child.wait() => Waited::Exited(status),
-        ending = stop => Waited::Stopped(ending.unwrap_or(Ending::Dropped)),
-    };
-    let (status, ending) = match waited {
-        Waited::Exited(status) => (status, Ending::Running),
-        Waited::Stopped(ending) => {
-            killed(kill, &mut child).await;
-            (child.wait().await, ending)
-        }
-    };
-    cleared(group).await;
-    let end = match status {
-        Ok(status) => status.code().map_or(End::Signalled, End::Exited),
-        Err(error) => End::Unwaited(error.to_string()),
-    };
-    (end, ending)
-}
-
-async fn killed(kill: Kill, child: &mut Child) {
-    match kill {
-        Kill::Group(pid) => {
-            let ended = pid.is_some_and(|pid| super::group::kill_group(pid).is_ok());
-            if !ended {
-                let _ = child.start_kill();
-            }
-        }
-        Kill::Stdin(pipe) => drop(pipe),
-    }
-}
-
-async fn cleared(group: Option<u32>) {
-    if let Some(pid) = group {
-        let _ = super::group::kill_group(pid);
-    }
-}
-
 #[cfg(test)]
 pub(super) mod tests {
     use super::super::out;
@@ -1355,10 +1293,14 @@ pub(super) mod tests {
     const AB: &str = "abababababababababababababababababababab";
     const CD: &str = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
     #[cfg(not(target_os = "macos"))]
-    use crate::placed::compute::decide::{Outcome, ended};
+    use crate::placed::compute::decide::{End, Ending, Outcome, ended};
+    #[cfg(not(target_os = "macos"))]
+    use crate::placed::compute::keep;
     #[cfg(not(target_os = "macos"))]
     use crate::placed::compute::log::unstamped;
     use serde_json::json;
+    #[cfg(not(target_os = "macos"))]
+    use tokio::sync::oneshot;
 
     #[test]
     fn a_kept_kind_puts_out_as_blobs_of_that_kind_and_blobs_alone_puts_them_as_output() {
@@ -1421,10 +1363,9 @@ pub(super) mod tests {
         }
     }
 
-    fn opened(dir: &Path) -> Log {
+    fn opened(dir: &Path) {
         fresh(dir).unwrap();
         made(dir).unwrap();
-        Log::create(&dir.join("log")).unwrap()
     }
 
     fn shell_machine(root: &Path) -> Machine {
@@ -1446,7 +1387,30 @@ pub(super) mod tests {
     }
 
     #[cfg(not(target_os = "macos"))]
-    async fn started(launched: Result<(Child, Kill), String>) -> Option<(Child, Kill)> {
+    async fn kept(
+        dir: &Path,
+        launched: Result<std::process::Command, String>,
+        asked: Option<Ending>,
+    ) -> Option<(End, Ending)> {
+        let run = started(launched).await?;
+        let handed = keep::handed(dir).unwrap();
+        let folder = dir.to_path_buf();
+        let keeper = std::thread::spawn(move || {
+            keep::kept(&folder, &keep::Keeping::Run, run, handed, None).unwrap()
+        });
+        let (stopper, stop) = oneshot::channel();
+        if let Some(ending) = asked {
+            stopper.send(ending).unwrap();
+        }
+        let waited = keep::waited(dir, stop).await;
+        keeper.join().unwrap();
+        Some(waited)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    async fn started(
+        launched: Result<std::process::Command, String>,
+    ) -> Option<std::process::Command> {
         match (launched, sandbox::backend()) {
             (Ok(started), Ok(_)) => Some(started),
             (Err(refused), Err(below)) => {
@@ -1468,7 +1432,6 @@ pub(super) mod tests {
             bwrap: Path::new("/usr/bin/bwrap"),
             cache: None,
             net: None,
-            cgroup: Path::new("/c/runs/cgroup.procs"),
         };
         let mut shell = workload(&["true"]);
         shell.workdir = Some("app".into());
@@ -1478,8 +1441,9 @@ pub(super) mod tests {
                 let dir = root.path().join("m").join(name);
                 let at = wrapping.seen_at(&dir);
                 let cache = wrapping.cache_at(&dir);
-                let made =
-                    prepared(&shell_machine(root.path()), &dir, &at, &cache, &shell).unwrap();
+                let machine = shell_machine(root.path());
+                let helper = wrapping.helper_at(&at, &machine.helper);
+                let made = prepared(&machine, &dir, &at, &cache, &helper, &shell).unwrap();
                 assert!(dir.join("work/app").is_dir() && dir.join("tmp").is_dir());
                 (made.cwd, made.env, made.rules.write)
             })
@@ -1489,6 +1453,21 @@ pub(super) mod tests {
         assert_eq!(seen[0].0, at.join("work/app"));
         let cache = ("CACHE".to_owned(), at.join("cache").into_os_string());
         assert!(seen[0].1.contains(&cache), "{:?}", seen[0].1);
+        let helper = wrapping.helper_at(at, Path::new("/opt/halo"));
+        assert_eq!(helper, at.join("bin").join(GIT_REMOTE));
+        let env = toolchained(
+            Some(root.path()),
+            at,
+            &at.join("cache"),
+            Some(&helper),
+            None,
+        );
+        let path = env.unwrap().remove(0).1;
+        assert_eq!(
+            std::env::split_paths(&path).last(),
+            Some(at.join("bin")),
+            "the run's git finds the image it is shown"
+        );
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -1504,22 +1483,18 @@ pub(super) mod tests {
         homed(&unreached, &forge, &[]).unwrap();
         assert!(!unreached.join("tmp/.gitconfig").exists());
         let dir = root.path().join("1-1");
-        let log = opened(&dir);
+        opened(&dir);
         homed(&dir, &forge, &[443]).unwrap();
         let asked = workload(&["git", "config", "--get", "duck.pond-0a1b2c3d.node"]);
         let launched = launch(
             &shell_machine(root.path()),
             &dir,
             &asked,
-            &log,
             Wrapping::Bare { cache: None },
         );
-        let Some((child, kill)) = started(launched).await else {
+        let Some((end, _)) = kept(&dir, launched, None).await else {
             return;
         };
-        let (_kept, stop) = oneshot::channel();
-        let (end, _) = wait(child, kill, stop).await;
-        log.closed().await.unwrap();
         let logged = unstamped(&std::fs::read_to_string(dir.join("log")).unwrap());
         assert_eq!(
             (end, logged.as_str()),
@@ -1532,7 +1507,7 @@ pub(super) mod tests {
     async fn a_shell_run_sees_only_its_own_environment_and_ends_as_its_command_exits() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("1-1");
-        let log = opened(&dir);
+        opened(&dir);
         let script = "echo \"$GREETING\"; echo \"home=$HOME cargo=$CARGO_MANIFEST_DIR\"; \
                       echo made > \"$OUT/x\"; exit 3";
         let shell = workload(&["sh", "-c", script]);
@@ -1540,17 +1515,13 @@ pub(super) mod tests {
             &shell_machine(root.path()),
             &dir,
             &shell,
-            &log,
             Wrapping::Bare { cache: None },
         );
-        let Some((child, kill)) = started(launched).await else {
+        let Some((end, ending)) = kept(&dir, launched, None).await else {
             return;
         };
-        let (_kept, stop) = oneshot::channel();
-        let (end, ending) = wait(child, kill, stop).await;
         assert_eq!((end.clone(), ending), (End::Exited(3), Ending::Running));
         assert_eq!(ended(&end, ending).0, Outcome::Failed);
-        log.closed().await.unwrap();
         let logged = unstamped(&std::fs::read_to_string(dir.join("log")).unwrap());
         let lines: Vec<&str> = logged.lines().collect();
         assert_eq!(lines[0], "hi");
@@ -1576,47 +1547,39 @@ pub(super) mod tests {
     async fn a_stopped_shell_run_ends_with_its_whole_group_and_reads_as_cancelled() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("2-1");
-        let log = opened(&dir);
+        opened(&dir);
         let script = "tail -f /dev/null & wait";
         let shell = workload(&["sh", "-c", script]);
         let launched = launch(
             &shell_machine(root.path()),
             &dir,
             &shell,
-            &log,
             Wrapping::Bare { cache: None },
         );
-        let Some((child, kill)) = started(launched).await else {
+        let Some((end, ending)) = kept(&dir, launched, Some(Ending::Stopped)).await else {
             return;
         };
-        let (stopper, stop) = oneshot::channel();
-        stopper.send(Ending::Stopped).unwrap();
-        let (end, ending) = wait(child, kill, stop).await;
         assert_eq!((end.clone(), ending), (End::Signalled, Ending::Stopped));
         assert_eq!(ended(&end, ending).0, Outcome::Cancelled);
     }
 
     #[cfg(not(target_os = "macos"))]
     #[tokio::test]
-    async fn a_run_whose_stopper_goes_away_is_stopped_as_dropped() {
+    async fn a_run_whose_halo_lets_its_stopper_go_runs_on_to_its_own_end() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("3-1");
-        let log = opened(&dir);
-        let shell = workload(&["sh", "-c", "tail -f /dev/null & wait"]);
+        opened(&dir);
+        let shell = workload(&["sh", "-c", "exit 4"]);
         let launched = launch(
             &shell_machine(root.path()),
             &dir,
             &shell,
-            &log,
             Wrapping::Bare { cache: None },
         );
-        let Some((child, kill)) = started(launched).await else {
+        let Some(waited) = kept(&dir, launched, None).await else {
             return;
         };
-        let (stopper, stop) = oneshot::channel::<Ending>();
-        drop(stopper);
-        let (end, ending) = wait(child, kill, stop).await;
-        assert_eq!((end, ending), (End::Signalled, Ending::Dropped));
+        assert_eq!(waited, (End::Exited(4), Ending::Running));
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -1631,7 +1594,7 @@ pub(super) mod tests {
         made(&other).unwrap();
         std::fs::write(other.join("out").join("result"), "another run's output").unwrap();
         let dir = root.path().join("work").join("m").join("2-1");
-        let log = opened(&dir);
+        opened(&dir);
         let script = "cat \"$KEY\"; cat \"$THEIRS/out/result\"; \
                       echo planted > \"$THEIRS/work/planted\"; kill -0 \"$MACHINE\"; echo ran";
         let mut shell = workload(&["sh", "-c", script]);
@@ -1647,15 +1610,11 @@ pub(super) mod tests {
             &shell_machine(root.path()),
             &dir,
             &shell,
-            &log,
             Wrapping::Bare { cache: None },
         );
-        let Some((child, kill)) = started(launched).await else {
+        let Some((end, _)) = kept(&dir, launched, None).await else {
             return;
         };
-        let (_kept, stop) = oneshot::channel();
-        let (end, _) = wait(child, kill, stop).await;
-        log.closed().await.unwrap();
         let logged = unstamped(&std::fs::read_to_string(dir.join("log")).unwrap());
         assert!(!logged.contains("the machine's key"), "{logged}");
         assert!(!logged.contains("another run's output"), "{logged}");
@@ -1843,7 +1802,7 @@ pub(super) mod tests {
         asked.toolchain = Some("rust".into());
         let dir = root.path().join("runs").join("1-1");
         let lent = root.path().join("cache").join("1-1").join("upper");
-        let ran = prepared(&machine, &dir, &dir, &lent, &asked).unwrap();
+        let ran = prepared(&machine, &dir, &dir, &lent, &machine.helper, &asked).unwrap();
         let named = |name: &str| {
             let found = ran.env.iter().rev().find(|(named, _)| named == name);
             found.map(|(_, value)| PathBuf::from(value))
@@ -1889,7 +1848,7 @@ pub(super) mod tests {
         let dir = root.path().join("runs").join("1-1");
         let cache = dir.join("cache");
         let mut asked = workload(&["cc"]);
-        let ran = prepared(&machine, &dir, &dir, &cache, &asked).unwrap();
+        let ran = prepared(&machine, &dir, &dir, &cache, &machine.helper, &asked).unwrap();
         let named = |env: &[(String, std::ffi::OsString)], name: &str| {
             let found = env.iter().rev().find(|(named, _)| named == name);
             found.map(|(_, value)| PathBuf::from(value))
@@ -1900,20 +1859,21 @@ pub(super) mod tests {
         );
         assert_eq!(named(&ran.env, "SDKROOT"), Some(xcode.sdk.clone()));
         asked.env.push(("SDKROOT".into(), "/own".into()));
-        let ran = prepared(&machine, &dir, &dir, &cache, &asked).unwrap();
+        let ran = prepared(&machine, &dir, &dir, &cache, &machine.helper, &asked).unwrap();
         assert_eq!(
             named(&ran.env, "SDKROOT"),
             Some("/own".into()),
             "the workload's own wins"
         );
-        let bare = prepared(&shell_machine(root.path()), &dir, &dir, &cache, &asked).unwrap();
+        let shell = shell_machine(root.path());
+        let bare = prepared(&shell, &dir, &dir, &cache, &shell.helper, &asked).unwrap();
         assert_eq!(named(&bare.env, "DEVELOPER_DIR"), None);
     }
 
     #[test]
     fn the_node_keeps_a_git_remote_duck_that_runs_its_own_executable() {
         let root = tempfile::tempdir().unwrap();
-        let exe = std::env::current_exe().unwrap();
+        let exe = keep::own_image().unwrap();
         let link = helper(root.path(), "1-1").unwrap();
         assert_eq!(link, root.path().join("bin").join(GIT_REMOTE));
         assert_eq!(std::fs::read_link(&link).unwrap(), exe);
@@ -1958,7 +1918,7 @@ pub(super) mod tests {
             helper: remote.clone(),
             ..shell_machine(root.path())
         };
-        let read = rules(dir, &dir.join("cache"), &machine, Some(&folder)).read;
+        let read = rules(dir, &dir.join("cache"), &machine, &remote, Some(&folder)).read;
         assert!(read.contains(&remote), "{read:?}");
         assert!(
             !read.contains(&home),
@@ -1971,7 +1931,7 @@ pub(super) mod tests {
         let root = tempfile::tempdir().unwrap();
         let dir = Path::new("/w/1-1");
         let machine = shell_machine(root.path());
-        let write = rules(dir, &dir.join("cache"), &machine, None).write;
+        let write = rules(dir, &dir.join("cache"), &machine, &machine.helper, None).write;
         assert!(write.contains(&dir.join("work")), "{write:?}");
         let users = PathBuf::from(USER_FOLDERS);
         assert_eq!(own_folders(super::super::System::Mac), Some(users.clone()));

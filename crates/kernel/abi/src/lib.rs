@@ -821,7 +821,8 @@ pub mod role {
             Submit = 4,
             Lane = 5,
             /// Runs commands on the computer, unconfined (`ProcessAsk::Run`, `Start`) or confined to
-            /// a `Scope` (`RunWithin`, `StartWithin`, then `NextWithin`, `StopWithin`), and lets
+            /// a `Scope` (`RunWithin`, `StartWithin`, then `NextWithin`, `StopWithin`), each kept by
+            /// its keeper, named with `StartKept` and found again with `Held`, and lets
             /// Workdir reach past the placement's folder: anywhere, or as far as a `Scope`
             /// (`ReadWithin`, `WriteWithin`, `WalkWithin`).
             Shell = 6,
@@ -1419,6 +1420,12 @@ pub mod role {
             Held {
                 name: String,
             } = 15,
+            StartKept {
+                name: String,
+                scope: Option<Scope>,
+                argv: Vec<String>,
+                background: bool,
+            } = 16,
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -2083,6 +2090,20 @@ mod tests {
         };
         let sent = borsh::to_vec(&ask).unwrap();
         assert_eq!(sent[0], 15);
+        assert_eq!(borsh::from_slice::<ProcessAsk>(&sent).unwrap(), ask);
+    }
+
+    #[test]
+    fn a_kept_start_goes_after_the_tags_already_live() {
+        use crate::role::halo::ProcessAsk;
+        let ask = ProcessAsk::StartKept {
+            name: "16389-4564060".into(),
+            scope: None,
+            argv: vec!["ls".to_owned()],
+            background: false,
+        };
+        let sent = borsh::to_vec(&ask).unwrap();
+        assert_eq!(sent[0], 16);
         assert_eq!(borsh::from_slice::<ProcessAsk>(&sent).unwrap(), ask);
     }
 

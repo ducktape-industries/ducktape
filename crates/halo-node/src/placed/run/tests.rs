@@ -519,6 +519,20 @@ fn reading_or_stopping_a_scoped_run_needs_shell() {
 }
 
 #[test]
+fn starting_a_kept_command_needs_shell_and_finding_one_by_its_name_either_grant() {
+    let start = ProcessAsk::StartKept {
+        name: "7-1".into(),
+        scope: None,
+        argv: vec!["ls".into()],
+        background: false,
+    };
+    assert_eq!(process(&start), Needs::AnyOf(&[Capability::Shell]));
+    let held = ProcessAsk::Held { name: "7-1".into() };
+    let either = Needs::AnyOf(&[Capability::Process, Capability::Shell]);
+    assert_eq!(process(&held), either);
+}
+
+#[test]
 fn a_guest_signs_only_for_its_own_program_and_the_targets_its_grants_row_names() {
     let targets = vec!["blobs".to_owned()];
     assert_eq!(super::unreached("compute", &[], &targets, "compute"), None);

@@ -1267,11 +1267,10 @@ On macOS whose run it is decides which user it runs as. Each `Confined` ask
 names the account that asked for the run (`requester`), and the halo knows its
 own `owner`. A run its owner asked for runs as the halo's own user, confined by
 Seatbelt (below), with no admin step, since the owner's account is already the
-trust boundary on the owner's Mac. The halo starts it through `halo-run-kept`,
-its own binary run by that name, which holds the run in a process group of its
-own and ends that group, with whatever the run left running, once the run ends
-or the halo closes the keeper's stdin (as it stops the run, or as the halo
-itself exits).
+trust boundary on the owner's Mac. Its keeper (below), the one every run and
+command has, starts it in a process group of its own and ends that group, with
+whatever the run left running, once the run ends or is stopped; the halo's own
+exit does not end it.
 
 A run any other account asked for runs as a hidden macOS user of its own, so
 the temp and cache folders macOS keeps per user, which Xcode's tools, XcodeGen
@@ -1286,8 +1285,8 @@ changed). The helper makes the user `_halorun<uid>` (the lowest free uid from
 70000, group `staff`, home `/var/empty`, hidden), hands it the run's tree and
 cache entry by entry, only entries the halo's user owns and never through a
 link, lets it search the folders above them, and runs the command as it. When
-the command ends, or the halo closes the helper's stdin (as it stops the run,
-or as the halo itself exits), the helper ends every process of that user,
+the command ends, or the run's keeper closes the helper's stdin as it stops
+the run, the helper ends every process of that user,
 removes its folder under `/var/folders`, hands the trees back and deletes the
 user. A macOS halo reads once, as it starts, whether `sudo -n -l` allows that
 path. It offers compute and takes the `process` grant either way, and where the
@@ -1344,16 +1343,18 @@ writes, sits under `user.slice` and `user@<uid>.service`, which only root
 protects: the halo still splits from its runs and the kernel still kills a run
 first, but reclaim under memory pressure reaches the halo as it reaches its
 runs. A computer whose service delegates the halo no cgroup runs no confined
-work, and says so. Each run starts under `halo enter`, which moves itself into
-`runs` and writes 1000, the kernel's highest, to its `oom_score_adj` before it
-execs pasta or bubblewrap, so every process of the run is in `runs` and is
-what the kernel takes first when memory runs out, never the halo.
+work, and says so. Every keeper, of a run or of a command a program starts,
+starts under `halo enter`, which moves itself into `runs` and writes 1000, the
+kernel's highest, to its `oom_score_adj` before it execs the keeper, so the
+keeper and every process it starts (pasta or bubblewrap, or a shell's command)
+are in `runs` and are what the kernel takes first when memory runs out, never
+the halo, whose leaf holds the halo alone.
 
 Each run starts inside bubblewrap (`bwrap` found on the host's `PATH`), started
 from `/` with no environment at all: in user,
 pid, ipc and uts namespaces of its own and a mount namespace that binds only
-the offer's `read` paths, the halo's own program and the run's `work`, `out`,
-`tmp` and `cache`, dying with the halo. The run sees those four beneath
+the offer's `read` paths, the halo's own program as its keeper runs it and the
+run's `work`, `out`, `tmp` and `cache`, dying with its keeper. The run sees those four beneath
 `/compute` whatever its folder on the host, so a Unix socket's path beneath
 them stays well inside the length a socket's name allows. Its `/proc` (of its own pid namespace)
 and `/dev` are its own, so a `read` path beneath either is never bound over
@@ -1500,14 +1501,43 @@ is packed against the repository's remote refs into the run's files commit, and
 a line the host can't pack is named in the summary (`not packed: …`). A forge
 input whose commit forge lacks is filled from its pack.
 
-A confined run is the halo's, not the code's that started it. When a slot's
-code changes, or its new code fails to load for now, the halo keeps the run
-going; the new code finds each run it was left by the name it was started
-under with `Held { name }`, answered with the run's `Started` or none, and
-waits on it with `NextFiles` as before. The halo lets a confined run go, and
-kills it, only once its slot leaves this computer or asks for grants it doesn't
-accept. A run's name is its own while the halo holds it: a second `Confined`
-under that name is refused.
+A confined run, and every command a program starts (`Start`, `StartWithin`,
+`StartKept`), is kept by a keeper of its own: the halo's running program started
+as `halo keep` in a session of its own, which holds a folder for the command's
+life, writes its output there or into the log it is given, takes a stop through
+the folder's FIFO and leaves the command's end there. A shell's command is
+confined by its keeper: the keeper itself runs unconfined, as the halo's own
+program, and starts the command under the scope's Landlock and seccomp rules. On
+a Mac a run of another account's work is started by the keeper through the
+root helper, which the keeper stops by closing its stdin; every other run or
+command is stopped by its process group. The halo waits on that end, not on a
+child of its own, and on a thread of its own rather than the runtime's, so a run
+or command outlives a change of its slot's code and the halo's own restart, and
+a halo told to stop lets go of its keepers at once; the node's systemd unit
+carries `KillMode=process`, so stopping it stops the halo alone. On its first ask a halo
+takes up every command kept in its placement's `kept` folder under the id it was
+started with, so `Next` and `Stop` reach it as before and `Held { name }` finds
+a `StartKept` one by its name. A running command is never cleared; an end no ask
+read through a whole halo life, or a folder whose record does not read, is
+cleared at the next start. A confined run is found by its name with
+`Held { name }`, answered with its `Started` (under a new id) or none, and waited
+on as before: on its first confined ask a halo marks every run folder it finds
+`unclaimed`, `Held` claims one, and one still unclaimed at the next start, or
+whose ask does not read, is stopped and cleared. A command that ends is answered whole (`Next`, its stdout and stderr
+apart), or a background one writes both into its log as they come; it answers
+the `pid` its keeper started it as, written in its folder, and is stopped by its
+id. Ids count on in a `numbered` file in the placement's folder, shared by its
+commands and confined runs, and its logs live under `process-logs/<folder>`, so
+no id, `kept` folder or log is given twice across halo lives. What a placement
+kept is its own: once its slot leaves this computer its commands are stopped and
+cleared, and on each reconcile the halo stops and clears what a folder no slot
+places here any more kept (`kept` and `compute/runs`), every such folder on its
+first reconcile, when it also removes each folder of `process-logs` that names
+no folder of a placement (those of the earlier per-placement-id logs included). A whole `Run` or `RunWithin` is the halo's
+own child and dies with it. The halo lets a confined run go, and stops it, only
+once its slot leaves this computer or asks for grants it doesn't accept. A name
+is its own while the halo holds it: a second `Confined` or `StartKept` under it
+is refused.
 
 Every `ducktape` command asks the node through a patient client: a refused,
 reset or cut connection, a cut answer and a 429, 502, 503 or 504 are the node

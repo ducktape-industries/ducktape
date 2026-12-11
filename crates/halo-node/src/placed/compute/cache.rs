@@ -38,7 +38,7 @@ struct Line {
     leases: usize,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct LineKey {
     requester: u64,
     line: Option<String>,
@@ -87,6 +87,7 @@ struct Layer {
     seated: bool,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Lease {
     line: LineKey,
     writes: bool,
@@ -99,7 +100,7 @@ pub struct Lease {
     pub seat: Option<PathBuf>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Lent {
     Own,
     Line,
@@ -287,7 +288,7 @@ impl Line {
         fs::rename(&writing, &at).map_err(said(&at))
     }
 
-    fn read(dir: PathBuf, lending: Lending) -> Result<Option<Line>, String> {
+    fn read(dir: PathBuf, lending: Lending, held: &[Lease]) -> Result<Option<Line>, String> {
         let at = dir.join(MANIFEST);
         let manifest = match fs::read(&at) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -303,11 +304,15 @@ impl Line {
             manifest,
             ..Line::empty(dir)
         };
+        let seat = line.seat();
+        let seat_held = (held.iter()).any(|lease| lease.seat.as_deref() == Some(seat.as_path()));
         for entry in fs::read_dir(&line.dir).map_err(said(&line.dir))? {
             let entry = entry.map_err(said(&line.dir))?;
-            let kept = [LAYERS, MANIFEST]
+            let is_kept_part = [LAYERS, MANIFEST]
                 .iter()
                 .any(|name| entry.file_name() == *name);
+            let is_held_seat = seat_held & (entry.file_name() == SEAT);
+            let kept = is_kept_part | is_held_seat;
             if !kept {
                 removed(&entry.path())?;
             }
@@ -367,25 +372,39 @@ impl Caching {
 }
 
 impl Cache {
-    pub fn open(root: &Path) -> Result<Self, String> {
-        Cache::opened(root, Lending::THIS, clonefile)
+    pub fn open(root: &Path, held: &[Lease]) -> Result<Self, String> {
+        Cache::opened(root, Lending::THIS, clonefile, held)
     }
 
     #[cfg(test)]
-    pub(crate) fn copying(root: &Path) -> Result<Self, String> {
-        Cache::opened(root, Lending::THIS, tests::copied)
+    pub(crate) fn copying(root: &Path, held: &[Lease]) -> Result<Self, String> {
+        Cache::opened(root, Lending::THIS, tests::copied, held)
     }
 
-    fn opened(root: &Path, lending: Lending, cloner: Cloner) -> Result<Self, String> {
+    fn opened(
+        root: &Path,
+        lending: Lending,
+        cloner: Cloner,
+        held: &[Lease],
+    ) -> Result<Self, String> {
         fs::create_dir_all(root).map_err(said(root))?;
         for entry in fs::read_dir(root).map_err(said(root))? {
             let entry = entry.map_err(said(root))?;
-            if entry.file_name() != LINES {
+            let kept = [LINES, RUNS].iter().any(|name| entry.file_name() == *name);
+            if !kept {
                 removed(&entry.path())?;
             }
         }
         cloning(root, cloner)?;
-        fs::create_dir_all(root.join(RUNS)).map_err(said(root))?;
+        let runs = root.join(RUNS);
+        fs::create_dir_all(&runs).map_err(said(root))?;
+        for entry in fs::read_dir(&runs).map_err(said(&runs))? {
+            let run = entry.map_err(said(&runs))?.path();
+            let leased = held.iter().any(|lease| lease.run == run);
+            if !leased {
+                removed(&run)?;
+            }
+        }
         let lines_at = root.join(LINES);
         fs::create_dir_all(&lines_at).map_err(said(&lines_at))?;
         let mut lines = BTreeMap::new();
@@ -394,7 +413,7 @@ impl Cache {
             let entry = entry.map_err(said(&lines_at))?;
             let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
             let line = match is_dir {
-                true => Line::read(entry.path(), lending)?,
+                true => Line::read(entry.path(), lending, held)?,
                 false => None,
             };
             let dir = entry.file_name();
@@ -407,6 +426,14 @@ impl Cache {
                 }
                 None => removed(&entry.path())?,
             }
+        }
+        for lease in held {
+            let line = lines.entry(lease.line.clone()).or_insert_with(|| {
+                let mut line = Line::empty(lines_at.join(lease.line.dir_name()));
+                line.manifest.line = lease.line.line.clone();
+                Arc::new(Mutex::new(line))
+            });
+            line.lock().map_err(poisoned)?.leases += 1;
         }
         Ok(Cache {
             root: root.to_path_buf(),
