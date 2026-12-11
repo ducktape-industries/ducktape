@@ -261,6 +261,16 @@ impl<E: Context> Host for Node<E> {
         self.chain()?.written.first(program, after).await
     }
 
+    async fn held(&self, bundle: u64) -> Result<(), String> {
+        let client = &self.chain()?.client;
+        match client.held(&self.blobs, bundle, &self.key).await {
+            Ok(_) => Ok(()),
+            Err(error) => Err(format!(
+                "this node stopped hearing whether the network holds the founding's blobs: {error}"
+            )),
+        }
+    }
+
     async fn body(&self, program: &str, op: Vec<u8>, founder: &[u8]) -> Result<Body, String> {
         let chain = self.chain()?;
         let status = chain

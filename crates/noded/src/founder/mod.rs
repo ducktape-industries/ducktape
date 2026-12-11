@@ -57,6 +57,7 @@ pub(crate) trait Host: Sync {
         program: &str,
         after: u64,
     ) -> impl Future<Output = Result<u64, String>> + Send;
+    fn held(&self, bundle: u64) -> impl Future<Output = Result<(), String>> + Send;
     fn body(
         &self,
         program: &str,
@@ -575,11 +576,24 @@ impl<H: Host> Run<'_, H> {
         let ids: Vec<BlobId> = entries.iter().map(|entry| entry.id).collect();
         let op = abi::encode(&Op::Put { blobs: entries });
         let blobs = self.host.blobs().to_owned();
-        let put = match self.signed(&blobs, op, framed).await? {
-            Outcome::Applied { .. } => Ok(ids),
-            Outcome::Rejected(refusal) => Err(refusal.sentence),
+        let output = match self.signed(&blobs, op, framed).await? {
+            Outcome::Applied { output } => output,
+            Outcome::Rejected(refusal) => {
+                return Ok(Turn::Answer(Answer::Put(Err(refusal.sentence))));
+            }
         };
-        Ok(Turn::Answer(Answer::Put(put)))
+        let bundle: u64 = match abi::decode(&output) {
+            Ok(bundle) => bundle,
+            Err(refusal) => {
+                let why = format!(
+                    "{blobs} answered the put with no bundle: {}",
+                    refusal.sentence
+                );
+                return Ok(Turn::Answer(Answer::Put(Err(why))));
+            }
+        };
+        self.host.held(bundle).await?;
+        Ok(Turn::Answer(Answer::Put(Ok(ids))))
     }
 
     fn blobs_framed(&self, kind: &str, blobs: Vec<Blob>) -> Result<Vec<Vec<u8>>, String> {

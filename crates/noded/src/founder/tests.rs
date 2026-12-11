@@ -48,6 +48,9 @@ struct Fake {
     landed: Mutex<Vec<(Frame, Vec<Vec<u8>>)>>,
     bodies: Mutex<u64>,
     founded: Mutex<Vec<Found>>,
+    held: Mutex<Vec<u64>>,
+    holding: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    asked_held: tokio::sync::Notify,
     silent: bool,
 }
 
@@ -140,6 +143,18 @@ impl Host for Fake {
 
     async fn written(&self, _program: &str, after: u64) -> Result<u64, String> {
         Ok(after + 1)
+    }
+
+    async fn held(&self, bundle: u64) -> Result<(), String> {
+        self.held.lock().unwrap().push(bundle);
+        let holding = self.holding.lock().unwrap().take();
+        self.asked_held.notify_one();
+        match holding {
+            Some(holding) => holding
+                .await
+                .map_err(|_| "the bundle was never held".to_owned()),
+            None => Ok(()),
+        }
     }
 
     async fn body(&self, program: &str, op: Vec<u8>, founder: &[u8]) -> Result<Body, String> {
@@ -368,7 +383,7 @@ async fn the_founder_is_refused_what_the_founding_does_not_wait_on() {
 }
 
 #[tokio::test]
-async fn a_put_lands_the_founders_blobs_put_carrying_the_blobs_it_frames() {
+async fn a_put_lands_the_founders_blobs_put_and_answers_once_its_bundle_is_held() {
     let script = vec![
         Request::FounderKey {
             network: "pond".to_owned(),
@@ -383,6 +398,16 @@ async fn a_put_lands_the_founders_blobs_put_carrying_the_blobs_it_frames() {
         Arc::new(Founder::new(FOUNDING, FIRST)),
         Fake::running(vec![script]),
     );
+    let bundle = 3_u64;
+    let applied = Outcome::Applied {
+        output: abi::encode(&bundle),
+    };
+    fake.landings
+        .lock()
+        .unwrap()
+        .push_back(Landed::Outcome(applied));
+    let (hold, holding) = tokio::sync::oneshot::channel();
+    *fake.holding.lock().unwrap() = Some(holding);
     let running = started(&founder, &fake, start());
     let mut seen = 0;
     waiting(&founder, &mut seen).await;
@@ -405,6 +430,10 @@ async fn a_put_lands_the_founders_blobs_put_carrying_the_blobs_it_frames() {
         }),
     )
     .await;
+    fake.asked_held.notified().await;
+    assert_eq!(*fake.held.lock().unwrap(), vec![bundle]);
+    assert_eq!(fake.heard().len(), 2);
+    hold.send(()).unwrap();
     assert!(matches!(running.await.unwrap(), Ok(Ended::Done)));
     assert_eq!(fake.landed.lock().unwrap()[0].1, vec![framed]);
     assert_eq!(fake.heard()[2], Answer::Put(Ok(vec![entry.id])));

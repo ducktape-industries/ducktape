@@ -567,7 +567,8 @@ A pack whose founding folder holds `founding.wasm` owns the founding procedure i
 app only shows it and answers it. The first `Watch(seen)` starts it: the node runs the wasm off
 chain in wasmtime with no imports (`abi::founding`; one whose level is above the node's is
 refused before its first request) and does what is its own: the founding time, the genesis with
-the params the procedure built, queries, blobs, the node key's consent, waits on a program's
+the params the procedure built, queries, blobs (a put answers once the blobs program says its
+bundle is held, so what names them next finds them on chain), the node key's consent, waits on a program's
 writes and reads of the founding folder. Every state a watch hears names a step. What the node does
 before the procedure's first request is its first step: the programs pack fetched (setup, its
 caption following the fetch: the release channel asked, the megabytes downloaded of the pack's
