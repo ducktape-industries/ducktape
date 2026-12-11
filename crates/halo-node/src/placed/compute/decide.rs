@@ -108,14 +108,8 @@ impl Unsaid {
 
 pub fn unreached(error: &node_client::Error) -> bool {
     match error {
-        node_client::Error::Failed { status, .. } => matches!(*status, 429 | 502 | 503 | 504),
-        node_client::Error::Http(_)
-        | node_client::Error::Ws(_)
-        | node_client::Error::Short
-        | node_client::Error::Closed
-        | node_client::Error::Unlanded
-        | node_client::Error::Unheld { .. } => true,
-        _ => false,
+        node_client::Error::Unlanded | node_client::Error::Unheld { .. } => true,
+        error => super::super::state::away(error),
     }
 }
 
@@ -179,7 +173,7 @@ mod tests {
     }
 
     #[test]
-    fn a_node_that_answers_busy_or_drops_is_unreached_and_a_refusal_or_a_500_is_not() {
+    fn a_node_that_fails_is_busy_or_drops_is_unreached_and_a_refusal_is_not() {
         let failed = |status| node_client::Error::Failed {
             status,
             sentence: "error code: 502".into(),
@@ -188,7 +182,7 @@ mod tests {
         assert!(unreached(&failed(503)));
         assert!(unreached(&failed(429)));
         assert!(!unreached(&failed(404)));
-        assert!(!unreached(&failed(500)));
+        assert!(unreached(&failed(500)));
         assert!(unreached(&node_client::Error::Closed));
         assert!(unreached(&node_client::Error::Unlanded));
         let refusal = abi::Refusal::new(abi::reason::WRONG_STATE, "already reported");

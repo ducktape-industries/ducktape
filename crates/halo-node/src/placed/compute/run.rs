@@ -459,15 +459,17 @@ async fn kept_end(
         .unwrap_or_else(|error| (Vec::new(), vec![error]));
     let outputs = match &workload.outputs {
         Outputs::Files => Vec::new(),
-        Outputs::Blobs { kind } => match out::outputs(talk, &tree, kind).await {
-            Ok(named) => named,
-            Err(error) => {
-                let why = Unsaid::why(error);
-                unpacked.push(format!("the outputs were not put: {why}"));
-                outcome = decide::unkept(outcome);
-                Vec::new()
+        Outputs::Blobs { kind } => {
+            match kept_through(&talk.heads, || out::outputs(talk, &tree, kind)).await {
+                Ok(named) => named,
+                Err(error) => {
+                    let why = Unsaid::why(error);
+                    unpacked.push(format!("the outputs were not put: {why}"));
+                    outcome = decide::unkept(outcome);
+                    Vec::new()
+                }
             }
-        },
+        }
     };
     let log = dir.join("log");
     let tail = backend::blocking(move || {
@@ -478,15 +480,17 @@ async fn kept_end(
     .await
     .unwrap_or_else(|error| format!("the log's last lines were not read: {error}"));
     let with_out = workload.outputs == Outputs::Files;
-    let written = out::written(
-        talk,
-        &dir,
-        &tree,
-        &workload.keep,
-        &confined.packs,
-        packs,
-        with_out,
-    )
+    let written = kept_through(&talk.heads, || {
+        out::written(
+            talk,
+            &dir,
+            &tree,
+            &workload.keep,
+            &confined.packs,
+            packs.clone(),
+            with_out,
+        )
+    })
     .await;
     vacated(seat).await;
     match written {
@@ -517,6 +521,26 @@ async fn kept_end(
     }
 }
 
+async fn kept_through<T, H, F>(
+    heads: &watch::Receiver<H>,
+    mut write: impl FnMut() -> F,
+) -> Result<T, Unsaid>
+where
+    F: std::future::Future<Output = Result<T, Unsaid>>,
+{
+    let mut heads = heads.clone();
+    loop {
+        heads.borrow_and_update();
+        let why = match write().await {
+            Err(Unsaid::Unreached(why)) => why,
+            done => return done,
+        };
+        if heads.changed().await.is_err() {
+            return Err(Unsaid::Unreached(why));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt as _;
@@ -526,6 +550,35 @@ mod tests {
 
     use super::*;
 
+    #[tokio::test]
+    async fn a_keep_its_node_did_not_reach_is_written_again_at_the_nodes_next_head_and_a_refusal_is_said_at_once()
+     {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let (head, heads) = watch::channel(0u64);
+        let tries = AtomicU32::new(0);
+        let kept = kept_through(&heads, || {
+            let tried = tries.fetch_add(1, Ordering::SeqCst);
+            if tried == 0 {
+                head.send_replace(1);
+            }
+            async move {
+                match tried {
+                    0 => Err(Unsaid::Unreached("the node stopped".into())),
+                    _ => Ok(tried),
+                }
+            }
+        })
+        .await;
+        assert_eq!(kept, Ok(1));
+        let refused: Result<u32, Unsaid> =
+            kept_through(&heads, || async { Err(Unsaid::Refused("refused".into())) }).await;
+        assert_eq!(refused, Err(Unsaid::Refused("refused".into())));
+        drop(head);
+        let gone: Result<u32, Unsaid> =
+            kept_through(&heads, || async { Err(Unsaid::Unreached("away".into())) }).await;
+        assert_eq!(gone, Err(Unsaid::Unreached("away".into())));
+    }
+
     fn asked(root: &Path, name: &str, workload: &[u8]) -> Asked {
         Asked {
             talk: Talk {
@@ -533,6 +586,7 @@ mod tests {
                 reachable_base: String::new(),
                 key: PrivateKey::from_seed(0),
                 placing: None,
+                heads: watch::channel(None).1,
             },
             root: root.to_path_buf(),
             cache: None,

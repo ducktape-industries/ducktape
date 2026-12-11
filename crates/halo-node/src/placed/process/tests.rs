@@ -31,6 +31,7 @@ fn talk() -> Talk {
         reachable_base: String::new(),
         key: PrivateKey::from_seed(0),
         placing: None,
+        heads: tokio::sync::watch::channel(None).1,
     }
 }
 

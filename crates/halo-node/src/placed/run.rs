@@ -912,6 +912,7 @@ async fn process_asked(
         reachable_base: served.reachable_base.clone(),
         key: served.key.clone(),
         placing,
+        heads: served.newest.subscribe(),
     };
     served
         .processes
@@ -1013,6 +1014,7 @@ async fn blobs_put(
         reachable_base: served.reachable_base.clone(),
         key: served.key.clone(),
         placing: None,
+        heads: served.newest.subscribe(),
     };
     let blobs = placed.folder.join("blobs");
     let put = super::compute::out::put_bytes(&talk, &blobs, items).await;

@@ -82,6 +82,7 @@ pub(crate) struct Talk {
     pub(crate) reachable_base: String,
     pub(crate) key: commonware_cryptography::ed25519::PrivateKey,
     pub(crate) placing: Option<super::retain::Reading>,
+    pub(crate) heads: tokio::sync::watch::Receiver<Option<node_client::wire::Head>>,
 }
 
 pub(crate) trait Sentence<T> {

@@ -179,6 +179,10 @@ fn failed(error: &node_client::Error) -> Failed {
     }
 }
 
+pub(crate) fn away(error: &node_client::Error) -> bool {
+    matches!(failed(error), Failed::NodeAway)
+}
+
 fn failed_with(status: u16) -> Failed {
     let the_node_failed = status >= 500;
     let the_node_is_busy = status == 429;
