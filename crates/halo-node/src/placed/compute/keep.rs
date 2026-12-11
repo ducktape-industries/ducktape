@@ -575,8 +575,13 @@ pub fn running(folder: &Path) -> bool {
     let Ok(lock) = File::open(folder.join(LOCK)) else {
         return false;
     };
-    let tried = rustix::fs::flock(&lock, FlockOperation::NonBlockingLockShared);
-    matches!(tried, Err(rustix::io::Errno::WOULDBLOCK))
+    match rustix::fs::flock(&lock, FlockOperation::NonBlockingLockShared) {
+        Ok(()) => {
+            let _ = rustix::fs::flock(&lock, FlockOperation::Unlock);
+            false
+        }
+        Err(errno) => errno == rustix::io::Errno::WOULDBLOCK,
+    }
 }
 
 pub fn answered(folder: &Path) -> io::Result<(Vec<u8>, Vec<u8>)> {
@@ -591,7 +596,8 @@ fn gone(lock: &File) -> io::Result<()> {
     loop {
         match rustix::fs::flock(lock, FlockOperation::LockShared) {
             Err(rustix::io::Errno::INTR) => continue,
-            done => return done.map_err(io::Error::from),
+            Err(errno) => return Err(errno.into()),
+            Ok(()) => return Ok(rustix::fs::flock(lock, FlockOperation::Unlock)?),
         }
     }
 }
@@ -781,6 +787,18 @@ mod tests {
         stop(dir.path()).unwrap();
         let lost = ended(dir.path()).unwrap_err();
         assert!(lost.contains("lost"), "{lost}");
+    }
+
+    #[test]
+    fn a_keeper_seen_gone_leaves_no_lock_on_any_copy_of_the_waiters_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(handed(dir.path()).unwrap());
+        let lock = File::open(dir.path().join(LOCK)).unwrap();
+        let forked = lock.try_clone().unwrap();
+        gone(&lock).unwrap();
+        assert!(!running(dir.path()));
+        drop(handed(dir.path()).unwrap());
+        drop((lock, forked));
     }
 
     #[test]
