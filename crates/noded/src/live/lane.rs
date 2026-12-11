@@ -153,6 +153,11 @@ impl Plane {
     }
 }
 
+pub struct Membership {
+    pub seated: Vec<PublicKey>,
+    pub left: Vec<PublicKey>,
+}
+
 pub struct Lanes<E: crate::Context> {
     relay: Weak<Relay<E>>,
     halo: Arc<Halo>,
@@ -169,6 +174,7 @@ pub struct Lanes<E: crate::Context> {
     resets: HashMap<PublicKey, u32>,
     unlinking: HashSet<PublicKey>,
     waiters: JoinSet<()>,
+    members: Vec<PublicKey>,
 }
 
 impl<E: crate::Context> Lanes<E> {
@@ -193,6 +199,7 @@ impl<E: crate::Context> Lanes<E> {
             resets: HashMap::new(),
             unlinking: HashSet::new(),
             waiters: JoinSet::new(),
+            members: Vec::new(),
         }
     }
 
@@ -250,19 +257,25 @@ impl<E: crate::Context> Lanes<E> {
         }
     }
 
-    /// Served: the writers of members not seated any more go, and the members seated are what
-    /// is left to resync. Unserved: every writer goes, and there is no member at all, so a
-    /// paused or closed lane is silence, not a stall.
-    pub fn seated(&mut self) -> Option<Vec<PublicKey>> {
+    /// Served: the writers of members not seated any more go, the members seated are what is
+    /// left to resync, and the members seated at the last read and not now are what left.
+    /// Unserved: every writer goes, and there is no member at all, so a paused or closed lane
+    /// is silence, not a stall.
+    pub fn seated(&mut self) -> Option<Membership> {
         if !self.streams.served() {
             self.peers.clear();
             self.resets.clear();
+            self.members.clear();
             return None;
         }
         let seated = self.halo.members().candidates(&self.me, None, false);
         self.peers.retain(|member, _| seated.contains(member));
         self.resets.retain(|member, _| seated.contains(member));
-        Some(seated)
+        let left = std::mem::replace(&mut self.members, seated.clone())
+            .into_iter()
+            .filter(|member| !seated.contains(member))
+            .collect();
+        Some(Membership { seated, left })
     }
 
     /// The peer's writer, opened on its first item. A successor writer starts with the peer
@@ -323,6 +336,17 @@ impl<E: crate::Context> Lanes<E> {
                 relay.send(Event::PeerGone { from: peer });
             }
         });
+    }
+
+    pub fn stays(&mut self, peer: &PublicKey, seated: bool) -> bool {
+        if seated {
+            return true;
+        }
+        let linked = self.halo.path(peer).is_some();
+        if linked {
+            self.watch_unlinked(peer.clone());
+        }
+        linked
     }
 
     #[cfg(test)]

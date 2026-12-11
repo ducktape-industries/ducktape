@@ -1988,6 +1988,43 @@ fn a_member_unseated_takes_its_tracks_down_for_the_watchers_of_the_others() {
 }
 
 #[test]
+fn a_member_both_nodes_unseat_takes_its_tracks_down_for_the_watchers_of_the_others() {
+    runtime::Runner::default().start(|context| async move {
+        let ledger = Arc::new(Ledger::default());
+        let alice = seated(&ledger, 11, 42);
+        let bob = seated(&ledger, 12, 43);
+        ledger.grant("room", None, Grant::all());
+        let first = node(context.child("first"), 1, ledger.clone());
+        let second = node(context.child("second"), 2, ledger);
+        for node in [&first, &second] {
+            node.halo.seat([first.seat(), second.seat()]);
+        }
+        let doc = track("room", "doc");
+        let (mut bob, _) = Client::open(&second, &bob).await;
+        bob.watch(1, namespace("room")).await;
+        let (mut alice, _) = Client::open(&first, &alice).await;
+        alice.publish(1, doc.clone(), Mode::Stream).await;
+        match bob.recv().await {
+            Control::Announce {
+                track, up: true, ..
+            } => assert_eq!(track, doc),
+            other => panic!("an announce: {other:?}"),
+        }
+
+        first.halo.seat([first.seat()]);
+        second.halo.seat([second.seat()]);
+        match bob.recv().await {
+            Control::Announce {
+                track, up: false, ..
+            } => assert_eq!(track, doc),
+            other => panic!("the track down: {other:?}"),
+        }
+        first.shutdown.send_replace(true);
+        second.shutdown.send_replace(true);
+    });
+}
+
+#[test]
 fn a_member_that_cannot_be_reached_slows_no_other() {
     runtime::Runner::default().start(|context| async move {
         let ledger = Arc::new(Ledger::default());

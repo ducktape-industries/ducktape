@@ -11,7 +11,7 @@ use commonware_runtime::telemetry::metrics::Counter;
 use live_wire::{Account, Alias, DatagramHeader, Forward, GroupHeader, RequestId, Track};
 use tokio::sync::{Notify, mpsc, oneshot};
 
-use super::lane::Lanes;
+use super::lane::{Lanes, Membership};
 use super::session::{Out, Outlet, Sent};
 use super::tracks::{Ask, Effect, GoingAway, Held, SessionId, State};
 
@@ -434,14 +434,16 @@ impl<E: crate::Context> Table<E> {
     }
 
     fn reconcile(&mut self) {
-        let Some(seated) = self.lanes.seated() else {
+        let Some(Membership { seated, left }) = self.lanes.seated() else {
             self.step(|state| state.peers_gone(|_| false));
             return;
         };
-        let halo = self.lanes.halo();
-        self.step(|state| {
-            state.peers_gone(|peer| seated.contains(peer) || halo.path(peer).is_some())
+        let lanes = &mut self.lanes;
+        let effects = self.state.peers_gone(|peer| {
+            let departed = left.contains(peer);
+            !departed && lanes.stays(peer, seated.contains(peer))
         });
+        self.applied(effects);
         for member in seated {
             self.lanes.resync(member);
         }
@@ -496,10 +498,8 @@ impl<E: crate::Context> Table<E> {
             }
         }
         self.lanes.unwatched(&from);
-        let halo = self.lanes.halo();
-        let stays = halo.members().seated(&from) || halo.path(&from).is_some();
-        if stays {
-            self.lanes.watch_unlinked(from);
+        let seated = self.lanes.halo().members().seated(&from);
+        if self.lanes.stays(&from, seated) {
             return;
         }
         self.step(|state| state.peers_gone(|peer| *peer != from));
@@ -538,11 +538,15 @@ impl<E: crate::Context> Table<E> {
 
     fn step_to<T>(&mut self, decide: impl FnOnce(&mut State) -> (T, Vec<Effect>)) -> T {
         let (decision, effects) = decide(&mut self.state);
+        self.applied(effects);
+        decision
+    }
+
+    fn applied(&mut self, effects: Vec<Effect>) {
         self.state.gauges();
         for effect in effects {
             self.effect(effect);
         }
-        decision
     }
 
     fn effect(&mut self, effect: Effect) {

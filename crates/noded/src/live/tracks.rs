@@ -2276,7 +2276,7 @@ impl State {
     /// published ends for our local subscribers as `PublisherGone`, and each ask it held on our
     /// tracks is dropped, so the publisher's count is true again. A lane that stops serving on
     /// this node keeps no peer at all.
-    pub fn peers_gone(&mut self, seated: impl Fn(&PublicKey) -> bool) -> Vec<Effect> {
+    pub fn peers_gone(&mut self, mut seated: impl FnMut(&PublicKey) -> bool) -> Vec<Effect> {
         let mut effects = Vec::new();
         let gone: HashSet<PublicKey> = self
             .tracks

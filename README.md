@@ -1081,12 +1081,17 @@ network's peer or to an unseated key while that key holds a link to it, at
 the lane id the key told it, so a node behind NAT is reached over the link
 it dialed. It ignores
 the addresses an unseated key tells it, tells its own reached address only to
-seated members, and forgets an unseated key once its last connection ends. On
+seated members, and forgets an unseated key once its last connection ends. A
+membership move closes the node's links to each member it unseats before it
+returns, so whatever reconciles on the move reads them gone, and a link the
+node dialed to a key unseated meanwhile is closed as it arrives. On
 the live lane an unseated key's announce is taken only for the account the
 identity role names for that key, and only for a track name the room's grant
 lets that account publish; each block that writes identity or a grant checks
 its tracks again and ends those it no longer owns, and they end with its last
-connection. The live lane opens streams to seated members alone, so an
+connection. A member that leaves the membership ends every track it held as a
+member at once, linked or not, and what it announces after is taken as an
+unseated key's. The live lane opens streams to seated members alone, so an
 unseated key's tracks are heard of but not fetched over halo, and it is
 pushed none: apps reach live over `/v1`.
 

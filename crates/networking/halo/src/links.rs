@@ -276,6 +276,7 @@ impl Peer {
         }
         self.told.send_replace(Vec::new());
         self.post(|outbox| *outbox = Outbox::default());
+        self.changed.send_replace(());
     }
 
     fn told(&self, addrs: Vec<SocketAddr>) -> bool {
@@ -452,6 +453,10 @@ impl Links {
 
     pub fn unpeered(&self, gone: Vec<PublicKey>) {
         for key in gone {
+            if !self.members.dialable(&key) {
+                self.let_go(&key);
+                continue;
+            }
             if let Some(peer) = self.known(&key) {
                 peer.changed.send_replace(());
             }
@@ -461,6 +466,10 @@ impl Links {
     fn keeps(self: &Arc<Self>, changed: Vec<PublicKey>) {
         for key in changed {
             if key == self.me {
+                continue;
+            }
+            if !self.members.dialable(&key) {
+                self.let_go(&key);
                 continue;
             }
             let peer = self.peer(&key);
@@ -851,12 +860,15 @@ impl Links {
             since_ms: unix_ms(),
             _piped: piped,
         };
-        self.peers
-            .lock()
-            .expect("the peers lock is never poisoned")
-            .entry(key.clone())
-            .or_default()
-            .adopt(link);
+        let mut peers = self.peers.lock().expect("the peers lock is never poisoned");
+        let undialed = side == Side::Dialed && !self.members.dialable(key);
+        if undialed {
+            drop(peers);
+            connection.close(0u32.into(), b"unseated");
+            return;
+        }
+        peers.entry(key.clone()).or_default().adopt(link);
+        drop(peers);
         tokio::spawn(carried(
             Arc::downgrade(self),
             key.clone(),
@@ -885,6 +897,16 @@ impl Links {
         }
     }
 
+    fn let_go(&self, key: &PublicKey) {
+        if let Some(peer) = self.known(key) {
+            peer.unseat();
+        }
+        for (_, carrying) in self.all() {
+            carrying.post(|outbox| outbox.forget(key));
+        }
+        self.release(key, None);
+    }
+
     fn lost(&self, key: &PublicKey, connection: &quinn::Connection) {
         self.release(key, Some(connection));
         let any = self.all().iter().any(|(_, peer)| peer.live().is_some());
@@ -905,11 +927,7 @@ impl Links {
         };
         let dialable = self.members.dialable(key);
         if !dialable {
-            peer.unseat();
-            for (_, carrying) in self.all() {
-                carrying.post(|outbox| outbox.forget(key));
-            }
-            self.release(key, None);
+            self.let_go(key);
             return Next::Wait;
         }
         let halo = self.members.halo(key);
@@ -1584,6 +1602,48 @@ mod tests {
             node.keep(&member, &mut tries, &mut changed).await;
             let kept = node.peers.lock().unwrap().contains_key(&member);
             assert!(!kept, "the unseated member is forgotten");
+        });
+    }
+
+    #[test]
+    fn a_member_unseated_is_unlinked_and_its_waiters_woken_before_the_move_returns() {
+        runtime::Runner::default().start(|context| async move {
+            let far = PrivateKey::from_seed(2).public_key();
+            let here = started(&context.child("here"), 1, vec![]);
+            let there = started(&context.child("there"), 2, vec![]);
+            let there_at = there.udp().unwrap().port();
+            here.seated(here.members.seat([seat(far.clone(), there_at)]));
+            here.linked(&far).await;
+            let mut unlinked = Box::pin(here.unlinked(&far));
+            assert!(
+                futures::FutureExt::now_or_never(unlinked.as_mut()).is_none(),
+                "a linked member is waited on"
+            );
+            here.seated(here.members.seat(Vec::new()));
+            assert!(
+                here.path(&far).is_none() && here.known(&far).is_none(),
+                "the unseated member's links are gone once the move returns"
+            );
+            unlinked.await;
+        });
+    }
+
+    #[test]
+    fn a_link_dialed_to_a_key_unseated_while_it_was_dialed_is_closed_as_it_arrives() {
+        runtime::Runner::default().start(|context| async move {
+            let far = PrivateKey::from_seed(2).public_key();
+            let here = started(&context.child("here"), 1, vec![]);
+            let there = started(&context.child("there"), 2, vec![]);
+            let there_at = there.udp().unwrap();
+            here.members.seat([seat(far.clone(), there_at.port())]);
+            let connection = here.quic.dial(&far, there_at).await.unwrap();
+            here.members.seat(Vec::new());
+            here.carry(&far, connection.clone(), Side::Dialed, Path::Direct, None);
+            assert!(here.path(&far).is_none(), "the late link is not kept");
+            assert!(
+                connection.close_reason().is_some(),
+                "the late link is closed"
+            );
         });
     }
 }
