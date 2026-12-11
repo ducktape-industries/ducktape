@@ -11,7 +11,7 @@ use commonware_runtime::telemetry::metrics::Counter;
 use live_wire::{Account, Alias, DatagramHeader, Forward, GroupHeader, RequestId, Track};
 use tokio::sync::{Notify, mpsc, oneshot};
 
-use super::lane::{Lanes, Membership};
+use super::lane::Lanes;
 use super::session::{Out, Outlet, Sent};
 use super::tracks::{Ask, Effect, GoingAway, Held, SessionId, State};
 
@@ -147,6 +147,7 @@ pub(super) enum Event {
     Heard {
         from: PublicKey,
         forward: Forward,
+        member: bool,
     },
     Resync {
         peer: PublicKey,
@@ -271,7 +272,11 @@ impl<E: crate::Context> Table<E> {
             Event::Sessions { reply } => self.sessions(reply),
             Event::Reconcile => self.reconcile(),
             Event::PeerFresh { from } => self.peer_fresh(from),
-            Event::Heard { from, forward } => self.heard(from, forward),
+            Event::Heard {
+                from,
+                forward,
+                member,
+            } => self.heard(from, forward, member),
             Event::Resync { peer, reply } => self.resync(peer, reply),
             Event::PeerGone { from } => self.peer_gone(from),
             Event::Strangers { reply } => self.strangers(reply),
@@ -434,27 +439,44 @@ impl<E: crate::Context> Table<E> {
     }
 
     fn reconcile(&mut self) {
-        let Some(Membership { seated, left }) = self.lanes.seated() else {
+        let Some(seated) = self.lanes.seated() else {
             self.step(|state| state.peers_gone(|_| false));
             return;
         };
+        for peer in self.state.members_told() {
+            self.met(&peer);
+        }
         let lanes = &mut self.lanes;
-        let effects = self.state.peers_gone(|peer| {
-            let departed = left.contains(peer);
-            !departed && lanes.stays(peer, seated.contains(peer))
-        });
+        let effects = self
+            .state
+            .peers_gone(|peer| lanes.stays(peer, seated.contains(peer)));
         self.applied(effects);
         for member in seated {
             self.lanes.resync(member);
         }
     }
 
+    fn met(&mut self, peer: &PublicKey) -> bool {
+        let seated = self.lanes.halo().members().seated(peer);
+        if !seated {
+            self.step(|state| state.member_gone(peer));
+        }
+        seated
+    }
+
     fn peer_fresh(&mut self, from: PublicKey) {
+        self.met(&from);
         self.lanes.watch_unlinked(from.clone());
         self.step(|state| state.peer_fresh(from));
     }
 
-    fn heard(&mut self, from: PublicKey, forward: Forward) {
+    fn heard(&mut self, from: PublicKey, forward: Forward, member: bool) {
+        if !self.met(&from) {
+            if member {
+                return;
+            }
+            self.lanes.watch_unlinked(from.clone());
+        }
         match forward {
             Forward::Announce {
                 track,
@@ -462,9 +484,12 @@ impl<E: crate::Context> Table<E> {
                 mode,
                 priority,
                 up,
-            } => self.step(|state| state.remote_announced(from, track, by, mode, priority, up)),
+            } => self
+                .step(|state| state.remote_announced(from, track, by, mode, priority, up, member)),
             Forward::Subscribe { request, track } => {
-                self.step(|state| state.node_subscribed(from, request, &track))
+                if member {
+                    self.step(|state| state.node_subscribed(from, request, &track));
+                }
             }
             Forward::Unsubscribe { request } => {
                 self.step(|state| state.node_unsubscribed(&from, request))

@@ -88,6 +88,7 @@ pub struct Published {
     pub mode: Mode,
     pub priority: Priority,
     pub origin: Origin,
+    pub member: bool,
     /// The publisher's request id (local) or the forwarding request (remote).
     pub request: RequestId,
     pub alias: Alias,
@@ -126,6 +127,7 @@ impl Published {
             mode,
             priority,
             origin,
+            member: false,
             request,
             alias,
             latest: None,
@@ -315,6 +317,7 @@ pub struct State {
     /// remote tracks and its subscriptions) that its resync has not yet repeated: whatever is
     /// left when its end marker arrives is stale and ended.
     resyncing: HashMap<PublicKey, HashSet<Track>>,
+    members_told: HashSet<PublicKey>,
     metrics: Metrics,
 }
 
@@ -368,6 +371,7 @@ impl State {
             next_session: 1,
             going_away: None,
             resyncing: HashMap::new(),
+            members_told: HashSet::new(),
             subscriptions: 0,
             metrics,
         }
@@ -830,6 +834,7 @@ impl State {
     }
 
     /// A track heard of over the live lane: another node's client publishes it, at `priority`.
+    #[allow(clippy::too_many_arguments)]
     pub fn remote_announced(
         &mut self,
         peer: PublicKey,
@@ -838,6 +843,7 @@ impl State {
         mode: Mode,
         priority: Priority,
         up: bool,
+        member: bool,
     ) -> Vec<Effect> {
         let mut effects = Vec::new();
         // A peer's announce is held to the same bound a client's track is: on this chain, within
@@ -856,6 +862,9 @@ impl State {
             }
             return effects;
         }
+        if member {
+            self.members_told.insert(peer.clone());
+        }
         // The peer still publishes this track, so its resync keeps it.
         if let Some(stale) = self.resyncing.get_mut(&peer) {
             stale.remove(&track);
@@ -869,6 +878,7 @@ impl State {
                 (Origin::Local(_), _) => return effects,
                 (Origin::Remote(_), true) => {
                     held.priority = priority;
+                    held.member = member;
                     return effects;
                 }
                 (Origin::Remote(_), false) => {
@@ -877,10 +887,9 @@ impl State {
             }
         }
         let alias = self.alias();
-        self.tracks.insert(
-            track.clone(),
-            Published::new(by, mode, priority, Origin::Remote(peer), 0, alias),
-        );
+        let mut published = Published::new(by, mode, priority, Origin::Remote(peer), 0, alias);
+        published.member = member;
+        self.tracks.insert(track.clone(), published);
         self.aliases.insert(alias, track.clone());
         let held = self.tracks.get(&track).expect("inserted above");
         self.announce(&track, held, true, &mut effects);
@@ -1229,6 +1238,7 @@ impl State {
         track: &Track,
     ) -> Vec<Effect> {
         let mut effects = Vec::new();
+        self.members_told.insert(peer.clone());
         // The peer still wants this track, so its resync keeps its subscription.
         if let Some(stale) = self.resyncing.get_mut(&peer) {
             stale.remove(track);
@@ -2301,7 +2311,30 @@ impl State {
             let told = self.told_by(&peer);
             self.sweep(&peer, told, &mut effects);
             self.resyncing.remove(&peer);
+            self.members_told.remove(&peer);
         }
+        effects
+    }
+
+    pub fn members_told(&self) -> Vec<PublicKey> {
+        self.members_told.iter().cloned().collect()
+    }
+
+    pub fn member_gone(&mut self, peer: &PublicKey) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        if !self.members_told.remove(peer) {
+            return effects;
+        }
+        let told: HashSet<Track> = self
+            .told_by(peer)
+            .into_iter()
+            .filter(|track| {
+                self.tracks
+                    .get(track)
+                    .is_some_and(|held| held.member || held.origin != Origin::Remote(peer.clone()))
+            })
+            .collect();
+        self.sweep(peer, told, &mut effects);
         effects
     }
 
@@ -2854,6 +2887,55 @@ mod tests {
     }
 
     #[test]
+    fn a_member_gone_ends_what_it_told_as_a_member_and_keeps_what_it_announced_as_a_key() {
+        let mut state = state();
+        let peer = PrivateKey::from_seed(9).public_key();
+        let room = "net#00000000/chat/room";
+        let track = |name: &str| Track {
+            namespace: room.into(),
+            name: name.into(),
+        };
+        let (theirs, own, ours) = (track("theirs"), track("own"), track("ours"));
+        state.remote_announced(
+            peer.clone(),
+            theirs.clone(),
+            42,
+            Mode::Stream,
+            128,
+            true,
+            true,
+        );
+        state.remote_announced(
+            peer.clone(),
+            own.clone(),
+            50,
+            Mode::Stream,
+            128,
+            true,
+            false,
+        );
+        let publisher = state
+            .welcome(44, vec![2], super::super::session::unconnected(), false)
+            .0
+            .expect("the node is not going away");
+        state.publish(publisher, 2, ours.clone(), Mode::Stream, 128, true);
+        state.node_subscribed(peer.clone(), 7, &ours);
+
+        state.member_gone(&peer);
+
+        assert!(state.track(&theirs).is_none(), "the member's track ends");
+        assert!(state.track(&own).is_some(), "the key's own track stays");
+        let asks = state.track(&ours).unwrap().subscribers.iter().any(|subscriber| {
+            matches!(subscriber, Subscriber::Node { peer: whose, .. } if *whose == peer)
+        });
+        assert!(!asks, "the member's ask is dropped");
+        assert!(
+            state.members_told().is_empty(),
+            "nothing it told as a member is left"
+        );
+    }
+
+    #[test]
     fn a_peers_resync_ends_what_it_no_longer_publishes_or_subscribes_to() {
         let mut state = state();
         let peer = PrivateKey::from_seed(9).public_key();
@@ -2869,8 +2951,24 @@ mod tests {
 
         // The peer publishes two tracks (a local client subscribes to one), and subscribes
         // to two of ours.
-        state.remote_announced(peer.clone(), kept.clone(), 42, Mode::Stream, 128, true);
-        state.remote_announced(peer.clone(), gone.clone(), 42, Mode::Stream, 128, true);
+        state.remote_announced(
+            peer.clone(),
+            kept.clone(),
+            42,
+            Mode::Stream,
+            128,
+            true,
+            true,
+        );
+        state.remote_announced(
+            peer.clone(),
+            gone.clone(),
+            42,
+            Mode::Stream,
+            128,
+            true,
+            true,
+        );
         let sub = state
             .welcome(43, vec![1], super::super::session::unconnected(), false)
             .0
@@ -2897,7 +2995,15 @@ mod tests {
         // Its control stream reopens: everything it told us is provisional.
         state.peer_fresh(peer.clone());
         // Its resync repeats only `kept` and its subscription to `ours_kept`.
-        state.remote_announced(peer.clone(), kept.clone(), 42, Mode::Stream, 128, true);
+        state.remote_announced(
+            peer.clone(),
+            kept.clone(),
+            42,
+            Mode::Stream,
+            128,
+            true,
+            true,
+        );
         state.node_subscribed(peer.clone(), 9, &ours_kept);
         let swept = state.peer_resynced(&peer);
 
@@ -3136,14 +3242,15 @@ mod tests {
             namespace: "net#00000000/chat/room".into(),
             name: "doc".into(),
         };
-        state.remote_announced(peer.clone(), doc.clone(), 42, Mode::Stream, 128, true);
+        state.remote_announced(peer.clone(), doc.clone(), 42, Mode::Stream, 128, true, true);
         let sub = state
             .welcome(43, vec![1], super::super::session::unconnected(), false)
             .0
             .expect("the node is not going away");
         state.subscribe(sub, 1, doc.clone(), Start::Next, true);
         // The publisher's node hands the track over there and announces it again, higher.
-        let again = state.remote_announced(peer.clone(), doc.clone(), 42, Mode::Stream, 200, true);
+        let again =
+            state.remote_announced(peer.clone(), doc.clone(), 42, Mode::Stream, 200, true, true);
         assert!(
             !again.iter().any(|effect| matches!(
                 effect,
@@ -3188,7 +3295,7 @@ mod tests {
         let mut state = state();
         let peer = PrivateKey::from_seed(9).public_key();
         let doc = room("doc");
-        state.remote_announced(peer.clone(), doc.clone(), 42, Mode::Stream, 128, true);
+        state.remote_announced(peer.clone(), doc.clone(), 42, Mode::Stream, 128, true, true);
         let bob = open(&mut state, 43, 1);
         state.subscribe(bob, 1, doc.clone(), Start::Next, true);
         let request = state.track(&doc).unwrap().request;
@@ -3247,7 +3354,15 @@ mod tests {
         let kept = PrivateKey::from_seed(8).public_key();
         let theirs = room("theirs");
         let ours = room("ours");
-        state.remote_announced(gone.clone(), theirs.clone(), 42, Mode::Stream, 128, true);
+        state.remote_announced(
+            gone.clone(),
+            theirs.clone(),
+            42,
+            Mode::Stream,
+            128,
+            true,
+            true,
+        );
         let publisher = open(&mut state, 42, 1);
         state.publish(publisher, 1, ours.clone(), Mode::Stream, 128, true);
         state.node_subscribed(gone.clone(), 7, &ours);
@@ -3302,7 +3417,7 @@ mod tests {
         let mut state = state();
         let peer = PrivateKey::from_seed(9).public_key();
         let doc = room("doc");
-        state.remote_announced(peer.clone(), doc.clone(), 42, Mode::Stream, 128, true);
+        state.remote_announced(peer.clone(), doc.clone(), 42, Mode::Stream, 128, true, true);
         let bob = open(&mut state, 43, 1);
         let carol = open(&mut state, 44, 2);
         let bobs = state.subscribe(bob, 1, doc.clone(), Start::Next, true);
@@ -3368,7 +3483,7 @@ mod tests {
         let mut state = state();
         let peer = PrivateKey::from_seed(9).public_key();
         let doc = room("doc");
-        state.remote_announced(peer.clone(), doc.clone(), 42, Mode::Stream, 128, true);
+        state.remote_announced(peer.clone(), doc.clone(), 42, Mode::Stream, 128, true, true);
         let bob = open(&mut state, 43, 1);
         let carol = open(&mut state, 44, 2);
         state.subscribe(bob, 1, doc.clone(), Start::Next, true);
