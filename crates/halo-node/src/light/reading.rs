@@ -353,12 +353,8 @@ impl LightNode {
         Some(kept.value.clone())
     }
 
-    pub async fn proof(
-        &self,
-        asked: &Prove,
-        patience: Patience,
-    ) -> Result<(u64, light::Proved), String> {
-        match self.proved(asked, patience).await? {
+    pub fn proof(&self, asked: &Prove, proved: Proved) -> Result<(u64, light::Proved), String> {
+        match self.trusted_proof(asked, proved)? {
             Proof::At(at) => {
                 let (accepted, proved) = *at;
                 let opened = accepted.roots.iter().map(|root| root.program.as_str());

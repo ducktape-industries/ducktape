@@ -850,8 +850,8 @@ anywhere; or, for an ask that names a `Scope`, commands the sandbox confines to
 the scope's own folder under the placement's, which they write, the computer's
 system folders and each path the scope opens, read-only or writable, on the
 computer's own network (Seatbelt included); its workdir asks answered by a child of the halo's own program under the same
-rules, and a run it starts read and stopped only within that scope). Every placement may read its own `Placement` and ask its light node
-for a proof (`prove`), read blobs by id in one ask of its node (`blobs.read`,
+rules, and a run it starts read and stopped only within that scope). Every placement may read its own `Placement` and ask for a proof at
+its run's close (`prove`), read blobs by id in one ask of its node (`blobs.read`,
 each answered as its kind and bytes, or none where its node holds none), and
 ask any program a query (`query`), run on the halo
 as the kernel runs it, over the roster's code and rows read at a head it pins
@@ -862,7 +862,11 @@ its node tells until one reaches it, as a lane server answering a peer that read
 at a newer head does), and `hold`
 the placement, answered once no other run of it holds it and held until the run
 ends, while the halo hands the placement no head (the next head's `since`
-covers the heights between). Its own rows it reads directly: its query
+covers the heights between). A run's proofs are all made at one close: its
+first `prove` pins the newest close a block stamped (`/v1/pin/close`, below),
+every one is proven at exactly that close (`/v1/prove/pinned`) and checked by
+the halo's light node, and the pin ends when the run ends, so the rows a run
+pages back through prove at the close its first page did. Its own rows it reads directly: its query
 is a borsh `abi::Scan` of a program's rows, which the halo pages at
 `halo::MAX_PAGE`, asks its node's `/v1/scan/pinned` for at the step's pin, and answers as `halo::Rows`
 holding only the rows in the range its light node proves, with where the next

@@ -615,3 +615,33 @@ async fn an_unverified_placement_reads_a_pinned_row_through_the_scan_it_is_given
     let asked = vec![b"q/1".to_vec(), b"q/2".to_vec()];
     assert_eq!(scanned.into_inner().unwrap(), asked);
 }
+
+#[tokio::test]
+async fn every_prove_of_a_run_is_answered_at_the_close_its_first_prove_pinned() {
+    let newest = AtomicU64::new(9);
+    let pins = AtomicU64::new(0);
+    let (newest, pins) = (&newest, &pins);
+    let pin = move || async move {
+        pins.fetch_add(1, Ordering::Relaxed);
+        Ok::<Pinned, Refusal>(pinned_at(newest.load(Ordering::Relaxed)))
+    };
+    let held = |close: &Pinned| *close;
+    let proving = Proving::unpinned();
+    let first = proving.close(pin, held).await.unwrap();
+    newest.store(12, Ordering::Relaxed);
+    let again = proving.close(pin, held).await.unwrap();
+    assert_eq!((first.head.height, again.head.height), (9, 9));
+    assert_eq!(pins.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn a_run_whose_close_pin_was_refused_pins_again_at_its_next_prove() {
+    let held = |close: &Pinned| *close;
+    let proving = Proving::unpinned();
+    let unstamped =
+        || async { Err::<Pinned, Refusal>(Refusal::new(reason::NOT_YET, "no close stamped yet")) };
+    assert!(proving.close(unstamped, held).await.is_err());
+    let stamped = || async { Ok::<Pinned, Refusal>(pinned_at(9)) };
+    let close = proving.close(stamped, held).await.unwrap();
+    assert_eq!(close.head.height, 9);
+}

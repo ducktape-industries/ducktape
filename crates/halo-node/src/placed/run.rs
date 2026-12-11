@@ -40,7 +40,7 @@ use super::lane::{Held, Lanes};
 use super::workdir::Reach;
 use super::{TARGET, http, locks, process, retain, secrets, state, workdir};
 use crate::mesh::vouched;
-use crate::{LightNode, Patience, Seek, Sought};
+use crate::{LightNode, Seek, Sought};
 
 pub(crate) struct Served {
     pub(crate) client: Client,
@@ -316,6 +316,7 @@ struct Own<'a, 'h> {
     streams: &'a http::Streams,
     holding: &'a Holding,
     taken: &'a locks::Taken<'a>,
+    proving: &'a Proving<PinnedHead>,
 }
 
 struct Hosted<'a> {
@@ -323,6 +324,30 @@ struct Hosted<'a> {
     served: &'a Served,
     awaited: VecDeque<(Ticket, String, Vec<u8>)>,
     tickets: Ticket,
+}
+
+struct Proving<P>(Mutex<Option<P>>);
+
+impl<P> Proving<P> {
+    fn unpinned() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    async fn close<F>(
+        &self,
+        pin: impl FnOnce() -> F,
+        pinned: impl Fn(&P) -> Pinned,
+    ) -> Result<Pinned, Refusal>
+    where
+        F: std::future::Future<Output = Result<P, Refusal>>,
+    {
+        let mut held = self.0.lock().await;
+        if let Some(close) = held.as_ref() {
+            return Ok(pinned(close));
+        }
+        let close = pin().await?;
+        Ok(pinned(held.insert(close)))
+    }
 }
 
 /// One step of a run: its host, and the head its node pinned for every read the step makes.
@@ -741,11 +766,13 @@ async fn run(
     drop(pinned);
     let holding = Holding::default();
     let taken = placed.locks.taken();
+    let proving = Proving::unpinned();
     let own = Own {
         lanes: held.as_ref(),
         streams: &streams,
         holding: &holding,
         taken: &taken,
+        proving: &proving,
     };
     let (own, at) = (&own, &woken);
     let mut flying = FuturesUnordered::new();
@@ -826,7 +853,7 @@ async fn answered(
             Ok(abi::encode(&()))
         }
         LOCK => own.taken.asked(payload),
-        PROVE => proved(served, payload).await,
+        PROVE => proved(served, own.proving, payload).await,
         BLOBS_READ => blobs_read(served, payload).await,
         SCREEN => super::desktop::shot(&served.desktop, payload).await,
         INPUT => super::desktop::input(&served.desktop, payload).await,
@@ -931,13 +958,17 @@ pub(crate) fn serve_lanes(
     });
 }
 
-async fn proved(served: &Served, payload: &[u8]) -> Result<Vec<u8>, Refusal> {
+async fn proved(
+    served: &Served,
+    proving: &Proving<PinnedHead>,
+    payload: &[u8],
+) -> Result<Vec<u8>, Refusal> {
     let asked: light::Prove = abi::decode(payload)?;
-    let proof = served
-        .light
-        .proof(&asked, Patience::Waits)
-        .await
-        .map_err(|why| Refusal::new(reason::WRONG_STATE, why))?;
+    let pin = || served.pin(Pin::Close);
+    let close = proving.close(pin, |close| close.pinned).await?;
+    let told = served.proved_at(&close, asked.clone()).await;
+    let proof = told.and_then(|proved| served.light.proof(&asked, proved));
+    let proof = proof.map_err(|why| Refusal::new(reason::WRONG_STATE, why))?;
     Ok(abi::encode(&proof))
 }
 
