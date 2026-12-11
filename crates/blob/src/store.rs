@@ -2310,48 +2310,29 @@ mod tests {
     }
 
     #[test]
-    fn a_store_an_older_build_left_lays_its_index_from_kept_heads_and_scans_where_they_are_gone() {
+    fn an_open_drops_the_heads_an_older_build_kept_and_keeps_the_laid_mark() {
         let dir = tempfile::tempdir().unwrap();
         let blobs = Blobs::sized(dir.path(), SMALL).unwrap();
-        let mut ids = Vec::new();
-        for i in 0..40u64 {
-            let mut stage = Stage::default();
-            ids.push(stage.put(HashKind::Sha256, "part", &noise(300, i)).unwrap());
-            blobs.promote(stage).unwrap();
-        }
-        let held = |blobs: &Blobs| ids.iter().filter(|id| blobs.has(id).unwrap()).count();
-        assert_eq!(held(&blobs), ids.len());
+        let (ids, _) = put_each(&blobs, dir.path(), 30);
+        drop(blobs);
         let heads = dir.path().join(HEADS);
-        blobs.log().keep_heads_as_older_builds(&heads);
-        drop(blobs);
-        let laid = |dir: &Path| {
-            fs::remove_dir_all(dir.join(INDEX)).unwrap();
-            Blobs::sized(dir, SMALL).unwrap()
-        };
-        let blobs = laid(dir.path());
-        assert_eq!(held(&blobs), ids.len());
-        drop(blobs);
-        let sealed: std::collections::BTreeSet<u64> = fs::read_dir(&heads)
-            .unwrap()
-            .filter_map(|entry| entry.unwrap().file_name().to_str()?.parse().ok())
-            .collect();
-        assert!(sealed.len() > 1, "{sealed:?}");
-        let first = *sealed.first().unwrap();
-        segments::forget_heads(&heads, first);
-        let blobs = laid(dir.path());
-        let forgotten = held(&blobs);
-        assert!(0 < forgotten && forgotten < ids.len(), "{forgotten}");
-        drop(blobs);
-        fs::remove_file(heads.join(first.to_string())).unwrap();
-        let blobs = laid(dir.path());
-        assert_eq!(held(&blobs), ids.len());
-        assert!(
-            !heads.join(first.to_string()).exists(),
-            "this build writes no heads"
-        );
-        drop(blobs);
+        for name in ["1", "2", "3.part"] {
+            fs::write(heads.join(name), b"segment heads 1\n").unwrap();
+        }
         let blobs = Blobs::sized(dir.path(), SMALL).unwrap();
-        assert_eq!(held(&blobs), ids.len(), "the laid index reads back");
+        assert!(ids.iter().all(|id| blobs.has(id).unwrap()));
+        let left: Vec<_> = fs::read_dir(&heads)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["indexed"]);
+        drop(blobs);
+        fs::remove_dir_all(dir.path().join(INDEX)).unwrap();
+        let blobs = Blobs::sized(dir.path(), SMALL).unwrap();
+        assert!(
+            ids.iter().all(|id| blobs.has(id).unwrap()),
+            "a lay scans the segments alone"
+        );
     }
 
     #[test]

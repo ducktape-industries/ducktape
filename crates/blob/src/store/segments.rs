@@ -811,54 +811,6 @@ struct Found {
     tombs: Vec<(Put, u64, u64, u64)>,
 }
 
-const HEADS_TAG: &[u8] = b"segment heads 1\n";
-
-#[derive(BorshSerialize, BorshDeserialize)]
-struct Heads {
-    len: u64,
-    damaged: Option<u64>,
-    records: Vec<(BlobId, String, Logged)>,
-    tombs: Vec<(Put, u64, u64, u64)>,
-}
-
-fn read_heads(heads: &Path, n: u64) -> Result<Option<Heads>> {
-    let bytes = match fs::read(heads.join(n.to_string())) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    let Some((body, sum)) = bytes.split_last_chunk::<4>() else {
-        return Ok(None);
-    };
-    let whole = crc32fast::hash(body) == u32::from_le_bytes(*sum);
-    let ours = whole.then(|| body.strip_prefix(HEADS_TAG)).flatten();
-    Ok(ours.and_then(|body| borsh::from_slice(body).ok()))
-}
-
-#[cfg(test)]
-fn write_heads(heads: &Path, n: u64, kept: &Heads) -> Result<()> {
-    let mut bytes = HEADS_TAG.to_vec();
-    bytes.extend_from_slice(&borsh::to_vec(kept)?);
-    let sum = crc32fast::hash(&bytes);
-    bytes.extend_from_slice(&sum.to_le_bytes());
-    let part = heads.join(format!("{n}.part"));
-    fs::write(&part, &bytes)?;
-    fs::rename(&part, heads.join(n.to_string()))?;
-    Ok(())
-}
-
-#[cfg(test)]
-pub(super) fn forget_heads(heads: &Path, n: u64) {
-    let kept = read_heads(heads, n).unwrap().unwrap();
-    let forgotten = Heads {
-        len: kept.len,
-        damaged: None,
-        records: Vec::new(),
-        tombs: Vec::new(),
-    };
-    write_heads(heads, n, &forgotten).unwrap();
-}
-
 fn next_whole(rest: &[u8]) -> Option<usize> {
     (1..rest.len()).find(|skip| whole_at(&rest[*skip..]).is_some())
 }
@@ -1025,29 +977,4 @@ pub(super) fn heads(path: &Path) -> Vec<(u64, u64)> {
         at += size;
     }
     heads
-}
-
-#[cfg(test)]
-mod heads_tests {
-    use super::*;
-
-    #[test]
-    fn kept_heads_are_read_only_under_this_builds_layout() {
-        let dir = tempfile::tempdir().unwrap();
-        let kept = Heads {
-            len: 5,
-            damaged: Some(3),
-            records: Vec::new(),
-            tombs: Vec::new(),
-        };
-        write_heads(dir.path(), 1, &kept).unwrap();
-        let read = read_heads(dir.path(), 1).unwrap().unwrap();
-        assert_eq!((read.len, read.damaged), (5, Some(3)));
-        let mut older = b"segment heads 0\n".to_vec();
-        older.extend_from_slice(&borsh::to_vec(&kept).unwrap());
-        let sum = crc32fast::hash(&older);
-        older.extend_from_slice(&sum.to_le_bytes());
-        fs::write(dir.path().join("1"), &older).unwrap();
-        assert!(read_heads(dir.path(), 1).unwrap().is_none());
-    }
 }

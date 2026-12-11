@@ -218,6 +218,7 @@ impl Log {
             true => log.reopen()?,
             false => log.lay(heads)?,
         }
+        drop_heads(heads)?;
         log.load_doomed()?;
         let left = log.left_behind()?;
         super::super::remove_left(&left)?;
@@ -430,10 +431,7 @@ impl Log {
         let mut found = Found::default();
         for (n, _) in &streams {
             let newest = Some(*n) == applied || Some(*n) == copied;
-            match newest {
-                true => self.scan(*n, MARKED, true, &mut found)?,
-                false => self.sealed(heads, *n, &mut found)?,
-            }
+            self.scan(*n, MARKED, newest, &mut found)?;
         }
         self.resolve(found)?;
         let open = |log: &Log, n: &u64| -> Result<bool> {
@@ -511,22 +509,6 @@ impl Log {
             self.damage(n, 0)?;
         }
         Ok(stream)
-    }
-
-    fn sealed(&mut self, heads: &Path, n: u64, found: &mut Found) -> Result<()> {
-        let len = self.summary(n)?.len;
-        if let Some(kept) = read_heads(heads, n)?.filter(|kept| kept.len == len) {
-            if let Some(at) = kept.damaged {
-                self.damage(n, at)?;
-            }
-            for (id, kind, mut logged) in kept.records {
-                logged.kind = self.kind(&kind)?;
-                found.records.push((id, logged));
-            }
-            found.tombs.extend(kept.tombs);
-            return Ok(());
-        }
-        self.scan(n, MARKED, false, found)
     }
 
     fn scan(&mut self, n: u64, from: u64, newest: bool, found: &mut Found) -> Result<()> {
@@ -2014,50 +1996,6 @@ impl Log {
         }
     }
 
-    #[cfg(test)]
-    pub(in crate::store) fn keep_heads_as_older_builds(&self, heads: &Path) {
-        fs::create_dir_all(heads).unwrap();
-        let all = |tag: u8| self.rows().range(&[tag], &[tag + 1], None, false).unwrap();
-        let number = |row: &[u8]| u64::from_be_bytes(row[1..9].try_into().unwrap());
-        let open: BTreeSet<u64> = all(ROW_OPEN).iter().map(|(row, _)| number(row)).collect();
-        for (row, summary) in all(ROW_SUMMARY) {
-            let n = number(&row);
-            if open.contains(&n) {
-                continue;
-            }
-            let summary: Summary = decoded(&summary).unwrap();
-            let range = |tag: u8| {
-                let prefix = key(tag, &[&n.to_be_bytes()]);
-                self.rows()
-                    .range(&prefix, &end_of(&prefix), None, false)
-                    .unwrap()
-            };
-            let mut records = Vec::new();
-            for (_, id) in range(ROW_HELD) {
-                let id: BlobId = decoded(&id).unwrap();
-                let held = self.blob(&id).unwrap().unwrap();
-                records.push((
-                    id,
-                    self.kinds[held.logged.kind as usize].clone(),
-                    held.logged,
-                ));
-            }
-            let mut tombs = Vec::new();
-            for (_, put) in range(ROW_KEPT) {
-                let put: Put = decoded(&put).unwrap();
-                let kept = self.tomb(&put).unwrap().unwrap();
-                tombs.push((put, n, kept.at, kept.size));
-            }
-            let kept = Heads {
-                len: summary.len,
-                damaged: summary.damaged,
-                records,
-                tombs,
-            };
-            write_heads(heads, n, &kept).unwrap();
-        }
-    }
-
     pub(in crate::store) fn dirty(&mut self) -> Result<Flush> {
         let mut flush = Flush {
             files: Vec::new(),
@@ -2117,4 +2055,14 @@ impl Log {
             }
         }
     }
+}
+
+fn drop_heads(heads: &Path) -> Result<()> {
+    for entry in fs::read_dir(heads)? {
+        let entry = entry?;
+        if entry.file_name() != INDEXED {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
 }

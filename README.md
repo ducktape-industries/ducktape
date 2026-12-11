@@ -2102,10 +2102,10 @@ records it until then, so a start removes what a stop left. A start reads the ro
 a stop can have left ahead of them, not every segment it retains. A larger blob
 is found by its own file's header, and one still being written lies in
 `blobs/.framing`, which a start removes. A workspace an older build left lays
-its rows once, from the per-segment heads that build kept under `blobs/heads`
-(read, never written) and by scanning the segments they do not cover. The laid
-rows are marked by `blobs/heads/indexed`; an older build's start removes that
-mark, so a node started again after one lays its rows anew.
+its rows once by scanning its segments, and a start removes the per-segment
+heads such a build kept under `blobs/heads`. The laid rows are marked by
+`blobs/heads/indexed`; an older build's start removes that mark, so a node
+started again after one lays its rows anew.
 
 With `DUCKTAPE_BLOB_PACK=1` the tidy thread also packs the segments, a bounded
 batch of records a round: it rewrites a record as a zstd delta against a similar
