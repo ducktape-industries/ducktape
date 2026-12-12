@@ -1,9 +1,11 @@
 //! What this halo runs: each slot the network placed on it with its program's approved code, read
 //! when either moves and again on each head until every row is proven and loaded, one run per event.
+mod asks;
 mod compute;
 mod follow;
 mod state;
 
+pub use asks::ducktape;
 pub use compute::cgroup::enter;
 #[cfg(target_os = "macos")]
 pub use compute::helped;

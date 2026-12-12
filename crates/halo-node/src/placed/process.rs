@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use abi::role::halo::{
-    Confined, Ended, KeptFiles, Phase, PlacementId, ProcessAsk, Started, Stopped, Waited,
+    Confined, Ended, KeptFiles, Phase, PlacementId, ProcessAsk, Scope, Started, Stopped, Waited,
 };
 use abi::{Refusal, reason};
 use serde::{Deserialize, Serialize};
@@ -19,6 +19,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
 use tokio::sync::{oneshot, watch};
 
+use super::asks::{self, Asking, Carrying, Hearing};
 use super::compute::Talk;
 use super::compute::backend::{blocking, log_end};
 use super::compute::cache::{Cache, Lease, removed};
@@ -43,6 +44,7 @@ struct Record {
     name: Option<String>,
     scope: Option<PathBuf>,
     log: Option<PathBuf>,
+    asks: Option<PathBuf>,
 }
 
 struct Commanded {
@@ -51,6 +53,7 @@ struct Commanded {
     placement: PlacementId,
     pid: u32,
     ended: watch::Receiver<Option<Result<Ended, String>>>,
+    hearing: Hearing,
 }
 
 impl Commanded {
@@ -333,6 +336,7 @@ fn keeper_of(
     dir: &Path,
     starting: &Starting<'_>,
     runs: Option<&Path>,
+    asking: Option<&Asking>,
 ) -> Result<Launching, Refusal> {
     recorded_as(folder, record)
         .map_err(|why| failed(format!("the command was not kept in its folder: {why}")))?;
@@ -342,6 +346,13 @@ fn keeper_of(
             (keeper, Some(within))
         }
         None => (unconfined_keeper(image, dir), None),
+    };
+    let within = match asking {
+        Some(asking) => {
+            asking.told(&mut keeper);
+            within.map(|within| asking.opened(within))
+        }
+        None => within,
     };
     if let Some(procs) = runs {
         keep::entering(&mut keeper, procs);
@@ -396,13 +407,28 @@ fn commanded(folder: PathBuf, record: Record, placement: PlacementId, pid: u32) 
         let end = ending.await.unwrap_or_else(|lost| Err(lost.to_string()));
         let _ = said.send(Some(end));
     });
+    let hearing = asks::hearing(record.asks.as_deref());
     Arc::new(Commanded {
         folder,
         record,
         placement,
         pid,
         ended,
+        hearing,
     })
+}
+
+async fn asked_at(dir: &Path, folder: &Path) -> Result<Asking, Refusal> {
+    let (root, folder) = (dir.to_owned(), folder.to_owned());
+    let made = blocking(move || Asking::made(&root, &folder)).await;
+    made.map_err(failed)
+}
+
+async fn beat(every_ms: Option<u64>) {
+    match every_ms {
+        Some(every) => tokio::time::sleep(Duration::from_millis(every)).await,
+        None => std::future::pending().await,
+    }
 }
 
 fn claimed(folder: &Path, name: &str) -> Result<bool, Refusal> {
@@ -449,6 +475,24 @@ impl Processes {
                 format!("no command {id} on this computer"),
             )
         })
+    }
+
+    async fn scoped_command(
+        &self,
+        service: &str,
+        dir: &Path,
+        logs: &Path,
+        scope: Option<Scope>,
+        id: u64,
+    ) -> Result<Arc<Commanded>, Refusal> {
+        let folder = match scope {
+            Some(scope) => {
+                let scoped = within(dir.to_owned(), logs.to_owned(), scope).await?;
+                Some(scoped.folder().to_owned())
+            }
+            None => None,
+        };
+        self.kept_command(service, id, folder.as_deref())
     }
 
     fn confining(&self) -> MutexGuard<'_, Held<Confining>> {
@@ -555,6 +599,39 @@ impl Processes {
                 };
                 Ok(abi::encode(&self.kept_start(service, dir, starting).await?))
             }
+            ProcessAsk::StartAsking {
+                name,
+                scope: Some(scope),
+                argv,
+            } => {
+                let scoped = within(dir.to_owned(), logs.to_owned(), scope).await?;
+                let starting = Starting {
+                    placement,
+                    name: Some(name),
+                    scoped: Some(&scoped),
+                    logs: scoped.logs(),
+                    argv: &argv,
+                    background: false,
+                };
+                let started = self.kept_launched(service, dir, starting, Carrying::Asks);
+                Ok(abi::encode(&started.await?))
+            }
+            ProcessAsk::StartAsking {
+                name,
+                scope: None,
+                argv,
+            } => {
+                let starting = Starting {
+                    placement,
+                    name: Some(name),
+                    scoped: None,
+                    logs,
+                    argv: &argv,
+                    background: false,
+                };
+                let started = self.kept_launched(service, dir, starting, Carrying::Asks);
+                Ok(abi::encode(&started.await?))
+            }
             ProcessAsk::Confined(confined) => {
                 let started = self
                     .confined(service, placement, dir, talk, confined)
@@ -590,6 +667,26 @@ impl Processes {
                 let folder = Some(scoped.folder());
                 Ok(abi::encode(&self.stop(service, id, folder).await))
             }
+            ProcessAsk::Answer {
+                scope,
+                id,
+                ask,
+                answer,
+            } => {
+                let run = self.scoped_command(service, dir, logs, scope, id).await?;
+                asks::answered(run.hearing.at(id)?, &ask, &answer).await?;
+                Ok(abi::encode(&()))
+            }
+            ProcessAsk::PutAsked {
+                scope,
+                id,
+                ask,
+                kind,
+            } => {
+                let run = self.scoped_command(service, dir, logs, scope, id).await?;
+                let put = asks::put(&talk, run.hearing.at(id)?, &ask, kind, dir).await?;
+                Ok(abi::encode(&put))
+            }
             ProcessAsk::Held { name } => {
                 let held = self
                     .held_named(service, placement, dir, talk, &name)
@@ -604,6 +701,17 @@ impl Processes {
         service: &str,
         dir: &Path,
         starting: Starting<'_>,
+    ) -> Result<Started, Refusal> {
+        self.kept_launched(service, dir, starting, Carrying::Nothing)
+            .await
+    }
+
+    async fn kept_launched(
+        &self,
+        service: &str,
+        dir: &Path,
+        starting: Starting<'_>,
+        carrying: Carrying,
     ) -> Result<Started, Refusal> {
         if starting.argv.is_empty() {
             return Err(Refusal::new(
@@ -629,15 +737,34 @@ impl Processes {
             ),
             false => None,
         };
+        made_fresh(&folder)?;
+        let asking = match carrying {
+            Carrying::Nothing => None,
+            Carrying::Asks => match asked_at(dir, &folder).await {
+                Ok(asking) => Some(asking),
+                Err(why) => {
+                    let _ = removed(&folder);
+                    return Err(why);
+                }
+            },
+        };
         let record = Record {
             id,
             name: starting.name.clone(),
             scope: starting.scoped.map(|scoped| scoped.folder().to_owned()),
             log,
+            asks: asking.as_ref().map(|asking| asking.at().to_owned()),
         };
-        made_fresh(&folder)?;
         let runs = self.runs_leaf();
-        let launched = match keeper_of(&folder, &record, &image, dir, &starting, runs) {
+        let launched = match keeper_of(
+            &folder,
+            &record,
+            &image,
+            dir,
+            &starting,
+            runs,
+            asking.as_ref(),
+        ) {
             Ok(launching) => {
                 let at = folder.clone();
                 blocking(move || launching.launched(&at))
@@ -850,12 +977,11 @@ impl Processes {
         let run = self.kept_command(service, id, scope)?;
         let mut ended = run.ended.clone();
         let waited = ended.wait_for(Option::is_some);
-        let heard = match every_ms {
-            Some(every) => match tokio::time::timeout(Duration::from_millis(every), waited).await {
-                Ok(heard) => heard,
-                Err(_) => return Ok(Waited::Beat),
-            },
-            None => waited.await,
+        let heard = tokio::select! {
+            biased;
+            heard = waited => heard,
+            asked = run.hearing.asked() => return asked.map_err(failed),
+            () = beat(every_ms) => return Ok(Waited::Beat),
         };
         let said = heard
             .map_err(|_| failed(format!("command {id} was let go before it ended")))?

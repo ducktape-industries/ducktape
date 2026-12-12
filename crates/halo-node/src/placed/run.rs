@@ -368,6 +368,7 @@ pub(super) fn pinned_env(env: &Env, pinned: &Pinned) -> Env {
 enum Needs {
     Every,
     AnyOf(&'static [Capability]),
+    AllOf(&'static [Capability]),
 }
 
 fn needed(target: &str, payload: &[u8]) -> Result<Needs, Refusal> {
@@ -410,8 +411,11 @@ fn process_needs(ask: &ProcessAsk) -> Needs {
         | ProcessAsk::RunWithin { .. }
         | ProcessAsk::StartWithin { .. }
         | ProcessAsk::StartKept { .. }
+        | ProcessAsk::StartAsking { .. }
+        | ProcessAsk::Answer { .. }
         | ProcessAsk::NextWithin { .. }
         | ProcessAsk::StopWithin { .. } => Needs::AnyOf(&[Capability::Shell]),
+        ProcessAsk::PutAsked { .. } => Needs::AllOf(&[Capability::Shell, Capability::Submit]),
         ProcessAsk::Next { .. }
         | ProcessAsk::NextFiles { .. }
         | ProcessAsk::Stop { .. }
@@ -523,6 +527,8 @@ impl Hosted<'_> {
         match needed(target, payload)? {
             Needs::Every => Ok(()),
             Needs::AnyOf(any) => self.granted(any),
+            Needs::AllOf(all) => (all.iter())
+                .try_for_each(|capability| self.granted(std::slice::from_ref(capability))),
         }
     }
 
@@ -900,6 +906,9 @@ async fn process_asked(
         | ProcessAsk::NextWithin { .. }
         | ProcessAsk::StopWithin { .. }
         | ProcessAsk::StartKept { .. }
+        | ProcessAsk::StartAsking { .. }
+        | ProcessAsk::Answer { .. }
+        | ProcessAsk::PutAsked { .. }
         | ProcessAsk::Held { .. } => {
             drop(placing);
             None

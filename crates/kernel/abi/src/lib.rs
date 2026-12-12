@@ -1426,6 +1426,23 @@ pub mod role {
                 argv: Vec<String>,
                 background: bool,
             } = 16,
+            StartAsking {
+                name: String,
+                scope: Option<Scope>,
+                argv: Vec<String>,
+            } = 17,
+            Answer {
+                scope: Option<Scope>,
+                id: u64,
+                ask: String,
+                answer: Vec<u8>,
+            } = 18,
+            PutAsked {
+                scope: Option<Scope>,
+                id: u64,
+                ask: String,
+                kind: String,
+            } = 19,
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -1544,6 +1561,14 @@ pub mod role {
             pub log: Option<String>,
         }
 
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        pub struct AskedPut {
+            pub bundle: u64,
+            pub blob: crate::BlobId,
+            pub len: u64,
+            pub size: u64,
+        }
+
         /// Tag 5 (Evicted) is retired and never reused.
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
         #[borsh(use_discriminant = true)]
@@ -1555,6 +1580,7 @@ pub mod role {
             Kept(Kept) = 3,
             Logged { bytes: u64, line: String } = 4,
             KeptFiles(KeptFiles) = 6,
+            Asked { ask: String, body: Vec<u8> } = 7,
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]

@@ -137,6 +137,9 @@ fn main() -> ExitCode {
     if let Some(code) = git_remote_duck::helped() {
         return code;
     }
+    if let Some(code) = halo_node::ducktape() {
+        return code;
+    }
     let verb = std::env::args_os().nth(1);
     let keeps_a_run = verb.as_deref() == Some(OsStr::new(halo_node::KEEP));
     if keeps_a_run {

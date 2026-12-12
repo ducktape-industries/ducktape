@@ -1545,6 +1545,22 @@ once its slot leaves this computer or asks for grants it doesn't accept. A name
 is its own while the halo holds it: a second `Confined` or `StartKept` under it
 is refused.
 
+A shell command started to take asks (`StartAsking`) is kept the same way and
+is given an asks folder, `asks` in its kept folder (a confined command may write
+in it, never replace it or anything above it), named to it in `DUCKTAPE_WORKSPACE`, with
+`ducktape` (the halo's own program, which a confined command reads and runs but
+never writes) first on its `PATH`. There `ducktape call <program> <op>`,
+`ducktape query <program> <query>` and `ducktape blob put <kind> <path>` write
+an ask (a put first copies its file in, read as the command itself reads it),
+wake the halo through the folder's `asks` FIFO and wait on a FIFO of their own,
+so no unix socket is needed where a confined shell may open none. `Next` answers
+each whole ask as `Asked { ask, body }`, reading no link, until the program
+answers it with `Answer`; `PutAsked` (Shell and Submit) links the copied file in
+as a blob the node puts and answers its bundle, blob, framed length and size; the
+copy stays until its ask is answered, so an ask heard again can be put again.
+An ask unanswered when the halo restarts is heard again, and the folder goes
+with its command.
+
 Every `ducktape` command asks the node through a patient client: a refused,
 reset or cut connection, a cut answer and a 429, 502, 503 or 504 are the node
 being away (a roll, a restart, its proxy's 502s), and the same request is asked

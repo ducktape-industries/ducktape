@@ -414,6 +414,16 @@ pub fn imaged(_: &Path, _: &Path) -> Result<(), String> {
 }
 
 #[cfg(target_os = "linux")]
+pub fn image_shown(root: &Path) -> Result<PathBuf, String> {
+    started_image(root).map_err(|error| format!("the halo's own program is not shown: {error}"))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn image_shown(_: &Path) -> Result<PathBuf, String> {
+    own_image().map_err(|error| format!("the halo's own program is not found: {error}"))
+}
+
+#[cfg(target_os = "linux")]
 fn started_image(root: &Path) -> io::Result<PathBuf> {
     static MAKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let images = root.join(IMAGES);

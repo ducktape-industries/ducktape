@@ -59,6 +59,7 @@ fn command_folder(dir: &Path, id: u64, name: Option<&str>) -> PathBuf {
         name: name.map(str::to_owned),
         scope: None,
         log: None,
+        asks: None,
     };
     recorded_as(&folder, &record).unwrap();
     folder
@@ -418,4 +419,42 @@ async fn a_halo_stops_and_clears_what_unplaced_folders_kept_first_then_what_leav
         clearing.await.unwrap();
     }
     assert!(!kept.exists(), "a folder that leaves since is cleared");
+}
+
+#[tokio::test]
+async fn a_command_found_again_hears_the_ask_left_in_its_asks_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = command_folder(dir.path(), 8, Some("9-3"));
+    let at = folder.join("asks");
+    asks::folder_made(&at).unwrap();
+    let record = Record {
+        id: 8,
+        name: Some("9-3".to_owned()),
+        scope: None,
+        log: None,
+        asks: Some(at.clone()),
+    };
+    recorded_as(&folder, &record).unwrap();
+    std::fs::write(at.join("ab.ask"), "{}").unwrap();
+    let handed = keep::handed(&folder).unwrap();
+    let mut run = std::process::Command::new("/bin/sleep");
+    run.arg("100000");
+    let kept_at = folder.clone();
+    let keeper = std::thread::spawn(move || {
+        let _ = keep::kept(&kept_at, &Keeping::Answered, run, handed, None);
+    });
+    let processes = Processes::new(ready(), 1);
+    processes
+        .commands_found("workspace", 1, dir.path())
+        .await
+        .unwrap();
+    let heard = processes.next("workspace", 8, None, None).await.unwrap();
+    let asked = Waited::Asked {
+        ask: "ab".to_owned(),
+        body: b"{}".to_vec(),
+    };
+    assert_eq!(heard, asked);
+    let stopped = processes.stop("workspace", 8, None).await.unwrap();
+    assert!(stopped.stopped);
+    keeper.join().unwrap();
 }
