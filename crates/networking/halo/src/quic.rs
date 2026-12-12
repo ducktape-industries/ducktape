@@ -57,12 +57,13 @@ pub enum Error {
 }
 
 impl Error {
-    pub fn unanswered(&self) -> bool {
-        match self {
-            Error::Connection(quinn::ConnectionError::TimedOut) => true,
-            Error::Io(error) => error.kind() == std::io::ErrorKind::TimedOut,
-            _ => false,
-        }
+    pub fn unreached(&self) -> bool {
+        matches!(
+            self,
+            Error::Connection(quinn::ConnectionError::TimedOut | quinn::ConnectionError::Reset)
+                | Error::Io(_)
+                | Error::Relay(_)
+        )
     }
 }
 
@@ -436,6 +437,30 @@ mod tests {
         let identity = PrivateKey::from_seed(7);
         let certified = certified(&identity).unwrap();
         assert_eq!(key_of(&certified.cert), Some(identity.public_key()));
+    }
+
+    #[test]
+    fn a_dial_is_unreached_unless_the_member_itself_answered() {
+        let gateway = Error::Io(std::io::Error::other("HTTP error: 502 Bad Gateway"));
+        assert!(gateway.unreached(), "a gateway answering for the member");
+        let ended = Error::Relay(crate::relay::Ended::Closed {
+            code: Some(1006),
+            reason: String::new(),
+        });
+        assert!(ended.unreached(), "a relay pipe that ended first");
+        let silent = Error::Connection(quinn::ConnectionError::TimedOut);
+        assert!(silent.unreached(), "no answer at all");
+        let restarted = Error::Connection(quinn::ConnectionError::Reset);
+        assert!(restarted.unreached(), "an address holding no connection");
+        let closed = Error::Connection(quinn::ConnectionError::ApplicationClosed(
+            quinn::ApplicationClose {
+                error_code: 0u32.into(),
+                reason: bytes::Bytes::new(),
+            },
+        ));
+        assert!(!closed.unreached(), "the member closed the dial itself");
+        assert!(!Error::Unkeyed.unreached(), "the member answered keyless");
+        assert!(!Error::OtherFamily.unreached(), "a local fault");
     }
 
     #[test]

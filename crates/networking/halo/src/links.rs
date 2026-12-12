@@ -24,6 +24,7 @@ use futures::stream::FuturesUnordered;
 use futures::{FutureExt as _, StreamExt as _};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, ReadBuf};
 use tokio::sync::{Notify, mpsc, watch};
+use tokio::time::Instant;
 
 use crate::LaneId;
 use crate::control::{self, Said};
@@ -320,16 +321,29 @@ impl Peer {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Attempt {
     Linked,
-    Unanswered,
+    Unreached,
     Told,
     Refused,
 }
 
+impl Attempt {
+    fn next(self, began: Instant, hears: bool) -> Next {
+        match self {
+            Attempt::Linked => Next::Wait,
+            Attempt::Refused if hears => Next::Wait,
+            Attempt::Told => Next::Again,
+            Attempt::Unreached | Attempt::Refused => Next::Until(began + quic::IDLE),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
 enum Next {
     Again,
-    Pause(Duration),
+    Until(Instant),
     Wait,
 }
 
@@ -616,6 +630,10 @@ impl Links {
             .collect()
     }
 
+    fn hears(&self) -> bool {
+        self.all().iter().any(|(_, peer)| peer.live().is_some())
+    }
+
     fn stir(&self) {
         for (key, peer) in self.all() {
             if key != self.me {
@@ -636,7 +654,7 @@ impl Links {
             let targets = self.targets(to, &peer).await;
             match self.dial(to, &peer, targets, &mut told).await {
                 Attempt::Linked => peer.live().ok_or_else(|| Error::Unreachable(to.clone())),
-                Attempt::Unanswered | Attempt::Told | Attempt::Refused => {
+                Attempt::Unreached | Attempt::Told | Attempt::Refused => {
                     Err(Error::Unreachable(to.clone()))
                 }
             }
@@ -697,7 +715,7 @@ impl Links {
         if attempts.is_empty() {
             return Attempt::Refused;
         }
-        let mut unanswered = false;
+        let mut unreached = false;
         loop {
             let heard = told.changed();
             futures::pin_mut!(heard);
@@ -706,13 +724,13 @@ impl Links {
                 Either::Left((Some(Ok(())), _)) => return Attempt::Linked,
                 Either::Left((Some(Err(error)), _)) => {
                     tracing::debug!(target: "ducktape::halo", peer = %to, %error, reason = "undialed", "one of halo's dials to a member failed");
-                    unanswered |= error.unanswered();
+                    unreached |= error.unreached();
                 }
                 Either::Right(_) => return Attempt::Told,
             }
         }
-        match unanswered {
-            true => Attempt::Unanswered,
+        match unreached {
+            true => Attempt::Unreached,
             false => Attempt::Refused,
         }
     }
@@ -911,9 +929,9 @@ impl Links {
 
     fn lost(&self, key: &PublicKey, connection: &quinn::Connection) {
         self.release(key, Some(connection));
-        let any = self.all().iter().any(|(_, peer)| peer.live().is_some());
-        if !any {
+        if !self.hears() {
             self.relearn.notify_one();
+            self.stir();
         }
     }
 
@@ -948,27 +966,25 @@ impl Links {
         let yields = !dials_first && *tries == 0 && peer.live().is_none();
         if yields {
             *tries = 1;
-            return Next::Pause(YIELD);
+            return Next::Until(Instant::now() + YIELD);
         }
-        match self.dial(key, &peer, targets, &mut told).await {
-            Attempt::Linked => {
-                *tries = 0;
-                Next::Wait
-            }
-            Attempt::Told => Next::Again,
-            Attempt::Unanswered => {
+        let began = Instant::now();
+        let attempt = self.dial(key, &peer, targets, &mut told).await;
+        match attempt {
+            Attempt::Linked => *tries = 0,
+            Attempt::Told => {}
+            Attempt::Unreached => {
                 *tries += 1;
                 let worth_a_line = *tries == 2 || tries.is_multiple_of(10);
                 if worth_a_line {
-                    tracing::debug!(target: "ducktape::halo", peer = %key, at = ?halo, attempts = *tries, reason = "undialed", "halo did not reach a member directly; it dials again");
+                    tracing::debug!(target: "ducktape::halo", peer = %key, at = ?halo, attempts = *tries, reason = "undialed", "halo did not reach a member; it dials again once QUIC's idle timeout has passed since this dial began");
                 }
-                Next::Again
             }
             Attempt::Refused => {
-                tracing::debug!(target: "ducktape::halo", peer = %key, at = ?halo, reason = "refused", "halo's dials to a member were refused; it dials again when the member or its address moves");
-                Next::Wait
+                tracing::debug!(target: "ducktape::halo", peer = %key, at = ?halo, reason = "refused", "the member refused halo's dials; it dials again when the member or its address moves, or once QUIC's idle timeout has passed while halo holds no link to hear that");
             }
         }
+        attempt.next(began, self.hears())
     }
 }
 
@@ -998,9 +1014,9 @@ async fn keeping(links: Weak<Links>, key: PublicKey, mut changed: watch::Receive
         let woken = match next {
             Next::Again => true,
             Next::Wait => changed.changed().await.is_ok(),
-            Next::Pause(pause) => {
+            Next::Until(due) => {
                 let woken = changed.changed();
-                let paused = tokio::time::sleep(pause);
+                let paused = tokio::time::sleep_until(due);
                 futures::pin_mut!(woken, paused);
                 match futures::future::select(woken, paused).await {
                     Either::Left((woken, _)) => woken.is_ok(),
@@ -1299,6 +1315,21 @@ mod tests {
             let lost = links.endpoint_lost();
             links.quic.endpoint().close(0u32.into(), b"gone");
             lost.await;
+        });
+    }
+
+    #[test]
+    fn a_failed_dial_waits_only_for_a_change_the_halo_can_hear() {
+        runtime::Runner::default().start(|_| async move {
+            let began = Instant::now();
+            let paced = Next::Until(began + quic::IDLE);
+            for hears in [true, false] {
+                assert_eq!(Attempt::Unreached.next(began, hears), paced);
+                assert_eq!(Attempt::Linked.next(began, hears), Next::Wait);
+                assert_eq!(Attempt::Told.next(began, hears), Next::Again);
+            }
+            assert_eq!(Attempt::Refused.next(began, true), Next::Wait);
+            assert_eq!(Attempt::Refused.next(began, false), paced);
         });
     }
 

@@ -1073,7 +1073,14 @@ right. Each node dials every member once it is seated and keeps that
 connection open, and a connection carries streams both ways, so a member
 whose halo address takes no inbound UDP still takes part by dialing out. A
 changed address is dialed from the next block on. A dial to a member that
-never answers ends when QUIC's idle timeout passes, and the node dials again.
+never answers ends when QUIC's idle timeout passes. A member the node does not
+reach, because nothing answers or a hop on the way answers for it (a reset, or
+the HTTPS relay's gateway answering an error while the member restarts), is
+dialed again once QUIC's idle timeout has passed since the dial began; a change
+of its seat or address dials it at once. The member's own refusal waits until
+its seat or address changes while the node holds a link to some member, which
+is how it hears that change; with no link at all, a refusing member is dialed
+again on the same pace, and losing the last link wakes every member's dial.
 When it starts, and whenever its own registered address changes, a node dials
 that address as a member would. If it does not reach itself, it logs a
 `halo_unreachable` warning with the address and the reason (`unresolved`, or
