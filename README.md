@@ -1026,6 +1026,10 @@ node pings each peer every five block times, so a healthy idle link is never
 silent that long. Both follow the network's block time, not the consensus
 timeouts, so every node uses the same values. The node's `node_started` log
 event carries the effective timeouts, the link timeout and the ping interval.
+A stop logs `node_stopping` with each step as it finishes, in order:
+`changes_hung_up`, `pool_closed`, `consensus_stopped`, `state_closed`,
+`readers_closed`, `writer_closed`, `marshal_stopped`, `activity_closed` and
+`history_closed`, then `node_stopped`.
 
 ## Reach a node
 

@@ -268,6 +268,7 @@ impl<E: Context> Running<E> {
         } = self;
         daemon.shutdown.send_replace(true);
         let closed = daemon.writer.close().await;
+        stopping("writer_closed");
         for task in &tasks {
             task.abort();
         }
@@ -275,10 +276,13 @@ impl<E: Context> Running<E> {
         drop(rpc);
         if let Some(marshal) = marshal {
             marshal.stop().await;
+            stopping("marshal_stopped");
         }
         drop(mesh);
         daemon.activity.close().await;
+        stopping("activity_closed");
         let flushed = daemon.history.close();
+        stopping("history_closed");
         let height = closed?;
         flushed?;
         tracing::info!(
@@ -1776,6 +1780,15 @@ async fn held(hold: Hold) -> Flow {
     Flow::Writing
 }
 
+fn stopping(step: &'static str) {
+    tracing::info!(
+        target: "ducktape::node",
+        event = "node_stopping",
+        step,
+        "the node finished a step of its stop"
+    );
+}
+
 async fn closing<E: Context>(writing: Writing<E>, closer: Closer) {
     let Writing {
         daemon,
@@ -1789,11 +1802,14 @@ async fn closing<E: Context>(writing: Writing<E>, closer: Closer) {
         ..
     } = writing;
     daemon.hang_up().await;
+    stopping("changes_hung_up");
     withdraw_views(&daemon);
     daemon.pool.close().await;
+    stopping("pool_closed");
     drop(commands);
     if let Some(consensus) = consensus {
         consensus.membership.stop().await;
+        stopping("consensus_stopped");
     }
     drop(tracker);
     let closed = match unmarked {
@@ -1813,7 +1829,9 @@ async fn closing<E: Context>(writing: Writing<E>, closer: Closer) {
                 .and_then(|()| Ok(node.tip()?.height))
         }
     };
+    stopping("state_closed");
     daemon.readers.closed().await;
+    stopping("readers_closed");
     drop(node);
     let closed = match corrupt {
         true => corrupted(&workspace),
