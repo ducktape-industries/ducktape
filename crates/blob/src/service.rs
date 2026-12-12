@@ -109,6 +109,7 @@ struct State {
     arrived: BTreeSet<BlobId>,
     wanted: Wants,
     senders: HashMap<BlobId, SentBy>,
+    touched: BTreeSet<u64>,
 }
 
 struct Owner {
@@ -287,6 +288,8 @@ impl Service {
         for (n, bundle) in bundles {
             inner.record(n, bundle);
         }
+        let listed = inner.store.unsettled().listed().numbers;
+        inner.state().touched.extend(listed);
         let tally = inner.state().tally();
         tracing::info!(target: "ducktape::blob", event = "blob_bundles_open", open = tally.open, lacking = tally.lacking, unheld_lacking = tally.unheld, blobs_lacking = tally.blobs, "the bundles this node still gathers or receipts as it starts");
         let heard = heard(&inner);
@@ -304,7 +307,11 @@ impl Service {
         self.inner.transfers.read()
     }
 
-    pub fn applied(&self, height: u64, writes: &BTreeMap<Vec<u8>, Option<Vec<u8>>>) -> Vec<Due> {
+    pub fn applied(
+        &self,
+        height: u64,
+        writes: &BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    ) -> crate::Result<Vec<Due>> {
         for (key, value) in writes {
             let Some(n) = bundle_of(key) else {
                 continue;
@@ -321,7 +328,7 @@ impl Service {
         self.settled(height)
     }
 
-    pub fn readopted(&self, height: u64, bundles: Vec<(u64, Bundle)>) -> Vec<Due> {
+    pub fn readopted(&self, height: u64, bundles: Vec<(u64, Bundle)>) -> crate::Result<Vec<Due>> {
         let recorded: BTreeSet<u64> = bundles.iter().map(|(n, _)| *n).collect();
         self.inner.state().keep_only(&recorded);
         for (n, bundle) in bundles {
@@ -330,12 +337,15 @@ impl Service {
         self.settled(height)
     }
 
-    fn settled(&self, height: u64) -> Vec<Due> {
+    fn settled(&self, height: u64) -> crate::Result<Vec<Due>> {
         self.inner.unsent(height);
         self.inner.unstage_unlandable(height);
         self.inner.unpart_unlandable(height);
         self.inner.applied.send_replace(height);
-        self.inner.due()
+        let due = self.inner.due();
+        let touched = self.inner.state().touched();
+        self.inner.store.unsettled().settle(&touched)?;
+        Ok(due)
     }
 
     pub fn sent(

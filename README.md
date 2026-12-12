@@ -1739,7 +1739,10 @@ validators first, then that member, then the residents. A validator that holds
 every blob of a bundle, each checked against its id and declared kind, signs
 a receipt with its node key. Once two thirds of the current validators have
 receipted a bundle, the blobs program marks it held, and stops listing who
-receipted. `--wait` follows the blobs program's confirmed writes until then.
+receipted. Each node keeps, as rows of its blob store (`blobs/bundles`), the
+bundles it has not settled (it lacks one of their blobs, or owes or awaits
+their receipt) and the highest bundle number it has recorded, so a start
+reads those bundles and the ones put since, not every open bundle. `--wait` follows the blobs program's confirmed writes until then.
 Consensus never waits on a blob: a program reads a blob that a program put
 or a held bundle names (`ctx.blob_get`), and a node that lacks one when a
 block reads it fetches it over halo before it applies the block. When a round
@@ -1762,17 +1765,20 @@ anchored to a recent block of the source. The source admits it only for a
 member of the network (a validator or a resident halo seats) or a node the halo
 role places a slot on (its `Slots` read at the hold's anchor), refuses a stale
 anchor, and answers with its own height as it moves until that anchor leaves
-the window a submission's anchor has, or the request closes. A hold past that
-block keeps nothing, whether or not its answer is still being read. The node renews
+the window a submission's anchor has, or the request closes. The hold keeps
+until that block whether or not its request is still open, and nothing past
+it. The node renews
 the hold at its tip once half that window has passed and logs
 `blobs_retained` when its first hold opens. While
 a hold is open, the source keeps the bytes of each blob a block above the
 hold's height releases and still answers them on `/v1/blobs`, though no
 program holds them; once no hold is below a blob's release, it drops them on
 its next block. Nothing on chain changes: the roster, what a program reads and
-the roots are as they were. The source's list of kept blobs survives a
-restart, and since no hold does, it drops what the list names on its first
-block after. The node's own readers hold the same way: each snapshot it reads
+the roots are as they were. The source keeps the holds it admitted and the
+blobs they keep as rows of one store (`blobs/retention`), so both survive a
+restart alike: a restart drops nothing a hold still keeps, and each block
+reads only the kept blobs whose last hold has lapsed. The node's own readers
+hold in memory: each snapshot it reads
 at (the view a query, a blob read or a watch reads) holds the blobs released
 above its height until its last reader lets it go, so a read that began
 before a release still finds their bytes, and the node drops them on its
@@ -1966,7 +1972,9 @@ hooks, scheduled runs, expired reads or the epoch record) with the slowest
 scheduled entry that ran (`scheduled`: entry id, target program, time), and where its runs spent
 their time inside them (`inside`: the program with the most time of its own, all programs' own
 time, and the time spent waiting on state, blobs, queries into other programs, loading code and
-freezing or thawing parked runs; what executing spent beyond these was charged to no run). A kernel namespace is named as people read it
+freezing or thawing parked runs; what executing spent beyond these was charged to no run), and
+the time after the commit spent letting go of released blobs no hold keeps any more
+(`releasing_ms`), apart from verifying. A kernel namespace is named as people read it
 (`abi::KERNEL_NAMES`: `$reads` as `kernel/reads`, `$parked` as `kernel/async`, and so on) on the
 way out; its state key keeps the `$` name, the tally counts by it, and the programs role takes no
 id under the kernel's owner `kernel/`. It tallies

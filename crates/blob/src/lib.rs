@@ -16,9 +16,9 @@ use sha2::Digest as _;
 pub use store::CopyGate;
 #[cfg(feature = "store")]
 pub use store::{
-    Blobs, Decoded, Error, FRAME_BYTES, Layered, Packed, Packer, Promoted, Reader, Result,
-    Retaining, Retention, SEGMENT_BYTES, Stage, Tidied, Tidier, Unpacked, Usage, file_entry, names,
-    size_of, window,
+    Blobs, Decoded, Error, FRAME_BYTES, Layered, Listed, Packed, Packer, Promoted, Reader, Result,
+    Retaining, Retention, SEGMENT_BYTES, Stage, Tidied, Tidier, Unpacked, Unsettled, Usage,
+    file_entry, names, size_of, window,
 };
 
 pub fn is_kind(kind: &str) -> bool {

@@ -186,6 +186,7 @@ pub struct Spent {
     pub execute: Executing,
     pub committing: Duration,
     pub commit: Committing,
+    pub releasing: Duration,
     pub slowest: Option<Slowest>,
 }
 
@@ -1366,11 +1367,18 @@ where
             },
             committing: committed.duration_since(executed).unwrap_or_default(),
             commit,
+            releasing: Duration::ZERO,
             slowest,
         };
         let applied = applied?;
         self.settled = settled.after(&applied.writes);
         self.unlink(&applied.writes, block.height);
+        self.spent.releasing = self
+            .store
+            .clock()
+            .current()
+            .duration_since(committed)
+            .unwrap_or_default();
         self.tidier.wake();
         Ok(applied)
     }
@@ -3012,7 +3020,13 @@ where
             .collect();
         let unindexed = self.unindexed(writes);
         let retention = self.blobs.retention();
-        let due = retention.due(height);
+        let read = retention
+            .due(height)
+            .and_then(|due| Ok((due, retention.keeps(height)?)));
+        let (due, keeping) = match read {
+            Ok(read) => read,
+            Err(error) => return kept_on_disk("retention_unread", None, &error.to_string()),
+        };
         let nothing_to_unlink = dropped.is_empty() && unindexed.is_empty() && due.is_empty();
         if nothing_to_unlink {
             return;
@@ -3047,7 +3061,7 @@ where
             if still_named {
                 continue;
             }
-            if retention.keeps(height) {
+            if keeping {
                 kept.insert(id);
                 continue;
             }

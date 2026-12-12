@@ -927,6 +927,58 @@ fn an_entry_whose_bytes_are_not_its_blob_refuses_the_put_and_unstages_what_it_he
     });
 }
 
+#[test]
+fn a_bundle_left_unsettled_and_the_highest_recorded_are_kept_for_the_next_start() {
+    runtime::Runner::default().start(|context| async move {
+        let (asker, asker_seat) = member(&context.child("asker"), 2);
+        asker.seat(vec![asker_seat]);
+        let fetched = tempfile::tempdir().unwrap();
+        let store = Blobs::open(fetched.path()).unwrap();
+        let service = Service::start(asker, store.clone(), Vec::new(), Config::default()).unwrap();
+        let (_, put, _) = put_of(&["lacked here"]);
+        let held = Bundle {
+            custody: Custody::Held { since: 1 },
+            ..recorded(4, Vec::new())
+        };
+        let mut written = bundle_written(3, put);
+        written.insert(bundle_key(4), Some(abi::encode(&held)));
+        service.applied(1, &written).unwrap();
+        let listed = store.unsettled().listed();
+        assert_eq!(
+            listed.numbers.into_iter().collect::<Vec<_>>(),
+            vec![3],
+            "the bundle the network holds and this node lacks nothing of is settled"
+        );
+        assert_eq!(listed.highest, Some(4));
+        service
+            .applied(2, &BTreeMap::from([(bundle_key(3), None)]))
+            .unwrap();
+        assert!(
+            store.unsettled().listed().numbers.is_empty(),
+            "a closed bundle leaves the list"
+        );
+    });
+}
+
+#[test]
+fn a_listed_bundle_a_start_no_longer_finds_leaves_the_list_at_the_first_block() {
+    runtime::Runner::default().start(|context| async move {
+        let (asker, asker_seat) = member(&context.child("asker"), 2);
+        asker.seat(vec![asker_seat]);
+        let fetched = tempfile::tempdir().unwrap();
+        let store = Blobs::open(fetched.path()).unwrap();
+        store
+            .unsettled()
+            .settle(&BTreeMap::from([(7, true)]))
+            .unwrap();
+        let service = Service::start(asker, store.clone(), Vec::new(), Config::default()).unwrap();
+        service.applied(1, &BTreeMap::new()).unwrap();
+        let listed = store.unsettled().listed();
+        assert!(listed.numbers.is_empty());
+        assert_eq!(listed.highest, Some(7));
+    });
+}
+
 fn recorded(n: u64, blobs: Vec<Entry>) -> Bundle {
     Bundle {
         putter: 14,
@@ -967,17 +1019,19 @@ fn a_staged_upload_its_bundle_names_lands_and_is_owed_while_every_gatherer_is_he
         .unwrap();
         let mut landed = service.landed();
         let (_, held_back, _) = put_of(&["no member gives this"]);
-        service.applied(1, &bundle_written(1, held_back));
+        service.applied(1, &bundle_written(1, held_back)).unwrap();
         let unanswered = lane.accept().await.unwrap();
         let (_, staged, body) = put_of(&["a read's answer"]);
         service
             .stage(&staged, &mut body.as_slice(), u64::MAX)
             .await
             .unwrap();
-        service.applied(2, &bundle_written(2, staged.clone()));
+        service
+            .applied(2, &bundle_written(2, staged.clone()))
+            .unwrap();
         landed.wait_for(|landed| *landed == 1).await.unwrap();
         assert!(service.store().has(&staged[0].id).unwrap());
-        let owed = service.applied(3, &BTreeMap::new());
+        let owed = service.applied(3, &BTreeMap::new()).unwrap();
         let receipt = Due {
             bundle: 2,
             posted: None,
@@ -1013,7 +1067,9 @@ fn an_upload_that_arrives_while_a_gatherer_pulls_its_want_lands_and_is_owed() {
         .unwrap();
         let mut landed = service.landed();
         let (_, late, body) = put_of(&["an upload after its bundle"]);
-        service.applied(1, &bundle_written(1, late.clone()));
+        service
+            .applied(1, &bundle_written(1, late.clone()))
+            .unwrap();
         let unanswered = lane.accept().await.unwrap();
         service
             .stage(&late, &mut body.as_slice(), u64::MAX)
@@ -1021,7 +1077,7 @@ fn an_upload_that_arrives_while_a_gatherer_pulls_its_want_lands_and_is_owed() {
             .unwrap();
         landed.wait_for(|landed| *landed == 1).await.unwrap();
         assert!(service.store().has(&late[0].id).unwrap());
-        let owed = service.applied(2, &BTreeMap::new());
+        let owed = service.applied(2, &BTreeMap::new()).unwrap();
         let receipt = Due {
             bundle: 1,
             posted: None,
@@ -1052,11 +1108,15 @@ fn a_bundle_rewritten_without_a_blob_or_deleted_ends_the_want_it_held_open() {
                 .into_iter()
                 .collect::<BTreeSet<_>>()
         };
-        service.applied(1, &bundle_written(1, put.clone()));
+        service.applied(1, &bundle_written(1, put.clone())).unwrap();
         assert_eq!(wanted(), BTreeSet::from([put[0].id, put[1].id]));
-        service.applied(2, &bundle_written(1, put[1..].to_vec()));
+        service
+            .applied(2, &bundle_written(1, put[1..].to_vec()))
+            .unwrap();
         assert_eq!(wanted(), BTreeSet::from([put[1].id]));
-        service.applied(3, &BTreeMap::from([(bundle_key(1), None)]));
+        service
+            .applied(3, &BTreeMap::from([(bundle_key(1), None)]))
+            .unwrap();
         assert!(wanted().is_empty());
     });
 }
@@ -1082,10 +1142,16 @@ fn a_readopted_state_without_a_bundle_ends_the_wants_it_held_open() {
                 .into_iter()
                 .collect::<BTreeSet<_>>()
         };
-        service.applied(1, &bundle_written(1, put[..1].to_vec()));
-        service.applied(1, &bundle_written(2, put[1..].to_vec()));
+        service
+            .applied(1, &bundle_written(1, put[..1].to_vec()))
+            .unwrap();
+        service
+            .applied(1, &bundle_written(2, put[1..].to_vec()))
+            .unwrap();
         assert_eq!(wanted(), BTreeSet::from([put[0].id, put[1].id]));
-        service.readopted(5, vec![(2, recorded(2, put[1..].to_vec()))]);
+        service
+            .readopted(5, vec![(2, recorded(2, put[1..].to_vec()))])
+            .unwrap();
         assert_eq!(wanted(), BTreeSet::from([put[1].id]));
     });
 }

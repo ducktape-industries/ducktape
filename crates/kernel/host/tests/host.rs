@@ -4665,7 +4665,7 @@ fn a_blob_released_again_past_a_lapsed_release_keeps_its_bytes_for_the_newer_hol
         host.apply(block(2, vec![run(vec![op(HostOp::BlobRelease(id))], 2)]))
             .await
             .unwrap();
-        assert!(retention.kept(&id));
+        assert!(retention.kept(&id).unwrap());
         host.apply(block(3, vec![run(vec![put_blob("part", body)], 3)]))
             .await
             .unwrap();
@@ -4676,7 +4676,7 @@ fn a_blob_released_again_past_a_lapsed_release_keeps_its_bytes_for_the_newer_hol
             .await
             .unwrap();
         assert!(
-            retention.kept(&id),
+            retention.kept(&id).unwrap(),
             "the release at 4 is kept for the hold from 3"
         );
         assert!(

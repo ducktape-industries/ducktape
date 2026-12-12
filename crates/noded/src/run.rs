@@ -647,7 +647,7 @@ async fn start<E: Context>(
     let blobs = blob::service::Service::start(
         halo.clone(),
         node.host().blobs().clone(),
-        bundles(&node)?,
+        unsettled_bundles(&node)?,
         load.blobs(),
     )?;
     let member_cap = node.member_cap()?;
@@ -1079,6 +1079,36 @@ fn bundles<E: Context>(node: &Node<E>) -> Result<Vec<(u64, Bundle)>> {
     })
 }
 
+fn unsettled_bundles<E: Context>(node: &Node<E>) -> Result<Vec<(u64, Bundle)>> {
+    let listed = node.host().blobs().unsettled().listed();
+    let Some(highest) = listed.highest else {
+        return bundles(node);
+    };
+    let role = node.host().role(role::BLOBS)?;
+    let view = node.view(Layer::Confirmed);
+    let mut found = Vec::new();
+    for n in listed.numbers {
+        let key = blob::contract::bundle_key(n);
+        let Some(row) = view.get(role, &key).map_err(host::Error::from)? else {
+            continue;
+        };
+        let bundle = abi::decode::<Bundle>(&row).map_err(|refusal| {
+            Error::Corrupt(format!("bundle {n} does not decode: {}", refusal.sentence))
+        })?;
+        found.push((n, bundle));
+    }
+    let put_since = Scan::prefix(BUNDLES).after(blob::contract::bundle_key(highest));
+    let entries = view.scan(role, &put_since).map_err(host::Error::from)?;
+    let since = blob::contract::recorded(&entries).map_err(|unreadable| {
+        Error::Corrupt(format!(
+            "bundle {} does not decode: {}",
+            unreadable.bundle, unreadable.refusal.sentence
+        ))
+    })?;
+    found.extend(since);
+    Ok(found)
+}
+
 async fn halo_seats<E: Context>(node: &Node<E>, network: &Network) -> Result<Vec<Seat>> {
     let epoch = network.epoch_after(node.tip()?.height);
     let validators = node.epoch_validators(epoch)?.ok_or(Error::Corrupt(format!(
@@ -1393,6 +1423,7 @@ struct Phases {
     applying: Duration,
     executing: Duration,
     committing: Duration,
+    releasing: Duration,
     execute: host::Executing,
     commit: host::Committing,
     publishing: Duration,
@@ -1414,11 +1445,13 @@ impl Phases {
         self.applying
             .saturating_sub(self.executing)
             .saturating_sub(self.committing)
+            .saturating_sub(self.releasing)
     }
 
     fn took(&mut self, spent: &host::Spent, receipts: &[abi::Receipt], carried: &[node::Carried]) {
         self.executing = spent.executing;
         self.committing = spent.committing;
+        self.releasing = spent.releasing;
         self.execute = spent.execute.clone();
         self.commit = spent.commit.clone();
         self.slowest = slowest_of(spent.slowest, receipts, carried);
@@ -1499,6 +1532,7 @@ fn reported(phases: &Phases, tally: &Tally, height: u64, block_time_ms: u64) {
         commit_program = step.and_then(|part| part.program),
         commit_step_ms = step.map(|part| ms(part.spent)),
         commit_parts = %commit_parts(&phases.commit),
+        releasing_ms = ms(phases.releasing),
         verifying_ms = ms(phases.verifying()),
         publishing_ms = ms(phases.publishing),
         recording_ms = ms(phases.recording),
@@ -1573,6 +1607,7 @@ fn slow_of(
         commands_ms: ms(commanding),
         executing_ms: ms(phases.executing),
         committing_ms: ms(phases.committing),
+        releasing_ms: ms(phases.releasing),
         verifying_ms: ms(phases.verifying()),
         publishing_ms: ms(phases.publishing),
         recording_ms: ms(phases.recording),
@@ -2040,7 +2075,7 @@ async fn readopted<E: Context>(
     });
     daemon.tips.send_replace(tip.height);
     daemon.readopted(head, tip.height).await;
-    daemon.blobs.readopted(tip.height, bundles(node)?);
+    daemon.blobs.readopted(tip.height, bundles(node)?)?;
     let Some(consensus) = consensus.as_mut() else {
         daemon.pool.offer(Offer::Every);
         return Ok(());
@@ -2252,7 +2287,7 @@ async fn applied<E: Context>(
         let writes = applied.writes.programs.get(blobs).cloned();
         let due = daemon
             .blobs
-            .applied(block.height, &writes.unwrap_or_default());
+            .applied(block.height, &writes.unwrap_or_default())?;
         let reseated = members_written || closes;
         if consenting {
             receipts_for(daemon, node, block.height, due, reseated)?;
@@ -2517,11 +2552,12 @@ mod tests {
             applying: Duration::from_millis(900),
             executing: Duration::from_millis(200),
             committing: Duration::from_millis(300),
+            releasing: Duration::from_millis(100),
             ..Phases::default()
         };
         assert!(phases.slow(1000));
         assert!(!phases.slow(1001));
-        assert_eq!(phases.verifying(), Duration::from_millis(400));
+        assert_eq!(phases.verifying(), Duration::from_millis(300));
         let replayed = Phases {
             applying: Duration::from_millis(5),
             executing: Duration::from_millis(9),
@@ -2709,6 +2745,7 @@ mod tests {
             applying: Duration::from_millis(1400),
             executing: Duration::from_millis(900),
             committing: Duration::from_millis(300),
+            releasing: Duration::from_millis(100),
             slowest: Some(Slowest {
                 spent: Duration::from_millis(800),
                 program: "harness".into(),
@@ -2725,11 +2762,12 @@ mod tests {
                 kept.behind_ms,
                 kept.executing_ms,
                 kept.committing_ms,
+                kept.releasing_ms,
                 kept.verifying_ms,
                 kept.commands,
                 kept.commands_ms,
             ),
-            (7, 1500, 40, 900, 300, 200, 2, 5)
+            (7, 1500, 40, 900, 300, 100, 100, 2, 5)
         );
         assert_eq!(
             kept.slowest,

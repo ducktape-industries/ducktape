@@ -1,7 +1,7 @@
 // Which open bundles each blob this node lacks holds open, so a block looks in the store only
 // for the blobs that landed since the block before, not for every blob of every open bundle.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use abi::BlobId;
 
@@ -31,6 +31,7 @@ impl State {
     /// Opens bundle n lacking `missing`, or takes its new record; a receipt posted for it
     /// already is kept.
     pub(super) fn track(&mut self, n: u64, bundle: Bundle, missing: BTreeSet<BlobId>) {
+        self.touched.insert(n);
         let closed = self.close(n);
         let (posted, lacked) = closed
             .map(|open| (open.posted, open.missing))
@@ -77,6 +78,7 @@ impl State {
     }
 
     fn close(&mut self, n: u64) -> Option<Open> {
+        self.touched.insert(n);
         let open = self.open.remove(&n)?;
         for id in &open.missing {
             self.unawait(id, n);
@@ -168,8 +170,16 @@ impl State {
         }
         for n in settled {
             self.open.remove(&n);
+            self.touched.insert(n);
         }
         owed
+    }
+
+    pub(super) fn touched(&mut self) -> BTreeMap<u64, bool> {
+        std::mem::take(&mut self.touched)
+            .into_iter()
+            .map(|n| (n, self.open.contains_key(&n)))
+            .collect()
     }
 
     pub(super) fn tally(&self) -> Tally {

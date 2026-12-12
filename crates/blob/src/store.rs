@@ -10,6 +10,7 @@ mod retention;
 mod rows;
 mod segments;
 mod tidier;
+mod unsettled;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -30,6 +31,7 @@ use segments::{Copier, Flush, Hit, Left, Log, Plan, Round};
 pub use pack::{Packed, Packer};
 pub use retention::{Retaining, Retention};
 pub use tidier::{Tidied, Tidier};
+pub use unsettled::{Listed, Unsettled};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -141,6 +143,7 @@ pub struct Blobs {
 struct Shared {
     dir: PathBuf,
     retention: Retention,
+    unsettled: Unsettled,
     sizes: Sizes,
     log: Mutex<Log>,
     copier: Mutex<Copier>,
@@ -263,9 +266,11 @@ impl Blobs {
             sizes.frame,
         )?;
         let retention = Retention::open(dir.clone())?;
+        let unsettled = Unsettled::open(&dir)?;
         let shared = Arc::new(Shared {
             dir: dir.clone(),
             retention,
+            unsettled,
             sizes,
             log: Mutex::new(log),
             copier: Mutex::new(copier),
@@ -412,6 +417,10 @@ impl Blobs {
 
     pub fn retention(&self) -> &Retention {
         &self.shared.retention
+    }
+
+    pub fn unsettled(&self) -> &Unsettled {
+        &self.shared.unsettled
     }
 
     pub fn has(&self, id: &BlobId) -> Result<bool> {
