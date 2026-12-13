@@ -10,9 +10,6 @@ name = "gates"
 
 [on]
 
-[notify]
-channel = "ci"
-
 [[jobs]]
 id = "live"
 runs-on = ["pods"]

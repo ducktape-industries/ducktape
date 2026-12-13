@@ -7,9 +7,6 @@ dispatch = ["stable"]
 trigger = false
 supersede = "unstarted"
 
-[notify]
-channel = "ci"
-
 [[jobs]]
 id = "programs"
 runs-on = ["pods", "trusted"]
