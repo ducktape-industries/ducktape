@@ -655,6 +655,7 @@ impl Host {
                     self.served.plane.clone(),
                     lane::peer_through(self.served.peering.peers()),
                     &placement.program,
+                    &earlier,
                 );
                 (Some(lanes), Some(arrivals))
             }

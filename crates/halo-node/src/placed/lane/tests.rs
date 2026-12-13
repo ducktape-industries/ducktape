@@ -61,11 +61,17 @@ fn net(nodes: u64) -> Net {
     Net { planes, keys }
 }
 
-fn bound(net: &Net) -> (Lanes<SimLink>, mpsc::Receiver<Event>, Peered) {
+type Binding = (Lanes<SimLink>, mpsc::Receiver<Event>, Peered);
+
+fn bound(net: &Net) -> Binding {
+    bound_as(net, "huddle", &[])
+}
+
+fn bound_as(net: &Net, program: &str, earlier: &[String]) -> Binding {
     let peered: Peered = Arc::default();
     let told = peered.clone();
     let peer: Peer = Arc::new(move |key, at| told.lock().unwrap().push((key, at)));
-    let (lanes, arrivals) = Lanes::bind(net.planes[0].clone(), peer, "huddle");
+    let (lanes, arrivals) = Lanes::bind(net.planes[0].clone(), peer, program, earlier);
     (lanes, arrivals, peered)
 }
 
@@ -198,6 +204,27 @@ async fn a_lane_outside_the_programs_name_is_left_unbound() {
     let (_lanes, _arrivals, _) = bound(&net);
     let peer = net.planes[1].streams(OTHER, 4).unwrap();
     let refused = peer.open(&net.keys[0], Class::Client, b"").await;
+    let reason = match refused {
+        Err(Error::Refused { reason, .. }) => Some(reason),
+        _ => None,
+    };
+    assert_eq!(reason, Some(Refusal::Unbound));
+}
+
+#[tokio::test]
+async fn a_renamed_program_binds_the_lanes_named_under_an_id_it_had_before() {
+    let net = net(2);
+    let earlier = ["huddle".to_owned()];
+    let (lanes, mut arrivals, _) = bound_as(&net, "ducktape-industries/huddle", &earlier);
+    let peer = net.planes[1].streams(LIVE, 4).unwrap();
+    let mut stream = peer.open(&net.keys[0], Class::Client, b"").await.unwrap();
+    stream.write_all(b"ping").await.unwrap();
+    let (opened, _, _) = opened(&mut arrivals).await;
+    let held = lanes.held(Some(opened));
+    assert_eq!(read(&held, opened).await, b"ping".to_vec());
+
+    let other = net.planes[1].streams(OTHER, 4).unwrap();
+    let refused = other.open(&net.keys[0], Class::Client, b"").await;
     let reason = match refused {
         Err(Error::Refused { reason, .. }) => Some(reason),
         _ => None,

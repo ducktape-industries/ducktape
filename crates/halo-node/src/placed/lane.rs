@@ -1,4 +1,5 @@
-//! A placed program's lanes: every enabled lane named under its program, bound while its
+//! A placed program's lanes: every enabled lane named under its id, or under an id it had before
+//! a rename, so a lane's name stays the address other networks reach it by, bound while its
 //! placement grants Lane. A peer's stream is announced and then read by the program's own asks; a
 //! datagram batch is handed on, unless a route forwards it here without a run.
 #[cfg(test)]
@@ -35,6 +36,7 @@ pub(crate) struct Lanes<T: Transport> {
     plane: Plane<T>,
     peer: Peer,
     program: String,
+    earlier: Vec<String>,
     shared: Arc<Shared<T>>,
 }
 
@@ -71,6 +73,7 @@ impl<T: Transport> Lanes<T> {
         plane: Plane<T>,
         peer: Peer,
         program: &str,
+        earlier: &[String],
     ) -> (Lanes<T>, mpsc::Receiver<Event>) {
         let (arrivals, arrived) = mpsc::channel(ARRIVALS);
         let shared = Arc::new(Shared {
@@ -86,6 +89,7 @@ impl<T: Transport> Lanes<T> {
             plane,
             peer,
             program: program.to_owned(),
+            earlier: earlier.to_vec(),
             shared,
         };
         lanes.reconcile();
@@ -93,9 +97,14 @@ impl<T: Transport> Lanes<T> {
     }
 
     pub(crate) fn reconcile(&self) {
-        let namespace = format!("{}/", self.program);
+        let namespaces: Vec<String> = std::iter::once(&self.program)
+            .chain(&self.earlier)
+            .map(|id| format!("{id}/"))
+            .collect();
         for lane in self.plane.enabled() {
-            let under_the_program = lane.name.starts_with(&namespace);
+            let under_the_program = namespaces
+                .iter()
+                .any(|namespace| lane.name.starts_with(namespace));
             let already_bound = self.shared.bound().contains_key(&lane.name);
             if !under_the_program {
                 continue;
