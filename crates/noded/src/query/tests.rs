@@ -296,8 +296,15 @@ fn a_pin_holds_its_view_until_its_reader_lets_it_go() {
         let pinning = current.pins.pin(7, Held::Head(founded.first.clone()));
         let held = current.pins.view(7).expect("a held pin answers its view");
         assert_eq!(held.tip(), founded.first.tip());
+        let Err(headed) = current.pins.close(7) else {
+            panic!("a head's pin proves no close");
+        };
+        assert_eq!(headed.reason, abi::reason::INVALID_INPUT);
         drop(pinning);
-        assert!(current.pins.view(7).is_none(), "a pin let go holds no view");
+        let Err(let_go) = current.pins.view(7) else {
+            panic!("a pin let go holds no view");
+        };
+        assert_eq!(let_go.reason, abi::reason::STALE, "its reader pins again");
     });
 }
 
@@ -316,6 +323,6 @@ fn withdrawing_the_nodes_views_ends_every_held_pin() {
             held.next().await.is_none(),
             "a withdrawn node ends its pins"
         );
-        assert!(current.pins.view(7).is_none());
+        assert!(current.pins.view(7).is_err());
     });
 }

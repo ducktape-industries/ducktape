@@ -259,15 +259,29 @@ impl<E: Context> Pins<E> {
         }
     }
 
-    pub(crate) fn view(&self, pin: u64) -> Option<Arc<View<E>>> {
-        self.held.load().get(&pin).map(|held| held.view().clone())
+    pub(crate) fn view(&self, pin: u64) -> std::result::Result<Arc<View<E>>, Refusal> {
+        Ok(self.holding(pin)?.view().clone())
     }
 
-    pub(crate) fn close(&self, pin: u64) -> Option<Stamped<E>> {
-        match self.held.load().get(&pin)? {
-            Held::Close(close) => Some(close.clone()),
-            Held::Head(_) => None,
+    pub(crate) fn close(&self, pin: u64) -> std::result::Result<Stamped<E>, Refusal> {
+        match self.holding(pin)? {
+            Held::Close(close) => Ok(close),
+            Held::Head(_) => Err(Refusal::new(
+                abi::reason::INVALID_INPUT,
+                format!("pin {pin} holds a head, and a pinned proof reads at a close"),
+            )),
         }
+    }
+
+    fn holding(&self, pin: u64) -> std::result::Result<Held<E>, Refusal> {
+        let held = self.held.load().get(&pin).cloned();
+        held.ok_or_else(|| {
+            let unheld = format!(
+                "this node holds no pin {pin}: its reader let it go, or the node withdrew its \
+                 views or restarted"
+            );
+            Refusal::new(abi::reason::STALE, unheld)
+        })
     }
 
     fn let_go(&self, pin: u64) {

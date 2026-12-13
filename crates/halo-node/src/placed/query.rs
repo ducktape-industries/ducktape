@@ -14,11 +14,11 @@ use abi::{
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
 use futures::future::BoxFuture;
-use node_client::wire::{Head, Pinned};
+use node_client::wire::Head;
 use runtime::{Code, Host, Ran};
 use tokio::sync::watch;
 
-use super::run::{Served, fetched, pinned_env, unserved};
+use super::run::{AtPin, LetGo, Served, fetched, pinned_env, unserved};
 use crate::mesh::vouched::joined;
 use crate::{Seek, Sought};
 
@@ -26,19 +26,29 @@ pub(crate) const ROSTER: &str = "$programs";
 
 pub(crate) type Compiled = Mutex<BTreeMap<BlobId, Code>>;
 
-pub(crate) async fn asked(served: &Served, at: &Env, payload: &[u8]) -> Result<Vec<u8>, Refusal> {
+pub(crate) async fn asked(
+    served: &Served,
+    at: &Env,
+    let_go: &LetGo,
+    payload: &[u8],
+) -> Result<Vec<u8>, Refusal> {
     let QueryAsk {
         program,
         query: request,
     } = abi::decode(payload)?;
     let pinned = served.pinned(at.height).await?;
     let call = ProgramCall::Query(request);
-    answered(served, at, &pinned.pinned, program, call).await
+    let read_at = AtPin {
+        pinned: pinned.pinned,
+        let_go,
+    };
+    answered(served, at, read_at, program, call).await
 }
 
 pub(crate) async fn asked_at(
     served: &Served,
     at: &Env,
+    let_go: &LetGo,
     payload: &[u8],
 ) -> Result<Vec<u8>, Refusal> {
     let QueryAt {
@@ -48,17 +58,21 @@ pub(crate) async fn asked_at(
     } = abi::decode(payload)?;
     let pinned = served.pinned(height).await?;
     let call = ProgramCall::Query(query);
-    answered(served, at, &pinned.pinned, program, call).await
+    let read_at = AtPin {
+        pinned: pinned.pinned,
+        let_go,
+    };
+    answered(served, at, read_at, program, call).await
 }
 
 async fn answered(
     served: &Served,
     at: &Env,
-    pinned: &Pinned,
+    pinned: AtPin<'_>,
     program: ProgramId,
     call: ProgramCall,
 ) -> Result<Vec<u8>, Refusal> {
-    let env = pinned_env(at, pinned);
+    let env = pinned_env(at, &pinned.pinned);
     let asker = asker(&served.key);
     let asked = read(served, &env, pinned, Vec::new(), asker, program, call);
     served.reading(env.height, asked).await
@@ -117,7 +131,7 @@ fn asker(key: &PrivateKey) -> Origin {
 fn read<'a>(
     served: &'a Served,
     at: &'a Env,
-    pinned: &'a Pinned,
+    pinned: AtPin<'a>,
     stack: Vec<ProgramId>,
     origin: Origin,
     program: ProgramId,
@@ -173,7 +187,7 @@ fn compiled(served: &Served) -> MutexGuard<'_, BTreeMap<BlobId, Code>> {
         .unwrap_or_else(PoisonError::into_inner)
 }
 
-async fn code_of(served: &Served, pinned: &Pinned, program: &str) -> Result<Code, Refusal> {
+async fn code_of(served: &Served, pinned: AtPin<'_>, program: &str) -> Result<Code, Refusal> {
     let unread = |why: String| Refusal::new(reason::WRONG_STATE, why);
     let row = Seek {
         key: program.as_bytes().to_vec(),
@@ -181,7 +195,7 @@ async fn code_of(served: &Served, pinned: &Pinned, program: &str) -> Result<Code
     };
     let sought = served.sought_at(pinned, ROSTER, &[row]).await?;
     let Some(Sought::Written(value)) = sought.first() else {
-        let head = pinned.head.height;
+        let head = pinned.pinned.head.height;
         return Err(Refusal::new(
             reason::NOT_FOUND,
             format!("no program {program} runs at {head}"),
@@ -207,7 +221,7 @@ async fn code_of(served: &Served, pinned: &Pinned, program: &str) -> Result<Code
 struct Reading<'a> {
     served: &'a Served,
     at: &'a Env,
-    pinned: &'a Pinned,
+    pinned: AtPin<'a>,
     me: ProgramId,
     stack: Vec<ProgramId>,
     response: Vec<u8>,

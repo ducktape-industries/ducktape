@@ -659,3 +659,21 @@ async fn a_run_whose_close_pin_was_refused_pins_again_at_its_next_prove() {
     let close = proving.close(stamped, held).await.unwrap();
     assert_eq!(close.head.height, 9);
 }
+
+#[test]
+fn a_read_its_node_refuses_stale_ends_the_run_that_read_at_the_pin() {
+    let let_go = super::LetGo::default();
+    let gone = abi::Refusal::new(abi::reason::STALE, "this node holds no pin 7");
+    let read: Result<(), String> = let_go.read(Err(node_client::Error::Refused(gone)));
+    assert!(read.is_err());
+    assert!(let_go.held().is_err(), "the run's pin is gone");
+}
+
+#[test]
+fn a_read_refused_for_its_own_reason_leaves_the_runs_pins_held() {
+    let let_go = super::LetGo::default();
+    let refused = abi::Refusal::new(abi::reason::NOT_FOUND, "no such row");
+    let read: Result<(), String> = let_go.read(Err(node_client::Error::Refused(refused)));
+    assert!(read.is_err());
+    assert_eq!(let_go.held(), Ok(()));
+}

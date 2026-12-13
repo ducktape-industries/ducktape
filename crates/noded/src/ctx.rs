@@ -175,12 +175,9 @@ impl<E: Context> Ctx<E> {
         &self,
         scan: crate::wire::PinnedScan,
     ) -> Result<std::result::Result<Vec<abi::Entry>, Refusal>> {
-        let Some(view) = self.daemon.current.pins.view(scan.pin) else {
-            let unpinned = format!(
-                "this node holds no pin {}: its reader let it go, or the node restarted",
-                scan.pin
-            );
-            return Ok(Err(Refusal::new(abi::reason::NOT_FOUND, unpinned)));
+        let view = match self.daemon.current.pins.view(scan.pin) {
+            Ok(view) => view,
+            Err(unheld) => return Ok(Err(unheld)),
         };
         crate::query::scan_pinned(
             &self.daemon.current,
@@ -292,14 +289,7 @@ impl<E: Context> Ctx<E> {
     }
 
     pub(crate) async fn prove_pinned(&self, asked: crate::wire::PinnedProve) -> PinnedProof {
-        let Some(close) = self.daemon.current.pins.close(asked.pin) else {
-            let unpinned = format!(
-                "this node holds no close pin {}: its reader let it go, it pins a head, or the \
-                 node restarted",
-                asked.pin
-            );
-            return Err(Refusal::new(abi::reason::NOT_FOUND, unpinned));
-        };
+        let close = self.daemon.current.pins.close(asked.pin)?;
         let serving = |program: &str| self.view.sync().serving(program).cloned();
         let place_of = |program: &str| close.view.source().place_of(program);
         let (closed, opened) = (&close.closed, &close.opened);

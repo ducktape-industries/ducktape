@@ -883,7 +883,10 @@ its env, its list and its values are one proven close, never below a head the
 run has seen or a write it landed.
 A `query` or `query.at` the step awaits pins a head of its own, which its
 query's env names. A node that serves no pins refuses the pin, and the run ends
-with that refusal. While a run runs, from its start to its end (every step of it
+with that refusal. A read at a pin its node no longer holds (the node restarted
+or withdrew its views) is refused `stale`, and that is never the program's
+answer: the step or the answer that met it ends the run as a refused run ends.
+While a run runs, from its start to its end (every step of it
 reads at or past the head it started at), while a `query` it asks is answered, and while
 a confined run it starts places its inputs, the halo holds at its node the blobs
 released past the height that read reads at
@@ -1648,12 +1651,13 @@ expires it. `/v1/scan/pinned` takes a borsh `wire::PinnedScan { pin, query }`, a
 `/v1/scan` query of the confirmed layer, judges it as `/v1/scan` does, at the
 node's newest view its anchor names, and answers it from the pinned state; a
 pin's age never bears on its reader's anchor. A pin the node does not hold is
-refused. `POST /v1/pin/close` pins the newest close a later block stamped the
+refused `stale`: its reader pins again and reads anew. `POST /v1/pin/close` pins the newest close a later block stamped the
 same way: its `head` is that close's block and its pinned scans read that
 close's state; it is refused until the node has stamped a close since it
 started. `/v1/prove/pinned` takes a borsh `wire::PinnedProve { pin, prove }`
 and answers as `/v1/prove` does, at the close the pin holds even once a newer
-one is stamped; a head's pin is refused. A halo's placed reads go through
+one is stamped; a head's pin is refused `invalid_input`, and a pin the node does
+not hold `stale`. A halo's placed reads go through
 these. `Ask::Signed(frame)` runs as
 `Origin::External` of its signer, while its anchor is one of the last
 `host::ANCHOR_WINDOW` blocks, as an op's must be, so a captured query is not

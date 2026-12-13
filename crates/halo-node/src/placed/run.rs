@@ -317,6 +317,7 @@ struct Own<'a, 'h> {
     holding: &'a Holding,
     taken: &'a locks::Taken<'a>,
     proving: &'a Proving<PinnedHead>,
+    let_go: &'a LetGo,
 }
 
 struct Hosted<'a> {
@@ -353,7 +354,44 @@ impl<P> Proving<P> {
 /// One step of a run: its host, and the head its node pinned for every read the step makes.
 struct Step<'s, 'a> {
     hosted: &'s mut Hosted<'a>,
-    pinned: Pinned,
+    pinned: AtPin<'s>,
+}
+
+#[derive(Default)]
+pub(crate) struct LetGo(std::sync::OnceLock<String>);
+
+impl LetGo {
+    pub(crate) fn read<T>(&self, read: node_client::Result<T>) -> Result<T, String> {
+        let error = match read {
+            Ok(read) => return Ok(read),
+            Err(error) => error,
+        };
+        let why = error.to_string();
+        if unpinned(&error) {
+            let _ = self.0.set(why.clone());
+        }
+        Err(why)
+    }
+
+    pub(crate) fn held(&self) -> Result<(), String> {
+        let Some(why) = self.0.get() else {
+            return Ok(());
+        };
+        Err(format!("the run read at a pin its node let go: {why}"))
+    }
+}
+
+fn unpinned(error: &node_client::Error) -> bool {
+    let node_client::Error::Refused(refusal) = error else {
+        return false;
+    };
+    refusal.reason == reason::STALE
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct AtPin<'a> {
+    pub(crate) pinned: Pinned,
+    pub(crate) let_go: &'a LetGo,
 }
 
 pub(super) fn pinned_env(env: &Env, pinned: &Pinned) -> Env {
@@ -534,7 +572,7 @@ impl Hosted<'_> {
 
     async fn query(
         &self,
-        pinned: &Pinned,
+        pinned: AtPin<'_>,
         program: &ProgramId,
         request: Vec<u8>,
     ) -> Result<Vec<u8>, Refusal> {
@@ -598,7 +636,7 @@ impl Host for Step<'_, '_> {
         match op {
             HostOp::Output(_) => HostReply::Done,
             HostOp::Query { program, request } => {
-                HostReply::Query(self.hosted.query(&self.pinned, &program, request).await)
+                HostReply::Query(self.hosted.query(self.pinned, &program, request).await)
             }
             HostOp::Crypto(op) => host::serve_crypto(op),
             HostOp::BlobGet(id) => match self.hosted.blob(id).await {
@@ -753,6 +791,7 @@ async fn run(
         .map(|lanes| lanes.held(handed_stream(&event)));
     let streams = http::Streams::default();
     let mut fuel = None;
+    let let_go = LetGo::default();
     let reading = served.began_reading(head.height);
     let pinned = served
         .pinned(head.height)
@@ -765,13 +804,17 @@ async fn run(
     };
     let mut step = Step {
         hosted: &mut hosted,
-        pinned: pinned.pinned,
+        pinned: AtPin {
+            pinned: pinned.pinned,
+            let_go: &let_go,
+        },
     };
     let mut ran = served
         .runtime
         .start(&placed.code, asked, &mut step, &mut fuel)
         .await;
     drop(pinned);
+    let_go.held()?;
     let holding = Holding::default();
     let taken = placed.locks.taken();
     let proving = Proving::unpinned();
@@ -781,6 +824,7 @@ async fn run(
         holding: &holding,
         taken: &taken,
         proving: &proving,
+        let_go: &let_go,
     };
     let (own, at) = (&own, &woken);
     let mut flying = FuturesUnordered::new();
@@ -801,6 +845,7 @@ async fn run(
         let Some((ticket, answer)) = flying.next().await else {
             return Err("the program parked with nothing awaited".to_owned());
         };
+        let_go.held()?;
         let pinned = served
             .pinned(floor)
             .await
@@ -812,13 +857,17 @@ async fn run(
         };
         let mut step = Step {
             hosted: &mut hosted,
-            pinned: pinned.pinned,
+            pinned: AtPin {
+                pinned: pinned.pinned,
+                let_go: &let_go,
+            },
         };
         ran = served
             .runtime
             .resume(suspended, resumed, &mut step, &mut fuel)
             .await;
         drop(pinned);
+        let_go.held()?;
     }
 }
 
@@ -861,7 +910,7 @@ async fn answered(
             Ok(abi::encode(&()))
         }
         LOCK => own.taken.asked(payload),
-        PROVE => proved(served, own.proving, payload).await,
+        PROVE => proved(served, own.proving, own.let_go, payload).await,
         BLOBS_READ => blobs_read(served, payload).await,
         SCREEN => super::desktop::shot(&served.desktop, payload).await,
         INPUT => super::desktop::input(&served.desktop, payload).await,
@@ -871,8 +920,8 @@ async fn answered(
             placed.follow(served, ask);
             Ok(abi::encode(&()))
         }
-        QUERY => super::query::asked(served, at, payload).await,
-        QUERY_AT => super::query::asked_at(served, at, payload).await,
+        QUERY => super::query::asked(served, at, own.let_go, payload).await,
+        QUERY_AT => super::query::asked_at(served, at, own.let_go, payload).await,
         other => Err(Refusal::new(
             reason::UNSUPPORTED,
             format!("a placed program's host serves no {other}"),
@@ -977,12 +1026,16 @@ pub(crate) fn serve_lanes(
 async fn proved(
     served: &Served,
     proving: &Proving<PinnedHead>,
+    let_go: &LetGo,
     payload: &[u8],
 ) -> Result<Vec<u8>, Refusal> {
     let asked: light::Prove = abi::decode(payload)?;
     let pin = || served.pin(Pin::Close);
-    let close = proving.close(pin, |close| close.pinned).await?;
-    let told = served.proved_at(&close, asked.clone()).await;
+    let close = AtPin {
+        pinned: proving.close(pin, |close| close.pinned).await?,
+        let_go,
+    };
+    let told = served.proved_at(close, asked.clone()).await;
     let proof = told.and_then(|proved| served.light.proof(&asked, proved));
     let proof = proof.map_err(|why| Refusal::new(reason::WRONG_STATE, why))?;
     Ok(abi::encode(&proof))
@@ -1167,18 +1220,18 @@ impl Served {
 
     pub(crate) async fn scan_at(
         &self,
-        pinned: &Pinned,
+        pinned: AtPin<'_>,
         program: &str,
         scan: &Scan,
     ) -> Result<Vec<Entry>, Refusal> {
-        let read = || self.client.scan_pinned(pinned.pin, program, scan);
-        let entries = self.asked("scan", read).await;
-        entries.map_err(|error| Refusal::new(reason::WRONG_STATE, error.to_string()))
+        let read = || self.client.scan_pinned(pinned.pinned.pin, program, scan);
+        let entries = pinned.let_go.read(self.asked("scan", read).await);
+        entries.map_err(|why| Refusal::new(reason::WRONG_STATE, why))
     }
 
     pub(crate) async fn sought_at(
         &self,
-        pinned: &Pinned,
+        pinned: AtPin<'_>,
         program: &str,
         rows: &[Seek],
     ) -> Result<Vec<Sought>, Refusal> {
@@ -1187,7 +1240,7 @@ impl Served {
             entries.map_err(|refusal| refusal.sentence)
         };
         let prove = |asked: light::Prove| self.proved_at(pinned, asked);
-        let at = pinned.head.height;
+        let at = pinned.pinned.head.height;
         let sought = (self.light)
             .seek_through(program, rows, at, scan, prove)
             .await;
@@ -1196,22 +1249,21 @@ impl Served {
 
     pub(crate) async fn proved_at(
         &self,
-        pinned: &Pinned,
+        pinned: AtPin<'_>,
         asked: light::Prove,
     ) -> Result<light::Proved, String> {
-        let prove = || self.client.prove_pinned(pinned.pin, &asked);
-        let proved = self.asked("prove", prove).await;
-        proved.map_err(|error| error.to_string())
+        let prove = || self.client.prove_pinned(pinned.pinned.pin, &asked);
+        pinned.let_go.read(self.asked("prove", prove).await)
     }
 
     pub(crate) async fn proven_at(
         &self,
-        pinned: &Pinned,
+        pinned: AtPin<'_>,
         program: &str,
         rows: Vec<Row>,
     ) -> Result<Vec<Row>, Refusal> {
         let prove = |asked: light::Prove| self.proved_at(pinned, asked);
-        let at = pinned.head.height;
+        let at = pinned.pinned.head.height;
         let proven = proven_rows(&self.light, program, rows, at, prove).await;
         proven.map_err(|why| Refusal::new(reason::WRONG_STATE, why))
     }
