@@ -76,9 +76,9 @@ development releases beside the app's channels. Nothing publishes under
 1796825384), and its last release stays there for the nodes built for it.
 
 The development channel, `ducktape/development/`, is put together from two
-workflows. programs' `release-pack-development.toml` packs programs at a `development`
-dispatch of a programs `main` commit with the same script. `release-ducktape-development.toml`
-builds the node for each platform at a `development` dispatch of a core `main` commit. It takes the pack and
+workflows. programs' `release-pack-development.toml` packs programs at each
+push to programs' `main`, so at each change that lands, with the same script. `release-ducktape-development.toml`
+builds the node for each platform at each push to core's `main`. It takes the pack and
 record the channel names (`released-programs` with `PROGRAMS_CHANNEL`
 `https://dl.ducktape.industries/ducktape/development`) and builds with
 `DUCKTAPE_PUBLISHED` naming that channel. Both mirror with `CHANNEL`

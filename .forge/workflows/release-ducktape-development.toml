@@ -1,9 +1,9 @@
-# The development node: a `development` dispatch at a main commit takes the programs pack and record the development channel names (programs' release-pack-development.toml puts one there at each development dispatch of programs), packs the web app and builds the node for each platform with DUCKTAPE_PUBLISHED naming that channel, and the signer's ducktape-mirror puts the binaries under ducktape/development/ beside the pack.
-# A newer dispatch supersedes a run no runner has taken yet, and a taken run goes on to its end unless a newer run of this file passes whole first; ops/README.md § A ducktape release says how the channels are put together.
+# The development node: each push to main (each change that lands) takes the programs pack and record the development channel names (programs' release-pack-development.toml puts one there at each push to programs' main), packs the web app and builds the node for each platform with DUCKTAPE_PUBLISHED naming that channel, and the signer's ducktape-mirror puts the binaries under ducktape/development/ beside the pack.
+# A newer push to main supersedes a run no runner has taken yet, and a taken run goes on to its end unless a newer run of this file passes whole first; ops/README.md § A ducktape release says how the channels are put together.
 name = "release-ducktape-development"
 
 [on]
-dispatch = ["development"]
+push = ["main"]
 trigger = false
 supersede = "unstarted"
 

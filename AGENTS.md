@@ -186,7 +186,8 @@ under `ops/`.
   lock, the workspace's tests and the macOS clippy of what the macOS release
   builds), runs once in the merge line on the squash a change lands (the merge
   lands only when every job core's required statuses name passes); that squash is the
-  commit `main` then holds, so a push runs nothing. A break found after the
+  commit `main` then holds, so a push to `main` runs only the development
+  release (`release-ducktape-development.toml`). A break found after the
   merge is a new issue, not a reason to have waited.
 - **Gate what you touched, not the tree.** Run the per-crate clippy gate and
   the tests of the crates the diff changes. A whole-workspace run is for a
