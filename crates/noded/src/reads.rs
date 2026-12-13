@@ -1,18 +1,18 @@
-//! The node's reads worker: after each applied block it answers the `$reads` rows the epoch
-//! assigns to this node's key, each query run off the block path and its reply put as a blob, with
-//! `Answer`, then `Ready` once the blobs role holds that blob. Spawned by `run.rs`.
+//! The node's reads worker: it keeps the open `$reads` rows from what each applied block wrote and
+//! answers the ones the epoch assigns to this node's key on the rpc runtime, each reply put as a
+//! blob, with `Answer`, then `Ready` once the blobs role holds that blob. Spawned by `run.rs`.
 mod preparation;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use abi::role::reads::{self, Entry, Op, Row, State};
-use abi::{Origin, Refusal, reason};
-use commonware_runtime::Handle;
-use futures::StreamExt as _;
-use futures::channel::mpsc;
-use host::{ANCHOR_WINDOW, Layer};
+use abi::role::reads::{self, Entry, Op, PreparationRow, PreparationState, Row, State};
+use abi::{BlobId, Origin, Refusal, reason};
+use host::{ANCHOR_WINDOW, Layer, ReadsMoved, Responders};
 use node::{Frame, Preconfirm, Source, Taken};
+use state::Writes;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
 use crate::{Context, Daemon, Error, Result, offload};
 
@@ -20,56 +20,88 @@ const TARGET: &str = "ducktape::reads";
 
 type Answered = (u64, Option<(Op, Option<Framed>)>);
 
-struct Framed {
+pub(crate) enum Heard {
+    /// A block the writer applied, with everything it wrote.
+    Applied { height: u64, writes: Arc<Writes> },
+    /// One of this node's asks ended, with the op that answers it.
+    Answered(Answered),
+}
+
+pub(crate) struct Framed {
     entries: Vec<blob::contract::Entry>,
     framed: Vec<u8>,
 }
 
 #[derive(Default)]
 struct Slot {
-    asking: Option<Handle<()>>,
+    asking: Option<JoinHandle<()>>,
     op: Option<Op>,
     reply: Option<Framed>,
     frame: Option<Vec<u8>>,
     refused: bool,
 }
 
-pub fn spawn<E: Context>(daemon: Arc<Daemon<E>>) -> Handle<()> {
-    daemon.context.child("reads").spawn(move |_| work(daemon))
+enum Open {
+    /// A read a program asked.
+    Read(Row),
+    /// A preparation a program asked.
+    Preparation(PreparationRow),
 }
 
-async fn work<E: Context>(daemon: Arc<Daemon<E>>) {
-    let (answers, mut answered) = mpsc::unbounded();
-    let mut tips = daemon.tips.subscribe();
-    let mut slots: BTreeMap<u64, Slot> = BTreeMap::new();
-    let mut unread: u64 = 0;
-    loop {
-        tokio::select! {
-            changed = tips.changed() => match changed {
-                Ok(()) => tipped(&daemon, &answers, &mut slots, &mut unread).await,
-                Err(_) => return,
-            },
-            Some(heard) = answered.next() => took(&daemon, &mut slots, heard).await,
+/// What the blobs role must hold before an answered row is ready.
+enum Put<'r> {
+    /// The blob of a read's reply.
+    Blob(&'r BlobId),
+    /// The bundle of a preparation's product.
+    Bundle(u64),
+}
+
+/// The open rows as of the block `at`, who answers them, and this node's work on its own.
+#[derive(Default)]
+struct Reading {
+    at: Option<u64>,
+    open: BTreeMap<u64, Open>,
+    responders: Option<Responders>,
+    slots: BTreeMap<u64, Slot>,
+    unread: u64,
+}
+
+pub(crate) fn spawn<E: Context>(
+    daemon: Arc<Daemon<E>>,
+    rpc: &tokio::runtime::Handle,
+    heard: mpsc::UnboundedReceiver<Heard>,
+) {
+    rpc.spawn(work(daemon, heard));
+}
+
+async fn work<E: Context>(daemon: Arc<Daemon<E>>, mut heard: mpsc::UnboundedReceiver<Heard>) {
+    let mut reading = Reading::default();
+    while let Some(heard) = heard.recv().await {
+        match heard {
+            Heard::Applied { height, writes } => {
+                applied(&daemon, &mut reading, height, &writes).await
+            }
+            Heard::Answered(answered) => took(&daemon, &mut reading.slots, answered).await,
         }
     }
 }
 
-async fn tipped<E: Context>(
+async fn applied<E: Context>(
     daemon: &Arc<Daemon<E>>,
-    answers: &mpsc::UnboundedSender<Answered>,
-    slots: &mut BTreeMap<u64, Slot>,
-    unread: &mut u64,
+    reading: &mut Reading,
+    height: u64,
+    writes: &Writes,
 ) {
-    let Err(error) = pass(daemon, answers, slots).await else {
-        *unread = 0;
+    let Err(error) = pass(daemon, reading, height, writes).await else {
+        reading.unread = 0;
         return;
     };
-    *unread += 1;
-    if unread.is_power_of_two() {
+    reading.unread += 1;
+    if reading.unread.is_power_of_two() {
         tracing::warn!(
             target: TARGET,
             event = "reads_unread",
-            attempts = *unread,
+            attempts = reading.unread,
             reason = "reads_query_failed",
             %error,
             "the reads worker could not read the open reads"
@@ -92,94 +124,197 @@ async fn took<E: Context>(daemon: &Daemon<E>, slots: &mut BTreeMap<u64, Slot>, h
 
 async fn pass<E: Context>(
     daemon: &Arc<Daemon<E>>,
-    answers: &mpsc::UnboundedSender<Answered>,
-    slots: &mut BTreeMap<u64, Slot>,
+    reading: &mut Reading,
+    height: u64,
+    writes: &Writes,
 ) -> Result<()> {
     let view = daemon.view()?;
     let source = view.source();
-    let next = view.tip().height + 1;
-    let mut mine = BTreeMap::new();
-    for (id, row) in source.reads()? {
-        let assigned = source.reader(id, row.made, next)?;
-        if assigned.as_deref() == Some(daemon.identity.as_slice()) {
-            mine.insert(id, row);
-        }
-    }
-    let mut preparations = BTreeMap::new();
-    for (id, row) in source.preparations()? {
-        let assigned = source.preparer(id, row.made, next)?;
-        if assigned.as_deref() == Some(daemon.identity.as_slice()) {
-            preparations.insert(id, row);
-        }
-    }
-    slots.retain(|id, slot| {
-        let open = mine.contains_key(id) || preparations.contains_key(id);
-        if let (false, Some(asking)) = (open, &slot.asking) {
-            asking.abort();
-        }
-        open
-    });
+    reading.follow(&source, &daemon.identity, view.tip().height, height, writes)?;
     let now = daemon.now();
-    for (id, row) in mine {
-        let slot = slots.entry(id).or_default();
-        match row.state.clone() {
-            State::Asked => {
-                let idle = slot.asking.is_none() && slot.op.is_none();
-                if idle {
-                    slot.asking = Some(ask(daemon, id, row, answers.clone()));
-                }
+    for (id, slot) in &mut reading.slots {
+        let Some(open) = reading.open.get(id) else {
+            continue;
+        };
+        let Some(put) = open.put() else {
+            asked(daemon, *id, open, slot);
+            send(daemon, *id, slot).await;
+            continue;
+        };
+        let readied = matches!(slot.op, Some(Op::Ready { .. }));
+        if !readied {
+            let held = match put {
+                Put::Blob(blob) => source.holds(blob, now).await?,
+                Put::Bundle(bundle) => source.preparation_held(bundle, now).await?,
+            };
+            if !held {
+                continue;
             }
-            State::Putting { read, .. } => {
-                let readied = matches!(slot.op, Some(Op::Ready { .. }));
-                if !readied {
-                    if !source.holds(&read.entry.id, now).await? {
-                        continue;
-                    }
-                    slot.op = Some(Op::Ready { id });
-                    slot.reply = None;
-                    slot.frame = None;
-                    slot.refused = false;
-                }
-            }
+            slot.ready(*id);
         }
-        send(daemon, id, slot).await;
-    }
-    for (id, row) in preparations {
-        let slot = slots.entry(id).or_default();
-        match row.state.clone() {
-            abi::role::reads::PreparationState::Asked => {
-                let idle = slot.asking.is_none() && slot.op.is_none();
-                if idle {
-                    slot.asking = Some(preparation::ask(daemon, id, row, answers.clone()));
-                }
-            }
-            abi::role::reads::PreparationState::Putting { bundle, .. } => {
-                let readied = matches!(slot.op, Some(Op::Ready { .. }));
-                if !readied {
-                    if !source.preparation_held(bundle, now).await? {
-                        continue;
-                    }
-                    slot.op = Some(Op::Ready { id });
-                    slot.reply = None;
-                    slot.frame = None;
-                    slot.refused = false;
-                }
-            }
-        }
-        send(daemon, id, slot).await;
+        send(daemon, *id, slot).await;
     }
     Ok(())
 }
 
-fn ask<E: Context>(
-    daemon: &Arc<Daemon<E>>,
-    id: u64,
-    row: Row,
-    answers: mpsc::UnboundedSender<Answered>,
-) -> Handle<()> {
+fn asked<E: Context>(daemon: &Arc<Daemon<E>>, id: u64, open: &Open, slot: &mut Slot) {
+    let idle = slot.asking.is_none() && slot.op.is_none();
+    if !idle {
+        return;
+    }
+    slot.asking = Some(match open {
+        Open::Read(row) => ask(daemon, id, row.clone()),
+        Open::Preparation(row) => preparation::ask(daemon, id, row.clone()),
+    });
+}
+
+impl Open {
+    fn made(&self) -> u64 {
+        match self {
+            Open::Read(row) => row.made,
+            Open::Preparation(row) => row.made,
+        }
+    }
+
+    fn put(&self) -> Option<Put<'_>> {
+        match self {
+            Open::Read(row) => match &row.state {
+                State::Asked => None,
+                State::Putting { read, .. } => Some(Put::Blob(&read.entry.id)),
+            },
+            Open::Preparation(row) => match &row.state {
+                PreparationState::Asked => None,
+                PreparationState::Putting { bundle, .. } => Some(Put::Bundle(*bundle)),
+            },
+        }
+    }
+}
+
+impl Slot {
+    fn ready(&mut self, id: u64) {
+        self.op = Some(Op::Ready { id });
+        self.reply = None;
+        self.frame = None;
+        self.refused = false;
+    }
+}
+
+impl Reading {
+    fn follow<E: Context>(
+        &mut self,
+        source: &host::Source<'_, E>,
+        identity: &[u8],
+        viewed: u64,
+        height: u64,
+        writes: &Writes,
+    ) -> Result<()> {
+        let behind = self.at.is_none_or(|at| at.saturating_add(1) < height);
+        if behind {
+            self.seed(source, viewed)?;
+        }
+        let next = self.at.and_then(|at| at.checked_add(1)) == Some(height);
+        let moved = match next {
+            true => Some(ReadsMoved::of(writes)?),
+            false => None,
+        };
+        let reseated = moved.as_ref().is_some_and(|moved| moved.reseated);
+        let at = match next {
+            true => height,
+            false => self.at.unwrap_or(height),
+        };
+        let answering = at.saturating_add(1);
+        let seated = self
+            .responders
+            .as_ref()
+            .is_some_and(|responders| responders.answer_at(answering));
+        let reassigned = reseated || !seated;
+        let responders = match reassigned {
+            true => Some(source.responders(answering)?),
+            false => None,
+        };
+        let mut touched = match moved {
+            Some(moved) => self.note(moved, height),
+            None => Vec::new(),
+        };
+        if let Some(responders) = responders {
+            self.responders = responders;
+            touched = self.open.keys().chain(self.slots.keys()).copied().collect();
+        }
+        self.assign(identity, &touched);
+        Ok(())
+    }
+
+    fn seed<E: Context>(&mut self, source: &host::Source<'_, E>, viewed: u64) -> Result<()> {
+        let reads = source.reads()?;
+        let preparations = source.preparations()?;
+        let reads = reads.into_iter().map(|(id, row)| (id, Open::Read(row)));
+        let preparations = preparations
+            .into_iter()
+            .map(|(id, row)| (id, Open::Preparation(row)));
+        self.open = reads.chain(preparations).collect();
+        self.at = Some(viewed);
+        self.responders = None;
+        Ok(())
+    }
+
+    fn note(&mut self, moved: ReadsMoved, height: u64) -> Vec<u64> {
+        let reads = moved
+            .reads
+            .into_iter()
+            .map(|(id, row)| (id, row.map(Open::Read)));
+        let preparations = moved
+            .preparations
+            .into_iter()
+            .map(|(id, row)| (id, row.map(Open::Preparation)));
+        let rows: Vec<(u64, Option<Open>)> = reads.chain(preparations).collect();
+        let touched: Vec<u64> = rows.iter().map(|(id, _)| *id).collect();
+        for id in &touched {
+            self.open.remove(id);
+        }
+        for (id, row) in rows {
+            if let Some(open) = row {
+                self.open.insert(id, open);
+            }
+        }
+        self.at = Some(height);
+        touched
+    }
+
+    fn assign(&mut self, identity: &[u8], touched: &[u64]) {
+        for id in touched {
+            let answerer = self.open.get(id).and_then(|open| self.answerer(*id, open));
+            let mine = answerer == Some(identity);
+            match mine {
+                true => {
+                    self.slots.entry(*id).or_default();
+                }
+                false => self.release(*id),
+            }
+        }
+    }
+
+    fn answerer(&self, id: u64, open: &Open) -> Option<&[u8]> {
+        let responders = self.responders.as_ref()?;
+        match open {
+            Open::Read(_) => responders.reader(id, open.made()),
+            Open::Preparation(_) => responders.preparer(id, open.made()),
+        }
+    }
+
+    fn release(&mut self, id: u64) {
+        let Some(slot) = self.slots.remove(&id) else {
+            return;
+        };
+        if let Some(asking) = slot.asking {
+            asking.abort();
+        }
+    }
+}
+
+fn ask<E: Context>(daemon: &Arc<Daemon<E>>, id: u64, row: Row) -> JoinHandle<()> {
     tracing::debug!(target: TARGET, event = "read_asked", id, program = %row.target);
     let reader = daemon.clone();
-    daemon.context.child("read").spawn(move |_| async move {
+    tokio::spawn(async move {
         let answered = match answer(&reader, row).await {
             Ok((at, outcome, reply)) => Some((Op::Answer { id, at, outcome }, reply)),
             Err(error) => {
@@ -194,7 +329,7 @@ fn ask<E: Context>(
                 None
             }
         };
-        let _ = answers.unbounded_send((id, answered));
+        let _ = reader.reads.send(Heard::Answered((id, answered)));
     })
 }
 
@@ -374,3 +509,6 @@ async fn send<E: Context>(daemon: &Daemon<E>, id: u64, slot: &mut Slot) {
         }
     };
 }
+
+#[cfg(test)]
+mod tests;

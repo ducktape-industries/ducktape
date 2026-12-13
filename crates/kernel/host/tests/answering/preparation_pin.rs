@@ -6,6 +6,24 @@ fn pin(host: &mut Host<Ctx>, from: u64, key: &'static [u8]) {
     host.set_preparation_responder(Some(Responder { from, key }));
 }
 
+/// Who answers a read or a preparation at a height, read from that height's responders.
+trait Answering {
+    fn reader(&self, id: u64, made: u64, height: u64) -> Result<Option<Vec<u8>>, host::Error>;
+    fn preparer(&self, id: u64, made: u64, height: u64) -> Result<Option<Vec<u8>>, host::Error>;
+}
+
+impl Answering for host::Source<'_, Ctx> {
+    fn reader(&self, id: u64, made: u64, height: u64) -> Result<Option<Vec<u8>>, host::Error> {
+        let responders = self.responders(height)?;
+        Ok(responders.and_then(|responders| responders.reader(id, made).map(<[u8]>::to_vec)))
+    }
+
+    fn preparer(&self, id: u64, made: u64, height: u64) -> Result<Option<Vec<u8>>, host::Error> {
+        let responders = self.responders(height)?;
+        Ok(responders.and_then(|responders| responders.preparer(id, made).map(<[u8]>::to_vec)))
+    }
+}
+
 #[test]
 fn preparation_pin_replaces_both_nonworker_mappings_but_not_ordinary_reads() {
     deterministic::Runner::default().start(|context| async move {

@@ -823,6 +823,7 @@ async fn start<E: Context>(
     let (writer, commands) = Writer::new(tally.queued.clone());
     let (answered, answers) = tokio::sync::mpsc::unbounded_channel();
     let (queried, queries) = tokio::sync::mpsc::unbounded_channel();
+    let (reads, reads_heard) = tokio::sync::mpsc::unbounded_channel();
     let halo_self = watch::Sender::new(crate::halo_self::first(&halo));
     let founder_halo_start = crate::founder_halo::kept(workspace);
     let founder_halo =
@@ -886,6 +887,7 @@ async fn start<E: Context>(
         settling,
         answered,
         queried,
+        reads,
         key: identity.clone(),
         catalog: crate::catalog::online::Online::new(
             crate::catalog::online::published(),
@@ -991,7 +993,9 @@ async fn start<E: Context>(
     if let Some(handle) = rpc.handle() {
         handle.spawn(crate::storage::counting(counts));
     }
-    let reading = crate::reads::spawn(daemon.clone());
+    if let Some(handle) = rpc.handle() {
+        crate::reads::spawn(daemon.clone(), &handle, reads_heard);
+    }
     let leading = crate::sessions::spawn(daemon.clone());
     let dialing = context.child("halo_self").spawn({
         let daemon = daemon.clone();
@@ -1002,7 +1006,7 @@ async fn start<E: Context>(
         let node = halo_node::reachable_base(http);
         move |_| crate::founder_halo::running(daemon, founder_halo_start, node)
     });
-    let mut tasks = vec![relayed, reading, leading, dialing, founding_halo];
+    let mut tasks = vec![relayed, leading, dialing, founding_halo];
     if let Some((open, record)) = founding_open {
         let base = halo_node::reachable_base(http);
         let network = descriptor.network.clone();

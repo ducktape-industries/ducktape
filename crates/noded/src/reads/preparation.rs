@@ -6,16 +6,29 @@ pub(super) fn ask<E: Context>(
     daemon: &Arc<Daemon<E>>,
     id: u64,
     row: PreparationRow,
-    answers: mpsc::UnboundedSender<Answered>,
-) -> Handle<()> {
+) -> JoinHandle<()> {
     let reader = daemon.clone();
-    daemon.context.child("preparation").spawn(move |_| async move {
+    tokio::spawn(async move {
         let answered = match reader.view() {
             Ok(view) => {
                 let at = view.tip().height;
                 match offload(move || prepare(row.preparation)).await {
-                    Ok(Ok((product, framed))) => Some((Op::PreparedAnswer { id, at, outcome: Ok(product) }, Some(framed))),
-                    Ok(Err(refusal)) => Some((Op::PreparedAnswer { id, at, outcome: Err(refusal) }, None)),
+                    Ok(Ok((product, framed))) => Some((
+                        Op::PreparedAnswer {
+                            id,
+                            at,
+                            outcome: Ok(product),
+                        },
+                        Some(framed),
+                    )),
+                    Ok(Err(refusal)) => Some((
+                        Op::PreparedAnswer {
+                            id,
+                            at,
+                            outcome: Err(refusal),
+                        },
+                        None,
+                    )),
                     Err(error) => {
                         tracing::warn!(target: TARGET, event = "preparation_unrun", id, reason = "node_failed", %error);
                         None
@@ -27,7 +40,7 @@ pub(super) fn ask<E: Context>(
                 None
             }
         };
-        let _ = answers.unbounded_send((id, answered));
+        let _ = reader.reads.send(Heard::Answered((id, answered)));
     })
 }
 

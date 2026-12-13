@@ -1,8 +1,8 @@
-// The bytes of released blobs a node keeps while something that has not yet applied their release
-// holds them: a follower's signed hold, kept as a row until the block past which it lapses, or a
-// hold of this process (a snapshot), which ends when it is dropped.
+// The bytes of released blobs a node keeps while a hold below their release is live: a follower's
+// signed hold, a row until the block past which it lapses, or one of this process (a snapshot),
+// which ends when it is dropped. Its holds and kept heights are indexed in memory beside its rows.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -26,7 +26,16 @@ pub struct Retention {
 
 struct Shared {
     db: Db,
-    floors: Mutex<BTreeMap<(u64, u64), usize>>,
+    index: Mutex<Index>,
+}
+
+/// What the rows say, held beside them: every hold, and how many blobs are kept at each height.
+#[derive(Default)]
+struct Index {
+    floors: BTreeMap<(u64, u64), usize>,
+    signed: BTreeSet<(u64, u64)>,
+    lapsing: BTreeSet<(u64, u64)>,
+    kept_at: BTreeMap<u64, usize>,
 }
 
 pub struct Retaining {
@@ -44,10 +53,11 @@ impl Retention {
         let retention = Retention {
             shared: Arc::new(Shared {
                 db,
-                floors: Mutex::default(),
+                index: Mutex::default(),
             }),
         };
         retention.fold(&dir)?;
+        retention.recall()?;
         Ok(retention)
     }
 
@@ -78,9 +88,35 @@ impl Retention {
         Ok(())
     }
 
+    fn recall(&self) -> Result<()> {
+        let mut index = Index::default();
+        for row in self
+            .shared
+            .db
+            .iter(Some(&[KEPT][..]), Some(&[KEPT + 1][..]), false)?
+        {
+            let (key, _) = row?;
+            if let Some((released, _)) = kept_row(&key) {
+                *index.kept_at.entry(released).or_default() += 1;
+            }
+        }
+        for row in self
+            .shared
+            .db
+            .iter(Some(&[HOLD][..]), Some(&[HOLD + 1][..]), false)?
+        {
+            let (key, _) = row?;
+            if let Some((from, lapses_past)) = hold_of(&key) {
+                index.sign(from, lapses_past);
+            }
+        }
+        *self.shared.index() = index;
+        Ok(())
+    }
+
     pub fn hold(&self, from: u64, lapses_past: u64) -> Retaining {
         let floor = (from, lapses_past);
-        *self.shared.floors().entry(floor).or_default() += 1;
+        *self.shared.index().floors.entry(floor).or_default() += 1;
         Retaining {
             floor,
             shared: self.shared.clone(),
@@ -88,30 +124,38 @@ impl Retention {
     }
 
     pub fn hold_until(&self, from: u64, lapses_past: u64) -> Result<()> {
-        Ok(self
-            .shared
+        self.shared
             .db
-            .put(hold_key(from, lapses_past), Vec::new())?)
+            .put(hold_key(from, lapses_past), Vec::new())?;
+        self.shared.index().sign(from, lapses_past);
+        Ok(())
     }
 
-    pub fn keeps(&self, released: u64) -> Result<bool> {
-        let lowest = self.lowest_live(released, false)?;
-        Ok(lowest.is_some_and(|lowest| lowest < released))
+    pub fn keeps(&self, released: u64) -> bool {
+        let lowest = self.shared.index().lowest_live(released);
+        lowest.is_some_and(|lowest| lowest < released)
     }
 
     pub fn keep(&self, ids: &[BlobId], released: u64) -> Result<()> {
         if ids.is_empty() {
             return Ok(());
         }
+        let ids: BTreeSet<&BlobId> = ids.iter().collect();
         let mut batch = WriteBatch::new();
-        for id in ids {
+        let mut left = Vec::new();
+        for id in &ids {
             if let Some(before) = self.released(id)? {
                 batch.delete(kept_key(before, id));
+                left.push(before);
             }
             batch.put(kept_key(released, id), Vec::new());
             batch.put(released_key(id), released.to_be_bytes().to_vec());
         }
-        Ok(self.shared.db.write(batch)?)
+        self.shared.db.write(batch)?;
+        let mut index = self.shared.index();
+        index.left(&left);
+        *index.kept_at.entry(released).or_default() += ids.len();
+        Ok(())
     }
 
     pub fn kept(&self, id: &BlobId) -> Result<bool> {
@@ -119,19 +163,33 @@ impl Retention {
     }
 
     pub fn due(&self, height: u64) -> Result<Vec<BlobId>> {
-        let lowest = self.lowest_live(height, true)?;
+        let (lapsed, lowest, first) = {
+            let mut index = self.shared.index();
+            let lapsed = index.lapse(height);
+            let first = index.kept_at.keys().next().copied();
+            (lapsed, index.lowest_live(height), first)
+        };
+        self.unsign(&lapsed)?;
+        let Some(first) = first else {
+            return Ok(Vec::new());
+        };
+        let every_release_is_held = lowest.is_some_and(|lowest| lowest < first);
+        if every_release_is_held {
+            return Ok(Vec::new());
+        }
+        let from = kept_from(first);
         let to = match lowest.and_then(|lowest| lowest.checked_add(1)) {
-            Some(above) => [&[KEPT][..], &above.to_be_bytes()].concat(),
+            Some(above) => kept_from(above),
             None => vec![KEPT + 1],
         };
         let mut due = Vec::new();
         for row in self
             .shared
             .db
-            .iter(Some(&[KEPT][..]), Some(to.as_slice()), false)?
+            .iter(Some(from.as_slice()), Some(to.as_slice()), false)?
         {
             let (key, _) = row?;
-            if let Some(id) = kept_id(&key) {
+            if let Some((_, id)) = kept_row(&key) {
                 due.push(id);
             }
         }
@@ -142,15 +200,20 @@ impl Retention {
         if ids.is_empty() {
             return Ok(());
         }
+        let ids: BTreeSet<&BlobId> = ids.iter().collect();
         let mut batch = WriteBatch::new();
+        let mut left = Vec::new();
         for id in ids {
             let Some(released) = self.released(id)? else {
                 continue;
             };
             batch.delete(kept_key(released, id));
             batch.delete(released_key(id));
+            left.push(released);
         }
-        Ok(self.shared.db.write(batch)?)
+        self.shared.db.write(batch)?;
+        self.shared.index().left(&left);
+        Ok(())
     }
 
     fn released(&self, id: &BlobId) -> Result<Option<u64>> {
@@ -166,69 +229,91 @@ impl Retention {
         Ok(Some(height))
     }
 
-    fn lowest_live(&self, height: u64, prune: bool) -> Result<Option<u64>> {
-        let held = self
-            .shared
-            .floors()
-            .keys()
-            .find(|(_, lapses_past)| *lapses_past >= height)
-            .map(|(from, _)| *from);
-        let mut lapsed = WriteBatch::new();
-        let mut pruned = false;
-        let mut signed = None;
-        for row in self
-            .shared
-            .db
-            .iter(Some(&[HOLD][..]), Some(&[HOLD + 1][..]), false)?
-        {
-            let (key, _) = row?;
-            let Some((from, lapses_past)) = hold_of(&key) else {
-                continue;
-            };
-            if lapses_past >= height {
-                signed = Some(from);
-                break;
-            }
-            if prune {
-                lapsed.delete(key);
-                pruned = true;
-            }
+    fn unsign(&self, lapsed: &[(u64, u64)]) -> Result<()> {
+        if lapsed.is_empty() {
+            return Ok(());
         }
-        if pruned {
-            self.shared.db.write(lapsed)?;
+        let mut batch = WriteBatch::new();
+        for (from, lapses_past) in lapsed {
+            batch.delete(hold_key(*from, *lapses_past));
         }
-        Ok(match (held, signed) {
+        Ok(self.shared.db.write(batch)?)
+    }
+}
+
+impl Index {
+    fn sign(&mut self, from: u64, lapses_past: u64) {
+        self.signed.insert((from, lapses_past));
+        self.lapsing.insert((lapses_past, from));
+    }
+
+    fn lapse(&mut self, height: u64) -> Vec<(u64, u64)> {
+        let live = self.lapsing.split_off(&(height, 0));
+        let lapsed = std::mem::replace(&mut self.lapsing, live);
+        let lapsed: Vec<(u64, u64)> = lapsed
+            .into_iter()
+            .map(|(lapses_past, from)| (from, lapses_past))
+            .collect();
+        for hold in &lapsed {
+            self.signed.remove(hold);
+        }
+        lapsed
+    }
+
+    fn lowest_live(&self, height: u64) -> Option<u64> {
+        let live = |(from, lapses_past): &(u64, u64)| (*lapses_past >= height).then_some(*from);
+        let held = self.floors.keys().find_map(live);
+        let signed = self.signed.iter().find_map(live);
+        match (held, signed) {
             (Some(held), Some(signed)) => Some(held.min(signed)),
             (held, signed) => held.or(signed),
-        })
+        }
+    }
+
+    fn left(&mut self, heights: &[u64]) {
+        for height in heights {
+            let Some(rows) = self.kept_at.get_mut(height) else {
+                continue;
+            };
+            *rows -= 1;
+            if *rows == 0 {
+                self.kept_at.remove(height);
+            }
+        }
     }
 }
 
 impl Shared {
-    fn floors(&self) -> MutexGuard<'_, BTreeMap<(u64, u64), usize>> {
-        self.floors.lock().unwrap_or_else(PoisonError::into_inner)
+    fn index(&self) -> MutexGuard<'_, Index> {
+        self.index.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 impl Drop for Retaining {
     fn drop(&mut self) {
-        let mut floors = self.shared.floors();
-        let Some(count) = floors.get_mut(&self.floor) else {
+        let mut index = self.shared.index();
+        let Some(count) = index.floors.get_mut(&self.floor) else {
             return;
         };
         *count -= 1;
         if *count == 0 {
-            floors.remove(&self.floor);
+            index.floors.remove(&self.floor);
         }
     }
 }
 
-fn kept_key(released: u64, id: &BlobId) -> Vec<u8> {
-    [&[KEPT][..], &released.to_be_bytes(), &abi::encode(id)].concat()
+fn kept_from(released: u64) -> Vec<u8> {
+    [&[KEPT][..], &released.to_be_bytes()].concat()
 }
 
-fn kept_id(key: &[u8]) -> Option<BlobId> {
-    abi::decode(key.get(1 + size_of::<u64>()..)?).ok()
+fn kept_key(released: u64, id: &BlobId) -> Vec<u8> {
+    [kept_from(released), abi::encode(id)].concat()
+}
+
+fn kept_row(key: &[u8]) -> Option<(u64, BlobId)> {
+    let released = key.get(1..1 + size_of::<u64>())?.try_into().ok()?;
+    let id = abi::decode(key.get(1 + size_of::<u64>()..)?).ok()?;
+    Some((u64::from_be_bytes(released), id))
 }
 
 fn released_key(id: &BlobId) -> Vec<u8> {

@@ -252,7 +252,9 @@ restoring it each cost `PAGE_FUEL` per stored page.
 
 A program can call the kernel's `$reads` target when its network's
 `READS_FROM` activation height is reached. `Read { target, query }` parks the
-caller while the assigned member runs the query outside block application.
+caller while the assigned member runs the query outside block application:
+its reads worker hears each read from the writes of the block that opened it
+and runs the query on the RPC runtime, off the block threads' CPUs.
 `Prepare { body, hash, kind, chunk_bytes }` uses the same ticket lifecycle for
 pure byte chunking, framing and hashing outside block application. The chunk
 size is nonzero and the kind follows the blob kind grammar. Preparation

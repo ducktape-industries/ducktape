@@ -216,10 +216,7 @@ impl<V> Closes<V> {
             }
             openings
         });
-        for height in between {
-            self.kept.forget_close(height)?;
-        }
-        Ok(())
+        self.kept.forget_closes(&between)
     }
 
     pub(crate) fn open(&self, opened: Opened) -> Result<bool> {
@@ -290,11 +287,18 @@ impl<V> Closes<V> {
     }
 
     pub(crate) fn forget_before(&self, floor: u64) -> Result<()> {
+        let closes = self.closed.load();
+        let openings = self.opened.load();
+        let mut forgotten: Vec<u64> = closes.range(..floor).map(|(height, _)| *height).collect();
+        forgotten.extend(openings.range(..floor).map(|(height, _)| *height));
+        if forgotten.is_empty() {
+            return Ok(());
+        }
         self.closed
             .rcu(|closes| BTreeMap::clone(closes).split_off(&floor));
         self.opened
             .rcu(|openings| BTreeMap::clone(openings).split_off(&floor));
-        self.kept.forget_closes_before(floor)
+        self.kept.forget_closes(&forgotten)
     }
 }
 

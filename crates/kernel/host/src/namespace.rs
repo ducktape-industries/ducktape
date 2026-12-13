@@ -32,6 +32,7 @@ pub const PARENT: &[u8] = b"parent";
 pub const READ_ROWS: &[u8] = b"read/";
 pub const PREPARATION_ROWS: &[u8] = b"prepare/";
 pub const READS_DUE: &[u8] = b"read-due/";
+pub const EPOCHS: &[u8] = b"epoch/";
 
 const UNANNOUNCED: Option<u64> = None;
 const LAYOUT_FROM: [(&[u8], Option<u64>); 2] =
@@ -183,7 +184,7 @@ pub fn carried<'a>(key: &'a [u8], row: &'a [u8]) -> Result<Vec<&'a [u8]>> {
 }
 
 pub fn epoch(number: u64) -> Vec<u8> {
-    format!("epoch/{number}").into_bytes()
+    [EPOCHS, number.to_string().as_bytes()].concat()
 }
 
 pub fn epoch_validators(number: u64) -> Vec<u8> {

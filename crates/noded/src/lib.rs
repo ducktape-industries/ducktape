@@ -211,6 +211,7 @@ pub struct Daemon<E: Context> {
     http: server::HttpLog,
     answered: tokio::sync::mpsc::UnboundedSender<server::Answered>,
     queried: tokio::sync::mpsc::UnboundedSender<census::Queried>,
+    reads: tokio::sync::mpsc::UnboundedSender<reads::Heard>,
     key: commonware_cryptography::ed25519::PrivateKey,
     catalog: catalog::online::Online,
     founding: Option<Arc<founder::Open>>,
@@ -355,10 +356,14 @@ impl<E: Context> Daemon<E> {
 
     pub fn publish(&self, applied: &Applied, head: Head) {
         self.live.invalidate(&applied.writes);
+        let _ = self.reads.send(reads::Heard::Applied {
+            height: applied.height,
+            writes: applied.writes.clone(),
+        });
         self.changes.wrote(Wrote {
             head,
             root: applied.root,
-            writes: Arc::new(applied.writes.clone()),
+            writes: applied.writes.clone(),
             places: applied.places.clone(),
             view: self.confirmed_at(applied.height),
         });

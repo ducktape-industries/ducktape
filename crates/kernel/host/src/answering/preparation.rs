@@ -15,20 +15,11 @@ impl<'a, E> Source<'a, E>
 where
     E: Context + Spawner,
 {
-    pub fn preparer(&self, id: Ticket, made: u64, height: u64) -> Result<Option<Vec<u8>>> {
-        let view = self.committed.view(Vec::new());
-        responder(&view, self.preparation_responder, id, made, height)
-    }
-
     pub fn preparations(&self) -> Result<Vec<(Ticket, PreparationRow)>> {
         let view = self.committed.view(Vec::new());
         let mut open = Vec::new();
         for entry in view.scan(PARKED, &Scan::prefix(namespace::PREPARATION_ROWS))? {
-            let id = entry
-                .key
-                .get(namespace::PREPARATION_ROWS.len()..)
-                .and_then(|rest| <[u8; 8]>::try_from(rest).ok())
-                .map(u64::from_be_bytes)
+            let id = ticket(&entry.key, namespace::PREPARATION_ROWS)
                 .ok_or_else(|| Error::Corrupt("a preparation has no ticket key".into()))?;
             open.push((id, abi::decode(&entry.value).map_err(corrupt)?));
         }

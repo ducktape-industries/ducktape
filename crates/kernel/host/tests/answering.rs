@@ -16,8 +16,8 @@ use fixture_awaiter::{Finished, Plan};
 use fixture_wasm::{AWAITER, AWAITS, BLOBS as BLOBS_PROGRAM, HALO, IDENTITY, PROGRAMS, VALSET};
 use halo_contract as halo;
 use host::{
-    Applied, BLOBS, Block, BlockId, Founding, Genesis, Host, Layer, Limits, PAGE_FUEL, PARKED,
-    Submission, Tip,
+    Applied, BLOBS, Block, BlockId, Founding, Genesis, Host, Layer, Limits, NETWORK, PAGE_FUEL,
+    PARKED, ReadsMoved, Submission, Tip,
 };
 
 const TIME: u64 = 1_700_000_000;
@@ -588,6 +588,45 @@ fn before_the_activation_height_reads_is_no_target_at_all() {
         assert_eq!(
             refusal(&block.submissions[0]).reason,
             reason::UNKNOWN_PROGRAM
+        );
+    });
+}
+
+#[test]
+fn a_block_s_writes_name_each_read_it_opened_moved_and_closed() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = found(context.child("found"), dir.path(), &[V1]).await;
+        let asked = apply(&mut host, ASKED_AT, vec![read(b"grep /shared")]).await;
+        let (id, row) = one_read(&host);
+        let moved = ReadsMoved::of(&asked.writes).unwrap();
+        assert_eq!(moved.reads, vec![(id, Some(row))]);
+        assert!(moved.preparations.is_empty());
+        assert!(!moved.reseated, "the block seats no epoch's members");
+        let idle = apply(&mut host, 2, Vec::new()).await;
+        let moved = ReadsMoved::of(&idle.writes).unwrap();
+        assert!(moved.reads.is_empty() && moved.preparations.is_empty());
+        let answered = apply(&mut host, 3, vec![answer(V1, id, Ok(entry(1, 10)))]).await;
+        let (_, putting) = one_read(&host);
+        assert!(matches!(putting.state, State::Putting { .. }));
+        let moved = ReadsMoved::of(&answered.writes).unwrap();
+        assert_eq!(moved.reads, vec![(id, Some(putting))]);
+        apply(&mut host, 4, vec![read(b"refused")]).await;
+        let later = open_reads(&host)
+            .into_iter()
+            .map(|(open, _)| open)
+            .find(|open| *open != id)
+            .expect("a second read is open");
+        let refused = Err(Refusal::new(reason::INVALID_INPUT, "refused"));
+        let closed = apply(&mut host, 5, vec![answer_at(V1, later, 4, refused)]).await;
+        let moved = ReadsMoved::of(&closed.writes).unwrap();
+        assert_eq!(moved.reads, vec![(later, None)]);
+        let mut seating = (*idle.writes).clone();
+        let network = seating.programs.entry(NETWORK.to_owned()).or_default();
+        network.insert(b"epoch/1".to_vec(), Some(Vec::new()));
+        assert!(
+            ReadsMoved::of(&seating).unwrap().reseated,
+            "a block that writes an epoch's members says so"
         );
     });
 }

@@ -39,6 +39,7 @@ use crate::parking::{Run, Segment, Start, Status};
 use crate::reads::Recorder;
 use crate::unit::{Emitted, Frame, Loaded, World, refusal_of};
 
+pub use answering::{ReadsMoved, Responders};
 pub use blob::Promoted;
 pub use clock::Inside;
 pub use crypto::serve as serve_crypto;
@@ -175,7 +176,7 @@ pub struct Applied {
     pub admissions: Vec<Receipt>,
     pub submissions: Vec<Receipt>,
     pub records: Vec<hook::Record>,
-    pub writes: Writes,
+    pub writes: Arc<Writes>,
     pub root: Root,
     pub places: Arc<Places>,
 }
@@ -2989,7 +2990,7 @@ where
             admissions,
             submissions,
             records,
-            writes,
+            writes: Arc::new(writes),
             root: self.root()?,
             places: Arc::new(self.loaded.places().clone()),
         };
@@ -3020,13 +3021,11 @@ where
             .collect();
         let unindexed = self.unindexed(writes);
         let retention = self.blobs.retention();
-        let read = retention
-            .due(height)
-            .and_then(|due| Ok((due, retention.keeps(height)?)));
-        let (due, keeping) = match read {
-            Ok(read) => read,
+        let due = match retention.due(height) {
+            Ok(due) => due,
             Err(error) => return kept_on_disk("retention_unread", None, &error.to_string()),
         };
+        let keeping = retention.keeps(height);
         let nothing_to_unlink = dropped.is_empty() && unindexed.is_empty() && due.is_empty();
         if nothing_to_unlink {
             return;

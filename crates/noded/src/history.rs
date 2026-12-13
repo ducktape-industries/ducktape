@@ -155,10 +155,15 @@ impl History {
         Ok(self.db.put(close_key(height), record)?)
     }
 
-    pub(crate) fn forget_close(&self, height: u64) -> Result<()> {
+    pub(crate) fn forget_closes(&self, heights: &[u64]) -> Result<()> {
+        if heights.is_empty() {
+            return Ok(());
+        }
         let mut batch = WriteBatch::new();
-        batch.delete(close_key(height));
-        batch.delete(opening_key(height));
+        for height in heights {
+            batch.delete(close_key(*height));
+            batch.delete(opening_key(*height));
+        }
         Ok(self.db.write(batch)?)
     }
 
@@ -184,25 +189,6 @@ impl History {
             openings.push(record);
         }
         Ok(openings)
-    }
-
-    pub(crate) fn forget_closes_before(&self, height: u64) -> Result<()> {
-        let mut batch = WriteBatch::new();
-        for entry in self.db.iter(Some(CLOSE), Some(&close_key(height)), false)? {
-            let (key, _) = entry?;
-            batch.delete(key);
-        }
-        for entry in self
-            .db
-            .iter(Some(OPENING), Some(&opening_key(height)), false)?
-        {
-            let (key, _) = entry?;
-            batch.delete(key);
-        }
-        if batch.is_empty() {
-            return Ok(());
-        }
-        Ok(self.db.write(batch)?)
     }
 }
 

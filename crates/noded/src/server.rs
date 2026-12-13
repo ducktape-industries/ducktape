@@ -2227,7 +2227,7 @@ mod tests {
         };
         let mut heights = std::pin::pin!(futures::stream::unfold(open, retained_heights));
         assert!(
-            blobs.retention().keeps(5).unwrap(),
+            blobs.retention().keeps(5),
             "the hold keeps what is released above it"
         );
         tips.send_replace(5);
@@ -2238,7 +2238,7 @@ mod tests {
         tips.send_replace(6);
         assert!(heights.next().await.is_none(), "past it the hold ends");
         assert!(
-            !blobs.retention().keeps(6).unwrap(),
+            !blobs.retention().keeps(6),
             "and it keeps nothing released past it"
         );
     }

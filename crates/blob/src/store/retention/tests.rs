@@ -15,19 +15,32 @@ fn sorted(mut ids: Vec<BlobId>) -> Vec<BlobId> {
     ids
 }
 
+fn kept_at(retention: &Retention) -> Vec<(u64, usize)> {
+    let index = retention.shared.index();
+    index
+        .kept_at
+        .iter()
+        .map(|(height, rows)| (*height, *rows))
+        .collect()
+}
+
+fn signed(retention: &Retention) -> Vec<(u64, u64)> {
+    retention.shared.index().signed.iter().copied().collect()
+}
+
 #[test]
 fn with_no_hold_open_a_release_is_not_kept() {
     let dir = tempfile::tempdir().unwrap();
     let retention = opened(&dir);
-    assert!(!retention.keeps(5).unwrap());
+    assert!(!retention.keeps(5));
     let held = retention.hold(5, u64::MAX);
     assert!(
-        !retention.keeps(5).unwrap(),
+        !retention.keeps(5),
         "a release at the held height is applied already"
     );
-    assert!(retention.keeps(6).unwrap());
+    assert!(retention.keeps(6));
     drop(held);
-    assert!(!retention.keeps(6).unwrap());
+    assert!(!retention.keeps(6));
 }
 
 #[test]
@@ -75,14 +88,14 @@ fn a_signed_hold_and_what_it_keeps_outlive_a_restart_until_the_block_past_its_la
         reopened.due(9).unwrap().is_empty(),
         "the hold from 1 still keeps both after the restart"
     );
-    assert!(reopened.keeps(20).unwrap());
+    assert!(reopened.keeps(20));
     assert_eq!(
         sorted(reopened.due(21).unwrap()),
         sorted(vec![id(1), id(2)]),
         "past its lapse both are due"
     );
     assert!(
-        !reopened.keeps(20).unwrap(),
+        !reopened.keeps(20),
         "the block past the lapse removed the hold"
     );
 }
@@ -104,13 +117,10 @@ fn a_hold_never_dropped_stops_keeping_once_the_block_passes_where_it_lapses() {
     let dir = tempfile::tempdir().unwrap();
     let retention = opened(&dir);
     let _never_dropped = retention.hold(3, 10);
-    assert!(
-        retention.keeps(10).unwrap(),
-        "a release at its lapse block is kept"
-    );
+    assert!(retention.keeps(10), "a release at its lapse block is kept");
     retention.keep(&[id(1)], 10).unwrap();
     assert!(retention.due(10).unwrap().is_empty());
-    assert!(!retention.keeps(11).unwrap(), "a release past it is not");
+    assert!(!retention.keeps(11), "a release past it is not");
     assert_eq!(
         retention.due(11).unwrap(),
         vec![id(1)],
@@ -137,6 +147,54 @@ fn due_answers_only_what_the_lowest_live_hold_lets_go() {
         vec![id(2)],
         "a blob kept again moves to its newer release"
     );
+    assert_eq!(kept_at(&retention), vec![(6, 1), (7, 1), (9, 1)]);
+}
+
+#[test]
+fn what_lapsed_and_what_is_forgotten_leave_the_index_and_the_rows_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let retention = opened(&dir);
+    retention.hold_until(2, 5).unwrap();
+    retention.hold_until(4, 30).unwrap();
+    retention.keep(&[id(1), id(2)], 3).unwrap();
+    retention.keep(&[id(3)], 8).unwrap();
+    assert_eq!(kept_at(&retention), vec![(3, 2), (8, 1)]);
+    assert_eq!(signed(&retention), vec![(2, 5), (4, 30)]);
+    assert_eq!(
+        sorted(retention.due(6).unwrap()),
+        sorted(vec![id(1), id(2)]),
+        "the hold from 2 lapsed, and the one from 4 is above the releases at 3"
+    );
+    assert_eq!(signed(&retention), vec![(4, 30)]);
+    retention.forget(&[id(1), id(2)]).unwrap();
+    assert_eq!(kept_at(&retention), vec![(8, 1)]);
+    assert!(
+        retention.due(7).unwrap().is_empty(),
+        "the hold from 4 is below the release at 8"
+    );
+    drop(retention);
+    let reopened = opened(&dir);
+    assert_eq!(kept_at(&reopened), vec![(8, 1)]);
+    assert_eq!(
+        signed(&reopened),
+        vec![(4, 30)],
+        "the lapsed hold's row went with it"
+    );
+    assert_eq!(reopened.due(31).unwrap(), vec![id(3)]);
+}
+
+#[test]
+fn a_blob_named_twice_in_one_call_is_one_kept_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let retention = opened(&dir);
+    retention.keep(&[id(1), id(1), id(2)], 3).unwrap();
+    assert_eq!(kept_at(&retention), vec![(3, 2)]);
+    retention.forget(&[id(1), id(1)]).unwrap();
+    assert_eq!(kept_at(&retention), vec![(3, 1)]);
+    assert_eq!(retention.due(4).unwrap(), vec![id(2)]);
+    retention.forget(&[id(2)]).unwrap();
+    assert!(kept_at(&retention).is_empty());
+    assert!(retention.due(5).unwrap().is_empty());
 }
 
 #[test]
@@ -147,6 +205,7 @@ fn an_open_folds_the_kept_file_an_older_build_wrote_and_removes_it() {
     let retention = opened(&dir);
     assert!(!dir.path().join(super::RETAINED).exists());
     assert!(retention.kept(&id(1)).unwrap() && retention.kept(&id(2)).unwrap());
+    assert_eq!(kept_at(&retention), vec![(4, 1), (7, 1)]);
     retention.hold_until(5, 100).unwrap();
     assert_eq!(retention.due(6).unwrap(), vec![id(1)]);
 }

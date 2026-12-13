@@ -3,14 +3,18 @@
 //! blobs role holds that blob the kernel holds it for the caller and resumes the frame.
 mod preparation;
 
+use std::collections::BTreeMap;
+use std::ops::Bound;
+
 use abi::kernel::awaits::{self, Ticket};
 use abi::kernel::validators;
 use abi::role::reads::{self, Entry, Op, Read, Row, State};
 use abi::{BlobId, Cause, Env, Origin, Outcome, ProgramCall, Receipt, Refusal, Scan, reason, role};
 use blob::Stage;
+use borsh::BorshDeserialize;
 use commonware_runtime::Spawner;
 use commonware_storage::Context;
-use state::{Overlay, View};
+use state::{Overlay, View, Writes};
 
 use crate::parked::Waiter;
 use crate::parking::{Run, Status};
@@ -38,6 +42,47 @@ fn row(view: &View<'_>, id: Ticket) -> Result<Option<Row>> {
         .transpose()
 }
 
+type Slots = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
+
+/// The members an epoch seats: they answer the reads asked while it lasts.
+struct Seated {
+    epoch: u64,
+    epoch_length: u64,
+    keys: Vec<Vec<u8>>,
+}
+
+/// Who answers the reads and preparations of one epoch: its members, or the member a pin names.
+pub struct Responders {
+    seated: Seated,
+    read_pin: Option<namespace::Responder>,
+    preparation_pin: Option<namespace::Responder>,
+}
+
+/// The reads and preparations one block opened, moved or closed, and whether it wrote who answers.
+pub struct ReadsMoved {
+    pub reads: Vec<(Ticket, Option<Row>)>,
+    pub preparations: Vec<(Ticket, Option<reads::PreparationRow>)>,
+    pub reseated: bool,
+}
+
+fn seated(view: &View<'_>, height: u64) -> Result<Option<Seated>> {
+    let Some(length) = view.get(NETWORK, namespace::EPOCH_LENGTH)? else {
+        return Ok(None);
+    };
+    let epoch_length: u64 = abi::decode(&length).map_err(corrupt)?;
+    let epoch = height.checked_div(epoch_length).unwrap_or_default();
+    let Some(members) = view.get(NETWORK, &namespace::epoch(epoch))? else {
+        return Ok(None);
+    };
+    let members: Vec<validators::Member> = abi::decode(&members).map_err(corrupt)?;
+    let keys = members.into_iter().map(|member| member.key).collect();
+    Ok(Some(Seated {
+        epoch,
+        epoch_length,
+        keys,
+    }))
+}
+
 fn responder(
     view: &View<'_>,
     pin: Option<namespace::Responder>,
@@ -45,20 +90,86 @@ fn responder(
     made: u64,
     height: u64,
 ) -> Result<Option<Vec<u8>>> {
-    let Some(length) = view.get(NETWORK, namespace::EPOCH_LENGTH)? else {
-        return Ok(None);
-    };
-    let length: u64 = abi::decode(&length).map_err(corrupt)?;
-    let epoch = height.checked_div(length).unwrap_or_default();
-    let Some(members) = view.get(NETWORK, &namespace::epoch(epoch))? else {
-        return Ok(None);
-    };
-    let members: Vec<validators::Member> = abi::decode(&members).map_err(corrupt)?;
-    let keys: Vec<Vec<u8>> = members.into_iter().map(|member| member.key).collect();
-    Ok(match pin.filter(|pin| made >= pin.from) {
-        Some(pin) => keys.into_iter().find(|key| key.as_slice() == pin.key),
-        None => reads::assigned(id, &keys).map(<[u8]>::to_vec),
-    })
+    let seated = seated(view, height)?;
+    Ok(seated.and_then(|seated| seated.assigned(pin, id, made).map(<[u8]>::to_vec)))
+}
+
+fn ticket(key: &[u8], prefix: &[u8]) -> Option<Ticket> {
+    let id = key.get(prefix.len()..)?;
+    <[u8; 8]>::try_from(id).ok().map(u64::from_be_bytes)
+}
+
+fn under<'s>(
+    slots: &'s Slots,
+    prefix: &'s [u8],
+) -> impl Iterator<Item = (&'s Vec<u8>, &'s Option<Vec<u8>>)> {
+    slots
+        .range::<[u8], _>((Bound::Included(prefix), Bound::Unbounded))
+        .take_while(move |(key, _)| key.starts_with(prefix))
+}
+
+fn moved<T: BorshDeserialize>(
+    slots: Option<&Slots>,
+    prefix: &[u8],
+) -> Result<Vec<(Ticket, Option<T>)>> {
+    let mut rows = Vec::new();
+    for (key, slot) in slots.into_iter().flat_map(|slots| under(slots, prefix)) {
+        let id = ticket(key, prefix).ok_or_else(|| {
+            Error::Corrupt("a block wrote a read's row keyed by no read id".into())
+        })?;
+        let row = slot
+            .as_deref()
+            .map(|bytes| abi::decode(bytes).map_err(corrupt))
+            .transpose()?;
+        rows.push((id, row));
+    }
+    Ok(rows)
+}
+
+fn reseats(slots: &Slots) -> bool {
+    let length_written = slots.contains_key(namespace::EPOCH_LENGTH);
+    let members_written = under(slots, namespace::EPOCHS).next().is_some();
+    length_written || members_written
+}
+
+impl Seated {
+    fn assigned(&self, pin: Option<namespace::Responder>, id: Ticket, made: u64) -> Option<&[u8]> {
+        match pin.filter(|pin| made >= pin.from) {
+            Some(pin) => self
+                .keys
+                .iter()
+                .map(Vec::as_slice)
+                .find(|key| *key == pin.key),
+            None => reads::assigned(id, &self.keys),
+        }
+    }
+}
+
+impl Responders {
+    pub fn answer_at(&self, height: u64) -> bool {
+        let epoch = height.checked_div(self.seated.epoch_length);
+        epoch.unwrap_or_default() == self.seated.epoch
+    }
+
+    pub fn reader(&self, id: Ticket, made: u64) -> Option<&[u8]> {
+        self.seated.assigned(self.read_pin, id, made)
+    }
+
+    pub fn preparer(&self, id: Ticket, made: u64) -> Option<&[u8]> {
+        self.seated.assigned(self.preparation_pin, id, made)
+    }
+}
+
+impl ReadsMoved {
+    pub fn of(writes: &Writes) -> Result<ReadsMoved> {
+        let parked = writes.programs.get(PARKED);
+        let reseated = writes.programs.get(NETWORK).is_some_and(reseats);
+        Ok(ReadsMoved {
+            reads: moved(parked, namespace::READ_ROWS)?,
+            preparations: moved(parked, namespace::PREPARATION_ROWS)?,
+            reseated,
+        })
+    }
 }
 
 fn kernel(outcome: Outcome) -> Receipt {
@@ -111,20 +222,21 @@ where
         let view = self.committed.view(Vec::new());
         let mut open = Vec::new();
         for entry in view.scan(PARKED, &Scan::prefix(namespace::READ_ROWS))? {
-            let id = entry
-                .key
-                .get(namespace::READ_ROWS.len()..)
-                .and_then(|rest| <[u8; 8]>::try_from(rest).ok())
-                .map(u64::from_be_bytes)
+            let id = ticket(&entry.key, namespace::READ_ROWS)
                 .ok_or_else(|| Error::Corrupt("a read's row is keyed by no read id".into()))?;
             open.push((id, abi::decode(&entry.value).map_err(corrupt)?));
         }
         Ok(open)
     }
 
-    pub fn reader(&self, id: Ticket, made: u64, height: u64) -> Result<Option<Vec<u8>>> {
+    pub fn responders(&self, height: u64) -> Result<Option<Responders>> {
         let view = self.committed.view(Vec::new());
-        responder(&view, self.read_responder, id, made, height)
+        let seated = seated(&view, height)?;
+        Ok(seated.map(|seated| Responders {
+            seated,
+            read_pin: self.read_responder,
+            preparation_pin: self.preparation_responder,
+        }))
     }
 
     pub async fn holds(&self, blob: &BlobId, time: u64) -> Result<bool> {
@@ -403,12 +515,13 @@ where
         if height < self.reads_from {
             return Ok(());
         }
+        let due_now = [namespace::READS_DUE, &height.to_be_bytes()].concat();
         let past = height.saturating_add(1).to_be_bytes();
         let hi = [namespace::READS_DUE, &past].concat();
         let due = self
             .committed
             .view(vec![&*overlay])
-            .scan(PARKED, &Scan::range(namespace::READS_DUE, Some(hi)))?;
+            .scan(PARKED, &Scan::range(due_now, Some(hi)))?;
         if due.is_empty() {
             return Ok(());
         }
