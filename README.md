@@ -1026,10 +1026,16 @@ node pings each peer every five block times, so a healthy idle link is never
 silent that long. Both follow the network's block time, not the consensus
 timeouts, so every node uses the same values. The node's `node_started` log
 event carries the effective timeouts, the link timeout and the ping interval.
-A stop logs `node_stopping` with each step as it finishes, in order:
-`changes_hung_up`, `pool_closed`, `consensus_stopped`, `state_closed`,
-`readers_closed`, `writer_closed`, `marshal_stopped`, `activity_closed` and
-`history_closed`, then `node_stopped`.
+A stop first waits until every live session has heard its `GoAway` and
+closed, then ends everything that serves the node or brings it frames (the
+RPC runtime with its HTTP and halo lanes, peer relays, reads, sessions and
+halo dialing), cutting requests still in flight, so the writer's close waits
+on nothing that is still asked of it. The pool takes its close before any
+work queued ahead of it. A stop logs `node_stopping` with each step as it
+finishes, in order: `sessions_gone`, `serving_stopped`, `changes_hung_up`, `pool_closed`,
+`consensus_stopped`, `state_closed`, `readers_closed`, `writer_closed`,
+`marshal_stopped`, `activity_closed` and `history_closed`, then
+`node_stopped`.
 
 ## Reach a node
 

@@ -117,6 +117,7 @@ pub struct Relay<E: crate::Context> {
     me: PublicKey,
     plane: lane::Plane,
     table: mpsc::UnboundedSender<Event>,
+    links: watch::Sender<()>,
     _tasks: JoinSet<()>,
 }
 
@@ -167,6 +168,7 @@ impl<E: crate::Context> Relay<E> {
                 me,
                 plane,
                 table,
+                links: watch::channel(()).0,
                 _tasks: tasks,
             }
         });
@@ -198,6 +200,11 @@ impl<E: crate::Context> Relay<E> {
         let (reply, answer) = oneshot::channel();
         self.send(event(reply));
         answer
+    }
+
+    pub(crate) async fn gone(&self) {
+        let _ = self.asking(|reply| Event::Gone { reply }).await;
+        self.links.closed().await;
     }
 
     async fn going_away(&self) -> Option<GoingAway> {
@@ -687,6 +694,9 @@ fn going_away(link: &Link, in_ms: u32) {
 /// One session, from its handshake to its close. The relay is held only while a step runs, so
 /// an open client never keeps a dropped relay alive.
 async fn serve<E: crate::Context>(relay: Weak<Relay<E>>, mut link: Link) {
+    if let Some(strong) = relay.upgrade() {
+        link.held_open(strong.links.subscribe());
+    }
     let (account, key, generation) = match handshake(&relay, &mut link).await {
         Handshake::Welcomed(account, key, generation) => (account, key, generation),
         Handshake::Carried(chain, account, key) => {
@@ -719,7 +729,8 @@ pub(super) async fn guest<E: crate::Context>(
         tracing::debug!(target: "ducktape::live", from = %inbound.from, reason = "unknown", "the live lane dropped a carried session of a user this network has no account for");
         return;
     };
-    let link = Link::carried(inbound.stream, &strong.config);
+    let mut link = Link::carried(inbound.stream, &strong.config);
+    link.held_open(strong.links.subscribe());
     let outlet = link.outlet.clone();
     let held = strong.grants.held();
     let generation = strong.grants.identity_generation();

@@ -902,6 +902,25 @@ fn a_datagram_older_than_the_newest_held_is_dropped_and_counted() {
 
 // ---- the websocket door ----
 
+#[test]
+fn the_relay_is_gone_once_its_websocket_session_heard_goaway_and_closed() {
+    runtime::Runner::default().start(|context| async move {
+        let ledger = Arc::new(Ledger::default());
+        let alice = seated(&ledger, 11, 42);
+        let node = node(context, 1, ledger);
+        let at = ws_door(node.relay.clone()).await;
+        let (mut alice, _) = WsClient::open(at, &node.key, &alice).await;
+
+        node.shutdown.send_replace(true);
+        let relay = node.relay.clone();
+        let gone = tokio::spawn(async move { relay.gone().await });
+        assert_eq!(alice.control().await, Control::GoAway { in_ms: GOAWAY_MS });
+        while let Some(Ok(_)) = alice.socket.next().await {}
+        gone.await.unwrap();
+        assert_eq!(node.relay.inspect(|state| state.gone()).await, Some(true));
+    });
+}
+
 struct WsClient {
     socket: tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,

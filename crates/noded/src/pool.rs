@@ -93,6 +93,7 @@ enum Flow {
 
 pub(crate) struct Pooling<E: Context> {
     inbox: mpsc::UnboundedSender<Event<E>>,
+    closes: mpsc::UnboundedSender<oneshot::Sender<()>>,
     builds: mpsc::UnboundedSender<Build>,
     receipts: mpsc::UnboundedSender<Receipt>,
     applied: Arc<AtomicU64>,
@@ -102,6 +103,7 @@ impl<E: Context> Clone for Pooling<E> {
     fn clone(&self) -> Pooling<E> {
         Pooling {
             inbox: self.inbox.clone(),
+            closes: self.closes.clone(),
             builds: self.builds.clone(),
             receipts: self.receipts.clone(),
             applied: self.applied.clone(),
@@ -160,7 +162,7 @@ impl<E: Context> Pooling<E> {
 
     pub(crate) async fn close(&self) {
         let (reply, closed) = oneshot::channel();
-        if self.inbox.send(Event::Close(reply)).is_ok() {
+        if self.closes.send(reply).is_ok() {
             let _ = closed.await;
         }
     }
@@ -183,6 +185,7 @@ struct Based<E: Context> {
 }
 
 struct Wakes<E: Context> {
+    closes: mpsc::UnboundedReceiver<oneshot::Sender<()>>,
     builds: mpsc::UnboundedReceiver<Build>,
     receipts: mpsc::UnboundedReceiver<Receipt>,
     tips: watch::Receiver<u64>,
@@ -213,10 +216,12 @@ pub(crate) fn start<E: Context>(
         .speculative
         .store(Some(Arc::new(speculative(&base, &mempool, 0))));
     let (inbox, asked) = mpsc::unbounded_channel();
+    let (closes, closing) = mpsc::unbounded_channel();
     let (builds, building) = mpsc::unbounded_channel();
     let (receipts, receipting) = mpsc::unbounded_channel();
     let pooling = Pooling {
         inbox,
+        closes,
         builds,
         receipts,
         applied: applied.clone(),
@@ -236,6 +241,7 @@ pub(crate) fn start<E: Context>(
         posts,
     };
     let wakes = Wakes {
+        closes: closing,
         builds: building,
         receipts: receipting,
         tips,
@@ -284,6 +290,7 @@ async fn next<E: Context>(
 ) -> Event<E> {
     tokio::select! {
         biased;
+        closer = wakes.closes.recv() => closer.map_or(Event::Unasked, Event::Close),
         build = wakes.builds.recv() => build.map_or(Event::Unasked, Event::Build),
         changed = wakes.tips.changed() => match (changed, published.views.load_full()) {
             (Ok(()), Some(view)) => Event::Viewed(view),
@@ -521,7 +528,7 @@ fn speculative<E: Context>(base: &Arc<View<E>>, mempool: &Mempool<E>, step: u64)
 mod tests {
     use abi::Refusal;
     use commonware_runtime::tokio::Context;
-    use tokio::sync::{mpsc, watch};
+    use tokio::sync::{mpsc, oneshot, watch};
 
     use std::sync::Arc;
     use std::sync::atomic::AtomicU64;
@@ -563,7 +570,9 @@ mod tests {
         let (_builds, building) = mpsc::unbounded_channel();
         let (receipts, receipting) = mpsc::unbounded_channel();
         let (tips, tipped) = watch::channel(0);
+        let (_closes, closing) = mpsc::unbounded_channel();
         let mut wakes = Wakes::<Context> {
+            closes: closing,
             builds: building,
             receipts: receipting,
             tips: tipped,
@@ -587,6 +596,37 @@ mod tests {
         assert!(matches!(event, Event::Receipt(_)));
         let event = next(&published, false, &mut wakes).await;
         assert!(matches!(event, Event::Offer(Offer::Due)));
+    }
+
+    #[tokio::test]
+    async fn a_close_goes_before_every_tip_replay_receipt_and_ask_queued_ahead_of_it() {
+        let (inbox, asked) = mpsc::unbounded_channel();
+        let (_builds, building) = mpsc::unbounded_channel();
+        let (receipts, receipting) = mpsc::unbounded_channel();
+        let (closes, closing) = mpsc::unbounded_channel();
+        let (tips, tipped) = watch::channel(0);
+        let mut wakes = Wakes::<Context> {
+            closes: closing,
+            builds: building,
+            receipts: receipting,
+            tips: tipped,
+            inbox: asked,
+        };
+        let published = Current::<Context>::new();
+        inbox.send(Event::Offer(Offer::Due)).unwrap();
+        tips.send_replace(1);
+        receipts
+            .send(Receipt {
+                bundle: 0,
+                posted: None,
+                fresh: Vec::new(),
+                reseated: false,
+            })
+            .unwrap();
+        let (closer, _closed) = oneshot::channel();
+        closes.send(closer).unwrap();
+        let event = next(&published, true, &mut wakes).await;
+        assert!(matches!(event, Event::Close(_)));
     }
 
     #[test]

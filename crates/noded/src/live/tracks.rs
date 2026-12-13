@@ -394,6 +394,10 @@ impl State {
         self.going_away.map(|in_ms| GoingAway { in_ms })
     }
 
+    pub fn gone(&self) -> bool {
+        self.going_away.is_some() && self.sessions.is_empty()
+    }
+
     pub fn sessions(&self) -> impl Iterator<Item = (SessionId, &Session)> {
         self.sessions.iter().map(|(id, session)| (*id, session))
     }

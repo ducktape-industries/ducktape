@@ -124,6 +124,9 @@ pub(super) enum Event {
     GoingAway {
         reply: oneshot::Sender<Option<GoingAway>>,
     },
+    Gone {
+        reply: oneshot::Sender<()>,
+    },
     Moved(Dirty),
     Readopted,
     Due {
@@ -181,6 +184,7 @@ pub(super) struct Table<E: crate::Context> {
     dirty: Dirty,
     rechecks: Arc<Notify>,
     dropped: Counter,
+    gone: Vec<oneshot::Sender<()>>,
     #[cfg(test)]
     unlink_gate: Option<super::tests::UnlinkGate>,
 }
@@ -193,6 +197,7 @@ impl<E: crate::Context> Table<E> {
             dirty: Dirty::default(),
             rechecks,
             dropped,
+            gone: Vec::new(),
             #[cfg(test)]
             unlink_gate: None,
         }
@@ -201,6 +206,15 @@ impl<E: crate::Context> Table<E> {
     pub async fn run(mut self, mut inbox: mpsc::UnboundedReceiver<Event>) {
         while let Some(event) = inbox.recv().await {
             self.on(event);
+            self.answer_gone();
+        }
+    }
+
+    fn answer_gone(&mut self) {
+        if self.state.gone() {
+            for reply in self.gone.drain(..) {
+                let _ = reply.send(());
+            }
         }
     }
 
@@ -264,6 +278,7 @@ impl<E: crate::Context> Table<E> {
             Event::CloseSession { id, reason } => self.close_session(id, reason),
             Event::GoAway { in_ms } => self.go_away(in_ms),
             Event::GoingAway { reply } => self.going_away(reply),
+            Event::Gone { reply } => self.gone.push(reply),
             Event::Moved(dirty) => self.moved(dirty),
             Event::Readopted => self.readopted(),
             Event::Due { reply } => self.due(reply),

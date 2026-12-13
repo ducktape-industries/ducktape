@@ -311,6 +311,7 @@ pub struct Link {
     readers: Vec<JoinHandle<()>>,
     writer: Option<JoinHandle<()>>,
     connection: Option<quinn::Connection>,
+    open: Option<watch::Receiver<()>>,
 }
 
 /// Resolves when the outlet was closed by anyone: fan-out that found the session behind, a
@@ -330,12 +331,14 @@ impl Drop for Link {
             reader.abort();
         }
         let reason = self.outlet.closed().unwrap_or("session_ended");
+        let open = self.open.take();
         if let Some(writer) = self.writer.take() {
             tokio::spawn(lingering(
                 writer,
                 self.connection.take(),
                 reason,
                 self.linger,
+                open,
             ));
         }
     }
@@ -349,6 +352,7 @@ async fn lingering(
     connection: Option<quinn::Connection>,
     reason: &'static str,
     linger: Duration,
+    _open: Option<watch::Receiver<()>>,
 ) {
     tokio::select! {
         _ = &mut writer => {}
@@ -409,7 +413,12 @@ impl Link {
             readers,
             writer: Some(writer),
             connection: Some(connection),
+            open: None,
         }
+    }
+
+    pub fn held_open(&mut self, open: watch::Receiver<()>) {
+        self.open = Some(open);
     }
 }
 
@@ -693,6 +702,7 @@ impl Link {
             readers: Vec::new(),
             writer: None,
             connection: None,
+            open: None,
         };
         (link, Local { inbound, egress })
     }
@@ -714,6 +724,7 @@ impl Link {
             readers,
             writer: Some(writer),
             connection: None,
+            open: None,
         }
     }
 }
@@ -928,6 +939,7 @@ impl Link {
             readers,
             writer: Some(writer),
             connection: None,
+            open: None,
         }
     }
 }
@@ -1078,6 +1090,22 @@ pub fn carried_out(inbound: Inbound, datagrams: bool) -> Carry<Out> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_lingering_link_holds_the_relay_open_until_its_writer_ends() {
+        let (links, open) = watch::channel(());
+        let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+        let writer = tokio::spawn(async move {
+            let _ = finished.await;
+        });
+        let linger = Duration::from_secs(3600);
+        let ended = tokio::spawn(lingering(writer, None, "node_closing", linger, Some(open)));
+        tokio::task::yield_now().await;
+        assert!(futures::FutureExt::now_or_never(links.closed()).is_none());
+        finish.send(()).unwrap();
+        ended.await.unwrap();
+        assert!(futures::FutureExt::now_or_never(links.closed()).is_some());
+    }
 
     #[test]
     fn a_datagram_slot_keeps_the_newest_per_track() {

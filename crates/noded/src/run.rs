@@ -215,6 +215,7 @@ pub struct Running<E: Context> {
     pub daemon: Arc<Daemon<E>>,
     marshal: Option<Marshal>,
     mesh: Mesh<E>,
+    pump: Handle<()>,
     tasks: Vec<Handle<()>>,
     rpc: crate::server::Rpc,
 }
@@ -262,18 +263,23 @@ impl<E: Context> Running<E> {
             daemon,
             marshal,
             mesh,
+            pump,
             tasks,
             rpc,
             ..
         } = self;
         daemon.shutdown.send_replace(true);
-        let closed = daemon.writer.close().await;
-        stopping("writer_closed");
+        daemon.live.gone().await;
+        stopping("sessions_gone");
+        drop(rpc);
         for task in &tasks {
             task.abort();
         }
+        stopping("serving_stopped");
+        let closed = daemon.writer.close().await;
+        stopping("writer_closed");
+        pump.abort();
         daemon.hang_up().await;
-        drop(rpc);
         if let Some(marshal) = marshal {
             marshal.stop().await;
             stopping("marshal_stopped");
@@ -996,7 +1002,7 @@ async fn start<E: Context>(
         let node = halo_node::reachable_base(http);
         move |_| crate::founder_halo::running(daemon, founder_halo_start, node)
     });
-    let mut tasks = vec![pump, relayed, reading, leading, dialing, founding_halo];
+    let mut tasks = vec![relayed, reading, leading, dialing, founding_halo];
     if let Some((open, record)) = founding_open {
         let base = halo_node::reachable_base(http);
         let network = descriptor.network.clone();
@@ -1023,6 +1029,7 @@ async fn start<E: Context>(
         daemon,
         marshal,
         mesh,
+        pump,
         tasks,
         rpc,
     })
