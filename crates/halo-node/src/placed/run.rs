@@ -1035,8 +1035,11 @@ async fn proved(
         pinned: proving.close(pin, |close| close.pinned).await?,
         let_go,
     };
-    let told = served.proved_at(close, asked.clone()).await;
-    let proof = told.and_then(|proved| served.light.proof(&asked, proved));
+    let prove = |asked: light::Prove| served.proved_at(close, asked);
+    let proof = match prove(asked.clone()).await {
+        Ok(proved) => served.light.proof(&asked, proved, prove).await,
+        Err(why) => Err(why),
+    };
     let proof = proof.map_err(|why| Refusal::new(reason::WRONG_STATE, why))?;
     Ok(abi::encode(&proof))
 }

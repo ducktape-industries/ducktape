@@ -544,6 +544,67 @@ async fn a_read_in_a_log_the_network_places_elsewhere_is_refused() {
     assert_eq!(asked, ["speech", light::NETWORK]);
 }
 
+async fn proof_through(
+    program: &str,
+    answers: Vec<Proof>,
+) -> (Result<(u64, Proved), String>, Vec<String>) {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = Workspace::at(dir.path());
+    let first = Client::new("http://127.0.0.1:9");
+    let light = LightNode::open(&workspace, &settings(Vec::new()), &first).unwrap();
+    let mut answers = answers.into_iter();
+    let given = answers.next().unwrap();
+    let answers = Mutex::new(answers);
+    let asked = Mutex::new(Vec::new());
+    let proved = |prove: Prove| {
+        asked.lock().unwrap().push(prove.program.clone());
+        let answer = answers.lock().unwrap().next();
+        async move { answer.ok_or_else(|| "no answer left".to_owned()) }
+    };
+    let prove = Prove {
+        program: program.into(),
+        rows: Vec::new(),
+    };
+    let bound = light.bound_proof(&prove, given, proved).await;
+    (bound, asked.into_inner().unwrap())
+}
+
+#[tokio::test]
+async fn a_proof_in_its_own_log_asks_the_network_nothing() {
+    let answers = vec![proof(placed("halo", 9), b"row", written(b"value"))];
+    let (bound, asked) = proof_through("halo", answers).await;
+    assert_eq!(bound.unwrap().0, 447);
+    assert!(asked.is_empty());
+}
+
+#[tokio::test]
+async fn a_proof_in_its_places_log_is_handed_over_once_the_close_places_it_there() {
+    let key = host::place("speech");
+    let answers = vec![
+        proof(placed("voice", 9), b"row", written(b"value")),
+        proof(Vec::new(), &key, written(b"voice")),
+    ];
+    let (bound, asked) = proof_through("speech", answers).await;
+    let (height, proved) = bound.unwrap();
+    assert_eq!(height, 447);
+    assert_eq!(proved.rows.len(), 1);
+    assert_eq!(proved.rows[0].key, b"row");
+    assert_eq!(asked, [light::NETWORK]);
+}
+
+#[tokio::test]
+async fn a_proof_in_a_log_the_close_places_elsewhere_is_refused() {
+    let key = host::place("speech");
+    let answers = vec![
+        proof(placed("voice", 9), b"row", written(b"value")),
+        proof(Vec::new(), &key, written(b"chat")),
+    ];
+    let (bound, asked) = proof_through("speech", answers).await;
+    let why = bound.unwrap_err();
+    assert!(why.contains("log of voice"), "{why}");
+    assert_eq!(asked, [light::NETWORK]);
+}
+
 #[test]
 fn a_light_node_verifies_only_when_its_settings_say_so() {
     let dir = tempfile::tempdir().unwrap();

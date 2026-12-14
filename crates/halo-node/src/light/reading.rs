@@ -353,20 +353,57 @@ impl LightNode {
         Some(kept.value.clone())
     }
 
-    pub fn proof(&self, asked: &Prove, proved: Proved) -> Result<(u64, light::Proved), String> {
-        match self.trusted_proof(asked, proved)? {
-            Proof::At(at) => {
-                let (accepted, proved) = *at;
-                let opened = accepted.roots.iter().map(|root| root.program.as_str());
-                match placed_at(&asked.program, opened) == asked.program {
-                    true => Ok((accepted.height, proved)),
-                    false => Err(format!(
-                        "a source proved {} in another program's log, which only a seek binds",
-                        asked.program
-                    )),
-                }
-            }
-            Proof::Early(early) => Err(early.to_string()),
+    pub async fn proof<P, G>(
+        &self,
+        asked: &Prove,
+        proved: Proved,
+        prove: P,
+    ) -> Result<(u64, light::Proved), String>
+    where
+        P: Fn(Prove) -> G,
+        G: std::future::Future<Output = Result<Proved, String>>,
+    {
+        let first = self.trusted_proof(asked, proved)?;
+        let checked = |asked: Prove| {
+            let told = prove(asked.clone());
+            async move { self.trusted_proof(&asked, told.await?) }
+        };
+        self.bound_proof(asked, first, checked).await
+    }
+
+    pub(super) async fn bound_proof<P, F>(
+        &self,
+        asked: &Prove,
+        proof: Proof,
+        proved: P,
+    ) -> Result<(u64, light::Proved), String>
+    where
+        P: Fn(Prove) -> F,
+        F: std::future::Future<Output = Result<Proof, String>>,
+    {
+        let (accepted, proven) = match proof {
+            Proof::At(at) => *at,
+            Proof::Early(early) => return Err(early.to_string()),
+        };
+        let opened = accepted.roots.iter().map(|root| root.program.as_str());
+        let log = placed_at(&asked.program, opened);
+        if log == asked.program {
+            return Ok((accepted.height, proven));
+        }
+        let place = [Seek {
+            key: host::place(&asked.program),
+            value: None,
+        }];
+        let placed = self
+            .pinned_seeking(light::NETWORK, &place, accepted.height, proved)
+            .await?;
+        match binds(&placed, log) {
+            true => Ok((accepted.height, proven)),
+            false => Err(format!(
+                "a source proved {}'s rows in the log of {log}, where the close at {} does not \
+                 place it",
+                asked.program, accepted.height
+            )),
         }
     }
 
