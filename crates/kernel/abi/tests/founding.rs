@@ -290,10 +290,71 @@ fn a_next_is_its_progress_then_its_request() {
 
 #[test]
 fn the_contract_names_its_level_and_exports() {
-    assert_eq!(abi::founding::LEVEL, 3);
+    assert_eq!(abi::founding::LEVEL, 4);
     assert_eq!(abi::founding::FILE, "founding.wasm");
     assert_eq!(abi::founding::LEVEL_EXPORT, "founding_level");
     assert_eq!(abi::founding::ALLOC, "founding_alloc");
     assert_eq!(abi::founding::NEXT, "founding_next");
     assert_eq!(abi::founding::MEMORY, "memory");
+}
+
+#[test]
+fn build_carries_the_sealed_details_and_create_only_the_procedures_choices() {
+    use abi::founding::{Build, Details, LEVEL};
+
+    let build = Answer::Build(Build {
+        details: Details {
+            level: LEVEL,
+            network: "pond".into(),
+            name: "duck".into(),
+            model: "m".into(),
+            others: Vec::new(),
+            account: ModelAccount {
+                provider: "p".into(),
+                name: "a".into(),
+                base: "b".into(),
+                kind: "k".into(),
+                sealed: vec![9],
+            },
+        },
+        created: None,
+    });
+    let bytes = tagged(
+        10,
+        &[
+            &count(LEVEL),
+            &text("pond"),
+            &text("duck"),
+            &text("m"),
+            &text("p"),
+            &text("a"),
+            &text("b"),
+            &text("k"),
+            &framed(&[9]),
+            &count(0),
+            &[0],
+        ],
+    );
+    assert_eq!(abi::encode(&build), bytes);
+    assert_eq!(abi::decode::<Answer>(&bytes).unwrap(), build);
+    let recover = Request::Recover("model".into());
+    let bytes = tagged(12, &[&text("model")]);
+    assert_eq!(abi::encode(&recover), bytes);
+    assert_eq!(abi::decode::<Request>(&bytes).unwrap(), recover);
+    let create = Request::Create {
+        picked: vec!["id".into()],
+        params: vec![("id".into(), vec![1])],
+    };
+    let bytes = tagged(
+        11,
+        &[
+            &count(1),
+            &text("id"),
+            &count(1),
+            &text("id"),
+            &framed(&[1]),
+        ],
+    );
+    assert_eq!(abi::encode(&create), bytes);
+    assert_eq!(abi::decode::<Request>(&bytes).unwrap(), create);
 }

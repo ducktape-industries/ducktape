@@ -75,9 +75,13 @@ pub async fn seating(client: &Client, key: &PrivateKey, status: &Status) -> Resu
     })
 }
 
-pub fn seats(members: &[Member], validators: &[Vec<u8>], cleared: &[Vec<u8>]) -> Vec<Seat> {
+pub fn seats<'a>(
+    members: impl IntoIterator<Item = &'a Member>,
+    validators: &[Vec<u8>],
+    cleared: &[Vec<u8>],
+) -> Vec<Seat> {
     members
-        .iter()
+        .into_iter()
         .filter_map(|member| {
             let key = PublicKey::decode(member.key.as_slice()).ok()?;
             let validator = validators.contains(&member.key);

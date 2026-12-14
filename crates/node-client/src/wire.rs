@@ -245,15 +245,6 @@ pub enum Admin {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub struct Found {
-    pub network: String,
-    pub time: u64,
-    pub founder: Vec<u8>,
-    pub halo: String,
-    pub picked: Vec<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct ConsentAsk {
     pub account: u64,
     pub generation: u64,
@@ -334,18 +325,22 @@ pub struct Shape {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+#[borsh(use_discriminant = true)]
+#[repr(u8)]
 pub enum SetupAsk {
-    Facts,
-    Found(Found),
-    Join(Join),
-    Catalog,
-    Onboarding(OnboardingAsk),
-    Shapes(ShapesAsk),
-    Watch(Watching),
-    Answer(abi::founding::Reply),
-    Keyed(Vec<u8>),
-    Signed(Signed),
-    Restart,
+    Join(Join) = 2,
+    Catalog = 3,
+    Onboarding(OnboardingAsk) = 4,
+    Shapes(ShapesAsk) = 5,
+    Watch(Watching) = 6,
+    Answer(abi::founding::Reply) = 7,
+    Keyed(Vec<u8>) = 8,
+    Signed(Signed) = 9,
+    Restart = 10,
+    Begin(abi::founding::Details) = 11,
+    AddModel(abi::founding::ModelAccount) = 12,
+    OpenDesk = 13,
+    WatchAt { level: u32, watching: Watching } = 14,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -376,27 +371,20 @@ pub enum Waiting {
     Sign { body: Vec<u8> },
     Done,
     Failed(String),
+    Details { level: u32, node: Vec<u8> },
+    Stopped { why: String, node: Vec<u8> },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+#[borsh(use_discriminant = true)]
+#[repr(u8)]
 pub enum SetupAnswer {
-    Facts {
-        node: Vec<u8>,
-        halo: Vec<String>,
-    },
-    Founded {
-        node: Vec<u8>,
-        halo: Vec<u8>,
-        read: Vec<String>,
-    },
-    Refused(String),
-    Joined {
-        node: Vec<u8>,
-    },
-    Catalog(Vec<Offered>),
-    Onboarding(OnboardingPage),
-    Shapes(Vec<Shape>),
-    State(Setup),
+    Refused(String) = 2,
+    Joined { node: Vec<u8> } = 3,
+    Catalog(Vec<Offered>) = 4,
+    Onboarding(OnboardingPage) = 5,
+    Shapes(Vec<Shape>) = 6,
+    State(Setup) = 7,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]

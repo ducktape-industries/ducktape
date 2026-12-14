@@ -1255,7 +1255,25 @@ fn run(
         };
         println!("http {}", running.http);
         hold.serving().sentence()?;
-        running.stopped(signalled).await.map_err(Stopped::of_node)
+        let first = running.first_halo.clone();
+        let base = halo_node::reachable_base(running.http);
+        let stop = running.stopped(signalled);
+        tokio::pin!(stop);
+        if let Some(halo) = first {
+            let publish = async {
+                let local = client(workspace, Some(base))?;
+                register_halo(workspace, &local, halo).await
+            };
+            tokio::select! {
+                stopped = &mut stop => return stopped.map_err(Stopped::of_node),
+                result = publish => {
+                    if let Err(why) = result {
+                        tracing::warn!(target: "ducktape::halo", event = "halo_unpublished", %why, "the first direct halo address was not registered");
+                    }
+                }
+            }
+        }
+        stop.await.map_err(Stopped::of_node)
     })
 }
 
@@ -1573,12 +1591,7 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
             println!("left at block {height}");
             Ok(())
         }
-        Verb::Halo { halo } => {
-            let set_halo = serde_json::json!({ "set_halo": { "halo": halo } });
-            let (height, _) = membership(workspace, client, set_halo).await?;
-            println!("halo address registered at block {height}");
-            Ok(())
-        }
+        Verb::Halo { halo } => register_halo(workspace, client, halo).await,
         Verb::ClearHalo => {
             let clear = serde_json::json!("clear_halo");
             let (height, _) = membership(workspace, client, clear).await?;
@@ -1803,6 +1816,13 @@ fn print_receipt(at: &str, receipt: Receipt) {
     for event in receipt.events {
         println!("event {}", hex::encode(event));
     }
+}
+
+async fn register_halo(workspace: &Workspace, client: &Client, halo: String) -> Result<(), String> {
+    let set_halo = serde_json::json!({ "set_halo": { "halo": halo } });
+    let (height, _) = membership(workspace, client, set_halo).await?;
+    println!("halo address registered at block {height}");
+    Ok(())
 }
 
 async fn membership(
@@ -2133,7 +2153,10 @@ fn set_up_here(ink: &Ink, set_up: &noded::SetUp) -> String {
     let (said, reached) = match set_up {
         noded::SetUp::Founded { network, halo } => (
             format!("{network} is founded. This computer is its node."),
-            format!("Members reach it at {halo}"),
+            match halo {
+                Some(at) => format!("Members reach it at {at}"),
+                None => "No direct address is published for this node.".to_owned(),
+            },
         ),
         noded::SetUp::Joined(halo_node) => (
             format!(

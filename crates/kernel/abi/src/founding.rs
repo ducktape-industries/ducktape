@@ -7,7 +7,8 @@ use crate::{BlobId, BorshDeserialize, BorshSchema, BorshSerialize, Outcome, Refu
 pub const FILE: &str = "founding.wasm";
 /// The contract this module defines. A node runs a founding.wasm whose LEVEL is at most its own and
 /// refuses a higher one before the first request; each new variant raises it by one.
-pub const LEVEL: u32 = 3;
+pub const LEVEL: u32 = BUNDLE_LEVEL;
+pub const BUNDLE_LEVEL: u32 = 4;
 /// `founding_level() -> u32`: the LEVEL the wasm was built against.
 pub const LEVEL_EXPORT: &str = "founding_level";
 /// `founding_alloc(len: u32) -> u32`: a buffer of len bytes in MEMORY, owned by the wasm, which the
@@ -56,6 +57,7 @@ pub enum Answer {
     Read(Result<Option<Vec<u8>>, String>),
     /// The height of the first block above a Written's after that wrote one of its program's keys.
     Written(u64),
+    Build(Build),
 }
 
 /// The founding time and the founder's public key bound to it.
@@ -112,17 +114,28 @@ pub enum Progress {
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
 pub enum Request {
     /// Ask a program a query, in its own encoding.
-    Query { program: String, query: Vec<u8> },
+    Query {
+        program: String,
+        query: Vec<u8>,
+    },
     /// Send a program an op as the founder, signed on the founder's device.
-    Send { program: String, op: Vec<u8> },
+    Send {
+        program: String,
+        op: Vec<u8>,
+    },
     /// Ask the person.
     Ask(Input),
     /// Choose the founding time and have the founder's device make its key for it.
-    FounderKey { network: String },
+    FounderKey {
+        network: String,
+    },
     /// Make the genesis.
     Found(Found),
     /// Make blobs the network holds, each of the kind named.
-    Put { kind: String, blobs: Vec<Blob> },
+    Put {
+        kind: String,
+        blobs: Vec<Blob>,
+    },
     /// The node key's consent to be added to the account.
     NodeConsent {
         account: u64,
@@ -134,9 +147,21 @@ pub enum Request {
     /// The founding stopped; the sentence says why.
     Failed(String),
     /// Read at most len bytes from offset of a file of the pack's founding folder.
-    Read { path: String, offset: u64, len: u64 },
+    Read {
+        path: String,
+        offset: u64,
+        len: u64,
+    },
     /// Wait for a block above after that writes one of the program's keys.
-    Written { program: String, after: u64 },
+    Written {
+        program: String,
+        after: u64,
+    },
+    Create {
+        picked: Vec<String>,
+        params: Vec<(String, Vec<u8>)>,
+    },
+    Recover(String),
 }
 
 /// One blob a Put makes.
@@ -207,4 +232,34 @@ pub struct ModelAccount {
     pub base: String,
     pub kind: String,
     pub sealed: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+pub struct Details {
+    pub level: u32,
+    pub network: String,
+    pub name: String,
+    pub model: String,
+    pub account: ModelAccount,
+    pub others: Vec<ModelAccount>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+pub struct Build {
+    pub details: Details,
+    pub created: Option<Box<Created>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+pub struct Created {
+    pub key: Key,
+    pub genesis: Genesis,
+    pub action: Action,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+pub enum Action {
+    Continue,
+    Retry,
+    AddModel(ModelAccount),
 }

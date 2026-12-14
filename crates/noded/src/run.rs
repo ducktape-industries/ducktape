@@ -211,6 +211,7 @@ impl LoadConfig {
 
 pub struct Running<E: Context> {
     pub http: SocketAddr,
+    pub first_halo: Option<String>,
     pub p2p: SocketAddr,
     pub daemon: Arc<Daemon<E>>,
     marshal: Option<Marshal>,
@@ -391,7 +392,7 @@ async fn found<E: Context>(
     halo: &str,
 ) -> Result<()> {
     let (founding, base) = Founding::read(founding)?;
-    founded(context, workspace, founding, &base, halo).await
+    founded(context, workspace, founding, &base, Some(halo)).await
 }
 
 pub(crate) async fn founded<E: Context>(
@@ -399,10 +400,12 @@ pub(crate) async fn founded<E: Context>(
     workspace: &Workspace,
     mut founding: Founding,
     base: &Path,
-    halo: &str,
+    halo: Option<&str>,
 ) -> Result<()> {
     let identity = workspace.identity_or_create(&mut context)?;
-    founding.seat_halo(identity.public_key().as_ref(), halo)?;
+    if let Some(halo) = halo {
+        founding.seat_halo(identity.public_key().as_ref(), halo)?;
+    }
     let descriptor = founding.descriptor();
     descriptor.named()?;
     let genesis = founding.genesis(base)?;
@@ -648,9 +651,19 @@ async fn start<E: Context>(
         )
         .map_err(|error| Error::Address(format!("--halo {udp}: {error}")))?,
     );
+    let mut first_halo = None;
     let seats = match solo {
         true => Vec::new(),
-        false => halo_seats(&node, &network).await?,
+        false => {
+            let own = identity.public_key();
+            let key: &[u8] = own.as_ref();
+            halo_seats(&node, &network, |member| {
+                if member.key == key {
+                    first_halo = first_registration(member, udp);
+                }
+            })
+            .await?
+        }
     };
     halo.seat(seats);
     tabled(&halo, halo_lanes(&node).await?, tip.height);
@@ -825,6 +838,10 @@ async fn start<E: Context>(
     let (queried, queries) = tokio::sync::mpsc::unbounded_channel();
     let (reads, reads_heard) = tokio::sync::mpsc::unbounded_channel();
     let halo_self = watch::Sender::new(crate::halo_self::first(&halo));
+    let founding_open = {
+        let mut founding = context.child("founding");
+        crate::founder::Open::read(workspace, rand_core::Rng::next_u64(&mut founding))?
+    };
     let founder_halo_start = crate::founder_halo::kept(workspace);
     let founder_halo =
         watch::Sender::new(crate::founder_halo::before_starting(&founder_halo_start));
@@ -837,10 +854,6 @@ async fn start<E: Context>(
             (Some(handle), Some(driving))
         }
         false => (None, None),
-    };
-    let founding_open = {
-        let mut founding = context.child("founding");
-        crate::founder::Open::read(workspace, rand_core::Rng::next_u64(&mut founding))?
     };
     let crosspond = crate::crosspond::Closes::load(history.clone(), load.proven_closes)?;
     crosspond.hold_reopened(&node);
@@ -1029,6 +1042,7 @@ async fn start<E: Context>(
     }
     Ok(Running {
         http,
+        first_halo,
         p2p,
         daemon,
         marshal,
@@ -1124,7 +1138,21 @@ fn unsettled_bundles<E: Context>(node: &Node<E>) -> Result<Vec<(u64, Bundle)>> {
     Ok(found)
 }
 
-async fn halo_seats<E: Context>(node: &Node<E>, network: &Network) -> Result<Vec<Seat>> {
+fn first_registration(
+    member: &abi::kernel::validators::Member,
+    bound: SocketAddr,
+) -> Option<String> {
+    match member.halo.is_empty() {
+        true => crate::founding::published(bound),
+        false => None,
+    }
+}
+
+async fn halo_seats<E: Context>(
+    node: &Node<E>,
+    network: &Network,
+    mut member_read: impl FnMut(&abi::kernel::validators::Member) + Send,
+) -> Result<Vec<Seat>> {
     let epoch = network.epoch_after(node.tip()?.height);
     let validators = node.epoch_validators(epoch)?.ok_or(Error::Corrupt(format!(
         "the state records no validators for epoch {epoch}"
@@ -1140,7 +1168,8 @@ async fn halo_seats<E: Context>(node: &Node<E>, network: &Network) -> Result<Vec
             "the validators program answered HaloCleared with another answer".into(),
         ));
     };
-    Ok(seats(&members, &validators, &cleared))
+    let read = members.iter().inspect(|member| member_read(member));
+    Ok(seats(read, &validators, &cleared))
 }
 
 async fn valset_read<E: Context>(node: &Node<E>, read: valset::Read) -> Result<valset::Answer> {
@@ -1251,7 +1280,7 @@ fn listing(lanes: &[Lane]) -> String {
 }
 
 async fn reseat_halo<E: Context>(daemon: &Daemon<E>, node: &Node<E>, height: u64) {
-    match halo_seats(node, &daemon.network).await {
+    match halo_seats(node, &daemon.network, |_| {}).await {
         Ok(seats) => daemon.halo.seat(seats),
         Err(error) => tracing::warn!(
             target: "ducktape::halo",
@@ -2467,6 +2496,28 @@ mod tests {
             halo: any,
             live,
         }
+    }
+
+    #[test]
+    fn only_a_never_addressed_member_publishes_its_first_direct_bind() {
+        let mut member = abi::kernel::validators::Member {
+            key: vec![1; 32],
+            address: None,
+            halo: String::new(),
+        };
+        for bind in ["127.0.0.1:9100", "[::]:9100", "0.0.0.0:9100"] {
+            assert_eq!(
+                super::first_registration(&member, bind.parse().unwrap()),
+                None
+            );
+        }
+        let direct = "192.0.2.1:9100".parse().unwrap();
+        assert_eq!(
+            super::first_registration(&member, direct),
+            Some("192.0.2.1:9100".into())
+        );
+        member.halo = "node.example:9100".into();
+        assert_eq!(super::first_registration(&member, direct), None);
     }
 
     #[test]

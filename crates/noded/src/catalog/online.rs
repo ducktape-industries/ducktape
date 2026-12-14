@@ -228,10 +228,22 @@ impl Inner {
             return Vec::new();
         };
         let mut aside = Vec::new();
+        let Some(home) = self.dir.parent() else {
+            return aside;
+        };
+        let Ok(active) = crate::founder::Open::pack(&crate::Workspace::at(home)) else {
+            return aside;
+        };
+        let Ok(dir) = self.dir.canonicalize() else {
+            return aside;
+        };
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             let superseded = entry.path().is_dir() && name != kept && !name.contains(PART);
             if !superseded {
+                continue;
+            }
+            if active.as_ref() == Some(&dir.join(entry.file_name())) {
                 continue;
             }
             let attempt = self.attempts.fetch_add(1, Ordering::Relaxed);

@@ -290,3 +290,32 @@ async fn a_fetch_tells_what_it_does_until_the_pack_is_unpacked() {
     online.newest().await.unwrap();
     assert_eq!(*fetch.borrow(), Fetch::Unpacking);
 }
+
+#[test]
+fn a_catalog_change_keeps_the_pack_named_by_an_open_founding() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = crate::Workspace::at(home.path());
+    let online = Online::new("http://unused".into(), home.path());
+    let dir = home.path().join("apps");
+    let (_, old_sum) = placed_in(&dir, "original");
+    let folder = dir.join(old_sum).canonicalize().unwrap();
+    let found = abi::founding::Found {
+        network: "pond".into(),
+        founder: vec![1],
+        founded: 1,
+        halo: "node.example.org:9100".into(),
+        picked: Vec::new(),
+        params: Vec::new(),
+    };
+    let saved = abi::encode(&(found, folder.display().to_string()));
+    workspace.write_founding(&saved).unwrap();
+    let (pack, sum) = placed_in(&dir, "next");
+    *online.0.named.lock().unwrap() = Some(pack.clone());
+    online.0.install(pack, sum).unwrap();
+    assert!(folder.join("chat.wasm").is_file());
+    workspace.forget_founding().unwrap();
+    let (pack, sum) = placed_in(&dir, "later");
+    *online.0.named.lock().unwrap() = Some(pack.clone());
+    online.0.install(pack, sum).unwrap();
+    assert!(!folder.exists());
+}

@@ -9,7 +9,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use abi::chain::Layer;
-use abi::founding::{Consent, Found, Founded, Genesis, Start};
+use abi::founding::{
+    Action, Build, Consent, Created, Details, Found, Founded, Genesis, Key, Start,
+};
 use abi::{Outcome, Refusal, reason};
 use axum::Router;
 use axum::body::Bytes;
@@ -33,11 +35,64 @@ use crate::founding::Founding;
 use crate::wire::{Change, ConsentAsk, SetupAnswer, SetupAsk, route};
 use crate::{Context, Workspace};
 
-/// A founding this node makes or made the genesis of and whose procedure has not said Done.
 #[derive(Clone, Debug, BorshSerialize, BorshDeserialize)]
 pub(crate) struct Record {
-    pub(crate) found: Found,
-    pub(crate) folder: String,
+    folder: String,
+    input: Recorded,
+}
+
+#[derive(Clone, Debug, BorshSerialize, BorshDeserialize)]
+pub(crate) enum Recorded {
+    Found(Found),
+    Build { details: Details, key: Key },
+}
+
+impl Record {
+    const NO_NETWORK_NAME: [u8; 4] = 0u32.to_le_bytes();
+
+    fn bytes(&self) -> Vec<u8> {
+        let mut bytes = Self::NO_NETWORK_NAME.to_vec();
+        bytes.extend(abi::encode(self));
+        bytes
+    }
+
+    fn read(bytes: &[u8]) -> Result<Self, Refusal> {
+        if let Some(current) = bytes.strip_prefix(&Self::NO_NETWORK_NAME) {
+            return abi::decode(current);
+        }
+        let (found, folder) = abi::decode::<(Found, String)>(bytes)?;
+        Ok(Self {
+            folder,
+            input: Recorded::Found(found),
+        })
+    }
+
+    fn founder(&self) -> &[u8] {
+        match &self.input {
+            Recorded::Found(found) => &found.founder,
+            Recorded::Build { key, .. } => &key.founder,
+        }
+    }
+
+    fn opening(&self, genesis: Genesis, action: Action) -> super::Opening {
+        match &self.input {
+            Recorded::Found(found) => super::Opening::Interview(Start {
+                halo: vec![found.halo.clone()],
+                founded: Some(Founded {
+                    found: found.clone(),
+                    genesis,
+                }),
+            }),
+            Recorded::Build { details, key } => super::Opening::Build(Build {
+                details: details.clone(),
+                created: Some(Box::new(Created {
+                    key: key.clone(),
+                    genesis,
+                    action,
+                })),
+            }),
+        }
+    }
 }
 
 pub(crate) struct Node<E> {
@@ -47,6 +102,7 @@ pub(crate) struct Node<E> {
     blobs: String,
     key: PrivateKey,
     chain: Option<Chain>,
+    published: Option<String>,
 }
 
 struct Chain {
@@ -70,6 +126,7 @@ impl<E: Context> Node<E> {
         workspace: Workspace,
         folder: &Path,
         key: PrivateKey,
+        published: Option<String>,
     ) -> Result<Node<E>, String> {
         let folder = std::fs::canonicalize(folder).map_err(|error| {
             format!(
@@ -85,6 +142,7 @@ impl<E: Context> Node<E> {
             blobs,
             key,
             chain: None,
+            published,
         })
     }
 
@@ -96,7 +154,7 @@ impl<E: Context> Node<E> {
         base: String,
         network: String,
     ) -> Result<Node<E>, String> {
-        let mut node = Node::before(context, workspace, folder, key.clone())?;
+        let mut node = Node::before(context, workspace, folder, key.clone(), None)?;
         node.chain = Some(Chain::open(base, key, network).await?);
         Ok(node)
     }
@@ -204,38 +262,57 @@ impl<E: Context> Host for Node<E> {
         })
     }
 
-    async fn found(&self, found: &Found) -> Result<Genesis, String> {
+    async fn create(
+        &self,
+        input: Recorded,
+        picked: &[String],
+        params: Vec<(String, Vec<u8>)>,
+    ) -> Result<Option<String>, String> {
         let founded_already = self.chain.is_some();
         if founded_already {
             return Err("this node founded its network already".to_owned());
         }
         let said = |error: crate::Error| error.to_string();
         let node = self.key.public_key().as_ref().to_vec();
+        let (network, founded, founder, halo) = match &input {
+            Recorded::Found(found) => (
+                &found.network,
+                found.founded,
+                &found.founder,
+                Some(found.halo.clone()),
+            ),
+            Recorded::Build { details, key } => (
+                &details.network,
+                key.founded,
+                &key.founder,
+                self.published.clone(),
+            ),
+        };
         let (mut founding, base) = crate::setup::founding_of(
             &self.folder,
-            found.network.clone(),
-            found.founded,
-            &found.founder,
-            &found.picked,
+            network.clone(),
+            founded,
+            founder,
+            picked,
             &node,
         )
         .map_err(said)?;
-        founding.params = found.params.clone();
+        founding.params = params;
         let record = Record {
-            found: found.clone(),
+            input,
             folder: self.folder.display().to_string(),
         };
         self.workspace
-            .write_founding(&abi::encode(&record))
+            .write_founding(&record.bytes())
             .map_err(|error| error.to_string())?;
         let context = self.context.child("found");
         let made =
-            crate::run::founded(context, &self.workspace, founding, &base, &found.halo).await;
+            crate::run::founded(context, &self.workspace, founding, &base, halo.as_deref()).await;
         if let Err(error) = made {
             let _unrecorded = self.workspace.forget_founding();
             return Err(said(error));
         }
-        genesis_of(&self.context, &self.workspace, &self.key, &found.founder).map_err(said)
+        Ok(halo)
     }
 
     async fn query(
@@ -312,9 +389,8 @@ fn genesis_of<E: Context>(
     context: &E,
     workspace: &Workspace,
     key: &PrivateKey,
-    founder: &[u8],
 ) -> crate::Result<Genesis> {
-    let (halo, read) = crate::setup::seated(context, workspace, founder)?;
+    let (halo, read) = crate::setup::seated(context, workspace)?;
     let node = key.public_key().as_ref().to_vec();
     Ok(Genesis { node, halo, read })
 }
@@ -455,11 +531,20 @@ const NETWORK_STEP: (&str, &str) = (
 /// A founding the running node goes on with: its founder's state and the setup code that seals
 /// the founder's asks.
 pub(crate) struct Open {
+    stored_interview: bool,
     founder: Founder,
     code: SetupCode,
 }
 
 impl Open {
+    pub(crate) fn pack(workspace: &Workspace) -> crate::Result<Option<PathBuf>> {
+        let Some(bytes) = workspace.founding()? else {
+            return Ok(None);
+        };
+        let record = Record::read(&bytes).map_err(crate::Error::Refused)?;
+        Ok(Some(PathBuf::from(record.folder)))
+    }
+
     pub(crate) fn read(
         workspace: &Workspace,
         founding: u64,
@@ -467,8 +552,10 @@ impl Open {
         let Some(bytes) = workspace.founding()? else {
             return Ok(None);
         };
-        let record: Record = abi::decode(&bytes).map_err(crate::Error::Refused)?;
+        let record = Record::read(&bytes).map_err(crate::Error::Refused)?;
+        workspace.set_operator(record.founder())?;
         let open = Open {
+            stored_interview: matches!(record.input, Recorded::Found(_)),
             founder: Founder::new(founding, NETWORK_STEP),
             code: workspace.setup_code()?,
         };
@@ -494,9 +581,13 @@ impl Open {
         let Ok(ask) = abi::decode::<SetupAsk>(&opened) else {
             return said(StatusCode::BAD_REQUEST, "the ask is not a setup ask");
         };
-        let answer = match self.founder.answer(ask).await {
-            Some(answer) => answer,
-            None => SetupAnswer::Refused("this node is founded".to_owned()),
+        let answer = match super::watch_refusal(&ask, self.stored_interview) {
+            Some(refused) => refused,
+            None => self
+                .founder
+                .answer(ask)
+                .await
+                .unwrap_or_else(|| SetupAnswer::Refused("this node is founded".to_owned())),
         };
         match self.code.close(&abi::encode(&answer)) {
             Ok(closed) => (StatusCode::OK, closed),
@@ -516,18 +607,12 @@ impl Open {
         network: String,
     ) {
         let folder = PathBuf::from(&record.folder);
+        let mut action = Action::Continue;
         loop {
             let opening = async {
                 let key = workspace.identity().map_err(|error| error.to_string())?;
-                let genesis = genesis_of(&context, &workspace, &key, &record.found.founder)
-                    .map_err(|error| error.to_string())?;
-                let start = Start {
-                    halo: vec![record.found.halo.clone()],
-                    founded: Some(Founded {
-                        found: record.found.clone(),
-                        genesis,
-                    }),
-                };
+                let genesis =
+                    genesis_of(&context, &workspace, &key).map_err(|error| error.to_string())?;
                 let node = Node::running(
                     context.child("founding"),
                     workspace.clone(),
@@ -537,15 +622,35 @@ impl Open {
                     network.clone(),
                 )
                 .await?;
-                Ok::<_, String>((node, start))
+                Ok::<_, String>((node, genesis))
             };
-            let ran = match self.founder.first_step(opening).await {
-                Ok((node, start)) => super::run(&self.founder, &node, start).await,
-                Err(why) => Err(why),
+            let (node, genesis) = match self.founder.first_step(opening).await {
+                Ok(opened) => opened,
+                Err(why) => {
+                    self.founder.restarted(why).await;
+                    continue;
+                }
             };
-            match ran {
-                Ok(_) => break,
+            let recipient = genesis.halo.clone();
+            let start = record.opening(genesis, std::mem::replace(&mut action, Action::Continue));
+            match super::run(&self.founder, &node, start).await {
+                Ok(super::Ended::Done) => break,
+                Ok(super::Ended::Found { .. }) => {
+                    self.founder
+                        .restarted("This network already has its first block.".into())
+                        .await;
+                }
                 Err(why) => self.founder.restarted(why).await,
+                Ok(super::Ended::Recover(why)) => match self.founder.recovery(why, recipient).await
+                {
+                    Ok(Some(next)) => action = next,
+                    Ok(None) => {
+                        let progress = self.founder.locked().setup.progress.clone();
+                        self.founder.show(progress, crate::wire::Waiting::Done);
+                        break;
+                    }
+                    Err(_) => return,
+                },
             }
         }
         let forgotten = workspace
@@ -553,6 +658,84 @@ impl Open {
             .and_then(|()| workspace.forget_setup_code());
         if let Err(error) = forgotten {
             tracing::warn!(%error, "the finished founding's record or setup code stays");
+        }
+    }
+}
+
+#[cfg(test)]
+mod records {
+    use super::*;
+    use crate::founder::Opening;
+
+    fn genesis() -> Genesis {
+        Genesis {
+            node: vec![1],
+            halo: vec![2],
+            read: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn stored_found_reopens_with_its_original_start() {
+        let found = Found {
+            network: "pond".into(),
+            founded: 3,
+            founder: vec![4],
+            halo: "node.example.org:9100".into(),
+            picked: vec!["chat".into()],
+            params: Vec::new(),
+        };
+        let bytes = abi::encode(&(found.clone(), "pack".to_owned()));
+        let record = Record::read(&bytes).unwrap();
+        assert_eq!(record.folder, "pack");
+        assert_eq!(record.founder(), &[4]);
+        let Opening::Interview(start) = record.opening(genesis(), Action::Continue) else {
+            panic!("an existing procedure takes its original Start");
+        };
+        assert_eq!(start.halo, [found.halo.clone()]);
+        assert_eq!(start.founded.unwrap().found, found);
+    }
+
+    #[test]
+    fn sealed_details_and_chosen_key_survive_but_a_retry_is_not_replayed() {
+        let details = Details {
+            level: abi::founding::LEVEL,
+            network: "pond".into(),
+            name: "duck".into(),
+            model: "m".into(),
+            others: Vec::new(),
+            account: abi::founding::ModelAccount {
+                provider: "p".into(),
+                name: "a".into(),
+                base: "b".into(),
+                kind: "key".into(),
+                sealed: vec![5],
+            },
+        };
+        let key = Key {
+            founded: 3,
+            founder: vec![4],
+        };
+        let saved = Record {
+            folder: "pack".into(),
+            input: Recorded::Build {
+                details: details.clone(),
+                key: key.clone(),
+            },
+        };
+        let bytes = saved.bytes();
+        assert!(Record::read(&bytes[..bytes.len() - 1]).is_err());
+        for action in [Action::Retry, Action::Continue] {
+            let record = Record::read(&bytes).unwrap();
+            assert_eq!(record.founder(), &[4]);
+            let Opening::Build(build) = record.opening(genesis(), action.clone()) else {
+                panic!("the sealed bundle reopens with Build");
+            };
+            assert_eq!(build.details, details);
+            let created = build.created.unwrap();
+            assert_eq!(created.key, key);
+            assert_eq!(created.action, action);
+            assert_eq!(created.genesis, genesis());
         }
     }
 }

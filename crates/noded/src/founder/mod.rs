@@ -11,8 +11,8 @@ use std::future::Future;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use abi::founding::{
-    Answer, Blob, Consent, Found, Founded, Genesis, Input, Key, Progress, Reply, Request, Start,
-    Step,
+    Action, Answer, Blob, Build, Consent, Details, Found, Input, Key, LEVEL, ModelAccount,
+    Progress, Reply, Request, Start, Step,
 };
 use abi::{BlobId, Outcome, Refusal};
 use blob::contract::{Entry, Op};
@@ -21,7 +21,7 @@ use tokio::sync::{oneshot, watch};
 
 use crate::wire::{Setup, SetupAnswer, SetupAsk, Waiting, Watching};
 
-pub(crate) use chain::{Node, Open};
+pub(crate) use chain::{Node, Open, Recorded};
 pub(crate) use wasm::Wasm;
 
 pub(crate) trait Procedure: Send {
@@ -46,7 +46,12 @@ pub(crate) trait Host: Sync {
     fn read(&self, path: &str, offset: u64, len: u64) -> Result<Option<Vec<u8>>, String>;
     fn codes(&self, entries: &[Entry]) -> Result<Vec<Vec<u8>>, String>;
     fn consent(&self, account: u64, generation: u64, expires_at: u64) -> Result<Consent, String>;
-    fn found(&self, found: &Found) -> impl Future<Output = Result<Genesis, String>> + Send;
+    fn create(
+        &self,
+        input: Recorded,
+        picked: &[String],
+        params: Vec<(String, Vec<u8>)>,
+    ) -> impl Future<Output = Result<Option<String>, String>> + Send;
     fn query(
         &self,
         program: &str,
@@ -76,7 +81,11 @@ pub(crate) enum Ended {
     /// The procedure said the founding is done.
     Done,
     /// The node made the genesis; the procedure goes on once the network runs.
-    Found(Founded),
+    Found {
+        network: String,
+        halo: Option<String>,
+    },
+    Recover(String),
 }
 
 /// The founding as the founder sees it, and the answer the procedure waits on from them.
@@ -87,10 +96,11 @@ pub(crate) struct Founder {
 }
 
 /// How far the founding has moved, and whether this node has stopped showing it here.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Moved {
     seen: u64,
     closed: bool,
+    rejection: Option<String>,
 }
 
 struct Shared {
@@ -128,8 +138,10 @@ impl Shared {
         let mut setup = self.setup.clone();
         let standing = match setup.waiting {
             Waiting::Working | Waiting::Sign { .. } => Progress::Running,
-            Waiting::Failed(_) => Progress::Failed,
-            Waiting::Input(_) | Waiting::Key { .. } | Waiting::Done => return setup,
+            Waiting::Failed(_) | Waiting::Stopped { .. } => Progress::Failed,
+            Waiting::Details { .. } | Waiting::Input(_) | Waiting::Key { .. } | Waiting::Done => {
+                return setup;
+            }
         };
         let named = setup.progress.iter().any(|step| step.progress == standing);
         if !named {
@@ -149,6 +161,9 @@ enum Said {
     Signed(Vec<u8>),
     /// Start the stopped founding again.
     Restart,
+    Begin(Details),
+    AddModel(ModelAccount),
+    OpenDesk,
 }
 
 impl Said {
@@ -158,8 +173,48 @@ impl Said {
             Said::Keyed(_) => "key",
             Said::Signed(_) => "signature",
             Said::Restart => "restart",
+            Said::Begin(_) => "founding details",
+            Said::AddModel(_) => "model account",
+            Said::OpenDesk => "request to open the desk",
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EntryMode {
+    Interview,
+    Bundle,
+}
+
+impl EntryMode {
+    pub(crate) fn requested(ask: &SetupAsk) -> Option<Self> {
+        match ask {
+            SetupAsk::Watch(_) => Some(Self::Interview),
+            SetupAsk::WatchAt { .. } => Some(Self::Bundle),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn check(self, level: u32) -> Result<(), String> {
+        match (self, level) {
+            (Self::Interview, level) if level < abi::founding::BUNDLE_LEVEL => Ok(()),
+            (Self::Bundle, LEVEL) => Ok(()),
+            (Self::Interview, _) => Err("Update the app before starting a new network.".into()),
+            (Self::Bundle, _) => Err("This pack still asks questions one at a time. Install the matching node and pack before starting a new network.".into()),
+        }
+    }
+}
+
+pub(crate) fn watch_refusal(ask: &SetupAsk, accepts_interview: bool) -> Option<SetupAnswer> {
+    let why = match ask {
+        SetupAsk::Watch(_) if !accepts_interview => "Update the app before starting a new network.",
+        SetupAsk::WatchAt { level, .. } if *level < LEVEL => "Update the app to continue founding.",
+        SetupAsk::WatchAt { level, .. } if *level > LEVEL => {
+            "Update the node to continue founding."
+        }
+        _ => return None,
+    };
+    Some(SetupAnswer::Refused(why.to_owned()))
 }
 
 impl Founder {
@@ -174,6 +229,7 @@ impl Founder {
         let moved = Moved {
             seen: 0,
             closed: false,
+            rejection: None,
         };
         Founder {
             founding,
@@ -187,20 +243,41 @@ impl Founder {
         }
     }
 
+    pub(crate) fn rejected(&self, why: String) {
+        self.moved.send_modify(|moved| {
+            moved.closed = true;
+            moved.rejection = Some(why);
+        });
+    }
+
+    pub(crate) fn follows(&self, ask: &SetupAsk) -> bool {
+        let watching = match ask {
+            SetupAsk::Watch(watching) | SetupAsk::WatchAt { watching, .. } => watching,
+            _ => return false,
+        };
+        self.founding == watching.founding && self.moved.borrow().rejection.is_some()
+    }
+
     pub(crate) fn close(&self) {
         self.moved.send_modify(|moved| moved.closed = true);
     }
 
     pub(crate) async fn answer(&self, ask: SetupAsk) -> Option<SetupAnswer> {
         let heard = match ask {
-            SetupAsk::Watch(asked) => return Some(SetupAnswer::State(self.watched(asked).await)),
+            SetupAsk::Watch(asked)
+            | SetupAsk::WatchAt {
+                watching: asked, ..
+            } => {
+                return Some(self.watched(asked).await);
+            }
             SetupAsk::Answer(reply) => self.heard(Said::Reply(reply), None),
             SetupAsk::Keyed(key) => self.heard(Said::Keyed(key), None),
             SetupAsk::Signed(signed) => self.heard(Said::Signed(signed.proof), Some(signed.body)),
             SetupAsk::Restart => self.heard(Said::Restart, None),
-            SetupAsk::Facts
-            | SetupAsk::Found(_)
-            | SetupAsk::Join(_)
+            SetupAsk::Begin(details) => self.heard(Said::Begin(details), None),
+            SetupAsk::AddModel(account) => self.heard(Said::AddModel(account), None),
+            SetupAsk::OpenDesk => self.heard(Said::OpenDesk, None),
+            SetupAsk::Join(_)
             | SetupAsk::Catalog
             | SetupAsk::Onboarding(_)
             | SetupAsk::Shapes(_) => return None,
@@ -208,11 +285,30 @@ impl Founder {
         Some(heard.map_or_else(SetupAnswer::Refused, SetupAnswer::State))
     }
 
+    pub(crate) async fn details(&self, node: Vec<u8>) -> Result<Details, String> {
+        let waiting = Waiting::Details { level: LEVEL, node };
+        let Said::Begin(details) = self.ask(waiting).await? else {
+            return Err("the founder did not send the founding details".to_owned());
+        };
+        Ok(details)
+    }
+
+    async fn recovery(&self, why: String, node: Vec<u8>) -> Result<Option<Action>, String> {
+        match self.ask(Waiting::Stopped { why, node }).await? {
+            Said::Restart => Ok(Some(Action::Retry)),
+            Said::AddModel(account) => Ok(Some(Action::AddModel(account))),
+            Said::OpenDesk => Ok(None),
+            Said::Reply(_) | Said::Keyed(_) | Said::Signed(_) | Said::Begin(_) => {
+                Err("the founder did not choose how to continue".to_owned())
+            }
+        }
+    }
+
     pub(crate) async fn restarted(&self, why: String) {
         let _restart = self.ask(Waiting::Failed(why)).await;
     }
 
-    async fn watched(&self, asked: Watching) -> Setup {
+    async fn watched(&self, asked: Watching) -> SetupAnswer {
         let mut moved = self.moved.subscribe();
         let this_founding = asked.founding == self.founding;
         if this_founding {
@@ -220,7 +316,10 @@ impl Founder {
                 .wait_for(|now| now.closed || now.seen != asked.seen)
                 .await;
         }
-        self.locked().shown()
+        if let Some(why) = moved.borrow().rejection.clone() {
+            return SetupAnswer::Refused(why);
+        }
+        SetupAnswer::State(self.locked().shown())
     }
 
     fn heard(&self, said: Said, signing: Option<Vec<u8>>) -> Result<Setup, String> {
@@ -237,7 +336,8 @@ impl Founder {
                 "Sending to the network",
                 "Your signed op, until a block carries it",
             ),
-            Said::Restart => {
+            Said::OpenDesk => Doing::new("Opening the desk", "Leaving setup"),
+            Said::Restart | Said::Begin(_) | Said::AddModel(_) => {
                 shared.setup.progress = Vec::new();
                 shared.first.clone()
             }
@@ -315,6 +415,27 @@ fn takes(waiting: &Waiting, said: &Said, signing: Option<&[u8]>) -> Result<(), S
         Waiting::Sign { body } => takes_signature(waiting, said, body, signing),
         Waiting::Done => refused(waiting, said),
         Waiting::Failed(_) => takes_restart(waiting, said),
+        Waiting::Details { .. } => takes_details(waiting, said),
+        Waiting::Stopped { .. } => takes_recovery(waiting, said),
+    }
+}
+
+fn takes_details(waiting: &Waiting, said: &Said) -> Result<(), String> {
+    let Said::Begin(details) = said else {
+        return refused(waiting, said);
+    };
+    if details.level != LEVEL {
+        return Err("Update the app or node: their founding levels differ.".to_owned());
+    }
+    Ok(())
+}
+
+fn takes_recovery(waiting: &Waiting, said: &Said) -> Result<(), String> {
+    match said {
+        Said::Restart | Said::AddModel(_) | Said::OpenDesk => Ok(()),
+        Said::Reply(_) | Said::Keyed(_) | Said::Signed(_) | Said::Begin(_) => {
+            refused(waiting, said)
+        }
     }
 }
 
@@ -366,7 +487,8 @@ fn refused(waiting: &Waiting, said: &Said) -> Result<(), String> {
         Waiting::Key { .. } => "waiting on the founder's key",
         Waiting::Sign { .. } => "waiting on the founder's signature",
         Waiting::Done => "done",
-        Waiting::Failed(_) => "stopped",
+        Waiting::Failed(_) | Waiting::Stopped { .. } => "stopped",
+        Waiting::Details { .. } => "waiting for the founding details",
     };
     Err(format!(
         "this founding is {doing} and takes no {}",
@@ -374,25 +496,57 @@ fn refused(waiting: &Waiting, said: &Said) -> Result<(), String> {
     ))
 }
 
+pub(crate) enum Opening {
+    Interview(Start),
+    Build(Build),
+}
+
 pub(crate) async fn run<H: Host>(
     founder: &Founder,
     host: &H,
-    start: Start,
+    opening: Opening,
 ) -> Result<Ended, String> {
-    let key = start.founded.as_ref().map(key_of);
-    let ended = Run { founder, host, key }.ended(start).await?;
+    run_with(founder, host, opening, host.procedure()?).await
+}
+
+pub(crate) async fn run_with<H: Host>(
+    founder: &Founder,
+    host: &H,
+    opening: Opening,
+    procedure: H::Procedure,
+) -> Result<Ended, String> {
+    let (key, details, answer) = match opening {
+        Opening::Interview(start) => {
+            let key = start.founded.as_ref().map(|made| Key {
+                founded: made.found.founded,
+                founder: made.found.founder.clone(),
+            });
+            (key, None, Answer::Start(start))
+        }
+        Opening::Build(build) => {
+            let key = build.created.as_ref().map(|made| made.key.clone());
+            let details = build.created.is_none().then(|| build.details.clone());
+            (key, details, Answer::Build(build))
+        }
+    };
+    let before_genesis = details.is_some();
+    let ended = Run {
+        founder,
+        host,
+        key,
+        details,
+    }
+    .ended(procedure, answer)
+    .await?;
+    let premature = before_genesis && !matches!(ended, Ended::Found { .. });
+    if premature {
+        return Err("The procedure finished without creating a network.".into());
+    }
     if let Ended::Done = ended {
         let progress = founder.locked().setup.progress.clone();
         founder.show(progress, Waiting::Done);
     }
     Ok(ended)
-}
-
-fn key_of(founded: &Founded) -> Key {
-    Key {
-        founded: founded.found.founded,
-        founder: founded.found.founder.clone(),
-    }
 }
 
 fn doing_of(request: &Request) -> Doing {
@@ -407,10 +561,9 @@ fn doing_of(request: &Request) -> Doing {
             "Holding blobs",
             format!("The {kind} blobs this founding puts"),
         ),
-        Request::Found(found) => Doing::new(
-            "Founding the network",
-            format!("{} at {}", found.network, found.halo),
-        ),
+        Request::Found(_) | Request::Create { .. } => {
+            Doing::new("Founding the network", "Writing the first block")
+        }
         Request::Written { program, .. } => Doing::new(
             "Waiting on the network",
             format!("The next write of {program}"),
@@ -428,7 +581,9 @@ fn doing_of(request: &Request) -> Doing {
             Doing::new("Your key", format!("The founder's key for {network}"))
         }
         Request::Done => Doing::new("Founding done", "The founding has no step left"),
-        Request::Failed(_) => Doing::new("The founding's procedure", "It stopped the founding"),
+        Request::Failed(_) | Request::Recover(_) => {
+            Doing::new("The founding's procedure", "It stopped the founding")
+        }
     }
 }
 
@@ -444,12 +599,22 @@ struct Run<'a, H> {
     founder: &'a Founder,
     host: &'a H,
     key: Option<Key>,
+    details: Option<Details>,
+}
+
+fn creation(network: String, result: Result<Option<String>, String>) -> Turn {
+    match result {
+        Ok(halo) => Turn::Ended(Ended::Found { network, halo }),
+        Err(why) => Turn::Answer(Answer::Genesis(Err(why))),
+    }
 }
 
 impl<H: Host> Run<'_, H> {
-    async fn ended(mut self, start: Start) -> Result<Ended, String> {
-        let mut procedure = self.host.procedure()?;
-        let mut answer = Answer::Start(start);
+    async fn ended(
+        mut self,
+        mut procedure: H::Procedure,
+        mut answer: Answer,
+    ) -> Result<Ended, String> {
         loop {
             let next = procedure.next(&answer)?;
             self.founder.working(next.progress, doing_of(&next.request));
@@ -466,7 +631,8 @@ impl<H: Host> Run<'_, H> {
             Request::Send { program, op } => self.send(&program, op).await,
             Request::Ask(input) => self.asked(input).await,
             Request::FounderKey { network } => self.keyed(network).await,
-            Request::Found(found) => self.found(found).await,
+            Request::Found(found) => self.interviewed(found).await,
+            Request::Create { picked, params } => self.create(&picked, params).await,
             Request::Put { kind, blobs } => self.put(&kind, blobs).await,
             Request::NodeConsent {
                 account,
@@ -474,6 +640,7 @@ impl<H: Host> Run<'_, H> {
                 expires_at,
             } => self.consent(account, generation, expires_at),
             Request::Done => Ok(Turn::Ended(Ended::Done)),
+            Request::Recover(why) => Ok(Turn::Ended(Ended::Recover(why))),
             Request::Failed(why) => Err(why),
             Request::Read { path, offset, len } => self.read(&path, offset, len),
             Request::Written { program, after } => self.written(&program, after).await,
@@ -537,6 +704,13 @@ impl<H: Host> Run<'_, H> {
     }
 
     async fn keyed(&mut self, network: String) -> Result<Turn, String> {
+        let mismatched = self
+            .details
+            .as_ref()
+            .is_some_and(|details| details.network != network);
+        if mismatched {
+            return Err("the procedure requested a key for another network".to_owned());
+        }
         let founded = self.host.now();
         let Said::Keyed(founder) = self.founder.ask(Waiting::Key { network, founded }).await?
         else {
@@ -547,20 +721,41 @@ impl<H: Host> Run<'_, H> {
         Ok(Turn::Answer(Answer::Keyed(key)))
     }
 
-    async fn found(&self, found: Found) -> Result<Turn, String> {
+    async fn interviewed(&self, found: Found) -> Result<Turn, String> {
         let keyed = self
             .key
             .as_ref()
             .is_some_and(|key| key.founded == found.founded && key.founder == found.founder);
-        if !keyed {
-            let why =
-                "the founding names another time or founder than the founder's key was made for";
-            return Ok(Turn::Answer(Answer::Genesis(Err(why.to_owned()))));
+        let interview = self.details.is_none() && keyed;
+        if !interview {
+            return Err("This interview does not match the founder's key and time.".into());
         }
-        match self.host.found(&found).await {
-            Ok(genesis) => Ok(Turn::Ended(Ended::Found(Founded { found, genesis }))),
-            Err(why) => Ok(Turn::Answer(Answer::Genesis(Err(why)))),
-        }
+        let result = self
+            .host
+            .create(Recorded::Found(found.clone()), &found.picked, found.params)
+            .await;
+        Ok(creation(found.network, result))
+    }
+
+    async fn create(
+        &self,
+        picked: &[String],
+        params: Vec<(String, Vec<u8>)>,
+    ) -> Result<Turn, String> {
+        let details = self
+            .details
+            .as_ref()
+            .ok_or("the founding needs its details")?;
+        let key = self
+            .key
+            .as_ref()
+            .ok_or("the founding needs the founder's key")?;
+        let input = Recorded::Build {
+            details: details.clone(),
+            key: key.clone(),
+        };
+        let result = self.host.create(input, picked, params).await;
+        Ok(creation(details.network.clone(), result))
     }
 
     async fn put(&self, kind: &str, blobs: Vec<Blob>) -> Result<Turn, String> {

@@ -7,6 +7,7 @@ use wasmtime::{Engine, Instance, Memory, Module, Store, TypedFunc};
 use super::Procedure;
 
 pub(crate) struct Wasm {
+    level: u32,
     store: Store<()>,
     memory: Memory,
     alloc: TypedFunc<u32, u32>,
@@ -14,6 +15,10 @@ pub(crate) struct Wasm {
 }
 
 impl Wasm {
+    pub(crate) fn level(&self) -> u32 {
+        self.level
+    }
+
     pub(crate) fn load(code: &[u8]) -> Result<Wasm, String> {
         let said =
             |error: wasmtime::Error| format!("the pack's founding.wasm does not run: {error:#}");
@@ -42,6 +47,7 @@ impl Wasm {
             .get_typed_func::<(u32, u32), u64>(&mut store, NEXT)
             .map_err(said)?;
         Ok(Wasm {
+            level,
             store,
             memory,
             alloc,
@@ -52,6 +58,15 @@ impl Wasm {
 
 impl Procedure for Wasm {
     fn next(&mut self, answer: &Answer) -> Result<Next, String> {
+        if let Answer::Build(build) = answer {
+            let level = build.details.level;
+            if level != self.level {
+                return Err(format!(
+                    "The app speaks founding level {level}, but the pack speaks {}. Update the app or node before founding.",
+                    self.level
+                ));
+            }
+        }
         let said = |error: wasmtime::Error| format!("the pack's founding.wasm stopped: {error:#}");
         let bytes = abi::encode(answer);
         let len = u32::try_from(bytes.len())

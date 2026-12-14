@@ -523,10 +523,8 @@ sealed under the code (`node_seal::SetupCode`: ChaCha20-Poly1305 under
 SHA-256 of a domain tag and the code, a fresh nonce before each), so only who
 holds the code asks; any other ask is refused 403. It answers a browser's
 preflight from any origin, a private network's included, as the running node's
-API does, so a hosted web app sets a node on the same computer up. `Facts` answers the node's
-key and the halo addresses members could dial it at (its halo
-socket's address, or, on every address, this host's outbound address at its
-port). `Catalog` answers what the programs folder's `catalog.toml` offers: each
+API does, so a hosted web app sets a node on the same computer up.
+`Catalog` answers what the programs folder's `catalog.toml` offers: each
 program or view by id, with its title, line, the roles it fills, whether the
 founding file founds it, whether it is required (it fills a role the kernel
 needs), what it needs and what needs it, its code's blob id and framed length and
@@ -541,7 +539,7 @@ its op, its query and its reply as its code's `ducktape.schema` section declares
 the borsh of a schema container holding only the definitions that root reaches,
 so an app checks it speaks the pack's programs before it founds with them; a
 program the pack does not offer, or whose code carries no schema, is left out.
-`Found { network, time, founder, halo, picked }` founds the network from
+The pack's procedure asks the node to `Create` the network from
 a programs folder (its `agent-ready.toml`, else its `founding.toml`), keeping of
 what the catalog offers only `picked`, every required program and all they need
 (no catalog: the founding file whole), and holding each of the founding file's
@@ -549,18 +547,29 @@ what the catalog offers only `picked`, every required program and all they need
 else `programs` beside the binary, else the newest programs pack of the release
 channel the build names (`DUCKTAPE_PUBLISHED`, whose `release.json` names the pack
 by its sha256, the pack `Onboarding` reads; no build names a pack of its own),
-downloaded, checked against its sha256 and unpacked into the workspace's `apps`, where a retry finds it under the network's name and the
-time the ask names (a device binds a network's keys to both), and this node as its one validator at `halo`; then it writes
-`operator` naming the founder's key; it mints the founder halo's key
-(`halo/identity.key`), which the node runs as its founder halo, then answers `Founded` with the node's key, that halo's key and the
-host's system folders that exist and hold no workspace (the folders a compute run there may
-read, for the founder's app to place compute on that halo and offer it), and the process
-runs the node on the same http socket, so an app that connects as soon as it
-hears `Founded` waits in the socket's backlog rather than being refused. A `Found` that fails answers why and the node waits for the
-next.
+downloaded, checked against its sha256 and unpacked into the workspace's `apps`.
+The node seats itself as the one validator. It publishes its configured halo socket only
+when its host is registrable. A wildcard or loopback bind means no direct address at
+founding. Neither the app's route to this node nor an outbound route supplies one.
+On a later `ducktape run`, a node that has never registered a direct address
+publishes its first registrable halo bind (`--halo` or `halo` in `node.toml`)
+with the same `set_halo` operation as `ducktape halo`. A prior registration,
+even one the operator later cleared, is left alone. If the operation is refused,
+the node reports why and keeps running without a new direct address.
 
-A pack whose founding folder holds `founding.wasm` owns the founding procedure instead, and an
-app only shows it and answers it. The first `Watch(seen)` starts it: the node runs the wasm off
+The app collects the network name, founder name, team model and accounts before starting a node.
+The first watch states the input the client can give: `Watch` for a question at a time,
+`WatchAt` with the founding level for a bundle. For a new network the node checks this against
+the procedure in the channel's pack before asking for answers or making a genesis. An interview
+pack still uses `Start` and `Found` with its client's address choice. A bundle pack answers a
+bare watch with the original `Refused` reply asking for an app update. A bundle client reaching
+an interview pack gets a refusal naming the pack, not another interview. A new watch can start
+after the release changes. A saved founding reopens its own pack and input instead, and either
+client can resume a saved interview. `Details` gives the app the founding level and the public key of the
+founder halo. The app sends one `Begin` with that level and the answers: the selected model's
+account followed by all other usable accounts, each sealed to that key. The node checks the level
+against its own and the pack's before the procedure takes its first step. A mismatch asks
+for an update. The pack's `founding.wasm` receives `Build` and runs off
 chain in wasmtime with no imports (`abi::founding`; one whose level is above the node's is
 refused before its first request) and does what is its own: the founding time, the genesis with
 the params the procedure built, queries, blobs (a put answers once the blobs program says its
@@ -574,8 +583,9 @@ and the genesis too. While the node works and no step of the procedure runs, the
 it does as a running step (a query, an op it sends, blobs it holds, the genesis, a wait on a
 program's writes, the founder's answer taken), and a stopped founding with no failed step of its
 own shows that step failed. Start over runs the founding again from its first step.
-`Watch(seen)` answers `State` once the founding has moved
-past `seen`: its steps and what it waits on, which is a question (`Answer`), the founder's public
+`WatchAt` answers `State` once the founding has moved
+past `seen`: its steps and what it waits on, which is the bundle (`Begin`), a question from a
+stored procedure (`Answer`), the founder's public
 key for the network and time shown (`Keyed`), the founder's signature of a frame body (`Signed`,
 the body built over the node's tip when it is shown and shown again over a fresh tip when its
 anchor ages out), `Done`, or why it stopped (`Restart` runs it again from its start; work done
@@ -585,7 +595,14 @@ once; leaving setup ends every watch open there. The node records the founding i
 `open-founding` before it makes the genesis (a setup that starts again forgets a record whose
 genesis never landed), and the genesis ends setup with the founding still open: the node keeps the
 setup code, serves `POST /v1/setup` beside its API and runs the procedure again from a start that
-names the founding, until it says `Done`, which forgets the record and the code. A pack with no `founding.wasm` refuses as too old.
+names the founding. The record keeps the sealed details and the founder's key and time;
+an older record keeps its original `Found` and is handed to its pack as `Start`. Opening the
+record sets `operator` before the founder halo starts. The pack can ask for `Recover`
+when the team model or greeting fails on an existing network. Only that stop offers
+`Restart`, a sealed account (`AddModel`), or `OpenDesk` to end setup without the remaining
+steps. A general failure can be restarted but never offers the desk. Neither `Done` nor
+`Recover` is accepted before genesis. `Done` forgets the record and the code. A pack with no
+`founding.wasm` refuses as too old.
 
 `Join { node, owner }` sets the node up as a halo node of a network that runs
 already, so a member serves models and compute from their own computer: it reads the
@@ -1067,8 +1084,8 @@ with no credentials. Reads are public, and a write is a signed frame that
 carries its own authority, so an origin proves nothing a node would check.
 
 Halo is the network members move blobs over. It runs QUIC on UDP, apart
-from the mesh. Every member registers a halo address, `host:port`, that the
-other members dial: a founder in the founding file or with `init
+from the mesh. A member's direct halo address is the `host:port` other members
+dial. An app founding can start without one. A founder can register one in the founding file or with `init
 --halo-address`, a joiner with `run --join <source> --halo-address` (without
 it, the `--halo` socket when its host is one members can dial), and any member
 changes its own with
@@ -1603,9 +1620,9 @@ the halo rejoins through another peer.
 `ducktape run` runs a full node's own halo node beside it, keyed by
 `halo/identity.key` in its node keys folder: the workspace, or the folder
 `--node-keys` names. It mints that key at start only where the keys are the
-workspace's own (setup's Found mints it too, and answers its public key in
-`Founded`, with the host folders a run there may read, so the founder's app can
-place compute on it and offer it), so a workspace made before halo nodes still
+workspace's own (setup also mints it before `Begin`, so the app can seal the model
+account to it; the procedure receives its public key and the host folders a run there
+may read at resume), so a workspace made before halo nodes still
 serves; a node whose `--node-keys` folder holds no `halo/identity.key` refuses
 to start rather than serve under a key nothing names.
 

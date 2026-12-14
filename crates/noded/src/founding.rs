@@ -132,16 +132,11 @@ impl Founding {
                     .map(str::parse::<Endpoint>)
                     .transpose()
                     .map_err(Error::Address)?;
-                let Some(halo) = &validator.halo else {
-                    return Err(Error::Address(format!(
-                        "validator {} names no halo address",
-                        validator.key
-                    )));
-                };
+                let halo = validator.halo.as_deref().map(halo_address).transpose()?;
                 Ok(Member {
                     key: hex::decode(&validator.key).map_err(node_home::Error::from)?,
                     address: address.as_ref().map(Endpoint::to_string),
-                    halo: halo_address(halo)?,
+                    halo: halo.unwrap_or_default(),
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -224,6 +219,10 @@ fn founded(founder: Option<&[u8]>, program: &Program) -> Option<Vec<u8>> {
     Some(abi::encode(&identity_contract::Genesis {
         founder: Some(founder),
     }))
+}
+
+pub(crate) fn published(bound: std::net::SocketAddr) -> Option<String> {
+    halo_address(&bound.to_string()).ok()
 }
 
 pub fn halo_address(text: &str) -> Result<String> {
@@ -346,6 +345,29 @@ mod tests {
                 .replace("ROLES", ""),
         );
         assert_eq!(open.queries, QueryPolicy::Open);
+    }
+
+    #[test]
+    fn a_socket_is_not_automatically_a_published_address() {
+        for bind in ["0.0.0.0:9100", "127.0.0.1:9100", "[::]:9100", "[::1]:9100"] {
+            assert_eq!(super::published(bind.parse().unwrap()), None);
+        }
+        let address = "198.51.100.7:9100";
+        assert_eq!(
+            super::published(address.parse().unwrap()).as_deref(),
+            Some(address)
+        );
+    }
+
+    #[test]
+    fn an_absent_registration_is_not_a_supplied_empty_address() {
+        let file = FILE.replace("HOOKS", "").replace("ROLES", "");
+        let absent = file.replace("halo = \"n0.example.org:1\"\n", "");
+        let genesis = genesis_of(&absent);
+        assert!(genesis.validators[0].halo.is_empty());
+        let empty: Founding = toml::from_str(&file.replace("n0.example.org:1", "")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        refused_for_its_halo(empty.genesis(dir.path()).map(|genesis| genesis.validators));
     }
 
     #[test]
