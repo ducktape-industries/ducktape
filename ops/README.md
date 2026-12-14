@@ -19,7 +19,7 @@ scripts back a `make` target; see the repository `Makefile`.
 `stable` at a core `main` commit, and a cut release is stable: nothing
 promotes it and nothing builds it again. A setup-mode founding takes the pack
 its release channel's `release.json` names at that time, by its sha256 (README
-§ Run a node). The `programs` check packs programs at `PROGRAMS_REV` (`main`):
+§ Run a node). Forge pins the `main` commits of programs and app when the stable dispatch arrives. It reuses a going or passed run only for the same inputs. The `programs` check packs the pinned programs checkout:
 it runs that checkout's `tools/release-pack.sh`, which builds the founding
 (`make -j"$(nproc)" wasm-founding`) and packs that folder's contents as a zstd
 tar named by its sha256,
@@ -32,13 +32,13 @@ its sha256, `web-<sha256>.tar.zst`, and each build names it in `DUCKTAPE_WEB_URL
 and `DUCKTAPE_WEB_SHA256`. `ops/release-ducktape.sh` is each step. It makes
 one mktemp folder under `TMPDIR` (named in its template: macOS's bare `mktemp -d`
 ignores `TMPDIR` for the user temp folder) before any step runs, points `CARGO_TARGET_DIR` and
-`ZIG_GLOBAL_CACHE_DIR` into it and fetches the programs and app checkouts there,
+`ZIG_GLOBAL_CACHE_DIR` into it and uses Forge's checkouts under `$WORK`,
 so every release compiles cold and rests on no build another check left in the
 compute machine's build cache, which keeps one line per requester. It removes
 that folder when it exits, passed or failed, so no step leaves its build in the
 machine's `TMPDIR`; only `<out>` keeps what it made.
-Each platform step also clones the app (`APP_REPO` in its env) at the commit
-the `web` check wrote to its `app.commit` and builds `ducktape-found`, the
+Each platform step checks that its pinned app matches the commit the `web`
+check wrote to `app.commit` and builds `ducktape-found`, the
 founding CLI (app `crates/found`), from it, so the CLI and the web app a
 release carries come from one app commit. The step sources
 `ops/neutral-paths.sh` and maps the app checkout too, so the compilers write
@@ -53,7 +53,7 @@ changing what is built.
 | check | runs on | output |
 |---|---|---|
 | `programs` | a compute machine (forge's CI, toolchain `rust-1.96.1`) | `programs-<sha256>.tar.zst`, `programs.sha256`, `release.json` (this core commit and its time, and the programs commit and pack name of the pack it made) |
-| `web` | a compute machine, with the host's `brotli` | `web-<sha256>.tar.zst` (app `ops/web/build.sh` at the app commit `APP_REV` names, `origin/main` in each release workflow), `web.sha256`, `app.commit` (the app commit it packed, which each platform check builds `ducktape-found` from) |
+| `web` | a compute machine, with the host's `brotli` | `web-<sha256>.tar.zst` (app `ops/web/build.sh` at the pinned app commit), `web.sha256`, `app.time` (its commit time), `app.commit` (the app commit it packed, which each platform check builds `ducktape-found` from) |
 | `linux-x86_64` | a compute machine, linked by the toolchain's zig against glibc 2.28 (`<toolchain>/bin/x86_64-linux-gnu.2.28-cc`, `toolchain/install`), so it runs on any glibc from 2.28 on | `ducktape-linux-x86_64` and `halo-linux-x86_64` (the halo binary, `halo-bin`), each with its `.sha256`, either of which runs as git-remote-duck when called by that name; `ducktape-found-linux-x86_64` (the founding CLI, app `crates/found`) with its `.sha256` |
 | `linux-aarch64` | a compute machine, built the same way against glibc 2.28 (`<toolchain>/bin/aarch64-linux-gnu.2.28-cc`) | `ducktape-linux-aarch64`, `halo-linux-aarch64` and `ducktape-found-linux-aarch64`, each with its `.sha256` |
 | `macos-aarch64` | the Mac release slot: a compute run wanting `mac-release`, which only the mac-ci VM's reserved slot 101 carries, confined by Seatbelt | `ducktape-macos-aarch64`, `halo-macos-aarch64` and `ducktape-found-macos-aarch64`, each with its `.sha256` |
@@ -61,10 +61,12 @@ changing what is built.
 
 The four Linux checks run on `trusted`: forge asks compute for a run that wants that label, which only the compute slots the placement ACL or the validators' vote ruled trusted carry, so it lands only on duckpond's own machines. Any member may offer compute, so what validators and every downloader run is built only where the release names.
 
-A compute run reads none of its machine user's home, so a host's `git duck login` is invisible to it. Each of those four checks names duckpond's node in its own env instead (`GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_0` `duck.duckpond-725bcad1.node`, `GIT_CONFIG_VALUE_0` `https://duckpond.ducktape.industries`), which git-remote-duck reads for the script's clones and cargo's `duck://` dependencies alike, so any trusted machine builds a release with no git config of its own.
+A compute run reads none of its machine user's home, so a host's `git duck login` is invisible to it. Each of those four checks names duckpond's node in its own env instead (`GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_0` `duck.duckpond-725bcad1.node`, `GIT_CONFIG_VALUE_0` `https://duckpond.ducktape.industries`), which git-remote-duck reads for cargo's `duck://` dependencies, so any trusted machine builds a release with no git config of its own.
 
-`mirror` publishes only over an older release (`release.json`'s time), so a
-rerun of an older commit changes nothing. `ducktape.industries/start` links
+`mirror` records core (`commit`, `time`), app (`app`, `app_time`) and programs
+(`programs`, `programs_time`). Stable never mixes a stale input with a newer one.
+An advance of either core or app replaces the web pack and platform binaries
+together. Only a programs change replaces just the founding pack. `ducktape.industries/start` links
 each binary at `DUCKTAPE_PUBLISHED` by those names.
 
 The stable release's `mirror` runs with `CHANNEL` `stable` and uploads under
@@ -83,7 +85,7 @@ record the channel names (`released-programs` with `PROGRAMS_CHANNEL`
 `https://dl.ducktape.industries/ducktape/development`) and builds with
 `DUCKTAPE_PUBLISHED` naming that channel. Both mirror with `CHANNEL`
 `development`. The mirror puts each part up only over an older one: the pack by
-`release.json`'s `programs_time`, the binaries by its `time`. Its `release.json`
+`release.json`'s `programs_time`, the binaries by `time` and `app_time` together. Its `release.json`
 keeps the newer of each, so a node build never puts back an older pack.
 
 ## A network's node on Kubernetes

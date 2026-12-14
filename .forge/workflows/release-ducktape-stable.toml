@@ -9,41 +9,39 @@ supersede = "unstarted"
 
 [[jobs]]
 id = "programs"
+inputs = [{path = "programs", forge = {repo = "programs", rev = "main"}}]
 runs-on = ["pods", "trusted"]
 image = "rust-1.96.1"
 steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.sh programs \"$OUT\""]
 
 [jobs.env]
 DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape"
-PROGRAMS_REPO = "duck://duckpond-725bcad1/forge/programs"
-PROGRAMS_REV = "main"
 GIT_CONFIG_COUNT = "1"
 GIT_CONFIG_KEY_0 = "duck.duckpond-725bcad1.node"
 GIT_CONFIG_VALUE_0 = "https://duckpond.ducktape.industries"
 
 [[jobs]]
 id = "web"
+inputs = [{path = "app", forge = {repo = "app", rev = "main"}}]
 runs-on = ["pods", "trusted"]
 image = "rust-1.96.1"
 steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.sh web \"$OUT\""]
 
 [jobs.env]
 DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape"
-APP_REPO = "duck://duckpond-725bcad1/forge/app"
-APP_REV = "origin/main"
 GIT_CONFIG_COUNT = "1"
 GIT_CONFIG_KEY_0 = "duck.duckpond-725bcad1.node"
 GIT_CONFIG_VALUE_0 = "https://duckpond.ducktape.industries"
 
 [[jobs]]
 id = "linux-x86_64"
+inputs = [{path = "app", forge = {repo = "app", rev = "main"}}]
 runs-on = ["pods", "trusted"]
 needs = ["web"]
 image = "rust-1.96.1"
 steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.sh x86_64-unknown-linux-gnu \"$OUT\""]
 
 [jobs.env]
-APP_REPO = "duck://duckpond-725bcad1/forge/app"
 DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape"
 GIT_CONFIG_COUNT = "1"
 GIT_CONFIG_KEY_0 = "duck.duckpond-725bcad1.node"
@@ -51,13 +49,13 @@ GIT_CONFIG_VALUE_0 = "https://duckpond.ducktape.industries"
 
 [[jobs]]
 id = "linux-aarch64"
+inputs = [{path = "app", forge = {repo = "app", rev = "main"}}]
 runs-on = ["pods", "trusted"]
 needs = ["web"]
 image = "rust-1.96.1"
 steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.sh aarch64-unknown-linux-gnu \"$OUT\""]
 
 [jobs.env]
-APP_REPO = "duck://duckpond-725bcad1/forge/app"
 DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape"
 GIT_CONFIG_COUNT = "1"
 GIT_CONFIG_KEY_0 = "duck.duckpond-725bcad1.node"
@@ -65,13 +63,13 @@ GIT_CONFIG_VALUE_0 = "https://duckpond.ducktape.industries"
 
 [[jobs]]
 id = "macos-aarch64"
+inputs = [{path = "app", forge = {repo = "app", rev = "main"}}]
 runs-on = ["mac-release"]
 image = "rust-1.96.1"
 needs = ["web"]
 steps = ["ops/release-ducktape.sh aarch64-apple-darwin \"$OUT\""]
 
 [jobs.env]
-APP_REPO = "duck://duckpond-725bcad1/forge/app"
 DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape"
 
 [[jobs]]
