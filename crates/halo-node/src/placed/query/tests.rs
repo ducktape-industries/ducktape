@@ -107,3 +107,18 @@ async fn an_unverified_step_reads_at_the_head_it_pinned_past_its_floor() {
     let pinning = super::floored(&mut newest, 9, || async { Ok(12u64) }, unasked, at);
     assert_eq!(pinning.await.unwrap(), 12);
 }
+
+#[test]
+fn an_id_renamed_away_is_asked_under_the_id_it_runs_under_now() {
+    let renames = vec![
+        ("files".to_owned(), "x/files".to_owned()),
+        ("compute".to_owned(), "o/compute".to_owned()),
+        ("files".to_owned(), "o/files".to_owned()),
+    ];
+    assert_eq!(
+        super::now_of(renames.clone(), "files"),
+        Some("o/files".to_owned())
+    );
+    assert_eq!(super::now_of(renames.clone(), "o/files"), None);
+    assert_eq!(super::now_of(renames, "chat"), None);
+}

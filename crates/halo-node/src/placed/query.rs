@@ -1,11 +1,13 @@
 //! What `QUERY` answers a placed program: a program's query run on this halo as the kernel runs
-//! it, its code the roster's at the run's head and every row it reads proven there.
+//! it, under the id it runs under now (an id renamed away follows the programs role's Renames),
+//! its code the roster's at the run's head and every row it reads proven there.
 #[cfg(test)]
 mod tests;
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use abi::kernel::programs;
 use abi::role::halo::{QueryAsk, QueryAt, Row};
 use abi::{
     Blob, BlobHeader, BlobId, Cause, Entry, Env, HostOp, HostReply, Invocation, Origin,
@@ -138,6 +140,7 @@ fn read<'a>(
     call: ProgramCall,
 ) -> BoxFuture<'a, Result<Vec<u8>, Refusal>> {
     Box::pin(async move {
+        let (program, code) = running(served, at, pinned, &origin, program).await?;
         let cycles = stack.contains(&program);
         if cycles {
             return Err(Refusal::new(
@@ -145,7 +148,6 @@ fn read<'a>(
                 format!("{program} is already answering a query on this stack"),
             ));
         }
-        let code = code_of(served, pinned, &program).await?;
         let env = Env {
             network: at.network.clone(),
             height: at.height,
@@ -187,7 +189,62 @@ fn compiled(served: &Served) -> MutexGuard<'_, BTreeMap<BlobId, Code>> {
         .unwrap_or_else(PoisonError::into_inner)
 }
 
-async fn code_of(served: &Served, pinned: AtPin<'_>, program: &str) -> Result<Code, Refusal> {
+async fn running(
+    served: &Served,
+    at: &Env,
+    pinned: AtPin<'_>,
+    origin: &Origin,
+    program: ProgramId,
+) -> Result<(ProgramId, Code), Refusal> {
+    if let Some(code) = code_of(served, pinned, &program).await? {
+        return Ok((program, code));
+    }
+    let found = match renamed(served, at, pinned, origin, &program).await? {
+        Some(now) => code_of(served, pinned, &now).await?.map(|code| (now, code)),
+        None => None,
+    };
+    found.ok_or_else(|| {
+        let head = pinned.pinned.head.height;
+        Refusal::new(
+            reason::NOT_FOUND,
+            format!("no program {program} runs at {head}"),
+        )
+    })
+}
+
+async fn renamed(
+    served: &Served,
+    at: &Env,
+    pinned: AtPin<'_>,
+    origin: &Origin,
+    program: &str,
+) -> Result<Option<ProgramId>, Refusal> {
+    let Some(role) = at.roles.get(abi::role::PROGRAMS).cloned() else {
+        return Ok(None);
+    };
+    if role == program {
+        return Ok(None);
+    }
+    let call = ProgramCall::Query(abi::encode(&programs::Read::Renames(at.height)));
+    let answer = read(served, at, pinned, Vec::new(), origin.clone(), role, call).await?;
+    match abi::decode(&answer)? {
+        programs::Reply::Renames(renames) => Ok(now_of(renames, program)),
+        _ => Err(Refusal::new(
+            reason::PROTOCOL,
+            "the programs role answered Renames with another reply",
+        )),
+    }
+}
+
+fn now_of(renames: Vec<(ProgramId, ProgramId)>, program: &str) -> Option<ProgramId> {
+    super::followed(renames).remove(program)
+}
+
+async fn code_of(
+    served: &Served,
+    pinned: AtPin<'_>,
+    program: &str,
+) -> Result<Option<Code>, Refusal> {
     let unread = |why: String| Refusal::new(reason::WRONG_STATE, why);
     let row = Seek {
         key: program.as_bytes().to_vec(),
@@ -195,16 +252,12 @@ async fn code_of(served: &Served, pinned: AtPin<'_>, program: &str) -> Result<Co
     };
     let sought = served.sought_at(pinned, ROSTER, &[row]).await?;
     let Some(Sought::Written(value)) = sought.first() else {
-        let head = pinned.pinned.head.height;
-        return Err(Refusal::new(
-            reason::NOT_FOUND,
-            format!("no program {program} runs at {head}"),
-        ));
+        return Ok(None);
     };
     let id: BlobId = abi::decode(value)?;
     let held = compiled(served).get(&id).cloned();
     if let Some(code) = held {
-        return Ok(code);
+        return Ok(Some(code));
     }
     let ids = [id];
     let framed = (served.asked("blobs", || served.client.blobs(&ids)).await)
@@ -215,7 +268,7 @@ async fn code_of(served: &Served, pinned: AtPin<'_>, program: &str) -> Result<Co
     let module = joined(&ids, framed).map_err(unread)?;
     let code = (served.runtime.load(&module)).map_err(|fault| unread(fault.to_string()))?;
     compiled(served).insert(id, code.clone());
-    Ok(code)
+    Ok(Some(code))
 }
 
 struct Reading<'a> {
