@@ -886,7 +886,8 @@ rules, and a run it starts read and stopped only within that scope). Every place
 its run's close (`prove`), read blobs by id in one ask of its node (`blobs.read`,
 each answered as its kind and bytes, or none where its node holds none), read its
 node's release offers (`catalog`, a borsh `halo::CatalogAsk` with a positive limit,
-paged at `halo::MAX_PAGE`, answered from `/v1/catalog` as `halo::CatalogPage`:
+paged at `halo::MAX_PAGE`, answered by the linked member over the halo lane
+from `/v1/catalog` under the same blob read policy as its own API, as `halo::CatalogPage`:
 only ids, titles, summaries, dependencies and the next cursor, not a chain proof
 or an install operation), and ask any program a query (`query`), run on the halo
 as the kernel runs it, over the roster's code and rows read at a head it pins

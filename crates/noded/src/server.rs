@@ -16,7 +16,7 @@ use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_
 use axum::extract::{ConnectInfo, FromRequest, MatchedPath, Path, RawQuery, Request};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Version};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{MethodRouter, get, post};
 use axum::serve::ListenerExt as _;
 use borsh::BorshSerialize;
 use futures::pin_mut;
@@ -189,8 +189,7 @@ fn router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
         .route(route::BLOBS_RANGES, post(blobs_ranges::<E>))
         .route(route::BLOBS_ZSTD, post(blobs_zstd::<E>))
         .route(route::BLOBS_HELD, post(blobs_held::<E>))
-        .route(route::BLOB_MISSING, get(blob_missing::<E>))
-        .route(route::CATALOG, post(catalog::<E>));
+        .route(route::BLOB_MISSING, get(blob_missing::<E>));
     let blob_reads = judged_blobs(&daemon, blob_reads);
     let chain_reads = Router::new()
         .route(route::BLOCKS, post(blocks::<E>))
@@ -274,13 +273,22 @@ fn router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
     session::sessioned(routes)
 }
 
+fn shared_blob_reads<S: Clone + Send + Sync + 'static>(
+    one: MethodRouter<S>,
+    batch: MethodRouter<S>,
+    offers: MethodRouter<S>,
+) -> Router<S> {
+    Router::new()
+        .route(route::BLOB_GET, one)
+        .route(route::BLOBS, batch)
+        .route(route::CATALOG, offers)
+}
+
 fn judged_blobs<E: Context>(
     daemon: &Arc<Daemon<E>>,
     more: Router<Arc<Daemon<E>>>,
 ) -> Router<Arc<Daemon<E>>> {
-    Router::new()
-        .route(route::BLOB_GET, post(blob_get::<E>))
-        .route(route::BLOBS, post(blobs::<E>))
+    shared_blob_reads(post(blob_get::<E>), post(blobs::<E>), post(catalog::<E>))
         .merge(more)
         .route_layer(axum::middleware::from_fn_with_state(
             daemon.clone(),
@@ -348,7 +356,7 @@ pub(crate) fn halo_lane_router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
 async fn unrouted_on_the_lane(method: axum::http::Method, uri: axum::http::Uri) -> Response {
     let sentence = format!(
         "the halo lane serves no {method} {}: it serves a halo node only status, capabilities, \
-         query, scan, head and close pins, pinned scans, heads, blob, block, block fact, transaction and transaction range reads, \
+         query, scan, head and close pins, pinned scans, heads, blob, catalog, block, block fact, transaction and transaction range reads, \
          proofs, pinned proofs, changes, watches, submit, blob put and blob holds; ask a member's own API for the rest",
         uri.path()
     );
@@ -2097,6 +2105,32 @@ mod tests {
     use super::*;
 
     const CAP: usize = 16;
+
+    #[tokio::test]
+    async fn the_member_shares_catalog_pages_but_not_catalog_put_with_halo() {
+        use tower::ServiceExt as _;
+
+        let routes = shared_blob_reads(
+            post(|| async { "one" }),
+            post(|| async { "batch" }),
+            post(|| async { "offers" }),
+        )
+        .fallback(unrouted_on_the_lane);
+        let request = |path: &str| Request::post(path).body(Body::empty()).unwrap();
+        for (path, expected) in [
+            (route::BLOB_GET, "one"),
+            (route::BLOBS, "batch"),
+            (route::CATALOG, "offers"),
+        ] {
+            let reply = routes.clone().oneshot(request(path)).await.unwrap();
+            assert_eq!(reply.status(), StatusCode::OK);
+            let body = reply.into_body();
+            let bytes = axum::body::to_bytes(body, expected.len()).await.unwrap();
+            assert_eq!(bytes.as_ref(), expected.as_bytes());
+        }
+        let reply = routes.oneshot(request(route::CATALOG_PUT)).await.unwrap();
+        assert_eq!(reply.status(), StatusCode::NOT_FOUND);
+    }
 
     async fn read(bytes: usize) -> Result<Capped<CAP>, Reply<()>> {
         let request = Request::new(Body::from(vec![0; bytes]));
