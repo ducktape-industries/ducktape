@@ -158,6 +158,8 @@ use node_client::wire::Served;
 #[test]
 fn every_placement_reads_its_placement_and_proves() {
     assert_eq!(needed(PLACEMENT, &[]).unwrap(), Needs::Every);
+    assert_eq!(needed(CATALOG, &[]).unwrap(), Needs::Every);
+    assert!(needed(node_client::wire::route::CATALOG_PUT, &[]).is_err());
     assert_eq!(needed(PROVE, &[]).unwrap(), Needs::Every);
     assert_eq!(needed(HOLD, &[]).unwrap(), Needs::Every);
     assert_eq!(needed(LOCK, &[]).unwrap(), Needs::Every);

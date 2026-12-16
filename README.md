@@ -881,8 +881,11 @@ system folders and each path the scope opens, read-only or writable, on the
 computer's own network (Seatbelt included); its workdir asks answered by a child of the halo's own program under the same
 rules, and a run it starts read and stopped only within that scope). Every placement may read its own `Placement` and ask for a proof at
 its run's close (`prove`), read blobs by id in one ask of its node (`blobs.read`,
-each answered as its kind and bytes, or none where its node holds none), and
-ask any program a query (`query`), run on the halo
+each answered as its kind and bytes, or none where its node holds none), read its
+node's release offers (`catalog`, a borsh `halo::CatalogAsk` with a positive limit,
+paged at `halo::MAX_PAGE`, answered from `/v1/catalog` as `halo::CatalogPage`:
+only ids, titles, summaries, dependencies and the next cursor, not a chain proof
+or an install operation), and ask any program a query (`query`), run on the halo
 as the kernel runs it, over the roster's code and rows read at a head it pins
 and asked as the halo's key, the signer of the frames it signs, or the
 same at a head no lower than a height it names (`query.at`, a borsh

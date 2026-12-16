@@ -272,11 +272,7 @@ pub struct Consented {
     pub proof: Vec<u8>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub struct CatalogAsk {
-    pub after: Option<String>,
-    pub limit: u32,
-}
+pub use abi::role::halo::CatalogAsk;
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct CatalogPage {

@@ -2,6 +2,7 @@
 //! placement grants and in flight at once, each answer resuming it as it lands; an ask of its
 //! node waits through the node's away state to its next head, and an aged frame is signed again.
 mod carry;
+mod catalog;
 #[cfg(test)]
 mod tests;
 
@@ -16,8 +17,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use abi::chain::{ANCHOR_WINDOW, Preconfirm, SubmissionId, Tip};
 use abi::kernel::awaits::Ticket;
 use abi::role::halo::{
-    Arrived, BLOBS, BLOBS_PUT, BLOBS_READ, BlobsAsk, BlobsPut, BlobsRead, Capability, Event,
-    FOLLOW, FollowAsk, HOLD, HTTP, HTTP_NEXT, HTTP_OPEN, INPUT, LAND, LANE, LOCK, MAX_PAGE,
+    Arrived, BLOBS, BLOBS_PUT, BLOBS_READ, BlobsAsk, BlobsPut, BlobsRead, CATALOG, Capability,
+    Event, FOLLOW, FollowAsk, HOLD, HTTP, HTTP_NEXT, HTTP_OPEN, INPUT, LAND, LANE, LOCK, MAX_PAGE,
     PLACEMENT, PROCESS, PROVE, Placement, ProcessAsk, QUERY, QUERY_AT, Row, Rows, SCREEN, SECRETS,
     SUBMIT, Seeding, StreamId, WORKDIR, WorkdirAsk,
 };
@@ -416,7 +417,9 @@ enum Needs {
 
 fn needed(target: &str, payload: &[u8]) -> Result<Needs, Refusal> {
     let needs = match target {
-        PLACEMENT | PROVE | QUERY | QUERY_AT | HOLD | LOCK | BLOBS_READ | FOLLOW => Needs::Every,
+        PLACEMENT | PROVE | QUERY | QUERY_AT | HOLD | LOCK | BLOBS_READ | FOLLOW | CATALOG => {
+            Needs::Every
+        }
         HTTP | HTTP_OPEN | HTTP_NEXT => Needs::AnyOf(&[Capability::Http]),
         SECRETS => Needs::AnyOf(&[Capability::Secrets]),
         PROCESS => process_needs(&abi::decode(payload)?),
@@ -925,6 +928,7 @@ async fn answered(
             placed.follow(served, ask);
             Ok(abi::encode(&()))
         }
+        CATALOG => catalog::asked(served, payload).await,
         QUERY => super::query::asked(served, at, own.let_go, payload).await,
         QUERY_AT => super::query::asked_at(served, at, own.let_go, payload).await,
         other => Err(Refusal::new(

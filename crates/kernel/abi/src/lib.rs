@@ -982,6 +982,28 @@ pub mod role {
 
         pub const MAX_PAGE: u32 = 100;
 
+        pub const CATALOG: &str = "catalog";
+
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+        pub struct CatalogAsk {
+            pub after: Option<String>,
+            pub limit: u32,
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+        pub struct CatalogPage {
+            pub offered: Vec<CatalogEntry>,
+            pub next: Option<String>,
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+        pub struct CatalogEntry {
+            pub id: String,
+            pub title: String,
+            pub summary: String,
+            pub needs: Vec<String>,
+        }
+
         pub const HTTP: &str = "http";
         pub const HTTP_OPEN: &str = "http.open";
         pub const HTTP_NEXT: &str = "http.next";
