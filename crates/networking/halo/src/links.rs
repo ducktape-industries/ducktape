@@ -3,6 +3,7 @@
 //! direct link; a peer is dialed when a lane opens to it, and told and tells lane ids.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroUsize;
@@ -32,7 +33,7 @@ use crate::members::Members;
 use crate::quic::{self, Quic, Udp};
 use crate::reach::Reach;
 use crate::relay::{self, Pipe, Session};
-use crate::transport::{Error, Transport};
+use crate::transport::{Ends, Error, Transport};
 
 const YIELD: Duration = Duration::from_secs(1);
 const INBOUND: NonZeroUsize = NonZeroUsize::new(256).expect("nonzero");
@@ -88,6 +89,7 @@ fn unix_ms() -> u64 {
 pub struct Carried {
     send: quinn::SendStream,
     recv: quinn::RecvStream,
+    link: quinn::Connection,
     _open: Option<Open>,
 }
 
@@ -139,6 +141,23 @@ impl AsyncWrite for Carried {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.get_mut().send).poll_shutdown(cx)
+    }
+}
+
+impl Ends for Carried {
+    fn ended(&self) -> impl Future<Output = ()> + Send + 'static {
+        let stopped = self.send.stopped();
+        let link = self.link.clone();
+        async move {
+            let far_end_let_go = async {
+                if let Ok(None) = stopped.await {
+                    std::future::pending::<()>().await;
+                }
+            };
+            let link_lost = link.closed();
+            futures::pin_mut!(far_end_let_go, link_lost);
+            futures::future::select(far_end_let_go, link_lost).await;
+        }
     }
 }
 
@@ -1232,6 +1251,7 @@ async fn carried(
             let carried = Carried {
                 send,
                 recv,
+                link: connection.clone(),
                 _open: Some(kept),
             };
             let _ = links.inbound.send((peer.clone(), carried)).await;
@@ -1427,6 +1447,7 @@ impl Transport for Arc<Links> {
         Ok(Carried {
             send,
             recv,
+            link: connection,
             _open: None,
         })
     }
@@ -1768,6 +1789,35 @@ mod tests {
             }
             let kept = node.peers.lock().unwrap().contains_key(&stranger_key);
             assert!(!kept, "the stranger is forgotten with its last link");
+        });
+    }
+
+    #[test]
+    fn a_stream_ends_once_its_far_end_lets_it_go_or_its_link_is_lost() {
+        runtime::Runner::default().start(|context| async move {
+            use tokio::io::AsyncWriteExt as _;
+            let near = PrivateKey::from_seed(1).public_key();
+            let far = PrivateKey::from_seed(2).public_key();
+            let here = started(&context.child("here"), 1, vec![seat(near.clone(), 1)]);
+            let there = started(&context.child("there"), 2, vec![seat(far.clone(), 1)]);
+            let there_at = there.udp().unwrap().port();
+            let holder = here.members.holder();
+            here.peered(here.members.peer(holder, [seat(far.clone(), there_at)]));
+            here.linked(&far).await;
+
+            let mut let_go = here.connect(&far).await.unwrap();
+            let_go.write_all(b"a").await.unwrap();
+            let (_, told_let_go) = there.accept().await.unwrap();
+            drop(let_go);
+            told_let_go.ended().await;
+
+            let mut kept = here.connect(&far).await.unwrap();
+            kept.write_all(b"b").await.unwrap();
+            let (_, mut told_lost) = there.accept().await.unwrap();
+            told_lost.shutdown().await.unwrap();
+            here.unlink(&far);
+            told_lost.ended().await;
+            drop(kept);
         });
     }
 

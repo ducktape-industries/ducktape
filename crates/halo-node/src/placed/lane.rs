@@ -1,11 +1,12 @@
-//! A placed program's lanes: every enabled lane named under its id, or under an id it had before
-//! a rename, so a lane's name stays the address other networks reach it by, bound while its
-//! placement grants Lane. A peer's stream is announced and then read by the program's own asks; a
-//! datagram batch is handed on, unless a route forwards it here without a run.
+//! A placement with Lane binds enabled lanes under the program's current and earlier ids.
+//! A peer's stream is handed to one run with its life and custody, then read by that run's
+//! asks; a datagram batch is handed on unless a route forwards it.
 #[cfg(test)]
 mod tests;
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -13,7 +14,8 @@ use abi::role::halo::{Arrived, Batch, Event, LaneAsk, StreamId};
 use abi::{Refusal, reason};
 use commonware_codec::DecodeExt as _;
 use commonware_cryptography::ed25519::PublicKey;
-use halo::{Class, Datagrams, Paced, Plane, Streams, Transport};
+use futures::future::Either;
+use halo::{Class, Datagrams, Ends, Paced, Plane, Streams, Transport};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, ReadHalf, WriteHalf};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
@@ -32,6 +34,67 @@ type Writer<T> = Arc<tokio::sync::Mutex<WriteHalf<Stream<T>>>>;
 /// Makes a key reachable at a halo address before a stream is opened to it.
 pub(crate) type Peer = Arc<dyn Fn(PublicKey, String) + Send + Sync>;
 
+/// An event a lane hands its placement, with the life of what it handed.
+pub(crate) struct Arrival {
+    pub(crate) event: Event,
+    pub(crate) life: Life,
+    pub(crate) custody: Custody,
+}
+
+/// A handed stream's halves in this halo's maps, taken out when its custody drops.
+pub(crate) struct Custody(Option<Box<dyn FnOnce() + Send>>);
+
+/// What an arrival's run lives for: a stream until it has ended, a batch for its placement.
+pub(crate) struct Life(Pin<Box<dyn Future<Output = ()> + Send>>);
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Lived {
+    /// The run ended on its own.
+    Ran,
+    /// What the run was handed ended first, and the run was dropped with all it held.
+    Outlived,
+}
+
+impl Life {
+    fn stream(stream: &impl Ends) -> Life {
+        Life(Box::pin(stream.ended()))
+    }
+
+    fn placement() -> Life {
+        Life(Box::pin(std::future::pending()))
+    }
+
+    pub(crate) async fn lived(self, run: impl Future<Output = ()>) -> Lived {
+        match futures::future::select(self.0, std::pin::pin!(run)).await {
+            Either::Left(((), _)) => Lived::Outlived,
+            Either::Right(((), _)) => Lived::Ran,
+        }
+    }
+}
+
+impl Custody {
+    fn of<T: Transport>(shared: &Arc<Shared<T>>, stream: StreamId) -> Custody {
+        let shared = Arc::downgrade(shared);
+        Custody(Some(Box::new(move || {
+            if let Some(shared) = shared.upgrade() {
+                shared.forget(stream);
+            }
+        })))
+    }
+
+    fn nothing() -> Custody {
+        Custody(None)
+    }
+}
+
+impl Drop for Custody {
+    fn drop(&mut self) {
+        if let Some(forget) = self.0.take() {
+            forget();
+        }
+    }
+}
+
 pub(crate) struct Lanes<T: Transport> {
     plane: Plane<T>,
     peer: Peer,
@@ -46,7 +109,7 @@ struct Shared<T: Transport> {
     writers: Mutex<HashMap<StreamId, Writer<T>>>,
     routes: Mutex<HashMap<String, Vec<Route>>>,
     next: AtomicU64,
-    arrivals: mpsc::Sender<Event>,
+    arrivals: mpsc::Sender<Arrival>,
     tasks: Mutex<JoinSet<()>>,
 }
 
@@ -74,7 +137,7 @@ impl<T: Transport> Lanes<T> {
         peer: Peer,
         program: &str,
         earlier: &[String],
-    ) -> (Lanes<T>, mpsc::Receiver<Event>) {
+    ) -> (Lanes<T>, mpsc::Receiver<Arrival>) {
         let (arrivals, arrived) = mpsc::channel(ARRIVALS);
         let shared = Arc::new(Shared {
             bound: Mutex::default(),
@@ -150,10 +213,10 @@ impl<T: Transport> Lanes<T> {
             .insert(lane.to_owned(), Bound { streams, datagrams });
     }
 
-    pub(crate) fn held(&self, handed: Option<StreamId>) -> Held<'_, T> {
+    pub(crate) fn held(&self) -> Held<'_, T> {
         Held {
             lanes: self,
-            streams: Mutex::new(handed.into_iter().collect()),
+            streams: Mutex::default(),
         }
     }
 
@@ -299,8 +362,7 @@ impl<T: Transport> Drop for Held<'_, T> {
             .get_mut()
             .expect("the held lock is never poisoned");
         for stream in streams.drain(..) {
-            lanes.shared.readers().remove(&stream);
-            lanes.shared.writers().remove(&stream);
+            lanes.shared.forget(stream);
         }
     }
 }
@@ -394,6 +456,11 @@ impl<T: Transport> Shared<T> {
             .ok_or_else(|| unopened(stream))
     }
 
+    fn forget(&self, stream: StreamId) {
+        self.readers().remove(&stream);
+        self.writers().remove(&stream);
+    }
+
     fn adopt(&self, stream: Stream<T>) -> StreamId {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (read, write) = tokio::io::split(stream);
@@ -416,12 +483,19 @@ impl<T: Transport> Shared<T> {
         &self,
         lane: &str,
         arrived: Arrived,
-    ) -> Result<(), mpsc::error::SendError<Event>> {
+        life: Life,
+        custody: Custody,
+    ) -> Result<(), mpsc::error::SendError<Arrival>> {
         let event = Event::Lane {
             lane: lane.to_owned(),
             arrived,
         };
-        self.arrivals.send(event).await
+        let arrival = Arrival {
+            event,
+            life,
+            custody,
+        };
+        self.arrivals.send(arrival).await
     }
 }
 
@@ -432,9 +506,11 @@ async fn accepting<T: Transport>(shared: Arc<Shared<T>>, lane: String, streams: 
             false => inbound.from.as_ref().to_vec(),
         };
         let meta = inbound.meta;
+        let life = Life::stream(&inbound.stream);
         let stream = shared.adopt(inbound.stream);
+        let custody = Custody::of(&shared, stream);
         let opened = Arrived::Opened { stream, from, meta };
-        if shared.hand(&lane, opened).await.is_err() {
+        if shared.hand(&lane, opened, life, custody).await.is_err() {
             return;
         }
     }
@@ -482,7 +558,8 @@ async fn receiving<T: Transport>(
             from,
             batch: handed,
         };
-        if shared.hand(&lane, batch).await.is_err() {
+        let (life, unheld) = (Life::placement(), Custody::nothing());
+        if shared.hand(&lane, batch, life, unheld).await.is_err() {
             return;
         }
     }

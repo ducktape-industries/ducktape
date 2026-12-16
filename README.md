@@ -875,7 +875,8 @@ a pixel of a shot of the size it names, which the display maps onto itself, its
 scroll counted in wheel lines, or types text or a chord of named keys),
 `lane` (streams and
 datagrams on a halo lane its program registered; a run's streams go when it
-ends, and a placement runs at most as many lane runs at once as the computer
+ends, a run handed a peer's stream ends once that peer lets the stream go or
+the link under it is lost, and a placement runs at most as many lane runs at once as the computer
 has CPUs) and `shell` (commands outside the sandbox, and workdir paths
 anywhere; or, for an ask that names a `Scope`, commands the sandbox confines to
 the scope's own folder under the placement's, which they write, the computer's

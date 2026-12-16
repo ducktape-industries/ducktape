@@ -50,7 +50,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::mesh::vouched::{joined, keyed};
 use crate::{Error, LightNode, Patience, Result, Seek, Sought};
-use lane::Lanes;
+use lane::{Arrival, Lanes};
 use run::{Handing, Placed, Served};
 
 pub(crate) const TARGET: &str = "ducktape::placed";
@@ -622,7 +622,7 @@ impl Host {
         targets: Vec<String>,
         earlier: Vec<String>,
         handing: Arc<Handing>,
-    ) -> std::result::Result<(Placed, Option<tokio::sync::mpsc::Receiver<Event>>), Unloaded> {
+    ) -> std::result::Result<(Placed, Option<tokio::sync::mpsc::Receiver<Arrival>>), Unloaded> {
         let later = |error: String| Unloaded::Later(error);
         let framed = self
             .served

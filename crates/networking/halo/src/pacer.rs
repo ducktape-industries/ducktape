@@ -13,6 +13,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::{Instant, Sleep, sleep_until};
 
 use crate::class::Class;
+use crate::transport::Ends;
 
 const MOST_PER_GRANT: usize = 16 << 10;
 
@@ -164,6 +165,12 @@ impl<S> Paced<S> {
     /// The stream under the pacing, for what only the stream can do (a lane abandoning it).
     pub fn into_inner(self) -> S {
         self.inner
+    }
+}
+
+impl<S: Ends> Ends for Paced<S> {
+    fn ended(&self) -> impl Future<Output = ()> + Send + 'static {
+        self.inner.ended()
     }
 }
 

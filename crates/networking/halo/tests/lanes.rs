@@ -6,9 +6,9 @@ use std::sync::{Arc, Mutex};
 
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
-use halo::sim::{SimLink, SimNet};
-use halo::{Class, Error, Lane, LaneId, Members, Paced, Pacer, Plane, Refusal, Seat};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
+use halo::sim::{SimLink, SimNet, SimStream};
+use halo::{Class, Ends as _, Error, Lane, LaneId, Members, Paced, Pacer, Plane, Refusal, Seat};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 const LANE: &str = "lane";
 
@@ -56,7 +56,7 @@ fn served(id: LaneId) -> Vec<Lane> {
     vec![lane(LANE, id, Class::Critical, true)]
 }
 
-fn refused(opened: Result<Paced<DuplexStream>, Error>) -> Option<Refusal> {
+fn refused(opened: Result<Paced<SimStream>, Error>) -> Option<Refusal> {
     match opened {
         Err(Error::Refused { reason, .. }) => Some(reason),
         _ => None,
@@ -88,6 +88,22 @@ async fn a_stream_is_handed_to_the_handler_bound_by_its_lanes_name() {
         };
         assert_eq!(handed, (wanted, name.as_bytes().to_vec()));
     }
+}
+
+#[tokio::test]
+async fn a_taken_stream_ends_at_its_taker_once_its_opener_lets_it_go() {
+    let pair = pair();
+    pair.asking.lanes(served(1));
+    pair.serving.lanes(served(1));
+    let serving = pair.serving.streams(LANE, 4).unwrap();
+    let wanting = pair.asking.streams(LANE, 4).unwrap();
+    let opened = wanting
+        .open(&pair.server, Class::Member, b"")
+        .await
+        .unwrap();
+    let taken = serving.accept().await.unwrap();
+    drop(opened);
+    taken.stream.ended().await;
 }
 
 #[tokio::test]

@@ -39,7 +39,7 @@ pub use reach::{Https, RELAY_ROUTE, Reach, Reached, SEEN_ROUTE};
 pub use relay::Pipe;
 #[cfg(feature = "http")]
 pub use served::Relaying;
-pub use transport::{Error, Transport};
+pub use transport::{Ends, Error, Transport};
 
 const EGRESS_BURST: u64 = 256 << 10;
 

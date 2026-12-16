@@ -20,7 +20,7 @@ use abi::role::halo::{
     Arrived, BLOBS, BLOBS_PUT, BLOBS_READ, BlobsAsk, BlobsPut, BlobsRead, CATALOG, Capability,
     Event, FOLLOW, FollowAsk, HOLD, HTTP, HTTP_NEXT, HTTP_OPEN, INPUT, LAND, LANE, LOCK, MAX_PAGE,
     PLACEMENT, PROCESS, PROVE, Placement, ProcessAsk, QUERY, QUERY_AT, Row, Rows, SCREEN, SECRETS,
-    SUBMIT, Seeding, StreamId, WORKDIR, WorkdirAsk,
+    SUBMIT, Seeding, WORKDIR, WorkdirAsk,
 };
 use abi::{
     Blob, BlobId, Cause, Entry, Env, HostOp, HostReply, Invocation, Origin, Outcome, ProgramCall,
@@ -37,7 +37,7 @@ use runtime::{Code, Host, Ran, Runtime};
 use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore, mpsc, watch};
 use tokio::task::{AbortHandle, JoinSet};
 
-use super::lane::{Held, Lanes};
+use super::lane::{Arrival, Held, Lanes, Lived};
 use super::workdir::Reach;
 use super::{TARGET, http, locks, process, retain, secrets, state, workdir};
 use crate::mesh::vouched;
@@ -752,23 +752,6 @@ fn started(placement: &Placement, event: &Event, at: u64) {
     }
 }
 
-fn handed_stream(event: &Event) -> Option<StreamId> {
-    match event {
-        Event::Lane {
-            arrived: Arrived::Opened { stream, .. },
-            ..
-        } => Some(*stream),
-        Event::Lane { .. }
-        | Event::Placed { .. }
-        | Event::Head { .. }
-        | Event::Unfinished { .. }
-        | Event::Seeded { .. }
-        | Event::Changed { .. }
-        | Event::Cut { .. }
-        | Event::Unanswered { .. } => None,
-    }
-}
-
 async fn run(
     served: &Arc<Served>,
     placed: &Arc<Placed>,
@@ -793,10 +776,7 @@ async fn run(
         awaited: VecDeque::new(),
         tickets: 0,
     };
-    let held = placed
-        .lanes
-        .as_ref()
-        .map(|lanes| lanes.held(handed_stream(&event)));
+    let held = placed.lanes.as_ref().map(Lanes::held);
     let streams = http::Streams::default();
     let mut fuel = None;
     let let_go = LetGo::default();
@@ -1001,14 +981,14 @@ fn in_flight() -> usize {
 pub(crate) fn serve_lanes(
     served: &Arc<Served>,
     placed: &Arc<Placed>,
-    mut arrivals: mpsc::Receiver<Event>,
+    mut arrivals: mpsc::Receiver<Arrival>,
 ) {
     let served = served.clone();
     let placed = Arc::downgrade(placed);
     let running = Arc::new(Semaphore::new(in_flight()));
     tokio::spawn(async move {
         let mut newest = served.newest.subscribe();
-        while let Some(event) = arrivals.recv().await {
+        while let Some(arrival) = arrivals.recv().await {
             let Ok(permit) = running.clone().acquire_owned().await else {
                 return;
             };
@@ -1025,11 +1005,25 @@ pub(crate) fn serve_lanes(
             let served = served.clone();
             let owned = placed.clone();
             placed.runs.start(async move {
-                logged(served, owned, event, head).await;
+                let ran = logged(served, owned.clone(), arrival.event, head);
+                if let Lived::Outlived = arrival.life.lived(ran).await {
+                    outlived(&owned.placement);
+                }
+                drop(arrival.custody);
                 drop(permit);
             });
         }
     });
+}
+
+fn outlived(placement: &Placement) {
+    tracing::info!(
+        target: TARGET,
+        event = "placed_run_outlived",
+        id = placement.id,
+        program = %placement.program,
+        "a placed program's run ended with the stream it was handed"
+    );
 }
 
 async fn proved(

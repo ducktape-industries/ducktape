@@ -1,6 +1,6 @@
-//! What halo needs from the medium under it: authenticated byte streams to and from members,
-//! datagrams, whether a key links now, and the lane ids a linked key told. Links (QUIC) is the real medium;
-//! the sim medium serves tests, with no peers.
+//! What halo needs from the medium under it: authenticated byte streams to and from members, each
+//! telling when its far end has gone, datagrams, whether a key links now, and the lane ids a linked
+//! key told. Links (QUIC) is the real medium; the sim medium serves tests, with no peers.
 
 use std::future::Future;
 
@@ -31,8 +31,13 @@ pub enum Error {
     Io(#[from] std::io::Error),
 }
 
+/// Ended once its far end lets it go before this end finishes it, or its link is lost.
+pub trait Ends {
+    fn ended(&self) -> impl Future<Output = ()> + Send + 'static;
+}
+
 pub trait Transport: Send + Sync + 'static {
-    type Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static;
+    type Stream: AsyncRead + AsyncWrite + Ends + Unpin + Send + 'static;
 
     fn connect(&self, to: &PublicKey) -> impl Future<Output = Result<Self::Stream, Error>> + Send;
 
