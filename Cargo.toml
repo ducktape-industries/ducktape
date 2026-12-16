@@ -200,6 +200,7 @@ programs-sdk = { package = "program", git = "duck://duckpond-725bcad1/forge/prog
 ducklink = { git = "duck://duckpond-725bcad1/forge/programs", rev = "ab1684d02808756a7449d6f5f52db65632382812" }
 gitcore = { git = "duck://duckpond-725bcad1/forge/programs", rev = "ab1684d02808756a7449d6f5f52db65632382812" }
 store = { git = "duck://duckpond-725bcad1/forge/programs", rev = "ab1684d02808756a7449d6f5f52db65632382812" }
+valset-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "18f67842e553325424dfb0b1f904951d2f161fd8" }
 identity-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "ab1684d02808756a7449d6f5f52db65632382812" }
 crosspond-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "ab1684d02808756a7449d6f5f52db65632382812" }
 halo-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "ab1684d02808756a7449d6f5f52db65632382812" }

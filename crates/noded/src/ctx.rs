@@ -288,6 +288,16 @@ impl<E: Context> Ctx<E> {
         crate::crosspond::rows(&self.daemon.crosspond, &serving, &place_of, asked).await
     }
 
+    pub(crate) async fn prove_protocol(
+        &self,
+        at: crate::wire::ProtocolAt,
+    ) -> Result<Option<crate::wire::ProtocolProof>> {
+        if at.network != self.daemon.descriptor.network {
+            return Ok(None);
+        }
+        self.daemon.history.protocol_at(at).await
+    }
+
     pub(crate) async fn prove_pinned(&self, asked: crate::wire::PinnedProve) -> PinnedProof {
         let close = self.daemon.current.pins.close(asked.pin)?;
         let serving = |program: &str| self.view.sync().serving(program).cloned();

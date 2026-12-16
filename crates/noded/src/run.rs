@@ -945,6 +945,21 @@ async fn start<E: Context>(
         Some(consensus) => consensus.anchors.anchor(tip).await,
         None => None,
     };
+    let anchors = consensus
+        .as_ref()
+        .map(|consensus| consensus.anchors.clone());
+    if let Some(anchors) = anchors {
+        if daemon.network.closes_an_epoch(tip.height) {
+            daemon
+                .history
+                .protocol_close(&node, &daemon.network, &descriptor)?
+                .await?;
+        }
+        daemon
+            .history
+            .recover_protocol(&anchors, tip.height)
+            .await?;
+    }
     published(&node, &daemon, anchor);
     if let Some(head) = daemon.head(tip.height).await? {
         daemon.opened(head);
@@ -2274,6 +2289,13 @@ async fn applied<E: Context>(
     let opens_an_epoch = !replayed && closes;
     let linked = node.host().role(role::CROSSPOND).is_ok();
     let state_view = viewed(node, daemon, anchor.clone());
+    let protocol_close = consenting && closes && node.tip()?.height == block.height;
+    if protocol_close {
+        daemon
+            .history
+            .protocol_close(node, &daemon.network, &daemon.descriptor)?
+            .await?;
+    }
     if closes && linked {
         record_close(daemon, node, block.height, state_view.clone())?;
     }
@@ -2289,6 +2311,12 @@ async fn applied<E: Context>(
         record_opening(daemon, node, block, carried, finalization.as_ref())?;
     }
     if opening {
+        if consenting {
+            daemon
+                .history
+                .protocol_opening(block, finalization.as_ref())
+                .await?;
+        }
         serve_close(daemon, node, closed.take(), block, finalization.as_ref());
     }
     let id = block.digest();

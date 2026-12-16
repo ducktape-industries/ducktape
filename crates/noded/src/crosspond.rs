@@ -100,7 +100,11 @@ impl<V> Closes<V> {
         })
     }
 
-    fn snapshot<E: Context>(node: &Node<E>, network: &Network, height: u64) -> Result<Closed> {
+    pub(crate) fn snapshot<E: Context>(
+        node: &Node<E>,
+        network: &Network,
+        height: u64,
+    ) -> Result<Closed> {
         let epoch = network.epoch_after(height);
         let store = node.host().store();
         let programs = store.roots().map_err(host::Error::from)?;
@@ -331,22 +335,50 @@ pub enum Unbuilt {
     State(#[from] state::Error),
 }
 
+#[derive(BorshDeserialize, BorshSerialize)]
+pub(crate) struct Witness {
+    roots: Vec<(u32, ProgramRoot)>,
+    roots_proof: Vec<u8>,
+    validators: Vec<Vec<u8>>,
+    validators_proof: StateProof,
+}
+
+impl Witness {
+    pub(crate) fn header(self, block: Vec<u8>, certificate: Vec<u8>) -> Header {
+        Header {
+            kind: CertificateKind::Ed25519SimplexFinalize,
+            block,
+            certificate,
+            roots: self.roots,
+            roots_proof: self.roots_proof,
+            validators: self.validators,
+            validators_proof: self.validators_proof,
+        }
+    }
+}
+
 pub async fn header_of<E: Context>(
     serving: &impl Fn(&str) -> Option<Arc<Serving<E>>>,
     closed: &Closed,
     opened: &Opened,
     program: &str,
 ) -> std::result::Result<Header, Unbuilt> {
+    let witness = witness(serving, closed, program).await?;
+    Ok(witness.header(opened.block.clone(), opened.certificate.clone()))
+}
+
+pub(crate) async fn witness<E: Context>(
+    serving: &impl Fn(&str) -> Option<Arc<Serving<E>>>,
+    closed: &Closed,
+    program: &str,
+) -> std::result::Result<Witness, Unbuilt> {
     let (roots, roots_proof) =
         light::roots::open(&closed.programs()?, &[host::NETWORK, program])
             .ok_or_else(|| Unbuilt::Unrooted(closed.height, program.to_owned()))?;
     let key = host::epoch_validators(closed.epoch);
     let value = abi::encode(&closed.validators);
     let OpProof { location, proof } = prove(serving, closed, host::NETWORK, &key, &value).await?;
-    Ok(Header {
-        kind: CertificateKind::Ed25519SimplexFinalize,
-        block: opened.block.clone(),
-        certificate: opened.certificate.clone(),
+    Ok(Witness {
         roots,
         roots_proof,
         validators: closed.validators.clone(),
@@ -422,7 +454,7 @@ fn found(read: RowAt) -> light::Found {
     }
 }
 
-async fn prove<E: Context>(
+pub(crate) async fn prove<E: Context>(
     serving: &impl Fn(&str) -> Option<Arc<Serving<E>>>,
     closed: &Closed,
     program: &str,

@@ -2,6 +2,8 @@
 // epoch-close and epoch-opening records, which the window keeps. The writer writes the blocks; the
 // writer and the crosspond relay prune the records. A read drops the store's lock before any I/O.
 
+mod protocol;
+
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;

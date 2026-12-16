@@ -30,6 +30,7 @@ hex = "0.4"
 identity-contract = { workspace = true }
 keyscheme = { workspace = true }
 light = { workspace = true }
+valset-contract = { workspace = true }
 live-wire = { workspace = true }
 http-body = "1"
 http-body-util = "0.1"
