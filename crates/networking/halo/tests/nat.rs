@@ -91,12 +91,13 @@ impl Reach for Caller {
         let server = self.web.served.lock().unwrap().get(https).cloned();
         self.web.relays.send_modify(|attempts| *attempts += 1);
         let web = self.web.clone();
+        let public = self.public;
         Box::pin(async move {
             let server = server.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
             let (near, far) = Pipe::pair();
             let far = counted(far, &web);
             tokio::spawn(async move {
-                let _ = server.relayed(far).await;
+                let _ = server.relayed(far, Some(public)).await;
             });
             Ok(counted(near, &web))
         })

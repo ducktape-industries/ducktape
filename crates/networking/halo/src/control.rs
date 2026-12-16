@@ -1,6 +1,7 @@
-//! What two linked members say below the lanes, on one unidirectional stream each way per
-//! connection: where each is reached directly, and the same passed on for a member they do not
-//! share a link with (`reply` asks for one answer); and to a peer, the ids this node's lanes take.
+//! What two linked keys say below the lanes, one stream each way: where each is reached, the
+//! same passed on for a key they do not
+//! share a link with (`reply` asks for one answer); the ids this node's lanes take; and where a
+//! direct link sees the other end.
 
 use std::io;
 use std::net::SocketAddr;
@@ -27,6 +28,9 @@ pub(crate) enum Said {
     },
     Lanes {
         lanes: Vec<(String, u8)>,
+    },
+    Seen {
+        addr: String,
     },
 }
 
@@ -105,6 +109,9 @@ mod tests {
             },
             Said::Lanes {
                 lanes: vec![("ducktape/live".into(), 3)],
+            },
+            Said::Seen {
+                addr: "203.0.113.7:40000".into(),
             },
         ];
         let mut wire = Vec::new();

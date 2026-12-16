@@ -21,7 +21,7 @@ mod traffic;
 pub mod transport;
 pub use traffic::{Traffic, TrafficKey, TrafficPage, TrafficRow};
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use commonware_cryptography::Signer as _;
@@ -208,8 +208,12 @@ impl Halo {
         self.links.reached_at()
     }
 
-    pub async fn relayed(&self, pipe: Pipe) -> Result<PublicKey, quic::Error> {
-        self.links.relayed(pipe).await
+    pub async fn relayed(
+        &self,
+        pipe: Pipe,
+        from: Option<IpAddr>,
+    ) -> Result<PublicKey, quic::Error> {
+        self.links.relayed(pipe, from).await
     }
 
     pub fn members(&self) -> &Arc<Members> {

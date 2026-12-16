@@ -2059,8 +2059,13 @@ async fn live_socket<E: Context>(ctx: Ctx<E>, upgrade: WebSocketUpgrade) -> Resp
     crate::live::ws_upgrade(upgrade).on_upgrade(move |socket| live.serve_ws(socket))
 }
 
-async fn halo_relay<E: Context>(ctx: Ctx<E>, upgrade: WebSocketUpgrade) -> Response {
-    ctx.halo().relaying().upgraded(upgrade)
+async fn halo_relay<E: Context>(
+    ctx: Ctx<E>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    let from = peer.ip().to_canonical();
+    ctx.halo().relaying().upgraded(upgrade, Some(from))
 }
 
 const CLIENT_IP: &str = "cf-connecting-ip";

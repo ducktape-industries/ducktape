@@ -1,8 +1,8 @@
 //! The current member set halo seats and dials: each member's key, the halo address it
 //! registered on the chain if it has one, the HTTPS address it serves if any, and whether it votes;
-//! and the peers, members of linked networks halo dials for lanes, which are no members here.
+//! the peers, members of linked networks halo dials for lanes; and the keys that linked in.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -20,6 +20,7 @@ pub struct Seat {
 pub struct Members {
     seats: RwLock<HashMap<PublicKey, Seat>>,
     peers: RwLock<HashMap<PublicKey, Peered>>,
+    linked: RwLock<HashSet<PublicKey>>,
     holders: AtomicU64,
 }
 
@@ -110,8 +111,26 @@ impl Members {
         self.peers().contains_key(key)
     }
 
-    pub fn dialable(&self, key: &PublicKey) -> bool {
+    fn linked(&self) -> std::sync::RwLockWriteGuard<'_, HashSet<PublicKey>> {
+        self.linked
+            .write()
+            .expect("the seats lock is never poisoned")
+    }
+
+    pub fn kept(&self, key: &PublicKey) -> bool {
         self.seated(key) || self.peered(key)
+    }
+
+    pub fn link(&self, key: &PublicKey) -> bool {
+        !self.kept(key) && self.linked().insert(key.clone())
+    }
+
+    pub fn unlink(&self, key: &PublicKey) -> bool {
+        self.linked().remove(key)
+    }
+
+    pub fn dialable(&self, key: &PublicKey) -> bool {
+        self.kept(key) || self.linked().contains(key)
     }
 
     pub fn validator(&self, key: &PublicKey) -> bool {
@@ -313,6 +332,20 @@ mod tests {
                 .contains(&key(7))
         );
         assert!(!members.peered(&key(1)) && members.dialable(&key(1)));
+    }
+
+    #[test]
+    fn a_key_that_links_in_is_dialable_until_its_link_ends_and_is_never_kept() {
+        let members = Members::default();
+        members.seat([seat(0, true)]);
+        assert!(members.link(&key(7)));
+        assert!(members.dialable(&key(7)) && !members.kept(&key(7)));
+        assert!(
+            !members.link(&key(0)),
+            "a seated key is kept, not linked in"
+        );
+        assert!(members.unlink(&key(7)));
+        assert!(!members.dialable(&key(7)));
     }
 
     #[test]

@@ -2,12 +2,12 @@
 //! that reach a member over HTTPS alone.
 
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{ConnectInfo, State};
 use axum::response::Response;
 use axum::routing::get;
 use bytes::Bytes;
@@ -45,12 +45,12 @@ impl Relaying {
         axum::serve(listener, app).await
     }
 
-    pub fn upgraded(self, upgrade: WebSocketUpgrade) -> Response {
-        upgrade.on_upgrade(move |socket| self.relayed(socket))
+    pub fn upgraded(self, upgrade: WebSocketUpgrade, from: Option<IpAddr>) -> Response {
+        upgrade.on_upgrade(move |socket| self.relayed(socket, from))
     }
 
-    async fn relayed(self, socket: WebSocket) {
-        if let Err(error) = self.links.relayed(piped(socket)).await {
+    async fn relayed(self, socket: WebSocket, from: Option<IpAddr>) {
+        if let Err(error) = self.links.relayed(piped(socket), from).await {
             tracing::debug!(
                 target: "ducktape::halo",
                 %error,
@@ -61,8 +61,12 @@ impl Relaying {
     }
 }
 
-async fn upgraded(State(relaying): State<Relaying>, upgrade: WebSocketUpgrade) -> Response {
-    relaying.upgraded(upgrade)
+async fn upgraded(
+    State(relaying): State<Relaying>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    relaying.upgraded(upgrade, Some(peer.ip().to_canonical()))
 }
 
 fn piped(socket: WebSocket) -> Pipe {

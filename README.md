@@ -1136,14 +1136,19 @@ open streams and send datagrams on the lanes the node serves capped below
 `Critical`, at no higher a class than that cap. A lane capped `Critical`
 (`ducktape/blobs`, what validators fetch the blocks they execute over) takes
 seated members alone; a joiner syncs by proof, not over it. Its authority comes
-from what it signs, never from the link. The node dials, relays to and
-introduces seated members alone. It opens streams and sends datagrams to
+from what it signs, never from the link. The node keeps a link to seated members
+and to a linked network's peers, dialing each again when its link drops. It opens streams and sends datagrams to
 seated members, and on a lane capped below `Critical` also to a linked
 network's peer or to an unseated key while that key holds a link to it, at
 the lane id the key told it, so a node behind NAT is reached over the link
-it dialed. It ignores
-the addresses an unseated key tells it, tells its own reached address only to
-seated members, and forgets an unseated key once its last connection ends. A
+it dialed. It takes
+the address any linked key tells it and tells every linked key its own, dials
+a key it does not keep only while that key holds a link and only at the IP
+the key's WebSocket came from, and forgets an unseated key once its last
+connection ends. It passes an introduction on only from a key that holds a
+link to it and only to a key it keeps or that holds a link, and drops it when
+the asker's last link ends; an introduction naming no address takes back the
+one before it. A
 membership move closes the node's links to each member it unseats before it
 returns, so whatever reconciles on the move reads them gone, and a link the
 node dialed to a key unseated meanwhile is closed as it arrives. On
@@ -1163,13 +1168,24 @@ at `/v1/halo` there and runs the same QUIC inside it, with the same node-key
 admission and lanes. Over that link each side tells the other where it is
 reached directly: the IP `GET /v1/seen` answered (Cloudflare's
 `CF-Connecting-IP` when the request carries it, else the TCP peer) with the
-port it bound. Both then dial those addresses at once, which most home
+port it bound. Once a direct link is up each end says the address it sees the
+other at, and a node tells what its open direct links see in place of that guess, each
+counted until that link ends: an
+IP they see at two ports is told to no one, and an address seen from inside a
+private network is not counted. Both then dial those addresses at once, which most home
 routers let through, so a node behind a router or a tunnel needs no port
 forward. The direct link is preferred, and the relayed one closes once it is
 up. Behind a router that maps each remote apart (symmetric or carrier-grade
-NAT) the punch fails and halo stays on the relayed link. Two members with no
-`ws://` or `wss://` address learn where the other is reached from a member
-both are linked to. A member tells its address only to seated members.
+NAT) the punch fails and halo stays on the relayed link. Two keys with no
+`ws://` or `wss://` address that keep a link to each other, members or peers of
+a linked network, learn where the other is reached from a key both keep a link
+to. A node tells its address to every key linked to it, seated or not, and
+dials a key it does not keep only at the IP that key's WebSocket came from.
+That IP is the socket's own peer, never a header: a node whose WebSocket
+arrives through a proxy or a tunnel sees the proxy there, so a key it does not
+keep stays on the relayed link, while the keys it keeps punch through as
+before. A key asked to answer an introduction answers each ask afresh, whether
+or not its address moved.
 The `/v1/seen` answer is not authenticated: someone on the path can rewrite
 it, and the member then tells a wrong address. That costs reachability, not
 data. Its members' direct dials miss and it stays on the relayed link, while
