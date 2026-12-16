@@ -148,3 +148,28 @@ fn shell_is_the_grant_that_reaches_anywhere() {
         Reach::Anywhere
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_confined_file_child_starts_from_the_image_shown_to_confined_runs_not_the_halos_proc_link() {
+    let (dir, logs) = (folder(), folder());
+    let scope = Scope {
+        folder: "21".into(),
+        opened: Vec::new(),
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut child = file_child(dir.path(), logs.path(), &scope, "--list").unwrap();
+        let listed = child.output().await.unwrap();
+        let said = String::from_utf8_lossy(&listed.stderr);
+        assert!(listed.status.success(), "{said}");
+        let shell = scoped(dir.path(), logs.path(), &scope).unwrap();
+        let linked = keep::own_image().unwrap();
+        let mut from_link = shell.answering(&linked, "--list").unwrap();
+        let refused = from_link.spawn().unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::PermissionDenied, "{refused}");
+    });
+}

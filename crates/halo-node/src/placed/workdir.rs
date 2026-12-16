@@ -16,8 +16,10 @@ use abi::{Refusal, reason};
 use ignore::WalkBuilder;
 use ignore::overrides::OverrideBuilder;
 use tokio::io::AsyncWriteExt as _;
+use tokio::process::Command;
 
-use super::scope::within;
+use super::compute::keep;
+use super::scope::scoped;
 use super::secrets::SECRETS;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -288,6 +290,12 @@ pub fn answer_confined() -> Result<(), String> {
         .map_err(|error| format!("the file answer was not sent: {error}"))
 }
 
+fn file_child(dir: &Path, logs: &Path, scope: &Scope, verb: &str) -> Result<Command, Refusal> {
+    let scoped = scoped(dir, logs, scope)?;
+    let image = keep::image_shown(dir).map_err(failed)?;
+    scoped.answering(&image, verb)
+}
+
 async fn confined_asked(
     dir: PathBuf,
     logs: PathBuf,
@@ -295,10 +303,9 @@ async fn confined_asked(
     id: u64,
     ask: WorkdirAsk,
 ) -> Result<Vec<u8>, Refusal> {
-    let scoped = within(dir, logs, scope).await?;
-    let exe = super::compute::keep::own_image()
-        .map_err(|error| failed(format!("this program is not found: {error}")))?;
-    let mut command = scoped.answering(&exe, FILE_CHILD)?;
+    let made =
+        tokio::task::spawn_blocking(move || file_child(&dir, &logs, &scope, FILE_CHILD)).await;
+    let mut command = made.map_err(|error| failed(error.to_string()))??;
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
