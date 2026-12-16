@@ -316,6 +316,7 @@ mod tests {
             peers: vec!["127.0.0.1:9100".to_owned()],
             owner: 7,
             accepts: None,
+            opens: Vec::new(),
         }
     }
 

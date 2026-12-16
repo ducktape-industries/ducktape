@@ -1165,6 +1165,7 @@ mod current_tests {
                 &compute::ready::Readiness::Ready {
                     xcode: None,
                     runs: None,
+                    opened: Vec::new(),
                 },
                 &None
             ),
@@ -1190,6 +1191,7 @@ mod current_tests {
         let ready = compute::ready::Readiness::Ready {
             xcode: None,
             runs: None,
+            opened: Vec::new(),
         };
         assert_eq!(
             grants_served(all.clone(), &ready, &None),

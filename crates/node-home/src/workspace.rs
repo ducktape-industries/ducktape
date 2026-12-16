@@ -61,6 +61,8 @@ pub struct HaloNode {
     pub owner: u64,
     #[serde(default)]
     pub accepts: Option<Vec<String>>,
+    #[serde(default)]
+    pub opens: Vec<String>,
 }
 
 impl HaloNode {
@@ -78,8 +80,20 @@ impl HaloNode {
             }
             None => String::new(),
         };
+        let opens = match self.opens.is_empty() {
+            true => String::new(),
+            false => {
+                let named = self
+                    .opens
+                    .iter()
+                    .cloned()
+                    .map(toml::Value::String)
+                    .collect();
+                format!("opens = {}\n", toml::Value::Array(named))
+            }
+        };
         format!(
-            "chain_id = {}\npeers = {}\nowner = {}\n{accepts}",
+            "chain_id = {}\npeers = {}\nowner = {}\n{accepts}{opens}",
             toml::Value::String(self.chain_id.clone()),
             toml::Value::Array(peers),
             self.owner,
@@ -480,6 +494,7 @@ mod tests {
             peers: vec!["duckpond.ducktape.industries:9100".to_owned()],
             owner: 15,
             accepts: Some(vec!["http".to_owned(), "submit".to_owned()]),
+            opens: vec!["/private/var/folders/ab/cdef".to_owned()],
         };
         workspace.join_as_halo_node(&written).unwrap();
         assert!(dir.path().join(HALO_NODE).exists());

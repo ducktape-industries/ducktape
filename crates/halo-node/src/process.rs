@@ -32,6 +32,10 @@ impl Bootstrap {
             return Err("no owner: give --owner or write owner in halo-node.toml".to_owned());
         };
         let accepts = kept.as_ref().and_then(|kept| kept.accepts.clone());
+        let opens = kept
+            .as_ref()
+            .map(|kept| kept.opens.clone())
+            .unwrap_or_default();
         let peers = self
             .peers
             .clone()
@@ -42,6 +46,7 @@ impl Bootstrap {
             peers,
             owner,
             accepts,
+            opens,
         })
     }
 }

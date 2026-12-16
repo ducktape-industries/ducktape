@@ -814,7 +814,8 @@ pub mod role {
         pub enum Capability {
             Http = 0,
             Secrets = 1,
-            /// Runs sandboxed in the placement's folder (`ProcessAsk::Confined`).
+            /// Runs sandboxed in the placement's folder and the folders the computer's operator
+            /// opens to runs (`ProcessAsk::Confined`).
             Process = 2,
             /// Reads and writes files inside the placement's folder, its secrets left out.
             Workdir = 3,

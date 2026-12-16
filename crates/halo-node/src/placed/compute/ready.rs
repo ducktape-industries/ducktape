@@ -1,6 +1,6 @@
 //! Whether this computer runs confined work, read once as its halo starts: on Linux bwrap that
 //! gives a run its own /proc and the halo a cgroup apart from its runs', on macOS Seatbelt and
-//! any Xcode it finds; on both git.
+//! any Xcode it finds; on both git, and the folders its operator opens to every run.
 use std::path::{Path, PathBuf};
 
 use super::{System, backend, wrap};
@@ -9,6 +9,7 @@ pub struct Found {
     pub confiner: Result<Option<PathBuf>, String>,
     pub git: bool,
     pub xcode: Option<Xcode>,
+    pub opened: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,6 +23,7 @@ pub enum Readiness {
     Ready {
         xcode: Option<Xcode>,
         runs: Option<PathBuf>,
+        opened: Vec<PathBuf>,
     },
     Refused(String),
 }
@@ -38,7 +40,7 @@ impl Readiness {
 const UNCONFINED: &str = "confined runs need Linux or macOS, where each run's folder is private and \
                           its keeper can stop its process group";
 
-pub async fn checked() -> Readiness {
+pub async fn checked(opened: Vec<PathBuf>) -> Readiness {
     let (confiner, xcode) = match System::THIS {
         System::Linux => (bubblewrap().await, None),
         System::Mac => (seatbelt().map(|()| None), xcode().await),
@@ -48,6 +50,7 @@ pub async fn checked() -> Readiness {
         confiner,
         git: backend::on_path("git").is_some(),
         xcode,
+        opened,
     };
     verdict(found)
 }
@@ -137,6 +140,7 @@ pub fn verdict(found: Found) -> Readiness {
         confiner,
         git,
         xcode,
+        opened,
     } = found;
     let mut missing = Vec::new();
     let runs = confiner.unwrap_or_else(|why| {
@@ -147,7 +151,11 @@ pub fn verdict(found: Found) -> Readiness {
         missing.push("git is not on this computer's PATH".to_owned());
     }
     match missing.is_empty() {
-        true => Readiness::Ready { xcode, runs },
+        true => Readiness::Ready {
+            xcode,
+            runs,
+            opened,
+        },
         false => Readiness::Refused(missing.join("; ")),
     }
 }
@@ -161,12 +169,13 @@ mod tests {
             confiner: Ok(None),
             git: true,
             xcode: None,
+            opened: Vec::new(),
         }
     }
 
     #[test]
     fn a_computer_missing_anything_a_run_needs_runs_none_and_names_each_missing() {
-        let Readiness::Ready { xcode, runs } = verdict(ready()) else {
+        let Readiness::Ready { xcode, runs, .. } = verdict(ready()) else {
             panic!("a computer holding all a run needs is ready");
         };
         assert_eq!((xcode, runs), (None, None));
@@ -195,6 +204,23 @@ mod tests {
         let refused = verdict(unconfined);
         let why = refused.refused().unwrap();
         assert!(why.contains("sandbox-exec"), "{why}");
+    }
+
+    #[test]
+    fn a_ready_computer_hands_its_runs_the_folders_its_operator_opens() {
+        let Readiness::Ready { opened, .. } = verdict(ready()) else {
+            panic!("a computer holding all a run needs is ready");
+        };
+        assert_eq!(opened, Vec::<PathBuf>::new());
+        let folder = PathBuf::from("/private/var/folders/ab/cdef");
+        let shared = Found {
+            opened: vec![folder.clone()],
+            ..ready()
+        };
+        let Readiness::Ready { opened, .. } = verdict(shared) else {
+            panic!("a computer whose operator opens a folder is ready");
+        };
+        assert_eq!(opened, [folder]);
     }
 
     #[test]

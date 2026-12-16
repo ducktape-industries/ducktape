@@ -860,8 +860,12 @@ impl Processes {
         talk: Talk,
         confined: Confined,
     ) -> Result<Started, Refusal> {
-        let (xcode, runs) = match &self.0.ready {
-            Readiness::Ready { xcode, runs } => (xcode.clone(), runs.clone()),
+        let (xcode, runs, opened) = match &self.0.ready {
+            Readiness::Ready {
+                xcode,
+                runs,
+                opened,
+            } => (xcode.clone(), runs.clone(), opened.clone()),
             Readiness::Refused(why) => {
                 return Err(failed(format!(
                     "this computer runs no confined work: {why}"
@@ -887,6 +891,7 @@ impl Processes {
             root,
             cache: Some(cache),
             confined,
+            opened,
             xcode,
             runs,
         };
@@ -1039,7 +1044,12 @@ impl Processes {
         if let Some(held) = self.held(service, name) {
             return Ok(Some(held));
         }
-        let Readiness::Ready { xcode, runs } = &self.0.ready else {
+        let Readiness::Ready {
+            xcode,
+            runs,
+            opened,
+        } = &self.0.ready
+        else {
             return Ok(None);
         };
         let root = dir.join(COMPUTE);
@@ -1065,6 +1075,7 @@ impl Processes {
             root,
             cache: Some(cache),
             confined: found.confined,
+            opened: opened.clone(),
             xcode: xcode.clone(),
             runs: runs.clone(),
         };

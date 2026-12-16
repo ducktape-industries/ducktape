@@ -8,6 +8,7 @@ fn ready() -> Readiness {
     Readiness::Ready {
         xcode: None,
         runs: None,
+        opened: Vec::new(),
     }
 }
 

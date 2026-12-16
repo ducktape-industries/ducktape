@@ -8,6 +8,7 @@ fn saved() -> HaloNode {
         owner: 7,
         peers: Vec::new(),
         accepts: Some(Vec::new()),
+        opens: Vec::new(),
     }
 }
 

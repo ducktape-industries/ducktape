@@ -36,6 +36,7 @@ impl System {
 
 pub(crate) struct Machine {
     pub(crate) read: Vec<std::path::PathBuf>,
+    pub(crate) opened: Vec<std::path::PathBuf>,
     pub(crate) connect: Option<Vec<u16>>,
     pub(crate) toolchains: std::collections::BTreeMap<String, std::path::PathBuf>,
     pub(crate) helper: std::path::PathBuf,

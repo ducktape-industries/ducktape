@@ -88,6 +88,7 @@ async fn join(
         peers,
         owner,
         accepts: None,
+        opens: Vec::new(),
     };
     workspace.set_up_light(&light)?;
     workspace.join_as_halo_node(&halo_node)?;

@@ -1365,15 +1365,22 @@ is not a sweep of the account or of processes that left the group. When the
 keeper signals the end of the run, log capture drains the bytes queued when it
 hears that signal, without waiting for such a process to close an output pipe.
 
-On macOS, runs and the host's other applications have the same OS user temp
-and cache locations. Compute does not add those locations to the sandbox's
-read or write rules, or remove them at the end of a run. The run gets its
-own `tmp` path as `DIRHELPER_USER_DIR_SUFFIX`. Darwin cannot use that
-subdirectory under the account's temp folder, so its temp lookup uses
-`TMPDIR`. This also covers Foundation clients such as XcodeGen. The
-account cache lookup can fail; Xcode then reports using `NSCachesDirectory`.
-The offer's `read` folders are visible to every run it accepts; keep
-private data out of them.
+A run writes only its own `work`, `out` and `tmp` folders and its cache line,
+and the folders its computer's operator opens to runs, which it also reads:
+`opens` in the halo's `halo-node.toml`, a list of absolute paths the halo
+reads as it starts and adds to the confinement of every run it starts. No
+placed program names them, a file that lists none opens none, and one that
+lists a path that is not absolute stops the halo as it starts. On macOS, runs
+and the host's other applications have the same OS user temp and cache
+locations (`getconf
+DARWIN_USER_TEMP_DIR` and `DARWIN_USER_CACHE_DIR`). The account fixes them,
+and no environment variable moves them for Apple's own tools: Foundation and
+Xcode write there whatever `TMPDIR` says, so a run that archives with Xcode
+fails on a computer whose operator has not opened them. An operator who opens
+them shares them: every run the halo starts reads and writes what the
+account's other programs and other runs keep there, and the halo does not
+clean them at the end of a run. The offer's `read` folders are visible to every run it
+accepts; keep private data out of them.
 
 The host runs each run in a folder of its own under the placement's folder
 (`compute/runs`, which it clears before the first run it starts, so a folder a
@@ -1478,7 +1485,7 @@ profile allowing `userns`, as bubblewrap's has. Without pasta a run shares the
 host's network and binds nothing.
 
 A run's environment is only `OUT`, `WORK`, `CACHE`, `TMPDIR` and `HOME` (both
-its `tmp`), `RES_OPTIONS=use-vc`, on macOS `DIRHELPER_USER_DIR_SUFFIX`,
+its `tmp`), `RES_OPTIONS=use-vc`, on macOS
 `DEVELOPER_DIR` and `SDKROOT`, its toolchain's and the workload's `env`,
 with `OUT`, `WORK` and `CACHE` set after the workload's values. A macOS
 halo asks

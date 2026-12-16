@@ -36,8 +36,28 @@ fn bare_launch_keeps_the_confined_command_and_grants_only_the_runs_own_writes() 
     for name in ["HOME", "TMPDIR"] {
         assert_eq!(env[std::ffi::OsStr::new(name)], Some(tmp.as_os_str()));
     }
-    let suffix = env.get(std::ffi::OsStr::new("DIRHELPER_USER_DIR_SUFFIX"));
-    let expected = cfg!(target_os = "macos").then_some(tmp.as_os_str());
-    assert_eq!(suffix.copied().flatten(), expected);
+    assert!(!env.contains_key(std::ffi::OsStr::new("DIRHELPER_USER_DIR_SUFFIX")));
     assert_eq!(env[std::ffi::OsStr::new("CACHE")], Some(cache.as_os_str()));
+}
+
+#[test]
+fn bare_launch_grants_the_folders_the_computers_operator_opens_to_read_and_write() {
+    const OPENED: &str = "/private/var/folders/ab/cdef";
+    let root = tempfile::tempdir().unwrap();
+    let machine = Machine {
+        opened: vec![PathBuf::from(OPENED)],
+        ..shell_machine(root.path())
+    };
+    let run = &root.path().join("build");
+    let cache = Path::new("/cache/entry");
+    let task = workload(&["/bin/sh", "-c", "true"]);
+    let wrapping = Wrapping::Bare { cache: Some(cache) };
+    launch(&machine, run, &task, wrapping, |rules, program, args| {
+        assert!(rules.read.contains(&PathBuf::from(OPENED)));
+        assert!(rules.write.contains(&PathBuf::from(OPENED)));
+        let mut confined = Command::new("confiner");
+        confined.arg(program).args(args);
+        Ok(confined)
+    })
+    .unwrap();
 }

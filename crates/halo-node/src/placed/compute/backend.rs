@@ -1226,8 +1226,6 @@ fn prepared(
         .split_first()
         .ok_or("the workload names no command")?;
     env.push(("HOME".into(), tmp.clone()));
-    #[cfg(target_os = "macos")]
-    env.push(("DIRHELPER_USER_DIR_SUFFIX".into(), tmp.clone()));
     env.push(("TMPDIR".into(), tmp));
     env.push(("RES_OPTIONS".into(), "use-vc".into()));
     if let Some(xcode) = xcode {
@@ -1256,6 +1254,7 @@ fn rules(
     toolchain: Option<&Path>,
 ) -> sandbox::Rules {
     let mut read = machine.read.clone();
+    read.extend(machine.opened.iter().cloned());
     read.extend(toolchain.map(Path::to_path_buf));
     read.push(helper.to_path_buf());
     read.extend(std::fs::canonicalize(helper).ok());
@@ -1263,6 +1262,7 @@ fn rules(
     let parts = ["work", "out", "tmp"];
     let mut write: Vec<PathBuf> = parts.iter().map(|part| dir.join(part)).collect();
     write.push(cache.to_path_buf());
+    write.extend(machine.opened.iter().cloned());
     let devices = WRITE_DEVICES.iter().map(PathBuf::from);
     write.extend(devices.filter(|device| device.exists()));
     let connect = machine.connect.clone().unwrap_or_default();
@@ -1373,6 +1373,7 @@ pub(super) mod tests {
             .collect();
         Machine {
             read,
+            opened: Vec::new(),
             connect: None,
             toolchains: BTreeMap::new(),
             helper: helper(root, "0-0").unwrap(),

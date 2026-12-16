@@ -64,6 +64,19 @@ fn accepted(named: Option<&[String]>) -> Result<Vec<Capability>> {
     named.iter().map(grant).collect()
 }
 
+fn opened(named: &[String]) -> Result<Vec<std::path::PathBuf>> {
+    let folder = |name: &String| {
+        let path = std::path::PathBuf::from(name);
+        match path.is_absolute() {
+            true => Ok(path),
+            false => Err(Error::Setup(format!(
+                "halo-node.toml opens {name}, which is no absolute path"
+            ))),
+        }
+    };
+    named.iter().map(folder).collect()
+}
+
 pub struct Service {
     joined: HaloNode,
     local: Option<mesh::LocalRoute>,
@@ -148,7 +161,7 @@ pub async fn serve<E: commonware_runtime::Metrics>(
         .layer(node_home::cors());
     let serving = axum::serve(listener, app).into_future();
     let accepts = accepted(halo_node.accepts.as_deref())?;
-    let ready = placed::checked().await;
+    let ready = placed::checked(opened(&halo_node.opens)?).await;
     let host = light.map(|light| {
         placed::Host::new(
             placed::NodeApi {
