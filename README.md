@@ -474,7 +474,16 @@ node, which hosts nothing. A founded node's founder halo key is
 keeps it under that folder instead. A node holding that key runs the founder
 halo itself, in its own process, from `<workspace>/halo`: once, it joins through
 the node with the account of the `operator` key as its owner, and after that it
-serves as it joined. The node's own `GET /v1/listed` waits until that halo is
+serves with the owner, peers and light trust it kept. On each start the node also
+hands its bound halo socket to that companion as a dial address for this run.
+A wildcard bind means loopback on the bound port, in the same address family.
+This works even when the validator has no public address. While that member is
+seated, its current socket takes precedence over the peer book's hints on each
+link and seating refresh. It neither publishes that route nor changes which
+validators the light node trusts. A separate
+`Join` still needs a validator address from the network.
+
+The node's own `GET /v1/listed` waits until that halo is
 listed and answers 200, or answers 503 with why it is not: the node holds no
 founder halo key, or the halo did not start. Once that halo has served, its end
 is the node's: the node stops with the halo's reason, so its service starts both
@@ -594,7 +603,12 @@ genesis never landed), and the genesis ends setup with the founding still open: 
 setup code, serves `POST /v1/setup` beside its API and runs the procedure again from a start that
 names the founding. The record keeps the sealed details and the founder's key and time;
 an older record keeps its original `Found` and is handed to its pack as `Start`. Opening the
-record sets `operator` before the founder halo starts. The pack can ask for `Recover`
+record sets `operator` before the founder halo starts. An interview gets its halo
+key then; a bundle keeps the key that received the sealed details. Before handing
+the running network and that halo key to the pack, the node waits for the same
+listing as `GET /v1/listed` or reports why the halo could not start. A request for
+the founder to own the halo suffices: the pack itself can ask the founder to claim
+it. The pack can ask for `Recover`
 when the team model or greeting fails on an existing network. Only that stop offers
 `Restart`, a sealed account (`AddModel`), or `OpenDesk` to end setup without the remaining
 steps. A general failure can be restarted but never offers the desk. Neither `Done` nor

@@ -2,13 +2,14 @@
 // through this node with the founder's account as its owner, served from a home this process holds,
 // answered at `/v1/listed`; once it has served, its end is the node's, as a halo's is its unit's.
 
-use std::net::{TcpListener, UdpSocket};
+use std::net::{SocketAddr, TcpListener, UdpSocket};
 use std::sync::Arc;
 
 use abi::carrier;
 use abi::chain::Layer;
 use axum::http::StatusCode;
 use commonware_cryptography::ed25519::PrivateKey;
+use halo_node::{LocalMember, Service};
 use node_client::Client;
 use node_home::{HaloNode, Hold, Holder, Settings, Workspace};
 use tokio::sync::watch;
@@ -82,18 +83,28 @@ pub(crate) fn before_starting(start: &Start) -> FounderHalo {
 
 struct Ready {
     home: Workspace,
-    halo_node: HaloNode,
+    service: Service,
     hold: Hold,
     http: TcpListener,
     udp: UdpSocket,
 }
 
-pub(crate) async fn running<E: Context>(daemon: Arc<Daemon<E>>, start: Start, node: String) {
+pub(crate) async fn running<E: Context>(
+    daemon: Arc<Daemon<E>>,
+    start: Start,
+    node: String,
+    bound: SocketAddr,
+) {
+    let member = LocalMember {
+        key: daemon.halo.me(),
+        network: &daemon.descriptor.network,
+        bound,
+    };
     let readied = match start {
         Start::Unkeyed => return,
         Start::Refused(why) => return refused(&why),
-        Start::Join { home, founder } => joined(home, &founder, node).await,
-        Start::Serve { home, halo_node } => held(home, halo_node),
+        Start::Join { home, founder } => joined(home, &founder, node, &member).await,
+        Start::Serve { home, halo_node } => held(home, halo_node, &member),
     };
     match readied {
         Ok(ready) => {
@@ -104,31 +115,42 @@ pub(crate) async fn running<E: Context>(daemon: Arc<Daemon<E>>, start: Start, no
     }
 }
 
-async fn joined(home: Workspace, founder: &[u8], node: String) -> Result<Ready> {
+async fn joined(
+    home: Workspace,
+    founder: &[u8],
+    node: String,
+    member: &LocalMember<'_>,
+) -> Result<Ready> {
     let hold = home.hold(Holder::Run)?;
     let key = home.identity()?;
-    let client = Client::new(node.clone()).asking_as(key.clone());
+    let client = Client::new(node).asking_as(key.clone());
     let owner = owner_of(&client, founder).await?;
-    let halo_node = halo_node::joined(&home, &key, node, owner, &hold)
+    let halo_node = member
+        .join(&home, &key, &client, owner, &hold)
         .await
         .map_err(halo_failed)?;
-    ready(home, halo_node, hold)
+    ready(home, halo_node, hold, member)
 }
 
-fn held(home: Workspace, halo_node: HaloNode) -> Result<Ready> {
+fn held(home: Workspace, halo_node: HaloNode, member: &LocalMember<'_>) -> Result<Ready> {
     let hold = home.hold(Holder::Run)?;
-    ready(home, halo_node, hold)
+    ready(home, halo_node, hold, member)
 }
 
-fn ready(home: Workspace, halo_node: HaloNode, hold: Hold) -> Result<Ready> {
+fn ready(
+    home: Workspace,
+    halo_node: HaloNode,
+    hold: Hold,
+    member: &LocalMember<'_>,
+) -> Result<Ready> {
     let (http, udp) = node_home::settle_sockets(&home, &Settings::default())?;
-    let (http, udp) = (TcpListener::bind(http)?, UdpSocket::bind(udp)?);
+    let (service, udp) = member.alongside(halo_node, udp);
     Ok(Ready {
         home,
-        halo_node,
+        service,
         hold,
-        http,
-        udp,
+        http: TcpListener::bind(http)?,
+        udp: UdpSocket::bind(udp)?,
     })
 }
 
@@ -150,7 +172,7 @@ async fn owner_of(client: &Client, founder: &[u8]) -> Result<u64> {
 async fn served<E: Context>(daemon: &Daemon<E>, ready: Ready) -> Result<()> {
     let Ready {
         home,
-        halo_node,
+        service,
         hold,
         http,
         udp,
@@ -160,7 +182,7 @@ async fn served<E: Context>(daemon: &Daemon<E>, ready: Ready) -> Result<()> {
     let serving = halo_node::serve(
         &context,
         home,
-        halo_node,
+        service,
         http,
         None,
         udp,
@@ -176,6 +198,11 @@ async fn served<E: Context>(daemon: &Daemon<E>, ready: Ready) -> Result<()> {
     };
     if heard {
         listed_now(daemon);
+    } else {
+        let why = "the founder halo hosts no placements, so it cannot register";
+        daemon
+            .founder_halo
+            .send_replace(FounderHalo::Stopped(why.into()));
     }
     serving.await.map_err(halo_failed)
 }
@@ -238,27 +265,40 @@ fn halo_failed(error: halo_node::Error) -> Error {
     Error::Setup(error.to_string())
 }
 
-pub(crate) async fn answered(
-    mut founder_halo: watch::Receiver<FounderHalo>,
-) -> (StatusCode, String) {
-    let settled = founder_halo
-        .wait_for(|halo| *halo != FounderHalo::Unlisted)
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct NotListed(pub(crate) String);
+
+pub(crate) async fn listed(
+    mut halo: watch::Receiver<FounderHalo>,
+) -> std::result::Result<(), NotListed> {
+    let settled = halo
+        .wait_for(|state| *state != FounderHalo::Unlisted)
         .await
-        .map(|halo| halo.clone());
-    match settled {
-        Ok(halo) => answer(halo),
-        Err(_) => (StatusCode::SERVICE_UNAVAILABLE, NODE_STOPPED.to_owned()),
+        .map_err(|_| NotListed(NODE_STOPPED.to_owned()))?;
+    settled.registration()
+}
+
+impl FounderHalo {
+    fn registration(&self) -> std::result::Result<(), NotListed> {
+        let why = match self {
+            Self::Listed => return Ok(()),
+            Self::Unkeyed => UNKEYED,
+            Self::Unlisted => NOT_YET,
+            Self::Stopped(why) | Self::Ended(why) => why,
+        };
+        Err(NotListed(why.to_owned()))
     }
 }
 
-fn answer(halo: FounderHalo) -> (StatusCode, String) {
-    match halo {
-        FounderHalo::Listed => (StatusCode::OK, "listed".to_owned()),
-        FounderHalo::Unkeyed => (StatusCode::SERVICE_UNAVAILABLE, UNKEYED.to_owned()),
-        FounderHalo::Unlisted => (StatusCode::SERVICE_UNAVAILABLE, NOT_YET.to_owned()),
-        FounderHalo::Stopped(why) | FounderHalo::Ended(why) => {
-            (StatusCode::SERVICE_UNAVAILABLE, why)
-        }
+pub(crate) async fn answered(halo: watch::Receiver<FounderHalo>) -> (StatusCode, String) {
+    answer(listed(halo).await)
+}
+
+fn answer(registration: std::result::Result<(), NotListed>) -> (StatusCode, String) {
+    match registration {
+        Ok(()) => (StatusCode::OK, "listed".to_owned()),
+        Err(NotListed(why)) => (StatusCode::SERVICE_UNAVAILABLE, why),
     }
 }
 
@@ -334,7 +374,7 @@ mod tests {
             .build()
             .unwrap();
         assert_eq!(runtime.block_on(ended_serving(receiver)), lost);
-        let answered = answer(FounderHalo::Ended(lost.to_owned()));
+        let answered = answer(FounderHalo::Ended(lost.to_owned()).registration());
         assert_eq!(
             answered,
             (axum::http::StatusCode::SERVICE_UNAVAILABLE, lost.to_owned())
@@ -343,17 +383,20 @@ mod tests {
 
     #[test]
     fn listed_answers_ok_and_every_other_state_answers_why_not() {
-        assert_eq!(answer(FounderHalo::Listed).0, axum::http::StatusCode::OK);
-        let stopped = answer(FounderHalo::Stopped("the halo could not bind".to_owned()));
         assert_eq!(
-            stopped,
+            answer(FounderHalo::Listed.registration()).0,
+            axum::http::StatusCode::OK
+        );
+        let stopped = FounderHalo::Stopped("the halo could not bind".to_owned());
+        assert_eq!(
+            answer(stopped.registration()),
             (
                 axum::http::StatusCode::SERVICE_UNAVAILABLE,
                 "the halo could not bind".to_owned()
             )
         );
         assert_eq!(
-            answer(FounderHalo::Unkeyed).0,
+            answer(FounderHalo::Unkeyed.registration()).0,
             axum::http::StatusCode::SERVICE_UNAVAILABLE
         );
     }

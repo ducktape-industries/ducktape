@@ -3,40 +3,74 @@
 //! seating and kept in its workspace, with the account that owns it.
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 
-use commonware_cryptography::ed25519::PrivateKey;
+use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use node_client::Client;
 use node_home::{HaloNode, Hold, Workspace};
 
-use crate::{Error, Result};
+use crate::{Error, Result, Service};
 
 pub async fn joined(
     workspace: &Workspace,
     key: &PrivateKey,
     node: String,
     owner: u64,
-    _hold: &Hold,
+    hold: &Hold,
 ) -> Result<HaloNode> {
-    let client = Client::new(node);
-    let status = client.status().await?;
-    let seating = node_client::seating(&client, key, &status).await?;
-    let peers: Vec<String> = seating
-        .seats
-        .iter()
-        .filter(|seat| seat.validator)
-        .flat_map(|seat| {
-            let halo = seat
-                .halo
-                .iter()
-                .flat_map(|at| dialed_from_this_host(at, held_by_this_host));
-            halo.chain(seat.https.iter().cloned())
-        })
-        .collect();
-    if peers.is_empty() {
-        return Err(Error::Setup(format!(
-            "no validator of {} names a halo or wss address to reach it through",
-            status.network
-        )));
+    join(workspace, key, &Client::new(node), owner, hold, None).await
+}
+
+pub struct LocalMember<'a> {
+    pub key: &'a PublicKey,
+    pub network: &'a str,
+    pub bound: SocketAddr,
+}
+
+impl LocalMember<'_> {
+    pub async fn join(
+        &self,
+        workspace: &Workspace,
+        key: &PrivateKey,
+        client: &Client,
+        owner: u64,
+        hold: &Hold,
+    ) -> Result<HaloNode> {
+        join(workspace, key, client, owner, hold, Some(self)).await
     }
+
+    pub fn alongside(&self, joined: HaloNode, mut udp: SocketAddr) -> (Service, SocketAddr) {
+        if joined.chain_id != self.network {
+            return (joined.into(), udp);
+        }
+        let local = crate::mesh::LocalRoute {
+            key: self.key.clone(),
+            address: crate::local_socket(self.bound).to_string(),
+        };
+        if udp.ip().is_unspecified() {
+            udp.set_ip(match self.bound {
+                SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+                SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+            });
+        }
+        let service = Service {
+            joined,
+            local: Some(local),
+        };
+        (service, udp)
+    }
+}
+
+async fn join(
+    workspace: &Workspace,
+    key: &PrivateKey,
+    client: &Client,
+    owner: u64,
+    _hold: &Hold,
+    local: Option<&LocalMember<'_>>,
+) -> Result<HaloNode> {
+    let status = client.status().await?;
+    let seating = node_client::seating(client, key, &status).await?;
+    let alongside = local.filter(|member| member.network == status.network);
+    let peers = peers_of(&seating.seats, &status.network, alongside.map(|m| m.key))?;
     let validators: Vec<String> = seating
         .seats
         .iter()
@@ -58,6 +92,30 @@ pub async fn joined(
     workspace.set_up_light(&light)?;
     workspace.join_as_halo_node(&halo_node)?;
     Ok(halo_node)
+}
+
+fn peers_of(seats: &[halo::Seat], network: &str, local: Option<&PublicKey>) -> Result<Vec<String>> {
+    let peers: Vec<String> = seats
+        .iter()
+        .filter(|seat| seat.validator)
+        .flat_map(|seat| {
+            let halo = seat
+                .halo
+                .iter()
+                .flat_map(|at| dialed_from_this_host(at, held_by_this_host));
+            halo.chain(seat.https.iter().cloned())
+        })
+        .collect();
+    let alongside_validator = seats
+        .iter()
+        .any(|seat| seat.validator && Some(&seat.key) == local);
+    let unreachable = peers.is_empty() && !alongside_validator;
+    if unreachable {
+        return Err(Error::Setup(format!(
+            "no validator of {network} names a halo or wss address to reach it through"
+        )));
+    }
+    Ok(peers)
 }
 
 fn held_by_this_host(ip: IpAddr) -> bool {
@@ -90,6 +148,9 @@ fn light_settings(network: &str, epoch_length: u64, epoch: u64, validators: &[St
         listed.join(", "),
     )
 }
+
+#[cfg(test)]
+mod companion;
 
 #[cfg(test)]
 mod tests {

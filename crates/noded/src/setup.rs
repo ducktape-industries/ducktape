@@ -397,14 +397,12 @@ pub(crate) fn founding_of(
     Ok((founding, base))
 }
 
-pub(crate) fn seated<E: Context>(
-    context: &E,
-    workspace: &Workspace,
-) -> Result<(Vec<u8>, Vec<String>)> {
-    Ok((model_node(context, workspace)?, host_read(workspace)?))
+pub(crate) fn seated(workspace: &Workspace) -> Result<(Vec<u8>, Vec<String>)> {
+    let halo = workspace.founder_halo().identity()?;
+    Ok((halo.public_key().as_ref().to_vec(), host_read(workspace)?))
 }
 
-fn model_node<E: Context>(context: &E, workspace: &Workspace) -> Result<Vec<u8>> {
+pub(crate) fn model_node<E: Context>(context: &E, workspace: &Workspace) -> Result<Vec<u8>> {
     let halo = workspace
         .founder_halo()
         .identity_or_create(context.child("halo"))?;

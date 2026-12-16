@@ -16,7 +16,7 @@ use abi::role::halo::Capability;
 use axum::Router;
 use node_home::{HaloNode, Workspace};
 
-pub use join::joined;
+pub use join::{LocalMember, joined};
 pub use light::{LightNode, Patience, Seek, Sought};
 
 pub const LISTED: &str = node_client::wire::route::LISTED;
@@ -64,11 +64,25 @@ fn accepted(named: Option<&[String]>) -> Result<Vec<Capability>> {
     named.iter().map(grant).collect()
 }
 
+pub struct Service {
+    joined: HaloNode,
+    local: Option<mesh::LocalRoute>,
+}
+
+impl From<HaloNode> for Service {
+    fn from(joined: HaloNode) -> Self {
+        Self {
+            joined,
+            local: None,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn serve<E: commonware_runtime::Metrics>(
     context: &E,
     workspace: Workspace,
-    halo_node: HaloNode,
+    service: impl Into<Service>,
     http: std::net::TcpListener,
     relay: Option<std::net::TcpListener>,
     udp: std::net::UdpSocket,
@@ -109,6 +123,10 @@ pub async fn serve<E: commonware_runtime::Metrics>(
     let routes = attached::routes(attached.client()?).merge(listed_route(listing));
     let tunnels = [member, attached];
     let book = mesh::book::Book::open(workspace.dir());
+    let Service {
+        joined: halo_node,
+        local,
+    } = service.into();
     let network = halo_node.chain_id.clone();
     let mesh = mesh::Mesh::join(
         context,
@@ -116,6 +134,7 @@ pub async fn serve<E: commonware_runtime::Metrics>(
         book,
         udp,
         halo_node.peers,
+        local.filter(|_| light.is_some()),
         halo_node.chain_id,
         light.clone(),
         tunnels,
@@ -198,6 +217,10 @@ async fn answered_listed(
 }
 
 pub fn reachable_base(bound: std::net::SocketAddr) -> String {
+    format!("http://{}", local_socket(bound))
+}
+
+fn local_socket(mut bound: std::net::SocketAddr) -> std::net::SocketAddr {
     let ip = match bound.ip() {
         std::net::IpAddr::V4(ip) if ip.is_unspecified() => {
             std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
@@ -207,7 +230,8 @@ pub fn reachable_base(bound: std::net::SocketAddr) -> String {
         }
         ip => ip,
     };
-    format!("http://{}", std::net::SocketAddr::new(ip, bound.port()))
+    bound.set_ip(ip);
+    bound
 }
 
 #[cfg(test)]

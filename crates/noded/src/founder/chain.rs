@@ -385,12 +385,15 @@ impl<E: Context> Host for Node<E> {
     }
 }
 
-fn genesis_of<E: Context>(
-    context: &E,
+async fn genesis_of(
     workspace: &Workspace,
     key: &PrivateKey,
+    listing: watch::Receiver<crate::founder_halo::FounderHalo>,
 ) -> crate::Result<Genesis> {
-    let (halo, read) = crate::setup::seated(context, workspace)?;
+    crate::founder_halo::listed(listing)
+        .await
+        .map_err(|why| crate::Error::Setup(why.0))?;
+    let (halo, read) = crate::setup::seated(workspace)?;
     let node = key.public_key().as_ref().to_vec();
     Ok(Genesis { node, halo, read })
 }
@@ -545,7 +548,8 @@ impl Open {
         Ok(Some(PathBuf::from(record.folder)))
     }
 
-    pub(crate) fn read(
+    pub(crate) fn read<E: Context>(
+        context: &E,
         workspace: &Workspace,
         founding: u64,
     ) -> crate::Result<Option<(Arc<Open>, Record)>> {
@@ -554,8 +558,12 @@ impl Open {
         };
         let record = Record::read(&bytes).map_err(crate::Error::Refused)?;
         workspace.set_operator(record.founder())?;
+        let stored_interview = matches!(record.input, Recorded::Found(_));
+        if stored_interview {
+            crate::setup::model_node(context, workspace)?;
+        }
         let open = Open {
-            stored_interview: matches!(record.input, Recorded::Found(_)),
+            stored_interview,
             founder: Founder::new(founding, NETWORK_STEP),
             code: workspace.setup_code()?,
         };
@@ -605,14 +613,17 @@ impl Open {
         record: Record,
         base: String,
         network: String,
+        listing: watch::Receiver<crate::founder_halo::FounderHalo>,
     ) {
         let folder = PathBuf::from(&record.folder);
         let mut action = Action::Continue;
         loop {
             let opening = async {
                 let key = workspace.identity().map_err(|error| error.to_string())?;
-                let genesis =
-                    genesis_of(&context, &workspace, &key).map_err(|error| error.to_string())?;
+                self.founder.told("Registering this node".into());
+                let genesis = genesis_of(&workspace, &key, listing.clone())
+                    .await
+                    .map_err(|error| error.to_string())?;
                 let node = Node::running(
                     context.child("founding"),
                     workspace.clone(),
@@ -739,3 +750,6 @@ mod records {
         }
     }
 }
+
+#[cfg(test)]
+mod listing;

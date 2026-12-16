@@ -3,6 +3,8 @@
 //! them, and the relays it has known, kept in its book and proven against its light node.
 pub(crate) mod book;
 #[cfg(test)]
+mod companion;
+#[cfg(test)]
 mod tests;
 pub(crate) mod vouched;
 
@@ -25,12 +27,18 @@ use book::Book;
 
 pub(crate) const TARGET: &str = "ducktape::halo";
 
+pub(crate) struct LocalRoute {
+    pub(crate) key: PublicKey,
+    pub(crate) address: String,
+}
+
 pub(crate) struct Mesh {
     pub(crate) halo: Halo,
     pub(crate) light: Option<Arc<LightNode>>,
     key: PrivateKey,
     book: Book,
     peers: Vec<String>,
+    local: Option<LocalRoute>,
     dialing: watch::Sender<Vec<PublicKey>>,
     through: watch::Receiver<Option<PublicKey>>,
     chain: Option<Vec<halo::Lane>>,
@@ -46,6 +54,7 @@ impl Mesh {
         book: Book,
         udp: std::net::UdpSocket,
         peers: Vec<String>,
+        local: Option<LocalRoute>,
         chain_id: String,
         light: Option<Arc<LightNode>>,
         tunnels: [Tunnel; 2],
@@ -78,6 +87,7 @@ impl Mesh {
             key,
             book,
             peers,
+            local,
             dialing,
             through,
             chain: None,
@@ -215,7 +225,7 @@ impl Mesh {
     }
 
     fn seats(&self) -> Vec<Seat> {
-        seats_dialed(self.seated.as_deref(), &self.book)
+        seats_dialed(self.seated.as_deref(), &self.book, self.local.as_ref())
     }
 
     async fn proven_members(&self, seated: &[PublicKey]) -> Result<Option<Vec<Vec<u8>>>> {
@@ -280,7 +290,8 @@ impl Mesh {
             seat.halo.clone().or_else(|| seat.https.clone())
         });
         let mut asked: Vec<String> = Vec::new();
-        for at in kept.chain(self.peers.iter().cloned()) {
+        let local = self.local.iter().map(|route| route.address.clone());
+        for at in local.chain(kept).chain(self.peers.iter().cloned()) {
             if !asked.contains(&at) {
                 asked.push(at);
             }
@@ -301,10 +312,7 @@ impl Mesh {
         while let Some((peer, answered)) = introductions.next().await {
             match answered {
                 Ok(key) => {
-                    self.book.add([seat_answered_at(key.clone(), peer)]);
-                    if is_loopback(peer) {
-                        self.book.answered_on_this_host(&key, peer);
-                    }
+                    record_peer(&mut self.book, self.local.as_ref(), &key, peer);
                     return Ok(key);
                 }
                 Err(why) => unreached.push(format!("{peer}: {why}")),
@@ -317,9 +325,26 @@ impl Mesh {
     }
 }
 
-fn seats_dialed(seated: Option<&[Seat]>, book: &Book) -> Vec<Seat> {
+fn record_peer(book: &mut Book, local: Option<&LocalRoute>, key: &PublicKey, peer: &str) {
+    let mut seat = seat_answered_at(key.clone(), peer);
+    let private = local.is_some_and(|route| route.address == peer);
+    if private {
+        seat.halo = None;
+    }
+    book.add([seat]);
+    let learned_loopback = !private && is_loopback(peer);
+    if learned_loopback {
+        book.answered_on_this_host(key, peer);
+    }
+}
+
+fn seats_dialed(seated: Option<&[Seat]>, book: &Book, local: Option<&LocalRoute>) -> Vec<Seat> {
     let named = seated.map_or_else(|| book.seats(), <[Seat]>::to_vec);
-    seats_dialed_from_this_host(named, &book.on_this_host())
+    let mut routes = book.on_this_host();
+    if let Some(route) = local {
+        routes.insert(route.key.clone(), route.address.clone());
+    }
+    seats_dialed_from_this_host(named, &routes)
 }
 
 fn seats_dialed_from_this_host(

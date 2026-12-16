@@ -840,7 +840,7 @@ async fn start<E: Context>(
     let halo_self = watch::Sender::new(crate::halo_self::first(&halo));
     let founding_open = {
         let mut founding = context.child("founding");
-        crate::founder::Open::read(workspace, rand_core::Rng::next_u64(&mut founding))?
+        crate::founder::Open::read(&context, workspace, rand_core::Rng::next_u64(&mut founding))?
     };
     let founder_halo_start = crate::founder_halo::kept(workspace);
     let founder_halo =
@@ -1017,14 +1017,15 @@ async fn start<E: Context>(
     let founding_halo = context.child("founder_halo").spawn({
         let daemon = daemon.clone();
         let node = halo_node::reachable_base(http);
-        move |_| crate::founder_halo::running(daemon, founder_halo_start, node)
+        move |_| crate::founder_halo::running(daemon, founder_halo_start, node, udp)
     });
     let mut tasks = vec![relayed, leading, dialing, founding_halo];
     if let Some((open, record)) = founding_open {
         let base = halo_node::reachable_base(http);
         let network = descriptor.network.clone();
         let founding = context.child("founding");
-        tokio::spawn(open.run(founding, workspace.clone(), record, base, network));
+        let listing = daemon.founder_halo.subscribe();
+        tokio::spawn(open.run(founding, workspace.clone(), record, base, network, listing));
     }
     if let Some(driving) = driving {
         let driven = context

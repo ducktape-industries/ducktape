@@ -1,0 +1,86 @@
+use super::*;
+use crate::{HaloNode, LocalMember};
+use commonware_cryptography::Signer as _;
+
+fn saved() -> HaloNode {
+    HaloNode {
+        chain_id: "local".into(),
+        owner: 7,
+        peers: Vec::new(),
+        accepts: Some(Vec::new()),
+    }
+}
+
+#[test]
+fn the_current_listener_wins_over_book_hints_and_survives_chain_refresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = PrivateKey::from_seed(1).public_key();
+    let other = PrivateKey::from_seed(2).public_key();
+    let old = "127.0.0.1:50101";
+    let public = "198.51.100.7:9100";
+    let mut book = Book::open(dir.path());
+    record_peer(&mut book, None, &key, old);
+    record_peer(&mut book, None, &other, public);
+    let mut book = Book::open(dir.path());
+    let member = LocalMember {
+        key: &key,
+        network: "local",
+        bound: "192.0.2.1:50104".parse().unwrap(),
+    };
+    let (service, _) = member.alongside(saved(), "0.0.0.0:9100".parse().unwrap());
+    let local = service.local.as_ref();
+    let now = "192.0.2.1:50104";
+    record_peer(&mut book, local, &key, now);
+    let dial = |seats: Option<&[Seat]>, route: Option<&LocalRoute>| {
+        seats_dialed(seats, &book, route)
+            .into_iter()
+            .map(|seat| (seat.key, seat.halo))
+            .collect::<HashMap<_, _>>()
+    };
+    assert_eq!(dial(None, None)[&key].as_deref(), Some(old));
+    let read = [
+        seat_answered_at(key.clone(), old),
+        seat_at(other.clone(), public, true),
+    ];
+    assert!(read[0].halo.is_none());
+    for seats in [None, Some(read.as_slice())] {
+        let dialed = dial(seats, local);
+        assert_eq!(dialed[&key].as_deref(), Some(now));
+        assert_eq!(dialed[&other].as_deref(), Some(public));
+    }
+    assert!(!dial(Some(&read[1..]), local).contains_key(&key));
+    assert_eq!(service.joined, saved());
+    let kept = Book::open(dir.path());
+    assert!(kept.seats().iter().all(|s| s.halo.as_deref() != Some(now)));
+}
+
+#[test]
+fn a_companion_dials_the_bound_family_and_only_its_own_network() {
+    let key = PrivateKey::from_seed(1).public_key();
+    let member = |bound| LocalMember {
+        key: &key,
+        network: "local",
+        bound,
+    };
+    let udp = "0.0.0.0:9100".parse().unwrap();
+    for (bound, peer, bind) in [
+        ("0.0.0.0:50101", "127.0.0.1:50101", "0.0.0.0:9100"),
+        ("127.0.0.1:50102", "127.0.0.1:50102", "0.0.0.0:9100"),
+        ("[::]:50103", "[::1]:50103", "[::]:9100"),
+        ("192.0.2.1:50104", "192.0.2.1:50104", "0.0.0.0:9100"),
+    ] {
+        let (running, address) = member(bound.parse().unwrap()).alongside(saved(), udp);
+        assert_eq!(address.to_string(), bind);
+        let route = running.local.unwrap();
+        assert_eq!(route.key, key);
+        assert_eq!(route.address, peer);
+        assert_eq!(running.joined, saved());
+    }
+    let mut separate = saved();
+    separate.chain_id = "other".into();
+    let bound = "[::]:50103".parse().unwrap();
+    let (running, address) = member(bound).alongside(separate.clone(), udp);
+    assert_eq!(address, udp);
+    assert!(running.local.is_none());
+    assert_eq!(running.joined, separate);
+}
