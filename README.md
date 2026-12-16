@@ -1439,8 +1439,10 @@ Each run starts inside bubblewrap (`bwrap` found on the host's `PATH`), started
 from `/` with no environment at all: in user,
 pid, ipc and uts namespaces of its own and a mount namespace that binds only
 the offer's `read` paths, the halo's running program (copied once for each
-start of the halo into the placement's `images` and hard-linked into the run's
-folder) and the run's `work`, `out`, `tmp` and `cache`, dying with its keeper. The run sees those four beneath
+start of the halo into the placement's `images` by a child of its own that
+first drops every descriptor it inherited, so no descriptor crosses between it
+and any other child the halo forks meanwhile and neither file is busy when it
+is run, and hard-linked into the run's folder) and the run's `work`, `out`, `tmp` and `cache`, dying with its keeper. The run sees those four beneath
 `/compute` whatever its folder on the host, so a Unix socket's path beneath
 them stays well inside the length a socket's name allows. Its `/proc` (of its own pid namespace)
 and `/dev` are its own, so a `read` path beneath either is never bound over

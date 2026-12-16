@@ -431,9 +431,63 @@ fn started_image(root: &Path) -> io::Result<PathBuf> {
         removed_if_there(&entry?.path())?;
     }
     let making = image.with_extension("new");
-    std::fs::copy(SELF_IMAGE, &making)?;
+    written_apart(Path::new(SELF_IMAGE), &making)?;
     std::fs::rename(&making, &image)?;
     Ok(image)
+}
+
+#[cfg(target_os = "linux")]
+fn written_apart(from: &Path, to: &Path) -> io::Result<()> {
+    let from = CString::new(from.as_os_str().as_bytes()).map_err(io::Error::other)?;
+    let to = CString::new(to.as_os_str().as_bytes()).map_err(io::Error::other)?;
+    // SAFETY: the child only closes, opens, reads and writes through syscalls, allocating nothing, then calls _exit.
+    let writer = unsafe { libc::fork() };
+    if writer == 0 {
+        let all = libc::c_uint::MAX;
+        // SAFETY: close_range drops this child's copies of every descriptor the halo had open, none of which it uses.
+        let apart = unsafe { libc::syscall(libc::SYS_close_range, 0u32, all, 0u32) };
+        let ended = match apart {
+            0 => match copied(&from, &to) {
+                Ok(()) => 0,
+                Err(errno) => errno.raw_os_error(),
+            },
+            _ => io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO),
+        };
+        // SAFETY: _exit ends this forked child without running anything the parent registered.
+        unsafe { libc::_exit(ended) };
+    }
+    if writer < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut status = 0;
+    // SAFETY: writer is this process's own child and status outlives the call.
+    if unsafe { libc::waitpid(writer, &mut status, 0) } != writer {
+        return Err(io::Error::last_os_error());
+    }
+    match (libc::WIFEXITED(status), libc::WEXITSTATUS(status)) {
+        (true, 0) => Ok(()),
+        (true, errno) => Err(io::Error::from_raw_os_error(errno)),
+        (false, _) => Err(io::Error::other("the image's writer did not exit")),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn copied(from: &std::ffi::CStr, to: &std::ffi::CStr) -> rustix::io::Result<()> {
+    let writing = OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::CLOEXEC;
+    let into = rustix::fs::open(to, writing, Mode::RWXU)?;
+    let out_of = rustix::fs::open(from, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())?;
+    rustix::fs::fchmod(&into, Mode::from_bits_truncate(rustix::fs::fstat(&out_of)?.st_mode))?;
+    let mut chunk = [0u8; 1 << 16];
+    loop {
+        let read = rustix::io::read(&out_of, &mut chunk[..])?;
+        if read == 0 {
+            return Ok(());
+        }
+        let mut left = &chunk[..read];
+        while !left.is_empty() {
+            left = &left[rustix::io::write(&into, left)?..];
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1016,5 +1070,72 @@ mod tests {
             std::fs::read_to_string(trees[2].join(IMAGE)).unwrap(),
             "an earlier start's"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn started_once_written(
+        write: fn(&Path, &Path) -> io::Result<()>,
+    ) -> io::Result<std::process::ExitStatus> {
+        use std::io::{Read as _, Write as _};
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::process::CommandExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("from"), dir.path().join("to"));
+        let named = CString::new(from.as_os_str().as_bytes()).unwrap();
+        // SAFETY: named is a NUL-terminated path that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(named.as_ptr(), 0o700) }, 0);
+        std::fs::set_permissions(&from, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let writing = std::thread::spawn({
+            let (from, to) = (from.clone(), to.clone());
+            move || write(&from, &to)
+        });
+        let mut source = File::options().write(true).open(&from).unwrap();
+        let (mut forked, forked_told) = io::pipe().unwrap();
+        let (release, mut released) = io::pipe().unwrap();
+        let (held, told, waits) = (
+            source.as_raw_fd(),
+            forked_told.as_raw_fd(),
+            release.as_raw_fd(),
+        );
+        let mut sibling = Command::new("/bin/true");
+        // SAFETY: the hook calls only close, write and read, which are async-signal-safe.
+        unsafe {
+            sibling.pre_exec(move || {
+                let mut byte = 0u8;
+                libc::close(held);
+                libc::write(told, (&raw const byte).cast(), 1);
+                libc::read(waits, (&raw mut byte).cast(), 1);
+                Ok(())
+            });
+        }
+        let parked = std::thread::spawn(move || sibling.status());
+        forked.read_exact(&mut [0]).unwrap();
+        source.write_all(b"#!/bin/sh\n").unwrap();
+        drop(source);
+        writing.join().unwrap().unwrap();
+        let started = Command::new(&to).status();
+        released.write_all(&[0]).unwrap();
+        assert!(parked.join().unwrap().unwrap().success());
+        started
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_image_written_apart_starts_while_a_child_forked_during_its_writing_has_not_started_yet() {
+        fn written_here(from: &Path, to: &Path) -> io::Result<()> {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let mut into = File::options()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o755)
+                .open(to)?;
+            io::copy(&mut File::open(from)?, &mut into).map(drop)
+        }
+        assert!(started_once_written(written_apart).unwrap().success());
+        let busy = started_once_written(written_here).unwrap_err();
+        assert_eq!(busy.kind(), io::ErrorKind::ExecutableFileBusy, "{busy}");
     }
 }
