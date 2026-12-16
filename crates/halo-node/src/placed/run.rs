@@ -19,7 +19,7 @@ use abi::role::halo::{
     Arrived, BLOBS, BLOBS_PUT, BLOBS_READ, BlobsAsk, BlobsPut, BlobsRead, Capability, Event,
     FOLLOW, FollowAsk, HOLD, HTTP, HTTP_NEXT, HTTP_OPEN, INPUT, LAND, LANE, LOCK, MAX_PAGE,
     PLACEMENT, PROCESS, PROVE, Placement, ProcessAsk, QUERY, QUERY_AT, Row, Rows, SCREEN, SECRETS,
-    SUBMIT, StreamId, WORKDIR, WorkdirAsk,
+    SUBMIT, Seeding, StreamId, WORKDIR, WorkdirAsk,
 };
 use abi::{
     Blob, BlobId, Cause, Entry, Env, HostOp, HostReply, Invocation, Origin, Outcome, ProgramCall,
@@ -295,10 +295,13 @@ pub(crate) fn left(event: &Event, height: u64) -> Option<Left> {
             since,
             height,
             entries,
-            ..
+            after,
         } => Some(Left::Follow {
             id: *id,
-            since: *since,
+            since: match after {
+                Seeding::Load => 0,
+                Seeding::Cut => *since,
+            },
             height: *height,
             writes: (entries.iter())
                 .map(|(key, value)| (key.clone(), Some(value.clone())))

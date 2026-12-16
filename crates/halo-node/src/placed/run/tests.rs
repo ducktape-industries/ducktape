@@ -250,21 +250,27 @@ fn a_refused_follow_run_leaves_its_window_with_the_writes_it_was_handed() {
         writes: vec![(b"a".to_vec(), Some(b"1".to_vec())), (b"b".to_vec(), None)],
     };
     assert_eq!(left_by(&changed, 50), Some(unanswered));
-    let seeded = Event::Seeded {
+    let seeded = |after| Event::Seeded {
         id: 3,
         since: 40,
         height: 44,
         entries: vec![(b"k".to_vec(), b"v".to_vec())],
-        after: abi::role::halo::Seeding::Load,
+        after,
     };
-    let from_seed = Event::Unanswered {
+    let from_seed = |since| Event::Unanswered {
         id: 3,
-        since: 40,
+        since,
         height: 44,
         why: "the node stopped".to_owned(),
         writes: vec![(b"k".to_vec(), Some(b"v".to_vec()))],
     };
-    assert_eq!(left_by(&seeded, 44), Some(from_seed));
+    assert_eq!(
+        left_by(&seeded(Seeding::Load), 44),
+        Some(from_seed(0)),
+        "a load seed's run was handed every row the seed holds"
+    );
+    let cut = left_by(&seeded(Seeding::Cut), 44);
+    assert_eq!(cut, Some(from_seed(40)));
     let unanswered_again = left_by(&left_by(&changed, 50).unwrap(), 51);
     assert_eq!(
         unanswered_again, None,

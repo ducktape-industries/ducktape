@@ -1209,6 +1209,8 @@ pub mod role {
                 id: u32,
                 why: String,
             },
+            /// A follow's run over (`since`, `height`] ended refused with `why`; the writes it was
+            /// handed there are open. A load seed's run was handed every row, so its `since` is 0.
             Unanswered {
                 id: u32,
                 since: u64,
