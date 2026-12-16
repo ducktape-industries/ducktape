@@ -49,3 +49,4 @@ halo = { workspace = true, features = ["sim"] }
 rustix = { workspace = true, features = ["net"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
+tower = { version = "0.5", features = ["util"] }

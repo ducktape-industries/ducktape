@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tokio::sync::watch;
 
-use super::{Entries, Failed, ROLES, asked, failed, held, moved_at, roles_told};
+use super::{Entries, Failed, ROLES, asked, failed, held, lacking, moved_at, roles_told};
 
 fn roles(halo: &str) -> Roles {
     Roles::declared([(HALO, halo)]).unwrap()
@@ -171,4 +171,13 @@ fn the_halo_follows_every_row_its_placements_are_read_from() {
     for row in rows {
         assert!(followed.iter().any(|prefix| row.starts_with(prefix)));
     }
+}
+
+#[test]
+fn the_halo_runs_nothing_against_a_node_that_serves_no_follow_or_no_session() {
+    let named =
+        |names: &[&str]| -> Vec<String> { names.iter().map(|name| (*name).to_owned()).collect() };
+    assert_eq!(lacking(&named(&["follow", "session", "other"])), None);
+    assert!(lacking(&named(&["follow"])).is_some_and(|why| why.contains("no session")));
+    assert!(lacking(&named(&["session"])).is_some_and(|why| why.contains("no follow")));
 }

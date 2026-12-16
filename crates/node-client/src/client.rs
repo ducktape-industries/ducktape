@@ -18,7 +18,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use crate::wire::{
     Ask, BlockAsk, BlockRef, Blocks, Change, FactsAsk, FactsPage, Finalized, HaloSelf, Head,
     Located, Network, Page, PartPut, Pinned, PinnedScan, Play, Pushed, Query, READ_HEADER,
-    READ_PARAM, Status, Submit, Submitted, TxAsk, TxPage, TxRange, activity, route,
+    READ_PARAM, SessionRoute, Status, Submit, Submitted, TxAsk, TxPage, TxRange, activity, route,
 };
 use crate::{Error, Result};
 
@@ -40,6 +40,7 @@ pub struct Client {
     pass: Arc<Mutex<Option<String>>>,
     anchor: Arc<Mutex<Option<Anchor>>>,
     keepalive: Option<Keepalive>,
+    session: Option<Arc<Session>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,6 +74,7 @@ impl Client {
             pass: Arc::default(),
             anchor: Arc::default(),
             keepalive: None,
+            session: None,
         }
     }
 
@@ -94,6 +96,7 @@ impl Client {
             pass: Arc::default(),
             anchor: Arc::default(),
             keepalive: Some(keepalive),
+            session: None,
         })
     }
 
@@ -111,7 +114,24 @@ impl Client {
             pass: Arc::default(),
             anchor: Arc::default(),
             keepalive: None,
+            session: None,
         })
+    }
+
+    pub fn sessioned(&self) -> Client {
+        Client {
+            session: Some(Arc::new(Session::new())),
+            ..self.clone()
+        }
+    }
+
+    pub fn connection(&self) -> Option<u64> {
+        self.session.as_deref().map(Session::connection)
+    }
+
+    fn session_for(&self, route: &str) -> Option<(&Session, SessionRoute)> {
+        let session = self.session.as_deref()?;
+        Some((session, SessionRoute::carrying(route)?))
     }
 
     pub fn patient(self) -> Client {
@@ -273,6 +293,10 @@ impl Client {
     pub async fn status(&self) -> Result<Status> {
         let status: Status = self
             .answering(move |_| async move {
+                if let Some((session, carried)) = self.session_for(route::STATUS) {
+                    let heard = session.asked(self, carried, None, Vec::new()).await?;
+                    return heard.answered().await;
+                }
                 let response = self.http.get(self.url(route::STATUS)).send().await?;
                 answered(response).await
             })
@@ -443,42 +467,21 @@ impl Client {
     }
 
     pub async fn pin(&self) -> Result<PinnedHead> {
-        self.pinned_by(route::PIN).await
+        self.pinned_by(SessionRoute::Pin).await
     }
 
     pub async fn pin_close(&self) -> Result<PinnedHead> {
-        self.pinned_by(route::PIN_CLOSE).await
+        self.pinned_by(SessionRoute::PinClose).await
     }
 
-    async fn pinned_by(&self, path: &'static str) -> Result<PinnedHead> {
-        let response = self
-            .answering(move |used| async move {
-                let asked = self.read(self.http.post(self.url(path)), &used).await?;
-                let response = asked.send().await?;
-                let status = response.status();
-                if status != StatusCode::OK {
-                    let body = response.bytes().await?;
-                    return Err(unanswered(status, &body));
-                }
-                Ok(response)
-            })
-            .await?;
-        let mut held: Body = Box::pin(response.bytes_stream());
-        let mut read = Vec::new();
-        loop {
-            if let Some(pinned) = framed_pinned(&mut read) {
-                let pinned = pinned?;
-                return Ok(PinnedHead {
-                    pinned,
-                    _held: held,
-                });
-            }
-            match held.next().await {
-                Some(Ok(bytes)) => read.extend_from_slice(&bytes),
-                Some(Err(error)) => return Err(error.into()),
-                None => return Err(Error::Closed),
-            }
-        }
+    async fn pinned_by(&self, pinning: SessionRoute) -> Result<PinnedHead> {
+        let own = || Arc::new(Session::new());
+        let session = &self.session.clone().unwrap_or_else(own);
+        let pinned = move |used: Used| async move {
+            let pass = self.passed(&used).await?;
+            session.pinned(self, pinning, pass).await
+        };
+        self.answering(pinned).await
     }
 
     pub async fn scan_pinned(&self, pin: u64, target: &str, scan: &Scan) -> Result<Vec<Entry>> {
@@ -505,6 +508,11 @@ impl Client {
             let payload = payload.clone();
             async move {
                 let ask = self.asking(target, payload, &used).await?;
+                if let Some((session, carried)) = self.session_for(route) {
+                    let pass = self.passed(&used).await?;
+                    let heard = session.asked(self, carried, pass, body(ask)).await?;
+                    return heard.answered().await;
+                }
                 let asked = self.read(self.http.post(self.url(route)), &used).await?;
                 let response = asked.body(body(ask)).send().await?;
                 answered(response).await
@@ -1039,6 +1047,11 @@ impl Client {
         self.answering(move |used| {
             let body = body.clone();
             async move {
+                if let Some((session, carried)) = self.session_for(route) {
+                    let pass = self.passed(&used).await?;
+                    let heard = session.asked(self, carried, pass, body.to_vec()).await?;
+                    return heard.answered().await;
+                }
                 let asked = self.read(self.http.post(self.url(route)), &used).await?;
                 let response = asked.body(body).send().await?;
                 answered(response).await
@@ -1226,9 +1239,13 @@ fn once(bytes: Vec<u8>) -> Part {
 async fn answered<T: BorshDeserialize>(response: reqwest::Response) -> Result<T> {
     let status = response.status();
     let body = response.bytes().await?;
+    read_as(status, &body)
+}
+
+fn read_as<T: BorshDeserialize>(status: StatusCode, body: &[u8]) -> Result<T> {
     match status {
-        StatusCode::OK => abi::decode(&body).map_err(Error::Decode),
-        status => Err(unanswered(status, &body)),
+        StatusCode::OK => abi::decode(body).map_err(Error::Decode),
+        status => Err(unanswered(status, body)),
     }
 }
 
@@ -1262,7 +1279,7 @@ pub type Heights = std::pin::Pin<Box<dyn Stream<Item = Result<u64>> + Send>>;
 /// A head the node pinned for this client, held until this value is dropped.
 pub struct PinnedHead {
     pub pinned: Pinned,
-    _held: Body,
+    _held: Box<dyn Send>,
 }
 
 fn framed_pinned(read: &mut Vec<u8>) -> Option<Result<Pinned>> {
@@ -1290,6 +1307,8 @@ fn framed_height(read: &mut Vec<u8>) -> Option<Result<u64>> {
 
 type Body = std::pin::Pin<Box<dyn Stream<Item = reqwest::Result<bytes::Bytes>> + Send>>;
 
+type Chunks = std::pin::Pin<Box<dyn Stream<Item = Result<bytes::Bytes>> + Send>>;
+
 async fn answers(
     client: Client,
     route: &'static str,
@@ -1302,6 +1321,16 @@ async fn answers(
         .answering(move |used| {
             let body = body.clone();
             async move {
+                if let Some((session, carried)) = asking.session_for(route) {
+                    let pass = asking.passed(&used).await?;
+                    let heard = session.asked(asking, carried, pass, body.to_vec()).await?;
+                    if heard.status != StatusCode::OK {
+                        let status = heard.status;
+                        let body = heard.whole().await?;
+                        return Err(unanswered(status, &body));
+                    }
+                    return Ok(heard.chunks());
+                }
                 let asked = (asking.read(asking.http.post(asking.url(route)), &used)).await?;
                 let asked = asked.header(crate::wire::OUTCOMES_HEADER, "1");
                 let response = asked.body(body).send().await?;
@@ -1310,19 +1339,20 @@ async fn answers(
                     let body = response.bytes().await?;
                     return Err(unanswered(status, &body));
                 }
-                Ok(response)
+                let chunks: Chunks = Box::pin(response.bytes_stream().map_err(Error::from));
+                Ok(chunks)
             }
         })
         .await?;
     let reading = Reading {
-        body: Box::pin(response.bytes_stream()),
+        body: response,
         answer,
     };
     Ok(futures::stream::unfold(Some(reading), next_blob))
 }
 
 struct Reading {
-    body: Body,
+    body: Chunks,
     answer: Answer,
 }
 
@@ -1339,7 +1369,7 @@ async fn next_blob(
         }
         match reading.body.next().await {
             Some(Ok(bytes)) => reading.answer.held.extend_from_slice(&bytes),
-            Some(Err(error)) => return Some((Err(error.into()), None)),
+            Some(Err(error)) => return Some((Err(error), None)),
             None => return Some((Err(Error::Short), None)),
         }
     }
@@ -1550,6 +1580,9 @@ fn built(body: &[u8]) -> Option<String> {
 
 mod read;
 pub use read::Leaf;
+
+mod session;
+use session::Session;
 
 enum Landing {
     Carried(Receipt),

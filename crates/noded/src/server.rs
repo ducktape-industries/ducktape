@@ -1,3 +1,4 @@
+mod session;
 mod traffic;
 pub(crate) use traffic::HttpLog;
 pub use traffic::HttpTraffic;
@@ -266,9 +267,11 @@ fn router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
             timed::<E>,
         ))
         .with_state(daemon);
-    web.served(routes)
+    let routes = web.served(routes);
+    let routes = routes
         .layer(node_home::cors())
-        .layer(axum::middleware::from_fn_with_state(http, traffic::counted))
+        .layer(axum::middleware::from_fn_with_state(http, traffic::counted));
+    session::sessioned(routes)
 }
 
 fn judged_blobs<E: Context>(
@@ -304,7 +307,7 @@ fn judged_chain<E: Context>(
 
 pub(crate) fn halo_lane_router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
     let http = daemon.http.clone();
-    Router::new()
+    let routes = Router::new()
         .route(route::STATUS, get(status::<E>))
         .route(route::CAPABILITIES, get(lane_capabilities))
         .route(route::QUERY, post(query::<E>))
@@ -338,7 +341,8 @@ pub(crate) fn halo_lane_router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
             timed::<E>,
         ))
         .with_state(daemon)
-        .layer(axum::middleware::from_fn_with_state(http, traffic::counted))
+        .layer(axum::middleware::from_fn_with_state(http, traffic::counted));
+    session::sessioned(routes)
 }
 
 async fn unrouted_on_the_lane(method: axum::http::Method, uri: axum::http::Uri) -> Response {
@@ -2310,6 +2314,7 @@ mod tests {
             crate::wire::capabilities::READS,
             crate::wire::capabilities::LANE_CALL,
             crate::wire::capabilities::FOLLOW,
+            crate::wire::capabilities::SESSION,
         ];
         assert_eq!(names, served.map(str::to_owned));
     }
@@ -2327,6 +2332,7 @@ mod tests {
             crate::wire::capabilities::FLUSHED,
             crate::wire::capabilities::READS,
             crate::wire::capabilities::FOLLOW,
+            crate::wire::capabilities::SESSION,
         ];
         assert_eq!(names, served.map(str::to_owned));
     }

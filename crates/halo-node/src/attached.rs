@@ -1,6 +1,9 @@
 //! The node API a halo node answers the programs on its own computer, such as git: each
 //! call goes as asked over halo to its relay, at the client class, so it yields to the egress the
 //! halo node serves.
+#[cfg(test)]
+mod tests;
+
 use std::sync::Arc;
 
 use axum::Router;
@@ -26,6 +29,7 @@ pub(crate) fn routes(source: Client) -> Router {
         .route(&format!("{}/{{*program}}", route::CHANGES), get(socket))
         .route(&format!("{}/{{*program}}", route::WATCH), get(socket))
         .route(route::HEADS, get(socket))
+        .route(route::SESSION, get(socket))
         .route("/v1/{*rest}", any(proxied))
         .with_state(attached)
 }

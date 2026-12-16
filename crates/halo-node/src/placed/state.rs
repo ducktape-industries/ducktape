@@ -53,9 +53,8 @@ pub(crate) async fn followed(
         Ok(named) => named,
         Err(why) => return format!("the node named no capabilities: {why}"),
     };
-    let serves_follow = named.iter().any(|name| name == capabilities::FOLLOW);
-    if !serves_follow {
-        return "the node serves no follow, so nothing tells the halo of its state".to_owned();
+    if let Some(lacking) = lacking(&named) {
+        return lacking.to_owned();
     }
     let (ended, mut unfollowed) = mpsc::unbounded_channel::<String>();
     let roles_prefixes = [ROLES.to_vec()];
@@ -105,6 +104,17 @@ pub(crate) async fn followed(
             placements = following(&served, &me, &moved, &ended, placements, halo);
         }
     }
+}
+
+fn lacking(named: &[String]) -> Option<&'static str> {
+    let serves = |served: &str| named.iter().any(|name| name == served);
+    if !serves(capabilities::FOLLOW) {
+        return Some("the node serves no follow, so nothing tells the halo of its state");
+    }
+    if !serves(capabilities::SESSION) {
+        return Some("the node serves no session, so no run reads and submits on one connection");
+    }
+    None
 }
 
 pub(crate) async fn asked<T, F, H>(

@@ -61,6 +61,7 @@ pub mod route {
     pub const PROVE: &str = light::ROUTE;
     pub const PROVE_PINNED: &str = "/v1/prove/pinned";
     pub const PROVE_PROTOCOL: &str = "/v1/prove/protocol";
+    pub const SESSION: &str = "/v1/session";
     pub const ADMIN: &str = "/v1/admin";
     pub const SETUP: &str = "/v1/setup";
     pub const SYNC: &str = "/v1/sync";
@@ -237,6 +238,84 @@ pub struct Pinned {
 pub struct PinnedProve {
     pub pin: u64,
     pub prove: light::Prove,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct SessionAsk {
+    pub id: u64,
+    pub pass: Option<String>,
+    pub asked: SessionAsked,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub enum SessionAsked {
+    Route { route: SessionRoute, body: Vec<u8> },
+    Release(u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub enum SessionRoute {
+    Pin,
+    PinClose,
+    ScanPinned,
+    ProvePinned,
+    Blobs,
+    Submit,
+    Tx,
+    BlockFacts,
+    Status,
+    Catalog,
+}
+
+impl SessionRoute {
+    pub fn path(self) -> &'static str {
+        match self {
+            SessionRoute::Pin => route::PIN,
+            SessionRoute::PinClose => route::PIN_CLOSE,
+            SessionRoute::ScanPinned => route::SCAN_PINNED,
+            SessionRoute::ProvePinned => route::PROVE_PINNED,
+            SessionRoute::Blobs => route::BLOBS,
+            SessionRoute::Submit => route::SUBMIT,
+            SessionRoute::Tx => route::TX,
+            SessionRoute::BlockFacts => route::BLOCK_FACTS,
+            SessionRoute::Status => route::STATUS,
+            SessionRoute::Catalog => route::CATALOG,
+        }
+    }
+
+    pub fn pins(self) -> bool {
+        matches!(self, SessionRoute::Pin | SessionRoute::PinClose)
+    }
+
+    pub fn carrying(path: &str) -> Option<SessionRoute> {
+        const CARRIED: [SessionRoute; 10] = [
+            SessionRoute::Pin,
+            SessionRoute::PinClose,
+            SessionRoute::ScanPinned,
+            SessionRoute::ProvePinned,
+            SessionRoute::Blobs,
+            SessionRoute::Submit,
+            SessionRoute::Tx,
+            SessionRoute::BlockFacts,
+            SessionRoute::Status,
+            SessionRoute::Catalog,
+        ];
+        CARRIED.into_iter().find(|carried| carried.path() == path)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct SessionTold {
+    pub id: u64,
+    pub told: Told,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub enum Told {
+    Status(u16),
+    Body(Vec<u8>),
+    Ended,
+    Cut(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -731,7 +810,16 @@ pub mod snapshot {
 mod tests {
     use abi::Refusal;
 
-    use super::{Outcome, Pushed, Watch};
+    use super::{Outcome, Pushed, SessionRoute, Watch, route};
+
+    #[test]
+    fn a_session_carries_the_catalog_read_under_a_tag_after_the_ones_it_had() {
+        let carried = SessionRoute::carrying(route::CATALOG);
+        assert_eq!(carried, Some(SessionRoute::Catalog));
+        assert_eq!(SessionRoute::carrying(route::CATALOG_PUT), None);
+        assert_eq!(abi::encode(&SessionRoute::Status), [8]);
+        assert_eq!(abi::encode(&SessionRoute::Catalog), [9]);
+    }
 
     #[test]
     fn the_watch_wire_keeps_the_tags_it_was_ruled_with() {

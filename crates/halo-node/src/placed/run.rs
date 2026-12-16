@@ -1,6 +1,6 @@
 //! One run of a placed program: the event it is handed, its host calls served for what its
-//! placement grants and in flight at once, each answer resuming it as it lands; an ask of its
-//! node waits through the node's away state to its next head, and an aged frame is signed again.
+//! placement grants and in flight at once, each answer resuming it; it asks its node on one
+//! session, an ask waits through the node's away state, and an aged frame is signed again.
 mod carry;
 mod catalog;
 #[cfg(test)]
@@ -24,14 +24,14 @@ use abi::role::halo::{
 };
 use abi::{
     Blob, BlobId, Cause, Entry, Env, HostOp, HostReply, Invocation, Origin, Outcome, ProgramCall,
-    ProgramId, Receipt, Refusal, Scan, reason,
+    ProgramId, Refusal, Scan, reason,
 };
 use chain_frame::frame::Frame;
 use commonware_cryptography::ed25519::PrivateKey;
 use futures::StreamExt as _;
 use futures::stream::FuturesUnordered;
 use halo::{Links, Plane};
-use node_client::wire::{FactsAsk, Head, Located, Pinned, TxAsk, TxRef};
+use node_client::wire::{FactsAsk, FactsPage, Head, Located, Pinned, TxAsk, TxRef};
 use node_client::{Client, PinnedHead};
 use runtime::{Code, Host, Ran, Runtime};
 use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore, mpsc, watch};
@@ -324,11 +324,13 @@ struct Own<'a, 'h> {
     taken: &'a locks::Taken<'a>,
     proving: &'a Proving<PinnedHead>,
     let_go: &'a LetGo,
+    node: &'a Client,
 }
 
 struct Hosted<'a> {
     grants: &'a [Capability],
     served: &'a Served,
+    node: &'a Client,
     awaited: VecDeque<(Ticket, String, Vec<u8>)>,
     tickets: Ticket,
 }
@@ -398,6 +400,7 @@ fn unpinned(error: &node_client::Error) -> bool {
 pub(crate) struct AtPin<'a> {
     pub(crate) pinned: Pinned,
     pub(crate) let_go: &'a LetGo,
+    pub(crate) node: &'a Client,
 }
 
 pub(super) fn pinned_env(env: &Env, pinned: &Pinned) -> Env {
@@ -602,17 +605,25 @@ impl Hosted<'_> {
     }
 
     async fn blob(&self, id: BlobId) -> Result<Option<Blob>, Refusal> {
-        fetched(self.served, id).await
+        fetched(self.served, self.node, id).await
     }
 }
 
-pub(super) async fn fetched(served: &Served, id: BlobId) -> Result<Option<Blob>, Refusal> {
-    let mut read = fetched_all(served, &[id]).await?;
+pub(super) async fn fetched(
+    served: &Served,
+    node: &Client,
+    id: BlobId,
+) -> Result<Option<Blob>, Refusal> {
+    let mut read = fetched_all(served, node, &[id]).await?;
     Ok(read.pop().flatten())
 }
 
-async fn fetched_all(served: &Served, ids: &[BlobId]) -> Result<Vec<Option<Blob>>, Refusal> {
-    let read = || served.client.blobs(ids);
+async fn fetched_all(
+    served: &Served,
+    node: &Client,
+    ids: &[BlobId],
+) -> Result<Vec<Option<Blob>>, Refusal> {
+    let read = || node.blobs(ids);
     let framed = (served.asked("blobs", read).await)
         .map_err(|error| Refusal::new(reason::WRONG_STATE, error.to_string()))?;
     read_framed(ids, framed)
@@ -770,9 +781,11 @@ async fn run(
         roles,
         cause: Cause::Direct,
     };
+    let node = &served.client.sessioned();
     let mut hosted = Hosted {
         grants: &placement.grants,
         served: served.as_ref(),
+        node,
         awaited: VecDeque::new(),
         tickets: 0,
     };
@@ -782,7 +795,7 @@ async fn run(
     let let_go = LetGo::default();
     let reading = served.began_reading(head.height);
     let pinned = served
-        .pinned(head.height)
+        .pinned(node, head.height)
         .await
         .map_err(|refusal| refusal.sentence)?;
     let mut floor = pinned.pinned.head.height;
@@ -795,6 +808,7 @@ async fn run(
         pinned: AtPin {
             pinned: pinned.pinned,
             let_go: &let_go,
+            node,
         },
     };
     let mut ran = served
@@ -813,6 +827,7 @@ async fn run(
         taken: &taken,
         proving: &proving,
         let_go: &let_go,
+        node,
     };
     let (own, at) = (&own, &woken);
     let mut flying = FuturesUnordered::new();
@@ -835,7 +850,7 @@ async fn run(
         };
         let_go.held()?;
         let pinned = served
-            .pinned(floor)
+            .pinned(node, floor)
             .await
             .map_err(|refusal| refusal.sentence)?;
         floor = pinned.pinned.head.height;
@@ -848,6 +863,7 @@ async fn run(
             pinned: AtPin {
                 pinned: pinned.pinned,
                 let_go: &let_go,
+                node,
             },
         };
         ran = served
@@ -887,8 +903,8 @@ async fn answered(
                 secrets::NodeKey::new(&served.key, &placed.placement.program, &placed.earlier);
             secrets::asked(placed.folder.clone(), node, payload).await
         }
-        SUBMIT => submitted(served, placed, payload).await,
-        LAND => landed(served, placed, payload).await,
+        SUBMIT => submitted(served, own.node, placed, payload).await,
+        LAND => landed(served, own.node, placed, payload).await,
         BLOBS => (blobs_put(served, placed, payload).await).map(|(_, ids)| abi::encode(&ids)),
         BLOBS_PUT => (blobs_put(served, placed, payload).await)
             .map(|(bundle, blobs)| abi::encode(&BlobsPut { bundle, blobs })),
@@ -898,8 +914,8 @@ async fn answered(
             Ok(abi::encode(&()))
         }
         LOCK => own.taken.asked(payload),
-        PROVE => proved(served, own.proving, own.let_go, payload).await,
-        BLOBS_READ => blobs_read(served, payload).await,
+        PROVE => proved(served, own, payload).await,
+        BLOBS_READ => blobs_read(served, own.node, payload).await,
         SCREEN => super::desktop::shot(&served.desktop, payload).await,
         INPUT => super::desktop::input(&served.desktop, payload).await,
         PLACEMENT => Ok(abi::encode(&placed.placement)),
@@ -908,9 +924,9 @@ async fn answered(
             placed.follow(served, ask);
             Ok(abi::encode(&()))
         }
-        CATALOG => catalog::asked(served, payload).await,
-        QUERY => super::query::asked(served, at, own.let_go, payload).await,
-        QUERY_AT => super::query::asked_at(served, at, own.let_go, payload).await,
+        CATALOG => catalog::asked(served, own.node, payload).await,
+        QUERY => super::query::asked(served, own.node, at, own.let_go, payload).await,
+        QUERY_AT => super::query::asked_at(served, own.node, at, own.let_go, payload).await,
         other => Err(Refusal::new(
             reason::UNSUPPORTED,
             format!("a placed program's host serves no {other}"),
@@ -1026,17 +1042,13 @@ fn outlived(placement: &Placement) {
     );
 }
 
-async fn proved(
-    served: &Served,
-    proving: &Proving<PinnedHead>,
-    let_go: &LetGo,
-    payload: &[u8],
-) -> Result<Vec<u8>, Refusal> {
+async fn proved(served: &Served, own: &Own<'_, '_>, payload: &[u8]) -> Result<Vec<u8>, Refusal> {
     let asked: light::Prove = abi::decode(payload)?;
-    let pin = || served.pin(Pin::Close);
+    let pin = || served.pin(own.node, Pin::Close);
     let close = AtPin {
-        pinned: proving.close(pin, |close| close.pinned).await?,
-        let_go,
+        pinned: own.proving.close(pin, |close| close.pinned).await?,
+        let_go: own.let_go,
+        node: own.node,
     };
     let prove = |asked: light::Prove| served.proved_at(close, asked);
     let proof = match prove(asked.clone()).await {
@@ -1089,11 +1101,16 @@ async fn blobs_put(
     put.map_err(|unsaid| Refusal::new(reason::WRONG_STATE, unsaid.why()))
 }
 
-async fn submitted(served: &Served, placed: &Placed, payload: &[u8]) -> Result<Vec<u8>, Refusal> {
+async fn submitted(
+    served: &Served,
+    node: &Client,
+    placed: &Placed,
+    payload: &[u8],
+) -> Result<Vec<u8>, Refusal> {
     let (program, op): (String, Vec<u8>) = abi::decode(payload)?;
     placed.reaches(&program)?;
     let variant = op.first().copied();
-    let submitted = served.submit(&program, op).await;
+    let submitted = served.submit(node, &program, op).await;
     let placement = &placed.placement;
     match &submitted {
         Ok(frame) => tracing::debug!(
@@ -1120,10 +1137,15 @@ async fn submitted(served: &Served, placed: &Placed, payload: &[u8]) -> Result<V
     submitted.map(|_| Vec::new())
 }
 
-async fn landed(served: &Served, placed: &Placed, payload: &[u8]) -> Result<Vec<u8>, Refusal> {
+async fn landed(
+    served: &Served,
+    node: &Client,
+    placed: &Placed,
+    payload: &[u8],
+) -> Result<Vec<u8>, Refusal> {
     let (program, op): (String, Vec<u8>) = abi::decode(payload)?;
     placed.reaches(&program)?;
-    served.land(&program, op).await
+    served.land(node, &program, op).await
 }
 
 fn unreached(own: &str, earlier: &[String], targets: &[String], target: &str) -> Option<String> {
@@ -1133,9 +1155,9 @@ fn unreached(own: &str, earlier: &[String], targets: &[String], target: &str) ->
     })
 }
 
-async fn blobs_read(served: &Served, payload: &[u8]) -> Result<Vec<u8>, Refusal> {
+async fn blobs_read(served: &Served, node: &Client, payload: &[u8]) -> Result<Vec<u8>, Refusal> {
     let ask: BlobsRead = abi::decode(payload)?;
-    let read = fetched_all(served, &ask.ids).await?;
+    let read = fetched_all(served, node, &ask.ids).await?;
     Ok(abi::encode(&read))
 }
 
@@ -1149,72 +1171,92 @@ fn signable(newest: &mut watch::Receiver<Option<Head>>) -> Result<Head, Refusal>
     Ok(head)
 }
 
-async fn newer_than(
-    newest: &mut watch::Receiver<Option<Head>>,
-    height: u64,
-) -> Result<(), Refusal> {
-    let newer = |told: &Option<Head>| told.is_some_and(|told| told.height > height);
-    match newest.wait_for(newer).await {
-        Ok(_) => Ok(()),
-        Err(_) => Err(Refusal::new(
+async fn newer(newest: &mut watch::Receiver<Option<Head>>) -> Result<u64, Refusal> {
+    if newest.changed().await.is_err() {
+        return Err(Refusal::new(
             reason::WRONG_STATE,
             "this halo hears no more heads to sign at",
-        )),
+        ));
     }
+    Ok(signable(newest)?.height)
 }
 
 impl Served {
-    pub(crate) async fn submit(&self, program: &str, op: Vec<u8>) -> Result<SubmissionId, Refusal> {
+    pub(crate) async fn submit(
+        &self,
+        node: &Client,
+        program: &str,
+        op: Vec<u8>,
+    ) -> Result<SubmissionId, Refusal> {
         let mut newest = self.newest.subscribe();
         loop {
             let head = signable(&mut newest)?;
             let frame = self.signed(head, program, op.clone());
-            let send = || self.client.submit(frame.encode(), Preconfirm::Off);
+            let send = || node.submit(frame.encode(), Preconfirm::Off);
             match sent(self.asked("submit", send).await) {
                 Sent::Landed => return Ok(self.carried_from(frame, program, op)),
                 Sent::Refused(refusal) => return Err(refusal),
                 Sent::AgedOut => {}
             }
-            newer_than(&mut newest, head.height + ANCHOR_WINDOW).await?;
-            match looked_up(self, &frame).await? {
-                Lookup::In(_) => return Ok(frame.body.submission().id()),
-                Lookup::InNoBlock => {}
-                Lookup::Unknown => return Err(unknown_landing(&frame)),
+            if self.located(node, &frame, &mut newest).await?.is_some() {
+                return Ok(frame.body.submission().id());
             }
         }
     }
 
-    pub(crate) async fn land(&self, program: &str, op: Vec<u8>) -> Result<Vec<u8>, Refusal> {
+    pub(crate) async fn land(
+        &self,
+        node: &Client,
+        program: &str,
+        op: Vec<u8>,
+    ) -> Result<Vec<u8>, Refusal> {
         let mut newest = self.newest.subscribe();
         loop {
             let head = signable(&mut newest)?;
             let frame = self.signed(head, program, op.clone());
-            let land = || self.client.land(&frame);
-            if let Landing::Answered(answer) = landing(self.asked("land", land).await) {
-                return answer;
-            }
-            newer_than(&mut newest, head.height + ANCHOR_WINDOW).await?;
-            match looked_up(self, &frame).await? {
-                Lookup::In(located) => return verdict(*located),
-                Lookup::InNoBlock => {}
-                Lookup::Unknown => return Err(unknown_landing(&frame)),
+            let send = || node.submit(frame.encode(), Preconfirm::Off);
+            pooled(self.asked("submit", send).await)?;
+            if let Some(located) = self.located(node, &frame, &mut newest).await? {
+                return verdict(located);
             }
         }
     }
 
-    pub(crate) async fn pinned(&self, floor: u64) -> Result<PinnedHead, Refusal> {
+    async fn located(
+        &self,
+        node: &Client,
+        frame: &Frame,
+        newest: &mut watch::Receiver<Option<Head>>,
+    ) -> Result<Option<Located>, Refusal> {
+        let submission = frame.body.submission();
+        let ask = TxAsk {
+            tx: TxRef::Hash(submission.id()),
+            most: 0,
+        };
+        let newest_block = FactsAsk {
+            before: None,
+            limit: 1,
+        };
+        let find = || self.asked("tx", || node.tx(ask.clone()));
+        let listed = || self.asked("block_facts", || node.block_facts(newest_block.clone()));
+        let connection = || node.connection();
+        located_by(newest, submission.anchor.height, find, listed, connection).await
+    }
+
+    pub(crate) async fn pinned(&self, node: &Client, floor: u64) -> Result<PinnedHead, Refusal> {
         let mut heads = self.newest.subscribe();
-        let head = || self.pin(Pin::Head);
-        let close = self.light.verifies().then_some(|| self.pin(Pin::Close));
+        let head = || self.pin(node, Pin::Head);
+        let verifies = self.light.verifies();
+        let close = verifies.then_some(|| self.pin(node, Pin::Close));
         let at = |pinned: &PinnedHead| pinned.pinned.head.height;
         super::query::floored(&mut heads, floor, head, close, at).await
     }
 
-    async fn pin(&self, pin: Pin) -> Result<PinnedHead, Refusal> {
+    async fn pin(&self, node: &Client, pin: Pin) -> Result<PinnedHead, Refusal> {
         let pinning = || async move {
             match pin {
-                Pin::Head => self.client.pin().await,
-                Pin::Close => self.client.pin_close().await,
+                Pin::Head => node.pin().await,
+                Pin::Close => node.pin_close().await,
             }
         };
         let pinned = self.asked("pin", pinning).await;
@@ -1230,7 +1272,7 @@ impl Served {
         program: &str,
         scan: &Scan,
     ) -> Result<Vec<Entry>, Refusal> {
-        let read = || self.client.scan_pinned(pinned.pinned.pin, program, scan);
+        let read = || pinned.node.scan_pinned(pinned.pinned.pin, program, scan);
         let entries = pinned.let_go.read(self.asked("scan", read).await);
         entries.map_err(|why| Refusal::new(reason::WRONG_STATE, why))
     }
@@ -1258,7 +1300,7 @@ impl Served {
         pinned: AtPin<'_>,
         asked: light::Prove,
     ) -> Result<light::Proved, String> {
-        let prove = || self.client.prove_pinned(pinned.pinned.pin, &asked);
+        let prove = || pinned.node.prove_pinned(pinned.pinned.pin, &asked);
         pinned.let_go.read(self.asked("prove", prove).await)
     }
 
@@ -1336,19 +1378,14 @@ fn sent<T>(answered: node_client::Result<T>) -> Sent {
     }
 }
 
-enum Landing {
-    Answered(Result<Vec<u8>, Refusal>),
-    Unknown,
-}
-
-fn landing(landed: node_client::Result<(u64, Receipt)>) -> Landing {
-    match landed {
-        Ok((_, receipt)) => Landing::Answered(applied(receipt.outcome)),
-        Err(node_client::Error::Refused(refusal)) => match refusal.reason == reason::ANCHOR {
-            true => Landing::Unknown,
-            false => Landing::Answered(Err(refusal)),
-        },
-        Err(_) => Landing::Unknown,
+fn pooled<T>(sent: node_client::Result<T>) -> Result<(), Refusal> {
+    let Err(node_client::Error::Refused(refusal)) = sent else {
+        return Ok(());
+    };
+    let held_or_aged = refusal.reason == reason::DUPLICATE || refusal.reason == reason::ANCHOR;
+    match held_or_aged {
+        true => Ok(()),
+        false => Err(refusal),
     }
 }
 
@@ -1372,52 +1409,62 @@ fn verdict(located: Located) -> Result<Vec<u8>, Refusal> {
     }
 }
 
-/// Where a frame sits once no block can carry it any more, as its node can tell.
-enum Lookup {
-    /// The block at this place holds it.
-    In(Box<Located>),
-    /// Its node lists every block that could hold it, and none does.
-    InNoBlock,
-    /// Its node no longer lists the first block that could hold it.
-    Unknown,
-}
-
-async fn looked_up(served: &Served, frame: &Frame) -> Result<Lookup, Refusal> {
-    let submission = frame.body.submission();
-    let ask = TxAsk {
-        tx: TxRef::Hash(submission.id()),
-        most: 0,
-    };
-    let located = served.asked("tx", || served.client.tx(ask.clone())).await;
-    if let Some(located) = located.map_err(unanswered)? {
-        return Ok(Lookup::In(Box::new(located)));
+async fn located_by<F, L>(
+    newest: &mut watch::Receiver<Option<Head>>,
+    anchored: u64,
+    find: impl Fn() -> F,
+    newest_listed: impl Fn() -> L,
+    connection: impl Fn() -> Option<u64>,
+) -> Result<Option<Located>, Refusal>
+where
+    F: std::future::Future<Output = node_client::Result<Option<Located>>>,
+    L: std::future::Future<Output = node_client::Result<FactsPage>>,
+{
+    let last = anchored + ANCHOR_WINDOW;
+    loop {
+        let at = newer(newest).await?;
+        let on = connection();
+        let listed = match at > last {
+            true => Some(newest_listed().await.map_err(unanswered)?),
+            false => None,
+        };
+        if let Some(located) = find().await.map_err(unanswered)? {
+            return Ok(Some(located));
+        }
+        let Some(listed) = listed else {
+            continue;
+        };
+        let Some(on) = on else {
+            return Err(unshown_landing(anchored));
+        };
+        let through = listed.blocks.first().map_or(0, |newest| newest.height);
+        if connection() == Some(on) && through > last {
+            return in_no_block(listed.listed_from, anchored).map(|()| None);
+        }
     }
-    let lowest_listed = FactsAsk {
-        before: None,
-        limit: 0,
-    };
-    let facts = served
-        .asked("block_facts", || {
-            served.client.block_facts(lowest_listed.clone())
-        })
-        .await;
-    Ok(looked_over(
-        facts.map_err(unanswered)?.listed_from,
-        submission.anchor.height,
-    ))
 }
 
-fn looked_over(lowest_listed: Option<u64>, anchored: u64) -> Lookup {
+fn unshown_landing(anchored: u64) -> Refusal {
+    let last = anchored + ANCHOR_WINDOW;
+    Refusal::new(
+        reason::WRONG_STATE,
+        format!(
+            "this halo keeps no session with its node, so no one connection shows that no block through {last} holds this frame, and whether it applied is unknown"
+        ),
+    )
+}
+
+fn in_no_block(lowest_listed: Option<u64>, anchored: u64) -> Result<(), Refusal> {
     let lists_the_first_block_that_could_hold_it =
         lowest_listed.is_some_and(|lowest| lowest <= anchored + 1);
     match lists_the_first_block_that_could_hold_it {
-        true => Lookup::InNoBlock,
-        false => Lookup::Unknown,
+        true => Ok(()),
+        false => Err(unknown_landing(anchored)),
     }
 }
 
-fn unknown_landing(frame: &Frame) -> Refusal {
-    let first = frame.body.submission().anchor.height + 1;
+fn unknown_landing(anchored: u64) -> Refusal {
+    let first = anchored + 1;
     Refusal::new(
         reason::WRONG_STATE,
         format!(

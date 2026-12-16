@@ -13,7 +13,8 @@ own routes run:
   route (`retain::admit_hold`), for a node the halo role places a slot on;
 - **verified read**: status, capabilities, query, scan, pinned scan (`/v1/scan/pinned`), head and
   close pins (`/v1/pin`, `/v1/pin/close`), prove, pinned prove (`/v1/prove/pinned`), heads, blob
-  get, blobs, block, block facts, tx, txs, and the changes and watch sockets. Proof is per route: `prove` answers with a proof the halo node's light client checks,
+  get, blobs, block, block facts, tx, txs, the changes and watch sockets, and the session socket
+  (`/v1/session`), whose asks the lane's own routes answer. Proof is per route: `prove` answers with a proof the halo node's light client checks,
   and a caller that needs a read proven asks for it there. The other reads answer as the member
   serves them over its own API, and blob get, blobs, block, block facts, tx, txs, the pins, prove and pinned prove are
   judged by the same read lists there (`server::judged_blobs`, `server::judged_chain`), so a halo node reads them with a

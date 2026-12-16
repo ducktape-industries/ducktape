@@ -396,67 +396,194 @@ async fn a_send_the_stopping_node_failed_waits_for_its_next_head_and_lands_witho
 }
 
 #[tokio::test]
-async fn a_landing_the_stopping_node_failed_is_answered_at_its_next_head_by_the_blocks_outcome() {
+async fn a_send_cut_off_once_its_node_took_it_is_held_when_sent_again_and_is_looked_up() {
     let (newest, mut heads) = watch::channel(Some(1u64));
-    let lands = AtomicU64::new(0);
-    let land = || {
-        let land = lands.fetch_add(1, Ordering::SeqCst);
+    let sends = AtomicU64::new(0);
+    let send = || {
+        let send = sends.fetch_add(1, Ordering::SeqCst);
         async move {
-            match land {
-                0 => Err(the_node_stopped()),
-                _ => receipt(Outcome::Applied { output: vec![7] }),
+            match send {
+                0 => Err(node_client::Error::Closed),
+                _ => refused(reason::DUPLICATE),
             }
         }
     };
-    let mut landing_at = Box::pin(state::asked(land, &mut heads, "land"));
-    assert!(futures::poll!(&mut landing_at).is_pending());
+    let mut sending = Box::pin(state::asked(send, &mut heads, "submit"));
+    assert!(futures::poll!(&mut sending).is_pending());
     newest.send_replace(Some(2));
-    let Landing::Answered(answer) = landing(landing_at.await) else {
-        panic!("a landing asked again once the node is back is answered");
-    };
-    assert_eq!(answer, Ok(vec![7]));
+    assert_eq!(pooled(sending.await), Ok(()));
+    assert_eq!(sends.load(Ordering::SeqCst), 2);
 }
 
-fn receipt(outcome: Outcome) -> node_client::Result<(u64, Receipt)> {
-    let receipt = Receipt {
+#[test]
+fn a_send_its_node_holds_or_finds_aged_is_looked_up_and_any_other_refusal_answers_the_program() {
+    assert_eq!(pooled(Ok(())), Ok(()));
+    assert_eq!(pooled(refused(reason::DUPLICATE)), Ok(()));
+    assert_eq!(pooled(refused(reason::ANCHOR)), Ok(()));
+    assert_eq!(pooled(Err::<(), _>(node_client::Error::Unlanded)), Ok(()));
+    let told = pooled(refused(reason::UNAUTHORIZED)).unwrap_err();
+    assert_eq!(told.reason, reason::UNAUTHORIZED);
+}
+
+fn kept(outcome: Outcome) -> abi::Receipt {
+    abi::Receipt {
         program: "crosspond".into(),
         outcome,
         events: Vec::new(),
         nested: Vec::new(),
+    }
+}
+
+fn at(height: u64) -> Option<Head> {
+    Some(Head {
+        height,
+        id: [0; 32],
+        time: height * 10,
+    })
+}
+
+fn found(held: Located) -> node_client::Result<Option<Located>> {
+    Ok(Some(held))
+}
+
+fn unfound() -> node_client::Result<Option<Located>> {
+    Ok(None)
+}
+
+fn listing(lowest: u64, newest: u64) -> node_client::Result<FactsPage> {
+    let newest = node_client::wire::Facts {
+        height: newest,
+        id: [0; 32],
+        parent: [0; 32],
+        time: newest * 10,
+        epoch: 0,
+        proposer: None,
+        txs: 0,
     };
-    Ok((9, receipt))
+    Ok(FactsPage {
+        blocks: vec![newest],
+        listed_from: Some(lowest),
+    })
 }
 
-fn unpooled(reason: &str) -> node_client::Result<(u64, Receipt)> {
-    Err(node_client::Error::Refused(Refusal::new(reason, "no")))
-}
-
-#[test]
-fn a_landing_answers_the_blocks_outcome_or_a_pool_refusal() {
-    let applied = landing(receipt(Outcome::Applied { output: vec![1, 2] }));
-    assert!(matches!(applied, Landing::Answered(Ok(output)) if output == vec![1, 2]));
-    let rejected = Refusal::new(reason::ALREADY_EXISTS, "paired already");
-    let Landing::Answered(Err(told)) = landing(receipt(Outcome::Rejected(rejected.clone()))) else {
-        panic!("a frame the block refused answers that refusal");
+#[tokio::test]
+async fn a_frame_a_block_holds_is_found_at_the_next_head_and_nothing_is_asked_before_one() {
+    let (newest, mut heads) = watch::channel(at(1));
+    let finds = AtomicU64::new(0);
+    let find = || {
+        finds.fetch_add(1, Ordering::SeqCst);
+        let held = located(Some(kept(Outcome::Applied { output: vec![7] })));
+        async move { found(held) }
     };
-    assert_eq!(told, rejected);
-    let Landing::Answered(Err(told)) = landing(unpooled(reason::UNAUTHORIZED)) else {
-        panic!("a frame the node refused to pool answers that refusal");
+    let listed = || async { listing(1, 2) };
+    let one = || Some(1);
+    let mut locating = Box::pin(located_by(&mut heads, 1, find, listed, one));
+    assert!(futures::poll!(&mut locating).is_pending());
+    assert_eq!(finds.load(Ordering::SeqCst), 0);
+    newest.send_replace(at(2));
+    let held = locating.await.unwrap().expect("the block holds the frame");
+    assert_eq!(verdict(held), Ok(vec![7]));
+    assert_eq!(finds.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_frame_no_block_holds_is_looked_up_at_each_head_and_given_up_only_past_its_window() {
+    let (newest, mut heads) = watch::channel(at(3));
+    let finds = AtomicU64::new(0);
+    let find = || {
+        finds.fetch_add(1, Ordering::SeqCst);
+        async { unfound() }
     };
-    assert_eq!(told.reason, reason::UNAUTHORIZED);
+    let last = 3 + ANCHOR_WINDOW;
+    let lists = AtomicU64::new(0);
+    let listed = || {
+        lists.fetch_add(1, Ordering::SeqCst);
+        async move { listing(4, last + 1) }
+    };
+    let one = || Some(1);
+    let mut locating = Box::pin(located_by(&mut heads, 3, find, listed, one));
+    newest.send_replace(at(last));
+    assert!(futures::poll!(&mut locating).is_pending());
+    assert_eq!(finds.load(Ordering::SeqCst), 1);
+    assert_eq!(lists.load(Ordering::SeqCst), 0);
+    newest.send_replace(at(last + 1));
+    assert!(matches!(locating.await, Ok(None)));
+    assert_eq!(finds.load(Ordering::SeqCst), 2);
+    assert_eq!(lists.load(Ordering::SeqCst), 1);
 }
 
-#[test]
-fn a_landing_with_no_verdict_from_a_block_answers_nothing_yet() {
-    let unlanded = landing(Err(node_client::Error::Unlanded));
-    assert!(matches!(unlanded, Landing::Unknown));
-    let aged = landing(unpooled(reason::ANCHOR));
-    assert!(matches!(aged, Landing::Unknown));
-    let closed = landing(Err(node_client::Error::Closed));
-    assert!(matches!(closed, Landing::Unknown));
+#[tokio::test]
+async fn a_frame_unfound_past_its_window_is_unknown_once_its_node_lists_its_first_block_no_more() {
+    let (newest, mut heads) = watch::channel(at(3));
+    let find = || async { unfound() };
+    let listed = || async { listing(5, 4 + ANCHOR_WINDOW) };
+    let one = || Some(1);
+    let mut locating = Box::pin(located_by(&mut heads, 3, find, listed, one));
+    assert!(futures::poll!(&mut locating).is_pending());
+    newest.send_replace(at(3 + ANCHOR_WINDOW + 1));
+    let told = locating.await.unwrap_err();
+    assert_eq!(told.reason, reason::WRONG_STATE);
+    assert!(told.sentence.contains("block 4"), "{}", told.sentence);
 }
 
-fn located(receipt: Option<Receipt>) -> Located {
+#[tokio::test]
+async fn a_frame_is_not_given_up_while_the_node_looked_in_lists_no_block_past_its_window() {
+    let (newest, mut heads) = watch::channel(at(3));
+    let last = 3 + ANCHOR_WINDOW;
+    let through = AtomicU64::new(last - 1);
+    let find = || {
+        let caught_up = through.load(Ordering::SeqCst) > last;
+        let held = located(Some(kept(Outcome::Applied { output: vec![7] })));
+        async move { Ok(caught_up.then_some(held)) }
+    };
+    let listed = || {
+        let through = through.load(Ordering::SeqCst);
+        async move { listing(4, through) }
+    };
+    let one = || Some(1);
+    let mut locating = Box::pin(located_by(&mut heads, 3, find, listed, one));
+    newest.send_replace(at(last + 1));
+    assert!(futures::poll!(&mut locating).is_pending());
+    through.store(last + 1, Ordering::SeqCst);
+    newest.send_replace(at(last + 2));
+    let held = locating.await.unwrap().expect("the block holds the frame");
+    assert_eq!(verdict(held), Ok(vec![7]));
+}
+
+#[tokio::test]
+async fn a_frame_is_not_given_up_on_a_listing_and_a_lookup_heard_over_two_connections() {
+    let (newest, mut heads) = watch::channel(at(3));
+    let last = 3 + ANCHOR_WINDOW;
+    let opened = AtomicU64::new(1);
+    let finds = AtomicU64::new(0);
+    let find = || {
+        let first = finds.fetch_add(1, Ordering::SeqCst) == 0;
+        opened.fetch_add(u64::from(first), Ordering::SeqCst);
+        async { unfound() }
+    };
+    let listed = || async move { listing(4, last + 1) };
+    let connection = || Some(opened.load(Ordering::SeqCst));
+    let mut locating = Box::pin(located_by(&mut heads, 3, find, listed, connection));
+    newest.send_replace(at(last + 1));
+    assert!(futures::poll!(&mut locating).is_pending());
+    newest.send_replace(at(last + 2));
+    assert!(matches!(locating.await, Ok(None)));
+    assert_eq!(finds.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn a_frame_unfound_past_its_window_is_unknown_to_a_halo_that_keeps_no_session() {
+    let (newest, mut heads) = watch::channel(at(3));
+    let find = || async { unfound() };
+    let listed = || async { listing(4, 5 + ANCHOR_WINDOW) };
+    let mut locating = Box::pin(located_by(&mut heads, 3, find, listed, || None));
+    newest.send_replace(at(3 + ANCHOR_WINDOW + 1));
+    let told = locating.await.unwrap_err();
+    assert_eq!(told.reason, reason::WRONG_STATE);
+    assert!(told.sentence.contains("no session"), "{}", told.sentence);
+}
+
+fn located(receipt: Option<abi::Receipt>) -> Located {
     let tx = node_client::wire::Tx {
         hash: [7; 32],
         signer: Vec::new(),
@@ -479,10 +606,8 @@ fn located(receipt: Option<Receipt>) -> Located {
 
 #[test]
 fn a_frame_found_carried_answers_its_receipt_and_one_kept_without_says_so() {
-    let Ok((_, kept)) = receipt(Outcome::Applied { output: vec![4] }) else {
-        panic!("the receipt helper answers a receipt");
-    };
-    assert_eq!(verdict(located(Some(kept))), Ok(vec![4]));
+    let held = kept(Outcome::Applied { output: vec![4] });
+    assert_eq!(verdict(located(Some(held))), Ok(vec![4]));
     let told = verdict(located(None)).unwrap_err();
     assert_eq!(told.reason, reason::WRONG_STATE);
     assert!(told.sentence.contains("block 5"), "{}", told.sentence);
@@ -504,10 +629,10 @@ async fn an_ended_placement_stops_its_runs_and_starts_none_after() {
 
 #[test]
 fn an_unfound_frame_is_in_no_block_only_while_its_node_lists_the_first_block_that_could_hold_it() {
-    assert!(matches!(looked_over(Some(1), 500), Lookup::InNoBlock));
-    assert!(matches!(looked_over(Some(501), 500), Lookup::InNoBlock));
-    assert!(matches!(looked_over(Some(502), 500), Lookup::Unknown));
-    assert!(matches!(looked_over(None, 500), Lookup::Unknown));
+    assert!(in_no_block(Some(1), 500).is_ok());
+    assert!(in_no_block(Some(501), 500).is_ok());
+    assert!(in_no_block(Some(502), 500).is_err());
+    assert!(in_no_block(None, 500).is_err());
 }
 
 #[test]

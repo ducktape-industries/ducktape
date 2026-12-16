@@ -58,6 +58,7 @@ tokio-tungstenite = { workspace = true }
 tokio-util = { version = "0.7", features = ["io"] }
 toml = "0.8"
 tracing = { workspace = true }
+tower = { version = "0.5", features = ["util"] }
 tower-http = { workspace = true, features = ["cors", "fs"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
@@ -79,7 +80,6 @@ rustix = { workspace = true, features = ["fs"] }
 [dev-dependencies]
 halo-contract = { workspace = true }
 delivery = { path = "../networking/delivery" }
-tower = { version = "0.5", features = ["util"] }
 fixture-awaiter = { path = "../kernel/fixtures/awaiter" }
 egress-contract = { workspace = true }
 fixture-probe = { path = "../kernel/fixtures/probe" }

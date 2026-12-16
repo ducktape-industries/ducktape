@@ -308,8 +308,9 @@ impl Host {
             Listing::Unasked => {
                 let register = carrier::halo::Act::Register { owner: self.owner };
                 let op = abi::encode(&carrier::Act::Halo(register));
+                let node = self.served.client.sessioned();
                 self.served
-                    .submit(carrier::PROGRAM, op)
+                    .submit(&node, carrier::PROGRAM, op)
                     .await
                     .map_err(|refusal| refusal.sentence)?;
             }
@@ -322,7 +323,8 @@ impl Host {
             accepts: self.accepts.clone(),
         };
         let op = abi::encode(&carrier::Act::Halo(describe));
-        match self.served.land(carrier::PROGRAM, op).await {
+        let node = self.served.client.sessioned();
+        match self.served.land(&node, carrier::PROGRAM, op).await {
             Ok(_) => self.description = Description::Told,
             Err(refusal) => {
                 tracing::warn!(

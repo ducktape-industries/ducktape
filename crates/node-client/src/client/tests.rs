@@ -97,7 +97,7 @@ fn framed(bytes: Vec<u8>) -> impl Stream<Item = Result<Served>> {
 }
 
 fn read_bytewise(answer: Answer, bytes: Vec<u8>) -> impl Stream<Item = Result<Served>> {
-    let body: Body = Box::pin(futures::stream::iter(
+    let body: Chunks = Box::pin(futures::stream::iter(
         bytes
             .into_iter()
             .map(|byte| Ok(bytes::Bytes::from(vec![byte]))),

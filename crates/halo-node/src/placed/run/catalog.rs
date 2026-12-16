@@ -8,9 +8,13 @@ use node_client::wire::{self, route};
 
 use super::Served;
 
-pub(super) async fn asked(served: &Served, payload: &[u8]) -> Result<Vec<u8>, Refusal> {
+pub(super) async fn asked(
+    served: &Served,
+    node: &node_client::Client,
+    payload: &[u8],
+) -> Result<Vec<u8>, Refusal> {
     read(payload, async |ask| {
-        let fetch = || served.client.post(route::CATALOG, &ask);
+        let fetch = || node.post(route::CATALOG, &ask);
         served.asked(route::CATALOG, fetch).await
     })
     .await

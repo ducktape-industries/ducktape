@@ -917,6 +917,22 @@ tells until one is: the step's env is that close, its rows are listed from the
 close's state and each is proven at exactly that close (`/v1/prove/pinned`), so
 its env, its list and its values are one proven close, never below a head the
 run has seen or a write it landed.
+A run asks its node on one session (`/v1/session`, below), opened at its start
+and ended with it: its pins, the scans and proofs at them, its blob reads, its
+catalog reads, the frames it submits and the lookups of where they landed, and
+the queries it awaits, all go on that one socket, each under an id of its own, so a run that
+reaches its node needs no second connection for any of them. An ask of a
+route `wire::SessionRoute` does not name goes as a request of its own, off the
+session, so a read added to a run adds its route there. A session whose
+socket ends fails the asks waiting on it as a node that is away does, and the
+next ask opens a new one; a pin made on the lost one is gone with it, and a read
+at it is refused `stale` as above. A `land` submits its frame, then asks its
+node where that frame's submission id landed (`/v1/tx`) at each head the halo
+hears until one holds it, and once a head is past the frame's anchor window
+with it still unfound, whether the node lists blocks back that far
+(`/v1/blocks/facts`): if it does, the frame is in no block and is signed again.
+A node that already holds the frame refuses the second submit `duplicate`,
+which goes on to the same lookup.
 A `query` or `query.at` the step awaits pins a head of its own, which its
 query's env names. A node that serves no pins refuses the pin, and the run ends
 with that refusal. A read at a pin its node no longer holds (the node restarted
@@ -1700,7 +1716,22 @@ started. `/v1/prove/pinned` takes a borsh `wire::PinnedProve { pin, prove }`
 and answers as `/v1/prove` does, at the close the pin holds even once a newer
 one is stamped; a head's pin is refused `invalid_input`, and a pin the node does
 not hold `stale`. A halo's placed reads go through
-these. `Ask::Signed(frame)` runs as
+these, each run's on one session. `GET /v1/session` upgrades to a WebSocket a
+reader asks many routes on. Each binary message it sends is a borsh
+`wire::SessionAsk { id, pass, asked }`: `asked` is `Route { route, body }`, one
+of the routes `wire::SessionRoute` names (`/v1/pin`, `/v1/pin/close`,
+`/v1/scan/pinned`, `/v1/prove/pinned`, `/v1/blobs`, `/v1/submit`, `/v1/tx`,
+`/v1/blocks/facts`, `/v1/status`, `/v1/catalog`) with the body that route takes and `pass` the
+read pass a request to it would carry, or `Release(id)`. The node hands each
+ask to the route it names, so that route's own checks, read lists and caps
+judge it as they judge a request, and answers under the ask's `id` as borsh
+`wire::SessionTold { id, told }`: `Status(code)` first, then a `Body(bytes)`
+for each piece of the route's answer as it comes, then `Ended`, or `Cut(why)`
+where the answer broke. Asks are answered as each is ready, in no order between
+them. A head an ask pins stays pinned until the session sends `Release` with
+that ask's id or its socket ends, as a pin over HTTP lives while its answer is
+held open. A node that serves this names `session` in `/v1/capabilities`, and a
+halo runs nothing against a node that does not. `Ask::Signed(frame)` runs as
 `Origin::External` of its signer, while its anchor is one of the last
 `host::ANCHOR_WINDOW` blocks, as an op's must be, so a captured query is not
 read again later. `Ask::Unsigned { target, payload }` is

@@ -5,9 +5,10 @@ pub const FLUSHED: &str = "flushed";
 pub const READS: &str = "reads";
 pub const LANE_CALL: &str = "lane_call";
 pub const FOLLOW: &str = "follow";
+pub const SESSION: &str = "session";
 
-pub const SERVED: &[&str] = &[FLUSHED, READS, LANE_CALL, FOLLOW];
-pub const SERVED_ON_THE_LANE: &[&str] = &[FLUSHED, READS, FOLLOW];
+pub const SERVED: &[&str] = &[FLUSHED, READS, LANE_CALL, FOLLOW, SESSION];
+pub const SERVED_ON_THE_LANE: &[&str] = &[FLUSHED, READS, FOLLOW, SESSION];
 
 pub fn served() -> Vec<String> {
     named(SERVED)

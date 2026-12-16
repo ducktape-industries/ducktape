@@ -30,6 +30,7 @@ pub(crate) type Compiled = Mutex<BTreeMap<BlobId, Code>>;
 
 pub(crate) async fn asked(
     served: &Served,
+    node: &node_client::Client,
     at: &Env,
     let_go: &LetGo,
     payload: &[u8],
@@ -38,17 +39,19 @@ pub(crate) async fn asked(
         program,
         query: request,
     } = abi::decode(payload)?;
-    let pinned = served.pinned(at.height).await?;
+    let pinned = served.pinned(node, at.height).await?;
     let call = ProgramCall::Query(request);
     let read_at = AtPin {
         pinned: pinned.pinned,
         let_go,
+        node,
     };
     answered(served, at, read_at, program, call).await
 }
 
 pub(crate) async fn asked_at(
     served: &Served,
+    node: &node_client::Client,
     at: &Env,
     let_go: &LetGo,
     payload: &[u8],
@@ -58,11 +61,12 @@ pub(crate) async fn asked_at(
         program,
         query,
     } = abi::decode(payload)?;
-    let pinned = served.pinned(height).await?;
+    let pinned = served.pinned(node, height).await?;
     let call = ProgramCall::Query(query);
     let read_at = AtPin {
         pinned: pinned.pinned,
         let_go,
+        node,
     };
     answered(served, at, read_at, program, call).await
 }
@@ -260,7 +264,7 @@ async fn code_of(
         return Ok(Some(code));
     }
     let ids = [id];
-    let framed = (served.asked("blobs", || served.client.blobs(&ids)).await)
+    let framed = (served.asked("blobs", || pinned.node.blobs(&ids)).await)
         .map_err(|error| unread(error.to_string()))?
         .into_iter()
         .map(node_client::wire::Served::held)
@@ -343,6 +347,7 @@ fn replied<T>(answer: Result<T, Refusal>, reply: impl FnOnce(T) -> HostReply) ->
 #[async_trait::async_trait]
 impl Host for Reading<'_> {
     async fn call(&mut self, op: HostOp, _fuel: &mut Option<u64>) -> HostReply {
+        let (served, node) = (self.served, self.pinned.node);
         match op {
             HostOp::Respond(bytes) => {
                 self.response.extend(bytes);
@@ -360,12 +365,12 @@ impl Host for Reading<'_> {
             HostOp::Resource { program, key } => {
                 HostReply::Query(self.nested(program, ProgramCall::Resource(key)).await)
             }
-            HostOp::BlobGet(id) => replied(fetched(self.served, id).await, HostReply::Blob),
-            HostOp::BlobStat(id) => replied(fetched(self.served, id).await, |blob| {
+            HostOp::BlobGet(id) => replied(fetched(served, node, id).await, HostReply::Blob),
+            HostOp::BlobStat(id) => replied(fetched(served, node, id).await, |blob| {
                 HostReply::BlobHeader(header(blob))
             }),
             HostOp::BlobRead { id, offset, len } => {
-                replied(fetched(self.served, id).await, |blob| {
+                replied(fetched(served, node, id).await, |blob| {
                     HostReply::Value(sliced(blob, offset, len))
                 })
             }
