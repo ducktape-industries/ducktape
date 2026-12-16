@@ -1,5 +1,5 @@
-//! A placed program's `http`: a whole request, or one opened and read a chunk at a time, to a
-//! public http or https url, sent from this halo; loopback, private and reserved addresses refuse.
+//! A placement shares one HTTP client across whole and streamed requests to public URLs.
+//! HTTP/2 is negotiated over TLS. Response streams belong to the run that opened them.
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,6 +13,17 @@ use reqwest::redirect;
 use url::Url;
 
 type Held = Arc<tokio::sync::Mutex<reqwest::Response>>;
+
+#[derive(Default)]
+pub(crate) struct Pool(tokio::sync::OnceCell<reqwest::Client>);
+
+impl Pool {
+    async fn client(&self) -> Result<&reqwest::Client, Refusal> {
+        self.0
+            .get_or_try_init(|| async { builder().build().map_err(|error| refused(&error)) })
+            .await
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct Streams {
@@ -127,7 +138,7 @@ fn method(method: http::Method) -> reqwest::Method {
 
 const KEEPALIVE: Duration = Duration::from_secs(45);
 
-fn client() -> Result<reqwest::Client, Refusal> {
+fn builder() -> reqwest::ClientBuilder {
     let builder = reqwest::Client::builder()
         .redirect(redirect::Policy::none())
         .no_proxy()
@@ -137,14 +148,14 @@ fn client() -> Result<reqwest::Client, Refusal> {
         .tcp_keepalive_retries(None::<u32>);
     #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
     let builder = builder.tcp_user_timeout(None::<Duration>);
-    builder.build().map_err(|error| refused(&error))
+    builder
 }
 
-async fn sent(payload: &[u8]) -> Result<reqwest::Response, Refusal> {
+async fn sent(pool: &Pool, payload: &[u8]) -> Result<reqwest::Response, Refusal> {
     let (head, body): (http::Head, Vec<u8>) = abi::decode(payload)?;
     head.check_url()?;
     let url = public_url(&head.target)?;
-    let client = client()?;
+    let client = pool.client().await?;
     let mut request = client.request(method(head.method), url);
     for (name, value) in &head.headers {
         request = request.header(name, value);
@@ -164,8 +175,8 @@ fn headers_of(response: &reqwest::Response) -> Vec<(String, String)> {
         .collect()
 }
 
-pub(crate) async fn fetched(payload: &[u8]) -> Result<Vec<u8>, Refusal> {
-    let response = sent(payload).await?;
+pub(crate) async fn fetched(pool: &Pool, payload: &[u8]) -> Result<Vec<u8>, Refusal> {
+    let response = sent(pool, payload).await?;
     let status = response.status().as_u16();
     let headers = headers_of(&response);
     let read = response.bytes().await;
@@ -177,8 +188,12 @@ pub(crate) async fn fetched(payload: &[u8]) -> Result<Vec<u8>, Refusal> {
     }))
 }
 
-pub(crate) async fn opened(payload: &[u8], streams: &Streams) -> Result<Vec<u8>, Refusal> {
-    let response = sent(payload).await?;
+pub(crate) async fn opened(
+    pool: &Pool,
+    payload: &[u8],
+    streams: &Streams,
+) -> Result<Vec<u8>, Refusal> {
+    let response = sent(pool, payload).await?;
     let status = response.status().as_u16();
     let headers = headers_of(&response);
     let stream = streams.opened.fetch_add(1, Ordering::AcqRel);

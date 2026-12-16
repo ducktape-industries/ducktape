@@ -844,7 +844,9 @@ exactly that code, read from the chain's blobs (a slot whose program has no
 roster entry, no grants row or no `halo_call` export is left out on its own),
 one run per event, each served only what its placement
 grants: `http` (a request through this halo, `http.open` and `http.next` for a
-body a chunk at a time), `secrets` (files of the placement's own, values
+body a chunk at a time; both request forms share the placement's connection
+pool, with HTTP/2 negotiated over TLS, but a response stream belongs to the
+run that opened it), `secrets` (files of the placement's own, values
 sealed to this node for the program or a name a rename moved it from, `Seal`: a value sealed as an age file
 to a recipient the program names, with the halo's own randomness, `Make`:
 a secret of the halo's randomness made once under a name and answered from then

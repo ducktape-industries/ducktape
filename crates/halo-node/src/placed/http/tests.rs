@@ -127,7 +127,8 @@ async fn a_request_waiting_for_its_answer_is_probed_by_keepalive_and_keeps_no_us
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let Ok(client) = client() else {
+    let pool = Pool::default();
+    let Ok(client) = pool.client().await else {
         panic!("the placed http client builds");
     };
     let asked = tokio::spawn(client.get(format!("http://{address}/")).send());
@@ -143,4 +144,95 @@ async fn a_request_waiting_for_its_answer_is_probed_by_keepalive_and_keeps_no_us
     let answer = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
     server.write_all(answer).await.unwrap();
     assert_eq!(asked.await.unwrap().unwrap().status(), 200);
+}
+
+#[tokio::test]
+async fn tls_offers_http2_and_http11() {
+    use tokio_rustls::{LazyConfigAcceptor, rustls::server::Acceptor};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let pool = Pool::default();
+    let client = pool.client().await.unwrap();
+    let asked = tokio::spawn(client.get(format!("https://{address}/")).send());
+    let (socket, _) = listener.accept().await.unwrap();
+    let start = LazyConfigAcceptor::new(Acceptor::default(), socket)
+        .await
+        .unwrap();
+    let offered: Vec<_> = start.client_hello().alpn().unwrap().collect();
+    assert!(offered.contains(&b"h2".as_slice()));
+    assert!(offered.contains(&b"http/1.1".as_slice()));
+    drop(start);
+    assert!(asked.await.unwrap().is_err());
+}
+
+fn resolving(address: SocketAddr) -> Pool {
+    let pool = Pool::default();
+    let client = builder().resolve("example.test", address).build().unwrap();
+    pool.0.set(client).unwrap();
+    pool
+}
+
+#[tokio::test]
+async fn only_a_placement_shares_connections_and_only_a_run_can_read_its_response() {
+    use axum::{Router, extract::ConnectInfo, routing::get};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let peer = |ConnectInfo(remote): ConnectInfo<SocketAddr>| async move { remote.to_string() };
+    let router = Router::new().route("/", get(peer));
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    let head = http::Head {
+        method: http::Method::Get,
+        target: format!("http://example.test:{}/", address.port()),
+        headers: Vec::new(),
+    };
+    let ask = abi::encode(&(head, Vec::<u8>::new()));
+    let pool = resolving(address);
+    let first: http::Response = abi::decode(&fetched(&pool, &ask).await.unwrap()).unwrap();
+    let run = Streams::default();
+    let second: http::Opened = abi::decode(&opened(&pool, &ask, &run).await.unwrap()).unwrap();
+    let id = abi::encode(&second.stream);
+    assert!(next_chunk(&id, &Streams::default()).await.is_err());
+    let mut body = Vec::new();
+    while let Some(bytes) =
+        abi::decode::<Option<Vec<u8>>>(&next_chunk(&id, &run).await.unwrap()).unwrap()
+    {
+        body.extend(bytes);
+    }
+    assert_eq!(first.body, body);
+    let other: http::Response =
+        abi::decode(&fetched(&resolving(address), &ask).await.unwrap()).unwrap();
+    assert_ne!(first.body, other.body);
+    server.abort();
+}
+
+#[tokio::test]
+async fn both_http_calls_refuse_a_private_target_before_building_a_client() {
+    let pool = Pool::default();
+    let head = http::Head {
+        method: http::Method::Get,
+        target: "https://127.0.0.1/".into(),
+        headers: Vec::new(),
+    };
+    let ask = abi::encode(&(head, Vec::<u8>::new()));
+    assert_eq!(
+        fetched(&pool, &ask).await.unwrap_err().reason,
+        reason::INVALID_INPUT
+    );
+    assert_eq!(
+        opened(&pool, &ask, &Streams::default())
+            .await
+            .unwrap_err()
+            .reason,
+        reason::INVALID_INPUT
+    );
+    assert!(!pool.0.initialized());
 }

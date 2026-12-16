@@ -71,6 +71,7 @@ pub(crate) struct Placed {
     pub(crate) handing: Arc<Handing>,
     lanes: Option<Lanes<Arc<Links>>>,
     locks: locks::Locks,
+    http: http::Pool,
     runs: Runs,
     follows: std::sync::Mutex<BTreeMap<u32, (FollowAsk, AbortHandle)>>,
 }
@@ -94,6 +95,7 @@ impl Placed {
             handing,
             lanes,
             locks: locks::Locks::default(),
+            http: http::Pool::default(),
             runs: Runs::default(),
             follows: std::sync::Mutex::default(),
         }
@@ -892,8 +894,8 @@ async fn answered(
     placing: Option<retain::Reading>,
 ) -> Result<Vec<u8>, Refusal> {
     match target {
-        HTTP => http::fetched(payload).await,
-        HTTP_OPEN => http::opened(payload, own.streams).await,
+        HTTP => http::fetched(&placed.http, payload).await,
+        HTTP_OPEN => http::opened(&placed.http, payload, own.streams).await,
         HTTP_NEXT => http::next_chunk(payload, own.streams).await,
         PROCESS => process_asked(served, placed, payload, placing).await,
         WORKDIR => workdir_asked(served, placed, payload).await,

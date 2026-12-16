@@ -30,7 +30,7 @@ runtime = { workspace = true }
 node-client = { workspace = true }
 node-home = { workspace = true }
 rand = "0.8"
-reqwest = { workspace = true }
+reqwest = { workspace = true, features = ["http2"] }
 rustix = { workspace = true, features = ["event"] }
 sandbox = { workspace = true }
 serde = { workspace = true }
@@ -44,6 +44,7 @@ tracing = { workspace = true }
 url = "2"
 
 [dev-dependencies]
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 halo = { workspace = true, features = ["sim"] }
 rustix = { workspace = true, features = ["net"] }
 tempfile = { workspace = true }
