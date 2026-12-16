@@ -187,6 +187,10 @@ impl Host {
         }
     }
 
+    pub(crate) fn heads(&self) -> watch::Receiver<Option<Head>> {
+        self.served.newest.subscribe()
+    }
+
     pub(crate) async fn run(mut self) -> Result<()> {
         let served = self.served.clone();
         let mut newest = served.newest.subscribe();

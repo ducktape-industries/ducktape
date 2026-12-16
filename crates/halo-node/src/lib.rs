@@ -168,6 +168,7 @@ pub async fn serve<E: commonware_runtime::Metrics>(
             way_moves,
         )
     });
+    let heads = host.as_ref().map(placed::Host::heads);
     Box::pin(async move {
         let lost = mesh.halo.endpoint_lost();
         let relaying = mesh.halo.relaying();
@@ -182,7 +183,7 @@ pub async fn serve<E: commonware_runtime::Metrics>(
             }
             served = serving => served.map_err(Error::from),
             relayed = relayed(relay, relaying) => relayed,
-            kept = mesh.keep(client) => kept,
+            kept = mesh.keep(client, heads) => kept,
             hosted = placed::hosted(host) => hosted,
         }
     })

@@ -813,7 +813,9 @@ that carries no UDP is reached. It keeps every relay it has known in
 `halo-peers.json` in its workspace and starts from the one that served last;
 once it reads the chain, it seats and dials only the members the chain names,
 at the halo addresses they registered, so a member the validators removed or one
-that cleared its address (`clear_halo`) is no longer dialed there.
+that cleared its address (`clear_halo`) is no longer dialed there. It serves the
+lane table the first member it dials and holds a link to tells it, and the table
+it kept in `halo-peers.json` only until a linked member tells one.
 A halo that is a light node (`[light]`, under `POST /v1/prove` below) checks
 each row it reads against the validators it trusts; setup's Join writes
 `[light]` with the validators its source names at join, so a joined halo is one.
@@ -1633,9 +1635,11 @@ again only a frame whose whole anchor window it read without finding it. A
 frame whose window reaches below the lowest block the node still lists is never
 signed again: whether it applied is unknown, so the halo lets it go
 (`placed_submit_unknown`), and a call that waited on it answers that. The halo's own housekeeping (listing its
-placements, its head stream, compute's talk) and its mesh rounds ask once and
-try again on the next head or round, so a round whose relay is gone fails and
-the halo rejoins through another peer.
+placements, its head stream, compute's talk) asks once and tries again on the
+next head. A mesh round asks once too, and the next round comes when the chain
+writes what the round read, a link to a member the halo dials opens or closes,
+or that member tells new lanes; after a failed round it also comes on the next
+head the halo hears.
 
 `ducktape run` runs a full node's own halo node beside it, keyed by
 `halo/identity.key` in its node keys folder: the workspace, or the folder

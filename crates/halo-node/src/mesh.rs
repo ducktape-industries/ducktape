@@ -13,11 +13,10 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use abi::Roles;
-use abi::chain::RECENT;
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use futures::{Stream, StreamExt};
 use halo::{Class, Halo, Seat};
-use node_client::wire::Change;
+use node_client::wire::{Change, Head};
 use node_client::{Client, roles_the_seating_reads, seating};
 use tokio::sync::watch;
 
@@ -41,6 +40,7 @@ pub(crate) struct Mesh {
     local: Option<LocalRoute>,
     dialing: watch::Sender<Vec<PublicKey>>,
     through: watch::Receiver<Option<PublicKey>>,
+    linked: watch::Receiver<Vec<Way>>,
     chain: Option<Vec<halo::Lane>>,
     seated: Option<Vec<Seat>>,
     moving: Arc<watch::Sender<u64>>,
@@ -80,7 +80,7 @@ impl Mesh {
         ));
         let [member, attached] = tunnels;
         let through = member.serve(halo.plane().clone(), linked.clone())?;
-        attached.serve(halo.plane().clone(), linked)?;
+        attached.serve(halo.plane().clone(), linked.clone())?;
         let mut mesh = Mesh {
             halo,
             light,
@@ -90,6 +90,7 @@ impl Mesh {
             local,
             dialing,
             through,
+            linked,
             chain: None,
             seated: None,
             moving,
@@ -106,26 +107,32 @@ impl Mesh {
         Ok(mesh)
     }
 
-    pub(crate) async fn keep(mut self, client: Client) -> Result<()> {
+    pub(crate) async fn keep(
+        mut self,
+        client: Client,
+        mut heads: Option<watch::Receiver<Option<Head>>>,
+    ) -> Result<()> {
         let mut failed_rounds: u64 = 0;
         loop {
-            let relay = self.through.borrow().clone();
-            let mut linked = relay.as_ref().map(|relay| self.halo.link_changes(relay));
-            let mut told = relay.as_ref().map(|relay| self.halo.told_lanes(relay));
-            let round = self.round(&client).await;
-            if round.is_ok() && failed_rounds > 0 {
-                self.moving.send_modify(|moves| *moves += 1);
+            let way = way_of(&self.linked.borrow_and_update());
+            let mut told = way.as_ref().map(|way| self.halo.told_lanes(way));
+            self.serve();
+            if let Some(heads) = heads.as_mut() {
+                heads.borrow_and_update();
             }
-            let mut written = match round {
-                Ok(Round::Seated(written)) => {
-                    failed_rounds = 0;
-                    Some(written)
-                }
-                Ok(Round::Unread) => {
+            let Round {
+                mut written,
+                failed,
+            } = self.round(&client).await;
+            let next_head = match failed {
+                None => {
+                    if failed_rounds > 0 {
+                        self.moving.send_modify(|moves| *moves += 1);
+                    }
                     failed_rounds = 0;
                     None
                 }
-                Err(error) => {
+                Some(error) => {
                     failed_rounds += 1;
                     if failed_rounds.is_power_of_two() {
                         tracing::info!(
@@ -133,32 +140,33 @@ impl Mesh {
                             event = "halo_round_failed",
                             %error,
                             failed_rounds,
-                            "the halo could not refresh its relays; it tries again"
+                            "the halo could not refresh its relays; it tries again on the next head it hears, once the chain writes what the round read, or once its way moves or tells new lanes"
                         );
                     }
-                    self.rejoin().await;
-                    None
+                    heads.as_mut()
                 }
             };
-            tokio::select! {
-                () = next_round(&client, written.as_mut(), failed_rounds) => {}
-                _ = changed(linked.as_mut()) => {}
-                _ = told_changed(told.as_mut()) => {}
-                _ = self.through.changed() => {}
-            }
-            self.serve();
+            next_round(&mut written, next_head, told.as_mut(), &mut self.linked).await;
         }
     }
 
-    async fn round(&mut self, client: &Client) -> Result<Round> {
+    async fn round(&mut self, client: &Client) -> Round {
+        let mut written = Written::new();
+        let refreshed = self.refresh(client, &mut written).await;
+        Round {
+            written,
+            failed: refreshed.err(),
+        }
+    }
+
+    async fn refresh(&mut self, client: &Client, written: &mut Written) -> Result<()> {
         let status = client.status().await?;
-        let written = seating_written(client, &status.roles).await?;
-        let round = match seating(client, &self.key, &status).await {
+        seating_written(client, &status.roles, written).await?;
+        match seating(client, &self.key, &status).await {
             Ok(seating) => {
                 self.book.add(seating.seats.clone());
                 self.seated = Some(seating.seats);
                 self.chain = Some(seating.lanes);
-                Round::Seated(written)
             }
             Err(error) => {
                 tracing::debug!(
@@ -167,7 +175,6 @@ impl Mesh {
                     %error,
                     "the halo could not read the chain's members or lanes; it dials the relays it knows"
                 );
-                Round::Unread
             }
         };
         let seats = self.seats();
@@ -193,35 +200,24 @@ impl Mesh {
         if let Some(relay) = self.through.borrow().clone() {
             self.book.served(&relay);
         }
-        Ok(round)
+        Ok(())
     }
 
     fn serve(&mut self) {
-        let relay = self.through.borrow().clone();
-        let told = relay.and_then(|relay| self.halo.told_lanes(&relay).borrow().clone());
         let chain = self.chain.clone().or_else(|| self.book.lanes());
-        let lanes = match (told, chain) {
-            (Some(told), chain) => serving(&told, chain.as_deref()),
-            (None, Some(chain)) => chain,
-            (None, None) => return,
+        let lanes = {
+            let ways = self.linked.borrow();
+            lanes_to_serve(
+                &ways,
+                |way| self.halo.told_lanes(way).borrow().clone(),
+                chain,
+            )
+        };
+        let Some(lanes) = lanes else {
+            return;
         };
         self.book.keep_lanes(&lanes);
         self.halo.plane().lanes(lanes);
-    }
-
-    async fn rejoin(&mut self) {
-        match self.first_peer().await {
-            Ok(relay) => {
-                self.halo.seat(self.seats());
-                self.dialing.send_replace(vec![relay]);
-            }
-            Err(error) => tracing::info!(
-                target: TARGET,
-                event = "halo_peers_unreached",
-                %error,
-                "the halo reached none of the relays its book and its peers name; it tries again"
-            ),
-        }
     }
 
     fn seats(&self) -> Vec<Seat> {
@@ -492,19 +488,20 @@ async fn ways_linked(
 
 type Writes = Pin<Box<dyn Stream<Item = node_client::Result<Change>> + Send>>;
 
-type Written = [Writes; 3];
+type Written = Vec<Writes>;
 
-enum Round {
-    Seated(Written),
-    Unread,
+/// What a round read of the chain, and why it did not refresh the relays if it did not.
+struct Round {
+    written: Written,
+    failed: Option<Error>,
 }
 
-async fn seating_written(client: &Client, roles: &Roles) -> Result<Written> {
+async fn seating_written(client: &Client, roles: &Roles, written: &mut Written) -> Result<()> {
     let [validators, halo] = roles_the_seating_reads();
-    let bindings = writes(client, roles, abi::role::PROGRAMS).await?;
-    let validators = writes(client, roles, validators).await?;
-    let halo = writes(client, roles, halo).await?;
-    Ok([bindings, validators, halo])
+    for role in [abi::role::PROGRAMS, validators, halo] {
+        written.push(writes(client, roles, role).await?);
+    }
+    Ok(())
 }
 
 async fn writes(client: &Client, roles: &Roles, role: &str) -> Result<Writes> {
@@ -517,48 +514,52 @@ async fn writes(client: &Client, roles: &Roles, role: &str) -> Result<Writes> {
     Ok(writes)
 }
 
-async fn next_round(client: &Client, written: Option<&mut Written>, failed_rounds: u64) {
-    match written {
-        Some(written) => {
-            let _ = futures::future::select_all(written.iter_mut().map(StreamExt::next)).await;
-        }
-        None => {
-            let waited = blocks_before_the_next_round(failed_rounds);
-            blocks(client, u64::from(waited)).await;
-        }
+async fn next_round(
+    written: &mut Written,
+    next_head: Option<&mut watch::Receiver<Option<Head>>>,
+    told: Option<&mut watch::Receiver<Option<HashMap<String, halo::LaneId>>>>,
+    ways: &mut watch::Receiver<Vec<Way>>,
+) {
+    tokio::select! {
+        () = chain_written(written) => {}
+        () = changed(next_head) => {}
+        () = changed(told) => {}
+        () = changed(Some(ways)) => {}
     }
 }
 
-async fn blocks(client: &Client, count: u64) {
-    let Ok(mut changes) = client.changes(RECENT).await else {
-        return;
-    };
-    for _ in 0..count {
-        if changes.next().await.is_none() {
-            return;
-        }
+async fn chain_written(written: &mut Written) {
+    let nothing_read = written.is_empty();
+    if nothing_read {
+        return std::future::pending().await;
     }
+    let _ = futures::future::select_all(written.iter_mut().map(StreamExt::next)).await;
 }
 
 async fn changed<T>(watched: Option<&mut watch::Receiver<T>>) {
-    match watched {
-        Some(watched) => {
-            let _ = watched.changed().await;
-        }
-        None => std::future::pending().await,
+    let Some(watched) = watched else {
+        return std::future::pending().await;
+    };
+    let unsent = watched.changed().await.is_err();
+    if unsent {
+        std::future::pending::<()>().await;
     }
 }
 
-async fn told_changed(told: Option<&mut watch::Receiver<Option<HashMap<String, halo::LaneId>>>>) {
-    changed(told).await;
+fn way_of(ways: &[Way]) -> Option<PublicKey> {
+    ways.first().map(|way| way.member.clone())
 }
 
-const LONGEST_ROUND_WAIT: u64 = 64;
-
-fn blocks_before_the_next_round(failed_rounds: u64) -> u32 {
-    let doublings = u32::try_from(failed_rounds.saturating_sub(1)).unwrap_or(u32::MAX);
-    let doubled = 2u64.saturating_pow(doublings).min(LONGEST_ROUND_WAIT);
-    u32::try_from(doubled).unwrap_or(u32::MAX)
+fn lanes_to_serve(
+    ways: &[Way],
+    told_by: impl Fn(&PublicKey) -> Option<HashMap<String, halo::LaneId>>,
+    chain: Option<Vec<halo::Lane>>,
+) -> Option<Vec<halo::Lane>> {
+    let told = way_of(ways).and_then(|way| told_by(&way));
+    match (told, chain) {
+        (Some(told), chain) => Some(serving(&told, chain.as_deref())),
+        (None, chain) => chain,
+    }
 }
 
 async fn joined_lanes(

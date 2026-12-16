@@ -274,8 +274,10 @@ async fn a_settled_round_is_woken_by_a_block_that_writes(program_written: &'stat
         (abi::role::HALO, "halo"),
     ];
     let roles = Roles::declared(bound).unwrap();
-    let mut written = seating_written(&client, &roles).await.unwrap();
-    let mut next = std::pin::pin!(next_round(&client, Some(&mut written), 0));
+    let mut written = Written::new();
+    seating_written(&client, &roles, &mut written).await.unwrap();
+    let (_moving, mut ways) = watch::channel(Vec::new());
+    let mut next = std::pin::pin!(next_round(&mut written, None, None, &mut ways));
     assert!(
         futures::poll!(next.as_mut()).is_pending(),
         "no block wrote what the seating reads, so no round comes"
@@ -298,7 +300,7 @@ async fn a_settled_round_waits_for_a_block_that_writes_the_program_binding_the_r
 async fn a_network_that_binds_no_program_the_seating_reads_fails_the_round() {
     let path = std::env::temp_dir().join(format!("halo-mesh-{}-unbound.sock", std::process::id()));
     let client = Client::over_unix(path).unwrap();
-    let unbound = seating_written(&client, &Roles::default()).await;
+    let unbound = seating_written(&client, &Roles::default(), &mut Written::new()).await;
     assert!(matches!(unbound, Err(Error::Unrelayed(_))));
 }
 
@@ -335,4 +337,92 @@ async fn a_relay_let_go_before_it_told_its_lanes_ends_the_join() {
     let (telling, heard) = watch::channel(None);
     drop(telling);
     assert!(joined_lanes(heard, None).await.is_err());
+}
+
+#[test]
+fn a_kept_table_gives_way_to_the_lanes_the_linked_member_tells_before_any_request_passes() {
+    let kept = vec![lane("ducktape/blobs", 0, Class::Critical, true)];
+    let heard = told(&[("ducktape/blobs", 0), ("ducktape/halo", 6)]);
+    let ways = vec![
+        Way {
+            member: key(1),
+            since_ms: 1,
+        },
+        Way {
+            member: key(2),
+            since_ms: 2,
+        },
+    ];
+    let told_by = |member: &PublicKey| (*member == key(1)).then(|| heard.clone());
+    assert_eq!(
+        lanes_to_serve(&ways, told_by, Some(kept.clone())),
+        Some(lanes_of(&heard))
+    );
+    assert_eq!(
+        lanes_to_serve(&[], told_by, Some(kept.clone())),
+        Some(kept),
+        "with no member linked the halo serves the table it kept"
+    );
+    assert_eq!(
+        lanes_to_serve(&ways[1..], told_by, None),
+        None,
+        "a way that told nothing leaves the table as it is"
+    );
+}
+
+#[tokio::test]
+async fn a_round_that_read_nothing_waits_for_its_way_to_move_or_its_lanes_to_be_told() {
+    let (moving, mut ways) = watch::channel(Vec::new());
+    let (telling, mut heard) = watch::channel(None);
+    let mut written = Written::new();
+    {
+        let mut next =
+            std::pin::pin!(next_round(&mut written, None, Some(&mut heard), &mut ways));
+        assert!(
+            futures::poll!(next.as_mut()).is_pending(),
+            "nothing moved, so no round comes"
+        );
+        telling.send_replace(Some(told(&[("ducktape/halo", 6)])));
+        next.await;
+    }
+    {
+        let mut next =
+            std::pin::pin!(next_round(&mut written, None, Some(&mut heard), &mut ways));
+        assert!(
+            futures::poll!(next.as_mut()).is_pending(),
+            "the lanes told were taken, so only a new move brings a round"
+        );
+        moving.send_replace(vec![Way {
+            member: key(1),
+            since_ms: 1,
+        }]);
+        next.await;
+    }
+}
+
+#[tokio::test]
+async fn a_way_nothing_moves_any_more_brings_no_round() {
+    let (moving, mut ways) = watch::channel(Vec::<Way>::new());
+    drop(moving);
+    let mut written = Written::new();
+    let mut next = std::pin::pin!(next_round(&mut written, None, None, &mut ways));
+    assert!(futures::poll!(next.as_mut()).is_pending());
+}
+
+#[tokio::test]
+async fn a_failed_round_that_read_nothing_tries_again_on_the_next_head() {
+    let (_moving, mut ways) = watch::channel(Vec::new());
+    let (heading, mut heads) = watch::channel(None);
+    let mut written = Written::new();
+    let mut next = std::pin::pin!(next_round(&mut written, Some(&mut heads), None, &mut ways));
+    assert!(
+        futures::poll!(next.as_mut()).is_pending(),
+        "no head came, so no round comes"
+    );
+    heading.send_replace(Some(Head {
+        height: 8,
+        id: [0; 32],
+        time: 0,
+    }));
+    next.await;
 }
