@@ -30,6 +30,7 @@ fn offered(chain: &str) -> Vec<Vec<u8>> {
 const NAME: &str = "ducktape-halo";
 pub const IDLE: Duration = Duration::from_secs(30);
 const KEEP_ALIVE: Duration = Duration::from_secs(10);
+pub(crate) const STREAMS_A_LINK_STARTS_WITH: u32 = 100;
 const ED25519_PKCS8: [u8; 16] = [
     0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
 ];
@@ -253,6 +254,7 @@ fn transport() -> Arc<quinn::TransportConfig> {
     let idle = quinn::IdleTimeout::try_from(IDLE).expect("thirty seconds is a valid idle timeout");
     transport.max_idle_timeout(Some(idle));
     transport.keep_alive_interval(Some(KEEP_ALIVE));
+    transport.max_concurrent_bidi_streams(STREAMS_A_LINK_STARTS_WITH.into());
     Arc::new(transport)
 }
 

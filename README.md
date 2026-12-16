@@ -1199,6 +1199,10 @@ node keys still decide whom a dial reaches.
 without it the node sends as fast as the path allows.
 `--halo-inbound-streams` is how many streams linked keys open to the node wait
 for it to take them; past it the node takes no more until one is taken.
+Each end of a link lets the other hold 100 streams open at once to begin with
+and doubles that whenever the other holds half of them, for as long as the link
+lasts, so how many streams a key already holds never keeps it from opening
+another.
 `--halo-datagrams` is how many datagrams from linked keys wait for the node to
 read them; past it a datagram is dropped.
 

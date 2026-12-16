@@ -7,7 +7,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -88,6 +88,28 @@ fn unix_ms() -> u64 {
 pub struct Carried {
     send: quinn::SendStream,
     recv: quinn::RecvStream,
+    _open: Option<Open>,
+}
+
+/// One stream a peer opened, counted among those its link holds until it is dropped.
+struct Open(Arc<AtomicU32>);
+
+impl Open {
+    fn counted(open: &Arc<AtomicU32>) -> (Open, u32) {
+        let open_now = open.fetch_add(1, Ordering::AcqRel).saturating_add(1);
+        (Open(open.clone()), open_now)
+    }
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn widened(open_now: u32, allowed: u32) -> Option<u32> {
+    let half_is_held = open_now.saturating_mul(2) >= allowed;
+    half_is_held.then_some(allowed.saturating_mul(2))
 }
 
 impl AsyncRead for Carried {
@@ -1196,14 +1218,23 @@ async fn carried(
     session: Option<Arc<Session>>,
 ) {
     let streams = async {
+        let open = Arc::new(AtomicU32::new(0));
+        let mut allowed = quic::STREAMS_A_LINK_STARTS_WITH;
         while let Ok((send, recv)) = connection.accept_bi().await {
             let Some(links) = links.upgrade() else {
                 return;
             };
-            let _ = links
-                .inbound
-                .send((peer.clone(), Carried { send, recv }))
-                .await;
+            let (kept, open_now) = Open::counted(&open);
+            if let Some(wider) = widened(open_now, allowed) {
+                allowed = wider;
+                connection.set_max_concurrent_bi_streams(wider.into());
+            }
+            let carried = Carried {
+                send,
+                recv,
+                _open: Some(kept),
+            };
+            let _ = links.inbound.send((peer.clone(), carried)).await;
         }
     };
     let datagrams = async {
@@ -1393,7 +1424,11 @@ impl Transport for Arc<Links> {
             .await
             .map_err(|_| Error::Unreachable(to.clone()))?;
         self.opened.inc();
-        Ok(Carried { send, recv })
+        Ok(Carried {
+            send,
+            recv,
+            _open: None,
+        })
     }
 
     async fn accept(&self) -> Option<(PublicKey, Carried)> {
@@ -1624,6 +1659,51 @@ mod tests {
                 .get(&member)
                 .is_some_and(|peer| !peer.told.borrow().is_empty() || !peer.said().is_empty());
             assert!(!moved, "a stranger's word moved nothing of a member's");
+        });
+    }
+
+    #[test]
+    fn a_link_allows_twice_the_streams_once_its_peer_holds_half() {
+        let at_first = quic::STREAMS_A_LINK_STARTS_WITH;
+        assert_eq!(widened(at_first / 2 - 1, at_first), None);
+        assert_eq!(widened(at_first / 2, at_first), Some(at_first * 2));
+        assert_eq!(widened(u32::MAX, u32::MAX), Some(u32::MAX));
+    }
+
+    #[test]
+    fn a_stream_is_counted_on_its_link_until_it_is_dropped() {
+        let open = Arc::new(AtomicU32::new(0));
+        let (first, open_now) = Open::counted(&open);
+        assert_eq!(open_now, 1);
+        let (second, open_now) = Open::counted(&open);
+        assert_eq!(open_now, 2);
+        drop(first);
+        assert_eq!(open.load(Ordering::Acquire), 1);
+        drop(second);
+        assert_eq!(open.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn a_peer_holding_every_stream_a_link_began_with_opens_more() {
+        use tokio::io::AsyncWriteExt as _;
+
+        runtime::Runner::default().start(|context| async move {
+            let me = PrivateKey::from_seed(1).public_key();
+            let stranger_key = PrivateKey::from_seed(3).public_key();
+            let node = started(&context.child("node"), 1, vec![seat(me.clone(), 1)]);
+            let port = node.udp().unwrap().port();
+            let stranger = started(&context.child("stranger"), 3, vec![seat(me.clone(), port)]);
+            let past_two_widenings = quic::STREAMS_A_LINK_STARTS_WITH * 2 + 1;
+            let mut held = Vec::new();
+            for _ in 0..past_two_widenings {
+                let mut opened = stranger.connect(&me).await.unwrap();
+                opened.write_all(b"held").await.unwrap();
+                let (from, taken) = node.accept().await.unwrap();
+                assert_eq!(from, stranger_key);
+                held.push((opened, taken));
+            }
+            let all_held = u32::try_from(held.len()).unwrap();
+            assert_eq!(all_held, past_two_widenings, "every stream stayed open");
         });
     }
 
