@@ -27,7 +27,7 @@ pub async fn checked(
         .bound(role::PROGRAMS)
         .map_err(|refusal| refusal.sentence)?
         .clone();
-    let programs = spoken::interface(workspace, client, &programs_role).await?;
+    let programs = spoken::of_role(workspace, client, &status, role::PROGRAMS).await?;
     let decoded = programs
         .decode_op(op)
         .map_err(|fault| format!("the vote's op does not read as a programs op: {fault}"))?;
@@ -81,7 +81,7 @@ pub async fn checked(
             stamped.repo, live_source.repo
         )));
     }
-    let forge = spoken::interface(workspace, client, FORGE).await?;
+    let forge = spoken::followed(workspace, client, &key, FORGE).await?;
     let repository = forge
         .encode_query(&json!({"repo": {"repo": live_source.repo}}))
         .sentence()?;

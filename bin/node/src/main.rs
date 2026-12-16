@@ -1427,7 +1427,8 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
             preconfirm,
             land,
         }) => {
-            let interface = json::interface(workspace, client, &program).await?;
+            let asker = workspace.identity().sentence()?;
+            let interface = json::followed(workspace, client, &asker, &program).await?;
             let payload = interface.encode_op(&json::parse(&op, "op")?).sentence()?;
             let status = client.status().await.sentence()?;
             let anchor = status.anchor();
@@ -1832,7 +1833,7 @@ async fn membership(
         .roles
         .bound(role::VALIDATORS)
         .map_err(|refusal| refusal.sentence)?;
-    let valset = json::interface(workspace, client, role).await?;
+    let valset = json::of_role(workspace, client, &status, abi::role::VALIDATORS).await?;
     let payload = valset.encode_op(&op).sentence()?;
     let frame = Frame::sign_as(
         CLIENT,
@@ -1900,11 +1901,7 @@ async fn motion(workspace: &Workspace, client: &Client, verb: VoteVerb) -> Resul
         }
         VoteVerb::Programs(ProgramsVote::ScheduleOver { set, .. }) => {
             let status = client.status().await.sentence()?;
-            let programs = status
-                .roles
-                .bound(role::PROGRAMS)
-                .map_err(|refusal| refusal.sentence)?;
-            let interface = json::interface(workspace, client, programs).await?;
+            let interface = json::of_role(workspace, client, &status, role::PROGRAMS).await?;
             let op = interface.encode_op(&set.op()?).sentence()?;
             voted(role::PROGRAMS.to_owned(), op)
         }

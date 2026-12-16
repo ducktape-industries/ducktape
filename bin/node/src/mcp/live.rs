@@ -88,7 +88,7 @@ impl Live<'_> {
         program: &str,
         query: Value,
     ) -> Result<Value, String> {
-        let identity = json::interface(self.workspace, self.client, program).await?;
+        let identity = json::of_role(self.workspace, self.client, status, role::IDENTITY).await?;
         let request = identity.encode_query(&query).sentence()?;
         let answer = json::ask(
             self.client,

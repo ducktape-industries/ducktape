@@ -20,7 +20,20 @@ const SCHEMAS: &str = "schemas";
 const TOOLS: &str = "tools";
 const UNTOLD: &[u8] = b"{}";
 
-pub async fn interface(
+pub async fn of_role(
+    workspace: &Workspace,
+    client: &Client,
+    status: &Status,
+    role: &str,
+) -> Result<Interface, String> {
+    let program = status
+        .roles
+        .bound(role)
+        .map_err(|refusal| refusal.sentence)?;
+    interface(workspace, client, program).await
+}
+
+async fn interface(
     workspace: &Workspace,
     client: &Client,
     program: &str,
