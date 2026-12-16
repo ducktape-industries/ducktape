@@ -1207,7 +1207,7 @@ fn prepared(
     std::fs::create_dir_all(worked(dir)?).sentence()?;
     std::fs::create_dir_all(dir.join("tmp")).sentence()?;
     let cwd = worked(at)?;
-    let tmp = at.join("tmp");
+    let tmp = at.join("tmp").into_os_string();
     let toolchain = match &workload.toolchain {
         Some(named) => Some(
             machine
@@ -1225,8 +1225,10 @@ fn prepared(
         .command
         .split_first()
         .ok_or("the workload names no command")?;
-    env.push(("HOME".into(), tmp.clone().into_os_string()));
-    env.push(("TMPDIR".into(), tmp.into_os_string()));
+    env.push(("HOME".into(), tmp.clone()));
+    #[cfg(target_os = "macos")]
+    env.push(("DIRHELPER_USER_DIR_SUFFIX".into(), tmp.clone()));
+    env.push(("TMPDIR".into(), tmp));
     env.push(("RES_OPTIONS".into(), "use-vc".into()));
     if let Some(xcode) = xcode {
         env.push(("DEVELOPER_DIR".into(), xcode.developer.clone().into()));

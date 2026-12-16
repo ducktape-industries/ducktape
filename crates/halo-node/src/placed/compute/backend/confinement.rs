@@ -36,5 +36,8 @@ fn bare_launch_keeps_the_confined_command_and_grants_only_the_runs_own_writes() 
     for name in ["HOME", "TMPDIR"] {
         assert_eq!(env[std::ffi::OsStr::new(name)], Some(tmp.as_os_str()));
     }
+    let suffix = env.get(std::ffi::OsStr::new("DIRHELPER_USER_DIR_SUFFIX"));
+    let expected = cfg!(target_os = "macos").then_some(tmp.as_os_str());
+    assert_eq!(suffix.copied().flatten(), expected);
     assert_eq!(env[std::ffi::OsStr::new("CACHE")], Some(cache.as_os_str()));
 }

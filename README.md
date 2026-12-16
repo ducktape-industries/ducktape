@@ -1322,10 +1322,13 @@ hears that signal, without waiting for such a process to close an output pipe.
 
 On macOS, runs and the host's other applications have the same OS user temp
 and cache locations. Compute does not add those locations to the sandbox's
-read or write rules, or remove them at the end of a run. Tools that write
-there instead of using the run's `TMPDIR`, including XcodeGen and `ibtool`,
-can fail. The offer's `read` folders are visible to every run it accepts;
-keep private data out of them.
+read or write rules, or remove them at the end of a run. The run gets its
+own `tmp` path as `DIRHELPER_USER_DIR_SUFFIX`. Darwin cannot use that
+subdirectory under the account's temp folder, so its temp lookup uses
+`TMPDIR`. This also covers Foundation clients such as XcodeGen. The
+account cache lookup can fail; Xcode then reports using `NSCachesDirectory`.
+The offer's `read` folders are visible to every run it accepts; keep
+private data out of them.
 
 The host runs each run in a folder of its own under the placement's folder
 (`compute/runs`, which it clears before the first run it starts, so a folder a
@@ -1428,8 +1431,10 @@ profile allowing `userns`, as bubblewrap's has. Without pasta a run shares the
 host's network and binds nothing.
 
 A run's environment is only `OUT`, `WORK`, `CACHE`, `TMPDIR` and `HOME` (both
-its `tmp`), `RES_OPTIONS=use-vc`, on macOS `DEVELOPER_DIR` and `SDKROOT`, its
-toolchain's and the workload's `env`, the workload's set last. A macOS halo asks
+its `tmp`), `RES_OPTIONS=use-vc`, on macOS `DIRHELPER_USER_DIR_SUFFIX`,
+`DEVELOPER_DIR` and `SDKROOT`, its toolchain's and the workload's `env`,
+with `OUT`, `WORK` and `CACHE` set after the workload's values. A macOS
+halo asks
 `xcode-select -p`, `xcrun --sdk macosx --show-sdk-path` and `xcrun --find clang`
 once as it starts, outside any run, and hands every run what they answered:
 `/usr/bin/cc`, `ld` and `ar` are `xcrun` shims. Using the selected toolchain
