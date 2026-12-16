@@ -1,6 +1,6 @@
 //! A placed program's confined runs (`process` Confined): each in its own work tree under its
 //! placement's folder, on Linux wrapped in bubblewrap with Landlock and seccomp inside, on macOS
-//! under Seatbelt, as the halo's user or, where it serves others' work, a user of its own.
+//! under Seatbelt. All run as the user running the halo.
 pub(crate) mod backend;
 pub(crate) mod cache;
 pub(crate) mod cgroup;
@@ -11,8 +11,6 @@ pub(crate) mod log;
 pub(crate) mod out;
 pub(crate) mod ready;
 pub(crate) mod run;
-#[cfg(target_os = "macos")]
-pub(crate) mod run_as;
 pub(crate) mod wrap;
 
 pub(crate) const TARGET: &str = "halo::compute";
@@ -36,11 +34,6 @@ impl System {
     };
 }
 
-#[cfg(target_os = "macos")]
-pub fn helped() -> Option<std::process::ExitCode> {
-    run_as::helped()
-}
-
 pub(crate) struct Machine {
     pub(crate) read: Vec<std::path::PathBuf>,
     pub(crate) connect: Option<Vec<u16>>,
@@ -48,7 +41,6 @@ pub(crate) struct Machine {
     pub(crate) helper: std::path::PathBuf,
     pub(crate) mirrors: std::path::PathBuf,
     pub(crate) xcode: Option<ready::Xcode>,
-    pub(crate) runs_as: group::RunsAs,
 }
 
 pub(crate) fn blob_text(id: &abi::BlobId) -> String {

@@ -1184,13 +1184,8 @@ pub fn launch(
             wrap::wrapped(bwrap, &rules, &mounts, &cwd, &env_file, &program, &args)?
         }
         Wrapping::Bare { .. } => {
-            let confined = confine(&rules, &program, &args)?;
-            let trees = match cache.starts_with(&at) {
-                true => vec![at.as_path()],
-                false => vec![at.as_path(), cache.as_path()],
-            };
-            let mut command = super::group::as_user(confined, env, &trees, machine.runs_as)?;
-            command.current_dir(&cwd);
+            let mut command = confine(&rules, &program, &args)?;
+            command.env_clear().envs(env).current_dir(&cwd);
             command
         }
     };
@@ -1251,12 +1246,6 @@ fn prepared(
     })
 }
 
-const USER_FOLDERS: &str = "/private/var/folders";
-
-fn own_folders(system: super::System) -> Option<PathBuf> {
-    (system == super::System::Mac).then(|| PathBuf::from(USER_FOLDERS))
-}
-
 fn rules(
     dir: &Path,
     cache: &Path,
@@ -1269,11 +1258,9 @@ fn rules(
     read.push(helper.to_path_buf());
     read.extend(std::fs::canonicalize(helper).ok());
     read.extend(READ_DEVICES.iter().map(PathBuf::from));
-    read.extend(own_folders(super::System::THIS));
     let parts = ["work", "out", "tmp"];
     let mut write: Vec<PathBuf> = parts.iter().map(|part| dir.join(part)).collect();
     write.push(cache.to_path_buf());
-    write.extend(own_folders(super::System::THIS));
     let devices = WRITE_DEVICES.iter().map(PathBuf::from);
     write.extend(devices.filter(|device| device.exists()));
     let connect = machine.connect.clone().unwrap_or_default();
@@ -1287,6 +1274,9 @@ fn rules(
         },
     }
 }
+
+#[cfg(test)]
+mod confinement;
 
 #[cfg(test)]
 pub(super) mod tests {
@@ -1372,7 +1362,7 @@ pub(super) mod tests {
         made(dir).unwrap();
     }
 
-    fn shell_machine(root: &Path) -> Machine {
+    pub(super) fn shell_machine(root: &Path) -> Machine {
         let system = ["/usr", "/bin", "/lib", "/lib64", "/etc"];
         let read = system
             .iter()
@@ -1386,7 +1376,6 @@ pub(super) mod tests {
             helper: helper(root, "0-0").unwrap(),
             mirrors: mirrors(root),
             xcode: None,
-            runs_as: super::super::group::RunsAs::Halo,
         }
     }
 
@@ -1576,7 +1565,6 @@ pub(super) mod tests {
         assert_eq!(waited, (End::Exited(4), Ending::Running));
     }
 
-    #[cfg(not(target_os = "macos"))]
     #[test]
     fn a_runs_rules_reach_no_key_and_no_other_run_and_write_only_its_own_tree() {
         let root = tempfile::tempdir().unwrap();
@@ -1895,20 +1883,6 @@ pub(super) mod tests {
             !read.contains(&home),
             "the rest of that folder stays unseen"
         );
-    }
-
-    #[test]
-    fn a_run_writes_its_own_folders_and_on_a_mac_its_own_users_folders_too() {
-        let root = tempfile::tempdir().unwrap();
-        let dir = Path::new("/w/1-1");
-        let machine = shell_machine(root.path());
-        let write = rules(dir, &dir.join("cache"), &machine, &machine.helper, None).write;
-        assert!(write.contains(&dir.join("work")), "{write:?}");
-        let users = PathBuf::from(USER_FOLDERS);
-        assert_eq!(own_folders(super::super::System::Mac), Some(users.clone()));
-        assert_eq!(own_folders(super::super::System::Linux), None);
-        let mac = super::super::System::THIS == super::super::System::Mac;
-        assert_eq!(write.contains(&users), mac, "{write:?}");
     }
 
     #[test]

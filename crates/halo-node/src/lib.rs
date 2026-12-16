@@ -20,8 +20,6 @@ pub use join::joined;
 pub use light::{LightNode, Patience, Seek, Sought};
 
 pub const LISTED: &str = node_client::wire::route::LISTED;
-#[cfg(target_os = "macos")]
-pub use placed::helped;
 pub use placed::{
     Captured, Desktop, FILE_CHILD, KEEP, answer_confined, confine, ducktape, enter, keep,
 };

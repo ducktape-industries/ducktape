@@ -31,7 +31,7 @@ node-client = { workspace = true }
 node-home = { workspace = true }
 rand = "0.8"
 reqwest = { workspace = true }
-rustix = { workspace = true }
+rustix = { workspace = true, features = ["event"] }
 sandbox = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

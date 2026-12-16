@@ -1,6 +1,8 @@
 //! A kept command's keeper: its parent in a session of its own, so the command lives on when the
 //! halo that started it goes. It holds its folder's lock for its life, writes the command's output
 //! as its keeping says, takes a stop through the folder's FIFO and leaves the command's end there.
+mod capture;
+
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read as _};
@@ -11,7 +13,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::SystemTime;
 
 use rustix::fs::{FlockOperation, Mode, OFlags};
 use serde::{Deserialize, Serialize};
@@ -34,7 +35,6 @@ const ERR: &str = "stderr";
 const RUN: &str = "run";
 const LOGGED: &str = "log";
 const ANSWERED: &str = "answer";
-const HELPED: &str = "helped";
 const WITHIN: &str = "--within";
 const READ: &str = "--read";
 const WRITE: &str = "--write";
@@ -57,7 +57,6 @@ pub enum Kept {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Keeping {
     Run,
-    Helped,
     Logged(PathBuf),
     Answered,
 }
@@ -66,7 +65,6 @@ impl Keeping {
     fn args(&self) -> Vec<OsString> {
         match self {
             Keeping::Run => vec![RUN.into()],
-            Keeping::Helped => vec![HELPED.into()],
             Keeping::Logged(log) => vec![LOGGED.into(), log.into()],
             Keeping::Answered => vec![ANSWERED.into()],
         }
@@ -76,7 +74,6 @@ impl Keeping {
         let how = args.next().ok_or("the keeper is told no keeping")?;
         match how.to_str() {
             Some(RUN) => Ok(Keeping::Run),
-            Some(HELPED) => Ok(Keeping::Helped),
             Some(ANSWERED) => Ok(Keeping::Answered),
             Some(LOGGED) => (args.next().map(|log| Keeping::Logged(PathBuf::from(log))))
                 .ok_or_else(|| "the keeper is told to log nowhere".to_owned()),
@@ -118,11 +115,6 @@ impl Within {
 pub struct Handed {
     lock: OwnedFd,
     stop: OwnedFd,
-}
-
-enum Stopper {
-    Group(u32),
-    Stdin(std::process::ChildStdin),
 }
 
 #[cfg(target_os = "linux")]
@@ -259,7 +251,7 @@ fn started(
     let lock = rustix::io::fcntl_dupfd_cloexec(&handed.lock, HANDED_ABOVE)?;
     let stop = rustix::io::fcntl_dupfd_cloexec(&handed.stop, HANDED_ABOVE)?;
     let (lock_at, stop_at) = (lock.as_raw_fd(), stop.as_raw_fd());
-    let private = matches!(keeping, Keeping::Run | Keeping::Helped);
+    let private = *keeping == Keeping::Run;
     // SAFETY: the hook calls only setsid, umask and dup2, which are async-signal-safe.
     unsafe {
         keeper.pre_exec(move || {
@@ -461,33 +453,28 @@ fn ran(
     report: Option<OwnedFd>,
 ) -> Result<Kept, String> {
     let program = run.get_program().to_string_lossy().into_owned();
-    match keeping {
-        Keeping::Helped => run.stdin(Stdio::piped()),
-        Keeping::Run | Keeping::Logged(_) | Keeping::Answered => run.stdin(Stdio::null()),
-    };
+    run.stdin(Stdio::null());
     let stamped = output(folder, keeping, &mut run)?;
     match keeping {
-        Keeping::Run | Keeping::Helped => super::group::own_group(&mut run),
+        Keeping::Run => super::group::own_group(&mut run),
         Keeping::Logged(_) | Keeping::Answered => super::group::command_group(&mut run),
     }
     let spawned = run.spawn();
     drop(run);
     let mut child = spawned.map_err(|error| format!("{program} does not start: {error}"))?;
-    shown(folder, child.id(), report);
-    let stamping = stamped.map(|(reader, log)| {
-        std::thread::spawn(move || super::log::stamping(reader, log, SystemTime::now))
-    });
+    let pid = child.id();
+    shown(folder, pid, report);
+    let finish = stamped.map(capture::Capture::start);
     let stopped = Arc::new(AtomicBool::new(false));
-    let stopper = stopper(keeping, &mut child);
     let heard = stopped.clone();
-    std::thread::spawn(move || stop_heard(stop, stopper, &heard));
+    std::thread::spawn(move || stop_heard(stop, pid, &heard));
     let status = child.wait();
     let clears_group = *keeping == Keeping::Run;
     if clears_group {
-        let _ = super::group::kill_group(child.id());
+        let _ = super::group::kill_group(pid);
     }
-    if let Some(stamping) = stamping {
-        let _ = stamping.join();
+    if let Some(finish) = finish {
+        finish();
     }
     let status = status.map_err(|error| format!("the command was not waited on: {error}"))?;
     Ok(Kept::Exited {
@@ -501,16 +488,15 @@ fn output(
     folder: &Path,
     keeping: &Keeping,
     run: &mut Command,
-) -> Result<Option<(io::PipeReader, File)>, String> {
+) -> Result<Option<capture::Capture>, String> {
     let unopened = |error: io::Error| format!("the command's output does not open: {error}");
     let appended = |at: &Path| File::options().append(true).create(true).open(at);
     match keeping {
-        Keeping::Run | Keeping::Helped => {
+        Keeping::Run => {
             let log = appended(folder.join(LOG).as_path()).map_err(unopened)?;
-            let (reader, writer) = io::pipe().map_err(unopened)?;
-            let output = writer.try_clone().map_err(unopened)?;
-            run.stdout(output).stderr(writer);
-            Ok(Some((reader, log)))
+            capture::Capture::attach(run, log)
+                .map(Some)
+                .map_err(unopened)
         }
         Keeping::Logged(log) => {
             let log = appended(log.as_path()).map_err(unopened)?;
@@ -527,26 +513,14 @@ fn output(
     }
 }
 
-fn stopper(keeping: &Keeping, child: &mut std::process::Child) -> Stopper {
-    match (keeping, child.stdin.take()) {
-        (Keeping::Helped, Some(stdin)) => Stopper::Stdin(stdin),
-        _ => Stopper::Group(child.id()),
-    }
-}
-
-fn stop_heard(stop: OwnedFd, stopper: Stopper, stopped: &AtomicBool) {
+fn stop_heard(stop: OwnedFd, pid: u32, stopped: &AtomicBool) {
     let mut asked = [0u8; 1];
     let heard = File::from(stop).read(&mut asked).is_ok_and(|read| read > 0);
     if !heard {
         return;
     }
     stopped.store(true, Ordering::SeqCst);
-    match stopper {
-        Stopper::Group(pid) => {
-            let _ = super::group::kill_group(pid);
-        }
-        Stopper::Stdin(stdin) => drop(stdin),
-    }
+    let _ = super::group::kill_group(pid);
 }
 
 fn written(folder: &Path, kept: &Kept) -> io::Result<()> {
@@ -870,7 +844,6 @@ mod tests {
     fn each_keeping_reads_back_from_the_keepers_command_line_as_it_was_told() {
         let keepings = [
             Keeping::Run,
-            Keeping::Helped,
             Keeping::Answered,
             Keeping::Logged(PathBuf::from("/l/7.log")),
         ];

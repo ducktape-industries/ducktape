@@ -15,15 +15,12 @@ runs it.
 
 ## Install
 
-Requires [`rustup`](https://rustup.rs) (the pinned toolchain and its wasm32
-target install themselves on the first build), a C compiler, and on Linux:
-
-```sh
-sudo apt install build-essential pkg-config libclang-dev libasound2-dev \
-  libx11-xcb-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libfreetype6-dev
-```
-
-On macOS, `xcode-select --install`. `make` checks the prerequisites up front.
+Build as an ordinary user with [`rustup`](https://rustup.rs), the pinned
+toolchain and its wasm32 target, and a C compiler. On macOS the build needs
+Xcode command line tools. On Linux it needs pkg-config and the development
+files for libclang, ALSA, X11-XCB, xkbcommon, xkbcommon-x11, fontconfig and
+FreeType. `make` reports missing prerequisites before building. Use a build
+environment that already provides them.
 
 ```sh
 git clone duck://duckpond-725bcad1/forge/core ducktape
@@ -1293,42 +1290,28 @@ it already holds, so its runs share the computer. A run the computer cannot
 hold fails on its own, as its log says. The guest hands each run to the host
 as one `process` `Confined` ask that carries the run and the offer's
 confinement, and the host evicts no run. A halo reads once, as it starts,
-whether its computer runs confined work: Linux; `bwrap` on its `PATH` that
-gives a run its own `/proc` (it runs `true` in the run's namespaces); `git` and
-`git-remote-duck` on its `PATH`. Until every one holds, it does not accept the
+whether its computer runs confined work: `git` on its `PATH`, and either
+Seatbelt on macOS or, on Linux, `bwrap` that gives a run its own `/proc`
+and a cgroup for runs apart from the halo's. Until those hold, it does not accept the
 `process` grant: it tells halo so and logs each that is missing, halo places no
 compute code on it, and it runs none placed before, so it is handed no run.
 
-On macOS whose run it is decides which user it runs as. Each `Confined` ask
-names the account that asked for the run (`requester`), and the halo knows its
-own `owner`. A run its owner asked for runs as the halo's own user, confined by
-Seatbelt (below), with no admin step, since the owner's account is already the
-trust boundary on the owner's Mac. Its keeper (below), the one every run and
-command has, starts it in a process group of its own and ends that group, with
-whatever the run left running, once the run ends or is stopped; the halo's own
-exit does not end it.
+Every run uses the operating system account that runs the halo. An operator
+who wants a separate account runs the halo there. The requester of a
+`Confined` ask selects a cache line, not a host identity. The halo neither
+manages accounts nor changes ownership or grants access to parent folders.
+On macOS Seatbelt confines the command, on Linux it runs in its own
+namespaces. The keeper ends the run's process group on exit or stop. This
+is not a sweep of the account or of processes that left the group. When the
+keeper signals the end of the run, log capture drains the bytes queued when it
+hears that signal, without waiting for such a process to close an output pipe.
 
-A run any other account asked for runs as a hidden macOS user of its own, so
-the temp and cache folders macOS keeps per user, which Xcode's tools, XcodeGen
-and `ibtool` write whatever `TMPDIR` says, are the run's alone and go with it,
-and the halo's own are not its to touch. The halo stays
-unprivileged: it starts a run through `sudo -n /usr/local/libexec/halo-run-as`,
-a root-owned copy of the `halo` binary that, run by that name, does this and
-nothing else, and that one sudoers line lets the halo's user run
-(`<user> ALL=(root) NOPASSWD: /usr/local/libexec/halo-run-as`, the copy put
-there with `install -o root -g wheel -m 755`, again with each halo whose helper
-changed). The helper makes the user `_halorun<uid>` (the lowest free uid from
-70000, group `staff`, home `/var/empty`, hidden), hands it the run's tree and
-cache entry by entry, only entries the halo's user owns and never through a
-link, lets it search the folders above them, and runs the command as it. When
-the command ends, or the run's keeper closes the helper's stdin as it stops
-the run, the helper ends every process of that user,
-removes its folder under `/var/folders`, hands the trees back and deletes the
-user. A macOS halo reads once, as it starts, whether `sudo -n -l` allows that
-path. It offers compute and takes the `process` grant either way, and where the
-helper is missing it refuses another account's run, saying why, and runs its
-owner's. On Linux every run has namespaces of its own and runs as the halo's
-user, whoever asked for it.
+On macOS, runs and the host's other applications have the same OS user temp
+and cache locations. Compute does not add those locations to the sandbox's
+read or write rules, or remove them at the end of a run. Tools that write
+there instead of using the run's `TMPDIR`, including XcodeGen and `ibtool`,
+can fail. The offer's `read` folders are visible to every run it accepts;
+keep private data out of them.
 
 The host runs each run in a folder of its own under the placement's folder
 (`compute/runs`, which it clears before the first run it starts, so a folder a
@@ -1435,10 +1418,8 @@ its `tmp`), `RES_OPTIONS=use-vc`, on macOS `DEVELOPER_DIR` and `SDKROOT`, its
 toolchain's and the workload's `env`, the workload's set last. A macOS halo asks
 `xcode-select -p`, `xcrun --sdk macosx --show-sdk-path` and `xcrun --find clang`
 once as it starts, outside any run, and hands every run what they answered:
-`/usr/bin/cc`, `ld` and `ar` are `xcrun` shims, and `xcrun` keeps its lookup
-cache in the OS user's temp folder, which no environment variable moves and
-which a run that is a user of its own would fill anew, so a shim in a run would
-look Xcode up again.
+`/usr/bin/cc`, `ld` and `ar` are `xcrun` shims. Using the selected toolchain
+directly avoids a fresh lookup through the OS user's shared temp folder.
 A cross build still finds its own SDK, since `cc-rs` and `rustc` pass over an
 `SDKROOT` naming another platform's. A halo that finds no Xcode logs
 `xcode_unfound` and its runs get neither. Its `HOME`
@@ -1451,13 +1432,10 @@ such member the file is not written. A toolchain's folder joins `read`, its `bin
 set with `${TOOLCHAIN}`, `${WORK}`, `${OUT}`, `${TMPDIR}` and `${CACHE}` filled
 in with the paths the run is handed in those variables, so on macOS, where the
 host lends a run its cache line apart from its folder, `${CACHE}` is that line. On macOS the folder `clang` lies in follows the toolchain's `bin`; the
-offer's `read` decides whether the run may read it. It runs under umask 077, on Linux as the
-halo's user and on macOS as the halo's user or a user of its own (above),
-confined by Landlock before it execs: it may write only its own `work`, `out`
-and `tmp`, on macOS `/private/var/folders`, where only the folders of the user
-it runs as are its to write, and
-`/dev/null`,
-`/dev/zero` and `/dev/full`; read and execute only beneath the `read` folders,
+offer's `read` decides whether the run may read it. The run uses umask 077.
+Its writable folders are its `work`, `out`, `tmp` and leased cache. On Linux
+Landlock also lets it write `/dev/null`, `/dev/zero` and `/dev/full`; read and
+execute only beneath the `read` folders,
 its own `/proc`, and `/dev/random` and `/dev/urandom`; connect only to the TCP
 ports `connect` lists, on any host, and bind or listen on none unless its
 network is its own (above); signal no process, and reach no abstract unix
@@ -1548,10 +1526,8 @@ as `halo keep` in a session of its own, which holds a folder for the command's
 life, writes its output there or into the log it is given, takes a stop through
 the folder's FIFO and leaves the command's end there. A shell's command is
 confined by its keeper: the keeper itself runs unconfined, as the halo's own
-program, and starts the command under the scope's Landlock and seccomp rules. On
-a Mac a run of another account's work is started by the keeper through the
-root helper, which the keeper stops by closing its stdin; every other run or
-command is stopped by its process group. The halo waits on that end, not on a
+program, and starts the command under the scope's sandbox rules. The keeper
+stops the command or run by its process group. The halo waits on that end, not on a
 child of its own, and on a thread of its own rather than the runtime's, so a run
 or command outlives a change of its slot's code and the halo's own restart, and
 a halo told to stop lets go of its keepers at once; the node's systemd unit

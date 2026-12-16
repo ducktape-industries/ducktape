@@ -7,8 +7,6 @@ mod state;
 
 pub use asks::ducktape;
 pub use compute::cgroup::enter;
-#[cfg(target_os = "macos")]
-pub use compute::helped;
 pub use compute::keep::{VERB as KEEP, keep};
 pub(crate) use compute::ready::checked;
 pub use compute::wrap::confine;
@@ -160,7 +158,7 @@ impl Host {
                 fuel: None,
                 memory_bytes: None,
             }),
-            processes: process::Processes::new(ready, owner),
+            processes: process::Processes::new(ready),
             logs: home.join(LOGS),
             plane: halo.plane().clone(),
             peering: halo.peering(),
@@ -1161,7 +1159,6 @@ mod current_tests {
                 &compute::ready::Readiness::Ready {
                     xcode: None,
                     runs: None,
-                    users: Ok(()),
                 },
                 &None
             ),
@@ -1187,7 +1184,6 @@ mod current_tests {
         let ready = compute::ready::Readiness::Ready {
             xcode: None,
             runs: None,
-            users: Ok(()),
         };
         assert_eq!(
             grants_served(all.clone(), &ready, &None),

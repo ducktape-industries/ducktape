@@ -33,7 +33,6 @@ pub(crate) struct Asked {
     pub(crate) confined: Confined,
     pub(crate) xcode: Option<super::ready::Xcode>,
     pub(crate) runs: Option<PathBuf>,
-    pub(crate) runs_as: super::group::RunsAs,
 }
 
 pub(crate) struct Found {
@@ -179,7 +178,6 @@ fn machine_of(asked: &Asked, helper: PathBuf) -> Machine {
         root,
         confined,
         xcode,
-        runs_as,
         ..
     } = asked;
     Machine {
@@ -191,7 +189,6 @@ fn machine_of(asked: &Asked, helper: PathBuf) -> Machine {
         helper,
         mirrors: backend::mirrors(root),
         xcode: xcode.clone(),
-        runs_as: *runs_as,
     }
 }
 
@@ -381,8 +378,9 @@ async fn finished(
         Ok(command)
     });
     let first_closed = log.closed().await;
-    let (runs, keeping) = (asked.runs.as_deref(), kept_as(asked.runs_as));
-    let waited = match launched.and_then(|command| keep::launched(&dir, &command, &keeping, runs)) {
+    let runs = asked.runs.as_deref();
+    let launch = |command| keep::launched(&dir, &command, &keep::Keeping::Run, runs);
+    let waited = match launched.and_then(launch) {
         Ok(()) => {
             let _ = heard.send(Heard::Phase(Phase::Running));
             keep::waited(&dir, stop).await
@@ -395,13 +393,6 @@ async fn finished(
     };
     let held = Held { leased, seat, tree };
     kept_end(asked, heard, &workload, waited, held, first_closed).await
-}
-
-fn kept_as(runs_as: super::group::RunsAs) -> keep::Keeping {
-    match runs_as {
-        super::group::RunsAs::Halo => keep::Keeping::Run,
-        super::group::RunsAs::UserOfItsOwn => keep::Keeping::Helped,
-    }
 }
 
 struct Held {
@@ -601,7 +592,6 @@ mod tests {
             },
             xcode: None,
             runs: None,
-            runs_as: crate::placed::compute::group::RunsAs::Halo,
         }
     }
 

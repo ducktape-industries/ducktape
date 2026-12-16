@@ -1,36 +1,9 @@
-//! Each confined run in a process group of its own, ended with the keeper that started it: on Linux
-//! by the parent's death signal, on macOS by its keeper, as the halo's user or, for others' work,
-//! as a user of its own whose root helper hears its keeper go; under a folder this user alone enters.
-use std::ffi::OsStr;
+//! Each confined run has a private work root and its own process group. The keeper ends the
+//! group when the run ends or is stopped; on Linux the child also dies with its parent.
 use std::os::unix::process::CommandExt as _;
 use std::process::Command;
 
-use super::System;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RunsAs {
-    Halo,
-    UserOfItsOwn,
-}
-
-pub fn runs_as(
-    system: System,
-    requester: u64,
-    owner: u64,
-    users: &Result<(), String>,
-) -> Result<RunsAs, String> {
-    let as_halo = system != System::Mac || requester == owner;
-    match (as_halo, users) {
-        (true, _) => Ok(RunsAs::Halo),
-        (false, Ok(())) => Ok(RunsAs::UserOfItsOwn),
-        (false, Err(why)) => Err(format!(
-            "this run is account {requester}'s, not this halo's owner's ({owner}), so it runs \
-             only as a macOS user of its own, and {why}"
-        )),
-    }
-}
-
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn own_group(command: &mut Command) {
     use rustix::fs::Mode;
     command.process_group(0);
@@ -76,72 +49,9 @@ fn orphaned(
     Err(rustix::io::Errno::SRCH.into())
 }
 
-#[cfg(target_os = "macos")]
-pub fn own_group(command: &mut Command) {
-    use rustix::fs::Mode;
-    command.process_group(0);
-    unsafe {
-        command.pre_exec(|| {
-            rustix::process::umask(Mode::from_raw_mode(0o077));
-            Ok(())
-        });
-    }
-}
-
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 pub fn own_group(command: &mut Command) {
     command.process_group(0);
-}
-
-pub const RUN_AS: &str = "/usr/local/libexec/halo-run-as";
-
-#[cfg(target_os = "macos")]
-pub fn as_user<K: AsRef<OsStr>, V: AsRef<OsStr>>(
-    mut confined: std::process::Command,
-    env: impl IntoIterator<Item = (K, V)>,
-    trees: &[&std::path::Path],
-    runs_as: RunsAs,
-) -> Result<std::process::Command, String> {
-    match runs_as {
-        RunsAs::Halo => {
-            confined.env_clear().envs(env);
-            Ok(confined)
-        }
-        RunsAs::UserOfItsOwn => Ok(helped(confined, env, trees)),
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn helped<K: AsRef<OsStr>, V: AsRef<OsStr>>(
-    confined: std::process::Command,
-    env: impl IntoIterator<Item = (K, V)>,
-    trees: &[&std::path::Path],
-) -> std::process::Command {
-    let mut helped = std::process::Command::new("/usr/bin/sudo");
-    helped.arg("-n").arg(RUN_AS);
-    for tree in trees {
-        helped.arg("--tree").arg(tree);
-    }
-    helped.arg("--").arg("/usr/bin/env").arg("-i");
-    for (name, value) in env {
-        let mut pair = name.as_ref().to_owned();
-        pair.push("=");
-        pair.push(value);
-        helped.arg(pair);
-    }
-    helped.arg(confined.get_program()).args(confined.get_args());
-    helped
-}
-
-#[cfg(not(target_os = "macos"))]
-pub fn as_user<K: AsRef<OsStr>, V: AsRef<OsStr>>(
-    mut confined: std::process::Command,
-    env: impl IntoIterator<Item = (K, V)>,
-    _: &[&std::path::Path],
-    _: RunsAs,
-) -> Result<std::process::Command, String> {
-    confined.env_clear().envs(env);
-    Ok(confined)
 }
 
 #[cfg(not(unix))]
@@ -205,21 +115,6 @@ pub fn kill_group(_: u32) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_mac_runs_its_owners_work_as_itself_and_others_apart_or_not_at_all() {
-        let lent = Ok(());
-        let unlent = Err("the helper is not installed".to_owned());
-        for users in [&lent, &unlent] {
-            assert_eq!(runs_as(System::Mac, 7, 7, users), Ok(RunsAs::Halo));
-            assert_eq!(runs_as(System::Linux, 9, 7, users), Ok(RunsAs::Halo));
-        }
-        assert_eq!(runs_as(System::Mac, 9, 7, &lent), Ok(RunsAs::UserOfItsOwn));
-        let refused = runs_as(System::Mac, 9, 7, &unlent).unwrap_err();
-        for named in ["account 9's", "owner's (7)", "the helper is not installed"] {
-            assert!(refused.contains(named), "{refused}");
-        }
-    }
-
     #[cfg(unix)]
     #[test]
     fn a_work_root_is_made_private_even_when_made_open_first_and_a_symlink_is_refused() {
@@ -240,59 +135,5 @@ mod tests {
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&root, &link).unwrap();
         assert!(private_root(&link).is_err());
-    }
-}
-
-#[cfg(all(test, target_os = "macos"))]
-mod mac_tests {
-    use super::*;
-    use std::ffi::OsString;
-    use std::path::Path;
-
-    fn argv(command: &std::process::Command) -> Vec<String> {
-        (command.get_args())
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect()
-    }
-
-    #[test]
-    fn a_mac_run_of_others_work_is_started_by_the_helper_with_its_env_on_its_command_line() {
-        let mut confined = std::process::Command::new("/usr/bin/sandbox-exec");
-        confined.arg("-p").arg("(version 1)");
-        let env = [("HOME", "/w/1/tmp"), ("PATH", "/bin")];
-        let trees = [Path::new("/w/1"), Path::new("/c/1")];
-        let helped = as_user(confined, env, &trees, RunsAs::UserOfItsOwn).unwrap();
-        assert_eq!(helped.get_program(), "/usr/bin/sudo");
-        let expected = [
-            "-n",
-            RUN_AS,
-            "--tree",
-            "/w/1",
-            "--tree",
-            "/c/1",
-            "--",
-            "/usr/bin/env",
-            "-i",
-            "HOME=/w/1/tmp",
-            "PATH=/bin",
-            "/usr/bin/sandbox-exec",
-            "-p",
-            "(version 1)",
-        ];
-        assert_eq!(argv(&helped), expected);
-    }
-
-    #[test]
-    fn a_mac_run_of_the_owners_work_is_its_confined_command_with_its_env_alone() {
-        let mut confined = std::process::Command::new("/usr/bin/sandbox-exec");
-        confined.arg("-p").arg("(version 1)");
-        let env = [("HOME", "/w/1/tmp")];
-        let run = as_user(confined, env, &[Path::new("/w/1")], RunsAs::Halo).unwrap();
-        assert_eq!(run.get_program(), "/usr/bin/sandbox-exec");
-        assert_eq!(argv(&run), ["-p", "(version 1)"]);
-        let envs: Vec<(OsString, Option<OsString>)> = (run.get_envs())
-            .map(|(name, value)| (name.to_owned(), value.map(ToOwned::to_owned)))
-            .collect();
-        assert_eq!(envs, [("HOME".into(), Some("/w/1/tmp".into()))]);
     }
 }

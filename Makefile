@@ -18,8 +18,7 @@ UNAME_S := $(shell uname -s)
 ## pinned toolchain and its wasm32 target install themselves through it), a C
 ## compiler, and on Linux pkg-config, libclang (bindgen, for the app's camera
 ## bindings) and ALSA's headers (the app's audio). macOS builds with the
-## command line tools alone. Checked up front, so a fresh machine hears the one install line
-## instead of a linker error twenty minutes into the build.
+## command line tools alone. Report missing prerequisites before building.
 .PHONY: prereqs
 prereqs:
 	@missing=""; \
@@ -35,13 +34,7 @@ prereqs:
 	fi; \
 	[ -z "$$missing" ] || { \
 	  echo "missing build prerequisites:$$missing" >&2; \
-	  if [ "$(UNAME_S)" = Darwin ]; then \
-	    echo "  xcode-select --install" >&2; \
-	  else \
-	    echo "  sudo apt install build-essential pkg-config libclang-dev libasound2-dev libx11-xcb-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libfreetype6-dev   # Debian/Ubuntu" >&2; \
-	    echo "  On other distributions, install development packages for the missing libraries above." >&2; \
-	  fi; \
-	  echo "  rustup: https://rustup.rs" >&2; \
+	  echo "Use a build environment that provides these tools and development files." >&2; \
 	  exit 1; }
 
 ## build every workspace crate (the default target)

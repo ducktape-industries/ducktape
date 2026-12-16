@@ -24,7 +24,6 @@ use super::compute::Talk;
 use super::compute::backend::{blocking, log_end};
 use super::compute::cache::{Cache, Lease, removed};
 use super::compute::decide::{Ending, last_line};
-use super::compute::group::RunsAs;
 use super::compute::keep::{self, Keeping, Kept, Within};
 use super::compute::ready::Readiness;
 use super::compute::run::{self as confined_run, Asked, Heard};
@@ -213,7 +212,6 @@ struct Table {
     placed: tokio::sync::Mutex<Option<BTreeSet<PathBuf>>>,
     numbering: Mutex<()>,
     ready: Readiness,
-    owner: u64,
 }
 
 #[derive(Clone)]
@@ -440,7 +438,7 @@ fn claimed(folder: &Path, name: &str) -> Result<bool, Refusal> {
 }
 
 impl Processes {
-    pub fn new(ready: Readiness, owner: u64) -> Processes {
+    pub fn new(ready: Readiness) -> Processes {
         Processes(Arc::new(Table {
             commands: Mutex::default(),
             confined: Mutex::default(),
@@ -450,7 +448,6 @@ impl Processes {
             placed: tokio::sync::Mutex::default(),
             numbering: Mutex::default(),
             ready,
-            owner,
         }))
     }
 
@@ -507,11 +504,6 @@ impl Processes {
             Readiness::Ready { runs, .. } => runs.as_deref(),
             Readiness::Refused(_) => None,
         }
-    }
-
-    fn runs_as(&self, requester: u64, users: &Result<(), String>) -> Result<RunsAs, Refusal> {
-        let system = super::compute::System::THIS;
-        super::compute::group::runs_as(system, requester, self.0.owner, users).map_err(failed)
     }
 
     fn numbered(&self, dir: &Path) -> Result<u64, Refusal> {
@@ -868,15 +860,14 @@ impl Processes {
         talk: Talk,
         confined: Confined,
     ) -> Result<Started, Refusal> {
-        let (xcode, runs, users) = match &self.0.ready {
-            Readiness::Ready { xcode, runs, users } => (xcode.clone(), runs.clone(), users),
+        let (xcode, runs) = match &self.0.ready {
+            Readiness::Ready { xcode, runs } => (xcode.clone(), runs.clone()),
             Readiness::Refused(why) => {
                 return Err(failed(format!(
                     "this computer runs no confined work: {why}"
                 )));
             }
         };
-        let runs_as = self.runs_as(confined.requester, users)?;
         let root = dir.join(COMPUTE);
         super::compute::group::private_root(&root)
             .map_err(|error| failed(format!("the runs' folder is not private: {error}")))?;
@@ -898,7 +889,6 @@ impl Processes {
             confined,
             xcode,
             runs,
-            runs_as,
         };
         tokio::spawn(confined_run::driven(asked, said, stopped));
         let run = Confining {
@@ -1049,7 +1039,7 @@ impl Processes {
         if let Some(held) = self.held(service, name) {
             return Ok(Some(held));
         }
-        let Readiness::Ready { xcode, runs, users } = &self.0.ready else {
+        let Readiness::Ready { xcode, runs } = &self.0.ready else {
             return Ok(None);
         };
         let root = dir.join(COMPUTE);
@@ -1066,7 +1056,6 @@ impl Processes {
         }
         let found = confined_run::found(&folder)
             .map_err(|why| failed(format!("run {name} kept here does not read: {why}")))?;
-        let runs_as = self.runs_as(found.confined.requester, users)?;
         let id = self.numbered(dir)?;
         let (said, mut heard) = watch::channel(Heard::Phase(Phase::Running));
         heard.mark_changed();
@@ -1078,7 +1067,6 @@ impl Processes {
             confined: found.confined,
             xcode: xcode.clone(),
             runs: runs.clone(),
-            runs_as,
         };
         tokio::spawn(confined_run::taken_up(asked, found.lease, said, stopped));
         let run = Arc::new(Confining {
