@@ -68,7 +68,7 @@ pub(crate) struct Host {
     owner: AccountNumber,
     registration: Registration,
     home: PathBuf,
-    running: BTreeMap<String, Arc<Placed>>,
+    running: Running,
     unrunnable: BTreeMap<String, BlobId>,
     listed: tokio::sync::watch::Sender<bool>,
     reconciled: Reconciled,
@@ -81,6 +81,35 @@ enum Woke {
     Head(Option<Head>),
     Placements,
     Closed,
+}
+
+#[derive(Clone, Default)]
+struct Running(Arc<std::sync::Mutex<BTreeMap<String, Arc<Placed>>>>);
+
+impl Running {
+    fn held(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Arc<Placed>>> {
+        self.0.lock().expect("the running lock is never poisoned")
+    }
+
+    fn programs(&self) -> Vec<String> {
+        self.held().keys().cloned().collect()
+    }
+
+    fn placements(&self) -> Vec<Arc<Placed>> {
+        self.held().values().cloned().collect()
+    }
+
+    fn of(&self, program: &str) -> Option<Arc<Placed>> {
+        self.held().get(program).cloned()
+    }
+
+    fn left(&self, program: &str) -> Option<Arc<Placed>> {
+        self.held().remove(program)
+    }
+
+    fn began(&self, program: String, placed: Arc<Placed>) {
+        self.held().insert(program, placed);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -177,7 +206,7 @@ impl Host {
             owner,
             registration: Registration::Unread,
             home,
-            running: BTreeMap::new(),
+            running: Running::default(),
             unrunnable: BTreeMap::new(),
             listed,
             reconciled: Reconciled::Owed,
@@ -193,7 +222,9 @@ impl Host {
 
     pub(crate) async fn run(mut self) -> Result<()> {
         let served = self.served.clone();
+        let running = self.running.clone();
         let mut newest = served.newest.subscribe();
+        let mut heads = served.newest.subscribe();
         let (moved, mut placements) = mpsc::unbounded_channel();
         let state = state::followed(served.clone(), self.me.clone(), moved);
         let mut way_moves = self.way_moves.clone();
@@ -207,7 +238,11 @@ impl Host {
             () = run::carry_taken(&served) => Err(Error::Client(node_client::Error::Closed)),
             () = retain::held(&served) => Err(Error::Client(node_client::Error::Closed)),
             why = state => Err(Error::Setup(why)),
-            ended = self.track(&mut newest, &mut placements) => ended,
+            ended = tracked(
+                self.track(&mut newest, &mut placements),
+                &mut heads,
+                |head| handed(&served, &running, head),
+            ) => ended,
         }
     }
 
@@ -270,12 +305,6 @@ impl Host {
         }
         if self.reconciled == Reconciled::Owed {
             self.reconciliation(&head).await;
-        }
-        for placed in self.running.values() {
-            placed.reconcile_lanes();
-            if let Some(event) = placed.hand(head.height) {
-                run::spawn(&self.served, placed, event, head);
-            }
         }
     }
 
@@ -341,12 +370,11 @@ impl Host {
     async fn reconcile(&mut self, head: &Head) -> std::result::Result<Reconciled, String> {
         let (listed, proven) = self.listed(head.height).await?;
         let mut unloaded = false;
-        let unlisted: Vec<String> = (self.running.keys())
-            .filter(|program| proven == Reconciled::Current && !listed.contains_key(*program))
-            .cloned()
+        let unlisted: Vec<String> = (self.running.programs().into_iter())
+            .filter(|program| proven == Reconciled::Current && !listed.contains_key(program))
             .collect();
         for program in unlisted {
-            if let Some(placed) = self.running.remove(&program) {
+            if let Some(placed) = self.running.left(&program) {
                 placed.end().await;
             }
         }
@@ -363,7 +391,7 @@ impl Host {
         {
             let missing = unaccepted(&self.accepts, &placement);
             if !missing.is_empty() {
-                if let Some(refused) = self.running.remove(&program) {
+                if let Some(refused) = self.running.left(&program) {
                     refused.end().await;
                 }
                 let missing: Vec<&str> = missing.into_iter().map(Capability::as_str).collect();
@@ -379,14 +407,15 @@ impl Host {
             if self.unrunnable.get(&program) == Some(&placement.code) {
                 continue;
             }
-            let held = (self.running.get(&program))
+            let runs = self.running.of(&program);
+            let held = (runs.as_ref())
                 .filter(|placed| placed.targets == targets && placed.earlier == earlier)
                 .map(|placed| &placed.placement);
             let Some((handing, first)) = taking_over(held, &placement, head.height) else {
                 continue;
             };
             let (id, code) = (placement.id, placement.code);
-            if let Some(replaced) = self.running.remove(&program) {
+            if let Some(replaced) = self.running.left(&program) {
                 replaced.end().await;
             }
             let (placed, arrivals) = match self.load(placement, targets, earlier, handing).await {
@@ -418,7 +447,7 @@ impl Host {
                 run::serve_lanes(&self.served, &placed, arrivals);
             }
             run::spawn(&self.served, &placed, first, *head);
-            self.running.insert(program, placed);
+            self.running.began(program, placed);
         }
         if let Some(kept) = kept {
             let processes = &self.served.processes;
@@ -786,6 +815,34 @@ async fn woke(
             Some(_) => Woke::Placements,
             None => Woke::Closed,
         },
+    }
+}
+
+async fn tracked(
+    placing: impl std::future::Future<Output = Result<()>>,
+    heads: &mut watch::Receiver<Option<Head>>,
+    mut hand: impl FnMut(Head),
+) -> Result<()> {
+    let handing = async {
+        while heads.changed().await.is_ok() {
+            let head = *heads.borrow_and_update();
+            if let Some(head) = head {
+                hand(head);
+            }
+        }
+    };
+    tokio::select! {
+        ended = placing => ended,
+        () = handing => Err(Error::Client(node_client::Error::Closed)),
+    }
+}
+
+fn handed(served: &Arc<Served>, running: &Running, head: Head) {
+    for placed in running.placements() {
+        placed.reconcile_lanes();
+        if let Some(event) = placed.hand(head.height) {
+            run::spawn(served, &placed, event, head);
+        }
     }
 }
 

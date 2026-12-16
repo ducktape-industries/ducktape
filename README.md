@@ -898,7 +898,9 @@ its node tells until one reaches it, as a lane server answering a peer that read
 at a newer head does), and `hold`
 the placement, answered once no other run of it holds it and held until the run
 ends, while the halo hands the placement no head (the next head's `since`
-covers the heights between). A run's proofs are all made at one close: its
+covers the heights between). The halo hands each head to the placements it runs
+beside its own reads of its listing and its slots, so a read its node has not
+answered keeps a head from no placement. A run's proofs are all made at one close: its
 first `prove` pins the newest close a block stamped (`/v1/pin/close`, below),
 every one is proven at exactly that close (`/v1/prove/pinned`) and checked by
 the halo's light node, and the pin ends when the run ends, so the rows a run
@@ -1385,7 +1387,10 @@ accepts; keep private data out of them.
 The host runs each run in a folder of its own under the placement's folder
 (`compute/runs`, which it clears before the first run it starts, so a folder a
 killed halo left is gone; a run's folder and tree go as its run ends, whether its
-log and out were kept or not). The folder holds the run's log and, unless its
+log and out were kept or not). The host opens the run's log before the run asks
+its node anything, and the log's first line says the run asks its node which
+chain this is and where its members answer, so a run whose node has not answered
+shows what it waits for. The folder holds the run's log and, unless its
 cache line seats it (below), its tree: `work`, `out`, `tmp` and `cache`, with its
 inputs in `work` at their paths: `{path, forge: {repo, commit, depth?, target?}}`,
 `{path, files: {path, snapshot}}` or `{path, blob}`. A forge input is a

@@ -17,6 +17,7 @@ use super::wrap;
 const ASKED: &str = "asked";
 const LEASE: &str = "lease";
 const ASKED_WRITING: &str = "asked.new";
+const ASKING: &str = "asking the node which chain this is and where its members answer";
 use super::{Machine, Talk, out};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -153,7 +154,8 @@ fn unpacked_summary(summary: String, unpacked: &[String]) -> String {
     format!("{summary}; not packed: {}", unpacked.join("; "))
 }
 
-async fn forge(talk: &Talk) -> Result<Forge, String> {
+async fn forge(talk: &Talk, log: &Log) -> Result<Forge, String> {
+    let _ = log.line(ASKING);
     let status = talk
         .client
         .status()
@@ -329,14 +331,17 @@ async fn finished(
     if let Some(why) = backend::refuses(&workload, &machine.toolchains) {
         return errored(why);
     }
-    let forge = match forge(talk).await {
-        Ok(forge) => forge,
-        Err(why) => return errored(format!("the node did not answer: {why}")),
-    };
     let dir = folder(asked);
     let log = match backend::opened(&dir).await {
         Ok(log) => log,
         Err(why) => return errored(format!("the run's log was not opened: {why}")),
+    };
+    let forge = match forge(talk, &log).await {
+        Ok(forge) => forge,
+        Err(why) => {
+            let _ = log.closed().await;
+            return errored(format!("the node did not answer: {why}"));
+        }
     };
     let leased = leased(cache.as_ref(), confined.requester, &workload.caching).await;
     let (seat, tree) = seated(&leased, &dir);
@@ -658,5 +663,24 @@ mod tests {
         let (_stop, stopped) = oneshot::channel();
         driven(asked, said, stopped).await;
         assert_eq!(reads.lowest(), None);
+    }
+
+    #[tokio::test]
+    async fn a_run_whose_node_has_not_answered_has_said_in_its_log_what_it_asks() {
+        let root = tempfile::tempdir().unwrap();
+        let at = root.path().join("node");
+        let node = tokio::net::UnixListener::bind(&at).unwrap();
+        let mut asked = asked(root.path(), "run", b"unread");
+        asked.talk.client = node_client::Client::over_unix(at).unwrap();
+        let dir = folder(&asked);
+        let log = backend::opened(&dir).await.unwrap();
+        let reached = tokio::select! {
+            _ = forge(&asked.talk, &log) => unreachable!("the node never answers"),
+            reached = node.accept() => reached.unwrap(),
+        };
+        log.closed().await.unwrap();
+        let said = std::fs::read_to_string(dir.join("log")).unwrap();
+        assert!(said.trim_end().ends_with(ASKING), "{said}");
+        drop(reached);
     }
 }

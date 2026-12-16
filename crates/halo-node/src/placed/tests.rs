@@ -185,3 +185,28 @@ async fn a_wake_carries_the_head_and_holding_it_lets_the_next_head_land() {
     }
     drop(feed);
 }
+
+#[tokio::test]
+async fn a_head_is_handed_to_what_runs_while_a_read_of_the_placements_is_unanswered() {
+    let (newest, mut heads) = watch::channel(None);
+    let (asked, mut asks) = mpsc::unbounded_channel();
+    let (handed, mut hands) = mpsc::unbounded_channel();
+    let unanswered = async {
+        asked.send(()).unwrap();
+        std::future::pending::<Result<()>>().await
+    };
+    let tracking = tracked(unanswered, &mut heads, |head: Head| {
+        handed.send(head.height).unwrap();
+    });
+    let told = async {
+        asks.recv().await.unwrap();
+        newest.send_replace(Some(head(1)));
+        assert_eq!(hands.recv().await, Some(1));
+        newest.send_replace(Some(head(2)));
+        assert_eq!(hands.recv().await, Some(2));
+    };
+    tokio::select! {
+        _ = tracking => unreachable!("tracking ends only once its heads do"),
+        () = told => {}
+    }
+}
