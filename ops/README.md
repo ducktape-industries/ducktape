@@ -59,9 +59,9 @@ changing what is built.
 | `macos-aarch64` | the Mac release slot: a compute run wanting `mac-release`, which only the mac-ci VM's reserved slot 101 carries, confined by Seatbelt | `ducktape-macos-aarch64`, `halo-macos-aarch64` and `ducktape-found-macos-aarch64`, each with its `.sha256` |
 | `mirror` | the signer (63), app `ops/signer/ducktape-mirror.sh` | uploads to R2 under `ducktape/`: both packs, each binary and its `.sha256`, then `release.json` |
 
-The four Linux checks run on `trusted`: forge asks compute for a run that wants that label, which only the compute slots the placement ACL or the validators' vote ruled trusted carry, so it lands only on duckpond's own machines. Any member may offer compute, so what validators and every downloader run is built only where the release names.
+The four Linux checks name no label: forge asks compute for a run with an empty want, which compute hands to the next compute slot in turn that is not reserved. A compute slot takes another account's run only once the placement ACL or the validators' vote placed it (a slot a node's owner places takes the owner's runs alone), so what validators and every downloader run is built on a machine the network admitted.
 
-A compute run reads none of its machine user's home, so a host's `git duck login` is invisible to it. Each of those four checks names duckpond's node in its own env instead (`GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_0` `duck.duckpond-725bcad1.node`, `GIT_CONFIG_VALUE_0` `https://duckpond.ducktape.industries`), which git-remote-duck reads for cargo's `duck://` dependencies, so any trusted machine builds a release with no git config of its own.
+A compute run reads none of its machine user's home, so a host's `git duck login` is invisible to it. Each of those four checks names duckpond's node in its own env instead (`GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_0` `duck.duckpond-725bcad1.node`, `GIT_CONFIG_VALUE_0` `https://duckpond.ducktape.industries`), which git-remote-duck reads for cargo's `duck://` dependencies, so any compute machine builds a release with no git config of its own.
 
 `mirror` records core (`commit`, `time`), app (`app`, `app_time`) and programs
 (`programs`, `programs_time`). Stable never mixes a stale input with a newer one.
@@ -304,8 +304,8 @@ A roll to a new node contract follows `node-roll/README.md`: who is told, what i
   the x86_64 Linux ducktape the script pins, by blob id from duckpond's node
   (`DUCK_NODE` overrides it), checks it against the sha256 the script commits
   and writes it to `DEST`, which the image names `git-remote-duck`. The pinned
-  blob is a trusted build held in a blobs bundle of tech's; a new pin is a
-  trusted build put through blobs and committed here by its id and sha256. `ducktape` and
+  blob is a compute build held in a blobs bundle of tech's; a new pin is a
+  compute build put through blobs and committed here by its id and sha256. `ducktape` and
   `halo` run as git's remote helper when called by that name
   (crates/git-remote-duck), so a release carries no separate helper.
 
