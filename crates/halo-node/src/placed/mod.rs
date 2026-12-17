@@ -415,10 +415,8 @@ impl Host {
                 continue;
             };
             let (id, code) = (placement.id, placement.code);
-            if let Some(replaced) = self.running.left(&program) {
-                replaced.end().await;
-            }
-            let (placed, arrivals) = match self.load(placement, targets, earlier, handing).await {
+            let loaded = self.load(placement, targets, earlier, handing.clone()).await;
+            let (placed, arrivals) = match loaded {
                 Ok((placed, arrivals)) => (Arc::new(placed), arrivals),
                 Err(Unloaded::Later(why)) => {
                     tracing::warn!(
@@ -426,7 +424,7 @@ impl Host {
                         event = "placement_unloaded",
                         id,
                         %why,
-                        "the halo could not load a placement; it tries again on the next head"
+                        "the halo could not load a placement; it tries again on the next head, and the code it replaces runs until then"
                     );
                     unloaded = true;
                     continue;
@@ -439,10 +437,17 @@ impl Host {
                         %why,
                         "a slot's code cannot run on this halo; it stays out until its code changes"
                     );
+                    if let Some(replaced) = self.running.left(&program) {
+                        replaced.end().await;
+                    }
                     self.unrunnable.insert(program, code);
                     continue;
                 }
             };
+            if let Some(replaced) = self.running.left(&program) {
+                replaced.retire(&handing).await;
+                placed.reconcile_lanes();
+            }
             if let Some(arrivals) = arrivals {
                 run::serve_lanes(&self.served, &placed, arrivals);
             }
@@ -830,9 +835,7 @@ async fn tracked(
 fn handed(served: &Arc<Served>, running: &Running, head: Head) {
     for placed in running.placements() {
         placed.reconcile_lanes();
-        if let Some(event) = placed.hand(head.height) {
-            run::spawn(served, &placed, event, head);
-        }
+        placed.hand(served, head);
     }
 }
 

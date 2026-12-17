@@ -142,8 +142,62 @@ impl Placed {
         }
     }
 
-    pub(crate) fn hand(&self, height: u64) -> Option<Event> {
-        self.handing.hand(height)
+    pub(crate) fn hand(self: &Arc<Self>, served: &Arc<Served>, head: Head) {
+        let Some(_open) = self.handing.open() else {
+            return;
+        };
+        if let Some(event) = self.handing.hand(head.height) {
+            spawn(served, self, event, head);
+        }
+    }
+
+    pub(crate) fn hand_followed(
+        self: &Arc<Self>,
+        served: &Arc<Served>,
+        ask: &FollowAsk,
+        next: Option<Window>,
+        event: Event,
+        head: Head,
+    ) {
+        let Some(mut open) = self.handing.open() else {
+            return;
+        };
+        open.passed(ask, next);
+        spawn(served, self, event, head);
+    }
+
+    pub(crate) async fn retire(&self, successor: &Arc<Handing>) {
+        let runs = {
+            let _retired = self.handing.retire(successor);
+            let follows = self.follows.lock().expect("the follows lock is never poisoned");
+            follows.values().for_each(|(_, follow)| follow.abort());
+            self.runs.close()
+        };
+        if let Some(lanes) = &self.lanes {
+            lanes.release().await;
+        }
+        tracing::info!(
+            target: TARGET,
+            event = "placement_retired",
+            id = self.placement.id,
+            program = %self.placement.program,
+            "a replaced placement is handed nothing more; its runs finish on its code"
+        );
+        let Some(mut runs) = runs else {
+            return;
+        };
+        let (retired, successor) = (self.handing.clone(), successor.clone());
+        let (id, program) = (self.placement.id, self.placement.program.clone());
+        tokio::spawn(async move {
+            drained(&mut runs, &retired, &successor).await;
+            tracing::info!(
+                target: TARGET,
+                event = "placement_drained",
+                id,
+                %program,
+                "a retired placement's last run ended; what it left open goes to its successor"
+            );
+        });
     }
 
     pub(crate) async fn end(&self) {
@@ -173,13 +227,12 @@ impl Runs {
         Some(runs.spawn(run))
     }
 
+    fn close(&self) -> Option<JoinSet<()>> {
+        self.0.lock().expect("the runs lock is never poisoned").take()
+    }
+
     pub(crate) async fn end(&self) {
-        let runs = self
-            .0
-            .lock()
-            .expect("the runs lock is never poisoned")
-            .take();
-        if let Some(mut runs) = runs {
+        if let Some(mut runs) = self.close() {
             runs.shutdown().await;
         }
     }
@@ -190,6 +243,34 @@ pub(crate) struct Handing {
     handed: AtomicU64,
     hold: Arc<Mutex<()>>,
     unfinished: std::sync::Mutex<VecDeque<Event>>,
+    gate: std::sync::Mutex<Gate>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Window {
+    pub(crate) since: u64,
+    pub(crate) after: Seeding,
+}
+
+type Windows = BTreeMap<(ProgramId, Vec<Vec<u8>>), Window>;
+
+#[derive(Default)]
+struct Gate {
+    retired: bool,
+    inherited: Windows,
+    windows: Windows,
+}
+
+impl Gate {
+    fn passed(&mut self, ask: &FollowAsk, next: Option<Window>) {
+        if let Some(next) = next {
+            self.windows.insert(followed(ask), next);
+        }
+    }
+}
+
+fn followed(ask: &FollowAsk) -> (ProgramId, Vec<Vec<u8>>) {
+    (ask.program.clone(), ask.prefixes.clone())
 }
 
 pub(crate) type Holding = Mutex<Option<OwnedMutexGuard<()>>>;
@@ -201,6 +282,7 @@ impl Handing {
             handed: AtomicU64::new(loaded),
             hold: Arc::default(),
             unfinished: std::sync::Mutex::default(),
+            gate: std::sync::Mutex::default(),
         }
     }
 
@@ -220,8 +302,31 @@ impl Handing {
         (since < height).then_some(Event::Head { height, since })
     }
 
-    pub(crate) fn loaded(&self) -> u64 {
-        self.loaded
+    pub(crate) fn window(&self, ask: &FollowAsk) -> Window {
+        let mut gate = self.gate.lock().expect("the gate lock is never poisoned");
+        let load = Window {
+            since: self.loaded,
+            after: Seeding::Load,
+        };
+        let start = gate.inherited.get(&followed(ask)).copied().unwrap_or(load);
+        gate.windows.entry(followed(ask)).or_insert(start);
+        start
+    }
+
+    fn open(&self) -> Option<std::sync::MutexGuard<'_, Gate>> {
+        let gate = self.gate.lock().expect("the gate lock is never poisoned");
+        (!gate.retired).then_some(gate)
+    }
+
+    fn retire(&self, successor: &Handing) -> std::sync::MutexGuard<'_, Gate> {
+        let mut gate = self.gate.lock().expect("the gate lock is never poisoned");
+        gate.retired = true;
+        let mut windows = gate.inherited.clone();
+        windows.extend(gate.windows.clone());
+        let mut next = successor.gate.lock().expect("the gate lock is never poisoned");
+        next.inherited = windows;
+        drop(next);
+        gate
     }
 
     pub(crate) async fn free(&self) {
@@ -241,6 +346,13 @@ impl Handing {
             *held = Some(self.hold.clone().lock_owned().await);
         }
     }
+}
+
+async fn drained(runs: &mut JoinSet<()>, retired: &Handing, successor: &Handing) {
+    while runs.join_next().await.is_some() {}
+    let mut left = retired.unfinished.lock().expect("the unfinished lock is never poisoned");
+    let mut next = successor.unfinished.lock().expect("the unfinished lock is never poisoned");
+    next.extend(left.drain(..));
 }
 
 pub(crate) enum Left {

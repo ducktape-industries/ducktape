@@ -1,13 +1,13 @@
-//! A placement's follows: the writes under a program's key prefixes, seeded first, handed in block
-//! order, each block once, over the window since the last one handed; a cut stream is handed as Cut
-//! and opened again, at the node's next head while it is away, and an open it refuses ends it.
+//! A placement's follows: the writes under a program's key prefixes, seeded first from where the
+//! placement it replaced was last handed them, then in block order, each block once; a cut stream
+//! is handed as Cut and opened again at the node's next head, and an open it refuses ends it.
 use std::sync::Arc;
 
 use abi::role::halo::{Event, FollowAsk, Seeding};
 use futures::{Stream, StreamExt as _};
 use node_client::wire::Pushed;
 
-use super::run::{self, Placed, Served};
+use super::run::{Placed, Served, Window};
 
 #[cfg(test)]
 mod tests;
@@ -15,19 +15,19 @@ mod tests;
 type Entries = Vec<(Vec<u8>, Vec<u8>)>;
 
 pub(crate) async fn followed(served: Arc<Served>, placed: Arc<Placed>, ask: FollowAsk) {
-    let mut since = placed.handing.loaded();
-    let mut after = Seeding::Load;
+    let start = placed.handing.window(&ask);
+    let (mut since, mut after) = (start.since, start.after);
     loop {
         let open = || served.client.follow(&ask.program, &ask.prefixes);
         let stream = match served.asked("follow", open).await {
             Ok(stream) => stream,
             Err(error) => {
                 let why = format!("the node refused the follow: {error}");
-                return hand(&served, &placed, Event::Cut { id: ask.id, why }).await;
+                return hand(&served, &placed, &ask, Event::Cut { id: ask.id, why }).await;
             }
         };
-        let why = carried(&served, &placed, ask.id, stream, &mut since, after).await;
-        hand(&served, &placed, Event::Cut { id: ask.id, why }).await;
+        let why = carried(&served, &placed, &ask, stream, &mut since, after).await;
+        hand(&served, &placed, &ask, Event::Cut { id: ask.id, why }).await;
         after = Seeding::Cut;
     }
 }
@@ -35,7 +35,7 @@ pub(crate) async fn followed(served: Arc<Served>, placed: Arc<Placed>, ask: Foll
 async fn carried(
     served: &Arc<Served>,
     placed: &Arc<Placed>,
-    id: u32,
+    ask: &FollowAsk,
     mut stream: impl Stream<Item = node_client::Result<Pushed>> + Unpin,
     since: &mut u64,
     after: Seeding,
@@ -47,11 +47,11 @@ async fn carried(
             Some(Err(error)) => return error.to_string(),
             None => return "the node ended the follow".to_owned(),
         };
-        let Some(event) = told(pushed, id, *since, after, &mut entries) else {
+        let Some(event) = told(pushed, ask.id, *since, after, &mut entries) else {
             continue;
         };
         *since = handed_height(&event).unwrap_or(*since);
-        hand(served, placed, event).await;
+        hand(served, placed, ask, event).await;
     }
 }
 
@@ -106,7 +106,14 @@ fn handed_height(event: &Event) -> Option<u64> {
     }
 }
 
-async fn hand(served: &Arc<Served>, placed: &Arc<Placed>, event: Event) {
+fn passed(event: &Event) -> Option<Window> {
+    handed_height(event).map(|since| Window {
+        since,
+        after: Seeding::Cut,
+    })
+}
+
+async fn hand(served: &Arc<Served>, placed: &Arc<Placed>, ask: &FollowAsk, event: Event) {
     let at = handed_height(&event).unwrap_or(0);
     let mut newest = served.newest.subscribe();
     let reached = newest.wait_for(|head| head.is_some_and(|head| head.height >= at));
@@ -117,5 +124,5 @@ async fn hand(served: &Arc<Served>, placed: &Arc<Placed>, event: Event) {
         return;
     };
     placed.handing.free().await;
-    run::spawn(served, placed, event, head);
+    placed.hand_followed(served, ask, passed(&event), event, head);
 }

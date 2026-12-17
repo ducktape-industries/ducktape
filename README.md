@@ -871,6 +871,18 @@ the capabilities its slots may hold, and the programs other than its own that
 its slots may submit to. `Slots { node }` answers a node's slots, each with its
 program's grants row.
 
+When a Set changes a slot's code, the halo loads the new code before it lets
+the old go, and retires the old placement rather than stopping it: the old code
+is handed nothing more, its lanes go to the new code, each run it holds
+finishes on the code it started on, and what such a run leaves open
+(`Unfinished`, `Unanswered`) is handed to the new code once it ends. Each
+follow the new code asks, by program and prefixes, opens `Seeding::Cut` at the
+block the old code was last handed it, so what the old code was handed is
+neither handed again nor read as lost; a follow the old code never had opens
+`Seeding::Load` at the new code's load, as on a halo that just started. Code
+that does not load yet leaves the old code running until it does; code that
+cannot run on the halo ends the old placement.
+
 A halo runs placements only as a light node: on each head it reads its slots,
 proves each slot row, its grants row and its program's roster entry, and runs
 exactly that code, read from the chain's blobs (a slot whose program has no

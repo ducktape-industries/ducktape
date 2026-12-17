@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use futures::StreamExt as _;
 use tokio::sync::watch;
 
-use super::{Entries, handed_height, told};
+use super::{Entries, Window, handed_height, passed, told};
 use crate::placed::state::asked;
 
 fn block(height: u64, writes: Vec<(Vec<u8>, Option<Vec<u8>>)>) -> Pushed {
@@ -127,4 +127,32 @@ async fn a_follow_the_stopping_node_failed_opens_at_its_next_head_and_one_it_ref
     let refuse = || async { Err::<(), _>(the_node_failed(404)) };
     let refused = asked(refuse, &mut heads, "follow").await;
     assert!(refused.is_err_and(|why| why.to_string().contains("404")));
+}
+
+#[test]
+fn a_handed_seed_or_change_is_where_a_successor_follows_on_and_a_cut_moves_nothing() {
+    let on = Window {
+        since: 12,
+        after: Seeding::Cut,
+    };
+    let changed = Event::Changed {
+        id: 2,
+        since: 9,
+        height: 12,
+        writes: Vec::new(),
+    };
+    assert_eq!(passed(&changed), Some(on));
+    let seeded = Event::Seeded {
+        id: 2,
+        since: 4,
+        height: 12,
+        entries: Vec::new(),
+        after: Seeding::Load,
+    };
+    assert_eq!(passed(&seeded), Some(on));
+    let cut = Event::Cut {
+        id: 2,
+        why: "the node stopped".to_owned(),
+    };
+    assert_eq!(passed(&cut), None);
 }

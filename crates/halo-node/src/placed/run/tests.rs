@@ -811,3 +811,81 @@ fn a_read_refused_for_its_own_reason_leaves_the_runs_pins_held() {
     assert!(read.is_err());
     assert_eq!(let_go.held(), Ok(()));
 }
+
+fn followed_by(prefix: &[u8]) -> FollowAsk {
+    FollowAsk {
+        id: 1,
+        program: "model".to_owned(),
+        prefixes: vec![prefix.to_vec()],
+    }
+}
+
+#[test]
+fn a_successors_follow_opens_cut_where_its_predecessor_was_last_handed_it() {
+    let queue = followed_by(b"q/");
+    let predecessor = Handing::new(3);
+    let load = Window {
+        since: 3,
+        after: Seeding::Load,
+    };
+    assert_eq!(predecessor.window(&queue), load);
+    let handed = Window {
+        since: 9,
+        after: Seeding::Cut,
+    };
+    let mut open = predecessor.open().expect("a running placement is open");
+    open.passed(&queue, Some(handed));
+    drop(open);
+    let successor = Handing::new(12);
+    drop(predecessor.retire(&successor));
+    assert!(predecessor.open().is_none(), "a retired placement is handed nothing more");
+    assert_eq!(successor.window(&queue), handed);
+    let own = Window {
+        since: 12,
+        after: Seeding::Load,
+    };
+    assert_eq!(successor.window(&followed_by(b"t/")), own);
+}
+
+#[test]
+fn a_follow_its_predecessor_opened_and_never_handed_loads_from_the_predecessors_load() {
+    let queue = followed_by(b"q/");
+    let predecessor = Handing::new(3);
+    let load = predecessor.window(&queue);
+    let successor = Handing::new(12);
+    drop(predecessor.retire(&successor));
+    assert_eq!(successor.window(&queue), load);
+    let next = Handing::new(20);
+    drop(successor.retire(&next));
+    assert_eq!(next.window(&queue), load, "a window passes on through each replacement");
+}
+
+#[tokio::test]
+async fn a_retired_placements_runs_finish_and_it_starts_none_after() {
+    let runs = Runs::default();
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let started = runs.start(async move {
+        released.await.expect("the test releases the run");
+    });
+    assert!(started.is_some());
+    let mut retired = runs.close().expect("an open placement's runs close once");
+    assert!(runs.start(async {}).is_none());
+    release.send(()).expect("the run waits for its release");
+    let ran = retired.join_next().await.expect("the run was kept");
+    assert!(ran.is_ok(), "a retired placement's run is never aborted");
+}
+
+#[tokio::test]
+async fn what_a_retired_placements_runs_leave_open_is_handed_to_its_successor() {
+    let retired = Handing::new(3);
+    let unfinished = Event::Unfinished {
+        since: 3,
+        height: 5,
+        why: "the node stopped".to_owned(),
+    };
+    retired.leave(unfinished.clone());
+    let successor = Handing::new(5);
+    drained(&mut JoinSet::new(), &retired, &successor).await;
+    assert_eq!(successor.hand(6), Some(unfinished));
+    assert_eq!(successor.hand(7), head(7, 5));
+}
