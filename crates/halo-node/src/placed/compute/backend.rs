@@ -34,25 +34,6 @@ const LAST_FETCHED: &str = "refs/fetched/last";
 
 const MIRRORS: &str = "forge";
 
-const CUT_FIRST: std::time::Duration = std::time::Duration::from_secs(1);
-
-const CUT_LAST: std::time::Duration = std::time::Duration::from_secs(30);
-
-const CUT_SIGNS: [&str; 12] = [
-    "early EOF",
-    "unexpected EOF",
-    "error sending request",
-    "connection reset",
-    "Connection refused",
-    "connection closed",
-    "502 Bad Gateway",
-    "503 Service Unavailable",
-    "504 Gateway Timeout",
-    "the node failed (502)",
-    "the node failed (503)",
-    "the node failed (504)",
-];
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Workload {
     pub toolchain: Option<String>,
@@ -955,43 +936,16 @@ async fn fetched(
     log: &Log,
     repo: &str,
 ) -> Result<(), String> {
-    let mut pause = CUT_FIRST;
-    loop {
-        let mut fetch = Command::new("git");
-        fetch
-            .arg("-C")
-            .arg(at)
-            .args(["-c", node, "fetch", "--quiet", "--no-tags"])
-            .args(depth.map(|depth| format!("--depth={depth}")))
-            .args(["origin", wanted])
-            .env("PATH", path)
-            .stdin(Stdio::null())
-            .stdout(log.output().sentence()?)
-            .stderr(Stdio::piped());
-        let ran = fetch.output().await.sentence()?;
-        log.write(&ran.stderr).sentence()?;
-        if ran.status.success() {
-            return Ok(());
-        }
-        let failed = format!("git failed on forge input {repo}: {}", ran.status);
-        if !cut(&String::from_utf8_lossy(&ran.stderr)) {
-            return Err(failed);
-        }
-        tracing::warn!(
-            target: super::TARGET,
-            event = "machine_input_cut",
-            repo,
-            wanted,
-            pause_ms = pause.as_millis() as u64,
-            "the node cut the fetch of a forge input; the machine fetches it again"
-        );
-        tokio::time::sleep(pause).await;
-        pause = (pause * 2).min(CUT_LAST);
-    }
-}
-
-fn cut(said: &str) -> bool {
-    CUT_SIGNS.iter().any(|sign| said.contains(sign))
+    let mut fetch = Command::new("git");
+    fetch
+        .arg("-C")
+        .arg(at)
+        .args(["-c", node, "fetch", "--quiet", "--no-tags"])
+        .args(depth.map(|depth| format!("--depth={depth}")))
+        .args(["origin", wanted])
+        .env("PATH", path)
+        .stdin(Stdio::null());
+    git(fetch, log, repo).await
 }
 
 fn checkout(at: &Path, commit: &str) -> Command {
@@ -1889,21 +1843,42 @@ pub(super) mod tests {
         );
     }
 
-    #[test]
-    fn a_fetch_the_node_cut_or_answered_502_is_fetched_again_and_a_missing_repository_is_not() {
-        let read_cut = "error: error decoding response body\n\ncaused by: unexpected EOF during chunk size line\nfatal: early EOF";
-        assert!(cut(read_cut));
-        assert!(cut(
-            "fatal: no node of duckpond answered: HTTP status server error (502 Bad Gateway)"
-        ));
-        assert!(!cut(
-            "fatal: repository 'duck://duckpond-725bcad1/forge/nope' not found"
-        ));
-        assert!(cut(
-            "duck: listing objects, page 30fatal: remote error: the node failed (502): error code: 502"
-        ));
-        let progress = "duck: read 502/993 objects (504 KiB)\rfatal: no commit 1f2e in duck://duckpond-725bcad1/forge/core";
-        assert!(!cut(progress));
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_fetch_git_could_not_finish_ends_at_once_as_the_inputs_stated_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let asked = root.path().join("asked");
+        let helper = bin.join("git-remote-cutting");
+        let script = format!(
+            "#!/bin/sh\nif [ -e '{asked}' ]; then echo again >> '{asked}'; echo 'fatal: repository not found' >&2; exit 128; fi\necho first > '{asked}'\necho 'fatal: early EOF' >&2\nexit 128\n",
+            asked = asked.display()
+        );
+        std::fs::write(&helper, script).unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut path = std::ffi::OsString::from(&bin);
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
+        let log = Log::create(&root.path().join("log")).unwrap();
+        let node = "duck.test.node=http://127.0.0.1:9";
+        let commit = "1".repeat(40);
+
+        for (name, depth) in [("shallow", Some(1)), ("mirrored", None)] {
+            let _ = std::fs::remove_file(&asked);
+            let at = root.path().join(name);
+            let mirror = root.path().join("mirrors").join(format!("{name}.git"));
+            let fetch = ("cutting::forge", node, path.as_os_str());
+            let outcome = cloned(&at, fetch, (&commit, depth), None, &mirror, &log, "core").await;
+
+            let Ok(Cloned::Missing(said)) = outcome else {
+                panic!("{name}: the cut fetch did not end as the input's missing commit");
+            };
+            assert!(said.starts_with("git failed on forge input core"), "{name}: {said}");
+            let times = std::fs::read_to_string(&asked).unwrap().lines().count();
+            assert_eq!(times, 1, "{name}: git is asked once, never again on a timer");
+        }
     }
 
     #[cfg(unix)]

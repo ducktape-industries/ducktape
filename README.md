@@ -1477,9 +1477,11 @@ is filled from the mirror by a local fetch of the commit alone, holding its own 
 object.
 The mirror holds one ref, `refs/fetched/last`, at the commit it fetched last, and each fetch drops any other ref, so it tells forge the history it shares with the next commit, and what no ref reaches any more is git's to collect. The node clones with its own executable as
 `git-remote-duck` (a link it keeps in the placement's `bin/`, put first on the
-run's `PATH` and readable inside it), so no host install is needed; a fetch the
-node cuts (git names an early or unexpected EOF, a reset or refused connection,
-or a 502/503/504) is fetched again after 1 s, doubling to 30 s. A toolchain the
+run's `PATH` and readable inside it), so no host install is needed; a fetch git
+cannot finish, however it failed, is asked once and never again: its commit
+counts as missing, a pack the run was handed fills it, and without one the run
+ends errored naming the input and git's status, with git's own words in its
+log. A toolchain the
 offer does not name is refused. The host tells the guest `Placing`, `Running`
 and `Keeping` as the run moves; a stop from the guest ends the run's whole
 process group.
