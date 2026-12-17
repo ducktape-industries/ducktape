@@ -13,7 +13,6 @@ use tokio::task::AbortHandle;
 
 use super::TARGET;
 use super::run::Served;
-use crate::Patience;
 use crate::mesh::vouched::{keyed, proven_roles};
 
 #[cfg(test)]
@@ -92,7 +91,7 @@ pub(crate) async fn followed(
                 continue;
             };
             let proven = match served.light.verifies() {
-                true => Some(proven_roles(&served.light, Patience::Fails).await),
+                true => Some(proven_roles(&served.light).await),
                 false => None,
             };
             if !held(&told, proven.as_ref()) {

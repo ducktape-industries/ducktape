@@ -1714,14 +1714,12 @@ copy stays until its ask is answered, so an ask heard again can be put again.
 An ask unanswered when the halo restarts is heard again, and the folder goes
 with its command.
 
-Every `ducktape` command asks the node through a patient client: a refused,
-reset or cut connection, a cut answer and a 429, 502, 503 or 504 are the node
-being away (a roll, a restart, its proxy's 502s), and the same request is asked
-again after 1 s, doubling to 30 s, until the node answers. Any other answer, a
-refusal or a 500 included, is returned at once (`node_away` logs each pause).
+Every `ducktape` command asks the node once: a refused, reset or cut
+connection, a cut answer and every error status, a 502 or 503 included, reach
+the command as its failure, and nothing asks the node again on a timer.
 
-A halo's placed runs ask their node the same way, the light reads a run makes
-included, so a run whose call a dropped link cut finishes once the link is back.
+A halo's placed runs ask their node again at its next head when it did not
+answer, so a run whose call a dropped link cut finishes once the link is back.
 A frame it sends again that the node already holds counts as sent; one refused
 because its anchor aged out counts as sent if the chain carried it, and is
 signed again at a newer head if not. A frame the node took is carried until a

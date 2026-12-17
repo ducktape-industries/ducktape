@@ -22,9 +22,6 @@ use crate::wire::{
 };
 use crate::{Error, Result};
 
-const AWAY_FIRST: Duration = Duration::from_secs(1);
-const AWAY_LAST: Duration = Duration::from_secs(30);
-
 pub struct Pooled<S> {
     pub prediction: Option<Receipt>,
     pub blocks: S,
@@ -35,7 +32,6 @@ pub struct Client {
     http: reqwest::Client,
     base: String,
     unix: Option<Arc<std::path::PathBuf>>,
-    patient: bool,
     asker: Option<commonware_cryptography::ed25519::PrivateKey>,
     pass: Arc<Mutex<Option<String>>>,
     anchor: Arc<Mutex<Option<Anchor>>>,
@@ -69,7 +65,6 @@ impl Client {
             http: reqwest::Client::new(),
             base: base.into(),
             unix: None,
-            patient: false,
             asker: None,
             pass: Arc::default(),
             anchor: Arc::default(),
@@ -91,7 +86,6 @@ impl Client {
             http,
             base: base.into(),
             unix: None,
-            patient: false,
             asker: None,
             pass: Arc::default(),
             anchor: Arc::default(),
@@ -109,7 +103,6 @@ impl Client {
             http,
             base: LOCAL.to_owned(),
             unix: Some(Arc::new(path)),
-            patient: false,
             asker: None,
             pass: Arc::default(),
             anchor: Arc::default(),
@@ -134,13 +127,6 @@ impl Client {
         Some((session, SessionRoute::carrying(route)?))
     }
 
-    pub fn patient(self) -> Client {
-        Client {
-            patient: true,
-            ..self
-        }
-    }
-
     pub fn asking_as(self, key: commonware_cryptography::ed25519::PrivateKey) -> Client {
         Client {
             asker: Some(key),
@@ -154,8 +140,8 @@ impl Client {
     {
         let used = Used::default();
         let mut asking = || ask(used.clone());
-        match self.patiently(&mut asking).await {
-            Err(error) if self.stale(&error, used.sent()) => self.patiently(&mut asking).await,
+        match asking().await {
+            Err(error) if self.stale(&error, used.sent()) => asking().await,
             answered => answered,
         }
     }
@@ -253,33 +239,6 @@ impl Client {
             Some(pass) => request.header(READ_HEADER, pass),
             None => request,
         })
-    }
-
-    async fn patiently<T, Asked>(&self, ask: &mut impl FnMut() -> Asked) -> Result<T>
-    where
-        Asked: Future<Output = Result<T>>,
-    {
-        let mut pause = AWAY_FIRST;
-        loop {
-            let error = match ask().await {
-                Err(error) if self.patient && away(&error) => error,
-                answered => return answered,
-            };
-            self.paused(&error, &mut pause).await;
-        }
-    }
-
-    async fn paused(&self, error: &Error, pause: &mut Duration) {
-        tracing::warn!(
-            target: "ducktape::client",
-            event = "node_away",
-            node = %self.base,
-            pause_ms = pause.as_millis() as u64,
-            %error,
-            "the node did not answer; the client asks it again"
-        );
-        tokio::time::sleep(*pause).await;
-        *pause = (*pause * 2).min(AWAY_LAST);
     }
 
     pub fn http(&self) -> &reqwest::Client {
@@ -602,26 +561,12 @@ impl Client {
         total: u64,
     ) -> Result<Submitted> {
         let mut held: u64 = 0;
-        let mut pause = AWAY_FIRST;
         loop {
             let end = part_end(entry_ends, held, total);
             let sent =
                 (self.put_part(opening, held, spans(pieces, held, end), &Used::default())).await;
             let answer = match sent {
                 Ok(answer) => answer,
-                Err(cut) if self.patient && away(&cut) => {
-                    self.paused(&cut, &mut pause).await;
-                    let asked = self.answering(move |used| async move {
-                        self.put_part(opening, held, Vec::new(), &used).await
-                    });
-                    match asked.await? {
-                        PartPut::Held(now) => {
-                            held = now;
-                            continue;
-                        }
-                        submitted => submitted,
-                    }
-                }
                 Err(cut) => match self.resumed(opening, held, cut).await? {
                     PartPut::Held(now) => {
                         held = now;
@@ -630,7 +575,6 @@ impl Client {
                     submitted => submitted,
                 },
             };
-            pause = AWAY_FIRST;
             let now = match answer {
                 PartPut::Submitted(submitted) => return Ok(submitted),
                 PartPut::Held(now) => now,
@@ -1500,33 +1444,6 @@ pub fn known<T>(sent: Result<T>) -> Result<()> {
         Ok(_) => Ok(()),
         Err(Error::Refused(refusal)) if refusal.reason == reason::DUPLICATE => Ok(()),
         Err(error) => Err(error),
-    }
-}
-
-fn away(error: &Error) -> bool {
-    let busy = |status: u16| matches!(status, 429 | 502 | 503 | 504);
-    match error {
-        Error::Failed { status, .. } => busy(*status),
-        Error::Http(error) => {
-            let untrusted = causes(error).any(|cause| cause.is::<rustls::Error>());
-            let answered_busy = error.status().is_some_and(|status| busy(status.as_u16()));
-            let unanswered = error.is_connect()
-                || error.is_request()
-                || error.is_body()
-                || error.is_decode()
-                || error.is_timeout();
-            !untrusted && (answered_busy || unanswered)
-        }
-        Error::Ws(error) => {
-            use tokio_tungstenite::tungstenite::Error as Ws;
-            match error.as_ref() {
-                Ws::Io(_) | Ws::ConnectionClosed | Ws::AlreadyClosed => true,
-                Ws::Http(response) => busy(response.status().as_u16()),
-                _ => false,
-            }
-        }
-        Error::Short => true,
-        _ => false,
     }
 }
 

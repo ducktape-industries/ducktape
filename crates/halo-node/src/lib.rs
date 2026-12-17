@@ -17,7 +17,7 @@ use axum::Router;
 use node_home::{HaloNode, Workspace};
 
 pub use join::{LocalMember, joined};
-pub use light::{LightNode, Patience, Seek, Sought};
+pub use light::{LightNode, Seek, Sought};
 
 pub const LISTED: &str = node_client::wire::route::LISTED;
 pub use placed::{

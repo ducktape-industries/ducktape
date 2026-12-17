@@ -4,7 +4,7 @@
 use abi::{BlobId, ProgramId, Roles};
 use commonware_cryptography::ed25519::PublicKey;
 
-use crate::{LightNode, Patience, Seek, Sought};
+use crate::{LightNode, Seek, Sought};
 
 const ROLES: &[u8] = b"roles";
 
@@ -43,15 +43,12 @@ pub(crate) fn joined(
     Ok(body)
 }
 
-pub(crate) async fn proven_roles(
-    light: &LightNode,
-    patience: Patience,
-) -> std::result::Result<Roles, String> {
+pub(crate) async fn proven_roles(light: &LightNode) -> std::result::Result<Roles, String> {
     let roles = Seek {
         key: ROLES.to_vec(),
         value: None,
     };
-    let sought = light.seek(light::NETWORK, &[roles], 0, patience).await?;
+    let sought = light.seek(light::NETWORK, &[roles], 0).await?;
     match sought.first() {
         Some(Sought::Written(value)) => abi::decode(value)
             .map_err(|refusal| format!("the proven roles do not read: {refusal:?}")),
@@ -62,9 +59,8 @@ pub(crate) async fn proven_roles(
 pub(crate) async fn proven_role(
     light: &LightNode,
     role: &str,
-    patience: Patience,
 ) -> std::result::Result<ProgramId, String> {
-    let roles = proven_roles(light, patience).await?;
+    let roles = proven_roles(light).await?;
     let bound = roles.get(role).cloned();
     bound.ok_or_else(|| format!("the proven roles bind no {role} program"))
 }
@@ -76,7 +72,7 @@ pub(super) async fn members(
     if keys.is_empty() {
         return Ok(Vec::new());
     }
-    let valset = proven_role(light, abi::role::VALIDATORS, Patience::Fails).await?;
+    let valset = proven_role(light, abi::role::VALIDATORS).await?;
     let rows: Vec<Seek> = keys
         .iter()
         .map(|key| Seek {
@@ -84,7 +80,7 @@ pub(super) async fn members(
             value: None,
         })
         .collect();
-    let sought = light.seek(&valset, &rows, 0, Patience::Fails).await?;
+    let sought = light.seek(&valset, &rows, 0).await?;
     let members = keys
         .iter()
         .zip(sought)

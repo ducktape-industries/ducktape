@@ -1354,7 +1354,7 @@ fn client(workspace: &Workspace, node: Option<String>) -> Result<Client, String>
         Some(url) => url,
         None => format!("http://{}", workspace.http().sentence()?),
     };
-    let client = Client::new(base).patient();
+    let client = Client::new(base);
     Ok(match workspace.identity() {
         Ok(identity) => client.asking_as(identity),
         Err(_) => client,
@@ -2418,6 +2418,10 @@ mod tests {
 
     use std::num::NonZeroU64;
 
+    use std::io::{Read as _, Write as _};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::{
         ArtifactSettings, Cli, ConsensusSettings, CpuList, LoadSettings, ProgramsVote, Settings,
         Verb, VoteVerb, WalletVerb, halo_bound,
@@ -2438,6 +2442,46 @@ mod tests {
 
     fn refused() -> abi::Outcome {
         abi::Outcome::Rejected(abi::Refusal::new("invalid_input", "the op does not read"))
+    }
+
+    fn answering(answers: Vec<(u16, Vec<u8>)>) -> (String, Arc<AtomicUsize>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let asked = Arc::new(AtomicUsize::new(0));
+        let counted = asked.clone();
+        std::thread::spawn(move || {
+            for (status, body) in answers {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut read = Vec::new();
+                while !read.windows(4).any(|end| end == b"\r\n\r\n") {
+                    let mut chunk = [0; 1024];
+                    let n = stream.read(&mut chunk).unwrap();
+                    read.extend_from_slice(&chunk[..n]);
+                }
+                counted.fetch_add(1, Ordering::SeqCst);
+                let head = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(head.as_bytes()).unwrap();
+                stream.write_all(&body).unwrap();
+            }
+        });
+        (base, asked)
+    }
+
+    #[test]
+    fn a_command_hears_the_nodes_first_failure_and_never_asks_it_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = super::Workspace::at(dir.path());
+        let logs = abi::encode(&vec!["up".to_owned()]);
+        let (base, asked) = answering(vec![(503, Vec::new()), (200, logs)]);
+        let client = super::client(&workspace, Some(base)).unwrap();
+        let runtime = super::client_runtime().unwrap();
+        let failed = runtime.block_on(client.logs()).unwrap_err();
+        let busy = matches!(failed, node_client::Error::Failed { status: 503, .. });
+        assert!(busy, "{failed}");
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
     }
 
     #[test]

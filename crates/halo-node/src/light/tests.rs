@@ -747,8 +747,8 @@ fn assigned() -> [Seek; 1] {
     }]
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_read_that_waits_is_asked_again_when_its_node_cuts_it_and_reads_the_next_answer() {
+#[tokio::test]
+async fn a_read_its_node_cuts_ends_with_the_cut_and_never_asks_the_node_again() {
     let entries = abi::encode(&vec![Entry {
         key: b"queue/assigned".to_vec(),
         value: b"row".to_vec(),
@@ -757,25 +757,7 @@ async fn a_read_that_waits_is_asked_again_when_its_node_cuts_it_and_reads_the_ne
     let answers = vec![Answered::Cut, Answered::With(200, entries)];
     let (node, asked) = scripted(dir.path().join("node.sock"), answers).await;
     let light = told_by(dir.path(), &node);
-    let read = light.seek("model", &assigned(), 0, Patience::Waits).await;
-    assert_eq!(read, Ok(vec![Sought::Written(b"row".to_vec())]));
-    assert_eq!(asked.load(Ordering::SeqCst), 2);
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_read_that_waits_ends_on_the_first_refusal_after_a_cut_and_one_that_fails_on_the_cut() {
-    let refusal = abi::Refusal::new(abi::reason::WRONG_STATE, "the call ended");
-    let ended = abi::encode(&refusal);
-    let dir = tempfile::tempdir().unwrap();
-    let answers = vec![Answered::Cut, Answered::With(400, ended)];
-    let (node, asked) = scripted(dir.path().join("waits.sock"), answers).await;
-    let light = told_by(dir.path(), &node);
-    let read = light.seek("model", &assigned(), 0, Patience::Waits).await;
-    assert!(read.is_err(), "{read:?}");
-    assert_eq!(asked.load(Ordering::SeqCst), 2);
-    let (node, asked) = scripted(dir.path().join("fails.sock"), vec![Answered::Cut]).await;
-    let light = told_by(dir.path(), &node);
-    let read = light.seek("model", &assigned(), 0, Patience::Fails).await;
+    let read = light.seek("model", &assigned(), 0).await;
     assert!(read.is_err(), "{read:?}");
     assert_eq!(asked.load(Ordering::SeqCst), 1);
 }

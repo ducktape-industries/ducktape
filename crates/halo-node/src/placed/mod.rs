@@ -49,7 +49,7 @@ use runtime::{Limits, Runtime, Side};
 use tokio::sync::{mpsc, watch};
 
 use crate::mesh::vouched::{joined, keyed};
-use crate::{Error, LightNode, Patience, Result, Seek, Sought};
+use crate::{Error, LightNode, Result, Seek, Sought};
 use lane::{Arrival, Lanes};
 use run::{Handing, Placed, Served};
 
@@ -568,11 +568,7 @@ impl Host {
                 value: None,
             })
             .collect();
-        let found = self
-            .served
-            .light
-            .seek(halo, &sought, 0, Patience::Fails)
-            .await?;
+        let found = self.served.light.seek(halo, &sought, 0).await?;
         (programs.iter().cloned().zip(found))
             .map(|(program, found)| offered(found).map(|grants| (program, grants)))
             .collect()
@@ -583,11 +579,7 @@ impl Host {
             key: keyed(OWNER_GRANTS.as_bytes(), &self.me),
             value: None,
         }];
-        let found = self
-            .served
-            .light
-            .seek(halo, &sought, 0, Patience::Fails)
-            .await?;
+        let found = self.served.light.seek(halo, &sought, 0).await?;
         let allowed = match found.into_iter().next() {
             Some(found @ Sought::Written(_)) => Some(offered(found)?),
             _ => None,
@@ -608,9 +600,7 @@ impl Host {
                 value: None,
             })
             .collect();
-        let found = (self.served.light)
-            .seek(query::ROSTER, &sought, 0, Patience::Fails)
-            .await?;
+        let found = (self.served.light).seek(query::ROSTER, &sought, 0).await?;
         let mut codes = BTreeMap::new();
         for (program, found) in programs.iter().zip(found) {
             if let Sought::Written(value) = found {
@@ -930,7 +920,7 @@ pub(crate) async fn proven<T>(
             value: None,
         })
         .collect();
-    let found = light.seek(program, &sought, 0, Patience::Fails).await?;
+    let found = light.seek(program, &sought, 0).await?;
     let proven = rows
         .into_iter()
         .zip(told.iter().zip(found))

@@ -35,22 +35,9 @@ fn logs() -> Vec<u8> {
     abi::encode(&vec!["up".to_owned()])
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_patient_client_asks_a_node_that_answers_502_or_503_again_until_it_answers() {
-    let (base, asked) = scripted(vec![
-        (502, b"bad gateway".to_vec()),
-        (503, Vec::new()),
-        (200, logs()),
-    ])
-    .await;
-    let read = Client::new(base).patient().logs().await.unwrap();
-    assert_eq!(read, vec!["up".to_owned()]);
-    assert_eq!(asked.load(Ordering::SeqCst), 3);
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_client_that_is_not_patient_answers_the_first_502_and_a_patient_one_the_first_refusal() {
-    let (base, asked) = scripted(vec![(502, b"bad gateway".to_vec())]).await;
+#[tokio::test]
+async fn a_client_answers_a_busy_node_and_a_refusal_to_its_caller_after_one_ask() {
+    let (base, asked) = scripted(vec![(502, b"bad gateway".to_vec()), (200, logs())]).await;
     let failed = Client::new(base).logs().await.unwrap_err();
     assert!(
         matches!(failed, Error::Failed { status: 502, .. }),
@@ -59,29 +46,9 @@ async fn a_client_that_is_not_patient_answers_the_first_502_and_a_patient_one_th
     assert_eq!(asked.load(Ordering::SeqCst), 1);
     let refusal = abi::encode(&Refusal::new(reason::WRONG_STATE, "no"));
     let (base, asked) = scripted(vec![(400, refusal), (200, logs())]).await;
-    let refused = Client::new(base).patient().logs().await.unwrap_err();
+    let refused = Client::new(base).logs().await.unwrap_err();
     assert!(matches!(refused, Error::Refused(_)), "{refused}");
     assert_eq!(asked.load(Ordering::SeqCst), 1);
-}
-
-#[tokio::test]
-async fn a_refused_connection_and_a_busy_answer_are_the_node_away_and_a_500_or_404_is_not() {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    drop(listener);
-    let refused = Client::new(base).logs().await.unwrap_err();
-    assert!(away(&refused), "{refused}");
-    let failed = |status| Error::Failed {
-        status,
-        sentence: String::new(),
-    };
-    for status in [429, 502, 503, 504] {
-        assert!(away(&failed(status)), "{status}");
-    }
-    for status in [404, 500] {
-        assert!(!away(&failed(status)), "{status}");
-    }
-    assert!(away(&Error::Short));
 }
 
 fn ranges(lengths: &[u64], bytes: Vec<u8>) -> impl Stream<Item = Result<Served>> {
