@@ -170,6 +170,12 @@ enum Verb {
         land: bool,
     },
     #[command(
+        about = "print an op's bytes, given as hex, as the JSON its program's schema reads: the \
+                 shape `op` takes, so bytes someone asks you to sign (an approval request's \
+                 payload) are read before they are sent"
+    )]
+    Decode { program: String, hex: String },
+    #[command(
         about = "ask a program a query written as the JSON its schema reads, and print its reply as \
                  JSON; with --raw the query is borsh bytes from a file or stdin and the answer is its \
                  raw bytes on stdout"
@@ -1451,6 +1457,13 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
             json::print(&told);
             Ok(())
         }
+        Verb::Decode { program, hex } => {
+            let bytes = op_bytes(&hex)?;
+            let key = signer(workspace)?;
+            let interface = json::followed(workspace, client, &key, &program).await?;
+            json::print(&interface.decode_op(&bytes).sentence()?);
+            Ok(())
+        }
         Verb::Query {
             program,
             query,
@@ -2341,6 +2354,10 @@ fn layer(confirmed: bool) -> Layer {
     }
 }
 
+fn op_bytes(hex: &str) -> Result<Vec<u8>, String> {
+    hex::decode(hex.trim()).map_err(|error| format!("an op's bytes are hex: {error}"))
+}
+
 fn bytes(path: Option<PathBuf>) -> Result<Vec<u8>, String> {
     match path {
         Some(path) => std::fs::read(path).sentence(),
@@ -2424,7 +2441,7 @@ mod tests {
 
     use super::{
         ArtifactSettings, Cli, ConsensusSettings, CpuList, LoadSettings, ProgramsVote, Settings,
-        Verb, VoteVerb, WalletVerb, halo_bound,
+        Verb, VoteVerb, WalletVerb, halo_bound, op_bytes,
     };
 
     fn receipt(program: &str, outcome: abi::Outcome, nested: Vec<abi::Receipt>) -> abi::Receipt {
@@ -2619,6 +2636,17 @@ mod tests {
         let parsed = Cli::try_parse_from(["ducktape", "clear-halo"]).unwrap();
         assert!(matches!(parsed.verb, Verb::ClearHalo));
         assert!(Cli::try_parse_from(["ducktape", "clear-halo", "a.example.org:9100"]).is_err());
+    }
+
+    #[test]
+    fn decode_reads_a_programs_op_bytes_given_as_hex() {
+        let parsed = Cli::try_parse_from(["ducktape", "decode", "identity", "0a0b"]).unwrap();
+        let Verb::Decode { program, hex } = parsed.verb else {
+            panic!("not a decode");
+        };
+        assert_eq!((program.as_str(), op_bytes(&hex)), ("identity", Ok(vec![10, 11])));
+        assert!(op_bytes("not hex").is_err());
+        assert!(Cli::try_parse_from(["ducktape", "decode", "identity"]).is_err());
     }
 
     #[test]

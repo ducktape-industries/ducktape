@@ -233,7 +233,9 @@ with programs' `borsh-json`, as harness's `network_call` and
 `network_query` do, so an op is written in the shape `network_schema` shows:
 a map is a list of `[key, value]` pairs, bytes are hex, and an option field
 may be left out. `ducktape submit` and `ducktape query --raw` still take
-borsh bytes.
+borsh bytes, and `ducktape decode <program> <hex>` prints an op's bytes as
+that JSON, so bytes someone asks you to run (an approval request's
+`payload`) are read first and then sent with `ducktape op`.
 
 ```sh
 ducktape --node http://100.65.253.102:8845 query identity '{"profile": 17}'
