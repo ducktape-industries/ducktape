@@ -249,7 +249,7 @@ mod tests {
             blobs.write(&id, &framed).unwrap();
         }
         let mut packer = Packer::new();
-        packer.time = Some(Duration::ZERO);
+        packer.budget = Some(1);
         let tidier = Tidier::spawn_packing(blobs, Some(packer), |_, _| {}).unwrap();
         tidier.wake();
         assert_eq!(
@@ -257,7 +257,6 @@ mod tests {
             1,
             "a wake runs one round though records are left"
         );
-        std::thread::sleep(Duration::from_millis(50));
         assert_eq!(tidier.settled(), 1, "no round starts without a wake");
         tidier.wake();
         assert_eq!(tidier.settled(), 2, "the next wake runs the next round");

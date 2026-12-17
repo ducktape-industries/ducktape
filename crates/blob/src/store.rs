@@ -1131,9 +1131,6 @@ impl Blobs {
         Ok(framed)
     }
 
-    /// Rewrites deltas of blobs longer than `pack::MAX_LEN` back whole, as many as `pack::TIME`
-    /// allows past the first, so a range read of a large blob takes one frame again instead of
-    /// rebuilding all of it. Answers how many it rewrote; 0 once none are left.
     pub fn unpack_large(&self) -> Result<u64> {
         let mut large = self
             .shared
@@ -1173,8 +1170,8 @@ impl Blobs {
         round: &mut Round,
         unpacked: &mut u64,
     ) -> Result<()> {
-        let began = Instant::now();
-        while *unpacked == 0 || began.elapsed() < pack::TIME {
+        let mut rewritten = 0u64;
+        while rewritten < pack::BUDGET {
             let Some(id) = queue.pop() else {
                 break;
             };
@@ -1200,6 +1197,7 @@ impl Blobs {
                 }
             };
             round.whole(copier, id, logged, &framed)?;
+            rewritten += framed.len() as u64;
             *unpacked += 1;
         }
         Ok(())
@@ -1261,9 +1259,8 @@ impl Blobs {
     ) -> Result<()> {
         let mut bases: BTreeMap<BlobId, Arc<Vec<u8>>> = BTreeMap::new();
         let mut pending: BTreeMap<BlobId, BlobId> = BTreeMap::new();
-        let began = Instant::now();
-        let time = packer.time.unwrap_or(pack::TIME);
-        while packed.read < pack::BUDGET && (packed.read == 0 || began.elapsed() < time) {
+        let budget = packer.budget.unwrap_or(pack::BUDGET);
+        while packed.read < budget {
             let Some(id) = packer.queue.pop_front() else {
                 break;
             };

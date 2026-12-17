@@ -690,17 +690,17 @@ fn an_idle_refill_visits_only_each_streams_newest_segment() {
 }
 
 #[test]
-fn a_call_past_its_time_packs_one_record_and_the_next_call_goes_on() {
+fn a_call_stops_at_its_byte_budget_and_the_next_call_goes_on() {
     let dir = tempfile::tempdir().unwrap();
     let blobs = sized(dir.path());
     let versions = put_versions(&blobs, 8);
     let mut packer = Packer::new();
-    packer.time = Some(Duration::ZERO);
+    packer.budget = Some(1);
     let first = blobs.pack(&mut packer).unwrap();
     let one = versions[0].1.len() as u64;
     assert!(
         first.read > 0 && first.read < 2 * one,
-        "a call past its time reads one record"
+        "a call whose first record passes its budget reads that one record"
     );
     assert!(first.more, "the records it left wait for the next call");
     let mut calls = 1;
@@ -741,7 +741,7 @@ fn roomy(dir: &Path) -> Blobs {
 fn a_large_blob_stays_whole_and_a_large_delta_goes_back_whole() {
     let dir = tempfile::tempdir().unwrap();
     let blobs = roomy(dir.path());
-    let versions: Vec<(BlobId, Vec<u8>)> = (0..3)
+    let versions: Vec<(BlobId, Vec<u8>)> = (0..4)
         .map(|v| {
             let body = large(v);
             let mut stage = Stage::default();
@@ -782,15 +782,22 @@ fn a_large_blob_stays_whole_and_a_large_delta_goes_back_whole() {
         "the next reader starts with nothing rebuilt"
     );
 
-    let mut unpacked = 0;
+    let mut calls = Vec::new();
     loop {
         let rewrote = blobs.unpack_large().unwrap();
         if rewrote == 0 {
             break;
         }
-        unpacked += rewrote;
+        calls.push(rewrote);
     }
-    assert_eq!(unpacked as usize, packed);
+    let frames_over_max_len_one_budget_holds = pack::BUDGET.div_ceil(pack::MAX_LEN as u64 + 1);
+    assert!(
+        calls
+            .iter()
+            .all(|&rewrote| rewrote <= frames_over_max_len_one_budget_holds),
+        "a call stops once it has rewritten BUDGET frame bytes: {calls:?}"
+    );
+    assert_eq!(calls.iter().sum::<u64>() as usize, packed);
     assert_eq!(deltas(&blobs, &versions), 0);
     reads(&blobs, &versions);
     drop(blobs);

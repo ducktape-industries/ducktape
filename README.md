@@ -2312,8 +2312,8 @@ heads such a build kept under `blobs/heads`. The laid rows are marked by
 `blobs/heads/indexed`; an older build's start removes that mark, so a node
 started again after one lays its rows anew.
 
-With `DUCKTAPE_BLOB_PACK=1` the tidy thread also packs the segments, a bounded
-batch of records a round: it rewrites a record as a zstd delta against a similar
+With `DUCKTAPE_BLOB_PACK=1` the tidy thread also packs the segments, 2 MiB of
+records a round whatever the machine's speed: it rewrites a record as a zstd delta against a similar
 record of the same kind already held (chosen by its lines' smallest hashes,
 never more than 10 deltas from a whole record) where that saves a tenth. A
 blob's id, kind and bytes never change: a delta is written only once it rebuilds
