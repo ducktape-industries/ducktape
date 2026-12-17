@@ -1039,11 +1039,15 @@ fn main() -> std::process::ExitCode {
     }
     raise_open_file_limit();
     let cli = Cli::parse();
-    if let Err(error) = execute(cli) {
+    exit(execute(cli))
+}
+
+fn exit(executed: Result<(), String>) -> ! {
+    if let Err(error) = executed {
         eprintln!("ducktape: {error}");
         std::process::exit(1);
     }
-    std::process::ExitCode::SUCCESS
+    std::process::exit(0)
 }
 
 fn workspace_of(dir: Option<PathBuf>, node_keys: Option<PathBuf>) -> Result<Workspace, String> {
@@ -1112,9 +1116,7 @@ fn execute(cli: Cli) -> Result<(), String> {
                 None => workspace.hold(Holder::Run),
             }
             .sentence()?;
-            let ran = run(&workspace, *args, handed.http, &hold);
-            hold.ended(end_of(&ran)).sentence()?;
-            ran.map_err(Stopped::said)
+            ended(&hold, run(&workspace, *args, handed.http, &hold))
         }
         #[cfg(unix)]
         Verb::Service(verb) => service::execute(&workspace, verb),
@@ -1227,6 +1229,11 @@ fn end_of(ran: &Result<(), Stopped>) -> End {
     }
 }
 
+fn ended(hold: &Hold, ran: Result<(), Stopped>) -> Result<(), String> {
+    hold.ended(end_of(&ran)).sentence()?;
+    ran.map_err(Stopped::said)
+}
+
 fn run(
     workspace: &Workspace,
     mut args: RunArgs,
@@ -1310,7 +1317,7 @@ fn run(
                 register_halo(workspace, &local, halo).await
             };
             tokio::select! {
-                stopped = &mut stop => return stopped.map_err(Stopped::of_node),
+                stopped = &mut stop => exit(ended(hold, stopped.map_err(Stopped::of_node))),
                 result = publish => {
                     if let Err(why) = result {
                         tracing::warn!(target: "ducktape::halo", event = "halo_unpublished", %why, "the first direct halo address was not registered");
@@ -1318,7 +1325,7 @@ fn run(
                 }
             }
         }
-        stop.await.map_err(Stopped::of_node)
+        exit(ended(hold, stop.await.map_err(Stopped::of_node)))
     })
 }
 

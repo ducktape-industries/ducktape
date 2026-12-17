@@ -1953,14 +1953,14 @@ async fn closing<E: Context>(writing: Writing<E>, closer: Closer) {
         }
     };
     stopping("state_closed");
+    if !corrupt {
+        let _ = closer.send(closed);
+        return;
+    }
     daemon.readers.closed().await;
     stopping("readers_closed");
     drop(node);
-    let closed = match corrupt {
-        true => corrupted(&workspace),
-        false => closed,
-    };
-    let _ = closer.send(closed);
+    let _ = closer.send(corrupted(&workspace));
 }
 
 fn corrupted(workspace: &Workspace) -> Result<u64> {

@@ -1122,11 +1122,16 @@ closed, then ends everything that serves the node or brings it frames (the
 RPC runtime with its HTTP and halo lanes, peer relays, reads, sessions and
 halo dialing), cutting requests still in flight, so the writer's close waits
 on nothing that is still asked of it. The pool takes its close before any
-work queued ahead of it. A stop logs `node_stopping` with each step as it
+work queued ahead of it. The writer answers the stop once the state is
+closed, so marshal's archives, the activity index and the history store
+close right after it. A stop logs `node_stopping` with each step as it
 finishes, in order: `sessions_gone`, `serving_stopped`, `changes_hung_up`, `pool_closed`,
-`consensus_stopped`, `state_closed`, `readers_closed`, `writer_closed`,
-`marshal_stopped`, `activity_closed` and `history_closed`, then
-`node_stopped`.
+`consensus_stopped`, `state_closed`, `writer_closed`, `marshal_stopped`,
+`activity_closed` and `history_closed`, then `node_stopped`, and the
+process ends there: what the node holds only in memory is the operating
+system's to free, so a stop never waits on it. A node whose state is
+corrupt also waits for its readers (`readers_closed`) and drops its state
+before it clears it for a rejoin.
 
 ## Reach a node
 
