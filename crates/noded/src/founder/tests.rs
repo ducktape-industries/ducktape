@@ -5,7 +5,7 @@ use abi::Outcome;
 use abi::chain::Tip;
 use abi::founding::{
     Action, Answer, Blob, Build, Consent, Details, Found, Input, InputKind, Key, LEVEL,
-    ModelAccount, Next, Progress, Reply, Request, Start, Step,
+    ModelAccount, Next, PARTS_LEVEL, Progress, Reply, Request, Start, Step,
 };
 use blob::contract::{Entry, Op};
 use keyscheme::KeyScheme;
@@ -31,6 +31,8 @@ impl Procedure for Script {
             title: "Founding".to_owned(),
             caption: String::new(),
             progress: Progress::Running,
+            about: String::new(),
+            parts: Vec::new(),
         };
         let progress = match self.silent {
             true => Vec::new(),
@@ -704,6 +706,8 @@ fn every_state_the_app_can_hear_names_a_step() {
         title: "Founding".to_owned(),
         caption: String::new(),
         progress,
+        about: String::new(),
+        parts: Vec::new(),
     };
     let progresses = [
         vec![],
@@ -894,7 +898,46 @@ fn only_matching_clients_start_the_published_procedure() {
             .unwrap_err()
             .contains("Update the app")
     );
-    assert!(EntryMode::Bundle.check(old).unwrap_err().contains("pack"));
+    assert!(EntryMode::Bundle.check(old).unwrap_err().contains("one at a time"));
+    assert!(
+        EntryMode::Bundle
+            .check(LEVEL - 1)
+            .unwrap_err()
+            .contains("older than this node")
+    );
+    assert!(
+        EntryMode::Bundle
+            .check(LEVEL + 1)
+            .unwrap_err()
+            .contains("newer than this node")
+    );
+}
+
+#[test]
+fn a_pack_before_parts_still_reads_its_steps_with_none() {
+    let earlier = super::wasm::Earlier {
+        progress: vec![super::wasm::EarlierStep {
+            title: "Founding".into(),
+            caption: "Making the genesis".into(),
+            progress: Progress::Running,
+        }],
+        request: Request::Done,
+    };
+    let bytes = abi::encode(&earlier);
+    let next = super::wasm::decoded(PARTS_LEVEL - 1, &bytes).unwrap();
+    let step = Step {
+        title: "Founding".into(),
+        caption: "Making the genesis".into(),
+        progress: Progress::Running,
+        about: String::new(),
+        parts: Vec::new(),
+    };
+    let expected = Next {
+        progress: vec![step],
+        request: Request::Done,
+    };
+    assert_eq!(next, expected);
+    assert!(super::wasm::decoded(PARTS_LEVEL, &bytes).is_err());
 }
 
 #[tokio::test]

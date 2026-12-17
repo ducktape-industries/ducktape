@@ -569,9 +569,11 @@ The first watch states the input the client can give: `Watch` for a question at 
 the procedure in the channel's pack before asking for answers or making a genesis. An interview
 pack still uses `Start` and `Found` with its client's address choice. A bundle pack answers a
 bare watch with the original `Refused` reply asking for an app update. A bundle client reaching
-an interview pack gets a refusal naming the pack, not another interview. A new watch can start
+an interview pack gets a refusal naming the pack, not another interview, and one reaching a bundle
+pack older or newer than its node is told which. A new watch can start
 after the release changes. A saved founding reopens its own pack and input instead, and either
-client can resume a saved interview. `Details` gives the app the founding level and the public key of the
+client can resume a saved interview. The node reads a pack's progress in the pack's own level: a
+step from a pack below `PARTS_LEVEL` comes with no `about` and no parts. `Details` gives the app the founding level and the public key of the
 founder halo. The app sends one `Begin` with that level and the answers: the selected model's
 account followed by all other usable accounts, each sealed to that key. The node checks the level
 against its own and the pack's before the procedure takes its first step. A mismatch asks
@@ -580,7 +582,10 @@ chain in wasmtime with no imports (`abi::founding`; one whose level is above the
 refused before its first request) and does what is its own: the founding time, the genesis with
 the params the procedure built, queries, blobs (a put answers once the blobs program says its
 bundle is held, so what names them next finds them on chain), the node key's consent, waits on a program's
-writes and reads of the founding folder. Every state a watch hears names a step. What the node does
+writes and reads of the founding folder. Every state a watch hears names a step. A step says what
+it makes (`about`), the line it says now (`caption`: its running operation, its result once done,
+or what stopped it) and each operation it has started (`parts`), done, running or failed, so a
+reader shows a step's whole course without keeping any of it. What the node does
 before the procedure's first request is its first step: the programs pack fetched (setup, its
 caption following the fetch: the release channel asked, the megabytes downloaded of the pack's
 length, then unpacked), or the

@@ -129,6 +129,8 @@ impl Doing {
             title: self.title.clone(),
             caption: self.caption.clone(),
             progress,
+            about: String::new(),
+            parts: Vec::new(),
         }
     }
 }
@@ -200,7 +202,9 @@ impl EntryMode {
             (Self::Interview, level) if level < abi::founding::BUNDLE_LEVEL => Ok(()),
             (Self::Bundle, LEVEL) => Ok(()),
             (Self::Interview, _) => Err("Update the app before starting a new network.".into()),
-            (Self::Bundle, _) => Err("This pack still asks questions one at a time. Install the matching node and pack before starting a new network.".into()),
+            (Self::Bundle, level) if level < abi::founding::BUNDLE_LEVEL => Err("This pack still asks questions one at a time. Install the matching node and pack before starting a new network.".into()),
+            (Self::Bundle, level) if level < LEVEL => Err("This pack is older than this node. Install the matching node and pack before starting a new network.".into()),
+            (Self::Bundle, _) => Err("This pack is newer than this node. Update the node before starting a new network.".into()),
         }
     }
 }

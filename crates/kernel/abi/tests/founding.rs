@@ -1,6 +1,6 @@
 use abi::founding::{
     Answer, Blob, Choice, Consent, Found, Founded, Genesis, Input, InputKind, Key, ModelAccount,
-    Next, Progress, Reply, Request, Start, Step,
+    Next, Part, Progress, Reply, Request, Start, Step,
 };
 use abi::{BlobId, Outcome, Refusal};
 
@@ -280,17 +280,33 @@ fn a_next_is_its_progress_then_its_request() {
             title: "t".into(),
             caption: "c".into(),
             progress: Progress::Running,
+            about: "a".into(),
+            parts: vec![Part {
+                title: "p".into(),
+                progress: Progress::Done,
+            }],
         }],
         request: Request::Done,
     };
-    let bytes = [count(1).to_vec(), text("t"), text("c"), vec![1], vec![7]].concat();
+    let bytes = [
+        count(1).to_vec(),
+        text("t"),
+        text("c"),
+        vec![1],
+        text("a"),
+        count(1).to_vec(),
+        text("p"),
+        vec![2],
+        vec![7],
+    ]
+    .concat();
     assert_eq!(abi::encode(&next), bytes);
     assert_eq!(abi::decode::<Next>(&bytes).unwrap(), next);
 }
 
 #[test]
 fn the_contract_names_its_level_and_exports() {
-    assert_eq!(abi::founding::LEVEL, 4);
+    assert_eq!(abi::founding::LEVEL, 5);
     assert_eq!(abi::founding::FILE, "founding.wasm");
     assert_eq!(abi::founding::LEVEL_EXPORT, "founding_level");
     assert_eq!(abi::founding::ALLOC, "founding_alloc");

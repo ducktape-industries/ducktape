@@ -6,9 +6,13 @@ use crate::{BlobId, BorshDeserialize, BorshSchema, BorshSerialize, Outcome, Refu
 /// The file a pack's founding folder holds the procedure in.
 pub const FILE: &str = "founding.wasm";
 /// The contract this module defines. A node runs a founding.wasm whose LEVEL is at most its own and
-/// refuses a higher one before the first request; each new variant raises it by one.
-pub const LEVEL: u32 = BUNDLE_LEVEL;
+/// refuses a higher one before the first request; each change to these shapes raises it by one.
+pub const LEVEL: u32 = 5;
+/// The first level whose founding the app hands over as one Build.
 pub const BUNDLE_LEVEL: u32 = 4;
+/// The first level whose Step says what it makes and each part it has started; a node reads an
+/// earlier pack's steps in their earlier shape.
+pub const PARTS_LEVEL: u32 = 5;
 /// `founding_level() -> u32`: the LEVEL the wasm was built against.
 pub const LEVEL_EXPORT: &str = "founding_level";
 /// `founding_alloc(len: u32) -> u32`: a buffer of len bytes in MEMORY, owned by the wasm, which the
@@ -89,11 +93,21 @@ pub struct Next {
     pub request: Request,
 }
 
-/// One step of the founding as a person sees it.
+/// One step of the founding as a person sees it: the line it says now, what it makes, and each part
+/// it has started.
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
 pub struct Step {
     pub title: String,
     pub caption: String,
+    pub progress: Progress,
+    pub about: String,
+    pub parts: Vec<Part>,
+}
+
+/// One operation a step has started, and where it stands.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+pub struct Part {
+    pub title: String,
     pub progress: Progress,
 }
 

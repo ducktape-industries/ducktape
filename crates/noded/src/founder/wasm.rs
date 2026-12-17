@@ -1,10 +1,44 @@
 //! The founding.wasm a pack ships, run in wasmtime with no imports: the node hands it each answer
 //! through its alloc and next exports and reads back the next request from its memory.
 
-use abi::founding::{ALLOC, Answer, LEVEL, LEVEL_EXPORT, MEMORY, NEXT, Next};
+use abi::founding::{
+    ALLOC, Answer, LEVEL, LEVEL_EXPORT, MEMORY, NEXT, Next, PARTS_LEVEL, Progress, Request, Step,
+};
+use borsh::{BorshDeserialize, BorshSerialize};
 use wasmtime::{Engine, Instance, Memory, Module, Store, TypedFunc};
 
 use super::Procedure;
+
+#[derive(BorshSerialize, BorshDeserialize)]
+pub(super) struct Earlier {
+    pub(super) progress: Vec<EarlierStep>,
+    pub(super) request: Request,
+}
+
+#[derive(BorshSerialize, BorshDeserialize)]
+pub(super) struct EarlierStep {
+    pub(super) title: String,
+    pub(super) caption: String,
+    pub(super) progress: Progress,
+}
+
+pub(super) fn decoded(level: u32, bytes: &[u8]) -> Result<Next, abi::Refusal> {
+    if level >= PARTS_LEVEL {
+        return abi::decode(bytes);
+    }
+    let Earlier { progress, request } = abi::decode(bytes)?;
+    let progress = progress
+        .into_iter()
+        .map(|step| Step {
+            title: step.title,
+            caption: step.caption,
+            progress: step.progress,
+            about: String::new(),
+            parts: Vec::new(),
+        })
+        .collect();
+    Ok(Next { progress, request })
+}
 
 pub(crate) struct Wasm {
     level: u32,
@@ -83,7 +117,7 @@ impl Procedure for Wasm {
             .map_err(|error| {
                 format!("the founding.wasm's next request lies outside its memory: {error}")
             })?;
-        abi::decode(&next).map_err(|refusal| {
+        decoded(self.level, &next).map_err(|refusal| {
             format!(
                 "the founding.wasm's next request does not decode: {}",
                 refusal.sentence
