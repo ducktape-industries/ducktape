@@ -41,13 +41,12 @@ const ID_BYTES: usize = size_of::<SubmissionId>();
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Responder {
     pub from: u64,
-    pub until: u64,
     pub key: Vec<u8>,
 }
 
 impl Responder {
     pub(crate) fn applies(&self, made: u64) -> bool {
-        (self.from..self.until).contains(&made)
+        made >= self.from
     }
 }
 
@@ -70,7 +69,6 @@ impl Activations {
     pub(crate) fn until(history: &crate::protocol::History, until: u64) -> Self {
         let pin = |assignment: crate::protocol::Assignment| Responder {
             from: assignment.from,
-            until,
             key: assignment.key.to_vec(),
         };
         Self {

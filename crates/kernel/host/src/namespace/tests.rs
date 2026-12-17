@@ -2,7 +2,7 @@ use super::Activations;
 use crate::protocol::{Assignment, History};
 
 #[test]
-fn an_import_replays_each_earlier_cut_and_ends_only_unannounced_behaviour() {
+fn an_import_replays_each_earlier_cut_and_its_responders_hold_past_the_decision() {
     let history = History {
         reads: Some(1),
         measured_depth: Some(2),
@@ -37,10 +37,12 @@ fn an_import_replays_each_earlier_cut_and_ends_only_unannounced_behaviour() {
     assert!(!pin.applies(2));
     assert!(pin.applies(3));
     assert!(pin.applies(10));
-    assert!(!pin.applies(11));
+    assert!(pin.applies(11));
+    assert!(pin.applies(u64::MAX));
     let preparation = prior.preparation_responder.unwrap();
+    assert!(!preparation.applies(1));
     assert!(preparation.applies(2));
-    assert!(!preparation.applies(11));
+    assert!(preparation.applies(11));
     let other = Activations::until(
         &History {
             reads: Some(1),

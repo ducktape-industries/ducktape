@@ -5,7 +5,6 @@ use host::Responder;
 fn pin(host: &mut Host<Ctx>, from: u64, key: &'static [u8]) {
     host.set_preparation_responder(Some(Responder {
         from,
-        until: u64::MAX,
         key: key.to_vec(),
     }));
 }
@@ -287,7 +286,6 @@ fn read_pin_sends_reads_made_from_its_height_to_the_pinned_member_and_keeps_earl
         let mut host = found(context, dir.path(), &[V1, V2, b"v3"]).await;
         host.set_read_responder(Some(Responder {
             from: 2,
-            until: u64::MAX,
             key: V1.to_vec(),
         }));
         for id in 0..members.len() as u64 {
@@ -358,7 +356,6 @@ fn a_read_pinned_to_a_key_outside_the_epoch_is_refused_at_once() {
         let mut host = found(context, dir.path(), &[V1, V2]).await;
         host.set_read_responder(Some(Responder {
             from: 1,
-            until: u64::MAX,
             key: b"missing".to_vec(),
         }));
         let block = apply(&mut host, 1, vec![read(b"nobody serves this")]).await;

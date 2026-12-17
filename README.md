@@ -266,15 +266,17 @@ its parked rows retain their wire shapes. Preparation and ordinary `Read`
 each use a responder policy for admission, native dispatch and the accepted
 signer. Rows made before a pin activates retain historical epoch election;
 new rows use only the pinned member while it belongs to the epoch, with no
-fallback to other members. Duckpond and its descendants activate this pin at
-block 563700 for member 75bf265d1e35103677d009f4fbba0401996c437f56e0481b3a9f9c1e53afe37d,
-and ordinary `Read` rows at block 763050 for the same member.
+fallback to other members. A network's pins come from its imported protocol
+history (the validators' vote `Import`, its `preparation_responder` and
+`read_responder`, each a block and a member key). A pin is the vote's standing
+choice of who answers, not a rule version, so it holds from its block on, past
+the import's first activation; the current protocol honours it. A network with no imported pin sends each read to the
+epoch's assigned member (`reads::assigned` over the epoch's members).
 Replay retains these heights and the earlier reads activation; a binary
 without the pin semantics cannot safely replay blocks at or after them. Answer-height checks remain unchanged; the responder
 does not receive target mutation authority. The reads lifecycle uses `reads::WAIT` for an unanswered
-ticket. Duckpond and its descendants activate `$reads` at block 553015,
-compiled in `host::namespace`; sealpond activates it at block 857000, with no
-responder pin, so each read goes to the epoch's assigned member.
+ticket. `$reads` activates at the block the imported history names, or at the
+network's first activation when it names none.
 Every block applier must install these semantics before the activation block.
 Historical replay must retain that height after activation. The native worker
 is part of the node executable; installing program code does not install it.
