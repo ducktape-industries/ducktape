@@ -122,6 +122,10 @@ pub struct Relay<E: crate::Context> {
 }
 
 impl<E: crate::Context> Relay<E> {
+    pub(crate) fn chain_id(&self) -> &str {
+        &self.network.id
+    }
+
     /// The relay, serving `door` when one was opened (`door()`), and the websocket either way.
     pub fn start(
         context: E,

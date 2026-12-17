@@ -1,11 +1,12 @@
-//! A fork of a network's state: the same rows at the same tip under a network id of its own, every
-//! commitment empty, the first parent named and its layout kept.
+//! A branch of a network's state: the same rows at the same tip under a network id of its own,
+//! every commitment empty, the first parent named, its layout kept and its own protocol record.
 use std::collections::BTreeSet;
 use std::path::Path;
 
 use abi::kernel::validators;
 use abi::role;
 use abi::{Entry, Message, Outcome, Scan};
+use commonware_cryptography::Digestible as _;
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
 use fixture_probe::Step;
 use fixture_relay::Script;
@@ -13,10 +14,12 @@ use fixture_wasm::{
     ACCESS, AWAITS, BLOBS as BLOBS_PROGRAM, HALO, IDENTITY, PROBE, PROGRAMS, RELAY, VALSET,
 };
 use halo_contract as halo;
+use host::protocol::{CURRENT, Recovery};
 use host::{Block, BlockId, Error, Founding, Genesis, Host, Layer, Limits, SPENT, Submission, Tip};
 
 const SIGNER: &[u8] = b"signer";
 const TIME: u64 = 1_700_000_000;
+const EPOCH: u64 = 1_000;
 const FORKED: u64 = 3;
 
 type Ctx = deterministic::Context;
@@ -75,26 +78,40 @@ fn genesis(network: &[u8]) -> Genesis {
         views: Vec::new(),
         hooks: Vec::new(),
         limits: Limits::default(),
-        epoch_length: 1_000,
+        epoch_length: EPOCH,
         time: TIME,
         member_cap: 16,
         namespaces: Vec::new(),
     }
 }
 
-fn block_id(height: u64) -> BlockId {
+fn genesis_id(network: &[u8]) -> BlockId {
+    chain_frame::block::Block::founded(network, TIME, CURRENT, EPOCH)
+        .digest()
+        .0
+}
+
+fn record(network: &str) -> Recovery {
+    let network = network.as_bytes();
+    Recovery::founding(&genesis(network), genesis_id(network)).unwrap()
+}
+
+fn block_id(network: &[u8], height: u64) -> BlockId {
+    if height == 0 {
+        return genesis_id(network);
+    }
     let mut id = [0u8; 32];
     id[..8].copy_from_slice(&height.to_be_bytes());
     id
 }
 
-fn frame(height: u64) -> Submission {
+fn frame(network: &[u8], height: u64) -> Submission {
     let anchored = height - 1;
     Submission {
         signer: SIGNER.to_vec(),
         anchor: Tip {
             height: anchored,
-            id: block_id(anchored),
+            id: block_id(network, anchored),
         },
         salt: Some(height),
         target: "probe".to_owned(),
@@ -103,12 +120,12 @@ fn frame(height: u64) -> Submission {
     }
 }
 
-fn block(height: u64) -> Block {
+fn block(network: &[u8], height: u64) -> Block {
     Block {
         height,
-        id: block_id(height),
+        id: block_id(network, height),
         time: TIME + height,
-        submissions: vec![frame(height)],
+        submissions: vec![frame(network, height)],
     }
 }
 
@@ -117,7 +134,7 @@ async fn founded(context: Ctx, network: &str, dir: &Path) -> Host<Ctx> {
         context,
         network,
         dir,
-        block_id(0),
+        genesis_id(network.as_bytes()),
         genesis(network.as_bytes()),
     )
     .await
@@ -128,8 +145,16 @@ async fn founded(context: Ctx, network: &str, dir: &Path) -> Host<Ctx> {
     host
 }
 
+async fn reopened(context: Ctx, network: &str, dir: &Path) -> Host<Ctx> {
+    let proof = Recovery::read(dir).unwrap().verify().unwrap();
+    Host::recover(context, network, dir, Some(proof))
+        .await
+        .unwrap()
+}
+
 async fn applied(host: &mut Host<Ctx>, height: u64) {
-    let applied = host.apply(block(height)).await.unwrap();
+    let next = block(host.network(), height);
+    let applied = host.apply(next).await.unwrap();
     let outcomes: Vec<&Outcome> = applied.submissions.iter().map(|r| &r.outcome).collect();
     let all_applied = outcomes
         .iter()
@@ -170,15 +195,22 @@ fn spent_shapes(host: &Host<Ctx>) -> BTreeSet<usize> {
 fn a_fork_keeps_the_rows_and_the_tip_under_its_own_id_with_every_commitment_empty() {
     deterministic::Runner::default().start(|context| async move {
         let dir = tempfile::tempdir().unwrap();
+        let child = tempfile::tempdir().unwrap();
         let host = founded(context.child("found"), "net", dir.path()).await;
         let tip = host.tip().unwrap();
         let identity = rows(&host, "identity");
         assert!(!identity.is_empty());
+        host.branch(
+            context.child("branch"),
+            child.path(),
+            "net-fork-3-a",
+            record("net"),
+        )
+        .await
+        .unwrap();
         drop(host);
 
-        let forked = Host::fork(context.child("fork"), dir.path(), "net-fork-3-a")
-            .await
-            .unwrap();
+        let mut forked = reopened(context.child("forked"), "net-fork-3-a", child.path()).await;
         assert_eq!(forked.network(), b"net-fork-3-a");
         assert_eq!(forked.parent(), Some(b"net".as_slice()));
         assert_eq!(forked.tip().unwrap(), tip);
@@ -191,31 +223,31 @@ fn a_fork_keeps_the_rows_and_the_tip_under_its_own_id_with_every_commitment_empt
             .await
             .unwrap();
         assert!(held.is_empty(), "{held:?}");
-        drop(forked);
-
-        let mut reopened = Host::open(context.child("reopened"), "net-fork-3-a", dir.path())
-            .await
-            .unwrap();
-        assert_eq!(reopened.network(), b"net-fork-3-a");
-        assert_eq!(reopened.parent(), Some(b"net".as_slice()));
-        applied(&mut reopened, FORKED + 1).await;
-        assert_eq!(reopened.height().unwrap(), FORKED + 1);
+        applied(&mut forked, FORKED + 1).await;
+        assert_eq!(forked.height().unwrap(), FORKED + 1);
     });
 }
 
 #[test]
-fn a_fork_of_the_network_the_layout_table_names_keeps_its_parents_layout() {
+fn the_parent_name_cannot_override_the_inherited_layout() {
     deterministic::Runner::default().start(|context| async move {
         let dir = tempfile::tempdir().unwrap();
+        let child = tempfile::tempdir().unwrap();
         let host = founded(context.child("found"), "duckpond", dir.path()).await;
-        assert_eq!(spent_shapes(&host), BTreeSet::from([40]));
+        assert_eq!(spent_shapes(&host), BTreeSet::from([8]));
+        host.branch(
+            context.child("branch"),
+            child.path(),
+            "duckpond-fork-3-a",
+            record("duckpond"),
+        )
+        .await
+        .unwrap();
         drop(host);
 
-        let mut forked = Host::fork(context.child("fork"), dir.path(), "duckpond-fork-3-a")
-            .await
-            .unwrap();
+        let mut forked = reopened(context.child("forked"), "duckpond-fork-3-a", child.path()).await;
         applied(&mut forked, FORKED + 1).await;
-        assert_eq!(spent_shapes(&forked), BTreeSet::from([40]));
+        assert_eq!(spent_shapes(&forked), BTreeSet::from([8]));
     });
 }
 
@@ -223,48 +255,72 @@ fn a_fork_of_the_network_the_layout_table_names_keeps_its_parents_layout() {
 fn a_fork_of_a_fork_names_the_first_parent_and_a_fork_under_its_own_id_is_refused() {
     deterministic::Runner::default().start(|context| async move {
         let dir = tempfile::tempdir().unwrap();
-        drop(founded(context.child("found"), "net", dir.path()).await);
-        drop(
-            Host::fork(context.child("first"), dir.path(), "net-fork-3-a")
-                .await
-                .unwrap(),
-        );
-        let second = Host::fork(context.child("second"), dir.path(), "net-fork-3-b")
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let again = tempfile::tempdir().unwrap();
+        let host = founded(context.child("found"), "net", dir.path()).await;
+        host.branch(
+            context.child("first"),
+            first.path(),
+            "net-fork-3-a",
+            record("net"),
+        )
+        .await
+        .unwrap();
+        drop(host);
+        let forked = reopened(context.child("forked"), "net-fork-3-a", first.path()).await;
+        let parent = Recovery::read(first.path()).unwrap();
+        forked
+            .branch(
+                context.child("second"),
+                second.path(),
+                "net-fork-3-b",
+                parent,
+            )
             .await
             .unwrap();
-        assert_eq!(second.network(), b"net-fork-3-b");
-        assert_eq!(second.parent(), Some(b"net".as_slice()));
-        drop(second);
+        drop(forked);
 
-        let again = Host::fork(context.child("again"), dir.path(), "net-fork-3-b").await;
-        let refused = matches!(again, Err(Error::Unrenamed(ref id)) if id == "net-fork-3-b");
-        assert!(refused);
+        let twice = reopened(context.child("twice"), "net-fork-3-b", second.path()).await;
+        assert_eq!(twice.network(), b"net-fork-3-b");
+        assert_eq!(twice.parent(), Some(b"net".as_slice()));
+        let own = Recovery::read(second.path()).unwrap();
+        let refused = twice
+            .branch(context.child("again"), again.path(), "net-fork-3-b", own)
+            .await;
+        let unrenamed = matches!(refused, Err(Error::Unrenamed(ref id)) if id == "net-fork-3-b");
+        assert!(unrenamed);
     });
 }
 
 #[test]
-fn a_fork_of_a_network_that_nests_eight_deep_nests_eight_deep() {
+fn a_fork_inherits_the_new_foundings_measured_depth() {
     deterministic::Runner::default().start(|context| async move {
         let dir = tempfile::tempdir().unwrap();
-        drop(founded(context.child("found"), "duckpond", dir.path()).await);
-        let mut forked = Host::fork(context.child("fork"), dir.path(), "duckpond-fork-3-a")
-            .await
-            .unwrap();
+        let child = tempfile::tempdir().unwrap();
+        let host = founded(context.child("found"), "duckpond", dir.path()).await;
+        host.branch(
+            context.child("branch"),
+            child.path(),
+            "duckpond-fork-3-a",
+            record("duckpond"),
+        )
+        .await
+        .unwrap();
+        drop(host);
+        let mut forked = reopened(context.child("forked"), "duckpond-fork-3-a", child.path()).await;
+        let network = b"duckpond-fork-3-a";
         let height = FORKED + 1;
         let nine_deep = Submission {
             target: "ping".to_owned(),
             payload: abi::encode(&chain(9)),
-            ..frame(height)
+            ..frame(network, height)
         };
         let nine_deep_block = Block {
             submissions: vec![nine_deep],
-            ..block(height)
+            ..block(network, height)
         };
         let applied = forked.apply(nine_deep_block).await.unwrap();
-        let sentence = match &applied.submissions[0].outcome {
-            Outcome::Rejected(refusal) => refusal.sentence.clone(),
-            Outcome::Applied { .. } => "applied".to_owned(),
-        };
-        assert_eq!(sentence, "messages nest deeper than 8");
+        assert!(matches!(applied.submissions[0].outcome, Outcome::Applied { .. }));
     });
 }

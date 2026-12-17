@@ -433,6 +433,7 @@ pub struct Queried {
 }
 
 pub struct Snapshot<E> {
+    pub(crate) schedule: crate::protocol::Schedule,
     pub(crate) pinned: Pinned,
     pub(crate) blobs: Blobs,
     pub(crate) retaining: Arc<Retaining>,
@@ -460,10 +461,11 @@ impl<E> Clone for Snapshot<E> {
             network: self.network.clone(),
             roles: self.roles.clone(),
             preconfirmed: self.preconfirmed.clone(),
+            schedule: self.schedule,
             layout_from: self.layout_from,
             reads_from: self.reads_from,
-            preparation_responder: self.preparation_responder,
-            read_responder: self.read_responder,
+            preparation_responder: self.preparation_responder.clone(),
+            read_responder: self.read_responder.clone(),
             measured_depth_from: self.measured_depth_from,
             carrier_from: self.carrier_from,
             kernel_from: self.kernel_from,
@@ -488,8 +490,8 @@ where
             recorder: None,
             layout_from: self.layout_from,
             reads_from: self.reads_from,
-            preparation_responder: self.preparation_responder,
-            read_responder: self.read_responder,
+            preparation_responder: self.preparation_responder.clone(),
+            read_responder: self.read_responder.clone(),
             measured_depth_from: self.measured_depth_from,
             carrier_from: self.carrier_from,
             kernel_from: self.kernel_from,
@@ -503,6 +505,7 @@ where
     ) -> Result<Vec<Predicted>> {
         self.ready()?;
         let height = self.source().next_height()?;
+        self.schedule.execution(height)?;
         let before = self.preconfirmed.clone();
         let mut preconfirmed = std::mem::take(&mut self.preconfirmed);
         let working = Arc::make_mut(&mut preconfirmed);

@@ -232,7 +232,8 @@ line `frame/<id>` (the row `blob/<id>` in `$parked` names it), and tells the
 awaits role which tickets the frame waits on. Only the blob's id sits in the
 commitment, so a commit never re-copies an image, and a joiner fetches the
 blob as it fetches every blob its state names. On a network whose layout
-height is still ahead (`LAYOUT_FROM`), a frame keeps the packed image in the
+height is still ahead (the `layout` height of its imported protocol history; a
+founded network has the layout from block 0), a frame keeps the packed image in the
 row `image/<id>` instead; one parked that way still wakes, and moves to a
 blob the next time it parks. Later
 the called program sends `resolve`, a message to the awaits role. That role
@@ -655,7 +656,15 @@ its newest log section opens cleanly at an older root): the join logs
 `join_snapshot_refused`, removes what it moved and syncs the state by proof, as
 it does from a source that keeps no snapshot. A snapshot sits at an epoch's
 last block, and a node that joined from one follows the blocks after it.
-Either way a join trusts its source for the state: it checks that the tip's
+Before it adopts anything the join reads its source's protocol record, the
+network's trusted origin and the proof of its protocol decision (`Rules` on
+`/v1/sync`, a cursor at a time, each answer holding one byte at least as an
+operations answer holds one operation at least, and naming the hash of the whole), and
+opens the state only once that record verifies against the state's own
+decision; it keeps the record as `protocol` in its workspace, which every later
+start opens with. A workspace that already holds one (a node joining again)
+keeps its own, and a state whose decision differs from it is refused. Either
+way a join trusts its source for the state: it checks that the tip's
 certificate verifies against the validators that state records and that the
 state's `$recent` names that tip. The join does not check the adopted state
 against the next epoch's `node::Settled` record, so a source that made up a
@@ -709,6 +718,21 @@ door), `ducktape vote queries signed|open` (whether the network answers unsigned
 queries), `ducktape vote role <role> <op>`, which runs `op` on the program bound
 to the role once it passes (`programs` takes a program change, `halo` a lane
 to open, set or close; neither takes a change from anything else).
+`ducktape vote protocol import [<file>]` records, once, the history a ledger ran
+before its validators decided its protocol schedule: the file, or stdin, is
+valset's `Import` as JSON (the network, its founding, each activation height it
+ran and the height the first version is asked to count from), read by the node's
+live valset schema like every other motion. `ducktape vote protocol upgrade
+--previous-version <v> --previous-from <height> --next-version <v> --next-from
+<height>` adopts the next version over the activation in force.
+A node supports a block at height h only from the schedule the decisions that
+can govern h left. Valset's lead puts a decision taken at block a in force no
+earlier than the block after the next epoch opening, so the node waits until its
+writer has applied block (h-1)/E*E - 1 (E the epoch length; nothing to wait for
+in the first two epochs' openings), then answers whether its binary executes the
+version in force at h. A trailing writer is waited for, never a reason to
+refuse; a binary that does not speak that version neither proposes h nor votes
+for it.
 `ducktape vote programs schedule-over --program <name> --code <id> --expected
 <id>|none --at <height> --params <hex>` builds the programs op from its flags: a
 Set of the program to the code and params at that height, refused unless the
@@ -1286,7 +1310,9 @@ refusal, which a joiner reads as passing and asks again. The hold pins that stat
 An `Ops` stream sends one held program's merkle boundary nodes, then its raw operations from
 `from` to the target's end in pages, then an end; an ask for a hold or range the node does not
 serve is answered with a framed refusal, not a cut. A `Blobs` stream reads one framed list of ids
-and answers each blob framed, or none, in order. Nothing in the node asks this lane yet.
+and answers each blob framed, or none, in order. A `Rules` stream answers one page of the node's
+protocol record from `at`, as `/v1/sync`'s `Rules` does, so a fresh raw joiner fetches the
+record over the same lane. Nothing in the node asks this lane yet.
 
 Live tracks: the relay in every node (`crates/noded/src/live/`) lets a desktop
 client publish and subscribe to tracks of a room off consensus, in what the
@@ -1814,9 +1840,16 @@ and reads none.
 A fork is a throwaway copy of a stopped network's state that runs alone. With
 the parent's node stopped, `ducktape --workspace <new> fork new --from
 <stopped>` makes it: a fluent31 fork of `state/`, the blob store hard-linked
-(the segments it still appends to are copied), and `Host::fork`, which names
-the state `<parent>-fork-<height>-<nonce>` and writes `$network/parent`. Every
-commitment starts empty, and the parent's activation heights hold. `ducktape
+(the segments it still appends to are copied), and `Host::branch`, which names
+the state `<parent>-fork-<height>-<nonce>`, writes `$network/parent`, and
+installs the fork's own `protocol` record: the parent's verified record with a
+fork entry binding the parent's tip, its state root, the fork's name and the
+parent's schedule, whose hash is the fork's genesis and its
+`$network/protocol/fork` row. A branch under the parent's own name is refused
+before anything is copied. Every commitment starts empty. The fork runs the
+parent's schedule, except that a fork taken below the block where its network's
+validators decided an imported history freezes that history as it stood at the
+fork's tip, and every block the fork makes runs under it. `ducktape
 run` on that workspace sees the parent row and drives the chain itself: no
 marshal, membership, mesh peers or halo seats, a block from the pool every
 `block_time_ms`, and no `/v1/sync`, `/v1/sync/hold` or `/v1/snapshot`. Only
@@ -2278,6 +2311,14 @@ depth-counted engine, whose indices are those of the instrumented module).
 Program builds strip function names, so an index is named against a build of
 the same source that keeps them. A unit run with `PrivateTmp=yes` keeps the file
 in its own `/tmp`.
+
+`POST /v1/prove/protocol` reads one retained proof by Borsh `ProtocolAt { network, genesis, close, opening }`.
+For the first decision imported into an existing ledger, the node proves the validators role's immutable start row and the next validator set at the last block of the deciding epoch.
+It keeps these witnesses in history outside the rolling window, binding them to the next block and its finalization certificate before serving them.
+`ProtocolProof { place, proved }` names the log and carries the signed header and a single written row.
+An opening that consensus accepts without a settlement leaves no proof, not a failed writer or a pending close to reopen.
+A different ledger or pair, or no sealed proof, returns `not_found`, never the newest proof.
+Readers must authenticate the header from their own trust anchor and check the log, key, decision and exact heights.
 
 `POST /v1/prove/protocol` reads one retained proof by Borsh `ProtocolAt { network, genesis, close, opening }`.
 For the first decision imported into an existing ledger, the node proves the validators role's immutable start row and the next validator set at the last block of the deciding epoch.

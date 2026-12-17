@@ -26,8 +26,10 @@ enum FaultPlan {
 impl Exchange for BulkSource {
     type Error = Outage;
 
-    async fn exchange(&self, _request: Request) -> Result<Response, Outage> {
-        panic!("a raw join must not use the proof protocol");
+    async fn exchange(&self, request: Request) -> Result<Response, Outage> {
+        let rules = matches!(request, Request::Rules { .. });
+        assert!(rules, "a raw join asks the proof protocol only for the protocol record");
+        Ok(self.inner.exchange(request).await.unwrap())
     }
 
     fn stream_blobs(

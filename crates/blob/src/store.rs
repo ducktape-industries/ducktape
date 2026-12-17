@@ -320,7 +320,17 @@ impl Blobs {
 
     pub fn link(&self, to: &Path) -> Result<()> {
         let appended = self.log().appended();
-        Blobs::linked(self.dir(), to, &appended)
+        Blobs::linked(self.dir(), to, &appended)?;
+        self.retention().fork_to(to)?;
+        self.shared.unsettled.fork_to(to)
+    }
+
+    fn fork_rows(db: &fluent31::Db, to: &Path, name: &str) -> Result<()> {
+        let fork = db.fork(name)?;
+        let restored = fluent31::restore_to(&fork.path, &to.join(name), None);
+        let deleted = db.delete_fork(name);
+        restored?;
+        Ok(deleted?)
     }
 
     fn linked(from: &Path, to: &Path, appended: &[PathBuf]) -> Result<()> {
@@ -328,7 +338,10 @@ impl Blobs {
         for entry in fs::read_dir(from)? {
             let entry = entry?;
             let name = entry.file_name();
-            let skipped = name.to_string_lossy().starts_with('.') || name == INDEX;
+            let skipped = name.to_string_lossy().starts_with('.')
+                || name == INDEX
+                || name == retention::DIR
+                || name == unsettled::DIR;
             if skipped {
                 continue;
             }
@@ -1801,6 +1814,28 @@ mod tests {
     use abi::BlobHeader;
 
     use super::*;
+
+    #[test]
+    fn a_fork_keeps_but_never_shares_the_writable_blob_indexes() {
+        let from = tempfile::tempdir().unwrap();
+        let to = tempfile::tempdir().unwrap();
+        let parent = Blobs::open(from.path()).unwrap();
+        parent.unsettled().settle(&[(1, true)].into()).unwrap();
+        parent.retention().hold_until(1, 5).unwrap();
+        parent.link(to.path()).unwrap();
+        let child = Blobs::open(to.path()).unwrap();
+        assert_eq!(child.unsettled().listed(), parent.unsettled().listed());
+        assert!(child.retention().keeps(2));
+        child.unsettled().settle(&[(1, false)].into()).unwrap();
+        child.retention().due(6).unwrap();
+        assert!(!child.retention().keeps(2));
+        assert!(parent.retention().keeps(2));
+        assert!(parent.unsettled().listed().numbers.contains(&1));
+        drop(parent);
+        let parent = Blobs::open(from.path()).unwrap();
+        assert!(parent.retention().keeps(2));
+        assert!(parent.unsettled().listed().numbers.contains(&1));
+    }
 
     #[test]
     fn a_staged_blob_is_promoted_and_read_back_whole_or_by_range() {

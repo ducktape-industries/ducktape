@@ -383,14 +383,13 @@ fn a_program_sees_none_of_the_index() {
 }
 
 #[test]
-fn a_network_the_table_names_keeps_rows_by_anchor_until_announced_and_any_other_has_layout_from_genesis()
- {
+fn all_new_foundings_have_the_same_layout_regardless_of_network_name() {
     deterministic::Runner::default().start(|context| async move {
-        for (name, shape) in [("net", 8), ("duckpond", 40), ("sealpond", 40)] {
+        for name in ["net", "duckpond", "sealpond"] {
             let dir = tempfile::tempdir().unwrap();
             let mut host = found(context.child(name), name, dir.path(), name.as_bytes()).await;
             run(&mut host, 1..=8).await;
-            assert_eq!(shapes(&host), BTreeSet::from([shape]), "{name}");
+            assert_eq!(shapes(&host), BTreeSet::from([8]), "{name}");
             assert_indexed(&host);
         }
     });

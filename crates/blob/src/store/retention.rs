@@ -12,7 +12,7 @@ use fluent31::{Db, Options, WriteBatch};
 
 use super::Result;
 
-const DIR: &str = "retention";
+pub(super) const DIR: &str = "retention";
 const RETAINED: &str = "retained";
 const WRITING: &str = "retained.writing";
 const KEPT: u8 = b'k';
@@ -44,6 +44,10 @@ pub struct Retaining {
 }
 
 impl Retention {
+    pub(super) fn fork_to(&self, to: &Path) -> Result<()> {
+        super::Blobs::fork_rows(&self.shared.db, to, DIR)
+    }
+
     pub(super) fn open(dir: PathBuf) -> Result<Retention> {
         let options = Options {
             wasm_enabled: false,

@@ -25,6 +25,9 @@ pub enum Ask {
         from: u64,
     },
     Blobs,
+    Rules {
+        at: u64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]

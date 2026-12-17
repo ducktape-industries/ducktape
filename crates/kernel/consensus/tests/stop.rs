@@ -25,6 +25,10 @@ const NETWORK: &[u8] = b"stop";
 struct Dropping(mpsc::UnboundedSender<u64>);
 
 impl Chain for Dropping {
+    async fn supports(&self, _: u64) -> bool {
+        true
+    }
+
     async fn propose(
         &mut self,
         parent: Arc<Block>,

@@ -88,7 +88,15 @@ where
             return Ok(Run::finished(refused(refusal)));
         }
         let view = self.committed.view(vec![&*overlay]);
-        if responder(&view, self.preparation_responder, id, height, height)?.is_none() {
+        if responder(
+            &view,
+            self.preparation_responder.as_ref(),
+            id,
+            height,
+            height,
+        )?
+        .is_none()
+        {
             return Ok(Run::finished(refused(reads::unserved())));
         }
         let row = PreparationRow {
@@ -121,7 +129,13 @@ where
             let view = self.committed.view(vec![&*overlay]);
             let open = preparation(&view, id)?;
             let member = match &open {
-                Some(open) => responder(&view, self.preparation_responder, id, open.made, height)?,
+                Some(open) => responder(
+                    &view,
+                    self.preparation_responder.as_ref(),
+                    id,
+                    open.made,
+                    height,
+                )?,
                 None => None,
             };
             (open, member)

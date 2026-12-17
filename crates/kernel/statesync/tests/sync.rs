@@ -152,7 +152,7 @@ fn delete(key: &[u8]) -> Step {
 }
 
 fn origin() -> Tip {
-    Block::genesis(NETWORK, TIME).tip()
+    Block::founded(NETWORK, TIME, host::protocol::CURRENT, EPOCH_LENGTH).tip()
 }
 
 fn frame(key: &ed25519::PrivateKey, steps: Vec<Step>) -> Vec<u8> {
@@ -1370,7 +1370,10 @@ impl Exchange for Pruning {
             Response::Refused(refusal) if refusal.reason == abi::reason::STALE => {
                 self.stale.fetch_add(1, Ordering::SeqCst);
             }
-            Response::Sync(_) | Response::Refused(_) | Response::Released => {}
+            Response::Sync(_)
+            | Response::Refused(_)
+            | Response::Released
+            | Response::Rules { .. } => {}
         }
         Ok(response)
     }
@@ -2725,6 +2728,37 @@ fn a_sync_answer_ends_with_the_operation_that_reaches_its_byte_bound_or_at_its_t
     });
 }
 
+async fn rules_page(network: &Network, at: u64, bound: usize) -> (Vec<u8>, Option<u64>) {
+    let node = network.source.node.lock().await;
+    let published = statesync::Published::of(&node, None).unwrap();
+    drop(node);
+    let bounds = statesync::AnswerBounds {
+        bytes: bound,
+        ..Default::default()
+    };
+    let served = serve(&published, &network.source.holds, Request::Rules { at }, bounds).await;
+    let statesync::Served::Answered(Response::Rules { bytes, next, .. }) = served else {
+        panic!("a rules ask is answered with the protocol record");
+    };
+    (bytes, next)
+}
+
+#[test]
+fn a_rules_answer_holds_one_byte_at_least_and_names_where_the_rest_begins() {
+    deterministic::Runner::default().start(|context| async move {
+        let network = found(&context).await;
+        let (whole, end) = rules_page(&network, 0, usize::MAX).await;
+        assert!(whole.len() > 1, "the record has {} bytes", whole.len());
+        assert_eq!(end, None);
+        assert_eq!(rules_page(&network, 0, 0).await, (whole[..1].to_vec(), Some(1)));
+        let last = whole.len() as u64 - 1;
+        assert_eq!(
+            rules_page(&network, last, 0).await,
+            (whole[whole.len() - 1..].to_vec(), None)
+        );
+    });
+}
+
 #[test]
 fn a_join_from_a_source_answering_one_operation_at_a_time_asks_again_from_where_each_ended_and_adopts_its_state()
  {
@@ -2753,5 +2787,94 @@ fn a_join_from_a_source_answering_one_operation_at_a_time_asks_again_from_where_
         let (_, wanted) = answered(&network, statesync::AnswerBounds::default()).await;
         let asked = asked.load(Ordering::SeqCst) as u64;
         assert_eq!(asked, wanted, "probe is asked once for each operation");
+    });
+}
+
+#[test]
+fn a_joiner_keeps_the_protocol_record_its_source_runs_on() {
+    deterministic::Runner::default().start(|context| async move {
+        let mut network = found(&context).await;
+        network
+            .advance(vec![frame(&key(11), vec![set(b"a", b"1")])])
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let joined = join(
+            context.child("joiner"),
+            "joiner",
+            dir.path(),
+            NETWORK.to_vec(),
+            PAUSE,
+            network.exchange(),
+        )
+        .await
+        .unwrap();
+        let source = network.source.node.lock().await;
+        assert_eq!(joined.node.recovery(), source.recovery());
+        assert_eq!(
+            &host::protocol::Recovery::read(dir.path()).unwrap(),
+            source.recovery()
+        );
+    });
+}
+
+#[test]
+fn a_joiner_whose_directory_keeps_another_ledgers_protocol_record_is_refused() {
+    deterministic::Runner::default().start(|context| async move {
+        let mut network = found(&context).await;
+        network
+            .advance(vec![frame(&key(11), vec![set(b"a", b"1")])])
+            .await;
+        let mut other = genesis(&network.members);
+        other.time += 1;
+        let block = Block::founded(
+            &other.network,
+            other.time,
+            host::protocol::CURRENT,
+            other.epoch_length,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        host::protocol::Recovery::founding(&other, block.digest().0)
+            .unwrap()
+            .install(dir.path())
+            .unwrap();
+        let joined = join(
+            context.child("joiner"),
+            "joiner",
+            dir.path(),
+            NETWORK.to_vec(),
+            PAUSE,
+            network.exchange(),
+        )
+        .await;
+        assert!(joined.is_err(), "another ledger's record opened this one");
+    });
+}
+
+#[test]
+fn the_protocol_record_pages_by_cursor_to_the_bytes_its_hash_names() {
+    deterministic::Runner::default().start(|context| async move {
+        let network = found(&context).await;
+        let node = network.source.node.lock().await;
+        let published = statesync::Published::of(&node, None).unwrap();
+        let holds = statesync::Holds::default();
+        let bounds = statesync::AnswerBounds {
+            bytes: 16,
+            time: Duration::from_secs(1),
+        };
+        let mut read = Vec::new();
+        let mut hashes = std::collections::BTreeSet::new();
+        let mut at = Some(0);
+        while let Some(cursor) = at {
+            let served = serve(&published, &holds, Request::Rules { at: cursor }, bounds).await;
+            let statesync::Served::Answered(Response::Rules { hash, bytes, next }) = served else {
+                panic!("the source answered no protocol record");
+            };
+            assert!(bytes.len() <= 16);
+            read.extend_from_slice(&bytes);
+            hashes.insert(hash);
+            at = next;
+        }
+        assert_eq!(read, abi::encode(node.recovery()));
+        assert_eq!(hashes.len(), 1);
     });
 }

@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use abi::{ProgramId, Refusal, reason};
 use arc_swap::ArcSwap;
 use commonware_codec::{DecodeExt as _, Encode as _, EncodeSize as _};
+use commonware_cryptography::{Hasher as _, Sha256};
 use commonware_consensus::types::Height;
 use commonware_runtime::ReadOptions;
 use commonware_storage::journal::contiguous::Contiguous as _;
@@ -40,6 +41,7 @@ pub struct Published<E: Context> {
     tip: Tip,
     anchor: Option<Anchor>,
     programs: BTreeMap<ProgramId, Arc<Serving<E>>>,
+    rules: Vec<u8>,
 }
 
 impl<E: Context> Anchors for Published<E> {
@@ -61,6 +63,7 @@ impl<E: Context> Published<E> {
             tip: node.tip()?,
             anchor,
             programs,
+            rules: abi::encode(node.recovery()),
         })
     }
 
@@ -231,6 +234,21 @@ pub async fn serve<E: Context>(
             holds.release(hold, &program);
             Served::Answered(Response::Released)
         }
+        Request::Rules { at } => Served::Answered(rules(published, at, bounds)),
+    }
+}
+
+fn rules<E: Context>(published: &Published<E>, at: u64, bounds: AnswerBounds) -> Response {
+    let whole = published.rules.as_slice();
+    let Some(rest) = usize::try_from(at).ok().and_then(|at| whole.get(at..)) else {
+        return refused(reason::NOT_FOUND, "the cursor is past the protocol record");
+    };
+    let taken = rest.len().min(bounds.bytes.max(1));
+    let next = (taken < rest.len()).then(|| at + taken as u64);
+    Response::Rules {
+        hash: Sha256::hash(&[whole]).0,
+        bytes: rest[..taken].to_vec(),
+        next,
     }
 }
 

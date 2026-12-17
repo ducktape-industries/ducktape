@@ -19,6 +19,7 @@ use rand_core::Rng;
 use crate::Cadence;
 
 pub trait Chain: Clone + Send + Sync + 'static {
+    fn supports(&self, height: u64) -> impl Future<Output = bool> + Send;
     fn propose(
         &mut self,
         parent: Arc<Block>,
@@ -252,6 +253,10 @@ where
         _: (),
     ) -> Option<Block> {
         let parent = ancestry.next().await?;
+        let supported = self.chain.supports(parent.height.checked_add(1)?).await;
+        if !supported {
+            return None;
+        }
         let due = parent.time + self.cadence.block_time_ms();
         let wait = due.saturating_sub(now(&context));
         if wait > 0 {
@@ -276,6 +281,9 @@ where
         let Some(parent) = ancestry.next().await else {
             return false;
         };
+        if !self.chain.supports(block.height).await {
+            return false;
+        }
         let follows = block.follows(&parent);
         let opened = self.opened(&block).await;
         follows && opened

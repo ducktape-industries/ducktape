@@ -158,6 +158,10 @@ impl Exchange for Source {
     async fn exchange(&self, request: Request) -> Result<Response> {
         match request {
             Request::Head => Ok(Response::Head(self.closing(None).await?.closing.head)),
+            Request::Rules { at } => {
+                let mut stream = self.open(Ask::Rules { at }).await?;
+                read(&mut stream).await
+            }
             Request::Sync { .. } | Request::Release { .. } => Err(Error::Refused(Refusal::new(
                 reason::PROTOCOL,
                 "the raw state lane accepts no proof-sync request",
@@ -285,6 +289,7 @@ where
             from,
         }) => ops(&daemon, hold, &program, from, &mut stream).await,
         Ok(Ask::Blobs) => blobs(&daemon, &mut stream).await,
+        Ok(Ask::Rules { at }) => rules(&daemon, at, &mut stream).await,
         Err(error) => unasked(error, &mut stream).await,
     };
     if let Err(error) = answered {
@@ -386,6 +391,15 @@ async fn blobs<E: crate::Context, S: AsyncRead + AsyncWrite + Unpin>(
     }
     stream.shutdown().await?;
     Ok(())
+}
+
+async fn rules<E: crate::Context, S: AsyncWrite + Unpin>(
+    daemon: &Daemon<E>,
+    at: u64,
+    stream: &mut S,
+) -> Result<()> {
+    let answer = daemon.sync(Request::Rules { at }).await?;
+    write(stream, &Ok(answer)).await
 }
 
 async fn unasked<S: AsyncWrite + Unpin>(error: io::Error, stream: &mut S) -> Result<()> {

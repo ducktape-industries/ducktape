@@ -10,7 +10,7 @@ use fluent31::{Db, Options, WriteBatch};
 
 use super::Result;
 
-const DIR: &str = "bundles";
+pub(super) const DIR: &str = "bundles";
 const UNSETTLED: u8 = b'u';
 const HIGHEST: &[u8] = b"n";
 
@@ -26,6 +26,10 @@ pub struct Listed {
 }
 
 impl Unsettled {
+    pub(super) fn fork_to(&self, to: &Path) -> Result<()> {
+        super::Blobs::fork_rows(&self.db, to, DIR)
+    }
+
     pub(super) fn open(dir: &Path) -> Result<Unsettled> {
         let options = Options {
             wasm_enabled: false,

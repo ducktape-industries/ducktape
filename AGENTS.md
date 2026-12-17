@@ -9,16 +9,16 @@ question it answers. Load the document that answers the question, never the
 tree. It covers the repository README, this file and the per-area README
 under `ops/`.
 
-## No Legacy, No Compat (until a live network exists)
+## Live contracts and execution history
 
-- There are ZERO live ducktape networks. Nothing deployed needs backward
-  compatibility, wire-format tolerance, or an upgrade path from older behavior.
-- Keep ONLY the latest-spec implementation of every module and protocol. When a
-  spec or format changes, replace the old code — never keep a legacy decoder, a
-  versioned enum arm, a compat shim, or a config alias "just in case". Dual-path
-  code is a defect, not prudence.
-- Version numbering is reset to v1 and stays there: no protocol-version bumps,
-  no v2/v3 names, no admission gates keyed on a version number. The
+- Keep the execution rules needed to replay committed blocks. A change that
+  alters execution results for the same state and block needs a protocol version.
+  The validators' role records when that version begins. Network names, ancestry,
+  local install dates and node contracts never select rules. Never sign or execute
+  a block under an unknown protocol. This decision applies to block execution only
+  (orthory, protocol spec 1797364268 comment 48).
+- Extend live wire contracts. Do not add speculative compatibility paths or
+  a version gate for connections or admission. The
   invitation/join flow in particular is v1 — a "v2" hint anywhere in it is a
   bug. The node contract number (`noded::NODE_CONTRACT`) gates nothing: no
   client, join, sync source, halo link or lane refuses on it, and status
@@ -31,10 +31,8 @@ under `ops/`.
   message is a new variant at the end, an existing one keeps its layout, and a
   reader skips a message it does not decode. `ducktape roll` stamps a new contract only once every client channel
   has published a build for it (eddy, duckpond #engineering 8475).
-- This holds until a real network is live. Re-introducing versioning, upgrade
-  gating, or migration machinery is an explicit, user-requested decision —
-  never a side effect of a task. The fixed client messages above are one such
-  decision (#engineering 8530).
+- Other versioning, upgrade gating, or migration machinery still needs an
+  explicit user decision, never a side effect of a task.
 
 ## No Embedded Wasm (the binary is not the program set)
 

@@ -1,0 +1,325 @@
+//! Reconcile the authenticated start with a particular ledger. Recovery follows only links
+//! back to the trusted decision. A running node already checked the previous link.
+use state::View;
+use valset_contract::protocol::{Adoption, CHANGES, LATEST, START, Start};
+
+use super::{Activation, Error, Founding, Result, Schedule, Settlement, Verified};
+use crate::{NETWORK, RECENT, bound, corrupt, namespace, network_of, program_id, roles_of};
+
+pub(crate) struct Protocol {
+    pub(crate) genesis: [u8; 32],
+    pub(crate) start: Start,
+    pub(crate) schedule: Schedule,
+    point: Option<Settlement>,
+}
+
+impl Protocol {
+    pub(crate) fn created(founding: Founding) -> Self {
+        Self {
+            genesis: founding.genesis,
+            schedule: Schedule::initial(Activation {
+                from: 0,
+                version: founding.version,
+            }),
+            start: Start::Created(founding),
+            point: None,
+        }
+    }
+
+    pub(crate) fn recover(
+        view: &View<'_>,
+        height: u64,
+        verified: Option<&Verified>,
+    ) -> Result<Self> {
+        let place = place(view)?;
+        let row = view.get(&place, &START.key())?;
+        let (start, point, pin) = match verified {
+            Some(proof) => {
+                let origin = proof.origin();
+                let name = match &proof.fork {
+                    Some(fork) => {
+                        let hash = view.get(NETWORK, namespace::FORK)?;
+                        if height < fork.tip.height || hash.as_deref() != Some(fork.hash.as_slice())
+                        {
+                            return Err(Error::ProtocolHistory);
+                        }
+                        &fork.child
+                    }
+                    None => &origin.trust.network,
+                };
+                let same = network_of(view)? == name.as_bytes() && place == origin.place;
+                if !same {
+                    return Err(Error::ProtocolHistory);
+                }
+                (proof.start().clone(), proof.settlement(), proof.latest())
+            }
+            None => {
+                let bytes = row.as_deref().ok_or(Error::ProtocolHistory)?;
+                let Start::Created(founding) = abi::decode(bytes).map_err(corrupt)? else {
+                    return Err(Error::ProtocolHistory);
+                };
+                let start = Start::Created(founding);
+                let first = start.first().ok_or(Error::ProtocolHistory)?;
+                (start, None, first)
+            }
+        };
+        let epoch = view
+            .get(NETWORK, namespace::EPOCH_LENGTH)?
+            .ok_or(Error::ProtocolHistory)?;
+        let length: u64 = abi::decode(&epoch).map_err(corrupt)?;
+        if length == 0 || start.founding().epoch_length != length {
+            return Err(Error::ProtocolHistory);
+        }
+        let first = start.first().ok_or(Error::ProtocolHistory)?;
+        let fork = verified.and_then(|v| v.fork.as_ref());
+        let genesis = fork.map_or(start.founding().genesis, |f| f.hash);
+        let mut ledger = Self {
+            genesis,
+            start,
+            point,
+            schedule: Schedule::initial(first),
+        };
+        if let Some(frozen) = fork.and_then(|f| f.frozen) {
+            if row.is_some() || latest(view, &place)?.is_some() {
+                return Err(Error::ProtocolHistory);
+            }
+            ledger.schedule.frozen = Some(frozen);
+            return Ok(ledger);
+        }
+        ledger.check_start(row.as_deref(), height)?;
+        ledger.schedule = linked(first, pin, latest(view, &place)?, height, length, |from| {
+            change(view, &place, from)
+        })?;
+        ledger.schedule.execution(height)?;
+        Ok(ledger)
+    }
+
+    fn check_start(&self, row: Option<&[u8]>, height: u64) -> Result<()> {
+        let before = matches!(self.start, Start::Imported { at, .. } if height < at);
+        let expected = (!before).then(|| abi::encode(&self.start));
+        if row != expected.as_deref() {
+            return Err(Error::ProtocolHistory);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn reconcile(
+        &self,
+        view: &View<'_>,
+        height: u64,
+        root: impl FnOnce() -> Result<[u8; 32]>,
+    ) -> Result<()> {
+        let Some(point) = self.point else {
+            return Ok(());
+        };
+        let expected = if height == point.close {
+            if root()? != point.root {
+                return Err(Error::ProtocolHistory);
+            }
+            point.parent
+        } else if height == point.close + 1 {
+            point.opening
+        } else {
+            return Ok(());
+        };
+        let id = view
+            .get(RECENT, &namespace::height(height))?
+            .ok_or(Error::ProtocolHistory)?;
+        if id != abi::encode(&expected) {
+            return Err(Error::ProtocolHistory);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn advance(&mut self, view: &View<'_>, height: u64, closes: bool) -> Result<()> {
+        if self.schedule.frozen.is_some() {
+            return Ok(());
+        }
+        let decides = matches!(self.start, Start::Imported { at, .. } if at == height);
+        if !closes && !decides {
+            return Ok(());
+        }
+        let place = place(view)?;
+        self.check_start(view.get(&place, &START.key())?.as_deref(), height)?;
+        if closes {
+            let first = self.start.first().ok_or(Error::ProtocolHistory)?;
+            let head = latest(view, &place)?;
+            let current = self.schedule.next;
+            if head != (current != first).then_some(current.from) {
+                self.schedule = linked(
+                    first,
+                    current,
+                    head,
+                    height,
+                    self.start.founding().epoch_length,
+                    |from| change(view, &place, from),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn activations(&self) -> Result<namespace::Activations> {
+        let first = self.start.first().ok_or(Error::ProtocolHistory)?;
+        match &self.start {
+            Start::Created(_) => Ok(namespace::Activations::default()),
+            Start::Imported { proposal, .. } => Ok(match self.schedule.frozen {
+                Some(height) => namespace::Activations::frozen(&proposal.history, height),
+                None => namespace::Activations::until(&proposal.history, first.from),
+            }),
+        }
+    }
+}
+
+fn place(view: &View<'_>) -> Result<String> {
+    let roles = roles_of(view)?;
+    let validator = bound(&roles, abi::role::VALIDATORS)?;
+    Ok(view
+        .get(NETWORK, &namespace::place(validator))?
+        .map(program_id)
+        .transpose()?
+        .unwrap_or_else(|| validator.clone()))
+}
+
+fn latest(view: &View<'_>, place: &str) -> Result<Option<u64>> {
+    view.get(place, &LATEST.key())?
+        .map(|value| abi::decode(&value).map_err(corrupt))
+        .transpose()
+}
+
+fn change(view: &View<'_>, place: &str, from: u64) -> Result<Adoption> {
+    let bytes = view
+        .get(place, &CHANGES.key(&from))?
+        .ok_or(Error::ProtocolHistory)?;
+    abi::decode(&bytes).map_err(corrupt)
+}
+
+fn linked(
+    first: Activation,
+    pin: Activation,
+    latest: Option<u64>,
+    height: u64,
+    length: u64,
+    mut read: impl FnMut(u64) -> Result<Adoption>,
+) -> Result<Schedule> {
+    let Some(from) = latest else {
+        if first != pin {
+            return Err(Error::ProtocolHistory);
+        }
+        return Ok(Schedule::initial(first));
+    };
+    let head = read(from)?;
+    let schedule = Schedule::following(first, head, length)?;
+    if schedule.next.from != from || head.at > height {
+        return Err(Error::ProtocolHistory);
+    }
+    let mut cursor = schedule.next;
+    let mut adoption = head;
+    while cursor != pin {
+        cursor = adoption.upgrade.previous;
+        if cursor == first || cursor.from < pin.from {
+            break;
+        }
+        adoption = read(cursor.from)?;
+        let older = Schedule::following(first, adoption, length)?;
+        if older.next != cursor {
+            return Err(Error::ProtocolHistory);
+        }
+    }
+    if cursor != pin {
+        return Err(Error::ProtocolHistory);
+    }
+    Ok(schedule)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use valset_contract::protocol::Upgrade;
+
+    #[test]
+    fn inherited_history_changes_at_the_decision_not_the_network_name() {
+        use crate::protocol::{CURRENT, Execution, History};
+        use valset_contract::protocol::Import;
+
+        let start = Start::Imported {
+            at: 2,
+            proposal: Box::new(Import {
+                network: b"sample".to_vec(),
+                founding: Founding { genesis: [1; 32], epoch_length: 4, version: CURRENT },
+                requested: 10,
+                history: History { reads: Some(1), layout: Some(3), ..History::default() },
+            }),
+        };
+        let first = start.first().unwrap();
+        let mut ledger = Protocol { start, schedule: Schedule::initial(first), point: None, genesis: [1; 32] };
+        let row = abi::encode(&ledger.start);
+        ledger.check_start(None, 1).unwrap();
+        assert!(ledger.check_start(Some(&row), 1).is_err());
+        assert!(ledger.check_start(None, 2).is_err());
+        ledger.check_start(Some(&row), 2).unwrap();
+        let history = ledger.activations().unwrap();
+        assert_eq!(history.layout_from, 3);
+        assert_eq!(crate::deepest_nesting(history.measured_depth_from, 9), 8);
+        assert_eq!(ledger.schedule.execution(9).unwrap(), Execution::Historical);
+        assert_eq!(ledger.schedule.execution(10).unwrap(), Execution::Current);
+        assert_eq!(crate::deepest_nesting(history.measured_depth_from, 10), crate::MAX_DEPTH);
+        ledger.schedule.frozen = Some(1);
+        let history = ledger.activations().unwrap();
+        assert_eq!(history.reads_from, 1);
+        assert!(history.layout_from > 10);
+        assert_eq!(ledger.schedule.execution(10).unwrap(), Execution::Historical);
+        assert_eq!(crate::deepest_nesting(history.measured_depth_from, 10), 8);
+    }
+
+    #[test]
+    fn every_successor_links_to_the_trusted_head() {
+        let first = Activation {
+            from: 0,
+            version: 2,
+        };
+        let middle = Activation {
+            from: 5,
+            version: 3,
+        };
+        let latest = Activation {
+            from: 9,
+            version: 4,
+        };
+        let read = |from| match from {
+            5 => Ok(Adoption {
+                at: 1,
+                upgrade: Upgrade {
+                    previous: first,
+                    next: middle,
+                },
+            }),
+            9 => Ok(Adoption {
+                at: 6,
+                upgrade: Upgrade {
+                    previous: middle,
+                    next: latest,
+                },
+            }),
+            _ => Err(Error::ProtocolHistory),
+        };
+        for pin in [first, middle, latest] {
+            let schedule = linked(first, pin, Some(9), 7, 4, read).unwrap();
+            assert_eq!(schedule.next, latest);
+            assert_eq!(schedule.active, Some(middle));
+        }
+        assert!(linked(first, first, Some(9), 5, 4, read).is_err());
+        assert!(linked(first, latest, Some(5), 7, 4, read).is_err());
+        assert!(linked(first, middle, None, 7, 4, read).is_err());
+        assert!(
+            linked(first, first, Some(9), 7, 4, |from| {
+                let mut adoption = read(from)?;
+                if from == 5 {
+                    adoption.upgrade.next.version += 1;
+                }
+                Ok(adoption)
+            })
+            .is_err()
+        );
+    }
+}

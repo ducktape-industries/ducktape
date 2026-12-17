@@ -196,7 +196,7 @@ fn set(key: &[u8], value: &[u8]) -> Step {
 }
 
 fn origin() -> Tip {
-    Block::genesis(NETWORK, TIME).tip()
+    Block::founded(NETWORK, TIME, host::protocol::CURRENT, EPOCH_LENGTH).tip()
 }
 
 fn frame(key: &ed25519::PrivateKey, target: &str, payload: Vec<u8>) -> Vec<u8> {
@@ -248,7 +248,11 @@ fn founding_seals_the_genesis_block_as_the_tip() {
     deterministic::Runner::default().start(|context| async move {
         let dir = tempfile::tempdir().unwrap();
         let (node, block) = found(context, dir.path()).await;
-        assert_eq!(block, Block::genesis(NETWORK, TIME));
+        assert_eq!(
+            block,
+            Block::founded(NETWORK, TIME, host::protocol::CURRENT, EPOCH_LENGTH)
+        );
+        assert_ne!(block.digest(), Block::genesis(NETWORK, TIME).digest());
         assert_eq!(node.tip().unwrap(), block.tip());
         assert_eq!(node.tip().unwrap().height, 0);
         assert_eq!(node.epoch_length().unwrap(), EPOCH_LENGTH);
@@ -1155,6 +1159,36 @@ fn a_frame_answered_while_a_block_applies_is_dropped_at_the_recheck_when_that_bl
 }
 
 #[test]
+fn a_branch_reopens_with_its_own_genesis_and_rejects_a_changed_parent_record() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let child = tempfile::tempdir().unwrap();
+        let (mut parent, _) = found(context.child("first"), dir.path()).await;
+        let (block, _) = seal(&mut parent).await;
+        let record = host::protocol::Recovery::read(dir.path()).unwrap();
+        parent
+            .node
+            .host()
+            .branch(context.child("copy"), child.path(), "child", record)
+            .await
+            .unwrap();
+        let node = Node::open(context.child("reopen"), "child", child.path())
+            .await
+            .unwrap();
+        assert_eq!(node.tip().unwrap(), block.tip());
+        assert_eq!(node.network(), b"child");
+        assert_ne!(node.host().genesis(), parent.node.host().genesis());
+        let mut record = host::protocol::Recovery::read(child.path()).unwrap();
+        let branch = record.fork.as_mut().unwrap();
+        assert_eq!(node.host().genesis(), branch.hash);
+        assert_eq!(parent.node.host().root().unwrap().0, branch.root);
+        assert_ne!(node.host().root().unwrap().0, branch.root);
+        branch.root[0] ^= 1;
+        assert!(record.verify().is_err());
+    });
+}
+
+#[test]
 fn a_restart_reopens_at_the_tip() {
     deterministic::Runner::default().start(|context| async move {
         let dir = tempfile::tempdir().unwrap();
@@ -1180,6 +1214,20 @@ fn a_restart_reopens_at_the_tip() {
         let (second, _) = seal(&mut node).await;
         drop(node);
 
+        let record = host::protocol::Recovery::read(dir.path()).unwrap();
+        std::fs::remove_file(dir.path().join("protocol")).unwrap();
+        assert!(
+            Node::open(context.child("missing"), "net", dir.path())
+                .await
+                .is_err()
+        );
+        let mut changed = record.clone();
+        let host::protocol::RulesBundle::Created(founding) = &mut changed.bundle else {
+            panic!()
+        };
+        founding.version += 1;
+        assert!(changed.install(dir.path()).is_err());
+        record.install(dir.path()).unwrap();
         let node = Node::open(context.child("second"), "net", dir.path())
             .await
             .unwrap();

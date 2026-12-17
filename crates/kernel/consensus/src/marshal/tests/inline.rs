@@ -22,6 +22,10 @@ impl Drop for Building {
 }
 
 impl Chain for Building {
+    async fn supports(&self, _: u64) -> bool {
+        true
+    }
+
     async fn propose(
         &mut self,
         parent: Arc<Block>,

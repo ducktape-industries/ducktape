@@ -5,6 +5,7 @@ mod holdings;
 mod namespace;
 mod parked;
 mod parking;
+pub mod protocol;
 mod reads;
 mod scheduling;
 mod snapshot;
@@ -96,6 +97,12 @@ pub enum Error {
         code: BlobId,
         fault: Fault,
     },
+    #[error("the ledger has no verifiable protocol history")]
+    ProtocolHistory,
+    #[error("the protocol trust record could not be read or installed: {0}")]
+    ProtocolFile(std::io::Error),
+    #[error("upgrade required: the ledger uses protocol {version} from block {from}")]
+    UnsupportedProtocol { version: u64, from: u64 },
     #[error("block {got} is out of sequence; the next block is {expected}")]
     Height { expected: u64, got: u64 },
     #[error("founding program {program} was not admitted: {refusal}")]
@@ -367,6 +374,7 @@ where
     reading: Option<Recorder>,
     spent: Spent,
     clock: Clock,
+    protocol: protocol::Protocol,
     layout_from: u64,
     reads_from: u64,
     preparation_responder: Option<Responder>,
@@ -598,11 +606,19 @@ where
                 .position(|role| **role == entry.program)
                 .unwrap_or(founding_roles.len())
         });
-        let params = abi::encode(&validators::Genesis {
-            validators: genesis.validators,
-            member_cap: genesis.member_cap,
-            queries: genesis.queries,
-        });
+        let founding = protocol::Founding {
+            genesis: block,
+            epoch_length: genesis.epoch_length,
+            version: protocol::CURRENT,
+        };
+        let params = abi::encode(&(
+            validators::Genesis {
+                validators: genesis.validators,
+                member_cap: genesis.member_cap,
+                queries: genesis.queries,
+            },
+            &founding,
+        ));
         for entry in entries.iter_mut() {
             if entry.program == *validators_role {
                 entry.params = params.clone();
@@ -666,8 +682,9 @@ where
             kernel_from,
             follows_from,
             calls_follow_from,
-        } = namespace::Activations::of(&genesis.network, None);
+        } = namespace::Activations::default();
         let mut host = Host {
+            protocol: protocol::Protocol::created(founding),
             store,
             blobs,
             tidier,
@@ -746,68 +763,102 @@ where
     /// no height was never founded here, and is refused before any of its
     /// commitments opens: the commitments under `name` stay as they are.
     pub async fn open(context: E, name: &str, dir: &Path) -> Result<Host<E>> {
-        let storage = Storage::open(&dir.join(STATE_DIR))?;
-        if storage.height()?.is_none() {
-            return Err(Error::Unfounded);
-        }
-        let programs = programs_in(&storage)?;
-        let dropped = dropped_in(&storage)?;
-        let code = context.child("code").dedicated().spawn({
-            let storage = storage.clone();
-            let (blobs, images) = (dir.join(BLOBS_DIR), dir.join(IMAGES_DIR));
-            move |_| async move {
-                let blobs = Blobs::open(&blobs)?;
-                let loaded = loaded(&View::new(&storage, Vec::new()), &blobs, &images)?;
-                Ok::<_, Error>((blobs, loaded))
-            }
-        });
-        let store = Store::open(context, name, storage, programs).await;
-        let code = code.await;
-        let mut store = store?;
-        let (blobs, loaded) = code.map_err(Error::Unloaded)??;
-        // a node that died after the last block's writes landed and before
-        // `commit` removed the programs it dropped still holds their
-        // commitments and keys on disk
-        for program in &dropped {
-            store.remove_program(program).await?;
-        }
-        Host::assemble(store, blobs, loaded)
+        Self::recover(context, name, dir, None).await
     }
 
-    pub async fn fork(context: E, dir: &Path, network: &str) -> Result<Host<E>> {
-        let mut host = Host::open(context, network, dir).await?;
-        let renamed = host.network.as_slice() != network.as_bytes();
-        if !renamed {
+    pub async fn recover(
+        context: E,
+        name: &str,
+        dir: &Path,
+        proof: Option<protocol::Verified>,
+    ) -> Result<Host<E>> {
+        let storage = Storage::open(&dir.join(STATE_DIR))?;
+        let height = storage.height()?.ok_or(Error::Unfounded)?;
+        let protocol =
+            protocol::Protocol::recover(&View::new(&storage, Vec::new()), height, proof.as_ref())?;
+        let programs = programs_in(&storage)?;
+        let dropped = dropped_in(&storage)?;
+        let worker = context.child("code").dedicated();
+        let at_close = proof
+            .as_ref()
+            .and_then(|proof| proof.settlement())
+            .is_some_and(|point| point.close == height);
+        let opening = Store::open(context, name, storage.clone(), programs);
+        let load = |protocol| {
+            worker.spawn({
+                let storage = storage.clone();
+                let (blobs, images) = (dir.join(BLOBS_DIR), dir.join(IMAGES_DIR));
+                move |_| async move {
+                    let blobs = Blobs::open(&blobs)?;
+                    let loaded =
+                        loaded(&View::new(&storage, Vec::new()), &blobs, &images, &protocol)?;
+                    Ok::<_, Error>((blobs, loaded, protocol))
+                }
+            })
+        };
+        let reconciled = async {
+            let mut store = opening.await?;
+            for program in &dropped {
+                store.remove_program(program).await?;
+            }
+            Ok::<_, Error>(store)
+        };
+        let view = View::new(&storage, Vec::new());
+        let (store, code) = if at_close {
+            let store = reconciled.await?;
+            protocol.reconcile(&view, height, || Ok(light::roots::root(&store.roots()?).0))?;
+            (store, load(protocol).await)
+        } else {
+            protocol.reconcile(&view, height, || Err(Error::ProtocolHistory))?;
+            let code = load(protocol);
+            let store = reconciled.await;
+            let code = code.await;
+            (store?, code)
+        };
+        let (blobs, loaded, protocol) = code.map_err(Error::Unloaded)??;
+        Host::assemble(store, blobs, loaded, protocol)
+    }
+
+    pub async fn branch(
+        &self,
+        context: E,
+        dir: &Path,
+        network: &str,
+        parent: protocol::Recovery,
+    ) -> Result<()> {
+        if self.network.as_slice() == network.as_bytes() {
             return Err(Error::Unrenamed(network.to_owned()));
         }
+        let proof = parent.verify()?;
+        let record = parent.branch(
+            self.network.clone(),
+            self.tip()?,
+            self.root()?.0,
+            network.to_owned(),
+            self.schedule(),
+        )?;
+        let branch = record.fork.as_ref().ok_or(Error::ProtocolHistory)?;
+        self.store
+            .storage()
+            .fork_to(&dir.join(STATE_DIR), network)?;
+        self.blobs.link(&dir.join(BLOBS_DIR))?;
+        let host = Host::recover(context, network, dir, Some(proof.copied_rows())).await?;
+        if host.tip()? != branch.tip || host.schedule() != self.schedule() {
+            return Err(Error::ProtocolHistory);
+        }
+        record.install(dir)?;
+        host.rename_fork(network, branch.hash).await?;
+        Ok(())
+    }
+
+    async fn rename_fork(self, network: &str, fork: [u8; 32]) -> Result<Host<E>> {
+        let mut host = self;
         let parent = host.parent.clone().unwrap_or_else(|| host.network.clone());
         let tip = host.tip()?;
         let mut overlay = Overlay::default();
         overlay.set(NETWORK, namespace::ID.to_vec(), network.as_bytes().to_vec());
         overlay.set(NETWORK, namespace::PARENT.to_vec(), parent.clone());
-        let namespace::Activations {
-            layout_from,
-            reads_from,
-            preparation_responder,
-            read_responder,
-            measured_depth_from,
-            counted_depth_from,
-            renamed_from,
-            carrier_from,
-            kernel_from,
-            follows_from,
-            calls_follow_from,
-        } = namespace::Activations::of(network.as_bytes(), Some(parent.as_slice()));
-        host.layout_from = layout_from;
-        host.reads_from = reads_from;
-        host.preparation_responder = preparation_responder;
-        host.read_responder = read_responder;
-        host.measured_depth_from = measured_depth_from;
-        host.renamed_from = renamed_from;
-        host.carrier_from = carrier_from;
-        host.kernel_from = kernel_from;
-        host.loaded.count_depth_from(counted_depth_from);
-        host.loaded.follow_from(follows_from, calls_follow_from);
+        overlay.set(NETWORK, namespace::FORK.to_vec(), fork.to_vec());
         host.network = network.as_bytes().to_vec();
         host.parent = Some(parent);
         host.commit(
@@ -843,7 +894,7 @@ where
         adoption: &mut state::Adoption,
     ) -> Result<Host<E>> {
         let parts = Parts::open(dir)?;
-        Host::adopt_over(context, name, parts, height, commitments, adoption).await
+        Host::adopt_over(context, name, parts, height, commitments, adoption, None).await
     }
 
     pub async fn adopt_over(
@@ -853,11 +904,15 @@ where
         height: u64,
         commitments: BTreeMap<ProgramId, Commitment<E>>,
         adoption: &mut state::Adoption,
+        proof: Option<&protocol::Verified>,
     ) -> Result<Host<E>> {
         let store =
             Store::adopt_from(context, name, parts.storage, height, commitments, adoption).await?;
-        let loaded = loaded(&store.view(Vec::new()), &parts.blobs, &parts.images)?;
-        Host::assemble(store, parts.blobs, loaded)
+        let view = store.view(Vec::new());
+        let protocol = protocol::Protocol::recover(&view, height, proof)?;
+        protocol.reconcile(&view, height, || Ok(light::roots::root(&store.roots()?).0))?;
+        let loaded = loaded(&view, &parts.blobs, &parts.images, &protocol)?;
+        Host::assemble(store, parts.blobs, loaded, protocol)
     }
 
     pub async fn release(&mut self) -> Result<(Parts, state::Adoption)> {
@@ -874,7 +929,12 @@ where
         Ok((parts, adoption))
     }
 
-    fn assemble(store: Store<E>, blobs: Blobs, loaded: Loaded) -> Result<Host<E>> {
+    fn assemble(
+        store: Store<E>,
+        blobs: Blobs,
+        loaded: Loaded,
+        protocol: protocol::Protocol,
+    ) -> Result<Host<E>> {
         let founded = store.height()?.is_some();
         if !founded {
             return Err(Error::Unfounded);
@@ -894,9 +954,10 @@ where
             kernel_from,
             follows_from: _,
             calls_follow_from: _,
-        } = namespace::Activations::of(&network, parent.as_deref());
+        } = protocol.activations()?;
         let tidier = tidier_of(&store, &blobs)?;
         let host = Host {
+            protocol,
             store,
             blobs,
             tidier,
@@ -992,8 +1053,8 @@ where
             recorder: self.reading.as_ref(),
             layout_from: self.layout_from,
             reads_from: self.reads_from,
-            preparation_responder: self.preparation_responder,
-            read_responder: self.read_responder,
+            preparation_responder: self.preparation_responder.clone(),
+            read_responder: self.read_responder.clone(),
             measured_depth_from: self.measured_depth_from,
             carrier_from: self.carrier_from,
             kernel_from: self.kernel_from,
@@ -1043,10 +1104,11 @@ where
             network: self.network.clone(),
             roles: self.roles.clone(),
             preconfirmed: Arc::default(),
+            schedule: self.protocol.schedule,
             layout_from: self.layout_from,
             reads_from: self.reads_from,
-            preparation_responder: self.preparation_responder,
-            read_responder: self.read_responder,
+            preparation_responder: self.preparation_responder.clone(),
+            read_responder: self.read_responder.clone(),
             measured_depth_from: self.measured_depth_from,
             carrier_from: self.carrier_from,
             kernel_from: self.kernel_from,
@@ -1239,6 +1301,14 @@ where
         abi::decode(&bytes).map_err(corrupt)
     }
 
+    pub fn genesis(&self) -> [u8; 32] {
+        self.protocol.genesis
+    }
+
+    pub fn schedule(&self) -> protocol::Schedule {
+        self.protocol.schedule
+    }
+
     pub async fn apply(&mut self, block: Block) -> Result<Applied> {
         let started = self.store.clock().current();
         self.clock.take();
@@ -1250,6 +1320,7 @@ where
                 got: block.height,
             });
         }
+        self.protocol.schedule.execution(block.height)?;
         self.ready()?;
         let mut overlay = Overlay::default();
         let mut stage = Stage::default();
@@ -1382,6 +1453,10 @@ where
         };
         let applied = applied?;
         self.settled = settled.after(&applied.writes);
+        let view = self.store.view(Vec::new());
+        self.protocol.advance(&view, block.height, ends_an_epoch)?;
+        self.protocol
+            .reconcile(&view, block.height, || Ok(self.root()?.0))?;
         self.unlink(&applied.writes, block.height);
         self.spent.releasing = self
             .store
@@ -3426,10 +3501,13 @@ fn network_of(view: &View<'_>) -> Result<Vec<u8>> {
         .ok_or_else(|| Error::Corrupt("the network records no id".into()))
 }
 
-fn loaded(view: &View<'_>, blobs: &Blobs, images: &Path) -> Result<Loaded> {
-    let network = network_of(view)?;
-    let parent = view.get(NETWORK, namespace::PARENT)?;
-    let activations = namespace::Activations::of(&network, parent.as_deref());
+fn loaded(
+    view: &View<'_>,
+    blobs: &Blobs,
+    images: &Path,
+    protocol: &protocol::Protocol,
+) -> Result<Loaded> {
+    let activations = protocol.activations()?;
     let mut loaded = Loaded::new(
         limits_of(view)?,
         None,

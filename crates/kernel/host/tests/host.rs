@@ -1709,7 +1709,7 @@ fn a_frame_as_deep_as_a_merge_notice_that_asks_a_model_applies() {
 }
 
 #[test]
-fn duckpond_nests_eight_deep_until_a_roll_announces_its_measured_depth() {
+fn a_new_founding_uses_measured_depth_regardless_of_its_name() {
     deterministic::Runner::default().start(|context| async move {
         let dir = tempfile::tempdir().unwrap();
         let genesis = Genesis {
@@ -1729,8 +1729,8 @@ fn duckpond_nests_eight_deep_until_a_roll_announces_its_measured_depth() {
             .unwrap();
         let (depth, _) = innermost(&applied.submissions[0]);
         assert_eq!(depth, 8);
-        let refusal = rejected(&applied.submissions[1]);
-        assert_eq!(refusal.sentence, "messages nest deeper than 8");
+        output(&applied.submissions[1]);
+        assert_eq!(innermost(&applied.submissions[1]).0, 9);
     });
 }
 

@@ -11,10 +11,12 @@ use std::time::Duration;
 
 use abi::{BlobId, ProgramId, Refusal, reason};
 use commonware_consensus::simplex::scheme::ed25519::Scheme;
+use commonware_cryptography::{Hasher as _, Sha256};
 use commonware_parallel::Sequential;
 use commonware_storage::qmdb::sync;
 use consensus::{Certificate, validators_of};
 use futures::{Stream, StreamExt as _};
+use host::protocol::Recovery;
 use node::{Digest, Node, Synced};
 use state::{Adoption, Commitment, SyncFailure, SyncTarget, commitment_name};
 
@@ -75,6 +77,8 @@ pub enum Error {
     Blobs { asked: usize, answered: usize },
     #[error("blob {0:?} does not install: {1}")]
     Install(BlobId, Box<dyn std::error::Error + Send + Sync>),
+    #[error("the source's protocol record does not read whole")]
+    Rules,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -203,6 +207,7 @@ pub async fn join_with<E: Context, X: Exchange, P: Place>(
         &asking,
         None,
         placed,
+        None,
     )
     .await
 }
@@ -236,6 +241,7 @@ pub async fn readopt<E: Context, X: Exchange>(
     pause: Duration,
     exchange: X,
     past: u64,
+    recovery: Recovery,
 ) -> Result<Joined<E>> {
     let asking = Asking {
         context: context.child("ask"),
@@ -251,6 +257,7 @@ pub async fn readopt<E: Context, X: Exchange>(
         &asking,
         Some(past),
         None,
+        Some(recovery),
     )
     .await
 }
@@ -260,7 +267,14 @@ enum Over<'a> {
     Parts(host::Parts),
 }
 
-impl Over<'_> {
+impl<'a> Over<'a> {
+    fn dir(&self) -> Option<&'a Path> {
+        match self {
+            Over::Dir(dir) => Some(*dir),
+            Over::Parts(_) => None,
+        }
+    }
+
     fn opened(&mut self) -> Result<host::Parts> {
         let parts = match self {
             Over::Dir(dir) => {
@@ -272,6 +286,38 @@ impl Over<'_> {
         *self = Over::Parts(parts.clone());
         Ok(parts)
     }
+}
+
+async fn recorded<E: Context, X: Exchange>(
+    dir: Option<&Path>,
+    asking: &Asking<E, X>,
+) -> Result<Recovery> {
+    if let Some(dir) = dir.filter(|dir| Recovery::installed(dir)) {
+        return Ok(Recovery::read(dir)?);
+    }
+    let mut record = Vec::new();
+    let mut named = None;
+    loop {
+        let at = record.len() as u64;
+        let (hash, bytes, next) = match asking.ask(Request::Rules { at }).await? {
+            Response::Rules { hash, bytes, next } => (hash, bytes, next),
+            Response::Refused(refusal) => return Err(Error::Refused(refusal)),
+            other => return Err(Error::Answer(Box::new(other))),
+        };
+        if *named.get_or_insert(hash) != hash {
+            return Err(Error::Rules);
+        }
+        record.extend_from_slice(&bytes);
+        match next {
+            None => break,
+            Some(next) if !bytes.is_empty() && next == record.len() as u64 => {}
+            Some(_) => return Err(Error::Rules),
+        }
+    }
+    if named != Some(Sha256::hash(&[record.as_slice()]).0) {
+        return Err(Error::Rules);
+    }
+    abi::decode(&record).map_err(|_| Error::Rules)
 }
 
 fn emptied(state: &Path) -> Result<()> {
@@ -291,7 +337,13 @@ async fn adopting<E: Context, X: Exchange>(
     asking: &Asking<E, X>,
     past: Option<u64>,
     mut placed: Option<Placed<E>>,
+    recovery: Option<Recovery>,
 ) -> Result<Joined<E>> {
+    let dir = over.dir();
+    let recovery = match recovery {
+        Some(recovery) => recovery,
+        None => recorded(dir, asking).await?,
+    };
     let mut retargets: u64 = 0;
     let mut fetched = BTreeSet::new();
     loop {
@@ -309,6 +361,7 @@ async fn adopting<E: Context, X: Exchange>(
             over.opened()?,
             synced,
             &mut adoption,
+            recovery.clone(),
         )
         .await?;
         let state_names_this_network = node.network() == network;
@@ -331,6 +384,9 @@ async fn adopting<E: Context, X: Exchange>(
         let Some(&blob) = unserved.first() else {
             if retargets > 0 {
                 node.host().drop_unnamed(&fetched, node.now()).await?;
+            }
+            if let Some(dir) = dir {
+                recovery.install(dir)?;
             }
             return Ok(Joined {
                 node,

@@ -1,7 +1,6 @@
 //! One session this node leads: it rebuilds the state its commits end at, commits any voided
 //! range again, then serves the room on the relay, running each input as the next tick and
 //! committing each period, until the room's code moves and the next lead runs the new code.
-use crate::DescriptorChain as _;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Instant;
@@ -14,7 +13,7 @@ use abi::session::{
 };
 use abi::{BlobId, Origin, ProgramId, Root};
 use bytes::Bytes;
-use commonware_cryptography::{Digestible as _, Signer as _};
+use commonware_cryptography::Signer as _;
 use host::Layer;
 use keyscheme::KeyScheme;
 use live_wire::{Alias, Control, GroupHeader, Mode, RequestId, Start, Track};
@@ -22,7 +21,7 @@ use tokio::sync::watch;
 
 use super::process::Process;
 use super::{TARGET, ask, submit};
-use crate::live::{Inbound, Local, Network, Out};
+use crate::live::{Inbound, Local, Out};
 use crate::{Context, Daemon, Error, Result};
 
 const STATE: RequestId = 1;
@@ -166,10 +165,7 @@ impl<E: Context> Leader<E> {
             local: daemon.live.open_local(account),
             namespace: format!(
                 "{}/{}/{}",
-                Network::chain_id(
-                    &daemon.descriptor.network,
-                    &daemon.descriptor.genesis_block().digest().0
-                ),
+                daemon.live.chain_id(),
                 session.program,
                 session.room
             ),

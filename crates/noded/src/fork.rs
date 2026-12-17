@@ -24,21 +24,20 @@ pub struct Forked {
 pub async fn fork<E: Context>(mut context: E, from: &Workspace, to: &Workspace) -> Result<Forked> {
     to.own_keys_only()?;
     let descriptor = from.descriptor()?;
-    let storage =
-        state::Storage::open(&from.dir().join(host::STATE_DIR)).map_err(host::Error::from)?;
-    let height = storage
-        .height()
-        .map_err(host::Error::from)?
-        .ok_or(host::Error::Unfounded)?;
+    let parent = host::protocol::Recovery::read(from.dir())?;
+    let host = host::Host::recover(
+        context.child("parent"),
+        &descriptor.network,
+        from.dir(),
+        Some(parent.verify()?),
+    )
+    .await?;
+    let height = host.height()?;
     let nonce = rand_core::Rng::next_u64(&mut context);
     let network = format!("{}-fork-{height}-{nonce:016x}", descriptor.network);
     std::fs::create_dir_all(to.dir())?;
-    storage
-        .fork_to(&to.dir().join(host::STATE_DIR), &network)
-        .map_err(host::Error::from)?;
-    drop(storage);
-    blob::Blobs::open(&from.dir().join(host::BLOBS_DIR))?.link(&to.dir().join(host::BLOBS_DIR))?;
-    drop(host::Host::fork(context.child("host"), to.dir(), &network).await?);
+    host.branch(context.child("host"), to.dir(), &network, parent)
+        .await?;
     to.identity_or_create(&mut context)?;
     to.write_descriptor(&Descriptor {
         network: network.clone(),

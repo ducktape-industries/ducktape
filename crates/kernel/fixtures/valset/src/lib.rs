@@ -171,7 +171,8 @@ mod program {
         }
 
         fn init(ctx: &mut Execute, _env: &Env, params: &[u8]) -> Result<(), Refusal> {
-            let genesis: Genesis = abi::decode(params)?;
+            let (genesis, founding): (Genesis, ([u8; 32], u64, u64)) = abi::decode(params)?;
+            ctx.set(b"protocol/start", abi::encode(&(0u8, founding)));
             ctx.set(VALIDATORS, abi::encode(&genesis.validators));
             ctx.set(QUERIES, abi::encode(&genesis.queries));
             Ok(())

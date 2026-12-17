@@ -217,7 +217,7 @@ fn founded(founder: Option<&[u8]>, program: &Program) -> Option<Vec<u8>> {
         key,
     };
     Some(abi::encode(&identity_contract::Genesis {
-        founder: Some(founder),
+        founder: identity_contract::Founding::Key(founder),
     }))
 }
 
@@ -300,7 +300,7 @@ mod tests {
             |roles: &str| genesis_of(&FILE.replace("HOOKS", &founder).replace("ROLES", roles));
         let identity = founded("roles = [\"identity\"]\n");
         let expected = identity_contract::Genesis {
-            founder: Some(identity_contract::Founder {
+            founder: identity_contract::Founding::Key(identity_contract::Founder {
                 scheme: abi::Scheme::Ed25519,
                 key: vec![0x11; 32],
             }),

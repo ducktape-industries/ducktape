@@ -1,4 +1,3 @@
-use crate::DescriptorChain as _;
 use node_client::{Keepalive, seats, valset_answer};
 use std::future::Future;
 use std::net::SocketAddr;
@@ -608,9 +607,12 @@ async fn start<E: Context>(
         Some(cpus) => cpus.clone(),
         None => crate::cores::usable()?,
     };
+    let history = History::open(&workspace.dir().join(crate::history::DIR))?;
+    history.adopt_protocol(&descriptor, workspace.dir())?;
     let mut node = opened(&context, workspace, &descriptor, rpc_cpus.clone()).await?;
     node.meter_queries(load.query_fuel.map(NonZeroU64::get));
     crate::roll::admits(workspace.stamp()?, node.tip()?.height)?;
+    node.host().schedule().execution(node.host().source().next_height()?)?;
     let solo = node.host().parent().is_some();
     if solo {
         loopback_only(&listeners)?;
@@ -620,8 +622,6 @@ async fn start<E: Context>(
         epoch_length: node.epoch_length()?,
         cadence,
     };
-    let history_dir = workspace.dir().join(crate::history::DIR);
-    let history = History::open(&history_dir)?;
     let seated = recorded_epochs(&node)?;
     let tip = node.tip()?;
     let root = node.host().root()?;
@@ -714,11 +714,8 @@ async fn start<E: Context>(
     let live = live::Relay::start(
         context.child("live"),
         live::Network {
-            id: live::Network::chain_id(
-                &descriptor.network,
-                &descriptor.genesis_block().digest().0,
-            ),
-            genesis: descriptor.genesis_block().digest().0,
+            id: live::Network::chain_id(&descriptor.network, &node.host().genesis()),
+            genesis: node.host().genesis(),
             identity: identity_role,
             crosspond: node.host().role(role::CROSSPOND).ok().cloned(),
         },
@@ -770,11 +767,15 @@ async fn start<E: Context>(
     )?;
     let (inbox, deliveries) = mpsc::unbounded();
     let (finalized, known) = watch::channel(tip.height);
-    let settling = Arc::new(crate::settling::Settling::new(node::Settled {
-        height: tip.height,
-        root: root.0,
-    }));
+    let settling = Arc::new(crate::settling::Settling::new(
+        node::Settled {
+            height: tip.height,
+            root: root.0,
+        },
+        node.host().schedule(),
+    ));
     let chain = Participant {
+        epoch_length: network.epoch_length,
         pool: pooling.clone(),
         inbox: inbox.clone(),
         finalized: Arc::new(finalized),
@@ -1325,6 +1326,7 @@ fn recorded_epochs<E: Context>(
 }
 
 pub struct Participant<E: Context> {
+    epoch_length: u64,
     pool: Pooling<E>,
     inbox: mpsc::UnboundedSender<Delivery>,
     finalized: Arc<watch::Sender<u64>>,
@@ -1336,6 +1338,7 @@ impl<E: Context> Clone for Participant<E> {
     fn clone(&self) -> Participant<E> {
         Participant {
             pool: self.pool.clone(),
+            epoch_length: self.epoch_length,
             inbox: self.inbox.clone(),
             finalized: self.finalized.clone(),
             history: self.history.clone(),
@@ -1345,6 +1348,12 @@ impl<E: Context> Clone for Participant<E> {
 }
 
 impl<E: Context> Chain for Participant<E> {
+    fn supports(&self, height: u64) -> impl std::future::Future<Output = bool> + Send {
+        let settling = self.settling.clone();
+        let epoch_length = self.epoch_length;
+        async move { settling.supports(height, epoch_length).await }
+    }
+
     async fn propose(
         &mut self,
         parent: Arc<Block>,
@@ -2046,6 +2055,7 @@ async fn holding<E: Context>(writing: &mut Writing<E>, block: &Block) -> Result<
             Raced::Done(ahead) => ahead?,
             Raced::Held(held) => return Ok(held),
         }
+        let recovery = writing.node.recovery().clone();
         let (parts, adoption) = writing.node.release().await?;
         writing.unmarked = Some(past);
         let adopting = Box::pin(statesync::readopt(
@@ -2057,6 +2067,7 @@ async fn holding<E: Context>(writing: &mut Writing<E>, block: &Block) -> Result<
             pause,
             crate::exchange::Synced(source.clone()),
             past,
+            recovery,
         ));
         let joined = match racing(writing, adopting).await {
             Raced::Done(joined) => joined?,
@@ -2156,10 +2167,13 @@ async fn readopted<E: Context>(
         reseat_halo(&daemon, node, tip.height).await;
     }
     published(node, &daemon, Some(anchor.clone()));
-    daemon.settling.adopted(node::Settled {
-        height: tip.height,
-        root: node.host().root()?.0,
-    });
+    daemon.settling.adopted(
+        node::Settled {
+            height: tip.height,
+            root: node.host().root()?.0,
+        },
+        node.host().schedule(),
+    );
     daemon.tips.send_replace(tip.height);
     daemon.readopted(head, tip.height).await;
     daemon.blobs.readopted(tip.height, bundles(node)?)?;
@@ -2344,6 +2358,7 @@ async fn applied<E: Context>(
             root: node.host().root()?.0,
         },
         floor,
+        node.host().schedule(),
     );
     phases.publishing = lap.lap();
     let (wrote, in_history) = match sequenced {
@@ -2394,6 +2409,7 @@ async fn applied<E: Context>(
         }
         phases.receipting = lap.lap();
     }
+    node.host().schedule().execution(node.host().source().next_height()?)?;
     if !opens_an_epoch {
         daemon.pool.offer(Offer::Due);
         phases.seating = lap.lap();

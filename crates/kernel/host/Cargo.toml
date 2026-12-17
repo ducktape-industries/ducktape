@@ -8,6 +8,7 @@ abi = { workspace = true }
 async-trait = { workspace = true }
 blob = { workspace = true, features = ["store"] }
 borsh = { workspace = true }
+chain-frame = { workspace = true }
 commonware-codec = { workspace = true }
 commonware-cryptography = { workspace = true }
 commonware-runtime = { workspace = true }
@@ -18,6 +19,7 @@ runtime = { workspace = true }
 session = { workspace = true }
 sha2 = { workspace = true }
 state = { workspace = true }
+valset-contract = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 

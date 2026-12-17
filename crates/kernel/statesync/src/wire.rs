@@ -20,6 +20,9 @@ pub enum Request {
         hold: u64,
         program: ProgramId,
     },
+    Rules {
+        at: u64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, BorshSerialize, BorshDeserialize)]
@@ -29,6 +32,11 @@ pub enum Response {
     Refused(Refusal),
     /// A release was taken; one naming no live hold changes nothing.
     Released,
+    Rules {
+        hash: [u8; 32],
+        bytes: Vec<u8>,
+        next: Option<u64>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]

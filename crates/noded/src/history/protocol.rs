@@ -1,5 +1,6 @@
 //! The first imported protocol is a single decision outside the rolling history window.
 //! Prove its immutable row at the close, then seal it with exactly the next block.
+use std::path::Path;
 use std::sync::Arc;
 
 use abi::{ProgramId, role};
@@ -10,6 +11,7 @@ use commonware_cryptography::Digestible as _;
 use consensus::{Certificate, MarshalMailbox, Network};
 use fluent31::WriteBatch;
 use host::Layer;
+use host::protocol::{Authority, Origin, Recovery, RulesBundle};
 use node::{Block, Node};
 use state::Serving;
 use valset_contract::protocol::{START, Start, after_opening};
@@ -149,6 +151,10 @@ fn unbuilt(error: crosspond::Unbuilt) -> Error {
     Error::Corrupt(format!(
         "could not retain the first protocol decision: {error}"
     ))
+}
+
+fn unsealed() -> Error {
+    Error::Corrupt("the sealed first protocol decision is not this workspace's ledger's".into())
 }
 
 impl Waiting {
@@ -293,6 +299,54 @@ impl History {
             kept.db.write(batch)
         })
         .await??;
+        Ok(())
+    }
+
+    pub(crate) fn adopt_protocol(&self, descriptor: &Descriptor, dir: &Path) -> Result<()> {
+        if Recovery::installed(dir) {
+            return Ok(());
+        }
+        let Some(bytes) = self.db.get(SEALED)? else {
+            return Ok(());
+        };
+        let (at, proof): (ProtocolAt, ProtocolProof) =
+            abi::decode(&bytes).map_err(Error::Decode)?;
+        let [
+            light::Proven {
+                found: light::Found::Written { value, .. },
+                ..
+            },
+        ] = proof.proved.rows.as_slice()
+        else {
+            return Err(unsealed());
+        };
+        let start: Start = abi::decode(value).map_err(Error::Decode)?;
+        let epoch_length = start.founding().epoch_length;
+        let sealed_here =
+            at.network == descriptor.network && target(&start, epoch_length).as_ref() == Some(&at);
+        if !sealed_here {
+            return Err(unsealed());
+        }
+        let origin = Origin {
+            trust: light::Trust {
+                network: at.network,
+                epoch_length,
+                epoch: at.opening / epoch_length,
+                validators: proof.proved.header.validators.clone(),
+            },
+            time: descriptor.time,
+            genesis: at.genesis,
+            place: proof.place,
+        };
+        let record = Recovery {
+            authority: Authority::First(origin),
+            bundle: RulesBundle::Imported {
+                links: Vec::new(),
+                proved: Box::new(proof.proved),
+            },
+            fork: None,
+        };
+        record.install(dir).map_err(node::Error::from)?;
         Ok(())
     }
 

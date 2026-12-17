@@ -11,6 +11,7 @@ pub use abi::BLOCK_BYTES;
 const ENVELOPE_BYTES: usize = 1 << 17;
 pub const MESSAGE_BYTES: u32 = (BLOCK_BYTES + ENVELOPE_BYTES) as u32;
 const SETTLED: &[u8] = b"\xffducktape:settled";
+const FOUNDING: &[u8] = b"\xffducktape:founding";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settled {
@@ -64,6 +65,15 @@ impl Block {
             time,
             frames: Vec::new(),
         }
+    }
+
+    pub fn founded(network: &[u8], time: u64, version: u64, epoch_length: u64) -> Block {
+        let mut block = Self::genesis(network, time);
+        let body = abi::encode(&(version, epoch_length));
+        let digest = Sha256::hash(&[&body]);
+        let frame = [FOUNDING, &version.to_le_bytes(), &digest.0].concat();
+        block.frames.push(Bytes::from(frame));
+        block
     }
 
     pub fn next(parent: Tip, time: u64, frames: Vec<Vec<u8>>) -> Block {

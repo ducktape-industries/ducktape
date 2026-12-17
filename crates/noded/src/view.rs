@@ -2,7 +2,6 @@
 // status encoded once, its commitments' sync readers and anchor, and the pool's preconfirmed layer.
 // The writer and the pool publish fresh ones by swap; every reader loads the newest without waiting.
 
-use crate::DescriptorChain as _;
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
@@ -10,7 +9,6 @@ use arc_swap::{ArcSwap, ArcSwapOption};
 
 use abi::{BlobId, ProgramId, Refusal};
 use bytes::Bytes;
-use commonware_cryptography::Digestible as _;
 use consensus::Network;
 use host::{Layer, Snapshot, Source, Tip};
 use node::Node;
@@ -59,7 +57,7 @@ impl<E: Context> View<E> {
             epoch: facts.network.epoch_after(tip.height),
             identity: facts.identity.to_vec(),
             contract: NODE_CONTRACT,
-            genesis: facts.descriptor.genesis_block().digest().0,
+            genesis: node.host().genesis(),
             roles: source.roles().clone(),
         };
         Ok(View {

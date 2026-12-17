@@ -1,3 +1,5 @@
+mod reader;
+
 use super::*;
 use commonware_consensus::simplex::scheme::ed25519::Scheme;
 use commonware_consensus::simplex::types::{Finalization, Finalize, Proposal};
@@ -189,6 +191,7 @@ fn only_the_signed_child_releases_the_written_proof_and_pruning_cannot_replace_i
         let kept = History::open(&file).unwrap();
         let answer = kept.protocol_at(at.clone()).await.unwrap().unwrap();
         assert_eq!(answer.place, PLACE);
+        reader::check(&answer, &trust, &block);
         let (_, accepted) = trust.read(PLACE, &answer.proved).unwrap();
         assert_eq!((accepted.height, accepted.block), (at.close, at.opening));
         let [row] = answer.proved.rows.as_slice() else {
@@ -216,5 +219,31 @@ fn only_the_signed_child_releases_the_written_proof_and_pruning_cannot_replace_i
         ] {
             assert!(kept.protocol_at(other).await.unwrap().is_none());
         }
+        let descriptor = Descriptor {
+            network: NETWORK.into(),
+            time: 0,
+            block_time_ms: 1,
+        };
+        let elsewhere = path.join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let founded_later = Descriptor {
+            time: 1,
+            ..descriptor.clone()
+        };
+        assert!(kept.adopt_protocol(&founded_later, &elsewhere).is_err());
+        let renamed = Descriptor {
+            network: "other".into(),
+            ..descriptor.clone()
+        };
+        assert!(kept.adopt_protocol(&renamed, &elsewhere).is_err());
+        assert!(!Recovery::installed(&elsewhere));
+        kept.adopt_protocol(&descriptor, &path).unwrap();
+        let adopted = Recovery::read(&path).unwrap().verify().unwrap();
+        assert_eq!(adopted.start(), &start);
+        assert_eq!(adopted.settlement().unwrap().close, at.close);
+        let unstamped_dir = path.join("no-proof");
+        std::fs::create_dir(&unstamped_dir).unwrap();
+        other.adopt_protocol(&descriptor, &unstamped_dir).unwrap();
+        assert!(!Recovery::installed(&unstamped_dir));
     });
 }

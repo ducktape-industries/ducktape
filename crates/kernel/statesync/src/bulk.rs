@@ -10,6 +10,8 @@ use futures::{FutureExt as _, Stream, StreamExt as _};
 use node::{Node, Synced};
 use state::{Adoption, Commitment, Op, SyncTarget, commitment_name};
 
+use host::protocol::Recovery;
+
 use crate::lane::{Checked, Closing, Piece, Trusted};
 use crate::{
     Asking, Context, Ending, Error, Exchange, Failure, Fault as _, Joined, Joining, Over, Result,
@@ -51,6 +53,7 @@ pub async fn bulk_join<E: Context, X: Bulk>(
         pause,
         source,
         None,
+        None,
     )
     .await
 }
@@ -65,6 +68,7 @@ pub async fn bulk_readopt<E: Context, X: Bulk>(
     pause: Duration,
     source: X,
     past: u64,
+    recovery: Recovery,
 ) -> Result<Joined<E>> {
     adopting(
         context,
@@ -75,6 +79,7 @@ pub async fn bulk_readopt<E: Context, X: Bulk>(
         pause,
         source,
         Some(past),
+        Some(recovery),
     )
     .await
 }
@@ -89,11 +94,17 @@ async fn adopting<E: Context, X: Bulk>(
     pause: Duration,
     source: X,
     mut past: Option<u64>,
+    recovery: Option<Recovery>,
 ) -> Result<Joined<E>> {
     let asking = Asking {
         context: context.child("ask"),
         exchange: source,
         pause,
+    };
+    let dir = over.dir();
+    let recovery = match recovery {
+        Some(recovery) => recovery,
+        None => crate::recorded(dir, &asking).await?,
     };
     let mut fetched = BTreeSet::new();
     let mut complete = BTreeMap::new();
@@ -110,6 +121,7 @@ async fn adopting<E: Context, X: Bulk>(
             over.opened()?,
             synced,
             &mut adoption,
+            recovery.clone(),
         )
         .await?;
         let same_network = node.network() == trusted.network;
@@ -132,6 +144,9 @@ async fn adopting<E: Context, X: Bulk>(
         let unserved = crate::installed(&asking, code, &mut joining).await?;
         if unserved.is_empty() {
             node.host().drop_unnamed(&fetched, node.now()).await?;
+            if let Some(dir) = dir {
+                recovery.install(dir)?;
+            }
             let closing = checked.into_closing();
             return Ok(Joined {
                 node,

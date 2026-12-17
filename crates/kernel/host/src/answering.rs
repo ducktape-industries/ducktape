@@ -85,7 +85,7 @@ fn seated(view: &View<'_>, height: u64) -> Result<Option<Seated>> {
 
 fn responder(
     view: &View<'_>,
-    pin: Option<namespace::Responder>,
+    pin: Option<&namespace::Responder>,
     id: Ticket,
     made: u64,
     height: u64,
@@ -133,8 +133,8 @@ fn reseats(slots: &Slots) -> bool {
 }
 
 impl Seated {
-    fn assigned(&self, pin: Option<namespace::Responder>, id: Ticket, made: u64) -> Option<&[u8]> {
-        match pin.filter(|pin| made >= pin.from) {
+    fn assigned(&self, pin: Option<&namespace::Responder>, id: Ticket, made: u64) -> Option<&[u8]> {
+        match pin.filter(|pin| pin.applies(made)) {
             Some(pin) => self
                 .keys
                 .iter()
@@ -152,11 +152,12 @@ impl Responders {
     }
 
     pub fn reader(&self, id: Ticket, made: u64) -> Option<&[u8]> {
-        self.seated.assigned(self.read_pin, id, made)
+        self.seated.assigned(self.read_pin.as_ref(), id, made)
     }
 
     pub fn preparer(&self, id: Ticket, made: u64) -> Option<&[u8]> {
-        self.seated.assigned(self.preparation_pin, id, made)
+        self.seated
+            .assigned(self.preparation_pin.as_ref(), id, made)
     }
 }
 
@@ -234,8 +235,8 @@ where
         let seated = seated(&view, height)?;
         Ok(seated.map(|seated| Responders {
             seated,
-            read_pin: self.read_responder,
-            preparation_pin: self.preparation_responder,
+            read_pin: self.read_responder.clone(),
+            preparation_pin: self.preparation_responder.clone(),
         }))
     }
 
@@ -292,7 +293,7 @@ where
         };
         let unserved = {
             let view = self.committed.view(vec![&*overlay]);
-            responder(&view, self.read_responder, ticket, height, height)?.is_none()
+            responder(&view, self.read_responder.as_ref(), ticket, height, height)?.is_none()
         };
         if unserved {
             return Ok(Run::finished(refused(reads::unserved())));
@@ -354,7 +355,9 @@ where
             let view = self.committed.view(vec![&*overlay]);
             let open = row(&view, id)?;
             let member = match &open {
-                Some(open) => responder(&view, self.read_responder, id, open.made, height)?,
+                Some(open) => {
+                    responder(&view, self.read_responder.as_ref(), id, open.made, height)?
+                }
                 None => None,
             };
             (open, member)

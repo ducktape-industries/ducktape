@@ -29,45 +29,29 @@ pub const ON: &[u8] = b"on/";
 pub const INDEXED_AT: &[u8] = b"indexed_at";
 pub const PLACES: &[u8] = b"place/";
 pub const PARENT: &[u8] = b"parent";
+pub const FORK: &[u8] = b"protocol/fork";
 pub const READ_ROWS: &[u8] = b"read/";
 pub const PREPARATION_ROWS: &[u8] = b"prepare/";
 pub const READS_DUE: &[u8] = b"read-due/";
 pub const EPOCHS: &[u8] = b"epoch/";
 
-const UNANNOUNCED: Option<u64> = None;
-const LAYOUT_FROM: [(&[u8], Option<u64>); 2] =
-    [(b"duckpond", Some(905000)), (b"sealpond", UNANNOUNCED)];
-const READS_FROM: [(&[u8], Option<u64>); 2] =
-    [(b"duckpond", Some(553015)), (b"sealpond", Some(857000))];
-const MEASURED_DEPTH_FROM: [(&[u8], Option<u64>); 2] =
-    [(b"duckpond", Some(700000)), (b"sealpond", UNANNOUNCED)];
-const COUNTED_DEPTH_FROM: [(&[u8], Option<u64>); 2] =
-    [(b"duckpond", Some(1100000)), (b"sealpond", UNANNOUNCED)];
-const RENAMED_FROM: [(&[u8], Option<u64>); 2] =
-    [(b"duckpond", Some(1320000)), (b"sealpond", UNANNOUNCED)];
-const CARRIER_FROM: [(&[u8], Option<u64>); 2] =
-    [(b"duckpond", Some(2640000)), (b"sealpond", UNANNOUNCED)];
-const KERNEL_FROM: [(&[u8], Option<u64>); 2] =
-    [(b"duckpond", Some(2640000)), (b"sealpond", UNANNOUNCED)];
-const FOLLOWS_FROM: [(&[u8], Option<u64>); 2] =
-    [(b"duckpond", Some(4280000)), (b"sealpond", UNANNOUNCED)];
-const CALLS_FOLLOW_FROM: [(&[u8], Option<u64>); 2] =
-    [(b"duckpond", Some(4800000)), (b"sealpond", UNANNOUNCED)];
-const DUCKPOND_RESPONDER: &[u8] = &[
-    0x75, 0xbf, 0x26, 0x5d, 0x1e, 0x35, 0x10, 0x36, 0x77, 0xd0, 0x09, 0xf4, 0xfb, 0xba, 0x04, 0x01,
-    0x99, 0x6c, 0x43, 0x7f, 0x56, 0xe0, 0x48, 0x1b, 0x3a, 0x9f, 0x9c, 0x1e, 0x53, 0xaf, 0xe3, 0x7d,
-];
-const READ_RESPONDER_FROM: u64 = 763050;
 const HEIGHT_BYTES: usize = size_of::<u64>();
 const ID_BYTES: usize = size_of::<SubmissionId>();
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Responder {
     pub from: u64,
-    pub key: &'static [u8],
+    pub until: u64,
+    pub key: Vec<u8>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+impl Responder {
+    pub(crate) fn applies(&self, made: u64) -> bool {
+        (self.from..self.until).contains(&made)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Activations {
     pub layout_from: u64,
     pub reads_from: u64,
@@ -83,41 +67,25 @@ pub struct Activations {
 }
 
 impl Activations {
-    pub fn of(network: &[u8], parent: Option<&[u8]>) -> Activations {
-        let lineage = parent.unwrap_or(network);
-        Activations {
-            layout_from: announced(&LAYOUT_FROM, lineage),
-            reads_from: announced(&READS_FROM, lineage),
-            preparation_responder: match lineage {
-                b"duckpond" => Some(Responder {
-                    from: 563700,
-                    key: DUCKPOND_RESPONDER,
-                }),
-                _ => None,
-            },
-            read_responder: match lineage {
-                b"duckpond" => Some(Responder {
-                    from: READ_RESPONDER_FROM,
-                    key: DUCKPOND_RESPONDER,
-                }),
-                _ => None,
-            },
-            measured_depth_from: announced(&MEASURED_DEPTH_FROM, lineage),
-            counted_depth_from: announced(&COUNTED_DEPTH_FROM, lineage),
-            renamed_from: announced(&RENAMED_FROM, lineage),
-            carrier_from: announced(&CARRIER_FROM, lineage),
-            kernel_from: announced(&KERNEL_FROM, lineage),
-            follows_from: announced(&FOLLOWS_FROM, lineage),
-            calls_follow_from: announced(&CALLS_FOLLOW_FROM, lineage),
+    pub(crate) fn until(history: &crate::protocol::History, until: u64) -> Self {
+        let pin = |assignment: crate::protocol::Assignment| Responder {
+            from: assignment.from,
+            until,
+            key: assignment.key.to_vec(),
+        };
+        Self {
+            layout_from: history.layout.unwrap_or(until),
+            reads_from: history.reads.unwrap_or(until),
+            preparation_responder: history.preparation_responder.map(pin),
+            read_responder: history.read_responder.map(pin),
+            measured_depth_from: history.measured_depth.unwrap_or(until),
+            counted_depth_from: history.counted_depth.unwrap_or(until),
+            renamed_from: history.renamed.unwrap_or(until),
+            carrier_from: history.carrier.unwrap_or(until),
+            kernel_from: history.kernel.unwrap_or(until),
+            follows_from: history.follows.unwrap_or(until),
+            calls_follow_from: history.calls_follow.unwrap_or(until),
         }
-    }
-}
-
-fn announced(table: &[(&[u8], Option<u64>)], network: &[u8]) -> u64 {
-    match table.iter().find(|(named, _)| *named == network) {
-        Some((_, Some(height))) => *height,
-        Some((_, None)) => u64::MAX,
-        None => 0,
     }
 }
 

@@ -174,7 +174,8 @@ mod program {
                 | Op::Grants { .. }
                 | Op::Allow { .. }
                 | Op::Attach { .. }
-                | Op::PlacersOf { .. } => Err(lanes_only()),
+                | Op::PlacersOf { .. }
+                | Op::Unlist { .. } => Err(lanes_only()),
             }
         }
 

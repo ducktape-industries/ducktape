@@ -65,7 +65,7 @@ fixture_scheduler query: spent 21337 crossings [] verdict Ok(Err(Refusal { reaso
 fixture_session init: spent 20329 crossings [] verdict Ok(Ok(()))
 fixture_session execute: spent 19887 crossings [] verdict Ok(Err(Refusal { reason: "unsupported", sentence: "this program only runs a session" }))
 fixture_session query: spent 20329 crossings [] verdict Ok(Ok(()))
-fixture_valset init: spent 21383 crossings [] verdict Ok(Err(Refusal { reason: "protocol", sentence: "Unexpected length of input" }))
+fixture_valset init: spent 21422 crossings [] verdict Ok(Err(Refusal { reason: "protocol", sentence: "Unexpected length of input" }))
 fixture_valset execute: spent 25293 crossings [14940, 16684, 18424] verdict Ok(Err(Refusal { reason: "not_found", sentence: "the fixture valset holds no query policy" }))
 fixture_valset query: spent 25303 crossings [14937, 16678, 18415] verdict Ok(Err(Refusal { reason: "not_found", sentence: "the fixture valset holds no query policy" }))
 proposal mvp: loads
@@ -134,7 +134,7 @@ counted fixture_scheduler query: spent 27303 crossings [] verdict Ok(Err(Refusal
 counted fixture_session init: spent 25650 crossings [] verdict Ok(Ok(()))
 counted fixture_session execute: spent 25315 crossings [] verdict Ok(Err(Refusal { reason: "unsupported", sentence: "this program only runs a session" }))
 counted fixture_session query: spent 25650 crossings [] verdict Ok(Ok(()))
-counted fixture_valset init: spent 27361 crossings [] verdict Ok(Err(Refusal { reason: "protocol", sentence: "Unexpected length of input" }))
+counted fixture_valset init: spent 27412 crossings [] verdict Ok(Err(Refusal { reason: "protocol", sentence: "Unexpected length of input" }))
 counted fixture_valset execute: spent 32746 crossings [18441, 20840, 23235] verdict Ok(Err(Refusal { reason: "not_found", sentence: "the fixture valset holds no query policy" }))
 counted fixture_valset query: spent 32768 crossings [18446, 20842, 23234] verdict Ok(Err(Refusal { reason: "not_found", sentence: "the fixture valset holds no query policy" }))
 descent: the longest input the depth count admits is 12886 bytes

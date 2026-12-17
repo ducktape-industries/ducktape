@@ -1,0 +1,95 @@
+//! The protocol that executes a block. A founding or an import supplies the first version;
+//! a later vote names the successor without changing the interpretation of older blocks.
+use valset_contract::protocol::{Adoption, START, Start, after_opening};
+
+use crate::{Error, Result, corrupt};
+
+pub use valset_contract::protocol::{Activation, Assignment, Founding, History};
+
+mod evidence;
+mod fork;
+mod ledger;
+mod recovery;
+pub use evidence::{Checkpoint, Origin, RulesBundle, Settlement, Verified};
+pub use fork::Fork;
+pub(crate) use ledger::Protocol;
+pub use recovery::{Authority, Recovery};
+
+pub const CURRENT: u64 = 2;
+
+pub fn governing(height: u64, epoch_length: u64) -> Option<u64> {
+    height
+        .checked_sub(1)?
+        .checked_div(epoch_length)?
+        .checked_mul(epoch_length)?
+        .checked_sub(1)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Execution {
+    Historical,
+    Current,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Schedule {
+    frozen: Option<u64>,
+    active: Option<Activation>,
+    next: Activation,
+}
+
+impl Schedule {
+    pub fn initial(first: Activation) -> Self {
+        Self {
+            frozen: None,
+            active: None,
+            next: first,
+        }
+    }
+
+    fn following(first: Activation, adoption: Adoption, epoch_length: u64) -> Result<Self> {
+        let previous = adoption.upgrade.previous;
+        let next = adoption.upgrade.next;
+        let earliest = after_opening(adoption.at, epoch_length).ok_or(Error::ProtocolHistory)?;
+        let follows =
+            previous == first || (previous.from > first.from && previous.version > first.version);
+        let advances = next.version > previous.version && next.from >= earliest;
+        let enacted = adoption.at >= previous.from;
+        let valid = follows && advances && enacted;
+        if !valid {
+            return Err(Error::ProtocolHistory);
+        }
+        Ok(Self {
+            frozen: None,
+            active: Some(previous),
+            next,
+        })
+    }
+
+    pub fn execution(self, height: u64) -> Result<Execution> {
+        if self.frozen.is_some() {
+            return Ok(Execution::Historical);
+        }
+        let activation = if height >= self.next.from {
+            Some(self.next)
+        } else {
+            self.active
+        };
+        let Some(activation) = activation else {
+            return Ok(Execution::Historical);
+        };
+        if height < activation.from {
+            return Err(Error::ProtocolHistory);
+        }
+        match activation.version {
+            CURRENT => Ok(Execution::Current),
+            version => Err(Error::UnsupportedProtocol {
+                version,
+                from: activation.from,
+            }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -71,3 +71,30 @@ fn a_block_follows_its_parent_only_dated_no_earlier_and_within_what_a_block_carr
     let over = child(12, vec![vec![1; super::BLOCK_BYTES]]);
     assert!(!over.follows(&parent), "larger than a block carries");
 }
+
+#[test]
+fn the_first_protocol_is_bound_to_the_genesis_id_without_changing_old_blocks() {
+    let old = Block::genesis(b"ledger", 11);
+    let new = Block::founded(b"ledger", 11, 2, 9);
+    assert!(old.frames.is_empty());
+    assert_eq!(new.frames.len(), 1);
+    assert!(Settled::read(&new.frames[0]).is_none());
+    for block in [&old, &new] {
+        let encoded = block.encode();
+        assert_eq!(Block::decode_cfg(encoded, &()).unwrap(), *block);
+    }
+    let mut altered = new.clone();
+    let mut bytes = altered.frames[0].to_vec();
+    *bytes.last_mut().unwrap() ^= 1;
+    altered.frames[0] = Bytes::from(bytes);
+    for other in [
+        old,
+        altered,
+        Block::founded(b"ledger", 11, 3, 9),
+        Block::founded(b"ledger", 11, 2, 10),
+        Block::founded(b"other", 11, 2, 9),
+        Block::founded(b"ledger", 12, 2, 9),
+    ] {
+        assert_ne!(new.digest(), other.digest());
+    }
+}

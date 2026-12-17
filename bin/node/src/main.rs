@@ -777,6 +777,54 @@ enum VoteVerb {
         about = "send the programs role an op built from flags, so no vote is hand-made bytes"
     )]
     Programs(ProgramsVote),
+    #[command(
+        subcommand,
+        about = "decide the protocol schedule: an existing ledger's history once, then each next version"
+    )]
+    Protocol(ProtocolVote),
+}
+
+#[derive(Subcommand)]
+enum ProtocolVote {
+    #[command(
+        about = "record the history a ledger ran before its validators decided its schedule: \
+                 valset's Import as JSON, a file or stdin"
+    )]
+    Import { history: Option<PathBuf> },
+    #[command(
+        about = "adopt the next protocol version from a height, over the activation in force"
+    )]
+    Upgrade {
+        #[arg(long)]
+        previous_version: u64,
+        #[arg(long)]
+        previous_from: u64,
+        #[arg(long)]
+        next_version: u64,
+        #[arg(long)]
+        next_from: u64,
+    },
+}
+
+impl ProtocolVote {
+    fn motion(self) -> Result<serde_json::Value, String> {
+        Ok(match self {
+            Self::Import { history } => {
+                let history = bytes(history)?;
+                let import: serde_json::Value = serde_json::from_slice(&history).sentence()?;
+                serde_json::json!({ "import_protocol": import })
+            }
+            Self::Upgrade {
+                previous_version,
+                previous_from,
+                next_version,
+                next_from,
+            } => serde_json::json!({ "upgrade": {
+                "previous": { "version": previous_version, "from": previous_from },
+                "next": { "version": next_version, "from": next_from },
+            } }),
+        })
+    }
 }
 
 #[derive(Subcommand)]
@@ -812,7 +860,8 @@ impl VoteVerb {
             | VoteVerb::Remove { .. }
             | VoteVerb::Open
             | VoteVerb::Close
-            | VoteVerb::Queries { .. } => false,
+            | VoteVerb::Queries { .. }
+            | VoteVerb::Protocol(_) => false,
         }
     }
 }
@@ -1899,6 +1948,7 @@ async fn motion(workspace: &Workspace, client: &Client, verb: VoteVerb) -> Resul
         VoteVerb::Queries { policy } => {
             plain(serde_json::json!({ "queries": { "policy": policy.spoken() } }))
         }
+        VoteVerb::Protocol(vote) => plain(vote.motion()?),
         VoteVerb::Programs(ProgramsVote::ScheduleOver { set, .. }) => {
             let status = client.status().await.sentence()?;
             let interface = json::of_role(workspace, client, &status, role::PROGRAMS).await?;
@@ -2381,6 +2431,28 @@ mod tests {
 
     fn refused() -> abi::Outcome {
         abi::Outcome::Rejected(abi::Refusal::new("invalid_input", "the op does not read"))
+    }
+
+    #[test]
+    fn a_protocol_vote_reads_its_history_file_and_builds_valsets_upgrade_motion() {
+        let args = ["ducktape", "vote", "protocol", "import", "history.json"];
+        let Verb::Vote(VoteVerb::Protocol(vote)) = Cli::try_parse_from(args).unwrap().verb else {
+            panic!("not a protocol vote");
+        };
+        assert!(matches!(vote, super::ProtocolVote::Import { history: Some(_) }));
+        let upgrade = super::ProtocolVote::Upgrade {
+            previous_version: 1,
+            previous_from: 0,
+            next_version: 2,
+            next_from: 640,
+        };
+        assert_eq!(
+            upgrade.motion(),
+            Ok(serde_json::json!({ "upgrade": {
+                "previous": { "version": 1, "from": 0 },
+                "next": { "version": 2, "from": 640 },
+            } }))
+        );
     }
 
     #[test]

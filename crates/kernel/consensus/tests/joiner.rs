@@ -40,6 +40,10 @@ const ARCHIVES: [&str; 5] = [
 struct Held(mpsc::UnboundedSender<(Arc<Block>, Exact)>);
 
 impl Chain for Held {
+    async fn supports(&self, _: u64) -> bool {
+        true
+    }
+
     async fn propose(&mut self, _: Arc<Block>, _: impl Ancestry<Block>, _: u64) -> Option<Block> {
         None
     }

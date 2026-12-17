@@ -174,10 +174,6 @@ impl Loaded {
         self.counted_depth_from
     }
 
-    pub fn count_depth_from(&mut self, height: u64) {
-        self.counted_depth_from = height;
-    }
-
     pub fn queries(&self) -> &Runtime {
         &self.queries
     }

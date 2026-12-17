@@ -106,6 +106,7 @@ where
     host: Host<E>,
     network: Vec<u8>,
     verified: Verified,
+    recovery: host::protocol::Recovery,
 }
 
 impl<E> Node<E>
@@ -118,40 +119,26 @@ where
         dir: &Path,
         genesis: Genesis,
     ) -> Result<(Node<E>, Block, Applied)> {
-        let block = Block::genesis(&genesis.network, genesis.time);
+        let block = Block::founded(
+            &genesis.network,
+            genesis.time,
+            host::protocol::CURRENT,
+            genesis.epoch_length,
+        );
+        let recovery = host::protocol::Recovery::founding(&genesis, block.digest().0)?;
+        recovery.verify()?;
         let (host, applied) =
             Host::found(context.child("host"), name, dir, block.digest().0, genesis).await?;
-        let node = Node::over(context, host)?;
+        recovery.install(dir)?;
+        let node = Node::over(context, host, recovery)?;
         Ok((node, block, applied))
     }
 
     pub async fn open(context: E, name: &str, dir: &Path) -> Result<Node<E>> {
-        let host = Host::open(context.child("host"), name, dir).await?;
-        Node::over(context, host)
-    }
-
-    pub async fn adopt(context: E, name: &str, dir: &Path, synced: Synced<E>) -> Result<Node<E>> {
-        let mut adoption = state::Adoption::default();
-        Node::adopt_from(context, name, dir, synced, &mut adoption).await
-    }
-
-    pub async fn adopt_from(
-        context: E,
-        name: &str,
-        dir: &Path,
-        synced: Synced<E>,
-        adoption: &mut state::Adoption,
-    ) -> Result<Node<E>> {
-        let host = Host::adopt_from(
-            context.child("host"),
-            name,
-            dir,
-            synced.height,
-            synced.commitments,
-            adoption,
-        )
-        .await?;
-        Node::over(context, host)
+        let recovery = host::protocol::Recovery::read(dir)?;
+        let proof = recovery.verify()?;
+        let host = Host::recover(context.child("host"), name, dir, Some(proof)).await?;
+        Node::over(context, host, recovery)
     }
 
     pub async fn adopt_over(
@@ -160,7 +147,9 @@ where
         parts: host::Parts,
         synced: Synced<E>,
         adoption: &mut state::Adoption,
+        recovery: host::protocol::Recovery,
     ) -> Result<Node<E>> {
+        let proof = recovery.verify()?;
         let host = Host::adopt_over(
             context.child("host"),
             name,
@@ -168,16 +157,17 @@ where
             synced.height,
             synced.commitments,
             adoption,
+            Some(&proof),
         )
         .await?;
-        Node::over(context, host)
+        Node::over(context, host, recovery)
     }
 
     pub async fn release(&mut self) -> Result<(host::Parts, state::Adoption)> {
         Ok(self.host.release().await?)
     }
 
-    fn over(context: E, host: Host<E>) -> Result<Node<E>> {
+    fn over(context: E, host: Host<E>, recovery: host::protocol::Recovery) -> Result<Node<E>> {
         let network = host.network().to_vec();
         let verified = Verified::new(&network);
         Ok(Node {
@@ -185,7 +175,12 @@ where
             host,
             network,
             verified,
+            recovery,
         })
+    }
+
+    pub fn recovery(&self) -> &host::protocol::Recovery {
+        &self.recovery
     }
 
     pub fn host(&self) -> &Host<E> {

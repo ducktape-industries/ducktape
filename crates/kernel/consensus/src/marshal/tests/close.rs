@@ -18,6 +18,10 @@ const MARK: [u8; 8] = [0xff; 8];
 struct Idle;
 
 impl Chain for Idle {
+    async fn supports(&self, _: u64) -> bool {
+        true
+    }
+
     async fn propose(&mut self, _: Arc<Block>, _: impl Ancestry<Block>, _: u64) -> Option<Block> {
         None
     }
