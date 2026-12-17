@@ -1,4 +1,4 @@
-// git-remote-duck: git's remote helper for duck://<label>-<salt>/forge/<repo> links (a push put on the
+// git-remote-duck: git's remote helper for a forge repository's duck:// link (a push put on the
 // network as held parts, a fetch listed by forge and read from the node's blobs), and git duck, which
 // sets git up for them (a chain's node in git's config, this machine's git key on an account).
 
@@ -33,7 +33,8 @@ fn remote_main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let (Some(_remote), Some(url)) = (args.next(), args.next()) else {
         eprintln!(
-            "git-remote-duck: git runs this for a duck:// remote: git clone duck://<label>-<salt>/forge/<repo>"
+            "git-remote-duck: git runs this for a duck:// remote: git clone {}",
+            chain::forge_link("<label>-<salt>", "<repo>")
         );
         return ExitCode::FAILURE;
     };

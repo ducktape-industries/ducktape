@@ -1,5 +1,5 @@
 // git-remote-duck: git's remote helper for duck:// links (gitremote-helpers(7)). git runs
-// `git-remote-duck <remote> <url>` for a duck://<label>-<salt>/forge/<repo> remote.
+// `git-remote-duck <remote> <url>` for a duck:// remote naming a forge and one of its repositories.
 
 use std::io::{BufRead, Write};
 
@@ -111,12 +111,22 @@ pub(crate) fn without_service_header(advertised: &[u8]) -> &[u8] {
     }
 }
 
-pub(crate) fn ask(runtime: &Runtime, node: &Node, query: &Query) -> Result<Vec<u8>, Failure> {
-    runtime.block_on(node.ask(forge_contract::PROGRAM, abi::encode(query)))
+pub(crate) fn ask(
+    runtime: &Runtime,
+    node: &Node,
+    remote: &Remote,
+    query: &Query,
+) -> Result<Vec<u8>, Failure> {
+    runtime.block_on(node.ask(&remote.program, abi::encode(query)))
 }
 
-pub(crate) fn reply(runtime: &Runtime, node: &Node, query: &Query) -> Result<Reply, Failure> {
-    abi::decode(&ask(runtime, node, query)?).map_err(Failure::Refused)
+pub(crate) fn reply(
+    runtime: &Runtime,
+    node: &Node,
+    remote: &Remote,
+    query: &Query,
+) -> Result<Reply, Failure> {
+    abi::decode(&ask(runtime, node, remote, query)?).map_err(Failure::Refused)
 }
 
 pub(crate) fn repository(
@@ -127,7 +137,7 @@ pub(crate) fn repository(
     let query = Query::Repo {
         repo: remote.repo.clone(),
     };
-    match reply(runtime, node, &query) {
+    match reply(runtime, node, remote, &query) {
         Ok(Reply::Repo { repo, bounds, .. }) => Ok((repo.repo, bounds)),
         Ok(other) => Err(format!("forge answered {other:?}")),
         Err(Failure::Refused(refusal)) if refusal.reason == reason::NOT_FOUND => Err(format!(
@@ -150,14 +160,14 @@ pub(crate) fn hash_of(repo: &Repo) -> Hash {
 pub(crate) fn advertisement(
     runtime: &Runtime,
     node: &Node,
-    repo: &str,
+    remote: &Remote,
     service: Service,
 ) -> Result<Vec<u8>, String> {
     let query = Query::Advertise {
-        repo: repo.to_owned(),
+        repo: remote.repo.clone(),
         service,
     };
-    let advertised = ask(runtime, node, &query).map_err(|failure| failure.to_string())?;
+    let advertised = ask(runtime, node, remote, &query).map_err(|failure| failure.to_string())?;
     Ok(without_service_header(&advertised).to_vec())
 }
 

@@ -18,6 +18,7 @@ commonware-runtime = { workspace = true }
 dialoguer = { version = "0.12", default-features = false, features = ["password"] }
 ducktape-home = { workspace = true }
 files-contract = { workspace = true }
+forge-contract = { workspace = true }
 futures = { workspace = true }
 hex = "0.4"
 host = { workspace = true }

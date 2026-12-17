@@ -141,7 +141,7 @@ class Reader:
 
 
 def forge_query(request):
-    done = subprocess.run(CLI + ["query", "forge", "--raw"], input=request, env=signer_env(), capture_output=True, cwd="/")
+    done = subprocess.run(CLI + ["query", "ducktape-industries/forge", "--raw"], input=request, env=signer_env(), capture_output=True, cwd="/")
     if done.returncode != 0:
         raise RuntimeError(f"ducktape query forge exited {done.returncode}: {done.stderr.decode(errors='replace').strip()[-400:]}")
     reader = Reader(done.stdout)
@@ -153,7 +153,7 @@ def forge_submit(op):
     with tempfile.TemporaryDirectory() as temp:
         file = Path(temp) / "op"
         file.write_bytes(op)
-        done = subprocess.run(CLI + ["submit", "forge", str(file), "--preconfirm"], env=signer_env(), capture_output=True, text=True, cwd="/")
+        done = subprocess.run(CLI + ["submit", "ducktape-industries/forge", str(file), "--preconfirm"], env=signer_env(), capture_output=True, text=True, cwd="/")
     said = done.stdout.strip()
     ran = done.returncode == 0
     if ran:
@@ -247,7 +247,7 @@ def put_files(pairs, message):
     refusal = ""
     for attempt in range(LOG_TRIES):
         try:
-            receipt = submit("files", {"Commit": {"base": None, "message": message, "changes": changes}})
+            receipt = submit("ducktape-industries/files", {"Commit": {"base": None, "message": message, "changes": changes}})
             if receipt.get("ok") is True:
                 return None
             refusal = json.dumps(receipt)[:300]

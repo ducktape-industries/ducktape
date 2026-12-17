@@ -115,7 +115,7 @@ class Bridge(unittest.TestCase):
     def run_bridge(self, fixture, handler=None):
         with open(self.fixture, "w") as out:
             json.dump(fixture, out)
-        answer = '{"react": {"resource": {"program": "chat", "kind": "room", "id": "general"}, "seq": 4, "emoji": "👀", "on": true}}'
+        answer = '{"react": {"resource": {"program": "ducktape-industries/chat", "kind": "room", "id": "general"}, "seq": 4, "emoji": "👀", "on": true}}'
         told = f"cat >> \"$SEEN\"; echo >> \"$SEEN\"; echo \"pw=${{DUCKTAPE_PASSWORD:-}}\" >> \"$PASSWORDS\"; echo '{answer}'"
         env = dict(
             os.environ,

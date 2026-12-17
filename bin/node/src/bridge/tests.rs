@@ -8,6 +8,7 @@ use futures::channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use futures::stream::LocalBoxStream;
 use serde_json::{Value, json};
 
+use super::CHAT;
 use super::adapter::{Adapter, Event, Turn};
 use super::chain::{Chain, Sent, seq_of, to_prefix};
 use super::claude::{self, Claude};
@@ -136,12 +137,12 @@ impl Chain for Net {
         let (name, body) = op.as_object().unwrap().iter().next().unwrap();
         let applied = Sent::Applied(Value::Null);
         Ok(match (program, name.as_str()) {
-            ("chat", "drafting") => {
+            (CHAT, "drafting") => {
                 let channel = body["channel_id"].as_str().unwrap().to_owned();
                 self.drafts.borrow_mut().insert(channel);
                 applied
             }
-            ("chat", "undraft") => {
+            (CHAT, "undraft") => {
                 self.drafts
                     .borrow_mut()
                     .remove(body["channel_id"].as_str().unwrap());
@@ -299,7 +300,7 @@ fn at(thread: u64) -> Where {
 
 fn posted_at(thread: u64) -> Value {
     json!({
-        "resource": { "program": "chat", "kind": "room", "id": ROOM },
+        "resource": { "program": CHAT, "kind": "room", "id": ROOM },
         "anchor": [{ "kind": "message", "id": thread.to_string() }],
     })
 }

@@ -16,8 +16,8 @@ import time
 import zlib
 from pathlib import Path
 
-FORGE = "forge"
-FILES = "files"
+FORGE = "ducktape-industries/forge"
+FILES = "ducktape-industries/files"
 BLOBS = "blobs"
 IDENTITY = "identity"
 CHUNK = "chunk"

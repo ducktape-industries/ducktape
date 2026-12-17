@@ -356,14 +356,14 @@ def deployment_reading(kube, api, name):
 
 
 def file_held(cli, path):
-    stat = cli.query("files", {"stat": {"at": None, "path": path}})["stat"]
+    stat = cli.query("ducktape-industries/files", {"stat": {"at": None, "path": path}})["stat"]
     file = (stat["entry"] or {"node": {}})["node"].get("file")
     if file is None:
         return None, ""
     if file["size"] == 0:
         return file["file"], ""
     read = {"read": {"at": stat["snapshot"], "len": file["size"], "offset": 0, "path": path}}
-    return file["file"], bytes.fromhex(cli.query("files", read)["contents"]["bytes"]).decode(errors="replace")
+    return file["file"], bytes.fromhex(cli.query("ducktape-industries/files", read)["contents"]["bytes"]).decode(errors="replace")
 
 
 @dataclass(frozen=True)
@@ -431,7 +431,7 @@ def tags_published(cli, repo, channel):
     marked = f"refs/tags/{channel.prefix}"
     builds, after = [], None
     while True:
-        page = cli.query("forge", {"ref_names": {"repo": repo, "prefix": marked, "page": {"after": after, "limit": None}}})["ref_names"]["page"]
+        page = cli.query("ducktape-industries/forge", {"ref_names": {"repo": repo, "prefix": marked, "page": {"after": after, "limit": None}}})["ref_names"]["page"]
         builds.extend(int(row["name"][len(marked) :]) for row in page["items"] if row["name"][len(marked) :].isdigit())
         after = page["next"]
         if after is None:
@@ -440,7 +440,7 @@ def tags_published(cli, repo, channel):
         raise Unread(f"{repo} holds no {marked}<build>")
     build = max(builds)
     tagged = {"log": {"repo": repo, "from": {"ref": f"{marked}{build}".encode().hex()}, "exclude": None, "page": {"after": None, "limit": 1}}}
-    [commit] = cli.query("forge", tagged)["log"]["page"]["items"][:1]
+    [commit] = cli.query("ducktape-industries/forge", tagged)["log"]["page"]["items"][:1]
     return Published(build, commit["oid"], f"build {build}", "")
 
 
@@ -456,7 +456,7 @@ def log_query(repo, branch, since, after):
 def commits_to(cli, repo, branch, commit, since):
     rows, tip, after = {}, None, None
     while True:
-        page = cli.query("forge", log_query(repo, branch, since, after))["log"]["page"]
+        page = cli.query("ducktape-industries/forge", log_query(repo, branch, since, after))["log"]["page"]
         for row in page["items"]:
             rows[row["oid"]] = row
             if tip is None and row["oid"].startswith(commit):
@@ -593,7 +593,7 @@ class Cli:
 def model_accounts(cli):
     rows, after = [], None
     while True:
-        page = cli.query("model", {"accounts": {"page": {"after": after, "limit": None}}})["accounts"]
+        page = cli.query("ducktape-industries/model", {"accounts": {"page": {"after": after, "limit": None}}})["accounts"]
         rows.extend(page["items"])
         after = page["next"]
         if after is None:
@@ -611,7 +611,7 @@ def budget_read(cli, now_ms):
 def meter_rows(cli, hour):
     rows, after = [], None
     while True:
-        page = cli.query("harness", {"meter": {"hour": hour, "agent": None, "page": {"after": after, "limit": None}}})["meter"]
+        page = cli.query("ducktape-industries/harness", {"meter": {"hour": hour, "agent": None, "page": {"after": after, "limit": None}}})["meter"]
         rows.extend(page["items"])
         after = page["next"]
         if after is None:
@@ -698,7 +698,7 @@ class Names:
 
     def place(self, conversation):
         if conversation not in self.places:
-            thread = self.cli.query("harness", {"thread": {"thread": conversation}})["thread"]
+            thread = self.cli.query("ducktape-industries/harness", {"thread": {"thread": conversation}})["thread"]
             self.places[conversation] = "" if thread is None else thread["place"]
         return self.places[conversation]
 
@@ -830,7 +830,7 @@ CONVERSATIONS = "ducktape-industries/conversations"
 
 def room_at(channel, thread):
     anchor = [] if thread is None else [{"kind": "message", "id": str(thread)}]
-    return {"resource": {"program": "chat", "kind": "room", "id": channel}, "anchor": anchor}
+    return {"resource": {"program": "ducktape-industries/chat", "kind": "room", "id": channel}, "anchor": anchor}
 
 
 def post_op(channel, item):

@@ -33,7 +33,7 @@ pub fn receive_pack(
     let hash = hash_of(&repo);
     say(
         output,
-        &advertisement(runtime, node, &remote.repo, Service::ReceivePack)?,
+        &advertisement(runtime, node, remote, Service::ReceivePack)?,
     )?;
     let Some(read) = read_request(input)? else {
         return Ok(());
@@ -270,7 +270,7 @@ impl Push<'_> {
     }
 
     fn land(&self, op: &Op) -> Result<(u64, Vec<u8>), Failure> {
-        let landed = self.node.land(forge_contract::PROGRAM, abi::encode(op));
+        let landed = self.node.land(&self.remote.program, abi::encode(op));
         self.runtime.block_on(landed)
     }
 

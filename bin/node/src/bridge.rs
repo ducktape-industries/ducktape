@@ -22,7 +22,7 @@ use crate::Sentence as _;
 use chain::Chain as _;
 
 const ATTRIBUTION: &str = "ducktape-industries/attribution";
-const CHAT: &str = "chat";
+const CHAT: &str = "ducktape-industries/chat";
 const CONVERSATIONS: &str = "ducktape-industries/conversations";
 const WAKE: &str = "ducktape-industries/wake";
 const WAKE_KIND: &str = "wake";

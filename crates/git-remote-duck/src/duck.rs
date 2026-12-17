@@ -7,7 +7,7 @@ use abi::HashKind;
 use clap::{Args, Parser, Subcommand};
 use ducklink::ChainId;
 
-use crate::chain::{Remote, config_key, recorded, serves};
+use crate::chain::{Remote, config_key, forge_link, recorded, serves};
 use crate::keys;
 use crate::link;
 use crate::node::{Node, git_key};
@@ -146,8 +146,8 @@ async fn login(
     );
     if read_only {
         println!(
-            "clone and fetch need no key: git clone duck://{}/forge/<repo>",
-            chain.authority()
+            "clone and fetch need no key: git clone {}",
+            forge_link(chain.authority(), "<repo>")
         );
         return Ok(());
     }
@@ -292,12 +292,13 @@ async fn create(repo: &str) -> Result<(), String> {
                 let known: Vec<String> =
                     chains.iter().map(|(chain, _)| chain.to_string()).collect();
                 return Err(format!(
-                    "git knows a node of {} chains ({}): name the repository by its link, git duck create duck://<label>-<salt>/forge/{repo}",
+                    "git knows a node of {} chains ({}): name the repository by its link, git duck create {}",
                     known.len(),
-                    known.join(", ")
+                    known.join(", "),
+                    forge_link("<label>-<salt>", repo)
                 ));
             };
-            Remote::parse(&format!("duck://{}/forge/{repo}", chain.authority()))?
+            Remote::forge(chain, repo)?
         }
     };
     let node = Node::of(&remote.chain, git_key(&remote.chain)?).await?;
@@ -407,14 +408,14 @@ async fn created(node: &Node, remote: &Remote, hash: abi::HashKind) -> Result<bo
     let query = forge_contract::Query::Repo {
         repo: remote.repo.clone(),
     };
-    match node.ask(forge_contract::PROGRAM, abi::encode(&query)).await {
+    match node.ask(&remote.program, abi::encode(&query)).await {
         Ok(_) => Ok(false),
         Err(crate::Failure::Refused(refusal)) if refusal.reason == abi::reason::NOT_FOUND => {
             let create = forge_contract::Op::Create {
                 repo: remote.repo.clone(),
                 hash,
             };
-            node.land(forge_contract::PROGRAM, abi::encode(&create))
+            node.land(&remote.program, abi::encode(&create))
                 .await
                 .map_err(|failure| format!("create {}: {failure}", remote.repo))?;
             Ok(true)

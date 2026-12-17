@@ -108,7 +108,7 @@ class Forge:
 
     def tip(self):
         query = {"log": {"repo": REPO, "from": {"ref": hexed(MAIN)}, "exclude": None, "page": {"after": None, "limit": 1}}}
-        return self.cli.query("forge", query)["log"]["tip"]
+        return self.cli.query("ducktape-industries/forge", query)["log"]["tip"]
 
     def entry(self, commit, path):
         folder, _, name = path.rpartition("/")
@@ -116,7 +116,7 @@ class Forge:
         while True:
             query = {"tree": {"repo": REPO, "at": commit, "path": hexed(folder), "page": page}}
             try:
-                listed = self.cli.query("forge", query)["tree"]["page"]
+                listed = self.cli.query("ducktape-industries/forge", query)["tree"]["page"]
             except Unread as unread:
                 if unread.reason == NOT_FOUND:
                     return None
@@ -136,7 +136,7 @@ class Forge:
         size = 0
         while True:
             rest = {"offset": len(read), "len": size - len(read)} if read else None
-            blob = self.cli.query("forge", {"blob": {"repo": REPO, "oid": oid, "range": rest}})["blob"]["blob"]
+            blob = self.cli.query("ducktape-industries/forge", {"blob": {"repo": REPO, "oid": oid, "range": rest}})["blob"]["blob"]
             size = blob["size"]
             read.extend(bytes.fromhex(blob["bytes"]))
             if len(read) >= size or not blob["bytes"]:
@@ -147,7 +147,7 @@ class Forge:
         found = []
         while True:
             query = {"changes": {"repo": REPO, "filter": {"author": None, "involves": None, "state": "open"}, "page": page}}
-            listed = self.cli.query("forge", query)["changes"]["page"]
+            listed = self.cli.query("ducktape-industries/forge", query)["changes"]["page"]
             found.extend(item["n"] for item in listed["items"] if item["into"] == hexed(MAIN))
             if listed["next"] is None:
                 return found
@@ -155,13 +155,13 @@ class Forge:
 
     def head(self, n):
         query = {"change": {"repo": REPO, "n": n, "page": {"after": None, "limit": 1}}}
-        return self.cli.query("forge", query)["change"]["source_head"]
+        return self.cli.query("ducktape-industries/forge", query)["change"]["source_head"]
 
     def judge(self, n, head, passed, body, context):
         state = "passed" if passed else "failed"
-        self.cli.op("forge", {"status": {"repo": REPO, "commit": head, "context": context, "state": state, "url": None}})
+        self.cli.op("ducktape-industries/forge", {"status": {"repo": REPO, "commit": head, "context": context, "state": state, "url": None}})
         review = {"base_oid": None, "body": body, "comments": [], "commit_oid": head, "verdict": "comment"}
-        self.cli.op("forge", {"review_submit": {"repo": REPO, "n": n, "review": review}})
+        self.cli.op("ducktape-industries/forge", {"review_submit": {"repo": REPO, "n": n, "review": review}})
 
 
 def misshapen(document):
@@ -274,7 +274,7 @@ class Reconcile:
         first, *rest = item["text"].split("\n")
         key = item.get("key", item["id"].removeprefix("reconcile-"))
         notice = {"kind": "infra", "group": report_group(key), "subject": first, "link": None, "status": report_status(key), "detail": "; ".join(rest), "concerns": list(self.concerns)}
-        return {"notify": {"at": {"resource": {"program": "chat", "kind": "room", "id": self.channel}, "anchor": []}, "message_id": item["id"], "notice": notice, "by": None, "text": None}}
+        return {"notify": {"at": {"resource": {"program": "ducktape-industries/chat", "kind": "room", "id": self.channel}, "anchor": []}, "message_id": item["id"], "notice": notice, "by": None, "text": None}}
 
     def judge_changes(self):
         main_text = self.state["main_text"]
@@ -333,7 +333,7 @@ class Reconcile:
         proving = self.state["proving"]
         if proving is None:
             return
-        row = self.cli.query("egress", {"node": {"key": self.node_key}})["node"]
+        row = self.cli.query("ducktape-industries/egress", {"node": {"key": self.node_key}})["node"]
         if row is None or sorted(row["services"]) != proving["served"]:
             return
         self.state["proving"] = None

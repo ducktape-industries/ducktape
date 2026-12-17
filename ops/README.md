@@ -626,7 +626,7 @@ up; `BOOT_BOUND` (seconds) bounds a boot that hangs. On a compute machine:
   check of the same run and commit reported by a builder the config
   trusts (`mac`, account 44, and forge, which reports the checks it ran
   on compute as its own account: 9 on duckpond, identity
-  `OfProgram { program: "forge" }`) or by the signer's own account, whose
+  `OfProgram { program: "ducktape-industries/forge" }`) or by the signer's own account, whose
   outputs (`Query::CheckOutputs`) that builder recorded, and that each blob it fetches hashes to its id and
   holds the size its row says. Anything else errs the check, saying which,
   and signs nothing.

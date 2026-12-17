@@ -26,7 +26,7 @@ pub fn upload_pack(
 ) -> Result<(), String> {
     let (repo, _) = repository(runtime, node, remote)?;
     let hash = hash_of(&repo);
-    let advertised = advertisement(runtime, node, &remote.repo, Service::UploadPack)?;
+    let advertised = advertisement(runtime, node, remote, Service::UploadPack)?;
     say(output, &with_shallow(&advertised)?)?;
     while let Some(request) = read_request(input)? {
         let command =
@@ -38,7 +38,7 @@ pub fn upload_pack(
                     repo: remote.repo.clone(),
                     request,
                 };
-                let answer = ask(runtime, node, &query).map_err(|failure| failure.to_string())?;
+                let answer = ask(runtime, node, remote, &query).map_err(|failure| failure.to_string())?;
                 say(output, &answer)?;
             }
             Some(Command::Fetch(command)) => {
@@ -53,13 +53,13 @@ pub fn upload_pack(
                 let mut progress = Progress::default();
                 let asked = |request: Vec<u8>| {
                     progress.listed();
-                    runtime.block_on(node.ask(forge_contract::PROGRAM, request))
+                    runtime.block_on(node.ask(&remote.program, request))
                 };
                 let trees = |ids: &[BlobId]| runtime.block_on(node.read_all(ids));
                 let served =
                     listed(&remote.repo, repo.hash, &command, asked, trees).and_then(|fetched| {
                         let ask = |request: Vec<u8>| {
-                            runtime.block_on(node.ask(forge_contract::PROGRAM, request))
+                            runtime.block_on(node.ask(&remote.program, request))
                         };
                         let planned = stored(&remote.repo, repo.hash, &fetched, ask)?;
                         let loose = planned.blob_ids();

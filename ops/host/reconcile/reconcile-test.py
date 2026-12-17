@@ -91,7 +91,7 @@ class FakeCli:
         return self.node.egress_set(text, dry)
 
     def query(self, program, query):
-        if program == "egress":
+        if program == "ducktape-industries/egress":
             return {"node": {"key": KEY, "services": self.node.recorded, "since": 1}}
         return {"message": None}
 

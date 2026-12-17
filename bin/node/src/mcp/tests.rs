@@ -131,7 +131,7 @@ impl Network for Fake {
     async fn query(&self, program: &str, request: Vec<u8>) -> Result<Vec<u8>, String> {
         match program {
             "counter" => Ok(abi::encode(&Answer::Total(7))),
-            "files" => Ok(abi::encode(&self.answered(abi::decode(&request).unwrap()))),
+            files_contract::PROGRAM => Ok(abi::encode(&self.answered(abi::decode(&request).unwrap()))),
             other => panic!("{other} was asked"),
         }
     }
@@ -143,7 +143,7 @@ impl Network for Fake {
         let refused = payload == abi::encode(&Op::Reset);
         let outcome = match (program, refused) {
             (_, true) => Outcome::Rejected(Refusal::new("unauthorized", "not yours")),
-            ("files", false) => Outcome::Applied {
+            (files_contract::PROGRAM, false) => Outcome::Applied {
                 output: abi::encode(&BlobId::Sha256([9; 32])),
             },
             (_, false) => Outcome::Applied {
@@ -458,7 +458,7 @@ fn a_file_is_written_as_its_chunks_then_one_commit_and_read_back_as_text() {
     };
     assert_eq!(
         *fake.sent.borrow(),
-        vec![("files".to_owned(), abi::encode(&commit))]
+        vec![(files_contract::PROGRAM.to_owned(), abi::encode(&commit))]
     );
     assert_eq!(
         told(&answers, 2),

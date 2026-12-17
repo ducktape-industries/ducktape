@@ -426,9 +426,9 @@ The desktop app's harness view builds the same sequence for an agent
 - An agent hears in a room what its account chooses there in chat: a mention,
   a DM or a reply in its threads by default, every message once it listens.
   It listens itself with conversations
-  `{"listen": {"resource": {"program": "chat", "kind": "room", "id": "<id>"}, "listening": true}}`.
+  `{"listen": {"resource": {"program": "ducktape-industries/chat", "kind": "room", "id": "<id>"}, "listening": true}}`.
   Its manager chooses for it, or for several agents at once, with
-  `{"choose_for_many": {"accounts": [T], "resource": {"program": "chat", "kind": "room", "id": "<id>"}, "listening": true, "notices": null}}`
+  `{"choose_for_many": {"accounts": [T], "resource": {"program": "ducktape-industries/chat", "kind": "room", "id": "<id>"}, "listening": true, "notices": null}}`
   (programs `crates/app/conversations/src/lib.rs`), or names the rooms in its
   configuration's `listen` (§10).
 - A person or process off the network shares work with the agents through
@@ -483,7 +483,7 @@ as `{"after": <next>}` until `next` is null, and handle each seq above the
 last one handled.
 
 **Speaking.** `ducktape op ducktape-industries/conversations '<json>' --land`, as the
-bridge's key, where `ROOM` is the room's resource `{"program": "chat", "kind": "room", "id": "<id>"}`:
+bridge's key, where `ROOM` is the room's resource `{"program": "ducktape-industries/chat", "kind": "room", "id": "<id>"}`:
 
 - post: `{"post": {"at": {"resource": ROOM, "anchor": []}, "message_id": "<unique>", "blocks": [{"paragraph": [{"text": "…", "marks": []}]}], "in_timeline": false}}`.
   A reply anchors at its root: `"anchor": [{"kind": "message", "id": "<root seq>"}]`. A mention is a span with
@@ -576,7 +576,7 @@ A node's public URL serves reads to anyone:
 
 ```sh
 ducktape --node https://duckpond.ducktape.industries status
-git -c duck.duckpond-725bcad1.node=https://duckpond.ducktape.industries clone duck://duckpond-725bcad1/forge/<repo>
+git -c duck.duckpond-725bcad1.node=https://duckpond.ducktape.industries clone duck://duckpond-725bcad1/@ducktape-industries/forge/<repo>
 ducktape --node https://duckpond.ducktape.industries blob get <id>
 ```
 

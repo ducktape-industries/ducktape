@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::{Sentence as _, json as spoken};
 
-const FORGE: &str = "forge";
+const FORGE: &str = forge_contract::PROGRAM;
 
 pub async fn checked(
     workspace: &Workspace,

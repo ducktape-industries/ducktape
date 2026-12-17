@@ -725,7 +725,8 @@ async fn clone(
     talk: &Talk,
     log: &Log,
 ) -> Result<(), String> {
-    let url = format!("duck://{}/forge/{repo}", forge.chain);
+    let url = forge_contract::repo_link(&forge.chain.to_string(), repo)
+        .ok_or_else(|| "forge's contract id is no link segment".to_owned())?;
     let node = format!("duck.{}.node={}", forge.chain, forge.node);
     let path = helped(&machine.helper);
     let mirror = inside(&machine.mirrors.join(&forge.chain), &format!("{repo}.git"))?;

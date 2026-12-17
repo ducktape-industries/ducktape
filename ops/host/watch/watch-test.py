@@ -188,21 +188,21 @@ class FakeCli:
         if program == "identity":
             number = query["profile"]["number"]
             return {"profile": {"number": number, "name": self.names[number]} if number in self.names else None}
-        if program == "model":
+        if program == "ducktape-industries/model":
             self.asked.append(query)
             if isinstance(self.budget, Exception):
                 raise self.budget
             start = int(query["accounts"]["page"]["after"] or "0")
             more = start + FORGE_PAGE < len(self.budget)
             return {"accounts": {"height": 1, "items": self.budget[start : start + FORGE_PAGE], "next": str(start + FORGE_PAGE) if more else None}}
-        if program == "harness":
+        if program == "ducktape-industries/harness":
             self.asked.append(query)
             return self.harness_answer(query)
-        if program == "files":
+        if program == "ducktape-industries/files":
             return self.files_answer(query)
-        if program == "forge" and "ref_names" in query:
+        if program == "ducktape-industries/forge" and "ref_names" in query:
             return self.ref_names_answer(query["ref_names"])
-        if program == "forge":
+        if program == "ducktape-industries/forge":
             return self.forge_answer(query["log"])
         named = query["message_by_id"]["message_id"]
         found = self.posted.get(named)
@@ -523,9 +523,9 @@ class Blocking(unittest.TestCase):
             (keys / "password").write_text("p")
             cli = watch.Cli(["ducktape"], NODE, keys, keys, blocks)
             with self.assertRaises(watch.Unread):
-                cli.op("chat", {"post_message": {}})
+                cli.op("ducktape-industries/chat", {"post_message": {}})
             with self.assertRaises(watch.Unread):
-                cli.query("chat", {"message_by_id": {"message_id": "x"}}, confirmed=True)
+                cli.query("ducktape-industries/chat", {"message_by_id": {"message_id": "x"}}, confirmed=True)
         self.assertEqual([timeout for _, timeout in seen], [watch.SAMPLE_S, watch.SAMPLE_S])
         self.assertNotIn("--land", seen[0][0])
         self.assertIn("--confirmed", seen[1][0])
