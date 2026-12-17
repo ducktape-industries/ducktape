@@ -1899,17 +1899,18 @@ the hold at its tip once half that window has passed and logs
 `blobs_retained` when its first hold opens. While
 a hold is open, the source keeps the bytes of each blob a block above the
 hold's height releases and still answers them on `/v1/blobs`, though no
-program holds them; once no hold is below a blob's release, it drops them on
-its next block. Nothing on chain changes: the roster, what a program reads and
+program holds them; once no hold is below a blob's release, the writer drops
+them between blocks, one blob each time no block or command waits
+(`Host::reap`), so however much a long hold kept, its end lengthens no block. Nothing on chain changes: the roster, what a program reads and
 the roots are as they were. The source keeps the holds it admitted and the
 blobs they keep as rows of one store (`blobs/retention`), so both survive a
-restart alike: a restart drops nothing a hold still keeps, and each block
-reads only the kept blobs whose last hold has lapsed. The node's own readers
+restart alike: a restart drops nothing a hold still keeps, and the writer
+reads the kept blobs whose last hold has lapsed one row at a time. The node's own readers
 hold in memory: each snapshot it reads
 at (the view a query, a blob read or a watch reads) holds the blobs released
 above its height until its last reader lets it go, so a read that began
-before a release still finds their bytes, and the node drops them on its
-first block after. A halo holds at its node through the same hold client
+before a release still finds their bytes, and the writer drops them once
+that reader is gone. A halo holds at its node through the same hold client
 (`node_client::Holder`), since it asks for rows and then for the blobs they
 name in separate requests: from the lowest height a placed run or query still
 reads at, taken again as soon as the node ends it. It ends every
@@ -2100,8 +2101,9 @@ scheduled entry that ran (`scheduled`: entry id, target program, time), and wher
 their time inside them (`inside`: the program with the most time of its own, all programs' own
 time, and the time spent waiting on state, blobs, queries into other programs, loading code and
 freezing or thawing parked runs; what executing spent beyond these was charged to no run), and
-the time after the commit spent letting go of released blobs no hold keeps any more
-(`releasing_ms`), apart from verifying. A kernel namespace is named as people read it
+the time after the commit spent letting go of the blobs that block released
+(`releasing_ms`; what an ended hold kept is let go between blocks, in no block), apart from
+verifying. A kernel namespace is named as people read it
 (`abi::KERNEL_NAMES`: `$reads` as `kernel/reads`, `$parked` as `kernel/async`, and so on) on the
 way out; its state key keeps the `$` name, the tally counts by it, and the programs role takes no
 id under the kernel's owner `kernel/`. It tallies

@@ -338,6 +338,15 @@ pub struct Predicted {
     pub flushed: Flushed,
 }
 
+/// What one reap of the blobs no hold keeps any more did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reaped {
+    /// It let go of one due blob, or kept one a block named again; more may be due.
+    One,
+    /// No blob is due, or the store could not be read or written; the next block asks again.
+    Clear,
+}
+
 pub struct Host<E>
 where
     E: Context + Spawner,
@@ -3020,16 +3029,12 @@ where
             .map(|(key, _)| key)
             .collect();
         let unindexed = self.unindexed(writes);
-        let retention = self.blobs.retention();
-        let due = match retention.due(height) {
-            Ok(due) => due,
-            Err(error) => return kept_on_disk("retention_unread", None, &error.to_string()),
-        };
-        let keeping = retention.keeps(height);
-        let nothing_to_unlink = dropped.is_empty() && unindexed.is_empty() && due.is_empty();
+        let nothing_to_unlink = dropped.is_empty() && unindexed.is_empty();
         if nothing_to_unlink {
             return;
         }
+        let retention = self.blobs.retention();
+        let keeping = retention.keeps(height);
         let running: BTreeSet<BlobId> = match self.programs() {
             Ok(programs) => programs.into_values().collect(),
             Err(error) => return kept_on_disk("running_unread", None, &error.to_string()),
@@ -3043,10 +3048,8 @@ where
                 Err(refusal) => kept_on_disk("roster_key", None, &refusal.sentence),
             }
         }
-        let mut released = BTreeSet::new();
-        let mut kept = BTreeSet::new();
+        let mut kept = Vec::new();
         for id in candidates {
-            released.insert(id);
             if running.contains(&id) {
                 continue;
             }
@@ -3061,23 +3064,52 @@ where
                 continue;
             }
             if keeping {
-                kept.insert(id);
+                kept.push(id);
                 continue;
             }
             if let Err(error) = self.blobs.remove(&id) {
                 kept_on_disk("remove_failed", Some(id), &error.to_string());
             }
         }
-        let newly_kept: Vec<BlobId> = kept.iter().copied().collect();
-        if let Err(error) = retention.keep(&newly_kept, height) {
+        if let Err(error) = retention.keep(&kept, height) {
             kept_on_disk("retention_unwritten", None, &error.to_string());
         }
-        for id in due.iter().filter(|id| !released.contains(*id)) {
-            self.unheld(id, &running);
-        }
-        let lapsed: Vec<BlobId> = due.into_iter().filter(|id| !kept.contains(id)).collect();
-        if let Err(error) = retention.forget(&lapsed) {
-            kept_on_disk("retention_unwritten", None, &error.to_string());
+    }
+
+    pub fn reap(&self) -> Reaped {
+        let height = match self.height() {
+            Ok(height) => height,
+            Err(error) => {
+                kept_on_disk("tip_unread", None, &error.to_string());
+                return Reaped::Clear;
+            }
+        };
+        let retention = self.blobs.retention();
+        let first_due = retention
+            .due(height)
+            .and_then(|mut due| due.next().transpose());
+        let id = match first_due {
+            Ok(Some(id)) => id,
+            Ok(None) => return Reaped::Clear,
+            Err(error) => {
+                kept_on_disk("retention_unread", None, &error.to_string());
+                return Reaped::Clear;
+            }
+        };
+        let running: BTreeSet<BlobId> = match self.programs() {
+            Ok(programs) => programs.into_values().collect(),
+            Err(error) => {
+                kept_on_disk("running_unread", Some(id), &error.to_string());
+                return Reaped::Clear;
+            }
+        };
+        self.unheld(&id, &running);
+        match retention.forget(&[id]) {
+            Ok(()) => Reaped::One,
+            Err(error) => {
+                kept_on_disk("retention_unwritten", Some(id), &error.to_string());
+                Reaped::Clear
+            }
         }
     }
 

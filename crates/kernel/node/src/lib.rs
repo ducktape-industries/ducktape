@@ -200,6 +200,10 @@ where
         self.host.place_tidy(step_aside);
     }
 
+    pub fn reap(&self) -> host::Reaped {
+        self.host.reap()
+    }
+
     pub fn network(&self) -> &[u8] {
         &self.network
     }

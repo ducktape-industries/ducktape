@@ -27,8 +27,8 @@ use fixture_wasm::{
 use halo_contract as halo;
 use host::{
     ANCHOR_WINDOW, BLOBS, Block, BlockId, Error, Flush, Founding, FoundingView, Genesis, Host,
-    Layer, Limits, MAX_DEPTH, NETWORK, Predicted, Queried, RECENT, Roles, SPENT, Snapshot,
-    Submission, Tip,
+    Layer, Limits, MAX_DEPTH, NETWORK, Predicted, Queried, RECENT, Reaped, Roles, SPENT,
+    Snapshot, Submission, Tip,
 };
 use keyscheme::testkit;
 use sha2::Digest as _;
@@ -4077,6 +4077,61 @@ fn a_blob_is_released_once_no_program_that_put_it_holds_it() {
 }
 
 #[test]
+fn what_an_ended_hold_kept_is_reaped_between_blocks_one_blob_at_a_time() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let founded = genesis(vec![founding("probe", PROBE, script(Vec::new()))]);
+        let mut host = found(context, "net", dir.path(), founded).await;
+        let run = |steps: Vec<Step>, salt: u64| Submission {
+            salt: Some(salt),
+            ..submit("probe", script(steps))
+        };
+        let release = |id: BlobId| op(HostOp::BlobRelease(id));
+        let let_go = blob_id("part", b"let go");
+        let named_again = blob_id("part", b"named again");
+
+        host.apply(block(
+            1,
+            vec![run(
+                vec![
+                    put_blob("part", b"let go"),
+                    put_blob("part", b"named again"),
+                ],
+                1,
+            )],
+        ))
+        .await
+        .unwrap();
+        let snapshot = host.snapshot().unwrap();
+        host.apply(block(
+            2,
+            vec![run(vec![release(let_go), release(named_again)], 2)],
+        ))
+        .await
+        .unwrap();
+        assert!(host.blobs().has(&let_go).unwrap());
+        host.apply(block(3, vec![run(vec![put_blob("part", b"named again")], 3)]))
+            .await
+            .unwrap();
+        drop(snapshot);
+
+        host.apply(block(4, Vec::new())).await.unwrap();
+        assert!(
+            host.blobs().has(&let_go).unwrap(),
+            "a block leaves what came due to the reap"
+        );
+        assert_eq!(host.reap(), Reaped::One);
+        assert_eq!(host.reap(), Reaped::One);
+        assert_eq!(host.reap(), Reaped::Clear);
+        assert!(!host.blobs().has(&let_go).unwrap());
+        assert!(
+            host.blobs().has(&named_again).unwrap(),
+            "a blob a later block named again keeps its bytes"
+        );
+    });
+}
+
+#[test]
 fn a_put_holds_its_blob_on_its_line_until_a_newer_put_there_lets_it_go() {
     deterministic::Runner::default().start(|context| async move {
         let dir = tempfile::tempdir().unwrap();
@@ -4712,9 +4767,11 @@ fn a_blob_a_snapshot_names_keeps_its_bytes_until_the_snapshot_drops() {
         );
         drop(reading);
         host.apply(block(3, Vec::new())).await.unwrap();
+        assert_eq!(host.reap(), Reaped::One);
+        assert_eq!(host.reap(), Reaped::Clear);
         assert!(
             !host.blobs().has(&id).unwrap(),
-            "once no snapshot names it, the next block drops its bytes"
+            "once no snapshot names it, the reap after the next block drops its bytes"
         );
     });
 }

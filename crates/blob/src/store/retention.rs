@@ -162,7 +162,7 @@ impl Retention {
         Ok(self.released(id)?.is_some())
     }
 
-    pub fn due(&self, height: u64) -> Result<Vec<BlobId>> {
+    pub fn due(&self, height: u64) -> Result<impl Iterator<Item = Result<BlobId>>> {
         let (lapsed, lowest, first) = {
             let mut index = self.shared.index();
             let lapsed = index.lapse(height);
@@ -170,30 +170,26 @@ impl Retention {
             (lapsed, index.lowest_live(height), first)
         };
         self.unsign(&lapsed)?;
-        let Some(first) = first else {
-            return Ok(Vec::new());
-        };
-        let every_release_is_held = lowest.is_some_and(|lowest| lowest < first);
-        if every_release_is_held {
-            return Ok(Vec::new());
-        }
-        let from = kept_from(first);
-        let to = match lowest.and_then(|lowest| lowest.checked_add(1)) {
-            Some(above) => kept_from(above),
-            None => vec![KEPT + 1],
-        };
-        let mut due = Vec::new();
-        for row in self
-            .shared
-            .db
-            .iter(Some(from.as_slice()), Some(to.as_slice()), false)?
-        {
-            let (key, _) = row?;
-            if let Some((_, id)) = kept_row(&key) {
-                due.push(id);
+        let every_release_is_held = |first: &u64| lowest.is_some_and(|lowest| lowest < *first);
+        let rows = match first.filter(|first| !every_release_is_held(first)) {
+            Some(first) => {
+                let from = kept_from(first);
+                let to = match lowest.and_then(|lowest| lowest.checked_add(1)) {
+                    Some(above) => kept_from(above),
+                    None => vec![KEPT + 1],
+                };
+                let rows = self
+                    .shared
+                    .db
+                    .iter(Some(from.as_slice()), Some(to.as_slice()), false)?;
+                Some(rows)
             }
-        }
-        Ok(due)
+            None => None,
+        };
+        Ok(rows.into_iter().flatten().filter_map(|row| match row {
+            Ok((key, _)) => kept_row(&key).map(|(_, id)| Ok(id)),
+            Err(error) => Some(Err::<BlobId, super::Error>(error.into())),
+        }))
     }
 
     pub fn forget(&self, ids: &[BlobId]) -> Result<()> {

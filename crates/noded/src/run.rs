@@ -986,6 +986,7 @@ async fn start<E: Context>(
             streams: Arc::default(),
             workspace: workspace.clone(),
             closed: None,
+            releases_due: true,
         };
         move |_| write(writing, deliveries, filling)
     });
@@ -1398,6 +1399,7 @@ struct Writing<E: Context> {
     streams: Arc<crate::fill::Streams>,
     workspace: Workspace,
     closed: Option<Arc<statesync::Published<E>>>,
+    releases_due: bool,
 }
 
 struct Consensus<E: Context> {
@@ -1689,6 +1691,7 @@ enum Event<D = Delivery, C = Command> {
     Delivered(D),
     Unfed,
     Asked(Option<C>),
+    Reaping,
 }
 
 type Closer = futures::channel::oneshot::Sender<Result<u64>>;
@@ -1713,12 +1716,14 @@ async fn write<E: Context>(
     let mut filling = Some(filling);
     let mut deliveries = Some(deliveries);
     loop {
-        let event = next(&mut filling, &mut deliveries, &mut writing.commands).await;
+        let releases_due = writing.releases_due;
+        let event = next(&mut filling, &mut deliveries, &mut writing.commands, releases_due).await;
         let flow = match event {
             Event::Filled => filled(&mut filling),
             Event::Delivered(delivery) => delivered(&mut writing, &mut deliveries, delivery).await,
             Event::Unfed => unfed(&mut deliveries),
             Event::Asked(command) => commanded(&mut writing, command).await,
+            Event::Reaping => reaped(&mut writing),
         };
         match flow {
             Flow::Writing => {}
@@ -1732,6 +1737,7 @@ async fn next<D, C, S: futures::Stream<Item = C> + Unpin>(
     filling: &mut Option<futures::channel::oneshot::Receiver<()>>,
     deliveries: &mut Option<mpsc::UnboundedReceiver<D>>,
     commands: &mut S,
+    releases_due: bool,
 ) -> Event<D, C> {
     if let Some(waiting) = filling {
         return tokio::select! {
@@ -1746,6 +1752,7 @@ async fn next<D, C, S: futures::Stream<Item = C> + Unpin>(
         biased;
         delivery = fed.next() => delivery.map_or(Event::Unfed, Event::Delivered),
         command = commands.next() => Event::Asked(command),
+        () = tokio::task::yield_now(), if releases_due => Event::Reaping,
     }
 }
 
@@ -1756,6 +1763,11 @@ fn filled(filling: &mut Option<futures::channel::oneshot::Receiver<()>>) -> Flow
 
 fn unfed(deliveries: &mut Option<mpsc::UnboundedReceiver<Delivery>>) -> Flow {
     *deliveries = None;
+    Flow::Writing
+}
+
+fn reaped<E: Context>(writing: &mut Writing<E>) -> Flow {
+    writing.releases_due = writing.node.reap() == host::Reaped::One;
     Flow::Writing
 }
 
@@ -1788,6 +1800,7 @@ async fn delivered<E: Context>(
             }
             writing.tally.commands = 0;
             writing.tally.commanding = Duration::ZERO;
+            writing.releases_due = true;
             Flow::Writing
         }
         Ok(Flow::Closing(closer)) => Flow::Closing(closer),
@@ -2628,11 +2641,26 @@ mod tests {
         }
         let mut deliveries = Some(fed);
         for turn in 0..turns {
-            let event = next(&mut None, &mut deliveries, &mut asked).await;
+            let event = next(&mut None, &mut deliveries, &mut asked, false).await;
             assert!(matches!(event, Event::Delivered(block) if block == turn));
         }
-        let event = next(&mut None, &mut deliveries, &mut asked).await;
+        let event = next(&mut None, &mut deliveries, &mut asked, false).await;
         assert!(matches!(event, Event::Asked(Some(0))));
+    }
+
+    #[tokio::test]
+    async fn a_due_release_is_reaped_only_once_no_block_or_command_waits() {
+        let (blocks, fed) = mpsc::unbounded();
+        let (commands, mut asked) = mpsc::unbounded();
+        blocks.unbounded_send(7).unwrap();
+        commands.unbounded_send(0).unwrap();
+        let mut deliveries = Some(fed);
+        let event = next(&mut None, &mut deliveries, &mut asked, true).await;
+        assert!(matches!(event, Event::Delivered(7)));
+        let event = next(&mut None, &mut deliveries, &mut asked, true).await;
+        assert!(matches!(event, Event::Asked(Some(0))));
+        let event = next(&mut None, &mut deliveries, &mut asked, true).await;
+        assert!(matches!(event, Event::Reaping));
     }
 
     #[tokio::test]
@@ -2644,13 +2672,13 @@ mod tests {
         commands.unbounded_send(0).unwrap();
         let mut deliveries = Some(fed);
         let mut filling = Some(waiting);
-        let event = next(&mut filling, &mut deliveries, &mut asked).await;
+        let event = next(&mut filling, &mut deliveries, &mut asked, false).await;
         assert!(matches!(event, Event::Asked(Some(0))));
         following.send(()).unwrap();
-        let event = next(&mut filling, &mut deliveries, &mut asked).await;
+        let event = next(&mut filling, &mut deliveries, &mut asked, false).await;
         assert!(matches!(event, Event::Filled));
         let mut filled = None;
-        let event = next(&mut filled, &mut deliveries, &mut asked).await;
+        let event = next(&mut filled, &mut deliveries, &mut asked, false).await;
         assert!(matches!(event, Event::Delivered(7)));
     }
 
