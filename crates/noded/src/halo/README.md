@@ -12,7 +12,8 @@ own routes run:
   the hold lapses. The hold is signed by the halo node's key and admitted as on the member's own
   route (`retain::admit_hold`), for a node the halo role places a slot on;
 - **verified read**: status, capabilities, query, scan, pinned scan (`/v1/scan/pinned`), head and
-  close pins (`/v1/pin`, `/v1/pin/close`), prove, pinned prove (`/v1/prove/pinned`), heads, blob
+  close pins (`/v1/pin`, `/v1/pin/close`), prove, pinned prove (`/v1/prove/pinned`), the kept
+  validator-set changes (`/v1/prove/changes`), heads, blob
   get, blobs, catalog pages, block, block facts, tx, txs, the changes and watch sockets, and the session socket
   (`/v1/session`), whose asks the lane's own routes answer. Proof is per route: `prove` answers with a proof the halo node's light client checks,
   and a caller that needs a read proven asks for it there. The other reads answer as the member

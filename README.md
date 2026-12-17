@@ -2381,6 +2381,25 @@ client that reads a few closes late still finds a row its claim names. A node th
 opens with closes recorded keeps each log whole until it has held that many
 closes again, so a restart or a roll shortens no window.
 
+`POST /v1/prove/changes` answers a reader that trusts an older validator set
+than the node's newest close: a borsh `ProveChanges { program, after, limit }`
+is answered `Changes { changes, next }`, each `Change { epoch, header }` a
+`Header` as `/v1/prove` gives one, opening `$network` and the asked program,
+for each change of the validator set the node saw, epoch ascending after
+`after`, at most `limit` (and `capacity` listing) a page and no more than a
+block's bytes past the first; `next` is the last epoch given while more remain.
+The writer keeps them in history beside the first protocol proof, outside the
+rolling window, at each epoch opening it records: the first opened close of a
+set unlike the one kept before, with the `validators/<epoch>` proof built while
+the `$network` log still holds it. A change whose opening more than a third of
+the set before did not sign (`light::Trust::links`) is replaced by a later
+opened close of the same set that such signers finalize. A full replacement is
+kept unlinked: no signature bridges it, and none is made up. A reader accepts
+the headers in order from its own trust (`Trust::accept`), so the node is
+believed in nothing; one that cannot link still needs a new trust anchor.
+A node keeps only the changes it saw open: one started from a snapshot holds
+none before it. An older node answers the route 404.
+
 A light node is a workspace whose `node.toml` holds `[light]`: its trust anchor
 (the network's `network` name, its `epoch_length`, an `epoch` and that epoch's
 `validators` as hex keys) and `sources`, more nodes to ask beside the one it was

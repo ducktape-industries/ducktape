@@ -1037,6 +1037,7 @@ pub mod role {
         /// Answers a borsh `prove::Prove` with `(u64, prove::Proved)`, the accepted height and
         /// the proof, from a close the halo's light node accepted; granted to every placement.
         pub const PROVE: &str = "prove";
+        pub const PROVE_CHANGES: &str = "prove.changes";
         pub const QUERY: &str = "query";
         /// Answers a borsh `QueryAt` as `QUERY` answers, at a head no lower than its height;
         /// granted to every placement.

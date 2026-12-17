@@ -298,6 +298,21 @@ impl<E: Context> Ctx<E> {
         self.daemon.history.protocol_at(at).await
     }
 
+    pub(crate) async fn prove_changes(
+        &self,
+        asked: abi::prove::ProveChanges,
+    ) -> Result<std::result::Result<abi::prove::Changes, crate::crosspond::Unbuilt>> {
+        let abi::prove::ProveChanges {
+            program,
+            after,
+            limit,
+        } = asked;
+        let Some(place) = self.view.source().place_of(&program) else {
+            return Ok(Err(crate::crosspond::Unbuilt::Unserved(program)));
+        };
+        self.daemon.history.changes(place, after, limit).await
+    }
+
     pub(crate) async fn prove_pinned(&self, asked: crate::wire::PinnedProve) -> PinnedProof {
         let close = self.daemon.current.pins.close(asked.pin)?;
         let serving = |program: &str| self.view.sync().serving(program).cloned();

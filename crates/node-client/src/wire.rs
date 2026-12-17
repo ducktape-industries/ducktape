@@ -61,6 +61,7 @@ pub mod route {
     pub const PROVE: &str = light::ROUTE;
     pub const PROVE_PINNED: &str = "/v1/prove/pinned";
     pub const PROVE_PROTOCOL: &str = "/v1/prove/protocol";
+    pub const PROVE_CHANGES: &str = "/v1/prove/changes";
     pub const SESSION: &str = "/v1/session";
     pub const ADMIN: &str = "/v1/admin";
     pub const SETUP: &str = "/v1/setup";

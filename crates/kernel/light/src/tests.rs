@@ -349,6 +349,30 @@ fn a_set_the_trust_does_not_overlap_is_unlinked() {
 }
 
 #[test]
+fn links_reads_from_the_certificate_alone_whether_more_than_a_trusted_third_signed() {
+    let trust = trusting(0, &[1, 2, 3, 4]);
+    let one = proved(Signed {
+        signers: &[2, 5, 6],
+        ..Signed::by(1, &[1, 2, 5, 6])
+    })
+    .header;
+    let linked = trust.links(one.kind, &one.certificate, &one.validators);
+    assert_eq!(linked, Ok(false));
+    let two = proved(Signed {
+        signers: &[1, 2, 5],
+        ..Signed::by(1, &[1, 2, 5, 6])
+    })
+    .header;
+    let linked = trust.links(two.kind, &two.certificate, &two.validators);
+    assert_eq!(linked, Ok(true));
+    let carried = proved(Signed {
+        signers: &[1, 2, 5],
+        ..Signed::by(1, &[1, 2, 5, 6])
+    });
+    assert!(trust.read(PROGRAM, &carried).is_ok());
+}
+
+#[test]
 fn a_header_before_the_trusted_epoch_is_refused() {
     let refused = trusting(2, &[1, 2, 3, 4]).read(PROGRAM, &proved(Signed::by(1, &[1, 2, 3, 4])));
     assert_eq!(

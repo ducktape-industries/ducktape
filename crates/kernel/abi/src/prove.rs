@@ -1,5 +1,6 @@
 //! What a node answers at `/v1/prove`: the rows a reader asks of one program, each proven or not
-//! under the header of the newest close the node holds. light checks it; a relay carries it.
+//! under the header of the newest close the node holds, and at `/v1/prove/changes` the header of
+//! each validator-set change it kept. light checks them; a relay carries them.
 use crate::chain::{DIGEST, WIDEST_VARINT, varint_len};
 use crate::{BorshDeserialize, BorshSchema, BorshSerialize, ProgramId, ProgramRoot};
 
@@ -70,4 +71,23 @@ pub struct Header {
     pub roots_proof: Vec<u8>,
     pub validators: Vec<Vec<u8>>,
     pub validators_proof: StateProof,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct ProveChanges {
+    pub program: ProgramId,
+    pub after: Option<u64>,
+    pub limit: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct Change {
+    pub epoch: u64,
+    pub header: Header,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct Changes {
+    pub changes: Vec<Change>,
+    pub next: Option<u64>,
 }

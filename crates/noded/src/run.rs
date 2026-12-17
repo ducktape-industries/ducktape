@@ -2380,7 +2380,10 @@ async fn applied<E: Context>(
         .is_some_and(|last| daemon.network.closes_an_epoch(last));
     let carried = block.records().last().map(|(_, settled)| settled.height);
     if let Some(carried) = carried.filter(|_| linked) {
-        record_opening(daemon, node, block, carried, finalization.as_ref())?;
+        let opened = record_opening(daemon, node, block, carried, finalization.as_ref())?;
+        if let Some((closed, opened)) = opened {
+            keep_change(daemon, node, closed, opened).await;
+        }
     }
     if opening {
         if consenting {
@@ -2525,16 +2528,18 @@ fn remember_close<E: Context>(
         .remember(node, &daemon.network, height, view)
 }
 
+type OpenedClose = (Arc<crate::crosspond::Closed>, Arc<crate::crosspond::Opened>);
+
 fn record_opening<E: Context>(
     daemon: &Daemon<E>,
     node: &Node<E>,
     block: &Block,
     height: u64,
     finalization: Option<&consensus::Certificate>,
-) -> Result<()> {
+) -> Result<Option<OpenedClose>> {
     let at_the_tip = node.tip()?.height == block.height;
     let Some(certificate) = finalization.filter(|_| at_the_tip) else {
-        return Ok(());
+        return Ok(None);
     };
     let opened = daemon.crosspond.open(crate::crosspond::Opened {
         height,
@@ -2542,9 +2547,31 @@ fn record_opening<E: Context>(
         certificate: certificate.encode().to_vec(),
     })?;
     if !opened {
-        return Ok(());
+        return Ok(None);
     }
-    daemon.crosspond.forget_before(height)
+    daemon.crosspond.forget_before(height)?;
+    let closed = daemon.crosspond.at(height);
+    Ok(closed.zip(daemon.crosspond.opening(height)))
+}
+
+async fn keep_change<E: Context>(
+    daemon: &Daemon<E>,
+    node: &Node<E>,
+    closed: Arc<crate::crosspond::Closed>,
+    opened: Arc<crate::crosspond::Opened>,
+) {
+    let signing = crate::history::Signing {
+        network: &daemon.descriptor.network,
+        epoch_length: daemon.network.epoch_length,
+    };
+    let height = closed.height;
+    let kept = daemon
+        .history
+        .change_point(node, &signing, closed, opened)
+        .await;
+    if let Err(error) = kept {
+        tracing::warn!(height, %error, "the validator-set change at this close is not kept");
+    }
 }
 
 fn closed_state<E: Context>(

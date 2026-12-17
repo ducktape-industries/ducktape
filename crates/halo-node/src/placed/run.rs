@@ -3,6 +3,7 @@
 //! session, an ask waits through the node's away state, and an aged frame is signed again.
 mod carry;
 mod catalog;
+mod changes;
 #[cfg(test)]
 mod tests;
 
@@ -19,8 +20,8 @@ use abi::kernel::awaits::Ticket;
 use abi::role::halo::{
     Arrived, BLOBS, BLOBS_PUT, BLOBS_READ, BlobsAsk, BlobsPut, BlobsRead, CATALOG, Capability,
     Event, FOLLOW, FollowAsk, HOLD, HTTP, HTTP_NEXT, HTTP_OPEN, INPUT, LAND, LANE, LOCK, MAX_PAGE,
-    PLACEMENT, PROCESS, PROVE, Placement, ProcessAsk, QUERY, QUERY_AT, Row, Rows, SCREEN, SECRETS,
-    SUBMIT, Seeding, WORKDIR, WorkdirAsk,
+    PLACEMENT, PROCESS, PROVE, PROVE_CHANGES, Placement, ProcessAsk, QUERY, QUERY_AT, Row, Rows,
+    SCREEN, SECRETS, SUBMIT, Seeding, WORKDIR, WorkdirAsk,
 };
 use abi::{
     Blob, BlobId, Cause, Entry, Env, HostOp, HostReply, Invocation, Origin, Outcome, ProgramCall,
@@ -420,9 +421,8 @@ enum Needs {
 
 fn needed(target: &str, payload: &[u8]) -> Result<Needs, Refusal> {
     let needs = match target {
-        PLACEMENT | PROVE | QUERY | QUERY_AT | HOLD | LOCK | BLOBS_READ | FOLLOW | CATALOG => {
-            Needs::Every
-        }
+        PLACEMENT | PROVE | PROVE_CHANGES | QUERY | QUERY_AT | HOLD | LOCK | BLOBS_READ
+        | FOLLOW | CATALOG => Needs::Every,
         HTTP | HTTP_OPEN | HTTP_NEXT => Needs::AnyOf(&[Capability::Http]),
         SECRETS => Needs::AnyOf(&[Capability::Secrets]),
         PROCESS => process_needs(&abi::decode(payload)?),
@@ -915,6 +915,7 @@ async fn answered(
         }
         LOCK => own.taken.asked(payload),
         PROVE => proved(served, own, payload).await,
+        PROVE_CHANGES => changes::asked(served, own.node, payload).await,
         BLOBS_READ => blobs_read(served, own.node, payload).await,
         SCREEN => super::desktop::shot(&served.desktop, payload).await,
         INPUT => super::desktop::input(&served.desktop, payload).await,

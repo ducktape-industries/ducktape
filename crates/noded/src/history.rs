@@ -1,8 +1,11 @@
-// The block history this node keeps of its newest blocks, a window back from its tip, and crosspond's
-// epoch-close and epoch-opening records, which the window keeps. The writer writes the blocks; the
-// writer and the crosspond relay prune the records. A read drops the store's lock before any I/O.
+// The block history this node keeps of its newest blocks, a window back from its tip, crosspond's
+// epoch-close and epoch-opening records, which the window keeps, and the signed evidence that outlives
+// it: each validator-set change and the first protocol decision. A read drops the store's lock before any I/O.
 
+mod changes;
 mod protocol;
+
+pub(crate) use changes::Signing;
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -36,6 +39,7 @@ pub(crate) struct Row {
 pub(crate) struct History {
     db: Arc<Db>,
     span: Arc<ArcSwapOption<(u64, u64)>>,
+    changed: Arc<ArcSwapOption<changes::Newest>>,
 }
 
 impl History {
@@ -51,9 +55,11 @@ impl History {
         };
         let db = Arc::new(Db::open(dir, options)?);
         let span = spanned(&db)?.map(Arc::new);
+        let changed = changes::newest(&db)?.map(Arc::new);
         Ok(History {
             db,
             span: Arc::new(ArcSwapOption::new(span)),
+            changed: Arc::new(ArcSwapOption::new(changed)),
         })
     }
 

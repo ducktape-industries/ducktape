@@ -66,6 +66,36 @@ impl Trust {
         }
     }
 
+    pub fn links(
+        &self,
+        kind: CertificateKind,
+        certificate: &[u8],
+        validators: &[Vec<u8>],
+    ) -> Result<bool, Refused> {
+        match kind {
+            CertificateKind::Ed25519SimplexFinalize => {
+                let validators = seated(validators)?;
+                let finalized = Finalized::read(certificate, validators.len())?;
+                Ok(self.carried(&validators, &finalized.signers).is_ok())
+            }
+        }
+    }
+
+    fn carried(&self, validators: &[Vec<u8>], signers: &[usize]) -> Result<(), Refused> {
+        let overlap = signers
+            .iter()
+            .filter(|index| self.validators.contains(&validators[**index]))
+            .count();
+        if overlap * 3 <= self.validators.len() {
+            return Err(Refused::Unlinked {
+                epoch: self.epoch,
+                overlap,
+                trusted: self.validators.len(),
+            });
+        }
+        Ok(())
+    }
+
     fn ed25519_simplex_finalize(&self, header: &Header) -> Result<(Trust, Accepted), Refused> {
         let validators = seated(&header.validators)?;
         let finalized = Finalized::read(&header.certificate, validators.len())?;
@@ -147,18 +177,7 @@ impl Trust {
                 )));
             }
         }
-        let overlap = finalized
-            .signers
-            .iter()
-            .filter(|index| self.validators.contains(&validators[**index]))
-            .count();
-        if overlap * 3 <= self.validators.len() {
-            return Err(Refused::Unlinked {
-                epoch: self.epoch,
-                overlap,
-                trusted: self.validators.len(),
-            });
-        }
+        self.carried(&validators, &finalized.signers)?;
         let trust = Trust {
             network: self.network.clone(),
             epoch_length: self.epoch_length,

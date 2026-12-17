@@ -306,6 +306,7 @@ fn judged_chain<E: Context>(
         .route(route::PROVE, post(prove::<E>))
         .route(route::PROVE_PINNED, post(prove_pinned::<E>))
         .route(route::PROVE_PROTOCOL, post(prove_protocol::<E>))
+        .route(route::PROVE_CHANGES, post(prove_changes::<E>))
         .merge(more)
         .route_layer(axum::middleware::from_fn_with_state(
             daemon.clone(),
@@ -1677,6 +1678,24 @@ async fn prove_protocol<E: Context>(
             reason::NOT_FOUND,
             "this node holds no first protocol proof for that ledger and block pair".to_owned(),
         )),
+        Err(error) => failed(error),
+    }
+}
+
+async fn prove_changes<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<abi::prove::Changes> {
+    let asked: abi::prove::ProveChanges = match abi::decode(&body) {
+        Ok(asked) => asked,
+        Err(refusal) => return Reply::Refused(refusal),
+    };
+    if asked.limit == 0 {
+        return Reply::Refused(Refusal::new(
+            reason::INVALID_INPUT,
+            "a page of changes holds at least one".to_owned(),
+        ));
+    }
+    match ctx.prove_changes(asked).await {
+        Ok(Ok(changes)) => Reply::Answered(changes),
+        Ok(Err(unbuilt)) => Reply::Refused(Refusal::new(reason::NOT_FOUND, unbuilt.to_string())),
         Err(error) => failed(error),
     }
 }

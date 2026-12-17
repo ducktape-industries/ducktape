@@ -782,6 +782,13 @@ impl Client {
         self.post(route::PROVE_PROTOCOL, at).await
     }
 
+    pub async fn prove_changes(
+        &self,
+        asked: &abi::prove::ProveChanges,
+    ) -> Result<abi::prove::Changes> {
+        self.post(route::PROVE_CHANGES, asked).await
+    }
+
     pub async fn prove_pinned(&self, pin: u64, asked: &light::Prove) -> Result<light::Proved> {
         let pinned = crate::wire::PinnedProve {
             pin,

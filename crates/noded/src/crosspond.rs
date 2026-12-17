@@ -372,18 +372,31 @@ pub(crate) async fn witness<E: Context>(
     closed: &Closed,
     program: &str,
 ) -> std::result::Result<Witness, Unbuilt> {
-    let (roots, roots_proof) =
-        light::roots::open(&closed.programs()?, &[host::NETWORK, program])
-            .ok_or_else(|| Unbuilt::Unrooted(closed.height, program.to_owned()))?;
-    let key = host::epoch_validators(closed.epoch);
-    let value = abi::encode(&closed.validators);
-    let OpProof { location, proof } = prove(serving, closed, host::NETWORK, &key, &value).await?;
+    let (roots, roots_proof) = opened_for(closed, program)?;
+    let validators_proof = seated(serving, closed).await?;
     Ok(Witness {
         roots,
         roots_proof,
         validators: closed.validators.clone(),
-        validators_proof: StateProof { location, proof },
+        validators_proof,
     })
+}
+
+pub(crate) type Rooted = (Vec<(u32, ProgramRoot)>, Vec<u8>);
+
+pub(crate) fn opened_for(closed: &Closed, program: &str) -> std::result::Result<Rooted, Unbuilt> {
+    light::roots::open(&closed.programs()?, &[host::NETWORK, program])
+        .ok_or_else(|| Unbuilt::Unrooted(closed.height, program.to_owned()))
+}
+
+pub(crate) async fn seated<E: Context>(
+    serving: &impl Fn(&str) -> Option<Arc<Serving<E>>>,
+    closed: &Closed,
+) -> std::result::Result<StateProof, Unbuilt> {
+    let key = host::epoch_validators(closed.epoch);
+    let value = abi::encode(&closed.validators);
+    let OpProof { location, proof } = prove(serving, closed, host::NETWORK, &key, &value).await?;
+    Ok(StateProof { location, proof })
 }
 
 pub async fn rows<E: Context, V>(
