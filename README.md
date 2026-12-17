@@ -1938,8 +1938,11 @@ a receipt with its node key. Once two thirds of the current validators have
 receipted a bundle, the blobs program marks it held, and stops listing who
 receipted. Each node keeps, as rows of its blob store (`blobs/bundles`), the
 bundles it has not settled (it lacks one of their blobs, or owes or awaits
-their receipt) and the highest bundle number it has recorded, so a start
-reads those bundles and the ones put since, not every open bundle. `--wait` follows the blobs program's confirmed writes until then.
+their receipt) and how far it has looked through the bundles the blobs program
+numbered, so a start reads those bundles alone. Whenever no block or command
+waits, the node's writer looks at the next bundle past that point, one a turn,
+until it reaches the blobs program's next number: from the first bundle on a
+first start, and again after each block. `--wait` follows the blobs program's confirmed writes until then.
 Consensus never waits on a blob: a program reads a blob that a program put
 or a held bundle names (`ctx.blob_get`), and a node that lacks one when a
 block reads it fetches it over halo before it applies the block. When a round

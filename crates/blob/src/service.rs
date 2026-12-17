@@ -110,6 +110,7 @@ struct State {
     wanted: Wants,
     senders: HashMap<BlobId, SentBy>,
     touched: BTreeSet<u64>,
+    looked: Option<u64>,
 }
 
 struct Owner {
@@ -288,8 +289,9 @@ impl Service {
         for (n, bundle) in bundles {
             inner.record(n, bundle);
         }
-        let listed = inner.store.unsettled().listed().numbers;
-        inner.state().touched.extend(listed);
+        let listed = inner.store.unsettled().listed();
+        inner.state().looked = listed.looked;
+        inner.state().touched.extend(listed.numbers);
         let tally = inner.state().tally();
         tracing::info!(target: "ducktape::blob", event = "blob_bundles_open", open = tally.open, lacking = tally.lacking, unheld_lacking = tally.unheld, blobs_lacking = tally.blobs, "the bundles this node still gathers or receipts as it starts");
         let heard = heard(&inner);
@@ -337,6 +339,21 @@ impl Service {
         self.settled(height)
     }
 
+    pub fn unlooked(&self) -> u64 {
+        self.inner.state().looked.map_or(0, |looked| looked + 1)
+    }
+
+    pub fn look(&self, n: u64, bundle: Option<Bundle>) {
+        if let Some(bundle) = bundle {
+            self.inner.record(n, bundle);
+        }
+        self.inner.state().looked = Some(n);
+    }
+
+    pub fn open(&self) -> Vec<u64> {
+        self.inner.state().open.keys().copied().collect()
+    }
+
     fn settled(&self, height: u64) -> crate::Result<Vec<Due>> {
         self.inner.unsent(height);
         self.inner.unstage_unlandable(height);
@@ -344,7 +361,8 @@ impl Service {
         self.inner.applied.send_replace(height);
         let due = self.inner.due();
         let touched = self.inner.state().touched();
-        self.inner.store.unsettled().settle(&touched)?;
+        let looked = self.inner.state().looked;
+        self.inner.store.unsettled().settle(&touched, looked)?;
         Ok(due)
     }
 

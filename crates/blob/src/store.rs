@@ -1817,13 +1817,13 @@ mod tests {
         let from = tempfile::tempdir().unwrap();
         let to = tempfile::tempdir().unwrap();
         let parent = Blobs::open(from.path()).unwrap();
-        parent.unsettled().settle(&[(1, true)].into()).unwrap();
+        parent.unsettled().settle(&[(1, true)].into(), None).unwrap();
         parent.retention().hold_until(1, 5).unwrap();
         parent.link(to.path()).unwrap();
         let child = Blobs::open(to.path()).unwrap();
         assert_eq!(child.unsettled().listed(), parent.unsettled().listed());
         assert!(child.retention().keeps(2));
-        child.unsettled().settle(&[(1, false)].into()).unwrap();
+        child.unsettled().settle(&[(1, false)].into(), None).unwrap();
         child.retention().due(6).unwrap();
         assert!(!child.retention().keeps(2));
         assert!(parent.retention().keeps(2));

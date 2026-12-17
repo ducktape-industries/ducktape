@@ -928,7 +928,7 @@ fn an_entry_whose_bytes_are_not_its_blob_refuses_the_put_and_unstages_what_it_he
 }
 
 #[test]
-fn a_bundle_left_unsettled_and_the_highest_recorded_are_kept_for_the_next_start() {
+fn a_bundle_left_unsettled_and_how_far_the_walk_looked_are_kept_for_the_next_start() {
     runtime::Runner::default().start(|context| async move {
         let (asker, asker_seat) = member(&context.child("asker"), 2);
         asker.seat(vec![asker_seat]);
@@ -949,14 +949,28 @@ fn a_bundle_left_unsettled_and_the_highest_recorded_are_kept_for_the_next_start(
             vec![3],
             "the bundle the network holds and this node lacks nothing of is settled"
         );
-        assert_eq!(listed.highest, Some(4));
+        assert_eq!(listed.looked, None, "a bundle a block put moves no walk");
+        assert_eq!(service.unlooked(), 0, "a first start walks from the first bundle");
+        for n in 0..=4 {
+            service.look(n, None);
+        }
+        assert_eq!(service.unlooked(), 5);
         service
             .applied(2, &BTreeMap::from([(bundle_key(3), None)]))
             .unwrap();
-        assert!(
-            store.unsettled().listed().numbers.is_empty(),
-            "a closed bundle leaves the list"
+        let listed = store.unsettled().listed();
+        assert!(listed.numbers.is_empty(), "a closed bundle leaves the list");
+        assert_eq!(listed.looked, Some(4), "a block keeps how far the walk looked");
+        let (_, lacked, _) = put_of(&["looked at here"]);
+        service.look(5, Some(recorded(5, lacked)));
+        service.applied(3, &BTreeMap::new()).unwrap();
+        let listed = store.unsettled().listed();
+        assert_eq!(
+            listed.numbers.into_iter().collect::<Vec<_>>(),
+            vec![5],
+            "a bundle the walk looks at and this node lacks a blob of is unsettled"
         );
+        assert_eq!(listed.looked, Some(5));
     });
 }
 
@@ -969,13 +983,18 @@ fn a_listed_bundle_a_start_no_longer_finds_leaves_the_list_at_the_first_block() 
         let store = Blobs::open(fetched.path()).unwrap();
         store
             .unsettled()
-            .settle(&BTreeMap::from([(7, true)]))
+            .settle(&BTreeMap::from([(7, true)]), Some(7))
             .unwrap();
         let service = Service::start(asker, store.clone(), Vec::new(), Config::default()).unwrap();
         service.applied(1, &BTreeMap::new()).unwrap();
         let listed = store.unsettled().listed();
         assert!(listed.numbers.is_empty());
-        assert_eq!(listed.highest, Some(7));
+        assert_eq!(listed.looked, Some(7));
+        assert_eq!(
+            service.unlooked(),
+            8,
+            "a start walks on past the last bundle it looked at"
+        );
     });
 }
 

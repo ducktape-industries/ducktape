@@ -1,6 +1,6 @@
 // The open bundles this node has not settled (it lacks one of their blobs, or owes or awaits their
-// receipt) and the highest bundle number it has recorded, kept as rows, so a start reads those
-// bundles and the ones put since instead of every open bundle.
+// receipt) and how far it has looked through the bundles the blobs program numbered, kept as rows,
+// so a start reads those bundles alone and its walk goes on past where it stopped.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -12,7 +12,7 @@ use super::Result;
 
 pub(super) const DIR: &str = "bundles";
 const UNSETTLED: u8 = b'u';
-const HIGHEST: &[u8] = b"n";
+const LOOKED: &[u8] = b"n";
 
 pub struct Unsettled {
     db: Db,
@@ -22,7 +22,7 @@ pub struct Unsettled {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Listed {
     pub numbers: BTreeSet<u64>,
-    pub highest: Option<u64>,
+    pub looked: Option<u64>,
 }
 
 impl Unsettled {
@@ -41,13 +41,13 @@ impl Unsettled {
             let (key, _) = row?;
             numbers.extend(number_of(&key));
         }
-        let highest = match db.get(HIGHEST)? {
+        let looked = match db.get(LOOKED)? {
             Some(row) => Some(be8(row)?),
             None => None,
         };
         Ok(Unsettled {
             db,
-            listed: Mutex::new(Listed { numbers, highest }),
+            listed: Mutex::new(Listed { numbers, looked }),
         })
     }
 
@@ -55,11 +55,13 @@ impl Unsettled {
         self.guard().clone()
     }
 
-    pub fn settle(&self, touched: &BTreeMap<u64, bool>) -> Result<()> {
-        let Some(top) = touched.keys().next_back().copied() else {
-            return Ok(());
-        };
+    pub fn settle(&self, touched: &BTreeMap<u64, bool>, looked: Option<u64>) -> Result<()> {
         let mut listed = self.guard();
+        let looked = looked.or(listed.looked);
+        let unchanged = touched.is_empty() && listed.looked == looked;
+        if unchanged {
+            return Ok(());
+        }
         let mut batch = WriteBatch::new();
         for (n, unsettled) in touched {
             match (*unsettled, listed.numbers.contains(n)) {
@@ -68,8 +70,9 @@ impl Unsettled {
                 _ => {}
             }
         }
-        let highest = listed.highest.map_or(top, |highest| highest.max(top));
-        batch.put(HIGHEST.to_vec(), highest.to_be_bytes().to_vec());
+        if let Some(looked) = looked {
+            batch.put(LOOKED.to_vec(), looked.to_be_bytes().to_vec());
+        }
         self.db.write(batch)?;
         for (n, unsettled) in touched {
             match unsettled {
@@ -77,7 +80,7 @@ impl Unsettled {
                 false => listed.numbers.remove(n),
             };
         }
-        listed.highest = Some(highest);
+        listed.looked = looked;
         Ok(())
     }
 
@@ -98,7 +101,7 @@ fn be8(row: Vec<u8>) -> Result<u64> {
     let bytes: [u8; 8] = row.try_into().map_err(|_| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            "the highest bundle recorded is not eight bytes",
+            "the bundle the walk looked at last is not eight bytes",
         )
     })?;
     Ok(u64::from_be_bytes(bytes))
@@ -111,28 +114,28 @@ mod tests {
     use super::Unsettled;
 
     #[test]
-    fn what_a_start_reads_is_the_bundles_left_unsettled_and_the_highest_recorded() {
+    fn what_a_start_reads_is_the_bundles_left_unsettled_and_how_far_the_walk_looked() {
         let dir = tempfile::tempdir().unwrap();
         let unsettled = Unsettled::open(dir.path()).unwrap();
         assert_eq!(
-            unsettled.listed().highest,
+            unsettled.listed().looked,
             None,
-            "a first start reads every bundle"
+            "a first start walks from the first bundle"
         );
         unsettled
-            .settle(&BTreeMap::from([(3, true), (5, false), (9, true)]))
+            .settle(&BTreeMap::from([(3, true), (5, false), (9, true)]), Some(9))
             .unwrap();
         unsettled
-            .settle(&BTreeMap::from([(3, false), (4, true)]))
+            .settle(&BTreeMap::from([(3, false), (4, true)]), None)
             .unwrap();
         drop(unsettled);
         let reopened = Unsettled::open(dir.path()).unwrap();
         let listed = reopened.listed();
         assert_eq!(listed.numbers.into_iter().collect::<Vec<_>>(), vec![4, 9]);
         assert_eq!(
-            listed.highest,
+            listed.looked,
             Some(9),
-            "a lower bundle settled later leaves the highest where it was"
+            "a block the walk did not move leaves it where it stopped"
         );
     }
 }

@@ -12,7 +12,7 @@ use abi::Scan;
 use abi::carrier::valset::{Grant, INVITE_NAMESPACE, Invite};
 use abi::carrier::{self, valset};
 use abi::role;
-use blob::contract::{BUNDLES, Bundle};
+use blob::contract::Bundle;
 use blob::service::Fetched;
 use commonware_codec::Encode as _;
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
@@ -599,79 +599,32 @@ async fn start<E: Context>(
 ) -> Result<Running<E>> {
     let p2p = listeners.p2p.local_addr()?;
     let udp = listeners.halo.local_addr()?;
-    let descriptor = workspace.descriptor()?;
-    descriptor.named()?;
-    let identity = workspace.identity()?;
-    crate::roll::resynced(&context, workspace, &descriptor).await?;
-    let rpc_cpus = match &load.rpc_cpus {
-        Some(cpus) => cpus.clone(),
-        None => crate::cores::usable()?,
-    };
-    let history = History::open(&workspace.dir().join(crate::history::DIR))?;
-    history.adopt_protocol(&descriptor, workspace.dir())?;
-    let mut node = opened(&context, workspace, &descriptor, rpc_cpus.clone()).await?;
-    node.meter_queries(load.query_fuel.map(NonZeroU64::get));
-    crate::roll::admits(workspace.stamp()?, node.tip()?.height)?;
-    node.host().schedule().execution(node.host().source().next_height()?)?;
-    let solo = node.host().parent().is_some();
-    if solo {
-        loopback_only(&listeners)?;
-        workspace.own_keys_only()?;
-    }
-    let network = Network {
-        epoch_length: node.epoch_length()?,
-        cadence,
-    };
-    let seated = recorded_epochs(&node)?;
-    let tip = node.tip()?;
-    let root = node.host().root()?;
-    let epoch = network.epoch_after(tip.height);
-    let validators = seated.get(&epoch).cloned().ok_or(Error::Corrupt(format!(
-        "the state records no validators for epoch {epoch}: it predates validators being \
-         recorded apart from members and must be founded again"
-    )))?;
-    let members = node.epoch_members(epoch)?.ok_or(Error::Corrupt(format!(
-        "the state records no members for epoch {epoch}"
-    )))?;
-    let voters = validators_of(&validators).ok_or(Error::Corrupt(format!(
-        "epoch {epoch} seats an undecodable key"
-    )))?;
-
-    let halo = Arc::new(
-        Halo::holding(
-            &context.child("halo"),
-            identity.clone(),
-            ::halo::Config {
-                chain: descriptor.network.clone(),
-                egress_bytes_per_sec: halo.egress_bytes_per_sec,
-                udp: listeners.halo.into(),
-                reach: halo::Https::shared(),
-                queues: halo.queues(),
-            },
-        )
-        .map_err(|error| Error::Address(format!("--halo {udp}: {error}")))?,
-    );
-    let mut first_halo = None;
-    let seats = match solo {
-        true => Vec::new(),
-        false => {
-            let own = identity.public_key();
-            let key: &[u8] = own.as_ref();
-            halo_seats(&node, &network, |member| {
-                if member.key == key {
-                    first_halo = first_registration(member, udp);
-                }
-            })
-            .await?
-        }
-    };
-    halo.seat(seats);
-    tabled(&halo, halo_lanes(&node).await?, tip.height);
-    coordinate_halo(&halo, &node, tip.height).await;
+    let this = open_this_node(&context, workspace, &listeners, &load, cadence).await?;
+    let tip = this.node.tip()?;
+    let root = this.node.host().root()?;
+    let at_tip = epoch_at_tip(&this.node, &this.network, tip.height)?;
+    let (halo, first_halo) =
+        halo_started(&context, &this, halo, listeners.halo, udp, tip.height).await?;
+    let ThisNode {
+        descriptor,
+        identity,
+        history,
+        node,
+        rpc_cpus,
+        solo,
+        network,
+    } = this;
+    let EpochAtTip {
+        seated,
+        epoch,
+        validators,
+        members,
+        voters,
+    } = at_tip;
     let blobs = blob::service::Service::start(
         halo.clone(),
         node.host().blobs().clone(),
-        unsettled_bundles(&node)?,
+        recorded_bundles(&node, node.host().blobs().unsettled().listed().numbers)?,
         load.blobs(),
     )?;
     let member_cap = node.member_cap()?;
@@ -988,7 +941,7 @@ async fn start<E: Context>(
             streams: Arc::default(),
             workspace: workspace.clone(),
             closed: None,
-            releases_due: true,
+            idle: Idle::Reaping,
         };
         move |_| write(writing, deliveries, filling)
     });
@@ -1073,6 +1026,129 @@ async fn start<E: Context>(
     })
 }
 
+struct ThisNode<E: Context> {
+    descriptor: Descriptor,
+    identity: PrivateKey,
+    history: History,
+    node: Node<E>,
+    rpc_cpus: Vec<usize>,
+    solo: bool,
+    network: Network,
+}
+
+async fn open_this_node<E: Context>(
+    context: &E,
+    workspace: &Workspace,
+    listeners: &Listeners,
+    load: &LoadConfig,
+    cadence: Cadence,
+) -> Result<ThisNode<E>> {
+    let descriptor = workspace.descriptor()?;
+    descriptor.named()?;
+    let identity = workspace.identity()?;
+    crate::roll::resynced(context, workspace, &descriptor).await?;
+    let rpc_cpus = match &load.rpc_cpus {
+        Some(cpus) => cpus.clone(),
+        None => crate::cores::usable()?,
+    };
+    let history = History::open(&workspace.dir().join(crate::history::DIR))?;
+    history.adopt_protocol(&descriptor, workspace.dir())?;
+    let mut node = opened(context, workspace, &descriptor, rpc_cpus.clone()).await?;
+    node.meter_queries(load.query_fuel.map(NonZeroU64::get));
+    crate::roll::admits(workspace.stamp()?, node.tip()?.height)?;
+    node.host().schedule().execution(node.host().source().next_height()?)?;
+    let solo = node.host().parent().is_some();
+    if solo {
+        loopback_only(listeners)?;
+        workspace.own_keys_only()?;
+    }
+    let network = Network {
+        epoch_length: node.epoch_length()?,
+        cadence,
+    };
+    Ok(ThisNode {
+        descriptor,
+        identity,
+        history,
+        node,
+        rpc_cpus,
+        solo,
+        network,
+    })
+}
+
+struct EpochAtTip {
+    seated: std::collections::BTreeMap<u64, Vec<Vec<u8>>>,
+    epoch: u64,
+    validators: Vec<Vec<u8>>,
+    members: Vec<abi::kernel::validators::Member>,
+    voters: commonware_utils::ordered::Set<PublicKey>,
+}
+
+fn epoch_at_tip<E: Context>(node: &Node<E>, network: &Network, height: u64) -> Result<EpochAtTip> {
+    let seated = recorded_epochs(node)?;
+    let epoch = network.epoch_after(height);
+    let validators = seated.get(&epoch).cloned().ok_or(Error::Corrupt(format!(
+        "the state records no validators for epoch {epoch}: it predates validators being \
+         recorded apart from members and must be founded again"
+    )))?;
+    let members = node.epoch_members(epoch)?.ok_or(Error::Corrupt(format!(
+        "the state records no members for epoch {epoch}"
+    )))?;
+    let voters = validators_of(&validators).ok_or(Error::Corrupt(format!(
+        "epoch {epoch} seats an undecodable key"
+    )))?;
+    Ok(EpochAtTip {
+        seated,
+        epoch,
+        validators,
+        members,
+        voters,
+    })
+}
+
+async fn halo_started<E: Context>(
+    context: &E,
+    this: &ThisNode<E>,
+    config: HaloConfig,
+    socket: std::net::UdpSocket,
+    udp: SocketAddr,
+    tip: u64,
+) -> Result<(Arc<Halo>, Option<String>)> {
+    let halo = Arc::new(
+        Halo::holding(
+            &context.child("halo"),
+            this.identity.clone(),
+            ::halo::Config {
+                chain: this.descriptor.network.clone(),
+                egress_bytes_per_sec: config.egress_bytes_per_sec,
+                udp: socket.into(),
+                reach: halo::Https::shared(),
+                queues: config.queues(),
+            },
+        )
+        .map_err(|error| Error::Address(format!("--halo {udp}: {error}")))?,
+    );
+    let mut first_halo = None;
+    let seats = match this.solo {
+        true => Vec::new(),
+        false => {
+            let own = this.identity.public_key();
+            let key: &[u8] = own.as_ref();
+            halo_seats(&this.node, &this.network, |member| {
+                if member.key == key {
+                    first_halo = first_registration(member, udp);
+                }
+            })
+            .await?
+        }
+    };
+    halo.seat(seats);
+    tabled(&halo, halo_lanes(&this.node).await?, tip);
+    coordinate_halo(&halo, &this.node, tip).await;
+    Ok((halo, first_halo))
+}
+
 fn loopback_only(listeners: &Listeners) -> Result<()> {
     let mut bound = vec![
         ("p2p", listeners.p2p.local_addr()?),
@@ -1114,48 +1190,62 @@ fn seed_of<E: Context>(view: &View<E>) -> Result<crate::activity::Seed> {
     })
 }
 
-fn bundles<E: Context>(node: &Node<E>) -> Result<Vec<(u64, Bundle)>> {
-    let role = node.host().role(role::BLOBS)?;
-    let entries = node
-        .view(Layer::Confirmed)
-        .scan(role, &Scan::prefix(BUNDLES))
-        .map_err(host::Error::from)?;
-    blob::contract::recorded(&entries).map_err(|unreadable| {
-        Error::Corrupt(format!(
-            "bundle {} does not decode: {}",
-            unreadable.bundle, unreadable.refusal.sentence
-        ))
-    })
-}
-
-fn unsettled_bundles<E: Context>(node: &Node<E>) -> Result<Vec<(u64, Bundle)>> {
-    let listed = node.host().blobs().unsettled().listed();
-    let Some(highest) = listed.highest else {
-        return bundles(node);
-    };
+fn recorded_bundles<E: Context>(
+    node: &Node<E>,
+    numbers: impl IntoIterator<Item = u64>,
+) -> Result<Vec<(u64, Bundle)>> {
     let role = node.host().role(role::BLOBS)?;
     let view = node.view(Layer::Confirmed);
     let mut found = Vec::new();
-    for n in listed.numbers {
+    for n in numbers {
         let key = blob::contract::bundle_key(n);
         let Some(row) = view.get(role, &key).map_err(host::Error::from)? else {
             continue;
         };
-        let bundle = abi::decode::<Bundle>(&row).map_err(|refusal| {
-            Error::Corrupt(format!("bundle {n} does not decode: {}", refusal.sentence))
-        })?;
-        found.push((n, bundle));
+        found.push((n, bundle_of_row(n, &row)?));
     }
-    let put_since = Scan::prefix(BUNDLES).after(blob::contract::bundle_key(highest));
-    let entries = view.scan(role, &put_since).map_err(host::Error::from)?;
-    let since = blob::contract::recorded(&entries).map_err(|unreadable| {
-        Error::Corrupt(format!(
-            "bundle {} does not decode: {}",
-            unreadable.bundle, unreadable.refusal.sentence
-        ))
-    })?;
-    found.extend(since);
     Ok(found)
+}
+
+fn bundle_of_row(n: u64, row: &[u8]) -> Result<Bundle> {
+    abi::decode::<Bundle>(row).map_err(|refusal| {
+        Error::Corrupt(format!("bundle {n} does not decode: {}", refusal.sentence))
+    })
+}
+
+enum Looked {
+    One,
+    Caught,
+}
+
+fn look_at_next_bundle<E: Context>(
+    node: &Node<E>,
+    blobs: &blob::service::Service,
+) -> Result<Looked> {
+    let role = node.host().role(role::BLOBS)?;
+    let view = node.view(Layer::Confirmed);
+    let n = blobs.unlooked();
+    let next_key = blob::contract::NEXT.to_vec();
+    let put = match view.get(role, &next_key).map_err(host::Error::from)? {
+        Some(row) => abi::decode::<u64>(&row).map_err(|refusal| {
+            Error::Corrupt(format!(
+                "the blobs program's next bundle number does not decode: {}",
+                refusal.sentence
+            ))
+        })?,
+        None => 0,
+    };
+    let every_put_bundle_looked_at = n >= put;
+    if every_put_bundle_looked_at {
+        return Ok(Looked::Caught);
+    }
+    let key = blob::contract::bundle_key(n);
+    let bundle = match view.get(role, &key).map_err(host::Error::from)? {
+        Some(row) => Some(bundle_of_row(n, &row)?),
+        None => None,
+    };
+    blobs.look(n, bundle);
+    Ok(Looked::One)
 }
 
 fn first_registration(
@@ -1453,7 +1543,7 @@ struct Writing<E: Context> {
     streams: Arc<crate::fill::Streams>,
     workspace: Workspace,
     closed: Option<Arc<statesync::Published<E>>>,
-    releases_due: bool,
+    idle: Idle,
 }
 
 struct Consensus<E: Context> {
@@ -1745,7 +1835,7 @@ enum Event<D = Delivery, C = Command> {
     Delivered(D),
     Unfed,
     Asked(Option<C>),
-    Reaping,
+    Idle,
 }
 
 type Closer = futures::channel::oneshot::Sender<Result<u64>>;
@@ -1770,14 +1860,14 @@ async fn write<E: Context>(
     let mut filling = Some(filling);
     let mut deliveries = Some(deliveries);
     loop {
-        let releases_due = writing.releases_due;
-        let event = next(&mut filling, &mut deliveries, &mut writing.commands, releases_due).await;
+        let idle_due = matches!(writing.idle, Idle::Reaping | Idle::Looking);
+        let event = next(&mut filling, &mut deliveries, &mut writing.commands, idle_due).await;
         let flow = match event {
             Event::Filled => filled(&mut filling),
             Event::Delivered(delivery) => delivered(&mut writing, &mut deliveries, delivery).await,
             Event::Unfed => unfed(&mut deliveries),
             Event::Asked(command) => commanded(&mut writing, command).await,
-            Event::Reaping => reaped(&mut writing),
+            Event::Idle => idled(&mut writing),
         };
         match flow {
             Flow::Writing => {}
@@ -1791,7 +1881,7 @@ async fn next<D, C, S: futures::Stream<Item = C> + Unpin>(
     filling: &mut Option<futures::channel::oneshot::Receiver<()>>,
     deliveries: &mut Option<mpsc::UnboundedReceiver<D>>,
     commands: &mut S,
-    releases_due: bool,
+    idle_due: bool,
 ) -> Event<D, C> {
     if let Some(waiting) = filling {
         return tokio::select! {
@@ -1806,7 +1896,7 @@ async fn next<D, C, S: futures::Stream<Item = C> + Unpin>(
         biased;
         delivery = fed.next() => delivery.map_or(Event::Unfed, Event::Delivered),
         command = commands.next() => Event::Asked(command),
-        () = tokio::task::yield_now(), if releases_due => Event::Reaping,
+        () = tokio::task::yield_now(), if idle_due => Event::Idle,
     }
 }
 
@@ -1820,9 +1910,50 @@ fn unfed(deliveries: &mut Option<mpsc::UnboundedReceiver<Delivery>>) -> Flow {
     Flow::Writing
 }
 
-fn reaped<E: Context>(writing: &mut Writing<E>) -> Flow {
-    writing.releases_due = writing.node.reap() == host::Reaped::One;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Idle {
+    /// The releases the store has due, reaped one a turn.
+    Reaping,
+    /// The bundles the blobs program put past the ones this node looked at, one a turn.
+    Looking,
+    /// Nothing waits for an idle turn until the next block.
+    Done,
+}
+
+fn idled<E: Context>(writing: &mut Writing<E>) -> Flow {
+    writing.idle = match writing.idle {
+        Idle::Reaping => reaped(writing),
+        Idle::Looking => looked(writing),
+        Idle::Done => Idle::Done,
+    };
     Flow::Writing
+}
+
+fn reaped<E: Context>(writing: &Writing<E>) -> Idle {
+    let reaped_one = writing.node.reap() == host::Reaped::One;
+    match reaped_one {
+        true => Idle::Reaping,
+        false => Idle::Looking,
+    }
+}
+
+fn looked<E: Context>(writing: &mut Writing<E>) -> Idle {
+    match look_at_next_bundle(&writing.node, &writing.daemon.blobs) {
+        Ok(Looked::One) => Idle::Looking,
+        Ok(Looked::Caught) => Idle::Done,
+        Err(error) => {
+            writing.corrupt = state::corrupt(&error);
+            tracing::error!(
+                target: "ducktape::node",
+                event = "bundle_unread",
+                corrupt = writing.corrupt,
+                %error,
+                "the node cannot read the next bundle it gathers and stops"
+            );
+            writing.daemon.shutdown.send_replace(true);
+            Idle::Done
+        }
+    }
 }
 
 async fn delivered<E: Context>(
@@ -1854,7 +1985,7 @@ async fn delivered<E: Context>(
             }
             writing.tally.commands = 0;
             writing.tally.commanding = Duration::ZERO;
-            writing.releases_due = true;
+            writing.idle = Idle::Reaping;
             Flow::Writing
         }
         Ok(Flow::Closing(closer)) => Flow::Closing(closer),
@@ -2221,7 +2352,9 @@ async fn readopted<E: Context>(
     );
     daemon.tips.send_replace(tip.height);
     daemon.readopted(head, tip.height).await;
-    daemon.blobs.readopted(tip.height, bundles(node)?)?;
+    daemon
+        .blobs
+        .readopted(tip.height, recorded_bundles(node, daemon.blobs.open())?)?;
     let Some(consensus) = consensus.as_mut() else {
         daemon.pool.offer(Offer::Every);
         return Ok(());
@@ -2748,7 +2881,7 @@ mod tests {
         let event = next(&mut None, &mut deliveries, &mut asked, true).await;
         assert!(matches!(event, Event::Asked(Some(0))));
         let event = next(&mut None, &mut deliveries, &mut asked, true).await;
-        assert!(matches!(event, Event::Reaping));
+        assert!(matches!(event, Event::Idle));
     }
 
     #[tokio::test]
