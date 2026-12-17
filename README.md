@@ -1192,8 +1192,8 @@ open streams and send datagrams on the lanes the node serves capped below
 `Critical`, at no higher a class than that cap. A lane capped `Critical`
 (`ducktape/blobs`, what validators fetch the blocks they execute over) takes
 seated members alone; a joiner syncs by proof, not over it. Its authority comes
-from what it signs, never from the link. The node keeps a link to seated members
-and to a linked network's peers, dialing each again when its link drops. It opens streams and sends datagrams to
+from what it signs, never from the link. The node keeps a link to seated members,
+to a linked network's peers and to its coordinators, dialing each again when its link drops. It opens streams and sends datagrams to
 seated members, and on a lane capped below `Critical` also to a linked
 network's peer or to an unseated key while that key holds a link to it, at
 the lane id the key told it, so a node behind NAT is reached over the link
@@ -1204,7 +1204,26 @@ the key's WebSocket came from, and forgets an unseated key once its last
 connection ends. It passes an introduction on only from a key that holds a
 link to it and only to a key it keeps or that holds a link, and drops it when
 the asker's last link ends; an introduction naming no address takes back the
-one before it. A
+one before it.
+
+The halo program lists the network's coordinators (`Coordinators`: each one's
+key and UDP host:port, and a sequence that only grows), which the validators'
+vote changes. A node keeps a link to each over UDP, offering the ALPN
+`ducktape-coordinator` alone, so the coordinator's `Seen` tells it the public
+address and port its NAT gives it. It asks each coordinator for an introduction
+to every key it keeps or that linked in to it and holds no direct link to,
+relayed or not, and asks again on each new link to a coordinator, so whichever
+end reaches the coordinator later finds the other there. A
+coordinator (`halo coordinate`: the same binary under its workspace's key,
+joining no network) takes any key's link, passes an ask on with the address it
+saw the asker's link at in place of the written one, and carries no traffic. A
+node dials the addresses a coordinator introduces for any key it would let
+link (one it keeps, or one linked in), so two nodes behind NATs or a tunnel each
+send to the other and both NATs open; where that fails the relayed link stays.
+A node whose halo program does not answer `Coordinators` keeps the coordinators
+it has.
+
+A
 membership move closes the node's links to each member it unseats before it
 returns, so whatever reconciles on the move reads them gone, and a link the
 node dialed to a key unseated meanwhile is closed as it arrives. On

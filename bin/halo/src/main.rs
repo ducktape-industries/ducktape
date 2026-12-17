@@ -77,6 +77,12 @@ enum Verb {
         about = "keep this workspace's halo running under the OS's service manager"
     )]
     Service(ServiceVerb),
+    #[command(
+        about = "run as a coordinator on the UDP address --halo names, under the workspace's key: \
+                 any network's nodes link to it, it tells each where it sees it and passes their \
+                 introductions on with that address; it joins no network and carries no traffic"
+    )]
+    Coordinate,
 }
 
 #[derive(Subcommand)]
@@ -220,6 +226,12 @@ fn execute(cli: Cli) -> Result<(), Ended> {
             cli.relay,
             verb,
         )?),
+        Some(Verb::Coordinate) => {
+            let hold = workspace.hold(Holder::Run).map_err(said)?;
+            let ran = halo_node::process::coordinate(&workspace, &flags, &hold);
+            hold.ended(end_of(&ran)).map_err(said)?;
+            ran
+        }
         None => {
             let page = cli.web.map(Page::Folder);
             let handed = service::handed()?;

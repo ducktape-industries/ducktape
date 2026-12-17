@@ -795,6 +795,24 @@ pub mod role {
             pub since: u64,
         }
 
+        /// A coordinator a network's nodes meet at: its node key and the host:port it takes
+        /// halo links on over UDP.
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+        pub struct Coordinator {
+            pub key: Vec<u8>,
+            pub at: String,
+        }
+
+        /// The network's coordinators and how many times the list has changed since the
+        /// first node that held it: the sequence only grows.
+        #[derive(
+            Clone, Debug, Default, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema,
+        )]
+        pub struct Coordinators {
+            pub sequence: u64,
+            pub list: Vec<Coordinator>,
+        }
+
         /// What a placement lets its code do beyond verified chain reads.
         #[derive(
             Clone,

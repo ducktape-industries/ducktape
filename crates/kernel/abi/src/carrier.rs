@@ -60,7 +60,9 @@ impl Read {
 
 pub mod halo {
     use crate::AccountNumber;
-    use crate::role::halo::{Capability, Grants, Lane, Placement, PlacementId, Slot};
+    use crate::role::halo::{
+        Capability, Coordinators, Grants, Lane, Placement, PlacementId, Slot,
+    };
     use crate::{BorshDeserialize, BorshSchema, BorshSerialize};
 
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -97,6 +99,7 @@ pub mod halo {
             after: Option<PlacementId>,
             limit: Option<u32>,
         } = 4,
+        Coordinators = 5,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -113,6 +116,7 @@ pub mod halo {
             slots: Vec<Granted>,
             next: Option<PlacementId>,
         } = 4,
+        Coordinators(Coordinators) = 5,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]

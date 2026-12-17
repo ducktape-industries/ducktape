@@ -51,4 +51,6 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub mod endpoint;
 mod seating;
 
-pub use seating::{Seating, roles_the_seating_reads, seating, seats, valset_answer};
+pub use seating::{
+    Seating, coordinator_seats, roles_the_seating_reads, seating, seats, valset_answer,
+};

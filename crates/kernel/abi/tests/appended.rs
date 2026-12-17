@@ -248,6 +248,27 @@ fn the_halo_carrier_answers_slots_with_their_grants_at_tag_four() {
 }
 
 #[test]
+fn the_halo_carrier_reads_the_coordinators_at_tag_five() {
+    use abi::carrier::halo::{Answer, Read};
+    use abi::role::halo::{Coordinator, Coordinators};
+    assert_eq!(abi::encode(&Read::Coordinators), vec![5]);
+    assert_eq!(
+        abi::decode::<Read>(&abi::encode(&Read::Coordinators)).unwrap(),
+        Read::Coordinators
+    );
+    let none = Answer::Coordinators(Coordinators::default());
+    assert_eq!(abi::encode(&none), tagged(5, &[&number(0), &number(0)[..4]]));
+    let listed = Answer::Coordinators(Coordinators {
+        sequence: 3,
+        list: vec![Coordinator {
+            key: vec![9],
+            at: "coordinator.example:9100".into(),
+        }],
+    });
+    assert_eq!(abi::decode::<Answer>(&abi::encode(&listed)).unwrap(), listed);
+}
+
+#[test]
 fn a_grants_row_reaches_its_own_program_and_the_targets_it_names() {
     let row = abi::role::halo::Grants {
         grants: Vec::new(),

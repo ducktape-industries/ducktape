@@ -1,6 +1,7 @@
 //! halo: the network between members, off consensus. It carries lanes over QUIC to and from any
 //! key that links, a lane capped `Critical` from seated members alone, keeping links to seated
-//! members and held peers, at a class capped by who asks and by the lane. The role's table names lanes.
+//! members, held peers and coordinators, at a class capped by who asks and by the lane. The role's
+//! table names lanes and coordinators; a `Coordinator` serves introductions and carries no lane.
 
 pub mod class;
 mod control;
@@ -161,6 +162,11 @@ impl Halo {
         self.peers.peer(peers);
     }
 
+    pub fn coordinate(&self, coordinators: impl IntoIterator<Item = Seat>) {
+        let changed = self.members.coordinate(coordinators);
+        self.links.seated(changed);
+    }
+
     pub fn peering(&self) -> Peering {
         Peering {
             links: self.links.clone(),
@@ -246,5 +252,32 @@ impl Halo {
 
     pub async fn dial_self(&self, at: &str) -> Result<(), &'static str> {
         self.links.dial_self(at).await
+    }
+}
+
+pub struct Coordinator {
+    links: Arc<Links>,
+}
+
+impl Coordinator {
+    pub fn start<E: Metrics>(
+        context: &E,
+        identity: PrivateKey,
+        udp: Udp,
+    ) -> Result<Coordinator, quic::Error> {
+        let links = Links::coordinate(context, identity, udp, Https::shared())?;
+        Ok(Coordinator { links })
+    }
+
+    pub fn udp(&self) -> std::io::Result<SocketAddr> {
+        self.links.udp()
+    }
+
+    pub fn connected(&self) -> Vec<Linked> {
+        self.links.connected()
+    }
+
+    pub fn endpoint_lost(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        self.links.endpoint_lost()
     }
 }

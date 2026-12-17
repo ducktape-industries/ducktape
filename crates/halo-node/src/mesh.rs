@@ -164,6 +164,9 @@ impl Mesh {
         seating_written(client, &status.roles, written).await?;
         match seating(client, &self.key, &status).await {
             Ok(seating) => {
+                if let Some(coordinators) = seating.coordinators {
+                    self.halo.coordinate(coordinators);
+                }
                 self.book.add(seating.seats.clone());
                 self.seated = Some(seating.seats);
                 self.chain = Some(seating.lanes);

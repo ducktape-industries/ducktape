@@ -1,6 +1,7 @@
 //! The current member set halo seats and dials: each member's key, the halo address it
 //! registered on the chain if it has one, the HTTPS address it serves if any, and whether it votes;
-//! the peers, members of linked networks halo dials for lanes; and the keys that linked in.
+//! the peers, members of linked networks halo dials for lanes; the coordinators the network meets
+//! at; and the keys that linked in.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::RwLock;
@@ -19,6 +20,7 @@ pub struct Seat {
 #[derive(Default)]
 pub struct Members {
     seats: RwLock<HashMap<PublicKey, Seat>>,
+    coordinators: RwLock<HashMap<PublicKey, Seat>>,
     peers: RwLock<HashMap<PublicKey, Peered>>,
     linked: RwLock<HashSet<PublicKey>>,
     holders: AtomicU64,
@@ -51,6 +53,20 @@ fn replace(
 impl Members {
     pub fn seat(&self, seats: impl IntoIterator<Item = Seat>) -> Vec<PublicKey> {
         replace(&self.seats, seats)
+    }
+
+    pub fn coordinate(&self, coordinators: impl IntoIterator<Item = Seat>) -> Vec<PublicKey> {
+        replace(&self.coordinators, coordinators)
+    }
+
+    fn coordinators(&self) -> std::sync::RwLockReadGuard<'_, HashMap<PublicKey, Seat>> {
+        self.coordinators
+            .read()
+            .expect("the seats lock is never poisoned")
+    }
+
+    pub fn coordinating(&self, key: &PublicKey) -> bool {
+        self.coordinators().contains_key(key)
     }
 
     pub fn holder(&self) -> u64 {
@@ -118,7 +134,7 @@ impl Members {
     }
 
     pub fn kept(&self, key: &PublicKey) -> bool {
-        self.seated(key) || self.peered(key)
+        self.seated(key) || self.peered(key) || self.coordinating(key)
     }
 
     pub fn link(&self, key: &PublicKey) -> bool {
@@ -141,7 +157,10 @@ impl Members {
         if let Some(seat) = self.read().get(key) {
             return of(seat);
         }
-        self.peers().get(key).and_then(|peered| of(&peered.seat))
+        if let Some(peered) = self.peers().get(key) {
+            return of(&peered.seat);
+        }
+        self.coordinators().get(key).and_then(of)
     }
 
     pub fn halo(&self, key: &PublicKey) -> Option<String> {

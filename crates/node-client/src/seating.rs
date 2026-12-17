@@ -1,9 +1,10 @@
-//! Who a halo node seats: the members, validators and halo-cleared keys the chain names,
-//! read through a client.
+//! Who a halo node seats: the members, validators and halo-cleared keys the chain names, and the
+//! coordinators the halo program lists, read through a client.
 
 use abi::carrier::{self, valset};
 use abi::chain::Layer;
 use abi::kernel::validators::Member;
+use abi::role::halo::Coordinators;
 use abi::{Refusal, reason};
 use chain_frame::frame::Frame;
 use commonware_codec::DecodeExt as _;
@@ -17,6 +18,7 @@ use crate::{Client, Error, Result};
 pub struct Seating {
     pub seats: Vec<Seat>,
     pub lanes: Vec<Lane>,
+    pub coordinators: Option<Vec<Seat>>,
 }
 
 pub fn roles_the_seating_reads() -> [&'static str; 2] {
@@ -69,10 +71,38 @@ pub async fn seating(client: &Client, key: &PrivateKey, status: &Status) -> Resu
             "the halo program answered Lanes with another reply".into(),
         ));
     };
+    let coordinators = carrier::Read::Halo(carrier::halo::Read::Coordinators);
+    let coordinators = client
+        .query(Layer::Confirmed, ask(carrier::PROGRAM, abi::encode(&coordinators)))
+        .await
+        .ok()
+        .and_then(|answer| abi::decode(&answer).ok())
+        .and_then(|answer| match answer {
+            carrier::Answer::Halo(carrier::halo::Answer::Coordinators(listed)) => {
+                Some(coordinator_seats(&listed))
+            }
+            _ => None,
+        });
     Ok(Seating {
         seats: seats(&members, &validators, &cleared),
         lanes,
+        coordinators,
     })
+}
+
+pub fn coordinator_seats(listed: &Coordinators) -> Vec<Seat> {
+    listed
+        .list
+        .iter()
+        .filter_map(|coordinator| {
+            Some(Seat {
+                key: PublicKey::decode(coordinator.key.as_slice()).ok()?,
+                halo: Some(coordinator.at.clone()),
+                https: None,
+                validator: false,
+            })
+        })
+        .collect()
 }
 
 pub fn seats<'a>(
@@ -122,7 +152,7 @@ mod tests {
     use commonware_cryptography::Signer as _;
     use commonware_cryptography::ed25519::PrivateKey;
 
-    use super::{relay_address, seats, valset_answer};
+    use super::{coordinator_seats, relay_address, seats, valset_answer};
 
     #[test]
     fn a_member_that_cleared_its_halo_address_is_seated_with_none() {
@@ -141,6 +171,31 @@ mod tests {
                 .iter()
                 .all(|seat| seat.halo.is_some())
         );
+    }
+
+    #[test]
+    fn a_coordinator_is_seated_at_its_address_and_one_with_no_node_key_is_left_out() {
+        use abi::role::halo::{Coordinator, Coordinators};
+        let key = PrivateKey::from_seed(1).public_key();
+        let listed = Coordinators {
+            sequence: 2,
+            list: vec![
+                Coordinator {
+                    key: key.as_ref().to_vec(),
+                    at: "coordinator.example:9100".into(),
+                },
+                Coordinator {
+                    key: vec![1, 2, 3],
+                    at: "broken.example:9100".into(),
+                },
+            ],
+        };
+        let seated = coordinator_seats(&listed);
+        assert_eq!(seated.len(), 1);
+        assert_eq!(seated[0].key, key);
+        assert_eq!(seated[0].halo.as_deref(), Some("coordinator.example:9100"));
+        assert_eq!(seated[0].https, None);
+        assert!(!seated[0].validator);
     }
 
     #[test]

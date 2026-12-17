@@ -1,6 +1,6 @@
-//! The halo as a process, `halo run`: its workspace's key and halo-node.toml, the node API on its
-//! HTTP port, until a signal stops it, and how it ended. It tells its runner its node key and its
-//! HTTP address on stdout, a line each: `key <hex>`, then `http <url>`.
+//! The halo as a process until a signal stops it, and how it ended: `halo run`, the node API on its
+//! HTTP port, or `halo coordinate`, a coordinator on its UDP port alone. It tells its runner its
+//! node key on stdout, `key <hex>`, then `http <url>` or `halo <udp address>`.
 use std::net::{SocketAddr, TcpListener, UdpSocket};
 use std::sync::Arc;
 
@@ -171,4 +171,30 @@ mod tests {
             "the halo's QUIC endpoint stopped taking links"
         );
     }
+}
+
+pub fn coordinate(workspace: &Workspace, flags: &Settings, hold: &Hold) -> Result<(), Ended> {
+    let (_, halo) = node_home::settle_sockets(workspace, flags).map_err(said)?;
+    let udp = UdpSocket::bind(halo).map_err(said)?;
+    let log = flags
+        .log
+        .clone()
+        .or(workspace.settings().map_err(said)?.log);
+    let log = log.unwrap_or_else(|| node_home::DEFAULT_LOG.to_string());
+    let workspace = workspace.clone();
+    let runtime = Config::new().with_storage_directory(workspace.runtime_dir());
+    Runner::new(runtime).start(|mut context| async move {
+        Logs::install(&log)?;
+        let signalled = node_home::signalled().map_err(said)?;
+        let key = workspace.identity_or_create(&mut context).map_err(said)?;
+        let coordinator =
+            halo::Coordinator::start(&context, key.clone(), udp.into()).map_err(said)?;
+        println!("key {}", abi::hex(key.public_key().as_ref()));
+        println!("halo {}", coordinator.udp().map_err(said)?);
+        hold.serving().map_err(said)?;
+        tokio::select! {
+            () = coordinator.endpoint_lost() => Err(Ended::EndpointLost),
+            () = signalled => Ok(()),
+        }
+    })
 }

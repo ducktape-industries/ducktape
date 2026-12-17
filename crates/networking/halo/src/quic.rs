@@ -1,5 +1,6 @@
 //! halo over QUIC. Each node presents a self-signed certificate made from its ed25519 node key and
-//! offers `ducktape-halo/<chain id>`, then the bare `ducktape-halo` for one release. A server takes
+//! offers `ducktape-halo/<chain id>`, then the bare `ducktape-halo` for one release; a coordinator,
+//! which serves every network, and its dialers offer `ducktape-coordinator` alone. A server takes
 //! any key's certificate; a dialer takes only the seated key it meant to reach.
 
 use std::fmt;
@@ -19,6 +20,7 @@ use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
 use crate::members::Members;
 
 pub const ALPN: &[u8] = b"ducktape-halo";
+pub const COORDINATING: &[u8] = b"ducktape-coordinator";
 
 pub fn alpn(chain: &str) -> Vec<u8> {
     [ALPN, b"/", chain.as_bytes()].concat()
@@ -300,6 +302,15 @@ impl Quic {
         Quic::on(udp.into(), certified, members, offered(chain))
     }
 
+    pub fn coordinating(
+        udp: impl Into<Udp>,
+        identity: &PrivateKey,
+        members: Arc<Members>,
+    ) -> Result<Quic, Error> {
+        let certified = Arc::new(certified(identity)?);
+        Quic::on(udp.into(), certified, members, vec![COORDINATING.to_vec()])
+    }
+
     fn on(
         udp: Udp,
         certified: Arc<Certified>,
@@ -368,6 +379,10 @@ impl Quic {
         if !self.reaches(&at) {
             return Err(Error::OtherFamily);
         }
+        let alpns = match &expected {
+            Some(key) if self.members.coordinating(key) => vec![COORDINATING.to_vec()],
+            _ => self.alpns.clone(),
+        };
         let admit = Admit {
             members: self.members.clone(),
             expected,
@@ -381,7 +396,7 @@ impl Quic {
                 vec![self.certified.cert.clone()],
                 PrivateKeyDer::Pkcs8(self.certified.key.clone_key()),
             )?;
-        crypto.alpn_protocols = self.alpns.clone();
+        crypto.alpn_protocols = alpns;
         let crypto = QuicClientConfig::try_from(crypto)?;
         let mut client = quinn::ClientConfig::new(Arc::new(crypto));
         client.transport_config(transport());

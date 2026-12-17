@@ -667,6 +667,7 @@ async fn start<E: Context>(
     };
     halo.seat(seats);
     tabled(&halo, halo_lanes(&node).await?, tip.height);
+    coordinate_halo(&halo, &node, tip.height).await;
     let blobs = blob::service::Service::start(
         halo.clone(),
         node.host().blobs().clone(),
@@ -1249,7 +1250,50 @@ fn rewrites(writes: &state::Writes, program: &str) -> bool {
     state || code
 }
 
+async fn halo_coordinators<E: Context>(node: &Node<E>) -> Result<Vec<Seat>> {
+    let asked = abi::encode(&carrier::Read::Halo(carrier::halo::Read::Coordinators));
+    let answer = node
+        .query(
+            Layer::Confirmed,
+            abi::Origin::System,
+            carrier::PROGRAM,
+            asked,
+        )
+        .await?
+        .map_err(|refusal| {
+            Error::Corrupt(format!("the halo program refused Coordinators: {refusal}"))
+        })?;
+    let carrier::Answer::Halo(carrier::halo::Answer::Coordinators(listed)) =
+        abi::decode(&answer).map_err(|refusal| {
+            Error::Corrupt(format!(
+                "the Coordinators answer does not decode: {}",
+                refusal.sentence
+            ))
+        })?
+    else {
+        return Err(Error::Corrupt(
+            "the halo program answered Coordinators with another answer".into(),
+        ));
+    };
+    Ok(node_client::coordinator_seats(&listed))
+}
+
+async fn coordinate_halo<E: Context>(halo: &Halo, node: &Node<E>, height: u64) {
+    match halo_coordinators(node).await {
+        Ok(coordinators) => halo.coordinate(coordinators),
+        Err(error) => tracing::warn!(
+            target: "ducktape::halo",
+            event = "halo_uncoordinated",
+            height,
+            %error,
+            reason = "coordinators_unread",
+            "halo keeps the coordinators it has: the node could not read the halo program's coordinators"
+        ),
+    }
+}
+
 async fn retable_halo<E: Context>(daemon: &Daemon<E>, node: &Node<E>, height: u64) {
+    coordinate_halo(&daemon.halo, node, height).await;
     match halo_lanes(node).await {
         Ok(lanes) => tabled(&daemon.halo, lanes, height),
         Err(error) => tracing::warn!(
