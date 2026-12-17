@@ -634,7 +634,8 @@ where
         let merkleized = Instant::now();
         let (db, _) = db.apply_batch(batch).await?;
         let applied = Instant::now();
-        let mut db = db.commit().await?;
+        let (mut db, durable) = db.start_sync().await?;
+        durable.await.map_err(qmdb::Error::<Family>::from)?;
         let committed = Instant::now();
         if let Some((rows, last)) = &mut self.rows {
             *last = rows.write(db.take_persisted(last.size), *last)?;

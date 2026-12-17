@@ -1,5 +1,5 @@
 //! A store synced before its process stops opens again with nothing to replay; one that stops
-//! unsynced replays its write log into memory and catches its merkle up to the log when it opens.
+//! unsynced has nothing to recover either, since each commit leaves its journals and merkle whole.
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::sync::{Arc, Mutex};
@@ -131,10 +131,7 @@ fn a_store_synced_before_it_stops_opens_with_nothing_to_replay() {
 }
 
 #[test]
-fn a_store_stopped_unsynced_replays_its_write_log_and_reopens_at_its_roots() {
+fn a_store_stopped_unsynced_reopens_at_its_roots_with_nothing_to_recover() {
     let opened = reopened(Stopped::Unsynced);
-    assert!(
-        opened.replayed.is_some_and(|records| records > 0),
-        "{opened:?}"
-    );
+    assert_eq!(opened.recovered, 0, "{opened:?}");
 }

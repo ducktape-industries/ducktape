@@ -112,7 +112,7 @@ fn crash_mid_commit(seed: u64) -> bool {
                 store.commit(height, block(height)).await.unwrap();
             }
             *context.storage_fault_config().write() =
-                deterministic::FaultConfig::default().sync(probability!(0.5));
+                deterministic::FaultConfig::default().sync(probability!(0.13));
             let mut height = BLOCKS;
             let error = loop {
                 match store.commit(height, block(height)).await {
