@@ -469,16 +469,27 @@ class Signer:
         except Refused as refusal:
             say("signer_unsettled", detail=json.dumps(refusal.sentence))
 
+    def holds(self, check, steady=True):
+        reader = self.asked(FORGE, forge_check(check), "Check", 39, steady=steady)
+        reader.u64()
+        row = reader.option(reader.check)
+        return row is not None and row["state"] == "running" and row["claimant"] == self.account
+
+    def relinquished(self, check, work):
+        if self.holds(check):
+            return False
+        say("signer_released", check=check)
+        self.claimed.unlink(missing_ok=True)
+        shutil.rmtree(work, ignore_errors=True)
+        return True
+
     def settle(self):
         try:
             check = json.loads(self.claimed.read_text())
         except FileNotFoundError:
             return
-        reader = self.asked(FORGE, forge_check(check), "Check", 39, steady=False)
-        reader.u64()
-        row = reader.option(reader.check)
+        held = self.holds(check, steady=False)
         shutil.rmtree(self.home / "work" / str(check), ignore_errors=True)
-        held = row is not None and row["state"] == "running" and row["claimant"] == self.account
         say("signer_settled", check=check, held=held)
         if held:
             self.report(check, "errored", STOPPED)
@@ -686,9 +697,13 @@ class Signer:
         (work / "inputs.json").write_text(json.dumps(inputs, indent=2) + "\n")
         env.update(SIGNER_REPO=check["repo"], SIGNER_COMMIT=check["commit"], SIGNER_BRANCH=branch, SIGNER_CHECK=str(check["id"]))
         env.update(SIGNER_INPUTS=str(work / "inputs.json"))
+        if self.relinquished(check["id"], work):
+            return
         tool = run([*self.tools[operation], str(work / "inputs"), str(out)], env=env)
         self.logs.mkdir(parents=True, exist_ok=True)
         (self.logs / f"{check['id']}.log").write_bytes(tool.out + tool.err.encode())
+        if self.relinquished(check["id"], work):
+            return
         if tool.code != 0:
             self.report(check["id"], "failed", f"{operation} exited {tool.code}; what it said is in the signer's own log")
             shutil.rmtree(work, ignore_errors=True)

@@ -1545,7 +1545,7 @@ from a copy-on-write clone of that layer (`FICLONE` on Linux, so the cache must
 lie on a filesystem with reflinks, such as btrfs or XFS; APFS `clonefile` on
 macOS; a cache whose filesystem makes no such clone does not open, and the halo
 refuses confined runs saying so): a plain folder, in which a build renames, links and records absolute
-paths as anywhere, seen at one path in every run, and so is the rest of the
+paths as anywhere. Every writer sees the same path, and so does the rest of the
 run's tree, so a path a build records into the cache that names its `work`, its
 `out` or its `tmp` names the same place in the line's next run. On Linux each
 run clones into a folder of its own that bubblewrap binds at the run's `cache`,
@@ -1558,8 +1558,10 @@ as its run ends, after its out is kept, and opening the cache clears one a
 stopped halo left. A layer records whether it was laid in a seat, and opening a
 cache drops a layer laid under the other layout, so a macOS line laid before
 seats builds once from nothing. A run of the line that starts while another holds the seat
-runs in its own folder and builds from nothing there, of which the cache keeps
-nothing. When a run passes and writes its line, its folder becomes the
+clones the same last successful layer into its own folder, never the seat's work in
+progress. It can reuse the layer's portable contents, but paths into the seat are
+not remapped or shared. Its changes never replace the layer: only the seat can
+leave absolute paths valid for the next writer. When a run passes and writes its line, its folder becomes the
 line's layer and the one before goes; the folder of a failed run, or of one
 whose `writes` is false, is dropped, and so is one holding what a clone cannot
 carry (a socket, FIFO or device, or a file or folder its owner cannot read),
@@ -1570,8 +1572,7 @@ least recently leased lines that no run holds empty first, in the lease order
 each line's manifest keeps across a restart, then the line just written must
 fit the room left, and short of it empties, so its next run builds cold. A run
 that adds nothing empties nothing. Each line's manifest records the room the run
-that built it from empty took, and a run that builds from nothing (its line's
-first, or one beside the line's holder) starts only after the stalest lines no
+that built it from empty took, and a run that builds from nothing (no layer on its line) starts only after the stalest lines no
 run holds empty until the free space covers the largest such record on the
 machine; a machine with no record empties nothing. The run's log ends with what the cache kept of it. A toolchain's `env` points a tool's cache into it, as
 `CARGO_HOME=${CACHE}/cargo`, and the rust toolchain's `target-used` keeps a run's

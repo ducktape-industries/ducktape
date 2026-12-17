@@ -5,7 +5,7 @@ name = "release-ducktape-stable"
 [on]
 dispatch = ["stable"]
 trigger = false
-supersede = "unstarted"
+supersede = "latest"
 
 [[jobs]]
 id = "programs"

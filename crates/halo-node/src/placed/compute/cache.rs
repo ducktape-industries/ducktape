@@ -1,6 +1,6 @@
 //! A machine's build cache in lines: each keeps one layer, a passed run's folder, that a run starts
-//! from as a copy-on-write clone (Linux FICLONE, macOS clonefile) seen at one path whatever the run,
-//! on macOS in the seat its line lends one run at a time, where that run's whole tree lies.
+//! from as a private copy-on-write clone (Linux FICLONE, macOS clonefile). Only a run at the line's
+//! stable path can leave a layer for the next one.
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
@@ -497,7 +497,7 @@ impl Cache {
             Err(error) => return given_up(&line, &run, None, error),
         };
         let seat = (lent == Lent::Line).then_some(seat);
-        let first_run = match layer.is_none() || lent == Lent::Beside {
+        let first_run = match layer.is_none() {
             true => self.room_for_a_first_run(&key, free),
             false => Ok(()),
         };
@@ -717,29 +717,16 @@ fn laid(
     seat: &Path,
     own: PathBuf,
 ) -> Result<(PathBuf, Lent), String> {
-    match lending {
-        Lending::Bound => match cloned(cloner, top, &own) {
-            Ok(()) => Ok((own, Lent::Own)),
-            Err(error) => Err(said(&own)(error)),
+    let lent = match lending {
+        Lending::Bound => Lent::Own,
+        Lending::Lent => match fs::create_dir(seat) {
+            Ok(()) => return seated(cloner, top, seat),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Lent::Beside,
+            Err(error) => return Err(said(seat)(error)),
         },
-        Lending::Lent => seated_or_beside(cloner, top, seat, own),
-    }
-}
-
-fn seated_or_beside(
-    cloner: Cloner,
-    top: Option<&Path>,
-    seat: &Path,
-    own: PathBuf,
-) -> Result<(PathBuf, Lent), String> {
-    match fs::create_dir(seat) {
-        Ok(()) => seated(cloner, top, seat),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => match fs::create_dir(&own) {
-            Ok(()) => Ok((own, Lent::Beside)),
-            Err(error) => Err(said(&own)(error)),
-        },
-        Err(error) => Err(said(seat)(error)),
-    }
+    };
+    cloned(cloner, top, &own).map_err(said(&own))?;
+    Ok((own, lent))
 }
 
 fn seated(cloner: Cloner, top: Option<&Path>, seat: &Path) -> Result<(PathBuf, Lent), String> {

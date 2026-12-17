@@ -669,7 +669,11 @@ up; `BOOT_BOUND` (seconds) bounds a boot that hangs. On a compute machine:
   `signer_untaken` and left to the account's `Release`. An Outputs or Report that did not send
   is kept in `pending.json` and sent before anything else is claimed; its
   first failure is logged with its reason, and its sending with the
-  attempts it took. The check it is about to claim is in `claimed.json`
+  attempts it took. Checks run serially. The signer reads the claim again
+  after fetching inputs and after the tool returns. If it lost the claim it
+  discards the work instead of starting the tool or publishing its outputs.
+  An external write already underway is not reversible; the next tool starts
+  only after this one returns. The check it is about to claim is in `claimed.json`
   until its report is owed: anything that breaks while it holds a check
   errs that check and clears its work. A claim whose receipt was lost
   keeps the file and stops the pull. At start and before each claim, a

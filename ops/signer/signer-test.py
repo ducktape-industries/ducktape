@@ -314,6 +314,30 @@ class Signing(unittest.TestCase):
         self.signer.pull()
         self.assertEqual(self.ended(5)[0], "passed", "its own account's outputs, learnt from its key")
 
+    def test_losing_the_claim_during_input_fetch_skips_the_tool_and_frees_the_signer(self):
+        self.asks(5)
+        self.asks(6)
+        self.fake.rows[5] = {"state": "superseded", "claimant": 60}
+        self.signer.pull()
+        self.assertFalse((self.signer.logs / "5.log").exists())
+        self.assertEqual(self.ended(6)[0], "passed")
+        self.assertEqual(len(self.sent(REPORT)), 1)
+
+    def test_a_tool_finishing_after_its_check_was_superseded_cannot_publish(self):
+        self.asks(5, steps=("release-manifest",), env=(("CHANNEL", "stable"), ("PUBLISH", "release/stable/1792000000")))
+        query = self.fake.query
+
+        def after_tool(program, request):
+            if (self.signer.logs / "5.log").exists():
+                self.fake.rows[5] = {"state": "superseded", "claimant": 60}
+            return query(program, request)
+
+        self.fake.query = after_tool
+        self.signer.pull()
+        self.assertTrue((self.signer.logs / "5.log").exists())
+        self.assertFalse(self.fake.commits or self.fake.refs or self.fake.puts)
+        self.assertFalse(self.sent(REPORT) or self.signer.claimed.exists())
+
     def test_a_tool_asks_for_files_and_a_tag_and_the_signer_makes_them_with_its_own_key(self):
         home = pathlib.Path(self.temp.name) / "home"
         self.asks(5, steps=("release-manifest",), env=(("CHANNEL", "stable"), ("PUBLISH", "release/stable/1792000000")))

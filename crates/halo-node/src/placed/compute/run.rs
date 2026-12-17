@@ -229,7 +229,7 @@ fn cached(released: Result<Ended, String>) -> String {
             "the cache keeps nothing of this run: it only read its line".to_owned()
         }
         Released::Unadded(Unadded::Beside) => {
-            "the cache keeps nothing of this run: another run of its line held the line's folder, so it built from nothing beside it".to_owned()
+            "the cache keeps nothing of this run: it used a private copy outside the line's stable path".to_owned()
         }
         Released::Unadded(Unadded::Uncloneable) => {
             "the cache keeps nothing of this run: it left in its cache what a clone cannot carry (a socket, FIFO or device, or a file or folder its owner cannot read)".to_owned()

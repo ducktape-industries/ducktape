@@ -264,7 +264,7 @@ fn a_run_that_leaves_what_a_clone_cannot_carry_keeps_nothing_and_the_layer_stays
 }
 
 #[test]
-fn a_lent_line_seats_one_run_at_a_time_at_one_path_and_a_run_beside_it_keeps_nothing() {
+fn overlapping_runs_clone_the_last_pass_not_the_seat_or_one_another() {
     let root = tempfile::tempdir().unwrap();
     let cache = cache_of(root.path(), Lending::Lent);
     written(&cache, "a", 1, TOOK, u64::MAX);
@@ -281,8 +281,14 @@ fn a_lent_line_seats_one_run_at_a_time_at_one_path_and_a_run_beside_it_keeps_not
     let beside = cache.lease(7, &writing("a")).unwrap();
     assert_eq!(beside.lent, Lent::Beside);
     assert_eq!(beside.seat, None);
-    assert!(emptied_folder(&beside.cache));
+    let committed = fs::read(lent.join("target/a")).unwrap();
+    assert_eq!(fs::read(beside.cache.join("target/a")).unwrap(), committed);
+    assert!(!beside.cache.join("held").exists());
     put(&beside.cache.join("target/a"), "beside");
+    let reader = cache.lease(7, &reading("a")).unwrap();
+    assert_ne!(reader.cache, beside.cache);
+    assert_eq!(fs::read(reader.cache.join("target/a")).unwrap(), committed);
+    assert_eq!(fs::read(lent.join("target/a")).unwrap(), committed);
     let ended = ended_run(&cache, beside, true);
     assert_eq!(ended.released, Released::Unadded(Unadded::Beside));
     assert_eq!(text(&lent.join("held")).as_deref(), Some("held"));
@@ -305,11 +311,14 @@ fn a_lent_line_seats_one_run_at_a_time_at_one_path_and_a_run_beside_it_keeps_not
     assert!(!seat.exists());
     let next = cache.lease(7, &writing("a")).unwrap();
     assert_eq!(next.cache, lent);
+    assert!(!reader.cache.join("passed").exists());
+    ended_run(&cache, reader, true);
+    assert_eq!(fs::read(lent.join("target/a")).unwrap(), committed);
     assert_eq!(text(&lent.join("passed")).as_deref(), Some("passed"));
 }
 
 #[test]
-fn a_run_beside_its_lines_holder_builds_from_nothing_so_it_makes_room_as_a_first_run_does() {
+fn overlapping_runs_need_first_run_room_only_when_there_is_no_layer() {
     let root = tempfile::tempdir().unwrap();
     let cache = cache_of(root.path(), Lending::Lent);
     written(&cache, "a", 1, TOOK, u64::MAX);
@@ -318,12 +327,14 @@ fn a_run_beside_its_lines_holder_builds_from_nothing_so_it_makes_room_as_a_first
     assert_eq!(holder.lent, Lent::Line);
     let beside = cache.leased_with(7, &writing("a"), || Ok(0)).unwrap();
     assert_eq!(beside.lent, Lent::Beside);
-    assert_eq!(
-        layers_of(&cache, "b"),
-        0,
-        "b emptied for a run from nothing"
-    );
+    assert_eq!(layers_of(&cache, "b"), 1, "the clone needed no cold start");
+    let cold = cache.lease(7, &writing("c")).unwrap();
+    let other = cache.leased_with(7, &writing("c"), || Ok(0)).unwrap();
+    assert!(emptied_folder(&other.cache));
+    assert_eq!(layers_of(&cache, "b"), 0);
     assert_eq!(layers_of(&cache, "a"), 1, "a is held");
+    ended_run(&cache, other, false);
+    ended_run(&cache, cold, false);
     cache.release(beside, false).unwrap();
     cache.release(holder, false).unwrap();
 }
