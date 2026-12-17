@@ -16,7 +16,9 @@ digest() {
 }
 
 if [[ "$what" == programs ]]; then
-  "${WORK:?the workflow inputs}/programs/tools/release-pack.sh" "$out"
+  programs="${WORK:?the workflow inputs}/programs"
+  make -C "$programs" -j"$(nproc)" wasm-founding
+  "$programs/tools/release-pack.sh" "$out" "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/founding"
   core=$(git -C "$repo" rev-parse HEAD)
   core_time=$(git -C "$repo" show -s --format=%ct HEAD)
   python3 - "$out/release.json" "$core" "$core_time" <<'PY'

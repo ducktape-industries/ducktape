@@ -20,9 +20,9 @@ scripts back a `make` target; see the repository `Makefile`.
 promotes it and nothing builds it again. A setup-mode founding takes the pack
 its release channel's `release.json` names at that time, by its sha256 (README
 § Run a node). Forge pins the `main` commits of programs and app when the stable dispatch arrives. It reuses a going or passed run only for the same inputs. The `programs` check packs the pinned programs checkout:
-it runs that checkout's `tools/release-pack.sh`, which builds the founding
-(`make -j"$(nproc)" wasm-founding`) and packs that folder's contents as a zstd
-tar named by its sha256,
+it builds that checkout's founding (`make -j"$(nproc)" wasm-founding`) in the
+step's own target folder, and the checkout's `tools/release-pack.sh` packs that
+folder's contents as a zstd tar named by its sha256,
 `programs-<sha256>.tar.zst`, taking cargo's sources from `CARGO_HOME`. Each
 platform's check builds `ducktape` with `DUCKTAPE_PUBLISHED`
 (`https://dl.ducktape.industries/ducktape`) naming the channel it founds from, and stamps `ducktape` and `halo` with `DUCKTAPE_COMMIT`,
@@ -260,7 +260,7 @@ A roll to a new node contract follows `node-roll/README.md`: who is told, what i
   README "Run compute work"): Rust 1.96.1 with rustfmt, clippy and every
   target core's, programs' and app's `rust-toolchain.toml` name (a run
   can't add one, since the folder is read-only to it), binaryen 132 and
-  wasm-tools 1.262.0 (which `make wasm-program` needs), cargo-deny 0.20.2,
+  wasm-tools 1.262.0 (which `make wasm-founding`'s view checks need), cargo-deny 0.20.2,
   zig 0.17.1 with cargo-zigbuild 0.24.1, a Debian bookworm sysroot (`sysroot/`:
   the Linux libraries app links, alsa, fontconfig, freetype, xcb, xkbcommon and
   glib, with every library they need and the pkg-config files they ship, and
