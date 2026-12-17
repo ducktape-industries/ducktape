@@ -96,6 +96,7 @@ struct Shared<T: Transport> {
     datagrams: Mutex<HashMap<String, Arc<Queues>>>,
     /// Fires whenever the table is replaced, so a binding can see its lane's served state change.
     served: watch::Sender<()>,
+    taking: watch::Sender<bool>,
 }
 
 impl<T: Transport> Shared<T> {
@@ -168,6 +169,23 @@ impl<T: Transport> Clone for Plane<T> {
 
 impl<T: Transport> Plane<T> {
     pub fn new(transport: Arc<T>, members: Arc<Members>, pacer: Pacer) -> Plane<T> {
+        Plane::started(transport, members, pacer, watch::Sender::new(true))
+    }
+
+    pub fn holding(transport: Arc<T>, members: Arc<Members>, pacer: Pacer) -> Plane<T> {
+        Plane::started(transport, members, pacer, watch::Sender::new(false))
+    }
+
+    pub fn take_held(&self) {
+        self.shared.taking.send_replace(true);
+    }
+
+    fn started(
+        transport: Arc<T>,
+        members: Arc<Members>,
+        pacer: Pacer,
+        taking: watch::Sender<bool>,
+    ) -> Plane<T> {
         let shared = Arc::new(Shared {
             transport,
             members,
@@ -177,6 +195,7 @@ impl<T: Transport> Plane<T> {
             streams: Mutex::default(),
             datagrams: Mutex::default(),
             served: watch::channel(()).0,
+            taking,
         });
         let tasks = vec![
             tokio::spawn(accepting(shared.clone())),
@@ -371,6 +390,15 @@ async fn arrived<T: Transport>(shared: Arc<Shared<T>>, from: PublicKey, mut stre
         tracing::debug!(target: "ducktape::halo", %from, reason = "no_hello", "halo dropped a stream that named no lane");
         return;
     };
+    let taken = shared
+        .taking
+        .subscribe()
+        .wait_for(|taking| *taking)
+        .await
+        .is_ok();
+    if !taken {
+        return;
+    }
     let (lane, backlog) = match admitted(&shared, &from, &hello) {
         Ok(admitted) => admitted,
         Err(refusal) => return refuse(stream, &from, hello.lane, refusal).await,

@@ -638,7 +638,7 @@ async fn start<E: Context>(
     )))?;
 
     let halo = Arc::new(
-        Halo::start(
+        Halo::holding(
             &context.child("halo"),
             identity.clone(),
             ::halo::Config {
@@ -1059,6 +1059,7 @@ async fn start<E: Context>(
                 .spawn(move |_| transport::inbound_tls(listener, acceptor, mesh)),
         );
     }
+    daemon.halo.plane().take_held();
     Ok(Running {
         http,
         first_halo,

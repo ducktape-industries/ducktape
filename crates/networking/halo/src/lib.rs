@@ -44,6 +44,8 @@ pub use transport::{Ends, Error, Transport};
 
 const EGRESS_BURST: u64 = 256 << 10;
 
+type StartPlane = fn(Arc<Arc<Links>>, Arc<Members>, Pacer) -> Plane<Arc<Links>>;
+
 pub struct Config {
     pub chain: String,
     pub egress_bytes_per_sec: Option<u64>,
@@ -112,6 +114,23 @@ impl Halo {
         identity: PrivateKey,
         config: Config,
     ) -> Result<Halo, quic::Error> {
+        Halo::started(context, identity, config, Plane::new)
+    }
+
+    pub fn holding<E: Metrics>(
+        context: &E,
+        identity: PrivateKey,
+        config: Config,
+    ) -> Result<Halo, quic::Error> {
+        Halo::started(context, identity, config, Plane::holding)
+    }
+
+    fn started<E: Metrics>(
+        context: &E,
+        identity: PrivateKey,
+        config: Config,
+        plane: StartPlane,
+    ) -> Result<Halo, quic::Error> {
         let me = identity.public_key();
         let members = Arc::new(Members::default());
         let links = Links::start(
@@ -127,7 +146,7 @@ impl Halo {
             Some(rate) => Pacer::new(rate, EGRESS_BURST),
             None => Pacer::unlimited(),
         };
-        let plane = Plane::new(Arc::new(links.clone()), members.clone(), pacer);
+        let plane = plane(Arc::new(links.clone()), members.clone(), pacer);
         let peers = Peers {
             holder: members.holder(),
             links: links.clone(),

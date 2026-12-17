@@ -1294,7 +1294,11 @@ closed session's last message gets to reach the client before the connection
 is closed under it. `--egress-lane-backlog` is how many streams egress halo nodes
 opened wait for the node to take them. A member answers every stream's hello with one byte,
 taken or why not (`no_lane`, `critical_unseated`, `unbound`, `backlog_full`), so a stream past
-a lane's backlog fails at its open and a halo's tunnel goes on to the next member. `--query-fuel` is the fuel one query this node
+a lane's backlog fails at its open and a halo's tunnel goes on to the next member. A node's
+halo holds the streams that arrive while the node starts and answers none of them until the node
+has bound its lanes and runs their servers, so a halo linked to a starting member is answered by
+what it serves, never refused a lane it is about to serve; a halo node's plane answers each
+stream as it arrives. `--query-fuel` is the fuel one query this node
 answers off the chain may burn (`/v1/query` and the node's own reads), the queries it makes
 included; past it the query is refused as a `trap`, "the run spent its fuel". Frames never
 take it: they run on the network's `[limits]`. Without it every such query is still metered,

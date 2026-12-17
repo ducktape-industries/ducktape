@@ -172,3 +172,41 @@ async fn a_strangers_datagram_reaches_a_lane_capped_below_critical_alone_and_the
         "the plane sends a stranger no datagram"
     );
 }
+
+#[tokio::test]
+async fn a_plane_refuses_a_stream_on_a_lane_it_has_not_tabled_and_a_holding_plane_answers_it_once_it_takes_held_streams()
+ {
+    let (open_server, holding_server) = (key(1), key(4));
+    let (refused_member, held_member) = (key(2), key(3));
+    let net = SimNet::new();
+    let _open = Plane::new(
+        Arc::new(net.join(open_server.clone())),
+        seated(&[&open_server, &refused_member]),
+        Pacer::unlimited(),
+    );
+    let mut refused = net.join(refused_member).connect(&open_server).await.unwrap();
+    refused.write_all(&hello(ID, Class::Member)).await.unwrap();
+    assert_eq!(
+        refused.read_u8().await.unwrap(),
+        Refusal::NoLane as u8,
+        "a plane taking streams as they arrive refuses one on a lane it has yet to table"
+    );
+    let holding = Plane::holding(
+        Arc::new(net.join(holding_server.clone())),
+        seated(&[&holding_server, &held_member]),
+        Pacer::unlimited(),
+    );
+    let mut held = net.join(held_member.clone()).connect(&holding_server).await.unwrap();
+    held.write_all(&hello(ID, Class::Member)).await.unwrap();
+    holding.lanes(table());
+    let lane = holding.streams(LANE, 1).unwrap();
+    holding.take_held();
+    assert_eq!(
+        held.read_u8().await.unwrap(),
+        0,
+        "a holding plane answers a stream by the lanes it serves once it takes held streams"
+    );
+    let inbound = lane.accept().await.expect("the lane is bound");
+    assert_eq!(inbound.from, held_member);
+    assert_eq!(inbound.meta, b"hi");
+}
