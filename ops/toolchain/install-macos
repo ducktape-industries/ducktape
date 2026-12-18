@@ -1,0 +1,29 @@
+#!/bin/sh
+# Installs a Mac compute machine's toolchain folder DEST (a toolchain a node's compute offer names): Rust 1.96.1 for aarch64-apple-darwin with rustfmt and clippy, the aarch64-apple-ios and -ios-sim std, and the env a compute run takes from it.
+# Usage: ops/toolchain/install-macos DEST, as the user the halo runs as, e.g. ops/toolchain/install-macos ~/ducktape-halo/toolchains/rust-1.96.1; it builds DEST.new, then swaps it in and keeps the folder it replaces as DEST.old.
+set -eu
+dest=${1:?usage: ops/toolchain/install-macos DEST}
+version=1.96.1
+dist=https://static.rust-lang.org/dist
+new="$dest.new"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+rm -rf "$new"
+while read -r name sha256 components; do
+  curl -fsSL -o "$tmp/$name.tar.xz" "$dist/$name.tar.xz"
+  echo "$sha256  $tmp/$name.tar.xz" | shasum -a 256 -c
+  mkdir "$tmp/$name"
+  tar -xJf "$tmp/$name.tar.xz" -C "$tmp/$name" --strip-components=1
+  "$tmp/$name/install.sh" --prefix="$new" --components="$components"
+done <<EOF
+rust-$version-aarch64-apple-darwin 29bfe4132dd0b39bd488c788bcd29da59694d1981c4ea8f34a61d3b166921db7 rustc,cargo,rust-std-aarch64-apple-darwin,rustfmt-preview,clippy-preview
+rust-std-$version-aarch64-apple-ios 2e37eef9c15ed9d73c6967965183d119609bf621c2394f71e3344428a0cb4742 rust-std-aarch64-apple-ios
+rust-std-$version-aarch64-apple-ios-sim d8b1f35d939b8cced43ab45874ca31b1c0e0d8c345ab7b19ec4ea8ca2a4965f7 rust-std-aarch64-apple-ios-sim
+EOF
+printf '%s\n' 'CARGO_HOME=${CACHE}/cargo' 'CARGO_TARGET_DIR=${CACHE}/target' 'CARGO_INCREMENTAL=0' > "$new/env"
+"$new/bin/cargo" --version
+"$new/bin/rustc" --print target-libdir --target aarch64-apple-ios
+"$new/bin/rustc" --print target-libdir --target aarch64-apple-ios-sim
+rm -rf "$dest.old"
+if [ -e "$dest" ]; then mv "$dest" "$dest.old"; fi
+mv "$new" "$dest"

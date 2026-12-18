@@ -299,6 +299,16 @@ A roll to a new node contract follows `node-roll/README.md`: who is told, what i
   and an `env` that keeps npm's cache in the run's `$CACHE`. lat1 and zk2
   hold it at `/opt/toolchains/node-26` (toolchain `node-26`), for
   landing's `check*.mjs` and other node scripts.
+- `toolchain/install-macos DEST`, run as the user a Mac's halo runs as
+  (no root), installs a Mac compute machine's `rust-1.96.1` folder the same
+  way: Rust 1.96.1's standalone installers for aarch64-apple-darwin (rustc,
+  cargo, its std, rustfmt and clippy) and the aarch64-apple-ios and
+  aarch64-apple-ios-sim std, each checked against the sha256
+  static.rust-lang.org publishes for it, and the folder's `env`:
+  `CARGO_HOME` and `CARGO_TARGET_DIR` in the run's `$CACHE` and
+  `CARGO_INCREMENTAL=0`. A Mac folder made any other way still needs that
+  `env`: the halo reads a folder with none as empty, so a run's cargo
+  writes outside `$CACHE` and every run on the line builds from nothing.
 - `k8s/released-ducktape DEST` is how an image's build stage gets
   git-remote-duck to fetch ducktape's `duck://` dependencies with: it fetches
   the x86_64 Linux ducktape the script pins, by blob id from duckpond's node
