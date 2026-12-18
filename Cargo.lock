@@ -2484,7 +2484,7 @@ dependencies = [
 [[package]]
 name = "fluent31"
 version = "0.1.0"
-source = "git+duck://duckpond-725bcad1/forge/fluent31?rev=e761f328507caa23f3360e09a473261373babb95#e761f328507caa23f3360e09a473261373babb95"
+source = "git+duck://duckpond-725bcad1/forge/fluent31?rev=e99e43707eba410ecc5e1dbcc7adaa57c8e40a23#e99e43707eba410ecc5e1dbcc7adaa57c8e40a23"
 dependencies = [
  "crc32fast",
  "crossbeam-skiplist",
