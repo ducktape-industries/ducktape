@@ -195,19 +195,19 @@ halo-lane = { path = "crates/networking/halo-lane" }
 # publish and subscribe to tracks; a client links this and nothing of the node.
 live-wire = { path = "crates/networking/live-wire" }
 blob = { path = "crates/blob", default-features = false }
-borsh-json = { git = "duck://duckpond-725bcad1/forge/programs", rev = "7cefae91d9ea9dfbc5536b292804ec5cb43cc01a" }
-programs-sdk = { package = "program", git = "duck://duckpond-725bcad1/forge/programs", rev = "7cefae91d9ea9dfbc5536b292804ec5cb43cc01a" }
-ducklink = { git = "duck://duckpond-725bcad1/forge/programs", rev = "7cefae91d9ea9dfbc5536b292804ec5cb43cc01a" }
-gitcore = { git = "duck://duckpond-725bcad1/forge/programs", rev = "7cefae91d9ea9dfbc5536b292804ec5cb43cc01a" }
-store = { git = "duck://duckpond-725bcad1/forge/programs", rev = "7cefae91d9ea9dfbc5536b292804ec5cb43cc01a" }
-valset-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "7cefae91d9ea9dfbc5536b292804ec5cb43cc01a" }
-identity-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "7cefae91d9ea9dfbc5536b292804ec5cb43cc01a" }
-crosspond-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "7cefae91d9ea9dfbc5536b292804ec5cb43cc01a" }
-halo-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "7cefae91d9ea9dfbc5536b292804ec5cb43cc01a" }
-egress-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "7cefae91d9ea9dfbc5536b292804ec5cb43cc01a" }
-model-wire = { git = "duck://duckpond-725bcad1/forge/programs", rev = "7cefae91d9ea9dfbc5536b292804ec5cb43cc01a" }
-files-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "7cefae91d9ea9dfbc5536b292804ec5cb43cc01a" }
-forge-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "7cefae91d9ea9dfbc5536b292804ec5cb43cc01a" }
+borsh-json = { git = "duck://duckpond-725bcad1/forge/programs", rev = "6bae7d2e331bbdc6cf96069726d5b64002d7c13d" }
+programs-sdk = { package = "program", git = "duck://duckpond-725bcad1/forge/programs", rev = "6bae7d2e331bbdc6cf96069726d5b64002d7c13d" }
+ducklink = { git = "duck://duckpond-725bcad1/forge/programs", rev = "6bae7d2e331bbdc6cf96069726d5b64002d7c13d" }
+gitcore = { git = "duck://duckpond-725bcad1/forge/programs", rev = "6bae7d2e331bbdc6cf96069726d5b64002d7c13d" }
+store = { git = "duck://duckpond-725bcad1/forge/programs", rev = "6bae7d2e331bbdc6cf96069726d5b64002d7c13d" }
+valset-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "6bae7d2e331bbdc6cf96069726d5b64002d7c13d" }
+identity-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "6bae7d2e331bbdc6cf96069726d5b64002d7c13d" }
+crosspond-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "6bae7d2e331bbdc6cf96069726d5b64002d7c13d" }
+halo-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "6bae7d2e331bbdc6cf96069726d5b64002d7c13d" }
+egress-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "6bae7d2e331bbdc6cf96069726d5b64002d7c13d" }
+model-wire = { git = "duck://duckpond-725bcad1/forge/programs", rev = "6bae7d2e331bbdc6cf96069726d5b64002d7c13d" }
+files-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "6bae7d2e331bbdc6cf96069726d5b64002d7c13d" }
+forge-contract = { git = "duck://duckpond-725bcad1/forge/programs", rev = "6bae7d2e331bbdc6cf96069726d5b64002d7c13d" }
 
 # the rng bounds commonware-runtime 2026.9.0 depends on (a different
 # semver-major would be a different trait).

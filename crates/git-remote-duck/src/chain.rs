@@ -19,11 +19,11 @@ pub struct Remote {
 impl Remote {
     pub fn parse(url: &str) -> Result<Remote, String> {
         let link = Link::parse(url).map_err(|refused| refused.sentence)?;
-        match link.tail.as_slice() {
-            [repo] if forge_contract::valid_repo_name(repo) => Ok(Remote {
+        match forge_contract::repo_in(&link.tail) {
+            Some((repo, [])) => Ok(Remote {
                 chain: link.chain,
                 program: link.program,
-                repo: repo.clone(),
+                repo,
             }),
             _ => Err(format!(
                 "{url} is no forge repository: a git remote is {}",
@@ -37,7 +37,9 @@ impl Remote {
     }
 
     pub fn link(&self) -> String {
-        Link::new(self.chain.clone(), &self.program, vec![self.repo.clone()])
+        let segments = forge_contract::repo_segments(&self.repo);
+        let segments = segments.into_iter().map(str::to_owned).collect();
+        Link::new(self.chain.clone(), &self.program, segments)
             .expect("a parsed remote prints")
             .to_string()
     }
@@ -149,12 +151,25 @@ mod tests {
         for url in [
             "duck://dognet-b5b6ea90/forge",
             "duck://dognet-b5b6ea90/forge/app/7",
+            "duck://dognet-b5b6ea90/forge/~21",
+            "duck://dognet-b5b6ea90/forge/~021/notes",
+            "duck://dognet-b5b6ea90/forge/~21/notes/7",
             "duck://dognet-b5b6ea90/forge/.hidden",
             "duck://dognet/forge/app",
             "ducktape://dognet-b5b6ea90/forge/app",
         ] {
             assert!(Remote::parse(url).is_err(), "{url}");
         }
+    }
+
+    #[test]
+    fn a_remote_in_an_accounts_space_is_two_segments_of_its_link() {
+        let spaced = "duck://dognet-b5b6ea90/forge/~21/notes";
+        let remote = Remote::parse(spaced).unwrap();
+        assert_eq!(remote.repo, "~21/notes");
+        assert_eq!(remote.link(), spaced);
+        let minted = Remote::forge(&remote.chain, "~21/notes").unwrap();
+        assert_eq!(minted.repo, "~21/notes");
     }
 
     #[test]
