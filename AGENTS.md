@@ -147,10 +147,10 @@ under `ops/`.
   "operator git" key.
 - A program reaches a hosted network (duckpond) as a build of a commit on
   that network's forge, on the repo's `main`, which holds only merged work.
-  The merge line builds it: programs' `gates.toml#wasm` builds each squash
-  and forge keeps the founding bundle it built as `program` blobs, main's code
-  at that commit, which a deploy names and never builds again; a local
-  founding (kit, qa) builds with `make wasm-founding`. Never deploy code of a
+  A deploy builds that program once from `main` with programs'
+  `make wasm-program P=<program>` and Sets the code it built; programs' merge
+  line checks wasm with the fast profile and keeps no code. A local founding
+  (kit, qa) builds with `make wasm-founding`. Never deploy code of a
   branch that is not merged, or a build of a working tree with local changes. A role program (programs, identity, valset, blobs, awaits, halo,
   access, scheduler, egress) changes only by the validators' vote, which the
   operator sends. Any account schedules an app program.
