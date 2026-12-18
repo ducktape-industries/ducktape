@@ -691,6 +691,7 @@ async fn start<E: Context>(
     if !solo {
         tracker.track(epoch, &members);
     }
+    let declared = mesh.declared();
     let recorded = current.clone();
     let roster = Roster::new(descriptor.id(), Some(identity.clone()), move |epoch| {
         recorded_seats(&recorded, epoch)
@@ -975,6 +976,9 @@ async fn start<E: Context>(
     }
     if let Some(handle) = rpc.handle() {
         crate::reads::spawn(daemon.clone(), &handle, reads_heard);
+    }
+    if let Some(handle) = rpc.handle() {
+        handle.spawn(crate::speaks::speaking(daemon.clone(), declared));
     }
     let leading = crate::sessions::spawn(daemon.clone());
     let dialing = context.child("halo_self").spawn({

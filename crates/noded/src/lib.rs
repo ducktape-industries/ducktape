@@ -42,6 +42,7 @@ mod settling;
 mod setup;
 mod showing;
 mod snapshot;
+mod speaks;
 mod standing;
 pub mod state_lane;
 mod storage;

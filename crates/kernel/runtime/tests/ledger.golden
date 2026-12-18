@@ -122,7 +122,7 @@ counted fixture_probe query: spent 27342 crossings [] verdict Ok(Err(Refusal { r
 counted fixture_probe_batch init: spent 19117 crossings [] verdict Ok(Err(Refusal { reason: "protocol", sentence: "Unexpected length of input" }))
 counted fixture_probe_batch execute: spent 19117 crossings [] verdict Ok(Err(Refusal { reason: "protocol", sentence: "Unexpected length of input" }))
 counted fixture_probe_batch query: spent 19034 crossings [] verdict Ok(Err(Refusal { reason: "protocol", sentence: "Unexpected length of input" }))
-counted fixture_programs init: spent 27328 crossings [] verdict Ok(Err(Refusal { reason: "protocol", sentence: "Unexpected length of input" }))
+counted fixture_programs init: spent 27329 crossings [] verdict Ok(Err(Refusal { reason: "protocol", sentence: "Unexpected length of input" }))
 counted fixture_programs execute: spent 27309 crossings [] verdict Ok(Err(Refusal { reason: "protocol", sentence: "Unexpected length of input" }))
 counted fixture_programs query: spent 27308 crossings [] verdict Ok(Err(Refusal { reason: "protocol", sentence: "Unexpected length of input" }))
 counted fixture_relay init: spent 25650 crossings [] verdict Ok(Ok(()))

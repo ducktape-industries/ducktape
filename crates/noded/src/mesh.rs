@@ -6,7 +6,7 @@ use abi::kernel::validators::Member;
 use commonware_codec::DecodeExt as _;
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
-use commonware_p2p::authenticated::lookup::{Config, Network, Oracle, Receiver, Sender};
+use commonware_p2p::authenticated::lookup::{Config, Declared, Network, Oracle, Receiver, Sender};
 use commonware_p2p::{Address, AddressableManager as _, AddressableTrackedPeers, Ingress};
 use commonware_runtime::{Handle, Quota};
 use commonware_utils::ordered::Map;
@@ -43,6 +43,7 @@ pub type Started<E> = (
 
 pub struct Mesh<E: Context> {
     oracle: Oracle<PublicKey>,
+    declared: Declared<PublicKey>,
     running: Handle<()>,
     _runtime: std::marker::PhantomData<fn() -> E>,
 }
@@ -80,14 +81,15 @@ impl<E: Context> Mesh<E> {
         let quota = Quota::per_second(NZU32!(QUOTA_PER_SECOND));
         let marshal = MarshalLanes {
             broadcast: network.register(BROADCAST, quota),
-            backfill: network.register(BACKFILL, quota),
+            backfill: network.register_stated(BACKFILL, quota),
         };
         let engine = EngineChannels {
             vote: network.register(VOTE, quota),
             certificate: network.register(CERTIFICATE, quota),
-            resolver: network.register(RESOLVER, quota),
+            resolver: network.register_stated(RESOLVER, quota),
         };
         let relay = network.register(RELAY, quota);
+        let declared = network.declared();
         let running = network.start();
         let tracker = Tracker {
             oracle: oracle.clone(),
@@ -97,6 +99,7 @@ impl<E: Context> Mesh<E> {
         };
         let mesh = Mesh {
             oracle,
+            declared,
             running,
             _runtime: std::marker::PhantomData,
         };
@@ -105,6 +108,10 @@ impl<E: Context> Mesh<E> {
 
     pub fn oracle(&self) -> Oracle<PublicKey> {
         self.oracle.clone()
+    }
+
+    pub fn declared(&self) -> Declared<PublicKey> {
+        self.declared.clone()
     }
 }
 

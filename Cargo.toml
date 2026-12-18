@@ -215,6 +215,8 @@ rand_core = "0.10.1"
 
 [patch.crates-io]
 commonware-storage = { path = "vendor/commonware-storage" }
+commonware-p2p = { path = "vendor/commonware-p2p" }
+commonware-resolver = { path = "vendor/commonware-resolver" }
 
 [patch."duck://duckpond-725bcad1/forge/core"]
 abi = { path = "crates/kernel/abi" }

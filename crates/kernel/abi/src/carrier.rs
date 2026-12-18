@@ -144,6 +144,9 @@ pub mod valset {
             halo: String,
             invite: Option<Invite>,
         },
+        Declare {
+            speaks: Vec<String>,
+        },
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -153,6 +156,7 @@ pub mod valset {
         Validators,
         QueryPolicy,
         HaloCleared,
+        Speaking,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -161,6 +165,7 @@ pub mod valset {
         Validators(Vec<Vec<u8>>),
         QueryPolicy(QueryPolicy),
         HaloCleared(Vec<Vec<u8>>),
+        Speaking(Vec<(Vec<u8>, Vec<String>)>),
     }
 
     pub const INVITE_NAMESPACE: &[u8] = b"ducktape:invite";
@@ -398,5 +403,17 @@ mod tests {
         for (read, named) in reads {
             assert_eq!(read.role(), named, "{read:?}");
         }
+    }
+
+    #[test]
+    fn a_declaration_appends_to_the_valset_acts_reads_and_answers() {
+        let declare = Act::Valset(valset::Act::Declare { speaks: Vec::new() });
+        assert_eq!(crate::encode(&declare), [1, 1, 0, 0, 0, 0]);
+        assert_eq!(declare.role(), role::VALIDATORS);
+        let speaking = Read::Valset(valset::Read::Speaking);
+        assert_eq!(crate::encode(&speaking), [1, 4]);
+        assert_eq!(speaking.role(), role::VALIDATORS);
+        let answer = Answer::Valset(valset::Answer::Speaking(Vec::new()));
+        assert_eq!(crate::encode(&answer), [1, 4, 0, 0, 0, 0]);
     }
 }

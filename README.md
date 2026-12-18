@@ -712,6 +712,26 @@ finalized-block and tip reports through its inline application, releasing
 staged proposals for decided rounds before forwarding to the chain. A
 follower receives those reports directly; reporting retains no retired epoch.
 
+Marshal fetches the blocks and certificates it lacks on the mesh's backfill
+and resolver channels. Those channels are stated on a link whose peer declares
+it reads stated frames: the mesh tells each request's fate (it waits on the
+link, the peer refused it, or the link ended), and a request is asked again
+only when its fate says it will not be answered, never because time passed.
+Whether a node reads stated frames is that node's own fact, so each node
+declares it in its own member record (valset `Declare`, sent through
+`$carrier` signed by its node key) and reads every member's declaration
+(`Read::Speaking`) at start and at each epoch (`noded` `speaks.rs`). A link
+grants its peer credit once that peer is declared, never before, so old and
+new nodes mix on one network with no switch height. Peers whose link is stated
+are asked first; a link that is not stated (a peer that has not declared)
+keeps the request timeout, which goes once no member is left undeclared. A
+node rolled back below this code must first clear its declaration (valset
+`Declare` with nothing spoken) and wait one epoch, since peers re-read
+`Speaking` only at their next epoch; until then their credit frames end its
+links. The
+commonware p2p and resolver crates carrying this are vendored
+(`vendor/README.md`).
+
 Membership changes only by the validators' vote. The door starts closed, so
 a stranger needs an invite a validator signed: `ducktape invite` prints one,
 good for one enrollment for 72 hours (`--hours`). Validators vote with
