@@ -23,6 +23,8 @@ pub const TREE: &str = "tree";
 const LENT: &str = "lent";
 
 pub const NODE: &str = "DUCKTAPE_NODE";
+pub const NETWORK: &str = "DUCKTAPE_NETWORK";
+const NETWORK_MARK: &str = "${DUCKTAPE_NETWORK}";
 
 const TREE_MARK: &str = "${TREE}";
 
@@ -338,7 +340,7 @@ pub fn log_end(log: &Path) -> std::io::Result<(u64, Vec<u8>)> {
 }
 
 /// One run as its steps are launched: its folder, its tree, its lines' folders on the host in the
-/// order the run names them, and the node its steps reach, where one is known.
+/// order the run names them, the node its steps reach and the network it serves, where known.
 pub struct Run<'a> {
     pub machine: &'a Machine,
     pub dir: &'a Path,
@@ -346,6 +348,7 @@ pub struct Run<'a> {
     pub steps: &'a Steps,
     pub lines: &'a [PathBuf],
     pub node: Option<&'a str>,
+    pub network: Option<&'a str>,
 }
 
 struct Prepared {
@@ -497,10 +500,19 @@ fn prepared(
     if let Some(node) = run.node {
         env.push((NODE.into(), node.into()));
     }
+    if let Some(network) = run.network {
+        env.push((NETWORK.into(), network.into()));
+    }
     env.push(("TREE".into(), at.as_os_str().to_owned()));
     let seen = at.to_string_lossy();
-    let asked = step.env.iter();
-    env.extend(asked.map(|(name, value)| (name.clone(), value.replace(TREE_MARK, &seen).into())));
+    let filled = |value: &str| {
+        let value = value.replace(TREE_MARK, &seen);
+        match run.network {
+            Some(network) => value.replace(NETWORK_MARK, network),
+            None => value,
+        }
+    };
+    env.extend((step.env.iter()).map(|(name, value)| (name.clone(), filled(value).into())));
     Ok(Prepared {
         rules: rules(machine, at, lines, lent, toolchain.as_deref()),
         program: resolved(program, toolchain.as_deref()),

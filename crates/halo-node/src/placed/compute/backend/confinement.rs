@@ -30,6 +30,7 @@ fn bare_launch_keeps_the_confined_command_and_grants_only_the_runs_own_writes() 
         steps: &run,
         lines: &[],
         node: None,
+        network: None,
     };
     let launched = launched(&runs, &Wrapping::Bare, |rules, program, args| {
         let own: Vec<_> = (rules.write.iter())
@@ -73,6 +74,7 @@ fn bare_launch_grants_the_folders_the_computers_operator_opens_to_read_and_write
         steps: &run,
         lines: &[],
         node: None,
+        network: None,
     };
     launched(&runs, &Wrapping::Bare, |rules, program, args| {
         assert!(rules.read.contains(&PathBuf::from(OPENED)));

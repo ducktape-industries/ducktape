@@ -2942,6 +2942,7 @@ dependencies = [
  "commonware-cryptography",
  "commonware-runtime",
  "delivery",
+ "ducklink",
  "futures",
  "halo",
  "halo-lane",

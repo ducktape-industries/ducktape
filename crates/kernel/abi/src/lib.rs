@@ -1539,7 +1539,9 @@ pub mod role {
 
         /// One command run in the tree: it sees only the lines it names, and the halo's own
         /// program under each name it lends, on its PATH. Its env holds TREE (the tree's path),
-        /// DUCKTAPE_NODE (the node the run reaches) and its own, `${TREE}` in a value read as TREE.
+        /// DUCKTAPE_NODE (the node the run reaches), DUCKTAPE_NETWORK (the `<label>-<salt>` link id
+        /// of the chain that node serves) and its own, where `${TREE}` and `${DUCKTAPE_NETWORK}` in
+        /// a value read as those variables.
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
         pub struct Step {
             pub argv: Vec<String>,

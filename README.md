@@ -1609,10 +1609,14 @@ profile allowing `userns`, as bubblewrap's has. Without pasta a run shares the
 host's network and binds nothing.
 
 A step's environment is only `TREE` (its tree's path), `TMPDIR` and `HOME`
-(both the tree's `tmp`), `RES_OPTIONS=use-vc`, `DUCKTAPE_NODE` (below), `PATH`
+(both the tree's `tmp`), `RES_OPTIONS=use-vc`, `DUCKTAPE_NODE` (below),
+`DUCKTAPE_NETWORK` (the `<label>-<salt>` link id of the chain the halo's node
+serves, its name salted with its genesis digest, so a step names forge's
+repositories as `duck://${DUCKTAPE_NETWORK}/...`), `PATH`
 where it has a toolchain or lends a name, on macOS `DEVELOPER_DIR` and
-`SDKROOT`, its toolchain's `env` and then its own `env`, where `${TREE}` in a
-value reads as `TREE`. A macOS
+`SDKROOT`, its toolchain's `env` and then its own `env`, where `${TREE}` and
+`${DUCKTAPE_NETWORK}` in a value read as those variables. A program's `network`
+in its env is the name alone, never a link id. A macOS
 halo asks
 `xcode-select -p`, `xcrun --sdk macosx --show-sdk-path` and `xcrun --find clang`
 once as it starts, outside any run, and hands every run what they answered:

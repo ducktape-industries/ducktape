@@ -154,6 +154,8 @@ fn a_step_sees_its_tree_and_only_the_lines_it_names_each_written_only_where_it_w
         writes: true,
     }];
     fetch.lend = vec!["git-remote-duck".into()];
+    let link = "duck://${DUCKTAPE_NETWORK}/@ducktape-industries/forge/core";
+    fetch.env = vec![("FORGE_URL".into(), link.into())];
     let mut build = step(&["make"]);
     build.lines = vec![LineUse {
         line: 0,
@@ -172,6 +174,7 @@ fn a_step_sees_its_tree_and_only_the_lines_it_names_each_written_only_where_it_w
             steps: &run,
             lines: &lines,
             node: Some("https://node.example"),
+            network: Some("pond-0a1b2c3d"),
         },
         &wrapping,
         wrap::inner,
@@ -220,6 +223,13 @@ fn a_step_sees_its_tree_and_only_the_lines_it_names_each_written_only_where_it_w
         named(NODE).as_deref(),
         Some(OsStr::new("https://node.example"))
     );
+    assert_eq!(named(NETWORK).as_deref(), Some(OsStr::new("pond-0a1b2c3d")));
+    assert_eq!(
+        named("FORGE_URL").as_deref(),
+        Some(OsStr::new(
+            "duck://pond-0a1b2c3d/@ducktape-industries/forge/core"
+        ))
+    );
     let path = named("PATH").unwrap();
     assert_eq!(
         std::env::split_paths(&path).next(),
@@ -256,6 +266,7 @@ fn a_steps_env_names_its_tree_where_it_asks_and_a_toolchain_keeps_its_marks() {
         steps: &run,
         lines: &[],
         node: None,
+        network: None,
     };
     let launched = launched(&runs, &Wrapping::Bare, |_, program, args| {
         let mut command = std::process::Command::new(program);
@@ -276,6 +287,19 @@ fn a_steps_env_names_its_tree_where_it_asks_and_a_toolchain_keeps_its_marks() {
     );
     let path = env[OsStr::new("PATH")].unwrap();
     assert_eq!(std::env::split_paths(path).next(), Some(folder.join("bin")));
+}
+
+#[test]
+fn a_lent_helper_comes_before_the_toolchain_and_every_host_folder_on_a_steps_path() {
+    let path = searched(
+        Some(Path::new("/t/rust")),
+        Some(Path::new("/halo/lent")),
+        None,
+    )
+    .unwrap();
+    let order: Vec<PathBuf> = std::env::split_paths(&path).collect();
+    let first = ["/halo/lent", "/t/rust/bin", "/usr/local/bin", "/usr/bin", "/bin"];
+    assert_eq!(order, first.map(PathBuf::from));
 }
 
 #[tokio::test]
@@ -345,6 +369,7 @@ fn a_bare_run_sees_each_line_through_its_tree_and_reaches_only_the_lines_a_step_
         steps: &run,
         lines: &lines,
         node: None,
+        network: None,
     };
     launched(&runs, &Wrapping::Bare, ruled).unwrap();
     let (read, write) = RULED.with(|ruled| ruled.borrow_mut().pop().unwrap());

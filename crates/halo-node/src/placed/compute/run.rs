@@ -157,7 +157,7 @@ fn unkept_summary(summary: String, unkept: &[String]) -> String {
     format!("{summary}; not kept: {}", unkept.join("; "))
 }
 
-async fn node(talk: &Talk, connect: &[u16], log: &Log) -> Result<Option<String>, String> {
+async fn node(talk: &Talk, connect: &[u16], log: &Log) -> Result<Reached, String> {
     let _ = log.line(ASKING);
     let status = talk
         .client
@@ -170,7 +170,16 @@ async fn node(talk: &Talk, connect: &[u16], log: &Log) -> Result<Option<String>,
     let members: Vec<String> = (seated.seats.into_iter())
         .filter_map(|seat| seat.https)
         .collect();
-    Ok(reached(&members, connect))
+    let chain = ducklink::ChainId::of(&status.network, &status.genesis);
+    Ok(Reached {
+        node: reached(&members, connect),
+        network: chain.map(|chain| chain.authority()),
+    })
+}
+
+struct Reached {
+    node: Option<String>,
+    network: Option<String>,
 }
 
 fn reached(members: &[String], connect: &[u16]) -> Option<String> {
@@ -349,6 +358,7 @@ struct Launching<'a> {
     tree: &'a Path,
     leases: &'a [Lease],
     node: Option<&'a str>,
+    network: Option<&'a str>,
 }
 
 async fn started(
@@ -362,6 +372,7 @@ async fn started(
         tree,
         leases,
         node,
+        network,
     } = launching;
     let wrapping = wrapping?;
     let lines: Vec<PathBuf> = leases.iter().map(|lease| lease.cache.clone()).collect();
@@ -383,6 +394,7 @@ async fn started(
         steps: &asked.steps,
         lines: &lines,
         node,
+        network,
     };
     backend::launched(&run, &wrapping, wrap::inner)
 }
@@ -413,8 +425,8 @@ async fn finished(
         Err(why) => return errored(format!("the run's log was not opened: {why}")),
     };
     let connect = machine.connect.clone().unwrap_or_default();
-    let node = match node(talk, &connect, &log).await {
-        Ok(node) => node,
+    let reached = match node(talk, &connect, &log).await {
+        Ok(reached) => reached,
         Err(why) => {
             let _ = log.closed().await;
             return errored(format!("the node did not answer: {why}"));
@@ -439,7 +451,8 @@ async fn finished(
                 dir: &dir,
                 tree: &tree,
                 leases,
-                node: node.as_deref(),
+                node: reached.node.as_deref(),
+                network: reached.network.as_deref(),
             };
             let wrapping = wrapping(bwrap.as_deref(), net, asked.runs.as_deref());
             started(asked, launching, wrapping).await
