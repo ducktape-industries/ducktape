@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use abi::{BlobId, HashKind};
 
 use super::Retention;
@@ -24,12 +26,18 @@ fn due(retention: &Retention, height: u64) -> Vec<BlobId> {
 }
 
 fn kept_at(retention: &Retention) -> Vec<(u64, usize)> {
-    let index = retention.shared.index();
-    index
-        .kept_at
-        .iter()
-        .map(|(height, rows)| (*height, *rows))
-        .collect()
+    let rows = retention
+        .shared
+        .db
+        .iter(Some(&[super::KEPT][..]), Some(&[super::KEPT + 1][..]), false)
+        .unwrap();
+    let mut kept: BTreeMap<u64, usize> = BTreeMap::new();
+    for row in rows {
+        let (key, _) = row.unwrap();
+        let (released, _) = super::kept_row(&key).unwrap();
+        *kept.entry(released).or_default() += 1;
+    }
+    kept.into_iter().collect()
 }
 
 fn signed(retention: &Retention) -> Vec<(u64, u64)> {
@@ -229,4 +237,17 @@ fn an_open_folds_the_kept_file_an_older_build_wrote_and_removes_it() {
     assert_eq!(kept_at(&retention), vec![(4, 1), (7, 1)]);
     retention.hold_until(5, 100).unwrap();
     assert_eq!(due(&retention, 6), vec![id(1)]);
+}
+
+#[test]
+fn due_reads_which_blobs_are_kept_from_their_rows_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let retention = opened(&dir);
+    let kept_row_no_keep_call_counted = super::kept_key(4, &id(1));
+    retention
+        .shared
+        .db
+        .put(kept_row_no_keep_call_counted, Vec::new())
+        .unwrap();
+    assert_eq!(due(&retention, 5), vec![id(1)]);
 }

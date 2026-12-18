@@ -1,6 +1,6 @@
 // The bytes of released blobs a node keeps while a hold below their release is live: a follower's
 // signed hold, a row until the block past which it lapses, or one of this process (a snapshot),
-// which ends when it is dropped. Its holds and kept heights are indexed in memory beside its rows.
+// which ends when it is dropped. Its holds are indexed in memory; what it keeps, only its rows say.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -29,13 +29,12 @@ struct Shared {
     index: Mutex<Index>,
 }
 
-/// What the rows say, held beside them: every hold, and how many blobs are kept at each height.
+/// The holds the rows and this process name, held beside the rows.
 #[derive(Default)]
 struct Index {
     floors: BTreeMap<(u64, u64), usize>,
     signed: BTreeSet<(u64, u64)>,
     lapsing: BTreeSet<(u64, u64)>,
-    kept_at: BTreeMap<u64, usize>,
 }
 
 pub struct Retaining {
@@ -97,16 +96,6 @@ impl Retention {
         for row in self
             .shared
             .db
-            .iter(Some(&[KEPT][..]), Some(&[KEPT + 1][..]), false)?
-        {
-            let (key, _) = row?;
-            if let Some((released, _)) = kept_row(&key) {
-                *index.kept_at.entry(released).or_default() += 1;
-            }
-        }
-        for row in self
-            .shared
-            .db
             .iter(Some(&[HOLD][..]), Some(&[HOLD + 1][..]), false)?
         {
             let (key, _) = row?;
@@ -146,20 +135,14 @@ impl Retention {
         }
         let ids: BTreeSet<&BlobId> = ids.iter().collect();
         let mut batch = WriteBatch::new();
-        let mut left = Vec::new();
         for id in &ids {
             if let Some(before) = self.released(id)? {
                 batch.delete(kept_key(before, id));
-                left.push(before);
             }
             batch.put(kept_key(released, id), Vec::new());
             batch.put(released_key(id), released.to_be_bytes().to_vec());
         }
-        self.shared.db.write(batch)?;
-        let mut index = self.shared.index();
-        index.left(&left);
-        *index.kept_at.entry(released).or_default() += ids.len();
-        Ok(())
+        Ok(self.shared.db.write(batch)?)
     }
 
     pub fn kept(&self, id: &BlobId) -> Result<bool> {
@@ -167,30 +150,21 @@ impl Retention {
     }
 
     pub fn due(&self, height: u64) -> Result<impl Iterator<Item = Result<BlobId>>> {
-        let (lapsed, lowest, first) = {
+        let (lapsed, lowest) = {
             let mut index = self.shared.index();
             let lapsed = index.lapse(height);
-            let first = index.kept_at.keys().next().copied();
-            (lapsed, index.lowest_live(height), first)
+            (lapsed, index.lowest_live(height))
         };
         self.unsign(&lapsed)?;
-        let every_release_is_held = |first: &u64| lowest.is_some_and(|lowest| lowest < *first);
-        let rows = match first.filter(|first| !every_release_is_held(first)) {
-            Some(first) => {
-                let from = kept_from(first);
-                let to = match lowest.and_then(|lowest| lowest.checked_add(1)) {
-                    Some(above) => kept_from(above),
-                    None => vec![KEPT + 1],
-                };
-                let rows = self
-                    .shared
-                    .db
-                    .iter(Some(from.as_slice()), Some(to.as_slice()), false)?;
-                Some(rows)
-            }
-            None => None,
+        let to = match lowest.and_then(|lowest| lowest.checked_add(1)) {
+            Some(above) => kept_from(above),
+            None => vec![KEPT + 1],
         };
-        Ok(rows.into_iter().flatten().filter_map(|row| match row {
+        let rows = self
+            .shared
+            .db
+            .iter(Some(&[KEPT][..]), Some(to.as_slice()), false)?;
+        Ok(rows.filter_map(|row| match row {
             Ok((key, _)) => kept_row(&key).map(|(_, id)| Ok(id)),
             Err(error) => Some(Err::<BlobId, super::Error>(error.into())),
         }))
@@ -202,18 +176,14 @@ impl Retention {
         }
         let ids: BTreeSet<&BlobId> = ids.iter().collect();
         let mut batch = WriteBatch::new();
-        let mut left = Vec::new();
         for id in ids {
             let Some(released) = self.released(id)? else {
                 continue;
             };
             batch.delete(kept_key(released, id));
             batch.delete(released_key(id));
-            left.push(released);
         }
-        self.shared.db.write(batch)?;
-        self.shared.index().left(&left);
-        Ok(())
+        Ok(self.shared.db.write(batch)?)
     }
 
     fn released(&self, id: &BlobId) -> Result<Option<u64>> {
@@ -267,18 +237,6 @@ impl Index {
         match (held, signed) {
             (Some(held), Some(signed)) => Some(held.min(signed)),
             (held, signed) => held.or(signed),
-        }
-    }
-
-    fn left(&mut self, heights: &[u64]) {
-        for height in heights {
-            let Some(rows) = self.kept_at.get_mut(height) else {
-                continue;
-            };
-            *rows -= 1;
-            if *rows == 0 {
-                self.kept_at.remove(height);
-            }
         }
     }
 }

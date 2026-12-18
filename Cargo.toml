@@ -137,7 +137,7 @@ chacha20poly1305 = "0.10"
 zeroize = "1"
 
 # fluent31 — the LSM engine under the state crate's storage.
-fluent31 = { git = "duck://duckpond-725bcad1/forge/fluent31", rev = "e99e43707eba410ecc5e1dbcc7adaa57c8e40a23", default-features = false }
+fluent31 = { git = "duck://duckpond-725bcad1/forge/fluent31", rev = "8f97c3970e5ff49b651c8622c9936202ad0db719", default-features = false }
 # borsh — the record codec: the ABI, the wire records and the workspace files
 # share one byte layout with no map ordering games. Its schemas describe a
 # program's ops, queries and replies to a reader with no Rust type for them.
