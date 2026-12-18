@@ -74,11 +74,6 @@ def hover_samples():
     yield HOVER[-1][1]
 
 
-def anchored(post):
-    anchor = post["at"]["anchor"]
-    return int(anchor[0]["id"]) if anchor else None
-
-
 class Killed(Exception):
     pass
 
@@ -136,12 +131,9 @@ class FakeKube:
 
 
 class FakeCli:
-    def __init__(self, budget=BUDGET, files=None, forge=None, tags=None):
+    def __init__(self, budget=BUDGET, files=None):
         self.budget = budget
         self.files = {} if files is None else files
-        self.forge = {} if forge is None else forge
-        self.tags = {} if tags is None else tags
-        self.logs = []
         self.reads = []
         self.asked = []
         self.posted = {}
@@ -200,31 +192,9 @@ class FakeCli:
             return self.harness_answer(query)
         if program == "ducktape-industries/files":
             return self.files_answer(query)
-        if program == "ducktape-industries/forge" and "ref_names" in query:
-            return self.ref_names_answer(query["ref_names"])
-        if program == "ducktape-industries/forge":
-            return self.forge_answer(query["log"])
         named = query["message_by_id"]["message_id"]
         found = self.posted.get(named)
         return {"message": None if found is None else {"text": found, "seq": list(self.posted).index(named) + 1}}
-
-    def forge_answer(self, log):
-        self.logs.append(log)
-        held = self.forge[bytes.fromhex(log["from"]["ref"]).decode()]
-        rows = [(row[0], row[1], row[2] if len(row) > 2 else [next_row[0] for next_row in held[at + 1 : at + 2]]) for at, row in enumerate(held)]
-        if log["exclude"] is not None:
-            rows = rows[: [commit for commit, _, _ in rows].index(log["exclude"]["oid"])]
-        start = int(log["page"]["after"] or "0")
-        items = [{"oid": commit, "message": text.encode().hex(), "parents": parents, "tree": ""} for commit, text, parents in rows[start : start + FORGE_PAGE]]
-        more = start + FORGE_PAGE < len(rows)
-        return {"log": {"height": 1, "page": {"height": 1, "items": items, "next": str(start + FORGE_PAGE) if more else None}, "tip": rows[0][0]}}
-
-    def ref_names_answer(self, asked):
-        names = sorted(name for name in self.tags if name.startswith(asked["prefix"]))
-        start = int(asked["page"]["after"] or "0")
-        items = [{"name": name, "target": self.tags[name]} for name in names[start : start + FORGE_PAGE]]
-        more = start + FORGE_PAGE < len(names)
-        return {"ref_names": {"height": 1, "page": {"height": 1, "items": items, "next": str(start + FORGE_PAGE) if more else None}}}
 
     def files_answer(self, query):
         if isinstance(self.files, Exception):
@@ -240,8 +210,8 @@ class FakeCli:
 
     def op(self, program, op):
         self.ops.append(op)
-        posted = op.get("post") or op["post_text"]
-        text = posted["text"] if "post_text" in op else posted["blocks"][0]["paragraph"][0]["text"]
+        posted = op["post"]
+        text = posted["blocks"][0]["paragraph"][0]["text"]
         room = posted["at"]["resource"]["id"]
         if room in self.refusing:
             raise watch.Unread(f"conversations: refused: {room} is members-only")
@@ -918,257 +888,6 @@ class OverdueWakes(unittest.TestCase):
         bad = f"🔴 booked wakes overdue: 3 booked wakes are more than 60 blocks past their block at block 1100; the oldest, wake 4 of chief (17), was due at block 900, 200 blocks ago; {line}"
         good = f"🟢 booked wakes overdue is good again: no booked wake is more than 60 blocks past its block at block 1100; {line}"
         self.assertEqual(texts, [bad, good])
-
-
-def oid(n):
-    return str(n) * 40
-
-
-def squash(subject, number, *body):
-    return "\n".join([f"{subject} (change {number})", "", "What it does, for reviewers.", *body, ""])
-
-
-NIGHTLY_JSON = "https://dl.ducktape.industries/app/nightly.json"
-STABLE_JSON = "https://dl.ducktape.industries/app/stable.json"
-STABLE_CHANNEL = {"check": "stable", "label": "Desktop stable", "tags": "#app", "emoji": "🦆", "branch": "main", "manifest": STABLE_JSON}
-MERGED_BACK = "release: main reaches dev again: merge of the squashed stable cut with dev, dev tree unchanged\n"
-CUTS = [
-    (oid(2), "release: stable from dev 6666666\n\nmain reaches dev by a merge commit with dev's own tree.\n\nRelease note: The cut that is a merge.\n", [oid(9), oid(6)]),
-    (oid(9), MERGED_BACK, [oid(8), oid(7)]),
-    (oid(8), squash("release: stable from dev 7777777", 210, "**What people get**", "- Menus: a long press opens one (#209).", "- Pictures: lighter (#208).", "", "Release note: A long press opens a message's menu, and pictures cost less memory."), [oid(5)]),
-    (oid(7), squash("host: a long press opens the menu", 209, "Release note: A long press on a message opens its menu."), [oid(6)]),
-    (oid(6), squash("host: pictures drawn at the window's pixels", 208, "Release note: Pictures cost less memory."), [oid(4)]),
-    (oid(5), MERGED_BACK, [oid(3), oid(4)]),
-    (oid(3), squash("release: stable from dev 4444444", 207, "Release note: The first cut."), [oid(1)]),
-    (oid(4), squash("host: the first change", 206, "Release note: The first change."), [oid(1)]),
-    (oid(1), "app: the first commit\n", []),
-]
-NIGHTLY_CHANNEL = {"check": "nightly", "label": "Desktop nightly", "tags": "#app", "emoji": "🌙", "branch": "dev", "manifest": NIGHTLY_JSON}
-TESTFLIGHT_CHANNEL = {"check": "testflight", "label": "TestFlight", "tags": "#mobile", "emoji": "📱", "branch": "dev", "prefix": "testflight/"}
-DEV = [
-    (oid(5), squash("host: a long press opens the menu", 205, "Release note: A long press on a message opens its menu.")),
-    (oid(4), squash("phone tests: seat a program of their own", 204, "Release note: none")),
-    (oid(3), squash("host: pictures drawn at the window's pixels", 203)),
-    (oid(2), squash("phone: the OS edit menu over a selection", 202, "Release note: Selecting text brings up Copy and Paste.")),
-    (oid(1), squash("release: fetch cmake", 201, "Release note: none.")),
-    (oid(0), "app: the first commit\n"),
-]
-
-
-def manifest(sequence, commit, at="2026-10-22T05:02:38Z"):
-    signed = {"schema": 1, "channel": "nightly", "sequence": sequence, "published_at": at, "release": {"sha256_id": "acf9", "display": f"0.1.0+{commit[:7]}", "notes_url": "duck://duckpond-725bcad1/forge/app"}, "artifacts": {}, "successor_key": None}
-    return (200, json.dumps({"manifest": json.dumps(signed), "signature": "00"}).encode())
-
-
-def changelog_watch(path, http, cli, clock, *channels):
-    changelog = watch.Changelog.of({"channel": "release", "repo": "app", "channels": list(channels)})
-    config = watch.Config(NODE, PUBLIC, "", "alerts", (), (), changelog=changelog)
-    http.answers.setdefault(NODE + "/v1/status", (200, status(1)))
-    http.answers.setdefault(PUBLIC + "/v1/status", (200, status(1)))
-    return watch.Watch(config, http, ready_kube(), cli, watch.Store(path), watch.Pager([]), clock)
-
-
-DAY = 86_400
-
-
-class Notes(unittest.TestCase):
-    def test_a_note_line_wins_over_the_title_none_drops_the_change_and_no_line_falls_back_to_the_title_without_its_change_mark(self):
-        self.assertEqual([watch.note_of(text) for _, text in DEV], [
-            ("205", "A long press on a message opens its menu."),
-            ("204", None),
-            ("203", "host: pictures drawn at the window's pixels"),
-            ("202", "Selecting text brings up Copy and Paste."),
-            ("201", None),
-            (None, "app: the first commit"),
-        ])
-
-    def test_a_job_mark_in_a_note_or_a_title_is_left_out_and_other_parentheses_stay(self):
-        self.assertEqual(watch.note_of(squash("shell: each window on its own network (J-145 2c-2)", 217)), ("217", "shell: each window on its own network"))
-        self.assertEqual(watch.note_of(squash("a11y: ids", 192, "Release note: Every node carries its own id (J-254), a view's under view/<program>/")), ("192", "Every node carries its own id, a view's under view/<program>/"))
-        self.assertEqual(watch.note_of(squash("host: a zip read in place (see J-1)", 210)), ("210", "host: a zip read in place (see J-1)"))
-
-    def test_a_manifest_names_its_sequence_version_time_and_commit_prefix(self):
-        http = FakeHttp({NIGHTLY_JSON: manifest(1792644023, "1708042bce09e9cf10f80c6271ea9df96ed48687")})
-        self.assertEqual(watch.manifest_published(http, NIGHTLY_JSON), watch.Published(1792644023, "1708042", "0.1.0+1708042", "2026-10-22T05:02:38Z"))
-
-    def test_the_newest_build_tag_names_the_build_and_an_annotated_one_its_peeled_commit(self):
-        builds = [f"refs/tags/testflight/{build}" for build in range(1792636487, 1792636487 + FORGE_PAGE + 2)] + ["refs/tags/testflight/1792645567"]
-        tags = {**{name: oid(7) for name in builds}, "refs/tags/testflight/1792645567": oid(6), "refs/tags/testflight/x": oid(4), "refs/tags/bin-" + oid(8): oid(8)}
-        cli = FakeCli(tags=tags, forge={"refs/tags/testflight/1792645567": [(oid(5), "the tagged commit\n")]})
-        channel = watch.Channel.of(TESTFLIGHT_CHANNEL)
-        self.assertEqual(watch.tags_published(cli, "app", channel), watch.Published(1792645567, oid(5), "build 1792645567", ""))
-        self.assertEqual(cli.logs[-1]["page"]["limit"], 1)
-        with self.assertRaises(watch.Unread):
-            watch.tags_published(FakeCli(tags={"refs/tags/bin-" + oid(8): oid(8)}), "app", channel)
-
-    def test_a_channel_names_one_of_a_manifest_and_tags(self):
-        for row in ({**NIGHTLY_CHANNEL, "prefix": "testflight/"}, {key: value for key, value in NIGHTLY_CHANNEL.items() if key != "manifest"}):
-            with self.assertRaises(ValueError):
-                watch.Channel.of(row)
-
-
-class ChangelogPosts(unittest.TestCase):
-    def test_a_channel_posts_one_entry_a_day_with_every_note_since_its_last_and_the_details_in_its_thread(self):
-        seeded = {**NIGHTLY_CHANNEL, "since": oid(0), "since_sequence": 100}
-        http = FakeHttp({NIGHTLY_JSON: manifest(300, oid(4))})
-        cli = FakeCli(forge={"refs/heads/dev": DEV})
-        clock = Clock()
-        clock.now = 1792627200
-        with tempfile.TemporaryDirectory() as temp:
-            watcher = changelog_watch(pathlib.Path(temp) / "state.json", http, cli, clock, seeded)
-            watcher.tick()
-            http.answers[NIGHTLY_JSON] = manifest(400, oid(5))
-            for _ in range(3):
-                clock.now += watch.SAMPLE_S
-                watcher.tick()
-            self.assertEqual(http.asked.count(NIGHTLY_JSON), 1)
-            self.assertEqual([log["exclude"] for log in cli.logs], [{"oid": oid(0)}] * 3)
-            self.assertEqual([(op["post_text"]["message_id"], anchored(op["post_text"])) for op in cli.ops], [(f"release-nightly-{oid(4)[:12]}", None), (f"release-nightly-{oid(4)[:12]}-details", 1)])
-            self.assertEqual(cli.ops[0]["post_text"]["at"]["resource"]["id"], "release")
-            self.assertEqual(cli.ops[0]["post_text"]["text"], "\n".join([
-                "#app 🌙 **Desktop nightly 0.1.0+4444444: what's new**",
-                "• host: pictures drawn at the window's pixels",
-                "• Selecting text brings up Copy and Paste.",
-                "*published 2026-10-22T05:02:38Z · rollback: the previous build · posted by watch*",
-            ]))
-            self.assertEqual(cli.ops[1]["post_text"]["text"].splitlines()[1:], [
-                "• Channel: Desktop nightly, 0.1.0+4444444, sequence 300",
-                f"• Source: app dev `{oid(4)}`",
-                f"• Since: `{oid(0)}`",
-                "• Changes: 203, 202",
-                "• Left out, release note none: 204, 201",
-            ])
-            clock.now += DAY
-            watcher.tick()
-            self.assertEqual(cli.logs[-1]["exclude"], {"oid": oid(4)})
-            self.assertEqual([op["post_text"]["message_id"] for op in cli.ops[2:]], [f"release-nightly-{oid(5)[:12]}", f"release-nightly-{oid(5)[:12]}-details"])
-            self.assertEqual(cli.ops[2]["post_text"]["text"].splitlines()[1:-1], ["• A long press on a message opens its menu."])
-            self.assertEqual(json.loads(watcher.store.path.read_text())["changelog"]["nightly"], {"sequence": 400, "commit": oid(5), "read": "2026-10-23"})
-
-    def test_a_stable_cut_merged_back_with_dev_posts_only_the_cuts_own_note(self):
-        seeded = {**STABLE_CHANNEL, "since": oid(5), "since_sequence": 100}
-        http = FakeHttp({STABLE_JSON: manifest(200, oid(9))})
-        cli = FakeCli(forge={"refs/heads/main": CUTS})
-        with tempfile.TemporaryDirectory() as temp:
-            watcher = changelog_watch(pathlib.Path(temp) / "state.json", http, cli, Clock(), seeded)
-            watcher.tick()
-        self.assertEqual([op["post_text"]["message_id"] for op in cli.ops], [f"release-stable-{oid(9)[:12]}", f"release-stable-{oid(9)[:12]}-details"])
-        self.assertEqual(cli.ops[0]["post_text"]["text"].splitlines()[1:-1], ["• A long press opens a message's menu, and pictures cost less memory."])
-        self.assertEqual(cli.ops[1]["post_text"]["text"].splitlines()[2:5], [f"• Source: app main `{oid(9)}`", f"• Since: `{oid(5)}`", "• Changes: 210"])
-        self.assertEqual(watcher.state["changelog"]["stable"]["commit"], oid(9))
-
-    def test_a_stable_cut_made_as_a_merge_posts_its_own_note(self):
-        seeded = {**STABLE_CHANNEL, "since": oid(9), "since_sequence": 200}
-        http = FakeHttp({STABLE_JSON: manifest(300, oid(2))})
-        cli = FakeCli(forge={"refs/heads/main": CUTS})
-        with tempfile.TemporaryDirectory() as temp:
-            watcher = changelog_watch(pathlib.Path(temp) / "state.json", http, cli, Clock(), seeded)
-            watcher.tick()
-        self.assertEqual(cli.ops[0]["post_text"]["text"].splitlines()[1:-1], ["• The cut that is a merge."])
-        self.assertEqual(cli.ops[1]["post_text"]["text"].splitlines()[4], f"• Changes: {oid(2)[:8]}")
-
-    def test_the_same_commit_published_again_under_a_higher_sequence_is_no_move_and_is_read_once_a_day(self):
-        seeded = {**NIGHTLY_CHANNEL, "since": oid(4), "since_sequence": 300}
-        http = FakeHttp({NIGHTLY_JSON: manifest(400, oid(4))})
-        cli = FakeCli(forge={"refs/heads/dev": DEV})
-        clock = Clock()
-        with tempfile.TemporaryDirectory() as temp:
-            watcher = changelog_watch(pathlib.Path(temp) / "state.json", http, cli, clock, seeded)
-            for _ in range(3):
-                watcher.tick()
-                clock.now += watch.SAMPLE_S
-        self.assertEqual((cli.ops, cli.logs, http.asked.count(NIGHTLY_JSON)), ([], [], 1))
-        self.assertEqual((watcher.state["changelog"]["nightly"], watcher.state["changelog_unread"]), ({"sequence": 400, "commit": oid(4), "read": "1970-01-01"}, []))
-
-    def test_a_day_whose_changes_all_say_none_posts_nothing_and_moves_on(self):
-        seeded = {**NIGHTLY_CHANNEL, "since": oid(3), "since_sequence": 300}
-        http = FakeHttp({NIGHTLY_JSON: manifest(400, oid(4))})
-        cli = FakeCli(forge={"refs/heads/dev": DEV})
-        with tempfile.TemporaryDirectory() as temp:
-            watcher = changelog_watch(pathlib.Path(temp) / "state.json", http, cli, Clock(), seeded)
-            watcher.tick()
-            self.assertEqual(cli.ops, [])
-            self.assertEqual(watcher.state["changelog"]["nightly"]["commit"], oid(4))
-
-    def test_without_a_seed_the_first_read_marks_where_the_channel_is_and_posts_nothing(self):
-        http = FakeHttp({})
-        cli = FakeCli(forge={"refs/heads/dev": DEV, "refs/tags/testflight/1792645567": [(oid(3), "the tagged commit\n")]}, tags={"refs/tags/testflight/1792645567": oid(9)})
-        with tempfile.TemporaryDirectory() as temp:
-            watcher = changelog_watch(pathlib.Path(temp) / "state.json", http, cli, Clock(), TESTFLIGHT_CHANNEL)
-            watcher.tick()
-        self.assertEqual((cli.ops, watcher.state["changelog"]["testflight"]), ([], {"sequence": 1792645567, "commit": oid(3), "read": "1970-01-01"}))
-        self.assertEqual(cli.logs[-1]["exclude"], None)
-
-    def test_an_entry_that_landed_before_the_pod_stopped_is_not_posted_again_and_its_details_follow_once(self):
-        seeded = {**NIGHTLY_CHANNEL, "since": oid(0), "since_sequence": 100}
-        http = FakeHttp({NIGHTLY_JSON: manifest(300, oid(4))})
-        cli = FakeCli(forge={"refs/heads/dev": DEV})
-        cli.dying = True
-        with tempfile.TemporaryDirectory() as temp:
-            path = pathlib.Path(temp) / "state.json"
-            with self.assertRaises(Killed):
-                changelog_watch(path, http, cli, Clock(), seeded).tick()
-            cli.dying = False
-            watcher = changelog_watch(path, http, cli, Clock(), seeded)
-            watcher.tick()
-            watcher.tick()
-        self.assertEqual([op["post_text"]["message_id"] for op in cli.ops], [f"release-nightly-{oid(4)[:12]}", f"release-nightly-{oid(4)[:12]}-details"])
-        self.assertEqual(anchored(cli.ops[1]["post_text"]), 1)
-        self.assertEqual(http.asked.count(NIGHTLY_JSON), 1)
-
-    def test_details_wait_for_their_root_to_be_in_a_block(self):
-        seeded = {**NIGHTLY_CHANNEL, "since": oid(0), "since_sequence": 100}
-        http = FakeHttp({NIGHTLY_JSON: manifest(300, oid(4))})
-        cli = FakeCli(forge={"refs/heads/dev": DEV})
-        cli.stalled = True
-        with tempfile.TemporaryDirectory() as temp:
-            watcher = changelog_watch(pathlib.Path(temp) / "state.json", http, cli, Clock(), seeded)
-            watcher.tick()
-            self.assertEqual([op["post_text"]["message_id"] for op in cli.ops], [f"release-nightly-{oid(4)[:12]}"])
-            cli.stalled = False
-            watcher.tick()
-            watcher.tick()
-        self.assertEqual([anchored(op["post_text"]) for op in cli.ops], [None, None, 1])
-
-    def test_an_unread_channel_changes_nothing_logs_once_and_is_read_again_at_the_next_sample(self):
-        seeded = {**NIGHTLY_CHANNEL, "since": oid(0), "since_sequence": 100}
-        http = FakeHttp({NIGHTLY_JSON: (503, b"")})
-        cli = FakeCli(forge={"refs/heads/dev": DEV})
-        logged = []
-        watch.say = lambda event, **fields: logged.append(event)
-        try:
-            with tempfile.TemporaryDirectory() as temp:
-                watcher = changelog_watch(pathlib.Path(temp) / "state.json", http, cli, Clock(), seeded)
-                watcher.tick()
-                http.answers[NIGHTLY_JSON] = (200, b"<html>")
-                watcher.tick()
-                self.assertEqual((watcher.state["changelog"], cli.ops), ({}, []))
-                http.answers[NIGHTLY_JSON] = manifest(300, oid(4))
-                watcher.tick()
-        finally:
-            watch.say = lambda event, **fields: None
-        self.assertEqual(logged.count("changelog_unread"), 1)
-        self.assertEqual(len(cli.ops), 2)
-        self.assertEqual(watcher.state["changelog_unread"], [])
-
-    def test_an_entry_chat_refuses_never_holds_back_a_later_alert_and_pages_nobody(self):
-        seeded = {**NIGHTLY_CHANNEL, "since": oid(0), "since_sequence": 100}
-        http = FakeHttp({NIGHTLY_JSON: manifest(300, oid(4))})
-        cli = FakeCli(forge={"refs/heads/dev": DEV})
-        cli.refusing = {"release"}
-        runner = FakePager()
-        with tempfile.TemporaryDirectory() as temp:
-            watcher = changelog_watch(pathlib.Path(temp) / "state.json", http, cli, Clock(), seeded)
-            watcher.pager = watch.Pager(["page"], runner)
-            watcher.tick()
-            http.answers[NODE + "/v1/status"] = watch.Unread("down")
-            watcher.tick()
-            watcher.tick()
-        alerts = [op["post"]["message_id"] for op in cli.ops if "post" in op]
-        self.assertEqual(len(alerts), 1)
-        self.assertIn(alerts[0], cli.posted)
-        self.assertEqual(runner.pages, [])
-        self.assertEqual([item["id"] for item in watcher.state["posts"]], [f"release-nightly-{oid(4)[:12]}", f"release-nightly-{oid(4)[:12]}-details"])
 
 
 class Hosts(unittest.TestCase):

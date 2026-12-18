@@ -18,6 +18,8 @@ from pathlib import Path
 
 FORGE = "ducktape-industries/forge"
 FILES = "ducktape-industries/files"
+CONVERSATIONS = "ducktape-industries/conversations"
+CHAT = "ducktape-industries/chat"
 BLOBS = "blobs"
 IDENTITY = "identity"
 CHUNK = "chunk"
@@ -155,6 +157,11 @@ def files_commit(base, message, files):
         for path, size, chunks in files
     ]
     return u8(1) + borsh_option(base, blob_id) + borsh_text(message) + borsh_vec(puts)
+
+
+def conversations_post(room, under, message_id, text):
+    anchor = [] if under is None else [borsh_text("message") + borsh_text(str(under))]
+    return u8(1) + borsh_text(CHAT) + borsh_text("room") + borsh_text(room) + borsh_vec(anchor) + borsh_text(message_id) + borsh_text(text)
 
 
 def git_hash(commit):
@@ -355,6 +362,9 @@ class Network:
 
     def query(self, program, request):
         return run([*self.ducktape, "query", program, "--raw"], stdin=request, env=self.env())
+
+    def read(self, program, query):
+        return run([*self.ducktape, "query", program, json.dumps(query)], env=self.env())
 
     def submit(self, program, payload):
         with tempfile.TemporaryDirectory() as temp:
@@ -751,16 +761,38 @@ class Signer:
         bounds = self.publishing.get(check["repo"], {}).get(operation)
         if bounds is None:
             raise Refused(f"this signer publishes nothing for {operation} in {check['repo']}")
-        if not isinstance(wanted, dict) or not set(wanted) <= {"files", "tag"}:
-            raise Refused(f"the tool's {PUBLISH} is an object of files and tag")
+        if not isinstance(wanted, dict) or not set(wanted) <= {"files", "tag", "posts"}:
+            raise Refused(f"the tool's {PUBLISH} is an object of files, tag and posts")
         placed = self.placed(check, operation, work, wanted.get("files", []), bounds.get("files"))
         tag = self.tagged(check, operation, wanted.get("tag"), bounds.get("tags"))
+        posts = self.posting(check, operation, wanted.get("posts", []), bounds.get("rooms"))
         published = {}
         if placed:
             published["files"] = self.commit_files(check, placed)
         if tag is not None:
             published["tag"] = self.push_tag(check, *tag)
+        if posts:
+            published["posts"] = self.post_all(posts)
         return published
+
+    def posting(self, check, operation, posts, rooms):
+        if not isinstance(posts, list) or not all(isinstance(post, dict) for post in posts):
+            raise Refused("the tool's posts are a list of {id, room, text}")
+        if posts and rooms is None:
+            raise Refused(f"this signer posts nowhere for {operation} in {check['repo']}")
+        named = []
+        for post in posts:
+            message_id, room, text, under = post.get("id"), post.get("room"), post.get("text"), post.get("under")
+            if not all(isinstance(value, str) and value.strip() for value in (message_id, room, text)):
+                raise Refused("each of the tool's posts names its id, room and text as text")
+            if room not in rooms:
+                raise Refused(f"the tool asked to post in {room!r}, not one of {', '.join(rooms)}, where this signer posts for {operation}")
+            if message_id in named:
+                raise Refused(f"the tool asked for post {message_id!r} twice")
+            if under is not None and under not in named:
+                raise Refused(f"the tool asked to post {message_id!r} under {under!r}, no post before it")
+            named.append(message_id)
+        return posts
 
     def placed(self, check, operation, work, files, root):
         if not isinstance(files, list) or not all(isinstance(item, dict) for item in files):
@@ -870,6 +902,45 @@ class Signer:
         reader.u64()
         items, _ = reader.page(lambda: (reader.text(), reader.text()))
         return next((target for name, target in items if name == ref), None)
+
+    def post_all(self, posts):
+        seqs, published = {}, []
+        for post in posts:
+            seqs[post["id"]] = self.post(post, seqs.get(post.get("under")))
+            published.append({"id": post["id"], "room": post["room"], "seq": seqs[post["id"]]})
+        return published
+
+    def post(self, post, under):
+        held = self.message(post["id"])
+        if held is not None:
+            return held
+        payload = conversations_post(post["room"], under, post["id"], post["text"])
+        while True:
+            submitted = self.network.submit(CONVERSATIONS, payload)
+            if not node_down(submitted):
+                break
+            say("signer_unsteady", doing="post", detail=json.dumps(failed(submitted)))
+            self.pause(FOLLOW_PAUSE)
+            held = self.message(post["id"])
+            if held is not None:
+                return held
+        outcome, reason, sentence = receipt(submitted)
+        held = self.message(post["id"])
+        if held is not None:
+            return held
+        if outcome != "applied":
+            raise Refused(f"conversations did not take post {post['id']}: {reason or outcome}: {sentence}")
+        raise Refused(f"conversations took post {post['id']}, but no message has its id")
+
+    def message(self, message_id):
+        ran = self.steadily("read a message", lambda: self.network.read(CONVERSATIONS, {"message_by_id": {"message_id": message_id}}))
+        if ran.code != 0:
+            raise Refused(f"{CONVERSATIONS} did not answer message_by_id: {failed(ran)}")
+        try:
+            row = json.loads(ran.out).get("message")
+            return None if row is None else int(row["seq"])
+        except (ValueError, AttributeError, KeyError, TypeError) as error:
+            raise Refused(f"{CONVERSATIONS} answered message_by_id in another shape: {error!r}") from None
 
 
 def main():

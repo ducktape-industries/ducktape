@@ -444,32 +444,6 @@ up; `BOOT_BOUND` (seconds) bounds a boot that hangs. On a compute machine:
     A disk rule's `clear` line keeps a disk sitting on its line to one post. The 10 GB node-volume row
     clears at 10.5 GB, twice the 0.2–0.3 GB it swings while it sits on
     the line; the other rows have none.
-  - once a UTC day, each app release channel `WATCH_CHANGELOG` names: the
-    desktop stable by the `sequence` and the `display` commit
-    of `dl.ducktape.industries/app/<channel>.json`, which the forge release
-    workflows publish, and TestFlight by its newest forge tag
-    `refs/tags/<prefix><build>` (`testflight/`, which the signer pushes
-    for each upload): forge `RefNames` under that prefix, then a
-    one-commit `Log` from the tag for the commit it names. When a
-    channel has moved past the commit its last entry named (a higher
-    sequence naming the same commit, a release with nothing new, only
-    moves the sequence it holds), one forge
-    `Log` from the channel's branch, less that commit, gives the commits
-    in between, and watch walks their first-parent chain from the
-    published commit, leaving out merges that carry no `Release note:`
-    line. Each one's
-    `Release note:` line (its title when it has
-    none; `none` leaves it out), less any `(J-…)` job mark, goes into
-    one entry in chat channel
-    `release`, with the commits and change numbers in its thread, posted
-    once the entry is in a block. A day whose changes all say `none`
-    posts nothing. A row's `since` and `since_sequence` name where a fresh
-    claim starts; with none, the first read only marks where the channel
-    is. Entries keep an outbox of their own, flushed after the alerts' one,
-    so an entry chat refuses (watch with no seat in `release`) never
-    holds an alert back; they never go to the pager, and a
-    channel that does not read logs `changelog_unread` once and is read
-    again at the next sample.
 - A check it cannot read changes nothing, and logs `check_unread` once as
   it turns unread: with the node down, the rate and the public URL are
   unread. It saves what it decided to its claim `state` before it posts,
@@ -654,8 +628,9 @@ up; `BOOT_BOUND` (seconds) bounds a boot that hangs. On a compute machine:
   `SIGNER_ENV_<NAME>`, never the signer's duckpond key. A tool that writes
   `publish.json` in `out` asks the signer to publish with its own key
   before it reports, within what the config's `publish` allows for that
-  repo and operation (`files`, a files root, and `tags`, a tag-name
-  prefix; an operation with neither publishes nothing): `files` (each
+  repo and operation (`files`, a files root, `tags`, a tag-name
+  prefix, and `rooms`, the chat rooms it may post in; an operation with
+  none publishes nothing): `files` (each
   `{path, from}`, an absolute files path under the root and a file under
   the check's work dir, committed in one files commit, made again on a
   head that moved) and `tag` (`{name, message, time}`: an annotated tag
@@ -663,15 +638,23 @@ up; `BOOT_BOUND` (seconds) bounds a boot that hangs. On a compute machine:
   one forge takes as a ref, tagged by the signer's account at that unix
   time, pushed as a one-object pack with forge `Push` and read back with
   `RefNames`, since forge applies a push whose ref it refuses and says so
-  only in its report). Everything is checked, and the tag computed and
-  read, before anything is written, so a refused publish writes nothing.
+  only in its report) and `posts` (each `{id, room, text, under}`: a
+  message in a room of `rooms`, posted with conversations `post_text` as
+  the signer's account, `id` its message id, unique in the ask, and
+  `under`, when given, the id of an earlier post of the same ask, in whose
+  thread it goes; each id is read with conversations `message_by_id`
+  before and after it is sent, so one already there is done and a rerun
+  or a lost receipt posts nothing twice). Everything is checked, and the
+  tag computed and read, before anything is written, so a refused publish
+  writes nothing.
   The same tag already there is done; another one errs the check with
   both oids: keep the tag that is there, or let the repo delete it,
   delete it and rerun. A tool's tag name, message and time come from the
   check (its commit, its committer time, its inputs), never the clock, so
   a rerun after a lost receipt makes the same tag. `publish.json` is not
   an output; what was published (each file's path and sha256, the tag's
-  name and oid) is in `signed.json`'s `published`. Once its files commit
+  name and oid, each post's id, room and seq) is in `signed.json`'s
+  `published`. Once its files commit
   applies and once forge `Outputs` applies (when it is first sent or when
   it is sent from `pending.json`), the signer sends blobs `Taken` for that
   commit's chunks and for those outputs, as the account that put them, so
@@ -708,13 +691,16 @@ up; `BOOT_BOUND` (seconds) bounds a boot that hangs. On a compute machine:
    "builders": [44, 9],
    "repos": {"app": {"developer-id": ["main"], "testflight": ["main"],
                      "release-manifest": {"stable": ["main"], "development": ["main"]},
-                     "r2-mirror": {"stable": ["main"], "development": ["main"]}}},
+                     "r2-mirror": {"stable": ["main"], "development": ["main"]},
+                     "announce": ["main"]}},
    "tools": {"developer-id": ["<app checkout>/ops/signer/developer-id.sh"],
              "release-manifest": ["<app checkout>/ops/signer/release-manifest.sh"],
              "r2-mirror": ["<app checkout>/ops/signer/r2-mirror.sh"],
-             "testflight": ["<app checkout>/ops/signer/testflight.sh"]},
+             "testflight": ["<app checkout>/ops/signer/testflight.sh"],
+             "announce": ["<app checkout>/ops/signer/announce.sh"]},
    "publish": {"app": {"release-manifest": {"files": "/shared/releases/app/", "tags": "release/"},
-                       "testflight": {"tags": "testflight/"}}}}
+                       "testflight": {"tags": "testflight/"},
+                       "announce": {"rooms": ["release"]}}}}
   ```
 
   The app's tools live in app's `ops/signer/`, run from a checkout of app

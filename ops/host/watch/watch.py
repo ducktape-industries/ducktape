@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-# watch: duckpond's alarms, off the chain and read-only. Each sample reads the node's and the public /v1/status, ccs, model's limited accounts, the Kubernetes API, the Deployments duckpond runs on, and judges each alert rule (a metric, its line and its channel: block rate, disks, each conversation's cache hit rate, booked wakes overdue) that WATCH_RULES and the files document WATCH_RULES_FILE declare; once a UTC day it reads what each app release channel WATCH_CHANGELOG names has published.
-# It posts to chat channel `alerts`, or a rule's own channel, when a check turns bad and when it is good again, and a conversation's cache hit rate under its line once a UTC day and again each 10 points lower, never waiting on a block, and hands an alert that no block carries by the next sample to the pager command `WATCH_PAGER` names; a channel that published posts one entry of the release notes merged since its last one to the changelog's channel.
+# watch: duckpond's alarms, off the chain and read-only. Each sample reads the node's and the public /v1/status, ccs, model's limited accounts, the Kubernetes API, the Deployments duckpond runs on, and judges each alert rule (a metric, its line and its channel: block rate, disks, each conversation's cache hit rate, booked wakes overdue) that WATCH_RULES and the files document WATCH_RULES_FILE declare.
+# It posts to chat channel `alerts`, or a rule's own channel, when a check turns bad and when it is good again, and a conversation's cache hit rate under its line once a UTC day and again each 10 points lower, never waiting on a block, and hands an alert that no block carries by the next sample to the pager command `WATCH_PAGER` names.
 # ops/host/install runs it as a systemd unit on the node's own box, fabrics-1; watch-test.py tests it, and `watch.py once` prints one sample.
 import json
 import os
-import re
 import shlex
 import ssl
 import subprocess
@@ -34,8 +33,6 @@ OK, BAD, UNREAD = "ok", "bad", "unread"
 MARKS = {BAD: "🔴", OK: "🟢"}
 TURN_AFTER = 2
 SHAPE_ERRORS = (AttributeError, KeyError, TypeError, ValueError)
-NOTE = "Release note:"
-JOB_MARK = re.compile(r"\s*\([Jj]-\d+[^()]*\)")
 
 
 class Unread(Exception):
@@ -366,196 +363,6 @@ def file_held(cli, path):
     return file["file"], bytes.fromhex(cli.query("ducktape-industries/files", read)["contents"]["bytes"]).decode(errors="replace")
 
 
-@dataclass(frozen=True)
-class Channel:
-    check: str
-    label: str
-    tags: str
-    emoji: str
-    branch: str
-    manifest: str = ""
-    prefix: str = ""
-    since: str = ""
-    since_sequence: int = 0
-
-    @staticmethod
-    def of(row):
-        fields = (row.get(name, "") for name in ("manifest", "prefix", "since"))
-        channel = Channel(row["check"], row["label"], row["tags"], row["emoji"], row["branch"], *fields, int(row.get("since_sequence", 0)))
-        names_one = bool(channel.manifest) != bool(channel.prefix)
-        if not names_one:
-            raise ValueError(f"changelog channel {channel.check} names one of manifest and prefix")
-        return channel
-
-    def seeded(self):
-        return {"sequence": self.since_sequence, "commit": self.since, "read": ""} if self.since else None
-
-
-@dataclass(frozen=True)
-class Changelog:
-    channel: str
-    repo: str
-    channels: tuple
-
-    @staticmethod
-    def of(row):
-        return Changelog(row["channel"], row["repo"], tuple(Channel.of(each) for each in row["channels"]))
-
-
-@dataclass(frozen=True)
-class Published:
-    sequence: int
-    commit: str
-    version: str
-    at: str
-
-
-def answered(http, url):
-    code, body = http.get(url)
-    if code != 200:
-        raise Unread(f"{url} answered {code}")
-    return body
-
-
-def manifest_published(http, url):
-    manifest = json.loads(json.loads(answered(http, url))["manifest"])
-    display = manifest["release"]["display"]
-    commit = display.rpartition("+")[2]
-    named = bool(commit) and not commit.strip("0123456789abcdef")
-    if not named:
-        raise Unread(f"{url} names no commit in {display!r}")
-    return Published(int(manifest["sequence"]), commit, display, manifest["published_at"])
-
-
-def tags_published(cli, repo, channel):
-    marked = f"refs/tags/{channel.prefix}"
-    builds, after = [], None
-    while True:
-        page = cli.query("ducktape-industries/forge", {"ref_names": {"repo": repo, "prefix": marked, "page": {"after": after, "limit": None}}})["ref_names"]["page"]
-        builds.extend(int(row["name"][len(marked) :]) for row in page["items"] if row["name"][len(marked) :].isdigit())
-        after = page["next"]
-        if after is None:
-            break
-    if not builds:
-        raise Unread(f"{repo} holds no {marked}<build>")
-    build = max(builds)
-    tagged = {"log": {"repo": repo, "from": {"ref": f"{marked}{build}".encode().hex()}, "exclude": None, "page": {"after": None, "limit": 1}}}
-    [commit] = cli.query("ducktape-industries/forge", tagged)["log"]["page"]["items"][:1]
-    return Published(build, commit["oid"], f"build {build}", "")
-
-
-def published_by(http, cli, repo, channel):
-    return manifest_published(http, channel.manifest) if channel.manifest else tags_published(cli, repo, channel)
-
-
-def log_query(repo, branch, since, after):
-    exclude = None if since is None else {"oid": since}
-    return {"log": {"repo": repo, "from": {"ref": f"refs/heads/{branch}".encode().hex()}, "exclude": exclude, "page": {"after": after, "limit": None}}}
-
-
-def commits_to(cli, repo, branch, commit, since):
-    rows, tip, after = {}, None, None
-    while True:
-        page = cli.query("ducktape-industries/forge", log_query(repo, branch, since, after))["log"]["page"]
-        for row in page["items"]:
-            rows[row["oid"]] = row
-            if tip is None and row["oid"].startswith(commit):
-                tip = row["oid"]
-        after = page["next"]
-        settled = after is None or (since is None and tip is not None)
-        if settled:
-            break
-    if tip is None:
-        raise Unread(f"{repo}'s {branch} holds no {commit} past {since}")
-    found, at = [], tip
-    while at in rows:
-        row = rows[at]
-        message = bytes.fromhex(row["message"]).decode(errors="replace")
-        noted = any(line.startswith(NOTE) for line in message.splitlines())
-        found.append((at, message, len(row["parents"]) > 1 and not noted))
-        if since is None:
-            break
-        at = row["parents"][0] if row["parents"] else None
-    return found
-
-
-def change_of(subject):
-    head, mark, tail = subject.rpartition(" (change ")
-    number = tail.removesuffix(")")
-    numbered = bool(mark) and tail.endswith(")") and number.isdigit()
-    return (head, number) if numbered else (subject, None)
-
-
-def note_of(message):
-    subject, *body = message.splitlines() or [""]
-    title, number = change_of(subject)
-    said = next((line[len(NOTE) :].strip() for line in body if line.startswith(NOTE)), "") or title
-    said = JOB_MARK.sub("", said).strip()
-    return number, None if said.rstrip(".").lower() == "none" else said
-
-
-def digest(changelog, channel, published, commits, since):
-    notes = [(oid, *note_of(message)) for oid, message, merge in commits if not merge]
-    said = [note for _, _, note in notes if note is not None]
-    if not said:
-        return []
-    root = f"release-{channel.check}-{commits[0][0][:12]}"
-    seen = f"published {published.at}" if published.at else f"uploaded as {published.version}"
-    text = [f"{channel.tags} {channel.emoji} **{channel.label} {published.version}: what's new**", *(f"• {note}" for note in said), f"*{seen} · rollback: the previous build · posted by watch*"]
-    named = ", ".join(number or oid[:8] for oid, number, note in notes if note is not None)
-    quiet = ", ".join(number or oid[:8] for oid, number, note in notes if note is None)
-    details = [
-        "**Deploy details**",
-        f"• Channel: {channel.label}, {published.version}, sequence {published.sequence}",
-        f"• Source: {changelog.repo} {channel.branch} `{commits[0][0]}`",
-        f"• Since: `{since}`",
-        f"• Changes: {named}",
-        *([f"• Left out, release note none: {quiet}"] if quiet else []),
-    ]
-    item = {"channel": changelog.channel, "markdown": True, "paged": True, "tried": 0}
-    return [{**item, "id": root, "text": "\n".join(text)}, {**item, "id": f"{root}-details", "under": root, "text": "\n".join(details)}]
-
-
-def channel_read(http, cli, repo, channel, held):
-    published = published_by(http, cli, repo, channel)
-    same = held is not None and held["commit"].startswith(published.commit)
-    moved = held is None or (published.sequence > held["sequence"] and not same)
-    since = None if held is None else held["commit"]
-    return published, commits_to(cli, repo, channel.branch, published.commit, since) if moved else []
-
-
-def changelog_failed(failing, channel, why):
-    if channel.check not in failing:
-        say("changelog_unread", channel=channel.check, detail=why)
-    return failing | {channel.check}
-
-
-def changelog_step(state, changelog, http, cli, now_ms):
-    day = time.strftime("%Y-%m-%d", time.gmtime(now_ms / 1000))
-    kept = dict(state["changelog"])
-    failing = set(state["changelog_unread"])
-    posts = list(state["posts"])
-    for channel in changelog.channels:
-        held = kept.get(channel.check) or channel.seeded()
-        if held is not None and held["read"] == day:
-            continue
-        try:
-            published, commits = channel_read(http, cli, changelog.repo, channel, held)
-        except Unread as error:
-            failing = changelog_failed(failing, channel, str(error))
-            continue
-        except SHAPE_ERRORS as error:
-            failing = changelog_failed(failing, channel, f"answered in another shape: {error!r}")
-            continue
-        failing.discard(channel.check)
-        entry = digest(changelog, channel, published, commits, held["commit"]) if held is not None and commits else []
-        posts.extend(entry)
-        top = commits[0][0] if commits else held["commit"]
-        kept[channel.check] = {"sequence": published.sequence, "commit": top, "read": day}
-        say("changelog_read", channel=channel.check, sequence=published.sequence, commit=top, posts=len(entry))
-    return {**state, "changelog": kept, "changelog_unread": sorted(failing), "posts": posts}
-
-
 class Cli:
     def __init__(self, ducktape, node, workspace, keys, runner=subprocess.run):
         self.ducktape = ducktape
@@ -751,7 +558,6 @@ class Config:
     channel: str
     rules: tuple
     deployments: tuple
-    changelog: object = None
     rules_file: str = ""
 
     @staticmethod
@@ -763,7 +569,6 @@ class Config:
             channel=env["WATCH_CHANNEL"],
             rules=deployed_rules(json.loads(env.get("WATCH_RULES", "[]"))),
             deployments=tuple(env.get("WATCH_DEPLOYMENTS", "").split()),
-            changelog=Changelog.of(json.loads(env["WATCH_CHANGELOG"])) if env.get("WATCH_CHANGELOG") else None,
             rules_file=env.get("WATCH_RULES_FILE", ""),
         )
 
@@ -775,7 +580,7 @@ class Config:
 
 
 def fresh_state():
-    return {"checks": {}, "alerted": {}, "unread": [], "streaks": {}, "outbox": [], "posts": [], "changelog": {}, "changelog_unread": [], "rules_file": {"file": None, "rows": [], "error": ""}}
+    return {"checks": {}, "alerted": {}, "unread": [], "streaks": {}, "outbox": [], "rules_file": {"file": None, "rows": [], "error": ""}}
 
 
 def message_text(reading):
@@ -828,27 +633,13 @@ def decide(state, readings, now_ms):
 CONVERSATIONS = "ducktape-industries/conversations"
 
 
-def room_at(channel, thread):
-    anchor = [] if thread is None else [{"kind": "message", "id": str(thread)}]
-    return {"resource": {"program": "ducktape-industries/chat", "kind": "room", "id": channel}, "anchor": anchor}
+def room_at(channel):
+    return {"resource": {"program": "ducktape-industries/chat", "kind": "room", "id": channel}, "anchor": []}
 
 
 def post_op(channel, item):
     paragraph = {"paragraph": [{"text": item["text"], "marks": []}]}
-    return {"post": {"at": room_at(channel, None), "message_id": item["id"], "blocks": [paragraph], "in_timeline": False}}
-
-
-def post_of(channel, item, thread):
-    if not item.get("markdown"):
-        return post_op(item.get("channel") or channel, item)
-    return {"post_text": {"at": room_at(item["channel"], thread), "message_id": item["id"], "text": item["text"]}}
-
-
-def thread_of(cli, item):
-    if "under" not in item:
-        return True, None
-    found = cli.query(CONVERSATIONS, {"message_by_id": {"message_id": item["under"]}}, confirmed=True).get("message")
-    return found is not None, None if found is None else found["seq"]
+    return {"post": {"at": room_at(channel), "message_id": item["id"], "blocks": [paragraph], "in_timeline": False}}
 
 
 def posted_already(cli, item):
@@ -891,11 +682,7 @@ def flush(cli, channel, outbox, pager):
                 say("alert_posted", id=item["id"])
                 continue
             sent_before = item.get("sent", False)
-            ready, thread = thread_of(cli, item)
-            if not ready:
-                left.append(item)
-                continue
-            cli.op(CONVERSATIONS, post_of(channel, item, thread))
+            cli.op(CONVERSATIONS, post_op(target, item))
             item = {**item, "sent": True}
             problem = "sent, and no block carries it yet" if sent_before else None
         except Unread as error:
@@ -989,12 +776,8 @@ class Watch:
         now_ms = int(self.clock() * 1000)
         readings, judged = self.sample(now_ms)
         self.state = hit_rate_step(decide(self.state, readings, now_ms), judged, self.names, now_ms)
-        if self.config.changelog is not None:
-            self.state = changelog_step(self.state, self.config.changelog, self.http, self.cli, now_ms)
         self.store.save(self.state)
         self.state = {**self.state, "outbox": flush(self.cli, self.config.channel, self.state["outbox"], self.pager)}
-        self.store.save(self.state)
-        self.state = {**self.state, "posts": flush(self.cli, self.config.channel, self.state["posts"], self.pager)}
         self.store.save(self.state)
 
     def run(self, pause=time.sleep):

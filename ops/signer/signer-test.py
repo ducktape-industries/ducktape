@@ -103,6 +103,7 @@ class Fake:
         self.forge_asked = []
         self.blobs_taken = []
         self.take_answers = []
+        self.messages = {}
 
     def key(self):
         return KEY
@@ -172,6 +173,14 @@ class Fake:
             self.blobs_taken.append(payload)
             return self.take_answers.pop(0) if self.take_answers else ran(b"preconfirmed applied 0a")
         self.submits.append((program, payload))
+        if program == signer.CONVERSATIONS:
+            reader = signer.Reader(payload)
+            assert reader.u8() == 1 and reader.text() == signer.CHAT and reader.text() == "room"
+            room = reader.text()
+            anchor = reader.vec(lambda: (reader.text(), reader.text()))
+            message_id, text = reader.text(), reader.text()
+            self.messages[message_id] = {"seq": len(self.messages) + 1, "room": room, "anchor": anchor, "text": text}
+            return ran(b"preconfirmed applied 0a")
         if program == signer.FILES:
             self.commits.append(payload)
             return self.files_answers.pop(0) if self.files_answers else ran(b"preconfirmed applied 0a")
@@ -198,6 +207,13 @@ class Fake:
                 return ran(code=1, err="ducktape: the connection closed before the receipt")
         return ran(b"preconfirmed applied 0a")
 
+    def read(self, program, query):
+        if self.down:
+            return ran(code=1, err="ducktape: IO error: the node is not reachable")
+        assert program == signer.CONVERSATIONS
+        held = self.messages.get(query["message_by_id"]["message_id"])
+        return ran(json.dumps({"message": None if held is None else {"seq": held["seq"]}}).encode())
+
     def put(self, paths, kind):
         if self.put_answers:
             return self.put_answers.pop(0)
@@ -222,9 +238,9 @@ class Signing(unittest.TestCase):
         self.config = {
             "labels": ["sign:dev.ducktape.app"],
             "builders": [MAC, FORGE_ACCOUNT],
-            "repos": {"app": {"developer-id": ["main", "dev"], "release-manifest": {"stable": ["main"], "nightly": ["main", "dev"]}}},
-            "tools": {"developer-id": tool, "release-manifest": tool, "testflight": tool},
-            "publish": {"app": {"release-manifest": {"files": "/shared/releases/app/", "tags": "release/"}}},
+            "repos": {"app": {"developer-id": ["main", "dev"], "release-manifest": {"stable": ["main"], "nightly": ["main", "dev"]}, "announce": ["main"]}},
+            "tools": {"developer-id": tool, "release-manifest": tool, "testflight": tool, "announce": tool},
+            "publish": {"app": {"release-manifest": {"files": "/shared/releases/app/", "tags": "release/"}, "announce": {"rooms": ["release"]}}},
         }
         self.fake = Fake()
         self.signer = signer.Signer(self.fake, self.config, root / "home")
@@ -284,7 +300,7 @@ class Signing(unittest.TestCase):
     def test_what_the_network_cannot_vouch_for_errs_the_check_and_runs_no_tool(self):
         cases = [
             ("a commit on no allowed branch", {}, lambda: self.fake.on.update(main=set()), f"commit {COMMIT} is on none of app's main, dev"),
-            ("an operation it does not hold", {"steps": ("make sign",)}, lambda: None, "a signing check names one operation, one of developer-id, release-manifest, testflight; this one's steps are ['make sign']"),
+            ("an operation it does not hold", {"steps": ("make sign",)}, lambda: None, "a signing check names one operation, one of announce, developer-id, release-manifest, testflight; this one's steps are ['make sign']"),
             ("no build it needs", {}, lambda: self.fake.needs.update({5: []}), "a signing check needs the check that built what it signs"),
             ("a build a stranger reported", {}, lambda: self.built(9, b"app", reporter=STRANGER), f"`build`'s check 9 was reported by account {STRANGER}, no builder this signer trusts"),
             ("outputs a stranger recorded", {}, lambda: self.built(9, b"app", by=STRANGER), "`build`'s check 9 has no outputs a trusted builder recorded"),
@@ -392,7 +408,7 @@ class Signing(unittest.TestCase):
             ("a lock name", tag("release/x.lock"), "which is no ref name forge takes"),
             ("a time that is true", tag("release/1", time=True), "its time as a whole unix time"),
             ("a message that is not text", tag("release/1", message=7), "its name and message as text"),
-            ("not an object", [1], "is an object of files and tag"),
+            ("not an object", [1], "is an object of files, tag and posts"),
             ("an operation that publishes nothing", tag("release/1"), "this signer publishes nothing for developer-id in app"),
         ]
         for name, wanted, sentence in cases:
@@ -406,6 +422,51 @@ class Signing(unittest.TestCase):
                 self.assertEqual(state, "errored")
                 self.assertIn(sentence, summary)
                 self.assertEqual((self.fake.commits, self.fake.refs, self.fake.pushed), ([], {}, None), "nothing was written")
+
+    def test_a_post_is_the_post_text_op_conversations_live_schema_encodes(self):
+        bare = "01180000006475636b746170652d696e64757374726965732f6368617404000000726f6f6d0700000072656c656173650000000001000000610100000062"
+        threaded = "01180000006475636b746170652d696e64757374726965732f6368617404000000726f6f6d010000007201000000070000006d657373616765010000003701000000610100000062"
+        self.assertEqual(signer.conversations_post("release", None, "a", "b").hex(), bare)
+        self.assertEqual(signer.conversations_post("r", 7, "a", "b").hex(), threaded)
+
+    def test_a_tool_asks_for_posts_and_the_signer_posts_each_once_the_second_in_the_first_ones_thread(self):
+        posts = [{"id": "release-stable-1", "room": "release", "text": "what's new"},
+                 {"id": "release-stable-1-details", "room": "release", "text": "details", "under": "release-stable-1"}]
+        self.asks(5, steps=("announce",), env=(("PUBLISH_JSON", json.dumps({"posts": posts})),))
+        self.signer.pull()
+        self.assertEqual(self.ended(5)[0], "passed")
+        self.assertEqual(self.fake.messages, {
+            "release-stable-1": {"seq": 1, "room": "release", "anchor": [], "text": "what's new"},
+            "release-stable-1-details": {"seq": 2, "room": "release", "anchor": [("message", "1")], "text": "details"},
+        })
+        record = json.loads(dict(next(files for kind, files in self.fake.puts if kind == signer.OUTPUT))["signed.json"])
+        self.assertEqual(record["published"], {"posts": [{"id": "release-stable-1", "room": "release", "seq": 1}, {"id": "release-stable-1-details", "room": "release", "seq": 2}]})
+        sent = len(self.fake.submits)
+        self.asks(6, steps=("announce",), env=(("PUBLISH_JSON", json.dumps({"posts": posts})),))
+        self.signer.pull()
+        self.assertEqual(self.ended(6)[0], "passed")
+        self.assertEqual([program for program, _ in self.fake.submits[sent:] if program == signer.CONVERSATIONS], [], "a rerun posts nothing twice")
+
+    def test_where_a_tool_may_post_is_bounded_by_the_signers_config_and_a_refusal_posts_nothing(self):
+        post = lambda **more: {"id": "p", "room": "release", "text": "t", **more}
+        cases = [
+            ("a room the config does not name", "announce", {"posts": [post(room="general")]}, "not one of release, where this signer posts for announce"),
+            ("a post under none before it", "announce", {"posts": [post(under="q")]}, "under 'q', no post before it"),
+            ("one id twice", "announce", {"posts": [post(), post()]}, "post 'p' twice"),
+            ("a blank text", "announce", {"posts": [post(text=" ")]}, "names its id, room and text as text"),
+            ("not a list", "announce", {"posts": {"id": "p"}}, "posts are a list of"),
+            ("an operation that posts nowhere", "release-manifest", {"posts": [post()]}, "this signer posts nowhere for release-manifest in app"),
+        ]
+        for name, operation, wanted, sentence in cases:
+            with self.subTest(name):
+                self.tearDown()
+                self.setUp()
+                self.asks(5, steps=(operation,), env=(("CHANNEL", "stable"), ("PUBLISH_JSON", json.dumps(wanted))))
+                self.signer.pull()
+                state, summary = self.ended(5)
+                self.assertEqual(state, "errored")
+                self.assertIn(sentence, summary)
+                self.assertEqual(self.fake.messages, {}, "nothing was posted")
 
     def test_a_push_forge_applied_without_moving_the_tag_errs_the_check(self):
         self.fake.ref_refused = True
@@ -629,7 +690,7 @@ class Signing(unittest.TestCase):
         self.fake.down = False
         self.signer.pull()
         said = [(event, fields) for event, fields in SAID if event in ("signer_unpulled", "signer_pulled")]
-        why = json.dumps("forge did not answer Queued: ducktape: IO error: the node is not reachable")
+        why = json.dumps("ducktape-industries/forge did not answer Queued: ducktape: IO error: the node is not reachable")
         self.assertEqual(said, [("signer_unpulled", {"detail": why}), ("signer_pulled", {"attempts": 4})])
         self.assertEqual(self.ended(5)[0], "passed")
 
