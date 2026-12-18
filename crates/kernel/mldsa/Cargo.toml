@@ -8,7 +8,6 @@ version.workspace = true
 # (which cannot compile aws-lc) links it.
 [dependencies]
 ml-dsa = { workspace = true }
-commonware-utils = { workspace = true }
 
 [features]
 # the signer, for a client that holds the key.
@@ -16,3 +15,5 @@ signer = []
 
 [dev-dependencies]
 mldsa = { path = ".", features = ["signer"] }
+# the framing's owner, to hold this crate's bytes to it
+commonware-utils = { workspace = true }

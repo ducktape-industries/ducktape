@@ -1,5 +1,6 @@
 //! ML-DSA-65 (FIPS 204), pure: a key is its 1952-byte encoding, a proof its 3309-byte signature
-//! over `union_unique(ns, preimage)` with an empty context, and a signer is its 32-byte seed.
+//! over commonware's `union_unique(ns, preimage)` framing (the namespace's length as a varint, the
+//! namespace, the preimage) with an empty context, and a signer is its 32-byte seed.
 
 use ml_dsa::{EncodedSignature, EncodedVerifyingKey, MlDsa65, Signature, VerifyingKey};
 
@@ -12,6 +13,19 @@ pub fn wellformed(pubkey: &[u8]) -> bool {
     pubkey.len() == PUBLIC_KEY_LEN
 }
 
+fn framed(ns: &[u8], preimage: &[u8]) -> Vec<u8> {
+    let mut length = u32::try_from(ns.len()).expect("a namespace's length fits in a u32");
+    let mut message = Vec::with_capacity(5 + ns.len() + preimage.len());
+    while length >= 0x80 {
+        message.push((length & 0x7f) as u8 | 0x80);
+        length >>= 7;
+    }
+    message.push(length as u8);
+    message.extend_from_slice(ns);
+    message.extend_from_slice(preimage);
+    message
+}
+
 pub fn verify(pubkey: &[u8], ns: &[u8], preimage: &[u8], proof: &[u8]) -> bool {
     let (Ok(key), Ok(signature)) = (
         EncodedVerifyingKey::<MlDsa65>::try_from(pubkey),
@@ -22,7 +36,7 @@ pub fn verify(pubkey: &[u8], ns: &[u8], preimage: &[u8], proof: &[u8]) -> bool {
     let Some(signature) = Signature::<MlDsa65>::decode(&signature) else {
         return false;
     };
-    let message = commonware_utils::union_unique(ns, preimage);
+    let message = framed(ns, preimage);
     VerifyingKey::<MlDsa65>::decode(&key).verify_with_context(&message, CONTEXT, &signature)
 }
 
@@ -42,7 +56,7 @@ impl SigningKey {
     }
 
     pub fn sign(&self, ns: &[u8], preimage: &[u8]) -> Vec<u8> {
-        let message = commonware_utils::union_unique(ns, preimage);
+        let message = framed(ns, preimage);
         self.0
             .expanded_key()
             .sign_deterministic(&message, CONTEXT)
@@ -101,6 +115,17 @@ mod tests {
             SigningKey::from_seed(&seed).public_key(),
             SigningKey::from_seed(&[10u8; SEED_LEN]).public_key()
         );
+    }
+
+    #[test]
+    fn the_framing_is_commonwares_union_unique() {
+        for length in [0, 1, 19, 127, 128, 300, 16_384] {
+            let ns = vec![b'n'; length];
+            assert_eq!(
+                framed(&ns, b"preimage"),
+                commonware_utils::union_unique(&ns, b"preimage")
+            );
+        }
     }
 
     #[test]
