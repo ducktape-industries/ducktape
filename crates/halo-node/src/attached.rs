@@ -30,6 +30,7 @@ pub(crate) fn routes(source: Client) -> Router {
         .route(&format!("{}/{{*program}}", route::WATCH), get(socket))
         .route(route::HEADS, get(socket))
         .route(route::SESSION, get(socket))
+        .route(route::LANE_CALL, any(proxied))
         .route("/v1/{*rest}", any(proxied))
         .with_state(attached)
 }

@@ -132,7 +132,10 @@ pub async fn serve<E: commonware_runtime::Metrics>(
         });
     }
     let listing = listed.subscribe();
-    let routes = attached::routes(attached.client()?).merge(listed_route(listing));
+    let doors = placed::Doors::default();
+    let routes = attached::routes(attached.client()?)
+        .merge(listed_route(listing))
+        .merge(placed::door_routes(doors.clone()));
     let tunnels = [member, attached];
     let book = mesh::book::Book::open(workspace.dir());
     let Service {
@@ -177,6 +180,7 @@ pub async fn serve<E: commonware_runtime::Metrics>(
             accepts,
             desktop,
             way_moves,
+            doors,
         )
     });
     let heads = host.as_ref().map(placed::Host::heads);

@@ -3,15 +3,15 @@
 // run, a run's streams go when it ends, and a run ends when the stream it was handed does.
 use std::sync::{Arc, Mutex};
 
-use abi::role::halo::{Arrived, Batch, Event, LaneAsk, StreamId};
+use abi::role::halo::{Arrived, Batch, Event, HttpAsked, LaneAsk, StreamId};
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use halo::sim::{SimLink, SimNet};
 use halo::{Class, Error, Lane, LaneId, Members, Pacer, Plane, Refusal, Seat};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 
-use super::{Arrival, Custody, Held, Lanes, Lived, Peer};
+use super::{Arrival, Custody, Doors, Held, Knock, Lanes, Lived, Peer};
 
 const LIVE: &str = "huddle/live";
 const OTHER: &str = "town/live";
@@ -71,7 +71,13 @@ fn bound_as(net: &Net, program: &str, earlier: &[String]) -> Binding {
     let peered: Peered = Arc::default();
     let told = peered.clone();
     let peer: Peer = Arc::new(move |key, at| told.lock().unwrap().push((key, at)));
-    let (lanes, arrivals) = Lanes::bind(net.planes[0].clone(), peer, program, earlier);
+    let (lanes, arrivals) = Lanes::bind(
+        net.planes[0].clone(),
+        peer,
+        program,
+        earlier,
+        Doors::default(),
+    );
     (lanes, arrivals, peered)
 }
 
@@ -466,4 +472,68 @@ async fn a_run_whose_peer_only_finished_writing_lives_to_answer_it() {
     let mut answer = [0; 4];
     stream.read_exact(&mut answer).await.unwrap();
     assert_eq!(&answer, b"told");
+}
+
+fn bound_at(net: &Net, doors: &Doors) -> (Lanes<SimLink>, mpsc::Receiver<Arrival>) {
+    let peer: Peer = Arc::new(|_, _| {});
+    Lanes::bind(net.planes[0].clone(), peer, "huddle", &[], doors.clone())
+}
+
+#[tokio::test]
+async fn a_knock_at_a_bound_lanes_door_is_handed_as_http_and_its_stream_read_and_written_by_asks() {
+    let net = net(1);
+    let doors = Doors::default();
+    let (lanes, mut arrivals) = bound_at(&net, &doors);
+    let held = lanes.held();
+    let (knocks, path) = doors.entered("huddle/live/http/rooms").unwrap();
+    assert_eq!(path, "/rooms");
+    let asked = HttpAsked {
+        method: "POST".into(),
+        path,
+        query: "at=1".into(),
+        headers: vec![("authorization".into(), b"Bearer t".to_vec())],
+    };
+    let (mut door, stream) = tokio::io::duplex(64);
+    let (_client_stays, gone) = oneshot::channel();
+    let knock = Knock {
+        asked: asked.clone(),
+        stream,
+        gone,
+    };
+    knocks.send(knock).await.unwrap();
+    let Arrival {
+        event,
+        custody: _custody,
+        ..
+    } = arrivals.recv().await.unwrap();
+    let (lane, stream, handed) = match event {
+        Event::Lane {
+            lane,
+            arrived: Arrived::Http { stream, asked },
+        } => (lane, stream, asked),
+        other => panic!("an HTTP request, not {other:?}"),
+    };
+    assert_eq!(lane, LIVE);
+    assert_eq!(handed, asked);
+    door.write_all(b"ping").await.unwrap();
+    door.shutdown().await.unwrap();
+    assert_eq!(read(&held, stream).await, b"ping");
+    write(&held, stream, b"pong").await;
+    held.asked(&ask(&LaneAsk::Finish { stream }))
+        .await
+        .unwrap();
+    let mut answer = Vec::new();
+    door.read_to_end(&mut answer).await.unwrap();
+    assert_eq!(answer, b"pong");
+}
+
+#[tokio::test]
+async fn a_bound_lane_opens_its_door_and_releasing_the_lanes_closes_it() {
+    let net = net(1);
+    let doors = Doors::default();
+    let (lanes, _arrivals) = bound_at(&net, &doors);
+    assert!(doors.entered("huddle/live/http").is_some());
+    assert!(doors.entered("town/live/http").is_none());
+    lanes.release().await;
+    assert!(doors.entered("huddle/live/http").is_none());
 }

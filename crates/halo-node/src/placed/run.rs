@@ -38,7 +38,7 @@ use runtime::{Code, Host, Ran, Runtime};
 use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore, mpsc, watch};
 use tokio::task::{AbortHandle, JoinSet};
 
-use super::lane::{Arrival, Held, Lanes, Lived};
+use super::lane::{Arrival, Doors, Held, Lanes, Lived};
 use super::workdir::Reach;
 use super::{TARGET, http, locks, process, retain, secrets, state, workdir};
 use crate::mesh::vouched;
@@ -61,6 +61,7 @@ pub(crate) struct Served {
     pub(crate) compiled: super::query::Compiled,
     pub(crate) desktop: super::desktop::Shown,
     pub(crate) reads: Arc<retain::Reads>,
+    pub(crate) doors: Doors,
 }
 
 pub(crate) struct Placed {
@@ -837,6 +838,10 @@ fn handed(event: &Event) -> Handed {
             arrived: Arrived::Datagrams { .. },
             ..
         } => bare("lane_datagrams", false),
+        Event::Lane {
+            arrived: Arrived::Http { .. },
+            ..
+        } => bare("lane_http", true),
         Event::Unfinished { since, height, .. } => windowed("unfinished", since, height, true),
         Event::Seeded { since, height, .. } => windowed("seeded", since, height, true),
         Event::Changed { since, height, .. } => windowed("changed", since, height, false),

@@ -1,0 +1,100 @@
+// A lane's HTTP door: a request to a bound lane knocks with its head and body and streams back
+// what the placement wrote; an unbound lane, a stopped placement and a missing answer are refused.
+use abi::role::halo::{HttpAnswer, HttpAsked};
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
+use tokio::sync::mpsc;
+use tower::ServiceExt as _;
+
+use super::{Doors, Knock, routes};
+
+const LANE: &str = "connect/mcp";
+
+fn knocked_at(lane: &str) -> (Doors, mpsc::Receiver<Knock>) {
+    let doors = Doors::default();
+    let (knocks, knocked) = mpsc::channel(1);
+    doors.open(lane, knocks);
+    (doors, knocked)
+}
+
+fn posted(uri: &str, body: &'static str) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("authorization", "Bearer t")
+        .body(Body::from(body))
+        .unwrap()
+}
+
+async fn answer(stream: &mut DuplexStream, status: u16, headers: Vec<(String, Vec<u8>)>, body: &[u8]) {
+    let head = abi::encode(&HttpAnswer { status, headers });
+    let length = u32::try_from(head.len()).unwrap();
+    stream.write_all(&length.to_le_bytes()).await.unwrap();
+    stream.write_all(&head).await.unwrap();
+    stream.write_all(body).await.unwrap();
+    stream.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_request_to_a_bound_lane_knocks_with_its_head_and_body_and_streams_back_the_answer() {
+    let (doors, mut knocked) = knocked_at(LANE);
+    let placement = tokio::spawn(async move {
+        let Knock {
+            asked,
+            mut stream,
+            gone: _gone,
+        } = knocked.recv().await.unwrap();
+        let mut body = Vec::new();
+        stream.read_to_end(&mut body).await.unwrap();
+        let typed = vec![("content-type".to_owned(), b"application/json".to_vec())];
+        answer(&mut stream, 201, typed, b"{\"ok\":true}").await;
+        (asked, body)
+    });
+    let request = posted("/v1/lane/connect/mcp/http/mcp?at=1", "{\"jsonrpc\":\"2.0\"}");
+    let response = routes(doors).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    assert_eq!(response.headers()["content-type"], "application/json");
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(&body[..], b"{\"ok\":true}");
+    let (asked, sent): (HttpAsked, Vec<u8>) = placement.await.unwrap();
+    assert_eq!(asked.method, "POST");
+    assert_eq!(asked.path, "/mcp");
+    assert_eq!(asked.query, "at=1");
+    let authorization = ("authorization".to_owned(), b"Bearer t".to_vec());
+    assert!(asked.headers.contains(&authorization));
+    assert_eq!(sent, b"{\"jsonrpc\":\"2.0\"}");
+}
+
+#[tokio::test]
+async fn a_path_that_names_no_bound_lane_is_refused_and_nothing_knocks() {
+    let (doors, mut knocked) = knocked_at(LANE);
+    for uri in ["/v1/lane/other/http/mcp", "/v1/lane/connect/mcp/httpx"] {
+        let response = routes(doors.clone()).oneshot(posted(uri, "")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+    assert!(knocked.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn a_lane_whose_placement_stopped_is_unavailable() {
+    let (doors, knocked) = knocked_at(LANE);
+    drop(knocked);
+    let request = posted("/v1/lane/connect/mcp/http", "");
+    let response = routes(doors).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn a_placement_that_finishes_without_an_answer_head_is_a_bad_gateway() {
+    let (doors, mut knocked) = knocked_at(LANE);
+    tokio::spawn(async move {
+        let knock = knocked.recv().await.unwrap();
+        drop(knock);
+    });
+    let request = posted("/v1/lane/connect/mcp/http/mcp", "{}");
+    let response = routes(doors).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+}

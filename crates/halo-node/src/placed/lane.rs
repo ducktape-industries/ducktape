@@ -6,18 +6,23 @@ mod tests;
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::{Context, Poll};
 
-use abi::role::halo::{Arrived, Batch, Event, LaneAsk, StreamId};
+use abi::role::halo::{Arrived, Batch, Event, HttpAsked, LaneAsk, StreamId};
 use abi::{Refusal, reason};
 use commonware_codec::DecodeExt as _;
 use commonware_cryptography::ed25519::PublicKey;
 use futures::future::Either;
 use halo::{Class, Datagrams, Ends, Paced, Plane, Streams, Transport};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, ReadHalf, WriteHalf};
-use tokio::sync::mpsc;
+use tokio::io::{
+    AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream, ReadBuf, ReadHalf,
+    WriteHalf,
+};
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 
 use super::TARGET;
@@ -25,11 +30,57 @@ use super::TARGET;
 const LANE_BACKLOG: usize = 64;
 const PER_SENDER: usize = 256;
 const ARRIVALS: usize = 1024;
-const READ_CHUNK: usize = 64 << 10;
+pub(crate) const READ_CHUNK: usize = 64 << 10;
 
 type Stream<T> = Paced<<T as Transport>::Stream>;
-type Reader<T> = Arc<tokio::sync::Mutex<ReadHalf<Stream<T>>>>;
-type Writer<T> = Arc<tokio::sync::Mutex<WriteHalf<Stream<T>>>>;
+type Reader<T> = Arc<tokio::sync::Mutex<ReadHalf<Duplex<T>>>>;
+type Writer<T> = Arc<tokio::sync::Mutex<WriteHalf<Duplex<T>>>>;
+
+/// A stream a run reads and writes: a halo stream, or the local end of a request at a lane's door.
+enum Duplex<T: Transport> {
+    Halo(Pin<Box<Stream<T>>>),
+    Door(DuplexStream),
+}
+
+impl<T: Transport> AsyncRead for Duplex<T> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Duplex::Halo(stream) => stream.as_mut().poll_read(cx, buf),
+            Duplex::Door(stream) => Pin::new(stream).poll_read(cx, buf),
+        }
+    }
+}
+
+impl<T: Transport> AsyncWrite for Duplex<T> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Duplex::Halo(stream) => stream.as_mut().poll_write(cx, buf),
+            Duplex::Door(stream) => Pin::new(stream).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Duplex::Halo(stream) => stream.as_mut().poll_flush(cx),
+            Duplex::Door(stream) => Pin::new(stream).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Duplex::Halo(stream) => stream.as_mut().poll_shutdown(cx),
+            Duplex::Door(stream) => Pin::new(stream).poll_shutdown(cx),
+        }
+    }
+}
 
 /// Makes a key reachable at a halo address before a stream is opened to it.
 pub(crate) type Peer = Arc<dyn Fn(PublicKey, String) + Send + Sync>;
@@ -47,6 +98,43 @@ pub(crate) struct Custody(Option<Box<dyn FnOnce() + Send>>);
 /// What an arrival's run lives for: a stream until it has ended, a batch for its placement.
 pub(crate) struct Life(Pin<Box<dyn Future<Output = ()> + Send>>);
 
+/// A plain HTTP request at a lane's door: its head, the run's end of its stream, and its client's leaving.
+pub(crate) struct Knock {
+    pub(crate) asked: HttpAsked,
+    pub(crate) stream: DuplexStream,
+    pub(crate) gone: oneshot::Receiver<()>,
+}
+
+/// The door of each lane a placement on this halo binds, by the lane's name.
+#[derive(Clone, Default)]
+pub(crate) struct Doors(Arc<Mutex<HashMap<String, mpsc::Sender<Knock>>>>);
+
+const HTTP_SEGMENT: &str = "/http";
+
+impl Doors {
+    fn doors(&self) -> MutexGuard<'_, HashMap<String, mpsc::Sender<Knock>>> {
+        self.0.lock().expect("the doors lock is never poisoned")
+    }
+
+    pub(crate) fn open(&self, lane: &str, knocks: mpsc::Sender<Knock>) {
+        self.doors().insert(lane.to_owned(), knocks);
+    }
+
+    pub(crate) fn close(&self, lane: &str) {
+        self.doors().remove(lane);
+    }
+
+    pub(crate) fn entered(&self, rest: &str) -> Option<(mpsc::Sender<Knock>, String)> {
+        let doors = self.doors();
+        rest.match_indices(HTTP_SEGMENT).find_map(|(at, _)| {
+            let after = &rest[at + HTTP_SEGMENT.len()..];
+            let names_the_door = after.is_empty() || after.starts_with('/');
+            let knocks = doors.get(&rest[..at]).filter(|_| names_the_door)?;
+            Some((knocks.clone(), after.to_owned()))
+        })
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Lived {
     /// The run ended on its own.
@@ -62,6 +150,12 @@ impl Life {
 
     fn placement() -> Life {
         Life(Box::pin(std::future::pending()))
+    }
+
+    fn door(gone: oneshot::Receiver<()>) -> Life {
+        Life(Box::pin(async move {
+            let _ = gone.await;
+        }))
     }
 
     pub(crate) async fn lived(self, run: impl Future<Output = ()>) -> Lived {
@@ -101,6 +195,7 @@ pub(crate) struct Lanes<T: Transport> {
     program: String,
     earlier: Vec<String>,
     shared: Arc<Shared<T>>,
+    doors: Doors,
 }
 
 struct Shared<T: Transport> {
@@ -127,6 +222,7 @@ struct Route {
 
 impl<T: Transport> Drop for Lanes<T> {
     fn drop(&mut self) {
+        self.close_doors();
         self.shared.tasks().abort_all();
     }
 }
@@ -137,6 +233,7 @@ impl<T: Transport> Lanes<T> {
         peer: Peer,
         program: &str,
         earlier: &[String],
+        doors: Doors,
     ) -> (Lanes<T>, mpsc::Receiver<Arrival>) {
         let (arrivals, arrived) = mpsc::channel(ARRIVALS);
         let shared = Arc::new(Shared {
@@ -154,6 +251,7 @@ impl<T: Transport> Lanes<T> {
             program: program.to_owned(),
             earlier: earlier.to_vec(),
             shared,
+            doors,
         };
         lanes.reconcile();
         (lanes, arrived)
@@ -182,6 +280,7 @@ impl<T: Transport> Lanes<T> {
     pub(crate) async fn release(&self) {
         let mut tasks = std::mem::take(&mut *self.shared.tasks());
         tasks.shutdown().await;
+        self.close_doors();
         self.shared.bound().clear();
         self.shared.readers().clear();
         self.shared.writers().clear();
@@ -211,6 +310,19 @@ impl<T: Transport> Lanes<T> {
         self.shared
             .bound()
             .insert(lane.to_owned(), Bound { streams, datagrams });
+        let (knocks, knocked_at) = mpsc::channel(LANE_BACKLOG);
+        self.shared.spawn(knocked(
+            self.shared.clone(),
+            lane.to_owned(),
+            knocked_at,
+        ));
+        self.doors.open(lane, knocks);
+    }
+
+    fn close_doors(&self) {
+        for lane in self.shared.bound().keys() {
+            self.doors.close(lane);
+        }
     }
 
     pub(crate) fn held(&self) -> Held<'_, T> {
@@ -236,7 +348,7 @@ impl<T: Transport> Lanes<T> {
             .open(&peer, Class::Client, meta)
             .await
             .map_err(|error| Refusal::new(reason::WRONG_STATE, error.to_string()))?;
-        Ok(self.shared.adopt(opened))
+        Ok(self.shared.adopt(Duplex::Halo(Box::pin(opened))))
     }
 
     async fn read(&self, stream: StreamId) -> Result<Vec<u8>, Refusal> {
@@ -461,7 +573,7 @@ impl<T: Transport> Shared<T> {
         self.writers().remove(&stream);
     }
 
-    fn adopt(&self, stream: Stream<T>) -> StreamId {
+    fn adopt(&self, stream: Duplex<T>) -> StreamId {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (read, write) = tokio::io::split(stream);
         self.readers()
@@ -507,10 +619,31 @@ async fn accepting<T: Transport>(shared: Arc<Shared<T>>, lane: String, streams: 
         };
         let meta = inbound.meta;
         let life = Life::stream(&inbound.stream);
-        let stream = shared.adopt(inbound.stream);
+        let stream = shared.adopt(Duplex::Halo(Box::pin(inbound.stream)));
         let custody = Custody::of(&shared, stream);
         let opened = Arrived::Opened { stream, from, meta };
         if shared.hand(&lane, opened, life, custody).await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn knocked<T: Transport>(
+    shared: Arc<Shared<T>>,
+    lane: String,
+    mut knocks: mpsc::Receiver<Knock>,
+) {
+    while let Some(Knock {
+        asked,
+        stream,
+        gone,
+    }) = knocks.recv().await
+    {
+        let life = Life::door(gone);
+        let stream = shared.adopt(Duplex::Door(stream));
+        let custody = Custody::of(&shared, stream);
+        let http = Arrived::Http { stream, asked };
+        if shared.hand(&lane, http, life, custody).await.is_err() {
             return;
         }
     }

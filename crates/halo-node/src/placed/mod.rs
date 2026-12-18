@@ -11,8 +11,11 @@ pub use compute::keep::{VERB as KEEP, keep};
 pub(crate) use compute::ready::checked;
 pub use compute::wrap::confine;
 pub use desktop::{Captured, Desktop};
+pub(crate) use door::routes as door_routes;
+pub(crate) use lane::Doors;
 pub use workdir::{FILE_CHILD, answer_confined};
 mod desktop;
+mod door;
 mod http;
 mod lane;
 mod locks;
@@ -174,6 +177,7 @@ impl Host {
         accepts: Vec<Capability>,
         desktop: desktop::Shown,
         way_moves: watch::Receiver<u64>,
+        doors: Doors,
     ) -> Host {
         let me = key.public_key().as_ref().to_vec();
         let accepts = grants_served(accepts, &ready, &desktop);
@@ -197,6 +201,7 @@ impl Host {
             compiled: Default::default(),
             desktop,
             reads: Default::default(),
+            doors,
         };
         Host {
             served: Arc::new(served),
@@ -682,6 +687,7 @@ impl Host {
                     lane::peer_through(self.served.peering.peers()),
                     &placement.program,
                     &earlier,
+                    self.served.doors.clone(),
                 );
                 (Some(lanes), Some(arrivals))
             }

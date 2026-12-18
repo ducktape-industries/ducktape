@@ -1280,6 +1280,24 @@ pub mod role {
             },
             /// Datagrams arrived; `from[i]` sent the batch's datagram `i`.
             Datagrams { from: Vec<Vec<u8>>, batch: Batch },
+            /// A plain HTTP request at this halo's door for the lane, its body read on `stream`.
+            Http { stream: StreamId, asked: HttpAsked },
+        }
+
+        /// The head of a plain HTTP request a lane's door hands the placement that binds the lane.
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+        pub struct HttpAsked {
+            pub method: String,
+            pub path: String,
+            pub query: String,
+            pub headers: Vec<(String, Vec<u8>)>,
+        }
+
+        /// The head a placement writes first on an `Arrived::Http` stream, framed by its u32 little-endian length.
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+        pub struct HttpAnswer {
+            pub status: u16,
+            pub headers: Vec<(String, Vec<u8>)>,
         }
 
         /// Datagrams in one buffer: datagram `i` is `bytes[ends[i - 1]..ends[i]]`, the first from 0.

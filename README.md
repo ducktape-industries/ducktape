@@ -2328,6 +2328,18 @@ capped `Critical` `invalid_input`, and a key the node neither seats nor holds
 a link to `wrong_state`. The node keeps nothing of a call: who may call and
 what the answer holds are the far end's program's to say.
 
+A halo node answers plain HTTP for a lane at `/v1/lane/<lane>/http/<path>`, its door: any
+method, headers and body, from any HTTP client. The halo hands the request to the placement on
+this halo that binds `<lane>` as `Arrived::Http { stream, asked }`, `asked` being an `HttpAsked`
+(method, the path after `http`, query, headers). The run reads the body on `stream` with
+`LaneAsk::Read` and answers by writing an `HttpAnswer` (status, headers) framed by its length as
+a little-endian u32, then the body, and finishing; the halo streams that body back as the
+response, and the run ends when the client leaves. A lane no placement on this halo binds answers
+404: the door never forwards a request to another node, so only the nodes the lane's placement is
+on see what a request carries. A placement that stopped answers 503, and one that finishes
+without an answer head, or with a status or header HTTP cannot carry, 502. `/v1/lane/call` keeps
+its own route through the halo to its node.
+
 `POST /v1/blocks/facts` takes a borsh `noded::wire::FactsAsk` (`before`,
 `limit`) and answers a `FactsPage`: each block's facts, newest first, with the
 count of its transactions in place of them, and `listed_from` as `/v1/blocks`
