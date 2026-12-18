@@ -43,6 +43,7 @@ pub(crate) async fn asked(
     let call = ProgramCall::Query(request);
     let read_at = AtPin {
         pinned: pinned.pinned,
+        trust: &pinned.trust,
         let_go,
         node,
     };
@@ -65,6 +66,7 @@ pub(crate) async fn asked_at(
     let call = ProgramCall::Query(query);
     let read_at = AtPin {
         pinned: pinned.pinned,
+        trust: &pinned.trust,
         let_go,
         node,
     };

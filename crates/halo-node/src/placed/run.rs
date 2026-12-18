@@ -435,7 +435,7 @@ struct Own<'a, 'h> {
     streams: &'a http::Streams,
     holding: &'a Holding,
     taken: &'a locks::Taken<'a>,
-    proving: &'a Proving<PinnedHead>,
+    proving: &'a Proving<Pinning>,
     let_go: &'a LetGo,
     node: &'a Client,
 }
@@ -455,11 +455,11 @@ impl<P> Proving<P> {
         Self(Mutex::new(None))
     }
 
-    async fn close<F>(
+    async fn close<F, T>(
         &self,
         pin: impl FnOnce() -> F,
-        pinned: impl Fn(&P) -> Pinned,
-    ) -> Result<Pinned, Refusal>
+        pinned: impl Fn(&P) -> T,
+    ) -> Result<T, Refusal>
     where
         F: std::future::Future<Output = Result<P, Refusal>>,
     {
@@ -509,9 +509,16 @@ fn unpinned(error: &node_client::Error) -> bool {
     refusal.reason == reason::STALE
 }
 
+pub(crate) struct Pinning {
+    pub(crate) pinned: Pinned,
+    pub(crate) trust: light::Trust,
+    _held: PinnedHead,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct AtPin<'a> {
     pub(crate) pinned: Pinned,
+    pub(crate) trust: &'a light::Trust,
     pub(crate) let_go: &'a LetGo,
     pub(crate) node: &'a Client,
 }
@@ -625,6 +632,7 @@ pub(super) fn unserved(op: &HostOp) -> Refusal {
 
 pub(super) async fn proven_rows<P, F>(
     light: &LightNode,
+    trust: &light::Trust,
     program: &str,
     rows: Vec<Row>,
     at: u64,
@@ -643,7 +651,7 @@ where
             value: None,
         })
         .collect();
-    let found = light.pinned(program, &sought, at, prove).await?;
+    let found = light.pinned(trust, program, &sought, at, prove).await?;
     Ok(held(program, rows, found))
 }
 
@@ -923,6 +931,7 @@ async fn run(
         hosted: &mut hosted,
         pinned: AtPin {
             pinned: pinned.pinned,
+            trust: &pinned.trust,
             let_go: &let_go,
             node,
         },
@@ -978,6 +987,7 @@ async fn run(
             hosted: &mut hosted,
             pinned: AtPin {
                 pinned: pinned.pinned,
+                trust: &pinned.trust,
                 let_go: &let_go,
                 node,
             },
@@ -1163,14 +1173,17 @@ fn outlived(placement: &Placement) {
 async fn proved(served: &Served, own: &Own<'_, '_>, payload: &[u8]) -> Result<Vec<u8>, Refusal> {
     let asked: light::Prove = abi::decode(payload)?;
     let pin = || served.pin(own.node, Pin::Close);
+    let held = |close: &Pinning| (close.pinned, close.trust.clone());
+    let (pinned, trust) = own.proving.close(pin, held).await?;
     let close = AtPin {
-        pinned: own.proving.close(pin, |close| close.pinned).await?,
+        pinned,
+        trust: &trust,
         let_go: own.let_go,
         node: own.node,
     };
     let prove = |asked: light::Prove| served.proved_at(close, asked);
     let proof = match prove(asked.clone()).await {
-        Ok(proved) => served.light.proof(&asked, proved, prove).await,
+        Ok(proved) => served.light.proof(&trust, &asked, proved, prove).await,
         Err(why) => Err(why),
     };
     let proof = proof.map_err(|why| Refusal::new(reason::WRONG_STATE, why))?;
@@ -1360,16 +1373,18 @@ impl Served {
         located_by(newest, submission.anchor.height, find, listed, connection).await
     }
 
-    pub(crate) async fn pinned(&self, node: &Client, floor: u64) -> Result<PinnedHead, Refusal> {
+    pub(crate) async fn pinned(&self, node: &Client, floor: u64) -> Result<Pinning, Refusal> {
         let mut heads = self.newest.subscribe();
         let head = || self.pin(node, Pin::Head);
         let verifies = self.light.verifies();
         let close = verifies.then_some(|| self.pin(node, Pin::Close));
-        let at = |pinned: &PinnedHead| pinned.pinned.head.height;
+        let at = |pinned: &Pinning| pinned.pinned.head.height;
         super::query::floored(&mut heads, floor, head, close, at).await
     }
 
-    async fn pin(&self, node: &Client, pin: Pin) -> Result<PinnedHead, Refusal> {
+    async fn pin(&self, node: &Client, pin: Pin) -> Result<Pinning, Refusal> {
+        let trusted = self.light.trusted();
+        let trust = trusted.map_err(|why| Refusal::new(reason::WRONG_STATE, why))?;
         let pinning = || async move {
             match pin {
                 Pin::Head => node.pin().await,
@@ -1377,9 +1392,14 @@ impl Served {
             }
         };
         let pinned = self.asked("pin", pinning).await;
-        pinned.map_err(|error| {
+        let held = pinned.map_err(|error| {
             let unpinned = format!("the halo's node pinned no head for a read: {error}");
             Refusal::new(reason::WRONG_STATE, unpinned)
+        })?;
+        Ok(Pinning {
+            pinned: held.pinned,
+            trust,
+            _held: held,
         })
     }
 
@@ -1407,7 +1427,7 @@ impl Served {
         let prove = |asked: light::Prove| self.proved_at(pinned, asked);
         let at = pinned.pinned.head.height;
         let sought = (self.light)
-            .seek_through(program, rows, at, scan, prove)
+            .seek_through(pinned.trust, program, rows, at, scan, prove)
             .await;
         sought.map_err(|why| Refusal::new(reason::WRONG_STATE, why))
     }
@@ -1429,7 +1449,7 @@ impl Served {
     ) -> Result<Vec<Row>, Refusal> {
         let prove = |asked: light::Prove| self.proved_at(pinned, asked);
         let at = pinned.pinned.head.height;
-        let proven = proven_rows(&self.light, program, rows, at, prove).await;
+        let proven = proven_rows(&self.light, pinned.trust, program, rows, at, prove).await;
         proven.map_err(|why| Refusal::new(reason::WRONG_STATE, why))
     }
 

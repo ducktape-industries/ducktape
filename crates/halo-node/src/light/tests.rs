@@ -805,3 +805,54 @@ async fn a_pinned_read_fails_when_the_log_no_longer_holds_its_pin() {
     let why = pinned_through(447, unheld).await.unwrap_err();
     assert!(why.contains("no longer holds row"), "{why}");
 }
+
+fn certified(epoch: u8) -> Proved {
+    let mut certificate = vec![epoch, 0, 0];
+    certificate.extend([0; 32]);
+    certificate.extend(1_u64.to_be_bytes());
+    certificate.extend([1, 1]);
+    certificate.extend([0; 64]);
+    let header = Header {
+        kind: CertificateKind::Ed25519SimplexFinalize,
+        block: Vec::new(),
+        certificate,
+        roots: Vec::new(),
+        roots_proof: Vec::new(),
+        validators: vec![vec![7; 32]],
+        validators_proof: StateProof {
+            location: 0,
+            proof: Vec::new(),
+        },
+    };
+    Proved {
+        header,
+        rows: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn a_pinned_read_is_checked_under_the_trust_taken_with_its_pin_not_one_moved_since() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = Workspace::at(dir.path());
+    let first = Client::new("http://127.0.0.1:9");
+    let light = LightNode::open(&workspace, &settings(Vec::new()), &first).unwrap();
+    let pinned_under = light.trusted().unwrap();
+    light.moved(trust("duckpond", 64, 6)).unwrap();
+    let prove = |_: Prove| async { Ok::<Proved, String>(certified(5)) };
+    let rows = [Seek {
+        key: b"row".to_vec(),
+        value: None,
+    }];
+    let why = light
+        .pinned(&pinned_under, "halo", &rows, 447, prove)
+        .await
+        .unwrap_err();
+    assert!(!why.contains("behind the light node's trust"), "{why}");
+    assert!(why.contains("finalizes another block"), "{why}");
+    let moved = light.trusted().unwrap();
+    let why = light
+        .pinned(&moved, "halo", &rows, 447, prove)
+        .await
+        .unwrap_err();
+    assert!(why.contains("behind the light node's trust"), "{why}");
+}

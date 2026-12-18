@@ -346,7 +346,8 @@ async fn an_unverified_placement_reads_its_rows_as_its_node_lists_them_without_w
     let unasked = |_: light::Prove| async {
         Err::<light::Proved, String>("an unverified read proves nothing".to_owned())
     };
-    let read = proven_rows(&light, "model", rows.clone(), u64::MAX, unasked).await;
+    let trust = light.trusted().unwrap();
+    let read = proven_rows(&light, &trust, "model", rows.clone(), u64::MAX, unasked).await;
     assert_eq!(read, Ok(rows));
 }
 
@@ -759,7 +760,10 @@ async fn an_unverified_placement_reads_a_pinned_row_through_the_scan_it_is_given
     let unasked = |_: light::Prove| async {
         Err::<light::Proved, String>("an unverified read proves nothing".to_owned())
     };
-    let sought = light.seek_through("model", &rows, 9, scan, unasked).await;
+    let trust = light.trusted().unwrap();
+    let sought = light
+        .seek_through(&trust, "model", &rows, 9, scan, unasked)
+        .await;
     let read = vec![Sought::Written(b"pinned".to_vec()), Sought::Missing];
     assert_eq!(sought, Ok(read));
     let asked = vec![b"q/1".to_vec(), b"q/2".to_vec()];

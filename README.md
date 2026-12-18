@@ -993,7 +993,8 @@ beside its own reads of its listing and its slots, so a read its node has not
 answered keeps a head from no placement. A run's proofs are all made at one close: its
 first `prove` pins the newest close a block stamped (`/v1/pin/close`, below),
 every one is proven at exactly that close (`/v1/prove/pinned`) and checked by
-the halo's light node, and the pin ends when the run ends, so the rows a run
+the halo's light node under the trust it held when the close was pinned (a trust
+that moves on at an epoch boundary never refuses a read pinned before it), and the pin ends when the run ends, so the rows a run
 pages back through prove at the close its first page did. Its own rows it reads directly: its query
 is a borsh `abi::Scan` of a program's rows, which the halo pages at
 `halo::MAX_PAGE`, asks its node's `/v1/scan/pinned` for at the step's pin, and answers as `halo::Rows`
@@ -1007,7 +1008,8 @@ the step's env and its reads are one head, and the pin ends when the step ends.
 A halo whose light node verifies then pins the newest close a block stamped at
 or past that head (`/v1/pin/close`, below), pinning again at each head its node
 tells until one is: the step's env is that close, its rows are listed from the
-close's state and each is proven at exactly that close (`/v1/prove/pinned`), so
+close's state and each is proven at exactly that close (`/v1/prove/pinned`) under the trust taken
+with the pin, so
 its env, its list and its values are one proven close, never below a head the
 run has seen or a write it landed.
 A run asks its node on one session (`/v1/session`, below), opened at its start

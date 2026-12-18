@@ -1,6 +1,6 @@
 //! How a light node reads: as its node tells it unless it verifies; when it does, each row proven
-//! at the first close at or after a height (a pinned read: at exactly its pin's close), paging back
-//! through the log, and a renamed program's rows from the log its place row binds it to.
+//! at the first close at or after a height (a pinned read: at exactly its pin's close, checked under
+//! the trust taken with its pin), paging back, and a renamed program's rows by its place row.
 use super::*;
 
 impl LightNode {
@@ -73,6 +73,7 @@ impl LightNode {
 
     pub async fn seek_through<S, F, P, G>(
         &self,
+        trust: &Trust,
         program: &str,
         rows: &[Seek],
         at: u64,
@@ -86,13 +87,14 @@ impl LightNode {
         G: std::future::Future<Output = Result<Proved, String>>,
     {
         match self.verify {
-            true => self.pinned(program, rows, at, prove).await,
+            true => self.pinned(trust, program, rows, at, prove).await,
             false => told(rows, scan).await,
         }
     }
 
     pub async fn pinned<P, G>(
         &self,
+        trust: &Trust,
         program: &str,
         rows: &[Seek],
         at: u64,
@@ -104,7 +106,7 @@ impl LightNode {
     {
         let checked = |asked: Prove| {
             let told = prove(asked.clone());
-            async move { self.trusted_proof(&asked, told.await?) }
+            async move { self.trusted_proof(trust, &asked, told.await?) }
         };
         self.pinned_seeking(program, rows, at, checked).await
     }
@@ -347,6 +349,7 @@ impl LightNode {
 
     pub async fn proof<P, G>(
         &self,
+        trust: &Trust,
         asked: &Prove,
         proved: Proved,
         prove: P,
@@ -355,10 +358,10 @@ impl LightNode {
         P: Fn(Prove) -> G,
         G: std::future::Future<Output = Result<Proved, String>>,
     {
-        let first = self.trusted_proof(asked, proved)?;
+        let first = self.trusted_proof(trust, asked, proved)?;
         let checked = |asked: Prove| {
             let told = prove(asked.clone());
-            async move { self.trusted_proof(&asked, told.await?) }
+            async move { self.trusted_proof(trust, &asked, told.await?) }
         };
         self.bound_proof(asked, first, checked).await
     }
@@ -447,12 +450,11 @@ impl LightNode {
         Ok(Proof::Early(early))
     }
 
-    fn trusted_proof(&self, asked: &Prove, proved: Proved) -> Result<Proof, String> {
-        let trust = self.trusted()?;
-        match self.accepted(&trust, asked, &proved)? {
-            Ok(accepted) => Ok(Proof::At(Box::new((accepted, proved)))),
+    fn trusted_proof(&self, trust: &Trust, asked: &Prove, told: Proved) -> Result<Proof, String> {
+        match self.accepted(trust, asked, &told)? {
+            Ok(accepted) => Ok(Proof::At(Box::new((accepted, told)))),
             Err(Refused::Earlier { header, .. }) => {
-                Ok(Proof::Early(behind(&trust, header, self.tip())))
+                Ok(Proof::Early(behind(trust, header, self.tip())))
             }
             Err(refusal) => Err(refusal.to_string()),
         }
