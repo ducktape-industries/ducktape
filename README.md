@@ -1285,10 +1285,19 @@ relayed or not, and asks again on each new link to a coordinator, so whichever
 end reaches the coordinator later finds the other there. A
 coordinator (`halo coordinate`: the same binary under its workspace's key,
 joining no network) takes any key's link, passes an ask on with the address it
-saw the asker's link at in place of the written one, and carries no traffic. A
-node dials the addresses a coordinator introduces for any key it would let
-link (one it keeps, or one linked in), so two nodes behind NATs or a tunnel each
-send to the other and both NATs open; where that fails the relayed link stays.
+saw the asker's link at in place of the written one, keeping beside it only the
+written private addresses, and carries no traffic. A node writes to a
+coordinator, beside the addresses it is reached at, the inside address its link
+to that coordinator leaves from. A node dials the addresses a coordinator
+introduces for any key it would let link (one it keeps, or one linked in), so
+two nodes behind NATs or a tunnel each send to the other and both NATs open;
+an introduced private address written beside a public one it dials only when
+that public address shares an IP a direct link has seen it leave from (any
+port), for then both sit behind one NAT, which need not carry a packet back to
+its own outside address, and the address names a host on its own network; an
+introduction holding no public address is what the coordinator itself saw and
+is dialed whole. Where that fails the relayed link
+stays.
 A node whose halo program does not answer `Coordinators` keeps the coordinators
 it has.
 

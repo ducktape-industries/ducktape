@@ -994,8 +994,10 @@ impl Links {
         let told = peer.told.borrow().clone();
         let kept = self.members.kept(key);
         let anchor = peer.arrived_from();
+        let outside = self.outside();
         let said = told.said.into_iter().filter(|at| vouched(kept, anchor, at));
-        for at in said.chain(told.introduced.into_values().flatten()) {
+        let introduced = (told.introduced.into_values()).flat_map(|addrs| beside(&outside, addrs));
+        for at in said.chain(introduced) {
             let fresh = !targets.contains(&at);
             if fresh && self.quic.reaches(&at) {
                 targets.push(at);
@@ -1076,21 +1078,38 @@ impl Links {
         }
         let kept = self.members.kept(key);
         let unlinked = kept && peer.live().is_none() && self.members.https(key).is_none();
-        let mine = self.mine.borrow().clone();
-        let reply = !mine.is_empty();
-        let introduction = Introduction {
-            addrs: mine,
-            reply,
-            proof: self.proof(key),
-        };
+        let proof = self.proof(key);
         for (carrier, carrying) in self.all() {
             let carries = self.members.coordinating(&carrier)
                 || (unlinked && self.members.kept(&carrier));
-            let fit = carrier != *key && carrying.live().is_some() && carries;
-            if fit {
-                carrying.ask(key, &introduction);
-            }
+            let Some(connection) = carrying.live().filter(|_| carrier != *key && carries) else {
+                continue;
+            };
+            let addrs = self.told_through(&carrier, Some(&connection));
+            let introduction = Introduction {
+                reply: !addrs.is_empty(),
+                addrs,
+                proof: proof.clone(),
+            };
+            carrying.ask(key, &introduction);
         }
+    }
+
+    fn told_through(
+        &self,
+        carrier: &PublicKey,
+        connection: Option<&quinn::Connection>,
+    ) -> Vec<SocketAddr> {
+        let mut addrs = self.mine.borrow().clone();
+        let inside = connection
+            .filter(|_| self.members.coordinating(carrier))
+            .and_then(quinn::Connection::local_ip)
+            .zip(self.quic.local().ok());
+        let inside = inside
+            .map(|(ip, bound)| SocketAddr::new(ip.to_canonical(), bound.port()))
+            .filter(|at| !public(at.ip()) && !at.ip().is_loopback() && !addrs.contains(at));
+        addrs.extend(inside);
+        addrs
     }
 
     fn heard(self: &Arc<Self>, from: &PublicKey, said: Said) {
@@ -1150,7 +1169,12 @@ impl Links {
         let carried = peers.get(&to).filter(|_| passed);
         let addrs = match self.coordinator {
             false => control::read_addrs(&addrs),
-            true if asking.0.direct() => vec![canonical(asking.1.remote_address())],
+            true if asking.0.direct() => {
+                let seen = canonical(asking.1.remote_address());
+                let written = control::read_addrs(&addrs).into_iter().map(canonical);
+                let inside = written.filter(|at| !public(at.ip()) && *at != seen);
+                std::iter::once(seen).chain(inside).collect()
+            }
             true => return,
         };
         if self.coordinator {
@@ -1238,10 +1262,10 @@ impl Links {
         let withdrawn = addrs.is_empty();
         let introduced = self.peer(&who);
         introduced.introduced(from, addrs);
-        let mine = self.mine.borrow().clone();
-        if reply && !mine.is_empty() && !introduced.direct() {
-            self.peer(from)
-                .post(|outbox| outbox.answer(who.clone(), mine));
+        let carrier = self.peer(from);
+        let told = self.told_through(from, carrier.live().as_ref());
+        if reply && !told.is_empty() && !introduced.direct() {
+            carrier.post(|outbox| outbox.answer(who.clone(), told));
         }
         let stranded = withdrawn
             && !self.members.kept(&who)
@@ -1293,6 +1317,11 @@ impl Links {
         if moved {
             self.stir();
         }
+    }
+
+    fn outside(&self) -> Vec<IpAddr> {
+        let seeing = self.seen.lock().expect("the seen lock is never poisoned");
+        seeing.seen.values().map(SocketAddr::ip).collect()
     }
 
     fn reckon(&self, change: impl FnOnce(&mut Seeing)) {
@@ -1642,6 +1671,18 @@ async fn hearing(links: Weak<Links>, from: PublicKey, link: usize, mut recv: qui
 
 fn vouched(kept: bool, anchor: Option<IpAddr>, at: &SocketAddr) -> bool {
     kept || anchor == Some(at.ip().to_canonical())
+}
+
+fn beside(outside: &[IpAddr], addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let mut seen = addrs.iter().filter(|at| public(at.ip())).peekable();
+    if seen.peek().is_none() {
+        return addrs;
+    }
+    let behind_mine = seen.any(|at| outside.contains(&at.ip()));
+    addrs
+        .into_iter()
+        .filter(|at| public(at.ip()) || behind_mine)
+        .collect()
 }
 
 fn canonical(at: SocketAddr) -> SocketAddr {
@@ -2352,7 +2393,8 @@ mod tests {
             meeting(&later);
             coordinator.linked(&asking).await;
             coordinator.linked(&asked).await;
-            let written: Vec<SocketAddr> = vec!["203.0.113.7:9100".parse().unwrap()];
+            let inside: SocketAddr = "192.168.75.20:9100".parse().unwrap();
+            let written: Vec<SocketAddr> = vec!["203.0.113.7:9100".parse().unwrap(), inside];
             coordinator.heard(
                 &asking,
                 Said::Introduce {
@@ -2369,7 +2411,7 @@ mod tests {
             let seen = asker.udp().unwrap();
             let passed = Said::Introduced {
                 from: asking.as_ref().to_vec(),
-                addrs: control::written(&[seen]),
+                addrs: control::written(&[seen, inside]),
                 reply: true,
             };
             assert_eq!(carried.said(), vec![(0, passed)]);
@@ -2384,7 +2426,7 @@ mod tests {
             );
             let proven = Said::IntroducedProven {
                 from: asking.as_ref().to_vec(),
-                addrs: control::written(&[seen]),
+                addrs: control::written(&[seen, inside]),
                 reply: true,
                 proof: b"proof".to_vec(),
             };
@@ -2394,6 +2436,20 @@ mod tests {
                 "the asker's proof rides on with its introduction"
             );
         });
+    }
+
+    #[test]
+    fn an_inside_address_is_dialed_only_where_its_node_is_seen_at_this_nodes_outside_ip() {
+        let at = |text: &str| -> SocketAddr { text.parse().unwrap() };
+        let outside: [IpAddr; 2] = ["198.51.100.4".parse().unwrap(), "198.51.100.4".parse().unwrap()];
+        let home = vec![at("198.51.100.4:54859"), at("192.168.75.20:9100")];
+        assert_eq!(beside(&outside, home.clone()), home, "behind one NAT, whatever port each link left at");
+        let away = vec![at("203.0.113.7:9002"), at("192.168.75.20:9100")];
+        assert_eq!(beside(&outside, away), vec![at("203.0.113.7:9002")]);
+        let unseen = vec![at("203.0.113.7:9002"), at("192.168.75.20:9100")];
+        assert_eq!(beside(&[], unseen), vec![at("203.0.113.7:9002")]);
+        let seen_inside = vec![at("10.42.0.7:9100")];
+        assert_eq!(beside(&[], seen_inside.clone()), seen_inside, "a coordinator that saw a private address vouches for it");
     }
 
     fn coordinated(context: &runtime::Context) -> (Arc<Links>, PublicKey, impl Fn(&Arc<Links>)) {
