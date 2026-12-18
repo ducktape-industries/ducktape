@@ -20,8 +20,8 @@ use abi::kernel::awaits::Ticket;
 use abi::role::halo::{
     Arrived, BLOBS, BLOBS_PUT, BLOBS_READ, BlobsAsk, BlobsPut, BlobsRead, CATALOG, Capability,
     Event, FOLLOW, FollowAsk, HOLD, HTTP, HTTP_NEXT, HTTP_OPEN, INPUT, LAND, LANE, LOCK, MAX_PAGE,
-    PLACEMENT, PROCESS, PROVE, PROVE_CHANGES, Placement, ProcessAsk, QUERY, QUERY_AT, Row, Rows,
-    SCREEN, SECRETS, SUBMIT, Seeding, WORKDIR, WorkdirAsk,
+    PLACEMENT, PROCESS, PROCESS_TAKES, PROVE, PROVE_CHANGES, Placement, ProcessAsk, QUERY,
+    QUERY_AT, Row, Rows, SCREEN, SECRETS, SUBMIT, Seeding, WORKDIR, WorkdirAsk,
 };
 use abi::{
     Blob, BlobId, Cause, Entry, Env, HostOp, HostReply, Invocation, Origin, Outcome, ProgramCall,
@@ -46,7 +46,6 @@ use crate::{LightNode, Seek, Sought};
 
 pub(crate) struct Served {
     pub(crate) client: Client,
-    pub(crate) reachable_base: String,
     pub(crate) key: PrivateKey,
     pub(crate) network: String,
     pub(crate) runtime: Runtime,
@@ -533,8 +532,8 @@ enum Needs {
 
 fn needed(target: &str, payload: &[u8]) -> Result<Needs, Refusal> {
     let needs = match target {
-        PLACEMENT | PROVE | PROVE_CHANGES | QUERY | QUERY_AT | HOLD | LOCK | BLOBS_READ
-        | FOLLOW | CATALOG => Needs::Every,
+        PLACEMENT | PROCESS_TAKES | PROVE | PROVE_CHANGES | QUERY | QUERY_AT | HOLD | LOCK
+        | BLOBS_READ | FOLLOW | CATALOG => Needs::Every,
         HTTP | HTTP_OPEN | HTTP_NEXT => Needs::AnyOf(&[Capability::Http]),
         SECRETS => Needs::AnyOf(&[Capability::Secrets]),
         PROCESS => process_needs(&abi::decode(payload)?),
@@ -566,7 +565,7 @@ fn workdir_needs(ask: &WorkdirAsk) -> Needs {
 
 fn process_needs(ask: &ProcessAsk) -> Needs {
     match ask {
-        ProcessAsk::Confined(_) => Needs::AnyOf(&[Capability::Process]),
+        ProcessAsk::Confined(_) | ProcessAsk::Steps(_) => Needs::AnyOf(&[Capability::Process]),
         ProcessAsk::Run { .. }
         | ProcessAsk::Start { .. }
         | ProcessAsk::RunWithin { .. }
@@ -1032,6 +1031,7 @@ async fn answered(
         SCREEN => super::desktop::shot(&served.desktop, payload).await,
         INPUT => super::desktop::input(&served.desktop, payload).await,
         PLACEMENT => Ok(abi::encode(&placed.placement)),
+        PROCESS_TAKES => Ok(abi::encode(&super::process::TAKES.to_vec())),
         FOLLOW => {
             let ask: FollowAsk = abi::decode(payload)?;
             placed.follow(served, ask);
@@ -1062,8 +1062,9 @@ async fn process_asked(
 ) -> Result<Vec<u8>, Refusal> {
     let ask: ProcessAsk = abi::decode(payload)?;
     let placing = match &ask {
-        ProcessAsk::Confined(_) => placing,
-        ProcessAsk::Run { .. }
+        ProcessAsk::Steps(_) => placing,
+        ProcessAsk::Confined(_)
+        | ProcessAsk::Run { .. }
         | ProcessAsk::Start { .. }
         | ProcessAsk::Next { .. }
         | ProcessAsk::NextFiles { .. }
@@ -1085,7 +1086,6 @@ async fn process_asked(
     let logs = logs_of(served, placed);
     let talk = super::compute::Talk {
         client: served.client.clone(),
-        reachable_base: served.reachable_base.clone(),
         key: served.key.clone(),
         placing,
         heads: served.newest.subscribe(),
@@ -1204,7 +1204,6 @@ async fn blobs_put(
     let BlobsAsk { blobs: items } = abi::decode(payload)?;
     let talk = super::compute::Talk {
         client: served.client.clone(),
-        reachable_base: served.reachable_base.clone(),
         key: served.key.clone(),
         placing: None,
         heads: served.newest.subscribe(),

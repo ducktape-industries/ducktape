@@ -1,5 +1,5 @@
-//! A run's log: its inputs' git, its command and its host write into one pipe, and each line
-//! reaches the log's file beginning with the UTC time its first byte arrived.
+//! A run's log as its halo writes it: each line reaches the log's file beginning with the UTC
+//! time its first byte arrived.
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, PipeWriter, Read, Write};
 use std::path::Path;
@@ -25,14 +25,6 @@ impl Log {
         let (reader, writer) = io::pipe()?;
         let stamping = tokio::task::spawn_blocking(move || stamping(reader, file, SystemTime::now));
         Ok(Log { writer, stamping })
-    }
-
-    pub fn output(&self) -> io::Result<PipeWriter> {
-        self.writer.try_clone()
-    }
-
-    pub fn write(&self, bytes: &[u8]) -> io::Result<()> {
-        (&self.writer).write_all(bytes)
     }
 
     pub fn line(&self, said: &str) -> io::Result<()> {
@@ -187,20 +179,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn every_writer_of_a_log_lands_in_its_file_once_the_log_is_closed() {
+    async fn every_line_said_to_a_log_lands_in_its_file_once_the_log_is_closed() {
         let root = tempfile::tempdir().unwrap();
         let at = root.path().join("log");
         let log = Log::create(&at).unwrap();
-        let mut output = log.output().unwrap();
-        output.write_all(b"from a child\n").unwrap();
-        drop(output);
-        log.write(b"from git\n").unwrap();
         log.line("from the host").unwrap();
+        log.line("and again").unwrap();
         log.closed().await.unwrap();
         let logged = std::fs::read_to_string(&at).unwrap();
-        assert_eq!(
-            unstamped(&logged),
-            "from a child\nfrom git\nfrom the host\n"
-        );
+        assert_eq!(unstamped(&logged), "from the host\nand again\n");
     }
 }

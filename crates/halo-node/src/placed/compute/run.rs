@@ -1,24 +1,25 @@
-//! One confined run from its ask to what it kept: its tree in its folder or its line's seat, its
-//! inputs placed, its command handed to its keeper and waited on (by any halo that finds its folder),
-//! its cache folder kept as its line's layer or cleared, and its log, out and packs put as chunks.
+//! One confined run from its ask to what it kept: its tree in its folder or its first line's seat,
+//! its files placed, its steps handed to its keeper and waited on (by any halo that finds its
+//! folder), each line's cache kept as its layer or cleared, and its log and kept folders put.
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use abi::role::halo::{Confined, KeptFiles, Phase, RunOutcome};
+use abi::role::halo::{KeptFiles, Phase, RunOutcome, Steps};
+use node_client::endpoint::{Endpoint, Scheme};
 use tokio::sync::{oneshot, watch};
 
-use super::backend::{self, Forge, Outputs, Workload, Wrapping};
-use super::cache::{Cache, Caching, Ended, Lease, Released, Unadded, removed};
+use super::backend::{self, Wrapping};
+use super::cache::{Cache, Ended, Lease, Leasing, Released, Unadded, removed};
 use super::decide::{self, End, Ending, Outcome, Unsaid};
 use super::keep;
 use super::log::Log;
 use super::wrap;
+use super::{Machine, Talk, out};
 
 const ASKED: &str = "asked";
-const LEASE: &str = "lease";
+const LEASES: &str = "leases";
 const ASKED_WRITING: &str = "asked.new";
-const ASKING: &str = "asking the node which chain this is and where its members answer";
-use super::{Machine, Talk, out};
+const ASKING: &str = "asking the node where its members answer";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Heard {
@@ -31,40 +32,36 @@ pub(crate) struct Asked {
     pub(crate) talk: Talk,
     pub(crate) root: PathBuf,
     pub(crate) cache: Option<Arc<Cache>>,
-    pub(crate) confined: Confined,
+    pub(crate) steps: Steps,
     pub(crate) opened: Vec<PathBuf>,
     pub(crate) xcode: Option<super::ready::Xcode>,
     pub(crate) runs: Option<PathBuf>,
 }
 
 pub(crate) struct Found {
-    pub(crate) confined: Confined,
-    pub(crate) lease: Option<Lease>,
+    pub(crate) steps: Steps,
+    pub(crate) leases: Vec<Lease>,
 }
 
 pub(crate) fn found(dir: &Path) -> Result<Found, String> {
     let asked = std::fs::read(dir.join(ASKED)).map_err(|error| error.to_string())?;
-    let confined = abi::decode::<Confined>(&asked)
+    let steps = abi::decode::<Steps>(&asked)
         .map_err(|_| "the run's ask kept in its folder does not read".to_owned())?;
-    let lease = match std::fs::read(dir.join(LEASE)) {
-        Ok(text) => Some(serde_json::from_slice(&text).map_err(|error| error.to_string())?),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+    let leases = match std::fs::read(dir.join(LEASES)) {
+        Ok(text) => serde_json::from_slice(&text).map_err(|error| error.to_string())?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(error) => return Err(error.to_string()),
     };
-    Ok(Found { confined, lease })
+    Ok(Found { steps, leases })
 }
 
-pub(crate) fn recorded(
-    dir: &Path,
-    confined: &Confined,
-    leased: &Result<Option<Lease>, String>,
-) -> Result<(), String> {
+pub(crate) fn recorded(dir: &Path, steps: &Steps, leases: &[Lease]) -> Result<(), String> {
     let said = |error: std::io::Error| format!("the run was not kept in its folder: {error}");
-    if let Ok(Some(lease)) = leased {
-        let text = serde_json::to_vec(lease).map_err(|error| error.to_string())?;
-        std::fs::write(dir.join(LEASE), text).map_err(said)?;
+    if !leases.is_empty() {
+        let text = serde_json::to_vec(leases).map_err(|error| error.to_string())?;
+        std::fs::write(dir.join(LEASES), text).map_err(said)?;
     }
-    std::fs::write(dir.join(ASKED_WRITING), abi::encode(confined)).map_err(said)?;
+    std::fs::write(dir.join(ASKED_WRITING), abi::encode(steps)).map_err(said)?;
     std::fs::rename(dir.join(ASKED_WRITING), dir.join(ASKED)).map_err(said)
 }
 
@@ -80,32 +77,26 @@ pub(crate) async fn driven(
 
 pub(crate) async fn taken_up(
     asked: Asked,
-    lease: Option<Lease>,
+    leases: Vec<Lease>,
     heard: watch::Sender<Heard>,
     stop: oneshot::Receiver<Ending>,
 ) {
-    let finished = kept_on(&asked, lease, &heard, stop).await;
+    let finished = kept_on(&asked, leases, &heard, stop).await;
     cleared_and_told(&asked, &heard, finished).await;
 }
 
 async fn kept_on(
     asked: &Asked,
-    lease: Option<Lease>,
+    leases: Vec<Lease>,
     heard: &watch::Sender<Heard>,
     stop: oneshot::Receiver<Ending>,
 ) -> Heard {
-    let read = serde_json::from_slice(&asked.confined.workload).map_err(|error| error.to_string());
     let dir = folder(asked);
-    let leased = Ok(lease);
-    let (seat, tree) = seated(&leased, &dir);
+    let tree = tree_of(&leases, &dir);
     let waited = keep::waited(&dir, stop).await;
-    let workload = match read.and_then(|read| Workload::read(&read)) {
-        Ok(workload) => workload,
-        Err(why) => return errored(format!("the run does not read: {why}")),
-    };
     let _ = heard.send(Heard::Phase(Phase::Running));
-    let held = Held { leased, seat, tree };
-    kept_end(asked, heard, &workload, waited, held, Ok(())).await
+    let held = Held { leases, tree };
+    kept_end(asked, heard, waited, held, Ok(())).await
 }
 
 async fn cleared_and_told(asked: &Asked, heard: &watch::Sender<Heard>, finished: Heard) {
@@ -123,7 +114,19 @@ async fn cleared_and_told(asked: &Asked, heard: &watch::Sender<Heard>, finished:
 }
 
 fn folder(asked: &Asked) -> PathBuf {
-    asked.root.join("runs").join(&asked.confined.name)
+    asked.root.join("runs").join(&asked.steps.name)
+}
+
+fn tree_of(leases: &[Lease], dir: &Path) -> PathBuf {
+    let seat = leases.first().and_then(|lease| lease.seat.as_deref());
+    seat.unwrap_or(dir).join(backend::TREE)
+}
+
+fn seats_of(leases: &[Lease]) -> Vec<PathBuf> {
+    leases
+        .iter()
+        .filter_map(|lease| lease.seat.clone())
+        .collect()
 }
 
 fn outcome_of(outcome: Outcome) -> RunOutcome {
@@ -147,92 +150,140 @@ fn errored(line: String) -> Heard {
     })
 }
 
-fn unpacked_summary(summary: String, unpacked: &[String]) -> String {
-    if unpacked.is_empty() {
+fn unkept_summary(summary: String, unkept: &[String]) -> String {
+    if unkept.is_empty() {
         return summary;
     }
-    format!("{summary}; not packed: {}", unpacked.join("; "))
+    format!("{summary}; not kept: {}", unkept.join("; "))
 }
 
-async fn forge(talk: &Talk, log: &Log) -> Result<Forge, String> {
+async fn node(talk: &Talk, connect: &[u16], log: &Log) -> Result<Option<String>, String> {
     let _ = log.line(ASKING);
     let status = talk
         .client
         .status()
         .await
         .map_err(|error| error.to_string())?;
-    let chain = format!("{}-{}", status.network, hex::encode(&status.genesis[..4]));
     let seated = node_client::seating(&talk.client, &talk.key, &status)
         .await
         .map_err(|error| error.to_string())?;
-    Ok(Forge {
-        chain,
-        node: talk.reachable_base.clone(),
-        members: seated
-            .seats
-            .into_iter()
-            .filter_map(|seat| seat.https)
-            .collect(),
-    })
+    let members: Vec<String> = (seated.seats.into_iter())
+        .filter_map(|seat| seat.https)
+        .collect();
+    Ok(reached(&members, connect))
 }
 
-fn machine_of(asked: &Asked, helper: PathBuf) -> Machine {
+fn reached(members: &[String], connect: &[u16]) -> Option<String> {
+    let web = |scheme| match scheme {
+        Scheme::Wss => Some("https"),
+        Scheme::Ws => Some("http"),
+        Scheme::Tcp | Scheme::Tls => None,
+    };
+    members
+        .iter()
+        .filter_map(|address| address.parse::<Endpoint>().ok())
+        .filter(|endpoint| connect.contains(&endpoint.port))
+        .find_map(|endpoint| {
+            Some(format!(
+                "{}://{}",
+                web(endpoint.scheme)?,
+                endpoint.authority()
+            ))
+        })
+}
+
+fn machine_of(asked: &Asked) -> Machine {
     let Asked {
-        root,
-        confined,
+        steps,
         xcode,
+        opened,
         ..
     } = asked;
     Machine {
-        read: confined.read.iter().map(PathBuf::from).collect(),
-        opened: asked.opened.clone(),
-        connect: confined.connect.clone(),
-        toolchains: (confined.toolchains.iter())
+        read: steps.read.iter().map(PathBuf::from).collect(),
+        opened: opened.clone(),
+        connect: steps.connect.clone(),
+        toolchains: (steps.toolchains.iter())
             .map(|(name, path)| (name.clone(), PathBuf::from(path)))
             .collect(),
-        helper,
-        mirrors: backend::mirrors(root),
         xcode: xcode.clone(),
     }
 }
 
-async fn leased(
-    cache: Option<&Arc<Cache>>,
-    requester: u64,
-    caching: &Caching,
-) -> Result<Option<Lease>, String> {
-    let Some(cache) = cache.cloned() else {
-        return Ok(None);
-    };
-    let caching = caching.clone();
-    backend::blocking(move || cache.lease(requester, &caching))
-        .await
-        .map(Some)
+fn written_by_a_step(steps: &Steps, line: usize) -> bool {
+    let uses = steps.steps.iter().flat_map(|step| &step.lines);
+    uses.filter(|used| used.line as usize == line)
+        .any(|used| used.writes)
 }
 
-fn cached(released: Result<Ended, String>) -> String {
+async fn leased(cache: Option<&Arc<Cache>>, steps: &Steps) -> Result<Vec<Lease>, String> {
+    if steps.lines.is_empty() {
+        return Ok(Vec::new());
+    }
+    let cache = cache
+        .cloned()
+        .ok_or("this halo keeps no cache for the run's lines")?;
+    let leasings: Vec<Leasing> = (steps.lines.iter().enumerate())
+        .map(|(index, line)| Leasing {
+            line: line.name.clone(),
+            writes: written_by_a_step(steps, index),
+        })
+        .collect();
+    backend::blocking(move || {
+        let mut leases = Vec::new();
+        for leasing in &leasings {
+            match cache.lease(leasing) {
+                Ok(lease) => leases.push(lease),
+                Err(error) => {
+                    released_unpassed(&cache, leases);
+                    return Err(error);
+                }
+            }
+        }
+        Ok(leases)
+    })
+    .await
+}
+
+fn released_unpassed(cache: &Cache, leases: Vec<Lease>) {
+    let seats = seats_of(&leases);
+    for lease in leases {
+        let _ = cache.release(lease, false);
+    }
+    for seat in seats {
+        let _ = removed(&seat);
+    }
+}
+
+fn cached(line: &str, released: Result<Ended, String>) -> String {
     let ended = match released {
         Ok(ended) => ended,
-        Err(error) => return format!("the cache did not take this run's changes: {error}"),
+        Err(error) => return format!("the cache did not take line {line}: {error}"),
     };
     let said = match ended.released {
         Released::Added(layer) => {
-            format!("the cache keeps this run's changes as its layer {layer:016x}")
+            format!("the cache keeps this run's line {line} as its layer {layer:016x}")
         }
         Released::Unadded(Unadded::Failed) => {
-            "the cache keeps nothing of this run: it did not pass".to_owned()
+            format!("the cache keeps nothing of line {line}: the run did not pass")
         }
         Released::Unadded(Unadded::Reset) => {
-            "the cache keeps nothing of this run: its line emptied past its bound after the run began".to_owned()
+            format!(
+                "the cache keeps nothing of line {line}: it emptied past its bound after the run began"
+            )
         }
         Released::Unadded(Unadded::Read) => {
-            "the cache keeps nothing of this run: it only read its line".to_owned()
+            format!("the cache keeps nothing of line {line}: the run only read it")
         }
         Released::Unadded(Unadded::Beside) => {
-            "the cache keeps nothing of this run: it used a private copy outside the line's stable path".to_owned()
+            format!(
+                "the cache keeps nothing of line {line}: the run used a private copy outside the line's stable path"
+            )
         }
         Released::Unadded(Unadded::Uncloneable) => {
-            "the cache keeps nothing of this run: it left in its cache what a clone cannot carry (a socket, FIFO or device, or a file or folder its owner cannot read)".to_owned()
+            format!(
+                "the cache keeps nothing of line {line}: the run left in it what a clone cannot carry (a socket, FIFO or device, or a file or folder its owner cannot read)"
+            )
         }
     };
     match ended.emptied {
@@ -245,7 +296,6 @@ fn cached(released: Result<Ended, String>) -> String {
 
 fn wrapping<'a>(
     bwrap: Option<&'a Path>,
-    cache: Option<&'a Path>,
     net: Option<(&'a Path, &'a str)>,
     runs: Option<&'a Path>,
 ) -> Result<Wrapping<'a>, String> {
@@ -255,50 +305,86 @@ fn wrapping<'a>(
                 "bwrap is not on this computer's PATH: a confined run starts only inside it",
             )?;
             runs.ok_or("the halo made no cgroup for its runs to enter")?;
-            Ok(Wrapping::Bubblewrap { bwrap, cache, net })
+            Ok(Wrapping::Bubblewrap { bwrap, net })
         }
-        super::System::Mac | super::System::Other => Ok(Wrapping::Bare { cache }),
+        super::System::Mac | super::System::Other => Ok(Wrapping::Bare),
     }
 }
 
-fn seated(leased: &Result<Option<Lease>, String>, dir: &Path) -> (Option<PathBuf>, PathBuf) {
-    let seat = match leased {
-        Ok(Some(lease)) => lease.seat.clone(),
-        Ok(None) | Err(_) => None,
-    };
-    let tree = seat.clone().unwrap_or_else(|| dir.to_path_buf());
-    (seat, tree)
-}
-
-async fn vacated(seat: Option<PathBuf>) {
-    let Some(seat) = seat else {
-        return;
-    };
-    let cleared = backend::blocking(move || removed(&seat)).await;
-    if let Err(error) = cleared {
-        tracing::warn!(
-            target: super::TARGET,
-            event = "run_seat_unremoved",
-            %error,
-            "a run's seat stayed after its run ended, so its line's runs run beside it"
-        );
+async fn vacated(seats: Vec<PathBuf>) {
+    for seat in seats {
+        let cleared = backend::blocking(move || removed(&seat)).await;
+        if let Err(error) = cleared {
+            tracing::warn!(
+                target: super::TARGET,
+                event = "run_seat_unremoved",
+                %error,
+                "a run's seat stayed after its run ended, so its line's runs run beside it"
+            );
+        }
     }
 }
 
-async fn let_go(
-    log: Result<Log, String>,
-    leased: Result<Option<Lease>, String>,
-    seat: Option<PathBuf>,
-    cache: Option<Arc<Cache>>,
-) -> Heard {
+async fn let_go(log: Result<Log, String>, leases: Vec<Lease>, cache: Option<Arc<Cache>>) -> Heard {
     if let Ok(log) = log {
         let _ = log.closed().await;
     }
-    if let (Ok(Some(lease)), Some(cache)) = (leased, cache) {
-        let _ = backend::blocking(move || cache.release(lease, false)).await;
+    let seats = seats_of(&leases);
+    if let Some(cache) = cache {
+        let _ = backend::blocking(move || {
+            leases
+                .into_iter()
+                .for_each(|lease| drop(cache.release(lease, false)));
+            Ok(())
+        })
+        .await;
     }
-    vacated(seat).await;
+    vacated(seats).await;
     Heard::LetGo
+}
+
+struct Launching<'a> {
+    machine: &'a Machine,
+    dir: &'a Path,
+    tree: &'a Path,
+    leases: &'a [Lease],
+    node: Option<&'a str>,
+}
+
+async fn started(
+    asked: &Asked,
+    launching: Launching<'_>,
+    wrapping: Result<Wrapping<'_>, String>,
+) -> Result<Vec<std::process::Command>, String> {
+    let Launching {
+        machine,
+        dir,
+        tree,
+        leases,
+        node,
+    } = launching;
+    let wrapping = wrapping?;
+    let lines: Vec<PathBuf> = leases.iter().map(|lease| lease.cache.clone()).collect();
+    let bound = matches!(wrapping, Wrapping::Bubblewrap { .. });
+    let made = {
+        let (steps, tree, lines) = (asked.steps.clone(), tree.to_path_buf(), lines.clone());
+        backend::blocking(move || backend::made(&tree, &steps, &lines, bound)).await
+    };
+    made.map_err(|why| format!("the run's tree was not made: {why}"))?;
+    if bound {
+        let (root, dir) = (asked.root.clone(), dir.to_path_buf());
+        backend::blocking(move || keep::imaged(&root, &dir)).await?;
+    }
+    backend::placed(tree, &asked.steps.places, &asked.talk).await?;
+    let run = backend::Run {
+        machine,
+        dir,
+        tree,
+        steps: &asked.steps,
+        lines: &lines,
+        node,
+    };
+    backend::launched(&run, &wrapping, wrap::inner)
 }
 
 async fn finished(
@@ -311,52 +397,32 @@ async fn finished(
         talk,
         root,
         cache,
-        confined,
+        steps,
         ..
     } = asked;
-    let name = &confined.name;
-    let read = serde_json::from_slice(&confined.workload).map_err(|error| error.to_string());
-    let workload = match read.and_then(|asked| Workload::read(&asked)) {
-        Ok(workload) => workload,
-        Err(why) => return errored(format!("the run does not read: {why}")),
-    };
     if let Err(error) = super::group::private_root(root) {
         return errored(format!("the run's folder is not private: {error}"));
     }
-    let helper = match backend::helper(root, name) {
-        Ok(helper) => helper,
-        Err(why) => return errored(format!("the node keeps no git-remote-duck: {why}")),
-    };
-    let machine = machine_of(asked, helper);
-    if let Some(why) = backend::refuses(&workload, &machine.toolchains) {
-        return errored(why);
+    let machine = machine_of(asked);
+    if let Err(why) = backend::checked(steps, &machine) {
+        return errored(format!("the run does not read: {why}"));
     }
     let dir = folder(asked);
     let log = match backend::opened(&dir).await {
         Ok(log) => log,
         Err(why) => return errored(format!("the run's log was not opened: {why}")),
     };
-    let forge = match forge(talk, &log).await {
-        Ok(forge) => forge,
+    let connect = machine.connect.clone().unwrap_or_default();
+    let node = match node(talk, &connect, &log).await {
+        Ok(node) => node,
         Err(why) => {
             let _ = log.closed().await;
             return errored(format!("the node did not answer: {why}"));
         }
     };
-    let leased = leased(cache.as_ref(), confined.requester, &workload.caching).await;
-    let (seat, tree) = seated(&leased, &dir);
-    let made = {
-        let tree = tree.clone();
-        backend::blocking(move || backend::made(&tree)).await
-    };
+    let leased = leased(cache.as_ref(), steps).await;
+    let tree = tree_of(leased.as_deref().unwrap_or_default(), &dir);
     let (bwrap, pasta) = (backend::on_path("bwrap"), backend::on_path("pasta"));
-    let made = match (made, &bwrap) {
-        (Ok(()), Some(_)) => {
-            let (root, tree) = (asked.root.clone(), tree.clone());
-            backend::blocking(move || keep::imaged(&root, &tree)).await
-        }
-        (made, _) => made,
-    };
     let resolv = pasta.as_ref().map(|_| {
         wrap::resolv().unwrap_or_else(|why| {
             let said =
@@ -365,28 +431,30 @@ async fn finished(
             wrap::unresolved(&said)
         })
     });
-    let started = match (&leased, made) {
-        (Ok(lease), Ok(())) => {
-            let lent = lease.as_ref().map(|lease| lease.cache.as_path());
-            let net = pasta.as_deref().zip(resolv.as_deref());
-            match wrapping(bwrap.as_deref(), lent, net, asked.runs.as_deref()) {
-                Ok(wrapping) => {
-                    backend::start(&machine, &tree, &workload, talk, &forge, &log, wrapping).await
-                }
-                Err(why) => Err(why),
-            }
+    let net = pasta.as_deref().zip(resolv.as_deref());
+    let launching = match &leased {
+        Ok(leases) => {
+            let launching = Launching {
+                machine: &machine,
+                dir: &dir,
+                tree: &tree,
+                leases,
+                node: node.as_deref(),
+            };
+            let wrapping = wrapping(bwrap.as_deref(), net, asked.runs.as_deref());
+            started(asked, launching, wrapping).await
         }
-        (Ok(_), Err(why)) => Err(format!("the run's tree was not made: {why}")),
-        (Err(error), _) => Err(error.clone()),
+        Err(error) => Err(error.clone()),
     };
     drop(placing);
-    let launched = started.and_then(|command| {
-        recorded(&dir, confined, &leased)?;
-        Ok(command)
+    let leases = leased.unwrap_or_default();
+    let launched = launching.and_then(|commands| {
+        recorded(&dir, steps, &leases)?;
+        Ok(commands)
     });
     let first_closed = log.closed().await;
     let runs = asked.runs.as_deref();
-    let launch = |command| keep::launched(&dir, &command, &keep::Keeping::Run, runs);
+    let launch = |commands: Vec<std::process::Command>| keep::launched(&dir, &commands, runs);
     let waited = match launched.and_then(launch) {
         Ok(()) => {
             let _ = heard.send(Heard::Phase(Phase::Running));
@@ -398,31 +466,26 @@ async fn finished(
             (End::Unwaited(why), decide::unstarted(stop.try_recv()))
         }
     };
-    let held = Held { leased, seat, tree };
-    kept_end(asked, heard, &workload, waited, held, first_closed).await
+    let held = Held { leases, tree };
+    kept_end(asked, heard, waited, held, first_closed).await
 }
 
 struct Held {
-    leased: Result<Option<Lease>, String>,
-    seat: Option<PathBuf>,
+    leases: Vec<Lease>,
     tree: PathBuf,
 }
 
 async fn kept_end(
     asked: &Asked,
     heard: &watch::Sender<Heard>,
-    workload: &Workload,
     (end, ending): (End, Ending),
     held: Held,
     first_closed: Result<(), String>,
 ) -> Heard {
     let Asked {
-        talk,
-        cache,
-        confined,
-        ..
+        talk, cache, steps, ..
     } = asked;
-    let Held { leased, seat, tree } = held;
+    let Held { leases, tree } = held;
     let dir = folder(asked);
     let log = Log::appended(&dir.join("log"))
         .map_err(|error| format!("the run's log did not open again: {error}"));
@@ -430,17 +493,25 @@ async fn kept_end(
         let _ = log.line(why);
     }
     match ending {
-        Ending::Dropped => return let_go(log, leased, seat, cache.clone()).await,
+        Ending::Dropped => return let_go(log, leases, cache.clone()).await,
         Ending::Running | Ending::Stopped => {}
     }
     let _ = heard.send(Heard::Phase(Phase::Keeping));
     let (mut outcome, exit_code, line) = decide::ended(&end, ending);
-    if let (Ok(Some(lease)), Some(cache)) = (leased, cache.clone()) {
+    let seats = seats_of(&leases);
+    if let Some(cache) = cache.clone() {
         let passed = outcome == Outcome::Passed;
-        let released = backend::blocking(move || cache.release(lease, passed)).await;
-        let said = cached(released);
-        if let Ok(log) = &log {
-            let _ = log.line(&said);
+        let names: Vec<String> = (steps.lines.iter()).map(|line| line.name.clone()).collect();
+        let released = backend::blocking(move || {
+            let released = leases.into_iter().map(|lease| cache.release(lease, passed));
+            Ok(names.into_iter().zip(released).collect::<Vec<_>>())
+        })
+        .await
+        .unwrap_or_default();
+        for (name, released) in released {
+            if let Ok(log) = &log {
+                let _ = log.line(&cached(&name, released));
+            }
         }
     }
     let closed = match log {
@@ -451,22 +522,13 @@ async fn kept_end(
         Ok(()) => line,
         Err(why) => format!("{line}; {why}"),
     };
-    let listed = tree.clone();
-    let (packs, mut unpacked) = backend::blocking(move || Ok(backend::packs(&listed)))
-        .await
-        .unwrap_or_else(|error| (Vec::new(), vec![error]));
-    let outputs = match &workload.outputs {
-        Outputs::Files => Vec::new(),
-        Outputs::Blobs { kind } => {
-            match kept_through(&talk.heads, || out::outputs(talk, &tree, kind)).await {
-                Ok(named) => named,
-                Err(error) => {
-                    let why = Unsaid::why(error);
-                    unpacked.push(format!("the outputs were not put: {why}"));
-                    outcome = decide::unkept(outcome);
-                    Vec::new()
-                }
-            }
+    let mut unkept = Vec::new();
+    let outputs = match kept_through(&talk.heads, || out::outputs(talk, &tree, &steps.keep)).await {
+        Ok(named) => named,
+        Err(error) => {
+            unkept.push(format!("the outputs were not put: {}", Unsaid::why(error)));
+            outcome = decide::unkept(outcome);
+            Vec::new()
         }
     };
     let log = dir.join("log");
@@ -477,44 +539,29 @@ async fn kept_end(
     })
     .await
     .unwrap_or_else(|error| format!("the log's last lines were not read: {error}"));
-    let with_out = workload.outputs == Outputs::Files;
-    let written = kept_through(&talk.heads, || {
-        out::written(
-            talk,
-            &dir,
-            &tree,
-            &workload.keep,
-            &confined.packs,
-            packs.clone(),
-            with_out,
-        )
-    })
-    .await;
-    vacated(seat).await;
+    let written = kept_through(&talk.heads, || out::written(talk, &dir, &tree, &steps.keep)).await;
+    vacated(seats).await;
     match written {
-        Ok((files, refused)) => {
-            unpacked.extend(refused);
-            Heard::Kept(KeptFiles {
-                outcome: outcome_of(outcome),
-                exit_code,
-                line: unpacked_summary(line, &unpacked),
-                tail,
-                files,
-                outputs,
-                unpacked,
-            })
-        }
+        Ok(files) => Heard::Kept(KeptFiles {
+            outcome: outcome_of(outcome),
+            exit_code,
+            line: unkept_summary(line, &unkept),
+            tail,
+            files,
+            outputs,
+            unpacked: Vec::new(),
+        }),
         Err(error) => Heard::Kept(KeptFiles {
             outcome: outcome_of(decide::unkept(outcome)),
             exit_code,
             line: format!(
-                "{line}; its log and out were not kept: {}",
+                "{line}; its log and kept folders were not kept: {}",
                 Unsaid::why(error)
             ),
             tail,
             files: Vec::new(),
             outputs,
-            unpacked,
+            unpacked: Vec::new(),
         }),
     }
 }
@@ -577,59 +624,30 @@ mod tests {
         assert_eq!(gone, Err(Unsaid::Unreached("away".into())));
     }
 
-    fn asked(root: &Path, name: &str, workload: &[u8]) -> Asked {
+    fn asked(root: &Path, name: &str) -> Asked {
         Asked {
             talk: Talk {
                 client: node_client::Client::new("http://127.0.0.1:9"),
-                reachable_base: String::new(),
                 key: PrivateKey::from_seed(0),
                 placing: None,
                 heads: watch::channel(None).1,
             },
             root: root.to_path_buf(),
             cache: None,
-            confined: Confined {
+            steps: Steps {
                 name: name.into(),
-                requester: 1,
-                workload: workload.to_vec(),
                 read: Vec::new(),
                 toolchains: Vec::new(),
                 connect: None,
-                packs: String::new(),
+                lines: Vec::new(),
+                places: Vec::new(),
+                steps: Vec::new(),
+                keep: Vec::new(),
             },
             opened: Vec::new(),
             xcode: None,
             runs: None,
         }
-    }
-
-    #[test]
-    fn runs_of_one_line_see_one_tree_in_turn_and_runs_side_by_side_their_own() {
-        let root = tempfile::tempdir().unwrap();
-        let cache = Cache::copying(&root.path().join("cache"), &[]).unwrap();
-        let seen = |leased: &Result<Option<Lease>, String>, name: &str| {
-            let (_, tree) = seated(leased, &root.path().join("runs").join(name));
-            let lent = leased.as_ref().ok().and_then(Option::as_ref);
-            let lent = lent.map(|lease| lease.cache.as_path());
-            let runs = Some(Path::new("/c/runs/cgroup.procs"));
-            let wrapped = wrapping(Some(Path::new("/usr/bin/bwrap")), lent, None, runs).unwrap();
-            (wrapped.seen_at(&tree), wrapped.cache_at(&tree), tree)
-        };
-        let first = cache.lease(7, &Caching::Requesters).map(Some);
-        let beside = cache.lease(7, &Caching::Requesters).map(Some);
-        let (seen_first, cache_first, tree_first) = seen(&first, "1-1");
-        let (.., tree_beside) = seen(&beside, "2-1");
-        assert_ne!(tree_first, tree_beside, "side by side");
-        for leased in [beside, first] {
-            let (seat, _) = seated(&leased, root.path());
-            cache.release(leased.unwrap().unwrap(), true).unwrap();
-            if let Some(seat) = seat {
-                removed(&seat).unwrap();
-            }
-        }
-        let next = cache.lease(7, &Caching::Requesters).map(Some);
-        let (seen_next, cache_next, _) = seen(&next, "3-1");
-        assert_eq!((seen_next, cache_next), (seen_first, cache_first));
     }
 
     #[tokio::test]
@@ -642,7 +660,7 @@ mod tests {
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
         let (said, heard) = watch::channel(Heard::Phase(Phase::Placing));
         let (_stop, stopped) = oneshot::channel();
-        driven(asked(root.path(), "run", b"unread"), said, stopped).await;
+        driven(asked(root.path(), "run"), said, stopped).await;
         let outcome = match &*heard.borrow() {
             Heard::Kept(kept) => Some(kept.outcome),
             Heard::Phase(_) | Heard::LetGo => None,
@@ -656,7 +674,7 @@ mod tests {
     async fn a_runs_inputs_stay_held_until_its_placing_ends_and_no_longer() {
         let root = tempfile::tempdir().unwrap();
         let reads = Arc::new(super::super::super::retain::Reads::default());
-        let mut asked = asked(root.path(), "run", b"unread");
+        let mut asked = asked(root.path(), "run");
         asked.talk.placing = Some(reads.begin(9));
         assert_eq!(reads.lowest(), Some(9));
         let (said, _heard) = watch::channel(Heard::Phase(Phase::Placing));
@@ -669,14 +687,14 @@ mod tests {
     async fn a_run_whose_node_has_not_answered_has_said_in_its_log_what_it_asks() {
         let root = tempfile::tempdir().unwrap();
         let at = root.path().join("node");
-        let node = tokio::net::UnixListener::bind(&at).unwrap();
-        let mut asked = asked(root.path(), "run", b"unread");
+        let listener = tokio::net::UnixListener::bind(&at).unwrap();
+        let mut asked = asked(root.path(), "run");
         asked.talk.client = node_client::Client::over_unix(at).unwrap();
         let dir = folder(&asked);
         let log = backend::opened(&dir).await.unwrap();
         let reached = tokio::select! {
-            _ = forge(&asked.talk, &log) => unreachable!("the node never answers"),
-            reached = node.accept() => reached.unwrap(),
+            _ = node(&asked.talk, &[], &log) => unreachable!("the node never answers"),
+            reached = listener.accept() => reached.unwrap(),
         };
         log.closed().await.unwrap();
         let said = std::fs::read_to_string(dir.join("log")).unwrap();

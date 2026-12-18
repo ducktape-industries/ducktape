@@ -105,7 +105,6 @@ pub async fn serve<E: commonware_runtime::Metrics>(
     web: node_home::Web,
 ) -> Result<()> {
     let key = workspace.identity()?;
-    let reachable_base = reachable_base(http.local_addr()?);
     let [member, attached] = mesh::tunnels(workspace.dir())?;
     let client = member.client()?.asking_as(key.clone());
     let light = workspace
@@ -166,7 +165,6 @@ pub async fn serve<E: commonware_runtime::Metrics>(
         placed::Host::new(
             placed::NodeApi {
                 client: client.clone(),
-                reachable_base,
             },
             light,
             key,

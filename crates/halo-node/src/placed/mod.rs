@@ -59,7 +59,6 @@ const LOGS: &str = "process-logs";
 
 pub(crate) struct NodeApi {
     pub(crate) client: Client,
-    pub(crate) reachable_base: String,
 }
 
 pub(crate) struct Host {
@@ -180,7 +179,6 @@ impl Host {
         let accepts = grants_served(accepts, &ready, &desktop);
         let served = Served {
             client: api.client,
-            reachable_base: api.reachable_base,
             key,
             network,
             runtime: Runtime::with_trap_frames(Limits {

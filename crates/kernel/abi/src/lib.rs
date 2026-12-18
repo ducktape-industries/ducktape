@@ -1028,6 +1028,9 @@ pub mod role {
         pub const HTTP_NEXT: &str = "http.next";
         pub const SECRETS: &str = "secrets";
         pub const PROCESS: &str = "process";
+        /// Answers the tags of the `ProcessAsk` variants this halo takes, a borsh `Vec<u8>` in
+        /// ascending order; granted to every placement.
+        pub const PROCESS_TAKES: &str = "process.takes";
         pub const WORKDIR: &str = "workdir";
         pub const SUBMIT: &str = "submit";
         pub const LAND: &str = "land";
@@ -1487,6 +1490,89 @@ pub mod role {
                 ask: String,
                 kind: String,
             } = 19,
+            /// A confined run of steps in one work tree, answered as `Confined` is.
+            Steps(Steps) = 20,
+        }
+
+        /// A confined run in the placement's folder: its files placed in its tree, its steps run
+        /// in turn while each passes, then the folders it names kept beside its log.
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        pub struct Steps {
+            pub name: String,
+            pub read: Vec<String>,
+            pub toolchains: Vec<(String, String)>,
+            pub connect: Option<Vec<u16>>,
+            pub lines: Vec<Line>,
+            pub places: Vec<Place>,
+            pub steps: Vec<Step>,
+            pub keep: Vec<Keep>,
+        }
+
+        /// A cache line the run leases by its name, seen at `at` in the tree by the steps that
+        /// name it; where a machine lends lines in place, the tree sits at its first line's seat.
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        pub struct Line {
+            pub name: String,
+            pub at: String,
+        }
+
+        /// A file placed at `path` in the tree before the first step.
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        pub struct Place {
+            pub path: String,
+            pub content: Content,
+            pub exec: bool,
+        }
+
+        /// A placed file's bytes.
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        #[borsh(use_discriminant = true)]
+        #[repr(u8)]
+        pub enum Content {
+            /// One blob's bytes.
+            Blob(BlobId) = 0,
+            /// Chunk blobs' bytes joined in order.
+            Chunks(Vec<BlobId>) = 1,
+            /// These bytes.
+            Bytes(Vec<u8>) = 2,
+        }
+
+        /// One command run in the tree: it sees only the lines it names, and the halo's own
+        /// program under each name it lends, on its PATH. Its env holds TREE (the tree's path),
+        /// DUCKTAPE_NODE (the node the run reaches) and its own, `${TREE}` in a value read as TREE.
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        pub struct Step {
+            pub argv: Vec<String>,
+            pub env: Vec<(String, String)>,
+            pub workdir: Option<String>,
+            pub toolchain: Option<String>,
+            pub lines: Vec<LineUse>,
+            pub lend: Vec<String>,
+        }
+
+        /// A line of the run a step sees, by its place in `Steps::lines`.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        pub struct LineUse {
+            pub line: u32,
+            pub writes: bool,
+        }
+
+        /// A folder of the tree kept at the run's end, named by its path in the tree.
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        pub struct Keep {
+            pub folder: String,
+            pub kept: KeptAs,
+        }
+
+        /// How a kept folder's files come back.
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        #[borsh(use_discriminant = true)]
+        #[repr(u8)]
+        pub enum KeptAs {
+            /// Each file as its chunks, in `KeptFiles::files` by its path in the tree.
+            Files = 0,
+            /// Each file as one blob of this kind, in `KeptFiles::outputs` by its path in the tree.
+            Blobs { kind: String } = 1,
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]

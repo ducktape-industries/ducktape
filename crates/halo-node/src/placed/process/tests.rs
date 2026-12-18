@@ -28,7 +28,6 @@ fn confining(placement: PlacementId) -> (Arc<Confining>, oneshot::Receiver<Endin
 fn talk() -> Talk {
     Talk {
         client: node_client::Client::new("http://127.0.0.1:9"),
-        reachable_base: String::new(),
         key: PrivateKey::from_seed(0),
         placing: None,
         heads: tokio::sync::watch::channel(None).1,
@@ -38,16 +37,17 @@ fn talk() -> Talk {
 fn run_kept_at(runs: &Path, name: &str) -> PathBuf {
     let folder = runs.join(name);
     std::fs::create_dir_all(&folder).unwrap();
-    let confined = Confined {
+    let steps = Steps {
         name: name.into(),
-        requester: 1,
-        workload: Vec::new(),
         read: Vec::new(),
         toolchains: Vec::new(),
         connect: None,
-        packs: String::new(),
+        lines: Vec::new(),
+        places: Vec::new(),
+        steps: Vec::new(),
+        keep: Vec::new(),
     };
-    confined_run::recorded(&folder, &confined, &Ok(None)).unwrap();
+    confined_run::recorded(&folder, &steps, &[]).unwrap();
     folder
 }
 
@@ -76,7 +76,7 @@ fn command_kept(
     let mut run = std::process::Command::new(argv[0]);
     run.args(&argv[1..]);
     std::thread::spawn(move || {
-        let _ = keep::kept(&folder, &Keeping::Answered, run, handed, None);
+        let _ = keep::kept(&folder, &Keeping::Answered, vec![run], handed, None);
     })
 }
 
@@ -441,7 +441,7 @@ async fn a_command_found_again_hears_the_ask_left_in_its_asks_folder() {
     run.arg("100000");
     let kept_at = folder.clone();
     let keeper = std::thread::spawn(move || {
-        let _ = keep::kept(&kept_at, &Keeping::Answered, run, handed, None);
+        let _ = keep::kept(&kept_at, &Keeping::Answered, vec![run], handed, None);
     });
     let processes = Processes::new(ready());
     processes
@@ -457,4 +457,93 @@ async fn a_command_found_again_hears_the_ask_left_in_its_asks_folder() {
     let stopped = processes.stop("workspace", 8, None).await.unwrap();
     assert!(stopped.stopped);
     keeper.join().unwrap();
+}
+
+#[test]
+fn process_takes_names_each_ask_this_halo_answers_and_not_the_retired_confined_one() {
+    let scope = || Scope {
+        folder: "21".into(),
+        opened: Vec::new(),
+    };
+    let argv = || vec!["sh".to_owned()];
+    let asks = [
+        ProcessAsk::Run { argv: argv() },
+        ProcessAsk::Start {
+            argv: argv(),
+            background: false,
+        },
+        ProcessAsk::Next {
+            id: 1,
+            every_ms: None,
+        },
+        ProcessAsk::Stop { id: 1 },
+        ProcessAsk::NextFiles {
+            id: 1,
+            every_ms: None,
+        },
+        ProcessAsk::RunWithin {
+            scope: scope(),
+            argv: argv(),
+        },
+        ProcessAsk::StartWithin {
+            scope: scope(),
+            argv: argv(),
+            background: false,
+        },
+        ProcessAsk::NextWithin {
+            scope: scope(),
+            id: 1,
+            every_ms: None,
+        },
+        ProcessAsk::StopWithin {
+            scope: scope(),
+            id: 1,
+        },
+        ProcessAsk::Held { name: "a".into() },
+        ProcessAsk::StartKept {
+            name: "a".into(),
+            scope: None,
+            argv: argv(),
+            background: false,
+        },
+        ProcessAsk::StartAsking {
+            name: "a".into(),
+            scope: None,
+            argv: argv(),
+        },
+        ProcessAsk::Answer {
+            scope: None,
+            id: 1,
+            ask: "a".into(),
+            answer: Vec::new(),
+        },
+        ProcessAsk::PutAsked {
+            scope: None,
+            id: 1,
+            ask: "a".into(),
+            kind: "a".into(),
+        },
+        ProcessAsk::Steps(Steps {
+            name: "a".into(),
+            read: Vec::new(),
+            toolchains: Vec::new(),
+            connect: None,
+            lines: Vec::new(),
+            places: Vec::new(),
+            steps: Vec::new(),
+            keep: Vec::new(),
+        }),
+    ];
+    let tags: Vec<u8> = asks.iter().map(|ask| abi::encode(ask)[0]).collect();
+    assert_eq!(tags, TAKES);
+    let confined = abi::role::halo::Confined {
+        name: "a".into(),
+        requester: 1,
+        workload: Vec::new(),
+        read: Vec::new(),
+        toolchains: Vec::new(),
+        connect: None,
+        packs: String::new(),
+    };
+    assert!(!TAKES.contains(&abi::encode(&ProcessAsk::Confined(confined))[0]));
 }

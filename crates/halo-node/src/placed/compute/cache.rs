@@ -40,8 +40,7 @@ struct Line {
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct LineKey {
-    requester: u64,
-    line: Option<String>,
+    line: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,12 +56,11 @@ impl Lending {
     };
 }
 
-/// Which line a run leases: its requester's own, or one its requester names, which the run only
-/// reads when `writes` is false.
+/// The line a run leases by its name, which the run only reads when `writes` is false.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Caching {
-    Requesters,
-    Line { name: String, writes: bool },
+pub struct Leasing {
+    pub line: String,
+    pub writes: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,7 +105,7 @@ enum Lent {
     Beside,
 }
 
-/// What a run's end left in its requester's line.
+/// What a run's end left in its line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Released {
     /// The run's folder is the line's layer, by this number.
@@ -334,40 +332,14 @@ impl Line {
 
 impl LineKey {
     fn dir_name(&self) -> String {
-        match &self.line {
-            None => self.requester.to_string(),
-            Some(name) => {
-                let digest = hex::encode(Sha256::digest(name.as_bytes()));
-                format!("{}-{digest}", self.requester)
-            }
-        }
+        hex::encode(Sha256::digest(self.line.as_bytes()))
     }
 
     fn of_dir(dir: &str, manifest: &Manifest) -> Option<LineKey> {
-        let requester = dir.split_once('-').map_or(dir, |(requester, _)| requester);
         let key = LineKey {
-            requester: requester.parse().ok()?,
-            line: manifest.line.clone(),
+            line: manifest.line.clone()?,
         };
         (key.dir_name() == dir).then_some(key)
-    }
-}
-
-impl Caching {
-    fn leased_as(&self, requester: u64) -> (LineKey, bool) {
-        match self {
-            Caching::Requesters => (
-                LineKey {
-                    requester,
-                    line: None,
-                },
-                true,
-            ),
-            Caching::Line { name, writes } => {
-                let line = Some(name.clone());
-                (LineKey { requester, line }, *writes)
-            }
-        }
     }
 }
 
@@ -430,7 +402,7 @@ impl Cache {
         for lease in held {
             let line = lines.entry(lease.line.clone()).or_insert_with(|| {
                 let mut line = Line::empty(lines_at.join(lease.line.dir_name()));
-                line.manifest.line = lease.line.line.clone();
+                line.manifest.line = Some(lease.line.line.clone());
                 Arc::new(Mutex::new(line))
             });
             line.lock().map_err(poisoned)?.leases += 1;
@@ -449,7 +421,7 @@ impl Cache {
         let dir = self.root.join(LINES).join(key.dir_name());
         let line = lines.entry(key.clone()).or_insert_with(|| {
             let mut line = Line::empty(dir);
-            line.manifest.line = key.line.clone();
+            line.manifest.line = Some(key.line.clone());
             Arc::new(Mutex::new(line))
         });
         Ok(line.clone())
@@ -459,17 +431,19 @@ impl Cache {
         self.root.join(RUNS).join(named(number))
     }
 
-    pub fn lease(&self, requester: u64, caching: &Caching) -> Result<Lease, String> {
-        self.leased_with(requester, caching, || free_on_disk(&self.root))
+    pub fn lease(&self, leasing: &Leasing) -> Result<Lease, String> {
+        self.leased_with(leasing, || free_on_disk(&self.root))
     }
 
     fn leased_with(
         &self,
-        requester: u64,
-        caching: &Caching,
+        leasing: &Leasing,
         free: impl FnOnce() -> Result<u64, String>,
     ) -> Result<Lease, String> {
-        let (key, writes) = caching.leased_as(requester);
+        let key = LineKey {
+            line: leasing.line.clone(),
+        };
+        let writes = leasing.writes;
         let line = self.line(&key)?;
         let number = self.runs_leased.fetch_add(1, Ordering::Relaxed);
         let run = self.run_dir(number);

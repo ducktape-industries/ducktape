@@ -1,15 +1,25 @@
-//! Each run starts in bubblewrap under its keeper, which `halo enter` put in its runs' cgroup, in
-//! namespaces of its own that see only the asked read paths, its work, out, tmp and cache and its
-//! keeper's program at one path whatever the run; `halo confine` inside sets Landlock and seccomp.
+//! Each step of a run starts in bubblewrap under its keeper, which `halo enter` put in its runs'
+//! cgroup, in namespaces that see only the asked read paths, its tree, the lines the step names and
+//! its keeper's program at one path whatever the run; `halo confine` inside sets Landlock and seccomp.
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub struct Mounts<'a> {
     pub dir: &'a Path,
+    pub tree: &'a Path,
     pub at: &'a Path,
-    pub cache: Option<&'a Path>,
+    pub lines: &'a [Seen],
+    pub lent: &'a [String],
     pub net: Option<Net<'a>>,
+}
+
+/// A host folder a step sees at `at` in its namespaces, written only where `writes`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Seen {
+    pub from: PathBuf,
+    pub at: PathBuf,
+    pub writes: bool,
 }
 
 pub struct Net<'a> {
@@ -19,11 +29,11 @@ pub struct Net<'a> {
     pub gid: u32,
 }
 
-const BOUND: [&str; 3] = ["work", "out", "tmp"];
-
-const BIN: &str = "bin";
+const HALO_SEEN: &str = "/halo";
 
 const HALO: &str = "halo";
+
+const LENT: &str = "lent";
 
 const UNSHARED: [&str; 10] = [
     "--unshare-user",
@@ -149,8 +159,12 @@ fn ports(range: &str) -> Option<std::ops::RangeInclusive<u16>> {
     (low <= high).then_some(low..=high)
 }
 
-pub fn helper_seen(at: &Path) -> PathBuf {
-    at.join(BIN).join(super::backend::GIT_REMOTE)
+fn halo_seen() -> PathBuf {
+    Path::new(HALO_SEEN).join(HALO)
+}
+
+pub fn lent_seen() -> PathBuf {
+    Path::new(HALO_SEEN).join(LENT)
 }
 
 fn own_mount(path: &Path) -> bool {
@@ -179,7 +193,7 @@ pub fn env_file(at: &Path, env: &[(String, OsString)]) -> Result<(), String> {
     file.write_all(&bytes).map_err(said)
 }
 
-fn env_read(at: &Path) -> Result<Vec<(OsString, OsString)>, String> {
+pub(super) fn env_read(at: &Path) -> Result<Vec<(OsString, OsString)>, String> {
     use std::os::unix::ffi::OsStrExt as _;
     let bytes =
         std::fs::read(at).map_err(|error| format!("{} is not read: {error}", at.display()))?;
@@ -211,7 +225,7 @@ pub fn wrapped(
     args: &[String],
 ) -> Result<Command, String> {
     let shown = mounts.dir.join(super::keep::IMAGE);
-    let halo = mounts.at.join(BIN).join(HALO);
+    let halo = halo_seen();
     let mut command = bwrapped(bwrap, mounts.net.as_ref().map(|net| net.pasta));
     command.env_clear().current_dir("/");
     command.args(UNSHARED);
@@ -234,23 +248,21 @@ pub fn wrapped(
         resolv_read = Some(at);
     }
     command.arg("--ro-bind").arg(&shown).arg(&halo);
-    command
-        .arg("--ro-bind")
-        .arg(&shown)
-        .arg(helper_seen(mounts.at));
-    command.arg("--ro-bind").arg(env).arg(env);
-    for part in BOUND {
+    for name in mounts.lent {
         command
-            .arg("--bind")
-            .arg(mounts.dir.join(part))
-            .arg(mounts.at.join(part));
+            .arg("--ro-bind")
+            .arg(&shown)
+            .arg(lent_seen().join(name));
     }
-    let own = mounts.dir.join("cache");
-    let cache = mounts.cache.unwrap_or(&own);
-    command
-        .arg("--bind")
-        .arg(cache)
-        .arg(mounts.at.join("cache"));
+    command.arg("--ro-bind").arg(env).arg(env);
+    command.arg("--bind").arg(mounts.tree).arg(mounts.at);
+    for line in mounts.lines {
+        let bind = match line.writes {
+            true => "--bind",
+            false => "--ro-bind",
+        };
+        command.arg(bind).arg(&line.from).arg(&line.at);
+    }
     command.arg("--chdir").arg(cwd).arg("--").arg(&halo);
     command.arg("confine");
     let read = rules
@@ -417,10 +429,24 @@ mod tests {
                 listen: false,
             },
         };
+        let lines = [
+            Seen {
+                from: "/c/runs/r/upper".into(),
+                at: "/w/run/cache".into(),
+                writes: true,
+            },
+            Seen {
+                from: "/c/runs/g/upper".into(),
+                at: "/w/run/git".into(),
+                writes: false,
+            },
+        ];
         let mounts = Mounts {
             dir: Path::new("/w/r-1"),
+            tree: Path::new("/w/r-1/tree"),
             at: Path::new("/w/run"),
-            cache: Some(Path::new("/c/runs/r/upper")),
+            lines: &lines,
+            lent: &["git-remote-duck".to_owned()],
             net: None,
         };
         let args = ["-c".to_owned(), "make".to_owned()];
@@ -445,9 +471,7 @@ mod tests {
         assert_eq!(
             bound(&args),
             [
-                ["/w/r-1/work", "/w/run/work"],
-                ["/w/r-1/out", "/w/run/out"],
-                ["/w/r-1/tmp", "/w/run/tmp"],
+                ["/w/r-1/tree", "/w/run"],
                 ["/c/runs/r/upper", "/w/run/cache"],
             ]
         );
@@ -461,16 +485,19 @@ mod tests {
         assert!(!args.iter().any(|arg| arg == "--listen"), "{args:?}");
         assert!(after(&args, "--uid").is_empty());
         assert!(after(&args, "--ro-bind").contains(&"/w/r-1/env"));
+        let read_only =
+            (args.windows(3)).any(|bind| bind == ["--ro-bind", "/c/runs/g/upper", "/w/run/git"]);
+        assert!(read_only, "{args:?}");
         assert_eq!(after(&args, "--env"), ["/w/r-1/env"]);
         let tail = &args[args.len() - 3..];
         assert_eq!(tail, ["/usr/bin/sh", "-c", "make"]);
         let confine = args.iter().position(|arg| arg == "confine").unwrap();
         assert_eq!(args[confine - 2], "--");
-        assert_eq!(args[confine - 1], "/w/run/bin/halo");
+        assert_eq!(args[confine - 1], "/halo/halo");
         let shown =
             (args.windows(3)).filter(|bind| bind[0] == "--ro-bind" && bind[1] == "/w/r-1/image");
         let seen: Vec<&str> = shown.map(|bind| bind[2].as_str()).collect();
-        assert_eq!(seen, ["/w/run/bin/halo", "/w/run/bin/git-remote-duck"]);
+        assert_eq!(seen, ["/halo/halo", "/halo/lent/git-remote-duck"]);
     }
 
     #[test]
@@ -486,8 +513,10 @@ mod tests {
         };
         let mounts = Mounts {
             dir: Path::new("/w/r-1"),
+            tree: Path::new("/w/r-1/tree"),
             at: Path::new("/w/run"),
-            cache: None,
+            lines: &[],
+            lent: &[],
             net: None,
         };
         let command = wrapped(
@@ -519,8 +548,10 @@ mod tests {
         };
         let mounts = Mounts {
             dir: Path::new("/w/r-1"),
+            tree: Path::new("/w/r-1/tree"),
             at: Path::new("/w/run"),
-            cache: None,
+            lines: &[],
+            lent: &[],
             net: None,
         };
         let command = wrapped(
@@ -543,8 +574,10 @@ mod tests {
     fn a_run_with_its_own_network_starts_under_pasta_that_forwards_nothing_and_carries_no_udp() {
         let mounts = Mounts {
             dir: Path::new("/w/r-1"),
+            tree: Path::new("/w/r-1/tree"),
             at: Path::new("/w/run"),
-            cache: None,
+            lines: &[],
+            lent: &[],
             net: Some(Net {
                 pasta: Path::new("/usr/bin/pasta"),
                 resolv: Path::new("/w/r-1/resolv.conf"),
@@ -633,7 +666,7 @@ mod tests {
     }
 
     #[test]
-    fn a_run_with_no_cache_line_sees_its_own_cache_folder_where_a_cached_run_sees_its_clone() {
+    fn a_step_that_names_no_line_sees_its_tree_alone() {
         let rules = sandbox::Rules {
             read: Vec::new(),
             write: Vec::new(),
@@ -641,8 +674,10 @@ mod tests {
         };
         let mounts = Mounts {
             dir: Path::new("/w/r-1"),
+            tree: Path::new("/w/r-1/tree"),
             at: Path::new("/w/run"),
-            cache: None,
+            lines: &[],
+            lent: &[],
             net: None,
         };
         let command = wrapped(
@@ -656,10 +691,7 @@ mod tests {
         )
         .unwrap();
         let args = texts(&command);
-        assert!(
-            bound(&args).contains(&["/w/r-1/cache", "/w/run/cache"]),
-            "{args:?}"
-        );
+        assert_eq!(bound(&args), [["/w/r-1/tree", "/w/run"]], "{args:?}");
         assert!(
             !args.iter().any(|arg| arg.starts_with("--overlay")),
             "{args:?}"

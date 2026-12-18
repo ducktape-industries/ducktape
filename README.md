@@ -925,7 +925,8 @@ anywhere; or, for an ask that names a `Scope`, commands the sandbox confines to
 the scope's own folder under the placement's, which they write, the computer's
 system folders and each path the scope opens, read-only or writable, on the
 computer's own network (Seatbelt included); its workdir asks answered by a child of the halo's own program under the same
-rules, and a run it starts read and stopped only within that scope). Every placement may read its own `Placement` and ask for a proof at
+rules, and a run it starts read and stopped only within that scope). Every placement may read its own `Placement` and the `process` asks its
+halo takes (`process.takes`, their tags in ascending order), ask for a proof at
 its run's close (`prove`), read blobs by id in one ask of its node (`blobs.read`,
 each answered as its kind and bytes, or none where its node holds none), read its
 node's release offers (`catalog`, a borsh `halo::CatalogAsk` with a positive limit,
@@ -1422,17 +1423,21 @@ reads those terms (as the slot loads, and as they change) it sends compute
 run asks for none, and the host runs every run it is handed, beside the runs
 it already holds, so its runs share the computer. A run the computer cannot
 hold fails on its own, as its log says. The guest hands each run to the host
-as one `process` `Confined` ask that carries the run and the offer's
-confinement, and the host evicts no run. A halo reads once, as it starts,
-whether its computer runs confined work: `git` on its `PATH`, and either
+as one `process` `Steps` ask, once `process.takes` names it: the files to place
+in the run's tree, the steps to run there in turn, the cache lines each step
+sees and the folders to keep, with the offer's confinement. Compute's guest
+turns a run's inputs into those places and steps (programs
+`crates/halo-extension-compute`), so the host knows no input kind, fetches
+nothing and builds no path of compute's, and the host evicts no run. A halo
+reads once, as it starts, whether its computer runs confined work: either
 Seatbelt on macOS or, on Linux, `bwrap` that gives a run its own `/proc`
 and a cgroup for runs apart from the halo's. Until those hold, it does not accept the
 `process` grant: it tells halo so and logs each that is missing, halo places no
 compute code on it, and it runs none placed before, so it is handed no run.
 
 Every run uses the operating system account that runs the halo. An operator
-who wants a separate account runs the halo there. The requester of a
-`Confined` ask selects a cache line, not a host identity. The halo neither
+who wants a separate account runs the halo there. A `Steps` ask's lines name
+cache lines, not a host identity. The halo neither
 manages accounts nor changes ownership or grants access to parent folders.
 On macOS Seatbelt confines the command, on Linux it runs in its own
 namespaces. The keeper ends the run's process group on exit or stop. This
@@ -1440,8 +1445,8 @@ is not a sweep of the account or of processes that left the group. When the
 keeper signals the end of the run, log capture drains the bytes queued when it
 hears that signal, without waiting for such a process to close an output pipe.
 
-A run writes only its own `work`, `out` and `tmp` folders and its cache line,
-and the folders its computer's operator opens to runs, which it also reads:
+A run writes only its own tree and the cache lines its steps write, and the
+folders its computer's operator opens to runs, which it also reads:
 `opens` in the halo's `halo-node.toml`, a list of absolute paths the halo
 reads as it starts and adds to the confinement of every run it starts. No
 placed program names them, a file that lists none opens none, and one that
@@ -1463,40 +1468,30 @@ killed halo left is gone; a run's folder and tree go as its run ends, whether it
 log and out were kept or not). The host opens the run's log before the run asks
 its node anything, and the log's first line says the run asks its node which
 chain this is and where its members answer, so a run whose node has not answered
-shows what it waits for. The folder holds the run's log and, unless its
-cache line seats it (below), its tree: `work`, `out`, `tmp` and `cache`, with its
-inputs in `work` at their paths: `{path, forge: {repo, commit, depth?, target?}}`,
-`{path, files: {path, snapshot}}` or `{path, blob}`. A forge input is a
-repository whose `origin` is the forge repository, checked out at the commit
-it names over `git-remote-duck`: with `depth` (a count above 0), that commit
-and the commits under it to that depth alone (`git fetch --depth`), and
-without it that commit and its whole history.
-The node fetches nothing else of the repository, no other branch, tag or head, so nothing else forge holds can stop a run, and the run's repository holds no branch but its target's.
-A `target` (`{branch, commit, depth?}`) is fetched after the
-commit, the same way at its own `depth`, and `refs/remotes/origin/<branch>`
-then names its commit, so a check that compares against its base finds it with
-`git merge-base HEAD origin/<branch>`. The node takes only a full lowercase hex
-object id as a commit, a repository name of letters, digits, dots, underscores
-and hyphens that begins with a letter or a digit, and a branch name that
-`git check-ref-format` takes and that does not begin with a hyphen, so no text
-of a run's body reaches git's arguments as an option. Each input holds its own part of
-the work tree: a run two of whose input paths lie in or above one another is
-refused, naming both, so no input is written through another's files or under
-its repository. Without `depth` the node fetches the commit into a bare mirror it keeps per
-repository (`compute/forge/<chain>/<repo>.git`, one placement at a time), so
-the network sends only the objects the mirror lacks, and the run's repository
-is filled from the mirror by a local fetch of the commit alone, holding its own copy of every
-object.
-The mirror holds one ref, `refs/fetched/last`, at the commit it fetched last, and each fetch drops any other ref, so it tells forge the history it shares with the next commit, and what no ref reaches any more is git's to collect. The node clones with its own executable as
-`git-remote-duck` (a link it keeps in the placement's `bin/`, put first on the
-run's `PATH` and readable inside it), so no host install is needed; a fetch git
-cannot finish, however it failed, is asked once and never again: its commit
-counts as missing, a pack the run was handed fills it, and without one the run
-ends errored naming the input and git's status, with git's own words in its
-log. A toolchain the
-offer does not name is refused. The host tells the guest `Placing`, `Running`
-and `Keeping` as the run moves; a stop from the guest ends the run's whole
-process group.
+shows what it waits for. The folder holds the run's log, its `steps` and, unless its
+first line seats it (below), its tree. The host writes each of the ask's
+`places` into the tree at its path (one blob's bytes, chunk blobs' bytes
+joined in order, or bytes the ask carries, executable where `exec` says), then
+runs its `steps` in turn into the one log, each with its `argv` in its
+`workdir` beneath the tree, and the first that fails ends the run with its
+exit. A step's process group ends with the step, before the next starts; on
+Linux so does its pid namespace, so nothing a step started outlives it, while
+on macOS a process that left the group is not swept (above) and can outlive
+its step. A step sees the tree at `/compute`, and at `/compute/<at>` each line it
+names, writable only where it says `writes`; a line it does not name is an
+empty folder there. Each name a step `lend`s is the halo's own program at
+`/halo/lent/<name>`, first on the step's `PATH`, so a step runs the halo as
+`git-remote-duck` with no host install. The host refuses an ask with no step
+or a step with no `argv`, a path holding a `..` part, a line index the ask
+does not hold, a line name that is empty or named twice, a place inside a
+line's `at`, a lent name that is not one plain part, an `env` name that is
+empty or holds `=` or NUL or a value holding NUL, and a toolchain the offer
+does not name. Every path the host itself resolves in a tree (a place, a
+workdir, a line's `at`, a kept folder) is refused where any part of it is a
+symlink, so nothing a step plants leads the unconfined host out of the tree.
+The host tells the guest `Placing`, `Running` and `Keeping` as
+the run moves; a stop from the guest ends the running step's whole process
+group.
 
 On Linux the halo and its runs live in sibling cgroups of the one its service
 delegates to it (`Delegate=yes`, which `halo install` writes). The service
@@ -1529,7 +1524,7 @@ the offer's `read` paths, the halo's running program (copied once for each
 start of the halo into the placement's `images` by a child of its own that
 first drops every descriptor it inherited, so no descriptor crosses between it
 and any other child the halo forks meanwhile and neither file is busy when it
-is run, and hard-linked into the run's folder) and the run's `work`, `out`, `tmp` and `cache`, dying with its keeper. The run sees those four beneath
+is run, and hard-linked into the run's folder, seen at `/halo/halo`) and the run's tree, dying with its keeper. The run sees its tree at
 `/compute` whatever its folder on the host, so a Unix socket's path beneath
 them stays well inside the length a socket's name allows. Its `/proc` (of its own pid namespace)
 and `/dev` are its own, so a `read` path beneath either is never bound over
@@ -1564,10 +1559,11 @@ a lookup in it fails while the rest of the run goes on. Where AppArmor restricts
 profile allowing `userns`, as bubblewrap's has. Without pasta a run shares the
 host's network and binds nothing.
 
-A run's environment is only `OUT`, `WORK`, `CACHE`, `TMPDIR` and `HOME` (both
-its `tmp`), `RES_OPTIONS=use-vc`, on macOS
-`DEVELOPER_DIR` and `SDKROOT`, its toolchain's and the workload's `env`,
-with `OUT`, `WORK` and `CACHE` set after the workload's values. A macOS
+A step's environment is only `TREE` (its tree's path), `TMPDIR` and `HOME`
+(both the tree's `tmp`), `RES_OPTIONS=use-vc`, `DUCKTAPE_NODE` (below), `PATH`
+where it has a toolchain or lends a name, on macOS `DEVELOPER_DIR` and
+`SDKROOT`, its toolchain's `env` and then its own `env`, where `${TREE}` in a
+value reads as `TREE`. A macOS
 halo asks
 `xcode-select -p`, `xcrun --sdk macosx --show-sdk-path` and `xcrun --find clang`
 once as it starts, outside any run, and hands every run what they answered:
@@ -1575,18 +1571,19 @@ once as it starts, outside any run, and hands every run what they answered:
 directly avoids a fresh lookup through the OS user's shared temp folder.
 A cross build still finds its own SDK, since `cc-rs` and `rustc` pass over an
 `SDKROOT` naming another platform's. A halo that finds no Xcode logs
-`xcode_unfound` and its runs get neither. Its `HOME`
-holds a `.gitconfig` naming as `duck.<network>.node` the first member whose
-chain address is a `ws://` or `wss://` one on a port `connect` lists (as
-`http://` or `https://`), so git-remote-duck in the run reaches forge and a
-`duck://` dependency its cache lacks is fetched with nothing set first; with no
-such member the file is not written. A toolchain's folder joins `read`, its `bin` comes first on the run's `PATH`
-(then `/usr/bin` and `/bin`), and each `NAME=VALUE` line of its `env` file is
-set with `${TOOLCHAIN}`, `${WORK}`, `${OUT}`, `${TMPDIR}` and `${CACHE}` filled
-in with the paths the run is handed in those variables, so on macOS, where the
-host lends a run its cache line apart from its folder, `${CACHE}` is that line. On macOS the folder `clang` lies in follows the toolchain's `bin`; the
+`xcode_unfound` and its runs get neither.
+`DUCKTAPE_NODE` names the first member whose chain address is a `ws://` or
+`wss://` one on a port `connect` lists (as `http://` or `https://`), which
+git-remote-duck asks after any node `git duck login` recorded, so a fetch from
+forge and a `duck://` dependency a build's cache lacks need nothing set first;
+with no such member it is not set. A toolchain's folder joins `read`, its
+`bin` comes first on the step's `PATH` after the lent names (then `/usr/bin`
+and `/bin`), and each `NAME=VALUE` line of its `env` file is set with
+`${TOOLCHAIN}`, `${TREE}` and `${TMPDIR}` filled in, and `${WORK}`, `${OUT}`
+and `${CACHE}` as the tree's `work`, `out` and `cache`, so the env files
+machines keep read as they did. On macOS the folder `clang` lies in follows the toolchain's `bin`; the
 offer's `read` decides whether the run may read it. The run uses umask 077.
-Its writable folders are its `work`, `out`, `tmp` and leased cache. On Linux
+Its writable folders are its tree and the lines it writes. On Linux
 Landlock also lets it write `/dev/null`, `/dev/zero` and `/dev/full`; read and
 execute only beneath the `read` folders,
 its own `/proc`, and `/dev/random` and `/dev/urandom`; connect only to the TCP
@@ -1606,10 +1603,11 @@ over TCP: glibc does under `RES_OPTIONS=use-vc` where `connect` lists 53, and a
 musl userland resolves none. A run the kernel would not confine is never
 started.
 
-The host keeps a build cache under the placement's folder in lines, each of one
-requester, which a run sees at `$CACHE`, so no run reads what another account's
-runs wrote. A run's body names its line with `cache` (`{"line": text,
-"writes": true or false}`); without one it keeps its requester's own line. A
+The host keeps a build cache under the placement's folder in lines, each
+named by the ask's `lines`, which a step sees at `/compute/<at>`; the guest
+names them, so keeping one account's runs from reading what another's wrote is
+the guest's (compute names each line by its requester). A step writes a line
+only when it names it with `writes`. A
 line keeps one layer, a passed run's folder, never changed after. A run starts
 from a copy-on-write clone of that layer (`FICLONE` on Linux, so the cache must
 lie on a filesystem with reflinks, such as btrfs or XFS; APFS `clonefile` on
@@ -1618,12 +1616,13 @@ refuses confined runs saying so): a plain folder, in which a build renames, link
 paths as anywhere. Every writer sees the same path, and so does the rest of the
 run's tree, so a path a build records into the cache that names its `work`, its
 `out` or its `tmp` names the same place in the line's next run. On Linux each
-run clones into a folder of its own that bubblewrap binds at the run's `cache`,
-beside its `work`, `out` and `tmp` under `/compute`, so runs of one line run
-side by side. macOS gives a run no view of the filesystem of its own, so there a
-line lends one run at a time its `seat`, a folder at the line's own path in
-which that run's whole tree lies: its `work`, `out`, `tmp` and, as its `cache`,
-the clone, while its log stays in its folder under `compute/runs`. The seat goes
+run clones each line into a folder of its own that bubblewrap binds at the
+line's `at` beneath `/compute`, so runs of one line run side by side. macOS
+gives a run no view of the filesystem of its own, so there a line lends one run
+at a time its `seat`, a folder at the line's own path holding the clone at
+`cache`; the run's first line seats its whole tree at the seat's `tree`, with
+each line it names linked at its `at`, while its log stays in its folder under
+`compute/runs`. The seat goes
 as its run ends, after its out is kept, and opening the cache clears one a
 stopped halo left. A layer records whether it was laid in a seat, and opening a
 cache drops a layer laid under the other layout, so a macOS line laid before
@@ -1649,8 +1648,8 @@ machine; a machine with no record empties nothing. The run's log ends with what 
 cargo target dir to exactly the units its build used (`ops/README.md`, Build
 hosts' tools).
 
-A run's log is written through one pipe: its inputs' git, its command's stdout
-and stderr, and the host's own lines (why it did not start, what the cache
+A run's log is written through one pipe: each step's stdout
+and stderr in turn, and the host's own lines (why it did not start, what the cache
 kept) all go into it, and the host writes each line to the log's file
 beginning with the UTC time its first byte arrived, as
 `2026-12-06T09:21:07.123Z `. A carriage return ends no line, so a progress
@@ -1658,21 +1657,19 @@ line is stamped once, as it begins. The log is kept once every process that
 writes to it has ended; a write the disk refuses still drains the pipe, and
 the run's summary then says its log was cut short.
 
-When a run ends the host puts its log and every file it wrote to `$OUT` as
-chunk blobs and answers the guest that asked `NextFiles` with `KeptFiles`: the
+When a run ends the host puts its log and the files of each folder its `keep`
+names as blobs and answers the guest that asked `NextFiles` with `KeptFiles`: the
 outcome (exit 0 is `passed`, any other exit or a signal `failed`, a run it was
 told to stop `cancelled`, one it could not start or wait for `errored`), the
-exit code, a summary line, the log's tail, the files to commit under `keep.to`,
-each saying whether the run left it executable by its owner, and, where `keep.outputs` is
-`blobs` or `keep.kind` names a blob kind, each output as a held blob of that
+exit code, a summary line, the log's tail, each `Files` folder's files as
+chunks by their path in the tree, each saying whether the run left it
+executable by its owner, and each `Blobs` folder's files as held blobs of its
 kind (`{path, blob, size}`), so code a run builds is held as kind `program`
 under its code id with no put of its bytes through a block. A guest that asks
 the older `Next` is answered `Kept`, the same answer without the files' modes.
-A run that made
-commits lists each as a line `<repo> <commit> <path>` in `$OUT/commits`; each
-is packed against the repository's remote refs into the run's files commit, and
-a line the host can't pack is named in the summary (`not packed: …`). A forge
-input whose commit forge lacks is filled from its pack.
+What a run keeps, and what its kept files mean, is the guest's: compute keeps
+`out`, and the packs of the commits a run made, which a step of its own writes
+(programs `crates/halo-extension-compute`).
 
 A confined run, and every command a program starts (`Start`, `StartWithin`,
 `StartKept`), is kept by a keeper of its own: the halo's running program started
@@ -1707,7 +1704,7 @@ first reconcile, when it also removes each folder of `process-logs` that names
 no folder of a placement (those of the earlier per-placement-id logs included). A whole `Run` or `RunWithin` is the halo's
 own child and dies with it. The halo lets a confined run go, and stops it, only
 once its slot leaves this computer or asks for grants it doesn't accept. A name
-is its own while the halo holds it: a second `Confined` or `StartKept` under it
+is its own while the halo holds it: a second `Steps` or `StartKept` under it
 is refused.
 
 A shell command started to take asks (`StartAsking`) is kept the same way and

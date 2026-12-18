@@ -1,18 +1,19 @@
 //! A kept command's keeper: its parent in a session of its own, so the command lives on when the
-//! halo that started it goes. It holds its folder's lock for its life, writes the command's output
-//! as its keeping says, takes a stop through the folder's FIFO and leaves the command's end there.
+//! halo that started it goes. It holds its folder's lock for its life, runs the command or a run's
+//! steps in turn, writes their output as its keeping says, takes a stop and leaves the end there.
 mod capture;
 
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read as _};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
-use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::path::{Path, PathBuf};
+use std::process::ExitStatus;
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use rustix::fs::{FlockOperation, Mode, OFlags};
 use serde::{Deserialize, Serialize};
@@ -39,6 +40,7 @@ const WITHIN: &str = "--within";
 const READ: &str = "--read";
 const WRITE: &str = "--write";
 const PID: &str = "pid";
+const STEPS: &str = "steps";
 const SELF_IMAGE: &str = "/proc/self/exe";
 const LOCK_FD: RawFd = 3;
 const STOP_FD: RawFd = 4;
@@ -155,27 +157,70 @@ fn removed_if_there(at: &Path) -> io::Result<()> {
     }
 }
 
-pub fn launched(
-    folder: &Path,
-    command: &Command,
-    keeping: &Keeping,
-    runs: Option<&Path>,
-) -> Result<(), String> {
+pub fn launched(folder: &Path, steps: &[Command], runs: Option<&Path>) -> Result<(), String> {
     let image =
         own_image().map_err(|error| format!("this halo's own program is not found: {error}"))?;
-    let mut keeper = keeper(&image, command);
+    stepped_into(folder, steps)?;
+    let mut keeper = Command::new(&image);
+    keeper.env_clear();
     if let Some(procs) = runs {
         entering(&mut keeper, procs);
     }
-    let argv: Vec<OsString> = std::iter::once(command.get_program())
-        .chain(command.get_args())
-        .map(ToOwned::to_owned)
-        .collect();
     let handed = handed(folder)
         .map_err(|error| format!("the run's folder hands its keeper nothing: {error}"))?;
-    told(&mut keeper, folder, keeping, None, &argv);
-    started(keeper, &handed, keeping, None)
+    told(&mut keeper, folder, &Keeping::Run, None, &[]);
+    started(keeper, &handed, &Keeping::Run, None)
         .map_err(|error| format!("the run's keeper does not start: {error}"))
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Step {
+    argv: Vec<Vec<u8>>,
+    env: Vec<(Vec<u8>, Vec<u8>)>,
+    cwd: Option<Vec<u8>>,
+}
+
+impl Step {
+    fn of(command: &Command) -> Step {
+        let bytes = |text: &OsStr| text.as_bytes().to_vec();
+        let argv = std::iter::once(command.get_program()).chain(command.get_args());
+        let env =
+            (command.get_envs()).filter_map(|(name, value)| Some((bytes(name), bytes(value?))));
+        Step {
+            argv: argv.map(bytes).collect(),
+            env: env.collect(),
+            cwd: command.get_current_dir().map(|dir| bytes(dir.as_os_str())),
+        }
+    }
+
+    fn command(self) -> Result<Command, String> {
+        let mut argv = self.argv.into_iter().map(OsString::from_vec);
+        let program = argv.next().ok_or("a step names no command")?;
+        let mut command = Command::new(program);
+        command.args(argv).env_clear();
+        let env = self.env.into_iter();
+        command
+            .envs(env.map(|(name, value)| (OsString::from_vec(name), OsString::from_vec(value))));
+        if let Some(cwd) = self.cwd {
+            command.current_dir(OsString::from_vec(cwd));
+        }
+        Ok(command)
+    }
+}
+
+fn stepped_into(folder: &Path, steps: &[Command]) -> Result<(), String> {
+    let steps: Vec<Step> = steps.iter().map(Step::of).collect();
+    let text = serde_json::to_vec(&steps).map_err(|error| error.to_string())?;
+    let written = std::fs::write(folder.join(STEPS), text);
+    written.map_err(|error| format!("the run's steps were not written: {error}"))
+}
+
+fn steps_read(folder: &Path) -> Result<Vec<Command>, String> {
+    let text = std::fs::read(folder.join(STEPS))
+        .map_err(|error| format!("the run's steps were not read: {error}"))?;
+    let steps: Vec<Step> = serde_json::from_slice(&text)
+        .map_err(|error| format!("the run's steps do not read: {error}"))?;
+    steps.into_iter().map(Step::command).collect()
 }
 
 pub fn kept_launched(
@@ -211,16 +256,6 @@ pub fn entering(keeper: &mut Command, procs: &Path) {
         .arg(OOM_SCORE_ADJ)
         .arg("--")
         .arg(SELF_IMAGE);
-}
-
-fn keeper(image: &Path, command: &Command) -> Command {
-    let mut keeper = Command::new(image);
-    keeper.env_clear();
-    keeper.envs((command.get_envs()).filter_map(|(name, value)| Some((name, value?))));
-    if let Some(dir) = command.get_current_dir() {
-        keeper.current_dir(dir);
-    }
-    keeper
 }
 
 fn told(
@@ -287,29 +322,35 @@ pub fn keep() -> ExitCode {
     let Ok((folder, keeping, within, command)) = asked(std::env::args_os().skip(2)) else {
         return ExitCode::from(2);
     };
-    let Some((program, args)) = command.split_first() else {
-        return ExitCode::from(2);
+    let made = match &keeping {
+        Keeping::Run => steps_read(&folder),
+        Keeping::Logged(_) | Keeping::Answered => commanded(within, &command).map(|run| vec![run]),
     };
-    let made = match within {
-        Some(within) => within.command(program),
-        None => Ok(Command::new(program)),
-    };
-    let mut run = match made {
-        Ok(run) => run,
+    let runs = match made {
+        Ok(runs) => runs,
         Err(why) => {
             let _ = written(&folder, &Kept::Unstarted(why));
             drop((handed, report));
             return ExitCode::from(1);
         }
     };
-    run.args(args);
-    match kept(&folder, &keeping, run, handed, report) {
+    match kept(&folder, &keeping, runs, handed, report) {
         Ok(()) => ExitCode::SUCCESS,
         Err(_) => ExitCode::from(1),
     }
 }
 
 type Asked = (PathBuf, Keeping, Option<Within>, Vec<OsString>);
+
+fn commanded(within: Option<Within>, command: &[OsString]) -> Result<Command, String> {
+    let (program, args) = command.split_first().ok_or("the keeper names no command")?;
+    let mut run = match within {
+        Some(within) => within.command(program)?,
+        None => Command::new(program),
+    };
+    run.args(args);
+    Ok(run)
+}
 
 fn asked(args: impl IntoIterator<Item = OsString>) -> Result<Asked, String> {
     let mut args = args.into_iter();
@@ -341,10 +382,7 @@ fn asked(args: impl IntoIterator<Item = OsString>) -> Result<Asked, String> {
         }
     }
     let command: Vec<OsString> = args.collect();
-    match command.is_empty() {
-        true => Err("the keeper names no command".to_owned()),
-        false => Ok((PathBuf::from(folder), keeping, within, command)),
-    }
+    Ok((PathBuf::from(folder), keeping, within, command))
 }
 
 fn reporting() -> Option<OwnedFd> {
@@ -378,14 +416,14 @@ pub fn pid(folder: &Path) -> Option<u32> {
 pub fn kept(
     folder: &Path,
     keeping: &Keeping,
-    run: Command,
+    runs: Vec<Command>,
     handed: Handed,
     report: Option<OwnedFd>,
 ) -> io::Result<()> {
     let Handed { lock, stop } = handed;
     rustix::io::fcntl_setfd(&lock, rustix::io::FdFlags::CLOEXEC)?;
     rustix::io::fcntl_setfd(&stop, rustix::io::FdFlags::CLOEXEC)?;
-    let kept = ran(folder, keeping, run, stop, report).unwrap_or_else(Kept::Unstarted);
+    let kept = ran(folder, keeping, runs, stop, report).unwrap_or_else(Kept::Unstarted);
     let written = written(folder, &kept);
     drop(lock);
     written
@@ -451,7 +489,9 @@ fn written_apart(from: &Path, to: &Path) -> io::Result<()> {
                 Ok(()) => 0,
                 Err(errno) => errno.raw_os_error(),
             },
-            _ => io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO),
+            _ => io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO),
         };
         // SAFETY: _exit ends this forked child without running anything the parent registered.
         unsafe { libc::_exit(ended) };
@@ -476,7 +516,10 @@ fn copied(from: &std::ffi::CStr, to: &std::ffi::CStr) -> rustix::io::Result<()> 
     let writing = OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::CLOEXEC;
     let into = rustix::fs::open(to, writing, Mode::RWXU)?;
     let out_of = rustix::fs::open(from, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())?;
-    rustix::fs::fchmod(&into, Mode::from_bits_truncate(rustix::fs::fstat(&out_of)?.st_mode))?;
+    rustix::fs::fchmod(
+        &into,
+        Mode::from_bits_truncate(rustix::fs::fstat(&out_of)?.st_mode),
+    )?;
     let mut chunk = [0u8; 1 << 16];
     loop {
         let read = rustix::io::read(&out_of, &mut chunk[..])?;
@@ -502,10 +545,40 @@ fn this_start() -> io::Result<String> {
 fn ran(
     folder: &Path,
     keeping: &Keeping,
-    mut run: Command,
+    runs: Vec<Command>,
     stop: OwnedFd,
     report: Option<OwnedFd>,
 ) -> Result<Kept, String> {
+    let stopped = Arc::new(AtomicBool::new(false));
+    let running = Arc::new(AtomicU32::new(0));
+    let (heard, at) = (stopped.clone(), running.clone());
+    std::thread::spawn(move || stop_heard(stop, &at, &heard));
+    let mut report = report;
+    let mut last = None;
+    for run in runs {
+        if stopped.load(Ordering::SeqCst) {
+            break;
+        }
+        let status = stepped(folder, keeping, run, (&running, &stopped), report.take())?;
+        last = Some(status);
+        if !status.success() {
+            break;
+        }
+    }
+    Ok(Kept::Exited {
+        code: last.and_then(|status| status.code()),
+        signal: last.and_then(|status| status.signal()),
+        stopped: stopped.load(Ordering::SeqCst),
+    })
+}
+
+fn stepped(
+    folder: &Path,
+    keeping: &Keeping,
+    mut run: Command,
+    (running, stopped): (&AtomicU32, &AtomicBool),
+    report: Option<OwnedFd>,
+) -> Result<ExitStatus, String> {
     let program = run.get_program().to_string_lossy().into_owned();
     run.stdin(Stdio::null());
     let stamped = output(folder, keeping, &mut run)?;
@@ -517,11 +590,13 @@ fn ran(
     drop(run);
     let mut child = spawned.map_err(|error| format!("{program} does not start: {error}"))?;
     let pid = child.id();
+    running.store(pid, Ordering::SeqCst);
+    let stopped_before_it_was_seen = stopped.load(Ordering::SeqCst);
+    if stopped_before_it_was_seen {
+        let _ = super::group::kill_group(pid);
+    }
     shown(folder, pid, report);
     let finish = stamped.map(capture::Capture::start);
-    let stopped = Arc::new(AtomicBool::new(false));
-    let heard = stopped.clone();
-    std::thread::spawn(move || stop_heard(stop, pid, &heard));
     let status = child.wait();
     let clears_group = *keeping == Keeping::Run;
     if clears_group {
@@ -530,12 +605,7 @@ fn ran(
     if let Some(finish) = finish {
         finish();
     }
-    let status = status.map_err(|error| format!("the command was not waited on: {error}"))?;
-    Ok(Kept::Exited {
-        code: status.code(),
-        signal: status.signal(),
-        stopped: stopped.load(Ordering::SeqCst),
-    })
+    status.map_err(|error| format!("the command was not waited on: {error}"))
 }
 
 fn output(
@@ -567,14 +637,18 @@ fn output(
     }
 }
 
-fn stop_heard(stop: OwnedFd, pid: u32, stopped: &AtomicBool) {
+fn stop_heard(stop: OwnedFd, running: &AtomicU32, stopped: &AtomicBool) {
     let mut asked = [0u8; 1];
     let heard = File::from(stop).read(&mut asked).is_ok_and(|read| read > 0);
     if !heard {
         return;
     }
     stopped.store(true, Ordering::SeqCst);
-    let _ = super::group::kill_group(pid);
+    let pid = running.load(Ordering::SeqCst);
+    let a_step_started = pid != 0;
+    if a_step_started {
+        let _ = super::group::kill_group(pid);
+    }
 }
 
 fn written(folder: &Path, kept: &Kept) -> io::Result<()> {
@@ -708,7 +782,7 @@ mod tests {
         let folder = folder.to_path_buf();
         let mut run = Command::new(command[0]);
         run.args(&command[1..]);
-        std::thread::spawn(move || kept(&folder, &keeping, run, handed, None).unwrap())
+        std::thread::spawn(move || kept(&folder, &keeping, vec![run], handed, None).unwrap())
     }
 
     const SPEAKS: &[&str] = &["/bin/sh", "-c", "echo out; echo err >&2; exit 3"];
@@ -852,46 +926,76 @@ mod tests {
     }
 
     #[test]
-    fn a_keepers_command_line_names_its_folder_its_keeping_then_the_command_env_and_folder() {
-        let mut command = Command::new("/opt/bwrap");
-        command
+    fn a_runs_keeper_line_names_its_folder_and_keeping_and_its_steps_read_back_from_its_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wrapped = Command::new("/opt/bwrap");
+        wrapped
             .arg("--unshare-pid")
             .env_clear()
             .env("A", "1")
             .current_dir("/");
-        let mut keeper = keeper(Path::new("/proc/7/exe"), &command);
-        let argv = [
-            OsString::from("/opt/bwrap"),
-            OsString::from("--unshare-pid"),
-        ];
+        let mut bare = Command::new("/bin/true");
+        bare.env_clear();
+        stepped_into(dir.path(), &[wrapped, bare]).unwrap();
+        let read: Vec<Step> = (steps_read(dir.path()).unwrap().iter())
+            .map(Step::of)
+            .collect();
+        let first = Step {
+            argv: vec![b"/opt/bwrap".to_vec(), b"--unshare-pid".to_vec()],
+            env: vec![(b"A".to_vec(), b"1".to_vec())],
+            cwd: Some(b"/".to_vec()),
+        };
+        let second = Step {
+            argv: vec![b"/bin/true".to_vec()],
+            env: Vec::new(),
+            cwd: None,
+        };
+        assert_eq!(read, [first, second]);
+        let mut keeper = Command::new("/proc/7/exe");
         told(
             &mut keeper,
             Path::new("/w/runs/r"),
             &Keeping::Run,
             None,
-            &argv,
+            &[],
         );
         let line: Vec<String> = (keeper.get_args())
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
-        assert_eq!(keeper.get_program(), "/proc/7/exe");
-        assert_eq!(
-            line,
-            [VERB, "/w/runs/r", RUN, "--", "/opt/bwrap", "--unshare-pid"]
-        );
-        let envs: Vec<_> = keeper.get_envs().collect();
-        assert_eq!(
-            envs,
-            [(std::ffi::OsStr::new("A"), Some(std::ffi::OsStr::new("1")))]
-        );
-        assert_eq!(keeper.get_current_dir(), Some(Path::new("/")));
+        assert_eq!(line, [VERB, "/w/runs/r", RUN, "--"]);
         let asked = asked(line.iter().skip(1).map(OsString::from)).unwrap();
         assert_eq!(asked.0, PathBuf::from("/w/runs/r"));
         assert_eq!(asked.1, Keeping::Run);
         assert_eq!(asked.2, None);
-        assert_eq!(asked.3, argv);
+        assert!(asked.3.is_empty());
         assert!(super::asked(["/w".into(), "-x".into()]).is_err());
         assert!(super::asked(["/w".into(), RUN.into(), "-x".into()]).is_err());
+    }
+
+    #[test]
+    fn a_runs_steps_run_in_turn_into_one_log_and_the_first_that_fails_ends_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let step = |script: &str| {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", script]);
+            command
+        };
+        let steps = [
+            step("echo one"),
+            step("echo two; exit 4"),
+            step("echo three"),
+        ];
+        let handed = handed(dir.path()).unwrap();
+        let folder = dir.path().to_path_buf();
+        let keeper = std::thread::spawn(move || {
+            kept(&folder, &Keeping::Run, steps.into(), handed, None).unwrap()
+        });
+        let end = ended(dir.path()).unwrap();
+        keeper.join().unwrap();
+        assert_eq!(end, exited(4));
+        let log = std::fs::read_to_string(dir.path().join(LOG)).unwrap();
+        assert!(log.contains(" one\n") && log.contains(" two\n"), "{log}");
+        assert!(!log.contains("three"), "{log}");
     }
 
     #[test]
@@ -945,7 +1049,7 @@ mod tests {
         let folder = dir.path().to_path_buf();
         let report = Some(OwnedFd::from(report));
         let keeper = std::thread::spawn(move || {
-            kept(&folder, &Keeping::Answered, run, handed, report).unwrap()
+            kept(&folder, &Keeping::Answered, vec![run], handed, report).unwrap()
         });
         let mut said = Vec::new();
         heard.read_to_end(&mut said).unwrap();
@@ -960,13 +1064,12 @@ mod tests {
     fn a_runs_keeper_enters_the_runs_cgroup_then_keeps_the_run_as_the_program_it_entered() {
         let mut keeper = Command::new("/proc/7/exe");
         entering(&mut keeper, Path::new("/c/runs/cgroup.procs"));
-        let argv = [OsString::from("/opt/bwrap")];
         told(
             &mut keeper,
             Path::new("/w/runs/r"),
             &Keeping::Run,
             None,
-            &argv,
+            &[],
         );
         let line: Vec<String> = (keeper.get_args())
             .map(|arg| arg.to_string_lossy().into_owned())
@@ -981,10 +1084,7 @@ mod tests {
             SELF_IMAGE,
         ];
         assert_eq!(line[..entered.len()], entered);
-        assert_eq!(
-            line[entered.len()..],
-            [VERB, "/w/runs/r", RUN, "--", "/opt/bwrap"]
-        );
+        assert_eq!(line[entered.len()..], [VERB, "/w/runs/r", RUN, "--"]);
     }
 
     #[test]

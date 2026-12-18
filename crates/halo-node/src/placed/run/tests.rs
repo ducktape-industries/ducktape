@@ -9,16 +9,18 @@ fn process(ask: &ProcessAsk) -> Needs {
 
 #[test]
 fn a_sandboxed_run_needs_process_and_a_command_needs_shell() {
-    let confined = ProcessAsk::Confined(abi::role::halo::Confined {
+    let steps = ProcessAsk::Steps(abi::role::halo::Steps {
         name: "build".into(),
-        requester: 1,
-        workload: Vec::new(),
         read: Vec::new(),
         toolchains: Vec::new(),
         connect: None,
-        packs: String::new(),
+        lines: Vec::new(),
+        places: Vec::new(),
+        steps: Vec::new(),
+        keep: Vec::new(),
     });
-    assert_eq!(process(&confined), Needs::AnyOf(&[Capability::Process]));
+    assert_eq!(process(&steps), Needs::AnyOf(&[Capability::Process]));
+    assert_eq!(needed(PROCESS_TAKES, &[]).unwrap(), Needs::Every);
     let run = ProcessAsk::Run {
         argv: vec!["sh".into()],
     };

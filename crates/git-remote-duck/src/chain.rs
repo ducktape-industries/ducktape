@@ -1,10 +1,13 @@
 // Which node serves a duck:// link's chain, from what this machine already knows: the node
-// `git duck login` recorded in git's config (duck.<label>-<salt>.node), else the local node's workspace.
+// `git duck login` recorded in git's config (duck.<label>-<salt>.node), else the node a confined run
+// is handed in DUCKTAPE_NODE, else the local node's workspace.
 
 use std::process::Command;
 
 use ducklink::{ChainId, Link};
 use node_client::Client;
+
+const NAMED: &str = "DUCKTAPE_NODE";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Remote {
@@ -47,7 +50,7 @@ pub fn forge_link(authority: impl std::fmt::Display, repo: &str) -> String {
 pub async fn node_of(chain: &ChainId) -> Result<(Client, node_client::wire::Status), String> {
     let recorded = recorded(chain)?;
     let mut silent = Vec::new();
-    for (base, recorded) in known_nodes(recorded) {
+    for (base, recorded) in known_nodes(recorded, std::env::var(NAMED).ok()) {
         let client = crate::node::client(base.clone())?;
         let status = match client.status().await {
             Ok(status) => status,
@@ -111,12 +114,14 @@ pub fn recorded(chain: &ChainId) -> Result<Option<String>, String> {
     }
 }
 
-fn known_nodes(recorded: Option<String>) -> Vec<(String, bool)> {
+fn known_nodes(recorded: Option<String>, named: Option<String>) -> Vec<(String, bool)> {
     let mut nodes: Vec<(String, bool)> = recorded.into_iter().map(|base| (base, true)).collect();
-    if let Ok(home) = ducktape_home::root()
-        && let Ok(address) = node_home::Workspace::at(home).http()
-    {
-        let base = format!("http://{address}");
+    let local = ducktape_home::root()
+        .ok()
+        .and_then(|home| node_home::Workspace::at(home).http().ok())
+        .map(|address| format!("http://{address}"));
+    for base in named.into_iter().chain(local) {
+        let base = base.trim_end_matches('/').to_owned();
         if !nodes.iter().any(|(known, _)| *known == base) {
             nodes.push((base, false));
         }
@@ -150,5 +155,17 @@ mod tests {
         ] {
             assert!(Remote::parse(url).is_err(), "{url}");
         }
+    }
+
+    #[test]
+    fn the_node_a_run_is_handed_is_asked_after_the_recorded_one_and_once() {
+        let nodes = known_nodes(Some("http://a".into()), Some("http://b/".into()));
+        assert_eq!(
+            nodes[..2],
+            [("http://a".to_owned(), true), ("http://b".to_owned(), false)]
+        );
+        let nodes = known_nodes(Some("http://a".into()), Some("http://a".into()));
+        assert_eq!(nodes[0], ("http://a".to_owned(), true));
+        assert!(!nodes[1..].iter().any(|(base, _)| base == "http://a"));
     }
 }

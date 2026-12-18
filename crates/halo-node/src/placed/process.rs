@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use abi::role::halo::{
-    Confined, Ended, KeptFiles, Phase, PlacementId, ProcessAsk, Scope, Started, Stopped, Waited,
+    Ended, KeptFiles, Phase, PlacementId, ProcessAsk, Scope, Started, Steps, Stopped, Waited,
 };
 use abi::{Refusal, reason};
 use serde::{Deserialize, Serialize};
@@ -34,6 +34,7 @@ const SEEN: &str = "seen";
 const KEPT: &str = "kept";
 const RECORD: &str = "command";
 const COMPUTE: &str = "compute";
+pub(super) const TAKES: [u8; 15] = [0, 1, 2, 3, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20];
 const NUMBERED: &str = "numbered";
 const NUMBERED_WRITING: &str = "numbered.new";
 
@@ -624,10 +625,12 @@ impl Processes {
                 let started = self.kept_launched(service, dir, starting, Carrying::Asks);
                 Ok(abi::encode(&started.await?))
             }
-            ProcessAsk::Confined(confined) => {
-                let started = self
-                    .confined(service, placement, dir, talk, confined)
-                    .await?;
+            ProcessAsk::Confined(_) => Err(failed(
+                "this halo takes a confined run as Steps; process.takes names the asks it takes"
+                    .into(),
+            )),
+            ProcessAsk::Steps(steps) => {
+                let started = self.confined(service, placement, dir, talk, steps).await?;
                 Ok(abi::encode(&started))
             }
             ProcessAsk::Next { id, every_ms } => {
@@ -858,7 +861,7 @@ impl Processes {
         placement: PlacementId,
         dir: &Path,
         talk: Talk,
-        confined: Confined,
+        steps: Steps,
     ) -> Result<Started, Refusal> {
         let (xcode, runs, opened) = match &self.0.ready {
             Readiness::Ready {
@@ -878,11 +881,11 @@ impl Processes {
         let cache = self
             .cache_with_kept_runs(service, &root, Cache::open)
             .await?;
-        let name = confined.name.clone();
+        let name = steps.name.clone();
         let mut confinement = self.confining();
         confinement.free(service, &name)?;
         let id = self.numbered(dir)?;
-        let log = root.join("runs").join(&confined.name).join("log");
+        let log = root.join("runs").join(&name).join("log");
         let (said, mut heard) = watch::channel(Heard::Phase(Phase::Placing));
         heard.mark_changed();
         let (stop, stopped) = oneshot::channel();
@@ -890,7 +893,7 @@ impl Processes {
             talk,
             root,
             cache: Some(cache),
-            confined,
+            steps,
             opened,
             xcode,
             runs,
@@ -1074,12 +1077,12 @@ impl Processes {
             talk,
             root,
             cache: Some(cache),
-            confined: found.confined,
+            steps: found.steps,
             opened: opened.clone(),
             xcode: xcode.clone(),
             runs: runs.clone(),
         };
-        tokio::spawn(confined_run::taken_up(asked, found.lease, said, stopped));
+        tokio::spawn(confined_run::taken_up(asked, found.leases, said, stopped));
         let run = Arc::new(Confining {
             placement,
             name: name.to_owned(),
@@ -1246,7 +1249,7 @@ fn runs_kept_and_opened(
     root: &Path,
     open: fn(&Path, &[Lease]) -> Result<Cache, String>,
 ) -> Result<Cache, String> {
-    let read = |folder: &Path| confined_run::found(folder).ok().map(|found| found.lease);
+    let read = |folder: &Path| confined_run::found(folder).ok().map(|found| found.leases);
     let held: Vec<Lease> = kept_folders(&root.join("runs"), read)
         .map_err(|why| format!("the runs kept here were not read: {why}"))?
         .into_iter()

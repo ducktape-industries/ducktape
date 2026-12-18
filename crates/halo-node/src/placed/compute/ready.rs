@@ -1,13 +1,12 @@
 //! Whether this computer runs confined work, read once as its halo starts: on Linux bwrap that
 //! gives a run its own /proc and the halo a cgroup apart from its runs', on macOS Seatbelt and
-//! any Xcode it finds; on both git, and the folders its operator opens to every run.
+//! any Xcode it finds; on both the folders its operator opens to every run.
 use std::path::{Path, PathBuf};
 
 use super::{System, backend, wrap};
 
 pub struct Found {
     pub confiner: Result<Option<PathBuf>, String>,
-    pub git: bool,
     pub xcode: Option<Xcode>,
     pub opened: Vec<PathBuf>,
 }
@@ -48,7 +47,6 @@ pub async fn checked(opened: Vec<PathBuf>) -> Readiness {
     };
     let found = Found {
         confiner,
-        git: backend::on_path("git").is_some(),
         xcode,
         opened,
     };
@@ -138,25 +136,16 @@ async fn mounts_proc(bwrap: &Path) -> Result<(), String> {
 pub fn verdict(found: Found) -> Readiness {
     let Found {
         confiner,
-        git,
         xcode,
         opened,
     } = found;
-    let mut missing = Vec::new();
-    let runs = confiner.unwrap_or_else(|why| {
-        missing.push(why);
-        None
-    });
-    if !git {
-        missing.push("git is not on this computer's PATH".to_owned());
-    }
-    match missing.is_empty() {
-        true => Readiness::Ready {
+    match confiner {
+        Ok(runs) => Readiness::Ready {
             xcode,
             runs,
             opened,
         },
-        false => Readiness::Refused(missing.join("; ")),
+        Err(why) => Readiness::Refused(why),
     }
 }
 
@@ -167,14 +156,13 @@ mod tests {
     fn ready() -> Found {
         Found {
             confiner: Ok(None),
-            git: true,
             xcode: None,
             opened: Vec::new(),
         }
     }
 
     #[test]
-    fn a_computer_missing_anything_a_run_needs_runs_none_and_names_each_missing() {
+    fn a_computer_missing_its_confiner_runs_none_and_names_why() {
         let Readiness::Ready { xcode, runs, .. } = verdict(ready()) else {
             panic!("a computer holding all a run needs is ready");
         };
@@ -189,14 +177,11 @@ mod tests {
         assert_eq!(runs, Some(PathBuf::from("/c/runs/cgroup.procs")));
         let lacking = Found {
             confiner: Err("bwrap is not on this computer's PATH".to_owned()),
-            git: false,
             ..ready()
         };
         let refused = verdict(lacking);
         let why = refused.refused().unwrap();
-        for named in ["bwrap is not", "git is not"] {
-            assert!(why.contains(named), "{why}");
-        }
+        assert!(why.contains("bwrap is not"), "{why}");
         let unconfined = Found {
             confiner: Err("this macOS offers no /usr/bin/sandbox-exec".to_owned()),
             ..ready()
