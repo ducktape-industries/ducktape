@@ -104,7 +104,7 @@ async fn join(
     )
     .await;
     simulated.start();
-    let roster = Roster::new(NETWORK.to_vec(), Some(key.clone()));
+    let roster = Roster::new(NETWORK.to_vec(), Some(key.clone()), |_| None);
     roster.seat(ANCHOR_EPOCH, validators);
     let mesh = SimMesh::new(oracle, key.public_key(), Quota::per_second(NZU32!(1024)));
     let (inbox, deliveries) = mpsc::unbounded();

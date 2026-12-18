@@ -615,7 +615,6 @@ async fn start<E: Context>(
         network,
     } = this;
     let EpochAtTip {
-        seated,
         epoch,
         validators,
         members,
@@ -692,13 +691,10 @@ async fn start<E: Context>(
     if !solo {
         tracker.track(epoch, &members);
     }
-    let roster = Roster::new(descriptor.id(), Some(identity.clone()));
-    for (epoch, validators) in &seated {
-        let validators = validators_of(validators).ok_or(Error::Corrupt(format!(
-            "epoch {epoch} seats an undecodable key"
-        )))?;
-        roster.seat(*epoch, validators);
-    }
+    let recorded = current.clone();
+    let roster = Roster::new(descriptor.id(), Some(identity.clone()), move |epoch| {
+        recorded_seats(&recorded, epoch)
+    });
 
     let (changes, fanout) = Changes::new(network.clone());
     let (tips, _) = watch::channel(tip.height);
@@ -1078,7 +1074,6 @@ async fn open_this_node<E: Context>(
 }
 
 struct EpochAtTip {
-    seated: std::collections::BTreeMap<u64, Vec<Vec<u8>>>,
     epoch: u64,
     validators: Vec<Vec<u8>>,
     members: Vec<abi::kernel::validators::Member>,
@@ -1086,9 +1081,8 @@ struct EpochAtTip {
 }
 
 fn epoch_at_tip<E: Context>(node: &Node<E>, network: &Network, height: u64) -> Result<EpochAtTip> {
-    let seated = recorded_epochs(node)?;
     let epoch = network.epoch_after(height);
-    let validators = seated.get(&epoch).cloned().ok_or(Error::Corrupt(format!(
+    let validators = node.epoch_validators(epoch)?.ok_or(Error::Corrupt(format!(
         "the state records no validators for epoch {epoch}: it predates validators being \
          recorded apart from members and must be founded again"
     )))?;
@@ -1099,7 +1093,6 @@ fn epoch_at_tip<E: Context>(node: &Node<E>, network: &Network, height: u64) -> R
         "epoch {epoch} seats an undecodable key"
     )))?;
     Ok(EpochAtTip {
-        seated,
         epoch,
         validators,
         members,
@@ -1446,18 +1439,12 @@ async fn reseat_halo<E: Context>(daemon: &Daemon<E>, node: &Node<E>, height: u64
     }
 }
 
-/// Every recorded epoch's validator keys: the sets the roster verifies
-/// certificates against.
-fn recorded_epochs<E: Context>(
-    node: &Node<E>,
-) -> Result<std::collections::BTreeMap<u64, Vec<Vec<u8>>>> {
-    let mut seated = std::collections::BTreeMap::new();
-    let mut epoch = 0;
-    while let Some(validators) = node.epoch_validators(epoch)? {
-        seated.insert(epoch, validators);
-        epoch += 1;
-    }
-    Ok(seated)
+fn recorded_seats<E: Context>(
+    current: &Current<E>,
+    epoch: u64,
+) -> Option<commonware_utils::ordered::Set<PublicKey>> {
+    let keys = current.view().ok()?.source().epoch_validators(epoch).ok()??;
+    validators_of(&keys)
 }
 
 pub struct Participant<E: Context> {
@@ -2359,12 +2346,6 @@ async fn readopted<E: Context>(
         daemon.pool.offer(Offer::Every);
         return Ok(());
     };
-    for (epoch, keys) in recorded_epochs(node)? {
-        let keys = validators_of(&keys).ok_or(Error::Corrupt(format!(
-            "epoch {epoch} seats an undecodable key"
-        )))?;
-        consensus.membership.roster().seat(epoch, keys);
-    }
     let epoch = daemon.network.epoch_after(tip.height);
     let crossed = epoch != daemon.network.epoch_after(past);
     if crossed {

@@ -94,7 +94,7 @@ fn a_stopped_marshal_closes_its_archives_and_their_next_open_consumes_the_record
             context.child("marshal"),
             "close",
             &network,
-            Roster::new(b"close".to_vec(), Some(key.clone())),
+            Roster::new(b"close".to_vec(), Some(key.clone()), |_| None),
             Anchor::Genesis(Block::genesis(b"close", 0)),
             Transport {
                 me: key.public_key(),

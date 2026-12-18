@@ -48,7 +48,7 @@ fn the_deciding_epoch_selects_one_pair_independent_of_activation() {
 
 fn signed(key: ed25519::PrivateKey, block: &Block) -> Certificate {
     let seats = Set::try_from(vec![key.public_key()]).unwrap();
-    let roster = consensus::Roster::new(NETWORK.as_bytes().to_vec(), Some(key));
+    let roster = consensus::Roster::new(NETWORK.as_bytes().to_vec(), Some(key), |_| None);
     roster.seat(1, seats);
     let scheme = roster.scheme(1).unwrap();
     let proposal = Proposal::new(

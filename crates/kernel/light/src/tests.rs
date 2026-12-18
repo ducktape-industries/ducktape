@@ -79,7 +79,7 @@ fn certificate(signed: &Signed<'_>, block: &Block) -> Vec<u8> {
         .signers
         .iter()
         .map(|seed| {
-            let roster = consensus::Roster::new(signed.name.as_bytes().to_vec(), Some(key(*seed)));
+            let roster = consensus::Roster::new(signed.name.as_bytes().to_vec(), Some(key(*seed)), |_| None);
             roster.seat(signed.epoch, set.clone());
             let scheme = roster.scheme(signed.epoch).expect("the signer is seated");
             Finalize::sign(&scheme, proposal.clone()).expect("a seated signer signs")

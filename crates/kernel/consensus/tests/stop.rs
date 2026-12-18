@@ -82,7 +82,7 @@ fn an_actor_ended_by_a_dropped_acknowledgement_leaves_its_engines_no_closed_mail
                 cadence: Cadence::new(Duration::from_millis(1_000), Timeouts::default()).unwrap(),
             };
             let genesis = Block::genesis(NETWORK, 0);
-            let roster = Roster::new(NETWORK.to_vec(), Some(key.clone()));
+            let roster = Roster::new(NETWORK.to_vec(), Some(key.clone()), |_| None);
             let (delivered, mut deliveries) = mpsc::unbounded();
             let chain = Dropping(delivered);
             let marshal = Marshal::start(

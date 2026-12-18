@@ -1,3 +1,7 @@
+// Each epoch's seats as consensus signs and verifies with them: read from the state's record the
+// first time an epoch is asked for and kept from then on, so a start reads no epoch it is not
+// asked for. Membership seats each epoch it crosses as it crosses it.
+
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
@@ -11,19 +15,27 @@ use commonware_utils::ordered::Set;
 
 use crate::membership::Standing;
 
+type Recorded = Arc<dyn Fn(u64) -> Option<Set<PublicKey>> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct Roster {
     namespace: Vec<u8>,
     me: Option<PrivateKey>,
     epochs: Arc<RwLock<BTreeMap<u64, Set<PublicKey>>>>,
+    recorded: Recorded,
 }
 
 impl Roster {
-    pub fn new(namespace: Vec<u8>, me: Option<PrivateKey>) -> Roster {
+    pub fn new(
+        namespace: Vec<u8>,
+        me: Option<PrivateKey>,
+        recorded: impl Fn(u64) -> Option<Set<PublicKey>> + Send + Sync + 'static,
+    ) -> Roster {
         Roster {
             namespace,
             me,
             epochs: Arc::default(),
+            recorded: Arc::new(recorded),
         }
     }
 
@@ -35,11 +47,18 @@ impl Roster {
     }
 
     pub fn seated(&self, epoch: u64) -> Option<Set<PublicKey>> {
-        self.epochs
+        let kept = self
+            .epochs
             .read()
             .expect("the roster lock is never poisoned")
             .get(&epoch)
-            .cloned()
+            .cloned();
+        if kept.is_some() {
+            return kept;
+        }
+        let recorded = (self.recorded)(epoch)?;
+        self.seat(epoch, recorded.clone());
+        Some(recorded)
     }
 
     pub fn scheme(&self, epoch: u64) -> Option<Scheme> {
@@ -97,6 +116,8 @@ pub fn validators_of(keys: &[Vec<u8>]) -> Option<Set<PublicKey>> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
 
     fn key(seed: u64) -> PrivateKey {
@@ -114,7 +135,7 @@ mod tests {
 
     #[test]
     fn a_seated_key_validates_an_unseated_one_follows_and_an_empty_epoch_seats_none() {
-        let mine = Roster::new(b"ns".to_vec(), Some(key(1)));
+        let mine = Roster::new(b"ns".to_vec(), Some(key(1)), |_| None);
         mine.seat(3, seats(&[1, 2]));
         mine.seat(4, seats(&[2, 5]));
         mine.seat(5, seats(&[]));
@@ -122,8 +143,32 @@ mod tests {
         assert_eq!(standing_of(&mine, 4), Some(Standing::Follower));
         assert_eq!(standing_of(&mine, 5), None, "an epoch that seats no one");
         assert_eq!(standing_of(&mine, 6), None, "an epoch it never seated");
-        let keyless = Roster::new(b"ns".to_vec(), None);
+        let keyless = Roster::new(b"ns".to_vec(), None, |_| None);
         keyless.seat(3, seats(&[1, 2]));
         assert_eq!(standing_of(&keyless, 3), Some(Standing::Follower));
+    }
+
+    #[test]
+    fn an_epoch_is_read_from_its_record_once_when_first_asked_and_an_unrecorded_one_each_time() {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counted = reads.clone();
+        let roster = Roster::new(b"ns".to_vec(), Some(key(1)), move |epoch| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            (epoch == 7).then(|| seats(&[1, 2]))
+        });
+        assert_eq!(reads.load(Ordering::SeqCst), 0, "a new roster reads no epoch");
+        assert_eq!(standing_of(&roster, 7), Some(Standing::Validator));
+        assert_eq!(standing_of(&roster, 7), Some(Standing::Validator));
+        assert_eq!(reads.load(Ordering::SeqCst), 1, "a recorded epoch is read once and kept");
+        assert_eq!(standing_of(&roster, 8), None);
+        assert_eq!(standing_of(&roster, 8), None);
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            5,
+            "an unrecorded epoch is read each time it is asked, never kept as absent"
+        );
+        roster.seat(9, seats(&[2, 5]));
+        assert_eq!(standing_of(&roster, 9), Some(Standing::Follower));
+        assert_eq!(reads.load(Ordering::SeqCst), 5, "a seated epoch reads no record");
     }
 }

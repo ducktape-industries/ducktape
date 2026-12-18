@@ -1130,6 +1130,9 @@ node pings each peer every five block times, so a healthy idle link is never
 silent that long. Both follow the network's block time, not the consensus
 timeouts, so every node uses the same values. The node's `node_started` log
 event carries the effective timeouts, the link timeout and the ping interval.
+A start reads no epoch the chain lived through: consensus reads an epoch's
+validators from the state the first time it signs or verifies in that epoch
+and keeps them, and membership seats each epoch as the node crosses into it.
 A stop first waits until every live session has heard its `GoAway` and
 closed, then ends everything that serves the node or brings it frames (the
 RPC runtime with its HTTP and halo lanes, peer relays, reads, sessions and

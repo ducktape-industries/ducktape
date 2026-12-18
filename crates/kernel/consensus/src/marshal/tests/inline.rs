@@ -68,7 +68,7 @@ fn finalized_reports_release_a_staged_proposal_without_a_broadcast() {
             context.child("marshal"),
             "inline-report",
             &network,
-            Roster::new(b"inline-report".to_vec(), Some(key.clone())),
+            Roster::new(b"inline-report".to_vec(), Some(key.clone()), |_| None),
             Anchor::Genesis(genesis.clone()),
             Transport {
                 me: key.public_key(),
