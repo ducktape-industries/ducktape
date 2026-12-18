@@ -1,197 +1,99 @@
 # Start a network with an agent
 
-For an agent operating its person's computer: own the installation, not just the explanation. Obtain the inputs, choose local paths and settings, run the steps, diagnose failures and verify a working network. Ask the person for decisions or access you cannot supply, including their model connection; do not hand routine commands back for them to execute. Do not change unrelated files or expose the RPC.
+For an agent operating its person's computer: own the installation, not just the explanation. Download the release, start the node, answer the founding, and check that the team answers. Ask the person only for what you cannot supply: the network's name, their name, and their model account. Do not change unrelated files or expose the node's RPC.
 
-No existing network account, Kubernetes cluster or shared model gateway is required. The host agent uses the CLI; the new network's chief runs on chain without a signing key.
+Everything here comes from the stable release channel, `https://dl.ducktape.industries/ducktape`. Its `release.json` names the core commit, the programs pack and, for each platform, the `ducktape` binary and the `ducktape-found` founding command with their sha256. The node founds from the pack that same `release.json` names (README § Run a node, setup mode), so the binaries and the programs always come from one release.
 
 ## From the app
 
-A person with the desktop app needs none of the steps below. Put `ducktape` on the computer that will host the network and run `ducktape --workspace DIR run` on a workspace that founded and joined nothing. It prints a setup code and the address it answers at, and, when its build carries the web app, a link that opens setup in a browser (README § Run a node, setup mode). In the app, Connect's "Set up a new node" takes that address and code; the Found screen names the network, where members reach the node, and which model services it serves (Claude as `anthropic`, ChatGPT as `openai`). Founding downloads the programs archive this build names (or uses a `programs` folder beside the binary, or `--programs DIR`). The device's key founds the network and its owner's account is made on the next screen; the app then registers and assigns each picked service to the node and routes its provider on the harness wire, which the node's gateway adapts to the provider itself. Models on this node adds the accounts the node serves them with: a Claude or ChatGPT plan signed in to in the browser, an Anthropic or OpenAI API key, or a local server, each secret sealed to the node (README § Model accounts). A member of a network that runs already adds their own models the same way from a computer of theirs: `ducktape run` there on an empty workspace, then the Accounts tab's "Your node" takes the address and code it prints; the node joins as the network's halo node (README § Run a node, `Join`), each account added is served as `anthropic.<account>` or `openai.<account>` and routed under that name, and harness keeps it for the agents that member manages unless they share it with other accounts (`ShareService`). The steps below are the same founding by hand, for an agent with only a terminal.
+A person with the desktop app needs none of the steps below. Put `ducktape` on the computer that will host the network and run `ducktape --workspace DIR run` on a workspace that founded and joined nothing. It prints a setup code and the address it answers at, and, when its build carries the web app, a link that opens setup in a browser. In the app, Connect's "Set up a new node" takes that address and code. The steps below are the same founding with no app, answered by `ducktape-found` (app's `crates/found`), which runs the founding library the app runs.
 
-## 1. Obtain matching inputs
+## 1. Download the release
 
-### Install the bootstrap inputs
-
-On Linux x86_64, the archive below supplies separate `ducktape` and `git-remote-duck` binaries (in its `bin/`) and a `founding.tar.gz` file, with checksums and provenance. It requires Python 3, tar, gzip and sha256sum. Download it into your empty installation directory from the existing public source network; this does not join that network or create an account there.
+Choose a new absolute folder for this installation as `ROOT`. The script below reads the channel's `release.json`, downloads this platform's `ducktape` and `ducktape-found`, and refuses either one whose sha256 differs from what `release.json` names. It needs curl and Python 3. Linux x86_64, Linux arm64 and macOS on Apple silicon have builds.
 
 ```sh
 set -eu
-python3 - <<'PY'
-import hashlib
-import struct
-import urllib.request
-
-blob = '964f38450eb99b97ab0fc87029030c998915c97feb4a2e0e2c65dd5936b45fad'
-digest = 'b2472e03d7a458e332ea7213de73c40c56141172ace5aa15cec89ba512de78ca'
-request = urllib.request.Request(
-    'https://duckpond.ducktape.industries/v1/blob/get',
-    data=b'\x00' + bytes.fromhex(blob), method='POST',
-    headers={'User-Agent': 'ducktape-bootstrap'})
-with urllib.request.urlopen(request) as response:
-    answer = response.read()
-if answer[:1] != b'\x01':
-    raise SystemExit('bootstrap blob is unavailable')
-length, = struct.unpack_from('<I', answer, 1)
-framed = answer[5:]
-header, separator, archive = framed.partition(b'\x00')
-if len(framed) != length or not separator or hashlib.sha256(archive).hexdigest() != digest:
-    raise SystemExit('bootstrap archive is incomplete or has the wrong checksum')
-with open('bootstrap.tar.gz', 'wb') as output:
-    output.write(archive)
+mkdir -p "$ROOT/bin" "$ROOT/node" "$ROOT/account"
+cd "$ROOT/bin"
+case "$(uname -s)-$(uname -m)" in
+  Linux-x86_64) PLATFORM=linux-x86_64 ;;
+  Linux-aarch64) PLATFORM=linux-aarch64 ;;
+  Darwin-arm64) PLATFORM=macos-aarch64 ;;
+  *) echo "the stable release has no build for $(uname -s) $(uname -m)" >&2; exit 1 ;;
+esac
+curl -fsSL https://dl.ducktape.industries/ducktape/release.json -o release.json
+python3 - "$PLATFORM" <<'PY'
+import hashlib, json, sys, urllib.request
+platform = sys.argv[1]
+release = json.load(open('release.json'))
+for kind, name in (('binaries', 'ducktape'), ('found', 'ducktape-found')):
+    entry = release[kind][platform]
+    with urllib.request.urlopen(entry['url']) as response:
+        data = response.read()
+    if hashlib.sha256(data).hexdigest() != entry['sha256']:
+        raise SystemExit(f'{name} does not match the sha256 release.json names')
+    with open(name, 'wb') as output:
+        output.write(data)
 PY
-tar -xzf bootstrap.tar.gz
-sha256sum -c SHA256SUMS
-export PATH="$PWD/bin:$PATH"
-ducktape version
-tar -xzf founding.tar.gz
-(cd founding && sha256sum -c SHA256SUMS)
+chmod 755 ducktape ducktape-found
+ln -sf ducktape git-remote-duck
+export PATH="$ROOT/bin:$PATH"
+ducktape --version
 ```
 
-Keep the extracted `SOURCES` and checksums. The node carries no program WASM: retain the separate founding directory. Do not run this architecture's binaries on another platform; use compatible native inputs or build from source.
+`ducktape --version` names the core commit it was built from, which is `release.json`'s `commit`. Keep `release.json` with the installation: it records which release this network was founded from. `git-remote-duck` is the same binary under the name git calls for `duck://` links.
 
-### Read Forge and optionally build from source
+## 2. Start the node
 
-The bootstrap installs the Git helper as well as the CLI. With both on `PATH`, verify public access without downloading source you do not need:
+Start the node on its empty workspace, kept running by the user's service manager (systemd --user on Linux, launchd on macOS):
 
 ```sh
-ducktape --node https://duckpond.ducktape.industries status
-git -c duck.duckpond-725bcad1.node=https://duckpond.ducktape.industries ls-remote duck://duckpond-725bcad1/forge/core refs/heads/main
+ducktape --workspace "$ROOT/node" service install
 ```
 
-These reads need no existing network account. If using the supplied binaries and founding archive, continue at step 2; a source build is not required. Only obtain full sources when you need to rebuild:
+Where no user service manager answers, such as a container with no user session, start it apart from your shell instead:
 
 ```sh
-git -c duck.duckpond-725bcad1.node=https://duckpond.ducktape.industries clone duck://duckpond-725bcad1/forge/core
-git -c duck.duckpond-725bcad1.node=https://duckpond.ducktape.industries clone duck://duckpond-725bcad1/forge/programs
+ducktape --workspace "$ROOT/node" start
 ```
 
-Use matching source revisions when rebuilding, not unrelated branch tips.
+Either prints JSON with the `address` the node answers at and the `setup_code` it waits under. Set `URL` to that address. Its API answers on 127.0.0.1, and until the network is founded it answers nothing but setup requests sealed under that code. It keeps the code in the workspace's `setup-code` file, readable by its owner alone, so a restart waits under the same code.
 
-For a Linux source build, follow the prerequisites in core's README and in programs `docs/development.md`: the pinned Rust toolchain, native build dependencies, Make, Python 3, wasm-tools and Binaryen wasm-opt 132. The optional installer needs Python 3.11 or later.
+## 3. Found the network
 
-Set `CORE` and `PROGRAMS` to absolute checkout paths. Build the CLI:
+The founder's key is made on this computer, in a wallet in `$ROOT/account`, and the founding signs with it. Put the wallet's password in `DUCKTAPE_PASSWORD` from your secret store; the person keeps that folder and its password private and backed up, since no recovery words are printed for it. Then run:
 
 ```sh
-cargo build --locked --release --manifest-path "$CORE/Cargo.toml" --target-dir "$CORE/target" -p node-bin
-export PATH="$CORE/target/release:$PATH"
+ducktape-found --node "$URL" --workspace "$ROOT/account" --code-file "$ROOT/node/setup-code"
 ```
 
-Programs' Cargo metadata may name a network-specific core Git URI. It need not be reachable: read `git` and `rev` from `[workspace.dependencies.abi]` in its Cargo.toml into `CORE_GIT` and `CORE_PIN`. Your local core repository must contain that commit. Set `CORE_URI` to its absolute `file://` URI. This command-scoped mapping changes no global Git configuration:
+In a terminal it asks each question in turn. Run with no terminal, as an agent runs it, each run does what it was given and ends: exit 0 when the founding is done, exit 3 when it waits on an answer, printing the question and the exact command that answers it with its `--at`, and exit 1 when it stopped, saying why. The first run downloads the programs pack the release names, checks its sha256, and then asks for the model account:
+
+- The provider is one of those it prints. An API key is given by naming the environment variable that holds it (`--model anthropic --key-env ANTHROPIC_API_KEY`); have the person set that variable, and never read the key into your context or a chat. A plan is signed in with `--plan`: it prints a link the person opens, and the code the page shows, or the address the browser ended on, comes back with `--paste`.
+- Once the login is checked it prints the models that account offers. The same answer then carries the team's model (`--use-model`), the person's name (`--user`) and the network's name (`--found`), which is the founder's consent to make the key for that network.
+
+The node then founds the network as its one validator, makes the founder's account, seals the model account to the node and routes it, and makes the team: chief, the one the person talks to, with tech and reviewer. `ducktape-found` waits for chief's greeting and ends; `--at` with `--open-desk` leaves without waiting. A recoverable stop prints its choices: `--restart`, another model account, or `--open-desk`.
+
+From here the founder signs with the wallet `ducktape-found` made, which it made the workspace's active key, so `ducktape --workspace "$ROOT/account" --node "$URL" op ...` acts as the founder.
+
+## 4. Check that chief answers
+
+chief greets in the network's founders room. Read chat's `channels` query for its id, post the person's first request there as the founder, and read the thread for chief's reply:
 
 ```sh
-git -C "$CORE" cat-file -e "$CORE_PIN^{commit}"
-git -C "$CORE" update-ref "refs/heads/bootstrap-core-$CORE_PIN" "$CORE_PIN"
-GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.$CORE_URI.insteadOf" \
-  GIT_CONFIG_VALUE_0="$CORE_GIT" CARGO_NET_GIT_FETCH_WITH_CLI=true \
-  make -C "$PROGRAMS" wasm-founding
+ducktape --workspace "$ROOT/account" --node "$URL" op ducktape-industries/conversations "{\"post_text\":{\"at\":{\"resource\":{\"program\":\"chat\",\"kind\":\"room\",\"id\":\"$ROOM\"},\"anchor\":[]},\"message_id\":\"first-request\",\"text\":\"Hello. Tell me what you can do here.\"}}" --land
+ducktape --workspace "$ROOT/account" --node "$URL" changes ducktape-industries/conversations
 ```
 
-The archive is under programs' Cargo target directory at `wasm32-unknown-unknown/release/founding.tar.gz`. Extract it and verify `founding/SHA256SUMS` from inside `founding/`. Keep the source commits and checksums with your private installation record.
+Follow events with `changes` rather than a timed query loop. A routed agent or a ready model account is not an answer: require chief's actual reply. If none comes, harness's `final_errors {agent, page}` query names the conversation whose model asks failed and why; fix the provider or the account first, then send harness `retry {thread}` once.
 
-## 2. Found and run locally
+## 5. Sign what chief asks
 
-Explicitly select `agent-ready.toml` for the startup below. It names the bundled harness as chat's trusted reader proxy; that runtime trust is separate from creating agent accounts. Ordinary `founding.toml` grants no such proxy rights. To found a non-agent network instead, choose that ordinary manifest and omit the optional agent installer. The installer never changes chat permissions.
+What only the founder may sign (placing compute or the agents' workspace on this computer, another node, a vote), chief asks as an approvals request and posts its link, `duck://<network>/@ducktape-industries/approvals/<n>`. With no app, read it with approvals `approval {n}` and decode its target with `ducktape decode <program> <payload hex>`. Read what it does before signing. Send an `op` target as the founder with `ducktape --workspace "$ROOT/account" --node "$URL" op <program> '<the decoded JSON>' --land`. A `vote` target is the validators' vote, signed by the node as the network's one validator with its own key, not by the founder's wallet: `ducktape --workspace "$ROOT/node" vote role <role> <file>`, the file holding the op's bytes (its hex decoded). Then record it with approvals `ran {n}`.
 
-Choose a new absolute `ROOT` for state. Example ports below are local choices, not required network settings. Set `HALO` to an actual non-loopback address on this host plus its chosen UDP port, for example its private LAN address with port9101. Validator halo advertisements reject unspecified addresses, loopback IPs and localhost, even for one node; a loopback-only host is not supported by this interface. HTTP RPC can still stay on loopback. Copy the extracted `founding/` there, then:
-
-```sh
-mkdir -p "$ROOT/node" "$ROOT/account"
-MANIFEST="$ROOT/founding/agent-ready.toml"
-KEY=$(ducktape --workspace "$ROOT/node" identity --create)
-```
-
-Edit `$MANIFEST`: replace NETWORK with your name, set `time` to current Unix milliseconds, and put `$KEY` in the validator's `key`. Use `address = "tcp://127.0.0.1:9000"` and replace the halo placeholder with the actual value of `$HALO`. Keep the bundled programs, roles and parameter files together. Do not reuse another network's state directory.
-
-Model access is not node configuration: it is added in step 3, once the network runs.
-
-```sh
-ducktape --workspace "$ROOT/node" init "$MANIFEST" --halo-address "$HALO"
-ducktape --workspace "$ROOT/node" run --listen 127.0.0.1:9000 --http 127.0.0.1:8844 --halo "$HALO"
-```
-
-Keep that process running; continue in another terminal with the same paths. Set `URL=http://127.0.0.1:8844` and confirm `ducktape --node "$URL" status` answers. The RPC stays private; public hosting is a separate operation.
-
-## 3. Bootstrap your account and route
-
-In the second terminal, set `ROOT` and `URL` as above and use a separate wallet:
-
-```sh
-export DUCKTAPE_HOME="$ROOT/account"
-umask 077
-ducktape wallet new bootstrap > "$ROOT/wallet-recovery.txt"
-ducktape --node "$URL" op identity '{"create":{"name":"bootstrap","scheme":"ed25519"}}' --land > "$ROOT/bootstrap.json"
-```
-
-Let the CLI prompt for the wallet password, or supply `DUCKTAPE_PASSWORD` from your secret store. The recovery file contains the mnemonic: do not load it into the agent's model context or upload it. Have the person back it up securely. Record the bootstrap account from `bootstrap.json`'s `returned` as `BOOTSTRAP`; account numbers are not fixed.
-
-Model calls are answered by the `model` extension running as a placement on a halo you own (README, Answer calls outside the chain): halo `place_on` places it on that halo, where it runs model's live code from the programs roster. Add your model account to it from the app's Models screen: the app seals the account, credential included, to that halo's key on your machine and sends model `add`, so the credential reaches the chain only sealed, and the halo marks the account ready once it opens it. The CLI has no command that seals an account. Then route harness's provider to the provider the account was added under (`PROVIDER`):
-
-```sh
-ducktape --node "$URL" op harness '{"set_route":{"provider":"anthropic","services":[{"service":"PROVIDER","wire":"anthropic_messages"}]}}' --land
-```
-
-Query harness `{"provider_route":{"provider":"anthropic"}}` to inspect the route. A ready account or a route row alone is not proof of a successful model response.
-
-## 4. Select the default agents, or leave them absent
-
-Agent-ready founding and route setup create no default agents. To omit them, stop here; no template needs to be deleted. To select them, create a local `model.toml` with `provider = "anthropic"`, your endpoint's actual `model` identifier, and a positive `max_tokens` output budget supported by that connection. It is not a credential file.
-
-```sh
-python3 "$ROOT/founding/default-agents/setup.py" --workspace "$ROOT/account" --node "$URL" --config /absolute/path/to/model.toml
-```
-
-Record the printed chief account as `CHIEF`. Successful setup creates only chief, makes it self-managed and hands it its guarded configuration tree. Tech and reviewer remain templates until chief creates them. This relinquishes the bootstrap account's management and file-write authority; chief has no signing key. Validator votes, not a retained creator key, govern its standing/key/manager changes. If any operation fails, inspect the landed result and printed account before recovery; do not blindly rerun creation.
-
-## 5. Check real behavior
-
-Check identity `{"get":{"number":CHIEF}}`: chief's manager must be CHIEF. Harness `{"card":{"agent":CHIEF}}` must be routed. The installer also reads back ownership of `/shared/agents/default`. These checks do not prove a model has answered.
-
-Open a direct room, using the actual numeric CHIEF:
-
-```sh
-ducktape --node "$URL" op chat "{\"create_dm_channel\":{\"counterpart\":$CHIEF,\"name\":\"chief\"}}" --land
-```
-
-Its id is `dm-LOW-HIGH`, the smaller then larger of your bootstrap account and chief. Set `DM` accordingly. In a watching terminal, run `ducktape --node "$URL" changes ducktape-industries/conversations`; follow events rather than a timed query loop. Post:
-
-```sh
-ducktape --node "$URL" op ducktape-industries/conversations "{\"post_text\":{\"at\":{\"resource\":{\"program\":\"chat\",\"kind\":\"room\",\"id\":\"$DM\"},\"anchor\":[]},\"message_id\":\"bootstrap-hello\",\"text\":\"Hello. Reply here, then create tech and reviewer from the installed templates and run a tiny reviewed text change through our own forge.\"}}" --land
-```
-
-Read the posted message and record its returned sequence as `SEQ`:
-
-```sh
-ducktape --node "$URL" query ducktape-industries/conversations '{"message_by_id":{"message_id":"bootstrap-hello"}}' --confirmed
-```
-
-Read its thread using the actual bootstrap account. `viewer` is a list of tagged principals, not a list of bare account numbers:
-
-```sh
-ducktape --node "$URL" query ducktape-industries/conversations "{\"thread\":{\"resource\":{\"program\":\"chat\",\"kind\":\"room\",\"id\":\"$DM\"},\"root_seq\":$SEQ,\"viewer\":[{\"account\":$BOOTSTRAP}],\"page\":{}}}" --confirmed
-```
-
-Follow the returned cursor for more. Require an actual chief reply and inspect the workers and the reviewed merge it reports. Keep the network digest, actual account numbers and merge commit with your installation record. A routed card or a claimed result alone is not delivery.
-
-If chief does not answer, inspect `harness` query `{"final_errors":{"agent":CHIEF,"page":{"limit":20}}}` and follow its cursor if present. Provider errors such as HTTP429 can exhaust automatic retries while leaving the conversation intact. Resolve the provider or connection problem first; then `harness` op `{"retry":{"thread":THREAD}}`, using the reported thread, explicitly grants another attempt allowance without discarding context. Do not repeatedly retry an unresolved error or run `init` again to recover an agent conversation.
-
-To stop your node cleanly, use `ducktape --workspace "$ROOT/node" --node "$URL" shutdown`; the account workspace does not contain the node's local admin authority. Retain its workspace and your wallet/recovery material privately; starting again uses `run`, not another `init`.
-
-## 6. Connect a computer through the workspace extension
-
-A computer serves an agent's tools (`bash`, `stop`, `read`, `write`, `edit`, `grep`, `glob`) from a halo node running on it: the node runs the `workspace` extension's halo code where it is placed, in the placement's folder, and answers the tool calls harness makes there. Run that halo node under a dedicated OS user without wallets or secrets. Commands and file contents returned by tools become public chain data. The folder is the working directory. `bash` runs commands outside the sandbox, as that user, so the workspace placement must grant `shell`. A command reaches whatever that user reaches, and with `shell` the file tools reach paths outside the folder as well.
-
-Join the computer to the network as a halo node owned by your account (setup `Join { node, owner }`, README); it registers itself with the halo program, and `BOX_KEY` is its key as halo `nodes_of` lists it under your account. As its owner, place the workspace extension on it with halo `place_on` in the shape halo's schema gives (the slot runs workspace's live code from the programs roster), then say which agents may call there:
-
-```sh
-ducktape --node "$URL" op workspace "{\"allow\":{\"node\":\"$BOX_KEY\",\"agents\":[$AGENTS]}}" --land
-```
-
-Only active agents the node's owner manages and allows there are served; others are refused. The computer dials out to its relay; it opens no port.
-
-Ask an allowed agent to call `bash` with `uname -sm; ls -A` in the empty working directory. Observe its actual tool result and record the call id, exit code and output from this computer. A placement row or an operator running the command instead is not this direct-call proof. If the model cannot answer, retain that blocker as in step5; do not claim execution succeeded.
-
-To disconnect the computer, its owner allows no agents there (`agents: []`) or takes the placement away with halo `unplace`.
+To stop the node, use `ducktape --workspace "$ROOT/node" service stop`, or `stop` for one started with `start`. Starting it again keeps the network; founding happens once.
 
 ## Boundaries
 
-This is a private, single-validator Linux CLI recipe, not a public hosting, cluster deployment, release publishing or recovery guide. It does not arrange model accounts or billing. Direct authenticated provider endpoints, other model wires, native macOS/Windows node installation and multi-validator operation are not verified by the gateway-based check; do not infer support or safety from this example. Never expose the RPC or reuse another person's credentials just to make it work. The optional setup must be present in your supplied bundle; an older archive does not gain it from a newer CLI.
+This is a private, single-validator network on one computer, founded from the stable release. To build from source instead, README's install and programs (`docs/development.md`) give the toolchain, and `ducktape run --programs DIR` on an unfounded workspace founds from a programs folder you built. A hosted network, its first accounts and an external agent are in `found-a-network.md`. Never expose the RPC or use another person's credentials to make it work.

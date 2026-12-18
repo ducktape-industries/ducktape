@@ -19,7 +19,7 @@ nothing cites is deleted, not archived.
 | Question | Read |
 | --- | --- |
 | Which operator scripts and harnesses live under `ops/` | [`../ops/README.md`](../ops/README.md) |
-| How can my agent install and start a private network with its own model connection and optional default agents | [`start-a-network.md`](start-a-network.md) |
+| How can my agent start a private network from the stable release, with or without the app | [`start-a-network.md`](start-a-network.md) |
 | How do I found a hosted network from nothing: its node, first accounts and agents; connect an agent of my own; read a network from outside | [`found-a-network.md`](found-a-network.md) |
 
 `docs/superpowers/` is gitignored planning scratch; nothing under it ships.
