@@ -1,7 +1,7 @@
 //! halo: the network between members, off consensus. It carries lanes over QUIC to and from any
 //! key that links, a lane capped `Critical` from seated members alone, keeping links to seated
-//! members, held peers and coordinators, at a class capped by who asks and by the lane. The role's
-//! table names lanes and coordinators; a `Coordinator` serves introductions and carries no lane.
+//! members, held peers and coordinators; a key a coordinator introduces that it keeps no link to is
+//! dialed once the host's `Admission` admits it. A `Coordinator` serves introductions, no lane.
 
 pub mod class;
 mod control;
@@ -31,7 +31,7 @@ use commonware_runtime::Metrics;
 
 pub use abi::role::halo::{Lane, LaneId};
 pub use class::Class;
-pub use links::{Carried, Linked, Links, Path, Queues, Unintroduced};
+pub use links::{Carried, Linked, Links, Path, Queues, Unintroduced, Unmet};
 pub use members::{Members, Seat};
 pub use pacer::{Paced, Pacer};
 pub use plane::{Datagrams, Inbound, Plane, Refusal, Streams, Taken};
@@ -52,6 +52,17 @@ pub struct Config {
     pub udp: Udp,
     pub queues: Queues,
     pub reach: Arc<dyn Reach>,
+    pub admission: Option<Arc<dyn Admission>>,
+}
+
+pub trait Admission: Send + Sync {
+    fn admits(
+        &self,
+        key: PublicKey,
+        proof: Option<Vec<u8>>,
+    ) -> futures::future::BoxFuture<'static, bool>;
+
+    fn strangers(&self) -> bool;
 }
 
 /// Makes keys reachable as peers, for a binding that does not own the halo.
@@ -141,6 +152,7 @@ impl Halo {
             config.queues,
             config.reach,
             &config.chain,
+            config.admission,
         )?;
         let pacer = match config.egress_bytes_per_sec {
             Some(rate) => Pacer::new(rate, EGRESS_BURST),
@@ -186,6 +198,10 @@ impl Halo {
         self.links.seated(changed);
     }
 
+    pub fn prove(&self, key: &PublicKey, proof: Option<Vec<u8>>) {
+        self.links.prove(key, proof);
+    }
+
     pub fn peering(&self) -> Peering {
         Peering {
             links: self.links.clone(),
@@ -204,6 +220,10 @@ impl Halo {
 
     pub async fn direct(&self, member: &PublicKey) {
         self.links.direct(member).await;
+    }
+
+    pub async fn sought(&self, key: &PublicKey) -> Result<(), Vec<(PublicKey, Unmet)>> {
+        self.links.sought(key).await
     }
 
     pub async fn unlinked(&self, key: &PublicKey) {

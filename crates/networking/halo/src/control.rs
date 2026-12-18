@@ -1,7 +1,6 @@
-//! What two linked keys say below the lanes, one stream each way: where each is reached, the
-//! same passed on for a key they do not
-//! share a link with (`reply` asks for one answer); the ids this node's lanes take; and where a
-//! direct link sees the other end.
+//! What two linked keys say below the lanes, one stream each way: where each is reached, the same
+//! passed on for a key they do not share a link with (`reply` asks for one answer, `proof` is the
+//! asker's admission, opaque here) or word that no link to it is held; lane ids; where a link sees it.
 
 use std::io;
 use std::net::SocketAddr;
@@ -31,6 +30,21 @@ pub(crate) enum Said {
     },
     Seen {
         addr: String,
+    },
+    IntroduceProven {
+        to: Vec<u8>,
+        addrs: Vec<String>,
+        reply: bool,
+        proof: Vec<u8>,
+    },
+    IntroducedProven {
+        from: Vec<u8>,
+        addrs: Vec<String>,
+        reply: bool,
+        proof: Vec<u8>,
+    },
+    Unlinked {
+        to: Vec<u8>,
     },
 }
 
@@ -113,6 +127,7 @@ mod tests {
             Said::Seen {
                 addr: "203.0.113.7:40000".into(),
             },
+            Said::Unlinked { to: vec![5; 32] },
         ];
         let mut wire = Vec::new();
         for one in &said {

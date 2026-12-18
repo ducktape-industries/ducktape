@@ -1,4 +1,6 @@
+mod access;
 mod activity;
+mod admission;
 mod blocks;
 mod catalog;
 mod census;
@@ -205,6 +207,7 @@ pub struct Daemon<E: Context> {
     pub relay: Arc<relay::Relay<E>>,
     pub blobs: blob::service::Service,
     halo: Arc<::halo::Halo>,
+    coordinators: watch::Sender<abi::role::halo::Coordinators>,
     pub live: Arc<live::Relay<E>>,
     halo_lane: Arc<::halo::Streams<Arc<::halo::Links>>>,
     crosspond: crosspond::Closes<std::sync::Arc<crate::view::View<E>>>,

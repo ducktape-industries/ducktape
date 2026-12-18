@@ -603,8 +603,16 @@ async fn start<E: Context>(
     let tip = this.node.tip()?;
     let root = this.node.host().root()?;
     let at_tip = epoch_at_tip(&this.node, &this.network, tip.height)?;
+    let current = Arc::new(Current::new());
+    let admission = crate::admission::Founded {
+        context: context.child("admission"),
+        current: current.clone(),
+        node: this.identity.public_key().as_ref().to_vec(),
+    };
     let (halo, first_halo) =
-        halo_started(&context, &this, halo, listeners.halo, udp, tip.height).await?;
+        halo_started(&context, &this, halo, listeners.halo, udp, tip.height, admission).await?;
+    let (coordinators, _) = watch::channel(abi::role::halo::Coordinators::default());
+    coordinate_halo(&halo, &this.node, tip.height, &coordinators).await;
     let ThisNode {
         descriptor,
         identity,
@@ -637,7 +645,6 @@ async fn start<E: Context>(
         readers: &readers,
     };
     let base = Arc::new(View::of(&node, &facts, None)?);
-    let current = Arc::new(Current::new());
     current.views.store(Some(base.clone()));
     let seeding = base.clone();
     node.place_tidy(crate::cores::onto_the_rpc_cpus(rpc_cpus.clone()));
@@ -811,6 +818,7 @@ async fn start<E: Context>(
     crosspond.hold_reopened(&node);
     let (counting, counts) = crate::storage::Counting::new();
     let daemon = Arc::new(Daemon {
+        coordinators,
         context: context.child("daemon"),
         current,
         readers,
@@ -1111,6 +1119,7 @@ async fn halo_started<E: Context>(
     socket: std::net::UdpSocket,
     udp: SocketAddr,
     tip: u64,
+    admission: crate::admission::Founded<E>,
 ) -> Result<(Arc<Halo>, Option<String>)> {
     let halo = Arc::new(
         Halo::holding(
@@ -1122,6 +1131,7 @@ async fn halo_started<E: Context>(
                 udp: socket.into(),
                 reach: halo::Https::shared(),
                 queues: config.queues(),
+                admission: Some(Arc::new(admission)),
             },
         )
         .map_err(|error| Error::Address(format!("--halo {udp}: {error}")))?,
@@ -1142,7 +1152,6 @@ async fn halo_started<E: Context>(
     };
     halo.seat(seats);
     tabled(&halo, halo_lanes(&this.node).await?, tip);
-    coordinate_halo(&halo, &this.node, tip).await;
     Ok((halo, first_halo))
 }
 
@@ -1338,7 +1347,7 @@ fn rewrites(writes: &state::Writes, program: &str) -> bool {
     state || code
 }
 
-async fn halo_coordinators<E: Context>(node: &Node<E>) -> Result<Vec<Seat>> {
+async fn halo_coordinators<E: Context>(node: &Node<E>) -> Result<abi::role::halo::Coordinators> {
     let asked = abi::encode(&carrier::Read::Halo(carrier::halo::Read::Coordinators));
     let answer = node
         .query(
@@ -1363,12 +1372,20 @@ async fn halo_coordinators<E: Context>(node: &Node<E>) -> Result<Vec<Seat>> {
             "the halo program answered Coordinators with another answer".into(),
         ));
     };
-    Ok(node_client::coordinator_seats(&listed))
+    Ok(listed)
 }
 
-async fn coordinate_halo<E: Context>(halo: &Halo, node: &Node<E>, height: u64) {
+async fn coordinate_halo<E: Context>(
+    halo: &Halo,
+    node: &Node<E>,
+    height: u64,
+    held: &watch::Sender<abi::role::halo::Coordinators>,
+) {
     match halo_coordinators(node).await {
-        Ok(coordinators) => halo.coordinate(coordinators),
+        Ok(listed) => {
+            halo.coordinate(node_client::coordinator_seats(&listed));
+            held.send_replace(listed);
+        }
         Err(error) => tracing::warn!(
             target: "ducktape::halo",
             event = "halo_uncoordinated",
@@ -1381,7 +1398,7 @@ async fn coordinate_halo<E: Context>(halo: &Halo, node: &Node<E>, height: u64) {
 }
 
 async fn retable_halo<E: Context>(daemon: &Daemon<E>, node: &Node<E>, height: u64) {
-    coordinate_halo(&daemon.halo, node, height).await;
+    coordinate_halo(&daemon.halo, node, height, &daemon.coordinators).await;
     match halo_lanes(node).await {
         Ok(lanes) => tabled(&daemon.halo, lanes, height),
         Err(error) => tracing::warn!(

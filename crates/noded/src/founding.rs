@@ -36,6 +36,8 @@ pub struct Founding {
     pub founder: Option<String>,
     #[serde(skip)]
     pub params: Vec<(String, Vec<u8>)>,
+    #[serde(skip)]
+    pub coordinators: abi::role::halo::Coordinators,
 }
 
 fn default_member_cap() -> u32 {
@@ -164,6 +166,11 @@ impl Founding {
                     (None, None, Some(path)) => std::fs::read(base.join(path))?,
                     (None, None, None) => Vec::new(),
                 };
+                let halo = program.roles.iter().any(|role| role == abi::role::HALO);
+                let params = match halo {
+                    true => handed(params, &self.coordinators),
+                    false => params,
+                };
                 Ok(FoundingProgram {
                     program: program.id.clone(),
                     code: std::fs::read(base.join(&program.code))?,
@@ -221,6 +228,13 @@ fn founded(founder: Option<&[u8]>, program: &Program) -> Option<Vec<u8>> {
     }))
 }
 
+fn handed(mut params: Vec<u8>, coordinators: &abi::role::halo::Coordinators) -> Vec<u8> {
+    if *coordinators != abi::role::halo::Coordinators::default() {
+        params.extend(abi::encode(coordinators));
+    }
+    params
+}
+
 pub(crate) fn published(bound: std::net::SocketAddr) -> Option<String> {
     halo_address(&bound.to_string()).ok()
 }
@@ -234,7 +248,7 @@ pub fn halo_address(text: &str) -> Result<String> {
 mod tests {
     use abi::kernel::validators::QueryPolicy;
 
-    use super::{Descriptor, Founding, halo_address};
+    use super::{Descriptor, Founding, halo_address, handed};
     use crate::Error;
 
     fn genesis_of(text: &str) -> host::Genesis {
@@ -399,5 +413,20 @@ mod tests {
                     .unwrap();
             refused_for_its_halo(unseated.seat_halo(&[0], unregistrable));
         }
+    }
+
+    #[test]
+    fn the_halo_program_is_handed_the_coordinators_its_founders_node_held_and_no_others() {
+        let held = abi::role::halo::Coordinators {
+            sequence: 3,
+            list: vec![abi::role::halo::Coordinator {
+                key: vec![7; 32],
+                at: "coordinator.example:9100".into(),
+            }],
+        };
+        let handed_over = handed(vec![1, 2], &held);
+        assert_eq!(handed_over, [vec![1, 2], abi::encode(&held)].concat());
+        let none = abi::role::halo::Coordinators::default();
+        assert_eq!(handed(vec![1, 2], &none), vec![1, 2]);
     }
 }

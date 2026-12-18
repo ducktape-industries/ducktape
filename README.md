@@ -505,7 +505,11 @@ joined no network, with no `--join`, sets the node up first. It keeps in
 nor the file names (`listen` and `http` on 127.0.0.1, `halo` on every address,
 each on a port the system picks), prints a setup code (32 of the letters A to
 Z and digits 2 to 7, in groups of four) and the URL it answers at, and answers
-nothing but `POST /v1/setup` and its web app until it is founded. The web app
+nothing but `POST /v1/setup`, `GET /v1/access` and its web app until it is founded; it
+serves the first two over halo as well, on an ephemeral UDP port under the chain label `setup`,
+to an app whose key the setup code proves, introduced by the coordinators its workspace's
+`coordinators.toml` lists (`sequence = N`, then `[[list]]` entries of a hex `key` and an `at`
+address). The web app
 is served under `/app/`, where `/` and `/app` send with their query, before and
 after founding, with
 its brotli and gzip copies: a path beneath `/app` that names no file reads
@@ -871,7 +875,7 @@ A halo that is a light node (`[light]`, under `POST /v1/prove` below) checks
 each row it reads against the validators it trusts; setup's Join writes
 `[light]` with the validators its source names at join, so a joined halo is one.
 
-The halo program (`abi::role::halo`) holds three things. Lanes: each halo lane's
+The halo program (`abi::role::halo`) holds these things. Lanes: each halo lane's
 name, id, class and whether it is served, opened by the validators' vote.
 Nodes: each halo lists itself with `Register { owner }`, signed with its own
 key, which asks that account to claim it; the account signs `Claim { node }` to
@@ -890,6 +894,28 @@ both at one height. The program also keeps each program's grants row
 the capabilities its slots may hold, and the programs other than its own that
 its slots may submit to. `Slots { node }` answers a node's slots, each with its
 program's grants row.
+Coordinators: the network's list of coordinators, each a key and the address it answers UDP
+at, with a sequence, which only the validators' vote sets (`Op::Coordinators`) and a founding
+seeds from what follows `Genesis` in halo's params, the founder's `coordinators.toml`, so the
+sequence an app already holds goes on. A coordinator (`halo coordinate`) carries no traffic: it
+tells each key linked to it the outside address it sees it at and passes an introduction to the
+key asked for. A node links to every listed coordinator and dials a key one introduces only where
+its admission takes it: a key an account holds, a halo key an account key signed for over this
+node (`node_seal::reach::Proof::Account`, since a device's account key may be ML-DSA and a halo
+key is Ed25519), or a device a standing identity invite vouches for (before founding, a key
+proven with the setup code). That gate decides whom an introduction reveals this node's address
+to. A key that already knows the address links in as any unseated key links to a network's node
+(`halo::Admission::strangers`: once founded the node takes such links, as halo nodes and joining
+residents need; before founding it takes none), and over the lane it gets what the node's own door
+serves anyone at that address, whose authority is signatures and read lists, not the link. Its
+`GET /v1/access` answers its access info (`node_seal::reach`): its key, the
+chain its halo links under and the coordinators with their sequence, signed by the node, as one
+`ducktape-access:` text; `?after=<sequence>` waits until the list is newer. Its signing and
+proofs sit behind node-seal's feature `reach` (Ed25519 links aws-lc, which a phone's NDK may not
+build), so a client that only seals the setup channel leaves it off. An app that reaches
+no address of the node asks its coordinators for an introduction and speaks the node's API over
+the `ducktape/halo` lane, which serves the same routes as the node's own door, less the relay
+and seen routes that need a socket address.
 
 When a Set changes a slot's code, the halo loads the new code before it lets
 the old go, and retires the old placement rather than stopping it: the old code

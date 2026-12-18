@@ -360,6 +360,24 @@ fn unanswered(refusal: Refusal) -> Refusal {
     )
 }
 
+pub(crate) async fn carried<E: Context>(
+    current: &Current<E>,
+    read: carrier::Read,
+    time: u64,
+) -> Option<carrier::Answer> {
+    let view = current.view().ok()?;
+    let asked = abi::encode(&read);
+    let answered = crate::offload(move || {
+        let source = view.source();
+        let program = carrier::PROGRAM;
+        let asking = source.query(Layer::Confirmed, time, Origin::System, program, asked);
+        tokio::runtime::Handle::current().block_on(asking)
+    })
+    .await;
+    let bytes = answered.ok()?.ok()?.ok()?;
+    abi::decode(&bytes).ok()
+}
+
 async fn query_policy<E: Context>(
     source: &Source<'_, E>,
     layer: Layer,

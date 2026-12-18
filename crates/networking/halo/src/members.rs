@@ -59,7 +59,7 @@ impl Members {
         replace(&self.coordinators, coordinators)
     }
 
-    fn coordinators(&self) -> std::sync::RwLockReadGuard<'_, HashMap<PublicKey, Seat>> {
+    pub(crate) fn coordinators(&self) -> std::sync::RwLockReadGuard<'_, HashMap<PublicKey, Seat>> {
         self.coordinators
             .read()
             .expect("the seats lock is never poisoned")

@@ -8,14 +8,16 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 
+use ::halo::{Class, Halo, Lane};
 use abi::Refusal;
 use abi::founding::{Build, Start};
+use abi::role::halo::Coordinators;
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{RawQuery, State};
 use axum::http::StatusCode;
-use axum::routing::post;
+use axum::routing::{get, post};
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
 use node_seal::SetupCode;
@@ -26,7 +28,7 @@ use crate::catalog::online::{Fetch, Online};
 use crate::founder::{Ended, EntryMode, Founder, Host, Node, Opening};
 use crate::founding::{Founding, Validator};
 use crate::wire::{Join, SetupAnswer, SetupAsk, route};
-use crate::{Context, Error, Result};
+use crate::{Context, Error, LoadConfig, Result};
 use crate::{HaloNode, Workspace};
 
 const HOST_FOLDERS: [&str; 9] = [
@@ -55,10 +57,14 @@ struct Running<'a> {
     drive: Pin<Box<dyn Future<Output = std::result::Result<SetUp, String>> + 'a>>,
 }
 
+const CHAIN: &str = "setup";
+
 #[derive(Clone)]
 struct Channel {
     code: SetupCode,
     asks: mpsc::Sender<Asked>,
+    node: PrivateKey,
+    coordinators: watch::Receiver<Coordinators>,
 }
 
 /// What the setup loop heard next.
@@ -85,10 +91,21 @@ pub async fn set_up<E: Context>(
     http.set_nonblocking(true)?;
     let listener = tokio::net::TcpListener::from_std(http)?;
     let (asks, mut asked) = mpsc::channel::<Asked>(1);
-    let channel = Channel { code, asks };
+    let listed = workspace.coordinators()?;
+    let reach = reaching(&context, &identity, &code, &listed)?;
+    let (held, coordinators) = watch::channel(listed);
+    let channel = Channel {
+        code,
+        asks,
+        node: identity.clone(),
+        coordinators,
+    };
     let routes = Router::new()
         .route(route::SETUP, post(answer))
+        .route(route::ACCESS, get(access))
         .with_state(channel);
+    let lane = crate::halo::bind(&reach, LoadConfig::default().halo_lane_backlog)?;
+    let lane = tokio::spawn(crate::halo::served(lane, routes.clone()));
     let app = web.served(routes).layer(node_home::cors());
     let (stop, stopping) = oneshot::channel::<()>();
     let serving = tokio::spawn(async move {
@@ -227,6 +244,9 @@ pub async fn set_up<E: Context>(
     }
     founder.close();
     drop(founding);
+    drop(held);
+    lane.abort();
+    drop(reach);
     stop.send(()).ok();
     let served = serving
         .await
@@ -340,6 +360,44 @@ async fn run_founding<E: Context>(
             Err(why) => founder.restarted(why).await,
         }
     }
+}
+
+fn reaching<E: Context>(
+    context: &E,
+    identity: &PrivateKey,
+    code: &SetupCode,
+    listed: &Coordinators,
+) -> Result<Arc<Halo>> {
+    let udp = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))?;
+    let admission = crate::admission::Unfounded {
+        code: code.clone(),
+        node: identity.public_key().as_ref().to_vec(),
+    };
+    let config = ::halo::Config {
+        chain: CHAIN.to_owned(),
+        egress_bytes_per_sec: None,
+        udp: udp.into(),
+        reach: ::halo::Https::shared(),
+        queues: ::halo::Queues::default(),
+        admission: Some(Arc::new(admission)),
+    };
+    let halo = Halo::start(&context.child("setup_halo"), identity.clone(), config)
+        .map_err(|error| Error::Address(format!("the setup halo: {error}")))?;
+    halo.plane().lanes(vec![Lane {
+        name: halo_lane::LANE.to_owned(),
+        id: 0,
+        cap: Class::Client,
+        enabled: true,
+        pinned: false,
+        since: 0,
+    }]);
+    halo.coordinate(node_client::coordinator_seats(listed));
+    Ok(Arc::new(halo))
+}
+
+async fn access(State(channel): State<Channel>, RawQuery(query): RawQuery) -> String {
+    let after = crate::access::after(query.as_deref());
+    crate::access::answered(&channel.node, CHAIN, channel.coordinators, after).await
 }
 
 async fn answer(State(channel): State<Channel>, body: Bytes) -> (StatusCode, Vec<u8>) {

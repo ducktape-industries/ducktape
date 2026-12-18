@@ -147,6 +147,7 @@ fn member(
             web: web.clone(),
             public: public.into(),
         }),
+        admission: None,
     };
     let halo = Arc::new(Halo::start(context, identity, config).unwrap());
     halo.plane().lanes(vec![Lane {

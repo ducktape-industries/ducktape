@@ -266,11 +266,13 @@ pub mod identity {
             link: LinkId,
             account: AccountNumber,
         },
+        Invite(Vec<u8>),
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
     pub enum Answer {
         Account(Option<AccountNumber>),
+        Invited(Option<AccountNumber>),
     }
 }
 
@@ -403,6 +405,14 @@ mod tests {
         for (read, named) in reads {
             assert_eq!(read.role(), named, "{read:?}");
         }
+    }
+
+    #[test]
+    fn an_identity_invite_read_and_its_answer_keep_their_tags() {
+        let read = crate::encode(&identity::Read::Invite(vec![7]));
+        assert_eq!(read, [3, 1, 0, 0, 0, 7]);
+        let answer = crate::encode(&identity::Answer::Invited(Some(21)));
+        assert_eq!(answer[..2], [1, 1]);
     }
 
     #[test]

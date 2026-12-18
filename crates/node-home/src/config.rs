@@ -191,6 +191,39 @@ impl ConsensusSettings {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CoordinatorsFile {
+    #[serde(default)]
+    sequence: u64,
+    #[serde(default)]
+    list: Vec<CoordinatorEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CoordinatorEntry {
+    key: String,
+    at: String,
+}
+
+pub fn coordinators(text: &str) -> std::result::Result<abi::role::halo::Coordinators, String> {
+    let file: CoordinatorsFile = toml::from_str(text).map_err(|error| refusal(text, &error))?;
+    let list = file
+        .list
+        .into_iter()
+        .map(|entry| {
+            let key = hex::decode(&entry.key)
+                .map_err(|error| format!("coordinator key {}: {error}", entry.key))?;
+            Ok(abi::role::halo::Coordinator { key, at: entry.at })
+        })
+        .collect::<std::result::Result<Vec<_>, String>>()?;
+    Ok(abi::role::halo::Coordinators {
+        sequence: file.sequence,
+        list,
+    })
+}
+
 fn refusal(text: &str, error: &toml::de::Error) -> String {
     let Some(span) = error.span() else {
         return error.message().to_string();
@@ -198,3 +231,6 @@ fn refusal(text: &str, error: &toml::de::Error) -> String {
     let line = text[..span.start].matches('\n').count() + 1;
     format!("line {line}: {}", error.message())
 }
+
+#[cfg(test)]
+mod tests;

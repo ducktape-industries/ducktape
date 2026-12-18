@@ -65,6 +65,7 @@ pub mod route {
     pub const SESSION: &str = "/v1/session";
     pub const ADMIN: &str = "/v1/admin";
     pub const SETUP: &str = "/v1/setup";
+    pub const ACCESS: &str = "/v1/access";
     pub const SYNC: &str = "/v1/sync";
     pub const SYNC_HOLD: &str = "/v1/sync/hold";
     pub const SNAPSHOT: &str = "/v1/snapshot";

@@ -1,6 +1,6 @@
-//! The halo lane: a halo node reaches the network only over halo, through a member, so this node
-//! serves it frame submit, blob put, blob holds and verified reads on the `ducktape/halo` lane, each
-//! halo stream one HTTP connection to the same handlers its own routes run.
+//! The halo lane: a halo node, or an app that reached this node through a coordinator, speaks to it
+//! only over halo, so this node serves its API on the `ducktape/halo` lane, each halo stream one
+//! HTTP connection to the same route table its own door serves, less what needs a socket address.
 use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -13,7 +13,7 @@ use crate::{Context, Daemon, Result};
 
 const TARGET: &str = "ducktape::halo";
 
-type Lane = Arc<::halo::Streams<Arc<::halo::Links>>>;
+pub(crate) type Lane = Arc<::halo::Streams<Arc<::halo::Links>>>;
 
 type Connection = Pin<Box<::halo::Paced<<Arc<::halo::Links> as Transport>::Stream>>>;
 
@@ -42,16 +42,18 @@ impl axum::serve::Listener for Connections {
 }
 
 pub(crate) fn spawn<E: Context>(daemon: Arc<Daemon<E>>, rpc: tokio::runtime::Handle) {
-    let connections = Connections(daemon.halo_lane.clone());
+    let lane = daemon.halo_lane.clone();
     let router = crate::server::halo_lane_router(daemon);
-    rpc.spawn(async move {
-        if let Err(error) = axum::serve(connections, router).await {
-            tracing::error!(
-                target: TARGET,
-                event = "halo_lane_stopped",
-                %error,
-                "this node stopped serving its API to halo nodes"
-            );
-        }
-    });
+    rpc.spawn(served(lane, router));
+}
+
+pub(crate) async fn served(lane: Lane, router: axum::Router) {
+    if let Err(error) = axum::serve(Connections(lane), router).await {
+        tracing::error!(
+            target: TARGET,
+            event = "halo_lane_stopped",
+            %error,
+            "this node stopped serving its API on the halo lane"
+        );
+    }
 }

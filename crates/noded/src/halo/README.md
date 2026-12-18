@@ -1,32 +1,28 @@
 # halo
 
 The member's end of the `ducktape/halo` lane. A halo node reaches the network only over halo,
-through a member, and this module is what that member serves it.
+through a member, and an app that reached this node through a coordinator speaks to it only over
+halo; this module is what the node serves them.
 
-It accepts only four calls, each halo stream one HTTP connection to the same handlers the node's
-own routes run:
+Each halo stream is one HTTP connection to the route table the node's own door serves
+(`server::api`), so the lane grants nothing the door does not grant anyone at the node's address:
 
-- **submit**: a frame to land, and the watch that tells it landed;
-- **blob put**: a blob, whole or in parts;
-- **blob hold**: the blobs released past a height its placed reads name, kept at this member until
-  the hold lapses. The hold is signed by the halo node's key and admitted as on the member's own
-  route (`retain::admit_hold`), for a node the halo role places a slot on;
-- **verified read**: status, capabilities, query, scan, pinned scan (`/v1/scan/pinned`), head and
-  close pins (`/v1/pin`, `/v1/pin/close`), prove, pinned prove (`/v1/prove/pinned`), the kept
-  validator-set changes (`/v1/prove/changes`), heads, blob
-  get, blobs, catalog pages, block, block facts, tx, txs, the changes and watch sockets, and the session socket
-  (`/v1/session`), whose asks the lane's own routes answer. Proof is per route: `prove` answers with a proof the halo node's light client checks,
-  and a caller that needs a read proven asks for it there. The other reads answer as the member
-  serves them over its own API, and blob get, blobs, catalog pages, block, block facts, tx, txs, the pins, prove and pinned prove are
-  judged by the same read lists there (`server::judged_blobs`, `server::judged_chain`), so a halo node reads them with a
-  read pass as any other reader does.
+- writes are frames their signers signed (submit), and blob puts are what any door takes;
+- blob holds are signed by the halo node's key and admitted as on the door (`retain::admit_hold`),
+  for a node the halo role places a slot on;
+- admin verbs carry the node's own signature, and consent asks the node's or its operator's;
+- blob, catalog and chain reads are judged by the same read lists (`server::judged_blobs`,
+  `server::judged_chain`), so a halo node or an app reads them with a read pass as any other reader
+  does; `prove` and the kept validator-set changes (`/v1/prove/changes`) answer with proofs a light
+  client checks;
+- the access info (`/v1/access`) is the node's own signed word, the same to every asker.
 
-A placement reads the serving member's release offers through this lane. `POST /v1/catalog`
-uses the same handler and blob read pass as the member's own API. `/v1/catalog/put` stays off
-this lane. A page describes that member's release channel, not consensus state.
+The relay and seen routes need a socket address and stay on the door. A path the door does not
+serve answers 404 naming it (`server::unrouted`). The router is `server::halo_lane_router`.
 
-Every other path answers 404, naming what the lane serves. The allowlist is
-`server::halo_lane_router`.
+Which keys hold a link to open a stream on is halo's, as the root README says: the admission gate
+decides whom a coordinator's introduction reveals this node to, and once founded the node takes a
+link from a key that already knows its address as it takes any unseated key's.
 
 ## Why the crate is spelled `::halo` here
 

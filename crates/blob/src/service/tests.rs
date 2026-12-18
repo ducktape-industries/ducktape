@@ -33,6 +33,7 @@ fn member(context: &runtime::Context, seed: u64) -> (Arc<Halo>, Seat) {
         udp: std::net::UdpSocket::bind("127.0.0.1:0").unwrap().into(),
         reach: halo::Https::shared(),
         queues: Queues::default(),
+        admission: None,
     };
     let halo = Arc::new(Halo::start(context, identity, config).unwrap());
     halo.plane().lanes(vec![Lane {

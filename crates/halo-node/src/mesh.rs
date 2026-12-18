@@ -66,6 +66,7 @@ impl Mesh {
             udp: udp.into(),
             queues: halo::Queues::default(),
             reach: halo::Https::shared(),
+            admission: None,
         };
         let halo = Halo::start(context, key.clone(), config)
             .map_err(|error| node_home::Error::Address(format!("--halo: {error}")))?;

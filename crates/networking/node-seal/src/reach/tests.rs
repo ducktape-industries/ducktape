@@ -1,0 +1,102 @@
+use commonware_codec::Encode as _;
+use commonware_cryptography::Signer as _;
+use commonware_cryptography::ed25519::PrivateKey;
+
+use super::*;
+use crate::SetupCode;
+
+fn access(node: &PrivateKey, sequence: u64) -> Access {
+    Access {
+        node: node.public_key().as_ref().try_into().unwrap(),
+        chain: "home".into(),
+        coordinators: vec![Coordinator {
+            key: [7; 32],
+            at: "coordinator.example:9100".into(),
+        }],
+        sequence,
+    }
+}
+
+#[test]
+fn access_info_reads_back_as_written_only_while_the_nodes_signature_holds() {
+    let node = PrivateKey::from_seed(1);
+    let pass = Pass {
+        signed: access(&node, 3).sign(&node),
+        invite: None,
+    };
+    let written = pass.write();
+    assert!(written.starts_with("ducktape-access:"));
+    assert_eq!(Pass::read(&written), Ok(pass.clone()));
+    assert_eq!(Pass::read(&written.to_ascii_uppercase()), Err(Unread::Prefix));
+    let mut forged = pass.clone();
+    forged.signed.access.sequence = 4;
+    assert_eq!(Pass::read(&forged.write()), Err(Unread::Signature));
+    let mut other = pass;
+    other.signed = access(&node, 3).sign(&PrivateKey::from_seed(2));
+    assert_eq!(Pass::read(&other.write()), Err(Unread::Signature));
+}
+
+#[test]
+fn an_invite_proves_only_the_device_and_node_it_was_signed_for() {
+    let node = PrivateKey::from_seed(1);
+    let secret = PrivateKey::from_seed(5);
+    let pass = Pass {
+        signed: access(&node, 1).sign(&node),
+        invite: Some(secret.encode().as_ref().try_into().unwrap()),
+    };
+    let read = Pass::read(&pass.write()).unwrap();
+    let node_key = read.signed.access.node;
+    let device = [9u8; 32];
+    let proof = Proof::read(&read.invited(&device).unwrap().write()).unwrap();
+    let invite: [u8; 32] = secret.public_key().as_ref().try_into().unwrap();
+    assert_eq!(proof.invite(&node_key, &device), Some(invite));
+    assert_eq!(proof.invite(&node_key, &[8u8; 32]), None);
+    assert_eq!(proof.invite(&[0u8; 32], &device), None);
+    let code = SetupCode::mint();
+    assert!(!code.proves(&proof, &node_key, &device));
+    assert_eq!(read.invite_key(), Some(invite));
+    let uninvited = Pass {
+        invite: None,
+        ..read
+    };
+    assert_eq!(uninvited.invite_key(), None);
+    let fresh = Pass::inviting(uninvited.signed.clone());
+    let again = Pass::inviting(uninvited.signed);
+    assert_ne!(fresh.invite_key(), again.invite_key());
+    let proof = fresh.invited(&device).unwrap();
+    assert_eq!(proof.invite(&node_key, &device), fresh.invite_key());
+}
+
+#[test]
+fn a_setup_proof_holds_for_its_own_code_node_and_device_alone() {
+    let code = SetupCode::mint();
+    let (node, device) = ([1u8; 32], [2u8; 32]);
+    let proof = Proof::read(&code.prove(&node, &device).write()).unwrap();
+    assert!(code.proves(&proof, &node, &device));
+    assert!(!code.proves(&proof, &node, &[3u8; 32]));
+    assert!(!code.proves(&proof, &[3u8; 32], &device));
+    assert!(!SetupCode::mint().proves(&proof, &node, &device));
+    assert_eq!(proof.invite(&node, &device), None);
+}
+
+#[test]
+fn an_invite_signs_what_its_key_verifies_and_a_pass_without_one_signs_nothing() {
+    use commonware_codec::DecodeExt as _;
+    use commonware_cryptography::Verifier as _;
+    use commonware_cryptography::ed25519::{PublicKey, Signature};
+
+    let node = PrivateKey::from_seed(1);
+    let signed = access(&node, 1).sign(&node);
+    let pass = Pass::inviting(signed.clone());
+    let signature = pass.invite_signs(b"use", b"this key").unwrap();
+    let key = PublicKey::decode(pass.invite_key().unwrap().as_slice()).unwrap();
+    let signature = Signature::decode(signature.as_slice()).unwrap();
+    assert!(key.verify(b"use", b"this key", &signature));
+    assert!(!key.verify(b"use", b"that key", &signature));
+    assert!(!key.verify(b"other", b"this key", &signature));
+    let uninvited = Pass {
+        signed,
+        invite: None,
+    };
+    assert_eq!(uninvited.invite_signs(b"use", b"this key"), None);
+}

@@ -20,6 +20,7 @@ pub const RUNTIME: &str = "runtime";
 const HALO_NODE: &str = "halo-node.toml";
 const OPERATOR: &str = "operator";
 const NODE: &str = "node.toml";
+const COORDINATORS: &str = "coordinators.toml";
 const STAMP: &str = "contract";
 const FOUNDING: &str = "open-founding";
 const APPLIED_FILES: [&str; 3] = [ANCHOR, HTTP, STAMP];
@@ -436,6 +437,18 @@ impl Workspace {
             Err(error) => return Err(Error::io(path.display(), error)),
         };
         Settings::parse(&text).map_err(|reason| Error::Settings { path, reason })
+    }
+
+    pub fn coordinators(&self) -> Result<abi::role::halo::Coordinators> {
+        let path = self.dir.join(COORDINATORS);
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(abi::role::halo::Coordinators::default());
+            }
+            Err(error) => return Err(Error::io(path.display(), error)),
+        };
+        crate::config::coordinators(&text).map_err(|reason| Error::Settings { path, reason })
     }
 
     fn read_record<T: BorshDeserialize>(&self, name: &str) -> Result<T> {

@@ -20,6 +20,7 @@ fn peer(context: &runtime::Context, seed: u64) -> Peer {
         udp: std::net::UdpSocket::bind("127.0.0.1:0").unwrap().into(),
         queues: Queues::default(),
         reach: halo::Https::shared(),
+        admission: None,
     };
     let halo = Arc::new(Halo::start(context, key.clone(), config).unwrap());
     halo.plane().lanes(vec![Lane {

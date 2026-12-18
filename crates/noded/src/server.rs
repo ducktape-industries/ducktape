@@ -185,12 +185,30 @@ enum Heard {
 
 fn router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
     let http = daemon.http.clone();
+    let web = daemon.web.clone();
+    let routes = api(&daemon)
+        .route(halo::RELAY_ROUTE, get(halo_relay::<E>))
+        .route(halo::SEEN_ROUTE, get(seen))
+        .fallback(unrouted)
+        .layer(axum::middleware::from_fn_with_state(
+            daemon.clone(),
+            timed::<E>,
+        ))
+        .with_state(daemon);
+    let routes = web.served(routes);
+    let routes = routes
+        .layer(node_home::cors())
+        .layer(axum::middleware::from_fn_with_state(http, traffic::counted));
+    session::sessioned(routes)
+}
+
+fn api<E: Context>(daemon: &Arc<Daemon<E>>) -> Router<Arc<Daemon<E>>> {
     let blob_reads = Router::new()
         .route(route::BLOBS_RANGES, post(blobs_ranges::<E>))
         .route(route::BLOBS_ZSTD, post(blobs_zstd::<E>))
         .route(route::BLOBS_HELD, post(blobs_held::<E>))
         .route(route::BLOB_MISSING, get(blob_missing::<E>));
-    let blob_reads = judged_blobs(&daemon, blob_reads);
+    let blob_reads = judged_blobs(daemon, blob_reads);
     let chain_reads = Router::new()
         .route(route::BLOCKS, post(blocks::<E>))
         .route(route::BLOCK_FACTS, post(block_facts::<E>))
@@ -204,7 +222,7 @@ fn router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
         .route(route::METRICS, get(metrics::<E>))
         .route(route::PIN, post(pin::<E>))
         .route(route::PIN_CLOSE, post(pin_close::<E>));
-    let chain_reads = judged_chain(&daemon, chain_reads);
+    let chain_reads = judged_chain(daemon, chain_reads);
     let routes = Router::new()
         .route(route::STATUS, get(status::<E>))
         .route(route::CAPABILITIES, get(capabilities))
@@ -235,15 +253,14 @@ fn router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
         .route(route::HEADS, get(heads::<E>))
         .route(route::P2P, get(p2p::<E>))
         .route(live_wire::ROUTE, get(live_socket::<E>))
-        .route(halo::RELAY_ROUTE, get(halo_relay::<E>))
-        .route(halo::SEEN_ROUTE, get(seen))
+        .route(route::ACCESS, get(access::<E>))
         .merge(blob_reads)
         .merge(chain_reads);
     let routes = match &daemon.founding {
         Some(open) => routes.merge(open.route()),
         None => routes,
     };
-    let routes = match daemon.forked() {
+    match daemon.forked() {
         true => routes
             .route(route::FORK_AS, post(fork_as::<E>))
             .route(route::FORK_ADVANCE, post(fork_advance::<E>)),
@@ -257,20 +274,7 @@ fn router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
                     chain_read::<E>,
                 )),
         ),
-    };
-    let web = daemon.web.clone();
-    let routes = routes
-        .fallback(unrouted)
-        .layer(axum::middleware::from_fn_with_state(
-            daemon.clone(),
-            timed::<E>,
-        ))
-        .with_state(daemon);
-    let routes = web.served(routes);
-    let routes = routes
-        .layer(node_home::cors())
-        .layer(axum::middleware::from_fn_with_state(http, traffic::counted));
-    session::sessioned(routes)
+    }
 }
 
 fn shared_blob_reads<S: Clone + Send + Sync + 'static>(
@@ -316,35 +320,8 @@ fn judged_chain<E: Context>(
 
 pub(crate) fn halo_lane_router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
     let http = daemon.http.clone();
-    let routes = Router::new()
-        .route(route::STATUS, get(status::<E>))
-        .route(route::CAPABILITIES, get(lane_capabilities))
-        .route(route::QUERY, post(query::<E>))
-        .route(route::SCAN, post(scan_rows::<E>))
-        .route(route::SCAN_PINNED, post(scan_pinned::<E>))
-        .route(route::HEADS, get(heads::<E>))
-        .merge(judged_blobs(&daemon, Router::new()))
-        .merge(judged_chain(
-            &daemon,
-            Router::new()
-                .route(route::BLOCK_FACTS, post(block_facts::<E>))
-                .route(route::TXS, post(txs::<E>))
-                .route(route::PIN, post(pin::<E>))
-                .route(route::PIN_CLOSE, post(pin_close::<E>)),
-        ))
-        .route(
-            &format!("{}/{{*program}}", route::CHANGES),
-            get(changes::<E>),
-        )
-        .route(
-            &format!("{}/{{*program}}", route::WATCH),
-            get(watching::<E>),
-        )
-        .route(route::SUBMIT, post(submit::<E>))
-        .route(route::BLOB_PUT, post(blob_put::<E>))
-        .route(route::BLOB_PUT_PART, post(blob_put_part::<E>))
-        .route(route::BLOBS_HOLD, post(blobs_hold::<E>))
-        .fallback(unrouted_on_the_lane)
+    let routes = api(&daemon)
+        .fallback(unrouted)
         .layer(axum::middleware::from_fn_with_state(
             daemon.clone(),
             timed::<E>,
@@ -352,16 +329,6 @@ pub(crate) fn halo_lane_router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
         .with_state(daemon)
         .layer(axum::middleware::from_fn_with_state(http, traffic::counted));
     session::sessioned(routes)
-}
-
-async fn unrouted_on_the_lane(method: axum::http::Method, uri: axum::http::Uri) -> Response {
-    let sentence = format!(
-        "the halo lane serves no {method} {}: it serves a halo node only status, capabilities, \
-         query, scan, head and close pins, pinned scans, heads, blob, catalog, block, block fact, transaction and transaction range reads, \
-         proofs, pinned proofs, changes, watches, submit, blob put and blob holds; ask a member's own API for the rest",
-        uri.path()
-    );
-    (StatusCode::NOT_FOUND, sentence).into_response()
 }
 
 async fn unrouted(method: axum::http::Method, uri: axum::http::Uri) -> Response {
@@ -618,8 +585,8 @@ async fn capabilities() -> Reply<Vec<String>> {
     Reply::Answered(crate::wire::capabilities::served())
 }
 
-async fn lane_capabilities() -> Reply<Vec<String>> {
-    Reply::Answered(crate::wire::capabilities::served_on_the_lane())
+async fn access<E: Context>(ctx: Ctx<E>, RawQuery(query): RawQuery) -> String {
+    ctx.access(crate::access::after(query.as_deref())).await
 }
 
 async fn network<E: Context>(ctx: Ctx<E>) -> Reply<Network> {
@@ -2126,7 +2093,7 @@ mod tests {
     const CAP: usize = 16;
 
     #[tokio::test]
-    async fn the_member_shares_catalog_pages_but_not_catalog_put_with_halo() {
+    async fn the_shared_blob_reads_route_catalog_pages_but_not_catalog_put() {
         use tower::ServiceExt as _;
 
         let routes = shared_blob_reads(
@@ -2134,7 +2101,7 @@ mod tests {
             post(|| async { "batch" }),
             post(|| async { "offers" }),
         )
-        .fallback(unrouted_on_the_lane);
+        .fallback(unrouted);
         let request = |path: &str| Request::post(path).body(Body::empty()).unwrap();
         for (path, expected) in [
             (route::BLOB_GET, "one"),
@@ -2366,24 +2333,6 @@ mod tests {
             crate::wire::capabilities::FLUSHED,
             crate::wire::capabilities::READS,
             crate::wire::capabilities::LANE_CALL,
-            crate::wire::capabilities::FOLLOW,
-            crate::wire::capabilities::SESSION,
-        ];
-        assert_eq!(names, served.map(str::to_owned));
-    }
-
-    #[tokio::test]
-    async fn lane_capabilities_name_only_what_the_lane_routes_so_no_lane_call() {
-        let response = lane_capabilities().await.into_response();
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = http_body_util::BodyExt::collect(response.into_body())
-            .await
-            .unwrap()
-            .to_bytes();
-        let names: Vec<String> = abi::decode(&body).unwrap();
-        let served = [
-            crate::wire::capabilities::FLUSHED,
-            crate::wire::capabilities::READS,
             crate::wire::capabilities::FOLLOW,
             crate::wire::capabilities::SESSION,
         ];

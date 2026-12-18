@@ -284,6 +284,7 @@ fn node(context: Context, seed: u64, ledger: Arc<Ledger>) -> Node {
         udp: std::net::UdpSocket::bind("127.0.0.1:0").unwrap().into(),
         reach: halo::Https::shared(),
         queues: halo::Queues::default(),
+        admission: None,
     };
     let halo = Arc::new(Halo::start(&context.child("halo"), identity.clone(), config).unwrap());
     halo.plane().lanes(vec![Lane {
@@ -2389,6 +2390,7 @@ fn stranger(context: &Context, seed: u64, to: &Node) -> Arc<Halo> {
         udp: std::net::UdpSocket::bind("127.0.0.1:0").unwrap().into(),
         reach: halo::Https::shared(),
         queues: halo::Queues::default(),
+        admission: None,
     };
     let halo = Arc::new(
         Halo::start(

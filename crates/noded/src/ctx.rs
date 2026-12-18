@@ -409,6 +409,12 @@ impl<E: Context> Ctx<E> {
         self.daemon.live.port()
     }
 
+    pub(crate) async fn access(&self, after: Option<u64>) -> String {
+        let daemon = &self.daemon;
+        let held = daemon.coordinators.subscribe();
+        crate::access::answered(&daemon.key, &daemon.descriptor.network, held, after).await
+    }
+
     pub(crate) fn halo_self(&self) -> crate::wire::HaloSelf {
         self.daemon.halo_self.borrow().clone()
     }
