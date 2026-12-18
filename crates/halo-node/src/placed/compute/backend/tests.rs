@@ -143,7 +143,7 @@ fn a_run_is_refused_whatever_would_reach_outside_its_tree_or_name_what_it_lacks(
 }
 
 #[test]
-fn a_step_sees_its_tree_and_only_the_lines_it_names_each_written_only_where_it_writes() {
+fn a_step_sees_its_tree_and_only_the_lines_it_names_each_its_own_copy_written_whatever_it_gives_back() {
     let root = tempfile::tempdir().unwrap();
     let machine = shell_machine(root.path());
     let dir = root.path().join("runs/r-1");
@@ -196,7 +196,7 @@ fn a_step_sees_its_tree_and_only_the_lines_it_names_each_written_only_where_it_w
             .any(|arg| *arg == lines[0].to_string_lossy())
     );
     assert!(
-        seen(&building, "--ro-bind", &lines[0], "/compute/cache"),
+        seen(&building, "--bind", &lines[0], "/compute/cache"),
         "{building:?}"
     );
     assert!(
@@ -356,7 +356,7 @@ fn a_bare_run_sees_each_line_through_its_tree_and_reaches_only_the_lines_a_step_
     let mut build = step(&["make"]);
     build.lines = vec![LineUse {
         line: 0,
-        writes: true,
+        writes: false,
     }];
     let run = lined(steps(vec![build]));
     made(&tree, &run, &lines, false).unwrap();

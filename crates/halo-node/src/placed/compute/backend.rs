@@ -379,7 +379,6 @@ fn seen_lines(run: &Run<'_>, step: &Step, at: &Path) -> Result<Vec<Seen>, String
         Ok(Seen {
             from: run.lines[index].clone(),
             at: inside(at, &line.at)?,
-            writes: used.writes,
         })
     });
     lines.collect()
@@ -411,13 +410,9 @@ fn launch(
         (false, Wrapping::Bubblewrap { .. }) => Some(wrap::lent_seen()),
         (false, Wrapping::Bare) => Some(lent_bare(run.dir, number, &step.lend)?),
     };
-    let ruled: Vec<(PathBuf, bool)> = match wrapping {
-        Wrapping::Bubblewrap { .. } => (lines.iter())
-            .map(|line| (line.at.clone(), line.writes))
-            .collect(),
-        Wrapping::Bare => (lines.iter())
-            .map(|line| (line.from.clone(), line.writes))
-            .collect(),
+    let ruled: Vec<PathBuf> = match wrapping {
+        Wrapping::Bubblewrap { .. } => (lines.iter()).map(|line| line.at.clone()).collect(),
+        Wrapping::Bare => (lines.iter()).map(|line| line.from.clone()).collect(),
     };
     let prepared = prepared(run, &at, step, &ruled, lent.as_deref())?;
     let Prepared {
@@ -467,7 +462,7 @@ fn prepared(
     run: &Run<'_>,
     at: &Path,
     step: &Step,
-    lines: &[(PathBuf, bool)],
+    lines: &[PathBuf],
     lent: Option<&Path>,
 ) -> Result<Prepared, String> {
     let machine = run.machine;
@@ -525,7 +520,7 @@ fn prepared(
 fn rules(
     machine: &Machine,
     at: &Path,
-    lines: &[(PathBuf, bool)],
+    lines: &[PathBuf],
     lent: Option<&Path>,
     toolchain: Option<&Path>,
 ) -> sandbox::Rules {
@@ -536,10 +531,8 @@ fn rules(
     let image = lent.and_then(|_| super::keep::own_image().ok());
     read.extend(image.and_then(|image| std::fs::canonicalize(image).ok()));
     read.extend(READ_DEVICES.iter().map(PathBuf::from));
-    let (written, only_read): (Vec<_>, Vec<_>) = lines.iter().partition(|(_, writes)| *writes);
-    read.extend(only_read.into_iter().map(|(path, _)| path.clone()));
     let mut write = vec![at.to_path_buf()];
-    write.extend(written.into_iter().map(|(path, _)| path.clone()));
+    write.extend(lines.iter().cloned());
     write.extend(machine.opened.iter().cloned());
     let devices = WRITE_DEVICES.iter().map(PathBuf::from);
     write.extend(devices.filter(|device| device.exists()));

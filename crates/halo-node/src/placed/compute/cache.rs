@@ -56,7 +56,7 @@ impl Lending {
     };
 }
 
-/// The line a run leases by its name, which the run only reads when `writes` is false.
+/// The line a run leases by its name: the run writes its own copy, and the line keeps it only where `writes`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Leasing {
     pub line: String,

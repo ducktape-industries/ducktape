@@ -1503,7 +1503,8 @@ is not a sweep of the account or of processes that left the group. When the
 keeper signals the end of the run, log capture drains the bytes queued when it
 hears that signal, without waiting for such a process to close an output pipe.
 
-A run writes only its own tree and the cache lines its steps write, and the
+A run writes only its own tree, its own copy of each cache line its steps
+name (which the line keeps only when a step writes it back), and the
 folders its computer's operator opens to runs, which it also reads:
 `opens` in the halo's `halo-node.toml`, a list of absolute paths the halo
 reads as it starts and adds to the confinement of every run it starts. No

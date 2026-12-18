@@ -1570,7 +1570,8 @@ pub mod role {
             pub lend: Vec<String>,
         }
 
-        /// A line of the run a step sees, by its place in `Steps::lines`.
+        /// A line of the run a step sees, by its place in `Steps::lines`: the step writes the run's
+        /// own copy of it, and `writes` says whether the line keeps that copy once the run passes.
         #[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
         pub struct LineUse {
             pub line: u32,

@@ -14,12 +14,11 @@ pub struct Mounts<'a> {
     pub net: Option<Net<'a>>,
 }
 
-/// A host folder a step sees at `at` in its namespaces, written only where `writes`.
+/// A host folder a step sees at `at` in its namespaces: the run's own copy of a line, which it writes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Seen {
     pub from: PathBuf,
     pub at: PathBuf,
-    pub writes: bool,
 }
 
 pub struct Net<'a> {
@@ -257,11 +256,7 @@ pub fn wrapped(
     command.arg("--ro-bind").arg(env).arg(env);
     command.arg("--bind").arg(mounts.tree).arg(mounts.at);
     for line in mounts.lines {
-        let bind = match line.writes {
-            true => "--bind",
-            false => "--ro-bind",
-        };
-        command.arg(bind).arg(&line.from).arg(&line.at);
+        command.arg("--bind").arg(&line.from).arg(&line.at);
     }
     command.arg("--chdir").arg(cwd).arg("--").arg(&halo);
     command.arg("confine");
@@ -433,12 +428,10 @@ mod tests {
             Seen {
                 from: "/c/runs/r/upper".into(),
                 at: "/w/run/cache".into(),
-                writes: true,
             },
             Seen {
                 from: "/c/runs/g/upper".into(),
                 at: "/w/run/git".into(),
-                writes: false,
             },
         ];
         let mounts = Mounts {
@@ -473,6 +466,7 @@ mod tests {
             [
                 ["/w/r-1/tree", "/w/run"],
                 ["/c/runs/r/upper", "/w/run/cache"],
+                ["/c/runs/g/upper", "/w/run/git"],
             ]
         );
         assert_eq!(after(&args, "--chdir"), ["/w/run/work"]);
@@ -485,9 +479,6 @@ mod tests {
         assert!(!args.iter().any(|arg| arg == "--listen"), "{args:?}");
         assert!(after(&args, "--uid").is_empty());
         assert!(after(&args, "--ro-bind").contains(&"/w/r-1/env"));
-        let read_only =
-            (args.windows(3)).any(|bind| bind == ["--ro-bind", "/c/runs/g/upper", "/w/run/git"]);
-        assert!(read_only, "{args:?}");
         assert_eq!(after(&args, "--env"), ["/w/r-1/env"]);
         let tail = &args[args.len() - 3..];
         assert_eq!(tail, ["/usr/bin/sh", "-c", "make"]);
