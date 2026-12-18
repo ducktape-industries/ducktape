@@ -1,0 +1,16 @@
+# The macOS clippy of what the macOS release builds (node-bin and halo-bin, with every workspace crate
+# under them), on the Mac check slot, the one place its macOS-only code compiles: a Linux cross build
+# has no macOS SDK for its dependencies' C. It fails a change more often than any other gate and in
+# about a minute, so forge runs it on each change opened or given a new head, where its author sees it
+# before asking to merge, and again in the merge line on the change's squash, a required status. A
+# newer head ends the older head's run.
+name = "lint"
+
+[on]
+change = ["opened", "updated"]
+
+[[jobs]]
+id = "macos"
+runs-on = ["mac-check"]
+image = "rust-1.96.1"
+steps = ["cargo clippy --locked -p node-bin -p halo-bin --all-targets -- -D warnings"]
