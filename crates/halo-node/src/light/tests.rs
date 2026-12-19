@@ -856,3 +856,33 @@ async fn a_pinned_read_is_checked_under_the_trust_taken_with_its_pin_not_one_mov
         .unwrap_err();
     assert!(why.contains("behind the light node's trust"), "{why}");
 }
+
+#[tokio::test]
+async fn a_runs_proof_is_checked_under_the_trust_taken_with_its_close_pin_not_one_moved_since() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = Workspace::at(dir.path());
+    let first = Client::new("http://127.0.0.1:9");
+    let light = LightNode::open(&workspace, &settings(Vec::new()), &first).unwrap();
+    let pinned_under = light.trusted().unwrap();
+    light.moved(trust("duckpond", 64, 6)).unwrap();
+    let prove = |_: Prove| async { Ok::<Proved, String>(certified(5)) };
+    let asked = Prove {
+        program: "halo".into(),
+        rows: Vec::new(),
+    };
+    let why = light
+        .proof(&pinned_under, &asked, certified(5), prove)
+        .await
+        .unwrap_err();
+    assert!(!why.contains("no source proves a close"), "{why}");
+    assert!(why.contains("finalizes another block"), "{why}");
+    let moved = light.trusted().unwrap();
+    let why = light
+        .proof(&moved, &asked, certified(5), prove)
+        .await
+        .unwrap_err();
+    assert!(
+        why.contains("no source proves a close from the trusted epoch 6 on"),
+        "{why}"
+    );
+}
