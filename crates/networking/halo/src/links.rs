@@ -1020,8 +1020,10 @@ impl Links {
             .into_iter()
             .map(|at| {
                 async move {
-                    let connection = self.quic.dial(to, at).await?;
-                    tracing::debug!(target: "ducktape::halo", peer = %to, "halo dialed a member directly");
+                    let connection = self.quic.dial(to, at).await.inspect_err(|error| {
+                        tracing::debug!(target: "ducktape::halo", peer = %to, %at, %error, reason = "undialed", "halo's dial to one of a member's addresses failed");
+                    })?;
+                    tracing::debug!(target: "ducktape::halo", peer = %to, %at, "halo dialed a member directly");
                     self.carry(to, connection, Side::Dialed, Path::Direct, None);
                     Ok(())
                 }
