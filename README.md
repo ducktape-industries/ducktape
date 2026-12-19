@@ -778,6 +778,16 @@ in the first two epochs' openings), then answers whether its binary executes the
 version in force at h. A trailing writer is waited for, never a reason to
 refuse; a binary that does not speak that version neither proposes h nor votes
 for it.
+A binary speaks every version from `host::protocol::OLDEST` to `CURRENT` and runs
+each block under the version in force at its height, so a vote that moves the
+network to a newer version needs no second binary for the blocks before it.
+Version 3 adds `$bulk` (`abi::bulk`, shown as `kernel/bulk`): one frame carries
+several ops of its signer, which run in order on that frame's fuel as that
+signer, and a step's fills write an earlier step's whole output into its
+payload. A step that is refused, names a kernel name, or would wait on another
+program's answer refuses the whole bulk and leaves nothing of it. The receipt
+holds every step's output, and `nested` each step that ran. Below version 3,
+`$bulk` is no program and its frame is refused as one.
 `ducktape vote programs schedule-over --program <name> --code <id> --expected
 <id>|none --at <height> --params <hex>` builds the programs op from its flags: a
 Set of the program to the code and params at that height, refused unless the

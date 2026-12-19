@@ -2081,7 +2081,8 @@ fn follows_the_adopted_core<E: Context>(
     let host = node.host();
     let next = host.source().next_height()?;
     let (version, supported) = match host.schedule().execution(next) {
-        Ok(_) => (host::protocol::CURRENT, true),
+        Ok(host::protocol::Execution::Version(version)) => (version, true),
+        Ok(host::protocol::Execution::Historical) => (host::protocol::CURRENT, true),
         Err(host::Error::UnsupportedProtocol { version, .. }) => (version, false),
         Err(error) => return Err(error.into()),
     };

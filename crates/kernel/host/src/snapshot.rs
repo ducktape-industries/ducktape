@@ -40,6 +40,7 @@ where
     pub(crate) measured_depth_from: u64,
     pub(crate) carrier_from: u64,
     pub(crate) kernel_from: u64,
+    pub(crate) schedule: crate::protocol::Schedule,
     pub(crate) recorder: Option<&'a Recorder>,
 }
 
@@ -487,6 +488,7 @@ where
             network: &self.network,
             roles: &self.roles,
             preconfirmed: Some(&self.preconfirmed),
+            schedule: self.schedule,
             recorder: None,
             layout_from: self.layout_from,
             reads_from: self.reads_from,

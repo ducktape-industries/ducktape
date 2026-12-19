@@ -278,7 +278,7 @@ mod tests {
         assert_eq!(history.layout_from, 3);
         assert_eq!(crate::deepest_nesting(history.measured_depth_from, 9), 8);
         assert_eq!(ledger.schedule.execution(9).unwrap(), Execution::Historical);
-        assert_eq!(ledger.schedule.execution(10).unwrap(), Execution::Current);
+        assert_eq!(ledger.schedule.execution(10).unwrap(), Execution::Version(CURRENT));
         assert_eq!(crate::deepest_nesting(history.measured_depth_from, 10), crate::MAX_DEPTH);
         ledger.schedule.frozen = Some(1);
         let history = ledger.activations().unwrap();

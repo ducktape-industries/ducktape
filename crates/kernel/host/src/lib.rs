@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 pub use abi::Roles;
 use abi::{
     AccountNumber, BlobId, Cause, Env, HashKind, Invocation, ItemRef, Origin, Outcome, Principal,
-    ProgramCall, ProgramId, Receipt, Refusal, Root, Scan, carrier, hook,
+    ProgramCall, ProgramId, Receipt, Refusal, Root, Scan, bulk, carrier, hook,
     kernel::{access, ownership, programs, validators},
     reason, rename, role,
 };
@@ -1051,6 +1051,7 @@ where
             roles: &self.roles,
             preconfirmed: None,
             recorder: self.reading.as_ref(),
+            schedule: self.protocol.schedule,
             layout_from: self.layout_from,
             reads_from: self.reads_from,
             preparation_responder: self.preparation_responder.clone(),
@@ -1555,6 +1556,24 @@ where
             }
             return Ok(Submitted::Carried { receipt, account });
         }
+        if self.bulks_at(&submission.target, height) {
+            let receipt = match abi::decode::<bulk::Bulk>(&submission.payload) {
+                Err(refusal) => rejected(bulk::PROGRAM, refusal),
+                Ok(asked) => {
+                    let bulked = Bulked {
+                        bulk: asked,
+                        signer: submission.signer,
+                        account,
+                        client: submission.client,
+                    };
+                    self.bulk(bulked, height, time, overlay, stage).await?
+                }
+            };
+            if let Outcome::Rejected(_) = receipt.outcome {
+                overlay.restore(checkpoint);
+            }
+            return Ok(Submitted::Carried { receipt, account });
+        }
         let target = self.loaded.current(&submission.target, height).to_owned();
         let env = Env {
             network: self.network.to_vec(),
@@ -1916,6 +1935,88 @@ where
 
     fn carries_at(&self, target: &str, height: u64) -> bool {
         target == carrier::PROGRAM && height >= self.carrier_from
+    }
+
+    fn bulks_at(&self, target: &str, height: u64) -> bool {
+        target == bulk::PROGRAM && self.schedule.runs(height, bulk::VERSION)
+    }
+
+    async fn bulk(
+        &self,
+        bulked: Bulked,
+        height: u64,
+        time: u64,
+        overlay: &mut Overlay,
+        stage: &mut Stage,
+    ) -> Result<Receipt> {
+        let mut frame = self.open_frame(self.loaded.limits().fuel, bulked.client, overlay)?;
+        let mut outputs = Vec::new();
+        let mut nested = Vec::new();
+        let mut refused = None;
+        for step in bulked.bulk.steps {
+            let index = outputs.len();
+            let ran = match bulk::payload(&step, &outputs) {
+                Err(refusal) => Run::finished(rejected(&step.target, refusal)),
+                Ok(payload) => {
+                    let target = self.loaded.current(&step.target, height).to_owned();
+                    let env = Env {
+                        network: self.network.to_vec(),
+                        height,
+                        time,
+                        me: target.clone(),
+                        origin: Origin::External(bulked.signer.clone()),
+                        sender: bulked.account.map(Principal::Account),
+                        roles: self.roles.clone(),
+                        cause: Cause::Direct,
+                    };
+                    let call = ProgramCall::Execute(payload);
+                    self.run_frame(
+                        &target,
+                        call,
+                        env,
+                        Waiter::Nobody,
+                        overlay,
+                        stage,
+                        &mut frame,
+                        0,
+                    )
+                    .await?
+                }
+            };
+            let finished = matches!(ran.status, Status::Finished);
+            match (&ran.receipt.outcome, finished) {
+                (Outcome::Applied { output }, true) => outputs.push(output.clone()),
+                (Outcome::Applied { .. }, false) => {
+                    refused = Some(Refusal::new(
+                        reason::UNSUPPORTED,
+                        format!("step {index} waits on another program's answer, which a bulk does not hold"),
+                    ));
+                }
+                (Outcome::Rejected(refusal), _) => {
+                    refused = Some(Refusal::new(
+                        refusal.reason.clone(),
+                        format!("step {index}: {}", refusal.sentence),
+                    ));
+                }
+            }
+            nested.push(ran.receipt);
+            if refused.is_some() {
+                break;
+            }
+        }
+        self.close_frame(overlay, &frame);
+        let outcome = match refused {
+            Some(refusal) => Outcome::Rejected(refusal),
+            None => Outcome::Applied {
+                output: abi::encode(&outputs),
+            },
+        };
+        Ok(Receipt {
+            program: bulk::PROGRAM.to_owned(),
+            outcome,
+            events: Vec::new(),
+            nested,
+        })
     }
 
     async fn carry(
@@ -3369,6 +3470,13 @@ fn put_code(overlay: &mut Overlay, stage: &mut Stage, code: &[u8]) -> BlobId {
 
 struct Carried {
     act: carrier::Act,
+    signer: Vec<u8>,
+    account: Option<AccountNumber>,
+    client: Option<String>,
+}
+
+struct Bulked {
+    bulk: bulk::Bulk,
     signer: Vec<u8>,
     account: Option<AccountNumber>,
     client: Option<String>,

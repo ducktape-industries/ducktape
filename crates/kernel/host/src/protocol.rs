@@ -15,7 +15,9 @@ pub use fork::Fork;
 pub(crate) use ledger::{Protocol, adopted_core, adopts_core};
 pub use recovery::{Authority, Recovery};
 
-pub const CURRENT: u64 = 2;
+pub const OLDEST: u64 = 2;
+
+pub const CURRENT: u64 = 3;
 
 pub fn governing(height: u64, epoch_length: u64) -> Option<u64> {
     height
@@ -28,7 +30,7 @@ pub fn governing(height: u64, epoch_length: u64) -> Option<u64> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Execution {
     Historical,
-    Current,
+    Version(u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,12 +84,16 @@ impl Schedule {
             return Err(Error::ProtocolHistory);
         }
         match activation.version {
-            CURRENT => Ok(Execution::Current),
+            version @ OLDEST..=CURRENT => Ok(Execution::Version(version)),
             version => Err(Error::UnsupportedProtocol {
                 version,
                 from: activation.from,
             }),
         }
+    }
+
+    pub fn runs(self, height: u64, version: u64) -> bool {
+        matches!(self.execution(height), Ok(Execution::Version(running)) if running >= version)
     }
 }
 

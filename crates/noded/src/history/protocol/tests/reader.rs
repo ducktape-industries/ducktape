@@ -107,7 +107,7 @@ fn empty_genesis_cannot_become_a_new_founding() {
             .verify(&RulesBundle::Created(founding.clone()))
             .is_ok()
     );
-    founding.version += 1;
+    founding.version = host::protocol::CURRENT + 1;
     assert!(
         origin
             .verify(&RulesBundle::Created(founding.clone()))

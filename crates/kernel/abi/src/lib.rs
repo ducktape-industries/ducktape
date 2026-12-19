@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use borsh::{BorshDeserialize, BorshSchema, BorshSerialize};
 
+pub mod bulk;
 pub mod carrier;
 pub mod chain;
 pub mod founding;
@@ -29,7 +30,7 @@ pub fn owned_by_the_kernel(id: &str) -> bool {
         .is_some_and(|(owner, _)| owner == KERNEL_OWNER)
 }
 
-pub const KERNEL_NAMES: [(&str, &str); 8] = [
+pub const KERNEL_NAMES: [(&str, &str); 9] = [
     ("$programs", "kernel/programs"),
     ("$network", "kernel/config"),
     ("$blobs", "kernel/blobs"),
@@ -38,6 +39,7 @@ pub const KERNEL_NAMES: [(&str, &str); 8] = [
     ("$parked", "kernel/async"),
     (role::reads::PROGRAM, "kernel/reads"),
     (carrier::PROGRAM, "kernel/carrier"),
+    (bulk::PROGRAM, "kernel/bulk"),
 ];
 
 pub fn shown_name(program: &str) -> &str {
