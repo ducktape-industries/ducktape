@@ -833,7 +833,7 @@ pub mod role {
             Http = 0,
             Secrets = 1,
             /// Runs sandboxed in the placement's folder and the folders the computer's operator
-            /// opens to runs (`ProcessAsk::Confined`).
+            /// opens to runs (`ProcessAsk::Steps`).
             Process = 2,
             /// Reads and writes files inside the placement's folder, its secrets left out.
             Workdir = 3,
@@ -1438,7 +1438,7 @@ pub mod role {
             Busy = 1,
         }
 
-        /// Tags 4, 5, 6, 7 and 9 (ConfinedWithCacheBound, Admit, Evictable, AdmitCores, ConfinedWriting) are retired and never reused.
+        /// Tags 4, 5, 6, 7, 8 and 9 (ConfinedWithCacheBound, Admit, Evictable, AdmitCores, Confined, ConfinedWriting) are retired and never reused.
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
         #[borsh(use_discriminant = true)]
         #[repr(u8)]
@@ -1457,8 +1457,6 @@ pub mod role {
             Stop {
                 id: u64,
             } = 3,
-            /// A confined run in the placement's folder.
-            Confined(Confined) = 8,
             NextFiles {
                 id: u64,
                 every_ms: Option<u64>,
@@ -1508,7 +1506,7 @@ pub mod role {
                 ask: String,
                 kind: String,
             } = 19,
-            /// A confined run of steps in one work tree, answered as `Confined` is.
+            /// A confined run of steps in one work tree, answered with the command it started.
             Steps(Steps) = 20,
         }
 
@@ -1594,17 +1592,6 @@ pub mod role {
             Files = 0,
             /// Each file as one blob of this kind, in `KeptFiles::outputs` by its path in the tree.
             Blobs { kind: String } = 1,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-        pub struct Confined {
-            pub name: String,
-            pub requester: u64,
-            pub workload: Vec<u8>,
-            pub read: Vec<String>,
-            pub toolchains: Vec<(String, String)>,
-            pub connect: Option<Vec<u16>>,
-            pub packs: String,
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -2232,31 +2219,11 @@ mod tests {
     #[test]
     fn the_retired_process_asks_and_the_evicted_tag_read_as_nothing() {
         use crate::role::halo::{ProcessAsk, Waited};
-        for retired in [4u8, 5, 6, 7] {
+        for retired in [4u8, 5, 6, 7, 8] {
             assert!(borsh::from_slice::<ProcessAsk>(&[retired]).is_err());
         }
         assert!(borsh::from_slice::<Waited>(&[5]).is_err());
         assert_eq!(borsh::to_vec(&Waited::Beat).unwrap(), [0]);
-    }
-
-    #[test]
-    fn a_confined_run_goes_as_tag_8() {
-        use crate::role::halo::{Confined, ProcessAsk};
-        let carried = Confined {
-            name: "r-1".into(),
-            requester: 7,
-            workload: b"{}".to_vec(),
-            read: vec!["/usr".into()],
-            toolchains: vec![("rust".into(), "/opt/rust".into())],
-            connect: Some(vec![443]),
-            packs: "/packs".into(),
-        };
-        let sent_now = borsh::to_vec(&ProcessAsk::Confined(carried.clone())).unwrap();
-        assert_eq!(sent_now[0], 8);
-        assert_eq!(
-            borsh::from_slice::<ProcessAsk>(&sent_now).unwrap(),
-            ProcessAsk::Confined(carried)
-        );
     }
 
     #[test]

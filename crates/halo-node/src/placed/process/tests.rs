@@ -536,14 +536,4 @@ fn process_takes_names_each_ask_this_halo_answers_and_not_the_retired_confined_o
     ];
     let tags: Vec<u8> = asks.iter().map(|ask| abi::encode(ask)[0]).collect();
     assert_eq!(tags, TAKES);
-    let confined = abi::role::halo::Confined {
-        name: "a".into(),
-        requester: 1,
-        workload: Vec::new(),
-        read: Vec::new(),
-        toolchains: Vec::new(),
-        connect: None,
-        packs: String::new(),
-    };
-    assert!(!TAKES.contains(&abi::encode(&ProcessAsk::Confined(confined))[0]));
 }

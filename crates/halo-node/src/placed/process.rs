@@ -625,10 +625,6 @@ impl Processes {
                 let started = self.kept_launched(service, dir, starting, Carrying::Asks);
                 Ok(abi::encode(&started.await?))
             }
-            ProcessAsk::Confined(_) => Err(failed(
-                "this halo takes a confined run as Steps; process.takes names the asks it takes"
-                    .into(),
-            )),
             ProcessAsk::Steps(steps) => {
                 let started = self.confined(service, placement, dir, talk, steps).await?;
                 Ok(abi::encode(&started))
