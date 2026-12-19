@@ -23,7 +23,7 @@ mod process;
 mod query;
 mod retain;
 mod run;
-mod scope;
+mod env;
 mod secrets;
 mod workdir;
 

@@ -159,6 +159,14 @@ fn unkept_summary(summary: String, unkept: &[String]) -> String {
 
 async fn node(talk: &Talk, connect: &[u16], log: &Log) -> Result<Reached, String> {
     let _ = log.line(ASKING);
+    let (members, network) = members(talk).await?;
+    Ok(Reached {
+        node: reached(&members, connect),
+        network,
+    })
+}
+
+pub(crate) async fn members(talk: &Talk) -> Result<(Vec<String>, Option<String>), String> {
     let status = talk
         .client
         .status()
@@ -171,10 +179,7 @@ async fn node(talk: &Talk, connect: &[u16], log: &Log) -> Result<Reached, String
         .filter_map(|seat| seat.https)
         .collect();
     let chain = ducklink::ChainId::of(&status.network, &status.genesis);
-    Ok(Reached {
-        node: reached(&members, connect),
-        network: chain.map(|chain| chain.authority()),
-    })
+    Ok((members, chain.map(|chain| chain.authority())))
 }
 
 struct Reached {
@@ -182,7 +187,7 @@ struct Reached {
     network: Option<String>,
 }
 
-fn reached(members: &[String], connect: &[u16]) -> Option<String> {
+pub(crate) fn reached(members: &[String], connect: &[u16]) -> Option<String> {
     let web = |scheme| match scheme {
         Scheme::Wss => Some("https"),
         Scheme::Ws => Some("http"),

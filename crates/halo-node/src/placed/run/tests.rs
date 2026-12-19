@@ -895,3 +895,35 @@ async fn what_a_retired_placements_runs_leave_open_is_handed_to_its_successor() 
     assert_eq!(successor.hand(6), Some(unfinished));
     assert_eq!(successor.hand(7), head(7, 5));
 }
+
+#[test]
+fn an_env_ask_needs_shell_and_putting_from_one_needs_submit_too() {
+    use abi::role::halo::{Env, Isolation, Scope};
+    let env = Env {
+        scope: Scope {
+            folder: "21".into(),
+            opened: Vec::new(),
+        },
+        isolation: Isolation::Full {
+            connect: Vec::new(),
+        },
+    };
+    let run = abi::encode(&ProcessAsk::RunIn {
+        env: env.clone(),
+        argv: vec!["ls".into()],
+    });
+    assert_eq!(
+        needed(PROCESS, &run).unwrap(),
+        Needs::AnyOf(&[Capability::Shell])
+    );
+    let put = abi::encode(&ProcessAsk::PutAskedIn {
+        env,
+        id: 1,
+        ask: "a".into(),
+        kind: "a".into(),
+    });
+    assert_eq!(
+        needed(PROCESS, &put).unwrap(),
+        Needs::AllOf(&[Capability::Shell, Capability::Submit])
+    );
+}

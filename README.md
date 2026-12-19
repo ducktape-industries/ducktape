@@ -985,12 +985,25 @@ scroll counted in wheel lines, or types text or a chord of named keys),
 datagrams on a halo lane its program registered; a run's streams go when it
 ends, a run handed a peer's stream ends once that peer lets the stream go or
 the link under it is lost, and a placement runs at most as many lane runs at once as the computer
-has CPUs) and `shell` (commands outside the sandbox, and workdir paths
-anywhere; or, for an ask that names a `Scope`, commands the sandbox confines to
-the scope's own folder under the placement's, which they write, the computer's
-system folders and each path the scope opens, read-only or writable, on the
-computer's own network (Seatbelt included); its workdir asks answered by a child of the halo's own program under the same
-rules, and a run it starts read and stopped only within that scope). Every placement may read its own `Placement` and the `process` asks its
+has CPUs) and `shell` (workdir paths anywhere, and commands in an `Env`: a persistent
+folder, its scope's own under the placement's or, unconfined, the placement's own,
+and how far its commands are confined. `Isolation::Unconfined` runs them as the
+halo's own user; `Folder` has the sandbox keep them to writing the scope's folder
+and each path it opens writable, reading the computer's system folders and the
+paths it opens read-only, on the computer's own network (Seatbelt included);
+`Full` confines them as a compute run does, in that same folder: on Linux in
+bubblewrap with namespaces and `/proc` of their own and the runs' cgroup, a
+network of their own through pasta reaching their node (`DUCKTAPE_NODE`) and the
+TCP ports it names alone, and Landlock and seccomp inside; on macOS under
+Seatbelt with that network rule. A computer that cannot confine fully (no
+`bwrap`, no `/proc` of a run's own or no cgroup for runs) refuses a `Full` env
+with its reason and never confines it less. Every confinement is built in
+`crates/halo-node/src/placed/env.rs`. The asks that name a `Scope` or none
+(`Run`, `Start`, `RunWithin`, `StartKept` and their kin) are still read, each as
+the env it meant: a scope's as `Folder`, none as the placement's own,
+unconfined. A confined env's workdir asks are answered by a child of the halo's
+own program under its folder's rules, and a command it starts is read and stopped
+only within that env). Every placement may read its own `Placement` and the `process` asks its
 halo takes (`process.takes`, their tags in ascending order), ask for a proof at
 its run's close (`prove`), read blobs by id in one ask of its node (`blobs.read`,
 each answered as its kind and bytes, or none where its node holds none), read its
@@ -1755,13 +1768,16 @@ What a run keeps, and what its kept files mean, is the guest's: compute keeps
 `out`, and the packs of the commits a run made, which a step of its own writes
 (programs `crates/halo-extension-compute`).
 
-A confined run, and every command a program starts (`Start`, `StartWithin`,
+A confined run, and every command a program starts in an env (`KeptIn`,
+`AskingIn`, a fully confined `RunIn`, and the older `Start`, `StartWithin`,
 `StartKept`), is kept by a keeper of its own: the halo's running program started
 as `halo keep` in a session of its own, which holds a folder for the command's
 life, writes its output there or into the log it is given, takes a stop through
-the folder's FIFO and leaves the command's end there. A shell's command is
+the folder's FIFO and leaves the command's end there. An env's command is
 confined by its keeper: the keeper itself runs unconfined, as the halo's own
-program, and starts the command under the scope's sandbox rules. The keeper
+program, and starts the command under its folder's sandbox rules, or, fully
+confined, starts the bubblewrap (or Seatbelt `halo confine`) command line the env
+built, whose env file and resolv.conf lie in the kept folder. The keeper
 stops the command or run by its process group. The halo waits on that end, not on a
 child of its own, and on a thread of its own rather than the runtime's, so a run
 or command outlives a change of its slot's code and the halo's own restart, and

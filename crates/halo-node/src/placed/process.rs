@@ -11,7 +11,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use abi::role::halo::{
-    Ended, KeptFiles, Phase, PlacementId, ProcessAsk, Scope, Started, Steps, Stopped, Waited,
+    Ended, Env, Isolation, KeptFiles, Phase, PlacementId, ProcessAsk, Scope, Started, Steps,
+    Stopped, Waited,
 };
 use abi::{Refusal, reason};
 use serde::{Deserialize, Serialize};
@@ -27,14 +28,16 @@ use super::compute::decide::{Ending, last_line};
 use super::compute::keep::{self, Keeping, Kept, Within};
 use super::compute::ready::Readiness;
 use super::compute::run::{self as confined_run, Asked, Heard};
-use super::scope::{Scoped, within};
+use super::env::{self, Made};
 
 const UNCLAIMED: &str = "unclaimed";
 const SEEN: &str = "seen";
 const KEPT: &str = "kept";
 const RECORD: &str = "command";
 const COMPUTE: &str = "compute";
-pub(super) const TAKES: [u8; 15] = [0, 1, 2, 3, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20];
+pub(super) const TAKES: [u8; 22] = [
+    0, 1, 2, 3, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
+];
 const NUMBERED: &str = "numbered";
 const NUMBERED_WRITING: &str = "numbered.new";
 
@@ -221,30 +224,162 @@ pub struct Processes(Arc<Table>);
 struct Starting<'a> {
     placement: PlacementId,
     name: Option<String>,
-    scoped: Option<&'a Scoped>,
-    logs: &'a Path,
+    made: &'a Made,
     argv: &'a [String],
     background: bool,
 }
 
-fn failed(why: String) -> Refusal {
-    Refusal::new(reason::WRONG_STATE, why)
+#[derive(Debug, PartialEq, Eq)]
+enum AskedAs {
+    In(InEnv),
+    Steps(Steps),
+    Next { id: u64, every_ms: Option<u64> },
+    NextFiles { id: u64, every_ms: Option<u64> },
+    Stop { id: u64 },
+    Held { name: String },
 }
 
-fn command(dir: &Path, argv: &[String]) -> Result<Command, Refusal> {
-    let Some((program, args)) = argv.split_first() else {
-        return Err(Refusal::new(
-            reason::INVALID_INPUT,
-            "a command names its program first",
-        ));
-    };
-    let mut command = Command::new(program);
-    command
-        .args(args)
-        .current_dir(dir)
-        .stdin(Stdio::null())
-        .process_group(0);
-    Ok(command)
+#[derive(Debug, PartialEq, Eq)]
+struct InEnv {
+    env: Env,
+    verb: Verb,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Verb {
+    Run {
+        argv: Vec<String>,
+    },
+    Kept {
+        name: Option<String>,
+        argv: Vec<String>,
+        background: bool,
+        carrying: Carrying,
+    },
+    Answer {
+        id: u64,
+        ask: String,
+        answer: Vec<u8>,
+    },
+    PutAsked {
+        id: u64,
+        ask: String,
+        kind: String,
+    },
+    Next {
+        id: u64,
+        every_ms: Option<u64>,
+    },
+    Stop {
+        id: u64,
+    },
+}
+
+fn placements_own() -> Env {
+    Env {
+        scope: Scope {
+            folder: String::new(),
+            opened: Vec::new(),
+        },
+        isolation: Isolation::Unconfined,
+    }
+}
+
+fn folder_env(scope: Scope) -> Env {
+    Env {
+        scope,
+        isolation: Isolation::Folder,
+    }
+}
+
+fn env_of(scope: Option<Scope>) -> Env {
+    scope.map_or_else(placements_own, folder_env)
+}
+
+fn in_env(env: Env, verb: Verb) -> AskedAs {
+    AskedAs::In(InEnv { env, verb })
+}
+
+fn kept(name: Option<String>, argv: Vec<String>, background: bool, carrying: Carrying) -> Verb {
+    Verb::Kept {
+        name,
+        argv,
+        background,
+        carrying,
+    }
+}
+
+fn asked_as(ask: ProcessAsk) -> AskedAs {
+    let nothing = Carrying::Nothing;
+    match ask {
+        ProcessAsk::Run { argv } => in_env(placements_own(), Verb::Run { argv }),
+        ProcessAsk::Start { argv, background } => {
+            in_env(placements_own(), kept(None, argv, background, nothing))
+        }
+        ProcessAsk::Next { id, every_ms } => AskedAs::Next { id, every_ms },
+        ProcessAsk::Stop { id } => AskedAs::Stop { id },
+        ProcessAsk::NextFiles { id, every_ms } => AskedAs::NextFiles { id, every_ms },
+        ProcessAsk::RunWithin { scope, argv } => in_env(folder_env(scope), Verb::Run { argv }),
+        ProcessAsk::StartWithin {
+            scope,
+            argv,
+            background,
+        } => in_env(folder_env(scope), kept(None, argv, background, nothing)),
+        ProcessAsk::NextWithin {
+            scope,
+            id,
+            every_ms,
+        } => in_env(folder_env(scope), Verb::Next { id, every_ms }),
+        ProcessAsk::StopWithin { scope, id } => in_env(folder_env(scope), Verb::Stop { id }),
+        ProcessAsk::Held { name } => AskedAs::Held { name },
+        ProcessAsk::StartKept {
+            name,
+            scope,
+            argv,
+            background,
+        } => in_env(env_of(scope), kept(Some(name), argv, background, nothing)),
+        ProcessAsk::StartAsking { name, scope, argv } => {
+            in_env(env_of(scope), kept(Some(name), argv, false, Carrying::Asks))
+        }
+        ProcessAsk::Answer {
+            scope,
+            id,
+            ask,
+            answer,
+        } => in_env(env_of(scope), Verb::Answer { id, ask, answer }),
+        ProcessAsk::PutAsked {
+            scope,
+            id,
+            ask,
+            kind,
+        } => in_env(env_of(scope), Verb::PutAsked { id, ask, kind }),
+        ProcessAsk::Steps(steps) => AskedAs::Steps(steps),
+        ProcessAsk::RunIn { env, argv } => in_env(env, Verb::Run { argv }),
+        ProcessAsk::KeptIn {
+            env,
+            name,
+            argv,
+            background,
+        } => in_env(env, kept(Some(name), argv, background, nothing)),
+        ProcessAsk::AskingIn { env, name, argv } => {
+            in_env(env, kept(Some(name), argv, false, Carrying::Asks))
+        }
+        ProcessAsk::AnswerIn {
+            env,
+            id,
+            ask,
+            answer,
+        } => in_env(env, Verb::Answer { id, ask, answer }),
+        ProcessAsk::PutAskedIn { env, id, ask, kind } => {
+            in_env(env, Verb::PutAsked { id, ask, kind })
+        }
+        ProcessAsk::NextIn { env, id, every_ms } => in_env(env, Verb::Next { id, every_ms }),
+        ProcessAsk::StopIn { env, id } => in_env(env, Verb::Stop { id }),
+    }
+}
+
+fn failed(why: String) -> Refusal {
+    Refusal::new(reason::WRONG_STATE, why)
 }
 
 async fn drained(from: Option<impl AsyncRead + Unpin>) -> Vec<u8> {
@@ -322,37 +457,21 @@ fn recorded(folder: &Path) -> Result<Record, String> {
     serde_json::from_slice(&text).map_err(|error| error.to_string())
 }
 
-fn unconfined_keeper(image: &Path, dir: &Path) -> std::process::Command {
-    let mut keeper = std::process::Command::new(image);
-    keeper.current_dir(dir);
-    keeper
-}
-
 fn keeper_of(
     folder: &Path,
     record: &Record,
     image: &Path,
-    dir: &Path,
     starting: &Starting<'_>,
     runs: Option<&Path>,
     asking: Option<&Asking>,
 ) -> Result<Launching, Refusal> {
     recorded_as(folder, record)
         .map_err(|why| failed(format!("the command was not kept in its folder: {why}")))?;
-    let (mut keeper, within) = match starting.scoped {
-        Some(scoped) => {
-            let (keeper, within) = scoped.keeper(image)?;
-            (keeper, Some(within))
-        }
-        None => (unconfined_keeper(image, dir), None),
-    };
-    let within = match asking {
-        Some(asking) => {
-            asking.told(&mut keeper);
-            within.map(|within| asking.opened(within))
-        }
-        None => within,
-    };
+    let env::Keeper {
+        mut keeper,
+        within,
+        argv,
+    } = starting.made.keeper(image, folder, asking, starting.argv)?;
     if let Some(procs) = runs {
         keep::entering(&mut keeper, procs);
     }
@@ -360,7 +479,6 @@ fn keeper_of(
         Some(log) => Keeping::Logged(log.clone()),
         None => Keeping::Answered,
     };
-    let argv: Vec<OsString> = starting.argv.iter().map(OsString::from).collect();
     Ok(Launching {
         keeping,
         keeper,
@@ -475,24 +593,6 @@ impl Processes {
         })
     }
 
-    async fn scoped_command(
-        &self,
-        service: &str,
-        dir: &Path,
-        logs: &Path,
-        scope: Option<Scope>,
-        id: u64,
-    ) -> Result<Arc<Commanded>, Refusal> {
-        let folder = match scope {
-            Some(scope) => {
-                let scoped = within(dir.to_owned(), logs.to_owned(), scope).await?;
-                Some(scoped.folder().to_owned())
-            }
-            None => None,
-        };
-        self.kept_command(service, id, folder.as_deref())
-    }
-
     fn confining(&self) -> MutexGuard<'_, Held<Confining>> {
         self.0
             .confined
@@ -522,163 +622,29 @@ impl Processes {
         placement: PlacementId,
     ) -> Result<Vec<u8>, Refusal> {
         self.commands_found(service, placement, dir).await?;
-        match ask {
-            ProcessAsk::Run { argv } => {
-                let ended = ran(command(dir, &argv)?, &argv).await?;
-                Ok(abi::encode(&ended))
+        match asked_as(ask) {
+            AskedAs::In(asked) => {
+                self.asked_in(service, dir, logs, &talk, placement, asked)
+                    .await
             }
-            ProcessAsk::RunWithin { scope, argv } => {
-                let scoped = within(dir.to_owned(), logs.to_owned(), scope).await?;
-                let ended = ran(scoped.command(&argv)?, &argv).await?;
-                Ok(abi::encode(&ended))
-            }
-            ProcessAsk::Start { argv, background } => {
-                let starting = Starting {
-                    placement,
-                    name: None,
-                    scoped: None,
-                    logs,
-                    argv: &argv,
-                    background,
-                };
-                Ok(abi::encode(&self.kept_start(service, dir, starting).await?))
-            }
-            ProcessAsk::StartWithin {
-                scope,
-                argv,
-                background,
-            } => {
-                let scoped = within(dir.to_owned(), logs.to_owned(), scope).await?;
-                let starting = Starting {
-                    placement,
-                    name: None,
-                    scoped: Some(&scoped),
-                    logs: scoped.logs(),
-                    argv: &argv,
-                    background,
-                };
-                Ok(abi::encode(&self.kept_start(service, dir, starting).await?))
-            }
-            ProcessAsk::StartKept {
-                name,
-                scope: Some(scope),
-                argv,
-                background,
-            } => {
-                let scoped = within(dir.to_owned(), logs.to_owned(), scope).await?;
-                let starting = Starting {
-                    placement,
-                    name: Some(name),
-                    scoped: Some(&scoped),
-                    logs: scoped.logs(),
-                    argv: &argv,
-                    background,
-                };
-                Ok(abi::encode(&self.kept_start(service, dir, starting).await?))
-            }
-            ProcessAsk::StartKept {
-                name,
-                scope: None,
-                argv,
-                background,
-            } => {
-                let starting = Starting {
-                    placement,
-                    name: Some(name),
-                    scoped: None,
-                    logs,
-                    argv: &argv,
-                    background,
-                };
-                Ok(abi::encode(&self.kept_start(service, dir, starting).await?))
-            }
-            ProcessAsk::StartAsking {
-                name,
-                scope: Some(scope),
-                argv,
-            } => {
-                let scoped = within(dir.to_owned(), logs.to_owned(), scope).await?;
-                let starting = Starting {
-                    placement,
-                    name: Some(name),
-                    scoped: Some(&scoped),
-                    logs: scoped.logs(),
-                    argv: &argv,
-                    background: false,
-                };
-                let started = self.kept_launched(service, dir, starting, Carrying::Asks);
-                Ok(abi::encode(&started.await?))
-            }
-            ProcessAsk::StartAsking {
-                name,
-                scope: None,
-                argv,
-            } => {
-                let starting = Starting {
-                    placement,
-                    name: Some(name),
-                    scoped: None,
-                    logs,
-                    argv: &argv,
-                    background: false,
-                };
-                let started = self.kept_launched(service, dir, starting, Carrying::Asks);
-                Ok(abi::encode(&started.await?))
-            }
-            ProcessAsk::Steps(steps) => {
+            AskedAs::Steps(steps) => {
                 let started = self.confined(service, placement, dir, talk, steps).await?;
                 Ok(abi::encode(&started))
             }
-            ProcessAsk::Next { id, every_ms } => {
+            AskedAs::Next { id, every_ms } => {
                 let waited = self
                     .waited(service, id, every_ms, kept_without_modes)
                     .await?;
                 Ok(abi::encode(&waited))
             }
-            ProcessAsk::NextFiles { id, every_ms } => {
+            AskedAs::NextFiles { id, every_ms } => {
                 let waited = self
                     .waited(service, id, every_ms, Waited::KeptFiles)
                     .await?;
                 Ok(abi::encode(&waited))
             }
-            ProcessAsk::Stop { id } => Ok(abi::encode(&self.stopped(service, id).await)),
-            ProcessAsk::NextWithin {
-                scope,
-                id,
-                every_ms,
-            } => {
-                let scoped = within(dir.to_owned(), logs.to_owned(), scope).await?;
-                let folder = Some(scoped.folder());
-                Ok(abi::encode(
-                    &self.next(service, id, every_ms, folder).await?,
-                ))
-            }
-            ProcessAsk::StopWithin { scope, id } => {
-                let scoped = within(dir.to_owned(), logs.to_owned(), scope).await?;
-                let folder = Some(scoped.folder());
-                Ok(abi::encode(&self.stop(service, id, folder).await))
-            }
-            ProcessAsk::Answer {
-                scope,
-                id,
-                ask,
-                answer,
-            } => {
-                let run = self.scoped_command(service, dir, logs, scope, id).await?;
-                asks::answered(run.hearing.at(id)?, &ask, &answer).await?;
-                Ok(abi::encode(&()))
-            }
-            ProcessAsk::PutAsked {
-                scope,
-                id,
-                ask,
-                kind,
-            } => {
-                let run = self.scoped_command(service, dir, logs, scope, id).await?;
-                let put = asks::put(&talk, run.hearing.at(id)?, &ask, kind, dir).await?;
-                Ok(abi::encode(&put))
-            }
-            ProcessAsk::Held { name } => {
+            AskedAs::Stop { id } => Ok(abi::encode(&self.stopped(service, id).await)),
+            AskedAs::Held { name } => {
                 let held = self
                     .held_named(service, placement, dir, talk, &name)
                     .await?;
@@ -687,14 +653,85 @@ impl Processes {
         }
     }
 
-    async fn kept_start(
+    async fn asked_in(
         &self,
         service: &str,
         dir: &Path,
-        starting: Starting<'_>,
-    ) -> Result<Started, Refusal> {
-        self.kept_launched(service, dir, starting, Carrying::Nothing)
-            .await
+        logs: &Path,
+        talk: &Talk,
+        placement: PlacementId,
+        asked: InEnv,
+    ) -> Result<Vec<u8>, Refusal> {
+        let InEnv { env, verb } = asked;
+        let located = env::located_apart(dir, logs, &env).await?;
+        match verb {
+            Verb::Run { argv } => {
+                let made = env::made(located, env.isolation, &self.0.ready, talk).await?;
+                let ended = self.run_in(service, dir, placement, &made, &argv).await?;
+                Ok(abi::encode(&ended))
+            }
+            Verb::Kept {
+                name,
+                argv,
+                background,
+                carrying,
+            } => {
+                let made = env::made(located, env.isolation, &self.0.ready, talk).await?;
+                let starting = Starting {
+                    placement,
+                    name,
+                    made: &made,
+                    argv: &argv,
+                    background,
+                };
+                let started = self.kept_launched(service, dir, starting, carrying);
+                Ok(abi::encode(&started.await?))
+            }
+            Verb::Answer { id, ask, answer } => {
+                let run = self.kept_command(service, id, located.kept_as())?;
+                asks::answered(run.hearing.at(id)?, &ask, &answer).await?;
+                Ok(abi::encode(&()))
+            }
+            Verb::PutAsked { id, ask, kind } => {
+                let run = self.kept_command(service, id, located.kept_as())?;
+                let put = asks::put(talk, run.hearing.at(id)?, &ask, kind, dir).await?;
+                Ok(abi::encode(&put))
+            }
+            Verb::Next { id, every_ms } => {
+                let waited = self.next(service, id, every_ms, located.kept_as());
+                Ok(abi::encode(&waited.await?))
+            }
+            Verb::Stop { id } => {
+                let stopped = self.stop(service, id, located.kept_as()).await;
+                Ok(abi::encode(&stopped))
+            }
+        }
+    }
+
+    async fn run_in(
+        &self,
+        service: &str,
+        dir: &Path,
+        placement: PlacementId,
+        made: &Made,
+        argv: &[String],
+    ) -> Result<Ended, Refusal> {
+        if let Some(command) = made.command(argv)? {
+            return ran(command, argv).await;
+        }
+        let starting = Starting {
+            placement,
+            name: None,
+            made,
+            argv,
+            background: false,
+        };
+        let started = self.kept_launched(service, dir, starting, Carrying::Nothing);
+        let id = started.await?.id;
+        match self.next(service, id, None, made.kept_as()).await? {
+            Waited::Ended(ended) => Ok(ended),
+            _ => Err(failed(format!("command {id} answered no end"))),
+        }
     }
 
     async fn kept_launched(
@@ -723,7 +760,7 @@ impl Processes {
         let folder = dir.join(KEPT).join(id.to_string());
         let log = match starting.background {
             true => Some(
-                log_for(starting.logs, id)
+                log_for(starting.made.logs(), id)
                     .map_err(|error| failed(format!("the command's log was not made: {error}")))?,
             ),
             false => None,
@@ -742,7 +779,7 @@ impl Processes {
         let record = Record {
             id,
             name: starting.name.clone(),
-            scope: starting.scoped.map(|scoped| scoped.folder().to_owned()),
+            scope: starting.made.kept_as().map(Path::to_path_buf),
             log,
             asks: asking.as_ref().map(|asking| asking.at().to_owned()),
         };
@@ -751,7 +788,6 @@ impl Processes {
             &folder,
             &record,
             &image,
-            dir,
             &starting,
             runs,
             asking.as_ref(),

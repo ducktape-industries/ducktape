@@ -41,6 +41,7 @@ enum Said {
     Refused(String),
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Carrying {
     Nothing,
     Asks,
@@ -117,12 +118,18 @@ impl Asking {
     }
 
     pub(crate) fn told(&self, keeper: &mut std::process::Command) {
+        keeper.envs(self.env());
+    }
+
+    pub(crate) fn env(&self) -> Vec<(String, std::ffi::OsString)> {
         let path = std::env::var_os("PATH").unwrap_or_default();
         let paths = std::iter::once(self.at.clone()).chain(std::env::split_paths(&path));
+        let mut env = Vec::new();
         if let Ok(joined) = std::env::join_paths(paths) {
-            keeper.env("PATH", joined);
+            env.push(("PATH".to_owned(), joined));
         }
-        keeper.env(ENV, &self.at);
+        env.push((ENV.to_owned(), self.at.clone().into_os_string()));
+        env
     }
 
     pub(crate) fn opened(&self, mut within: Within) -> Within {

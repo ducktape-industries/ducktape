@@ -166,9 +166,9 @@ fn the_confined_file_child_starts_from_the_image_shown_to_confined_runs_not_the_
         let listed = child.output().await.unwrap();
         let said = String::from_utf8_lossy(&listed.stderr);
         assert!(listed.status.success(), "{said}");
-        let shell = scoped(dir.path(), logs.path(), &scope).unwrap();
         let linked = keep::own_image().unwrap();
-        let mut from_link = shell.answering(&linked, "--list").unwrap();
+        let mut from_link =
+            env::file_child(dir.path(), logs.path(), &scope, &linked, "--list").unwrap();
         let refused = from_link.spawn().unwrap_err();
         assert_eq!(refused.kind(), ErrorKind::PermissionDenied, "{refused}");
     });

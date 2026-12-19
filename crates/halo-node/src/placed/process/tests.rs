@@ -533,7 +533,94 @@ fn process_takes_names_each_ask_this_halo_answers_and_not_the_retired_confined_o
             steps: Vec::new(),
             keep: Vec::new(),
         }),
+        ProcessAsk::RunIn {
+            env: an_env(),
+            argv: vec!["a".into()],
+        },
+        ProcessAsk::KeptIn {
+            env: an_env(),
+            name: "a".into(),
+            argv: vec!["a".into()],
+            background: false,
+        },
+        ProcessAsk::AskingIn {
+            env: an_env(),
+            name: "a".into(),
+            argv: vec!["a".into()],
+        },
+        ProcessAsk::AnswerIn {
+            env: an_env(),
+            id: 1,
+            ask: "a".into(),
+            answer: Vec::new(),
+        },
+        ProcessAsk::PutAskedIn {
+            env: an_env(),
+            id: 1,
+            ask: "a".into(),
+            kind: "a".into(),
+        },
+        ProcessAsk::NextIn {
+            env: an_env(),
+            id: 1,
+            every_ms: None,
+        },
+        ProcessAsk::StopIn {
+            env: an_env(),
+            id: 1,
+        },
     ];
     let tags: Vec<u8> = asks.iter().map(|ask| abi::encode(ask)[0]).collect();
     assert_eq!(tags, TAKES);
+}
+
+fn an_env() -> Env {
+    Env {
+        scope: Scope {
+            folder: "21".into(),
+            opened: Vec::new(),
+        },
+        isolation: Isolation::Full { connect: vec![443] },
+    }
+}
+
+#[test]
+fn an_old_shell_ask_is_read_as_the_env_it_meant_and_a_new_one_as_it_says() {
+    let scope = Scope {
+        folder: "21".into(),
+        opened: Vec::new(),
+    };
+    let ls = || vec!["ls".to_owned()];
+    let within = ProcessAsk::RunWithin {
+        scope: scope.clone(),
+        argv: ls(),
+    };
+    let folder = Env {
+        scope: scope.clone(),
+        isolation: Isolation::Folder,
+    };
+    let run = Verb::Run { argv: ls() };
+    assert_eq!(asked_as(within), in_env(folder, run));
+    let unscoped = ProcessAsk::StartKept {
+        name: "a".into(),
+        scope: None,
+        argv: ls(),
+        background: true,
+    };
+    let kept_unconfined = kept(Some("a".into()), ls(), true, Carrying::Nothing);
+    assert_eq!(asked_as(unscoped), in_env(placements_own(), kept_unconfined));
+    let plain = ProcessAsk::Run { argv: ls() };
+    let run = Verb::Run { argv: ls() };
+    assert_eq!(asked_as(plain), in_env(placements_own(), run));
+    let next = ProcessAsk::NextIn {
+        env: an_env(),
+        id: 7,
+        every_ms: None,
+    };
+    let waited = Verb::Next {
+        id: 7,
+        every_ms: None,
+    };
+    assert_eq!(asked_as(next), in_env(an_env(), waited));
+    assert_eq!(asked_as(ProcessAsk::Stop { id: 7 }), AskedAs::Stop { id: 7 });
 }

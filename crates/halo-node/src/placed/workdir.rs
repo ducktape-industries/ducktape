@@ -19,7 +19,7 @@ use tokio::io::AsyncWriteExt as _;
 use tokio::process::Command;
 
 use super::compute::keep;
-use super::scope::scoped;
+use super::env;
 use super::secrets::SECRETS;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -291,9 +291,8 @@ pub fn answer_confined() -> Result<(), String> {
 }
 
 fn file_child(dir: &Path, logs: &Path, scope: &Scope, verb: &str) -> Result<Command, Refusal> {
-    let scoped = scoped(dir, logs, scope)?;
     let image = keep::image_shown(dir).map_err(failed)?;
-    scoped.answering(&image, verb)
+    env::file_child(dir, logs, scope, &image, verb)
 }
 
 async fn confined_asked(

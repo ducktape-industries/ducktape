@@ -1,0 +1,243 @@
+// An env: its folder under the placement's (or the placement's own when unconfined), its logs, the
+// paths opened to it, and each confinement of its commands, keepers and file child built from it.
+use std::collections::BTreeMap;
+
+use super::*;
+
+fn folder() -> tempfile::TempDir {
+    tempfile::tempdir().unwrap()
+}
+
+fn env(opened: Vec<Opened>, isolation: Isolation) -> Env {
+    Env {
+        scope: Scope {
+            folder: "21".into(),
+            opened,
+        },
+        isolation,
+    }
+}
+
+fn opened(path: &Path, writable: bool) -> Opened {
+    Opened {
+        path: path.display().to_string(),
+        writable,
+    }
+}
+
+fn real(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap()
+}
+
+fn located_folder(dir: &Path, logs: &Path, opened: Vec<Opened>) -> Located {
+    located(dir, logs, &env(opened, Isolation::Folder)).unwrap()
+}
+
+fn argv(words: &[&str]) -> Vec<String> {
+    words.iter().map(|word| (*word).to_owned()).collect()
+}
+
+#[test]
+fn the_folder_is_written_and_its_logs_read_and_both_are_made() {
+    let (dir, logs) = (folder(), folder());
+    let located = located_folder(dir.path(), logs.path(), Vec::new());
+    let made = real(&dir.path().join("21"));
+    let logged = real(&logs.path().join(LOGS).join("21"));
+    assert_eq!(located.folder, made);
+    assert_eq!(located.kept_as(), Some(made.as_path()));
+    assert_eq!(located.logs, logged);
+    assert!(located.rules.write.contains(&made));
+    assert!(located.rules.read.contains(&logged));
+    assert!(!located.rules.write.contains(&logged));
+    assert_eq!(located.rules.net, Net::Host);
+}
+
+#[test]
+fn a_confined_folder_that_is_not_a_plain_path_inside_the_placements_is_refused() {
+    let (dir, logs) = (folder(), folder());
+    let isolations = [Isolation::Folder, Isolation::Full { connect: vec![443] }];
+    for isolation in isolations {
+        for asked in ["", "/abs", "../x", "a/../b", "./a", "secrets", "secrets/a"] {
+            let asked_env = Env {
+                scope: Scope {
+                    folder: asked.into(),
+                    opened: Vec::new(),
+                },
+                isolation: isolation.clone(),
+            };
+            let refused = located(dir.path(), logs.path(), &asked_env).unwrap_err();
+            assert_eq!(refused.reason, reason::INVALID_INPUT, "{asked:?}");
+        }
+    }
+}
+
+#[test]
+fn an_unconfined_env_naming_no_folder_runs_in_the_placements_own_and_is_kept_as_none() {
+    let (dir, logs) = (folder(), folder());
+    let own = Env {
+        scope: Scope {
+            folder: String::new(),
+            opened: Vec::new(),
+        },
+        isolation: Isolation::Unconfined,
+    };
+    let located = located(dir.path(), logs.path(), &own).unwrap();
+    assert_eq!(located.folder, real(dir.path()));
+    assert_eq!(located.kept_as(), None);
+    let made = Made {
+        located,
+        how: How::Unconfined,
+    };
+    let command = made.command(&argv(&["true"])).unwrap().unwrap();
+    let at = real(dir.path());
+    assert_eq!(command.as_std().get_current_dir(), Some(at.as_path()));
+}
+
+#[test]
+fn an_opened_path_is_read_or_written_as_it_was_opened() {
+    let (dir, logs, shown, shared) = (folder(), folder(), folder(), folder());
+    let opened = vec![opened(shown.path(), false), opened(shared.path(), true)];
+    let located = located_folder(dir.path(), logs.path(), opened);
+    assert!(located.rules.read.contains(&real(shown.path())));
+    assert!(!located.rules.write.contains(&real(shown.path())));
+    assert!(located.rules.write.contains(&real(shared.path())));
+}
+
+#[test]
+fn an_opened_path_that_is_not_there_opens_nothing_and_a_relative_one_is_refused() {
+    let (dir, logs) = (folder(), folder());
+    let gone = dir.path().join("gone");
+    let located = located_folder(dir.path(), logs.path(), vec![opened(&gone, true)]);
+    let held = located.rules.read.iter().chain(&located.rules.write);
+    assert!(held.into_iter().all(|path| !path.ends_with("gone")));
+    let relative = Opened {
+        path: "home/a".into(),
+        writable: false,
+    };
+    let asked = env(vec![relative], Isolation::Folder);
+    let refused = super::located(dir.path(), logs.path(), &asked).unwrap_err();
+    assert_eq!(refused.reason, reason::INVALID_INPUT);
+}
+
+#[test]
+fn the_file_child_runs_under_the_folders_rules_with_its_program_read_and_no_network() {
+    let (dir, logs) = (folder(), folder());
+    let located = located_folder(dir.path(), logs.path(), Vec::new());
+    let exe = Path::new("/opt/halo/bin/halo");
+    let rules = answerer(&located.rules, exe);
+    assert_eq!(rules.write, located.rules.write);
+    assert!(rules.read.contains(&exe.to_owned()));
+    assert_eq!(rules.net, Net::default());
+}
+
+#[test]
+fn a_shell_runs_in_its_folder_with_only_the_kept_env_or_is_refused_where_nothing_confines() {
+    let folder = Path::new("/placement/21");
+    let made = std::process::Command::new("/bin/sh");
+    let command = commanded(Ok(made), folder, &["-c", "true"]).unwrap();
+    assert_eq!(command.get_current_dir(), Some(folder));
+    let args: Vec<_> = command.get_args().collect();
+    assert_eq!(args, [OsStr::new("-c"), OsStr::new("true")]);
+    let env: BTreeMap<_, _> = command.get_envs().collect();
+    assert_eq!(
+        env.get(&OsStr::new("HOME")),
+        Some(&Some(folder.as_os_str()))
+    );
+    assert_eq!(
+        env.get(&OsStr::new("TMPDIR")),
+        Some(&Some(folder.as_os_str()))
+    );
+    let kept = ["HOME", "TMPDIR", "PATH", "LANG"].map(OsStr::new);
+    assert!(env.keys().all(|name| kept.contains(name)), "{env:?}");
+    let refused = commanded::<&str>(Err("no confinement".into()), folder, &[]).unwrap_err();
+    assert_eq!(refused.reason, reason::WRONG_STATE);
+}
+
+#[test]
+fn a_computer_that_cannot_confine_fully_refuses_a_full_env_saying_why_and_never_confines_less() {
+    let why = "bwrap gives a run no /proc of its own";
+    let refused = wrapper(&Readiness::Refused(why.into()), None, None).unwrap_err();
+    assert_eq!(refused.reason, reason::WRONG_STATE);
+    assert!(refused.sentence.contains(why), "{refused}");
+}
+
+#[test]
+fn a_full_env_on_linux_needs_bwrap_and_the_runs_cgroup_and_on_a_mac_seatbelt_alone() {
+    let ready = |runs: Option<PathBuf>| Readiness::Ready {
+        xcode: None,
+        runs,
+        opened: Vec::new(),
+    };
+    let bwrap = Some(PathBuf::from("/usr/bin/bwrap"));
+    let runs = Some(PathBuf::from("/sys/fs/cgroup/halo/runs"));
+    match System::THIS {
+        System::Linux => {
+            assert!(wrapper(&ready(None), bwrap.clone(), None).is_err());
+            assert!(wrapper(&ready(runs.clone()), None, None).is_err());
+            let made = wrapper(&ready(runs), bwrap, None).unwrap();
+            assert!(matches!(made, Wrapper::Bubblewrap { .. }));
+        }
+        System::Mac | System::Other => {
+            let made = wrapper(&ready(None), None, None).unwrap();
+            assert!(matches!(made, Wrapper::Seatbelt));
+        }
+    }
+}
+
+#[test]
+fn a_full_env_writes_its_folder_and_reaches_the_ports_it_was_given_alone() {
+    let (dir, logs) = (folder(), folder());
+    let located = located_folder(dir.path(), logs.path(), Vec::new());
+    let rules = full_rules(&located.rules, vec![443]);
+    assert!(rules.write.contains(&located.folder));
+    let reached = Net::Ports {
+        connect: vec![443],
+        peers: Vec::new(),
+        listen: false,
+    };
+    assert_eq!(rules.net, reached);
+}
+
+#[test]
+fn a_fully_confined_commands_keeper_starts_it_under_confine_with_no_reach_of_its_own() {
+    let (dir, logs, kept) = (folder(), folder(), folder());
+    let located = located_folder(dir.path(), logs.path(), Vec::new());
+    let full = Full {
+        rules: full_rules(&located.rules, vec![443]),
+        env: kept_env(&located.folder),
+        wrapper: Wrapper::Seatbelt,
+    };
+    let made = Made {
+        located,
+        how: How::Full(full),
+    };
+    let image = Path::new("/opt/halo/bin/halo");
+    let asked = argv(&["sh", "-c", "true"]);
+    assert!(made.command(&asked).unwrap().is_none());
+    let keeper = made.keeper(image, kept.path(), None, &asked).unwrap();
+    assert_eq!(keeper.within, None);
+    let said: Vec<&OsStr> = keeper.argv.iter().map(OsString::as_os_str).collect();
+    assert_eq!(said[0], image.as_os_str());
+    assert_eq!(said[1], OsStr::new(CONFINE));
+    let connects = [OsStr::new("--connect"), OsStr::new("443")];
+    assert!(said.windows(2).any(|pair| pair == connects));
+    let ends = said.iter().position(|arg| *arg == OsStr::new("--")).unwrap();
+    let command = [OsStr::new("sh"), OsStr::new("-c"), OsStr::new("true")];
+    assert_eq!(&said[ends + 1..], command);
+    assert!(kept.path().join(ENV_FILE).exists());
+}
+
+#[test]
+fn a_folder_confined_commands_keeper_confines_it_to_the_folders_reach() {
+    let (dir, logs, kept) = (folder(), folder(), folder());
+    let located = located_folder(dir.path(), logs.path(), Vec::new());
+    let write = located.rules.write.clone();
+    let made = Made {
+        located,
+        how: How::Folder,
+    };
+    let image = Path::new("/opt/halo/bin/halo");
+    let keeper = made.keeper(image, kept.path(), None, &argv(&["true"])).unwrap();
+    assert_eq!(keeper.within.unwrap().write, write);
+    assert_eq!(keeper.argv, [OsString::from("true")]);
+}

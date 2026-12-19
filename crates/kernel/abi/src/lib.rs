@@ -1508,6 +1508,49 @@ pub mod role {
             } = 19,
             /// A confined run of steps in one work tree, answered with the command it started.
             Steps(Steps) = 20,
+            /// A command run whole in an env, answered with its end.
+            RunIn {
+                env: Env,
+                argv: Vec<String>,
+            } = 21,
+            /// A command started in an env, kept by a keeper under its name.
+            KeptIn {
+                env: Env,
+                name: String,
+                argv: Vec<String>,
+                background: bool,
+            } = 22,
+            /// A command started in an env whose asks the placed program answers.
+            AskingIn {
+                env: Env,
+                name: String,
+                argv: Vec<String>,
+            } = 23,
+            /// An answer to an ask of a command started in the same env.
+            AnswerIn {
+                env: Env,
+                id: u64,
+                ask: String,
+                answer: Vec<u8>,
+            } = 24,
+            /// A blob put from an ask of a command started in the same env.
+            PutAskedIn {
+                env: Env,
+                id: u64,
+                ask: String,
+                kind: String,
+            } = 25,
+            /// The next of a command started in the same env; any other is not found.
+            NextIn {
+                env: Env,
+                id: u64,
+                every_ms: Option<u64>,
+            } = 26,
+            /// A stop of a command started in the same env.
+            StopIn {
+                env: Env,
+                id: u64,
+            } = 27,
         }
 
         /// A confined run in the placement's folder: its files placed in its tree, its steps run
@@ -1598,6 +1641,26 @@ pub mod role {
         pub struct Scope {
             pub folder: String,
             pub opened: Vec<Opened>,
+        }
+
+        /// Where a persistent command lives (its scope's folder, which outlives each call) and how far it is confined.
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        pub struct Env {
+            pub scope: Scope,
+            pub isolation: Isolation,
+        }
+
+        /// How far an env's commands are confined; a computer that cannot confine as asked refuses.
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        #[borsh(use_discriminant = true)]
+        #[repr(u8)]
+        pub enum Isolation {
+            /// As a compute run: namespaces and /proc of its own, the runs' cgroup, a network reaching its node and these TCP ports alone.
+            Full { connect: Vec<u16> } = 0,
+            /// Writes its folder and the paths opened writable alone, reads the system folders, uses the computer's network.
+            Folder = 1,
+            /// Runs as the halo's own user, unconfined, in the placement's folder when the scope names none.
+            Unconfined = 2,
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]

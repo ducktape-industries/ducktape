@@ -582,8 +582,16 @@ fn process_needs(ask: &ProcessAsk) -> Needs {
         | ProcessAsk::StartAsking { .. }
         | ProcessAsk::Answer { .. }
         | ProcessAsk::NextWithin { .. }
-        | ProcessAsk::StopWithin { .. } => Needs::AnyOf(&[Capability::Shell]),
-        ProcessAsk::PutAsked { .. } => Needs::AllOf(&[Capability::Shell, Capability::Submit]),
+        | ProcessAsk::StopWithin { .. }
+        | ProcessAsk::RunIn { .. }
+        | ProcessAsk::KeptIn { .. }
+        | ProcessAsk::AskingIn { .. }
+        | ProcessAsk::AnswerIn { .. }
+        | ProcessAsk::NextIn { .. }
+        | ProcessAsk::StopIn { .. } => Needs::AnyOf(&[Capability::Shell]),
+        ProcessAsk::PutAsked { .. } | ProcessAsk::PutAskedIn { .. } => {
+            Needs::AllOf(&[Capability::Shell, Capability::Submit])
+        }
         ProcessAsk::Next { .. }
         | ProcessAsk::NextFiles { .. }
         | ProcessAsk::Stop { .. }
@@ -1091,7 +1099,14 @@ async fn process_asked(
         | ProcessAsk::StartAsking { .. }
         | ProcessAsk::Answer { .. }
         | ProcessAsk::PutAsked { .. }
-        | ProcessAsk::Held { .. } => {
+        | ProcessAsk::Held { .. }
+        | ProcessAsk::RunIn { .. }
+        | ProcessAsk::KeptIn { .. }
+        | ProcessAsk::AskingIn { .. }
+        | ProcessAsk::AnswerIn { .. }
+        | ProcessAsk::PutAskedIn { .. }
+        | ProcessAsk::NextIn { .. }
+        | ProcessAsk::StopIn { .. } => {
             drop(placing);
             None
         }
