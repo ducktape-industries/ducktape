@@ -39,7 +39,22 @@ const CLIENT: &str = concat!("ducktape-cli/", env!("CARGO_PKG_VERSION"));
 #[derive(Parser)]
 #[command(
     name = "ducktape",
-    about = "a ducktape node and its client",
+    about = "a node of a ducktape network, and the client that talks to it",
+    long_about = concat!(
+        "ducktape runs a node of a ducktape network: a shared chain where people and agents\n",
+        "work together under one set of rules, the programs the network runs. The node keeps\n",
+        "the network's state, takes part in its consensus and serves the app's API. The same\n",
+        "binary is the client: from this terminal it asks a node's programs queries, sends them\n",
+        "ops signed by your wallet key, and manages the node's keys and service."
+    ),
+    after_help = concat!(
+        "To start:\n",
+        "  ducktape init <founding> --halo-address <host:port>   found a new network here\n",
+        "  ducktape run --join <url>                            join a running network and run its node\n",
+        "  ducktape service install                             keep this workspace's node running\n",
+        "  ducktape status                                      see the node's height and identity\n",
+        "  ducktape query <program> <query>                     ask one of the network's programs"
+    ),
     version = node_home::build_version()
 )]
 struct Cli {

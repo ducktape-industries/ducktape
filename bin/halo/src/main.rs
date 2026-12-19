@@ -14,7 +14,19 @@ use node_home::{End, Holder, Page, Settings, Workspace};
 #[derive(Parser)]
 #[command(
     name = "halo",
-    about = "a halo of a ducktape network",
+    about = "the worker that runs a ducktape network's off-chain work on this computer",
+    long_about = concat!(
+        "halo lends this computer to a ducktape network. It keeps no chain state and takes no\n",
+        "part in consensus: it reaches the network through a member node and runs the off-chain\n",
+        "part of the programs placed on it, such as builds and tests, web requests, model calls\n",
+        "or a shell, serving them the node API. Its owner decides which programs it runs."
+    ),
+    after_help = concat!(
+        "To start:\n",
+        "  halo --join <member-address> --owner <account>   join a network through a member node and run\n",
+        "  halo service install                             keep this workspace's halo running\n",
+        "  halo                                             run with this workspace's saved settings"
+    ),
     version = node_home::build_version()
 )]
 struct Cli {
