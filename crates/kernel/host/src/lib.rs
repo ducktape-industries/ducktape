@@ -29,6 +29,7 @@ use commonware_runtime::telemetry::metrics::{MetricsExt as _, histogram::Buckets
 use commonware_storage::Context;
 pub use namespace::Responder;
 use runtime::{Fault, Suspended};
+use sha2::{Digest as _, Sha256};
 use state::{
     Checkpoint, Commitment, Committed, Overlay, Reads, Storage, Store, View, Writes,
     valid_program_id,
@@ -73,6 +74,50 @@ fn refused_with(receipt: &Receipt) -> Option<Refusal> {
         Outcome::Rejected(refusal) => Some(refusal.clone()),
         Outcome::Applied { .. } => None,
     }
+}
+
+fn log_unadmitted(height: u64, entry: &programs::Entry, refusal: &Refusal) {
+    tracing::warn!(
+        target: "ducktape::programs",
+        event = "admission_refused",
+        height,
+        program = %entry.program,
+        code = %abi::hex(entry.code.digest()),
+        reason = %refusal.reason,
+        sentence = %refusal.sentence,
+    );
+}
+
+fn roster_of(bytes: &[u8]) -> std::result::Result<Vec<programs::Entry>, Refusal> {
+    match abi::decode::<kernel::programs::Reply>(bytes)? {
+        kernel::programs::Reply::Programs(entries) => Ok(entries),
+        _ => Err(Refusal::new(
+            reason::UNEXPECTED_REPLY,
+            "the programs role answered At with another reply",
+        )),
+    }
+}
+
+fn unadmitted_at(view: &View<'_>, key: &[u8]) -> Result<Option<namespace::Unadmitted>> {
+    view.get(NETWORK, key)?
+        .map(|row| abi::decode(&row).map_err(corrupt))
+        .transpose()
+}
+
+fn left_the_roster(
+    view: &View<'_>,
+    wanted: &BTreeSet<ProgramId>,
+    held: &BTreeSet<ProgramId>,
+) -> Result<Vec<Vec<u8>>> {
+    let mut gone = Vec::new();
+    for row in view.scan(NETWORK, &Scan::prefix(namespace::UNADMITTED))? {
+        let program = program_id(row.key[namespace::UNADMITTED.len()..].to_vec())?;
+        let listed = wanted.contains(&program) || held.contains(&program);
+        if !listed {
+            gone.push(row.key);
+        }
+    }
+    Ok(gone)
 }
 
 pub(crate) fn deepest_nesting(measured_depth_from: u64, height: u64) -> u32 {
@@ -369,6 +414,7 @@ where
     scheduler_streak: u64,
     roster_streak: u64,
     rename_streaks: BTreeMap<ProgramId, u64>,
+    admission_streaks: BTreeMap<ProgramId, u64>,
     settled: Settled,
     hooked: Vec<ProgramId>,
     reading: Option<Recorder>,
@@ -704,6 +750,7 @@ where
             scheduler_streak: 0,
             roster_streak: 0,
             rename_streaks: BTreeMap::new(),
+            admission_streaks: BTreeMap::new(),
             spent: Spent::default(),
             layout_from,
             reads_from,
@@ -970,6 +1017,7 @@ where
             scheduler_streak: 0,
             roster_streak: 0,
             rename_streaks: BTreeMap::new(),
+            admission_streaks: BTreeMap::new(),
             spent: Spent::default(),
             layout_from,
             reads_from,
@@ -2579,11 +2627,12 @@ where
             &mut self.loaded.limits().fuel,
         )
         .await?;
-        let Ok(bytes) = reply else {
-            return Ok((Vec::new(), false));
-        };
-        let Ok(kernel::programs::Reply::Programs(entries)) = abi::decode(&bytes) else {
-            return Ok((Vec::new(), false));
+        let entries = match reply.and_then(|bytes| roster_of(&bytes)) {
+            Ok(entries) => entries,
+            Err(refusal) => {
+                self.log_roster(height, refusal);
+                return Ok((Vec::new(), false));
+            }
         };
         let roles = match self
             .roster_roles(&entries, height, time, overlay, stage)
@@ -2596,6 +2645,11 @@ where
             }
         };
         self.roster_streak = 0;
+        let roster: [u8; 32] = Sha256::digest(abi::encode(&entries)).into();
+        let keeps_refusals = self
+            .protocol
+            .schedule
+            .runs(height, namespace::UNADMITTED_VERSION);
         let mut running = programs_of(&View::new(self.store.storage(), vec![&*overlay]))?;
         let mut receipts = Vec::new();
         let mut wanted = BTreeSet::new();
@@ -2659,30 +2713,57 @@ where
                     changed.push(entry.program.clone());
                 }
                 None => {
-                    // a program runs only as its account, its init too:
-                    // identity's refusal leaves it unadmitted, and the next
-                    // height registers it again
-                    let checkpoint = overlay.checkpoint();
-                    let registered = self
-                        .register(&entry.program, height, time, overlay, stage)
-                        .await?;
-                    let refused = matches!(registered.outcome, Outcome::Rejected(_));
-                    receipts.push(registered);
-                    if refused {
-                        whole = false;
+                    let key = namespace::unadmitted(&entry.program);
+                    let kept = match keeps_refusals {
+                        true => unadmitted_at(
+                            &View::new(self.store.storage(), vec![&*overlay]),
+                            &key,
+                        )?,
+                        false => None,
+                    };
+                    let refused_under_this_roster = kept
+                        .as_ref()
+                        .is_some_and(|kept| kept.code == entry.code && kept.roster == roster);
+                    if refused_under_this_roster {
                         continue;
                     }
-                    let admitted = self.admit(&entry, height, time, overlay, stage).await?;
-                    let rejected = matches!(admitted.outcome, Outcome::Rejected(_));
-                    receipts.push(admitted);
-                    // a rejected init undoes the account with it, as a
-                    // rejected unit's writes are undone
-                    if rejected {
-                        overlay.restore(checkpoint);
-                        whole = false;
+                    let (told, refusal) =
+                        Box::pin(self.admission(&entry, height, time, overlay, stage)).await?;
+                    receipts.extend(told);
+                    match (refusal, keeps_refusals) {
+                        (None, _) => {
+                            self.admission_streaks.remove(&entry.program);
+                            if kept.is_some() {
+                                overlay.delete(NETWORK, key);
+                            }
+                        }
+                        (Some(refusal), false) => {
+                            self.log_admission_streak(height, &entry, &refusal);
+                            whole = false;
+                        }
+                        (Some(refusal), true) => {
+                            log_unadmitted(height, &entry, &refusal);
+                            let unadmitted = namespace::Unadmitted {
+                                code: entry.code,
+                                roster,
+                                refusal,
+                            };
+                            overlay.set(NETWORK, key, abi::encode(&unadmitted));
+                        }
                     }
                 }
             }
+        }
+        let gone = match keeps_refusals {
+            true => left_the_roster(
+                &View::new(self.store.storage(), vec![&*overlay]),
+                &wanted,
+                &held,
+            )?,
+            false => Vec::new(),
+        };
+        for key in gone {
+            overlay.delete(NETWORK, key);
         }
         for program in running.keys() {
             let dropped = !wanted.contains(program) && !held.contains(program);
@@ -2805,6 +2886,7 @@ where
                 height,
                 blocks,
                 reason = %refusal.reason,
+                sentence = %refusal.sentence,
             );
         }
     }
@@ -2895,6 +2977,18 @@ where
         self.loaded.rename(from, to.to_owned(), place);
     }
 
+    fn log_admission_streak(&mut self, height: u64, entry: &programs::Entry, refusal: &Refusal) {
+        let blocks = self
+            .admission_streaks
+            .entry(entry.program.clone())
+            .or_default();
+        *blocks += 1;
+        let due = *blocks == 1 || blocks.is_multiple_of(STREAK_LOG_EVERY);
+        if due {
+            log_unadmitted(height, entry, refusal);
+        }
+    }
+
     fn log_rename(&mut self, height: u64, from: &str, to: &str, refusal: &Refusal) {
         let blocks = self.rename_streaks.entry(from.to_owned()).or_default();
         *blocks += 1;
@@ -2977,6 +3071,29 @@ where
             Outcome::Rejected(_) => self.loaded.unload(&entry.program),
         }
         Ok(receipt)
+    }
+
+    async fn admission(
+        &mut self,
+        entry: &programs::Entry,
+        height: u64,
+        time: u64,
+        overlay: &mut Overlay,
+        stage: &mut Stage,
+    ) -> Result<(Vec<Receipt>, Option<Refusal>)> {
+        let checkpoint = overlay.checkpoint();
+        let registered = self
+            .register(&entry.program, height, time, overlay, stage)
+            .await?;
+        if let Some(refusal) = refused_with(&registered) {
+            return Ok((vec![registered], Some(refusal)));
+        }
+        let admitted = self.admit(entry, height, time, overlay, stage).await?;
+        let refusal = refused_with(&admitted);
+        if refusal.is_some() {
+            overlay.restore(checkpoint);
+        }
+        Ok((vec![registered, admitted], refusal))
     }
 
     /// Gives an admitted program its account: the identity role's

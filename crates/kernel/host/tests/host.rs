@@ -2321,15 +2321,22 @@ fn the_roster_admits_swaps_and_drops_programs() {
                 "programs", "valset"
             ]
         );
-        // retried: registered and refused again
         let applied = host.apply(block(11, Vec::new())).await.unwrap();
-        assert_eq!(applied.admissions.len(), 2);
+        assert!(applied.admissions.is_empty(), "{:?}", applied.admissions);
+        let applied = host
+            .apply(block(12, vec![submit("bad", script(Vec::new()))]))
+            .await
+            .unwrap();
+        let refused = rejected(&applied.submissions[0]);
+        assert_eq!(refused.reason, reason::UNKNOWN_PROGRAM);
+        assert!(refused.sentence.contains("probe: no"), "{refused:?}");
     });
 }
 
 /// A later install whose account identity refuses does not run: its init
-/// never runs, the receipt says so, and the next height admits it once
-/// identity gives it its account.
+/// never runs, the receipt says so, a call to it says why on a node that
+/// restarted too, and it is tried again only when the roster changes, which
+/// admits it once identity gives it its account.
 #[test]
 fn a_program_identity_gives_no_account_is_not_admitted() {
     deterministic::Runner::default().start(|context| async move {
@@ -2347,16 +2354,14 @@ fn a_program_identity_gives_no_account_is_not_admitted() {
         ))
         .await
         .unwrap();
-        for height in [2, 3] {
+        let refused = vec![receipt(
+            "identity",
+            Outcome::Rejected(Refusal::new("closed", "late")),
+            vec![],
+        )];
+        for (height, admissions) in [(2, refused), (3, Vec::new())] {
             let applied = host.apply(block(height, Vec::new())).await.unwrap();
-            assert_eq!(
-                applied.admissions,
-                vec![receipt(
-                    "identity",
-                    Outcome::Rejected(Refusal::new("closed", "late")),
-                    vec![]
-                )]
-            );
+            assert_eq!(applied.admissions, admissions);
             assert!(!host.programs().unwrap().contains_key("late"));
             assert!(host.store().commitment("late").is_none());
             assert_eq!(account_of(&host, "late").await, None);
@@ -2372,16 +2377,34 @@ fn a_program_identity_gives_no_account_is_not_admitted() {
             ))
             .await
             .unwrap();
+        assert!(applied.admissions.is_empty(), "{:?}", applied.admissions);
         assert_eq!(
             rejected(&applied.submissions[0]).reason,
             reason::UNKNOWN_PROGRAM
         );
+        assert!(
+            rejected(&applied.submissions[0])
+                .sentence
+                .contains("closed: late"),
+            "{:?}",
+            applied.submissions[0]
+        );
 
         host.apply(block(5, vec![closed(0)])).await.unwrap();
         let applied = host.apply(block(6, Vec::new())).await.unwrap();
+        assert!(applied.admissions.is_empty(), "{:?}", applied.admissions);
+        host.apply(block(
+            7,
+            vec![submit("programs", change("echo", relay, Vec::new()))],
+        ))
+        .await
+        .unwrap();
+        let applied = host.apply(block(8, Vec::new())).await.unwrap();
         assert_eq!(
             applied.admissions,
             vec![
+                receipt("identity", ok(b""), vec![]),
+                receipt("echo", ok(b""), vec![]),
                 receipt("identity", ok(b""), vec![]),
                 receipt("late", ok(b""), vec![]),
             ]

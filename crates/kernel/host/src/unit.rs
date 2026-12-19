@@ -552,8 +552,22 @@ pub fn refusal_of(fault: Fault) -> Refusal {
     }
 }
 
-pub(crate) fn unknown(program: &str) -> Refusal {
-    Refusal::new(reason::UNKNOWN_PROGRAM, program)
+pub(crate) fn unknown(view: &View<'_>, program: &str) -> Result<Refusal> {
+    let key = namespace::unadmitted(program);
+    let Some(row) = view.get(namespace::NETWORK, &key)? else {
+        return Ok(Refusal::new(reason::UNKNOWN_PROGRAM, program));
+    };
+    let unadmitted: namespace::Unadmitted = abi::decode(&row).map_err(crate::corrupt)?;
+    Ok(Refusal::new(
+        reason::UNKNOWN_PROGRAM,
+        format!(
+            "{program} is on the roster at code {} but does not run: {}: {}; it is tried again \
+             when the roster changes",
+            abi::hex(unadmitted.code.digest()),
+            unadmitted.refusal.reason,
+            unadmitted.refusal.sentence
+        ),
+    ))
 }
 
 fn host_fault() -> HostReply {
@@ -997,7 +1011,7 @@ where
 {
     world.note(|reads| reads.point(namespace::PROGRAMS, env.me.as_bytes()));
     let loading = world.entered(Owner::Wait(Wait::Loading));
-    let (runtime, module) = match runner(world, stage, &env.me, env.height)? {
+    let (runtime, module) = match runner(world, &layers, stage, &env.me, env.height)? {
         Ok(runner) => runner,
         Err(refusal) => return Ok(Err(refusal)),
     };
@@ -1033,6 +1047,7 @@ type Runner<'a> = (&'a Runtime, Cow<'a, Code>);
 
 fn runner<'a, E>(
     world: World<'a, E>,
+    layers: &[&Overlay],
     stage: &Stage,
     program: &str,
     height: u64,
@@ -1054,7 +1069,7 @@ where
         ),
     };
     Ok(match code {
-        None => Err(unknown(program)),
+        None => Err(unknown(&world.store.view(layers.to_vec()), program)?),
         Some(Ok(code)) => Ok((runtime, code)),
         Some(Err(fault)) => Err(refusal_of(fault)),
     })
@@ -1542,7 +1557,7 @@ where
     {
         None => {
             return Ok((
-                crate::rejected(program, unknown(program)),
+                crate::rejected(program, unknown(&world.store.view(vec![&*overlay]), program)?),
                 Effects::default(),
             ));
         }

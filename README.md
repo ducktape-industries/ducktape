@@ -142,13 +142,36 @@ roster rows of held code, its own program table and role table. It reads
 again at the first block a node applies after it starts, at the block after
 one whose writes touched anything that record holds, at the block after one
 whose reading left something to try again (a refused read, an entry whose
-code is not yet readable, a refused admission or rename), and at the height
+code is not yet readable, a refused rename), and at the height
 the programs role answers to `Lands(height)`, the first height at or after
 the one asked where a change it scheduled lands. Every other block would
 read the same inputs at a height where nothing lands, find the same and
 write nothing, so it keeps what the last reading found, and a replayed block
 writes what it wrote when it first ran. A programs role that refuses `Lands`
 is read at every block.
+
+Where protocol `namespace::UNADMITTED_VERSION` (3) or later governs the
+height, a refused admission (identity refusing the program its account, or the
+program's init refusing) is kept in the kernel's own state, in the
+program's `namespace::UNADMITTED` row: the entry's code, a digest of the roster it was
+refused under, and the refusal. A reading tries that entry again only when
+the roster differs from that digest, as at a Set of any program, never
+because a block passed or a node restarted, so every node decides it alike.
+Each refusal is logged once as `admission_refused` under
+`ducktape::programs`, and a frame or query that names the program is refused
+`unknown_program` with a sentence naming the entry's code and the refusal. A
+row whose program leaves the roster goes with it. At a height an older
+protocol governs, the kernel writes no row and sweeps none: a refused admission
+leaves the reading to try again at the next block, its refusal is logged at its
+first block and every 64th, and `unknown_program` names only the program, as
+that protocol executes it.
+
+A node reads the validators and halo programs through the carrier as it
+starts and runs. When one refuses such a read, or answers a shape the node
+does not read, the node stops with `Error::Role`, naming the read, the
+program, its role and the refusal; when the program could not read the
+node's ask, it says to Set the newer program on the running nodes before
+starting this node.
 
 Before an op runs, on a network that binds a program to the access role, the
 kernel asks its target program what the op touches (`ProgramCall::Access`, answered as `role::access::Need`s: a key in the

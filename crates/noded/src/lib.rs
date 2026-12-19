@@ -59,7 +59,7 @@ mod writer;
 
 use std::sync::Arc;
 
-use abi::{ProgramId, Refusal};
+use abi::{ProgramId, Refusal, reason};
 use consensus::{Network, Votes};
 use host::Applied;
 use node::{Checked, Preconfirm, Source, Taken};
@@ -128,6 +128,8 @@ pub enum Error {
     Tls(String),
     #[error("the workspace is corrupt: {0}")]
     Corrupt(String),
+    #[error("{0}")]
+    Role(Unanswered),
     #[error("the state's root {held} is not the root {carried} block {height} carries for it")]
     Diverged {
         height: u64,
@@ -182,6 +184,46 @@ pub enum Error {
     Unreleased { version: u64, platform: String },
     #[error("this node holds no blob {0:?} of the core its network adopted")]
     Unheld(abi::BlobId),
+}
+
+/// A role program's refusal of what this node reads from it to run.
+#[derive(Debug)]
+pub struct Unanswered {
+    pub role: &'static str,
+    pub program: ProgramId,
+    pub read: String,
+    pub refusal: Refusal,
+}
+
+impl std::fmt::Display for Unanswered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Unanswered {
+            role,
+            program,
+            read,
+            refusal,
+        } = self;
+        write!(
+            f,
+            "this node reads {read} from {program}, the program of the {role} role, which did \
+             not answer it: {}: {}",
+            refusal.reason, refusal.sentence
+        )?;
+        let reads_a_shape_the_program_does_not = [
+            reason::PROTOCOL,
+            reason::UNSUPPORTED,
+            reason::UNEXPECTED_REPLY,
+        ]
+        .contains(&refusal.reason.as_str());
+        match reads_a_shape_the_program_does_not {
+            true => write!(
+                f,
+                "; the network runs an older {program} than this node reads: Set the newer \
+                 {program} on the running nodes first, then start this node"
+            ),
+            false => Ok(()),
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

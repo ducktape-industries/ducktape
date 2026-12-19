@@ -87,6 +87,22 @@ impl Activations {
     }
 }
 
+pub const UNADMITTED: &[u8] = b"unadmitted/";
+
+pub const UNADMITTED_VERSION: u64 = 3;
+
+/// A roster entry the kernel refused to admit: its code, the roster it was refused under, and why.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct Unadmitted {
+    pub code: BlobId,
+    pub roster: [u8; 32],
+    pub refusal: Refusal,
+}
+
+pub fn unadmitted(program: &str) -> Vec<u8> {
+    [UNADMITTED, program.as_bytes()].concat()
+}
+
 pub fn place(program: &str) -> Vec<u8> {
     [PLACES, program.as_bytes()].concat()
 }

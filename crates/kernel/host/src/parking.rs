@@ -303,7 +303,7 @@ where
                 .await;
         }
         let Some(code) = self.loaded.code(program) else {
-            let gone = unit::unknown(program);
+            let gone = unit::unknown(&self.committed.view(vec![&*overlay]), program)?;
             return self
                 .fail(
                     program, env, start, receipt, gone, overlay, stage, frame, depth,

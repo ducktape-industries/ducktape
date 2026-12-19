@@ -1,4 +1,4 @@
-use node_client::{Keepalive, seats, valset_answer};
+use node_client::{Keepalive, seats};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -1281,64 +1281,63 @@ async fn halo_seats<E: Context>(
     let validators = node.epoch_validators(epoch)?.ok_or(Error::Corrupt(format!(
         "the state records no validators for epoch {epoch}"
     )))?;
-    let valset::Answer::Members(members) = valset_read(node, valset::Read::Members).await? else {
-        return Err(Error::Corrupt(
-            "the validators program answered Members with another answer".into(),
-        ));
-    };
-    let valset::Answer::HaloCleared(cleared) = valset_read(node, valset::Read::HaloCleared).await?
-    else {
-        return Err(Error::Corrupt(
-            "the validators program answered HaloCleared with another answer".into(),
-        ));
-    };
+    let read = carrier::Read::Valset(valset::Read::Members);
+    let members = role_read(node, read, |answer| match answer {
+        carrier::Answer::Valset(valset::Answer::Members(members)) => Some(members),
+        _ => None,
+    })
+    .await?;
+    let read = carrier::Read::Valset(valset::Read::HaloCleared);
+    let cleared = role_read(node, read, |answer| match answer {
+        carrier::Answer::Valset(valset::Answer::HaloCleared(cleared)) => Some(cleared),
+        _ => None,
+    })
+    .await?;
     let read = members.iter().inspect(|member| member_read(member));
     Ok(seats(read, &validators, &cleared))
 }
 
-async fn valset_read<E: Context>(node: &Node<E>, read: valset::Read) -> Result<valset::Answer> {
-    let asked = abi::encode(&carrier::Read::Valset(read.clone()));
+async fn role_read<E: Context, T>(
+    node: &Node<E>,
+    read: carrier::Read,
+    answered: impl FnOnce(carrier::Answer) -> Option<T>,
+) -> Result<T> {
+    let role = read.role();
+    let program = node.host().role(role)?.clone();
+    let unanswered = |refusal: abi::Refusal| {
+        Error::Role(crate::Unanswered {
+            role,
+            program: program.clone(),
+            read: format!("{read:?}"),
+            refusal,
+        })
+    };
     let answer = node
         .query(
             Layer::Confirmed,
             abi::Origin::System,
             carrier::PROGRAM,
-            asked,
+            abi::encode(&read),
         )
         .await?
-        .map_err(|refusal| {
-            Error::Corrupt(format!(
-                "the validators program refused {read:?}: {refusal}"
-            ))
-        })?;
-    Ok(valset_answer(&answer)?)
+        .map_err(unanswered)?;
+    let decoded = abi::decode::<carrier::Answer>(&answer).map_err(unanswered)?;
+    answered(decoded).ok_or_else(|| {
+        unanswered(abi::Refusal::new(
+            abi::reason::UNEXPECTED_REPLY,
+            "it answered with another answer",
+        ))
+    })
 }
 
 /// The lanes the halo role lists, at the confirmed tip.
 async fn halo_lanes<E: Context>(node: &Node<E>) -> Result<Vec<Lane>> {
-    let asked = abi::encode(&carrier::Read::Halo(carrier::halo::Read::Lanes));
-    let answer = node
-        .query(
-            Layer::Confirmed,
-            abi::Origin::System,
-            carrier::PROGRAM,
-            asked,
-        )
-        .await?
-        .map_err(|refusal| Error::Corrupt(format!("the halo program refused Lanes: {refusal}")))?;
-    let carrier::Answer::Halo(carrier::halo::Answer::Lanes(lanes)) =
-        abi::decode(&answer).map_err(|refusal| {
-            Error::Corrupt(format!(
-                "the Lanes answer does not decode: {}",
-                refusal.sentence
-            ))
-        })?
-    else {
-        return Err(Error::Corrupt(
-            "the halo program answered Lanes with another answer".into(),
-        ));
-    };
-    Ok(lanes)
+    let read = carrier::Read::Halo(carrier::halo::Read::Lanes);
+    role_read(node, read, |answer| match answer {
+        carrier::Answer::Halo(carrier::halo::Answer::Lanes(lanes)) => Some(lanes),
+        _ => None,
+    })
+    .await
 }
 
 /// Whether a block's writes change what `program` answers: it wrote the program's state, or the
@@ -1356,30 +1355,12 @@ fn rewrites(writes: &state::Writes, program: &str) -> bool {
 }
 
 async fn halo_coordinators<E: Context>(node: &Node<E>) -> Result<abi::role::halo::Coordinators> {
-    let asked = abi::encode(&carrier::Read::Halo(carrier::halo::Read::Coordinators));
-    let answer = node
-        .query(
-            Layer::Confirmed,
-            abi::Origin::System,
-            carrier::PROGRAM,
-            asked,
-        )
-        .await?
-        .map_err(|refusal| {
-            Error::Corrupt(format!("the halo program refused Coordinators: {refusal}"))
-        })?;
-    let carrier::Answer::Halo(carrier::halo::Answer::Coordinators(listed)) =
-        abi::decode(&answer).map_err(|refusal| {
-            Error::Corrupt(format!(
-                "the Coordinators answer does not decode: {}",
-                refusal.sentence
-            ))
-        })?
-    else {
-        return Err(Error::Corrupt(
-            "the halo program answered Coordinators with another answer".into(),
-        ));
-    };
+    let read = carrier::Read::Halo(carrier::halo::Read::Coordinators);
+    let listed = role_read(node, read, |answer| match answer {
+        carrier::Answer::Halo(carrier::halo::Answer::Coordinators(listed)) => Some(listed),
+        _ => None,
+    })
+    .await?;
     Ok(listed)
 }
 
@@ -2842,6 +2823,25 @@ mod tests {
             halo: any,
             live,
         }
+    }
+
+    #[test]
+    fn a_role_program_that_cannot_read_the_nodes_ask_is_named_and_set_first_not_corrupt() {
+        let said = |reason: &str| {
+            crate::Error::Role(crate::Unanswered {
+                role: abi::role::VALIDATORS,
+                program: "valset".into(),
+                read: "Valset(Members)".into(),
+                refusal: abi::Refusal::new(reason, "unknown variant"),
+            })
+            .to_string()
+        };
+        let older = said(abi::reason::PROTOCOL);
+        assert!(older.contains("reads Valset(Members) from valset"), "{older}");
+        assert!(older.contains("Set the newer valset"), "{older}");
+        assert!(!older.contains("corrupt"), "{older}");
+        let refused = said(abi::reason::UNAUTHORIZED);
+        assert!(!refused.contains("Set the newer"), "{refused}");
     }
 
     #[test]
