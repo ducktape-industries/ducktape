@@ -684,7 +684,7 @@ impl Host {
             true => {
                 let (lanes, arrivals) = Lanes::bind(
                     self.served.plane.clone(),
-                    lane::peer_through(self.served.peering.peers()),
+                    lane::peer_through(&self.served.peering),
                     &placement.program,
                     &earlier,
                     self.served.doors.clone(),

@@ -1332,8 +1332,19 @@ its own outside address, and the address names a host on its own network; an
 introduction holding no public address is what the coordinator itself saw and
 is dialed whole. Where that fails the relayed link
 stays.
+A program placed with Lane keeps keys of its own with `LaneAsk::Keep`: the peers it
+names, each at its halo address or with none, and the coordinators those peers meet
+at, held for the placement's life and replaced whole by its next Keep. A node links to
+each held coordinator as to its own network's, asks it for introductions to the keys
+it keeps and takes its introductions as a listed coordinator's, so two networks that
+list different coordinators meet at the one a link names, and a peer kept with no
+address is reached by the punch alone.
 A node whose halo program does not answer `Coordinators` keeps the coordinators
 it has.
+A halo node (`halo run`) admits every key a coordinator introduces, the way it
+takes any key's direct link, so a linked network's relay that knows only its key
+meets it at a coordinator the first time; a founded node keeps its own admission
+above.
 
 A
 membership move closes the node's links to each member it unseats before it

@@ -1334,6 +1334,13 @@ pub mod role {
             }
         }
 
+        /// A node key a placement keeps, with the halo address it is reached at when known.
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        pub struct KeptPeer {
+            pub key: Vec<u8>,
+            pub at: Option<String>,
+        }
+
         /// What a placed program granted Lane asks of its lanes.
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
         #[borsh(use_discriminant = true)]
@@ -1373,6 +1380,12 @@ pub mod role {
             /// The halo copies what arrives on stream `from` to each of `to`, and finishes them
             /// when it ends; `from` is read by no ask after.
             Pipe { from: StreamId, to: Vec<StreamId> } = 7,
+            /// Keeps the peers, each reached at `at` or by a punch, and the coordinators they
+            /// meet at, for the placement's life, in place of what its last Keep named.
+            Keep {
+                peers: Vec<KeptPeer>,
+                coordinators: Vec<Coordinator>,
+            } = 9,
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]

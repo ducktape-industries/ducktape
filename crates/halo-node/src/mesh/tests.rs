@@ -426,3 +426,14 @@ async fn a_failed_round_that_read_nothing_tries_again_on_the_next_head() {
     }));
     next.await;
 }
+
+#[tokio::test]
+async fn a_halo_node_admits_every_key_a_coordinator_introduces_as_it_takes_any_direct_link() {
+    use commonware_cryptography::Signer as _;
+    use halo::Admission as _;
+    let stranger = commonware_cryptography::ed25519::PrivateKey::from_seed(7).public_key();
+    let admission = super::Introduced;
+    assert!(admission.strangers());
+    assert!(admission.admits(stranger.clone(), None).await);
+    assert!(admission.admits(stranger, Some(b"any proof".to_vec())).await);
+}

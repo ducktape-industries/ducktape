@@ -1,7 +1,7 @@
 //! The current member set halo seats and dials: each member's key, the halo address it
 //! registered on the chain if it has one, the HTTPS address it serves if any, and whether it votes;
 //! the peers, members of linked networks halo dials for lanes; the coordinators the network meets
-//! at; and the keys that linked in.
+//! at and those a holder keeps for its peers; and the keys that linked in.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::RwLock;
@@ -22,6 +22,7 @@ pub struct Members {
     seats: RwLock<HashMap<PublicKey, Seat>>,
     coordinators: RwLock<HashMap<PublicKey, Seat>>,
     peers: RwLock<HashMap<PublicKey, Peered>>,
+    held_coordinators: RwLock<HashMap<PublicKey, Peered>>,
     linked: RwLock<HashSet<PublicKey>>,
     holders: AtomicU64,
 }
@@ -50,6 +51,55 @@ fn replace(
     changed
 }
 
+fn add_held(held: &mut HashMap<PublicKey, Peered>, holder: u64, seat: Seat) -> Option<PublicKey> {
+    let key = seat.key.clone();
+    let peered = held.entry(key.clone()).or_insert_with(|| Peered {
+        seat: seat.clone(),
+        holders: BTreeSet::new(),
+    });
+    let moved = peered.holders.is_empty() || peered.seat != seat;
+    peered.seat = seat;
+    peered.holders.insert(holder);
+    moved.then_some(key)
+}
+
+fn release_held(
+    held: &mut HashMap<PublicKey, Peered>,
+    holder: u64,
+    still_named: impl Fn(&PublicKey) -> bool,
+) -> Vec<PublicKey> {
+    let mut gone = Vec::new();
+    held.retain(|key, peered| {
+        if still_named(key) {
+            return true;
+        }
+        peered.holders.remove(&holder);
+        let still_held = !peered.holders.is_empty();
+        if !still_held {
+            gone.push(key.clone());
+        }
+        still_held
+    });
+    gone
+}
+
+fn hold_in(
+    table: &RwLock<HashMap<PublicKey, Peered>>,
+    holder: u64,
+    seats: impl IntoIterator<Item = Seat>,
+) -> Vec<PublicKey> {
+    let seats: Vec<Seat> = seats.into_iter().collect();
+    let named: HashSet<PublicKey> = seats.iter().map(|seat| seat.key.clone()).collect();
+    let mut held = table.write().expect("the seats lock is never poisoned");
+    let mut changed = release_held(&mut held, holder, |key| named.contains(key));
+    changed.extend(
+        seats
+            .into_iter()
+            .filter_map(|seat| add_held(&mut held, holder, seat)),
+    );
+    changed
+}
+
 impl Members {
     pub fn seat(&self, seats: impl IntoIterator<Item = Seat>) -> Vec<PublicKey> {
         replace(&self.seats, seats)
@@ -59,14 +109,31 @@ impl Members {
         replace(&self.coordinators, coordinators)
     }
 
-    pub(crate) fn coordinators(&self) -> std::sync::RwLockReadGuard<'_, HashMap<PublicKey, Seat>> {
-        self.coordinators
+    pub(crate) fn coordinator_keys(&self) -> Vec<PublicKey> {
+        let listed = self
+            .coordinators
             .read()
-            .expect("the seats lock is never poisoned")
+            .expect("the seats lock is never poisoned");
+        let held = self
+            .held_coordinators
+            .read()
+            .expect("the seats lock is never poisoned");
+        let keys: BTreeSet<PublicKey> = listed.keys().chain(held.keys()).cloned().collect();
+        keys.into_iter().collect()
     }
 
     pub fn coordinating(&self, key: &PublicKey) -> bool {
-        self.coordinators().contains_key(key)
+        let listed = self
+            .coordinators
+            .read()
+            .expect("the seats lock is never poisoned")
+            .contains_key(key);
+        listed
+            || self
+                .held_coordinators
+                .read()
+                .expect("the seats lock is never poisoned")
+                .contains_key(key)
     }
 
     pub fn holder(&self) -> u64 {
@@ -80,34 +147,38 @@ impl Members {
             .expect("the seats lock is never poisoned");
         peers
             .into_iter()
-            .filter_map(|seat| {
-                let key = seat.key.clone();
-                let peered = held.entry(key.clone()).or_insert_with(|| Peered {
-                    seat: seat.clone(),
-                    holders: BTreeSet::new(),
-                });
-                let moved = peered.holders.is_empty() || peered.seat != seat;
-                peered.seat = seat;
-                peered.holders.insert(holder);
-                moved.then_some(key)
-            })
+            .filter_map(|seat| add_held(&mut held, holder, seat))
             .collect()
     }
 
+    pub fn hold(
+        &self,
+        holder: u64,
+        peers: impl IntoIterator<Item = Seat>,
+        coordinators: impl IntoIterator<Item = Seat>,
+    ) -> Vec<PublicKey> {
+        let mut changed = hold_in(&self.peers, holder, peers);
+        changed.extend(hold_in(&self.held_coordinators, holder, coordinators));
+        changed
+    }
+
     pub fn let_go(&self, holder: u64) -> Vec<PublicKey> {
-        let mut held = self
-            .peers
-            .write()
-            .expect("the seats lock is never poisoned");
-        let mut gone = Vec::new();
-        held.retain(|key, peered| {
-            peered.holders.remove(&holder);
-            let kept = !peered.holders.is_empty();
-            if !kept {
-                gone.push(key.clone());
-            }
-            kept
-        });
+        let mut gone = release_held(
+            &mut self
+                .peers
+                .write()
+                .expect("the seats lock is never poisoned"),
+            holder,
+            |_| false,
+        );
+        gone.extend(release_held(
+            &mut self
+                .held_coordinators
+                .write()
+                .expect("the seats lock is never poisoned"),
+            holder,
+            |_| false,
+        ));
         gone
     }
 
@@ -160,7 +231,19 @@ impl Members {
         if let Some(peered) = self.peers().get(key) {
             return of(&peered.seat);
         }
-        self.coordinators().get(key).and_then(of)
+        if let Some(listed) = self
+            .coordinators
+            .read()
+            .expect("the seats lock is never poisoned")
+            .get(key)
+        {
+            return of(listed);
+        }
+        self.held_coordinators
+            .read()
+            .expect("the seats lock is never poisoned")
+            .get(key)
+            .and_then(|held| of(&held.seat))
     }
 
     pub fn halo(&self, key: &PublicKey) -> Option<String> {
@@ -365,6 +448,38 @@ mod tests {
         );
         assert!(members.unlink(&key(7)));
         assert!(!members.dialable(&key(7)));
+    }
+
+    #[test]
+    fn a_holders_keep_replaces_its_peers_and_coordinators_and_a_held_coordinator_coordinates() {
+        let members = Members::default();
+        let (one, two) = (members.holder(), members.holder());
+        let unaddressed = Seat {
+            halo: None,
+            ..seat(7, false)
+        };
+        let mut changed = members.hold(one, [unaddressed, seat(8, false)], [seat(9, false)]);
+        changed.sort();
+        let mut expected = vec![key(7), key(8), key(9)];
+        expected.sort();
+        assert_eq!(changed, expected);
+        assert!(members.coordinating(&key(9)) && members.kept(&key(9)));
+        assert!(!members.seated(&key(9)) && !members.peered(&key(9)));
+        assert_eq!(members.halo(&key(9)).as_deref(), Some("localhost:9"));
+        assert!(members.peered(&key(7)) && members.halo(&key(7)).is_none());
+        assert_eq!(members.coordinator_keys(), vec![key(9)]);
+        assert!(members.peer(two, [seat(8, false)]).is_empty());
+        assert!(
+            members
+                .hold(one, [seat(8, false)], [seat(9, false)])
+                .contains(&key(7))
+        );
+        let mut released = members.hold(one, Vec::<Seat>::new(), Vec::<Seat>::new());
+        released.sort();
+        assert_eq!(released, vec![key(9)]);
+        assert!(members.peered(&key(8)) && !members.coordinating(&key(9)));
+        assert_eq!(members.let_go(two), vec![key(8)]);
+        assert!(members.let_go(one).is_empty());
     }
 
     #[test]

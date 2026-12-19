@@ -83,6 +83,15 @@ impl Peers {
         let changed = self.members.peer(self.holder, peers);
         self.links.peered(changed);
     }
+
+    pub fn hold(
+        &self,
+        peers: impl IntoIterator<Item = Seat>,
+        coordinators: impl IntoIterator<Item = Seat>,
+    ) {
+        let changed = self.members.hold(self.holder, peers, coordinators);
+        self.links.seated(changed);
+    }
 }
 
 impl Drop for Peers {

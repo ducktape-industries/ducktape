@@ -12,12 +12,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
 
-use abi::role::halo::{Arrived, Batch, Event, HttpAsked, LaneAsk, StreamId};
+use abi::role::halo::{
+    Arrived, Batch, Coordinator, Event, HttpAsked, KeptPeer, LaneAsk, StreamId,
+};
 use abi::{Refusal, reason};
 use commonware_codec::DecodeExt as _;
 use commonware_cryptography::ed25519::PublicKey;
 use futures::future::Either;
-use halo::{Class, Datagrams, Ends, Paced, Plane, Streams, Transport};
+use halo::{Class, Datagrams, Ends, Paced, Plane, Seat, Streams, Transport};
 use tokio::io::{
     AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream, ReadBuf, ReadHalf,
     WriteHalf,
@@ -82,8 +84,14 @@ impl<T: Transport> AsyncWrite for Duplex<T> {
     }
 }
 
-/// Makes a key reachable at a halo address before a stream is opened to it.
-pub(crate) type Peer = Arc<dyn Fn(PublicKey, String) + Send + Sync>;
+/// Makes keys reachable: one at a halo address before a stream opens, or a kept set and its coordinators.
+pub(crate) trait Reaching: Send + Sync {
+    fn peer(&self, key: PublicKey, at: String);
+
+    fn keep(&self, peers: Vec<Seat>, coordinators: Vec<Seat>);
+}
+
+pub(crate) type Peer = Arc<dyn Reaching>;
 
 /// An event a lane hands its placement, with the life of what it handed.
 pub(crate) struct Arrival {
@@ -342,7 +350,7 @@ impl<T: Transport> Lanes<T> {
         let streams = self.bound(lane)?.streams;
         let peer = peer(to)?;
         if let Some(at) = at {
-            (self.peer)(peer.clone(), at);
+            self.peer.peer(peer.clone(), at);
         }
         let opened = streams
             .open(&peer, Class::Client, meta)
@@ -437,6 +445,23 @@ impl<T: Transport> Lanes<T> {
         Ok(Vec::new())
     }
 
+    fn keep(&self, peers: &[KeptPeer], coordinators: &[Coordinator]) -> Result<Vec<u8>, Refusal> {
+        let peers = peers
+            .iter()
+            .map(|kept| -> Result<Seat, Refusal> {
+                Ok(kept_seat(peer(&kept.key)?, kept.at.as_deref()))
+            })
+            .collect::<Result<Vec<Seat>, Refusal>>()?;
+        let coordinators = coordinators
+            .iter()
+            .map(|listed| -> Result<Seat, Refusal> {
+                Ok(crate::mesh::seat_at(peer(&listed.key)?, &listed.at, false))
+            })
+            .collect::<Result<Vec<Seat>, Refusal>>()?;
+        self.peer.keep(peers, coordinators);
+        Ok(Vec::new())
+    }
+
     fn pipe(&self, from: StreamId, to: Vec<StreamId>) -> Result<Vec<u8>, Refusal> {
         let writers = to
             .iter()
@@ -493,6 +518,10 @@ impl<T: Transport> Held<'_, T> {
             LaneAsk::Route { lane, prefix, to } => lanes.route(lane, prefix, &to),
             LaneAsk::Unroute { lane, prefix } => lanes.unroute(&lane, &prefix),
             LaneAsk::Pipe { from, to } => lanes.pipe(from, to),
+            LaneAsk::Keep {
+                peers,
+                coordinators,
+            } => lanes.keep(&peers, &coordinators),
         }
     }
 
@@ -709,10 +738,38 @@ async fn forwarded<T: Transport>(
     }
 }
 
-pub(crate) fn peer_through(peers: halo::Peers) -> Peer {
-    Arc::new(move |key: PublicKey, at: String| {
-        peers.peer([crate::mesh::seat_at(key, &at, false)]);
+pub(crate) fn peer_through(peering: &halo::Peering) -> Peer {
+    Arc::new(Through {
+        opened: peering.peers(),
+        kept: peering.peers(),
     })
+}
+
+struct Through {
+    opened: halo::Peers,
+    kept: halo::Peers,
+}
+
+impl Reaching for Through {
+    fn peer(&self, key: PublicKey, at: String) {
+        self.opened.peer([crate::mesh::seat_at(key, &at, false)]);
+    }
+
+    fn keep(&self, peers: Vec<Seat>, coordinators: Vec<Seat>) {
+        self.kept.hold(peers, coordinators);
+    }
+}
+
+fn kept_seat(key: PublicKey, at: Option<&str>) -> Seat {
+    match at {
+        Some(at) => crate::mesh::seat_at(key, at, false),
+        None => Seat {
+            key,
+            halo: None,
+            https: None,
+            validator: false,
+        },
+    }
 }
 
 fn unopened(stream: StreamId) -> Refusal {

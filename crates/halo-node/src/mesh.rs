@@ -46,6 +46,23 @@ pub(crate) struct Mesh {
     moving: Arc<watch::Sender<u64>>,
 }
 
+/// A halo node punches to every key a coordinator introduces, as it takes any key's direct link.
+pub(crate) struct Introduced;
+
+impl halo::Admission for Introduced {
+    fn admits(
+        &self,
+        _key: PublicKey,
+        _proof: Option<Vec<u8>>,
+    ) -> futures::future::BoxFuture<'static, bool> {
+        Box::pin(futures::future::ready(true))
+    }
+
+    fn strangers(&self) -> bool {
+        true
+    }
+}
+
 impl Mesh {
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn join<E: commonware_runtime::Metrics>(
@@ -66,7 +83,7 @@ impl Mesh {
             udp: udp.into(),
             queues: halo::Queues::default(),
             reach: halo::Https::shared(),
-            admission: None,
+            admission: Some(Arc::new(Introduced)),
         };
         let halo = Halo::start(context, key.clone(), config)
             .map_err(|error| node_home::Error::Address(format!("--halo: {error}")))?;

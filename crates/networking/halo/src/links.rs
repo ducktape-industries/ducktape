@@ -810,8 +810,7 @@ impl Links {
             }
             let undialed = *peer.dialed.borrow();
             let told = peer.told.borrow().clone();
-            let coordinators: Vec<PublicKey> =
-                self.members.coordinators().keys().cloned().collect();
+            let coordinators: Vec<PublicKey> = self.members.coordinator_keys();
             let mut unmet = Vec::new();
             let mut asking = false;
             for coordinator in coordinators {
@@ -2526,6 +2525,36 @@ mod tests {
                 asker.sought(&asked).await,
                 Err(vec![(key.clone(), Unmet::Unlinked)])
             );
+        });
+    }
+
+    #[test]
+    fn a_coordinator_held_for_a_linked_networks_peer_introduces_it_where_none_is_listed() {
+        runtime::Runner::default().start(|context| async move {
+            let node = started(&context, 1, Vec::new());
+            let coordinator = PrivateKey::from_seed(3).public_key();
+            let relay = PrivateKey::from_seed(4).public_key();
+            let unaddressed = Seat {
+                halo: None,
+                ..seat(relay.clone(), 1)
+            };
+            let changed = node.members.hold(
+                node.members.holder(),
+                [unaddressed],
+                [seat(coordinator.clone(), 2)],
+            );
+            node.seated(changed);
+            assert_eq!(node.members.coordinator_keys(), vec![coordinator.clone()]);
+            let at: Vec<SocketAddr> = vec!["203.0.113.7:9100".parse().unwrap()];
+            node.heard(
+                &coordinator,
+                Said::Introduced {
+                    from: relay.as_ref().to_vec(),
+                    addrs: control::written(&at),
+                    reply: true,
+                },
+            );
+            assert_eq!(node.targets(&relay, &node.peer(&relay)).await, at);
         });
     }
 

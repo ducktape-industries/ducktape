@@ -3,7 +3,9 @@
 // run, a run's streams go when it ends, and a run ends when the stream it was handed does.
 use std::sync::{Arc, Mutex};
 
-use abi::role::halo::{Arrived, Batch, Event, HttpAsked, LaneAsk, StreamId};
+use abi::role::halo::{
+    Arrived, Batch, Coordinator, Event, HttpAsked, KeptPeer, LaneAsk, StreamId,
+};
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use halo::sim::{SimLink, SimNet};
@@ -11,7 +13,7 @@ use halo::{Class, Error, Lane, LaneId, Members, Pacer, Plane, Refusal, Seat};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
-use super::{Arrival, Custody, Doors, Held, Knock, Lanes, Lived, Peer};
+use super::{Arrival, Custody, Doors, Held, Knock, Lanes, Lived, Peer, Reaching};
 
 const LIVE: &str = "huddle/live";
 const OTHER: &str = "town/live";
@@ -21,7 +23,23 @@ struct Net {
     keys: Vec<PublicKey>,
 }
 
-type Peered = Arc<Mutex<Vec<(PublicKey, String)>>>;
+#[derive(Default)]
+struct Told {
+    peered: Mutex<Vec<(PublicKey, String)>>,
+    kept: Mutex<Vec<(Vec<Seat>, Vec<Seat>)>>,
+}
+
+impl Reaching for Told {
+    fn peer(&self, key: PublicKey, at: String) {
+        self.peered.lock().unwrap().push((key, at));
+    }
+
+    fn keep(&self, peers: Vec<Seat>, coordinators: Vec<Seat>) {
+        self.kept.lock().unwrap().push((peers, coordinators));
+    }
+}
+
+type Peered = Arc<Told>;
 
 fn lane(name: &str, id: LaneId) -> Lane {
     Lane {
@@ -69,8 +87,7 @@ fn bound(net: &Net) -> Binding {
 
 fn bound_as(net: &Net, program: &str, earlier: &[String]) -> Binding {
     let peered: Peered = Arc::default();
-    let told = peered.clone();
-    let peer: Peer = Arc::new(move |key, at| told.lock().unwrap().push((key, at)));
+    let peer: Peer = peered.clone();
     let (lanes, arrivals) = Lanes::bind(
         net.planes[0].clone(),
         peer,
@@ -272,10 +289,60 @@ async fn a_stream_the_program_opens_carries_its_meta_and_reads_the_answer() {
     inbound.stream.write_all(b"told").await.unwrap();
 
     assert_eq!(read(&held, stream).await, b"told".to_vec());
-    let told = peered.lock().unwrap().clone();
+    let told = peered.peered.lock().unwrap().clone();
     assert_eq!(
         told,
         vec![(net.keys[1].clone(), "far.example:9100".to_owned())]
+    );
+}
+
+#[tokio::test]
+async fn a_keep_hands_the_halo_its_peers_with_or_without_an_address_and_their_coordinators() {
+    let net = net(3);
+    let (lanes, _arrivals, peered) = bound(&net);
+    let held = lanes.held();
+    let coordinating = PrivateKey::from_seed(9).public_key();
+    let keep = LaneAsk::Keep {
+        peers: vec![
+            KeptPeer {
+                key: net.keys[1].as_ref().to_vec(),
+                at: None,
+            },
+            KeptPeer {
+                key: net.keys[2].as_ref().to_vec(),
+                at: Some("far.example:9100".into()),
+            },
+        ],
+        coordinators: vec![Coordinator {
+            key: coordinating.as_ref().to_vec(),
+            at: "relay.example:9100".into(),
+        }],
+    };
+    held.asked(&ask(&keep)).await.unwrap();
+    let seat = |key: &PublicKey, halo: Option<&str>| Seat {
+        key: key.clone(),
+        halo: halo.map(str::to_owned),
+        https: None,
+        validator: false,
+    };
+    let peers = vec![
+        seat(&net.keys[1], None),
+        seat(&net.keys[2], Some("far.example:9100")),
+    ];
+    let coordinators = vec![seat(&coordinating, Some("relay.example:9100"))];
+    assert_eq!(*peered.kept.lock().unwrap(), vec![(peers, coordinators)]);
+    let unreadable = LaneAsk::Keep {
+        peers: vec![KeptPeer {
+            key: vec![1, 2, 3],
+            at: None,
+        }],
+        coordinators: Vec::new(),
+    };
+    assert!(held.asked(&ask(&unreadable)).await.is_err());
+    assert_eq!(
+        peered.kept.lock().unwrap().len(),
+        1,
+        "an unreadable key keeps nothing"
     );
 }
 
@@ -475,7 +542,7 @@ async fn a_run_whose_peer_only_finished_writing_lives_to_answer_it() {
 }
 
 fn bound_at(net: &Net, doors: &Doors) -> (Lanes<SimLink>, mpsc::Receiver<Arrival>) {
-    let peer: Peer = Arc::new(|_, _| {});
+    let peer: Peer = Arc::new(Told::default());
     Lanes::bind(net.planes[0].clone(), peer, "huddle", &[], doors.clone())
 }
 
