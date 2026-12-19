@@ -1031,7 +1031,10 @@ TCP ports it names alone, and Landlock and seccomp inside; on macOS under
 Seatbelt with that network rule. A computer that cannot confine fully (no
 `bwrap`, no `/proc` of a run's own or no cgroup for runs) refuses a `Full` env
 with its reason and never confines it less. Every confinement is built in
-`crates/halo-node/src/placed/env.rs`. The asks that name a `Scope` or none
+`crates/halo-node/src/placed/env.rs`, which hands each system folder and opened
+path to the confiner under the name it was given: bubblewrap binds a path at
+that name, so a symlinked one (`/lib64` to `usr/lib`) stays where programs look
+for it. The asks that name a `Scope` or none
 (`Run`, `Start`, `RunWithin`, `StartKept` and their kin) are still read, each as
 the env it meant: a scope's as `Folder`, none as the placement's own,
 unconfined. A confined env's workdir asks are answered by a child of the halo's

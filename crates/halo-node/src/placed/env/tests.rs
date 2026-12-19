@@ -98,9 +98,23 @@ fn an_opened_path_is_read_or_written_as_it_was_opened() {
     let (dir, logs, shown, shared) = (folder(), folder(), folder(), folder());
     let opened = vec![opened(shown.path(), false), opened(shared.path(), true)];
     let located = located_folder(dir.path(), logs.path(), opened);
-    assert!(located.rules.read.contains(&real(shown.path())));
-    assert!(!located.rules.write.contains(&real(shown.path())));
-    assert!(located.rules.write.contains(&real(shared.path())));
+    assert!(located.rules.read.contains(&shown.path().to_path_buf()));
+    assert!(!located.rules.write.contains(&shown.path().to_path_buf()));
+    assert!(located.rules.write.contains(&shared.path().to_path_buf()));
+}
+
+#[test]
+fn a_path_reached_through_a_symlink_keeps_the_name_it_was_given_so_a_full_env_binds_it_there() {
+    let (dir, logs, held) = (folder(), folder(), folder());
+    let target = held.path().join("usr-lib");
+    fs::create_dir(&target).unwrap();
+    let link = held.path().join("lib64");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let located = located_folder(dir.path(), logs.path(), vec![opened(&link, false)]);
+    assert!(located.rules.read.contains(&link));
+    assert!(!located.rules.read.contains(&real(&target)));
+    let system = sandbox::system();
+    assert!(system.read.iter().all(|named| located.rules.read.contains(named)));
 }
 
 #[test]

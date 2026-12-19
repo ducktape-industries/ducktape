@@ -99,10 +99,6 @@ fn canonical(path: &Path) -> Result<PathBuf, Refusal> {
     fs::canonicalize(path).map_err(|error| unopened(path, error))
 }
 
-fn canonical_all(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>, Refusal> {
-    paths.into_iter().map(|path| canonical(&path)).collect()
-}
-
 fn made_folder(path: &Path) -> Result<PathBuf, Refusal> {
     fs::create_dir_all(path).map_err(|error| unopened(path, error))?;
     canonical(path)
@@ -139,8 +135,8 @@ fn opened_at(opened: &Opened) -> Result<Option<PathBuf>, Refusal> {
             opened.path
         )));
     }
-    match fs::canonicalize(asked) {
-        Ok(found) => Ok(Some(found)),
+    match fs::metadata(asked) {
+        Ok(_) => Ok(Some(asked.to_owned())),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(unopened(asked, error)),
     }
@@ -167,9 +163,9 @@ pub(crate) fn located(dir: &Path, logs: &Path, env: &Env) -> Result<Located, Ref
     let folder = folder_of(&root, &env.scope.folder)?;
     let logs = made_folder(&logs.join(LOGS).join(&env.scope.folder))?;
     let system = sandbox::system();
-    let mut read = canonical_all(system.read)?;
+    let mut read = system.read;
     read.push(logs.clone());
-    let mut write = canonical_all(system.write)?;
+    let mut write = system.write;
     write.push(folder.clone());
     for opened in &env.scope.opened {
         let Some(path) = opened_at(opened)? else {
