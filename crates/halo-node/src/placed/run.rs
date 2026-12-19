@@ -14,6 +14,7 @@ use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use abi::chain::{ANCHOR_WINDOW, Preconfirm, SubmissionId, Tip};
 use abi::kernel::awaits::Ticket;
@@ -208,11 +209,29 @@ impl Placed {
     }
 }
 
-pub(crate) struct Runs(std::sync::Mutex<Option<JoinSet<()>>>);
+pub(crate) struct Runs {
+    set: std::sync::Mutex<Option<JoinSet<()>>>,
+    begun: AtomicU64,
+}
 
 impl Default for Runs {
     fn default() -> Runs {
-        Runs(std::sync::Mutex::new(Some(JoinSet::new())))
+        Runs {
+            set: std::sync::Mutex::new(Some(JoinSet::new())),
+            begun: AtomicU64::new(0),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Begun {
+    pub(crate) number: u64,
+    at: Instant,
+}
+
+impl Begun {
+    fn lived_ms(self) -> u64 {
+        u64::try_from(self.at.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 }
 
@@ -221,14 +240,21 @@ impl Runs {
         &self,
         run: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> Option<AbortHandle> {
-        let mut runs = self.0.lock().expect("the runs lock is never poisoned");
+        let mut runs = self.set.lock().expect("the runs lock is never poisoned");
         let runs = runs.as_mut()?;
         while runs.try_join_next().is_some() {}
         Some(runs.spawn(run))
     }
 
+    pub(crate) fn begin(&self) -> Begun {
+        Begun {
+            number: self.begun.fetch_add(1, Ordering::Relaxed),
+            at: Instant::now(),
+        }
+    }
+
     fn close(&self) -> Option<JoinSet<()>> {
-        self.0.lock().expect("the runs lock is never poisoned").take()
+        self.set.lock().expect("the runs lock is never poisoned").take()
     }
 
     pub(crate) async fn end(&self) {
@@ -799,15 +825,24 @@ impl Host for Step<'_, '_> {
 }
 
 pub(crate) fn spawn(served: &Arc<Served>, placed: &Arc<Placed>, event: Event, head: Head) {
+    let begun = placed.runs.begin();
     placed
         .runs
-        .start(logged(served.clone(), placed.clone(), event, head));
+        .start(logged(served.clone(), placed.clone(), event, head, begun));
 }
 
-async fn logged(served: Arc<Served>, placed: Arc<Placed>, event: Event, head: Head) {
-    started(&placed.placement, &event, head.height);
+async fn logged(
+    served: Arc<Served>,
+    placed: Arc<Placed>,
+    event: Event,
+    head: Head,
+    begun: Begun,
+) {
+    started(&placed.placement, &event, head.height, begun);
+    let lifecycle = handed(&event).lifecycle;
     let left = left(&event, head.height);
     let Err(why) = run(&served, &placed, event, head).await else {
+        ran(&placed.placement, begun, lifecycle);
         return;
     };
     tracing::info!(
@@ -815,11 +850,36 @@ async fn logged(served: Arc<Served>, placed: Arc<Placed>, event: Event, head: He
         event = "placed_run_refused",
         id = placed.placement.id,
         program = %placed.placement.program,
+        run = begun.number,
+        lived_ms = begun.lived_ms(),
         %why,
         "a placed program's run ended refused"
     );
     if let Some(left) = left {
         placed.handing.leave(left.with(why));
+    }
+}
+
+fn ran(placement: &Placement, begun: Begun, lifecycle: bool) {
+    match lifecycle {
+        true => tracing::info!(
+            target: TARGET,
+            event = "placed_run_ran",
+            id = placement.id,
+            program = %placement.program,
+            run = begun.number,
+            lived_ms = begun.lived_ms(),
+            "a placed program's run ended on its own"
+        ),
+        false => tracing::debug!(
+            target: TARGET,
+            event = "placed_run_ran",
+            id = placement.id,
+            program = %placement.program,
+            run = begun.number,
+            lived_ms = begun.lived_ms(),
+            "a placed program's run ended on its own"
+        ),
     }
 }
 
@@ -866,7 +926,7 @@ fn handed(event: &Event) -> Handed {
     }
 }
 
-fn started(placement: &Placement, event: &Event, at: u64) {
+fn started(placement: &Placement, event: &Event, at: u64, begun: Begun) {
     let handed = handed(event);
     let (kind, since, height) = (handed.kind, handed.since, handed.height);
     match handed.lifecycle {
@@ -875,6 +935,7 @@ fn started(placement: &Placement, event: &Event, at: u64) {
             event = "placed_run",
             id = placement.id,
             program = %placement.program,
+            run = begun.number,
             handed = kind,
             since,
             height,
@@ -886,6 +947,7 @@ fn started(placement: &Placement, event: &Event, at: u64) {
             event = "placed_run",
             id = placement.id,
             program = %placement.program,
+            run = begun.number,
             handed = kind,
             since,
             height,
@@ -1162,10 +1224,11 @@ pub(crate) fn serve_lanes(
             };
             let served = served.clone();
             let owned = placed.clone();
+            let begun = placed.runs.begin();
             placed.runs.start(async move {
-                let ran = logged(served, owned.clone(), arrival.event, head);
-                if let Lived::Outlived = arrival.life.lived(ran).await {
-                    outlived(&owned.placement);
+                let running = logged(served, owned.clone(), arrival.event, head, begun);
+                if let Lived::Outlived = arrival.life.lived(running).await {
+                    outlived(&owned.placement, begun);
                 }
                 drop(arrival.custody);
                 drop(permit);
@@ -1174,12 +1237,14 @@ pub(crate) fn serve_lanes(
     });
 }
 
-fn outlived(placement: &Placement) {
+fn outlived(placement: &Placement, begun: Begun) {
     tracing::info!(
         target: TARGET,
         event = "placed_run_outlived",
         id = placement.id,
         program = %placement.program,
+        run = begun.number,
+        lived_ms = begun.lived_ms(),
         "a placed program's run ended with the stream it was handed"
     );
 }

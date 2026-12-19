@@ -927,3 +927,11 @@ fn an_env_ask_needs_shell_and_putting_from_one_needs_submit_too() {
         Needs::AllOf(&[Capability::Shell, Capability::Submit])
     );
 }
+
+#[test]
+fn each_run_a_placement_begins_is_numbered_in_turn_so_its_start_and_end_lines_pair() {
+    let runs = Runs::default();
+    let first = runs.begin();
+    let second = runs.begin();
+    assert_eq!((first.number, second.number), (0, 1));
+}
