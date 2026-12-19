@@ -25,6 +25,7 @@ mod history;
 mod home;
 mod lane_call;
 mod link;
+pub mod binaries;
 pub mod live;
 mod mesh;
 mod network;
@@ -175,6 +176,12 @@ pub enum Error {
     Setup(String),
     #[error("the founder halo ended: {0}")]
     FounderHaloEnded(String),
+    #[error("the network runs protocol {version} on the core it adopted, which this workspace now holds")]
+    Outdated { version: u64 },
+    #[error("the network's vote adopted no {platform} binaries for protocol {version}")]
+    Unreleased { version: u64, platform: String },
+    #[error("this node holds no blob {0:?} of the core its network adopted")]
+    Unheld(abi::BlobId),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

@@ -453,8 +453,27 @@ as install does, `pid`, and `started`, false when a node already runs there.
 `ducktape watch` waits until no process keeps the workspace. Both print how the
 node ended as one line of JSON: `ended` is `asked` when a signal or a shutdown
 stopped it, `crashed` when it went away after it began serving or lost what it
-serves on, and `failed` when it could not start or stopped on an error, which
-`said` gives; `log` is the path of `service.log`.
+serves on, `failed` when it could not start or stopped on an error, which
+`said` gives, and `outdated` when its network's vote adopted core binaries
+for the protocol it runs that the workspace did not hold; `log` is the path of
+`service.log`.
+
+A node runs the core its own network adopted. The validators' vote records,
+for a protocol version, each platform's node and halo by blob (valset's
+`CORES`, a `Core` motion admissible only for the latest adopted version, whose
+blobs the network holds). A node checks it as it opens, and after each block
+that writes it or past which it no longer executes the next height: when the
+vote adopted a node for this platform (`<os>-<arch>`, as `linux-x86_64`) that
+the workspace does not hold, the node takes that node from its own blob store
+into the workspace's `core/<version>/` (`ducktape`, and `node.blob` naming the
+node it took), stops, and ends `outdated` with that `version`. While the node
+still executes the next height and its store does not hold that node yet, it
+keeps running, asks its blob service for the blob, and takes it after the first
+block that finds it held. `ducktape start` runs the workspace's newest
+`core/<version>/ducktape`, else itself. A node that meets a protocol it cannot
+execute ends `failed` when the vote adopted no node for its platform, or when
+its store still lacks the adopted one. The halo a vote adopts beside the node
+is not taken here: the app's halo still comes from the release its build names.
 
 A halo joins a network by itself and is kept running the same way:
 `halo --workspace <workspace> --join <node http> --owner <account> service

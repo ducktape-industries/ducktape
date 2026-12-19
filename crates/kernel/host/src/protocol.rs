@@ -12,7 +12,7 @@ mod ledger;
 mod recovery;
 pub use evidence::{Checkpoint, Origin, RulesBundle, Settlement, Verified};
 pub use fork::Fork;
-pub(crate) use ledger::Protocol;
+pub(crate) use ledger::{Protocol, adopted_core, adopts_core};
 pub use recovery::{Authority, Recovery};
 
 pub const CURRENT: u64 = 2;

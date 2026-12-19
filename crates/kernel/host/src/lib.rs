@@ -1309,6 +1309,17 @@ where
         self.protocol.schedule
     }
 
+    pub fn adopted_core(
+        &self,
+        version: u64,
+    ) -> Result<Option<valset_contract::protocol::Core>> {
+        protocol::adopted_core(&self.view(Layer::Confirmed), version)
+    }
+
+    pub fn adopts_core(&self, writes: &Writes) -> Result<bool> {
+        protocol::adopts_core(&self.view(Layer::Confirmed), writes)
+    }
+
     pub async fn apply(&mut self, block: Block) -> Result<Applied> {
         let started = self.store.clock().current();
         self.clock.take();

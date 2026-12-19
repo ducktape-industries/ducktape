@@ -1,7 +1,7 @@
 //! Reconcile the authenticated start with a particular ledger. Recovery follows only links
 //! back to the trusted decision. A running node already checked the previous link.
-use state::View;
-use valset_contract::protocol::{Adoption, CHANGES, LATEST, START, Start};
+use state::{View, Writes};
+use valset_contract::protocol::{Adoption, CHANGES, CORES, Core, LATEST, START, Start};
 
 use super::{Activation, Error, Founding, Result, Schedule, Settlement, Verified};
 use crate::{NETWORK, RECENT, bound, corrupt, namespace, network_of, program_id, roles_of};
@@ -185,6 +185,22 @@ fn latest(view: &View<'_>, place: &str) -> Result<Option<u64>> {
     view.get(place, &LATEST.key())?
         .map(|value| abi::decode(&value).map_err(corrupt))
         .transpose()
+}
+
+pub(crate) fn adopted_core(view: &View<'_>, version: u64) -> Result<Option<Core>> {
+    let place = place(view)?;
+    view.get(&place, &CORES.key(&version))?
+        .map(|value| abi::decode(&value).map_err(corrupt))
+        .transpose()
+}
+
+pub(crate) fn adopts_core(view: &View<'_>, writes: &Writes) -> Result<bool> {
+    let place = place(view)?;
+    let Some(written) = writes.programs.get(&place) else {
+        return Ok(false);
+    };
+    let cores = CORES.prefix().as_bytes();
+    Ok(written.keys().any(|key| key.starts_with(cores)))
 }
 
 fn change(view: &View<'_>, place: &str, from: u64) -> Result<Adoption> {

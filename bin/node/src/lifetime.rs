@@ -80,7 +80,11 @@ fn launched(workspace: &Workspace, dir: &Path, hold: &Hold) -> Result<(Answer, u
         .open(&log)
         .map_err(on(log.display()))?;
     let errors = output.try_clone().map_err(on(log.display()))?;
-    let program = std::env::current_exe().map_err(on("this program's own path"))?;
+    let adopted = noded::binaries::newest(workspace.dir()).map_err(said)?;
+    let program = match adopted {
+        Some(adopted) => adopted,
+        None => std::env::current_exe().map_err(on("this program's own path"))?,
+    };
     let mut command = Command::new(&program);
     command
         .args(crate::service::run_arguments(workspace, dir)?)
@@ -161,6 +165,9 @@ fn ended(node: &NodeEnded, log: &Path) -> serde_json::Value {
         NodeEnded::Failed(said) => {
             serde_json::json!({ "ended": "failed", "said": said, "log": log })
         }
+        NodeEnded::Outdated(version) => {
+            serde_json::json!({ "ended": "outdated", "version": version, "log": log })
+        }
     }
 }
 
@@ -194,6 +201,9 @@ mod tests {
         let said =
             json!({ "ended": "failed", "said": "past the roll height", "log": "/w/service.log" });
         assert_eq!(failed, said);
+        let outdated = super::ended(&NodeEnded::Outdated(3), log);
+        let adopted = json!({ "ended": "outdated", "version": 3, "log": "/w/service.log" });
+        assert_eq!(outdated, adopted);
     }
 
     #[test]

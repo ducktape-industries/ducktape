@@ -50,6 +50,8 @@ pub enum End {
     Failed { said: String },
     /// It lost what it serves on, so whoever runs it starts it again.
     Lost { said: String },
+    /// It stopped to run the core binaries its network adopted for this protocol version.
+    Outdated { version: u64 },
 }
 
 /// The record of the hold's keeper.
@@ -79,6 +81,8 @@ pub enum NodeEnded {
     Crashed,
     /// It could not start or stopped on an error, said here.
     Failed(String),
+    /// It stopped to run the core binaries its network adopted for this protocol version.
+    Outdated(u64),
 }
 
 pub struct Hold {
@@ -120,6 +124,7 @@ impl NodeEnded {
             (Some(End::Asked), _) => NodeEnded::Asked,
             (Some(End::Failed { said }), _) => NodeEnded::Failed(said.clone()),
             (Some(End::Lost { .. }), _) => NodeEnded::Crashed,
+            (Some(End::Outdated { version }), _) => NodeEnded::Outdated(*version),
             (None, Phase::Serving) => NodeEnded::Crashed,
             (None, Phase::Starting) => {
                 NodeEnded::Failed("it ended before it began serving; its log says why".to_owned())
@@ -130,7 +135,10 @@ impl NodeEnded {
     fn of_start(record: &Record) -> NodeEnded {
         match &record.end {
             Some(End::Failed { said }) => NodeEnded::Failed(said.clone()),
-            Some(End::Asked) | Some(End::Lost { .. }) | None => NodeEnded::Failed(
+            Some(End::Asked)
+            | Some(End::Lost { .. })
+            | Some(End::Outdated { .. })
+            | None => NodeEnded::Failed(
                 "the node ended before it took the workspace; its log says why".to_owned(),
             ),
         }

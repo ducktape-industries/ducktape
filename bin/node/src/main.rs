@@ -1204,6 +1204,7 @@ fn execute(cli: Cli) -> Result<(), String> {
 enum Stopped {
     Failed(String),
     Lost(String),
+    Outdated(u64),
 }
 
 impl From<String> for Stopped {
@@ -1216,6 +1217,7 @@ impl Stopped {
     fn of_node(error: noded::Error) -> Stopped {
         match error {
             noded::Error::FounderHaloEnded(why) => Stopped::Lost(why),
+            noded::Error::Outdated { version } => Stopped::Outdated(version),
             error => Stopped::Failed(error.to_string()),
         }
     }
@@ -1223,6 +1225,9 @@ impl Stopped {
     fn said(self) -> String {
         match self {
             Stopped::Failed(said) | Stopped::Lost(said) => said,
+            Stopped::Outdated(version) => {
+                format!("the network runs protocol {version} on the core it adopted")
+            }
         }
     }
 }
@@ -1232,6 +1237,7 @@ fn end_of(ran: &Result<(), Stopped>) -> End {
         Ok(()) => End::Asked,
         Err(Stopped::Failed(said)) => End::Failed { said: said.clone() },
         Err(Stopped::Lost(said)) => End::Lost { said: said.clone() },
+        Err(Stopped::Outdated(version)) => End::Outdated { version: *version },
     }
 }
 
@@ -1305,7 +1311,7 @@ fn run(
             config.cadence,
         );
         let running = tokio::select! {
-            running = starting => running.sentence()?,
+            running = starting => running.map_err(Stopped::of_node)?,
             () = &mut signalled => {
                 stopped_starting();
                 return Ok(());

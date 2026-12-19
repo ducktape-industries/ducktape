@@ -621,6 +621,7 @@ async fn start<E: Context>(
         rpc_cpus,
         solo,
         network,
+        core_awaited,
     } = this;
     let EpochAtTip {
         epoch,
@@ -929,6 +930,9 @@ async fn start<E: Context>(
         .source()?
         .map(|base| Client::using(reqwest::Client::builder(), base, SOURCE_KEEPALIVE))
         .transpose()?;
+    if let Some(blob) = core_awaited {
+        fetch_core(&daemon, blob);
+    }
     let (following, filling) = futures::channel::oneshot::channel();
     let pump = context.child("pump").spawn({
         let writing = Writing {
@@ -943,6 +947,8 @@ async fn start<E: Context>(
             rpc_cpus,
             unmarked: None,
             corrupt: false,
+            ends_on_core: None,
+            core_awaited,
             streams: Arc::default(),
             workspace: workspace.clone(),
             closed: None,
@@ -1042,6 +1048,7 @@ struct ThisNode<E: Context> {
     rpc_cpus: Vec<usize>,
     solo: bool,
     network: Network,
+    core_awaited: Option<abi::BlobId>,
 }
 
 async fn open_this_node<E: Context>(
@@ -1064,7 +1071,7 @@ async fn open_this_node<E: Context>(
     let mut node = opened(context, workspace, &descriptor, rpc_cpus.clone()).await?;
     node.meter_queries(load.query_fuel.map(NonZeroU64::get));
     crate::roll::admits(workspace.stamp()?, node.tip()?.height)?;
-    node.host().schedule().execution(node.host().source().next_height()?)?;
+    let core_awaited = follows_the_adopted_core(&node, workspace)?;
     let solo = node.host().parent().is_some();
     if solo {
         loopback_only(listeners)?;
@@ -1082,6 +1089,7 @@ async fn open_this_node<E: Context>(
         rpc_cpus,
         solo,
         network,
+        core_awaited,
     })
 }
 
@@ -1548,6 +1556,8 @@ struct Writing<E: Context> {
     rpc_cpus: Vec<usize>,
     unmarked: Option<u64>,
     corrupt: bool,
+    ends_on_core: Option<Error>,
+    core_awaited: Option<abi::BlobId>,
     streams: Arc<crate::fill::Streams>,
     workspace: Workspace,
     closed: Option<Arc<statesync::Published<E>>>,
@@ -1998,6 +2008,19 @@ async fn delivered<E: Context>(
         }
         Ok(Flow::Closing(closer)) => Flow::Closing(closer),
         Ok(Flow::Unasked) => Flow::Unasked,
+        Err(error @ (Error::Outdated { .. } | Error::Unreleased { .. } | Error::Unheld(_))) => {
+            tracing::info!(
+                target: "ducktape::node",
+                event = "core_adopted",
+                height = block.height,
+                %error,
+                "the node stops for the core its network adopted"
+            );
+            writing.ends_on_core = Some(error);
+            writing.daemon.shutdown.send_replace(true);
+            *deliveries = None;
+            Flow::Writing
+        }
         Err(error) => {
             let diverged = matches!(error, Error::Diverged { .. });
             let corrupt = diverged || state::corrupt(&error);
@@ -2051,6 +2074,42 @@ fn stopping(step: &'static str) {
     );
 }
 
+fn follows_the_adopted_core<E: Context>(
+    node: &Node<E>,
+    workspace: &Workspace,
+) -> Result<Option<abi::BlobId>> {
+    let host = node.host();
+    let next = host.source().next_height()?;
+    let (version, supported) = match host.schedule().execution(next) {
+        Ok(_) => (host::protocol::CURRENT, true),
+        Err(host::Error::UnsupportedProtocol { version, .. }) => (version, false),
+        Err(error) => return Err(error.into()),
+    };
+    let adopted = host.adopted_core(version)?;
+    let platform = crate::binaries::platform();
+    let taken = crate::binaries::taken(workspace.dir(), version)?;
+    match (crate::binaries::due(adopted.as_ref(), &platform, taken), supported) {
+        (crate::binaries::Due::Take(binaries), supported) => {
+            let framed = |id: &abi::BlobId| Ok(host.blobs().framed(id)?);
+            match crate::binaries::take(workspace.dir(), version, binaries, framed) {
+                Ok(()) => Err(Error::Outdated { version }),
+                Err(Error::Unheld(blob)) if supported => Ok(Some(blob)),
+                Err(error) => Err(error),
+            }
+        }
+        (crate::binaries::Due::Taken, false) => Err(Error::Outdated { version }),
+        (crate::binaries::Due::Unreleased, false) => Err(Error::Unreleased { version, platform }),
+        (crate::binaries::Due::Taken | crate::binaries::Due::Unreleased, true) => Ok(None),
+    }
+}
+
+fn fetch_core<E: Context>(daemon: &Arc<Daemon<E>>, blob: abi::BlobId) {
+    let fetcher = daemon.clone();
+    daemon.context.child("core").spawn(move |_| async move {
+        let _ = fetcher.blobs.fetch(blob, halo::Class::Critical).await;
+    });
+}
+
 async fn closing<E: Context>(writing: Writing<E>, closer: Closer) {
     let Writing {
         daemon,
@@ -2060,6 +2119,7 @@ async fn closing<E: Context>(writing: Writing<E>, closer: Closer) {
         tracker,
         unmarked,
         corrupt,
+        ends_on_core,
         workspace,
         ..
     } = writing;
@@ -2092,6 +2152,10 @@ async fn closing<E: Context>(writing: Writing<E>, closer: Closer) {
         }
     };
     stopping("state_closed");
+    let closed = match ends_on_core {
+        Some(ended) => closed.and(Err(ended)),
+        None => closed,
+    };
     if !corrupt {
         let _ = closer.send(closed);
         return;
@@ -2453,12 +2517,14 @@ async fn applied<E: Context>(
         Held::Unasked => return Ok(Flow::Unasked),
     };
     phases.applying = lap.lap();
+    let workspace = writing.workspace.clone();
     let Writing {
         daemon,
         node,
         consensus,
         tracker,
         closed,
+        core_awaited,
         ..
     } = writing;
     let daemon: &Daemon<E> = daemon;
@@ -2580,6 +2646,10 @@ async fn applied<E: Context>(
         *closed = closed_state(daemon, block.height, anchor.is_some());
     }
     phases.publishing += lap.lap();
+    let adopts_a_core = match &wrote {
+        Some(applied) => node.host().adopts_core(&applied.writes)?,
+        None => false,
+    };
     if let Some(applied) = wrote {
         let blobs = node.host().role(role::BLOBS)?;
         let writes = applied.writes.programs.get(blobs).cloned();
@@ -2592,7 +2662,17 @@ async fn applied<E: Context>(
         }
         phases.receipting = lap.lap();
     }
-    node.host().schedule().execution(node.host().source().next_height()?)?;
+    let next = node.host().source().next_height()?;
+    let executes_next = node.host().schedule().execution(next).is_ok();
+    let follows = adopts_a_core || !executes_next || core_awaited.is_some();
+    if follows {
+        let awaited = follows_the_adopted_core(node, &workspace)?;
+        let newly = awaited.filter(|blob| *core_awaited != Some(*blob));
+        if let Some(blob) = newly {
+            fetch_core(&clock, blob);
+        }
+        *core_awaited = awaited;
+    }
     if !opens_an_epoch {
         daemon.pool.offer(Offer::Due);
         phases.seating = lap.lap();
