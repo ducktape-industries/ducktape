@@ -355,6 +355,15 @@ impl Quic {
         self.endpoint.local_addr()
     }
 
+    pub fn inside(&self, toward: SocketAddr) -> Option<SocketAddr> {
+        let local = self.local().ok()?;
+        let routed = std::net::UdpSocket::bind(SocketAddr::new(local.ip(), 0))
+            .and_then(|route| route.connect(toward).map(|()| route))
+            .and_then(|route| route.local_addr())
+            .ok()?;
+        Some(SocketAddr::new(routed.ip().to_canonical(), local.port()))
+    }
+
     pub fn reaches(&self, at: &SocketAddr) -> bool {
         self.local()
             .is_ok_and(|local| local.is_ipv4() == at.is_ipv4())
@@ -408,6 +417,7 @@ impl Quic {
 #[cfg(test)]
 mod tests {
     use commonware_cryptography::Signer as _;
+    use commonware_runtime::{Runner as _, tokio as runtime};
 
     use super::*;
 
@@ -447,6 +457,19 @@ mod tests {
         assert!(answering.admitted(&cert(4)).is_ok());
         let keyless = CertificateDer::from(vec![1, 2, 3]);
         assert!(answering.admitted(&keyless).is_err(), "no node key in it");
+    }
+
+    #[test]
+    fn an_endpoint_bound_to_every_address_names_the_one_its_packets_leave_from() {
+        runtime::Runner::default().start(|_| async move {
+            let udp = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+            let identity = PrivateKey::from_seed(1);
+            let quic = Quic::bind(udp, &identity, Arc::new(Members::default()), "test").unwrap();
+            let port = quic.local().unwrap().port();
+            let toward = SocketAddr::from(([127, 0, 0, 1], 9));
+            let leaves = SocketAddr::from(([127, 0, 0, 1], port));
+            assert_eq!(quic.inside(toward), Some(leaves));
+        });
     }
 
     #[test]

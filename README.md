@@ -1358,7 +1358,9 @@ joining no network) takes any key's link, passes an ask on with the address it
 saw the asker's link at in place of the written one, keeping beside it only the
 written private addresses, and carries no traffic. A node writes to a
 coordinator, beside the addresses it is reached at, the inside address its link
-to that coordinator leaves from. A node dials the addresses a coordinator
+to that coordinator leaves from, as its host's routing picks it toward the
+coordinator (QUIC names a link's local address only to the side that was
+dialed, and a node is the side that dials). A node dials the addresses a coordinator
 introduces for any key it would let link (one it keeps, or one linked in), so
 two nodes behind NATs or a tunnel each send to the other and both NATs open;
 an introduced private address written beside a public one it dials only when

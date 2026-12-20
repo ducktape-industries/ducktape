@@ -1104,10 +1104,8 @@ impl Links {
         let mut addrs = self.mine.borrow().clone();
         let inside = connection
             .filter(|_| self.members.coordinating(carrier))
-            .and_then(quinn::Connection::local_ip)
-            .zip(self.quic.local().ok());
+            .and_then(|connection| self.quic.inside(connection.remote_address()));
         let inside = inside
-            .map(|(ip, bound)| SocketAddr::new(ip.to_canonical(), bound.port()))
             .filter(|at| !public(at.ip()) && !at.ip().is_loopback() && !addrs.contains(at));
         addrs.extend(inside);
         addrs
