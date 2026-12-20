@@ -2493,8 +2493,10 @@ its record's frame exactly, and a read rebuilds the frame through its own chain;
 a reader (a program's query or op, or one `/v1/blobs/ranges` request) holds the
 record or frame it decoded last until a range falls outside it, so its ranges in
 one piece decode it once; peers and state sync get the original bytes. A
-removal of a blob some delta still names as its base waits, recorded in
-`blobs/seg/doomed`, until its last delta goes. The programs history packs from
+removal of a blob some delta still names as its base waits, marked doomed by a
+row of the blob index, until its last delta goes; a start buries only the doomed
+blobs no delta names any more, and adopts an older build's `blobs/seg/doomed`
+journal once. The programs history packs from
 377 MB of records to 105 MB (Git's aggressive pack: 97 MB). A build without
 packing cannot read a packed record, so run `ducktape blob unpack` before
 rolling a packing node back to one.

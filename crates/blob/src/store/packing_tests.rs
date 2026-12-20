@@ -157,13 +157,13 @@ fn a_removed_base_keeps_its_bytes_until_its_last_delta_goes_even_across_a_reopen
         packed_all(&blobs);
         let base = a_base(&blobs, &versions);
         blobs.remove(&versions[base].0).unwrap();
-        assert!(blobs.log().doomed(&versions[base].0));
+        assert!(blobs.log().doomed(&versions[base].0).unwrap());
         reads(&blobs, &versions);
         (base, versions)
     };
     let blobs = sized(dir.path());
     assert!(
-        blobs.log().doomed(&versions[base].0),
+        blobs.log().doomed(&versions[base].0).unwrap(),
         "the doom outlives a reopen"
     );
     reads(&blobs, &versions);
@@ -176,7 +176,7 @@ fn a_removed_base_keeps_its_bytes_until_its_last_delta_goes_even_across_a_reopen
         !blobs.has(&versions[base].0).unwrap(),
         "the base goes with its last delta"
     );
-    assert!(!blobs.log().doomed(&versions[base].0));
+    assert!(!blobs.log().doomed(&versions[base].0).unwrap());
     drop(blobs);
     let blobs = sized(dir.path());
     assert!(versions.iter().all(|(id, _)| !blobs.has(id).unwrap()));
@@ -194,7 +194,10 @@ fn a_doomed_base_put_again_stays_once_its_deltas_go() {
     let mut stage = Stage::default();
     assert_eq!(stage.put(HashKind::Sha256, "chunk", body).unwrap(), *id);
     blobs.promote(stage).unwrap();
-    assert!(!blobs.log().doomed(id), "a put again lifts the doom");
+    assert!(
+        !blobs.log().doomed(id).unwrap(),
+        "a put again lifts the doom"
+    );
     for (n, (other, _)) in versions.iter().enumerate() {
         if n != base {
             blobs.remove(other).unwrap();
@@ -240,7 +243,7 @@ fn a_pack_cut_between_its_copy_and_its_landing_reopens_with_every_blob() {
         let log = blobs.log();
         (
             log.dependents(&versions[0].0).unwrap() > 0,
-            log.doomed(&versions[0].0),
+            log.doomed(&versions[0].0).unwrap(),
         )
     };
     assert!(based, "the first version is the second's base");
@@ -428,7 +431,7 @@ fn a_stop_between_a_last_dependents_tomb_and_its_bases_reopens() {
         !blobs.has(&base).unwrap(),
         "the reopen buries the freed base"
     );
-    assert!(!blobs.log().doomed(&base));
+    assert!(!blobs.log().doomed(&base).unwrap());
 }
 
 #[test]
@@ -439,7 +442,7 @@ fn a_blob_put_after_its_doomed_bases_go_inherits_none_of_their_doom() {
     packed_all(&blobs);
     let base = a_base(&blobs, &versions);
     blobs.remove(&versions[base].0).unwrap();
-    assert!(blobs.log().doomed(&versions[base].0));
+    assert!(blobs.log().doomed(&versions[base].0).unwrap());
     for id in others(&versions, base) {
         blobs.remove(&id).unwrap();
     }
@@ -448,7 +451,7 @@ fn a_blob_put_after_its_doomed_bases_go_inherits_none_of_their_doom() {
     let mut stage = Stage::default();
     let fresh = stage.put(HashKind::Sha256, "chunk", &body).unwrap();
     blobs.promote(stage).unwrap();
-    assert!(!blobs.log().doomed(&fresh));
+    assert!(!blobs.log().doomed(&fresh).unwrap());
     assert_eq!(blobs.log().dependents(&fresh).unwrap(), 0);
     blobs.remove(&fresh).unwrap();
     assert!(
@@ -457,75 +460,55 @@ fn a_blob_put_after_its_doomed_bases_go_inherits_none_of_their_doom() {
     );
 }
 
-fn break_journal(dir: &Path) -> PathBuf {
-    let journal = dir.join(SEGMENTS).join("doomed");
-    let aside = dir.join(SEGMENTS).join("doomed.aside");
-    fs::rename(&journal, &aside).unwrap();
-    fs::create_dir(&journal).unwrap();
-    aside
-}
-
-fn mend_journal(dir: &Path, aside: &Path) {
-    let journal = dir.join(SEGMENTS).join("doomed");
-    fs::remove_dir(&journal).unwrap();
-    fs::rename(aside, &journal).unwrap();
-}
-
-/// Review 460 #2: a put again whose journal write fails leaves the doom in memory too, so its
-/// retry writes it; a removal likewise.
 #[test]
-fn a_journal_write_that_fails_is_written_again_by_the_retry() {
+fn a_put_again_lifts_the_doom_before_it_returns() {
     let dir = tempfile::tempdir().unwrap();
-    let (base, body) = {
+    let id = {
         let blobs = sized(dir.path());
         let versions = put_versions(&blobs, 30);
         packed_all(&blobs);
         let base = a_base(&blobs, &versions);
-        let (id, body) = versions[base].clone();
-        blobs.remove(&id).unwrap();
-        let put = || {
-            let mut stage = Stage::default();
-            stage.put(HashKind::Sha256, "chunk", &body).unwrap();
-            blobs.promote(stage)
-        };
-        let aside = break_journal(dir.path());
-        assert!(put().is_err(), "the journal cannot take the line");
-        assert!(
-            blobs.log().doomed(&id),
-            "memory keeps the doom the journal still holds"
-        );
-        mend_journal(dir.path(), &aside);
-        put().unwrap();
-        assert!(!blobs.log().doomed(&id));
-        for other in others(&versions, base) {
-            blobs.remove(&other).unwrap();
-        }
-        blobs.promote(Stage::default()).unwrap();
-        (id, body)
+        let (id, body) = &versions[base];
+        blobs.remove(id).unwrap();
+        assert!(blobs.log().doomed(id).unwrap());
+        let framed = crate::frame("chunk", body).unwrap();
+        blobs.write(id, &framed).unwrap();
+        *id
     };
     let blobs = sized(dir.path());
-    assert_eq!(
-        blobs.get(&base).unwrap().map(|blob| blob.body),
-        Some(body),
-        "the retried put outlives a reopen"
+    assert!(
+        !blobs.log().doomed(&id).unwrap(),
+        "the lifted doom outlives a stop"
     );
+}
 
+#[test]
+fn a_doom_is_a_row_and_an_older_builds_journal_is_adopted_at_open() {
     let dir = tempfile::tempdir().unwrap();
-    let blobs = sized(dir.path());
-    let versions = put_versions(&blobs, 30);
-    packed_all(&blobs);
-    let base = a_base(&blobs, &versions);
-    blobs.remove(&versions[(base + 1) % 30].0).unwrap();
-    let aside = break_journal(dir.path());
-    assert!(blobs.remove(&versions[base].0).is_err());
-    assert!(!blobs.log().doomed(&versions[base].0));
-    mend_journal(dir.path(), &aside);
-    blobs.remove(&versions[base].0).unwrap();
-    drop(blobs);
+    let journal = dir.path().join(SEGMENTS).join("doomed");
+    let id = {
+        let blobs = sized(dir.path());
+        let versions = put_versions(&blobs, 30);
+        packed_all(&blobs);
+        let base = a_base(&blobs, &versions);
+        let id = versions[base].0;
+        blobs.remove(&id).unwrap();
+        assert!(blobs.log().doomed(&id).unwrap());
+        assert!(!journal.exists(), "a removal writes no journal");
+        blobs.log().undoom(&id).unwrap();
+        blobs.promote(Stage::default()).unwrap();
+        id
+    };
+    fs::write(&journal, format!("+{}\n", crate::name_of(&id))).unwrap();
     let blobs = sized(dir.path());
     assert!(
-        blobs.log().doomed(&versions[base].0),
-        "the retried removal outlives a reopen"
+        blobs.log().doomed(&id).unwrap(),
+        "the journal's doom is adopted"
+    );
+    assert!(!journal.exists(), "the adopted journal is gone");
+    assert!(
+        blobs.has(&id).unwrap(),
+        "a doomed base stays while a delta names it"
     );
 }
 

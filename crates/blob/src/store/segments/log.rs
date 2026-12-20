@@ -24,6 +24,8 @@ const ROW_KIND: u8 = b'k';
 const ROW_STREAM: u8 = b'r';
 const ROW_OPEN: u8 = b'x';
 const ROW_LEFT_TO_REMOVE: u8 = b'z';
+const ROW_DOOMED: u8 = b'y';
+const ROW_FREED: u8 = b'f';
 const INDEXED: &str = "indexed";
 
 type Step = (u64, Option<(BlobId, Logged)>, Option<(Put, u64)>);
@@ -95,8 +97,6 @@ pub(in crate::store) struct Log {
     made: bool,
     rolling: Duration,
     pins: HashMap<BlobId, u32>,
-    doomed: BTreeSet<BlobId>,
-    freed: Vec<BlobId>,
     laying: bool,
 }
 
@@ -209,8 +209,6 @@ impl Log {
             made: false,
             rolling: Duration::ZERO,
             pins: HashMap::new(),
-            doomed: BTreeSet::new(),
-            freed: Vec::new(),
             laying: false,
         };
         let laid = log.rows().has(ROW_LAID)? && heads.join(INDEXED).is_file();
@@ -219,12 +217,16 @@ impl Log {
             false => log.lay(heads)?,
         }
         drop_heads(heads)?;
-        log.load_doomed()?;
+        let journal = log.adopt_doomed()?;
+        log.bury_freed()?;
         let left = log.left_behind()?;
         super::super::remove_left(&left)?;
         log.removed(left);
         let token = log.rows().take();
         log.rows().commit(token)?;
+        if let Some(journal) = journal {
+            fs::remove_file(journal)?;
+        }
         let active = match log.copying {
             Some(n) => Some((n, log.file(n)?, log.summary(n)?.len)),
             None => None,
@@ -950,8 +952,8 @@ impl Log {
         };
         row.dependents = row.dependents.saturating_sub(1);
         self.set_blob(&base, &row);
-        if row.dependents == 0 && self.doomed.contains(&base) {
-            self.freed.push(base);
+        if row.dependents == 0 && self.doomed(&base)? {
+            self.free(&base);
         }
         Ok(())
     }
@@ -1172,8 +1174,8 @@ impl Log {
         Ok(self.blob(id)?.map_or(0, |row| row.dependents))
     }
 
-    pub(in crate::store) fn doomed(&self, id: &BlobId) -> bool {
-        self.doomed.contains(id)
+    pub(in crate::store) fn doomed(&self, id: &BlobId) -> Result<bool> {
+        self.rows().has(&key(ROW_DOOMED, &[&encoded(id)]))
     }
 
     pub(in crate::store) fn depth(&self, id: &BlobId, limit: u32) -> Result<Option<u32>> {
@@ -1305,17 +1307,22 @@ impl Log {
     }
 
     fn bury_freed(&mut self) -> Result<()> {
-        while let Some(base) = self.freed.pop() {
-            let waits = self.based(&base)? || !self.doomed(&base);
-            if waits {
-                continue;
+        loop {
+            let freed = self
+                .rows()
+                .range(&[ROW_FREED], &[ROW_FREED + 1], None, false)?;
+            let mut buried = false;
+            for (row, _) in freed {
+                let base: BlobId = decoded(&row[1..])?;
+                if !self.based(&base)? {
+                    self.bury_one(&base)?;
+                    buried = true;
+                }
             }
-            if let Err(error) = self.bury_one(&base) {
-                self.freed.push(base);
-                return Err(error);
+            if !buried {
+                return Ok(());
             }
         }
-        Ok(())
     }
 
     fn based(&self, id: &BlobId) -> Result<bool> {
@@ -1324,7 +1331,7 @@ impl Log {
     }
 
     pub(in crate::store) fn pin(&mut self, base: &BlobId) -> Result<bool> {
-        let refused = self.blob(base)?.is_none() || self.doomed.contains(base);
+        let refused = self.blob(base)?.is_none() || self.doomed(base)?;
         if refused {
             return Ok(false);
         }
@@ -1340,28 +1347,41 @@ impl Log {
             });
             if left == Some(0) {
                 self.pins.remove(base);
-                self.freed.push(*base);
             }
         }
         self.bury_freed()
     }
 
     fn doom(&mut self, id: &BlobId) -> Result<()> {
-        if self.blob(id)?.is_none() || self.doomed.contains(id) {
+        let Some(row) = self.blob(id)? else {
+            return Ok(());
+        };
+        if self.doomed(id)? {
             return Ok(());
         }
-        self.note_doomed('+', id)?;
-        self.doomed.insert(*id);
+        self.rows()
+            .put(key(ROW_DOOMED, &[&encoded(id)]), Vec::new());
+        if row.dependents == 0 {
+            self.free(id);
+        }
         Ok(())
     }
 
+    fn free(&self, id: &BlobId) {
+        self.rows()
+            .put(key(ROW_FREED, &[&encoded(id)]), Vec::new());
+    }
+
     pub(in crate::store) fn undoom(&mut self, id: &BlobId) -> Result<()> {
-        if !self.doomed.contains(id) {
-            return Ok(());
+        if self.doomed(id)? {
+            self.undoomed(id);
         }
-        self.note_doomed('-', id)?;
-        self.doomed.remove(id);
         Ok(())
+    }
+
+    fn undoomed(&self, id: &BlobId) {
+        self.rows().delete(key(ROW_DOOMED, &[&encoded(id)]));
+        self.rows().delete(key(ROW_FREED, &[&encoded(id)]));
     }
 
     #[cfg(test)]
@@ -1378,29 +1398,11 @@ impl Log {
         self.bury_one(id)
     }
 
-    fn note_doomed(&self, op: char, id: &BlobId) -> Result<()> {
-        let path = self.dir.join(DOOMED);
-        let made = !path.exists();
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)?;
-        io::Write::write_all(
-            &mut file,
-            format!("{op}{}\n", crate::name_of(id)).as_bytes(),
-        )?;
-        file.sync_data()?;
-        if made {
-            synced_dir(&self.dir)?;
-        }
-        Ok(())
-    }
-
-    fn load_doomed(&mut self) -> Result<()> {
+    fn adopt_doomed(&mut self) -> Result<Option<PathBuf>> {
         let path = self.dir.join(DOOMED);
         let text = match fs::read_to_string(&path) {
             Ok(text) => text,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
         let mut doomed = BTreeSet::new();
@@ -1415,44 +1417,22 @@ impl Log {
                 _ => false,
             };
         }
-        self.freed.clear();
-        self.doomed.clear();
-        for id in doomed {
-            if self.blob(&id)?.is_some() {
-                self.doomed.insert(id);
-            }
+        for id in &doomed {
+            self.doom(id)?;
         }
-        let part = self.dir.join(format!("{DOOMED}.part"));
-        let lines: String = self
-            .doomed
-            .iter()
-            .map(|id| format!("+{}\n", crate::name_of(id)))
-            .collect();
-        fs::write(&part, lines)?;
-        fs::File::open(&part)?.sync_data()?;
-        fs::rename(&part, &path)?;
-        synced_dir(&self.dir)?;
-        let mut free = Vec::new();
-        for id in &self.doomed {
-            if self.dependents(id)? == 0 {
-                free.push(*id);
-            }
-        }
-        self.freed.extend(free);
-        self.bury_freed()
+        Ok(Some(path))
     }
 
     fn bury_one(&mut self, id: &BlobId) -> Result<()> {
         let Some(row) = self.blob(id)? else {
+            self.undoomed(id);
             return Ok(());
         };
-        if self.doomed.contains(id) {
-            self.note_doomed('-', id)?;
-            self.doomed.remove(id);
-        }
         let mut targets = self.kill(id)?;
         targets.push(row.logged.segment);
-        self.entomb(*id, row.logged.origin, targets)
+        self.entomb(*id, row.logged.origin, targets)?;
+        self.undoomed(id);
+        Ok(())
     }
 
     pub(in crate::store) fn bury_legacy(&mut self, id: &BlobId) -> Result<()> {

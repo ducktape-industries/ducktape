@@ -477,7 +477,8 @@ impl Blobs {
             return Err(Error::Misnamed(*id));
         }
         if self.found(id)?.is_some() {
-            return self.log().undoom(id);
+            self.log().undoom(id)?;
+            return self.sync();
         }
         self.keep(*id, framed)?;
         self.sync()
@@ -502,10 +503,12 @@ impl Blobs {
         if only_legacy {
             log.bury_legacy(id)?;
         }
+        drop(log);
         if framed {
             gone(fs::remove_file(self.framed_path(id)))?;
         }
-        gone(fs::remove_file(legacy))
+        gone(fs::remove_file(legacy))?;
+        self.sync()
     }
 
     pub fn promote(&self, stage: Stage) -> Result<Promoted> {
@@ -1300,7 +1303,7 @@ impl Blobs {
                         let shallow = log
                             .depth(&at, pack::PACK_DEPTH)?
                             .is_some_and(|depth| ahead + depth < pack::PACK_DEPTH);
-                        base != id && shallow && !log.doomed(&base)
+                        base != id && shallow && !log.doomed(&base)?
                     };
                     if !usable {
                         continue;
@@ -1377,6 +1380,7 @@ impl Blobs {
     pub fn adopt(&self, id: &BlobId, from: &Path) -> Result<()> {
         if self.found(id)?.is_some() {
             self.log().undoom(id)?;
+            self.sync()?;
         } else {
             let len = fs::metadata(from)?.len();
             let over = len > self.shared.sizes.segment;
