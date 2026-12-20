@@ -634,6 +634,15 @@ struct RunArgs {
         )
     )]
     timeout_retry_ms: Option<u64>,
+    #[arg(
+        long,
+        help = defaulted(
+            "the account this node's halo asks to own it, the first time it joins",
+            "halo_owner",
+            "the founder, on the node that founds the network"
+        )
+    )]
+    owner: Option<u64>,
 }
 
 impl RunArgs {
@@ -643,6 +652,8 @@ impl RunArgs {
             http: self.http,
             tls: self.tls,
             halo: self.halo,
+            own_halo: None,
+            halo_owner: self.owner,
             live: self.live,
             log: self.log,
             block_cpus: self.block_cpus,
@@ -1231,7 +1242,7 @@ impl From<String> for Stopped {
 impl Stopped {
     fn of_node(error: noded::Error) -> Stopped {
         match error {
-            noded::Error::FounderHaloEnded(why) => Stopped::Lost(why),
+            noded::Error::HaloEnded(why) => Stopped::Lost(why),
             noded::Error::Outdated { version } => Stopped::Outdated(version),
             error => Stopped::Failed(error.to_string()),
         }
@@ -1271,10 +1282,6 @@ fn run(
     let programs = args.programs.take();
     let page = page_of(args.web.take())?;
     let flags = args.settings();
-    let halo_node = workspace.halo_node().sentence()?.is_some();
-    if halo_node {
-        return run_halo_node(workspace, page.as_ref(), &flags, handed_http, hold);
-    }
     let joining = join.source.clone().filter(|_| !workspace.joined());
     if let Some(source) = joining {
         let stopped = joined_first(workspace, source, join, &flags)?;
@@ -1298,9 +1305,6 @@ fn run(
         );
         let http = match set_up? {
             SetUpEnded::Stopped => return Ok(()),
-            SetUpEnded::Joined(http) => {
-                return run_halo_node(workspace, page.as_ref(), &flags, Some(http), hold);
-            }
             SetUpEnded::Founded(http) => http,
         };
         set_up_http = Some(http);
@@ -2055,7 +2059,6 @@ fn joined_first(
 enum SetUpEnded {
     Stopped,
     Founded(std::net::TcpListener),
-    Joined(std::net::TcpListener),
 }
 
 #[cfg(unix)]
@@ -2105,7 +2108,7 @@ fn set_up_first(
             waiting_to_be_set_up(&ink, &address, &code_shown, served)
         );
         hold.serving().sentence()?;
-        let setting_up = noded::set_up(context, workspace, http, halo, &programs, code, web, hold);
+        let setting_up = noded::set_up(context, workspace, http, halo, &programs, code, web);
         let ended = tokio::select! {
             set_up = setting_up => Some(set_up),
             () = &mut signalled => None,
@@ -2129,23 +2132,6 @@ fn set_up_first(
     Ok(match ended {
         None => SetUpEnded::Stopped,
         Some(noded::SetUp::Founded { .. }) => SetUpEnded::Founded(kept),
-        Some(noded::SetUp::Joined(_)) => SetUpEnded::Joined(kept),
-    })
-}
-
-fn run_halo_node(
-    workspace: &Workspace,
-    page: Option<&noded::Page>,
-    flags: &Settings,
-    http: Option<std::net::TcpListener>,
-    hold: &Hold,
-) -> Result<(), Stopped> {
-    use halo_node::process::Ended;
-    let bootstrap = halo_node::process::Bootstrap::default();
-    let ran = halo_node::process::run(workspace, page, flags, &bootstrap, http, None, None, hold);
-    ran.map_err(|ended| match ended {
-        Ended::EndpointLost => Stopped::Lost(Ended::EndpointLost.to_string()),
-        Ended::Failed(said) => Stopped::Failed(said),
     })
 }
 
@@ -2241,16 +2227,6 @@ fn set_up_here(ink: &Ink, set_up: &noded::SetUp) -> String {
                 Some(at) => format!("Members reach it at {at}"),
                 None => "No direct address is published for this node.".to_owned(),
             },
-        ),
-        noded::SetUp::Joined(halo_node) => (
-            format!(
-                "This computer serves {} as a halo node.",
-                halo_node.chain_id
-            ),
-            format!(
-                "It reaches the network through {}",
-                halo_node.peers.join(", ")
-            ),
         ),
     };
     format!(
@@ -2933,6 +2909,8 @@ mod tests {
                 live: Some("0.0.0.0:9200".parse().unwrap()),
                 log: Some("debug".into()),
                 block_cpus: Some(CpuList::parse("0-5").unwrap()),
+                own_halo: None,
+                halo_owner: None,
                 load: LoadSettings {
                     halo_egress: Some(1_000_000),
                     halo_inbound_streams: Some(count(32)),

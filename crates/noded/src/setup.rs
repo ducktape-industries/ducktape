@@ -1,6 +1,6 @@
 //! A workspace that has neither founded nor joined a network: the node prints a setup code and
 //! answers only setup asks, each sealed under that code, until a founding makes the genesis with an
-//! app's key as the founder, or an app joins this node to a network as a halo node.
+//! app's key as the founder.
 use std::convert::Infallible;
 use std::future::Future;
 use std::net::{SocketAddr, TcpListener as Bound};
@@ -27,9 +27,9 @@ use crate::catalog::Shelf;
 use crate::catalog::online::{Fetch, Online};
 use crate::founder::{Ended, EntryMode, Founder, Host, Node, Opening};
 use crate::founding::{Founding, Validator};
-use crate::wire::{Join, SetupAnswer, SetupAsk, route};
+use crate::wire::{SetupAnswer, SetupAsk, route};
 use crate::{Context, Error, LoadConfig, Result};
-use crate::{HaloNode, Workspace};
+use crate::Workspace;
 
 const HOST_FOLDERS: [&str; 9] = [
     "/usr", "/bin", "/sbin", "/etc", "/lib", "/lib64", "/opt", "/System", "/Library",
@@ -47,7 +47,6 @@ pub enum SetUp {
         network: String,
         halo: Option<String>,
     },
-    Joined(HaloNode),
 }
 
 type Asked = (SetupAsk, oneshot::Sender<SetupAnswer>);
@@ -58,6 +57,7 @@ struct Running<'a> {
 }
 
 const CHAIN: &str = "setup";
+const JOIN_REFUSED: &str = "a node runs its own halo; a computer that runs only a halo joins with `halo --join <member> --owner <account>`";
 
 #[derive(Clone)]
 struct Channel {
@@ -84,10 +84,8 @@ pub async fn set_up<E: Context>(
     programs: &Programs,
     code: SetupCode,
     web: node_home::Web,
-    hold: &node_home::Hold,
 ) -> Result<SetUp> {
     let identity = workspace.identity_or_create(&mut context)?;
-    let node = identity.public_key().as_ref().to_vec();
     http.set_nonblocking(true)?;
     let listener = tokio::net::TcpListener::from_std(http)?;
     let (asks, mut asked) = mpsc::channel::<Asked>(1);
@@ -160,13 +158,7 @@ pub async fn set_up<E: Context>(
             }
         };
         let answer = match ask {
-            SetupAsk::Join(asked) => match joined(workspace, &identity, asked, hold).await {
-                Ok(halo_node) => {
-                    set_up = Some(SetUp::Joined(halo_node));
-                    SetupAnswer::Joined { node: node.clone() }
-                }
-                Err(error) => SetupAnswer::Refused(error.to_string()),
-            },
+            SetupAsk::Join(_) => SetupAnswer::Refused(JOIN_REFUSED.to_owned()),
             SetupAsk::Catalog => match fetched(programs, catalog()).await {
                 Ok(folder) => match crate::catalog::offered_in(&folder) {
                     Ok(offered) => SetupAnswer::Catalog(offered),
@@ -236,11 +228,7 @@ pub async fn set_up<E: Context>(
                 continue;
             }
         };
-        let done = matches!(answer, SetupAnswer::Joined { .. });
         reply.send(answer).ok();
-        if done {
-            break;
-        }
     }
     founder.close();
     drop(founding);
@@ -456,13 +444,13 @@ pub(crate) fn founding_of(
 }
 
 pub(crate) fn seated(workspace: &Workspace) -> Result<(Vec<u8>, Vec<String>)> {
-    let halo = workspace.founder_halo().identity()?;
+    let halo = workspace.halo().identity()?;
     Ok((halo.public_key().as_ref().to_vec(), host_read(workspace)?))
 }
 
 pub(crate) fn model_node<E: Context>(context: &E, workspace: &Workspace) -> Result<Vec<u8>> {
     let halo = workspace
-        .founder_halo()
+        .halo()
         .identity_or_create(context.child("halo"))?;
     Ok(halo.public_key().as_ref().to_vec())
 }
@@ -477,17 +465,6 @@ fn host_read(workspace: &Workspace) -> Result<Vec<String>> {
         .map(str::to_owned)
         .collect();
     Ok(read)
-}
-
-async fn joined(
-    workspace: &Workspace,
-    key: &PrivateKey,
-    asked: Join,
-    hold: &node_home::Hold,
-) -> Result<HaloNode> {
-    halo_node::joined(workspace, key, asked.node, asked.owner, hold)
-        .await
-        .map_err(|error| Error::Setup(error.to_string()))
 }
 
 async fn fetched(

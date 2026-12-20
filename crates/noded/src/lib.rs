@@ -16,7 +16,7 @@ pub use snapshot::fetch as fetch_snapshot;
 mod fill;
 mod fork;
 mod founder;
-mod founder_halo;
+mod node_halo;
 mod founding;
 mod halo;
 mod halo_self;
@@ -92,6 +92,7 @@ pub use run::{
     HaloConfig, Listen, Listeners, LoadConfig, Running, enroll, init, invite, join, run, run_on,
 };
 pub use server::HttpTraffic;
+pub use node_halo::OwnHalo;
 pub use setup::{Programs, SetUp, set_up};
 pub use view::{View, Views};
 pub use wire::{NODE_CONTRACT, Status};
@@ -176,8 +177,8 @@ pub enum Error {
     Session(String),
     #[error("setup: {0}")]
     Setup(String),
-    #[error("the founder halo ended: {0}")]
-    FounderHaloEnded(String),
+    #[error("the node's halo ended: {0}")]
+    HaloEnded(String),
     #[error("the network runs protocol {version} on the core it adopted, which this workspace now holds")]
     Outdated { version: u64 },
     #[error("the network's vote adopted no {platform} binaries for protocol {version}")]
@@ -272,7 +273,7 @@ pub struct Daemon<E: Context> {
     /// Each validator's newest finalize vote, as a height (`network.rs`).
     votes: Votes,
     halo_self: watch::Sender<wire::HaloSelf>,
-    founder_halo: watch::Sender<founder_halo::FounderHalo>,
+    node_halo: watch::Sender<node_halo::NodeHalo>,
     state_lane: state_lane::Lane<E>,
     solo: Option<fork::Solo>,
 }

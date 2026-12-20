@@ -18,6 +18,8 @@ pub struct Settings {
     pub http: Option<SocketAddr>,
     pub tls: Option<SocketAddr>,
     pub halo: Option<SocketAddr>,
+    pub own_halo: Option<bool>,
+    pub halo_owner: Option<u64>,
     pub live: Option<SocketAddr>,
     pub log: Option<String>,
     #[serde(default, deserialize_with = "cpu_list")]
@@ -131,6 +133,8 @@ impl Settings {
             http: self.http.or(under.http),
             tls: self.tls.or(under.tls),
             halo: self.halo.or(under.halo),
+            own_halo: self.own_halo.or(under.own_halo),
+            halo_owner: self.halo_owner.or(under.halo_owner),
             live: self.live.or(under.live),
             log: self.log.or(under.log),
             block_cpus: self.block_cpus.or(under.block_cpus),

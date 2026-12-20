@@ -513,28 +513,34 @@ line of JSON, `address`.
 `halo service status`, `stop` and `uninstall` act as `ducktape service`'s do.
 `GET /v1/listed` on a halo's HTTP answers 200 once the halo program lists it
 as owned by, or asking, its owner, and 503 at once from a halo with no light
-node, which hosts nothing. A founded node's founder halo key is
-`halo/identity.key` in its keys folder: the workspace's own, so
-`<workspace>/halo/identity.key`, unless the node runs with `--node-keys`, which
-keeps it under that folder instead. A node holding that key runs the founder
-halo itself, in its own process, from `<workspace>/halo`: once, it joins through
-the node with the account of the `operator` key as its owner, and after that it
-serves with the owner, peers and light trust it kept. On each start the node also
+node, which hosts nothing. Every node runs its own halo in
+its own process, from `<workspace>/halo`, unless its `node.toml` says
+`own_halo = false`. Its key is `halo/identity.key` in the node's keys folder: the
+workspace's own, so `<workspace>/halo/identity.key`, minted at the first start,
+unless the node runs with `--node-keys`, which keeps it under that folder and runs
+the halo only when the operator put the key there. The halo's first start settles
+who it asks to own it, once: `halo_owner` in `node.toml` (or `--owner`), else, on
+the node that founds the network, the founder's key from the open founding record.
+It writes that owner to `<workspace>/halo/owner` before it joins, so a founding
+that ends first does not lose it, then joins once through the node, and after
+that serves with the owner, peers and light trust it kept. With no owner to ask
+it registers nothing until `halo_owner` is set and the node starts again. On each start the node also
 hands its bound halo socket to that companion as a dial address for this run.
 A wildcard bind means loopback on the bound port, in the same address family.
 This works even when the validator has no public address. While that member is
 seated, its current socket takes precedence over the peer book's hints on each
 link and seating refresh. It neither publishes that route nor changes which
 validators the light node trusts. A separate
-`Join` still needs a validator address from the network.
+`halo --join` still needs a validator address from the network.
 
 The node's own `GET /v1/listed` waits until that halo is
-listed and answers 200, or answers 503 with why it is not: the node holds no
-founder halo key, or the halo did not start. Once that halo has served, its end
+listed and answers 200, or answers 503 with why it is not: `own_halo = false`,
+the node holds no halo key, the halo has no owner to ask, or the halo did not
+start. Once that halo has served, its end
 is the node's: the node stops with the halo's reason, so its service starts both
 again, as a halo's own unit starts a halo that lost its endpoint. One process at
 a time holds a workspace, by an exclusive lock on `hold` in it kept for as long
-as it runs: `ducktape run`, `roll`, `halo`, or a founded
+as it runs: `ducktape run`, `roll`, `halo`, or a
 node starting its halo, on a workspace another process holds is refused with
 `another process holds <workspace>/hold` before it writes anything. The holder
 writes `hold.toml` beside it, replaced whole at each write: who it is, its pid,
@@ -623,7 +629,7 @@ pack older or newer than its node is told which. A new watch can start
 after the release changes. A saved founding reopens its own pack and input instead, and either
 client can resume a saved interview. The node reads a pack's progress in the pack's own level: a
 step from a pack below `PARTS_LEVEL` comes with no `about` and no parts. `Details` gives the app the founding level and the public key of the
-founder halo. The app sends one `Begin` with that level and the answers: the selected model's
+node's halo. The app sends one `Begin` with that level and the answers: the selected model's
 account followed by all other usable accounts, each sealed to that key. The node checks the level
 against its own and the pack's before the procedure takes its first step. A mismatch asks
 for an update. The pack's `founding.wasm` receives `Build` and runs off
@@ -657,7 +663,8 @@ genesis never landed), and the genesis ends setup with the founding still open: 
 setup code, serves `POST /v1/setup` beside its API and runs the procedure again from a start that
 names the founding. The record keeps the sealed details and the founder's key and time;
 an older record keeps its original `Found` and is handed to its pack as `Start`. Opening the
-record sets `operator` before the founder halo starts. An interview gets its halo
+record hands the founder's key to the node's halo before it starts, which settles
+it as the halo's owner when `halo_owner` names none. An interview gets its halo
 key then; a bundle keeps the key that received the sealed details. Before handing
 the running network and that halo key to the pack, the node waits for the same
 listing as `GET /v1/listed` or reports why the halo could not start. A request for
@@ -669,17 +676,10 @@ steps. A general failure can be restarted but never offers the desk. Neither `Do
 `Recover` is accepted before genesis. `Done` forgets the record and the code. A pack with no
 `founding.wasm` refuses as too old.
 
-`Join { node, owner }` sets the node up as a halo node of a network that runs
-already, so a member serves models and compute from their own computer: it reads the
-network's status and seating from `node` (a running node's URL), keeps `halo-node.toml`
-naming the network's chain id, `owner` and the halo and `wss://` addresses of each
-validator (a validator on this computer also at a loopback address on its halo port), which
-it reaches the network through, adds the light client's settings (the
-network, its epoch and the validators `node` named), answers `Joined`, and from then on
-the process runs as that halo node: it holds no membership and opens no port, dialing the
-validators over halo, registering itself with the halo program until it is listed, and
-running what is placed on it. Its http socket answers the node API for the programs on its
-own computer, such as git: each call goes over halo to its relay.
+`Join { node, owner }` keeps its place in the setup wire and is refused: a node runs
+its own halo, and a computer that runs only a halo joins with
+`halo --join <member> --owner <account>` (below). A workspace's `halo-node.toml` is
+the `halo` binary's and `ducktape run` never reads it.
 
 Any node joins through a running one: `ducktape run --join <source>` on a
 workspace that joined no network signs an enrollment with the node's key and
@@ -906,7 +906,7 @@ any other. On stdout it says `key <hex>` (its node key) and then `http <url>`
 publishes it beside `ducktape` as `halo-<platform>` (ops/README.md § A ducktape
 release). It needs no valset row. `halo` reads the chain id, the peers to reach
 the network through and its `owner` (the account that owns it and alone places
-on it) from the workspace's `halo-node.toml`, which setup's Join writes, and
+on it) from the workspace's `halo-node.toml`, which `halo --join` writes, and
 `--chain-id`, `--peers <host:port>,<host:port>` and `--owner` override them;
 `--http`, `--halo` and `--log` override the workspace's `node.toml`, `--web`
 names a folder holding the web app it serves, and `node.toml`'s `[artifact]`
@@ -924,7 +924,7 @@ that cleared its address (`clear_halo`) is no longer dialed there. It serves the
 lane table the first member it dials and holds a link to tells it, and the table
 it kept in `halo-peers.json` only until a linked member tells one.
 A halo that is a light node (`[light]`, under `POST /v1/prove` below) checks
-each row it reads against the validators it trusts; setup's Join writes
+each row it reads against the validators it trusts; `halo --join` writes
 `[light]` with the validators its source names at join, so a joined halo is one.
 
 The halo program (`abi::role::halo`) holds these things. Lanes: each halo lane's
@@ -1148,7 +1148,7 @@ each named blob from the code of the pack it last listed, refusing a blob that
 pack does not hold, and
 pools the frame. `/v1/consent` takes a frame addressed to `$consent`
 carrying a borsh `ConsentAsk { account, generation, expires_at }`, signed by the
-node's own key or the operator's (any other key refused `unauthorized`), and
+node's own key (any other key refused `unauthorized`), and
 answers `Consented { key, proof }`: the consent (identity's `Admission` under its
 consent namespace) of the node's key to joining `account`, which that account's
 manager sends as identity `AddKey`: so the founder's account comes to hold the
@@ -1186,6 +1186,8 @@ halo = "0.0.0.0:9100"         # --halo; no default
 live = "0.0.0.0:9200"         # --live; default none: desktop clients take the websocket on the http port
 log = "info"                  # --log; default info
 block_cpus = "0-5"            # --block-cpus; default none: block and rpc threads share every CPU
+own_halo = true               # default true: the node runs its own halo from <workspace>/halo
+halo_owner = 7                # --owner; the account that halo asks to own it at its first join
 
 [load]
 halo_egress = 10000000        # --halo-egress; default unlimited

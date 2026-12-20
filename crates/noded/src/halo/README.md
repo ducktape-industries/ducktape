@@ -10,7 +10,7 @@ Each halo stream is one HTTP connection to the route table the node's own door s
 - writes are frames their signers signed (submit), and blob puts are what any door takes;
 - blob holds are signed by the halo node's key and admitted as on the door (`retain::admit_hold`),
   for a node the halo role places a slot on;
-- admin verbs carry the node's own signature, and consent asks the node's or its operator's;
+- admin verbs carry the node's own signature, and so do consent asks;
 - blob, catalog and chain reads are judged by the same read lists (`server::judged_blobs`,
   `server::judged_chain`), so a halo node or an app reads them with a read pass as any other reader
   does; `prove` and the kept validator-set changes (`/v1/prove/changes`) answer with proofs a light

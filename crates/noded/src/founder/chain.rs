@@ -67,7 +67,7 @@ impl Record {
         })
     }
 
-    fn founder(&self) -> &[u8] {
+    pub(crate) fn founder(&self) -> &[u8] {
         match &self.input {
             Recorded::Found(found) => &found.founder,
             Recorded::Build { key, .. } => &key.founder,
@@ -392,9 +392,9 @@ impl<E: Context> Host for Node<E> {
 async fn genesis_of(
     workspace: &Workspace,
     key: &PrivateKey,
-    listing: watch::Receiver<crate::founder_halo::FounderHalo>,
+    listing: watch::Receiver<crate::node_halo::NodeHalo>,
 ) -> crate::Result<Genesis> {
-    crate::founder_halo::listed(listing)
+    crate::node_halo::listed(listing)
         .await
         .map_err(|why| crate::Error::Setup(why.0))?;
     let (halo, read) = crate::setup::seated(workspace)?;
@@ -561,7 +561,6 @@ impl Open {
             return Ok(None);
         };
         let record = Record::read(&bytes).map_err(crate::Error::Refused)?;
-        workspace.set_operator(record.founder())?;
         let stored_interview = matches!(record.input, Recorded::Found(_));
         if stored_interview {
             crate::setup::model_node(context, workspace)?;
@@ -617,7 +616,7 @@ impl Open {
         record: Record,
         base: String,
         network: String,
-        listing: watch::Receiver<crate::founder_halo::FounderHalo>,
+        listing: watch::Receiver<crate::node_halo::NodeHalo>,
     ) {
         let folder = PathBuf::from(&record.folder);
         let mut action = Action::Continue;

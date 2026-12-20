@@ -18,7 +18,7 @@ const HTTP: &str = "http";
 const SOURCE: &str = "source";
 pub const RUNTIME: &str = "runtime";
 const HALO_NODE: &str = "halo-node.toml";
-const OPERATOR: &str = "operator";
+const OWNER: &str = "owner";
 const NODE: &str = "node.toml";
 const COORDINATORS: &str = "coordinators.toml";
 const STAMP: &str = "contract";
@@ -28,6 +28,31 @@ const UNSTAMPED: Stamp = Stamp {
     contract: 9,
     from: 0,
 };
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HaloOwner {
+    Account(u64),
+    Key(Vec<u8>),
+}
+
+impl HaloOwner {
+    fn text(&self) -> String {
+        match self {
+            HaloOwner::Account(account) => format!("account {account}\n"),
+            HaloOwner::Key(key) => format!("key {}\n", hex::encode(key)),
+        }
+    }
+
+    fn read(text: &str) -> Result<HaloOwner> {
+        let refused = || Error::Setup(format!("{OWNER}: neither `account <number>` nor `key <hex>`"));
+        let (kind, value) = text.trim().split_once(' ').ok_or_else(refused)?;
+        match kind {
+            "account" => value.parse().map(HaloOwner::Account).map_err(|_| refused()),
+            "key" => hex::decode(value).map(HaloOwner::Key).map_err(|_| refused()),
+            _ => Err(refused()),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct Stamp {
@@ -53,7 +78,7 @@ impl Descriptor {
     }
 }
 
-const FOUNDER_HALO: &str = "halo";
+const HALO: &str = "halo";
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct HaloNode {
@@ -148,12 +173,12 @@ impl Workspace {
         self.key(IDENTITY)
     }
 
-    pub fn founder_halo(&self) -> Workspace {
-        Workspace::at(self.dir.join(FOUNDER_HALO)).node_keys_in(self.keys.join(FOUNDER_HALO))
+    pub fn halo(&self) -> Workspace {
+        Workspace::at(self.dir.join(HALO)).node_keys_in(self.keys.join(HALO))
     }
 
     pub fn halo_identity(&self, rng: impl CryptoRng) -> Result<ed25519::PrivateKey> {
-        let halo = self.founder_halo();
+        let halo = self.halo();
         let keys_elsewhere = self.keys != self.dir;
         if keys_elsewhere {
             return halo.identity();
@@ -189,7 +214,7 @@ impl Workspace {
     }
 
     pub fn waiting_setup_code(&self) -> Result<Option<node_seal::SetupCode>> {
-        let waits = !self.joined() && self.halo_node()?.is_none();
+        let waits = !self.joined();
         match waits {
             true => self.setup_code().map(Some),
             false => Ok(None),
@@ -315,22 +340,20 @@ impl Workspace {
         Ok(())
     }
 
-    pub fn operator(&self) -> Result<Option<Vec<u8>>> {
-        let path = self.dir.join(OPERATOR);
+    pub fn halo_owner(&self) -> Result<Option<HaloOwner>> {
+        let path = self.dir.join(OWNER);
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(Error::io(path.display(), error)),
         };
-        hex::decode(text.trim())
-            .map(Some)
-            .map_err(|error| Error::Setup(format!("{OPERATOR}: {error}")))
+        HaloOwner::read(&text).map(Some)
     }
 
-    pub fn set_operator(&self, key: &[u8]) -> Result<()> {
+    pub fn set_halo_owner(&self, owner: &HaloOwner) -> Result<()> {
         std::fs::create_dir_all(&self.dir).on(self.dir.display())?;
-        let path = self.dir.join(OPERATOR);
-        std::fs::write(&path, format!("{}\n", hex::encode(key))).on(path.display())?;
+        let path = self.dir.join(OWNER);
+        std::fs::write(&path, owner.text()).on(path.display())?;
         Ok(())
     }
 
@@ -556,7 +579,7 @@ mod tests {
             assert!(!home.path().join("halo").exists());
             assert!(!path.exists());
             let held = Workspace::at(keys.path())
-                .founder_halo()
+                .halo()
                 .create_identity(&mut context)
                 .unwrap();
             let read = deployed.halo_identity(&mut context).unwrap();
@@ -571,17 +594,30 @@ mod tests {
     }
 
     #[test]
-    fn the_founder_halo_lives_in_the_halo_folder_with_its_key_among_the_node_keys() {
+    fn the_node_halo_lives_in_the_halo_folder_with_its_key_among_the_node_keys() {
         let home = tempfile::tempdir().unwrap();
         let keys = tempfile::tempdir().unwrap();
         let halo = Workspace::at(home.path())
             .node_keys_in(keys.path())
-            .founder_halo();
+            .halo();
         assert_eq!(halo.dir(), home.path().join("halo"));
         commonware_runtime::deterministic::Runner::default().start(|mut context| async move {
             halo.create_identity(&mut context).unwrap();
             assert!(keys.path().join("halo").join("identity.key").exists());
         });
+    }
+
+    #[test]
+    fn the_halo_folder_keeps_the_owner_written_to_it_and_refuses_anything_else() {
+        let home = tempfile::tempdir().unwrap();
+        let halo = Workspace::at(home.path()).halo();
+        assert_eq!(halo.halo_owner().unwrap(), None);
+        for owner in [super::HaloOwner::Account(7), super::HaloOwner::Key(vec![4; 32])] {
+            halo.set_halo_owner(&owner).unwrap();
+            assert_eq!(halo.halo_owner().unwrap(), Some(owner));
+        }
+        std::fs::write(home.path().join("halo").join("owner"), "nobody\n").unwrap();
+        assert!(halo.halo_owner().is_err());
     }
 
     #[test]

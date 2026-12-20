@@ -8,7 +8,7 @@ const REQUEST_PATH: [&str; 29] = [
     "view.rs",
     "changes.rs",
     "pool.rs",
-    "founder_halo.rs",
+    "node_halo.rs",
     "relay.rs",
     "blocks.rs",
     "network.rs",

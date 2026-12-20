@@ -117,6 +117,7 @@ pub struct HaloConfig {
     pub egress_bytes_per_sec: Option<u64>,
     pub inbound_streams: NonZeroUsize,
     pub datagrams: NonZeroUsize,
+    pub own: crate::OwnHalo,
 }
 
 impl Default for HaloConfig {
@@ -126,6 +127,7 @@ impl Default for HaloConfig {
             egress_bytes_per_sec: None,
             inbound_streams: queues.inbound,
             datagrams: queues.datagrams,
+            own: crate::OwnHalo::On { owner: None },
         }
     }
 }
@@ -224,7 +226,7 @@ pub struct Running<E: Context> {
 enum Stop {
     Asked,
     Signalled,
-    FounderHaloEnded(String),
+    HaloEnded(String),
 }
 
 impl Stop {
@@ -232,7 +234,7 @@ impl Stop {
         match self {
             Stop::Asked => "shutdown",
             Stop::Signalled => "signal",
-            Stop::FounderHaloEnded(_) => "founder_halo",
+            Stop::HaloEnded(_) => "node_halo",
         }
     }
 }
@@ -251,8 +253,8 @@ impl<E: Context> Running<E> {
         let stop = tokio::select! {
             _ = down.wait_for(|down| *down) => Stop::Asked,
             () = signalled => Stop::Signalled,
-            why = crate::founder_halo::ended_serving(self.daemon.founder_halo.subscribe()) => {
-                Stop::FounderHaloEnded(why)
+            why = crate::node_halo::ended_serving(self.daemon.node_halo.subscribe()) => {
+                Stop::HaloEnded(why)
             }
         };
         self.close(stop).await
@@ -299,7 +301,7 @@ impl<E: Context> Running<E> {
             "the node stopped taking blocks and closed its state"
         );
         match stop {
-            Stop::FounderHaloEnded(why) => Err(Error::FounderHaloEnded(why)),
+            Stop::HaloEnded(why) => Err(Error::HaloEnded(why)),
             Stop::Asked | Stop::Signalled => Ok(()),
         }
     }
@@ -599,6 +601,7 @@ async fn start<E: Context>(
 ) -> Result<Running<E>> {
     let p2p = listeners.p2p.local_addr()?;
     let udp = listeners.halo.local_addr()?;
+    let own_halo = halo.own;
     let this = open_this_node(&context, workspace, &listeners, &load, cadence).await?;
     let tip = this.node.tip()?;
     let root = this.node.host().root()?;
@@ -802,9 +805,9 @@ async fn start<E: Context>(
         let mut founding = context.child("founding");
         crate::founder::Open::read(&context, workspace, rand_core::Rng::next_u64(&mut founding))?
     };
-    let founder_halo_start = crate::founder_halo::kept(workspace);
-    let founder_halo =
-        watch::Sender::new(crate::founder_halo::before_starting(&founder_halo_start));
+    let founder = founding_open.as_ref().map(|(_, record)| record.founder());
+    let node_halo_start = crate::node_halo::kept(&context, workspace, own_halo, founder);
+    let node_halo = watch::Sender::new(crate::node_halo::before_starting(&node_halo_start));
     let state_lane = crate::state_lane::Lane::bind(&halo, load.state_lane_backlog)?;
     let halo_lane = crate::halo::bind(&halo, load.halo_lane_backlog)?;
     let block_time = Duration::from_millis(descriptor.block_time_ms);
@@ -870,7 +873,7 @@ async fn start<E: Context>(
         founding: founding_open.as_ref().map(|(open, _)| open.clone()),
         mesh: transport::loopback(p2p),
         halo_self,
-        founder_halo,
+        node_halo,
         halo_lane,
         state_lane,
         solo: solo_handle,
@@ -999,17 +1002,17 @@ async fn start<E: Context>(
         let daemon = daemon.clone();
         move |_| crate::halo_self::dialing(daemon)
     });
-    let founding_halo = context.child("founder_halo").spawn({
+    let node_halo = context.child("node_halo").spawn({
         let daemon = daemon.clone();
         let node = halo_node::reachable_base(http);
-        move |_| crate::founder_halo::running(daemon, founder_halo_start, node, udp)
+        move |_| crate::node_halo::running(daemon, node_halo_start, node, udp)
     });
-    let mut tasks = vec![relayed, leading, dialing, founding_halo];
+    let mut tasks = vec![relayed, leading, dialing, node_halo];
     if let Some((open, record)) = founding_open {
         let base = halo_node::reachable_base(http);
         let network = descriptor.network.clone();
         let founding = context.child("founding");
-        let listing = daemon.founder_halo.subscribe();
+        let listing = daemon.node_halo.subscribe();
         tokio::spawn(open.run(founding, workspace.clone(), record, base, network, listing));
     }
     if let Some(driving) = driving {

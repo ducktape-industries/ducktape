@@ -6,6 +6,7 @@ use consensus::{Cadence, Timeouts};
 
 use crate::home::DescriptorChain as _;
 use crate::mesh;
+use crate::OwnHalo;
 use crate::run::{HaloConfig, Listen, LoadConfig};
 use crate::{Descriptor, Error, Result, Workspace};
 
@@ -42,7 +43,7 @@ impl Resolve for Settings {
                 live: self.live,
             },
             log: self.log.unwrap_or_else(|| DEFAULT_LOG.to_string()),
-            halo: halo_config(self.load),
+            halo: halo_config(self.load, OwnHalo::of(self.own_halo, self.halo_owner)),
             load: load_config(self.load),
             cadence,
             block_cpus: self.block_cpus,
@@ -62,12 +63,13 @@ impl NodeConfig {
     }
 }
 
-fn halo_config(load: LoadSettings) -> HaloConfig {
+fn halo_config(load: LoadSettings, own: OwnHalo) -> HaloConfig {
     let default = HaloConfig::default();
     HaloConfig {
         egress_bytes_per_sec: load.halo_egress.or(default.egress_bytes_per_sec),
         inbound_streams: load.halo_inbound_streams.unwrap_or(default.inbound_streams),
         datagrams: load.halo_datagrams.unwrap_or(default.datagrams),
+        own,
     }
 }
 

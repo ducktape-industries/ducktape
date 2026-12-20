@@ -26,7 +26,7 @@ pub use logs::{Logs, RING};
 pub use signal::signalled;
 pub use sockets::settle_sockets;
 pub use web::{Page, Pairing, Placement, Web};
-pub use workspace::{Descriptor, HaloNode, RUNTIME, Stamp, Workspace};
+pub use workspace::{Descriptor, HaloNode, HaloOwner, RUNTIME, Stamp, Workspace};
 
 pub fn cors() -> tower_http::cors::CorsLayer {
     use tower_http::cors::{Any, CorsLayer};

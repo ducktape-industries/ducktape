@@ -70,6 +70,8 @@ fn every_key() -> Settings {
         live: Some(socket(9300)),
         log: Some("debug".into()),
         block_cpus: Some(CpuList::parse("0-5").unwrap()),
+        own_halo: None,
+        halo_owner: None,
         load: LoadSettings {
             halo_egress: Some(1_000_000),
             halo_inbound_streams: Some(count(32)),
@@ -191,6 +193,7 @@ fn file_only_settings_reach_the_config() {
             egress_bytes_per_sec: Some(1_000_000),
             inbound_streams: count(32),
             datagrams: count(128),
+            own: crate::OwnHalo::On { owner: None },
         }
     );
     assert_eq!(

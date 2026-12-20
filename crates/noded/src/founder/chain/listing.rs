@@ -1,15 +1,15 @@
 use super::*;
-use crate::founder_halo::{FounderHalo, answered};
+use crate::node_halo::{NodeHalo, answered};
 
 #[tokio::test]
 async fn only_a_confirmed_listing_releases_the_procedure_and_the_http_reader() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = Workspace::at(dir.path());
-    let home = workspace.founder_halo();
+    let home = workspace.halo();
     std::fs::create_dir_all(home.keys_dir()).unwrap();
     std::fs::write(home.keys_dir().join("identity.key"), hex::encode([3; 32])).unwrap();
     let validator = PrivateKey::from_seed(1);
-    let (listing, receiver) = watch::channel(FounderHalo::Unlisted);
+    let (listing, receiver) = watch::channel(NodeHalo::Unlisted);
     let opening = genesis_of(&workspace, &validator, receiver.clone());
     tokio::pin!(opening);
     assert!(futures::poll!(&mut opening).is_pending());
@@ -17,7 +17,7 @@ async fn only_a_confirmed_listing_releases_the_procedure_and_the_http_reader() {
     tokio::pin!(http);
     assert!(futures::poll!(&mut http).is_pending());
     assert!(futures::poll!(&mut opening).is_pending());
-    listing.send_replace(FounderHalo::Listed);
+    listing.send_replace(NodeHalo::Listed);
     let genesis = opening.await.unwrap();
     assert_eq!(genesis.node, validator.public_key().as_ref());
     assert_eq!(genesis.halo, home.identity().unwrap().public_key().as_ref());
@@ -27,17 +27,19 @@ async fn only_a_confirmed_listing_releases_the_procedure_and_the_http_reader() {
 }
 
 #[tokio::test]
-async fn failure_or_loss_of_the_companion_does_not_mint_another_recipient() {
+async fn failure_or_loss_of_the_node_halo_stops_founding_without_minting_a_recipient() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = Workspace::at(dir.path());
     let validator = PrivateKey::from_seed(1);
     for failure in [
-        Some(FounderHalo::Unkeyed),
-        Some(FounderHalo::Stopped("bind failed".into())),
-        Some(FounderHalo::Ended("lost".into())),
+        Some(NodeHalo::Off),
+        Some(NodeHalo::Unkeyed),
+        Some(NodeHalo::Unowned),
+        Some(NodeHalo::Stopped("bind failed".into())),
+        Some(NodeHalo::Ended("lost".into())),
         None,
     ] {
-        let (listing, receiver) = watch::channel(FounderHalo::Unlisted);
+        let (listing, receiver) = watch::channel(NodeHalo::Unlisted);
         let opening = genesis_of(&workspace, &validator, receiver.clone());
         tokio::pin!(opening);
         assert!(futures::poll!(&mut opening).is_pending());
@@ -53,7 +55,7 @@ async fn failure_or_loss_of_the_companion_does_not_mint_another_recipient() {
             (StatusCode::SERVICE_UNAVAILABLE, why)
         );
         assert!(matches!(
-            workspace.founder_halo().identity(),
+            workspace.halo().identity(),
             Err(node_home::Error::NoKey(_))
         ));
     }

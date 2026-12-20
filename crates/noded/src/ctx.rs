@@ -341,13 +341,8 @@ impl<E: Context> Ctx<E> {
         self.daemon.shutdown.send_replace(true);
     }
 
-    pub(crate) fn operates(&self, signer: &[u8]) -> node_home::Result<bool> {
-        let own = signer == self.daemon.identity.as_slice();
-        if own {
-            return Ok(true);
-        }
-        let operator = node_home::Workspace::at(self.daemon.dir.clone()).operator()?;
-        Ok(operator.as_deref() == Some(signer))
+    pub(crate) fn signs_as_node(&self, signer: &[u8]) -> bool {
+        signer == self.daemon.identity.as_slice()
     }
 
     pub(crate) async fn metrics(self) -> Result<String> {
@@ -419,10 +414,8 @@ impl<E: Context> Ctx<E> {
         self.daemon.halo_self.borrow().clone()
     }
 
-    pub(crate) fn founder_halo(
-        &self,
-    ) -> tokio::sync::watch::Receiver<crate::founder_halo::FounderHalo> {
-        self.daemon.founder_halo.subscribe()
+    pub(crate) fn node_halo(&self) -> tokio::sync::watch::Receiver<crate::node_halo::NodeHalo> {
+        self.daemon.node_halo.subscribe()
     }
 }
 

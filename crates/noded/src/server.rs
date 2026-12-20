@@ -1796,7 +1796,7 @@ async fn admin<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<()> {
 }
 
 async fn consent<E: Context>(ctx: Ctx<E>, Whole(body): Whole) -> Reply<Consented> {
-    let signed = operator_signed(&ctx, &body, crate::wire::CONSENT, "a consent ask");
+    let signed = node_signed(&ctx, &body, crate::wire::CONSENT, "a consent ask");
     let payload = match signed {
         Ok(payload) => payload,
         Err(reply) => return reply,
@@ -1831,7 +1831,7 @@ pub(crate) fn consented(
     }
 }
 
-fn operator_signed<E: Context, T>(
+fn node_signed<E: Context, T>(
     ctx: &Ctx<E>,
     body: &[u8],
     target: &str,
@@ -1848,19 +1848,11 @@ fn operator_signed<E: Context, T>(
             format!("{what} is addressed to {target}"),
         )));
     }
-    let operates = match ctx.operates(&submission.signer) {
-        Ok(operates) => operates,
-        Err(error) => {
-            return Err(Reply::Refused(Refusal::new(
-                reason::CORRUPT,
-                format!("the workspace's operator does not read: {error}"),
-            )));
-        }
-    };
-    if !operates {
+    let own = ctx.signs_as_node(&submission.signer);
+    if !own {
         return Err(Reply::Refused(Refusal::new(
             reason::UNAUTHORIZED,
-            format!("{what} is signed by the node's own key or its operator's"),
+            format!("{what} is signed by the node's own key"),
         )));
     }
     let fresh = match ctx.view().source().fresh(&submission) {
@@ -2035,7 +2027,7 @@ async fn halo_self<E: Context>(ctx: Ctx<E>) -> Reply<crate::wire::HaloSelf> {
 }
 
 async fn listed<E: Context>(ctx: Ctx<E>) -> (axum::http::StatusCode, String) {
-    crate::founder_halo::answered(ctx.founder_halo()).await
+    crate::node_halo::answered(ctx.node_halo()).await
 }
 
 async fn lane_call<E: Context>(

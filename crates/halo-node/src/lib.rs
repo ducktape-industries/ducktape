@@ -16,7 +16,7 @@ use abi::role::halo::Capability;
 use axum::Router;
 use node_home::{HaloNode, Workspace};
 
-pub use join::{LocalMember, joined};
+pub use join::LocalMember;
 pub use light::{LightNode, Seek, Sought};
 
 pub const LISTED: &str = node_client::wire::route::LISTED;
