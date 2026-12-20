@@ -12,8 +12,8 @@ use bytes::Bytes;
 use futures::{SinkExt as _, StreamExt as _};
 use halo::{Class, Pacer};
 use live_wire::{
-    Alias, CONTROL_BYTES, Control, DatagramHeader, Ending, GroupHeader, IDLE, KEEP_ALIVE,
-    MAX_STREAM_OBJECT, Priority, WS_MESSAGE, WsFrame,
+    Alias, Control, DatagramHeader, Ending, GroupHeader, IDLE, KEEP_ALIVE, MAX_STREAM_OBJECT,
+    Priority, WS_MESSAGE, WsFrame,
 };
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::futures::Notified;
@@ -424,16 +424,21 @@ impl Link {
 
 async fn read_control(recv: &mut quinn::RecvStream) -> Result<Option<Control>, ()> {
     let len = match recv.read_u32_le().await {
-        Ok(len) => len,
+        Ok(len) => len as usize,
         Err(_) => return Ok(None),
     };
-    let fits = len <= CONTROL_BYTES;
-    if !fits {
+    let within_one_message = len <= WS_MESSAGE;
+    if !within_one_message {
         return Err(());
     }
-    let mut bytes = vec![0u8; len as usize];
+    let mut bytes = vec![0u8; len];
     recv.read_exact(&mut bytes).await.map_err(|_| ())?;
-    abi::decode(&bytes).map(Some).map_err(|_| ())
+    let control: Control = abi::decode(&bytes).map_err(|_| ())?;
+    let fits = len <= control.most_encoded_bytes();
+    match fits {
+        true => Ok(Some(control)),
+        false => Err(()),
+    }
 }
 
 async fn quic_control_reading(mut recv: quinn::RecvStream, inbound: mpsc::Sender<Inbound>) {
@@ -754,15 +759,15 @@ async fn ws_reading(mut stream: WsStream, inbound: mpsc::Sender<Inbound>) {
     let _ = inbound.send(Inbound::Closed).await;
 }
 
-/// The caps QUIC's framing enforces, enforced on the websocket's: a control message within
-/// `CONTROL_BYTES`, an object within `MAX_STREAM_OBJECT`.
+/// The caps QUIC's framing enforces, enforced on the websocket's: a control message within its
+/// `Control::most_encoded_bytes`, an object within `MAX_STREAM_OBJECT`.
 fn ws_arrived(bytes: Bytes, counting: &mut HashMap<(Alias, u64), u32>) -> Vec<Inbound> {
     let Ok(frame) = abi::decode::<WsFrame>(&bytes) else {
         return vec![Inbound::Garbled];
     };
     match frame {
         WsFrame::Control(control) => {
-            let fits = bytes.len() <= CONTROL_BYTES as usize;
+            let fits = bytes.len() <= control.most_encoded_bytes();
             match fits {
                 true => vec![Inbound::Control(control)],
                 false => vec![Inbound::Garbled],
@@ -1216,7 +1221,7 @@ mod tests {
         let mut counting = HashMap::new();
         let control = WsFrame::Control(Control::Watch {
             request: 1,
-            namespace: "n".repeat(CONTROL_BYTES as usize),
+            namespace: "n".repeat(live_wire::CONTROL_BYTES as usize),
         });
         assert!(matches!(
             ws_arrived(abi::encode(&control).into(), &mut counting).as_slice(),

@@ -769,6 +769,57 @@ fn a_seated_key_is_welcomed_as_its_account_and_a_bad_proof_or_an_unseated_key_is
 }
 
 #[test]
+fn a_key_of_the_largest_scheme_is_welcomed_over_quic_and_over_the_websocket() {
+    runtime::Runner::default().start(|context| async move {
+        let ledger = Arc::new(Ledger::default());
+        let signer = mldsa::SigningKey::from_seed(&[5; mldsa::SEED_LEN]);
+        let key = signer.public_key();
+        ledger.accounts.lock().unwrap().insert(key.clone(), 44);
+        let node = node(context, 1, ledger);
+        let hello = Control::Hello(Hello {
+            chain: GENESIS,
+            scheme: Scheme::MlDsa65,
+            key: key.clone(),
+        });
+        let proof_of = |nonce: [u8; 32]| {
+            let preimage = proof_preimage(&GENESIS, node.key.as_ref(), &nonce, &key);
+            Control::Proof(Proof {
+                signature: signer.sign(NAMESPACE, &preimage),
+            })
+        };
+
+        let mut quic = Client::dial(&node).await;
+        quic.send(hello.clone()).await;
+        let Control::Challenge(Challenge { nonce }) = quic.recv().await else {
+            panic!("the node challenges the hello");
+        };
+        quic.send(proof_of(nonce)).await;
+        assert_eq!(
+            quic.recv().await,
+            Control::Welcome(Welcome {
+                account: 44,
+                datagrams: true
+            })
+        );
+
+        let at = ws_door(node.relay.clone()).await;
+        let mut ws = WsClient::dial(at).await;
+        ws.send(WsFrame::Control(hello)).await;
+        let Control::Challenge(Challenge { nonce }) = ws.control().await else {
+            panic!("the node challenges the hello");
+        };
+        ws.send(WsFrame::Control(proof_of(nonce))).await;
+        assert_eq!(
+            ws.control().await,
+            Control::Welcome(Welcome {
+                account: 44,
+                datagrams: false
+            })
+        );
+    });
+}
+
+#[test]
 fn a_session_proven_after_the_node_began_to_go_away_hears_it_too() {
     runtime::Runner::default().start(|context| async move {
         let ledger = Arc::new(Ledger::default());

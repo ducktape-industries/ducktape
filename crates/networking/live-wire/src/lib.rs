@@ -20,7 +20,7 @@ pub const NAMESPACE: &[u8] = b"ducktape:live";
 
 /// One object on a group stream.
 pub const MAX_STREAM_OBJECT: usize = 64 << 10;
-/// One control message's cap: a namespace, a track name and the fixed fields fit in it.
+/// A request's cap: a namespace, a track name and the fixed fields fit in it.
 pub const CONTROL_BYTES: u32 = 1 << 10;
 /// One websocket message's cap: a slice of a group (one or more objects) or a control message,
 /// with its framing.
@@ -205,6 +205,31 @@ pub enum Control {
     GoAway {
         in_ms: u32,
     },
+}
+
+impl Control {
+    pub fn most_encoded_bytes(&self) -> usize {
+        match self {
+            Control::Hello(_) | Control::Proof(_) => WS_MESSAGE,
+            Control::Challenge(_)
+            | Control::Welcome(_)
+            | Control::Publish { .. }
+            | Control::Unpublish { .. }
+            | Control::Subscribe { .. }
+            | Control::Unsubscribe { .. }
+            | Control::Watch { .. }
+            | Control::Unwatch { .. }
+            | Control::Published { .. }
+            | Control::Subscribed { .. }
+            | Control::Subscribers { .. }
+            | Control::Watching { .. }
+            | Control::Announce { .. }
+            | Control::Ended { .. }
+            | Control::Refused { .. }
+            | Control::Waiting { .. }
+            | Control::GoAway { .. } => CONTROL_BYTES as usize,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -416,5 +441,28 @@ mod tests {
         };
         assert_eq!(abi::encode(&group).len(), GroupHeader::LEN);
         assert_eq!(abi::encode(&datagram).len(), DatagramHeader::LEN);
+    }
+
+    #[test]
+    fn a_handshake_message_takes_its_schemes_bytes_and_a_request_only_its_names() {
+        let scheme_bytes = vec![0; 2 * CONTROL_BYTES as usize];
+        let hello = Control::Hello(Hello {
+            chain: [0; 32],
+            scheme: Scheme::MlDsa65,
+            key: scheme_bytes.clone(),
+        });
+        let proof = Control::Proof(Proof {
+            signature: scheme_bytes,
+        });
+        for control in [hello, proof] {
+            let framed = abi::encode(&WsFrame::Control(control.clone()));
+            assert!(framed.len() > CONTROL_BYTES as usize);
+            assert!(framed.len() <= control.most_encoded_bytes());
+        }
+        let watch = Control::Watch {
+            request: 1,
+            namespace: "n".repeat(CONTROL_BYTES as usize),
+        };
+        assert!(abi::encode(&watch).len() > watch.most_encoded_bytes());
     }
 }

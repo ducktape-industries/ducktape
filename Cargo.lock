@@ -4091,6 +4091,7 @@ dependencies = [
  "keyscheme",
  "light",
  "live-wire",
+ "mldsa",
  "model-wire",
  "node",
  "node-client",

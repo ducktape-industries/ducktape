@@ -84,6 +84,7 @@ fixture-awaiter = { path = "../kernel/fixtures/awaiter" }
 egress-contract = { workspace = true }
 fixture-probe = { path = "../kernel/fixtures/probe" }
 fixture-wasm = { workspace = true }
+mldsa = { workspace = true, features = ["signer"] }
 noded = { path = ".", features = ["testkit"] }
 store = { workspace = true }
 tempfile = { workspace = true }
