@@ -1,6 +1,6 @@
 //! The verbs a halo runs its own program image with, answered before the program that hosts the
 //! halo reads its own command line: git's duck remote for a placed run, a run's keeper, a confined
-//! command, a cgroup's entry, a confined file call and a placed run's `ducktape` asks.
+//! command, a cgroup's entry, a delegated scope's lead, a confined file call and a run's asks.
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -28,6 +28,14 @@ struct Confine {
 
 #[cfg(target_os = "linux")]
 #[derive(Parser)]
+#[command(name = "halo lead")]
+struct Lead {
+    #[arg(last = true, required = true)]
+    command: Vec<OsString>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Parser)]
 #[command(name = "halo enter")]
 struct Enter {
     #[arg(long)]
@@ -41,6 +49,7 @@ struct Enter {
 const CONFINE: &str = "confine";
 #[cfg(target_os = "linux")]
 const ENTER: &str = "enter";
+pub(crate) const LEAD: &str = "lead";
 
 pub fn child_verb() -> Option<ExitCode> {
     if let Some(code) = git_remote_duck::helped() {
@@ -55,6 +64,8 @@ pub fn child_verb() -> Option<ExitCode> {
         CONFINE => confined(Confine::parse_from(std::env::args_os().skip(1))),
         #[cfg(target_os = "linux")]
         ENTER => entered(Enter::parse_from(std::env::args_os().skip(1))),
+        #[cfg(target_os = "linux")]
+        LEAD => crate::lead(Lead::parse_from(std::env::args_os().skip(1)).command),
         crate::FILE_CHILD => crate::answer_confined(),
         _ => return None,
     };
@@ -124,6 +135,26 @@ mod tests {
             .collect();
         assert_eq!(words, line[6..]);
         assert_eq!(asked.procs, PathBuf::from("/c/runs/cgroup.procs"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn lead_hands_on_every_word_after_its_split_the_line_the_process_was_started_with() {
+        let line = [
+            "lead",
+            "--",
+            "/home/kim/.ducktape/bin/ducktape",
+            "--workspace",
+            "/home/kim/.ducktape/w",
+            "run",
+        ];
+        let asked = Lead::parse_from(line);
+        let words: Vec<&str> = asked
+            .command
+            .iter()
+            .filter_map(|word| word.to_str())
+            .collect();
+        assert_eq!(words, line[2..]);
     }
 
     #[test]

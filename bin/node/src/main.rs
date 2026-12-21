@@ -1138,6 +1138,7 @@ fn execute(cli: Cli) -> Result<(), String> {
             })
         }
         Verb::Run(args) => {
+            halo_node::delegated()?;
             let handed = handed_sockets()?;
             let hold = match handed.hold {
                 Some(hold) => workspace.handed_hold(hold),

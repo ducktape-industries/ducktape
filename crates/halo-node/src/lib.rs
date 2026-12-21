@@ -22,7 +22,7 @@ pub use light::{LightNode, Seek, Sought};
 
 pub const LISTED: &str = node_client::wire::route::LISTED;
 pub use placed::{
-    Captured, Desktop, FILE_CHILD, KEEP, answer_confined, confine, enter, keep,
+    Captured, Desktop, FILE_CHILD, KEEP, answer_confined, confine, delegated, enter, keep, lead,
 };
 pub use tunnel::Tunnel;
 pub use verb::child_verb;

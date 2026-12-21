@@ -470,7 +470,9 @@ and hands both to the node the way systemd hands a socket: `LISTEN_PID` names
 the node, `LISTEN_FDS` counts the descriptors from 3 on and `LISTEN_FDNAMES`
 names them `http:hold`. A node takes descriptor 3 as its HTTP socket whatever
 its name, and the one named `hold` as its hold; handed none, it takes the hold
-itself. Start prints one line of JSON: `address`, `setup_code` and `workspace`
+itself. On Linux a node started so first moves itself, as the same process,
+into a cgroup the user's systemd delegates to it (see the halo's cgroups below),
+so `LISTEN_PID` still names it. Start prints one line of JSON: `address`, `setup_code` and `workspace`
 as install does, `pid`, and `started`, false when a node already runs there.
 `ducktape stop` sends that node SIGTERM and waits until it lets the hold go, and
 `ducktape watch` waits until no process keeps the workspace. Both print how the
@@ -917,10 +919,12 @@ with `RunBy::Host`: it stops the halo by the host's `stop`, a first join through
 address there in place of stdout, and its own log takes the halo's lines. Either
 way the run records how it ended in its workspace's hold. Whatever program hosts
 a halo answers first, through `halo_node::child_verb`, the verbs the halo starts
-its own program with (`keep`, `confine`, `enter`, the confined file call, git's
+its own program with (`keep`, `confine`, `enter`, `lead`, the confined file call, git's
 duck remote, and a placed run's `ducktape` asks, told apart from the host's own
 `ducktape` by the asks folder the run's environment names): the `halo` and
-`ducktape` binaries do, and so must any other host. Each release
+`ducktape` binaries do, and so must any other host. A host that serves calls
+`halo_node::delegated` before it takes the sockets it was handed, so on Linux it
+runs in a cgroup delegated to it however it was started (below). Each release
 publishes it beside `ducktape` as `halo-<platform>` (ops/README.md § A ducktape
 release). It needs no valset row. `halo` reads the chain id, the peers to reach
 the network through and its `owner` (the account that owns it and alone places
@@ -1655,24 +1659,35 @@ The host tells the guest `Placing`, `Running` and `Keeping` as
 the run moves; a stop from the guest ends the running step's whole process
 group.
 
-On Linux the halo and its runs live in sibling cgroups of the one its service
-delegates to it (`Delegate=yes`, which `halo install` writes). The service
-starts the halo in the `halo` leaf of that cgroup (`DelegateSubgroup=halo`,
-which `halo install` writes too), so its cgroup never holds a process of its
-own and a new halo always has its leaf to start in, even while the keepers of
-an earlier one still run in `runs` after a restart or a crash. As the halo
-starts it makes `runs` beside its leaf, turns the memory controller on for both
-and writes `max` to `halo/memory.min`; `runs` has no limit. A halo started
-anywhere but its service's `halo` leaf runs no confined work, and says so. A cgroup's protection is bounded by
+On Linux the halo and its runs live in sibling cgroups of one delegated to it.
+Installed as a service, that is its service's (`Delegate=yes`, which
+`halo install` writes), and the service starts the halo in the `halo` leaf of
+that cgroup (`DelegateSubgroup=halo`, which `halo install` writes too), so its
+cgroup never holds a process of its own and a new halo always has its leaf to
+start in, even while the keepers of an earlier one still run in `runs` after a
+restart or a crash. Started any other way (`ducktape start`, the app, a shell),
+a node or halo that serves finds itself outside a `halo` leaf, and
+`halo_node::delegated` asks the user's systemd for a scope with its cgroup
+delegated (`systemd-run --user --scope --collect -p Delegate=yes`, tried once
+with `true` first). systemd-run runs the process's own image again as the same
+process, so its pid, descriptors and environment stay, under `lead`, which makes
+the scope's `halo` leaf, moves into it and runs the line the process was started
+with; there `delegated` finds the leaf and returns. A scope, like a `--user`
+service, lives as long as the user's systemd, which ends with the user's last
+session unless lingering is on. Where the user's systemd gives no such scope
+(none runs, or it may not take the process), the process runs where it started.
+As the halo starts it makes `runs` beside its leaf, turns the memory controller
+on for both and writes `max` to `halo/memory.min`; `runs` has no limit. A halo
+that starts outside a `halo` leaf runs no confined work, and says so. A cgroup's protection is bounded by
 every ancestor's `memory.min`, so `halo/memory.min` holds only where the host
 protects the unit too: a system unit with `MemoryMin=infinity` in a slice that
 also carries `MemoryMin=infinity` (every slice up to the root). There the
 kernel never reclaims what the halo uses. A `--user` unit, as `halo install`
-writes, sits under `user.slice` and `user@<uid>.service`, which only root
+writes, or a scope of the user's systemd, sits under `user.slice` and `user@<uid>.service`, which only root
 protects: the halo still splits from its runs and the kernel still kills a run
 first, but reclaim under memory pressure reaches the halo as it reaches its
-runs. A computer whose service delegates the halo no cgroup runs no confined
-work, and says so. Every keeper, of a run or of a command a program starts,
+runs. A computer that delegates the halo no cgroup runs no confined work, and
+says so. Every keeper, of a run or of a command a program starts,
 starts under `halo enter`, which moves itself into `runs` and writes 1000, the
 kernel's highest, to its `oom_score_adj` before it execs the keeper, so the
 keeper and every process it starts (pasta or bubblewrap, or a shell's command)

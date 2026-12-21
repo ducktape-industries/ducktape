@@ -141,6 +141,10 @@ fn execute(cli: Cli) -> Result<(), Ended> {
         Some(dir) => dir,
         None => ducktape_home::root().map_err(said)?,
     };
+    let serves = cli.verb.is_none();
+    if serves {
+        halo_node::delegated()?;
+    }
     let workspace = Workspace::at(dir);
     let flags = Settings {
         http: cli.http,

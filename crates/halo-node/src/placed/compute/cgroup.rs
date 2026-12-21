@@ -1,8 +1,12 @@
-//! The halo and its runs in sibling cgroups of the one its service delegates to it: the halo's leaf
-//! keeps all it uses out of reclaim, the runs' leaf has no limit, and a run enters its leaf, marked
-//! the first the kernel takes when memory runs out, before anything of it starts.
+//! The halo and its runs in sibling cgroups of one delegated to it, by its service or by a scope
+//! of the user's systemd: the halo's leaf keeps all it uses out of reclaim, the runs' leaf has no
+//! limit, and a run enters its leaf marked the first the kernel takes when memory runs out.
 use std::ffi::OsString;
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use crate::verb::LEAD;
 
 const MOUNT: &str = "/sys/fs/cgroup";
 const OWN: &str = "/proc/self/cgroup";
@@ -11,7 +15,17 @@ const OOM_SCORE_ADJ_MAX: &str = "1000";
 const HALO: &str = "halo";
 const RUNS: &str = "runs";
 const PROCS: &str = "cgroup.procs";
-const DELEGATE: &str = "its service needs Delegate=yes and DelegateSubgroup=halo";
+const DELEGATE: &str = "start it where systemd's user manager runs, or as its service with \
+                        Delegate=yes and DelegateSubgroup=halo";
+const SYSTEMD_RUN: &str = "systemd-run";
+const DELEGATED_SCOPE: [&str; 6] = [
+    "--user",
+    "--scope",
+    "--quiet",
+    "--collect",
+    "-p",
+    "Delegate=yes",
+];
 
 pub(crate) fn own(listed: &str) -> Result<PathBuf, String> {
     let path = listed
@@ -25,6 +39,10 @@ fn at(mount: &Path, own: &Path) -> PathBuf {
     mount.join(own.strip_prefix("/").unwrap_or(own))
 }
 
+fn in_halo_leaf(own: &Path) -> bool {
+    own.file_name().is_some_and(|name| name == HALO)
+}
+
 fn written(path: &Path, text: &str) -> Result<(), String> {
     std::fs::write(path, text).map_err(|error| {
         format!(
@@ -34,24 +52,28 @@ fn written(path: &Path, text: &str) -> Result<(), String> {
     })
 }
 
+fn made(cgroup: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(cgroup).map_err(|error| {
+        format!(
+            "the halo makes no cgroup {}: {error}; {DELEGATE}",
+            cgroup.display()
+        )
+    })
+}
+
 pub(crate) fn split(mount: &Path, own: &Path) -> Result<PathBuf, String> {
     let halo = at(mount, own);
-    let delegated = match (own.file_name(), halo.parent()) {
-        (Some(name), Some(delegated)) if name == HALO => delegated.to_path_buf(),
+    let delegated = match (in_halo_leaf(own), halo.parent()) {
+        (true, Some(delegated)) => delegated.to_path_buf(),
         _ => {
             return Err(format!(
-                "the halo started in {}, not in its service's {HALO} leaf; {DELEGATE}",
+                "the halo started in {}, not in a {HALO} leaf; {DELEGATE}",
                 own.display()
             ));
         }
     };
     let runs = delegated.join(RUNS);
-    std::fs::create_dir_all(&runs).map_err(|error| {
-        format!(
-            "the halo makes no cgroup {}: {error}; {DELEGATE}",
-            runs.display()
-        )
-    })?;
+    made(&runs)?;
     written(&delegated.join("cgroup.subtree_control"), "+memory")?;
     written(&halo.join("memory.min"), "max")?;
     Ok(runs.join(PROCS))
@@ -60,6 +82,74 @@ pub(crate) fn split(mount: &Path, own: &Path) -> Result<PathBuf, String> {
 pub(crate) fn split_here() -> Result<PathBuf, String> {
     let listed = std::fs::read_to_string(OWN).map_err(|error| format!("{OWN}: {error}"))?;
     split(Path::new(MOUNT), &own(&listed)?)
+}
+
+fn delegated_scope(image: &Path, line: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
+    let mut words: Vec<OsString> = DELEGATED_SCOPE.into_iter().map(OsString::from).collect();
+    words.extend([
+        OsString::from("--"),
+        image.into(),
+        LEAD.into(),
+        "--".into(),
+        image.into(),
+    ]);
+    words.extend(line);
+    words
+}
+
+fn user_manager_delegates_a_scope() -> bool {
+    Command::new(SYSTEMD_RUN)
+        .args(DELEGATED_SCOPE)
+        .arg("true")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+pub fn delegated() -> Result<(), String> {
+    let linux = cfg!(target_os = "linux");
+    if !linux {
+        return Ok(());
+    }
+    let Ok(listed) = std::fs::read_to_string(OWN) else {
+        return Ok(());
+    };
+    let Ok(own) = own(&listed) else {
+        return Ok(());
+    };
+    if in_halo_leaf(&own) {
+        return Ok(());
+    }
+    if !user_manager_delegates_a_scope() {
+        return Ok(());
+    }
+    let image = std::env::current_exe()
+        .map_err(|error| format!("this program does not find its own image: {error}"))?;
+    let error = Command::new(SYSTEMD_RUN)
+        .args(delegated_scope(&image, std::env::args_os().skip(1)))
+        .exec();
+    Err(format!("{SYSTEMD_RUN} does not start: {error}"))
+}
+
+fn led(mount: &Path, own: &Path) -> Result<PathBuf, String> {
+    let leaf = at(mount, own).join(HALO);
+    made(&leaf)?;
+    let procs = leaf.join(PROCS);
+    written(&procs, &std::process::id().to_string())?;
+    Ok(procs)
+}
+
+pub fn lead(command: Vec<OsString>) -> Result<(), String> {
+    let (program, args) = command.split_first().ok_or("lead names no command")?;
+    let listed = std::fs::read_to_string(OWN).map_err(|error| format!("{OWN}: {error}"))?;
+    led(Path::new(MOUNT), &own(&listed)?)?;
+    let error = Command::new(program).args(args).exec();
+    Err(format!(
+        "{} does not start: {error}",
+        program.to_string_lossy()
+    ))
 }
 
 pub(crate) fn entered(procs: &Path, oom: &Path) -> Result<(), String> {
@@ -73,10 +163,9 @@ pub(crate) fn entered(procs: &Path, oom: &Path) -> Result<(), String> {
 }
 
 pub fn enter(procs: PathBuf, oom: PathBuf, command: Vec<OsString>) -> Result<(), String> {
-    use std::os::unix::process::CommandExt as _;
     let (program, args) = command.split_first().ok_or("enter names no command")?;
     entered(&procs, &oom)?;
-    let error = std::process::Command::new(program).args(args).exec();
+    let error = Command::new(program).args(args).exec();
     Err(format!(
         "{} does not start: {error}",
         program.to_string_lossy()
@@ -135,6 +224,55 @@ mod tests {
         let refused = split(mount.path(), own).unwrap_err();
         assert!(refused.contains(DELEGATE), "{refused}");
         assert_eq!(std::fs::read_dir(&unit).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_process_the_user_manager_scopes_leads_itself_into_the_leaf_its_halo_splits() {
+        let mount = tempfile::tempdir().unwrap();
+        let scope = Path::new("/user.slice/user-1000.slice/user@1000.service/run-u7.scope");
+        std::fs::create_dir_all(at(mount.path(), scope)).unwrap();
+        assert!(!in_halo_leaf(scope));
+        let procs = led(mount.path(), scope).unwrap();
+        assert_eq!(read(&procs), std::process::id().to_string());
+        let leaf = scope.join(HALO);
+        assert!(in_halo_leaf(&leaf));
+        let runs = split(mount.path(), &leaf).unwrap();
+        assert_eq!(runs, at(mount.path(), scope).join(RUNS).join(PROCS));
+    }
+
+    #[test]
+    fn a_process_whose_scope_is_not_delegated_to_it_is_told_where_to_start() {
+        let mount = tempfile::tempdir().unwrap();
+        let scope = Path::new("/user.slice/user-1000.slice/session-3.scope");
+        std::fs::write(mount.path().join("user.slice"), "").unwrap();
+        let refused = led(mount.path(), scope).unwrap_err();
+        assert!(refused.contains(DELEGATE), "{refused}");
+    }
+
+    #[test]
+    fn a_scoped_start_runs_the_same_image_through_lead_with_every_word_it_was_started_with() {
+        let image = Path::new("/home/kim/.ducktape/bin/ducktape");
+        let line = ["--workspace", "/home/kim/.ducktape/w", "run"].map(OsString::from);
+        let words = delegated_scope(image, line);
+        let expected: Vec<OsString> = [
+            "--user",
+            "--scope",
+            "--quiet",
+            "--collect",
+            "-p",
+            "Delegate=yes",
+            "--",
+            "/home/kim/.ducktape/bin/ducktape",
+            "lead",
+            "--",
+            "/home/kim/.ducktape/bin/ducktape",
+            "--workspace",
+            "/home/kim/.ducktape/w",
+            "run",
+        ]
+        .map(OsString::from)
+        .into();
+        assert_eq!(words, expected);
     }
 
     #[test]
