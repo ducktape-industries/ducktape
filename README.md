@@ -904,7 +904,8 @@ endpoint to its network, the one end its runner starts it again on, and 1 on
 any other. On stdout it says `key <hex>` (its node key) and then `http <url>`
 (the address it serves), a line each, for whatever runs it. A program may run
 a halo in its own process instead, through the same `halo_node::process::run`
-with `RunBy::Host`: it stops the halo by the host's `stop`, hears its key and
+with `RunBy::Host`: it stops the halo by the host's `stop`, a first join through
+`Bootstrap::join` included, hears its key and
 address there in place of stdout, and its own log takes the halo's lines. Either
 way the run records how it ended in its workspace's hold. Whatever program hosts
 a halo answers first, through `halo_node::child_verb`, the verbs the halo starts

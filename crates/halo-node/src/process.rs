@@ -16,6 +16,7 @@ pub struct Bootstrap {
     pub peers: Option<Vec<String>>,
     pub chain_id: Option<String>,
     pub owner: Option<u64>,
+    pub join: Option<String>,
 }
 
 impl Bootstrap {
@@ -86,22 +87,52 @@ impl From<crate::Error> for Ended {
     }
 }
 
-/// Whom a halo run answers to: what stops it, who hears that it serves, and whose log takes its lines.
+/// Whom a halo run answers to: what stops it, joining included, who hears that it serves, and whose
+/// log takes its lines.
 pub enum RunBy {
     /// A process of its own: SIGTERM or SIGINT stops it, it says `key <hex>` and `http <url>` on
     /// stdout, and it installs the log it writes to stderr.
     Process,
     /// A program that runs it in its own process: its log takes the halo's lines.
     Host {
-        /// Stops the run once it is sent or its sender is gone.
+        /// Stops the run, a join through `Bootstrap::join` included, once it is sent or its sender
+        /// is gone.
         stop: oneshot::Receiver<()>,
         /// Hears the halo's node key (hex) and the address it serves, once it serves.
         serving: Box<dyn FnOnce(String, String) + Send>,
     },
 }
 
+enum Joining {
+    Joined,
+    Stopped,
+}
+
+enum Held<'a> {
+    Run(&'a Hold),
+    Join,
+}
+
 impl RunBy {
-    fn started(self, log: &str, key: String, http: String) -> Result<BoxFuture<'static, ()>, Ended> {
+    fn joining(
+        &mut self,
+        workspace: &Workspace,
+        bootstrap: &Bootstrap,
+        hold: &Hold,
+    ) -> Result<Joining, Ended> {
+        let stop = match self {
+            RunBy::Process => None,
+            RunBy::Host { stop, .. } => Some(stop),
+        };
+        joining(workspace, bootstrap, Held::Run(hold), stop)
+    }
+
+    fn started(
+        self,
+        log: &str,
+        key: String,
+        http: String,
+    ) -> Result<BoxFuture<'static, ()>, Ended> {
         match self {
             RunBy::Process => {
                 Logs::install(log)?;
@@ -121,25 +152,56 @@ impl RunBy {
 }
 
 pub fn joined(workspace: &Workspace, node: String, owner: Option<u64>) -> Result<(), String> {
-    let unjoined = workspace.halo_node().map_err(said)?.is_none();
-    if !unjoined {
-        return Ok(());
-    }
-    let Some(owner) = owner else {
-        return Err("--join needs --owner: the account that owns this halo".to_owned());
+    let bootstrap = Bootstrap {
+        join: Some(node),
+        owner,
+        ..Bootstrap::default()
     };
-    join(workspace, node, owner).map(drop)
+    joining(workspace, &bootstrap, Held::Join, None)
+        .map(drop)
+        .map_err(|ended| ended.to_string())
 }
 
-pub fn join(workspace: &Workspace, node: String, owner: u64) -> Result<HaloNode, String> {
-    let hold = workspace.hold(Holder::Join).map_err(said)?;
+fn joining(
+    workspace: &Workspace,
+    bootstrap: &Bootstrap,
+    held: Held,
+    stop: Option<&mut oneshot::Receiver<()>>,
+) -> Result<Joining, Ended> {
+    let Some(node) = bootstrap.join.clone() else {
+        return Ok(Joining::Joined);
+    };
+    if workspace.halo_node().map_err(said)?.is_some() {
+        return Ok(Joining::Joined);
+    }
+    let Some(owner) = bootstrap.owner else {
+        return Err(Ended::Failed(
+            "joining a network needs --owner: the account that owns this halo".to_owned(),
+        ));
+    };
+    let taken;
+    let hold = match held {
+        Held::Run(hold) => hold,
+        Held::Join => {
+            taken = workspace.hold(Holder::Join).map_err(said)?;
+            &taken
+        }
+    };
     let workspace = workspace.clone();
     let runtime = Config::new().with_storage_directory(workspace.runtime_dir());
     Runner::new(runtime).start(|mut context| async move {
         let key = workspace.identity_or_create(&mut context).map_err(said)?;
-        crate::join::joined(&workspace, &key, node, owner, &hold)
-            .await
-            .map_err(said)
+        let joining = crate::join::joined(&workspace, &key, node, owner, hold);
+        let joined = match stop {
+            None => joining.await,
+            Some(stop) => tokio::select! {
+                joined = joining => joined,
+                _ = stop => return Ok(Joining::Stopped),
+            },
+        };
+        joined
+            .map(|_| Joining::Joined)
+            .map_err(|error| Ended::Failed(said(error)))
     })
 }
 
@@ -156,12 +218,16 @@ pub fn run(
     http: Option<TcpListener>,
     relay: Option<SocketAddr>,
     desktop: Option<Arc<dyn crate::Desktop>>,
-    runner: RunBy,
+    mut runner: RunBy,
     hold: &Hold,
 ) -> Result<(), Ended> {
-    let ran = served(
-        workspace, page, flags, bootstrap, http, relay, desktop, runner, hold,
-    );
+    let ran = match runner.joining(workspace, bootstrap, hold) {
+        Ok(Joining::Joined) => served(
+            workspace, page, flags, bootstrap, http, relay, desktop, runner, hold,
+        ),
+        Ok(Joining::Stopped) => Ok(()),
+        Err(ended) => Err(ended),
+    };
     hold.ended(end_of(&ran)).map_err(said)?;
     ran
 }
@@ -255,6 +321,28 @@ mod tests {
     }
 
     #[test]
+    fn a_hosted_run_stopped_while_its_node_never_answers_the_join_ends_as_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = node_home::Workspace::at(dir.path());
+        let hold = workspace.hold(node_home::Holder::Run).unwrap();
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let bootstrap = super::Bootstrap {
+            owner: Some(21),
+            join: Some(format!("http://{}", silent.local_addr().unwrap())),
+            ..super::Bootstrap::default()
+        };
+        let (stop, stopping) = futures::channel::oneshot::channel::<()>();
+        let mut runner = RunBy::Host {
+            stop: stopping,
+            serving: Box::new(|_, _| panic!("a stopped join serves nothing")),
+        };
+        stop.send(()).unwrap();
+        let joining = runner.joining(&workspace, &bootstrap, &hold);
+        assert!(matches!(joining, Ok(super::Joining::Stopped)));
+        assert!(workspace.halo_node().unwrap().is_none());
+    }
+
+    #[test]
     fn a_run_keeps_how_it_ended_as_its_holds_end() {
         assert_eq!(end_of(&Ok(())), End::Asked);
         let lost = End::Lost {
@@ -262,7 +350,12 @@ mod tests {
         };
         assert_eq!(end_of(&Err(Ended::EndpointLost)), lost);
         let failed = end_of(&Err(Ended::Failed("no owner".to_owned())));
-        assert_eq!(failed, End::Failed { said: "no owner".to_owned() });
+        assert_eq!(
+            failed,
+            End::Failed {
+                said: "no owner".to_owned()
+            }
+        );
     }
 
     #[test]

@@ -152,9 +152,10 @@ fn execute(cli: Cli) -> Result<(), Ended> {
         peers: cli.peers,
         chain_id: cli.chain_id,
         owner: cli.owner,
+        join: cli.join,
     };
-    if let Some(node) = cli.join {
-        halo_node::process::joined(&workspace, node, bootstrap.owner)?;
+    if let (Some(_), Some(node)) = (&cli.verb, &bootstrap.join) {
+        halo_node::process::joined(&workspace, node.clone(), bootstrap.owner)?;
     }
     match cli.verb {
         Some(Verb::Service(verb)) => Ok(serviced(
