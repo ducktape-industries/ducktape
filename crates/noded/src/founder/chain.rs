@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use abi::chain::Layer;
 use abi::founding::{
-    Action, Build, Consent, Created, Details, Found, Founded, Genesis, Key, Start,
+    Action, Build, Consent, Created, Details, Found, Founded, Genesis, Key, Named, Opened, Start,
 };
 use abi::{Outcome, Refusal, reason};
 use axum::Router;
@@ -45,6 +45,7 @@ pub(crate) struct Record {
 pub(crate) enum Recorded {
     Found(Found),
     Build { details: Details, key: Key },
+    Opened { named: Named, key: Key },
 }
 
 impl Record {
@@ -70,7 +71,7 @@ impl Record {
     pub(crate) fn founder(&self) -> &[u8] {
         match &self.input {
             Recorded::Found(found) => &found.founder,
-            Recorded::Build { key, .. } => &key.founder,
+            Recorded::Build { key, .. } | Recorded::Opened { key, .. } => &key.founder,
         }
     }
 
@@ -85,6 +86,14 @@ impl Record {
             }),
             Recorded::Build { details, key } => super::Opening::Build(Build {
                 details: details.clone(),
+                created: Some(Box::new(Created {
+                    key: key.clone(),
+                    genesis,
+                    action,
+                })),
+            }),
+            Recorded::Opened { named, key } => super::Opening::Opened(Opened {
+                named: named.clone(),
                 created: Some(Box::new(Created {
                     key: key.clone(),
                     genesis,
@@ -287,6 +296,12 @@ impl<E: Context> Host for Node<E> {
                 &key.founder,
                 self.published.clone(),
             ),
+            Recorded::Opened { named, key } => (
+                &named.network,
+                key.founded,
+                &key.founder,
+                self.published.clone(),
+            ),
         };
         let (mut founding, base) = crate::setup::founding_of(
             &self.folder,
@@ -340,6 +355,26 @@ impl<E: Context> Host for Node<E> {
 
     async fn written(&self, program: &str, after: u64) -> Result<u64, String> {
         self.chain()?.written.first(program, after).await
+    }
+
+    fn random(&self, len: u32) -> Vec<u8> {
+        let mut drawn = vec![0u8; len as usize];
+        rand_core::Rng::fill_bytes(&mut self.context.child("founding"), &mut drawn);
+        drawn
+    }
+
+    async fn lane(&self, node: Vec<u8>, lane: String, body: Vec<u8>) -> Result<Vec<u8>, String> {
+        let call = crate::wire::LaneCall {
+            node,
+            lane,
+            meta: Vec::new(),
+            body,
+        };
+        let client = &self.chain()?.client;
+        client
+            .call_lane(&call)
+            .await
+            .map_err(|error| format!("{} did not answer: {error}", call.lane))
     }
 
     async fn held(&self, bundle: u64) -> Result<(), String> {
@@ -751,6 +786,34 @@ mod records {
             assert_eq!(created.action, action);
             assert_eq!(created.genesis, genesis());
         }
+    }
+
+    #[test]
+    fn a_named_founding_reopens_with_its_names_and_the_action_asked() {
+        let named = Named {
+            level: abi::founding::LEVEL,
+            network: "pond".into(),
+            name: "duck".into(),
+        };
+        let key = Key {
+            founded: 3,
+            founder: vec![4],
+        };
+        let saved = Record {
+            folder: "pack".into(),
+            input: Recorded::Opened {
+                named: named.clone(),
+                key: key.clone(),
+            },
+        };
+        let record = Record::read(&saved.bytes()).unwrap();
+        assert_eq!(record.founder(), &[4]);
+        let Opening::Opened(opened) = record.opening(genesis(), Action::Retry) else {
+            panic!("a named founding reopens as Opened");
+        };
+        assert_eq!(opened.named, named);
+        let created = opened.created.unwrap();
+        assert_eq!((created.key, created.action), (key, Action::Retry));
     }
 }
 

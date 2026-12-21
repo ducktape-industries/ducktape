@@ -11,8 +11,8 @@ use std::future::Future;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use abi::founding::{
-    Action, Answer, Blob, Build, Consent, Details, Found, Input, Key, LEVEL, ModelAccount,
-    Progress, Reply, Request, Start, Step,
+    Action, Answer, Blob, Build, Consent, Found, Input, Key, LEVEL, Named, Opened, Progress, Reply,
+    Request, Start, Step,
 };
 use abi::{BlobId, Outcome, Refusal};
 use blob::contract::{Entry, Op};
@@ -74,6 +74,13 @@ pub(crate) trait Host: Sync {
         frame: Frame,
         framed: Vec<Vec<u8>>,
     ) -> impl Future<Output = Result<Landed, String>> + Send;
+    fn random(&self, len: u32) -> Vec<u8>;
+    fn lane(
+        &self,
+        node: Vec<u8>,
+        lane: String,
+        body: Vec<u8>,
+    ) -> impl Future<Output = Result<Vec<u8>, String>> + Send;
 }
 
 /// How a run of the procedure ended.
@@ -163,8 +170,8 @@ enum Said {
     Signed(Vec<u8>),
     /// Start the stopped founding again.
     Restart,
-    Begin(Details),
-    AddModel(ModelAccount),
+    /// The network's name and the founder's, to found it with.
+    Name(Named),
     OpenDesk,
 }
 
@@ -175,12 +182,13 @@ impl Said {
             Said::Keyed(_) => "key",
             Said::Signed(_) => "signature",
             Said::Restart => "restart",
-            Said::Begin(_) => "founding details",
-            Said::AddModel(_) => "model account",
+            Said::Name(_) => "founding names",
             Said::OpenDesk => "request to open the desk",
         }
     }
 }
+
+const UNSIGNED: &str = "Update the app: this node founds a network from its name and yours, and its model account is added on the network once it runs.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EntryMode {
@@ -278,8 +286,8 @@ impl Founder {
             SetupAsk::Keyed(key) => self.heard(Said::Keyed(key), None),
             SetupAsk::Signed(signed) => self.heard(Said::Signed(signed.proof), Some(signed.body)),
             SetupAsk::Restart => self.heard(Said::Restart, None),
-            SetupAsk::Begin(details) => self.heard(Said::Begin(details), None),
-            SetupAsk::AddModel(account) => self.heard(Said::AddModel(account), None),
+            SetupAsk::Name(named) => self.heard(Said::Name(named), None),
+            SetupAsk::Begin(_) | SetupAsk::AddModel(_) => Err(UNSIGNED.to_owned()),
             SetupAsk::OpenDesk => self.heard(Said::OpenDesk, None),
             SetupAsk::Join(_)
             | SetupAsk::Catalog
@@ -289,20 +297,19 @@ impl Founder {
         Some(heard.map_or_else(SetupAnswer::Refused, SetupAnswer::State))
     }
 
-    pub(crate) async fn details(&self, node: Vec<u8>) -> Result<Details, String> {
+    pub(crate) async fn named(&self, node: Vec<u8>) -> Result<Named, String> {
         let waiting = Waiting::Details { level: LEVEL, node };
-        let Said::Begin(details) = self.ask(waiting).await? else {
-            return Err("the founder did not send the founding details".to_owned());
+        let Said::Name(named) = self.ask(waiting).await? else {
+            return Err("the founder did not send the founding names".to_owned());
         };
-        Ok(details)
+        Ok(named)
     }
 
     async fn recovery(&self, why: String, node: Vec<u8>) -> Result<Option<Action>, String> {
         match self.ask(Waiting::Stopped { why, node }).await? {
             Said::Restart => Ok(Some(Action::Retry)),
-            Said::AddModel(account) => Ok(Some(Action::AddModel(account))),
             Said::OpenDesk => Ok(None),
-            Said::Reply(_) | Said::Keyed(_) | Said::Signed(_) | Said::Begin(_) => {
+            Said::Reply(_) | Said::Keyed(_) | Said::Signed(_) | Said::Name(_) => {
                 Err("the founder did not choose how to continue".to_owned())
             }
         }
@@ -341,7 +348,7 @@ impl Founder {
                 "Your signed op, until a block carries it",
             ),
             Said::OpenDesk => Doing::new("Opening the desk", "Leaving setup"),
-            Said::Restart | Said::Begin(_) | Said::AddModel(_) => {
+            Said::Restart | Said::Name(_) => {
                 shared.setup.progress = Vec::new();
                 shared.first.clone()
             }
@@ -425,10 +432,10 @@ fn takes(waiting: &Waiting, said: &Said, signing: Option<&[u8]>) -> Result<(), S
 }
 
 fn takes_details(waiting: &Waiting, said: &Said) -> Result<(), String> {
-    let Said::Begin(details) = said else {
+    let Said::Name(named) = said else {
         return refused(waiting, said);
     };
-    if details.level != LEVEL {
+    if named.level != LEVEL {
         return Err("Update the app or node: their founding levels differ.".to_owned());
     }
     Ok(())
@@ -436,10 +443,8 @@ fn takes_details(waiting: &Waiting, said: &Said) -> Result<(), String> {
 
 fn takes_recovery(waiting: &Waiting, said: &Said) -> Result<(), String> {
     match said {
-        Said::Restart | Said::AddModel(_) | Said::OpenDesk => Ok(()),
-        Said::Reply(_) | Said::Keyed(_) | Said::Signed(_) | Said::Begin(_) => {
-            refused(waiting, said)
-        }
+        Said::Restart | Said::OpenDesk => Ok(()),
+        Said::Reply(_) | Said::Keyed(_) | Said::Signed(_) | Said::Name(_) => refused(waiting, said),
     }
 }
 
@@ -503,6 +508,7 @@ fn refused(waiting: &Waiting, said: &Said) -> Result<(), String> {
 pub(crate) enum Opening {
     Interview(Start),
     Build(Build),
+    Opened(Opened),
 }
 
 pub(crate) async fn run<H: Host>(
@@ -519,7 +525,7 @@ pub(crate) async fn run_with<H: Host>(
     opening: Opening,
     procedure: H::Procedure,
 ) -> Result<Ended, String> {
-    let (key, details, answer) = match opening {
+    let (key, named, answer) = match opening {
         Opening::Interview(start) => {
             let key = start.founded.as_ref().map(|made| Key {
                 founded: made.found.founded,
@@ -529,16 +535,20 @@ pub(crate) async fn run_with<H: Host>(
         }
         Opening::Build(build) => {
             let key = build.created.as_ref().map(|made| made.key.clone());
-            let details = build.created.is_none().then(|| build.details.clone());
-            (key, details, Answer::Build(build))
+            (key, None, Answer::Build(build))
+        }
+        Opening::Opened(opened) => {
+            let key = opened.created.as_ref().map(|made| made.key.clone());
+            let named = opened.created.is_none().then(|| opened.named.clone());
+            (key, named, Answer::Opened(opened))
         }
     };
-    let before_genesis = details.is_some();
+    let before_genesis = named.is_some();
     let ended = Run {
         founder,
         host,
         key,
-        details,
+        named,
     }
     .ended(procedure, answer)
     .await?;
@@ -588,6 +598,10 @@ fn doing_of(request: &Request) -> Doing {
         Request::Failed(_) | Request::Recover(_) => {
             Doing::new("The founding's procedure", "It stopped the founding")
         }
+        Request::Random { .. } => Doing::new("Drawing random bytes", "Secrets a step seals"),
+        Request::Lane { lane, .. } => {
+            Doing::new("Asking a node", format!("A call on the lane {lane}"))
+        }
     }
 }
 
@@ -603,7 +617,7 @@ struct Run<'a, H> {
     founder: &'a Founder,
     host: &'a H,
     key: Option<Key>,
-    details: Option<Details>,
+    named: Option<Named>,
 }
 
 fn creation(network: String, result: Result<Option<String>, String>) -> Turn {
@@ -648,6 +662,11 @@ impl<H: Host> Run<'_, H> {
             Request::Failed(why) => Err(why),
             Request::Read { path, offset, len } => self.read(&path, offset, len),
             Request::Written { program, after } => self.written(&program, after).await,
+            Request::Random { len } => Ok(Turn::Answer(Answer::Random(self.host.random(len)))),
+            Request::Lane { node, lane, body } => {
+                let laned = self.host.lane(node, lane, body).await;
+                Ok(Turn::Answer(Answer::Laned(laned)))
+            }
         }
     }
 
@@ -709,9 +728,9 @@ impl<H: Host> Run<'_, H> {
 
     async fn keyed(&mut self, network: String) -> Result<Turn, String> {
         let mismatched = self
-            .details
+            .named
             .as_ref()
-            .is_some_and(|details| details.network != network);
+            .is_some_and(|named| named.network != network);
         if mismatched {
             return Err("the procedure requested a key for another network".to_owned());
         }
@@ -730,7 +749,7 @@ impl<H: Host> Run<'_, H> {
             .key
             .as_ref()
             .is_some_and(|key| key.founded == found.founded && key.founder == found.founder);
-        let interview = self.details.is_none() && keyed;
+        let interview = self.named.is_none() && keyed;
         if !interview {
             return Err("This interview does not match the founder's key and time.".into());
         }
@@ -746,20 +765,17 @@ impl<H: Host> Run<'_, H> {
         picked: &[String],
         params: Vec<(String, Vec<u8>)>,
     ) -> Result<Turn, String> {
-        let details = self
-            .details
-            .as_ref()
-            .ok_or("the founding needs its details")?;
+        let named = self.named.as_ref().ok_or("the founding needs its names")?;
         let key = self
             .key
             .as_ref()
             .ok_or("the founding needs the founder's key")?;
-        let input = Recorded::Build {
-            details: details.clone(),
+        let input = Recorded::Opened {
+            named: named.clone(),
             key: key.clone(),
         };
         let result = self.host.create(input, picked, params).await;
-        Ok(creation(details.network.clone(), result))
+        Ok(creation(named.network.clone(), result))
     }
 
     async fn put(&self, kind: &str, blobs: Vec<Blob>) -> Result<Turn, String> {

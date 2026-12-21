@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use ::halo::{Class, Halo, Lane};
 use abi::Refusal;
-use abi::founding::{Build, Start};
+use abi::founding::{Opened, Start};
 use abi::role::halo::Coordinators;
 
 use axum::Router;
@@ -23,13 +23,13 @@ use commonware_cryptography::ed25519::PrivateKey;
 use node_seal::SetupCode;
 use tokio::sync::{mpsc, oneshot, watch};
 
+use crate::Workspace;
 use crate::catalog::Shelf;
 use crate::catalog::online::{Fetch, Online};
 use crate::founder::{Ended, EntryMode, Founder, Host, Node, Opening};
 use crate::founding::{Founding, Validator};
 use crate::wire::{SetupAnswer, SetupAsk, route};
 use crate::{Context, Error, LoadConfig, Result};
-use crate::Workspace;
 
 const HOST_FOLDERS: [&str; 9] = [
     "/usr", "/bin", "/sbin", "/etc", "/lib", "/lib64", "/opt", "/System", "/Library",
@@ -188,6 +188,7 @@ pub async fn set_up<E: Context>(
             | SetupAsk::WatchAt { .. }
             | SetupAsk::Begin(_)
             | SetupAsk::AddModel(_)
+            | SetupAsk::Name(_)
             | SetupAsk::OpenDesk
             | SetupAsk::Answer(_)
             | SetupAsk::Keyed(_)
@@ -287,7 +288,7 @@ async fn run_founding<E: Context>(
     halo: Option<String>,
     mode: EntryMode,
 ) -> std::result::Result<SetUp, String> {
-    let mut details = None;
+    let mut named = None;
     loop {
         let fetching = async {
             fetched(programs, online.newest())
@@ -327,13 +328,13 @@ async fn run_founding<E: Context>(
                 founded: None,
             }),
             EntryMode::Bundle => {
-                if details.is_none() {
+                if named.is_none() {
                     let recipient =
                         model_node(context, workspace).map_err(|error| error.to_string())?;
-                    details = Some(founder.details(recipient).await?);
+                    named = Some(founder.named(recipient).await?);
                 }
-                Opening::Build(Build {
-                    details: details.clone().ok_or("the founding has no details")?,
+                Opening::Opened(Opened {
+                    named: named.clone().ok_or("the founding has no names")?,
                     created: None,
                 })
             }
@@ -449,9 +450,7 @@ pub(crate) fn seated(workspace: &Workspace) -> Result<(Vec<u8>, Vec<String>)> {
 }
 
 pub(crate) fn model_node<E: Context>(context: &E, workspace: &Workspace) -> Result<Vec<u8>> {
-    let halo = workspace
-        .halo()
-        .identity_or_create(context.child("halo"))?;
+    let halo = workspace.halo().identity_or_create(context.child("halo"))?;
     Ok(halo.public_key().as_ref().to_vec())
 }
 

@@ -433,6 +433,7 @@ pub enum SetupAsk {
     AddModel(abi::founding::ModelAccount) = 12,
     OpenDesk = 13,
     WatchAt { level: u32, watching: Watching } = 14,
+    Name(abi::founding::Named) = 15,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]

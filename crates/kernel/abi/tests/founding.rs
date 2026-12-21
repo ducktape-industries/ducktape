@@ -306,7 +306,8 @@ fn a_next_is_its_progress_then_its_request() {
 
 #[test]
 fn the_contract_names_its_level_and_exports() {
-    assert_eq!(abi::founding::LEVEL, 5);
+    assert_eq!(abi::founding::LEVEL, 6);
+    assert_eq!(abi::founding::NAMED_LEVEL, 6);
     assert_eq!(abi::founding::FILE, "founding.wasm");
     assert_eq!(abi::founding::LEVEL_EXPORT, "founding_level");
     assert_eq!(abi::founding::ALLOC, "founding_alloc");
@@ -373,4 +374,68 @@ fn build_carries_the_sealed_details_and_create_only_the_procedures_choices() {
     );
     assert_eq!(abi::encode(&create), bytes);
     assert_eq!(abi::decode::<Request>(&bytes).unwrap(), create);
+}
+
+#[test]
+fn an_opened_founding_carries_only_the_names_after_every_earlier_answer() {
+    use abi::founding::{LEVEL, Named, Opened};
+
+    let opened = Answer::Opened(Opened {
+        named: Named {
+            level: LEVEL,
+            network: "pond".into(),
+            name: "duck".into(),
+        },
+        created: None,
+    });
+    let bytes = tagged(11, &[&count(LEVEL), &text("pond"), &text("duck"), &[0]]);
+    assert_eq!(abi::encode(&opened), bytes);
+    assert_eq!(abi::decode::<Answer>(&bytes).unwrap(), opened);
+}
+
+#[test]
+fn a_sign_in_draws_and_calls_a_lane_and_asks_to_open_a_page_or_a_secret() {
+    let requests = [
+        (Request::Random { len: 3 }, tagged(13, &[&count(3)])),
+        (
+            Request::Lane {
+                node: vec![4],
+                lane: "model/sign-in".into(),
+                body: vec![1],
+            },
+            tagged(14, &[&framed(&[4]), &text("model/sign-in"), &framed(&[1])]),
+        ),
+    ];
+    for (request, bytes) in requests {
+        assert_eq!(abi::encode(&request), bytes);
+        assert_eq!(abi::decode::<Request>(&bytes).unwrap(), request);
+    }
+    let answers = [
+        (Answer::Random(vec![7]), tagged(12, &[&framed(&[7])])),
+        (
+            Answer::Laned(Ok(vec![2])),
+            tagged(13, &[&[1], &framed(&[2])]),
+        ),
+        (
+            Answer::Laned(Err("gone".into())),
+            tagged(13, &[&[0], &text("gone")]),
+        ),
+    ];
+    for (answer, bytes) in answers {
+        assert_eq!(abi::encode(&answer), bytes);
+        assert_eq!(abi::decode::<Answer>(&bytes).unwrap(), answer);
+    }
+    let open = InputKind::Open {
+        url: "https://example.com/authorize".into(),
+        back: "http://127.0.0.1:1455/auth/callback".into(),
+    };
+    let bytes = tagged(
+        3,
+        &[
+            &text("https://example.com/authorize"),
+            &text("http://127.0.0.1:1455/auth/callback"),
+        ],
+    );
+    assert_eq!(abi::encode(&open), bytes);
+    assert_eq!(abi::encode(&InputKind::Secret), [4]);
 }

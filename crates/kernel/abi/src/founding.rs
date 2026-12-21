@@ -7,12 +7,17 @@ use crate::{BlobId, BorshDeserialize, BorshSchema, BorshSerialize, Outcome, Refu
 pub const FILE: &str = "founding.wasm";
 /// The contract this module defines. A node runs a founding.wasm whose LEVEL is at most its own and
 /// refuses a higher one before the first request; each change to these shapes raises it by one.
-pub const LEVEL: u32 = 5;
+pub const LEVEL: u32 = 6;
 /// The first level whose founding the app hands over as one Build.
 pub const BUNDLE_LEVEL: u32 = 4;
 /// The first level whose Step says what it makes and each part it has started; a node reads an
 /// earlier pack's steps in their earlier shape.
 pub const PARTS_LEVEL: u32 = 5;
+/// The first level whose founding the app opens with the network's and the founder's names alone
+/// (`Opened`): no device signs in to a model provider before the network exists. Once it runs, the
+/// procedure signs its first model account in itself with the generic `Open` and `Secret` inputs,
+/// `Random` bytes and a node's halo `Lane`, so the client holds no fact of any program.
+pub const NAMED_LEVEL: u32 = 6;
 /// `founding_level() -> u32`: the LEVEL the wasm was built against.
 pub const LEVEL_EXPORT: &str = "founding_level";
 /// `founding_alloc(len: u32) -> u32`: a buffer of len bytes in MEMORY, owned by the wasm, which the
@@ -61,7 +66,14 @@ pub enum Answer {
     Read(Result<Option<Vec<u8>>, String>),
     /// The height of the first block above a Written's after that wrote one of its program's keys.
     Written(u64),
+    /// How a founding before NAMED_LEVEL starts, with the model account the device signed in to.
     Build(Build),
+    /// How a founding from NAMED_LEVEL starts: the names, and what a founding made already.
+    Opened(Opened),
+    /// The bytes a Random drew.
+    Random(Vec<u8>),
+    /// What a Lane's call answered, or why it was not answered.
+    Laned(Result<Vec<u8>, String>),
 }
 
 /// The founding time and the founder's public key bound to it.
@@ -176,6 +188,17 @@ pub enum Request {
         params: Vec<(String, Vec<u8>)>,
     },
     Recover(String),
+    /// From NAMED_LEVEL: len random bytes the node draws, such as a sign-in's secrets and seals.
+    Random {
+        len: u32,
+    },
+    /// From NAMED_LEVEL: one call of a halo lane on a node of the founded network, as the node's
+    /// `/v1/lane/call` carries it, and the bytes it answers.
+    Lane {
+        node: Vec<u8>,
+        lane: String,
+        body: Vec<u8>,
+    },
 }
 
 /// One blob a Put makes.
@@ -216,6 +239,13 @@ pub enum InputKind {
     Choose { choices: Vec<Choice>, many: bool },
     /// A model account the device signs in to and seals to this node key.
     ModelAccount { node: Vec<u8> },
+    /// From NAMED_LEVEL: a page the person opens in their browser, answered as Text: the whole
+    /// address the browser comes back to at `back`, a loopback `http://` address on the person's
+    /// computer the client listens on, or what the person pastes where `back` is empty or the
+    /// client cannot listen there.
+    Open { url: String, back: String },
+    /// From NAMED_LEVEL: a line of text, such as a key, that the client neither shows nor keeps.
+    Secret,
 }
 
 /// One choice an Input offers.
@@ -248,6 +278,24 @@ pub struct ModelAccount {
     pub sealed: Vec<u8>,
 }
 
+/// What a founding from NAMED_LEVEL is given before it makes the network: its name and the
+/// founder's.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+pub struct Named {
+    pub level: u32,
+    pub network: String,
+    pub name: String,
+}
+
+/// A founding from NAMED_LEVEL as the node hands it over: the names, and once the network was made,
+/// what made it and how to go on.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+pub struct Opened {
+    pub named: Named,
+    pub created: Option<Box<Created>>,
+}
+
+/// What a founding before NAMED_LEVEL is given before it makes the network.
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
 pub struct Details {
     pub level: u32,
@@ -275,5 +323,6 @@ pub struct Created {
 pub enum Action {
     Continue,
     Retry,
+    /// Before NAMED_LEVEL: a model account the device made, to go on with.
     AddModel(ModelAccount),
 }

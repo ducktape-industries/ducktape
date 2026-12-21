@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 use abi::Outcome;
 use abi::chain::Tip;
 use abi::founding::{
-    Action, Answer, Blob, Build, Consent, Details, Found, Input, InputKind, Key, LEVEL,
-    ModelAccount, Next, PARTS_LEVEL, Progress, Reply, Request, Start, Step,
+    Action, Answer, Blob, Consent, Details, Found, Input, InputKind, Key, LEVEL, ModelAccount,
+    Named, Next, Opened, PARTS_LEVEL, Progress, Reply, Request, Start, Step,
 };
 use blob::contract::{Entry, Op};
 use keyscheme::KeyScheme;
@@ -134,7 +134,7 @@ impl Host for Fake {
     ) -> Result<Option<String>, String> {
         let halo = match &input {
             Recorded::Found(found) => Some(found.halo.clone()),
-            Recorded::Build { .. } => None,
+            Recorded::Build { .. } | Recorded::Opened { .. } => None,
         };
         self.founded.lock().unwrap().push(input);
         Ok(halo)
@@ -150,6 +150,14 @@ impl Host for Fake {
 
     async fn written(&self, _program: &str, after: u64) -> Result<u64, String> {
         Ok(after + 1)
+    }
+
+    fn random(&self, len: u32) -> Vec<u8> {
+        vec![7; len as usize]
+    }
+
+    async fn lane(&self, node: Vec<u8>, lane: String, body: Vec<u8>) -> Result<Vec<u8>, String> {
+        Ok([node, lane.into_bytes(), body].concat())
     }
 
     async fn held(&self, bundle: u64) -> Result<(), String> {
@@ -485,6 +493,14 @@ async fn a_stopped_founding_starts_again_from_its_start_when_the_founder_restart
     );
 }
 
+fn both_names() -> Named {
+    Named {
+        level: LEVEL,
+        network: "pond".into(),
+        name: "duck".into(),
+    }
+}
+
 fn details() -> Details {
     Details {
         level: LEVEL,
@@ -507,8 +523,8 @@ async fn neither_done_nor_a_recovery_can_offer_a_desk_before_genesis() {
     for request in [Request::Done, Request::Recover("no model".into())] {
         let founder = Founder::new(FOUNDING, FIRST);
         let fake = Fake::running(vec![vec![request]]);
-        let start = Opening::Build(Build {
-            details: details(),
+        let start = Opening::Opened(Opened {
+            named: both_names(),
             created: None,
         });
         let result = super::run(&founder, &*fake, start).await;
@@ -535,9 +551,9 @@ async fn the_bundle_and_the_keyed_time_are_the_only_inputs_to_creation() {
     let running = {
         let (founder, fake) = (founder.clone(), fake.clone());
         tokio::spawn(async move {
-            let details = founder.details(vec![4]).await?;
-            let start = Opening::Build(Build {
-                details,
+            let named = founder.named(vec![4]).await?;
+            let start = Opening::Opened(Opened {
+                named,
                 created: None,
             });
             super::run(&founder, &*fake, start).await
@@ -551,12 +567,14 @@ async fn the_bundle_and_the_keyed_time_are_the_only_inputs_to_creation() {
             node: vec![4]
         }
     );
-    let mut older = details();
+    let mut older = both_names();
     older.level -= 1;
-    let mismatch = said(&founder, SetupAsk::Begin(older)).await;
+    let mismatch = said(&founder, SetupAsk::Name(older)).await;
     assert!(matches!(mismatch, SetupAnswer::Refused(_)));
+    let signed_in = said(&founder, SetupAsk::Begin(details())).await;
+    assert!(matches!(signed_in, SetupAnswer::Refused(why) if why == super::UNSIGNED));
     assert!(fake.heard().is_empty());
-    said(&founder, SetupAsk::Begin(details())).await;
+    said(&founder, SetupAsk::Name(both_names())).await;
     assert_eq!(
         waiting(&founder, &mut seen).await,
         Waiting::Key {
@@ -579,7 +597,7 @@ async fn the_bundle_and_the_keyed_time_are_the_only_inputs_to_creation() {
     };
     let saved = fake.founded.lock().unwrap();
     assert!(
-        matches!(saved.as_slice(), [Recorded::Build { details: answers, key: kept }] if *answers == details() && *kept == key)
+        matches!(saved.as_slice(), [Recorded::Opened { named: answers, key: kept }] if *answers == both_names() && *kept == key)
     );
 }
 
@@ -858,17 +876,12 @@ async fn a_watch_counted_in_another_founding_answers_at_once() {
 }
 
 #[tokio::test]
-async fn only_a_stopped_created_network_accepts_an_account_or_opening_the_desk() {
+async fn only_a_stopped_created_network_accepts_a_retry_or_opening_the_desk() {
     let founder = Arc::new(Founder::new(FOUNDING, FIRST));
     let early = said(&founder, SetupAsk::OpenDesk).await;
     assert!(matches!(early, SetupAnswer::Refused(_)));
-    let account = details().account;
     let choices = [
         (SetupAsk::Restart, Some(Action::Retry)),
-        (
-            SetupAsk::AddModel(account.clone()),
-            Some(Action::AddModel(account)),
-        ),
         (SetupAsk::OpenDesk, None),
     ];
     let mut seen = 0;
@@ -898,7 +911,12 @@ fn only_matching_clients_start_the_published_procedure() {
             .unwrap_err()
             .contains("Update the app")
     );
-    assert!(EntryMode::Bundle.check(old).unwrap_err().contains("one at a time"));
+    assert!(
+        EntryMode::Bundle
+            .check(old)
+            .unwrap_err()
+            .contains("one at a time")
+    );
     assert!(
         EntryMode::Bundle
             .check(LEVEL - 1)
@@ -1051,6 +1069,7 @@ fn the_setup_tags_survive_removal_of_direct_founding() {
             },
             14,
         ),
+        (SetupAsk::Name(both_names()), 15),
     ];
     for (ask, tag) in asks {
         let bytes = abi::encode(&ask);
@@ -1067,4 +1086,27 @@ fn the_setup_tags_survive_removal_of_direct_founding() {
         waiting: Waiting::Done,
     });
     assert_eq!(abi::encode(&state)[0], 7);
+}
+
+#[tokio::test]
+async fn a_random_draw_and_a_lane_call_answer_the_procedure_in_turn() {
+    let script = vec![
+        Request::Random { len: 3 },
+        Request::Lane {
+            node: vec![4],
+            lane: "model/sign-in".to_owned(),
+            body: vec![1],
+        },
+        Request::Done,
+    ];
+    let (founder, fake) = (
+        Arc::new(Founder::new(FOUNDING, FIRST)),
+        Fake::running(vec![script]),
+    );
+    let running = started(&founder, &fake, start());
+    assert!(matches!(running.await.unwrap(), Ok(Ended::Done)));
+    let heard = fake.heard();
+    assert_eq!(heard[1], Answer::Random(vec![7; 3]));
+    let laned = [&[4][..], b"model/sign-in", &[1]].concat();
+    assert_eq!(heard[2], Answer::Laned(Ok(laned)));
 }

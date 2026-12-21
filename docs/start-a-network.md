@@ -68,12 +68,14 @@ The founder's key is made on this computer, in a wallet in `$ROOT/account`, and 
 ducktape-found --node "$URL" --workspace "$ROOT/account" --code-file "$ROOT/node/setup-code"
 ```
 
-In a terminal it asks each question in turn. Run with no terminal, as an agent runs it, each run does what it was given and ends: exit 0 when the founding is done, exit 3 when it waits on an answer, printing the question and the exact command that answers it with its `--at`, and exit 1 when it stopped, saying why. The first run downloads the programs pack the release names, checks its sha256, and then asks for the model account:
+In a terminal it asks each question in turn. Run with no terminal, as an agent runs it, each run does what it was given and ends: exit 0 when the founding is done, exit 3 when it waits on an answer, printing the question and the exact command that answers it with its `--at`, and exit 1 when it stopped, saying why. The first run downloads the programs pack the release names, checks its sha256, and asks only for names: the network's (`--found`), which is the founder's consent to make the key for that network, and the person's (`--user`).
 
-- The provider is one of those it prints. An API key is given by naming the environment variable that holds it (`--model anthropic --key-env ANTHROPIC_API_KEY`); have the person set that variable, and never read the key into your context or a chat. A plan is signed in with `--plan`: it prints a link the person opens, and the code the page shows, or the address the browser ended on, comes back with `--paste`.
-- Once the login is checked it prints the models that account offers. The same answer then carries the team's model (`--use-model`), the person's name (`--user`) and the network's name (`--found`), which is the founder's consent to make the key for that network.
+The node then founds the network as its one validator and makes the founder's account. A new network holds no model account, so the founding asks for one before it makes the team, with the same questions any other step asks:
 
-The node then founds the network as its one validator, makes the founder's account, seals the model account to the node and routes it, and makes the team: chief, the one the person talks to, with tech and reviewer. `ducktape-found` waits for chief's greeting and ends; `--at` with `--open-desk` leaves without waiting. A recoverable stop prints its choices: `--restart`, another model account, or `--open-desk`.
+- It lists the ways the network's model program offers to sign in (`--choose`). An API key is a secret: answer it by naming the environment variable that holds it (`--answer-env ANTHROPIC_API_KEY`); have the person set that variable, and never read the key into your context or a chat. A plan way prints a page the person opens; in a terminal `ducktape-found` takes back the address the browser returns to by itself, and otherwise the code the page shows, or the address the browser ended on, comes back with `--answer`.
+- The network's node makes the account from what was given, seals it to itself and adds it to the network's model pool as the founder.
+
+Once the account answers, the founding lists the models it offers, each family's newest first, and asks for the team's model (`--choose`). It then makes the team: chief, the one the person talks to, with tech and reviewer. `ducktape-found` waits for chief's greeting and ends; `--at` with `--open-desk` leaves without waiting. A recoverable stop prints its choices: `--restart` or `--open-desk`.
 
 From here the founder signs with the wallet `ducktape-found` made, which it made the workspace's active key, so `ducktape --workspace "$ROOT/account" --node "$URL" op ...` acts as the founder.
 

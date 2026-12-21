@@ -618,7 +618,9 @@ with the same `set_halo` operation as `ducktape halo`. A prior registration,
 even one the operator later cleared, is left alone. If the operation is refused,
 the node reports why and keeps running without a new direct address.
 
-The app collects the network name, founder name, team model and accounts before starting a node.
+The app collects the network's name and the founder's before starting a node. No device signs in to
+a model provider first: once the network runs, the procedure signs its first model account in itself
+through the generic inputs below.
 The first watch states the input the client can give: `Watch` for a question at a time,
 `WatchAt` with the founding level for a bundle. For a new network the node checks this against
 the procedure in the channel's pack before asking for answers or making a genesis. An interview
@@ -629,10 +631,14 @@ pack older or newer than its node is told which. A new watch can start
 after the release changes. A saved founding reopens its own pack and input instead, and either
 client can resume a saved interview. The node reads a pack's progress in the pack's own level: a
 step from a pack below `PARTS_LEVEL` comes with no `about` and no parts. `Details` gives the app the founding level and the public key of the
-node's halo. The app sends one `Begin` with that level and the answers: the selected model's
-account followed by all other usable accounts, each sealed to that key. The node checks the level
-against its own and the pack's before the procedure takes its first step. A mismatch asks
-for an update. The pack's `founding.wasm` receives `Build` and runs off
+node's halo. From `NAMED_LEVEL` the app sends one `Name` with that level, the network's name and
+the founder's; a `Begin` or an `AddModel`, which an app before it sends with accounts it signed in
+to, is refused asking for an app update. What a founding needs once the network runs, such as its
+first model account, it asks with the generic inputs (`Open` a page in the person's browser and
+take back the address it returns to or what is pasted, a `Secret` line), drawing `Random` bytes
+and calling a node's halo `Lane` itself, so a client holds no fact of any program. The node checks the level against its own and the pack's
+before the procedure takes its first step. A mismatch asks for an update. The pack's
+`founding.wasm` receives `Opened` (a pack before `NAMED_LEVEL`, `Build`) and runs off
 chain in wasmtime with no imports (`abi::founding`; one whose level is above the node's is
 refused before its first request) and does what is its own: the founding time, the genesis with
 the params the procedure built, queries, blobs (a put answers once the blobs program says its
@@ -650,7 +656,7 @@ it does as a running step (a query, an op it sends, blobs it holds, the genesis,
 program's writes, the founder's answer taken), and a stopped founding with no failed step of its
 own shows that step failed. Start over runs the founding again from its first step.
 `WatchAt` answers `State` once the founding has moved
-past `seen`: its steps and what it waits on, which is the bundle (`Begin`), a question from a
+past `seen`: its steps and what it waits on, which is the names (`Name`), a question from a
 stored procedure (`Answer`), the founder's public
 key for the network and time shown (`Keyed`), the founder's signature of a frame body (`Signed`,
 the body built over the node's tip when it is shown and shown again over a fresh tip when its
@@ -661,17 +667,19 @@ once; leaving setup ends every watch open there. The node records the founding i
 `open-founding` before it makes the genesis (a setup that starts again forgets a record whose
 genesis never landed), and the genesis ends setup with the founding still open: the node keeps the
 setup code, serves `POST /v1/setup` beside its API and runs the procedure again from a start that
-names the founding. The record keeps the sealed details and the founder's key and time;
-an older record keeps its original `Found` and is handed to its pack as `Start`. Opening the
+names the founding. The record keeps the names and the founder's key and time (a record made
+before `NAMED_LEVEL` keeps the sealed details, and is handed to its pack as `Build`); an older
+record keeps its original `Found` and is handed to its pack as `Start`. Opening the
 record hands the founder's key to the node's halo before it starts, which settles
 it as the halo's owner when `halo_owner` names none. An interview gets its halo
-key then; a bundle keeps the key that received the sealed details. Before handing
+key then; a bundle keeps the key it was given before the genesis. Before handing
 the running network and that halo key to the pack, the node waits for the same
 listing as `GET /v1/listed` or reports why the halo could not start. A request for
 the founder to own the halo suffices: the pack itself can ask the founder to claim
 it. The pack can ask for `Recover`
-when the team model or greeting fails on an existing network. Only that stop offers
-`Restart`, a sealed account (`AddModel`), or `OpenDesk` to end setup without the remaining
+when the network has no model account the team can use yet, or the team model or greeting
+fails on an existing network. Only that stop offers `Restart` (after the founder added an
+account through the network's model program) or `OpenDesk` to end setup without the remaining
 steps. A general failure can be restarted but never offers the desk. Neither `Done` nor
 `Recover` is accepted before genesis. `Done` forgets the record and the code. A pack with no
 `founding.wasm` refuses as too old.
@@ -1908,9 +1916,9 @@ head the halo hears.
 `ducktape run` runs a full node's own halo node beside it, keyed by
 `halo/identity.key` in its node keys folder: the workspace, or the folder
 `--node-keys` names. It mints that key at start only where the keys are the
-workspace's own (setup also mints it before `Begin`, so the app can seal the model
-account to it; the procedure receives its public key and the host folders a run there
-may read at resume), so a workspace made before halo nodes still
+workspace's own (setup also mints it before the founding names arrive, and names its public
+key to the app in `Details`; the procedure receives its public key and the host folders a run
+there may read at resume), so a workspace made before halo nodes still
 serves; a node whose `--node-keys` folder holds no `halo/identity.key` refuses
 to start rather than serve under a key nothing names.
 
