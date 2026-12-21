@@ -177,3 +177,7 @@ fn assertion_parts(
 pub fn mldsa_key(seed: u8) -> mldsa::SigningKey {
     mldsa::SigningKey::from_seed(&[seed; mldsa::SEED_LEN])
 }
+
+pub fn slhdsa_key(seed: u8) -> slhdsa::SigningKey {
+    slhdsa::SigningKey::from_seed(&[seed; slhdsa::SEED_LEN])
+}

@@ -2864,6 +2864,9 @@ fn crypto_verifies_every_scheme() {
         let mldsa = testkit::mldsa_key(7);
         let m_key = mldsa.public_key();
         let m_sig = mldsa.sign(&namespace, &message);
+        let slhdsa = testkit::slhdsa_key(7);
+        let s_key = slhdsa.public_key();
+        let s_sig = slhdsa.sign(&namespace, &message);
         let (b_key, b_sig) = {
             let private = Private::new(Scalar::from_u64(7));
             let public = ops::compute_public::<MinPk>(&private);
@@ -2894,6 +2897,9 @@ fn crypto_verifies_every_scheme() {
             verify(Scheme::MlDsa65, &m_key, &message, &m_sig),
             verify(Scheme::MlDsa65, &m_key, b"other", &m_sig),
             verify(Scheme::MlDsa65, &ed_key, &message, &ed_sig),
+            verify(Scheme::SlhDsaSha2_192s, &s_key, &message, &s_sig),
+            verify(Scheme::SlhDsaSha2_192s, &s_key, b"other", &s_sig),
+            verify(Scheme::SlhDsaSha2_192s, &ed_key, &message, &ed_sig),
         ];
         let verdicts = ask(&host, Layer::Confirmed, "probe", steps).await;
         let expected: Vec<Reply> = std::iter::once(HostReply::Crypto(CryptoReply::Digest(
@@ -2902,7 +2908,7 @@ fn crypto_verifies_every_scheme() {
         .chain(
             [
                 true, true, true, true, false, false, false, false, false, false, true, false,
-                false,
+                false, true, false, false,
             ]
             .map(|valid| HostReply::Crypto(CryptoReply::Verified(valid))),
         )

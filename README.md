@@ -953,7 +953,7 @@ sequence an app already holds goes on. A coordinator (`halo coordinate`) carries
 tells each key linked to it the outside address it sees it at and passes an introduction to the
 key asked for. A node links to every listed coordinator and dials a key one introduces only where
 its admission takes it: a key an account holds, a halo key an account key signed for over this
-node (`node_seal::reach::Proof::Account`, since a device's account key may be ML-DSA and a halo
+node (`node_seal::reach::Proof::Account`, since a device's account key may be ML-DSA or SLH-DSA and a halo
 key is Ed25519), or a device a standing identity invite vouches for (before founding, a key
 proven with the setup code). That gate decides whom an introduction reveals this node's address
 to. A key that already knows the address links in as any unseated key links to a network's node

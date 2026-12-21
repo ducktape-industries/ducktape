@@ -2766,6 +2766,21 @@ mod tests {
             panic!("not a consent");
         };
         assert_eq!(scheme, keyscheme::KeyScheme::MlDsa65);
+        let slhdsa = [
+            "ducktape",
+            "wallet",
+            "consent",
+            "--account",
+            "18",
+            "--scheme",
+            "slh_dsa_sha2_192s",
+        ];
+        let Verb::Wallet(WalletVerb::Consent { scheme, .. }) =
+            Cli::try_parse_from(slhdsa).unwrap().verb
+        else {
+            panic!("not a consent");
+        };
+        assert_eq!(scheme, keyscheme::KeyScheme::SlhDsaSha2_192s);
         let unknown = [
             "ducktape",
             "wallet",

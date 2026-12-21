@@ -459,6 +459,11 @@ mod tests {
             assert!(framed.len() > CONTROL_BYTES as usize);
             assert!(framed.len() <= control.most_encoded_bytes());
         }
+        let largest = Control::Proof(Proof {
+            signature: vec![0; slhdsa::PROOF_LEN],
+        });
+        let framed = abi::encode(&WsFrame::Control(largest.clone()));
+        assert!(framed.len() <= largest.most_encoded_bytes());
         let watch = Control::Watch {
             request: 1,
             namespace: "n".repeat(CONTROL_BYTES as usize),

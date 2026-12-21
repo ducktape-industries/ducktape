@@ -1356,4 +1356,36 @@ fn frames_verify_under_every_key_scheme() {
     let mut mislabeled = frame;
     mislabeled.body.scheme = KeyScheme::Ed25519;
     assert!(mislabeled.verify(NETWORK).is_err());
+
+    let mldsa = keyscheme::testkit::mldsa_key(7);
+    let slhdsa = keyscheme::testkit::slhdsa_key(7);
+    let post_quantum = [
+        (KeyScheme::MlDsa65, mldsa.public_key()),
+        (KeyScheme::SlhDsaSha2_192s, slhdsa.public_key()),
+    ];
+    for (scheme, signer) in post_quantum {
+        let body = Body {
+            scheme,
+            signer: signer.clone(),
+            network: network.clone(),
+            anchor: origin(),
+            salt: None,
+            target: "probe".into(),
+            payload: payload.clone(),
+            client: None,
+        };
+        let proof = match scheme {
+            KeyScheme::MlDsa65 => mldsa.sign(NAMESPACE, &body.preimage()),
+            _ => slhdsa.sign(NAMESPACE, &body.preimage()),
+        };
+        let frame = Frame { body, proof };
+        let submission = frame.clone().verify(NETWORK).unwrap();
+        assert_eq!(submission.signer, signer);
+        let mut tampered = frame.clone();
+        tampered.body.payload = b"other".to_vec();
+        assert!(tampered.verify(NETWORK).is_err());
+        let mut mislabeled = frame;
+        mislabeled.body.scheme = KeyScheme::Ed25519;
+        assert!(mislabeled.verify(NETWORK).is_err());
+    }
 }

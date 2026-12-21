@@ -429,6 +429,7 @@ pub enum Scheme {
     Secp256r1 = 2,
     Bls12381 = 3,
     MlDsa65 = 5,
+    SlhDsaSha2_192s = 6,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]

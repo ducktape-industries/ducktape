@@ -769,7 +769,7 @@ fn a_seated_key_is_welcomed_as_its_account_and_a_bad_proof_or_an_unseated_key_is
 }
 
 #[test]
-fn a_key_of_the_largest_scheme_is_welcomed_over_quic_and_over_the_websocket() {
+fn a_post_quantum_key_is_welcomed_over_quic_and_over_the_websocket() {
     runtime::Runner::default().start(|context| async move {
         let ledger = Arc::new(Ledger::default());
         let signer = mldsa::SigningKey::from_seed(&[5; mldsa::SEED_LEN]);

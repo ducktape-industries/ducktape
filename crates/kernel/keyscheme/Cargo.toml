@@ -33,6 +33,8 @@ sha2 = { workspace = true }
 sha3 = { workspace = true }
 # ML-DSA-65, the post-quantum account key, owned by its own pure crate.
 mldsa = { workspace = true }
+# SLH-DSA-SHA2-192s, the hash-only post-quantum account key, owned by its own pure crate.
+slhdsa = { workspace = true }
 # base64url-decoding the WebAuthn challenge out of clientDataJSON.
 base64 = { workspace = true }
 
@@ -40,8 +42,8 @@ base64 = { workspace = true }
 # test-only SIGNING helpers (src/testkit.rs). consumers enable it as a
 # dev-dependency feature; a shipping build never compiles signing code here.
 testkit = ["signer"]
-# the ML-DSA-65 signer, for a client that holds the key (crate mldsa).
-signer = ["mldsa/signer"]
+# the post-quantum signers, for a client that holds the key (crates mldsa, slhdsa).
+signer = ["mldsa/signer", "slhdsa/signer"]
 
 [dev-dependencies]
 keyscheme = { path = ".", features = ["testkit"] }

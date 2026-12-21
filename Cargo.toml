@@ -52,6 +52,7 @@ members = [
     "crates/kernel/statesync",
     "crates/kernel/keyscheme",
     "crates/kernel/mldsa",
+    "crates/kernel/slhdsa",
     "crates/kernel/light",
     "crates/kernel/fixture-wasm",
     "crates/kernel/session",
@@ -95,6 +96,7 @@ p256 = "0.13"
 k256 = { version = "0.13", features = ["ecdsa"] }
 ed25519-dalek = "2"
 ml-dsa = { version = "0.1.2", default-features = false }
+slh-dsa = { version = "0.2.0", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
@@ -162,6 +164,7 @@ imbl = "6"
 # share.
 keyscheme = { path = "crates/kernel/keyscheme" }
 mldsa = { path = "crates/kernel/mldsa" }
+slhdsa = { path = "crates/kernel/slhdsa" }
 abi = { path = "crates/kernel/abi" }
 chain-frame = { path = "crates/kernel/chain-frame" }
 node-client = { path = "crates/node-client" }
@@ -247,6 +250,14 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.sha2]
+opt-level = 3
+
+# an SLH-DSA signature is thousands of hashes, run through generic code that slhdsa
+# instantiates; unoptimized, each test signing takes seconds.
+[profile.dev.package.slh-dsa]
+opt-level = 3
+
+[profile.dev.package.slhdsa]
 opt-level = 3
 
 # The sign-in unlock, and every signed write after it, runs one argon2id pass

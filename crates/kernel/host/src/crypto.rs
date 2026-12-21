@@ -27,6 +27,9 @@ fn verify(scheme: Scheme, key: &[u8], namespace: &[u8], message: &[u8], signatur
         Scheme::Secp256r1 => KeyScheme::Secp256r1.verify(key, namespace, message, signature),
         Scheme::Bls12381 => bls12381(key, namespace, message, signature),
         Scheme::MlDsa65 => KeyScheme::MlDsa65.verify(key, namespace, message, signature),
+        Scheme::SlhDsaSha2_192s => {
+            KeyScheme::SlhDsaSha2_192s.verify(key, namespace, message, signature)
+        }
     }
 }
 

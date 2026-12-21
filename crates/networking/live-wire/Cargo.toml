@@ -9,3 +9,7 @@ name = "live_wire"
 [dependencies]
 abi = { workspace = true }
 borsh = { workspace = true }
+
+[dev-dependencies]
+# the largest signature a handshake proof carries
+slhdsa = { workspace = true }

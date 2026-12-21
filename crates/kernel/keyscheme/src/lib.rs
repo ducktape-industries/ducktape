@@ -18,6 +18,12 @@
 //!   `SHA-256(ns ‖ preimage)` (see [`webauthn`]).
 //! - `MlDsa65`: an ML-DSA-65 (FIPS 204) signature over the same
 //!   `union_unique(ns, preimage)` bytes, empty context (see [`mldsa`]).
+//! - `SlhDsaSha2_192s`: an SLH-DSA-SHA2-192s (FIPS 205) signature over the same
+//!   bytes, empty context (see [`slhdsa`]).
+//!
+//! identity finds an account by a key's bytes alone, never by its scheme, so a
+//! post-quantum scheme's well-formed keys are well-formed under no other
+//! scheme: else a classical forgery on the same bytes acts as that account.
 
 use borsh::{BorshDeserialize, BorshSerialize};
 use serde::{Deserialize, Serialize};
@@ -58,6 +64,7 @@ pub enum KeyScheme {
     /// a WebAuthn passkey. 33-byte compressed SEC1 pubkey; proof is the assertion envelope.
     Secp256r1 = 2,
     MlDsa65 = 5,
+    SlhDsaSha2_192s = 6,
 }
 
 /// the ONE encoding a secp256k1/secp256r1 key is ever known by: compressed
@@ -79,6 +86,7 @@ impl KeyScheme {
             KeyScheme::Secp256k1 => 1,
             KeyScheme::Secp256r1 => 2,
             KeyScheme::MlDsa65 => 5,
+            KeyScheme::SlhDsaSha2_192s => 6,
         }
     }
 
@@ -89,6 +97,7 @@ impl KeyScheme {
             1 => Some(KeyScheme::Secp256k1),
             2 => Some(KeyScheme::Secp256r1),
             5 => Some(KeyScheme::MlDsa65),
+            6 => Some(KeyScheme::SlhDsaSha2_192s),
             _ => None,
         }
     }
@@ -102,6 +111,7 @@ impl KeyScheme {
             abi::Scheme::Secp256r1 => Some(KeyScheme::Secp256r1),
             abi::Scheme::Bls12381 => None,
             abi::Scheme::MlDsa65 => Some(KeyScheme::MlDsa65),
+            abi::Scheme::SlhDsaSha2_192s => Some(KeyScheme::SlhDsaSha2_192s),
         }
     }
 
@@ -111,6 +121,7 @@ impl KeyScheme {
             KeyScheme::Secp256k1 => abi::Scheme::Secp256k1,
             KeyScheme::Secp256r1 => abi::Scheme::Secp256r1,
             KeyScheme::MlDsa65 => abi::Scheme::MlDsa65,
+            KeyScheme::SlhDsaSha2_192s => abi::Scheme::SlhDsaSha2_192s,
         }
     }
 
@@ -129,6 +140,7 @@ impl KeyScheme {
                 is_canonical_sec1 && p256::ecdsa::VerifyingKey::from_sec1_bytes(pubkey).is_ok()
             }
             KeyScheme::MlDsa65 => mldsa::wellformed(pubkey),
+            KeyScheme::SlhDsaSha2_192s => slhdsa::wellformed(pubkey),
         }
     }
 
@@ -146,6 +158,7 @@ impl KeyScheme {
             KeyScheme::Secp256k1 => eth::verify_personal_sign(pubkey, ns, preimage, proof),
             KeyScheme::Secp256r1 => webauthn::verify_assertion(pubkey, ns, preimage, proof),
             KeyScheme::MlDsa65 => mldsa::verify(pubkey, ns, preimage, proof),
+            KeyScheme::SlhDsaSha2_192s => slhdsa::verify(pubkey, ns, preimage, proof),
         }
     }
 }
@@ -179,12 +192,14 @@ mod tests {
 
     const NS: &[u8] = b"ducktape-test-ns-v1";
     const OTHER_NS: &[u8] = b"ducktape-other-ns-v1";
-    const ALL: [KeyScheme; 4] = [
+    const ALL: [KeyScheme; 5] = [
         KeyScheme::Ed25519,
         KeyScheme::Secp256k1,
         KeyScheme::Secp256r1,
         KeyScheme::MlDsa65,
+        KeyScheme::SlhDsaSha2_192s,
     ];
+    const POST_QUANTUM: [KeyScheme; 2] = [KeyScheme::MlDsa65, KeyScheme::SlhDsaSha2_192s];
 
     /// an SSH key is an `Ed25519` member like any other: its `ssh-keygen -Y
     /// sign -n ducktape` over the namespaced preimage is a proof the arm
@@ -217,6 +232,7 @@ mod tests {
         assert_eq!(KeyScheme::Secp256k1.tag(), 1);
         assert_eq!(KeyScheme::Secp256r1.tag(), 2);
         assert_eq!(KeyScheme::MlDsa65.tag(), 5);
+        assert_eq!(KeyScheme::SlhDsaSha2_192s.tag(), 6);
         for s in ALL {
             assert_eq!(KeyScheme::from_tag(s.tag()), Some(s));
         }
@@ -229,6 +245,10 @@ mod tests {
     fn abi_and_key_scheme_tags_coincide() {
         assert!(borsh::from_slice::<abi::Scheme>(&[4]).is_err());
         assert_eq!(borsh::to_vec(&abi::Scheme::MlDsa65).unwrap(), vec![5]);
+        assert_eq!(
+            borsh::to_vec(&abi::Scheme::SlhDsaSha2_192s).unwrap(),
+            vec![6]
+        );
     }
 
     #[test]
@@ -250,6 +270,7 @@ mod tests {
             abi::Scheme::Secp256r1,
             abi::Scheme::Bls12381,
             abi::Scheme::MlDsa65,
+            abi::Scheme::SlhDsaSha2_192s,
         ];
         for scheme in schemes {
             let Some(key) = KeyScheme::from_scheme(scheme) else {
@@ -276,6 +297,62 @@ mod tests {
     }
 
     #[test]
+    fn slhdsa_verifies_through_its_scheme() {
+        let signer = crate::testkit::slhdsa_key(7);
+        let pk = signer.public_key();
+        let preimage = b"chain|scheme|newkey|gen";
+        let proof = signer.sign(NS, preimage);
+        assert!(KeyScheme::SlhDsaSha2_192s.pubkey_wellformed(&pk));
+        assert!(KeyScheme::SlhDsaSha2_192s.verify(&pk, NS, preimage, &proof));
+        assert!(!KeyScheme::SlhDsaSha2_192s.verify(&pk, OTHER_NS, preimage, &proof));
+        assert!(!KeyScheme::SlhDsaSha2_192s.verify(&pk, NS, b"other", &proof));
+        assert!(!KeyScheme::MlDsa65.verify(&pk, NS, preimage, &proof));
+    }
+
+    #[test]
+    fn a_post_quantum_key_is_well_formed_under_no_other_scheme() {
+        let r1 = p256::ecdsa::SigningKey::from_slice(&[0x11u8; 32]).unwrap();
+        let k1 = k256::ecdsa::SigningKey::from_slice(&[0x22u8; 32]).unwrap();
+        let keys = [
+            (KeyScheme::Ed25519, vec![0x33u8; 32]),
+            (
+                KeyScheme::Secp256k1,
+                k1.verifying_key()
+                    .to_encoded_point(true)
+                    .as_bytes()
+                    .to_vec(),
+            ),
+            (
+                KeyScheme::Secp256r1,
+                r1.verifying_key()
+                    .to_encoded_point(true)
+                    .as_bytes()
+                    .to_vec(),
+            ),
+            (
+                KeyScheme::MlDsa65,
+                crate::testkit::mldsa_key(7).public_key(),
+            ),
+            (
+                KeyScheme::SlhDsaSha2_192s,
+                crate::testkit::slhdsa_key(7).public_key(),
+            ),
+        ];
+        assert!(keys.iter().map(|(scheme, _)| *scheme).eq(ALL));
+        for (owner, key) in &keys {
+            assert!(owner.pubkey_wellformed(key));
+            for other in ALL.into_iter().filter(|other| other != owner) {
+                if POST_QUANTUM.contains(owner) || POST_QUANTUM.contains(&other) {
+                    assert!(
+                        !other.pubkey_wellformed(key),
+                        "{owner:?} key under {other:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn ed25519_verifies_and_is_namespace_and_preimage_bound() {
         let signer = commonware_cryptography::ed25519::PrivateKey::from_seed(7);
         let pk = signer.public_key();
@@ -290,6 +367,7 @@ mod tests {
         assert!(!KeyScheme::Secp256k1.verify(pk, NS, preimage, &proof));
         assert!(!KeyScheme::Secp256r1.verify(pk, NS, preimage, &proof));
         assert!(!KeyScheme::MlDsa65.verify(pk, NS, preimage, &proof));
+        assert!(!KeyScheme::SlhDsaSha2_192s.verify(pk, NS, preimage, &proof));
         // a 63-byte proof is not an ed25519 signature.
         assert!(!KeyScheme::Ed25519.verify(pk, NS, preimage, &proof[..63]));
     }
