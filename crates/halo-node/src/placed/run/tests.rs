@@ -935,3 +935,10 @@ fn each_run_a_placement_begins_is_numbered_in_turn_so_its_start_and_end_lines_pa
     let second = runs.begin();
     assert_eq!((first.number, second.number), (0, 1));
 }
+
+#[test]
+fn a_query_as_a_kept_key_needs_secrets_while_a_query_as_the_halo_needs_nothing() {
+    let secrets = Needs::AnyOf(&[Capability::Secrets]);
+    assert_eq!(needed(QUERY_AS, &[]).unwrap(), secrets);
+    assert_eq!(needed(QUERY, &[]).unwrap(), Needs::Every);
+}

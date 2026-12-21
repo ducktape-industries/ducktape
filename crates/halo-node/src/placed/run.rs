@@ -22,7 +22,7 @@ use abi::role::halo::{
     Arrived, BLOBS, BLOBS_PUT, BLOBS_READ, BlobsAsk, BlobsPut, BlobsRead, CATALOG, Capability,
     Event, FOLLOW, FollowAsk, HOLD, HTTP, HTTP_NEXT, HTTP_OPEN, INPUT, LAND, LANE, LOCK, MAX_PAGE,
     PLACEMENT, PROCESS, PROCESS_TAKES, PROVE, PROVE_CHANGES, Placement, ProcessAsk, QUERY,
-    QUERY_AT, Row, Rows, SCREEN, SECRETS, SUBMIT, Seeding, WORKDIR, WorkdirAsk,
+    QUERY_AS, QUERY_AT, Row, Rows, SCREEN, SECRETS, SUBMIT, Seeding, WORKDIR, WorkdirAsk,
 };
 use abi::{
     Blob, BlobId, Cause, Entry, Env, HostOp, HostReply, Invocation, Origin, Outcome, ProgramCall,
@@ -569,7 +569,7 @@ fn needed(target: &str, payload: &[u8]) -> Result<Needs, Refusal> {
         PLACEMENT | PROCESS_TAKES | PROVE | PROVE_CHANGES | QUERY | QUERY_AT | HOLD | LOCK
         | BLOBS_READ | FOLLOW | CATALOG => Needs::Every,
         HTTP | HTTP_OPEN | HTTP_NEXT => Needs::AnyOf(&[Capability::Http]),
-        SECRETS => Needs::AnyOf(&[Capability::Secrets]),
+        SECRETS | QUERY_AS => Needs::AnyOf(&[Capability::Secrets]),
         PROCESS => process_needs(&abi::decode(payload)?),
         WORKDIR => workdir_needs(&abi::decode(payload)?),
         SUBMIT | LAND | BLOBS | BLOBS_PUT => Needs::AnyOf(&[Capability::Submit]),
@@ -1163,6 +1163,10 @@ async fn answered(
         CATALOG => catalog::asked(served, own.node, payload).await,
         QUERY => super::query::asked(served, own.node, at, own.let_go, payload).await,
         QUERY_AT => super::query::asked_at(served, own.node, at, own.let_go, payload).await,
+        QUERY_AS => {
+            let folder = placed.folder.clone();
+            super::query::asked_as(served, own.node, at, own.let_go, folder, payload).await
+        }
         other => Err(Refusal::new(
             reason::UNSUPPORTED,
             format!("a placed program's host serves no {other}"),

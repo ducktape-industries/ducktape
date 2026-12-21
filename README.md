@@ -1015,8 +1015,10 @@ run that opened it), `secrets` (files of the placement's own, values
 sealed to this node for the program or a name a rename moved it from, `Seal`: a value sealed as an age file
 to a recipient the program names, with the halo's own randomness, `Make`:
 a secret of the halo's randomness made once under a name and answered from then
-on, `Random`: fresh bytes of it kept nowhere, and `Sign`: the halo's key over
-the program's own view statement, the bytes a view's `key.sign` makes for it),
+on, `Random`: fresh bytes of it kept nowhere, `Sign`: the halo's key over
+the program's own view statement, the bytes a view's `key.sign` makes for it,
+and `Key`: an Ed25519 key made once under a name, kept where no secret ask
+reads it and answered with its public half),
 `process` (a run confined by the sandbox: landlock or seatbelt), `workdir`
 (files inside the placement's folder, its `secrets/` left out), `submit` (a
 frame signed with the halo's key at its newest head, addressed to the
@@ -1075,7 +1077,9 @@ and asked as the halo's key, the signer of the frames it signs, or the
 same at a head no lower than a height it names (`query.at`, a borsh
 `halo::QueryAt`: a pin below it is let go and the halo pins again at each head
 its node tells until one reaches it, as a lane server answering a peer that read
-at a newer head does), and `hold`
+at a newer head does), or the same asked as a key `Key` made (`query.as`, a
+borsh `halo::QueryAs`, served with `secrets`: a query a program answers for
+that key's account, a name no key is kept under refused `not_found`), and `hold`
 the placement, answered once no other run of it holds it and held until the run
 ends, while the halo hands the placement no head (the next head's `since`
 covers the heights between). The halo hands each head to the placements it runs

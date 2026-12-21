@@ -224,3 +224,28 @@ fn a_value_sealed_for_a_name_the_program_had_before_a_rename_opens_for_it() {
         theirs.sentence
     );
 }
+
+#[test]
+fn a_key_is_made_once_and_answers_its_public_half_while_no_secret_ask_reads_its_seed() {
+    let folder = tempfile::tempdir().unwrap();
+    let key = |name: &str| -> Vec<u8> {
+        let made = ask(folder.path(), SecretAsk::Key { name: name.into() }).unwrap();
+        abi::decode(&made).unwrap()
+    };
+    let first = key("reader-185");
+    assert_eq!(first.len(), 32);
+    assert_eq!(key("reader-185"), first);
+    assert_ne!(key("reader-186"), first);
+    let get = SecretAsk::Get {
+        name: "reader-185".into(),
+    };
+    let unread: Option<Vec<u8>> = abi::decode(&ask(folder.path(), get).unwrap()).unwrap();
+    assert_eq!(unread, None);
+    let hidden = ask(folder.path(), SecretAsk::Get { name: ".keys".into() });
+    assert_eq!(hidden.unwrap_err().reason, abi::reason::INVALID_INPUT);
+    let keys = folder.path().join("secrets").join(".keys");
+    let kept = super::kept_key(&keys, "reader-185").unwrap();
+    assert_eq!(kept.public_key().as_ref().to_vec(), first);
+    let unknown = super::kept_key(&keys, "reader-187").unwrap_err();
+    assert_eq!(unknown.reason, abi::reason::NOT_FOUND);
+}

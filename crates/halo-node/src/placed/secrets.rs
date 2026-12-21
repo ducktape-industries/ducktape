@@ -1,19 +1,20 @@
 //! A placed program's secrets under its folder's `secrets`, written whole and renamed over: values
 //! it puts or the halo makes once and values sealed to this node for it alone; and the halo's own
-//! randomness and key for it: values sealed to a recipient, fresh bytes, its view statements signed.
+//! randomness and keys for it: sealed values, fresh bytes, view statements signed, keys it reads as.
 use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
 use abi::role::halo::SecretAsk;
 use abi::{ProgramId, Refusal, reason};
-use commonware_codec::Encode as _;
+use commonware_codec::{DecodeExt as _, Encode as _};
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
 use rand::RngCore as _;
 use rand::rngs::OsRng;
 
 pub(super) const SECRETS: &str = "secrets";
+const KEYS: &str = ".keys";
 
 pub(crate) struct NodeKey {
     seed: [u8; delivery::KEY],
@@ -86,11 +87,44 @@ fn answered(dir: &Path, node: &NodeKey, ask: SecretAsk) -> Result<Vec<u8>, Refus
         }
         SecretAsk::Open { sealed } => node.open(&sealed),
         SecretAsk::Seal { to, plain } => sealed(&to, &plain),
-        SecretAsk::Make { name, len } => made(dir, &name, len),
+        SecretAsk::Make { name, len } => made(dir, &name, len).map(|value| abi::encode(&value)),
         SecretAsk::Random { len } => Ok(abi::encode(&random(len))),
         SecretAsk::Sign { purpose, message } => Ok(node.sign(&purpose, &message)),
         SecretAsk::Remove { name } => removed(dir, &name),
+        SecretAsk::Key { name } => held(&dir.join(KEYS), &name)
+            .map(|key| abi::encode(&key.public_key().as_ref().to_vec())),
     }
+}
+
+fn held(keys: &Path, name: &str) -> Result<PrivateKey, Refusal> {
+    seeded(name, &made(keys, name, delivery::KEY as u8)?)
+}
+
+pub(crate) async fn key_of(folder: PathBuf, name: String) -> Result<PrivateKey, Refusal> {
+    let keys = folder.join(SECRETS).join(KEYS);
+    tokio::task::spawn_blocking(move || kept_key(&keys, &name))
+        .await
+        .map_err(|error| Refusal::new(reason::WRONG_STATE, error.to_string()))?
+}
+
+fn kept_key(keys: &Path, name: &str) -> Result<PrivateKey, Refusal> {
+    match std::fs::read(keys.join(named(name)?)) {
+        Ok(seed) => seeded(name, &seed),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(Refusal::new(
+            reason::NOT_FOUND,
+            format!("no key {name} is kept: secrets Key makes it"),
+        )),
+        Err(error) => Err(failed(name, &error)),
+    }
+}
+
+fn seeded(name: &str, seed: &[u8]) -> Result<PrivateKey, Refusal> {
+    PrivateKey::decode(seed).map_err(|_| {
+        Refusal::new(
+            reason::WRONG_STATE,
+            format!("the key {name} kept is no Ed25519 seed"),
+        )
+    })
 }
 
 fn removed(dir: &Path, name: &str) -> Result<Vec<u8>, Refusal> {
@@ -118,10 +152,9 @@ fn made(dir: &Path, name: &str, len: u8) -> Result<Vec<u8>, Refusal> {
     let linked = std::fs::hard_link(dir.join(&fresh), dir.join(file));
     let _ = std::fs::remove_file(dir.join(&fresh));
     match linked {
-        Ok(()) => Ok(abi::encode(&value)),
+        Ok(()) => Ok(value),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            let kept = std::fs::read(dir.join(file)).map_err(failing)?;
-            Ok(abi::encode(&kept))
+            std::fs::read(dir.join(file)).map_err(failing)
         }
         Err(error) => Err(failing(error)),
     }

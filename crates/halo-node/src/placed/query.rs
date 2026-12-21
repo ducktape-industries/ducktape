@@ -1,14 +1,15 @@
 //! What `QUERY` answers a placed program: a program's query run on this halo as the kernel runs
 //! it, under the id it runs under now (an id renamed away follows the programs role's Renames),
-//! its code the roster's at the run's head and every row it reads proven there.
+//! its code and every row it reads proven at the run's head, asked as the halo or as a key it keeps.
 #[cfg(test)]
 mod tests;
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use abi::kernel::programs;
-use abi::role::halo::{QueryAsk, QueryAt, Row};
+use abi::role::halo::{QueryAs, QueryAsk, QueryAt, Row};
 use abi::{
     Blob, BlobHeader, BlobId, Cause, Entry, Env, HostOp, HostReply, Invocation, Origin,
     ProgramCall, ProgramId, Refusal, Scan, reason,
@@ -47,7 +48,32 @@ pub(crate) async fn asked(
         let_go,
         node,
     };
-    answered(served, at, read_at, program, call).await
+    answered(served, at, read_at, asker(&served.key), program, call).await
+}
+
+pub(crate) async fn asked_as(
+    served: &Served,
+    node: &node_client::Client,
+    at: &Env,
+    let_go: &LetGo,
+    folder: PathBuf,
+    payload: &[u8],
+) -> Result<Vec<u8>, Refusal> {
+    let QueryAs {
+        key,
+        program,
+        query,
+    } = abi::decode(payload)?;
+    let key = super::secrets::key_of(folder, key).await?;
+    let pinned = served.pinned(node, at.height).await?;
+    let read_at = AtPin {
+        pinned: pinned.pinned,
+        trust: &pinned.trust,
+        let_go,
+        node,
+    };
+    let call = ProgramCall::Query(query);
+    answered(served, at, read_at, asker(&key), program, call).await
 }
 
 pub(crate) async fn asked_at(
@@ -70,19 +96,19 @@ pub(crate) async fn asked_at(
         let_go,
         node,
     };
-    answered(served, at, read_at, program, call).await
+    answered(served, at, read_at, asker(&served.key), program, call).await
 }
 
 async fn answered(
     served: &Served,
     at: &Env,
     pinned: AtPin<'_>,
+    origin: Origin,
     program: ProgramId,
     call: ProgramCall,
 ) -> Result<Vec<u8>, Refusal> {
     let env = pinned_env(at, &pinned.pinned);
-    let asker = asker(&served.key);
-    let asked = read(served, &env, pinned, Vec::new(), asker, program, call);
+    let asked = read(served, &env, pinned, Vec::new(), origin, program, call);
     served.reading(env.height, asked).await
 }
 

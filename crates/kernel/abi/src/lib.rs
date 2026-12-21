@@ -1048,6 +1048,8 @@ pub mod role {
         /// Answers a borsh `QueryAt` as `QUERY` answers, at a head no lower than its height;
         /// granted to every placement.
         pub const QUERY_AT: &str = "query.at";
+        /// Answers a borsh `QueryAs` as `QUERY` does, asked as a key `Key` made; needs `Secrets`.
+        pub const QUERY_AS: &str = "query.as";
         /// Answers `()` once no other run of the caller's placement holds it; this run holds it
         /// until it ends, and meanwhile the halo hands the placement no `Head`, the next one's
         /// `since` covering every height between; granted to every placement.
@@ -1172,6 +1174,14 @@ pub mod role {
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
         pub struct QueryAt {
             pub height: u64,
+            pub program: crate::ProgramId,
+            pub query: Vec<u8>,
+        }
+
+        /// A `QUERY_AS` ask: a query read at the run's head as the caller's own key `key`.
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        pub struct QueryAs {
+            pub key: String,
             pub program: crate::ProgramId,
             pub query: Vec<u8>,
         }
@@ -1430,6 +1440,10 @@ pub mod role {
             Remove {
                 name: String,
             } = 7,
+            /// An Ed25519 key made once as `name`; answered with its public half, never its seed.
+            Key {
+                name: String,
+            } = 8,
         }
 
         /// A lock of the caller's placement, by a name of its own, taken or given back at once.
