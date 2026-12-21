@@ -841,7 +841,7 @@ async fn logged(
     started(&placed.placement, &event, head.height, begun);
     let lifecycle = handed(&event).lifecycle;
     let left = left(&event, head.height);
-    let Err(why) = run(&served, &placed, event, head).await else {
+    let Err(why) = run(&served, &placed, event, head, begun).await else {
         ran(&placed.placement, begun, lifecycle);
         return;
     };
@@ -881,6 +881,40 @@ fn ran(placement: &Placement, begun: Begun, lifecycle: bool) {
             "a placed program's run ended on its own"
         ),
     }
+}
+
+fn called(placement: &Placement, begun: Begun, call: &str) {
+    tracing::debug!(
+        target: TARGET,
+        event = "placed_call",
+        id = placement.id,
+        program = %placement.program,
+        run = begun.number,
+        call,
+        "a placed program's run asked its host"
+    );
+}
+
+fn returned(
+    placement: &Placement,
+    begun: Begun,
+    call: &str,
+    asked: Instant,
+    answer: &Result<Vec<u8>, Refusal>,
+) {
+    let took_ms = u64::try_from(asked.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let refused = answer.as_ref().err().map(|refusal| refusal.reason.as_str());
+    tracing::debug!(
+        target: TARGET,
+        event = "placed_call_answered",
+        id = placement.id,
+        program = %placement.program,
+        run = begun.number,
+        call,
+        took_ms,
+        refused,
+        "a placed program's host answered its run"
+    );
 }
 
 struct Handed {
@@ -962,6 +996,7 @@ async fn run(
     placed: &Arc<Placed>,
     event: Event,
     head: Head,
+    begun: Begun,
 ) -> Result<(), String> {
     let roles = held_roles(served).await?;
     let placement = &placed.placement;
@@ -1035,14 +1070,17 @@ async fn run(
         };
         for (ticket, target, payload) in hosted.awaited.drain(..) {
             let placing = (target == PROCESS).then(|| reading.again());
+            called(placement, begun, &target);
             flying.push(async move {
+                let asked = Instant::now();
                 let answer = answered(served, placed, at, own, &target, &payload, placing).await;
-                (ticket, answer)
+                (ticket, target, asked, answer)
             });
         }
-        let Some((ticket, answer)) = flying.next().await else {
+        let Some((ticket, target, asked, answer)) = flying.next().await else {
             return Err("the program parked with nothing awaited".to_owned());
         };
+        returned(placement, begun, &target, asked, &answer);
         let_go.held()?;
         let pinned = served
             .pinned(node, floor)
