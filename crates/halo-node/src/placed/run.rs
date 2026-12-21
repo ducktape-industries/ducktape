@@ -39,6 +39,7 @@ use runtime::{Code, Host, Ran, Runtime};
 use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore, mpsc, watch};
 use tokio::task::{AbortHandle, JoinSet};
 
+use super::aside::aside;
 use super::lane::{Arrival, Doors, Held, Lanes, Lived};
 use super::workdir::Reach;
 use super::{TARGET, http, locks, process, retain, secrets, state, workdir};
@@ -243,7 +244,7 @@ impl Runs {
         let mut runs = self.set.lock().expect("the runs lock is never poisoned");
         let runs = runs.as_mut()?;
         while runs.try_join_next().is_some() {}
-        Some(runs.spawn(run))
+        Some(runs.spawn(aside(run)))
     }
 
     pub(crate) fn begin(&self) -> Begun {

@@ -8,14 +8,14 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::process::CommandExt as _;
 use std::path::{Component, Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 
 use abi::role::halo::{Env, Isolation, Opened, Scope};
 use abi::{Refusal, reason};
 use node_client::endpoint::{Endpoint, Scheme};
 use sandbox::{Net, Rules};
-use tokio::process::Command;
 
 use super::asks::Asking;
 use super::compute::keep::{self, Within};
@@ -301,13 +301,14 @@ pub(crate) fn file_child(
     scope: &Scope,
     image: &Path,
     verb: &str,
-) -> Result<Command, Refusal> {
+) -> Result<tokio::process::Command, Refusal> {
     let env = Env {
         scope: scope.clone(),
         isolation: Isolation::Folder,
     };
     let located = located(dir, logs, &env)?;
-    confined(&answerer(&located.rules, image), &located.folder, image, &[verb])
+    let rules = answerer(&located.rules, image);
+    confined(&rules, &located.folder, image, &[verb]).map(tokio::process::Command::from)
 }
 
 fn unconfined(folder: &Path, program: &Path, args: &[String]) -> Command {
@@ -327,11 +328,7 @@ fn confined<A: AsRef<OsStr>>(
     args: &[A],
 ) -> Result<Command, Refusal> {
     let made = rules.confined().map(|confined| confined.command(program));
-    let mut command = Command::from(commanded(
-        made.map_err(|why| why.to_string()),
-        folder,
-        args,
-    )?);
+    let mut command = commanded(made.map_err(|why| why.to_string()), folder, args)?;
     command.process_group(0);
     Ok(command)
 }

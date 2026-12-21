@@ -90,7 +90,7 @@ fn an_unconfined_env_naming_no_folder_runs_in_the_placements_own_and_is_kept_as_
     };
     let command = made.command(&argv(&["true"])).unwrap().unwrap();
     let at = real(dir.path());
-    assert_eq!(command.as_std().get_current_dir(), Some(at.as_path()));
+    assert_eq!(command.get_current_dir(), Some(at.as_path()));
 }
 
 #[test]

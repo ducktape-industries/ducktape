@@ -6,7 +6,7 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::Stdio;
+use std::process::Output;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -16,10 +16,9 @@ use abi::role::halo::{
 };
 use abi::{Refusal, reason};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::{Child, Command};
 use tokio::sync::{oneshot, watch};
 
+use super::aside::aside;
 use super::asks::{self, Asking, Carrying, Hearing};
 use super::compute::Talk;
 use super::compute::backend::{blocking, log_end};
@@ -382,36 +381,23 @@ fn failed(why: String) -> Refusal {
     Refusal::new(reason::WRONG_STATE, why)
 }
 
-async fn drained(from: Option<impl AsyncRead + Unpin>) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    if let Some(mut from) = from {
-        let _ = from.read_to_end(&mut bytes).await;
-    }
-    bytes
-}
-
-async fn reaped(mut child: Child) -> Ended {
-    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
-    let (status, stdout, stderr) = futures::join!(child.wait(), drained(stdout), drained(stderr));
-    let (exit_code, signal) = match status {
-        Ok(status) => (status.code(), status.signal()),
-        Err(_) => (None, None),
-    };
-    Ended {
-        exit_code,
-        signal,
+async fn ran(mut command: std::process::Command, argv: &[String]) -> Result<Ended, Refusal> {
+    super::compute::group::dies_with_parent(&mut command);
+    let unrun = |why: String| failed(format!("{} could not run: {why}", argv[0]));
+    let Output {
+        status,
         stdout,
         stderr,
-    }
-}
-
-async fn ran(mut command: Command, argv: &[String]) -> Result<Ended, Refusal> {
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    super::compute::group::dies_with_parent(command.as_std_mut());
-    let child = command
-        .spawn()
-        .map_err(|error| failed(format!("{} could not run: {error}", argv[0])))?;
-    Ok(reaped(child).await)
+    } = keep::apart(move || command.output())
+        .await
+        .map_err(|lost| unrun(lost.to_string()))?
+        .map_err(|error| unrun(error.to_string()))?;
+    Ok(Ended {
+        exit_code: status.code(),
+        signal: status.signal(),
+        stdout,
+        stderr,
+    })
 }
 
 fn log_for(logs: &Path, id: u64) -> std::io::Result<PathBuf> {
@@ -930,7 +916,7 @@ impl Processes {
             xcode,
             runs,
         };
-        tokio::spawn(confined_run::driven(asked, said, stopped));
+        tokio::spawn(aside(confined_run::driven(asked, said, stopped)));
         let run = Confining {
             placement,
             name,
@@ -1114,7 +1100,8 @@ impl Processes {
             xcode: xcode.clone(),
             runs: runs.clone(),
         };
-        tokio::spawn(confined_run::taken_up(asked, found.leases, said, stopped));
+        let taken_up = confined_run::taken_up(asked, found.leases, said, stopped);
+        tokio::spawn(aside(taken_up));
         let run = Arc::new(Confining {
             placement,
             name: name.to_owned(),

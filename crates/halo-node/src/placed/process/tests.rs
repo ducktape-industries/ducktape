@@ -279,6 +279,29 @@ async fn a_halo_finds_the_runs_kept_in_their_folders_once_and_clears_what_no_one
 }
 
 #[tokio::test]
+async fn a_command_outlives_the_thread_its_run_was_polled_on() {
+    use std::io::Write as _;
+    let (input, mut given) = std::io::pipe().unwrap();
+    let argv = ["/bin/cat".to_owned()];
+    let mut command = std::process::Command::new(&argv[0]);
+    command.stdin(input);
+    let mut running = Box::pin(async move { ran(command, &argv).await });
+    let halo = tokio::runtime::Handle::current();
+    let polled = std::thread::spawn(move || {
+        let _halo = halo.enter();
+        let mut asking = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(running.as_mut().poll(&mut asking).is_pending());
+        running
+    });
+    let running = polled.join().unwrap();
+    given.write_all(b"kept").unwrap();
+    drop(given);
+    let ended = running.await.unwrap();
+    assert_eq!((ended.exit_code, ended.signal), (Some(0), None));
+    assert_eq!(ended.stdout, b"kept");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_run_kept_in_its_folder_is_taken_up_by_its_name_once_and_held_from_then_on() {
     let processes = Processes::new(ready());
     let dir = tempfile::tempdir().unwrap();

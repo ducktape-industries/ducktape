@@ -1,5 +1,6 @@
 //! What this halo runs: each slot the network placed on it with its program's approved code, read
 //! when either moves and again on each head until every row is proven and loaded, one run per event.
+mod aside;
 mod asks;
 mod compute;
 mod follow;
@@ -664,10 +665,11 @@ impl Host {
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(|refusal| later(refusal.to_string()))?;
         let module = joined(&[placement.code], framed).map_err(later)?;
-        let code = self
-            .served
-            .runtime
-            .load_as(&module, Side::Placed)
+        let runtime = self.served.runtime.clone();
+        let compiling = move || runtime.load_as(&module, Side::Placed);
+        let code = tokio::task::spawn_blocking(compiling)
+            .await
+            .map_err(|lost| later(lost.to_string()))?
             .map_err(|fault| Unloaded::Unrunnable(fault.to_string()))?;
         if !code.exports(Side::Placed.export()) {
             return Err(Unloaded::Unrunnable(format!(

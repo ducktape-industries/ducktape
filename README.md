@@ -1003,6 +1003,15 @@ neither handed again nor read as lost; a follow the old code never had opens
 that does not load yet leaves the old code running until it does; code that
 cannot run on the halo ends the old placement.
 
+A placed program computes as long as it likes, and nothing it does may keep the
+halo's links from being served. Each poll of a run, and of the confined run a
+`process` ask drives, first hands its worker to another thread
+(`crates/halo-node/src/placed/aside.rs`), so the links, the heads and every other
+run go on while it computes, however few cores the computer has to spare; a
+slot's code is compiled on a blocking thread. The thread a run is polled on may
+end before the run does, so a command that dies with its parent
+(`dies_with_parent`) is started and waited for on a thread of its own.
+
 A halo runs placements only as a light node: on each head it reads its slots,
 proves each slot row, its grants row and its program's roster entry, and runs
 exactly that code, read from the chain's blobs (a slot whose program has no

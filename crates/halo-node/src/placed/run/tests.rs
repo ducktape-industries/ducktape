@@ -617,7 +617,32 @@ fn a_frame_found_carried_answers_its_receipt_and_one_kept_without_says_so() {
     assert!(told.sentence.contains("block 5"), "{}", told.sentence);
 }
 
-#[tokio::test]
+async fn link_served() -> [u8; 4] {
+    let (mut near, mut far) = tokio::net::UnixStream::pair().unwrap();
+    let mut heard = [0; 4];
+    let hearing = tokio::io::AsyncReadExt::read_exact(&mut far, &mut heard);
+    let saying = tokio::io::AsyncWriteExt::write_all(&mut near, b"ping");
+    let (read, said) = futures::join!(hearing, saying);
+    read.unwrap();
+    said.unwrap();
+    heard
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_run_that_computes_without_yielding_leaves_the_halos_links_served() {
+    let runs = Runs::default();
+    let (said, heard) = tokio::sync::oneshot::channel();
+    let started = runs.start(async move {
+        let link = tokio::spawn(link_served());
+        let computed_until_served = tokio::runtime::Handle::current().block_on(link);
+        let _ = said.send(computed_until_served.unwrap());
+    });
+    assert!(started.is_some());
+    let served = heard.await;
+    assert_eq!(served.expect("the run held the links' only worker"), *b"ping");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_ended_placement_stops_its_runs_and_starts_none_after() {
     let runs = Runs::default();
     let (kept, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -866,7 +891,7 @@ fn a_follow_its_predecessor_opened_and_never_handed_loads_from_the_predecessors_
     assert_eq!(next.window(&queue), load, "a window passes on through each replacement");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_retired_placements_runs_finish_and_it_starts_none_after() {
     let runs = Runs::default();
     let (release, released) = tokio::sync::oneshot::channel::<()>();
