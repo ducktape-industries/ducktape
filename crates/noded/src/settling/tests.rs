@@ -1,4 +1,4 @@
-use host::protocol::{Activation, CURRENT, Schedule};
+use host::protocol::{Activation, CURRENT, OLDEST, Schedule};
 use node::Settled;
 
 use super::Settling;
@@ -66,4 +66,21 @@ async fn a_height_waits_for_the_decisions_that_govern_it_never_for_its_parent() 
     settling.applied(at(7), 0, upgraded);
     assert!(!waiting.await.unwrap());
     assert!(settling.supports(8, 4).await);
+}
+
+#[tokio::test]
+async fn a_network_created_at_the_oldest_version_proposes_on_both_sides_of_its_upgrade() {
+    let created = Schedule::initial(Activation {
+        version: OLDEST,
+        from: 0,
+    });
+    let upgraded = Schedule::initial(Activation {
+        version: CURRENT,
+        from: 5,
+    });
+    let settling = Settling::new(at(2), created);
+    assert!(settling.supports(3, 4).await);
+    assert!(settling.supports(4, 4).await);
+    settling.applied(at(3), 0, upgraded);
+    assert!(settling.supports(5, 4).await);
 }

@@ -562,7 +562,8 @@ where
         let made_images = !images.try_exists().unwrap_or(true);
         // boxed: unboxed, a caller that awaits the founding deep in its own
         // futures nests past the compiler's layout query depth
-        let founded = Box::pin(Host::found_in(context, name, dir, block, genesis)).await;
+        let founding = Host::found_in(context, name, dir, block, genesis, protocol::CURRENT);
+        let founded = Box::pin(founding).await;
         if founded.is_ok() {
             return founded;
         }
@@ -585,6 +586,7 @@ where
         dir: &Path,
         block: BlockId,
         genesis: Genesis,
+        version: u64,
     ) -> Result<(Host<E>, Applied)> {
         if !(1..=validators::MAX_MEMBERS).contains(&genesis.member_cap) {
             return Err(Error::MemberCap {
@@ -655,7 +657,7 @@ where
         let founding = protocol::Founding {
             genesis: block,
             epoch_length: genesis.epoch_length,
-            version: protocol::CURRENT,
+            version,
         };
         let params = abi::encode(&(
             validators::Genesis {

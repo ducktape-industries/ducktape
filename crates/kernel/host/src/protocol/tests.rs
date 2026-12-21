@@ -1,6 +1,8 @@
 use super::*;
 use valset_contract::protocol::Upgrade;
 
+mod upgrade;
+
 #[test]
 fn an_old_reader_stops_on_the_first_unsupported_block_not_on_the_vote() {
     let first = Activation {

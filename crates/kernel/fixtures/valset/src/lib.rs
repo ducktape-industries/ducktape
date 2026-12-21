@@ -1,6 +1,6 @@
 // A validators program for the kernel's tests: it speaks the role's ops with no rules. Anyone
 // enrolls as a resident, and any one vote enacts a promotion, a demotion or a removal at once,
-// sends the halo role its op, or sets which queries the network answers.
+// sends the halo role its op, sets which queries the network answers, or writes the rows it names.
 
 pub const VALIDATORS: &[u8] = b"validators";
 pub const RESIDENTS: &[u8] = b"residents";
@@ -35,6 +35,7 @@ pub enum Motion {
     Door { open: bool },
     Role { role: String, op: Vec<u8> },
     Queries { policy: QueryPolicy },
+    Write { rows: Vec<(Vec<u8>, Vec<u8>)> },
 }
 
 #[derive(Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -112,7 +113,7 @@ mod program {
                 .find(|member| member.key == key)
         }
 
-        fn enact(&mut self, motion: Motion) -> Result<Option<Forwarded>, Refusal> {
+        fn enact(&mut self, motion: Motion) -> Result<Effect, Refusal> {
             match motion {
                 Motion::Promote { key } => {
                     let member = self.take(&key).ok_or_else(not_a_member)?;
@@ -126,7 +127,8 @@ mod program {
                     self.take(&key).ok_or_else(not_a_member)?;
                     self.haloless.retain(|held| *held != key);
                 }
-                Motion::Role { role, op } => return Ok(Some(Forwarded { role, op })),
+                Motion::Role { role, op } => return Ok(Effect::Forwarded { role, op }),
+                Motion::Write { rows } => return Ok(Effect::Written { rows }),
                 Motion::Queries { policy } => self.queries = policy,
                 Motion::Door { .. } => {
                     return Err(Refusal::new(
@@ -135,7 +137,7 @@ mod program {
                     ));
                 }
             }
-            Ok(None)
+            Ok(Effect::Seated)
         }
     }
 
@@ -156,9 +158,10 @@ mod program {
         abi::decode(&held)
     }
 
-    struct Forwarded {
-        role: String,
-        op: Vec<u8>,
+    enum Effect {
+        Seated,
+        Forwarded { role: String, op: Vec<u8> },
+        Written { rows: Vec<(Vec<u8>, Vec<u8>)> },
     }
 
     fn not_a_member() -> Refusal {
@@ -214,8 +217,16 @@ mod program {
                     }
                 }
                 Op::Vote(motion) => {
-                    if let Some(Forwarded { role, op }) = roster.enact(motion)? {
-                        ctx.emit(env.roles.bound(&role)?.clone(), op, true);
+                    match roster.enact(motion)? {
+                        Effect::Seated => {}
+                        Effect::Forwarded { role, op } => {
+                            ctx.emit(env.roles.bound(&role)?.clone(), op, true);
+                        }
+                        Effect::Written { rows } => {
+                            for (key, value) in rows {
+                                ctx.set(key, value);
+                            }
+                        }
                     }
                     ctx.output(abi::encode(&Voted::Enacted));
                 }
