@@ -8,7 +8,7 @@ use crate::Failure;
 use crate::listing::{listed, packed, stored};
 use abi::BlobId;
 use forge_contract::{Query, Service};
-use gitcore::wire::upload::{Command, parse_command};
+use gitcore::wire::upload::{Command, Fetch, parse_command};
 use gitcore::wire::{pktline, sideband};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
@@ -50,7 +50,7 @@ pub fn upload_pack(
                         written = output.write_all(chunk);
                     }
                 };
-                let mut progress = Progress::default();
+                let mut progress = Progress::of(&command, std::io::stderr());
                 let asked = |request: Vec<u8>| {
                     progress.listed();
                     runtime.block_on(node.ask(&remote.program, request))
@@ -136,25 +136,47 @@ fn refusal(answering: bool, why: &str) -> Vec<u8> {
     line
 }
 
-#[derive(Default)]
-struct Progress {
+struct Progress<W> {
+    shown: Option<W>,
     pages: u64,
     objects: usize,
     read: u64,
     bytes: u64,
 }
 
-impl Progress {
+impl<W: Write> Progress<W> {
+    fn of(command: &Fetch, terminal: W) -> Self {
+        Self {
+            shown: (!command.no_progress).then_some(terminal),
+            pages: 0,
+            objects: 0,
+            read: 0,
+            bytes: 0,
+        }
+    }
+
+    fn show(shown: &mut Option<W>, line: std::fmt::Arguments<'_>) {
+        if let Some(shown) = shown {
+            let _ = shown.write_fmt(line);
+        }
+    }
+
     fn listed(&mut self) {
         self.pages += 1;
-        eprint!("\rduck: listing objects, page {}", self.pages);
+        Self::show(
+            &mut self.shown,
+            format_args!("\rduck: listing objects, page {}", self.pages),
+        );
     }
 
     fn counted(&mut self, objects: usize) {
         self.objects = objects;
-        eprintln!(
-            "\rduck: listed {objects} objects in {} pages, done.",
-            self.pages
+        Self::show(
+            &mut self.shown,
+            format_args!(
+                "\rduck: listed {objects} objects in {} pages, done.\n",
+                self.pages
+            ),
         );
     }
 
@@ -163,17 +185,20 @@ impl Progress {
         if let Ok(Some(framed)) = read {
             self.bytes += framed.len() as u64;
         }
-        eprint!(
-            "\rduck: read {}/{} objects ({} KiB)",
-            self.read,
-            self.objects,
-            self.bytes >> 10
+        Self::show(
+            &mut self.shown,
+            format_args!(
+                "\rduck: read {}/{} objects ({} KiB)",
+                self.read,
+                self.objects,
+                self.bytes >> 10
+            ),
         );
     }
 
-    fn done(&self) {
+    fn done(&mut self) {
         if self.read > 0 {
-            eprintln!(", done.");
+            Self::show(&mut self.shown, format_args!(", done.\n"));
         }
     }
 }
@@ -198,6 +223,29 @@ mod tests {
             panic!("{pkts:?}");
         };
         assert_eq!(pktline::strip_newline(line), b"ERR no such repository");
+    }
+
+    fn shown_for(command: &Fetch) -> String {
+        let mut terminal = Vec::new();
+        let mut progress = Progress::of(command, &mut terminal);
+        progress.listed();
+        progress.counted(1);
+        progress.read(&Ok(Some(vec![0; 2048])));
+        progress.done();
+        String::from_utf8(terminal).unwrap()
+    }
+
+    #[test]
+    fn a_fetch_git_asks_to_run_without_progress_writes_none() {
+        let quiet = Fetch {
+            no_progress: true,
+            ..Fetch::default()
+        };
+        assert_eq!(shown_for(&quiet), "");
+        assert_eq!(
+            shown_for(&Fetch::default()),
+            "\rduck: listing objects, page 1\rduck: listed 1 objects in 1 pages, done.\n\rduck: read 1/1 objects (2 KiB), done.\n"
+        );
     }
 
     #[test]
