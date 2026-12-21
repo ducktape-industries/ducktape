@@ -342,7 +342,8 @@ fn taken(
     Ok((entry, kept.len(), into.to_owned()))
 }
 
-pub fn ducktape() -> Option<ExitCode> {
+pub(crate) fn ducktape() -> Option<ExitCode> {
+    std::env::var_os(ENV)?;
     let called = std::env::args_os().next()?;
     let name = Path::new(&called).file_name()?.to_str()?;
     if name != NAME {

@@ -8,6 +8,7 @@ mod mesh;
 mod placed;
 pub mod process;
 mod tunnel;
+mod verb;
 
 use std::future::IntoFuture as _;
 use std::sync::Arc;
@@ -21,9 +22,10 @@ pub use light::{LightNode, Seek, Sought};
 
 pub const LISTED: &str = node_client::wire::route::LISTED;
 pub use placed::{
-    Captured, Desktop, FILE_CHILD, KEEP, answer_confined, confine, ducktape, enter, keep,
+    Captured, Desktop, FILE_CHILD, KEEP, answer_confined, confine, enter, keep,
 };
 pub use tunnel::Tunnel;
+pub use verb::child_verb;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

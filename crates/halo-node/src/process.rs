@@ -1,13 +1,15 @@
-//! The halo as a process until a signal stops it, and how it ended: `halo run`, the node API on its
-//! HTTP port, or `halo coordinate`, a coordinator on its UDP port alone. It tells its runner its
-//! node key on stdout, `key <hex>`, then `http <url>` or `halo <udp address>`.
+//! A halo run until its runner stops it, and how it ended, kept in its workspace's hold: the node
+//! API on its HTTP port, in a process of its own (`key <hex>`, then `http <url>`, on stdout) or in a
+//! host's process; or `halo coordinate`, a coordinator on its UDP port alone.
 use std::net::{SocketAddr, TcpListener, UdpSocket};
 use std::sync::Arc;
 
 use commonware_cryptography::Signer as _;
 use commonware_runtime::Runner as _;
 use commonware_runtime::tokio::{Config, Runner};
-use node_home::{HaloNode, Hold, Holder, Logs, Page, Settings, Workspace};
+use futures::channel::oneshot;
+use futures::future::BoxFuture;
+use node_home::{End, HaloNode, Hold, Holder, Logs, Page, Settings, Workspace};
 
 #[derive(Clone, Debug, Default)]
 pub struct Bootstrap {
@@ -84,6 +86,51 @@ impl From<crate::Error> for Ended {
     }
 }
 
+/// Whom a halo run answers to: what stops it, who hears that it serves, and whose log takes its lines.
+pub enum RunBy {
+    /// A process of its own: SIGTERM or SIGINT stops it, it says `key <hex>` and `http <url>` on
+    /// stdout, and it installs the log it writes to stderr.
+    Process,
+    /// A program that runs it in its own process: its log takes the halo's lines.
+    Host {
+        /// Stops the run once it is sent or its sender is gone.
+        stop: oneshot::Receiver<()>,
+        /// Hears the halo's node key (hex) and the address it serves, once it serves.
+        serving: Box<dyn FnOnce(String, String) + Send>,
+    },
+}
+
+impl RunBy {
+    fn started(self, log: &str, key: String, http: String) -> Result<BoxFuture<'static, ()>, Ended> {
+        match self {
+            RunBy::Process => {
+                Logs::install(log)?;
+                let signalled = node_home::signalled().map_err(said)?;
+                println!("key {key}");
+                println!("http {http}");
+                Ok(Box::pin(signalled))
+            }
+            RunBy::Host { stop, serving } => {
+                serving(key, http);
+                Ok(Box::pin(async move {
+                    let _ = stop.await;
+                }))
+            }
+        }
+    }
+}
+
+pub fn joined(workspace: &Workspace, node: String, owner: Option<u64>) -> Result<(), String> {
+    let unjoined = workspace.halo_node().map_err(said)?.is_none();
+    if !unjoined {
+        return Ok(());
+    }
+    let Some(owner) = owner else {
+        return Err("--join needs --owner: the account that owns this halo".to_owned());
+    };
+    join(workspace, node, owner).map(drop)
+}
+
 pub fn join(workspace: &Workspace, node: String, owner: u64) -> Result<HaloNode, String> {
     let hold = workspace.hold(Holder::Join).map_err(said)?;
     let workspace = workspace.clone();
@@ -109,6 +156,26 @@ pub fn run(
     http: Option<TcpListener>,
     relay: Option<SocketAddr>,
     desktop: Option<Arc<dyn crate::Desktop>>,
+    runner: RunBy,
+    hold: &Hold,
+) -> Result<(), Ended> {
+    let ran = served(
+        workspace, page, flags, bootstrap, http, relay, desktop, runner, hold,
+    );
+    hold.ended(end_of(&ran)).map_err(said)?;
+    ran
+}
+
+#[allow(clippy::too_many_arguments)]
+fn served(
+    workspace: &Workspace,
+    page: Option<&Page>,
+    flags: &Settings,
+    bootstrap: &Bootstrap,
+    http: Option<TcpListener>,
+    relay: Option<SocketAddr>,
+    desktop: Option<Arc<dyn crate::Desktop>>,
+    runner: RunBy,
     hold: &Hold,
 ) -> Result<(), Ended> {
     let halo_node = bootstrap.over(workspace.halo_node().map_err(said)?)?;
@@ -129,12 +196,9 @@ pub fn run(
     let workspace = workspace.clone();
     let runtime = Config::new().with_storage_directory(workspace.runtime_dir());
     Runner::new(runtime).start(|context| async move {
-        Logs::install(&log)?;
-        let signalled = node_home::signalled().map_err(said)?;
-        let web = node_home::Web::start(&workspace, page, pairing);
         let key = workspace.identity().map_err(said)?;
-        println!("key {}", abi::hex(key.public_key().as_ref()));
-        println!("http {address}");
+        let stopped = runner.started(&log, abi::hex(key.public_key().as_ref()), address)?;
+        let web = node_home::Web::start(&workspace, page, pairing);
         hold.serving().map_err(said)?;
         let running = crate::serve(
             &context,
@@ -150,14 +214,56 @@ pub fn run(
         );
         tokio::select! {
             ran = running => ran.map_err(Ended::from),
-            () = signalled => Ok(()),
+            () = stopped => Ok(()),
         }
     })
 }
 
+pub fn end_of(ran: &Result<(), Ended>) -> End {
+    match ran {
+        Ok(()) => End::Asked,
+        Err(Ended::EndpointLost) => End::Lost {
+            said: Ended::EndpointLost.to_string(),
+        },
+        Err(Ended::Failed(said)) => End::Failed { said: said.clone() },
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Ended;
+    use super::{End, Ended, RunBy, end_of};
+
+    #[test]
+    fn a_hosted_run_tells_its_host_it_serves_and_stops_once_the_host_lets_it_go() {
+        let (stop, stopping) = futures::channel::oneshot::channel::<()>();
+        let (heard, hearing) = std::sync::mpsc::channel();
+        let serving = Box::new(move |key, http| {
+            let _ = heard.send((key, http));
+        });
+        let runner = RunBy::Host {
+            stop: stopping,
+            serving,
+        };
+        let key = "0c6f".to_owned();
+        let http = "http://127.0.0.1:1".to_owned();
+        let mut stopped = runner.started("info", key.clone(), http.clone()).unwrap();
+        assert_eq!(hearing.try_recv(), Ok((key, http)));
+        let mut asking = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(stopped.as_mut().poll(&mut asking).is_pending());
+        drop(stop);
+        assert!(stopped.as_mut().poll(&mut asking).is_ready());
+    }
+
+    #[test]
+    fn a_run_keeps_how_it_ended_as_its_holds_end() {
+        assert_eq!(end_of(&Ok(())), End::Asked);
+        let lost = End::Lost {
+            said: Ended::EndpointLost.to_string(),
+        };
+        assert_eq!(end_of(&Err(Ended::EndpointLost)), lost);
+        let failed = end_of(&Err(Ended::Failed("no owner".to_owned())));
+        assert_eq!(failed, End::Failed { said: "no owner".to_owned() });
+    }
 
     #[test]
     fn a_lost_endpoint_ends_apart_from_every_other_error() {
@@ -174,6 +280,12 @@ mod tests {
 }
 
 pub fn coordinate(workspace: &Workspace, flags: &Settings, hold: &Hold) -> Result<(), Ended> {
+    let ran = coordinated(workspace, flags, hold);
+    hold.ended(end_of(&ran)).map_err(said)?;
+    ran
+}
+
+fn coordinated(workspace: &Workspace, flags: &Settings, hold: &Hold) -> Result<(), Ended> {
     let (_, halo) = node_home::settle_sockets(workspace, flags).map_err(said)?;
     let udp = UdpSocket::bind(halo).map_err(said)?;
     let log = flags

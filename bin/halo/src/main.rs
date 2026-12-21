@@ -1,15 +1,14 @@
 //! `halo`: the light end of a ducktape network, holding no consensus and no state: it reaches the
 //! network through a member, serves its computer's programs the node API, and runs what its owner
 //! placed on it.
-use std::ffi::{OsStr, OsString};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use halo_node::process::{Bootstrap, Ended};
+use halo_node::process::{Bootstrap, Ended, RunBy};
 use node_home::service::{self, LOG, Unit};
-use node_home::{End, Holder, Page, Settings, Workspace};
+use node_home::{Holder, Page, Settings, Workspace};
 
 #[derive(Parser)]
 #[command(
@@ -116,60 +115,11 @@ enum ServiceVerb {
     Uninstall,
 }
 
-#[derive(Parser)]
-#[command(name = "halo confine")]
-struct Confine {
-    #[arg(long)]
-    read: Vec<PathBuf>,
-    #[arg(long)]
-    write: Vec<PathBuf>,
-    #[arg(long)]
-    connect: Vec<u16>,
-    #[arg(long)]
-    listen: bool,
-    #[arg(long)]
-    own_net: bool,
-    #[arg(long)]
-    env: PathBuf,
-    #[arg(last = true, required = true)]
-    command: Vec<OsString>,
-}
-
-#[cfg(target_os = "linux")]
-#[derive(Parser)]
-#[command(name = "halo enter")]
-struct Enter {
-    #[arg(long)]
-    procs: PathBuf,
-    #[arg(long)]
-    oom: PathBuf,
-    #[arg(last = true, required = true)]
-    command: Vec<OsString>,
-}
-
 fn main() -> ExitCode {
-    if let Some(code) = git_remote_duck::helped() {
+    if let Some(code) = halo_node::child_verb() {
         return code;
     }
-    if let Some(code) = halo_node::ducktape() {
-        return code;
-    }
-    let verb = std::env::args_os().nth(1);
-    let keeps_a_run = verb.as_deref() == Some(OsStr::new(halo_node::KEEP));
-    if keeps_a_run {
-        return halo_node::keep();
-    }
-    let done = match verb.as_deref().and_then(OsStr::to_str) {
-        Some("confine") => {
-            confined(Confine::parse_from(std::env::args_os().skip(1))).map_err(Ended::from)
-        }
-        #[cfg(target_os = "linux")]
-        Some("enter") => {
-            entered(Enter::parse_from(std::env::args_os().skip(1))).map_err(Ended::from)
-        }
-        Some(halo_node::FILE_CHILD) => halo_node::answer_confined().map_err(Ended::from),
-        _ => execute(Cli::parse()),
-    };
+    let done = execute(Cli::parse());
     if let Err(ended) = &done {
         eprintln!("halo: {ended}");
     }
@@ -184,29 +134,6 @@ fn exit_of(done: &Result<(), Ended>) -> u8 {
         Err(Ended::EndpointLost) => ENDPOINT_LOST,
         Err(Ended::Failed(_)) => 1,
     }
-}
-
-fn confined(asked: Confine) -> Result<(), String> {
-    let Confine {
-        read,
-        write,
-        connect,
-        listen,
-        own_net,
-        env,
-        command,
-    } = asked;
-    halo_node::confine(read, write, connect, listen, own_net, env, command)
-}
-
-#[cfg(target_os = "linux")]
-fn entered(asked: Enter) -> Result<(), String> {
-    let Enter {
-        procs,
-        oom,
-        command,
-    } = asked;
-    halo_node::enter(procs, oom, command)
 }
 
 fn execute(cli: Cli) -> Result<(), Ended> {
@@ -227,7 +154,7 @@ fn execute(cli: Cli) -> Result<(), Ended> {
         owner: cli.owner,
     };
     if let Some(node) = cli.join {
-        joined(&workspace, node, bootstrap.owner)?;
+        halo_node::process::joined(&workspace, node, bootstrap.owner)?;
     }
     match cli.verb {
         Some(Verb::Service(verb)) => Ok(serviced(
@@ -240,9 +167,7 @@ fn execute(cli: Cli) -> Result<(), Ended> {
         )?),
         Some(Verb::Coordinate) => {
             let hold = workspace.hold(Holder::Run).map_err(said)?;
-            let ran = halo_node::process::coordinate(&workspace, &flags, &hold);
-            hold.ended(end_of(&ran)).map_err(said)?;
-            ran
+            halo_node::process::coordinate(&workspace, &flags, &hold)
         }
         None => {
             let page = cli.web.map(Page::Folder);
@@ -252,7 +177,7 @@ fn execute(cli: Cli) -> Result<(), Ended> {
                 None => workspace.hold(Holder::Run),
             }
             .map_err(said)?;
-            let ran = halo_node::process::run(
+            halo_node::process::run(
                 &workspace,
                 page.as_ref(),
                 &flags,
@@ -260,23 +185,11 @@ fn execute(cli: Cli) -> Result<(), Ended> {
                 handed.http,
                 cli.relay,
                 None,
+                RunBy::Process,
                 &hold,
-            );
-            hold.ended(end_of(&ran)).map_err(said)?;
-            ran
+            )
         }
     }
-}
-
-fn joined(workspace: &Workspace, node: String, owner: Option<u64>) -> Result<(), String> {
-    let unjoined = workspace.halo_node().map_err(said)?.is_none();
-    if !unjoined {
-        return Ok(());
-    }
-    let Some(owner) = owner else {
-        return Err("--join needs --owner: the account that owns this halo".to_owned());
-    };
-    halo_node::process::join(workspace, node, owner).map(drop)
 }
 
 fn serviced(
@@ -348,16 +261,6 @@ fn install(
     Ok(())
 }
 
-fn end_of(ran: &Result<(), Ended>) -> End {
-    match ran {
-        Ok(()) => End::Asked,
-        Err(Ended::EndpointLost) => End::Lost {
-            said: Ended::EndpointLost.to_string(),
-        },
-        Err(Ended::Failed(said)) => End::Failed { said: said.clone() },
-    }
-}
-
 fn said(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
@@ -365,34 +268,6 @@ fn said(error: impl std::fmt::Display) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn enter_hands_on_every_word_after_its_first_split_a_keepers_own_split_included() {
-        let line = [
-            "enter",
-            "--procs",
-            "/c/runs/cgroup.procs",
-            "--oom",
-            "/proc/self/oom_score_adj",
-            "--",
-            "/proc/self/exe",
-            "keep",
-            "/w/runs/r",
-            "run",
-            "--",
-            "/opt/bwrap",
-            "--unshare-pid",
-        ];
-        let asked = Enter::parse_from(line);
-        let words: Vec<&str> = asked
-            .command
-            .iter()
-            .filter_map(|word| word.to_str())
-            .collect();
-        assert_eq!(words, line[6..]);
-        assert_eq!(asked.procs, PathBuf::from("/c/runs/cgroup.procs"));
-    }
 
     #[test]
     fn a_lost_endpoint_exits_apart_from_every_other_end() {

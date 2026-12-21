@@ -5,7 +5,7 @@ mod compute;
 mod follow;
 mod state;
 
-pub use asks::ducktape;
+pub(crate) use asks::ducktape;
 pub use compute::cgroup::enter;
 pub use compute::keep::{VERB as KEEP, keep};
 pub(crate) use compute::ready::checked;

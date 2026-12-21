@@ -902,7 +902,16 @@ allows (halo's `Allow`, the node's own `w/<node>` row, read through its light
 node; with none, all it accepts). It exits 75 (EX_TEMPFAIL) when it loses every
 endpoint to its network, the one end its runner starts it again on, and 1 on
 any other. On stdout it says `key <hex>` (its node key) and then `http <url>`
-(the address it serves), a line each, for whatever runs it. Each release
+(the address it serves), a line each, for whatever runs it. A program may run
+a halo in its own process instead, through the same `halo_node::process::run`
+with `RunBy::Host`: it stops the halo by the host's `stop`, hears its key and
+address there in place of stdout, and its own log takes the halo's lines. Either
+way the run records how it ended in its workspace's hold. Whatever program hosts
+a halo answers first, through `halo_node::child_verb`, the verbs the halo starts
+its own program with (`keep`, `confine`, `enter`, the confined file call, git's
+duck remote, and a placed run's `ducktape` asks, told apart from the host's own
+`ducktape` by the asks folder the run's environment names): the `halo` and
+`ducktape` binaries do, and so must any other host. Each release
 publishes it beside `ducktape` as `halo-<platform>` (ops/README.md § A ducktape
 release). It needs no valset row. `halo` reads the chain id, the peers to reach
 the network through and its `owner` (the account that owns it and alone places
