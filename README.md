@@ -350,6 +350,20 @@ identity or by any of them undoes the whole step, and the rename is tried
 again at the next block. The calls start at the network's `renamed_from`
 activation height.
 
+A rename moves the id and leaves the rows: they stay under the program's
+place, the name its state was first kept under, which the row
+`place/<new id>` in `$network` holds. So a reader that has a program's id finds
+its rows, and what a block wrote to them, at that place:
+`host::Source::get` and `host::Applied::wrote` take the id and go there, and
+whoever reads a view or a block's writes directly asks `Source::place_of`
+first. While a rename is refused and tried again, the roles already name the
+new id and the program still runs under the old one, so both ids resolve to
+its place too. A lookup by the id alone finds nothing, and an empty answer
+there reads as "nothing claims this blob" or "no grant". A host asks the
+programs role for its renames when it opens and in every block that folds the
+roster. A state a node joins is asked once it is verified and its code is held,
+before `statesync` hands the node over.
+
 From the network's `follows_from` activation height, a frame, a message, a
 scheduled run, a parked frame's resume or a query that names the old id of a
 rename the programs role still holds reaches the program under its new id.

@@ -154,6 +154,13 @@ where
         self.committed.view(self.layers(layer))
     }
 
+    pub fn get(&self, layer: Layer, program: &str, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let Some(place) = self.loaded.kept_at(program) else {
+            return Ok(None);
+        };
+        self.view(layer).get(place, key).map_err(Error::from)
+    }
+
     pub fn scan(&self, layer: Layer, program: &str, scan: &abi::Scan) -> Result<Vec<abi::Entry>> {
         let place = self.loaded.place(program);
         self.view(layer).scan(place, scan).map_err(Error::from)

@@ -4,7 +4,7 @@
 // wire's size bounds refuse; and two nodes carry a track between their clients over halo's live
 // lane.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 use abi::carrier::crosspond::LinkId;
@@ -18,6 +18,7 @@ use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use commonware_runtime::{Metrics as _, Runner as _, Supervisor as _, tokio as runtime};
 use futures::{SinkExt as _, StreamExt as _};
 use halo::{Class, Halo, Lane, Seat};
+use host::{Applied, Places};
 use live_wire::{
     ALPN, Account, CARRIED_NAMESPACE, Challenge, Code, Control, DatagramHeader, End, Ending,
     Forward, GroupHeader, Hello, LANE, LaneMeta, MAX_STREAM_OBJECT, Mode, NAMESPACE, Proof, ROUTE,
@@ -28,6 +29,7 @@ use tokio::sync::{oneshot, watch};
 use tokio_tungstenite::tungstenite::Message;
 
 use super::grants::{Answered, Chain};
+use super::table::Dirty;
 use super::{Config, GOAWAY_MS, Network, Relay, ws_upgrade};
 
 mod proven;
@@ -49,7 +51,7 @@ struct Ledger {
     grant_reads: Mutex<Vec<Row>>,
     parked: Mutex<Option<Parked>>,
     parked_account: Mutex<Option<Parked>>,
-    links: Mutex<std::collections::BTreeMap<LinkId, abi::carrier::crosspond::Link>>,
+    links: Mutex<BTreeMap<LinkId, abi::carrier::crosspond::Link>>,
     leaders: Mutex<HashMap<String, (Vec<u8>, Account)>>,
     nodes: Mutex<HashMap<(String, Account), Vec<PublicKey>>>,
 }
@@ -255,23 +257,28 @@ impl Chain for Ledger {
     }
 }
 
-/// The block that wrote `key` under `program`, as the daemon tells the relay of it.
-fn wrote(program: &str, key: Vec<u8>) -> state::Writes {
-    let mut programs = std::collections::BTreeMap::new();
-    let mut keys = std::collections::BTreeMap::new();
-    keys.insert(key, None);
-    programs.insert(program.to_owned(), keys);
-    state::Writes {
-        programs,
-        local: Default::default(),
+/// The block that wrote `key` at `place`, as the daemon tells the relay of it.
+fn wrote(place: &str, key: Vec<u8>) -> Applied {
+    let writes = state::Writes {
+        programs: BTreeMap::from([(place.to_owned(), BTreeMap::from([(key, None)]))]),
+        local: BTreeMap::new(),
+    };
+    Applied {
+        height: 1,
+        admissions: Vec::new(),
+        submissions: Vec::new(),
+        records: Vec::new(),
+        writes: Arc::new(writes),
+        root: abi::Root([0; 32]),
+        places: Arc::default(),
     }
 }
 
-fn wrote_grants() -> state::Writes {
+fn wrote_grants() -> Applied {
     wrote(PROGRAM, abi::live::key("room", None))
 }
 
-fn wrote_identity() -> state::Writes {
+fn wrote_identity() -> Applied {
     wrote("identity", b"accounts/42".to_vec())
 }
 
@@ -1233,6 +1240,51 @@ fn a_grant_a_block_removes_ends_the_request_and_a_room_without_one_waits() {
             "alice's own row still covers her track"
         );
     });
+}
+
+#[test]
+fn a_renamed_programs_writes_move_what_sessions_opened_under_either_id_hold() {
+    let network = Network {
+        id: Network::chain_id(NETWORK, &GENESIS),
+        genesis: GENESIS,
+        identity: "owner/identity".into(),
+        crosspond: Some("owner/crosspond".into()),
+        sessions: Some("owner/sessions".into()),
+    };
+    let placed = ["talk", "identity", "crosspond", "sessions"].map(|place| {
+        let id = format!("owner/{place}");
+        (id, place.to_owned())
+    });
+    let places = Arc::new(Places::new(BTreeMap::from(placed)));
+    let moved = |place: &str, key: &[u8]| {
+        let applied = Applied {
+            places: places.clone(),
+            ..wrote(place, key.to_vec())
+        };
+        super::moved(&network, &applied)
+    };
+    let both = Dirty {
+        programs: ["owner/talk", "talk"].map(str::to_owned).into(),
+        ..Dirty::default()
+    };
+    assert_eq!(moved("talk", &abi::live::key("room", None)), both);
+    assert_eq!(moved("talk", &abi::live::nodes_key("room", 42)), both);
+    assert!(moved("talk", b"row").is_empty());
+    let identity = Dirty {
+        identity: true,
+        ..Dirty::default()
+    };
+    assert_eq!(moved("identity", b"row"), identity);
+    let links = Dirty {
+        links: true,
+        ..Dirty::default()
+    };
+    assert_eq!(moved("crosspond", b"row"), links);
+    let sessions = Dirty {
+        sessions: true,
+        ..Dirty::default()
+    };
+    assert_eq!(moved("sessions", b"row"), sessions);
 }
 
 #[test]

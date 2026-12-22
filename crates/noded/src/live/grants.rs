@@ -15,7 +15,7 @@ use abi::carrier::{self, sessions};
 use abi::live::{self, Grant};
 use abi::session::Session;
 use abi::{FOREIGN, Origin, ProgramId};
-use host::Layer;
+use host::{Layer, Source};
 use live_wire::{Account, Speaker};
 
 use super::said::Voice;
@@ -98,19 +98,9 @@ impl<E: crate::Context> Chain for Views<E> {
     }
 
     fn grant(&self, program: &str, room: &str, account: Account) -> Answered<'_, Option<Grant>> {
-        let own = live::key(room, Some(account));
-        let everyone = of_this_chain(account).then(|| live::key(room, None));
         let program = program.to_owned();
-        Box::pin(async move {
-            let now = self.now()?;
-            let source = now.source();
-            let view = source.view(Layer::Confirmed);
-            let own = decoded(view.get(&program, &own).ok().flatten());
-            match own {
-                Some(grant) => Some(grant),
-                None => decoded(view.get(&program, &everyone?).ok().flatten()),
-            }
-        })
+        let room = room.to_owned();
+        Box::pin(async move { granted(&self.now()?.source(), &program, &room, account) })
     }
 
     fn through(
@@ -121,17 +111,13 @@ impl<E: crate::Context> Chain for Views<E> {
         node: &[u8],
     ) -> Answered<'_, bool> {
         let program = program.to_owned();
-        let key = live::nodes_key(room, account);
+        let room = room.to_owned();
         let node = node.to_vec();
         Box::pin(async move {
             let Some(now) = self.now() else {
                 return false;
             };
-            let source = now.source();
-            let Ok(row) = source.view(Layer::Confirmed).get(&program, &key) else {
-                return false;
-            };
-            decoded::<Vec<Vec<u8>>>(row).is_none_or(|nodes| nodes.contains(&node))
+            lets_through(&now.source(), &program, &room, account, &node)
         })
     }
 
@@ -209,6 +195,34 @@ impl<E: crate::Context> Chain for Views<E> {
             Some((row.leader?, account))
         })
     }
+}
+
+fn granted<E: crate::Context>(
+    source: &Source<'_, E>,
+    program: &str,
+    room: &str,
+    account: Account,
+) -> Option<Grant> {
+    let row = |key: &[u8]| source.get(Layer::Confirmed, program, key).ok().flatten();
+    if let Some(own) = decoded(row(&live::key(room, Some(account)))) {
+        return Some(own);
+    }
+    let everyone = of_this_chain(account).then(|| live::key(room, None))?;
+    decoded(row(&everyone))
+}
+
+fn lets_through<E: crate::Context>(
+    source: &Source<'_, E>,
+    program: &str,
+    room: &str,
+    account: Account,
+    node: &[u8],
+) -> bool {
+    let key = live::nodes_key(room, account);
+    let Ok(row) = source.get(Layer::Confirmed, program, &key) else {
+        return false;
+    };
+    decoded::<Vec<Vec<u8>>>(row).is_none_or(|nodes| nodes.iter().any(|named| named == node))
 }
 
 async fn identity_account<E: crate::Context>(
@@ -499,7 +513,41 @@ impl Grants {
 
 #[cfg(test)]
 mod tests {
+    use abi::HostOp;
+    use fixture_probe::Step;
+    use fixture_programs::Change;
+
     use super::*;
+    use crate::view::tests::hosted;
+
+    #[test]
+    fn a_renamed_programs_rooms_keep_their_grants_and_let_through_only_the_nodes_they_name() {
+        const RENAMED: &str = "owner/probe";
+        hosted(|mut hosted| async move {
+            let set = |key: Vec<u8>, value: Vec<u8>| Step::Op(HostOp::Set { key, value });
+            let named = vec![b"named".to_vec()];
+            let rows = vec![
+                set(live::key("room", Some(42)), abi::encode(&Grant::all())),
+                set(live::nodes_key("room", 42), abi::encode(&named)),
+            ];
+            let renamed = Change::Rename {
+                from: "probe".into(),
+                to: RENAMED.into(),
+            };
+            let sent = vec![
+                ("probe", abi::encode(&rows)),
+                ("programs", abi::encode(&renamed)),
+            ];
+            hosted.apply(1, sent).await;
+            hosted.apply(2, Vec::new()).await;
+
+            let source = hosted.host.source();
+            assert!(source.programs().unwrap().contains_key(RENAMED));
+            assert_eq!(granted(&source, RENAMED, "room", 42), Some(Grant::all()));
+            assert!(lets_through(&source, RENAMED, "room", 42, b"named"));
+            assert!(!lets_through(&source, RENAMED, "room", 42, b"other"));
+        });
+    }
 
     #[test]
     fn a_namespace_is_a_chain_a_program_and_a_room() {

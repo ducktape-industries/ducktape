@@ -474,6 +474,65 @@ pub(crate) mod tests {
         }
     }
 
+    pub(crate) struct Hosted {
+        pub(crate) host: host::Host<runtime::Context>,
+        signer: Vec<u8>,
+    }
+
+    impl Hosted {
+        pub(crate) async fn apply(
+            &mut self,
+            height: u64,
+            sent: Vec<(&str, Vec<u8>)>,
+        ) -> host::Applied {
+            let submissions = sent
+                .into_iter()
+                .map(|(target, payload)| host::Submission {
+                    signer: self.signer.clone(),
+                    anchor: host::Tip {
+                        height: 0,
+                        id: [0; 32],
+                    },
+                    salt: Some(height),
+                    target: target.to_owned(),
+                    payload,
+                    client: None,
+                })
+                .collect();
+            let block = host::Block {
+                height,
+                id: [height as u8; 32],
+                time: TIME + height,
+                submissions,
+            };
+            self.host.apply(block).await.unwrap()
+        }
+    }
+
+    pub(crate) fn hosted<F, R>(test: F)
+    where
+        F: FnOnce(Hosted) -> R,
+        R: Future<Output = ()>,
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_owned();
+        let config = runtime::Config::new().with_storage_directory(path.join("runtime"));
+        runtime::Runner::new(config).start(|context| async move {
+            let key = ed25519::PrivateKey::from_seed(1);
+            let signer = key.public_key().as_ref().to_vec();
+            let mut founded = genesis(&key);
+            for program in &mut founded.programs {
+                let is_identity = program.program == "identity";
+                if is_identity {
+                    program.params = abi::encode(&vec![(signer.clone(), 1u64)]);
+                }
+            }
+            let founding = host::Host::found(context, NAME, &path, [0; 32], founded);
+            let host = founding.await.unwrap().0;
+            test(Hosted { host, signer }).await;
+        });
+    }
+
     pub(crate) fn founded<F, R>(test: F)
     where
         F: FnOnce(Founded) -> R,

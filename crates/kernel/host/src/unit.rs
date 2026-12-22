@@ -62,6 +62,7 @@ impl Prepared {
 pub struct Places {
     placed: BTreeMap<ProgramId, String>,
     followed: BTreeMap<ProgramId, ProgramId>,
+    refused: BTreeMap<ProgramId, ProgramId>,
 }
 
 impl Places {
@@ -69,11 +70,12 @@ impl Places {
         Places {
             placed,
             followed: BTreeMap::new(),
+            refused: BTreeMap::new(),
         }
     }
 
     pub fn of<'p>(&'p self, program: &'p str) -> Option<&'p str> {
-        let program = self.followed.get(program).map_or(program, String::as_str);
+        let program = self.runs_as(program);
         match self.placed.get(program) {
             Some(place) => Some(place.as_str()),
             None => match self.is_place(program) {
@@ -81,6 +83,25 @@ impl Places {
                 false => Some(program),
             },
         }
+    }
+
+    pub fn ids<'p>(&'p self, place: &'p str) -> impl Iterator<Item = &'p str> {
+        let known = self
+            .placed
+            .keys()
+            .chain(self.followed.keys())
+            .chain(self.refused.keys());
+        let resolved = known
+            .map(String::as_str)
+            .filter(move |id| self.of(id) == Some(place));
+        std::iter::once(place).chain(resolved)
+    }
+
+    fn runs_as<'p>(&'p self, program: &'p str) -> &'p str {
+        self.followed
+            .get(program)
+            .or_else(|| self.refused.get(program))
+            .map_or(program, String::as_str)
     }
 
     pub(crate) fn place<'p>(&'p self, program: &'p str) -> &'p str {
@@ -367,6 +388,20 @@ impl Loaded {
     pub fn follow_from(&mut self, height: u64, calls: u64) {
         self.follows_from = height;
         self.calls_follow_from = calls;
+    }
+
+    pub fn kept_at<'p>(&'p self, program: &'p str) -> Option<&'p str> {
+        let program = self.places.runs_as(program);
+        let runs = self.programs.contains_key(program);
+        runs.then(|| self.places.place(program))
+    }
+
+    pub fn refused_renames(&self) -> &BTreeMap<ProgramId, ProgramId> {
+        &self.places.refused
+    }
+
+    pub fn set_refused_renames(&mut self, from_by_new_id: BTreeMap<ProgramId, ProgramId>) {
+        self.places.refused = from_by_new_id;
     }
 
     pub fn renamed(&self) -> &BTreeMap<ProgramId, ProgramId> {

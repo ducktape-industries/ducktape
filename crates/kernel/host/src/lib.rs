@@ -14,7 +14,7 @@ mod unit;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 pub use abi::Roles;
 use abi::{
@@ -160,6 +160,8 @@ pub enum Error {
     Roles(Refusal),
     #[error("the network binds no program to the {role} role, which the kernel calls")]
     Unfilled { role: String },
+    #[error("no program runs under {0}, so where its rows are kept is not known")]
+    Unplaced(ProgramId),
     #[error("genesis hooks {0:?}, which is not a founding program")]
     Unhooked(ProgramId),
     #[error("no network was founded here")]
@@ -232,6 +234,12 @@ pub struct Applied {
     pub writes: Arc<Writes>,
     pub root: Root,
     pub places: Arc<Places>,
+}
+
+impl Applied {
+    pub fn wrote(&self, program: &str) -> Option<&BTreeMap<Vec<u8>, Option<Vec<u8>>>> {
+        self.writes.programs.get(self.places.of(program)?)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -866,7 +874,9 @@ where
             (store?, code)
         };
         let (blobs, loaded, protocol) = code.map_err(Error::Unloaded)??;
-        Host::assemble(store, blobs, loaded, protocol)
+        let mut host = Host::assemble(store, blobs, loaded, protocol)?;
+        host.learn_renames().await?;
+        Ok(host)
     }
 
     pub async fn branch(
@@ -1036,6 +1046,46 @@ where
         };
         host.index()?;
         Ok(host)
+    }
+
+    pub async fn learn_renames(&mut self) -> Result<()> {
+        let height = self.height()?;
+        let now = self.store.clock().current();
+        let time = now.duration_since(UNIX_EPOCH).unwrap_or_default();
+        let time = time.as_millis() as u64;
+        let (overlay, stage) = (Overlay::default(), Stage::default());
+        let asked = match self.renames(height, time, &overlay, &stage).await {
+            Err(Error::BlobUnavailable(_)) => return Ok(()),
+            asked => asked?,
+        };
+        let running = programs_of(&self.store.view(Vec::new()))?;
+        self.note_renames(asked, &running);
+        Ok(())
+    }
+
+    fn note_renames(
+        &mut self,
+        asked: Option<Vec<(ProgramId, ProgramId)>>,
+        running: &BTreeMap<ProgramId, BlobId>,
+    ) {
+        let answered = asked.is_some();
+        let mut followed = BTreeMap::new();
+        let mut refused = BTreeMap::new();
+        for (from, to) in asked.unwrap_or_default() {
+            match (running.contains_key(&from), running.contains_key(&to)) {
+                (false, true) => {
+                    followed.insert(from, to);
+                }
+                (true, false) => {
+                    refused.entry(to).or_insert(from);
+                }
+                (true, true) | (false, false) => {}
+            }
+        }
+        self.loaded.set_renamed(followed);
+        if answered {
+            self.loaded.set_refused_renames(refused);
+        }
     }
 
     fn index(&self) -> Result<()> {
@@ -1520,7 +1570,7 @@ where
         self.protocol.advance(&view, block.height, ends_an_epoch)?;
         self.protocol
             .reconcile(&view, block.height, || Ok(self.root()?.0))?;
-        self.unlink(&applied.writes, block.height);
+        self.unlink(&applied);
         self.spent.releasing = self
             .store
             .clock()
@@ -2598,18 +2648,13 @@ where
             )
             .await?;
         let running = programs_of(&View::new(self.store.storage(), vec![&*overlay]))?;
-        let followed = asked
-            .iter()
-            .flatten()
-            .filter(|(from, to)| !running.contains_key(from) && running.contains_key(to))
-            .cloned()
-            .collect();
-        self.loaded.set_renamed(followed);
+        let answered = asked.is_some();
+        self.note_renames(asked, &running);
         let hooked = self.hooks_at(height, time, overlay, stage).await?;
         let lands = self
             .lands(height.saturating_add(1), time, overlay, stage)
             .await?;
-        let read_whole = whole && asked.is_some() && hooked.is_some();
+        let read_whole = whole && answered && hooked.is_some();
         self.hooked = hooked.unwrap_or_default();
         Ok((receipts, lands.filter(|_| read_whole)))
     }
@@ -3326,8 +3371,10 @@ where
         Ok(())
     }
 
-    fn unlink(&self, writes: &Writes, height: u64) {
-        let dropped: Vec<&Vec<u8>> = writes
+    fn unlink(&self, applied: &Applied) {
+        let height = applied.height;
+        let dropped: Vec<&Vec<u8>> = applied
+            .writes
             .programs
             .get(BLOBS)
             .into_iter()
@@ -3335,7 +3382,7 @@ where
             .filter(|(key, slot)| slot.is_none() && !namespace::is_index(key))
             .map(|(key, _)| key)
             .collect();
-        let unindexed = self.unindexed(writes);
+        let unindexed = self.unindexed(applied);
         let nothing_to_unlink = dropped.is_empty() && unindexed.is_empty();
         if nothing_to_unlink {
             return;
@@ -3410,7 +3457,10 @@ where
                 return Reaped::Clear;
             }
         };
-        self.unheld(&id, &running);
+        if let Err(error) = self.unheld(&id, &running) {
+            kept_on_disk("named_unread", Some(id), &error.to_string());
+            return Reaped::Clear;
+        }
         match retention.forget(&[id]) {
             Ok(()) => Reaped::One,
             Err(error) => {
@@ -3420,13 +3470,12 @@ where
         }
     }
 
-    fn unindexed(&self, writes: &Writes) -> BTreeSet<BlobId> {
+    fn unindexed(&self, applied: &Applied) -> BTreeSet<BlobId> {
         let Some(program) = self.roles.get(role::BLOBS) else {
             return BTreeSet::new();
         };
-        writes
-            .programs
-            .get(program)
+        applied
+            .wrote(program)
             .into_iter()
             .flatten()
             .filter(|(_, slot)| slot.is_none())
@@ -3434,19 +3483,15 @@ where
             .collect()
     }
 
-    fn unheld(&self, id: &BlobId, running: &BTreeSet<BlobId>) {
-        if running.contains(id) {
-            return;
+    fn unheld(&self, id: &BlobId, running: &BTreeSet<BlobId>) -> Result<()> {
+        let held = running.contains(id) || self.named(id)?;
+        if held {
+            return Ok(());
         }
-        match self.named(id) {
-            Ok(true) => {}
-            Ok(false) => {
-                if let Err(error) = self.blobs.remove(id) {
-                    kept_on_disk("remove_failed", Some(*id), &error.to_string());
-                }
-            }
-            Err(error) => kept_on_disk("named_unread", Some(*id), &error.to_string()),
+        if let Err(error) = self.blobs.remove(id) {
+            kept_on_disk("remove_failed", Some(*id), &error.to_string());
         }
+        Ok(())
     }
 
     fn named(&self, id: &BlobId) -> Result<bool> {
@@ -3457,8 +3502,10 @@ where
         let Some(program) = self.roles.get(role::BLOBS) else {
             return Ok(false);
         };
+        let kept_at = self.loaded.kept_at(program);
+        let place = kept_at.ok_or_else(|| Error::Unplaced(program.clone()))?;
         let claims = Scan::prefix(blob::contract::index_prefix(id)).limit(1);
-        Ok(!view.scan(program, &claims)?.is_empty())
+        Ok(!view.scan(place, &claims)?.is_empty())
     }
 
     fn forget(&self, height: u64, overlay: &mut Overlay) -> Result<()> {
@@ -3765,6 +3812,7 @@ pub(crate) fn sync_code(loaded: &mut Loaded, view: &View<'_>, blobs: &Blobs) -> 
     let limits_changed = loaded.limits() != limits;
     if limits_changed {
         let renamed = loaded.renamed().clone();
+        let refused = loaded.refused_renames().clone();
         *loaded = Loaded::new(
             limits,
             loaded.query_fuel(),
@@ -3774,6 +3822,7 @@ pub(crate) fn sync_code(loaded: &mut Loaded, view: &View<'_>, blobs: &Blobs) -> 
             loaded.images().to_path_buf(),
         );
         loaded.set_renamed(renamed);
+        loaded.set_refused_renames(refused);
     }
     let wanted = programs_of(view)?;
     loaded.set_places(places_of(view)?);

@@ -409,7 +409,7 @@ impl<E: Context> Daemon<E> {
     }
 
     pub fn publish(&self, applied: &Applied, head: Head) {
-        self.live.invalidate(&applied.writes);
+        self.live.invalidate(applied);
         let _ = self.reads.send(reads::Heard::Applied {
             height: applied.height,
             writes: applied.writes.clone(),

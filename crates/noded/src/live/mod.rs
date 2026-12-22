@@ -26,6 +26,7 @@ use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use commonware_runtime::telemetry::metrics::raw::{Counter, Gauge};
 use halo::Halo;
+use host::Applied;
 use keyscheme::KeyScheme;
 use live_wire::{
     ALPN, Account, CARRIED_NAMESPACE, Challenge, Code, Control, HANDSHAKE_WAIT, Hello, IDLE,
@@ -254,29 +255,19 @@ impl<E: crate::Context> Relay<E> {
         serve(relay, Link::ws(socket, &config)).await;
     }
 
-    pub fn invalidate(&self, writes: &state::Writes) {
-        let mut dirty = Dirty::default();
-        for (program, keys) in &writes.programs {
-            let wrote_identity = *program == self.network.identity;
-            if wrote_identity {
-                dirty.identity = true;
-                self.grants.identity_moved();
-            }
-            let wrote_links = self.network.crosspond.as_ref() == Some(program);
-            if wrote_links {
-                dirty.links = true;
-                self.grants.links_moved();
-            }
-            let wrote_sessions = self.network.sessions.as_ref() == Some(program);
-            if wrote_sessions {
-                dirty.sessions = true;
-                self.grants.sessions_moved();
-            }
-            let wrote_grants = keys.keys().any(|key| grants::is_grant_row(key));
-            if wrote_grants {
-                dirty.programs.insert(program.clone());
-                self.grants.moved();
-            }
+    pub fn invalidate(&self, applied: &Applied) {
+        let dirty = moved(&self.network, applied);
+        if dirty.identity {
+            self.grants.identity_moved();
+        }
+        if dirty.links {
+            self.grants.links_moved();
+        }
+        if dirty.sessions {
+            self.grants.sessions_moved();
+        }
+        if !dirty.programs.is_empty() {
+            self.grants.moved();
         }
         if !dirty.is_empty() {
             self.send(Event::Moved(dirty));
@@ -1070,6 +1061,25 @@ async fn holds_nothing<E: crate::Context>(relay: &Weak<Relay<E>>, id: SessionId)
     let asked = strong.asking(|reply| Event::Idle { id, reply });
     drop(strong);
     asked.await.unwrap_or(true)
+}
+
+fn moved(network: &Network, applied: &Applied) -> Dirty {
+    let written = &applied.writes.programs;
+    let wrote =
+        |program: &ProgramId| written.contains_key(program) || applied.wrote(program).is_some();
+    let granted_at = written
+        .iter()
+        .filter(|(_, keys)| keys.keys().any(|key| grants::is_grant_row(key)));
+    let programs = granted_at
+        .flat_map(|(place, _)| applied.places.ids(place))
+        .map(str::to_owned)
+        .collect();
+    Dirty {
+        programs,
+        identity: wrote(&network.identity),
+        links: network.crosspond.as_ref().is_some_and(wrote),
+        sessions: network.sessions.as_ref().is_some_and(wrote),
+    }
 }
 
 /// A block moved grants or identities: every request the change could cover is re-read, and

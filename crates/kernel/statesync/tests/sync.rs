@@ -20,7 +20,8 @@ use commonware_parallel::Sequential;
 use commonware_runtime::{Clock as _, Runner as _, Storage as _, Supervisor as _, deterministic};
 use commonware_utils::iter::NonEmpty;
 use consensus::{Certificate, validators_of};
-use fixture_probe::Step;
+use fixture_probe::{RENAMES, Step};
+use fixture_programs::Change;
 use fixture_wasm::{ACCESS, AWAITS, BLOBS, HALO, IDENTITY, PROBE, PROGRAMS, RELAY, VALSET};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use futures::{Stream, StreamExt as _};
@@ -642,6 +643,41 @@ fn a_joined_node_applies_the_next_block_like_the_source() {
                 .unwrap(),
             Some(b"1".to_vec())
         );
+    });
+}
+
+#[test]
+fn a_joined_node_finds_the_rows_of_a_program_whose_rename_is_refused() {
+    deterministic::Runner::default().start(|context| async move {
+        let mut network = found(&context).await;
+        let alice = key(11);
+        let refuse = abi::encode(&vec![Step::Fail("not yet".into())]);
+        let steps = vec![set(b"a", b"1"), set(RENAMES, &refuse)];
+        network.advance(vec![frame(&alice, steps)]).await;
+        let change = Change::Rename {
+            from: "probe".into(),
+            to: "owner/probe".into(),
+        };
+        let change = abi::encode(&change);
+        let rename = Frame::sign(&alice, NETWORK, origin(), None, "programs", change);
+        network.advance(vec![rename.encode()]).await;
+        network.advance(Vec::new()).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let joined = join(
+            context.child("joiner"),
+            "joiner",
+            dir.path(),
+            NETWORK.to_vec(),
+            PAUSE,
+            network.exchange(),
+        )
+        .await
+        .unwrap();
+        let host = joined.node.host();
+        assert!(host.programs().unwrap().contains_key("probe"));
+        let row = host.source().get(Layer::Confirmed, "owner/probe", b"a");
+        assert_eq!(row.unwrap(), Some(b"1".to_vec()));
     });
 }
 

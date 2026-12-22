@@ -154,14 +154,12 @@ async fn adopting<E: Context, X: Bulk>(
         let unserved = crate::installed(&asking, code, &mut joining).await?;
         if unserved.is_empty() {
             node.host().drop_unnamed(&fetched, node.now()).await?;
+            let closing = checked.into_closing();
+            let joined = Joined::over(node, closing.head.anchor).await?;
             if let Some(dir) = dir {
                 recovery.install(dir)?;
             }
-            let closing = checked.into_closing();
-            return Ok(Joined {
-                node,
-                anchor: closing.head.anchor,
-            });
+            return Ok(joined);
         }
         past = Some(head.tip.height);
         (_, adoption) = node.release().await?;

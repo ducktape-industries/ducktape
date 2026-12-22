@@ -256,6 +256,10 @@ where
         Ok(self.host.install(id, framed)?)
     }
 
+    pub async fn learn_renames(&mut self) -> Result<()> {
+        Ok(self.host.learn_renames().await?)
+    }
+
     pub async fn query(
         &self,
         layer: Layer,

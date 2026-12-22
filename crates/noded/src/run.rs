@@ -31,7 +31,7 @@ use consensus::{
 use futures::StreamExt as _;
 use futures::channel::mpsc;
 use halo::{Class, Halo, Lane, Seat};
-use host::Layer;
+use host::{Applied, Layer, Source};
 use node::{Block, Frame, Node, Sequenced, Signing as _};
 use statesync::Anchors as _;
 use statesync::{Failure, Fault as _};
@@ -656,7 +656,10 @@ async fn start<E: Context>(
     let blobs = blob::service::Service::start(
         halo.clone(),
         node.host().blobs().clone(),
-        recorded_bundles(&node, node.host().blobs().unsettled().listed().numbers)?,
+        recorded_bundles(
+            &node.host().source(),
+            node.host().blobs().unsettled().listed().numbers,
+        )?,
         load.blobs(),
     )?;
     let member_cap = node.member_cap()?;
@@ -1231,25 +1234,39 @@ fn seed_of<E: Context>(view: &View<E>) -> Result<crate::activity::Seed> {
 }
 
 fn recorded_bundles<E: Context>(
-    node: &Node<E>,
+    source: &Source<'_, E>,
     numbers: impl IntoIterator<Item = u64>,
 ) -> Result<Vec<(u64, Bundle)>> {
-    let role = node.host().role(role::BLOBS)?;
-    let view = node.view(Layer::Confirmed);
     let mut found = Vec::new();
     for n in numbers {
-        let key = blob::contract::bundle_key(n);
-        let Some(row) = view.get(role, &key).map_err(host::Error::from)? else {
-            continue;
-        };
-        found.push((n, bundle_of_row(n, &row)?));
+        if let Some(bundle) = recorded_bundle(source, n)? {
+            found.push((n, bundle));
+        }
     }
     Ok(found)
 }
 
-fn bundle_of_row(n: u64, row: &[u8]) -> Result<Bundle> {
-    abi::decode::<Bundle>(row).map_err(|refusal| {
-        Error::Corrupt(format!("bundle {n} does not decode: {}", refusal.sentence))
+fn recorded_bundle<E: Context>(source: &Source<'_, E>, n: u64) -> Result<Option<Bundle>> {
+    let role = source.role(role::BLOBS)?;
+    let row = source.get(Layer::Confirmed, role, &blob::contract::bundle_key(n))?;
+    row.map(|row| {
+        abi::decode::<Bundle>(&row).map_err(|refusal| {
+            Error::Corrupt(format!("bundle {n} does not decode: {}", refusal.sentence))
+        })
+    })
+    .transpose()
+}
+
+fn bundles_put<E: Context>(source: &Source<'_, E>) -> Result<u64> {
+    let role = source.role(role::BLOBS)?;
+    let Some(row) = source.get(Layer::Confirmed, role, blob::contract::NEXT)? else {
+        return Ok(0);
+    };
+    abi::decode::<u64>(&row).map_err(|refusal| {
+        Error::Corrupt(format!(
+            "the blobs program's next bundle number does not decode: {}",
+            refusal.sentence
+        ))
     })
 }
 
@@ -1262,28 +1279,13 @@ fn look_at_next_bundle<E: Context>(
     node: &Node<E>,
     blobs: &blob::service::Service,
 ) -> Result<Looked> {
-    let role = node.host().role(role::BLOBS)?;
-    let view = node.view(Layer::Confirmed);
+    let source = node.host().source();
     let n = blobs.unlooked();
-    let next_key = blob::contract::NEXT.to_vec();
-    let put = match view.get(role, &next_key).map_err(host::Error::from)? {
-        Some(row) => abi::decode::<u64>(&row).map_err(|refusal| {
-            Error::Corrupt(format!(
-                "the blobs program's next bundle number does not decode: {}",
-                refusal.sentence
-            ))
-        })?,
-        None => 0,
-    };
-    let every_put_bundle_looked_at = n >= put;
+    let every_put_bundle_looked_at = n >= bundles_put(&source)?;
     if every_put_bundle_looked_at {
         return Ok(Looked::Caught);
     }
-    let key = blob::contract::bundle_key(n);
-    let bundle = match view.get(role, &key).map_err(host::Error::from)? {
-        Some(row) => Some(bundle_of_row(n, &row)?),
-        None => None,
-    };
+    let bundle = recorded_bundle(&source, n)?;
     blobs.look(n, bundle);
     Ok(Looked::One)
 }
@@ -1368,12 +1370,12 @@ async fn halo_lanes<E: Context>(node: &Node<E>) -> Result<Vec<Lane>> {
 
 /// Whether a block's writes change what `program` answers: it wrote the program's state, or the
 /// host swapped its code (a write under `$programs` at the program's id).
-fn rewrites(writes: &state::Writes, program: &str) -> bool {
-    let state = writes
-        .programs
-        .get(program)
+fn rewrites(applied: &Applied, program: &str) -> bool {
+    let state = applied
+        .wrote(program)
         .is_some_and(|written| !written.is_empty());
-    let code = writes
+    let code = applied
+        .writes
         .programs
         .get(host::PROGRAMS)
         .is_some_and(|written| written.contains_key(program.as_bytes()));
@@ -2490,9 +2492,10 @@ async fn readopted<E: Context>(
     );
     daemon.tips.send_replace(tip.height);
     daemon.readopted(head, tip.height).await;
-    daemon
-        .blobs
-        .readopted(tip.height, recorded_bundles(node, daemon.blobs.open())?)?;
+    daemon.blobs.readopted(
+        tip.height,
+        recorded_bundles(&node.host().source(), daemon.blobs.open())?,
+    )?;
     let Some(consensus) = consensus.as_mut() else {
         daemon.pool.offer(Offer::Every);
         return Ok(());
@@ -2608,12 +2611,10 @@ async fn applied<E: Context>(
         Sequenced::Applied { applied, .. } => {
             let validators = node.host().role(role::VALIDATORS)?;
             let members_written = applied
-                .writes
-                .programs
-                .get(validators)
+                .wrote(validators)
                 .is_some_and(|writes| !writes.is_empty());
             let halo = node.host().role(role::HALO)?;
-            (members_written, rewrites(&applied.writes, halo))
+            (members_written, rewrites(applied, halo))
         }
         Sequenced::Replayed => (false, false),
     };
@@ -2718,7 +2719,7 @@ async fn applied<E: Context>(
     };
     if let Some(applied) = wrote {
         let blobs = node.host().role(role::BLOBS)?;
-        let writes = applied.writes.programs.get(blobs).cloned();
+        let writes = applied.wrote(blobs).cloned();
         let due = daemon
             .blobs
             .applied(block.height, &writes.unwrap_or_default())?;
@@ -2894,6 +2895,7 @@ fn serve_close<E: Context>(
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::sync::Arc;
     use std::time::Duration;
 
     use futures::channel::mpsc;
@@ -2967,12 +2969,16 @@ mod tests {
         assert!(listen(live).bind().unwrap().live.is_some());
     }
 
-    use abi::Outcome;
+    use abi::{Outcome, role};
+    use blob::contract::{Entry, Op};
+    use fixture_programs::Change;
+    use host::Applied;
 
     use super::{
-        Event, Phases, Slowest, commit_parts, execute_parts, listing, ms, next, rewrites, slow_of,
-        slowest_of,
+        Event, Phases, Slowest, bundles_put, commit_parts, execute_parts, listing, ms, next,
+        recorded_bundles, rewrites, slow_of, slowest_of,
     };
+    use crate::view::tests::hosted;
 
     #[test]
     fn a_store_corruption_under_the_node_and_host_errors_reads_as_corrupt() {
@@ -3041,18 +3047,71 @@ mod tests {
 
     #[test]
     fn a_program_is_rewritten_by_its_own_state_or_a_swap_of_its_code() {
-        let writes = |program: &str, key: &[u8]| state::Writes {
-            programs: BTreeMap::from([(
-                program.to_owned(),
-                BTreeMap::from([(key.to_vec(), Some(vec![1]))]),
-            )]),
-            local: Default::default(),
+        let applied = |place: &str, key: &[u8]| {
+            let written = BTreeMap::from([(key.to_vec(), Some(vec![1]))]);
+            applied(BTreeMap::from([(place.to_owned(), written)]))
         };
-        assert!(rewrites(&writes("halo", b"l/x"), "halo"));
-        assert!(rewrites(&writes(host::PROGRAMS, b"halo"), "halo"));
-        assert!(!rewrites(&writes(host::PROGRAMS, b"blobs"), "halo"));
-        assert!(!rewrites(&writes("blobs", b"halo"), "halo"));
-        assert!(!rewrites(&state::Writes::default(), "halo"));
+        assert!(rewrites(&applied("halo", b"l/x"), "halo"));
+        assert!(rewrites(&applied(host::PROGRAMS, b"halo"), "halo"));
+        assert!(!rewrites(&applied(host::PROGRAMS, b"blobs"), "halo"));
+        assert!(!rewrites(&applied("blobs", b"halo"), "halo"));
+        assert!(!rewrites(&self::applied(BTreeMap::new()), "halo"));
+
+        let placed = BTreeMap::from([("owner/halo".to_owned(), "halo".to_owned())]);
+        let renamed = Applied {
+            places: Arc::new(host::Places::new(placed)),
+            ..applied("halo", b"l/x")
+        };
+        assert!(rewrites(&renamed, "owner/halo"));
+    }
+
+    fn applied(programs: BTreeMap<String, BTreeMap<Vec<u8>, Option<Vec<u8>>>>) -> Applied {
+        Applied {
+            height: 1,
+            admissions: Vec::new(),
+            submissions: Vec::new(),
+            records: Vec::new(),
+            writes: Arc::new(state::Writes {
+                programs,
+                local: BTreeMap::new(),
+            }),
+            root: abi::Root([0; 32]),
+            places: Arc::default(),
+        }
+    }
+
+    #[test]
+    fn the_bundles_of_a_renamed_blobs_program_are_read_where_its_rows_stay() {
+        const RENAMED: &str = "owner/blobs";
+        hosted(|mut hosted| async move {
+            let put = |body: &[u8]| {
+                let entry = Entry::of(&blob::frame("chunk", body).unwrap()).unwrap();
+                abi::encode(&Op::Put { blobs: vec![entry] })
+            };
+            let moved = abi::encode(&Change::Rename {
+                from: "blobs".into(),
+                to: RENAMED.into(),
+            });
+            let filled = abi::encode(&Change::Fill {
+                role: role::BLOBS.into(),
+                program: Some(RENAMED.into()),
+            });
+            let sent = vec![
+                ("blobs", put(b"before")),
+                ("programs", moved),
+                ("programs", filled),
+            ];
+            hosted.apply(1, sent).await;
+            let applied = hosted.apply(2, vec![(RENAMED, put(b"after"))]).await;
+
+            let source = hosted.host.source();
+            assert_eq!(source.role(role::BLOBS).unwrap(), RENAMED);
+            assert_eq!(bundles_put(&source).unwrap(), 2);
+            let recorded = recorded_bundles(&source, [0, 1, 2]).unwrap();
+            assert_eq!(recorded.iter().map(|(n, _)| *n).collect::<Vec<_>>(), [0, 1]);
+            let written = applied.wrote(RENAMED).unwrap();
+            assert!(written.contains_key(&blob::contract::bundle_key(1)));
+        });
     }
 
     #[tokio::test]

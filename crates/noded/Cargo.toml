@@ -83,6 +83,7 @@ halo-contract = { workspace = true }
 delivery = { path = "../networking/delivery" }
 fixture-awaiter = { path = "../kernel/fixtures/awaiter" }
 egress-contract = { workspace = true }
+fixture-programs = { path = "../kernel/fixtures/programs" }
 fixture-probe = { path = "../kernel/fixtures/probe" }
 fixture-wasm = { workspace = true }
 mldsa = { workspace = true, features = ["signer"] }

@@ -174,6 +174,13 @@ pub struct Joined<E: Context> {
     pub anchor: Anchor,
 }
 
+impl<E: Context> Joined<E> {
+    async fn over(mut node: Node<E>, anchor: Anchor) -> Result<Joined<E>> {
+        node.learn_renames().await?;
+        Ok(Joined { node, anchor })
+    }
+}
+
 pub async fn join<E: Context, X: Exchange>(
     context: E,
     name: &str,
@@ -387,13 +394,11 @@ async fn adopting<E: Context, X: Exchange>(
             if retargets > 0 {
                 node.host().drop_unnamed(&fetched, node.now()).await?;
             }
+            let joined = Joined::over(node, head.anchor).await?;
             if let Some(dir) = dir {
                 recovery.install(dir)?;
             }
-            return Ok(Joined {
-                node,
-                anchor: head.anchor,
-            });
+            return Ok(joined);
         };
         let now = crate::head(asking).await?;
         let source_moved = now.tip != head.tip;

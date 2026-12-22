@@ -4744,6 +4744,7 @@ dependencies = [
  "egress-contract",
  "fixture-awaiter",
  "fixture-probe",
+ "fixture-programs",
  "fixture-wasm",
  "fluent31",
  "futures",
