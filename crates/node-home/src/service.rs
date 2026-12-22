@@ -307,8 +307,8 @@ fn systemd_service(unit: &Unit) -> String {
     let log = unit.log.display();
     let socket = systemd_socket_name(&unit.id);
     format!(
-        "[Unit]\nDescription=the ducktape node\nRequires={socket}\nAfter={socket}\n\n\
-         [Service]\nExecStart={command}\nRestart=on-failure\nDelegate=yes\nDelegateSubgroup=halo\nKillMode=process\n\
+        "[Unit]\nDescription=the ducktape node\nRequires={socket}\nAfter={socket}\nStartLimitIntervalSec=0\n\n\
+         [Service]\nExecStart={command}\nRestart=on-failure\nRestartSec=10\nDelegate=yes\nDelegateSubgroup=halo\nKillMode=process\n\
          StandardOutput=append:{log}\nStandardError=append:{log}\n\n\
          [Install]\nWantedBy=default.target\n"
     )
@@ -733,6 +733,11 @@ mod tests {
             "{service}"
         );
         assert!(service.contains("StandardOutput=append:/Users/a b/.ducktape/service.log"));
+        assert!(
+            service.contains("\nRestart=on-failure\nRestartSec=10\n"),
+            "{service}"
+        );
+        assert!(service.contains("\nStartLimitIntervalSec=0\n"), "{service}");
         assert!(service.contains("\nDelegate=yes\n"), "{service}");
         assert!(service.contains("\nDelegateSubgroup=halo\n"), "{service}");
         assert!(service.contains("\nKillMode=process\n"), "{service}");

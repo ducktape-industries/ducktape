@@ -1320,6 +1320,7 @@ impl Stopped {
     fn of_node(error: noded::Error) -> Stopped {
         match error {
             noded::Error::HaloEnded(why) => Stopped::Lost(why),
+            error @ noded::Error::Broke { again: true, .. } => Stopped::Lost(error.to_string()),
             noded::Error::Outdated { version } => Stopped::Outdated(version),
             error => Stopped::Failed(error.to_string()),
         }
@@ -1345,8 +1346,19 @@ fn end_of(ran: &Result<(), Stopped>) -> End {
 }
 
 fn ended(hold: &Hold, ran: Result<(), Stopped>) -> Result<(), String> {
-    hold.ended(end_of(&ran)).sentence()?;
-    ran.map_err(Stopped::said)
+    let recorded = hold.ended(end_of(&ran)).sentence();
+    let Err(stopped) = ran else {
+        return recorded;
+    };
+    if let Err(unrecorded) = recorded {
+        tracing::error!(
+            target: "ducktape::node",
+            event = "end_unrecorded",
+            error = %unrecorded,
+            "the workspace's record does not say how the node ended"
+        );
+    }
+    Err(stopped.said())
 }
 
 fn run(
@@ -2591,6 +2603,40 @@ mod tests {
             }
         });
         (base, asked)
+    }
+
+    #[test]
+    fn a_node_that_broke_ends_with_its_reason_and_starts_again_only_if_it_had_got_on() {
+        let broke = |again| {
+            let full = noded::Error::Address("the disk is full".to_owned());
+            let error = Box::new(full);
+            super::end_of(&Err(super::Stopped::of_node(noded::Error::Broke { again, error })))
+        };
+        let node_home::End::Lost { said } = broke(true) else {
+            panic!("a node that had got on is started again")
+        };
+        assert!(said.contains("the disk is full"), "{said}");
+        let node_home::End::Failed { said } = broke(false) else {
+            panic!("a node that got nowhere stays down with its reason")
+        };
+        assert!(said.contains("the disk is full"), "{said}");
+    }
+
+    #[test]
+    fn an_end_the_workspace_cannot_record_still_says_what_ended_the_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = super::Workspace::at(dir.path());
+        let hold = workspace.hold(super::Holder::Run).unwrap();
+        let record = dir.path().join("hold.toml");
+        std::fs::remove_file(&record).unwrap();
+        std::fs::create_dir(&record).unwrap();
+        let broke = super::Stopped::Failed("the disk is full".to_owned());
+        assert_eq!(
+            super::ended(&hold, Err(broke)),
+            Err("the disk is full".to_owned())
+        );
+        let unrecorded = super::ended(&hold, Ok(())).unwrap_err();
+        assert!(unrecorded.contains("hold.toml"), "{unrecorded}");
     }
 
     #[test]

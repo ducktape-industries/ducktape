@@ -47,7 +47,7 @@ pub enum End {
     Asked,
     /// It stopped on an error it said.
     Failed { said: String },
-    /// It lost what it serves on, so whoever runs it starts it again.
+    /// It lost what it serves on, or broke after it got on, so its keeper starts it again.
     Lost { said: String },
     /// It stopped to run the core binaries its network adopted for this protocol version.
     Outdated { version: u64 },
@@ -76,7 +76,7 @@ pub enum Keeping {
 pub enum NodeEnded {
     /// It stopped because it was asked to.
     Asked,
-    /// It went away after it began serving, or lost what it serves on.
+    /// It went away after it began serving, or ended for its keeper to start it again.
     Crashed,
     /// It could not start or stopped on an error, said here.
     Failed(String),

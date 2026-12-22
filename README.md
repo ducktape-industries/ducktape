@@ -391,7 +391,9 @@ not apply. The host returns a
 block's records with its receipts (`host::Applied`'s `records`), and a thread
 of the node's own writes them after the block, so the index may lag the chain
 but never holds a block up, and logs `activity_lag` when it falls more than
-an epoch behind, once until it has caught up again. `POST /v1/activity` reads it: a borsh
+an epoch behind, once until it has caught up again. An index that has not opened yet
+answers `not_yet`, and one that could not open answers `corrupt` with why until the node
+starts again; `/v1/health` names the same (`activity`). `POST /v1/activity` reads it: a borsh
 `noded::wire::activity::Query` (`Acted` and `Used`, each a page resumed by its
 `next`, `Indexed`, the first height whose frames it holds and the newest it has
 indexed, and `Refusal`, why the frame at a height and position did not apply)
@@ -467,8 +469,9 @@ four bytes in hex of the SHA-256 of the workspace's absolute path, so each
 workspace is a service of its own and every verb acts on the workspace it is
 given. A service already running as install would define it is left running. Each runs
 `ducktape --workspace <workspace> run` with the binary install ran as, starts it
-again after a crash and at each login, and appends its output to the
-workspace's `service.log`. The service manager holds the node's `http` socket (the
+again at each login and after every end that was not asked for, however often it
+fails (ten seconds apart), and appends its output to the workspace's
+`service.log`. The service manager holds the node's `http` socket (the
 one `node.toml` keeps, settled first as setup does) and hands it to the node,
 so the node answers from the moment install returns. Install prints one line of
 JSON: `address`, the URL the node answers at, and `setup_code`, the code a
@@ -495,9 +498,10 @@ as install does, `pid`, and `started`, false when a node already runs there.
 `ducktape stop` sends that node SIGTERM and waits until it lets the hold go, and
 `ducktape watch` waits until no process keeps the workspace. Both print how the
 node ended as one line of JSON: `ended` is `asked` when a signal or a shutdown
-stopped it, `crashed` when it went away after it began serving or lost what it
-serves on, `failed` when it could not start or stopped on an error, which
-`said` gives, and `outdated` when its network's vote adopted core binaries
+stopped it, `crashed` when a new start may mend what ended it (it went away
+after it began serving, lost what it serves on, or broke once its state had
+closed past the height it began at), `failed` when it could not start or broke
+with no such progress kept, which `said` gives, and `outdated` when its network's vote adopted core binaries
 for the protocol it runs that the workspace did not hold; `log` is the path of
 `service.log`.
 
@@ -1349,6 +1353,19 @@ process ends there: what the node holds only in memory is the operating
 system's to free, so a stop never waits on it. A node whose state is
 corrupt also waits for its readers (`readers_closed`) and drops its state
 before it clears it for a rejoin.
+
+Whoever ends the node says why, and that is how the node ends. When the
+writer cannot apply a block or read a bundle (`apply_failed`,
+`bundle_unread`), it stops the node itself, and once the state is closed the
+process ends with that error, never as a stop that was asked for, however
+well the rest closed (`Ended`, `Error::Broke`). The workspace's record, which
+`ducktape watch` and the app act on, says to start the node again if its state
+closed past the height it began at, or if it removed a corrupt state to join
+again. Otherwise, a state that did not close included, it says the node failed
+and why. The service manager reads no record: it starts the node again after
+every end that was not asked for. A disk too full to take the record keeps the
+one before it, so such an end reads as `crashed`; the process still ends with
+what broke the node, and logs `end_unrecorded`.
 
 ## Reach a node
 
@@ -2494,7 +2511,8 @@ when the node started and at which
 height, every member with the newest height it signed, the roles, and the
 blob store (`blob_store`: its segments and their bytes, the live and dead bytes
 in them, its records, and the large blobs kept as files of their own with their
-bytes); a segment is rewritten once its dead bytes reach its live bytes. Agents
+bytes), and the activity index (`activity`: `opening`, `open` with the heights it holds, or
+`failed` with `why`); a segment is rewritten once its dead bytes reach its live bytes. Agents
 read it through the egress service that fronts the node's own HTTP. Every
 fact in it but the blob store's counters, which are this node's own disk, is
 public on other routes already.

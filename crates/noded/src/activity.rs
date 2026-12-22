@@ -73,10 +73,16 @@ struct Cursor {
 
 type Answer<T> = Result<std::result::Result<T, Refusal>>;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Standing {
+    Opening,
+    Open(Indexed),
+    Failed(String),
+}
+
 pub(crate) struct Index {
     reads: Reads,
     feed: mpsc::Sender<Event>,
-    indexed: watch::Receiver<Option<Indexed>>,
     lag: Lag,
     lagging: AtomicBool,
 }
@@ -84,11 +90,12 @@ pub(crate) struct Index {
 #[derive(Clone)]
 pub(crate) struct Reads {
     db: Arc<Db>,
+    standing: watch::Receiver<Standing>,
 }
 
 struct Writer {
     db: Arc<Db>,
-    indexed: watch::Sender<Option<Indexed>>,
+    standing: watch::Sender<Standing>,
 }
 
 struct Listing<'a> {
@@ -116,28 +123,28 @@ impl Index {
         };
         let db = Arc::new(Db::open(dir, options)?);
         let (feed, events) = mpsc::channel();
-        let (written, indexed) = watch::channel(None);
+        let (told, standing) = watch::channel(Standing::Opening);
         let writer = Writer {
             db: db.clone(),
-            indexed: written,
+            standing: told,
         };
         std::thread::Builder::new()
             .name("activity".into())
             .spawn(move || writer.run(seed, events))?;
         Ok(Index {
-            reads: Reads { db },
+            reads: Reads { db, standing },
             feed,
-            indexed,
             lag,
             lagging: AtomicBool::new(false),
         })
     }
 
     pub(crate) fn offer(&self, block: Block) {
-        let indexed = self
-            .indexed
-            .borrow()
-            .map_or(self.lag.from, |span| span.height);
+        let indexed = match *self.reads.standing.borrow() {
+            Standing::Opening => self.lag.from,
+            Standing::Open(span) => span.height,
+            Standing::Failed(_) => return,
+        };
         let lag = block.height.saturating_sub(indexed);
         let was = self.lagging.load(Ordering::Relaxed);
         let Lagged { behind, logs } = lagged(was, lag, self.lag.epoch);
@@ -158,16 +165,16 @@ impl Index {
 
     pub(crate) async fn close(&self) {
         let _ = self.feed.send(Event::Close);
-        let mut indexed = self.indexed.clone();
-        while indexed.changed().await.is_ok() {}
+        let mut standing = self.reads.standing.clone();
+        while standing.changed().await.is_ok() {}
     }
 
     pub(crate) fn reads(&self) -> Reads {
         self.reads.clone()
     }
 
-    pub(crate) fn indexed(&self) -> watch::Receiver<Option<Indexed>> {
-        self.indexed.clone()
+    pub(crate) fn standing(&self) -> Standing {
+        self.reads.standing.borrow().clone()
     }
 }
 
@@ -183,10 +190,12 @@ impl Writer {
                     %error,
                     "the activity index did not open"
                 );
+                self.standing
+                    .send_replace(Standing::Failed(error.to_string()));
                 return;
             }
         };
-        self.indexed.send_replace(Some(span));
+        self.standing.send_replace(Standing::Open(span));
         self.unframed();
         while let Ok(event) = events.recv() {
             let flow = match event {
@@ -208,7 +217,7 @@ impl Writer {
     }
 
     fn took(&self, block: Block) -> Flow {
-        let Some(span) = *self.indexed.borrow() else {
+        let Standing::Open(span) = *self.standing.borrow() else {
             return Flow::Indexing;
         };
         let from = match place(span, block.height) {
@@ -222,7 +231,7 @@ impl Writer {
         };
         match written(&self.db, &block, span) {
             Ok(()) => {
-                self.indexed.send_replace(Some(span));
+                self.standing.send_replace(Standing::Open(span));
             }
             Err(error) => tracing::warn!(
                 target: "ducktape::activity",
@@ -506,10 +515,7 @@ impl Reads {
     pub(crate) fn read(&self, query: Query) -> Answer<Reply> {
         let snapshot = self.db.snapshot();
         let Some(span) = span_at(&self.db, &snapshot)? else {
-            return Ok(Err(Refusal::new(
-                reason::NOT_YET,
-                "the activity index is still opening",
-            )));
+            return Ok(Err(self.unopened()));
         };
         let listing = Listing {
             db: &self.db,
@@ -525,6 +531,19 @@ impl Reads {
             Query::Frames { .. } => Ok(Err(unkept("every frame"))),
             Query::Indexed => Ok(Ok(Reply::Indexed(span))),
             Query::Refusal { height, position } => listing.refusal(height, position),
+        }
+    }
+
+    fn unopened(&self) -> Refusal {
+        match &*self.standing.borrow() {
+            Standing::Failed(why) => Refusal::new(
+                reason::CORRUPT,
+                format!("the activity index did not open: {why}"),
+            ),
+            Standing::Opening | Standing::Open(_) => Refusal::new(
+                reason::NOT_YET,
+                "the activity index is still opening",
+            ),
         }
     }
 }

@@ -110,10 +110,18 @@ fn empty() -> Result<Seed> {
 }
 
 fn indexed_to(index: &Index, height: u64) -> Indexed {
-    let mut indexed = index.indexed();
-    let reached =
-        runtime().block_on(indexed.wait_for(|span| span.is_some_and(|span| span.height == height)));
-    reached.unwrap().unwrap()
+    let there =
+        |standing: &Standing| matches!(standing, Standing::Open(span) if span.height == height);
+    let Standing::Open(span) = stood(index, there) else {
+        unreachable!("waited for an open index")
+    };
+    span
+}
+
+fn stood(index: &Index, there: impl FnMut(&Standing) -> bool) -> Standing {
+    let mut standing = index.reads().standing;
+    let reached = runtime().block_on(standing.wait_for(there));
+    reached.unwrap().clone()
 }
 
 fn fed(dir: &Path, blocks: Vec<Block>) -> Index {
@@ -413,7 +421,7 @@ fn a_stalled_index_takes_every_block_without_holding_its_feeder() {
     for block in chain() {
         index.offer(block);
     }
-    assert_eq!(*index.indexed().borrow(), None);
+    assert_eq!(index.standing(), Standing::Opening);
     assert!(
         index.lagging.load(Ordering::Relaxed),
         "four blocks behind is past an epoch of two"
@@ -429,6 +437,35 @@ fn a_stalled_index_takes_every_block_without_holding_its_feeder() {
         !index.lagging.load(Ordering::Relaxed),
         "an index that caught up is no longer behind"
     );
+}
+
+#[test]
+fn an_index_that_did_not_open_says_why_and_never_to_ask_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let unseeded = || Err(Error::Corrupt("a seed row does not decode".to_owned()));
+    let index = opened(dir.path(), unseeded).unwrap();
+    let failed = |standing: &Standing| matches!(standing, Standing::Failed(_));
+    let Standing::Failed(why) = stood(&index, failed) else {
+        unreachable!("waited for a failed index")
+    };
+    assert!(why.contains("a seed row does not decode"), "{why}");
+    let refusal_of = Query::Refusal {
+        height: 1,
+        position: 0,
+    };
+    for query in [Query::Indexed, refusal_of] {
+        let refusal = asked(&index, query).unwrap_err();
+        assert_eq!(refusal.reason, reason::CORRUPT);
+        assert!(refusal.sentence.contains(&why), "{}", refusal.sentence);
+    }
+    for block in chain() {
+        index.offer(block);
+    }
+    assert!(
+        !index.lagging.load(Ordering::Relaxed),
+        "an index that is gone is not behind"
+    );
+    runtime().block_on(index.close());
 }
 
 #[test]

@@ -179,6 +179,8 @@ pub enum Error {
     Setup(String),
     #[error("the node's halo ended: {0}")]
     HaloEnded(String),
+    #[error("the node could not go on: {error}")]
+    Broke { again: bool, error: Box<Error> },
     #[error(
         "the network runs protocol {version} on the core it adopted, which this workspace now holds"
     )]
@@ -293,10 +295,6 @@ impl<E: Context> Daemon<E> {
 
     pub fn view(&self) -> Result<Arc<View<E>>> {
         self.current.view()
-    }
-
-    pub fn indexed(&self) -> watch::Receiver<Option<wire::activity::Indexed>> {
-        self.activity.indexed()
     }
 
     pub(crate) fn facts(&self) -> view::Facts<'_> {

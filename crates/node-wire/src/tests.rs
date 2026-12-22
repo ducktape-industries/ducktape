@@ -591,6 +591,7 @@ fn a_node_from_before_a_health_field_is_still_read() {
     assert_eq!(health.slow[0].commit_step, None);
     assert_eq!(health.slow[0].inside, health::Inside::default());
     assert_eq!(health.blob_store, health::BlobStore::default());
+    assert_eq!(health.activity, None);
 }
 
 #[test]

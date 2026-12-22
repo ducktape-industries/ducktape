@@ -22,6 +22,7 @@ pub struct Health {
     pub roles: BTreeMap<String, String>,
     #[serde(default)]
     pub blob_store: BlobStore,
+    pub activity: Option<Activity>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,6 +161,14 @@ pub struct BlobStore {
     pub records: u64,
     pub framed_files: u64,
     pub framed_bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Activity {
+    Opening,
+    Open { from: u64, height: u64 },
+    Failed { why: String },
 }
 
 fn shown<S: Serializer>(program: &str, serializer: S) -> Result<S::Ok, S::Error> {

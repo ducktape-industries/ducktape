@@ -1,5 +1,6 @@
 // `/v1/health`: whether the chain is slow and why, in one JSON answer: the tip, the block rate up to
-// now, the slow blocks, the build, members, roles and the blob store's live and dead bytes.
+// now, the slow blocks, the build, members, roles, the blob store's live and dead bytes and whether
+// the activity index opened.
 
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
@@ -10,8 +11,10 @@ use arc_swap::ArcSwapOption;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
+use crate::activity::Standing;
+use crate::wire::activity::Indexed;
 use crate::wire::health::{
-    BlobStore, Build, ByProgram, HaloLinked, Member, Rate, Refused, Remembered, Tipped,
+    Activity, BlobStore, Build, ByProgram, HaloLinked, Member, Rate, Refused, Remembered, Tipped,
 };
 pub(crate) use crate::wire::health::{Health, Inside, Scheduled, Slow, Slowest, Step};
 use crate::wire::{Head, NODE_CONTRACT};
@@ -65,6 +68,14 @@ fn blob_store(usage: blob::Usage) -> BlobStore {
         records: usage.records,
         framed_files: usage.framed_files,
         framed_bytes: usage.framed_bytes,
+    }
+}
+
+fn activity(standing: Standing) -> Activity {
+    match standing {
+        Standing::Opening => Activity::Opening,
+        Standing::Open(Indexed { from, height }) => Activity::Open { from, height },
+        Standing::Failed(why) => Activity::Failed { why },
     }
 }
 
@@ -151,6 +162,7 @@ impl<E: Context> Daemon<E> {
             halo: self.halo.connected().into_iter().map(halo_linked).collect(),
             roles,
             blob_store: blob_store(usage),
+            activity: Some(activity(self.activity.standing())),
         }))
     }
 }
@@ -306,6 +318,14 @@ mod tests {
         let heights: Vec<u64> = remembered.iter().map(|slow| slow.height).collect();
         let expected: Vec<u64> = (0..RING as u64).collect();
         assert_eq!(heights, expected, "the newest kept, in height order");
+    }
+
+    #[test]
+    fn an_activity_index_that_did_not_open_is_named_with_its_reason() {
+        let failed = activity(Standing::Failed("the disk is full".to_owned()));
+        let told = serde_json::to_value(failed).unwrap();
+        let expected = serde_json::json!({ "state": "failed", "why": "the disk is full" });
+        assert_eq!(told, expected);
     }
 
     #[test]

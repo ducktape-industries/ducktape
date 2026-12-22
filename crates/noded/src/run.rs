@@ -625,8 +625,16 @@ async fn start<E: Context>(
         current: current.clone(),
         node: this.identity.public_key().as_ref().to_vec(),
     };
-    let (halo, first_halo) =
-        halo_started(&context, &this, halo, listeners.halo, udp, tip.height, admission).await?;
+    let (halo, first_halo) = halo_started(
+        &context,
+        &this,
+        halo,
+        listeners.halo,
+        udp,
+        tip.height,
+        admission,
+    )
+    .await?;
     let (coordinators, _) = watch::channel(abi::role::halo::Coordinators::default());
     coordinate_halo(&halo, &this.node, tip.height, &coordinators).await;
     let ThisNode {
@@ -964,8 +972,8 @@ async fn start<E: Context>(
             query_fuel: load.query_fuel.map(NonZeroU64::get),
             rpc_cpus,
             unmarked: None,
-            corrupt: false,
-            ends_on_core: None,
+            began: tip.height,
+            ended: None,
             core_awaited,
             streams: Arc::default(),
             workspace: workspace.clone(),
@@ -1471,7 +1479,12 @@ fn recorded_seats<E: Context>(
     current: &Current<E>,
     epoch: u64,
 ) -> Option<commonware_utils::ordered::Set<PublicKey>> {
-    let keys = current.view().ok()?.source().epoch_validators(epoch).ok()??;
+    let keys = current
+        .view()
+        .ok()?
+        .source()
+        .epoch_validators(epoch)
+        .ok()??;
     validators_of(&keys)
 }
 
@@ -1554,13 +1567,25 @@ struct Writing<E: Context> {
     query_fuel: Option<u64>,
     rpc_cpus: Vec<usize>,
     unmarked: Option<u64>,
-    corrupt: bool,
-    ends_on_core: Option<Error>,
+    began: u64,
+    ended: Option<Ended>,
     core_awaited: Option<abi::BlobId>,
     streams: Arc<crate::fill::Streams>,
     workspace: Workspace,
     closed: Option<Arc<statesync::Published<E>>>,
     idle: Idle,
+}
+
+enum Ended {
+    Core(Error),
+    Broke { corrupt: bool, error: Error },
+}
+
+impl<E: Context> Writing<E> {
+    fn ends(&mut self, ended: Ended) {
+        self.ended.get_or_insert(ended);
+        self.daemon.shutdown.send_replace(true);
+    }
 }
 
 struct Consensus<E: Context> {
@@ -1878,7 +1903,13 @@ async fn write<E: Context>(
     let mut deliveries = Some(deliveries);
     loop {
         let idle_due = matches!(writing.idle, Idle::Reaping | Idle::Looking);
-        let event = next(&mut filling, &mut deliveries, &mut writing.commands, idle_due).await;
+        let event = next(
+            &mut filling,
+            &mut deliveries,
+            &mut writing.commands,
+            idle_due,
+        )
+        .await;
         let flow = match event {
             Event::Filled => filled(&mut filling),
             Event::Delivered(delivery) => delivered(&mut writing, &mut deliveries, delivery).await,
@@ -1959,15 +1990,15 @@ fn looked<E: Context>(writing: &mut Writing<E>) -> Idle {
         Ok(Looked::One) => Idle::Looking,
         Ok(Looked::Caught) => Idle::Done,
         Err(error) => {
-            writing.corrupt = state::corrupt(&error);
+            let corrupt = state::corrupt(&error);
             tracing::error!(
                 target: "ducktape::node",
                 event = "bundle_unread",
-                corrupt = writing.corrupt,
+                corrupt,
                 %error,
                 "the node cannot read the next bundle it gathers and stops"
             );
-            writing.daemon.shutdown.send_replace(true);
+            writing.ends(Ended::Broke { corrupt, error });
             Idle::Done
         }
     }
@@ -2015,15 +2046,13 @@ async fn delivered<E: Context>(
                 %error,
                 "the node stops for the core its network adopted"
             );
-            writing.ends_on_core = Some(error);
-            writing.daemon.shutdown.send_replace(true);
+            writing.ends(Ended::Core(error));
             *deliveries = None;
             Flow::Writing
         }
         Err(error) => {
             let diverged = matches!(error, Error::Diverged { .. });
             let corrupt = diverged || state::corrupt(&error);
-            writing.corrupt = corrupt;
             tracing::error!(
                 target: "ducktape::node",
                 event = "apply_failed",
@@ -2032,7 +2061,7 @@ async fn delivered<E: Context>(
                 %error,
                 "the node cannot apply a finalized block and stops"
             );
-            writing.daemon.shutdown.send_replace(true);
+            writing.ends(Ended::Broke { corrupt, error });
             *deliveries = None;
             Flow::Writing
         }
@@ -2088,7 +2117,10 @@ fn follows_the_adopted_core<E: Context>(
     let adopted = host.adopted_core(version)?;
     let platform = crate::binaries::platform();
     let taken = crate::binaries::taken(workspace.dir(), version)?;
-    match (crate::binaries::due(adopted.as_ref(), &platform, taken), supported) {
+    match (
+        crate::binaries::due(adopted.as_ref(), &platform, taken),
+        supported,
+    ) {
         (crate::binaries::Due::Take(binaries), supported) => {
             let framed = |id: &abi::BlobId| Ok(host.blobs().framed(id)?);
             match crate::binaries::take(workspace.dir(), version, binaries, framed) {
@@ -2118,8 +2150,8 @@ async fn closing<E: Context>(writing: Writing<E>, closer: Closer) {
         consensus,
         tracker,
         unmarked,
-        corrupt,
-        ends_on_core,
+        began,
+        ended,
         workspace,
         ..
     } = writing;
@@ -2152,21 +2184,61 @@ async fn closing<E: Context>(writing: Writing<E>, closer: Closer) {
         }
     };
     stopping("state_closed");
-    let closed = match ends_on_core {
-        Some(ended) => closed.and(Err(ended)),
-        None => closed,
+    let answer = match ended {
+        Some(Ended::Broke {
+            corrupt: true,
+            error,
+        }) => {
+            daemon.readers.closed().await;
+            stopping("readers_closed");
+            drop(node);
+            Err(corrupted(&workspace, &error))
+        }
+        ended => outcome(ended, closed, began),
     };
-    if !corrupt {
-        let _ = closer.send(closed);
-        return;
-    }
-    daemon.readers.closed().await;
-    stopping("readers_closed");
-    drop(node);
-    let _ = closer.send(corrupted(&workspace));
+    let _ = closer.send(answer);
 }
 
-fn corrupted(workspace: &Workspace) -> Result<u64> {
+fn outcome(ended: Option<Ended>, closed: Result<u64>, began: u64) -> Result<u64> {
+    let error = match ended {
+        None => return closed,
+        Some(Ended::Core(error)) => return closed.and(Err(error)),
+        Some(Ended::Broke { error, .. }) => Box::new(error),
+    };
+    if let Err(unclosed) = &closed {
+        tracing::error!(
+            target: "ducktape::node",
+            event = "state_unclosed",
+            error = %unclosed,
+            "the node broke and could not close its state either"
+        );
+    }
+    let again = closed.is_ok_and(|height| height > began);
+    Err(Error::Broke { again, error })
+}
+
+fn corrupted(workspace: &Workspace, error: &Error) -> Error {
+    let (again, then) = match cleared(workspace) {
+        Ok(true) => (
+            true,
+            "the node removed its state and joins again from its source when it starts".to_owned(),
+        ),
+        Ok(false) => (
+            false,
+            "the node has no source to join again from, so it keeps its state".to_owned(),
+        ),
+        Err(kept) => (
+            false,
+            format!("the node could not remove its state: {kept}"),
+        ),
+    };
+    Error::Broke {
+        again,
+        error: Box::new(Error::Corrupt(format!("{error}; {then}"))),
+    }
+}
+
+fn cleared(workspace: &Workspace) -> Result<bool> {
     let rejoins = workspace.source()?.is_some();
     if rejoins {
         std::fs::remove_dir_all(workspace.dir().join(host::STATE_DIR))?;
@@ -2177,13 +2249,7 @@ fn corrupted(workspace: &Workspace) -> Result<u64> {
         rejoins,
         "the state store failed its own checks"
     );
-    let then = match rejoins {
-        true => "the node removed it and joins again from its source when it starts",
-        false => "the node has no source to join again from, so it keeps it",
-    };
-    Err(Error::Corrupt(format!(
-        "the state store failed its own checks; {then}"
-    )))
+    Ok(rejoins)
 }
 
 fn published<E: Context>(node: &Node<E>, daemon: &Daemon<E>, anchor: Option<Anchor>) {
@@ -2929,11 +2995,48 @@ mod tests {
         let workspace = crate::Workspace::at(dir.path());
         let state = dir.path().join(host::STATE_DIR);
         std::fs::create_dir(&state).unwrap();
-        assert!(super::corrupted(&workspace).is_err());
+        let found = crate::Error::Diverged {
+            height: 40,
+            held: "aa".to_owned(),
+            carried: "bb".to_owned(),
+        };
+        let kept = super::corrupted(&workspace, &found);
+        assert!(matches!(kept, crate::Error::Broke { again: false, .. }));
+        assert!(kept.to_string().contains(&found.to_string()), "{kept}");
         assert!(state.exists());
         workspace.write_source("https://source.example").unwrap();
-        assert!(super::corrupted(&workspace).is_err());
+        let removed = super::corrupted(&workspace, &found);
+        assert!(matches!(removed, crate::Error::Broke { again: true, .. }));
+        assert!(
+            removed.to_string().contains(&found.to_string()),
+            "{removed}"
+        );
         assert!(!state.exists());
+    }
+
+    #[test]
+    fn a_writer_that_broke_ends_with_what_broke_it_however_well_its_state_closed() {
+        let full = || {
+            crate::Error::from(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                "no space left on device",
+            ))
+        };
+        let unclosed = || Err(crate::Error::Stopped);
+        let ends = [(Ok(9), true), (Ok(7), false), (unclosed(), false)];
+        for (closed, starts_again) in ends {
+            let broke = super::Ended::Broke {
+                corrupt: false,
+                error: full(),
+            };
+            let ended = super::outcome(Some(broke), closed, 7).unwrap_err();
+            assert!(
+                ended.to_string().contains("no space left on device"),
+                "{ended}"
+            );
+            assert!(matches!(ended, crate::Error::Broke { again, .. } if again == starts_again));
+        }
+        assert_eq!(super::outcome(None, Ok(9), 7).unwrap(), 9);
     }
 
     #[test]
