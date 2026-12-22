@@ -17,7 +17,7 @@ use live_wire::{
     MAX_STREAM_OBJECT, Speaker,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::sync::mpsc;
+use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio::task::{AbortHandle, JoinSet};
 
 use super::groups::{self, GroupOut, Groups, Handed};
@@ -372,16 +372,25 @@ impl<E: crate::Context> Lanes<E> {
             writer.forgotten(forward);
         }
         let ends_reset = queued.ends_reset();
-        if writer.control.try_send(queued).is_ok() {
-            if ends_reset {
-                self.resets.remove(&to);
+        match writer.control.try_send(queued) {
+            Ok(()) => {
+                if ends_reset {
+                    self.resets.remove(&to);
+                }
+                return;
             }
-            return;
+            // The writer's task is gone, as each one is once the runtime stops: nobody fell
+            // behind, and a fresh writer may be gone as soon. The next item opens another, which
+            // tells the peer our state whole.
+            Err(TrySendError::Closed(_)) => {
+                self.peers.remove(&to);
+                return;
+            }
+            Err(TrySendError::Full(_)) => {}
         }
         // A control item dropped is something the peer cannot be told later: its writer goes,
         // and a fresh one opens a control stream and resyncs, so the peer relearns our state
-        // whole instead of keeping a hole in it. The fresh queue is empty, so the resync is
-        // taken.
+        // whole instead of keeping a hole in it.
         self.dropped.inc();
         let resets = self.resets.entry(to.clone()).or_insert(0);
         *resets += 1;

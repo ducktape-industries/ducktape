@@ -29,6 +29,7 @@ use tokio::sync::{oneshot, watch};
 use tokio_tungstenite::tungstenite::Message;
 
 use super::grants::{Answered, Chain};
+use super::lane::{Lanes, ToPeer};
 use super::table::Dirty;
 use super::{Config, GOAWAY_MS, Network, Relay, ws_upgrade};
 
@@ -2952,5 +2953,33 @@ fn a_carried_session_from_a_key_the_link_does_not_trust_is_dropped_unread() {
         };
         let written = super::session::write_carried(&mut stream, &WsFrame::Control(hello)).await;
         assert!(written.is_err() || stream.read_u32_le().await.is_err());
+    });
+}
+
+#[test]
+fn a_lane_whose_runtime_stopped_keeps_no_writer_and_counts_no_peer_behind() {
+    runtime::Runner::default().start(|context| async move {
+        let ledger = Arc::new(Ledger::default());
+        let me = node(context.child("me"), 1, ledger.clone());
+        let peer = node(context.child("peer"), 2, ledger);
+        me.halo.seat([me.seat(), peer.seat()]);
+        let dropped = super::metrics(&context).dropped_behind;
+        let mut lanes = Lanes::new(
+            Arc::downgrade(&me.relay),
+            me.halo.clone(),
+            me.key.clone(),
+            me.relay.plane.clone(),
+            dropped.clone(),
+            Config::default(),
+        );
+        let stopped = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let handle = stopped.handle().clone();
+        stopped.shutdown_background();
+        let _entered = handle.enter();
+        lanes.hand(peer.key.clone(), ToPeer::Fresh);
+        assert_eq!(lanes.writers(), []);
+        assert_eq!(dropped.get(), 0);
     });
 }
