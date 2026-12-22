@@ -6936,6 +6936,7 @@ dependencies = [
  "commonware-utils",
  "fluent31",
  "futures",
+ "governor",
  "imbl",
  "sha2 0.10.9",
  "state-proof",

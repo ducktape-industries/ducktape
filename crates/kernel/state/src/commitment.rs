@@ -31,11 +31,13 @@ use crate::{Error, Op, Receiving, Result, Slot, SyncFailure};
 
 mod active;
 mod engine;
+mod joined;
 mod rows;
 
 pub(crate) use engine::Engine;
 pub use engine::Files;
 use engine::Reader;
+pub(crate) use joined::Joined;
 use rows::Header;
 pub use rows::Rows;
 
@@ -489,13 +491,14 @@ where
     pub(crate) async fn destroy_named(context: E, name: &str) -> Result<()> {
         let config = config(name);
         let log = async {
-            engine::Log::<E>::init(context.child("log"), config.log)
+            engine::Log::<E>::init(Joined(context.child("log")), config.log)
                 .await?
                 .destroy()
                 .await
         };
         let nodes = async {
-            engine::Nodes::<E>::init(context.child("merkle"), &Tree::new(), config.nodes)
+            let files = Joined(context.child("merkle"));
+            engine::Nodes::<E>::init(files, &Tree::new(), config.nodes)
                 .await?
                 .destroy()
                 .await

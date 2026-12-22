@@ -17,12 +17,13 @@ use futures::StreamExt as _;
 use state_proof::tree::Tree;
 
 use super::active::Active;
+use super::joined::Joined;
 use super::rows::{Header, Rows, Taken};
 use super::{Tuning, runtime};
 use crate::{Error, Family, Location, Op, Result, SyncTarget};
 
-pub type Log<E> = variable::Journal<E, Op>;
-pub type Nodes<E> = full::Merkle<Family, E, Digest, Sequential>;
+pub type Log<E> = variable::Journal<Joined<E>, Op>;
+pub type Nodes<E> = full::Merkle<Family, Joined<E>, Digest, Sequential>;
 
 pub struct Config {
     pub log: variable::Config<()>,
@@ -75,9 +76,8 @@ impl<E: Context> Engine<E> {
     pub async fn open(context: E, config: Config, rows: Option<(Rows, Header)>) -> Result<Self> {
         let log = committed_log(&context, config.log).await?;
         let leaves = Location::new(log.size());
-        let nodes =
-            Nodes::init_at_most(context.child("merkle"), &Tree::new(), config.nodes, leaves)
-                .await?;
+        let files = Joined(context.child("merkle"));
+        let nodes = Nodes::init_at_most(files, &Tree::new(), config.nodes, leaves).await?;
         let nodes = grown(nodes, &log).await?;
         let commit = last_commit(&log).await?;
         Self::over(log, nodes, commit, rows).await
@@ -100,7 +100,7 @@ impl<E: Context> Engine<E> {
                     range: target.range.clone(),
                     pinned_nodes: Some(pinned),
                 };
-                Nodes::init_sync(context.child("merkle"), sync).await?
+                Nodes::init_sync(Joined(context.child("merkle")), sync).await?
             }
         };
         let nodes = grown(nodes, &log).await?;
@@ -124,7 +124,7 @@ impl<E: Context> Engine<E> {
         log: &Log<E>,
         target: &SyncTarget,
     ) -> Result<Option<Vec<Digest>>> {
-        let nodes = match Nodes::init(context, &Tree::new(), config).await {
+        let nodes = match Nodes::init(Joined(context), &Tree::new(), config).await {
             Ok(nodes) => nodes,
             Err(merkle::Error::MissingNode(_)) => return Ok(None),
             Err(error) => return Err(error.into()),
@@ -351,12 +351,12 @@ impl<E: Context> Engine<E> {
 }
 
 pub struct Reader<E: Context> {
-    pub ops: variable::Reader<'static, E, Op>,
-    pub tree: full::Reader<Family, E, Digest>,
+    pub ops: variable::Reader<'static, Joined<E>, Op>,
+    pub tree: full::Reader<Family, Joined<E>, Digest>,
 }
 
 async fn committed_log<E: Context>(context: &E, config: variable::Config<()>) -> Result<Log<E>> {
-    let log = Log::init(context.child("log"), config.clone()).await?;
+    let log = Log::init(Joined(context.child("log")), config.clone()).await?;
     let bounds = log.bounds();
     if bounds.end == 0 {
         let (log, _) = log.append(&Op::Commit(None, Location::new(0))).await?;
@@ -373,7 +373,7 @@ async fn committed_log<E: Context>(context: &E, config: variable::Config<()>) ->
         return Ok(log);
     }
     drop(log);
-    Ok(Log::init_at_most(context.child("cut"), config, end).await?)
+    Ok(Log::init_at_most(Joined(context.child("cut")), config, end).await?)
 }
 
 async fn last_commit<E: Context>(log: &Log<E>) -> Result<Commit> {

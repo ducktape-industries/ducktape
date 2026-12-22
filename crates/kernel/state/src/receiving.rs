@@ -9,7 +9,7 @@ use commonware_storage::{
     },
 };
 
-use crate::commitment::{Engine, Files, config};
+use crate::commitment::{Engine, Files, Joined, config};
 use crate::{Commitment, Error, Op, Result, SyncTarget};
 
 pub struct Receiving<E: Context + Spawner> {
@@ -31,7 +31,7 @@ impl<E: Context + Spawner> Receiving<E> {
         let left = match files {
             Some(files) => Some(files),
             None => {
-                let log = context.child("log");
+                let log = Joined(context.child("log"));
                 match variable::Journal::init_at_most(log, config.clone(), end).await {
                     Ok(log) => Some(Files { log, nodes: None }),
                     Err(journal::Error::ItemPruned(_)) => None,
@@ -49,7 +49,7 @@ impl<E: Context + Spawner> Receiving<E> {
                 if let Some(left) = left {
                     left.destroy().await?;
                 }
-                let fresh = context.child("fresh");
+                let fresh = Joined(context.child("fresh"));
                 let log = variable::Journal::init_at_size(fresh, config, start).await?;
                 Files { log, nodes: None }
             }

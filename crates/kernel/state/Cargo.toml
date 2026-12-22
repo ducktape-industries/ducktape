@@ -15,6 +15,7 @@ commonware-storage = { workspace = true }
 commonware-utils = { workspace = true }
 fluent31 = { workspace = true }
 futures = { workspace = true }
+governor = { workspace = true }
 imbl = { workspace = true }
 sha2 = { workspace = true }
 state-proof = { workspace = true }
