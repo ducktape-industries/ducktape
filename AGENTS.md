@@ -31,6 +31,18 @@ under `ops/`.
   message is a new variant at the end, an existing one keeps its layout, and a
   reader skips a message it does not decode. `ducktape roll` stamps a new contract only once every client channel
   has published a build for it (eddy, duckpond #engineering 8475).
+- Every route and message of `/v1` is written once, in `crates/node-wire`, over
+  `abi`, borsh and serde alone so a browser app links it. A client that reads a node
+  depends on that crate; it never writes a layout of its own, which compiles
+  while it is wrong and fails on a person's device.
+- A number versions one contract between two sides, and no shape belongs to two
+  contracts. What an app and a node say while founding is `node_wire::setup`,
+  whose LEVEL moves only when a founding must show an app something an earlier
+  app cannot read; what a node and a pack say is `abi::founding`, whose LEVEL no
+  app is ever asked for. The node turns one into the other field by field
+  (`noded`'s `founder/shown.rs`), so a field a pack gains does not compile until
+  someone says what an app is shown. Installed apps cannot be moved, so nothing a
+  pack needs may ask them to be.
 - Other versioning, upgrade gating, or migration machinery still needs an
   explicit user decision, never a side effect of a task.
 

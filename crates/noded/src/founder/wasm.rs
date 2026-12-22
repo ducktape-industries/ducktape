@@ -49,10 +49,6 @@ pub(crate) struct Wasm {
 }
 
 impl Wasm {
-    pub(crate) fn level(&self) -> u32 {
-        self.level
-    }
-
     pub(crate) fn load(code: &[u8]) -> Result<Wasm, String> {
         let said =
             |error: wasmtime::Error| format!("the pack's founding.wasm does not run: {error:#}");
@@ -91,6 +87,10 @@ impl Wasm {
 }
 
 impl Procedure for Wasm {
+    fn level(&self) -> u32 {
+        self.level
+    }
+
     fn next(&mut self, answer: &Answer) -> Result<Next, String> {
         if let Answer::Build(build) = answer {
             let level = build.details.level;

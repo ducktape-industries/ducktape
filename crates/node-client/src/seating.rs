@@ -6,7 +6,7 @@ use abi::chain::Layer;
 use abi::kernel::validators::Member;
 use abi::role::halo::Coordinators;
 use abi::{Refusal, reason};
-use chain_frame::frame::Frame;
+use chain_frame::frame::{Frame, Signing as _};
 use commonware_codec::{Copying, DecodeExt as _};
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use halo::{Lane, Seat};

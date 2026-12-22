@@ -162,13 +162,13 @@ fn checked<F: AsRef<[u8]> + Sync>(
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use abi::Scheme;
     use commonware_cryptography::{Signer as _, ed25519};
     use host::{Submission, Tip};
-    use keyscheme::KeyScheme;
     use keyscheme::testkit::{eth_key, eth_proof, eth_pubkey, ssh_key, ssh_proof, ssh_pubkey};
 
     use super::{Verified, carried};
-    use crate::frame::{Body, Frame, NAMESPACE, verify};
+    use crate::frame::{Body, FRAME_NAMESPACE, Frame, Signing as _, verify};
     use crate::pool::Pool;
 
     const NETWORK: &[u8] = b"net";
@@ -177,7 +177,7 @@ mod tests {
         id: [0; 32],
     };
 
-    fn body(scheme: KeyScheme, signer: Vec<u8>, payload: &[u8]) -> Body {
+    fn body(scheme: Scheme, signer: Vec<u8>, payload: &[u8]) -> Body {
         Body {
             scheme,
             signer,
@@ -197,15 +197,15 @@ mod tests {
 
     fn eth_frame(seed: u8, payload: &[u8]) -> Vec<u8> {
         let key = eth_key(seed);
-        let body = body(KeyScheme::Secp256k1, eth_pubkey(&key), payload);
-        let proof = eth_proof(&key, NAMESPACE, &body.preimage());
+        let body = body(Scheme::Secp256k1, eth_pubkey(&key), payload);
+        let proof = eth_proof(&key, FRAME_NAMESPACE, &body.preimage());
         Frame { body, proof }.encode()
     }
 
     fn ssh_frame(seed: u8, payload: &[u8]) -> Vec<u8> {
         let key = ssh_key(seed);
-        let body = body(KeyScheme::Ed25519, ssh_pubkey(&key), payload);
-        let proof = ssh_proof(&key, NAMESPACE, &body.preimage());
+        let body = body(Scheme::Ed25519, ssh_pubkey(&key), payload);
+        let proof = ssh_proof(&key, FRAME_NAMESPACE, &body.preimage());
         Frame { body, proof }.encode()
     }
 
@@ -213,7 +213,7 @@ mod tests {
         let mut forged = Frame::decode(frame).unwrap();
         let other = ed25519::PrivateKey::from_seed(99);
         forged.proof = other
-            .sign(NAMESPACE, &forged.body.preimage())
+            .sign(FRAME_NAMESPACE, &forged.body.preimage())
             .as_ref()
             .to_vec();
         forged.encode()

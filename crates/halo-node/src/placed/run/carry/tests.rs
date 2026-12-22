@@ -2,6 +2,7 @@
 // other refusal drops it, a block read lets it go, and only a window read whole without it signs again.
 use abi::chain::Tip;
 use abi::reason;
+use chain_frame::frame::Signing as _;
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
 

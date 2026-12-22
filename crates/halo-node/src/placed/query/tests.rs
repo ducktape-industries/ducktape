@@ -1,5 +1,5 @@
 use abi::chain::Tip;
-use chain_frame::frame::Frame;
+use chain_frame::frame::{Frame, Signing as _};
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
 

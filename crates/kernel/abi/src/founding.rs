@@ -6,7 +6,9 @@ use crate::{BlobId, BorshDeserialize, BorshSchema, BorshSerialize, Outcome, Refu
 /// The file a pack's founding folder holds the procedure in.
 pub const FILE: &str = "founding.wasm";
 /// The contract this module defines. A node runs a founding.wasm whose LEVEL is at most its own and
-/// refuses a higher one before the first request; each change to these shapes raises it by one.
+/// refuses a higher one before the first request; each change to these shapes raises it by one. No
+/// app is asked for it: the setup channel an app speaks has shapes and a level of its own
+/// (`node_wire::setup`), and the node turns one into the other.
 pub const LEVEL: u32 = 6;
 /// The first level whose founding the app hands over as one Build.
 pub const BUNDLE_LEVEL: u32 = 4;
@@ -279,7 +281,7 @@ pub struct ModelAccount {
 }
 
 /// What a founding from NAMED_LEVEL is given before it makes the network: its name and the
-/// founder's.
+/// founder's. The node hands it over with the level of the procedure it runs.
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
 pub struct Named {
     pub level: u32,

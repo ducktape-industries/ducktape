@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use abi::chain::{Layer, RECENT};
 use abi::role::halo::{Keep, KeptAs, KeptFile, Output};
 use abi::{Outcome, role};
-use chain_frame::frame::Frame;
+use chain_frame::frame::{Frame, Signing as _};
 use futures::StreamExt as _;
 use node_client::Upload;
 

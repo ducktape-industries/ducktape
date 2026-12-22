@@ -9,76 +9,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use arc_swap::ArcSwapOption;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use serde::Serialize;
 
+use crate::wire::health::{
+    BlobStore, Build, ByProgram, HaloLinked, Member, Rate, Refused, Remembered, Tipped,
+};
+pub(crate) use crate::wire::health::{Health, Inside, Scheduled, Slow, Slowest, Step};
 use crate::wire::{Head, NODE_CONTRACT};
 use crate::{Context, Daemon, Error, Result};
 use node_home::RING;
 
 const RATE_FLOOR_SHARE: f64 = 0.7;
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub(crate) struct Slowest {
-    pub(crate) ms: u64,
-    #[serde(serialize_with = "shown")]
-    pub(crate) program: String,
-    pub(crate) position: u32,
-    pub(crate) tx: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub(crate) struct Step {
-    pub(crate) step: String,
-    #[serde(serialize_with = "shown_if_named")]
-    pub(crate) program: Option<String>,
-    pub(crate) ms: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub(crate) struct Slow {
-    pub(crate) height: u64,
-    pub(crate) total_ms: u64,
-    pub(crate) behind_ms: u64,
-    pub(crate) commands: u64,
-    pub(crate) commands_ms: u64,
-    pub(crate) executing_ms: u64,
-    pub(crate) committing_ms: u64,
-    pub(crate) releasing_ms: u64,
-    pub(crate) verifying_ms: u64,
-    pub(crate) publishing_ms: u64,
-    pub(crate) recording_ms: u64,
-    pub(crate) proposer_ms: u64,
-    pub(crate) history_ms: u64,
-    pub(crate) receipting_ms: u64,
-    pub(crate) seating_ms: u64,
-    pub(crate) snapshot_ms: u64,
-    pub(crate) slowest: Option<Slowest>,
-    pub(crate) commit_step: Option<Step>,
-    pub(crate) execute_step: Option<Step>,
-    pub(crate) scheduled: Option<Scheduled>,
-    pub(crate) inside: Inside,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-pub(crate) struct Inside {
-    #[serde(serialize_with = "shown_if_named")]
-    pub(crate) program: Option<String>,
-    pub(crate) program_ms: u64,
-    pub(crate) programs_ms: u64,
-    pub(crate) state_ms: u64,
-    pub(crate) blobs_ms: u64,
-    pub(crate) queries_ms: u64,
-    pub(crate) loading_ms: u64,
-    pub(crate) parking_ms: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub(crate) struct Scheduled {
-    pub(crate) entry: u64,
-    #[serde(serialize_with = "shown")]
-    pub(crate) program: String,
-    pub(crate) ms: u64,
-}
 
 pub(crate) struct Slowed {
     slots: Box<[ArcSwapOption<Slow>]>,
@@ -116,103 +56,16 @@ pub(crate) struct Started {
     pub(crate) height: u64,
 }
 
-#[derive(Serialize)]
-pub(crate) struct Health {
-    network: String,
-    contract: u32,
-    build: Build,
-    now_ms: u64,
-    block_time_ms: u64,
-    epoch_length: u64,
-    tip: Tipped,
-    rate: Rate,
-    slow: Vec<Slow>,
-    remembered: Remembered,
-    members: Vec<Member>,
-    halo: Vec<HaloLinked>,
-    roles: BTreeMap<String, String>,
-    blob_store: BlobStore,
-}
-
-#[derive(Debug, PartialEq, Serialize)]
-struct BlobStore {
-    segments: u64,
-    segment_bytes: u64,
-    live_bytes: u64,
-    dead_bytes: u64,
-    records: u64,
-    framed_files: u64,
-    framed_bytes: u64,
-}
-
-impl From<blob::Usage> for BlobStore {
-    fn from(usage: blob::Usage) -> BlobStore {
-        BlobStore {
-            segments: usage.segments,
-            segment_bytes: usage.segment_bytes,
-            live_bytes: usage.live_bytes,
-            dead_bytes: usage.dead_bytes,
-            records: usage.records,
-            framed_files: usage.framed_files,
-            framed_bytes: usage.framed_bytes,
-        }
+fn blob_store(usage: blob::Usage) -> BlobStore {
+    BlobStore {
+        segments: usage.segments,
+        segment_bytes: usage.segment_bytes,
+        live_bytes: usage.live_bytes,
+        dead_bytes: usage.dead_bytes,
+        records: usage.records,
+        framed_files: usage.framed_files,
+        framed_bytes: usage.framed_bytes,
     }
-}
-
-#[derive(Serialize)]
-struct Build {
-    commit: Option<&'static str>,
-    started_ms: u64,
-    started_at: u64,
-}
-
-#[derive(Serialize)]
-struct Tipped {
-    height: u64,
-    time_ms: u64,
-    age_ms: u64,
-    epoch: u64,
-}
-
-#[derive(Debug, PartialEq, Serialize)]
-struct Rate {
-    since: u64,
-    blocks: u64,
-    seconds: f64,
-    blocks_per_s: Option<f64>,
-    floor: f64,
-    below_floor: bool,
-}
-
-#[derive(Debug, PartialEq, Serialize)]
-struct Remembered {
-    blocks: usize,
-    from: Option<u64>,
-    by_program: Vec<ByProgram>,
-}
-
-#[derive(Debug, PartialEq, Serialize)]
-struct ByProgram {
-    #[serde(serialize_with = "shown")]
-    program: String,
-    blocks: u64,
-    max_ms: u64,
-    sum_ms: u64,
-}
-
-#[derive(Serialize)]
-struct Member {
-    key: String,
-    signed: Option<u64>,
-}
-
-/// A key this node holds an open halo link to: a member or a halo client, and since when.
-#[derive(Debug, PartialEq, Serialize)]
-struct HaloLinked {
-    key: String,
-    member: bool,
-    path: &'static str,
-    since_ms: u64,
 }
 
 fn halo_linked(linked: ::halo::Linked) -> HaloLinked {
@@ -222,7 +75,8 @@ fn halo_linked(linked: ::halo::Linked) -> HaloLinked {
         path: match linked.path {
             ::halo::Path::Direct => "direct",
             ::halo::Path::Relayed => "relayed",
-        },
+        }
+        .to_owned(),
         since_ms: linked.since_ms,
     }
 }
@@ -277,7 +131,7 @@ impl<E: Context> Daemon<E> {
             network: self.descriptor.network.clone(),
             contract: NODE_CONTRACT,
             build: Build {
-                commit: node_home::build_commit(),
+                commit: node_home::build_commit().map(str::to_owned),
                 started_ms: self.started.at_ms,
                 started_at: self.started.height,
             },
@@ -296,7 +150,7 @@ impl<E: Context> Daemon<E> {
             members,
             halo: self.halo.connected().into_iter().map(halo_linked).collect(),
             roles,
-            blob_store: usage.into(),
+            blob_store: blob_store(usage),
         }))
     }
 }
@@ -343,7 +197,7 @@ fn tally(remembered: &[Arc<Slow>]) -> Remembered {
         .collect();
     by_program.sort_by_key(|row| Reverse(row.sum_ms));
     Remembered {
-        blocks: remembered.len(),
+        blocks: remembered.len() as u64,
         from: remembered.first().map(|slow| slow.height),
         by_program,
     }
@@ -362,23 +216,6 @@ pub(crate) fn since(query: Option<&str>) -> std::result::Result<Option<u64>, Str
         .map_err(|_| format!("since={height} is no height"))
 }
 
-fn shown<S: serde::Serializer>(
-    program: &str,
-    serializer: S,
-) -> std::result::Result<S::Ok, S::Error> {
-    serializer.serialize_str(abi::shown_name(program))
-}
-
-fn shown_if_named<S: serde::Serializer>(
-    program: &Option<String>,
-    serializer: S,
-) -> std::result::Result<S::Ok, S::Error> {
-    match program {
-        Some(program) => serializer.serialize_some(abi::shown_name(program)),
-        None => serializer.serialize_none(),
-    }
-}
-
 pub(crate) fn answered(health: &Health) -> Response {
     match serde_json::to_vec(health) {
         Ok(body) => json(StatusCode::OK, body),
@@ -387,7 +224,7 @@ pub(crate) fn answered(health: &Health) -> Response {
 }
 
 pub(crate) fn refused(status: StatusCode, error: String) -> Response {
-    let body = serde_json::json!({ "error": error })
+    let body = serde_json::json!(Refused { error })
         .to_string()
         .into_bytes();
     json(status, body)
@@ -413,7 +250,7 @@ mod tests {
             framed_bytes: 7,
         };
         assert_eq!(
-            serde_json::to_value(BlobStore::from(usage)).unwrap(),
+            serde_json::to_value(blob_store(usage)).unwrap(),
             serde_json::json!({
                 "segments": 2,
                 "segment_bytes": 32,

@@ -4,7 +4,7 @@ use abi::{AccountNumber, BlobId, Outcome, role};
 use borsh_json::Interface;
 use commonware_cryptography::{Signer as _, ed25519};
 use host::Layer;
-use node::Frame;
+use node::{Frame, Signing as _};
 use noded::wire::Status;
 use noded::{Client, Workspace};
 use serde_json::{Value, json};

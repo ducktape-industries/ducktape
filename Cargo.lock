@@ -1160,7 +1160,6 @@ name = "chain-frame"
 version = "0.1.0"
 dependencies = [
  "abi",
- "borsh",
  "bytes",
  "commonware-codec",
  "commonware-consensus",
@@ -4648,9 +4647,9 @@ dependencies = [
  "light",
  "live-wire",
  "node-seal",
+ "node-wire",
  "reqwest 0.12.28",
  "rustls",
- "serde",
  "serde_json",
  "socket2",
  "tempfile",
@@ -4709,6 +4708,16 @@ dependencies = [
  "rand 0.8.6",
  "sha2 0.10.9",
  "thiserror 2.0.18",
+]
+
+[[package]]
+name = "node-wire"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "borsh",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

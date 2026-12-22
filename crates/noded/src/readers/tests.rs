@@ -1,4 +1,5 @@
 use commonware_cryptography::Signer as _;
+use node::Signing as _;
 
 use super::*;
 

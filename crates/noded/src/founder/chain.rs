@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use abi::Scheme;
 use abi::chain::Layer;
 use abi::founding::{
     Action, Build, Consent, Created, Details, Found, Founded, Genesis, Key, Named, Opened, Start,
@@ -22,7 +23,6 @@ use borsh::{BorshDeserialize, BorshSerialize};
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
 use futures::{Stream, StreamExt as _};
-use keyscheme::KeyScheme;
 use node::{Body, Frame};
 use node_client::Client;
 use node_seal::SetupCode;
@@ -395,7 +395,7 @@ impl<E: Context> Host for Node<E> {
             .await
             .map_err(|error| format!("this node did not say its tip: {error}"))?;
         Ok(Body {
-            scheme: KeyScheme::Ed25519,
+            scheme: Scheme::Ed25519,
             signer: founder.to_vec(),
             network: status.network.as_bytes().to_vec(),
             anchor: status.anchor(),

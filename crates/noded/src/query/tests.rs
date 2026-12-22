@@ -5,7 +5,7 @@ use std::sync::Arc;
 use abi::carrier::{self, valset};
 use commonware_cryptography::Signer as _;
 use fixture_probe::{Reply, Step};
-use node::Frame;
+use node::{Frame, Signing as _};
 
 use crate::view::tests::{Founded, NETWORK, TIME, founded};
 use crate::view::{Speculative, View};

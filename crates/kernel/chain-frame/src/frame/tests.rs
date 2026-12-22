@@ -2,7 +2,7 @@ use abi::chain::Tip;
 use bytes::Bytes;
 use commonware_cryptography::{Hasher as _, Sha256, Signer as _, ed25519};
 
-use super::{Frame, check, verify};
+use super::{Frame, Scheme, Signing as _, check, verify};
 
 const NETWORK: &[u8] = b"net";
 const ANCHOR: Tip = Tip {
@@ -19,10 +19,10 @@ fn signed(payload: Vec<u8>) -> Frame {
 }
 
 #[test]
-fn a_frame_checked_from_its_bytes_carries_what_its_decoded_check_does() {
+fn a_checked_frame_carries_the_submission_its_signer_signed() {
     let frame = signed(vec![5; 300]);
     let carried = verify(&frame.encode(), NETWORK).unwrap();
-    assert_eq!(carried, frame.verify(NETWORK).unwrap());
+    assert_eq!(carried, frame.body.submission());
     assert_eq!(carried.signer, key().public_key().as_ref());
 }
 
@@ -48,7 +48,14 @@ fn a_checked_frame_holds_the_bytes_it_was_given() {
 
 #[test]
 fn a_submission_id_is_the_hash_of_its_encoding() {
-    let submission = signed(vec![5; 300]).verify(NETWORK).unwrap();
+    let submission = signed(vec![5; 300]).body.into_submission();
     let encoded = abi::encode(&submission);
     assert_eq!(submission.id(), Sha256::hash(&[&encoded]).0);
+}
+
+#[test]
+fn a_frame_naming_the_validators_scheme_is_refused() {
+    let mut frame = signed(vec![5; 300]);
+    frame.body.scheme = Scheme::Bls12381;
+    assert!(verify(&frame.encode(), NETWORK).is_err());
 }

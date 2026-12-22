@@ -624,22 +624,29 @@ The app collects the network's name and the founder's before starting a node. No
 a model provider first: once the network runs, the procedure signs its first model account in itself
 through the generic inputs below.
 The first watch states the input the client can give: `Watch` for a question at a time,
-`WatchAt` with the founding level for a bundle. For a new network the node checks this against
-the procedure in the channel's pack before asking for answers or making a genesis. An interview
+`WatchAt` with the level of the setup channel it speaks for a bundle. That level
+(`node_wire::setup::LEVEL`) is the channel's own and moves only when a founding must show an app
+something an earlier app cannot read; what the node and the pack's procedure say to each other has
+another (`abi::founding::LEVEL`), so a pack and its node move without the apps. Each has shapes of
+its own too, and the node turns one into the other (`noded`'s `founder/shown.rs`). For a new network
+the node checks the input against the procedure in the channel's pack before asking for answers or
+making a genesis. An interview
 pack still uses `Start` and `Found` with its client's address choice. A bundle pack answers a
 bare watch with the original `Refused` reply asking for an app update. A bundle client reaching
 an interview pack gets a refusal naming the pack, not another interview, and one reaching a bundle
-pack older or newer than its node is told which. A new watch can start
+pack from before `NAMED_LEVEL`, or newer than its node, is told which. A new watch can start
 after the release changes. A saved founding reopens its own pack and input instead, and either
 client can resume a saved interview. The node reads a pack's progress in the pack's own level: a
-step from a pack below `PARTS_LEVEL` comes with no `about` and no parts. `Details` gives the app the founding level and the public key of the
-node's halo. From `NAMED_LEVEL` the app sends one `Name` with that level, the network's name and
+step from a pack below `PARTS_LEVEL` comes with no `about` and no parts. `Details` gives the app the setup level both speak and the public key of the
+node's halo, and the app sends one `Name` with its level, the network's name and
 the founder's; a `Begin` or an `AddModel`, which an app before it sends with accounts it signed in
 to, is refused asking for an app update. What a founding needs once the network runs, such as its
 first model account, it asks with the generic inputs (`Open` a page in the person's browser and
 take back the address it returns to or what is pasted, a `Secret` line), drawing `Random` bytes
-and calling a node's halo `Lane` itself, so a client holds no fact of any program. The node checks the level against its own and the pack's
-before the procedure takes its first step. A mismatch asks for an update. The pack's
+and calling a node's halo `Lane` itself, so a client holds no fact of any program. The node answers a watch of any level whose app
+reads what the founding waits on (`Waiting::level`) and asks for an app update only where it does
+not. The names carry no level of the pack's: the node hands them to the procedure with the
+procedure's own. The pack's
 `founding.wasm` receives `Opened` (a pack before `NAMED_LEVEL`, `Build`) and runs off
 chain in wasmtime with no imports (`abi::founding`; one whose level is above the node's is
 refused before its first request) and does what is its own: the founding time, the genesis with
@@ -2469,7 +2476,7 @@ later block comes as before. A node that serves this names `follow` in
 `/v1/capabilities`.
 
 `/v1/capabilities` answers, as borsh `Vec<String>`, the names of what the node
-serves beyond its contract, all kept in `crates/node-client/src/wire/capabilities.rs`.
+serves beyond its contract, all kept in `crates/node-wire/src/capabilities.rs`.
 A client uses a capability only when its node names it and passes over a name
 it does not know, so a newer client never sends an older node a value it
 cannot decode. `flushed` is the flushed layer: `Layer::Flushed` in a query and
@@ -2690,10 +2697,11 @@ once.
 
 | Layer | Where | What |
 | --- | --- | --- |
-| Kernel | `crates/kernel/` | `abi` (the bytes ABI), `program` (the small program SDK the fixtures compile against), `runtime` (the wasmtime embedding), `state-proof` (the bytes state is committed in, and the checks of a proof against them), `state` (the authenticated store and its commitments), `host` (the sandbox: submit, query, and the messages a frame emits, run in that frame), `node` (frames, blocks, the mempool), `consensus` (Simplex BFT over marshal, per-epoch engines, catch-up), `statesync` (a joiner adopts a network's state); `fixtures/` is its own workspace of wasm32 test programs, which `fixture-wasm` compiles from source whenever the test suites build, packing the interface a fixture declares as its `ducktape.schema` section |
+| Kernel | `crates/kernel/` | `abi` (the bytes ABI, and the signed frame as a client writes it), `chain-frame` (signing and checking a frame, and a block's layout), `program` (the small program SDK the fixtures compile against), `runtime` (the wasmtime embedding), `state-proof` (the bytes state is committed in, and the checks of a proof against them), `state` (the authenticated store and its commitments), `host` (the sandbox: submit, query, and the messages a frame emits, run in that frame), `node` (frames, blocks, the mempool), `consensus` (Simplex BFT over marshal, per-epoch engines, catch-up), `statesync` (a joiner adopts a network's state); `fixtures/` is its own workspace of wasm32 test programs, which `fixture-wasm` compiles from source whenever the test suites build, packing the interface a fixture declares as its `ducktape.schema` section |
 | Programs | forge `programs` (`duck://duckpond-725bcad1/forge/programs`) | The contracts a program compiles against (`crates/kernel/abi` here, which it takes by git at the core rev it pins, and the full program SDK, programs `crates/sdk/program`), the system programs (programs `crates/system/`: the boot set, `programs`, `valset`, `identity`, `blobs`, `awaits` and `halo`, whose suite founds this host over their bytes, and `scheduler`, `access`, `ownership` and `crosspond`) and the app programs |
 | Blobs | `crates/blob/` | `blob`: the framing a blob's id hashes and the blobs program's contract (wasm32, no features); the content-addressed store (feature `store`); and the service a node gathers, serves and receipts blobs with over halo (feature `node`) |
 | Network | `crates/networking/halo/`, `crates/networking/live-wire/` | `halo`, the network between members off consensus: QUIC on UDP at each member's registered halo address, admission of current members by node key, lanes bound by name over the halo role's table, the egress pacer and its priority classes; `live-wire`, the messages a desktop client and a node speak to publish and subscribe to live tracks, which a client links on its own |
+| Wire | `crates/node-wire/` | Every route and message of `/v1` once, over `abi`, borsh and serde alone, so the node, its clients (`crates/node-client/`) and the app, in a browser too, link one copy; its tests hold the bytes |
 | Daemon | `crates/noded/`, `bin/node/` | The `/v1` HTTP and WebSocket surface, the lookup mesh, the workspace on disk, the client, and the `ducktape` binary |
 | OS image | `bin/init/`, `ops/os/` | `ducktape-init`, PID 1 of a Ducktape OS image: the switch to the system partition, the state partition, udev, DHCP, and the supervision of the node and, in desktop mode, the app's session; the scripts that build the image without root and boot it in QEMU (`ops/README.md` § A Ducktape OS image) |
 

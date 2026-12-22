@@ -26,7 +26,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use crate::Workspace;
 use crate::catalog::Shelf;
 use crate::catalog::online::{Fetch, Online};
-use crate::founder::{Ended, EntryMode, Founder, Host, Node, Opening};
+use crate::founder::{Ended, EntryMode, Founder, Host, Node, Opening, Procedure as _};
 use crate::founding::{Founding, Validator};
 use crate::wire::{SetupAnswer, SetupAsk, route};
 use crate::{Context, Error, LoadConfig, Result};

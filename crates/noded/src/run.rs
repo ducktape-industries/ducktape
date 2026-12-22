@@ -32,7 +32,7 @@ use futures::StreamExt as _;
 use futures::channel::mpsc;
 use halo::{Class, Halo, Lane, Seat};
 use host::Layer;
-use node::{Block, Frame, Node, Sequenced};
+use node::{Block, Frame, Node, Sequenced, Signing as _};
 use statesync::Anchors as _;
 use statesync::{Failure, Fault as _};
 use tokio::sync::watch;

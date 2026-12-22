@@ -16,7 +16,7 @@ use abi::session::{Row, Session};
 use abi::{Origin, role};
 use commonware_runtime::Handle;
 use host::Layer;
-use node::{Frame, Preconfirm, Source};
+use node::{Frame, Preconfirm, Signing as _, Source};
 use tokio::sync::watch;
 
 use crate::{Context, Daemon, Error, Result};

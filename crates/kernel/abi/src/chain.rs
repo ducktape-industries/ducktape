@@ -1,9 +1,9 @@
-//! What a chain's frames and blocks are made of, as a client reads and writes them: the tip a frame
-//! anchors at, the submission it carries, and the layers and modes a node answers reads in.
+//! What a chain's frames and blocks are made of, as a client reads and writes them: the signed frame,
+//! the tip it anchors at, the submission it carries, and the layers and modes a node answers reads in.
 use borsh::{BorshDeserialize, BorshSerialize};
 use sha2::{Digest as _, Sha256};
 
-use crate::{BLOCK_BYTES, ProgramId};
+use crate::{BLOCK_BYTES, ProgramId, Refusal, Scheme};
 
 pub const ANCHOR_WINDOW: u64 = 256;
 pub const RECENT: &str = "$recent";
@@ -20,6 +20,10 @@ pub struct Tip {
 impl Tip {
     pub fn anchors(&self, height: u64) -> bool {
         self.height < height && height - self.height <= ANCHOR_WINDOW
+    }
+
+    pub fn until(&self) -> u64 {
+        self.height.saturating_add(ANCHOR_WINDOW)
     }
 }
 
@@ -38,6 +42,70 @@ impl Submission {
         let mut hasher = Sha256::new();
         borsh::to_writer(&mut hasher, self).expect("hashing an in-memory value cannot fail");
         hasher.finalize().into()
+    }
+}
+
+pub const FRAME_NAMESPACE: &[u8] = b"ducktape:frame";
+pub const QUERY_NAMESPACE: &[u8] = b"ducktape:query";
+pub const FORWARD_NAMESPACE: &[u8] = b"ducktape:forward";
+pub const HOLD_NAMESPACE: &[u8] = b"ducktape:blobs-hold";
+pub const EGRESS_READ_NAMESPACE: &[u8] = b"ducktape:egress-read";
+pub const READ_NAMESPACE: &[u8] = b"ducktape:read";
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct Body {
+    pub scheme: Scheme,
+    pub signer: Vec<u8>,
+    pub network: Vec<u8>,
+    pub anchor: Tip,
+    pub salt: Option<u64>,
+    pub target: ProgramId,
+    pub payload: Vec<u8>,
+    pub client: Option<String>,
+}
+
+impl Body {
+    pub fn preimage(&self) -> Vec<u8> {
+        crate::encode(self)
+    }
+
+    pub fn submission(&self) -> Submission {
+        self.clone().into_submission()
+    }
+
+    pub fn into_submission(self) -> Submission {
+        Submission {
+            signer: self.signer,
+            anchor: self.anchor,
+            salt: self.salt,
+            target: self.target,
+            payload: self.payload,
+            client: self.client,
+        }
+    }
+
+    pub fn id(&self) -> SubmissionId {
+        self.submission().id()
+    }
+
+    pub fn until(&self) -> u64 {
+        self.anchor.until()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct Frame {
+    pub body: Body,
+    pub proof: Vec<u8>,
+}
+
+impl Frame {
+    pub fn encode(&self) -> Vec<u8> {
+        crate::encode(self)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Frame, Refusal> {
+        crate::decode(bytes)
     }
 }
 

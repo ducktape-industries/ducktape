@@ -9,7 +9,7 @@ use borsh_json::Interface;
 use borsh_json::tools::Described;
 use commonware_cryptography::{Signer as _, ed25519};
 use host::Layer;
-use node::{Frame, Preconfirm};
+use node::{Frame, Preconfirm, Signing as _};
 use noded::wire::{Status, Submitted};
 use noded::{Client, Workspace};
 use serde_json::{Map, Value, json};

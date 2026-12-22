@@ -8,7 +8,7 @@ use commonware_codec::{Copying, DecodeExt as _};
 use commonware_cryptography::ed25519::PublicKey;
 use commonware_p2p::authenticated::lookup::Declared;
 use host::Layer;
-use node::{Frame, Preconfirm, Source, Taken};
+use node::{Frame, Preconfirm, Signing as _, Source, Taken};
 
 use crate::{Context, Daemon, Result, offload};
 

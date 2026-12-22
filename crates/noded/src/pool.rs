@@ -536,7 +536,7 @@ mod tests {
     use abi::{HostOp, HostReply, Outcome};
     use fixture_probe::{Reply, Step};
     use host::{Layer, Tip};
-    use node::{Frame, Preconfirm, Source, Taken};
+    use node::{Frame, Preconfirm, Signing as _, Source, Taken};
 
     use super::{
         Answer, Based, Event, Offer, Receipt, Reposted, Wakes, next, rebase_onto, replay_one, take,

@@ -6,7 +6,7 @@ use abi::Receipt;
 use abi::chain::{ANCHOR_WINDOW, Layer, Preconfirm, RECENT, SubmissionId, Tip};
 use abi::{BlobId, Entry, ProgramId, Refusal, Scan, reason};
 use borsh::{BorshDeserialize, BorshSerialize};
-use chain_frame::frame::Frame;
+use chain_frame::frame::{Frame, Signing as _};
 use futures::{Stream, StreamExt as _, TryStreamExt as _};
 use reqwest::StatusCode;
 use tokio_tungstenite::tungstenite::Message;
@@ -1488,18 +1488,11 @@ fn status_transient(status: u16) -> Option<&'static str> {
     status.is_server_error().then_some("source_failed")
 }
 
-#[derive(serde::Deserialize)]
-struct Built {
-    build: BuiltBy,
-}
-
-#[derive(serde::Deserialize)]
-struct BuiltBy {
-    commit: Option<String>,
-}
-
 fn built(body: &[u8]) -> Option<String> {
-    serde_json::from_slice::<Built>(body).ok()?.build.commit
+    serde_json::from_slice::<crate::wire::health::Health>(body)
+        .ok()?
+        .build
+        .commit
 }
 
 mod read;

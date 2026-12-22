@@ -10,7 +10,6 @@ use keyscheme::KeyScheme;
 
 pub use state_proof::roots;
 
-pub const ROUTE: &str = "/v1/prove";
 pub const NETWORK: &str = "$network";
 const SETTLED: &[u8] = b"\xffducktape:settled";
 const FINALIZE: &[u8] = b"_FINALIZE";

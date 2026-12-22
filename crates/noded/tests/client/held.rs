@@ -50,7 +50,7 @@ async fn query(State(reading): State<Arc<Reading>>, body: axum::body::Bytes) -> 
         panic!("a bundle read is signed")
     };
     let frame = Frame::decode(&bytes).unwrap();
-    frame.verify_query(b"hold-test").unwrap();
+    node::verify_query(&bytes, b"hold-test").unwrap();
     assert_eq!(frame.body.target, "custody");
     assert_eq!(
         abi::decode::<BlobQuery>(&frame.body.payload).unwrap(),

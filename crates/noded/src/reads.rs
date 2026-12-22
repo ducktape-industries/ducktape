@@ -9,7 +9,7 @@ use std::sync::Arc;
 use abi::role::reads::{self, Entry, Op, PreparationRow, PreparationState, Row, State};
 use abi::{BlobId, Origin, Refusal, reason};
 use host::{ANCHOR_WINDOW, Layer, ReadsMoved, Responders};
-use node::{Frame, Preconfirm, Source, Taken};
+use node::{Frame, Preconfirm, Signing as _, Source, Taken};
 use state::Writes;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;

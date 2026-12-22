@@ -8,7 +8,7 @@ use std::time::Duration;
 use crate::Failure;
 use abi::chain::{Layer, Tip};
 use abi::{BlobId, Outcome, Refusal, reason};
-use chain_frame::frame::Frame;
+use chain_frame::frame::{Frame, Signing as _};
 use commonware_cryptography::{Signer as _, ed25519};
 use node_client::{Client, Keepalive, Upload};
 

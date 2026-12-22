@@ -7,7 +7,7 @@ mod tests;
 use std::future::Future;
 
 use abi::chain::ANCHOR_WINDOW;
-use chain_frame::frame::Frame;
+use chain_frame::frame::{Frame, Signing as _};
 use commonware_cryptography::ed25519::PrivateKey;
 use futures::StreamExt as _;
 use tokio::sync::watch;

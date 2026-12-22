@@ -21,7 +21,9 @@
 #                        seal and accept, the one way a secret reaches a
 #                        node or an app; node-seal: the setup channel a
 #                        client speaks to a node before it is founded
-#   crates/node-client/ — the /v1 wire and the client a node's clients speak,
+#   crates/node-wire/  — the /v1 wire: every route and message once, for the
+#                        node, its clients and the app
+#   crates/node-client/ — the client a node's clients speak that wire with,
 #                        and the seats a halo node reads, without the node
 #   crates/node-home/  — a node's home folder without the node: keys,
 #                        node.toml, logs and page
@@ -41,6 +43,7 @@ members = [
     "crates/kernel/abi",
     "crates/kernel/chain-frame",
     "crates/node-client",
+    "crates/node-wire",
     "crates/kept-rows",
     "crates/node-home",
     "crates/kernel/program",
@@ -170,6 +173,7 @@ slhdsa = { path = "crates/kernel/slhdsa" }
 abi = { path = "crates/kernel/abi" }
 chain-frame = { path = "crates/kernel/chain-frame" }
 node-client = { path = "crates/node-client" }
+node-wire = { path = "crates/node-wire" }
 node-home = { path = "crates/node-home" }
 # the light client: a reader's header, finality and row-proof checks.
 light = { path = "crates/kernel/light" }

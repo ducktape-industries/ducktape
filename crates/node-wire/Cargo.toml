@@ -1,0 +1,12 @@
+[package]
+name = "node-wire"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+abi = { workspace = true }
+borsh = { workspace = true }
+serde = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

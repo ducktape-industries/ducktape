@@ -26,7 +26,7 @@ use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use futures::{Stream, StreamExt as _};
 use halo_contract as halo;
 use host::{Founding, Genesis, Layer, Limits, Tip};
-use node::{Block, Frame, Node, Sequenced};
+use node::{Block, Frame, Node, Sequenced, Signing as _};
 use state::{Storage, Store};
 use statesync::{
     Anchor, Anchors, Error, Exchange, Failure, Fault, Request, Response, anchored, join, join_with,

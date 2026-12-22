@@ -1,11 +1,11 @@
 use abi::Outcome;
 use abi::Receipt;
+use abi::Scheme;
 use commonware_cryptography::{Signer as _, ed25519};
 use host::{ANCHOR_WINDOW, Submission, Tip};
-use keyscheme::KeyScheme;
 use keyscheme::testkit::{eth_key, eth_proof, eth_pubkey};
 use node::pool::Pool;
-use node::{Body, Checked, Frame, NAMESPACE, Verified};
+use node::{Body, Checked, FRAME_NAMESPACE, Frame, Signing as _, Verified};
 
 const NETWORK: &[u8] = b"net";
 const ALICE: u64 = 1;
@@ -52,7 +52,7 @@ fn ordered(pool: &Pool) -> Vec<Submission> {
 fn two_proofs_of_one_body() -> (Checked, Checked) {
     let key = eth_key(9);
     let body = Body {
-        scheme: KeyScheme::Secp256k1,
+        scheme: Scheme::Secp256k1,
         signer: eth_pubkey(&key),
         network: NETWORK.to_vec(),
         anchor: tip(0),
@@ -61,7 +61,7 @@ fn two_proofs_of_one_body() -> (Checked, Checked) {
         payload: b"a0".to_vec(),
         client: None,
     };
-    let proof = eth_proof(&key, NAMESPACE, &body.preimage());
+    let proof = eth_proof(&key, FRAME_NAMESPACE, &body.preimage());
     let mut raw_parity = proof.clone();
     raw_parity[64] -= 27;
     let first = Frame {

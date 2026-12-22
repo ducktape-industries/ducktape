@@ -21,7 +21,7 @@ use commonware_runtime::Runner as _;
 use commonware_runtime::tokio::{Config, Runner};
 use futures::StreamExt as _;
 use host::Layer;
-use node::{Frame, Preconfirm};
+use node::{Frame, Preconfirm, Signing as _};
 use node_home::{End, Hold, Holder};
 use noded::signalled;
 use noded::wire::{Admin, Submitted};
@@ -1524,7 +1524,7 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
             let status = client.status().await.sentence()?;
             let anchor = status.anchor();
             let body = node::Body {
-                scheme: keyscheme::KeyScheme::Ed25519,
+                scheme: abi::Scheme::Ed25519,
                 signer: hex::decode(&signer).sentence()?,
                 network: status.network.into_bytes(),
                 anchor,

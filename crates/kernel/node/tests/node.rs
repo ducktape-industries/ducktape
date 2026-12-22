@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use abi::{HostOp, HostReply, Message, Outcome, kernel::validators, reason, role};
+use abi::{HostOp, HostReply, Message, Outcome, Scheme, kernel::validators, reason, role};
 
 use commonware_codec::{DecodeExt as _, Encode as _};
 use commonware_cryptography::{Digestible as _, Signer as _, ed25519};
@@ -9,10 +9,9 @@ use fixture_probe::{Reply, Step};
 use fixture_wasm::{ACCESS, AWAITS, BLOBS, HALO, IDENTITY, PROBE, PROGRAMS, RELAY, VALSET};
 use halo_contract as halo;
 use host::{ANCHOR_WINDOW, Founding, Genesis, Layer, Limits, Tip};
-use keyscheme::KeyScheme;
 use node::{
-    BLOCK_BYTES, Block, Body, Error, Frame, Mempool, NAMESPACE, Node, Preconfirm, Sequenced,
-    Source, Taken,
+    BLOCK_BYTES, Block, Body, Error, FRAME_NAMESPACE, Frame, Mempool, Node, Preconfirm, Sequenced,
+    Signing as _, Source, Taken, verify,
 };
 
 const NETWORK: &[u8] = b"net";
@@ -658,7 +657,7 @@ fn a_second_proof_of_one_body_is_the_same_frame() {
         let (mut node, _) = found(context, dir.path()).await;
         let passkey = keyscheme::testkit::passkey(5);
         let body = Body {
-            scheme: KeyScheme::Secp256r1,
+            scheme: Scheme::Secp256r1,
             signer: keyscheme::testkit::passkey_pubkey(&passkey),
             network: NETWORK.to_vec(),
             anchor: origin(),
@@ -668,8 +667,13 @@ fn a_second_proof_of_one_body_is_the_same_frame() {
             client: None,
         };
         let proven = |rp: &str| {
-            let proof =
-                keyscheme::testkit::passkey_proof(&passkey, rp, NAMESPACE, &body.preimage(), true);
+            let proof = keyscheme::testkit::passkey_proof(
+                &passkey,
+                rp,
+                FRAME_NAMESPACE,
+                &body.preimage(),
+                true,
+            );
             Frame {
                 body: body.clone(),
                 proof,
@@ -1307,7 +1311,7 @@ fn frames_verify_under_every_key_scheme() {
 
     let wallet = keyscheme::testkit::eth_key(3);
     let body = Body {
-        scheme: KeyScheme::Secp256k1,
+        scheme: Scheme::Secp256k1,
         signer: keyscheme::testkit::eth_pubkey(&wallet),
         network: network.clone(),
         anchor: origin(),
@@ -1316,19 +1320,18 @@ fn frames_verify_under_every_key_scheme() {
         payload: payload.clone(),
         client: None,
     };
-    let proof = keyscheme::testkit::eth_proof(&wallet, NAMESPACE, &body.preimage());
-    let submission = Frame {
+    let proof = keyscheme::testkit::eth_proof(&wallet, FRAME_NAMESPACE, &body.preimage());
+    let frame = Frame {
         body: body.clone(),
         proof,
-    }
-    .verify(NETWORK)
-    .unwrap();
+    };
+    let submission = verify(&frame.encode(), NETWORK).unwrap();
     assert_eq!(submission.signer, body.signer);
     assert_eq!(submission.anchor, origin());
 
     let passkey = keyscheme::testkit::passkey(5);
     let body = Body {
-        scheme: KeyScheme::Secp256r1,
+        scheme: Scheme::Secp256r1,
         signer: keyscheme::testkit::passkey_pubkey(&passkey),
         network: network.clone(),
         anchor: origin(),
@@ -1340,28 +1343,28 @@ fn frames_verify_under_every_key_scheme() {
     let proof = keyscheme::testkit::passkey_proof(
         &passkey,
         "ducktape.test",
-        NAMESPACE,
+        FRAME_NAMESPACE,
         &body.preimage(),
         true,
     );
     let frame = Frame { body, proof };
-    assert!(frame.verify(NETWORK).is_ok());
+    assert!(verify(&frame.encode(), NETWORK).is_ok());
     let mut tampered = frame.clone();
     tampered.body.payload = b"other".to_vec();
     assert_eq!(
-        tampered.verify(NETWORK).unwrap_err().reason,
+        verify(&tampered.encode(), NETWORK).unwrap_err().reason,
         reason::INVALID_INPUT
     );
 
     let mut mislabeled = frame;
-    mislabeled.body.scheme = KeyScheme::Ed25519;
-    assert!(mislabeled.verify(NETWORK).is_err());
+    mislabeled.body.scheme = Scheme::Ed25519;
+    assert!(verify(&mislabeled.encode(), NETWORK).is_err());
 
     let mldsa = keyscheme::testkit::mldsa_key(7);
     let slhdsa = keyscheme::testkit::slhdsa_key(7);
     let post_quantum = [
-        (KeyScheme::MlDsa65, mldsa.public_key()),
-        (KeyScheme::SlhDsaSha2_192s, slhdsa.public_key()),
+        (Scheme::MlDsa65, mldsa.public_key()),
+        (Scheme::SlhDsaSha2_192s, slhdsa.public_key()),
     ];
     for (scheme, signer) in post_quantum {
         let body = Body {
@@ -1375,17 +1378,17 @@ fn frames_verify_under_every_key_scheme() {
             client: None,
         };
         let proof = match scheme {
-            KeyScheme::MlDsa65 => mldsa.sign(NAMESPACE, &body.preimage()),
-            _ => slhdsa.sign(NAMESPACE, &body.preimage()),
+            Scheme::MlDsa65 => mldsa.sign(FRAME_NAMESPACE, &body.preimage()),
+            _ => slhdsa.sign(FRAME_NAMESPACE, &body.preimage()),
         };
         let frame = Frame { body, proof };
-        let submission = frame.clone().verify(NETWORK).unwrap();
+        let submission = verify(&frame.encode(), NETWORK).unwrap();
         assert_eq!(submission.signer, signer);
         let mut tampered = frame.clone();
         tampered.body.payload = b"other".to_vec();
-        assert!(tampered.verify(NETWORK).is_err());
+        assert!(verify(&tampered.encode(), NETWORK).is_err());
         let mut mislabeled = frame;
-        mislabeled.body.scheme = KeyScheme::Ed25519;
-        assert!(mislabeled.verify(NETWORK).is_err());
+        mislabeled.body.scheme = Scheme::Ed25519;
+        assert!(verify(&mislabeled.encode(), NETWORK).is_err());
     }
 }

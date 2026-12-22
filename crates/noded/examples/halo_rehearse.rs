@@ -11,7 +11,7 @@ use egress_contract::{DEFAULT_WAIT, Delivery, Op, Request};
 use fixture_awaiter::{ANSWERS, Plan};
 use futures::StreamExt as _;
 use model_wire::{Message, UserBlock};
-use node::Frame;
+use node::{Frame, Signing as _};
 use noded::Client;
 
 const CALLER: &str = "awaiter";

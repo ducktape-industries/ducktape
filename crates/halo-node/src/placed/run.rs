@@ -28,7 +28,7 @@ use abi::{
     Blob, BlobId, Cause, Entry, Env, HostOp, HostReply, Invocation, Origin, Outcome, ProgramCall,
     ProgramId, Refusal, Scan, reason,
 };
-use chain_frame::frame::Frame;
+use chain_frame::frame::{Frame, Signing as _};
 use commonware_cryptography::ed25519::PrivateKey;
 use futures::StreamExt as _;
 use futures::stream::FuturesUnordered;

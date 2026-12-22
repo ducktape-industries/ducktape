@@ -2,18 +2,21 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use abi::Outcome;
+use abi::Scheme;
 use abi::chain::Tip;
 use abi::founding::{
-    Action, Answer, Blob, Consent, Details, Found, Input, InputKind, Key, LEVEL, ModelAccount,
-    Named, Next, Opened, PARTS_LEVEL, Progress, Reply, Request, Start, Step,
+    Action, Answer, Blob, Consent, Found, Input, InputKind, Key, LEVEL, NAMED_LEVEL, Named, Next,
+    Opened, PARTS_LEVEL, Request, Start,
 };
 use blob::contract::{Entry, Op};
-use keyscheme::KeyScheme;
 use node::{Body, Frame};
 
 use super::chain::Written;
 use super::{Ended, EntryMode, Founder, Host, Landed, Opening, Procedure, Recorded};
-use crate::wire::{Setup, SetupAnswer, SetupAsk, Signed, Waiting, Watching};
+use crate::wire::setup::{
+    self, Details, ModelAccount, Progress, Reply, Setup, SetupAnswer, SetupAsk, Signed, Step,
+    Waiting, Watching,
+};
 
 const FOUNDING: u64 = 11;
 
@@ -21,10 +24,16 @@ struct Script {
     requests: VecDeque<Request>,
     heard: Arc<Mutex<Vec<Answer>>>,
     silent: bool,
+    level: u32,
 }
 
 impl Procedure for Script {
+    fn level(&self) -> u32 {
+        self.level
+    }
+
     fn next(&mut self, answer: &Answer) -> Result<Next, String> {
+        use abi::founding::{Progress, Step};
         self.heard.lock().unwrap().push(answer.clone());
         let request = self.requests.pop_front().ok_or("the script ran out")?;
         let step = Step {
@@ -42,8 +51,8 @@ impl Procedure for Script {
     }
 }
 
-#[derive(Default)]
 struct Fake {
+    level: u32,
     scripts: Mutex<VecDeque<Vec<Request>>>,
     heard: Arc<Mutex<Vec<Answer>>>,
     landings: Mutex<VecDeque<Landed>>,
@@ -54,6 +63,24 @@ struct Fake {
     holding: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     asked_held: tokio::sync::Notify,
     silent: bool,
+}
+
+impl Default for Fake {
+    fn default() -> Fake {
+        Fake {
+            level: LEVEL,
+            scripts: Mutex::default(),
+            heard: Arc::default(),
+            landings: Mutex::default(),
+            landed: Mutex::default(),
+            bodies: Mutex::default(),
+            founded: Mutex::default(),
+            held: Mutex::default(),
+            holding: Mutex::default(),
+            asked_held: tokio::sync::Notify::new(),
+            silent: false,
+        }
+    }
 }
 
 impl Fake {
@@ -91,6 +118,7 @@ impl Host for Fake {
             requests: requests.into(),
             heard: self.heard.clone(),
             silent: self.silent,
+            level: self.level,
         })
     }
 
@@ -176,7 +204,7 @@ impl Host for Fake {
         let mut bodies = self.bodies.lock().unwrap();
         *bodies += 1;
         Ok(Body {
-            scheme: KeyScheme::Ed25519,
+            scheme: Scheme::Ed25519,
             signer: founder.to_vec(),
             network: b"net".to_vec(),
             anchor: Tip {
@@ -231,7 +259,7 @@ async fn waiting(founder: &Founder, seen: &mut u64) -> Waiting {
     loop {
         let Some(SetupAnswer::State(setup)) = founder
             .answer(SetupAsk::WatchAt {
-                level: LEVEL,
+                level: setup::LEVEL,
                 watching: Watching {
                     founding: FOUNDING,
                     seen: *seen,
@@ -282,7 +310,10 @@ async fn a_founding_asks_the_founder_takes_their_key_and_signs_with_it() {
     );
     let running = started(&founder, &fake, start());
     let mut seen = 0;
-    assert_eq!(waiting(&founder, &mut seen).await, Waiting::Input(input()));
+    assert_eq!(
+        waiting(&founder, &mut seen).await,
+        Waiting::Input(super::shown::input(input()))
+    );
     said(&founder, SetupAsk::Answer(Reply::Text("pond".to_owned()))).await;
     let keying = Waiting::Key {
         network: "pond".to_owned(),
@@ -316,7 +347,7 @@ async fn a_founding_asks_the_founder_takes_their_key_and_signs_with_it() {
     };
     let answers = vec![
         Answer::Start(start()),
-        Answer::Answered(Reply::Text("pond".to_owned())),
+        Answer::Answered(abi::founding::Reply::Text("pond".to_owned())),
         Answer::Keyed(key),
         Answer::Sent(Outcome::Applied { output: Vec::new() }),
     ];
@@ -501,9 +532,17 @@ fn both_names() -> Named {
     }
 }
 
+fn names() -> setup::Named {
+    setup::Named {
+        level: setup::LEVEL,
+        network: "pond".into(),
+        name: "duck".into(),
+    }
+}
+
 fn details() -> Details {
     Details {
-        level: LEVEL,
+        level: setup::LEVEL,
         network: "pond".into(),
         name: "duck".into(),
         model: "model".into(),
@@ -563,18 +602,14 @@ async fn the_bundle_and_the_keyed_time_are_the_only_inputs_to_creation() {
     assert_eq!(
         waiting(&founder, &mut seen).await,
         Waiting::Details {
-            level: LEVEL,
+            level: setup::LEVEL,
             node: vec![4]
         }
     );
-    let mut older = both_names();
-    older.level -= 1;
-    let mismatch = said(&founder, SetupAsk::Name(older)).await;
-    assert!(matches!(mismatch, SetupAnswer::Refused(_)));
     let signed_in = said(&founder, SetupAsk::Begin(details())).await;
     assert!(matches!(signed_in, SetupAnswer::Refused(why) if why == super::UNSIGNED));
     assert!(fake.heard().is_empty());
-    said(&founder, SetupAsk::Name(both_names())).await;
+    said(&founder, SetupAsk::Name(names())).await;
     assert_eq!(
         waiting(&founder, &mut seen).await,
         Waiting::Key {
@@ -736,7 +771,7 @@ fn every_state_the_app_can_hear_names_a_step() {
     ];
     let waitings = [
         Waiting::Working,
-        Waiting::Input(input()),
+        Waiting::Input(super::shown::input(input())),
         Waiting::Key {
             network: "pond".to_owned(),
             founded: 7,
@@ -919,7 +954,7 @@ fn only_matching_clients_start_the_published_procedure() {
     );
     assert!(
         EntryMode::Bundle
-            .check(LEVEL - 1)
+            .check(NAMED_LEVEL - 1)
             .unwrap_err()
             .contains("older than this node")
     );
@@ -933,6 +968,7 @@ fn only_matching_clients_start_the_published_procedure() {
 
 #[test]
 fn a_pack_before_parts_still_reads_its_steps_with_none() {
+    use abi::founding::{Progress, Step};
     let earlier = super::wasm::Earlier {
         progress: vec![super::wasm::EarlierStep {
             title: "Founding".into(),
@@ -1003,7 +1039,7 @@ async fn a_mismatch_is_a_readable_refusal_not_a_restart_of_the_same_pack() {
         matches!(said(&founder, old).await, SetupAnswer::Refused(why) if why.contains("Update the app"))
     );
     let fresh = SetupAsk::WatchAt {
-        level: LEVEL,
+        level: setup::LEVEL,
         watching: Watching {
             founding: 0,
             seen: 0,
@@ -1029,12 +1065,180 @@ fn a_watch_must_be_readable_before_a_new_founding_starts() {
     );
     let at = |level| SetupAsk::WatchAt { level, watching };
     for stored in [true, false] {
-        assert_eq!(super::watch_refusal(&at(LEVEL), stored), None);
-        for (level, target) in [(LEVEL - 1, "the app"), (LEVEL + 1, "the node")] {
-            let answer = super::watch_refusal(&at(level), stored);
-            assert!(matches!(answer, Some(SetupAnswer::Refused(why)) if why.contains(target)));
+        for level in [setup::FIRST_LEVEL, setup::LEVEL, setup::LEVEL + 1] {
+            assert_eq!(super::watch_refusal(&at(level), stored), None);
         }
+        let older = super::watch_refusal(&at(setup::FIRST_LEVEL - 1), stored);
+        assert!(matches!(older, Some(SetupAnswer::Refused(why)) if why.contains("the app")));
     }
+}
+
+fn text(text: &str) -> Vec<u8> {
+    [&(text.len() as u32).to_le_bytes()[..], text.as_bytes()].concat()
+}
+
+/// What an app of setup level 6 sends and reads, byte for byte.
+mod installed {
+    use super::text;
+
+    pub(super) fn watch(founding: u64, seen: u64) -> Vec<u8> {
+        let watching = [founding.to_le_bytes(), seen.to_le_bytes()].concat();
+        [&[14, 6, 0, 0, 0][..], &watching].concat()
+    }
+
+    pub(super) fn name(network: &str, founder: &str) -> Vec<u8> {
+        [vec![15, 6, 0, 0, 0], text(network), text(founder)].concat()
+    }
+
+    pub(super) fn state(answer: &[u8]) -> &[u8] {
+        let (told, state) = answer.split_at(1);
+        assert_eq!(told, [7], "the founding's state");
+        let counted = 2 * size_of::<u64>();
+        &state[counted..]
+    }
+
+    pub(super) fn step(title: &str) -> Vec<u8> {
+        let running = vec![1];
+        [text(title), text(""), running, text(""), vec![0; 4]].concat()
+    }
+}
+
+#[tokio::test]
+async fn a_level_raised_for_the_pack_alone_leaves_an_installed_app_founding() {
+    let later = LEVEL + 1;
+    let script = vec![Request::FounderKey {
+        network: "pond".to_owned(),
+    }];
+    let fake = Arc::new(Fake {
+        level: later,
+        scripts: Mutex::new(vec![script].into()),
+        ..Fake::default()
+    });
+    let founder = Arc::new(Founder::new(FOUNDING, FIRST));
+    let running = {
+        let (founder, fake) = (founder.clone(), fake.clone());
+        tokio::spawn(async move {
+            let named = founder.named(vec![4]).await?;
+            let created = None;
+            super::run(&founder, &*fake, Opening::Opened(Opened { named, created })).await
+        })
+    };
+    let answered = async |ask: Vec<u8>| {
+        let ask: SetupAsk = abi::decode(&ask).unwrap();
+        assert_eq!(super::watch_refusal(&ask, false), None);
+        abi::encode(&said(&founder, ask).await)
+    };
+    let shown = answered(installed::watch(FOUNDING, 0)).await;
+    assert_eq!(
+        installed::state(&shown),
+        [0, 0, 0, 0, 6, 6, 0, 0, 0, 1, 0, 0, 0, 4],
+        "no step before the names, asked at the level the app spoke"
+    );
+    let taken = answered(installed::name("pond", "duck")).await;
+    assert_eq!(taken[0], 7, "the names are taken");
+    let mut seen = 2;
+    let keyed = waiting(&founder, &mut seen).await;
+    assert!(matches!(keyed, Waiting::Key { network, .. } if network == "pond"));
+    let shown = answered(installed::watch(FOUNDING, 0)).await;
+    let key = [vec![2], text("pond"), 7u64.to_le_bytes().to_vec()].concat();
+    let expected = [vec![1, 0, 0, 0], installed::step("Founding"), key].concat();
+    assert_eq!(installed::state(&shown), expected);
+    let [Answer::Opened(opened)] = &fake.heard()[..] else {
+        panic!("the procedure is handed the names");
+    };
+    let handed = Named {
+        level: later,
+        ..both_names()
+    };
+    assert_eq!(opened.named, handed);
+    running.abort();
+}
+
+#[test]
+fn what_a_procedure_says_is_shown_whole_and_what_the_founder_says_is_heard_whole() {
+    use abi::founding as pack;
+    let said = pack::Step {
+        title: "Genesis".into(),
+        caption: "Writing".into(),
+        progress: pack::Progress::Running,
+        about: "The first block".into(),
+        parts: vec![pack::Part {
+            title: "Keys".into(),
+            progress: pack::Progress::Done,
+        }],
+    };
+    let shown = Step {
+        title: "Genesis".into(),
+        caption: "Writing".into(),
+        progress: Progress::Running,
+        about: "The first block".into(),
+        parts: vec![setup::Part {
+            title: "Keys".into(),
+            progress: Progress::Done,
+        }],
+    };
+    assert_eq!(super::shown::step(said), shown);
+    let asked = pack::Input {
+        title: "Model".into(),
+        caption: "Pick one".into(),
+        kind: InputKind::Choose {
+            choices: vec![pack::Choice {
+                id: "1".into(),
+                title: "One".into(),
+                caption: "First".into(),
+                chosen: true,
+            }],
+            many: true,
+        },
+    };
+    let question = setup::Input {
+        title: "Model".into(),
+        caption: "Pick one".into(),
+        kind: setup::InputKind::Choose {
+            choices: vec![setup::Choice {
+                id: "1".into(),
+                title: "One".into(),
+                caption: "First".into(),
+                chosen: true,
+            }],
+            many: true,
+        },
+    };
+    assert_eq!(super::shown::input(asked), question);
+    let answer = Reply::ModelAccount(details().account);
+    let heard = pack::Reply::ModelAccount(pack::ModelAccount {
+        provider: "p".into(),
+        name: "a".into(),
+        base: "b".into(),
+        kind: "key".into(),
+        sealed: vec![8],
+    });
+    assert_eq!(super::shown::reply(answer), heard);
+}
+
+#[tokio::test]
+async fn an_app_newer_than_the_node_is_shown_the_level_the_node_speaks() {
+    let founder = Arc::new(Founder::new(FOUNDING, FIRST));
+    let asking = {
+        let founder = founder.clone();
+        tokio::spawn(async move { founder.named(vec![4]).await })
+    };
+    let newer = SetupAsk::WatchAt {
+        level: setup::LEVEL + 1,
+        watching: Watching {
+            founding: FOUNDING,
+            seen: 0,
+        },
+    };
+    let SetupAnswer::State(shown) = said(&founder, newer).await else {
+        panic!("a newer app is shown the state");
+    };
+    let expected = Waiting::Details {
+        level: setup::LEVEL,
+        node: vec![4],
+    };
+    assert_eq!(shown.waiting, expected);
+    asking.abort();
 }
 
 #[test]
@@ -1061,7 +1265,7 @@ fn the_setup_tags_survive_removal_of_direct_founding() {
         (SetupAsk::OpenDesk, 13),
         (
             SetupAsk::WatchAt {
-                level: LEVEL,
+                level: setup::LEVEL,
                 watching: Watching {
                     founding: 2,
                     seen: 3,
@@ -1069,7 +1273,7 @@ fn the_setup_tags_survive_removal_of_direct_founding() {
             },
             14,
         ),
-        (SetupAsk::Name(both_names()), 15),
+        (SetupAsk::Name(names()), 15),
     ];
     for (ask, tag) in asks {
         let bytes = abi::encode(&ask);

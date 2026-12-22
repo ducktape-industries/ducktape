@@ -20,9 +20,9 @@ pub use chain_frame::{admissible, block, frame, played};
 
 pub use block::{BLOCK_BYTES, Block, Digest, MESSAGE_BYTES, Settled};
 pub use frame::{
-    Body, Checked, EGRESS_READ_NAMESPACE, FORWARD_NAMESPACE, Frame, HOLD_NAMESPACE, NAMESPACE,
-    QUERY_NAMESPACE, READ_NAMESPACE, verify, verify_egress_read, verify_forward, verify_hold,
-    verify_query, verify_read,
+    Body, Checked, EGRESS_READ_NAMESPACE, FORWARD_NAMESPACE, FRAME_NAMESPACE, Frame,
+    HOLD_NAMESPACE, QUERY_NAMESPACE, READ_NAMESPACE, Signing, verify, verify_egress_read,
+    verify_forward, verify_hold, verify_query, verify_read,
 };
 pub use mempool::Mempool;
 pub use verified::Verified;
