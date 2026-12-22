@@ -5,7 +5,7 @@ use abi::founding::{
     ALLOC, Answer, LEVEL, LEVEL_EXPORT, MEMORY, NEXT, Next, PARTS_LEVEL, Progress, Request, Step,
 };
 use borsh::{BorshDeserialize, BorshSerialize};
-use wasmtime::{Engine, Instance, Memory, Module, Store, TypedFunc};
+use wasmtime::{Config, Engine, Instance, Memory, Module, Store, TypedFunc};
 
 use super::Procedure;
 
@@ -52,7 +52,7 @@ impl Wasm {
     pub(crate) fn load(code: &[u8]) -> Result<Wasm, String> {
         let said =
             |error: wasmtime::Error| format!("the pack's founding.wasm does not run: {error:#}");
-        let engine = Engine::default();
+        let engine = Engine::new(Config::new().native_unwind_info(false)).map_err(said)?;
         let module = Module::new(&engine, code).map_err(said)?;
         let mut store = Store::new(&engine, ());
         let instance = Instance::new(&mut store, &module, &[]).map_err(said)?;

@@ -2673,6 +2673,12 @@ engine whose configuration or wasmtime version differs names another folder and
 compiles its own. Each open removes the folders of engines it does not run and
 the modules of codes no program runs.
 
+Every engine compiles with `native_unwind_info(false)`. A process keeps the
+native unwind info of all its compiled functions in one table under one lock,
+and taking a module out searches that table once per function, so with it on,
+every load and drop of a module waits for every other. Traps and host panics do
+not read it. A native backtrace stops at a program's frame.
+
 With `DUCKTAPE_PERF_MAP=1` a node writes each function of every module it maps
 or compiles to `/tmp/perf-<pid>.map` as `<code>::<function index>`, so `perf
 report` names the program a sample ran in (`<code>~counted::<index>` for the

@@ -171,6 +171,7 @@ impl Runtime {
         config
             .consume_fuel(limits.fuel.is_some())
             .wasm_backtrace_details(WasmBacktraceDetails::Disable)
+            .native_unwind_info(false)
             .cranelift_nan_canonicalization(true)
             .wasm_reference_types(true)
             .wasm_bulk_memory(true)

@@ -873,6 +873,38 @@ fn the_counted_runtime_loads_what_the_native_one_loads() {
     assert!(differ.is_empty(), "loaded by one runtime only: {differ:?}");
 }
 
+fn only_entry(folder: &std::path::Path) -> std::path::PathBuf {
+    let mut entries = std::fs::read_dir(folder).unwrap();
+    let entry = entries.next().unwrap().unwrap().path();
+    assert!(entries.next().is_none());
+    entry
+}
+
+#[test]
+fn no_runtime_compiles_a_module_whose_functions_enter_the_process_wide_unwind_table() {
+    const REGISTERED_SECTION: &[u8] = b".eh_frame";
+    let runtimes = [
+        ("native", Runtime::new(Limits::default())),
+        ("counted", Runtime::counted(Limits::default())),
+        (
+            "with trap frames",
+            Runtime::with_trap_frames(Limits::default()),
+        ),
+    ];
+    for (name, runtime) in runtimes {
+        let images = tempfile::tempdir().unwrap();
+        runtime
+            .load_kept(PROBE, Side::Chain, images.path(), "probe")
+            .unwrap()
+            .unwrap();
+        let image = std::fs::read(only_entry(&only_entry(images.path()))).unwrap();
+        let registers = image
+            .windows(REGISTERED_SECTION.len())
+            .any(|bytes| bytes == REGISTERED_SECTION);
+        assert!(!registers, "the {name} runtime");
+    }
+}
+
 const RETURNS_EARLY: &str = r#"
 (module
   (memory (export "memory") 1)
