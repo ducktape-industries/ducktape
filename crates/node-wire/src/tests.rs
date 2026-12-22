@@ -173,7 +173,7 @@ fn a_status_from_another_contract_reads_while_its_layout_is_this_one() {
 }
 
 #[test]
-fn a_status_laid_out_another_way_names_the_contract_its_node_speaks() {
+fn a_status_laid_out_another_way_names_its_node_and_the_contract_it_speaks() {
     let text = |text: &str| [&(text.len() as u32).to_le_bytes()[..], text.as_bytes()].concat();
     let mut bytes = text("n");
     for number in [1u64, 2, 3, 4] {
@@ -196,6 +196,9 @@ fn a_status_laid_out_another_way_names_the_contract_its_node_speaks() {
         "{}",
         refusal.sentence
     );
+    let head = StatusHead::of(&bytes).unwrap();
+    assert_eq!((head.identity, head.contract), (vec![8], 4));
+    assert_eq!(StatusHead::of(b"<html>"), None);
 }
 
 #[test]

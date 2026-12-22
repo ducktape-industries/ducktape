@@ -172,18 +172,26 @@ pub struct Status {
     pub roles: abi::Roles,
 }
 
-#[derive(BorshDeserialize)]
-struct StatusHead {
-    network: String,
-    time: u64,
-    block_time_ms: u64,
-    epoch_length: u64,
-    height: u64,
-    tip: [u8; 32],
-    root: Root,
-    epoch: u64,
-    identity: Vec<u8>,
-    contract: u32,
+/// How every status starts, whatever contract its node speaks: a client learns here which node
+/// answered and at which contract, whether or not it reads the rest.
+#[derive(Clone, Debug, PartialEq, Eq, BorshDeserialize)]
+pub struct StatusHead {
+    pub network: String,
+    pub time: u64,
+    pub block_time_ms: u64,
+    pub epoch_length: u64,
+    pub height: u64,
+    pub tip: [u8; 32],
+    pub root: Root,
+    pub epoch: u64,
+    pub identity: Vec<u8>,
+    pub contract: u32,
+}
+
+impl StatusHead {
+    pub fn of(mut status: &[u8]) -> Option<StatusHead> {
+        StatusHead::deserialize(&mut status).ok()
+    }
 }
 
 impl BorshDeserialize for Status {
