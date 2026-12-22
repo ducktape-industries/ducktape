@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# A ducktape release's builds: `ops/release-ducktape.sh programs <out>` packs the programs a founding unpacks, `released-programs <out>` takes the pack and record PROGRAMS_CHANNEL publishes, `web <out>` packs the web app a node serves from the app checkout Forge pinned for this run, and `<target> <out>` builds the node and halo for one target, each stamped with the core commit it builds (DUCKTAPE_COMMIT), and ducktape-found, the founding CLI, from the app commit the web pack was built at (its app.commit), their paths neutral (ops/neutral-paths.sh) and checked in each binary.
+# A ducktape release's builds: `ops/release-ducktape.sh programs <out>` packs the programs a founding unpacks, offering the networks the file ANCHORS names and recording the commit that holds it, `web <out>` packs the web app a node serves from the app checkout Forge pinned for this run, and `<target> <out>` builds the node and halo for one target, each stamped with the core commit it builds (DUCKTAPE_COMMIT), and ducktape-found, the founding CLI, from the app commit the web pack was built at (its app.commit), their paths neutral (ops/neutral-paths.sh) and checked in each binary.
 # The release workflows run each in a check of its own; ops/README.md § A ducktape release says where the outputs are published.
 set -euo pipefail
-what=${1:?programs, released-programs, web, or the target triple to build for}
+what=${1:?programs, web, or the target triple to build for}
 out=${2:?the folder the check keeps}
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 mkdir -p "$out"
@@ -17,47 +17,20 @@ digest() {
 
 if [[ "$what" == programs ]]; then
   programs="${WORK:?the workflow inputs}/programs"
+  recommends=$(dirname "${ANCHORS:?the file naming the networks this pack recommends}")
   make -C "$programs" -j"$(nproc)" wasm-founding
   "$programs/tools/release-pack.sh" "$out" "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/founding"
   core=$(git -C "$repo" rev-parse HEAD)
   core_time=$(git -C "$repo" show -s --format=%ct HEAD)
-  python3 - "$out/release.json" "$core" "$core_time" <<'PY'
+  anchors=$(git -C "$recommends" rev-parse HEAD)
+  anchors_time=$(git -C "$recommends" show -s --format=%ct HEAD)
+  python3 - "$out/release.json" "$core" "$core_time" "$anchors" "$anchors_time" <<'PY'
 import json, sys
-written, core, core_time = sys.argv[1], sys.argv[2], int(sys.argv[3])
+written, core, core_time, anchors, anchors_time = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4], int(sys.argv[5])
 packed = json.load(open(written))
-open(written, "w").write(json.dumps({"commit": core, "time": core_time, **packed}) + "\n")
-PY
-  exit 0
-fi
-
-if [[ "$what" == released-programs ]]; then
-  channel=${PROGRAMS_CHANNEL:?the release channel whose newest programs pack this release takes}
-  curl -fsSL "$channel/release.json" -o "$scratch/channel.json"
-  core=$(git -C "$repo" rev-parse HEAD)
-  core_time=$(git -C "$repo" show -s --format=%ct HEAD)
-  pack=$(python3 - "$scratch/channel.json" "$core" "$core_time" "$out/release.json" <<'PY'
-import json, re, sys
-channel, core, core_time, written = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
-held = json.load(open(channel))
-pack = held["pack"]
-if not re.fullmatch(r"programs-[0-9a-f]{64}\.tar\.zst", pack):
-    sys.exit(f"the channel names the pack {pack}, which is not programs-<sha256>.tar.zst")
-record = {"commit": core, "time": core_time, "programs": held["programs"], "pack": pack}
-record["programs_time"] = held["programs_time"] if "programs_time" in held else held["time"]
+record = {"commit": core, "time": core_time, **packed, "anchors": anchors, "anchors_time": anchors_time}
 open(written, "w").write(json.dumps(record) + "\n")
-print(pack)
 PY
-)
-  sha=${pack#programs-}
-  sha=${sha%.tar.zst}
-  curl -fsSL "$channel/$pack" -o "$out/$pack"
-  held=$(digest "$out/$pack" | cut -d' ' -f1)
-  if [[ "$held" != "$sha" ]]; then
-    echo "$channel/$pack answered bytes of sha256 $held" >&2
-    exit 1
-  fi
-  printf '%s\n' "$sha" > "$out/programs.sha256"
-  echo "$pack from $channel"
   exit 0
 fi
 

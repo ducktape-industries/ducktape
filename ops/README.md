@@ -52,7 +52,7 @@ changing what is built.
 
 | check | runs on | output |
 |---|---|---|
-| `programs` | a compute machine (forge's CI, toolchain `rust-1.96.1`) | `programs-<sha256>.tar.zst`, `programs.sha256`, `release.json` (this core commit and its time, and the programs commit and pack name of the pack it made) |
+| `programs` | a compute machine (forge's CI, toolchain `rust-1.96.1`) | `programs-<sha256>.tar.zst`, `programs.sha256`, `release.json` (this core commit and its time, the programs commit and pack name of the pack it made, and the commit and time of the repository whose file names the networks the pack recommends, `anchors` and `anchors_time`: the workflow's `ANCHORS`, tools `release/anchors.toml`) |
 | `web` | a compute machine, with the host's `brotli` | `web-<sha256>.tar.zst` (app `ops/web/build.sh` at the pinned app commit), `web.sha256`, `app.time` (its commit time), `app.commit` (the app commit it packed, which each platform check builds `ducktape-found` from) |
 | `linux-x86_64` | a compute machine, linked by the toolchain's zig against glibc 2.28 (`<toolchain>/bin/x86_64-linux-gnu.2.28-cc`, `toolchain/install`), so it runs on any glibc from 2.28 on | `ducktape-linux-x86_64` and `halo-linux-x86_64` (the halo binary, `halo-bin`), each with its `.sha256`, either of which runs as git-remote-duck when called by that name; `ducktape-found-linux-x86_64` (the founding CLI, app `crates/found`) with its `.sha256` |
 | `linux-aarch64` | a compute machine, built the same way against glibc 2.28 (`<toolchain>/bin/aarch64-linux-gnu.2.28-cc`) | `ducktape-linux-aarch64`, `halo-linux-aarch64` and `ducktape-found-linux-aarch64`, each with its `.sha256` |
@@ -63,10 +63,11 @@ The four Linux checks name no label: forge asks compute for a run with an empty 
 
 A compute run reads none of its machine user's home, so a host's `git duck login` is invisible to it. Each of those four checks names duckpond's node in its own env instead (`GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_0` `duck.duckpond-725bcad1.node`, `GIT_CONFIG_VALUE_0` `https://duckpond.ducktape.industries`), which git-remote-duck reads for cargo's `duck://` dependencies, so any compute machine builds a release with no git config of its own.
 
-`mirror` records core (`commit`, `time`), app (`app`, `app_time`) and programs
-(`programs`, `programs_time`). Stable never mixes a stale input with a newer one.
+`mirror` records core (`commit`, `time`), app (`app`, `app_time`) and what the
+pack was made from: programs (`programs`, `programs_time`) and the networks it
+recommends (`anchors`, `anchors_time`). Stable never mixes a stale input with a newer one.
 An advance of either core or app replaces the web pack and platform binaries
-together. Only a programs change replaces just the founding pack. `ducktape.industries/start` links
+together, and an advance of either programs or the recommended networks replaces the pack. Only those two replace just the founding pack. `ducktape.industries/start` links
 each binary at `DUCKTAPE_PUBLISHED` by those names.
 
 The stable release's `mirror` runs with `CHANNEL` `stable` and uploads under
@@ -77,15 +78,13 @@ development releases beside the app's channels. Nothing publishes under
 `ducktape/nightly/` any more: the nightly became the stable release (spec page
 1796825384), and its last release stays there for the nodes built for it.
 
-The development channel, `ducktape/development/`, is put together from two
-workflows. programs' `release-pack-development.toml` packs programs at each
-push to programs' `main`, so at each change that lands, with the same script. `release-ducktape-development.toml`
-builds the node for each platform at each push to core's `main`. It takes the pack and
-record the channel names (`released-programs` with `PROGRAMS_CHANNEL`
-`https://dl.ducktape.industries/ducktape/development`) and builds with
-`DUCKTAPE_PUBLISHED` naming that channel. Both mirror with `CHANNEL`
-`development`. The mirror puts each part up only over an older one: the pack by
-`release.json`'s `programs_time`, the binaries by `time` and `app_time` together. Its `release.json`
+The development channel, `ducktape/development/`, is
+`release-ducktape-development.toml`'s: at each push to core's `main` it packs
+programs' `main` and builds the node for each platform, as the stable release
+does, with `DUCKTAPE_PUBLISHED` naming that channel, and mirrors with `CHANNEL`
+`development`. A change that lands in programs alone reaches the channel with
+core's next push. The mirror puts each part up only over an older one: the pack by
+`release.json`'s `programs_time` and `anchors_time` together, the binaries by `time` and `app_time` together. Its `release.json`
 keeps the newer of each, so a node build never puts back an older pack.
 
 ## A network's node on Kubernetes
