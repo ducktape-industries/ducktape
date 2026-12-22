@@ -90,7 +90,7 @@ keeps the newer of each, so a node build never puts back an older pack.
 
 ## A network's node on Kubernetes
 
-A roll to a new node contract follows `node-roll/README.md`: who is told, what is staged, and the order that keeps the app and the node on one contract.
+A roll to a new node contract follows `node-roll/README.md`: who is told, what is staged, and the order that cuts nobody off: the app goes out first, and the roll waits for it.
 
 - `k8s/deploy NETWORK COMMIT [--found]` runs a release on the cluster: it
   reads the `release.json` of the release channel `CHANNEL`

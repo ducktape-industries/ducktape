@@ -4,7 +4,7 @@ How duckpond moves from node contract N to N+1. Agreed in #engineering 1651 (10-
 
 ## The goal
 
-The app people run never speaks a different contract from the node, in either direction, not even for minutes. There are no compat versions, so the order has to do the work. The app reads a node on any contract whose status it can read (J-873), so the order matters for what a contract changes, not for the number. If an order can't avoid a mismatch, the roll waits.
+Nobody is cut off by a roll. The app reads a node on any contract whose status it can read (J-873), so its N+1 build goes out first, while the node is still on N, and the roll waits for it (eddy, #engineering 8475). The other clients have no compat versions, so for them the order has to do the work. If an order can't avoid a mismatch, the roll waits.
 
 ## 1. One hour before
 
@@ -21,23 +21,15 @@ The app people run never speaks a different contract from the node, in either di
   - ts-client: eddy-zk-1 (39); the chat bridge: the operator (22);
   - the ducktape CLI that cloud boxes install over HTTPS, from the release channel with its `.sha256`, linked as git-remote-duck: the operator (22);
   - the operator's client list from the last roll, which is kept as the template: the operator (22).
-- The contract N+1 app change is reviewed and ready, but not merged.
-- If TestFlight allows it, build the N+1 app from that reviewed branch now and hold it undistributed.
+- The contract N+1 app is out: a `stable` dispatch of app's `main` has mirrored the desktop build and uploaded the phone build to TestFlight. That release asks no node anything; it writes `contract/<N+1>/desktop-stable.json` and `contract/<N+1>/phone.json` at `https://dl.ducktape.industries`, and `ducktape roll` refuses to stamp N+1 until both are there (README.md, "A roll never cuts people off").
 - Acks. Every client owner acks R in the roll thread before R. A missing ack either holds the roll, or goes on the checklist as a named gap before R.
 
 ## 2. At R: one sitting, no gaps
 
-- Before the node stops, the operator checks that no app release run is past its `contract` job and short of its last release step: forge's release-stable (short of its `testflight` job, which runs after `mirror`). The gate below runs just before those steps, and nothing after it checks again.
 - The node stops at R and rolls. Residents run `ducktape roll R` with it.
 - The operator posts "node proven" from node-only checks (apply_slow, state root, history, egress, decodes) before rolling any image. PAUSED and the agents' after-roll steps wait on that word, and the image rolls come after it.
-- As soon as `/v1/status` answers contract N+1, merge the app change. Then a `stable` dispatch at that `main` commit cuts the desktop stable, builds the phone archive and, once it is mirrored, uploads that archive to TestFlight in the same run (its `testflight` job).
 - Post in the roll thread at R, and again once the node is proven.
 
-## 3. The gate
-
-app's `ops/contract-gate.py` (app change 163) compares the built commit's `NODE_CONTRACT` with the contract duckpond's `/v1/status` answers, and fails on a difference or on no readable status. Every release step waits for it to pass: forge release-stable's `publish`, `mirror` and `testflight`. Builds run whatever the node speaks, so an N+1 build can be made ahead of R, and an app on the wrong contract can't reach a phone or a desktop: before R it isn't released, and after R it is the only build that goes out. An upload is TestFlight's release to the testers, so an N+1 phone build stops at `contract` before R, and a run after R uploads it.
-
-
-## 4. After
+## 3. After
 
 Post a checklist in the roll thread with one line per client from step 1. Each line is either confirmed, with its height or build, or not yet, with who owns it.
