@@ -160,7 +160,9 @@ impl Client {
         }
         if let Some(pass) = used.pass {
             let mut held = self.held_pass();
-            if held.as_ref() == Some(&pass) {
+            let not_renewed_since = held.as_ref() == Some(&pass);
+            if not_renewed_since {
+                *self.held_anchor() = None;
                 *held = None;
             }
         }

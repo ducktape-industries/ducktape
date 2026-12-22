@@ -152,10 +152,11 @@ fn handshake(status: u16, body: Option<Vec<u8>>) -> tokio_tungstenite::tungsteni
 }
 
 #[test]
-fn each_request_refused_for_its_anchor_tries_again_and_drops_the_held_pass_only_if_it_sent_it() {
+fn a_refused_pass_takes_the_held_tip_with_it_only_while_no_other_request_renewed_them() {
     use commonware_cryptography::{Signer as _, ed25519::PrivateKey};
     let client = Client::new("http://127.0.0.1:1").asking_as(PrivateKey::from_seed(1));
     *client.held_pass() = Some("aged".to_owned());
+    client.heard_status(&status_at(5));
     let anchor = abi::encode(&Refusal::new(reason::ANCHOR, "aged out"));
     let refused = handshake_refused(handshake(400, Some(anchor)));
     assert!(
@@ -167,15 +168,19 @@ fn each_request_refused_for_its_anchor_tries_again_and_drops_the_held_pass_only_
         client.held_pass().is_none(),
         "the first refused drops the pass it sent"
     );
+    assert!(
+        client.held_anchor().is_none(),
+        "and the tip held beside it, whatever its height"
+    );
+    client.heard_status(&status_at(300));
     *client.held_pass() = Some("fresh".to_owned());
     assert!(
         client.stale(&refused, sent_pass("aged")),
         "the second, in flight on the same pass, tries again too"
     );
-    assert_eq!(
-        client.held_pass().as_deref(),
-        Some("fresh"),
-        "and keeps the pass the first one renewed"
+    assert!(
+        client.held_pass().as_deref() == Some("fresh") && client.held_anchor().is_some(),
+        "and keeps the pass and the tip the first one renewed"
     );
     let other = handshake_refused(handshake(
         400,
@@ -188,9 +193,9 @@ fn each_request_refused_for_its_anchor_tries_again_and_drops_the_held_pass_only_
     );
 }
 
-fn sent_pass(pass: &str) -> Sent {
+fn sent_pass(frame: &str) -> Sent {
     Sent {
-        pass: Some(pass.to_owned()),
+        pass: Some(frame.to_owned()),
         anchor: None,
     }
 }
@@ -252,6 +257,36 @@ async fn a_signed_client_reads_status_once_and_anchors_every_later_read_at_the_t
             .as_ref()
             .is_some_and(|anchor| anchor.tip == tip(5))
     );
+}
+
+#[tokio::test]
+async fn a_held_pass_that_aged_out_is_signed_again_at_the_tip_the_node_is_at_now() {
+    use commonware_cryptography::{Signer as _, ed25519::PrivateKey};
+    let heard_before_the_refusal = [None, Some(20)];
+    for heard in heard_before_the_refusal {
+        let (base, asked) = scripted(vec![
+            (200, abi::encode(&status_at(5))),
+            (200, logs()),
+            (400, abi::encode(&Refusal::new(reason::ANCHOR, "aged out"))),
+            (200, abi::encode(&status_at(300))),
+            (200, logs()),
+        ])
+        .await;
+        let client = Client::new(base).asking_as(PrivateKey::from_seed(1));
+        client.logs().await.unwrap();
+        if let Some(height) = heard {
+            let head = Head {
+                height,
+                id: tip(height).id,
+                time: 0,
+            };
+            heard_head(&client.anchor, &head);
+        }
+        client.logs().await.unwrap();
+        assert_eq!(asked.load(Ordering::SeqCst), 5, "heard {heard:?}");
+        let held = client.held_anchor().clone().unwrap();
+        assert_eq!(held.tip, tip(300), "heard {heard:?}");
+    }
 }
 
 #[test]
