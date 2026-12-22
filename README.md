@@ -158,7 +158,7 @@ write nothing, so it keeps what the last reading found, and a replayed block
 writes what it wrote when it first ran. A programs role that refuses `Lands`
 is read at every block.
 
-Where protocol `namespace::UNADMITTED_VERSION` (3) or later governs the
+Where protocol version 3 (`abi::version::Version::Bulk`) or later governs the
 height, a refused admission (identity refusing the program its account, or the
 program's init refusing) is kept in the kernel's own state, in the
 program's `namespace::UNADMITTED` row: the entry's code, a digest of the roster it was
@@ -303,8 +303,9 @@ the first answer a block takes ends the read. A node runs one only when its
 turn comes: the turns start at the ticket's own place among the validators and
 pass on when a block shows that every validator before it has stopped signing,
 so one validator runs each read while all sign, and a stopped one holds none
-up. Below protocol version 4 the epoch's assigned member (`reads::assigned`
-over all members, invited ones included) alone answers, as those blocks ran.
+up. Below protocol version 4 (`abi::version::Version::ValidatorsAnswer`) the
+epoch's assigned member (`reads::assigned` over all members, invited ones
+included) alone answers, as those blocks ran.
 Preparation and ordinary `Read` each keep a pin of their own over admission,
 native dispatch and the accepted signer: rows made from its block on are the
 pinned member's alone while it belongs to the epoch, with no fallback, and
@@ -784,7 +785,7 @@ network's state after the previous epoch's last block (`node::Settled`): the
 hash over every program's commitment root that `ducktape status` prints. A
 node seats an epoch's validators only once it has applied the block that
 closes the epoch before, so each holds that root, and each refuses a first
-block whose record names another root. Any other block may carry one record,
+block that carries no record or whose record names another root. Any other block may carry one record,
 as its last frame, of a height from the block before the epoch's first up to
 its parent: its proposer stamps the newest height it has applied, without
 waiting for execution, and each validator admits it once its own root at that
@@ -840,7 +841,17 @@ in the first two epochs' openings), then answers whether its binary executes the
 version in force at h. A trailing writer is waited for, never a reason to
 refuse; a binary that does not speak that version neither proposes h nor votes
 for it.
-A binary speaks every version from `host::protocol::OLDEST` to `CURRENT` and runs
+What a frame or a program may ask grows by version too. `abi::began::LATER` names
+each signature scheme, host op and carried act that began after version 2, with
+the version it began at, and the kernel decodes a block's asks under the version
+in force at its height: below it, a frame signed with that scheme is left out of
+the block and a program's ask traps, exactly as on a build that never knew the
+tag. So a network whose nodes run two builds applies one block one way, and the
+new ask works from the block its validators voted. SLH-DSA keys
+(`slh_dsa_sha2_192s`) began at version 3.
+`abi::version::Version` lists the versions in order, one variant for each change
+that adds one, and a variant's place is its number. A binary speaks every version
+from `host::protocol::OLDEST` to `CURRENT`, the first and last of them, and runs
 each block under the version in force at its height, so a vote that moves the
 network to a newer version needs no second binary for the blocks before it.
 Version 3 adds `$bulk` (`abi::bulk`, shown as `kernel/bulk`): one frame carries

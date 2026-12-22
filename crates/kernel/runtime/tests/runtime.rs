@@ -38,6 +38,10 @@ fn env() -> Env {
 
 #[async_trait::async_trait]
 impl Host for Bench {
+    fn version(&self) -> u64 {
+        abi::version::Version::NEWEST as u64
+    }
+
     async fn call(&mut self, op: HostOp, fuel: &mut Option<u64>) -> HostReply {
         self.fuel.push(*fuel);
         let reply = match &op {

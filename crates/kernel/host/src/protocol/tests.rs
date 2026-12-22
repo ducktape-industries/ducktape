@@ -102,9 +102,8 @@ fn one_binary_runs_each_block_under_the_version_in_force_at_its_height() {
     let voted = Schedule::following(first, adoption, 4).unwrap();
     assert_eq!(voted.execution(8).unwrap(), Execution::Version(OLDEST));
     assert_eq!(voted.execution(9).unwrap(), Execution::Version(CURRENT));
-    assert!(!voted.runs(8, abi::bulk::VERSION));
-    assert!(voted.runs(9, abi::bulk::VERSION));
-    assert!(!voted.runs(8, crate::namespace::UNADMITTED_VERSION));
-    assert!(voted.runs(9, crate::namespace::UNADMITTED_VERSION));
-    assert!(!Schedule::initial(first).runs(4, OLDEST));
+    assert!(!voted.runs(8, Version::NEWEST));
+    assert!(voted.runs(9, Version::NEWEST));
+    assert!(voted.runs(8, Version::First));
+    assert!(!Schedule::initial(first).runs(4, Version::First));
 }

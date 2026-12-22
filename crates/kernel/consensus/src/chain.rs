@@ -65,7 +65,6 @@ pub async fn unapplied(
 pub struct Opening {
     pub first: u64,
     pub settled: Option<Settled>,
-    pub required: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,7 +110,7 @@ impl Opening {
             return self.stamped(block, &records);
         }
         match records.as_slice() {
-            [] => self.unrequired().map(|()| None),
+            [] => Err(Unopened::Missing),
             [(index, carried)] => self.carries(block, *index, carried).map(|()| None),
             _ => Err(Unopened::Doubled),
         }
@@ -142,13 +141,6 @@ impl Opening {
         }
     }
 
-    fn unrequired(&self) -> Result<(), Unopened> {
-        match self.required {
-            true => Err(Unopened::Missing),
-            false => Ok(()),
-        }
-    }
-
     fn carries(&self, block: &Block, index: usize, carried: &Settled) -> Result<(), Unopened> {
         let last = index + 1 == block.frames.len();
         if !last {
@@ -163,10 +155,6 @@ impl Opening {
             false => Err(Unopened::Wrong),
         }
     }
-}
-
-pub(crate) fn required_after(previous: Option<&Block>) -> bool {
-    previous.is_some_and(|block| block.records().next().is_some())
 }
 
 pub struct App<E, C> {

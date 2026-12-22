@@ -31,11 +31,18 @@ pub fn state_root(state: &State) -> Root {
     abi::session::state_root(state.iter(), &mut sha256)
 }
 
+/// What a session's program runs under.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct Setting {
+    pub network: Vec<u8>,
+    pub program: ProgramId,
+    pub version: u64,
+}
+
 pub struct Engine {
     runtime: Runtime,
     code: Code,
-    network: Vec<u8>,
-    program: ProgramId,
+    setting: Setting,
     crypto: Crypto,
     state: State,
 }
@@ -52,16 +59,14 @@ impl Engine {
     pub fn new(
         runtime: Runtime,
         code: Code,
-        network: Vec<u8>,
-        program: ProgramId,
+        setting: Setting,
         crypto: Crypto,
         state: State,
     ) -> Engine {
         Engine {
             runtime,
             code,
-            network,
-            program,
+            setting,
             crypto,
             state,
         }
@@ -139,6 +144,7 @@ impl Engine {
             base: &self.state,
             writes: BTreeMap::new(),
             crypto: self.crypto,
+            version: self.setting.version,
         };
         let invocation = Invocation {
             env: self.env(tick, input),
@@ -159,10 +165,10 @@ impl Engine {
 
     fn env(&self, tick: u64, input: &Input) -> Env {
         Env {
-            network: self.network.clone(),
+            network: self.setting.network.clone(),
             height: tick,
             time: 0,
-            me: self.program.clone(),
+            me: self.setting.program.clone(),
             origin: Origin::System,
             sender: Some(Principal::Account(input.account)),
             roles: Roles::default(),
@@ -224,6 +230,7 @@ struct Overlay<'s> {
     base: &'s State,
     writes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     crypto: Crypto,
+    version: u64,
 }
 
 impl Overlay<'_> {
@@ -274,6 +281,10 @@ const OUTSIDE_THE_SESSION: &str = "a session serves its program its own state an
 
 #[async_trait::async_trait]
 impl Host for Overlay<'_> {
+    fn version(&self) -> u64 {
+        self.version
+    }
+
     async fn call(&mut self, op: HostOp, _fuel: &mut Option<u64>) -> HostReply {
         match op {
             HostOp::Get(key) => HostReply::Value(self.get(&key)),

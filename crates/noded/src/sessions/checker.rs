@@ -68,25 +68,14 @@ async fn checked<E: Context>(
     }
     let log = log_of(daemon, &commit).await?;
     let code = blob_body(daemon, &commit.code).await?;
-    let (limits, network) = {
-        let view = daemon.view()?;
-        let source = view.source();
-        (source.limits(), source.network().to_vec())
-    };
+    let (limits, setting) = super::setting(daemon, &session.program)?;
     let running = match process.take() {
         Some(running) => running,
         None => Process::spawn(dir)?,
     };
     let running = process.insert(running);
     let replayed = running
-        .replay(
-            code,
-            network,
-            session.program.clone(),
-            limits,
-            commit.prev_root,
-            log,
-        )
+        .replay(code, setting, limits, commit.prev_root, log)
         .await?;
     let Replayed::Diverged {
         position, state, ..

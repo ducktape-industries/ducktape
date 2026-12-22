@@ -2,22 +2,21 @@
 //! and stdout: each message a `u32` little-endian length, then its borsh.
 
 use abi::session::{Input, Log, Write};
-use abi::{CryptoOp, HostReply, ProgramId, Root};
+use abi::{CryptoOp, HostReply, Root};
 use borsh::{BorshDeserialize, BorshSerialize};
 use runtime::{Limits, Runtime};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
-use crate::{Engine, Replayed, State};
+use crate::{Engine, Replayed, Setting, State};
 
 /// What the node asks the session process.
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub enum Ask {
-    /// Load `code` for `program` on `network` within `limits` over `state`; answered
+    /// Load `code` under `setting` within `limits` over `state`; answered
     /// [`Answer::Started`] with the state's root.
     Start {
         code: Vec<u8>,
-        network: Vec<u8>,
-        program: ProgramId,
+        setting: Setting,
         fuel: Option<u64>,
         memory_bytes: Option<u64>,
         state: Vec<(Vec<u8>, Vec<u8>)>,
@@ -28,8 +27,7 @@ pub enum Ask {
     /// [`Answer::Replayed`], leaving a started session as it was.
     Replay {
         code: Vec<u8>,
-        network: Vec<u8>,
-        program: ProgramId,
+        setting: Setting,
         fuel: Option<u64>,
         memory_bytes: Option<u64>,
         prev_root: Root,
@@ -102,16 +100,14 @@ where
         let answer = match ask {
             Ask::Start {
                 code,
-                network,
-                program,
+                setting,
                 fuel,
                 memory_bytes,
                 state,
             } => started(
                 &mut engine,
                 code,
-                network,
-                program,
+                setting,
                 Limits { fuel, memory_bytes },
                 state,
                 crypto,
@@ -128,8 +124,7 @@ where
             },
             Ask::Replay {
                 code,
-                network,
-                program,
+                setting,
                 fuel,
                 memory_bytes,
                 prev_root,
@@ -137,7 +132,7 @@ where
             } => {
                 let limits = Limits { fuel, memory_bytes };
                 let state = log.snapshot.iter().cloned().collect();
-                match loaded(&code, network, program, limits, state, crypto) {
+                match loaded(&code, setting, limits, state, crypto) {
                     Ok(replaying) => {
                         Answer::Replayed(crate::replay(replaying, prev_root, &log).await)
                     }
@@ -153,20 +148,12 @@ where
 fn started(
     engine: &mut Option<Engine>,
     code: Vec<u8>,
-    network: Vec<u8>,
-    program: ProgramId,
+    setting: Setting,
     limits: Limits,
     state: Vec<(Vec<u8>, Vec<u8>)>,
     crypto: fn(CryptoOp) -> HostReply,
 ) -> Answer {
-    match loaded(
-        &code,
-        network,
-        program,
-        limits,
-        state.into_iter().collect(),
-        crypto,
-    ) {
+    match loaded(&code, setting, limits, state.into_iter().collect(), crypto) {
         Ok(started) => {
             let root = started.root();
             *engine = Some(started);
@@ -178,13 +165,12 @@ fn started(
 
 fn loaded(
     code: &[u8],
-    network: Vec<u8>,
-    program: ProgramId,
+    setting: Setting,
     limits: Limits,
     state: State,
     crypto: fn(CryptoOp) -> HostReply,
 ) -> Result<Engine, String> {
     let runtime = Runtime::counted(limits);
     let code = runtime.load(code).map_err(|fault| fault.to_string())?;
-    Ok(Engine::new(runtime, code, network, program, crypto, state))
+    Ok(Engine::new(runtime, code, setting, crypto, state))
 }

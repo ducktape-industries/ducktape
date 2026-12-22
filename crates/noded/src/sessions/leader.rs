@@ -51,6 +51,7 @@ struct Leader<E: Context> {
     declared: Declared,
     code: BlobId,
     process: Process,
+    version: u64,
     local: Local,
     namespace: String,
     origin_tick: u64,
@@ -114,11 +115,8 @@ impl<E: Context> Leader<E> {
         let row = rows.borrow().1.clone();
         let account = program_account(&daemon, &session.program).await?;
         let code = live_code(&daemon, &session.program)?;
-        let (limits, network) = {
-            let view = daemon.view()?;
-            let source = view.source();
-            (source.limits(), source.network().to_vec())
-        };
+        let (limits, setting) = super::setting(&daemon, &session.program)?;
+        let version = setting.version;
         let dir = daemon
             .dir
             .join("sessions")
@@ -133,8 +131,7 @@ impl<E: Context> Leader<E> {
         let mut root = process
             .start(
                 blob_body(&daemon, &ran).await?,
-                network.clone(),
-                session.program.clone(),
+                setting.clone(),
                 limits,
                 snapshot,
             )
@@ -154,8 +151,7 @@ impl<E: Context> Leader<E> {
             process
                 .start(
                     blob_body(&daemon, &code).await?,
-                    network,
-                    session.program.clone(),
+                    setting,
                     limits,
                     rebuilt_state,
                 )
@@ -173,6 +169,7 @@ impl<E: Context> Leader<E> {
             declared: row.declared,
             code,
             process,
+            version,
             origin_tick: row.tip.next,
             origin: Instant::now(),
             last_tick: None,
@@ -455,7 +452,9 @@ impl<E: Context> Leader<E> {
     /// this fails would void the commit holding it.
     async fn signed_by(&mut self, account: u64, sent: &Sent) -> bool {
         let statement = input_statement(&self.session, sent.seq, &sent.body);
-        let proven = KeyScheme::from_scheme(sent.scheme).is_some_and(|scheme| {
+        let begun = sent.scheme.began() <= self.version;
+        let scheme = KeyScheme::from_scheme(sent.scheme).filter(|_| begun);
+        let proven = scheme.is_some_and(|scheme| {
             scheme.verify(
                 &sent.key,
                 abi::view_sign::VIEW_SIGN.as_bytes(),

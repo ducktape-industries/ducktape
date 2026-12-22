@@ -210,8 +210,14 @@ where
     pub fn carried(&self, block: &Block) -> Vec<(u32, Submission)> {
         let network = self.network.as_slice();
         let threads = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
-        let check = |frame: &[u8]| frame::verify(frame, network);
-        verified::carried(&block.frames, network, &self.verified, &check, threads)
+        let version = self.host.schedule().version(block.height);
+        let check = |frame: &[u8]| frame::verify_at(frame, network, version);
+        let admitted = verified::Admitted {
+            verified: &self.verified,
+            network,
+            version,
+        };
+        verified::carried(&block.frames, admitted, &check, threads)
     }
 
     pub fn tip(&self) -> Result<Tip> {

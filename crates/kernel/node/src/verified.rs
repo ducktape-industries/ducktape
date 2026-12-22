@@ -80,29 +80,39 @@ impl Verified {
     pub(crate) fn remove(&self, frame: &[u8]) {
         self.frames.remove(frame);
     }
+}
 
+/// The frames already checked, as a block of `network` under `version` may use them.
+#[derive(Clone, Copy)]
+pub(crate) struct Admitted<'a> {
+    pub(crate) verified: &'a Verified,
+    pub(crate) network: &'a [u8],
+    pub(crate) version: u64,
+}
+
+impl Admitted<'_> {
     fn get(&self, frame: &[u8]) -> Option<Submission> {
-        let entry = self.frames.get(frame)?;
-        Some(entry.key().0.submission().clone())
+        let same_network = self.verified.network() == self.network;
+        if !same_network {
+            return None;
+        }
+        let entry = self.verified.frames.get(frame)?;
+        let checked = &entry.key().0;
+        let begun = checked.began() <= self.version;
+        begun.then(|| checked.submission().clone())
     }
 }
 
 pub(crate) fn carried<F: AsRef<[u8]> + Sync>(
     frames: &[F],
-    network: &[u8],
-    verified: &Verified,
+    admitted: Admitted<'_>,
     check: &Check<'_>,
     threads: usize,
 ) -> Vec<(u32, Submission)> {
-    let known = verified.network() == network;
     let mut found: Vec<Option<Submission>> = Vec::with_capacity(frames.len());
     let mut missed = Vec::new();
     for (index, frame) in frames.iter().enumerate() {
-        let hit = if known {
-            verified.get(frame.as_ref())
-        } else {
-            None
-        };
+        let hit = admitted.get(frame.as_ref());
         if hit.is_none() {
             missed.push(index);
         }
@@ -165,13 +175,16 @@ mod tests {
     use abi::Scheme;
     use commonware_cryptography::{Signer as _, ed25519};
     use host::{Submission, Tip};
-    use keyscheme::testkit::{eth_key, eth_proof, eth_pubkey, ssh_key, ssh_proof, ssh_pubkey};
+    use keyscheme::testkit::{
+        eth_key, eth_proof, eth_pubkey, slhdsa_key, ssh_key, ssh_proof, ssh_pubkey,
+    };
 
-    use super::{Verified, carried};
-    use crate::frame::{Body, FRAME_NAMESPACE, Frame, Signing as _, verify};
+    use super::{Admitted, Verified, carried};
+    use crate::frame::{Body, FRAME_NAMESPACE, Frame, Signing as _, verify_at};
     use crate::pool::Pool;
 
     const NETWORK: &[u8] = b"net";
+    const VERSION: u64 = host::protocol::CURRENT;
     const ANCHOR: Tip = Tip {
         height: 0,
         id: [0; 32],
@@ -223,7 +236,9 @@ mod tests {
         frames
             .iter()
             .enumerate()
-            .filter_map(|(index, frame)| Some((index as u32, verify(frame, NETWORK).ok()?)))
+            .filter_map(|(index, frame)| {
+                Some((index as u32, verify_at(frame, NETWORK, VERSION).ok()?))
+            })
             .collect()
     }
 
@@ -238,12 +253,27 @@ mod tests {
         verified: &Verified,
         threads: usize,
     ) -> (Vec<(u32, Submission)>, usize) {
+        counted_at(VERSION, frames, network, verified, threads)
+    }
+
+    fn counted_at(
+        version: u64,
+        frames: &[Vec<u8>],
+        network: &[u8],
+        verified: &Verified,
+        threads: usize,
+    ) -> (Vec<(u32, Submission)>, usize) {
         let checks = AtomicUsize::new(0);
         let check = |frame: &[u8]| {
             checks.fetch_add(1, Ordering::SeqCst);
-            verify(frame, network)
+            verify_at(frame, network, version)
         };
-        let carried = carried(frames, network, verified, &check, threads);
+        let admitted = Admitted {
+            verified,
+            network,
+            version,
+        };
+        let carried = carried(frames, admitted, &check, threads);
         (carried, checks.load(Ordering::SeqCst))
     }
 
@@ -295,7 +325,7 @@ mod tests {
         admitted(&mut pool, &real);
         let forged = forged(&real);
         let forged_id = Frame::decode(&forged).unwrap().body.submission().id();
-        assert_eq!(verify(&real, NETWORK).unwrap().id(), forged_id);
+        assert_eq!(verify_at(&real, NETWORK, VERSION).unwrap().id(), forged_id);
         let (carried, checks) = counted(&[forged], NETWORK, &verified, 2);
         assert!(carried.is_empty());
         assert_eq!(checks, 1);
@@ -311,7 +341,7 @@ mod tests {
             ed25519_frame(5, b"e"),
         ];
         let admissible: Vec<usize> = (0..frames.len())
-            .filter(|&index| verify(&frames[index], NETWORK).is_ok())
+            .filter(|&index| verify_at(&frames[index], NETWORK, VERSION).is_ok())
             .collect();
         let expected = serial(&frames);
         for mix in 0..1u32 << admissible.len() {
@@ -336,6 +366,28 @@ mod tests {
     }
 
     #[test]
+    fn a_scheme_that_began_later_is_left_out_of_an_older_block_admitted_or_not() {
+        let key = slhdsa_key(7);
+        let body = body(Scheme::SlhDsaSha2_192s, key.public_key(), b"a");
+        let proof = key.sign(FRAME_NAMESPACE, &body.preimage());
+        let frames = [Frame { body, proof }.encode(), ed25519_frame(1, b"b")];
+        let older = Scheme::SlhDsaSha2_192s.began() - 1;
+        let verified = Verified::new(NETWORK);
+        let mut pool = Pool::new(verified.clone());
+        for admits in [false, true] {
+            if admits {
+                admitted(&mut pool, &frames[0]);
+            }
+            let (carried, _) = counted_at(older, &frames, NETWORK, &verified, 2);
+            let indices: Vec<u32> = carried.iter().map(|(index, _)| *index).collect();
+            assert_eq!(indices, [1], "admitted: {admits}");
+            let (carried, _) = counted_at(older + 1, &frames, NETWORK, &verified, 2);
+            assert_eq!(carried, serial(&frames), "admitted: {admits}");
+            assert_eq!(carried.len(), 2);
+        }
+    }
+
+    #[test]
     fn a_map_for_another_network_gives_no_hit() {
         let verified = Verified::new(NETWORK);
         let mut pool = Pool::new(verified.clone());
@@ -352,7 +404,7 @@ mod tests {
         let mut pool = Pool::new(verified.clone());
         let frame = ed25519_frame(1, b"a");
         admitted(&mut pool, &frame);
-        let id = verify(&frame, NETWORK).unwrap().id();
+        let id = verify_at(&frame, NETWORK, VERSION).unwrap().id();
         let frames = [frame];
         assert_eq!(counted(&frames, NETWORK, &verified, 2).1, 0);
         pool.remove(&[id]);

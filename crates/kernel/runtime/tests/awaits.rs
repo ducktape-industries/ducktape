@@ -25,6 +25,10 @@ struct Bench {
 
 #[async_trait::async_trait]
 impl Host for Bench {
+    fn version(&self) -> u64 {
+        abi::version::Version::NEWEST as u64
+    }
+
     async fn call(&mut self, op: HostOp, _fuel: &mut Option<u64>) -> HostReply {
         match op {
             HostOp::Await { payload, .. } => {

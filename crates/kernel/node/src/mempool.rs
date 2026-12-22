@@ -102,7 +102,11 @@ where
         if let Some(prediction) = held {
             return Ok(Ok(Taken::Held(prediction)));
         }
-        if let Err(refusal) = self.speculative.source().fresh(checked.submission())? {
+        let source_of_next = self.speculative.source();
+        if let Err(refusal) = checked.begun(source_of_next.next_version()?) {
+            return Ok(Err(refusal));
+        }
+        if let Err(refusal) = source_of_next.fresh(checked.submission())? {
             return Ok(Err(refusal));
         }
         let prediction = match preconfirm {

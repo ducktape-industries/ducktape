@@ -40,6 +40,23 @@ fn a_frame_whose_signed_bytes_changed_is_refused() {
 }
 
 #[test]
+fn a_block_leaves_out_a_scheme_that_began_after_its_version() {
+    use super::{reason, unproven, verify_at};
+
+    let mut frame = signed(vec![5; 300]);
+    frame.body.scheme = abi::Scheme::SlhDsaSha2_192s;
+    let began = frame.body.scheme.began();
+    let older = verify_at(&frame.encode(), NETWORK, began - 1).unwrap_err();
+    assert_eq!(older.reason, reason::UNSUPPORTED);
+    let newer = verify_at(&frame.encode(), NETWORK, began).unwrap_err();
+    assert_eq!(newer.reason, reason::INVALID_INPUT, "its proof is read");
+    let checked = unproven(frame.body, NETWORK).unwrap();
+    assert_eq!(checked.began(), began);
+    assert_eq!(checked.begun(began - 1), Err(older));
+    assert_eq!(checked.begun(began), Ok(()));
+}
+
+#[test]
 fn a_checked_frame_holds_the_bytes_it_was_given() {
     let bytes = Bytes::from(signed(vec![5; 300]).encode());
     let checked = check(bytes.clone(), NETWORK).unwrap();

@@ -813,6 +813,10 @@ fn read_framed(
 
 #[async_trait::async_trait]
 impl Host for Step<'_, '_> {
+    fn version(&self) -> u64 {
+        host::protocol::CURRENT
+    }
+
     async fn call(&mut self, op: HostOp, _fuel: &mut Option<u64>) -> HostReply {
         match op {
             HostOp::Output(_) => HostReply::Done,

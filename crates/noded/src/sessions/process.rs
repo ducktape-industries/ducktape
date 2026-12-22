@@ -4,11 +4,11 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
+use abi::Root;
 use abi::session::{Input, Log, Write};
-use abi::{ProgramId, Root};
 use runtime::Limits;
-use session::Replayed;
 use session::wire::{self, Answer, Ask};
+use session::{Replayed, Setting};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 
 use crate::{Error, Result};
@@ -78,15 +78,13 @@ impl Process {
     pub(crate) async fn start(
         &mut self,
         code: Vec<u8>,
-        network: Vec<u8>,
-        program: ProgramId,
+        setting: Setting,
         limits: Limits,
         state: Vec<(Vec<u8>, Vec<u8>)>,
     ) -> Result<Root> {
         let ask = Ask::Start {
             code,
-            network,
-            program,
+            setting,
             fuel: limits.fuel,
             memory_bytes: limits.memory_bytes,
             state,
@@ -117,16 +115,14 @@ impl Process {
     pub(crate) async fn replay(
         &mut self,
         code: Vec<u8>,
-        network: Vec<u8>,
-        program: ProgramId,
+        setting: Setting,
         limits: Limits,
         prev_root: Root,
         log: Log,
     ) -> Result<Replayed> {
         let ask = Ask::Replay {
             code,
-            network,
-            program,
+            setting,
             fuel: limits.fuel,
             memory_bytes: limits.memory_bytes,
             prev_root,

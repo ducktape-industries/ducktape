@@ -33,6 +33,20 @@ pub fn spawn<E: Context>(daemon: Arc<Daemon<E>>) -> Handle<()> {
         .spawn(move |_| work(daemon))
 }
 
+fn setting<E: Context>(
+    daemon: &Daemon<E>,
+    program: &str,
+) -> Result<(runtime::Limits, session::Setting)> {
+    let view = daemon.view()?;
+    let source = view.source();
+    let setting = session::Setting {
+        network: source.network().to_vec(),
+        program: program.to_owned(),
+        version: source.next_version()?,
+    };
+    Ok((source.limits(), setting))
+}
+
 struct Led {
     rows: watch::Sender<(u64, Row)>,
 }

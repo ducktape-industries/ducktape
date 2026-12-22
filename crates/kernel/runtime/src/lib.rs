@@ -52,6 +52,7 @@ pub const OUT_OF_FUEL: &str = "the run spent its fuel";
 
 #[async_trait::async_trait]
 pub trait Host {
+    fn version(&self) -> u64;
     /// Serves `op`. `fuel` is what the calling run has left (`None` when
     /// the network meters none); what the host leaves there is what the run
     /// resumes with, so the host charges its work to the run by lowering it.
@@ -151,6 +152,7 @@ struct Data {
     pending: Vec<u8>,
     limiter: StoreLimits,
     parked: bool,
+    version: u64,
 }
 
 impl Runtime {
@@ -381,6 +383,7 @@ impl Runtime {
                 pending: Vec::new(),
                 limiter: builder.build(),
                 parked: false,
+                version: abi::began::FIRST,
             },
         );
         store.limiter(|data| &mut data.limiter);
@@ -426,7 +429,9 @@ async fn drive(
     if let Some(fuel) = *fuel {
         suspended.store.set_fuel(fuel).map_err(load(FUEL_UNSET))?;
     }
-    suspended.store.data_mut().parked = false;
+    let data = suspended.store.data_mut();
+    data.parked = false;
+    data.version = host.version();
     let Suspended {
         code,
         store,
@@ -595,7 +600,9 @@ fn host_call<'a>(
     Box::new(async move {
         let memory = memory_of(&mut caller)?;
         let request = read(&memory, &caller, ptr, len)?;
-        let op: HostOp = abi::decode(&request).map_err(|r| wasmtime::Error::msg(r.sentence))?;
+        let version = caller.data().version;
+        let op: HostOp = abi::began::decode_at(&request, version)
+            .map_err(|r| wasmtime::Error::msg(r.sentence))?;
         let (reply_to, reply) = oneshot::channel();
         // an unmetered store has no fuel to read: the host sees `None`
         let fuel = caller.get_fuel().ok();

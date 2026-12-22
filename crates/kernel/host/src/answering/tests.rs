@@ -53,7 +53,7 @@ fn a_pin_names_who_answers_under_either_version() {
 fn a_version_that_starts_inside_an_epoch_changes_who_answers_there() {
     let responders = Responders {
         schedule: Schedule::initial(Activation {
-            version: VALIDATORS_VERSION,
+            version: Version::ValidatorsAnswer as u64,
             from: 1,
         }),
         seated: epoch(false),

@@ -65,6 +65,7 @@ pub const UNMEASURED_DEPTH: u32 = 8;
 pub use abi::BLOCK_BYTES;
 pub use abi::chain::{ANCHOR_WINDOW, BlockId, Layer, Submission, SubmissionId, Tip};
 use abi::kernel;
+use abi::version::Version;
 const _: () = assert!(blob::SEGMENT_BYTES == BLOCK_BYTES as u64);
 pub const HOOK_FUEL: u64 = 2_000_000;
 const STREAK_LOG_EVERY: u64 = 64;
@@ -1589,7 +1590,7 @@ where
             return Ok(Submitted::Carried { receipt, account });
         }
         if self.carries_at(&submission.target, height) {
-            let receipt = match abi::decode::<carrier::Act>(&submission.payload) {
+            let receipt = match self.asked::<carrier::Act>(&submission.payload, height) {
                 Err(refusal) => rejected(carrier::PROGRAM, refusal),
                 Ok(act) => {
                     let carried = Carried {
@@ -1988,7 +1989,7 @@ where
     }
 
     fn bulks_at(&self, target: &str, height: u64) -> bool {
-        target == bulk::PROGRAM && self.schedule.runs(height, bulk::VERSION)
+        target == bulk::PROGRAM && self.schedule.runs(height, Version::Bulk)
     }
 
     async fn bulk(
@@ -2651,7 +2652,7 @@ where
         let keeps_refusals = self
             .protocol
             .schedule
-            .runs(height, namespace::UNADMITTED_VERSION);
+            .runs(height, Version::Bulk);
         let mut running = programs_of(&View::new(self.store.storage(), vec![&*overlay]))?;
         let mut receipts = Vec::new();
         let mut wanted = BTreeSet::new();

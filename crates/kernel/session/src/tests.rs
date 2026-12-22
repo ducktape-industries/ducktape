@@ -2,7 +2,7 @@ use abi::session::{Event, Input, Log, Sent, Session, Tick, merkle};
 use abi::{BlobId, CryptoOp, HostReply, Refusal, Root, Scheme, reason};
 use runtime::{Limits, Runtime};
 
-use crate::{Engine, Replayed, State, sha256, state_root};
+use crate::{Engine, Replayed, Setting, State, sha256, state_root};
 
 fn no_crypto(_op: CryptoOp) -> HostReply {
     HostReply::Refused(Refusal::new(
@@ -19,14 +19,15 @@ fn engine(state: State) -> Engine {
     let code = runtime
         .load(fixture_wasm::SESSION)
         .expect("the session fixture loads");
-    Engine::new(
-        runtime,
-        code,
-        b"test".to_vec(),
-        "walk".into(),
-        no_crypto,
-        state,
-    )
+    Engine::new(runtime, code, setting(), no_crypto, state)
+}
+
+fn setting() -> Setting {
+    Setting {
+        network: b"test".to_vec(),
+        program: "walk".into(),
+        version: abi::began::FIRST,
+    }
 }
 
 fn joined(account: u64) -> Input {
@@ -239,14 +240,7 @@ fn bounded_engine(fuel: u64) -> Engine {
     let code = runtime
         .load(fixture_wasm::SESSION)
         .expect("the session fixture loads");
-    Engine::new(
-        runtime,
-        code,
-        b"test".to_vec(),
-        "walk".into(),
-        no_crypto,
-        State::new(),
-    )
+    Engine::new(runtime, code, setting(), no_crypto, State::new())
 }
 
 #[tokio::test]

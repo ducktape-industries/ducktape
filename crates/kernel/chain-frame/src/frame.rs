@@ -304,7 +304,15 @@ fn proven(frame: &Frame, namespace: &[u8], network: &[u8], preimage: &[u8]) -> R
 }
 
 fn verified_bytes(bytes: &[u8], namespace: &[u8], network: &[u8]) -> Result<Submission, Refusal> {
-    let frame = Frame::decode(bytes)?;
+    proven_bytes(Frame::decode(bytes)?, bytes, namespace, network)
+}
+
+fn proven_bytes(
+    frame: Frame,
+    bytes: &[u8],
+    namespace: &[u8],
+    network: &[u8],
+) -> Result<Submission, Refusal> {
     let signed_body_length = bytes.len() - BORSH_LENGTH - frame.proof.len();
     proven(&frame, namespace, network, &bytes[..signed_body_length])?;
     Ok(frame.body.into_submission())
@@ -312,6 +320,25 @@ fn verified_bytes(bytes: &[u8], namespace: &[u8], network: &[u8]) -> Result<Subm
 
 pub fn verify(bytes: &[u8], network: &[u8]) -> Result<Submission, Refusal> {
     verified_bytes(bytes, FRAME_NAMESPACE, network)
+}
+
+pub fn verify_at(bytes: &[u8], network: &[u8], version: u64) -> Result<Submission, Refusal> {
+    let frame = Frame::decode(bytes)?;
+    begun(frame.body.scheme, version)?;
+    proven_bytes(frame, bytes, FRAME_NAMESPACE, network)
+}
+
+fn begun(scheme: abi::Scheme, version: u64) -> Result<(), Refusal> {
+    let began = scheme.began();
+    if began > version {
+        return Err(Refusal::new(
+            reason::UNSUPPORTED,
+            format!(
+                "the frame is signed with {scheme:?}, which begins at protocol {began}; this network runs protocol {version}"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 pub fn verify_read(bytes: &[u8], network: &[u8]) -> Result<Submission, Refusal> {
@@ -341,10 +368,19 @@ pub struct Checked(Arc<Verdict>);
 struct Verdict {
     frame: Bytes,
     network: Vec<u8>,
+    scheme: abi::Scheme,
     submission: Submission,
 }
 
 impl Checked {
+    pub fn began(&self) -> u64 {
+        self.0.scheme.began()
+    }
+
+    pub fn begun(&self, version: u64) -> Result<(), Refusal> {
+        begun(self.0.scheme, version)
+    }
+
     pub fn frame(&self) -> &[u8] {
         &self.0.frame
     }
@@ -363,10 +399,13 @@ impl Checked {
 }
 
 pub(crate) fn check(frame: Bytes, network: &[u8]) -> Result<Checked, Refusal> {
-    let submission = verify(&frame, network)?;
+    let read = Frame::decode(&frame)?;
+    let scheme = read.body.scheme;
+    let submission = proven_bytes(read, &frame, FRAME_NAMESPACE, network)?;
     let verdict = Verdict {
         frame,
         network: network.to_vec(),
+        scheme,
         submission,
     };
     Ok(Checked(Arc::new(verdict)))
@@ -381,6 +420,7 @@ pub(crate) fn unproven(body: Body, network: &[u8]) -> Result<Checked, Refusal> {
         ));
     }
     let submission = body.submission();
+    let scheme = body.scheme;
     let frame = Bytes::from(
         Frame {
             body,
@@ -391,6 +431,7 @@ pub(crate) fn unproven(body: Body, network: &[u8]) -> Result<Checked, Refusal> {
     let verdict = Verdict {
         frame,
         network: network.to_vec(),
+        scheme,
         submission,
     };
     Ok(Checked(Arc::new(verdict)))

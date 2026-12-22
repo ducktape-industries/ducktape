@@ -89,8 +89,6 @@ impl Activations {
 
 pub const UNADMITTED: &[u8] = b"unadmitted/";
 
-pub const UNADMITTED_VERSION: u64 = 3;
-
 /// A roster entry the kernel refused to admit: its code, the roster it was refused under, and why.
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct Unadmitted {

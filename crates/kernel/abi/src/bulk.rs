@@ -8,8 +8,6 @@ use crate::{
 
 pub const PROGRAM: &str = "$bulk";
 
-pub const VERSION: u64 = 3;
-
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
 pub struct Bulk {
     pub steps: Vec<Step>,

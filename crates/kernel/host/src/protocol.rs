@@ -1,5 +1,6 @@
 //! The protocol that executes a block. A founding or an import supplies the first version;
 //! a later vote names the successor without changing the interpretation of older blocks.
+use abi::version::Version;
 use valset_contract::protocol::{Adoption, START, Start, after_opening};
 
 use crate::{Error, Result, corrupt};
@@ -15,9 +16,9 @@ pub use fork::Fork;
 pub(crate) use ledger::{Protocol, adopted_core, adopts_core};
 pub use recovery::{Authority, Recovery};
 
-pub const OLDEST: u64 = 2;
+pub const OLDEST: u64 = Version::First as u64;
 
-pub const CURRENT: u64 = 4;
+pub const CURRENT: u64 = Version::NEWEST as u64;
 
 pub fn governing(height: u64, epoch_length: u64) -> Option<u64> {
     height
@@ -92,8 +93,16 @@ impl Schedule {
         }
     }
 
-    pub fn runs(self, height: u64, version: u64) -> bool {
-        matches!(self.execution(height), Ok(Execution::Version(running)) if running >= version)
+    pub fn version(self, height: u64) -> u64 {
+        match self.execution(height) {
+            Ok(Execution::Version(version)) => version,
+            Ok(Execution::Historical) => OLDEST,
+            Err(_) => CURRENT,
+        }
+    }
+
+    pub fn runs(self, height: u64, version: Version) -> bool {
+        matches!(self.execution(height), Ok(Execution::Version(running)) if running >= version as u64)
     }
 }
 

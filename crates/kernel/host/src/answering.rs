@@ -11,6 +11,7 @@ use std::ops::Bound;
 use abi::kernel::awaits::{self, Ticket};
 use abi::kernel::validators;
 use abi::role::reads::{self, Entry, Op, Read, Row, State};
+use abi::version::Version;
 use abi::{BlobId, Cause, Env, Origin, Outcome, ProgramCall, Receipt, Refusal, Scan, reason, role};
 use blob::Stage;
 use borsh::BorshDeserialize;
@@ -23,8 +24,6 @@ use crate::parking::{Run, Status};
 use crate::protocol::Schedule;
 use crate::unit::{self, Frame};
 use crate::{BLOBS, Error, NETWORK, PARKED, Result, Source, corrupt, namespace, rejected};
-
-pub const VALIDATORS_VERSION: u64 = 4;
 
 fn row_key(id: Ticket) -> Vec<u8> {
     [namespace::READ_ROWS, &id.to_be_bytes()].concat()
@@ -93,7 +92,7 @@ fn seated(view: &View<'_>, schedule: Schedule, height: u64) -> Result<Option<Sea
         epoch_length,
         members: members.into_iter().map(|member| member.key).collect(),
         validators,
-        validators_answer: schedule.runs(height, VALIDATORS_VERSION),
+        validators_answer: schedule.runs(height, Version::ValidatorsAnswer),
     }))
 }
 
@@ -159,7 +158,7 @@ impl Responders {
     pub fn answer_at(&self, height: u64) -> bool {
         let epoch = height.checked_div(self.seated.epoch_length);
         let same_epoch = epoch.unwrap_or_default() == self.seated.epoch;
-        let validators_answer = self.schedule.runs(height, VALIDATORS_VERSION);
+        let validators_answer = self.schedule.runs(height, Version::ValidatorsAnswer);
         same_epoch && validators_answer == self.seated.validators_answer
     }
 
@@ -282,7 +281,7 @@ where
         height: u64,
         overlay: &mut Overlay,
     ) -> Result<Run> {
-        let (target, query) = match abi::decode::<Op>(payload) {
+        let (target, query) = match self.asked::<Op>(payload, height) {
             Ok(Op::Read { target, query }) => (target, query),
             Ok(Op::Prepare {
                 body,
@@ -336,7 +335,7 @@ where
         overlay: &mut Overlay,
         stage: &mut Stage,
     ) -> Result<Receipt> {
-        match abi::decode::<Op>(payload) {
+        match self.asked::<Op>(payload, height) {
             Err(refusal) => Ok(refused(refusal)),
             Ok(Op::Read { .. } | Op::Prepare { .. }) => Ok(refused(Refusal::new(
                 reason::UNSUPPORTED,

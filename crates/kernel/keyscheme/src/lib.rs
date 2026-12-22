@@ -4,7 +4,8 @@
 //! a validator must recognize EVERY scheme it might see or two honest nodes
 //! disagree on an op's validity, so schemes are a compiled enum, never a
 //! runtime table: adding one is a coordinated protocol change (every node
-//! ships the new verify arm). every verify here is a pure boolean over
+//! ships the new verify arm, and a frame signed with it runs only from the
+//! protocol version `abi::began` names). every verify here is a pure boolean over
 //! bytes — no clock, no RNG, no I/O — so every validator reaches the same
 //! verdict.
 //!

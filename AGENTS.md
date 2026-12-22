@@ -17,6 +17,17 @@ under `ops/`.
   local install dates and node contracts never select rules. Never sign or execute
   a block under an unknown protocol. This decision applies to block execution only
   (orthory, protocol spec 1797364268 comment 48).
+- A version belongs to one change and is closed once that change is on main,
+  because a new network starts on the newest one with no vote. The change appends
+  its variant to `abi::version::Version`, whose place there is its number, and
+  every gate names that variant. Two changes that append at once conflict, and
+  the one merged second takes the next number.
+- A tag a frame or a program can ask the kernel with (a signature scheme, a
+  `HostOp`, a `$reads` or `$carrier` act, anything inside them) names the
+  version it began at in `abi::began::LATER`. A block below that version reads
+  the tag as a build that never knew it does. The wasm imports
+  `host_call`, `host_take` and `host_park` are the whole set, so a new host
+  function is a `HostOp`; another import would load on some builds only.
 - Extend live wire contracts. Do not add speculative compatibility paths or
   a version gate for connections or admission. The
   invitation/join flow in particular is v1 — a "v2" hint anywhere in it is a

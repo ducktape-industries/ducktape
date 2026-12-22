@@ -1,6 +1,4 @@
 use abi::Root;
-use commonware_consensus::types::Height;
-use commonware_cryptography::Digested;
 use commonware_cryptography::certificate::Scheme as _;
 use commonware_cryptography::ed25519::PublicKey;
 use commonware_p2p::{Blocker, Receiver, Sender};
@@ -13,7 +11,7 @@ use node::Settled;
 
 use crate::anchor::Anchor;
 use crate::catchup::{self, Signal};
-use crate::chain::{Chain, Opening, required_after};
+use crate::chain::{Chain, Opening};
 use crate::engine::{Engine, Epoch, Swept, floor, sweep, swept};
 use crate::lanes::{EngineMux, Lanes};
 use crate::marshal::{Marshal, MarshalMailbox};
@@ -142,12 +140,7 @@ where
         } = seat_after(&self.network, tip, root);
         let validators = validators_of(validators).ok_or(Error::Validators { epoch })?;
         self.roster.seat(epoch, validators);
-        let required = opened(&self.marshal, &self.network, epoch.checked_sub(1)).await;
-        let opening = Opening {
-            first,
-            settled,
-            required,
-        };
+        let opening = Opening { first, settled };
         let standing = self.engine(epoch, tip, opening).await?;
         let _ = self.seats.unbounded_send(Signal::Seated(epoch));
         Ok(standing)
@@ -221,15 +214,6 @@ fn seat_after(network: &Network, tip: Tip, root: Root) -> Seat {
         first,
         settled,
     }
-}
-
-async fn opened(marshal: &MarshalMailbox, network: &Network, epoch: Option<u64>) -> bool {
-    let Some(epoch) = epoch else {
-        return false;
-    };
-    let first = Height::new(network.first(epoch));
-    let previous = marshal.get_block(first).await;
-    required_after(previous.as_ref().map(Digested::inner))
 }
 
 #[cfg(test)]

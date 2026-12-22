@@ -60,6 +60,18 @@ where
             .map_or(0, |height| height + 1))
     }
 
+    pub fn next_version(&self) -> Result<u64> {
+        Ok(self.schedule.version(self.next_height()?))
+    }
+
+    pub(crate) fn asked<T: abi::began::Asked>(
+        &self,
+        payload: &[u8],
+        height: u64,
+    ) -> std::result::Result<T, Refusal> {
+        abi::began::decode_at(payload, self.schedule.version(height))
+    }
+
     pub fn tip(&self) -> Result<Tip> {
         let height = self.height()?;
         let bytes = self
@@ -300,6 +312,7 @@ where
             runs: Runs::Chain,
             clock: self.clock,
             kernel_from: self.kernel_from,
+            version: self.schedule.version(height),
         }
     }
 

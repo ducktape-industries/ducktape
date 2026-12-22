@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use borsh::{BorshDeserialize, BorshSchema, BorshSerialize};
 
+pub mod began;
 pub mod bulk;
 pub mod carrier;
 pub mod chain;
@@ -9,6 +10,7 @@ pub mod founding;
 pub mod kernel;
 pub mod prove;
 pub mod session;
+pub mod version;
 pub mod view_sign;
 
 pub type ProgramId = String;
@@ -351,7 +353,7 @@ pub struct Env {
 /// What a program emits: `target` runs `payload` in the same frame once
 /// the emitting handler returns, and with `reply` its outcome comes back
 /// as a [`Cause::Completion`].
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
 pub struct Message {
     pub target: ProgramId,
     pub payload: Vec<u8>,
@@ -359,7 +361,7 @@ pub struct Message {
     pub acting: Option<AccountNumber>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
 pub struct Scan {
     pub lo: Vec<u8>,
     pub hi: Option<Vec<u8>>,
@@ -432,7 +434,7 @@ pub enum Scheme {
     SlhDsaSha2_192s = 6,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
 pub enum CryptoOp {
     Sha256(Vec<u8>),
     Verify {
@@ -450,7 +452,7 @@ pub enum CryptoReply {
     Verified(bool),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
 pub enum HostOp {

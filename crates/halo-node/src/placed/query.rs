@@ -374,6 +374,10 @@ fn replied<T>(answer: Result<T, Refusal>, reply: impl FnOnce(T) -> HostReply) ->
 
 #[async_trait::async_trait]
 impl Host for Reading<'_> {
+    fn version(&self) -> u64 {
+        host::protocol::CURRENT
+    }
+
     async fn call(&mut self, op: HostOp, _fuel: &mut Option<u64>) -> HostReply {
         let (served, node) = (self.served, self.pinned.node);
         match op {

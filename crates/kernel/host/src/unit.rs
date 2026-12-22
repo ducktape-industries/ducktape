@@ -508,6 +508,7 @@ where
     pub runs: Runs,
     pub clock: Option<&'a Clock>,
     pub kernel_from: u64,
+    pub version: u64,
 }
 
 impl<E> Clone for World<'_, E>
@@ -701,8 +702,11 @@ where
         let mut engine = session::Engine::new(
             runtime,
             code,
-            self.env.network.clone(),
-            replay.program,
+            session::Setting {
+                network: self.env.network.clone(),
+                program: replay.program,
+                version: self.world.version,
+            },
             crypto::serve,
             state,
         );
@@ -817,6 +821,10 @@ impl<E> runtime::Host for Query<'_, E>
 where
     E: Context + Spawner,
 {
+    fn version(&self) -> u64 {
+        self.world.version
+    }
+
     async fn call(&mut self, op: HostOp, fuel: &mut Option<u64>) -> HostReply {
         let _waiting = self.world.waiting(&op);
         let result = match op {
@@ -1450,6 +1458,10 @@ impl<E> runtime::Host for Execute<'_, E>
 where
     E: Context + Spawner,
 {
+    fn version(&self) -> u64 {
+        self.world.version
+    }
+
     async fn call(&mut self, op: HostOp, fuel: &mut Option<u64>) -> HostReply {
         let _waiting = self.world.waiting(&op);
         let place = self.place();

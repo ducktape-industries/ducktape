@@ -4,7 +4,8 @@ use std::path::Path;
 
 use abi::bulk::{self, Bulk};
 use abi::kernel::validators;
-use abi::{HostOp, Outcome, reason, role};
+use abi::session::{Event, Input, Log, Sent, Session, Tick};
+use abi::{BlobId, CryptoOp, HostOp, Outcome, Scheme, carrier, reason, role};
 use commonware_cryptography::Digestible as _;
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
 use fixture_probe::Step;
@@ -26,6 +27,7 @@ const ACTIVE: u64 = 5;
 const LAST: u64 = 13;
 const PLAIN: &[u8] = b"plain";
 const BULKED: &[u8] = b"bulked";
+const VERIFIED: &[u8] = b"verified";
 
 const RESTARTS: [(u64, &str); 6] = [
     (VOTED, "voted"),
@@ -131,6 +133,52 @@ fn set(key: &[u8], height: u64) -> Vec<u8> {
     })])
 }
 
+fn verify_a_later_scheme(height: u64) -> Vec<u8> {
+    abi::encode(&vec![
+        Step::Op(HostOp::Set {
+            key: VERIFIED.to_vec(),
+            value: abi::encode(&height),
+        }),
+        Step::Op(HostOp::Crypto(CryptoOp::Verify {
+            scheme: Scheme::SlhDsaSha2_192s,
+            key: vec![1; 48],
+            namespace: Vec::new(),
+            message: Vec::new(),
+            signature: Vec::new(),
+        })),
+    ])
+}
+
+fn commit_of_a_later_scheme() -> Vec<u8> {
+    let sent = Sent {
+        seq: 0,
+        body: Vec::new(),
+        scheme: Scheme::SlhDsaSha2_192s,
+        key: vec![1; 48],
+        proof: Vec::new(),
+    };
+    let log = Log {
+        session: Session {
+            program: "probe".into(),
+            room: "room".into(),
+        },
+        code: BlobId::Sha256([1; 32]),
+        from: 1,
+        to: 1,
+        snapshot: Vec::new(),
+        present: Vec::new(),
+        ticks: vec![Tick {
+            tick: 1,
+            inputs: vec![Input {
+                account: 1,
+                event: Event::Sent(sent),
+            }],
+            root: abi::Root([0; 32]),
+        }],
+    };
+    abi::encode(&carrier::Act::Sessions(carrier::sessions::Act::Commit(log)))
+}
+
 fn upgrade() -> Vec<u8> {
     let adoption = Adoption {
         at: VOTED,
@@ -165,6 +213,8 @@ fn block(height: u64) -> Block {
     let mut submissions = vec![
         submission(height, "probe", set(PLAIN, height)),
         submission(height, bulk::PROGRAM, abi::encode(&bulk)),
+        submission(height, "probe", verify_a_later_scheme(height)),
+        submission(height, carrier::PROGRAM, commit_of_a_later_scheme()),
     ];
     if height == VOTED {
         submissions.push(submission(height, "valset", upgrade()));
@@ -200,7 +250,7 @@ fn runs_every_height_its_decisions_govern(host: &Host<Ctx>) {
 
 async fn applied(host: &mut Host<Ctx>, height: u64) -> [u8; 32] {
     let applied = host.apply(block(height)).await.unwrap();
-    let [plain, bulked, votes @ ..] = applied.submissions.as_slice() else {
+    let [plain, bulked, verified, committed, votes @ ..] = applied.submissions.as_slice() else {
         panic!("block {height} dropped a submission");
     };
     for receipt in votes.iter().chain([plain]) {
@@ -219,6 +269,22 @@ async fn applied(host: &mut Host<Ctx>, height: u64) -> [u8; 32] {
             assert_eq!(stored(host, BULKED), Some(height));
         }
     }
+    match &verified.outcome {
+        Outcome::Rejected(refusal) => {
+            assert!(height < ACTIVE, "block {height}: {refusal}");
+            assert_eq!(refusal.reason, reason::TRAP);
+            assert_eq!(stored(host, VERIFIED), None);
+        }
+        Outcome::Applied { .. } => {
+            assert!(height >= ACTIVE, "block {height} verified a later scheme");
+            assert_eq!(stored(host, VERIFIED), Some(height));
+        }
+    }
+    let Outcome::Rejected(refusal) = &committed.outcome else {
+        panic!("block {height} committed a session no program holds");
+    };
+    let unread = refusal.sentence == "Unexpected variant tag: 6";
+    assert_eq!(unread, height < ACTIVE, "block {height}: {refusal}");
     applied.root.0
 }
 
@@ -246,7 +312,7 @@ async fn chain(context: Ctx, restarts: &[(u64, &'static str)]) -> Vec<[u8; 32]> 
         let restart = restarts.iter().find(|(at, _)| *at == height);
         if let Some((_, label)) = restart {
             drop(host);
-            host = reopened(context.child(*label), dir.path()).await;
+            host = reopened(context.child(label), dir.path()).await;
         }
         runs_every_height_its_decisions_govern(&host);
     }

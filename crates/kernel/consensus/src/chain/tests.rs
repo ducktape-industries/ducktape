@@ -1,7 +1,7 @@
 use host::Tip;
 use node::{Block, Settled};
 
-use super::{Opening, Unopened, required_after};
+use super::{Opening, Unopened};
 
 const FIRST: u64 = 64;
 
@@ -12,11 +12,10 @@ fn held() -> Settled {
     }
 }
 
-fn opening(required: bool) -> Opening {
+fn opening() -> Opening {
     Opening {
         first: FIRST,
         settled: Some(held()),
-        required,
     }
 }
 
@@ -45,23 +44,19 @@ fn at(height: u64) -> Settled {
 
 #[test]
 fn an_opening_whose_last_frame_is_the_held_record_is_admitted() {
-    assert_eq!(opening(true).admits(&sealed(FIRST, &[held()])), Ok(None));
-    assert_eq!(opening(false).admits(&sealed(FIRST, &[held()])), Ok(None));
+    assert_eq!(opening().admits(&sealed(FIRST, &[held()])), Ok(None));
 }
 
 #[test]
 fn a_block_past_the_opening_is_admitted_with_no_record() {
-    assert_eq!(
-        opening(true).admits(&block(FIRST + 1, Vec::new())),
-        Ok(None)
-    );
+    assert_eq!(opening().admits(&block(FIRST + 1, Vec::new())), Ok(None));
 }
 
 #[test]
 fn a_block_past_the_opening_hands_its_record_to_the_applied_root_check() {
     for height in [FIRST - 1, FIRST, FIRST + 4] {
         assert_eq!(
-            opening(true).admits(&sealed(FIRST + 5, &[at(height)])),
+            opening().admits(&sealed(FIRST + 5, &[at(height)])),
             Ok(Some(at(height)))
         );
     }
@@ -71,7 +66,7 @@ fn a_block_past_the_opening_hands_its_record_to_the_applied_root_check() {
 fn a_block_past_the_opening_settling_below_the_floor_or_not_before_it_is_refused() {
     for height in [FIRST - 2, FIRST + 5, FIRST + 6] {
         assert_eq!(
-            opening(true).admits(&sealed(FIRST + 5, &[at(height)])),
+            opening().admits(&sealed(FIRST + 5, &[at(height)])),
             Err(Unopened::Stray)
         );
     }
@@ -80,46 +75,49 @@ fn a_block_past_the_opening_settling_below_the_floor_or_not_before_it_is_refused
 #[test]
 fn a_block_past_the_opening_with_two_records_or_one_not_last_is_refused() {
     assert_eq!(
-        opening(true).admits(&sealed(FIRST + 5, &[at(FIRST), at(FIRST + 1)])),
+        opening().admits(&sealed(FIRST + 5, &[at(FIRST), at(FIRST + 1)])),
         Err(Unopened::Doubled)
     );
     let misplaced = block(FIRST + 5, vec![at(FIRST).frame(), vec![1]]);
-    assert_eq!(opening(true).admits(&misplaced), Err(Unopened::Misplaced));
+    assert_eq!(opening().admits(&misplaced), Err(Unopened::Misplaced));
 }
 
 #[test]
 fn the_proposer_stamps_an_applied_height_past_the_opening_from_the_floor_up_to_its_parent() {
-    assert_eq!(opening(true).stamps(FIRST, at(FIRST - 1)), None);
+    assert_eq!(opening().stamps(FIRST, at(FIRST - 1)), None);
     assert_eq!(
-        opening(true).stamps(FIRST + 1, at(FIRST - 1)),
+        opening().stamps(FIRST + 1, at(FIRST - 1)),
         Some(at(FIRST - 1))
     );
     assert_eq!(
-        opening(true).stamps(FIRST + 5, at(FIRST + 4)),
+        opening().stamps(FIRST + 5, at(FIRST + 4)),
         Some(at(FIRST + 4))
     );
-    assert_eq!(opening(true).stamps(FIRST + 5, at(FIRST + 5)), None);
-    assert_eq!(opening(true).stamps(FIRST + 5, at(FIRST - 2)), None);
+    assert_eq!(opening().stamps(FIRST + 5, at(FIRST + 5)), None);
+    assert_eq!(opening().stamps(FIRST + 5, at(FIRST - 2)), None);
     let unheld = Opening {
         settled: None,
-        ..opening(true)
+        ..opening()
     };
     assert_eq!(unheld.stamps(FIRST + 5, at(FIRST + 4)), None);
 }
 
 #[test]
-fn an_opening_with_no_record_is_admitted_only_until_records_are_required() {
-    assert_eq!(opening(false).admits(&block(FIRST, Vec::new())), Ok(None));
-    assert_eq!(
-        opening(true).admits(&block(FIRST, Vec::new())),
-        Err(Unopened::Missing)
-    );
+fn an_opening_with_no_record_is_refused_whatever_the_node_holds() {
+    let unheld = Opening {
+        settled: None,
+        ..opening()
+    };
+    for opening in [opening(), unheld] {
+        let bare = opening.admits(&block(FIRST, Vec::new()));
+        assert_eq!(bare, Err(Unopened::Missing));
+    }
 }
 
 #[test]
 fn an_opening_carrying_two_records_is_refused() {
     assert_eq!(
-        opening(false).admits(&sealed(FIRST, &[held(), held()])),
+        opening().admits(&sealed(FIRST, &[held(), held()])),
         Err(Unopened::Doubled)
     );
 }
@@ -127,14 +125,14 @@ fn an_opening_carrying_two_records_is_refused() {
 #[test]
 fn an_opening_whose_record_is_not_its_last_frame_is_refused() {
     let block = block(FIRST, vec![held().frame(), vec![1]]);
-    assert_eq!(opening(false).admits(&block), Err(Unopened::Misplaced));
+    assert_eq!(opening().admits(&block), Err(Unopened::Misplaced));
 }
 
 #[test]
 fn an_opening_is_refused_by_a_node_that_holds_no_root_for_it() {
     let unheld = Opening {
         settled: None,
-        ..opening(false)
+        ..opening()
     };
     assert_eq!(
         unheld.admits(&sealed(FIRST, &[held()])),
@@ -153,18 +151,11 @@ fn an_opening_naming_another_root_or_height_is_refused() {
         ..held()
     };
     assert_eq!(
-        opening(false).admits(&sealed(FIRST, &[root])),
+        opening().admits(&sealed(FIRST, &[root])),
         Err(Unopened::Wrong)
     );
     assert_eq!(
-        opening(false).admits(&sealed(FIRST, &[height])),
+        opening().admits(&sealed(FIRST, &[height])),
         Err(Unopened::Wrong)
     );
-}
-
-#[test]
-fn records_are_required_once_the_last_epochs_opening_carried_one() {
-    assert!(!required_after(None));
-    assert!(!required_after(Some(&block(FIRST, Vec::new()))));
-    assert!(required_after(Some(&sealed(FIRST, &[held()]))));
 }
