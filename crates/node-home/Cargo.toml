@@ -22,6 +22,7 @@ rustix = { workspace = true, features = ["thread"] }
 serde = { workspace = true }
 sha2 = { workspace = true }
 tar = "0.4"
+tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["fs", "rt", "signal", "sync"] }
 toml = "0.8"
@@ -34,5 +35,4 @@ zstd = { workspace = true }
 
 [dev-dependencies]
 commonware-runtime = { workspace = true }
-tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net"] }

@@ -23,6 +23,15 @@ pub(crate) fn set_aside(workspace: &Workspace, name: &str) -> Result<PathBuf> {
     Ok(workspace.set_aside(name, &STORE_DIRS, &journals)?)
 }
 
+pub(crate) fn clear_unfounded(workspace: &Workspace, kept: &[&str]) -> Result<()> {
+    let left: Vec<&str> = STORE_DIRS
+        .into_iter()
+        .chain([host::protocol::Recovery::FILE])
+        .filter(|name| !kept.contains(name))
+        .collect();
+    Ok(workspace.clear_unfounded(&left)?)
+}
+
 pub trait DescriptorChain {
     fn genesis_block(&self) -> Block;
     fn cadence(&self, timeouts: Timeouts) -> std::result::Result<Cadence, CadenceError>;
@@ -41,18 +50,23 @@ impl DescriptorChain for Descriptor {
 #[cfg(test)]
 mod tests {
     use super::set_aside;
-    use crate::{Descriptor, Workspace};
+    use crate::{Descriptor, Stamp, Workspace};
 
     #[test]
     fn setting_a_workspace_aside_leaves_its_vote_journals_in_its_runtime() {
         let dir = tempfile::tempdir().unwrap();
         let workspace = Workspace::at(dir.path());
+        let descriptor = Descriptor {
+            network: "n".into(),
+            time: 0,
+            block_time_ms: 1000,
+        };
+        let stamp = Stamp {
+            contract: 9,
+            from: 1,
+        };
         workspace
-            .write_descriptor(&Descriptor {
-                network: "n".into(),
-                time: 0,
-                block_time_ms: 1000,
-            })
+            .mark_founded(&descriptor, &stamp, None::<&u64>)
             .unwrap();
         let journals = ["n-simplex-6", "n-simplex-7"];
         let others = ["n-blocks-z", "commitment-harness-log", "m-simplex-7"];

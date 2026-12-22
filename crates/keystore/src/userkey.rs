@@ -1,7 +1,7 @@
 //! the encrypted `user.key` codec: argon2id-derived KEK + XChaCha20-Poly1305 at rest,
 //! and the BIP39 mnemonic <-> 32-byte-seed encoding used to reveal/restore
 //! the user's ed25519 identity. Mirrors `config::load_or_generate_identity`'s
-//! file discipline (0600 and `create_new`) for the persisted file.
+//! file discipline (0600, written whole, never over a key already there) for the persisted file.
 //!
 //! ## the custody model
 //! - **the mnemonic IS the identity.** [`mnemonic_of_seed`] /
@@ -393,30 +393,25 @@ pub fn seed_of_mnemonic(words: &str) -> Result<[u8; 32], String> {
         .map_err(|_| format!("mnemonic encodes {len} bytes of entropy, want 32"))
 }
 
-/// Write a fresh encrypted line to `path`. Born 0600 (no
-/// write-then-chmod window), and `create_new` so a concurrent init can't
-/// clobber an existing identity.
+/// Write a fresh encrypted line to `path`: born 0600 beside it, synced, then given its name, so
+/// a stop at any moment leaves the whole key or none, and never over a key already there.
 pub fn write_user_key_new(path: &Path, line: &str) -> Result<(), String> {
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir).map_err(|e| format!("create {dir:?}: {e}"))?;
-    }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
-    }
-    let mut f = opts
-        .open(path)
-        .map_err(|e| format!("create {path:?}: {e}"))?;
-    if let Err(e) = std::io::Write::write_all(&mut f, format!("{line}\n").as_bytes()) {
-        // a partial file would shadow every future read with a parse error;
-        // remove it so the next attempt starts clean.
-        let _ = std::fs::remove_file(path);
-        return Err(format!("write {path:?}: {e}"));
-    }
-    Ok(())
+    use std::io::Write as _;
+    let dir = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let written = || -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        let mut beside = tempfile::NamedTempFile::new_in(dir)?;
+        beside.write_all(format!("{line}\n").as_bytes())?;
+        beside.as_file().sync_all()?;
+        beside.persist_noclobber(path)?;
+        #[cfg(unix)]
+        std::fs::File::open(dir)?.sync_all()?;
+        Ok(())
+    };
+    written().map_err(|error| format!("create {path:?}: {error}"))
 }
 
 // ============================================================================

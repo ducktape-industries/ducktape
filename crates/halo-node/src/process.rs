@@ -39,6 +39,7 @@ impl Bootstrap {
             .as_ref()
             .map(|kept| kept.opens.clone())
             .unwrap_or_default();
+        let light = kept.as_ref().and_then(|kept| kept.light.clone());
         let peers = self
             .peers
             .clone()
@@ -50,6 +51,7 @@ impl Bootstrap {
             owner,
             accepts,
             opens,
+            light,
         })
     }
 }

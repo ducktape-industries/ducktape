@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use crate::{Error, On as _, Result};
+use crate::{Error, On as _, Result, whole};
 
 const UNPACKED_SUM: &str = ".sha256";
 
@@ -61,7 +61,7 @@ pub async fn unpacked_once(
 pub fn unpack_once(archive: &[u8], sum: &str, part: &Path, folder: &Path) -> Result<()> {
     std::fs::remove_dir_all(part).ok();
     let unpacked = unpack_into(archive, sum, part)
-        .and_then(|()| std::fs::rename(part, folder).on(folder.display()));
+        .and_then(|()| whole::place(part, folder));
     std::fs::remove_dir_all(part).ok();
     let whole =
         std::fs::read_to_string(folder.join(UNPACKED_SUM)).is_ok_and(|kept| kept.trim() == sum);

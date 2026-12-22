@@ -9,6 +9,7 @@ fn saved() -> HaloNode {
         peers: Vec::new(),
         accepts: Some(Vec::new()),
         opens: Vec::new(),
+        light: None,
     }
 }
 

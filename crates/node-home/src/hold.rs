@@ -8,11 +8,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use rustix::fs::FlockOperation;
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, On as _, Result, Workspace};
+use crate::{Error, On as _, Result, Workspace, whole};
 
 const HOLD: &str = "hold";
 const RECORD: &str = "hold.toml";
-const RECORD_PART: &str = "hold.toml.part";
 
 /// Who keeps a workspace's hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -233,9 +232,7 @@ impl Hold {
         };
         let text = toml::to_string(&record)
             .map_err(|error| Error::io(self.record.display(), std::io::Error::other(error)))?;
-        let part = self.record.with_file_name(RECORD_PART);
-        std::fs::write(&part, text).on(part.display())?;
-        std::fs::rename(&part, &self.record).on(self.record.display())
+        whole::replace(&self.record, text.as_bytes())
     }
 }
 
@@ -254,7 +251,7 @@ fn read_record(path: &Path) -> Result<Option<Record>> {
 mod tests {
     use std::os::fd::OwnedFd;
 
-    use super::{End, Holder, Keeping, NodeEnded, Phase, RECORD_PART, Record};
+    use super::{End, Holder, Keeping, NodeEnded, Phase, Record};
     use crate::{Error, Workspace};
 
     fn home() -> (tempfile::TempDir, Workspace) {
@@ -285,7 +282,7 @@ mod tests {
 
     #[test]
     fn each_holder_writes_the_record_afresh_and_whole_and_a_look_writes_nothing() {
-        let (dir, home) = home();
+        let (_dir, home) = home();
         let held = home.hold(Holder::Run).unwrap();
         held.serving().unwrap();
         held.ended(End::Asked).unwrap();
@@ -307,7 +304,6 @@ mod tests {
             end: None,
         };
         assert_eq!(home.keeping().unwrap(), Keeping::Kept(Some(fresh)));
-        assert!(!dir.path().join("home").join(RECORD_PART).exists());
         drop(rolling);
     }
 

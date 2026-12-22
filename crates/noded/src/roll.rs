@@ -45,8 +45,21 @@ pub async fn roll<E: Context>(
     height: u64,
     publisher: &str,
 ) -> Result<Rolled> {
-    let stamp = workspace.stamp()?;
     let descriptor = workspace.descriptor()?;
+    let Some(stamp) = workspace.stamp()? else {
+        let Some(base) = workspace.source()? else {
+            return Err(node_home::Error::Unfinished(workspace.dir().to_owned()).into());
+        };
+        return synced(
+            context,
+            workspace,
+            &descriptor,
+            height,
+            base,
+            "pre-roll-cut",
+        )
+        .await;
+    };
     let tip = Node::open(context.child("node"), &descriptor.network, workspace.dir())
         .await?
         .tip()?
@@ -72,7 +85,16 @@ pub async fn roll<E: Context>(
              then `ducktape run --join <source>` again",
             network = descriptor.network
         ))),
-        Ordering::Less => synced(context, workspace, &descriptor, height, tip).await,
+        Ordering::Less => {
+            let Some(base) = workspace.source()? else {
+                return Err(Error::Unrolled(format!(
+                    "this workspace's tip {tip} is behind the roll height {height} and it names \
+                     no source to sync from"
+                )));
+            };
+            let aside = format!("pre-roll-{tip}");
+            synced(context, workspace, &descriptor, height, base, &aside).await
+        }
     }
 }
 
@@ -82,7 +104,7 @@ pub(crate) async fn resynced<E: Context>(
     descriptor: &Descriptor,
 ) -> Result<()> {
     let stamp = workspace.stamp()?;
-    let older = stamp.contract < NODE_CONTRACT;
+    let older = stamp.is_none_or(|stamp| stamp.contract < NODE_CONTRACT);
     if !older {
         return Ok(());
     }
@@ -90,10 +112,7 @@ pub(crate) async fn resynced<E: Context>(
         return Ok(());
     };
     let source = Client::new(base).asking_as(workspace.identity()?);
-    let name = (0..)
-        .map(|n| format!("pre-contract-{NODE_CONTRACT}-{n}"))
-        .find(|name| !workspace.dir().join(name).exists())
-        .unwrap_or_default();
+    let name = untaken(workspace, &format!("pre-contract-{NODE_CONTRACT}"));
     let aside = crate::home::set_aside(workspace, &name)?;
     let joined = statesync::join(
         context.child("resync"),
@@ -113,11 +132,11 @@ pub(crate) async fn resynced<E: Context>(
     tracing::warn!(
         target: "ducktape::node",
         event = "state_resynced",
-        stamped = stamp.contract,
+        stamped = ?stamp.map(|stamp| stamp.contract),
         contract = NODE_CONTRACT,
         height = head,
         aside = %aside.display(),
-        "this workspace's state was applied under an older contract; the node set it aside and synced again from its source"
+        "this workspace's state was applied under an older contract, or a resync of it was cut off; the node set it aside and synced again from its source"
     );
     Ok(())
 }
@@ -127,29 +146,24 @@ async fn synced<E: Context>(
     workspace: &Workspace,
     descriptor: &Descriptor,
     height: u64,
-    tip: u64,
+    base: String,
+    aside: &str,
 ) -> Result<Rolled> {
-    let Some(base) = workspace.source()? else {
-        return Err(Error::Unrolled(format!(
-            "this workspace's tip {tip} is behind the roll height {height} and it names no \
-             source to sync from"
-        )));
-    };
     let source = Client::new(base.clone()).asking_as(workspace.identity()?);
     let status = source.status().await?;
     let serves = status.contract >= NODE_CONTRACT && status.height >= height;
     if !serves {
         return Err(unserved(&base, status.contract, status.height, height));
     }
-    let aside = crate::home::set_aside(workspace, &format!("pre-roll-{tip}"))?;
-    let joined = statesync::join(
+    let aside = crate::home::set_aside(workspace, &untaken(workspace, aside))?;
+    let joined = Box::pin(statesync::join(
         context.child("join"),
         &descriptor.network,
         workspace.dir(),
         descriptor.id(),
         Duration::from_millis(descriptor.block_time_ms),
         crate::exchange::Synced(source),
-    )
+    ))
     .await?;
     let head = joined.node.tip()?.height;
     if head < height {
@@ -164,10 +178,58 @@ async fn synced<E: Context>(
     Ok(Rolled::Synced { stamp, aside })
 }
 
+fn untaken(workspace: &Workspace, name: &str) -> String {
+    (0..)
+        .map(|n| format!("{name}-{n}"))
+        .find(|name| !workspace.dir().join(name).exists())
+        .unwrap_or_default()
+}
+
 fn unserved(base: &str, contract: u32, head: u64, height: u64) -> Error {
     Error::Unrolled(format!(
         "the source {base} is on contract {contract} at head {head}: a node behind the roll \
          height {height} syncs only from a source on contract {NODE_CONTRACT} or later whose \
          head is at {height} or past"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use commonware_runtime::Runner as _;
+    use commonware_runtime::tokio::Runner;
+
+    use super::roll;
+    use crate::{Descriptor, Error, Stamp, Workspace};
+
+    #[test]
+    fn a_roll_that_was_cut_off_asks_its_source_again_and_without_one_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::at(dir.path());
+        let descriptor = Descriptor {
+            network: "pond".to_owned(),
+            time: 1,
+            block_time_ms: 1000,
+        };
+        let stamp = Stamp {
+            contract: 9,
+            from: 1,
+        };
+        workspace
+            .mark_founded(&descriptor, &stamp, None::<&u64>)
+            .unwrap();
+        std::fs::remove_file(dir.path().join("contract")).unwrap();
+        let rolled = |workspace: Workspace| {
+            Runner::default().start(|mut context| async move {
+                workspace.identity_or_create(&mut context).unwrap();
+                roll(context, &workspace, 7, "https://publisher.invalid").await
+            })
+        };
+        let unsourced = rolled(workspace.clone());
+        assert!(matches!(
+            unsourced,
+            Err(Error::Home(node_home::Error::Unfinished(at))) if at == dir.path()
+        ));
+        workspace.write_source("http://127.0.0.1:1").unwrap();
+        assert!(matches!(rolled(workspace), Err(Error::Client(_))));
+    }
 }

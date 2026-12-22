@@ -410,6 +410,7 @@ pub(crate) async fn founded<E: Context>(
     let descriptor = founding.descriptor();
     descriptor.named()?;
     let genesis = founding.genesis(base)?;
+    crate::home::clear_unfounded(workspace, &[node_home::RUNTIME])?;
     let (_, block, _) = Node::found(
         context.child("node"),
         &descriptor.network,
@@ -417,12 +418,11 @@ pub(crate) async fn founded<E: Context>(
         genesis,
     )
     .await?;
-    workspace.write_descriptor(&descriptor)?;
-    workspace.write_anchor(&Anchor::Genesis(block))?;
-    Ok(workspace.write_stamp(&crate::Stamp {
+    let stamp = crate::Stamp {
         contract: crate::wire::NODE_CONTRACT,
         from: 1,
-    })?)
+    };
+    Ok(workspace.mark_founded(&descriptor, &stamp, Some(&Anchor::Genesis(block)))?)
 }
 
 async fn adopt<E: Context>(
@@ -443,23 +443,36 @@ async fn adopt<E: Context>(
     let base = source.base().to_owned();
     let placing =
         crate::snapshot::Placing::new(source.clone(), workspace.dir(), workspace.runtime_dir());
+    let exchange = crate::exchange::Synced(source);
+    adopted(context, workspace, &descriptor, &base, exchange, placing).await
+}
+
+pub(crate) async fn adopted<E: Context>(
+    context: E,
+    workspace: &Workspace,
+    descriptor: &Descriptor,
+    base: &str,
+    exchange: impl statesync::Exchange,
+    placing: impl statesync::Place,
+) -> Result<()> {
+    crate::home::clear_unfounded(workspace, &[node_home::RUNTIME, host::BLOBS_DIR])?;
     let joined = statesync::join_with(
         context.child("join"),
         &descriptor.network,
         workspace.dir(),
         descriptor.id(),
         Duration::from_millis(descriptor.block_time_ms),
-        crate::exchange::Synced(source),
+        exchange,
         placing,
     )
     .await?;
-    workspace.write_source(&base)?;
-    workspace.write_descriptor(&descriptor)?;
-    workspace.write_anchor(&joined.anchor)?;
-    Ok(workspace.write_stamp(&crate::Stamp {
+    workspace.forget_founding()?;
+    workspace.write_source(base)?;
+    let stamp = crate::Stamp {
         contract: crate::wire::NODE_CONTRACT,
         from: joined.node.tip()?.height + 1,
-    })?)
+    };
+    Ok(workspace.mark_founded(descriptor, &stamp, Some(&joined.anchor))?)
 }
 
 async fn enrolled<E: Context>(
@@ -1073,7 +1086,7 @@ async fn open_this_node<E: Context>(
     history.adopt_protocol(&descriptor, workspace.dir())?;
     let mut node = opened(context, workspace, &descriptor, rpc_cpus.clone()).await?;
     node.meter_queries(load.query_fuel.map(NonZeroU64::get));
-    crate::roll::admits(workspace.stamp()?, node.tip()?.height)?;
+    crate::roll::admits(workspace.stamped()?, node.tip()?.height)?;
     let core_awaited = follows_the_adopted_core(&node, workspace)?;
     let solo = node.host().parent().is_some();
     if solo {

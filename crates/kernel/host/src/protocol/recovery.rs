@@ -74,12 +74,14 @@ impl Recovery {
         })
     }
 
+    pub const FILE: &str = "protocol";
+
     pub fn installed(dir: &Path) -> bool {
-        dir.join("protocol").exists()
+        dir.join(Self::FILE).exists()
     }
 
     pub fn read(dir: &Path) -> Result<Self> {
-        let bytes = std::fs::read(dir.join("protocol")).map_err(Error::ProtocolFile)?;
+        let bytes = std::fs::read(dir.join(Self::FILE)).map_err(Error::ProtocolFile)?;
         abi::decode(&bytes).map_err(corrupt)
     }
 
@@ -89,7 +91,7 @@ impl Recovery {
         let mut file = std::fs::File::create(&pending).map_err(Error::ProtocolFile)?;
         file.write_all(&abi::encode(self)).map_err(Error::ProtocolFile)?;
         file.sync_all().map_err(Error::ProtocolFile)?;
-        std::fs::rename(pending, dir.join("protocol")).map_err(Error::ProtocolFile)?;
+        std::fs::rename(pending, dir.join(Self::FILE)).map_err(Error::ProtocolFile)?;
         std::fs::File::open(dir)
             .and_then(|folder| folder.sync_all())
             .map_err(Error::ProtocolFile)

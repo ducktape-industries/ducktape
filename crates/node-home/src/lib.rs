@@ -11,6 +11,7 @@ pub mod service;
 mod signal;
 mod sockets;
 mod web;
+mod whole;
 mod workspace;
 
 use abi::Refusal;
@@ -78,6 +79,13 @@ pub enum Error {
     ForeignForkKeys(std::path::PathBuf),
     #[error("setup: {0}")]
     Setup(String),
+    #[error(
+        "{} names a network and holds no `contract` stamp and no source to sync from: what founded \
+         or rolled it was stopped before it finished; move every file but identity.key, halo/ and \
+         runtime/*-simplex-* aside, then found or join again",
+        .0.display()
+    )]
+    Unfinished(std::path::PathBuf),
     #[error("another process holds {}", .0.display())]
     Held(std::path::PathBuf),
     #[error("the artifact pairing is refused: {0}")]

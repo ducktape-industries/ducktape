@@ -88,6 +88,23 @@ pub struct LightSettings {
     pub verify: bool,
 }
 
+impl LightSettings {
+    pub(crate) fn text(&self) -> String {
+        let quoted = |text: &str| toml::Value::String(text.to_owned());
+        let listed =
+            |texts: &[String]| toml::Value::Array(texts.iter().map(|t| quoted(t)).collect());
+        format!(
+            "\n[light]\nnetwork = {}\nepoch_length = {}\nepoch = {}\nvalidators = {}\nsources = {}\nverify = {}\n",
+            quoted(&self.network),
+            self.epoch_length,
+            self.epoch,
+            listed(&self.validators),
+            listed(&self.sources),
+            self.verify,
+        )
+    }
+}
+
 /// The artifact origin whose loader the node serves and the page origins that loader takes messages from.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -73,8 +73,8 @@ struct Cli {
     #[arg(
         long,
         help = "a member node's HTTP address to join its network through, when this workspace \
-                has joined none: it keeps the peers, chain id and owner (--owner) in \
-                halo-node.toml and the validators its light node trusts in node.toml"
+                has joined none: it keeps the peers, chain id, owner (--owner) and the \
+                validators its light node trusts in halo-node.toml"
     )]
     join: Option<String>,
     #[command(subcommand)]

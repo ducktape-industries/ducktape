@@ -505,9 +505,9 @@ A halo joins a network by itself and is kept running the same way:
 install`. `--join` reads the member's status and seating, as a ducktape Join
 does, and keeps the validators' halo and wss addresses as peers (a validator's halo address that
 is one of this computer's own also as a loopback address on its port, so a halo beside
-its node keeps reaching it when the computer's address moves), the chain id
-and the owner in `halo-node.toml` and the validators its light node trusts in
-`node.toml`; a workspace that has joined keeps what it holds. `service install`
+its node keeps reaching it when the computer's address moves), the chain id,
+the owner and the validators its light node trusts (`[light]`) in one file,
+`halo-node.toml`; a workspace that has joined keeps what it holds. `service install`
 then gives the workspace a service of its own under the same names, running
 `halo --workspace <workspace>` with any `--peers`, `--chain-id`, `--owner`,
 `--halo`, `--log` and `--web` given, holding its `http` socket, and prints one
@@ -720,8 +720,8 @@ network's trusted origin and the proof of its protocol decision (`Rules` on
 operations answer holds one operation at least, and naming the hash of the whole), and
 opens the state only once that record verifies against the state's own
 decision; it keeps the record as `protocol` in its workspace, which every later
-start opens with. A workspace that already holds one (a node joining again)
-keeps its own, and a state whose decision differs from it is refused. Either
+start opens with. A marked workspace that already holds one (a node joining
+again) keeps its own, and a state whose decision differs from it is refused. Either
 way a join trusts its source for the state: it checks that the tip's
 certificate verifies against the validators that state records and that the
 state's `$recent` names that tip. The join does not check the adopted state
@@ -947,7 +947,9 @@ lane table the first member it dials and holds a link to tells it, and the table
 it kept in `halo-peers.json` only until a linked member tells one.
 A halo that is a light node (`[light]`, under `POST /v1/prove` below) checks
 each row it reads against the validators it trusts; `halo --join` writes
-`[light]` with the validators its source names at join, so a joined halo is one.
+`[light]` into `halo-node.toml` with the validators its source names at join, so
+a joined halo is one. A `[light]` in `node.toml` stands in its place, and one
+naming another network than the halo joins is refused.
 
 The halo program (`abi::role::halo`) holds these things. Lanes: each halo lane's
 name, id, class and whether it is served, opened by the validators' vote.
@@ -2047,20 +2049,39 @@ so a client learns the network and tip to anchor its pass at. The CLI and
 node key.
 
 A workspace records the contract its state was applied under (the file
-`contract`: the contract and the first height applied under it; a workspace
-without one reads as contract 9). `ducktape run` refuses a workspace stamped
-with a newer contract than its own, or whose tip is below that first height.
-One stamped with an older contract whose `source` runs this binary's contract
+`contract`: the contract and the first height applied under it). `ducktape run`
+refuses a workspace stamped with a newer contract than its own, or whose tip is
+below that first height.
+One stamped with an older contract, or left with no stamp by a resync that was
+cut off, whose `source` runs this binary's contract
 is set aside to `pre-contract-<contract>-<n>/` by the rule below, synced again
 from that source and stamped from the head after it, then runs
 (`state_resynced`); with no source, or a source on another contract, it is
 refused.
+
+A stop at any moment, a power cut included, leaves a workspace that runs or one
+that can be founded or joined again. Every file `node_home::Workspace` keeps
+there is written whole: beside its place, synced, then renamed over it, its
+folder synced (`node-home`'s `whole`), so a reader finds the file as it was or
+as it was meant to be; an unpacked pack or web app is synced file by file before
+its folder takes its place. One file marks the workspace as founded, joined or
+forked, its descriptor `network`, and `Workspace::mark_founded` writes it last,
+after the state, the anchor and the stamp; no other path writes it. State found
+without that mark was never founded: a founding, a fork and a join clear it
+(`Workspace::clear_unfounded`: the stores, the `protocol` record, the anchor, the
+stamp and the source; the keys, `node.toml` and the runtime stay, and a join
+keeps the blobs it already holds) before they write their own. Only a marked
+workspace's records are read as its network's.
+
 A contract bump that changes how blocks decode rolls as a stop at one announced
 height R: with the node stopped, `ducktape roll R` stamps a workspace whose tip
 is R; one behind R state-syncs from its `source` to a head at or past R, served
-by a node on the new contract (the state from before goes to `pre-roll-<tip>/`
+by a node on the new contract (the state from before goes to `pre-roll-<tip>-<n>/`
 in the workspace, all but the vote journals `runtime/<network>-simplex-*`, which
-stay, so a validator replays its own votes), then stamps from the head after it;
+stay, so a validator replays its own votes), then stamps from the head after it.
+The stamp is the first file set aside and the last written, so a roll that was cut
+off leaves none, and `ducktape roll R` or `ducktape run` syncs it again from its
+`source`;
 one past R is refused, and joins again, set aside by the same rule. So a binary
 never applies a block another contract produced.
 A roll never cuts people off from the network: `ducktape roll R` stamps a new
@@ -2626,7 +2647,7 @@ believed in nothing; one that cannot link still needs a new trust anchor.
 A node keeps only the changes it saw open: one started from a snapshot holds
 none before it. An older node answers the route 404.
 
-A light node is a workspace whose `node.toml` holds `[light]`: its trust anchor
+A light node is a workspace whose `halo-node.toml` or `node.toml` holds `[light]`: its trust anchor
 (the network's `network` name, its `epoch_length`, an `epoch` and that epoch's
 `validators` as hex keys) and `sources`, more nodes to ask beside the one it was
 given (`--node`, or a halo node's `source`). It believes none of them. It keeps

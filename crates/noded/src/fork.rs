@@ -36,18 +36,20 @@ pub async fn fork<E: Context>(mut context: E, from: &Workspace, to: &Workspace) 
     let nonce = rand_core::Rng::next_u64(&mut context);
     let network = format!("{}-fork-{height}-{nonce:016x}", descriptor.network);
     std::fs::create_dir_all(to.dir())?;
+    crate::home::clear_unfounded(to, &[node_home::RUNTIME])?;
     host.branch(context.child("host"), to.dir(), &network, parent)
         .await?;
     to.identity_or_create(&mut context)?;
-    to.write_descriptor(&Descriptor {
+    let forked = Descriptor {
         network: network.clone(),
         time: descriptor.time,
         block_time_ms: descriptor.block_time_ms,
-    })?;
-    to.write_stamp(&Stamp {
+    };
+    let stamp = Stamp {
         contract: NODE_CONTRACT,
         from: height + 1,
-    })?;
+    };
+    to.mark_founded(&forked, &stamp, None::<&statesync::Anchor>)?;
     Ok(Forked { network, height })
 }
 

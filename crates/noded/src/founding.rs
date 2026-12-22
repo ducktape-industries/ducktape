@@ -246,10 +246,19 @@ pub fn halo_address(text: &str) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::convert::Infallible;
+    use std::sync::Arc;
+
     use abi::kernel::validators::QueryPolicy;
+    use commonware_cryptography::Signer as _;
+    use commonware_runtime::tokio::{Config, Runner};
+    use commonware_runtime::{Runner as _, Supervisor as _};
+    use futures::StreamExt as _;
+    use futures::lock::Mutex;
+    use statesync::{Request, Response};
 
     use super::{Descriptor, Founding, halo_address, handed};
-    use crate::Error;
+    use crate::{Error, Workspace};
 
     fn genesis_of(text: &str) -> host::Genesis {
         let dir = tempfile::tempdir().unwrap();
@@ -335,6 +344,171 @@ mod tests {
             .genesis(dir.path())
             .map(|genesis| genesis.programs.len());
         assert!(matches!(doubled, Err(Error::Address(_))), "{doubled:?}");
+    }
+
+    const PROGRAMS: [(&str, &[u8]); 7] = [
+        (abi::role::PROGRAMS, fixture_wasm::PROGRAMS),
+        (abi::role::VALIDATORS, fixture_wasm::VALSET),
+        (abi::role::IDENTITY, fixture_wasm::IDENTITY),
+        (abi::role::BLOBS, fixture_wasm::BLOBS),
+        (abi::role::AWAITS, fixture_wasm::AWAITS),
+        (abi::role::HALO, fixture_wasm::HALO),
+        (abi::role::ACCESS, fixture_wasm::ACCESS),
+    ];
+
+    fn pack(folder: &std::path::Path, network: &str, validator: &[u8]) -> Founding {
+        let mut text = format!(
+            "network = \"{network}\"\ntime = 1\nepoch_length = 2\nblock_time_ms = 1000\n\
+             [[validators]]\nkey = \"{}\"\nhalo = \"v1:1\"\n",
+            hex::encode(validator)
+        );
+        for (role, code) in PROGRAMS {
+            std::fs::write(folder.join(role), code).unwrap();
+            text.push_str(&format!(
+                "[[programs]]\nid = \"{role}\"\ncode = \"{role}\"\nroles = [\"{role}\"]\n"
+            ));
+        }
+        let mut founding: Founding = toml::from_str(&text).unwrap();
+        let lanes = halo_contract::Genesis {
+            lanes: Vec::new(),
+            grants: Vec::new(),
+        };
+        founding.params = vec![
+            (
+                abi::role::IDENTITY.to_owned(),
+                abi::encode(&Vec::<(Vec<u8>, u64)>::new()),
+            ),
+            (abi::role::HALO.to_owned(), abi::encode(&lanes)),
+        ];
+        founding
+    }
+
+    #[test]
+    fn a_founding_cut_off_before_its_mark_is_founded_again_in_the_same_folder() {
+        let packed = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let workspace = Workspace::at(home.path());
+        let cuts: [(&str, &[&str]); 3] = [
+            ("first", &["network"]),
+            ("second", &["network", "contract"]),
+            ("third", &["network", "contract", "anchor", "protocol"]),
+        ];
+        let runtime = Config::new().with_storage_directory(workspace.runtime_dir());
+        Runner::new(runtime).start(|mut context| async move {
+            let key = workspace.identity_or_create(&mut context).unwrap();
+            let founding = |network| pack(packed.path(), network, key.public_key().as_ref());
+            let found = |context, network| {
+                crate::run::founded(context, &workspace, founding(network), packed.path(), None)
+            };
+            found(context.child("cut"), "pond").await.unwrap();
+            for (again, unwritten) in cuts {
+                for name in unwritten {
+                    std::fs::remove_file(home.path().join(name)).unwrap();
+                }
+                assert!(!workspace.joined());
+                std::fs::write(home.path().join("source"), "https://left.example").unwrap();
+                let context = context.child(again);
+                found(context.child("found"), again).await.unwrap();
+                assert_eq!(workspace.descriptor().unwrap().network, again);
+                assert_eq!(workspace.stamped().unwrap().from, 1);
+                assert!(workspace.anchor::<statesync::Anchor>().is_ok());
+                assert_eq!(workspace.source().unwrap(), None);
+                assert_eq!(workspace.identity().unwrap().public_key(), key.public_key());
+                let node = node::Node::open(context.child("open"), again, home.path()).await;
+                assert_eq!(node.unwrap().tip().unwrap().height, 0);
+            }
+            let refused = found(context.child("founded"), "other").await;
+            assert!(refused.is_err());
+            assert_eq!(workspace.descriptor().unwrap().network, "third");
+        });
+    }
+
+    type Ctx = commonware_runtime::tokio::Context;
+
+    #[derive(Clone)]
+    struct Source {
+        node: Arc<Mutex<node::Node<Ctx>>>,
+        published: Arc<statesync::Published<Ctx>>,
+        holds: Arc<statesync::Holds<Ctx>>,
+    }
+
+    impl statesync::Exchange for Source {
+        type Error = Infallible;
+
+        async fn exchange(&self, request: Request) -> Result<Response, Infallible> {
+            let bounds = statesync::AnswerBounds::default();
+            let served = statesync::serve(&self.published, &self.holds, request, bounds).await;
+            Ok(statesync::anchored(served, &*self.published).await)
+        }
+
+        fn stream_blobs(
+            &self,
+            ids: Vec<abi::BlobId>,
+        ) -> impl futures::Stream<Item = Result<Option<Vec<u8>>, Infallible>> + Send {
+            let node = self.node.clone();
+            futures::stream::iter(ids).then(move |id| {
+                let node = node.clone();
+                async move {
+                    let node = node.lock().await;
+                    Ok(node.host().blob(&id, node.now()).await.unwrap())
+                }
+            })
+        }
+    }
+
+    #[test]
+    fn a_folder_whose_founding_was_cut_off_joins_a_network_that_already_runs() {
+        let packed = tempfile::tempdir().unwrap();
+        let kept = tempfile::tempdir().unwrap();
+        let homes = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let runtime = Config::new().with_storage_directory(kept.path().join("runtime"));
+        Runner::new(runtime).start(|mut context| async move {
+            let validator = commonware_cryptography::ed25519::PrivateKey::from_seed(1);
+            let mut running = pack(packed.path(), "pond", validator.public_key().as_ref());
+            running.time = 2;
+            let descriptor = running.descriptor();
+            let genesis = running.genesis(packed.path()).unwrap();
+            let source = context.child("source");
+            let founded = node::Node::found(source, "source", kept.path(), genesis).await;
+            let (node, block, _) = founded.unwrap();
+            let anchor = statesync::Anchor::Genesis(block);
+            let source = Source {
+                published: Arc::new(statesync::Published::of(&node, Some(anchor)).unwrap()),
+                node: Arc::new(Mutex::new(node)),
+                holds: Arc::default(),
+            };
+            for (cut, home) in ["lake", "pond"].into_iter().zip(&homes) {
+                let workspace = Workspace::at(home.path());
+                let key = workspace.identity_or_create(&mut context).unwrap();
+                let founding = pack(packed.path(), cut, key.public_key().as_ref());
+                let context = context.child(cut);
+                crate::run::founded(
+                    context.child("cut"),
+                    &workspace,
+                    founding,
+                    packed.path(),
+                    None,
+                )
+                .await
+                .unwrap();
+                std::fs::remove_file(home.path().join("network")).unwrap();
+                crate::run::adopted(
+                    context.child("join"),
+                    &workspace,
+                    &descriptor,
+                    "https://source.example",
+                    source.clone(),
+                    statesync::Unplaced,
+                )
+                .await
+                .unwrap();
+                assert_eq!(workspace.descriptor().unwrap(), descriptor);
+                assert_eq!(
+                    host::protocol::Recovery::read(home.path()).unwrap(),
+                    *source.node.lock().await.recovery()
+                );
+            }
+        });
     }
 
     #[test]

@@ -109,15 +109,15 @@ pub async fn serve<E: commonware_runtime::Metrics>(
     let key = workspace.identity()?;
     let [member, attached] = mesh::tunnels(workspace.dir())?;
     let client = member.client()?.asking_as(key.clone());
-    let light = workspace
-        .settings()?
-        .light
+    let Service {
+        joined: halo_node,
+        local,
+    } = service.into();
+    let light = halo_node
+        .trusts(workspace.settings()?.light)?
         .map(|settings| LightNode::open(&workspace, &settings, &client))
         .transpose()
-        .map_err(|reason| node_home::Error::Settings {
-            path: workspace.settings_file(),
-            reason,
-        })?
+        .map_err(Error::Setup)?
         .map(Arc::new);
     let (moving, way_moves) = tokio::sync::watch::channel(0);
     if let Some(light) = light.clone() {
@@ -140,10 +140,6 @@ pub async fn serve<E: commonware_runtime::Metrics>(
         .merge(placed::door_routes(doors.clone()));
     let tunnels = [member, attached];
     let book = mesh::book::Book::open(workspace.dir());
-    let Service {
-        joined: halo_node,
-        local,
-    } = service.into();
     let network = halo_node.chain_id.clone();
     let mesh = mesh::Mesh::join(
         context,

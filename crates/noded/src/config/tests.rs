@@ -410,7 +410,13 @@ fn a_missing_file_is_every_default_and_a_bad_one_names_its_path() {
 fn load_reads_the_file_under_the_flags() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = Workspace::at(dir.path());
-    workspace.write_descriptor(&descriptor()).unwrap();
+    let stamp = crate::Stamp {
+        contract: crate::wire::NODE_CONTRACT,
+        from: 1,
+    };
+    workspace
+        .mark_founded(&descriptor(), &stamp, None::<&u64>)
+        .unwrap();
     std::fs::write(workspace.settings_file(), EVERY_KEY).unwrap();
     let flags = Settings {
         http: Some(socket(8855)),

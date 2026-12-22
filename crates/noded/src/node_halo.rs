@@ -401,6 +401,7 @@ mod tests {
             owner: 7,
             accepts: None,
             opens: Vec::new(),
+            light: None,
         }
     }
 

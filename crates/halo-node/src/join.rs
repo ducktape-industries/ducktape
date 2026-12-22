@@ -5,7 +5,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use node_client::Client;
-use node_home::{HaloNode, Hold, Workspace};
+use node_home::{HaloNode, Hold, LightSettings, Workspace};
 
 use crate::{Error, Result, Service};
 
@@ -77,20 +77,23 @@ async fn join(
         .filter(|seat| seat.validator)
         .map(|seat| hex::encode(seat.key.as_ref()))
         .collect();
-    let light = light_settings(
-        &status.network,
-        status.epoch_length,
-        status.epoch,
-        &validators,
-    );
+    let light = LightSettings {
+        network: status.network.clone(),
+        epoch_length: status.epoch_length,
+        epoch: status.epoch,
+        validators,
+        sources: Vec::new(),
+        verify: false,
+    };
     let halo_node = HaloNode {
         chain_id: status.network,
         peers,
         owner,
         accepts: None,
         opens: Vec::new(),
+        light: Some(light),
     };
-    workspace.set_up_light(&light)?;
+    halo_node.trusts(workspace.settings()?.light)?;
     workspace.join_as_halo_node(&halo_node)?;
     Ok(halo_node)
 }
@@ -140,16 +143,6 @@ fn dialed_from_this_host(at: &str, held: impl Fn(IpAddr) -> bool) -> Vec<String>
     vec![on_loopback, registered]
 }
 
-fn light_settings(network: &str, epoch_length: u64, epoch: u64, validators: &[String]) -> String {
-    let quoted = |text: &str| toml::Value::String(text.to_owned()).to_string();
-    let listed: Vec<String> = validators.iter().map(|key| quoted(key)).collect();
-    format!(
-        "\n[light]\nnetwork = {}\nepoch_length = {epoch_length}\nepoch = {epoch}\nvalidators = [{}]\n",
-        quoted(network),
-        listed.join(", "),
-    )
-}
-
 #[cfg(test)]
 mod companion;
 
@@ -169,16 +162,5 @@ mod tests {
         assert_eq!(dialed(unique_local, held), ["[::1]:9100", unique_local]);
         assert_eq!(dialed(lan, unheld), [lan]);
         assert_eq!(dialed("a.example.org:9100", held), ["a.example.org:9100"]);
-    }
-
-    #[test]
-    fn a_joined_halo_trusts_the_validators_its_source_named_at_join() {
-        let keys = ["aa".repeat(32), "bb".repeat(32)];
-        let text = super::light_settings("duckpond-1", 600, 7, &keys);
-        let light = node_home::Settings::parse(&text).unwrap().light.unwrap();
-        let trust = (light.network.as_str(), light.epoch_length, light.epoch);
-        assert_eq!(trust, ("duckpond-1", 600, 7));
-        assert_eq!(light.validators, keys);
-        assert!(light.sources.is_empty());
     }
 }
